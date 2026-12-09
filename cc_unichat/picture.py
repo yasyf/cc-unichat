@@ -26,6 +26,7 @@ WINDOW, SCALE, CHROME_SECONDS = 1200, 2, 60
 CHROME_APPS = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                "/Applications/Chromium.app/Contents/MacOS/Chromium")
 CHROME_NAMES = ("google-chrome", "chromium", "chromium-browser", "chrome")
+REMAP = "import os, sys; a = sys.argv; os.dup2(int(a[1]), 3); os.dup2(int(a[2]), 4); os.execvp(a[3], a[3:])"
 TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
          ".html": "text/html", ".wasm": "application/wasm"}
 PAGE = """<!doctype html>
@@ -212,21 +213,6 @@ def served(root: Path, grammars: dict[str, str] | None = None) -> Handler:
     return handle
 
 
-def mapped(read_fd: int, write_fd: int) -> Callable[[], None]:
-    def remap() -> None:
-        r, w = read_fd, write_fd
-        if w == 3:
-            w = os.dup(w)
-        if r != 3:
-            os.dup2(r, 3)
-        if w != 4:
-            os.dup2(w, 4)
-        os.set_inheritable(3, True)
-        os.set_inheritable(4, True)
-
-    return remap
-
-
 async def drive(
     devtools: DevTools, url: str, size: tuple[int, int], scale: int, wait: str, clip: Clip | None
 ) -> tuple[str, bytes]:
@@ -267,15 +253,14 @@ async def capture(
              f"--user-data-dir={profile}", "--use-mock-keychain", "--remote-debugging-pipe",
              f"--window-size={width},{height}")
     executable, (to_r, to_w), (from_r, from_w) = chrome(), os.pipe(), os.pipe()
+    argv = (sys.executable, "-IS", "-c", REMAP, str(to_r), str(from_w), executable, *flags)
     unowned, closables = {to_r, to_w, from_r, from_w}, []
     process: asyncio.subprocess.Process | None = None
     comm: asyncio.Task[tuple[bytes, bytes]] | None = None
     try:
         async with asyncio.timeout(CHROME_SECONDS):
             pipe = asyncio.subprocess.PIPE
-            process = await asyncio.create_subprocess_exec(
-                executable, *flags, close_fds=False, preexec_fn=mapped(to_r, from_w), stdout=pipe, stderr=pipe
-            )
+            process = await asyncio.create_subprocess_exec(*argv, pass_fds=(to_r, from_w), stdout=pipe, stderr=pipe)
             for fd in (to_r, from_w):
                 unowned.remove(fd)
                 os.close(fd)
