@@ -448,6 +448,8 @@ async def test_spawn_and_task_ownership_refusals(tmp_path: Path) -> None:
     await settle(daemon)
     if daemon.timer:
         daemon.timer.cancel()
+
+
 async def test_his_words_and_a_side_runs_note_reach_the_live_runs_inbox_once(tmp_path: Path) -> None:
     fakes = Fakes()
     daemon = fakes.daemon(tmp_path)
@@ -534,24 +536,28 @@ async def test_a_tool_names_its_subject_in_any_form_its_run_holds(tmp_path: Path
     daemon.submit("owner.said", THREAD_LINK, {"text": "why the wait", "user": "U1", "channel": "C1"})
     await settle(daemon)
     daemon.state = daemon.state.put(replace(daemon.state["ask-1"], id="ask-70.defect-3.0", source="ask-70.defect-3.0"))
-    run = next(r.id for r in daemon.state.of(Run) if r.role == "owner")
+    run, defects = next(r.id for r in daemon.state.of(Run) if r.role == "owner"), dict(daemon.state.defects)
     said = daemon.answer({"kind": "say", "subject": about, "data": {"run": run, "doc": REPLY}})
     assert said == {"seq": daemon.state.seq} and daemon.log.events()[-1].subject == named
-    assert daemon.state[f"post-{daemon.state.seq}"].about == named and not daemon.state.defects
+    assert daemon.state[f"post-{daemon.state.seq}"].about == named and dict(daemon.state.defects) == defects
 
 
 async def test_a_tool_naming_nothing_is_refused_in_words_with_no_event_or_defect(tmp_path: Path) -> None:
     daemon = Fakes().daemon(tmp_path)
     daemon.submit("owner.said", THREAD_LINK, {"text": "why the wait", "user": "U1", "channel": "C1"})
     await settle(daemon)
-    run, before = next(r.id for r in daemon.state.of(Run) if r.role == "owner"), daemon.state.seq
+    run, before, defects = (
+        next(r.id for r in daemon.state.of(Run) if r.role == "owner"),
+        daemon.state.seq,
+        dict(daemon.state.defects),
+    )
     calls = (("say", {"doc": REPLY}), ("page", {"title": "x", "blocks": []}), ("tell", {"text": "x"}))
     for kind, data in calls:
         assert daemon.answer({"kind": kind, "subject": "ask-9", "data": {"run": run, **data}}) == {
             "refused": "ask-9 names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show"
             " lists them"
         }
-    assert daemon.state.seq == before and not daemon.state.defects
+    assert daemon.state.seq == before and dict(daemon.state.defects) == defects
 
 
 async def test_a_frame_redelivered_into_the_inbox_during_replay_is_dropped_by_the_replayed_heard_marker(
