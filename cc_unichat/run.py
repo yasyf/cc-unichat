@@ -324,7 +324,11 @@ def returned(state: State, event: Event) -> dict[str, Any]:
         if r.open or not isinstance(task := state.subjects.get(r.about), Task):
             return {}
         runs, named = {x.id for x in state.of(Run) if x.about == task.id}, set(CHANGE_REF.findall(task.brief))
-        changes = [open_row(state, c, False) for c in state.of(Change) if c.run in runs or c.id in named]
+        changes = [
+            open_row(state, c, False)
+            for c in state.of(Change)
+            if c.run in runs or c.id in named or (c.open and f"{c.repo}#{c.number}" in named)
+        ]
         log = Path(r.stream).with_suffix(".log") if r.stream and r.outcome != "ok" and not r.result else None
         why = {"why": lines[-1]} if log and log.is_file() and (lines := log.read_text().strip().splitlines()) else {}
         return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why

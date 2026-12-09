@@ -299,7 +299,7 @@ def moment(event: Event, state: State | None, lane_asks: Mapping[str, Sequence[A
             said = {"label": "You decided", "text": f"{head}: {data['answer']}" if head else data["answer"]}
         case "decide":
             said = {"label": "Decision opened", "text": title(data["doc"])}
-        case "github" | "change.read" if data.get("state") == "merged":
+        case "github" | "change.read" if data.get("state") == "merged" and "report" not in data:
             if event.kind == "github" and len(nums := data.get("numbers") or ()) == 1:
                 cid = f"{event.subject}#{nums[0]}"
                 subject, (ask_id, for_title) = cid, about_title(state, cid, lane_asks, names)
