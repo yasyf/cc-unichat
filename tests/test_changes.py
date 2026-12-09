@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from spawnllm import _core
 
 from cc_unichat import changes, cli, context, meta, picture, run, slack
 from cc_unichat.changes import IDLE, VERDICT_LEASE, Approval, Change, Repo, plugin, since
@@ -1598,6 +1599,24 @@ async def test_failing_subprocess_executors_carry_command_output(
     with pytest.raises(picture.PictureError) as exc:
         await picture.capture("http://127.0.0.1/test", tmp_path / "profile")
     assert len(str(exc.value)) <= changes.TAIL and "CHROME_ERR" in str(exc.value) and "CHROME_OUT" in str(exc.value)
+
+
+@pytest.mark.anyio
+async def test_chrome_gets_its_devtools_pipes_on_fds_3_and_4_after_spawnllms_core_has_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    request.addfinalizer(_core.reset)
+    _core.dispatch("capabilities")
+    fake_chrome = tmp_path / "chrome"
+    fake_chrome.write_text(
+        f"#!{sys.executable}\nimport json, os\n"
+        "heard = json.loads(os.read(3, 65536).split(b'\\0')[0])['method']\n"
+        "os.write(4, json.dumps({'id': 1, 'error': {'message': f'heard {heard} on fd 3'}}).encode() + b'\\0')\n"
+    )
+    fake_chrome.chmod(0o755)
+    monkeypatch.setenv("CHROME", str(fake_chrome))
+    with pytest.raises(picture.PictureError, match="^heard Target.createTarget on fd 3$"):
+        await picture.capture("http://127.0.0.1/test", tmp_path / "profile")
 
 
 @pytest.mark.anyio
