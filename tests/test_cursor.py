@@ -862,7 +862,7 @@ async def test_yasyf_repo_with_no_config_auto_creates_cursor_env_once_then_reuse
         "owner": "personal",
         "name": "yasyf/cc-ui",
         "repos": [{"url": "https://github.com/yasyf/cc-ui"}],
-        "environmentJson": "{}",
+        "repoFile": {"url": "https://github.com/yasyf/cc-ui"},
     }]
     assert agent_envs == [{"type": "cloud", "id": "env-cc-ui"}]
     assert json.loads(Path(d1["stream"]).read_text().splitlines()[0])["env"] == {"type": "cloud", "id": "env-cc-ui"}

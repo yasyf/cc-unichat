@@ -154,8 +154,8 @@ class CursorCloud:
         return found
 
     async def create_environment(self, repo: str, slug: str, key: str) -> dict[str, str]:
-        body = {"owner": "personal", "name": slug, "repos": [{"url": f"https://github.com/{repo}"}]}
-        body |= {"environmentJson": "{}"}
+        url = f"https://github.com/{repo}"
+        body = {"owner": "personal", "name": slug, "repos": [{"url": url}], "repoFile": {"url": url}}
         try:
             r = await self.call("POST", "/v1/environments", ok=(409,), json=body)
             if r.status_code == 409:
