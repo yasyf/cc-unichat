@@ -412,11 +412,9 @@ Read = dict[str, tuple[int, list[str], int | None]]
 
 
 def box_lines(state: State, task: str, seen: Read) -> tuple[list[str], int | None]:
-    """Every line a box job has printed, across its retried runs, and its exit status once it has one.
+    """A box job's printed lines across its retried runs, split as httpx splits them, and its exit once it has one.
 
-    seen keeps each run's read offset, lines and exit status, so a follower reads only what was appended. A line is
-    one splitlines() piece of a job.out text, which is how the client's httpx reader splits it back.
-    """
+    seen keeps each run's read offset, lines and exit, so a follower reads only what was appended."""
     lines: list[str] = []
     for r in sorted((r for r in state.of(Run) if r.about == task), key=lambda r: seq(r.id)):
         offset, out, code = seen.get(r.id, (0, [], None))

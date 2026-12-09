@@ -16,7 +16,7 @@ from .changes import APPROVE, Approval, Change, rewrite_github, spawned
 from .daemon import STARTING, Daemon
 from .doc import REF
 from .effects import EXECUTORS, Outcome, executor
-from .hosts import META, seq
+from .hosts import JOB, META, seq
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
 from .reduce import HANDLERS, JUDGE_LEASE, MAIN, Result, lane_of, on, owning, route
@@ -473,23 +473,17 @@ class Web:
             writer.close()
 
     async def box(self, writer: asyncio.StreamWriter, caller: Run, body: Mapping[str, Any]) -> None:
-        """Start a box job for a remote run, or follow one it started, writing its lines from the lines-th on.
-
-        The job runs detached like any other, so a dropped connection or a daemon restart loses nothing: the
-        caller posts {"task", "lines"} again and the reply carries on from the next line, ending with exit N.
-        """
-        task, state = body.get("task"), self.daemon.state
-        if task is None:
-            needs = {"command": body.get("command"), "host": hosts.BOX, "follow": True}
-            needs |= {"ref": body["ref"]} if body.get("ref") is not None else {}
-            data = {"run": caller.id, "brief": body.get("command"), "role": hosts.JOB, "needs": needs}
-            data |= {"repo": body["repo"]} if body.get("repo") else {}
+        """Start a box job for a remote run, or follow one from its lines-th line; either reply ends with exit N."""
+        ans: dict[str, Any] = {}
+        if (task := body.get("task")) is None:
+            needs = {k: body[k] for k in ("command", "ref") if body.get(k) is not None} | {"host": hosts.BOX}
+            data = {"run": caller.id, "brief": body.get("command"), "role": JOB, "repo": body.get("repo")}
+            data["needs"] = needs | {"follow": True}
             ans = self.daemon.answer({"kind": "task", "subject": "", "data": data}, local=False)
-            task = None if "refused" in ans else f"task-{ans['seq']}"
-        else:
-            ok = isinstance(t := state.subjects.get(task), Task) and t.role == hosts.JOB and t.lane == caller.lane
-            ans = {} if ok else {"refused": f"{task} is not a box job of this run's lane"}
-        if task is None or "refused" in ans:
+            task = f"task-{ans.get('seq')}"
+        elif not isinstance(t := self.daemon.state.subjects.get(task), Task) or (t.role, t.lane) != (JOB, caller.lane):
+            ans = {"refused": f"{task} is not a box job of this run's lane"}
+        if "refused" in ans:
             writer.write(response(403, json.dumps(ans).encode()))
             return await writer.drain()
         writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nccu box: following {task}\n".encode())
@@ -499,23 +493,21 @@ class Web:
             while True:
                 moved.clear()
                 lines, code = box_lines(self.daemon.state, task, seen)
-                writer.write("".join(f"{line}\n" for line in lines[sent:]).encode())
+                said = [*lines[sent:], *[f"exit {code}"] * (code is not None)]
+                writer.write("".join(f"{line}\n" for line in said).encode())
                 sent = max(sent, len(lines))
-                if code is not None:
-                    writer.write(f"exit {code}\n".encode())
-                    return await writer.drain()
                 await writer.drain()
+                if code is not None:
+                    return
                 live = [Path(r.stream) for r in self.daemon.state.live(Run) if r.about == task and r.stream]
                 if not (live and live[-1].is_file()):
                     await moved.wait()
                     continue
                 with open(live[-1], "rb") as spool, runner.watched(spool) as wake:
                     waits = [asyncio.ensure_future(wake()), asyncio.ensure_future(moved.wait())]
-                    try:
-                        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
-                    finally:
-                        for waiting in waits:
-                            waiting.cancel()
+                    await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                    for waiting in waits:
+                        waiting.cancel()
         finally:
             self.followers.pop(moved, None)
 
