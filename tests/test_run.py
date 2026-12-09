@@ -20,12 +20,13 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import cli, codex, context, effects, intake, run, spend
+from cc_unichat import cli, codex, context, effects, intake, reduce, run, spend
 from cc_unichat.changes import REPOS, Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.hosts import CAPS, META, PROFILES, queued
 from cc_unichat.log import Log
+from cc_unichat.meta import Defect
 from cc_unichat.model import (
     OWNER,
     Ask,
@@ -2809,6 +2810,48 @@ def test_a_daemon_restart_remembers_each_lanes_last_sent_projection_from_the_log
     [again] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
     assert run.replay_remembering_sent(log) == log.replay()
     assert run.SENT == {"lane-a": (again["run"], run.projection(started, "lane-a"))} and again["run"] != first["run"]
+
+
+def test_every_lane_turn_shows_each_live_run_with_its_start_and_latest_step_even_when_nothing_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    zone = Budget(id=BUDGET, wait=None, ceilings={"0": 100.0}, meta=0.15, zone="America/Los_Angeles", caps=10)
+    lane = Lane(id="lane-a", wait=until("run-owner"), channel="C1", run="run-owner")
+    defect = Defect(id="defect-1", wait=None, signatures=("reported: a stall",))
+    ask = Ask(id="ask-2", wait=until("task-3", "task-4"), words="fix the stall", source="defect-1", lane="lane-a")
+    fix = Task(id="task-3", wait=until("run-3"), ask="ask-2", lane="lane-a", role="implement", brief="Fix it")
+    suite = Task(id="task-4", wait=until("run-4"), ask="ask-2", lane="lane-a", role="job", brief="Full suite")
+    other = Task(id="task-5", wait=until("run-5"), ask="ask-9", lane="lane-b", role="implement", brief="Elsewhere")
+    runs = [
+        Run(id="run-3", wait=Wait(deadline=2000.0), role="implement", about="task-3", lane="lane-a",
+            host="cursor:bc-1", started=1_796_852_172.0, progress="run_terminal_cmd: uv run pytest"),
+        Run(id="run-4", wait=Wait(deadline=2000.0), role="job", about="task-4", lane="lane-a", host="bx_1",
+            started=1_796_848_380.0),
+        Run(id="run-5", wait=Wait(deadline=2000.0), role="implement", about="task-5", lane="lane-b",
+            started=1_796_852_172.0),
+        Run(id="run-owner", wait=Wait(deadline=2000.0), role="owner", about="lane-a", lane="lane-a"),
+    ]
+    state = State().put(zone, lane, defect, ask, fix, suite, other, *runs)
+    assert not reduce.owner_ask(state, ask)
+    wake = {"run": "run-owner", "about": "lane-a", "role": "owner", "events": []}
+
+    body = json.loads(run.prompt(state, wake, resumed=True))
+    assert body["running"] == [
+        {"task": "task-3", "role": "implement", "title": "Fix it", "status": "running", "run": "run-3",
+         "host": "cursor:bc-1", "progress": "run_terminal_cmd: uv run pytest", "started": "Wed 1:36 PM PST"},
+        {"task": "task-4", "role": "job", "title": "Full suite", "status": "running", "run": "run-4", "host": "bx_1",
+         "started": "Wed 12:33 PM PST"},
+    ]
+    assert json.loads(run.prompt(state, wake))["running"] == body["running"]
+    task_turn = {"run": "run-3", "about": "task-3", "role": "implement", "events": []}
+    assert "running" not in json.loads(run.prompt(state, task_turn))
+
+
+def test_a_cursor_run_that_is_thinking_shows_its_thought_heading_as_its_step() -> None:
+    thought = {"type": "cursor.thinking", "text": "**Revising ID Strategy**\n\nI'm weighing a suffixed id.\n\n"}
+    assert run.summary(thought) == "thinking: Revising ID Strategy"
+    assert run.summary({"type": "cursor.thinking", "text": "  "}) is None
 
 
 def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_told_and_caps() -> None:
