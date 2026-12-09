@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from cc_unichat.daemon import refusal
 from cc_unichat.hosts import META
 from cc_unichat.meta import Defect
 from cc_unichat.model import Ask, Effect, State, Task, until
@@ -128,3 +129,26 @@ def test_a_run_tells_the_operator_through_ccu_and_the_daemon_alone_names_the_dri
     line = {"about": coordinator, "lane": "lane-a", "text": "live at abc123"}
     assert told == [Effect("operator.tell", line)]
     assert story.state[coordinator].inbox == ()
+
+
+def test_a_run_tells_any_other_lane_through_cci_and_a_tell_cci_refuses_comes_back_to_its_lane() -> None:
+    story = Story()
+    story("owner.said", "C1/1.0", text="ship it", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    coordinator = story.state["lane-a"].run
+    told = story("tell", coordinator, run=coordinator, text="review attached", to="stall-fix")
+    line = {"about": coordinator, "lane": "lane-a", "text": "review attached", "to": "stall-fix"}
+    assert told == [Effect("operator.tell", line)] and story.state[coordinator].inbox == ()
+    assert story("operator.told", coordinator) == [] and story.state[coordinator].inbox == ()
+    story("operator.told", coordinator, text="cci did not deliver to stall-fx: did you mean stall-fix?")
+    assert story.state[coordinator].inbox == (story.state.seq,)
+    for owner in ("owner", "all@ccu", "owner-relay"):
+        request = {"kind": "tell", "subject": coordinator, "data": {"run": coordinator, "text": "x", "to": owner}}
+        why = f"{owner} reaches the owner, who hears a lane only through ccu say, decide and page"
+        assert refusal(story.state, request) == why
+    for many in ("owner,all", "stall-fix, owner", '"owner"', ""):
+        request = {"kind": "tell", "subject": coordinator, "data": {"run": coordinator, "text": "x", "to": many}}
+        assert refusal(story.state, request) == f"--to names one cci lane, as LANE or LANE@DRIVE, not {many!r}"
+    for one in ("operator@ccu", "stall-fix", "peer:a21fa3cf/reviewer"):
+        lane = {"kind": "tell", "subject": coordinator, "data": {"run": coordinator, "text": "x", "to": one}}
+        assert refusal(story.state, lane) is None
