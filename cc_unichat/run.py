@@ -816,6 +816,13 @@ def ended_from(run: Run, info: Spool) -> Outcome | None:
     return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
 
 
+async def cursor_paid(client: CursorCloud, head: Mapping[str, Any], rid: str | None) -> dict[str, Any]:
+    (u, usd), model = await client.usage(head["agent_id"], rid), head.get("model") or CURSOR
+    ci, co, cr, cw = (u.get(k, 0) for k in ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"))
+    mu = {"inputTokens": ci, "outputTokens": co, "cacheReadInputTokens": cr, "cacheCreationInputTokens": cw}
+    return {"total_cost_usd": usd, "modelUsage": {model: mu | {"costUSD": usd}}}
+
+
 async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any], run: Run, **kw: Any) -> Outcome:
     aid, rid, status, res = head["agent_id"], head.get("run_id"), kw.get("status"), kw.get("result")
     if status is None or (res is None and status == "FINISHED"):
@@ -831,14 +838,11 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
             return "run.alive", run.id, out | ({"offset": path.stat().st_size} if kw.get("offset") else {})
     if done := ended_from(run, inspect_stream(path)):
         return done
-    (u, usd), model = await client.usage(aid, rid), head.get("model") or CURSOR
-    ci, co, cr, cw = (u.get(k, 0) for k in ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"))
-    mu = {"inputTokens": ci, "outputTokens": co, "cacheReadInputTokens": cr, "cacheCreationInputTokens": cw}
+    paid = await cursor_paid(client, head, rid)
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
     why = None if code is not None else (res or f"lost: cursor run {rid or aid} ended with status {status}")
     rec = {"type": "result", "subtype": "success" if code == 0 else "error", "is_error": code != 0}
-    rec |= {"result": res or why, "session_id": aid, "total_cost_usd": usd}
-    rec |= {"modelUsage": {model: mu | {"costUSD": usd}}}
+    rec |= {"result": res or why, "session_id": aid} | paid
     exit_line = json.dumps({"type": "ccu.exit", "code": code, "why": why}) if why else EXIT + f"{json.dumps(code)}}}"
     with path.open("a") as out:
         out.write(json.dumps(rec) + "\n" + exit_line + "\n")
@@ -965,7 +969,7 @@ class Host:
         with open(stream, "rb") as spool, watched(spool) as wake:
             return await appended(spool, run, offset, wake)
 
-    async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> None:
+    async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         if await ours(run.pid, stream):
             os.killpg(run.pid, signal.SIGTERM)
 
@@ -1068,14 +1072,15 @@ class CursorHost(Host):
             pass
         return await cursor_settle(client, stream, head, run, progress=progress, offset=saw)
 
-    async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> None:
-        aid, rid, client = head["agent_id"], head.get("run_id"), cursor_client()
+    async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
+        aid, client = head["agent_id"], cursor_client()
+        rid = head.get("run_id") or ((found := await client.agent(aid)) and found["run"]["id"])
         streams = [o.stream for o in state.live(Run) if o.id != run.id and o.host == f"{CURSOR}:{aid}" and o.stream]
-        if siblings := {str(r) for s in streams if (r := header(Path(s))[0].get("run_id"))}:
-            rid = rid or ((found := await client.agent(aid)) and found["run"]["id"])
-            if not rid or rid in siblings:
-                return
+        siblings = {str(r) for s in streams if (r := header(Path(s))[0].get("run_id"))}
+        if siblings and rid in {*siblings, None}:
+            return None
         await client.cancel(aid, rid)
+        return await cursor_paid(client, head, rid)
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         aid, host_name = head["agent_id"], head["host"]
@@ -1202,8 +1207,8 @@ async def stop(id: str, effect: Effect, state: State) -> Outcome:
     if not run.stream:
         return "run.ended", run.id, {"outcome": "lost", **extra}
     stream, head = (p := Path(run.stream)), header(p)[0]
-    await host_driver(head).stop(run, stream, head, state)
-    kind, subject, data = closed(stream, run.id, None, why=extra["result"])
+    paid = await host_driver(head).stop(run, stream, head, state)
+    kind, subject, data = closed(stream, run.id, paid, why=extra["result"])
     return kind, subject, {**data, **extra}
 
 

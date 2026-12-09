@@ -609,6 +609,10 @@ async def test_cursor_run_stop_for_stopped_task_cancels_agent_with_lanes_reason(
         if request.method == "POST" and request.url.path == "/v1/agents/bc-9/runs/run-9/cancel":
             cancelled.append(request.url.path)
             return httpx.Response(200, json={})
+        if request.method == "GET" and request.url.path == "/v1/agents/bc-9/usage" and cancelled:
+            assert request.url.params["runId"] == "run-9"
+            usage = {"inputTokens": 314_169, "outputTokens": 94_251, "cacheReadTokens": 8_325_621}
+            return httpx.Response(200, json={"runs": [{"usage": usage, "cost": {"chargedCents": 578.86}}]})
         raise AssertionError(f"unexpected {request.method} {request.url}")
 
     monkeypatch.setattr(run, "cursor_client", lambda: CursorCloud("k", transport=httpx.MockTransport(handler)))
@@ -642,6 +646,11 @@ async def test_cursor_run_stop_for_stopped_task_cancels_agent_with_lanes_reason(
         "stopped",
         "stopped: owner undid dec-161",
     )
+    assert data["dollars"] == pytest.approx(5.7886)
+    assert data["tokens"] == {
+        f"{CURSOR}/input": 314_169, f"{CURSOR}/output": 94_251, f"{CURSOR}/cache_read": 8_325_621,
+        f"{CURSOR}/cache_write": 0,
+    }
 
 
 @pytest.mark.anyio
