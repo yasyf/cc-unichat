@@ -9,21 +9,16 @@
 
 Each role in `cc_unichat/profiles.toml` picks its host. `local` runs on the local machine (`owner`, `side`, `operator`), `remote` claims a Sprite through `cc-remote` (`builder`, `rote`), and `cursor` (`implement`) drives the Cursor Cloud API v1 in-daemon using `CURSOR_API_KEY` or `~/.config/cursor/api-key` and the target repo's `.claude/unichat/config.toml` `cursor_env`.
 
-## Repo moves and merge methods
+## Renamed repos and merge methods
 
-When a repository is archived and replaced under the same name with PR/issue numbering starting past the archive's highest number, configure `[[moves]]` and per-repo merge methods in `~/.local/state/cc-unichat/config.toml` (or `merge` in the repo's `.claude/unichat/config.toml`):
+A change is reported as `owner/repo#number`, but its first read records the pull request's GitHub node id, and every later read asks for that id. A renamed, transferred or archived repo needs no configuration, and a new repo that takes an old name cannot shadow an earlier change. Links and `gh` calls follow the repo the last read found the pull request in. A pull request GitHub no longer serves closes its change.
+
+Per-repo merge methods go in `~/.local/state/cc-unichat/config.toml`, or as `merge` in the repo's `.claude/unichat/config.toml`; the default is `--squash`:
 
 ```toml
-[[moves]]
-from = "owner/repo"
-to = "owner/repo-archive"
-below = 201
-
 [merge]
 "owner/repo" = "rebase"
 ```
-
-Numbers below `below` route `gh` calls and rendered links to `to` (and use `to`'s merge method, defaulting to `--squash`), while numbers `>= below` stay on `from` (and use `from`'s configured merge method). Incoming GitHub deliveries from `to` for numbers below `below` map back to `from` at ingest so existing subjects and log replay stay unchanged.
 
 ## Claude Code plugin and capt-hook pack
 

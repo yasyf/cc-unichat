@@ -11,7 +11,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from .changes import REPOS, github_origin, named
+from .changes import REPOS, named
 from .context import check_failed
 from .daemon import Daemon
 
@@ -46,7 +46,6 @@ def facts(event: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def deliver(daemon: Daemon, repo: str, data: Mapping[str, Any], commit: str | None = None) -> None:
-    repo = github_origin(daemon.state, repo, data)
     if named(daemon.state, repo, data):
         daemon.submit("github", repo, data)
     for rec_id, err in check_failed(daemon.state, repo, data):

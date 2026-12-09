@@ -96,8 +96,7 @@ class Slack:
     async def draw(self, post: Post, state: State) -> Drawn:
         doc, about = Doc.of(post.doc), state[post.about]
         decision, answer = (about.id, about.answer) if isinstance(about, Decision) else (None, None)
-        rw = changes.rewrite_github
-        rendered = {b.change: rw(asdict(s := state[b.change]), s) for b in doc.blocks if isinstance(b, Change)}
+        rendered = {b.change: asdict(state[b.change]) for b in doc.blocks if isinstance(b, Change)}
         cards = {
             id: await self.card(prcard.card(c, wire(decision) if decision else "", doc.options))
             for id, c in rendered.items()
@@ -431,7 +430,7 @@ def rebound(element: Mapping[str, Any], decision: str | None, head: str) -> dict
 
 def resolved_token(m: re.Match[str], links: Mapping[str, str]) -> tuple[str, str]:
     raw = (t if t.startswith("https://") else links.get(t, "")) if (t := m["target"]) else m["href"] or m["url"] or ""
-    url = changes.rewrite_github(raw)
+    url = raw
     lbl = f"{pr[1]} #{pr[2]}" if (pr := PR.match(url)) else urlparse(url).netloc
     return url, m["words"] or m["label"] or lbl
 
@@ -448,7 +447,7 @@ def mrkdwn(text: str, links: Mapping[str, str]) -> str:
 
 
 def link(url: str, words: str) -> str:
-    return f"<{changes.rewrite_github(url)}|{escape(words)}>" if url else escape(words)
+    return f"<{url}|{escape(words)}>" if url else escape(words)
 
 
 def escape(text: str) -> str:

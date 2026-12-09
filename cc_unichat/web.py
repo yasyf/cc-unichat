@@ -12,7 +12,7 @@ from typing import Any
 
 from . import config, context, effects, hosts, pages, spend, webhook
 from . import run as runner
-from .changes import APPROVE, Approval, Change, rewrite_github, spawned
+from .changes import APPROVE, Approval, Change, spawned
 from .daemon import STARTING, Daemon
 from .doc import REF
 from .effects import EXECUTORS, Outcome, executor
@@ -95,7 +95,7 @@ def project(state: State, at: float) -> dict[str, Any]:
         if p.about in asked:
             docs.append(p.doc)
             if p.ref:
-                posts_by[p.about].append({"id": p.id, "doc": rewrite_github(p.doc), "at": p.at})
+                posts_by[p.about].append({"id": p.id, "doc": p.doc, "at": p.at})
         since_by[p.about] = min(p.at, since_by.get(p.about, p.at))
     targets = {t for doc in docs for t, _ in REF.findall(json.dumps(doc))}
     lane_asks, lane_names = lane_index(state)
@@ -145,7 +145,7 @@ def project(state: State, at: float) -> dict[str, Any]:
     for a in asks:
         st, why_a = pages.ask_status(state, a, runs_by)
         made = [{"id": p.id, "title": pages.page_title(state, p)} for p in pages_by[a.id]]
-        row = {f: getattr(a, f) for f in ("id", "lane", "about")} | {"words": rewrite_github(a.words)}
+        row = {f: getattr(a, f) for f in ("id", "lane", "about")} | {"words": a.words}
         row |= {"deliverable": goal} if (goal := context.deliverable_of(a)) else {}
         row |= {"title": a.title or pages.short(a.words, 72, True), "status": st, "blocks": len(blocking(held, a.id))}
         row |= {"project": project_name(a, lane_names), "priorities": list(a.priorities), "rank": rank(state, a)}
@@ -163,13 +163,13 @@ def project(state: State, at: float) -> dict[str, Any]:
     for c in live_changes:
         ask, app = state.subjects.get(c.ask), c.approval if c.approval and state[c.approval].open else None
         row = {f: getattr(c, f) for f in fs} | {"files": list(c.files), "lead": dict(c.lead), "checks": dict(c.checks)}
-        row = rewrite_github(row, c) | {"reviewed": list(c.reviewed), "stored": list(c.stored)}
+        row |= {"reviewed": list(c.reviewed), "stored": list(c.stored)}
         row |= {"tap": c.tap["answer"] if c.tap else None, "approval": app}
         out["changes"][c.id] = row | {"project": project_name(ask, lane_names) if isinstance(ask, Ask) else None}
     for d in decisions:
         ch = d.change if isinstance(d, Approval) else None
         row = {f: getattr(d, f) for f in ("id", "answer", "picked", "open", "ask", "lane")}
-        row |= {"doc": rewrite_github(d.doc), "title": state[ch].title if ch else d.title or title(d.doc), "change": ch}
+        row |= {"doc": d.doc, "title": state[ch].title if ch else d.title or title(d.doc), "change": ch}
         out["decisions"][d.id] = row | {"status": "waiting on you" if d.open else "done", "options": options(d)}
     out |= {"cost": spend.summary(state, at), "listed": pages.listed(state), "zone": spend.budget(state).zone}
     out["pages"] = {id: pages.view(state, id, at) for id in [pages.COST, *(p.id for p in state.of(pages.Page))]}

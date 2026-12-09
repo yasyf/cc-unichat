@@ -1301,6 +1301,18 @@ def test_a_queued_change_that_turns_red_or_moves_head_is_still_withdrawn(first: 
     assert story.state[PR].queued is None
 
 
+def pulled(
+    query: str, home: str, rollup: list[dict] | None = None, files: tuple[str, ...] = (), node: str = "PR_7"
+) -> str:
+    """The GraphQL answer for one pull request, as the change read asks for it."""
+    pr = {"id": node, "repository": {"nameWithOwner": home}, "title": "t", "body": "", "state": "OPEN"}
+    pr |= {"headRefOid": H1, "baseRefName": "main", "headRefName": "fix", "comments": {"nodes": []}}
+    pr |= {"files": {"totalCount": len(files), "nodes": [{"path": f} for f in files]}}
+    checks = {"statusCheckRollup": {"contexts": {"nodes": rollup}} if rollup else None}
+    pr |= {"commits": {"nodes": [{"commit": checks}]}}
+    return json.dumps({"data": {"pr": pr} if "node(id:" in query else {"r": {"pr": pr}}})
+
+
 FREE = "yasyf/cc-unichat#201"
 ACTIONS = "https://github.com/yasyf/cc-unichat/actions/runs"
 
@@ -1310,13 +1322,10 @@ def rollup_gh(monkeypatch: pytest.MonkeyPatch, rollup: list[dict], jobs: dict[st
 
     async def fake_gh(*argv: str) -> str:
         calls.append(argv)
-        if argv[:2] == ("pr", "view") and "statusCheckRollup" in argv[-1]:
-            pr = {"title": "t", "body": "", "state": "OPEN", "headRefOid": H1, "baseRefName": "main"}
-            return json.dumps(pr | {"headRefName": "fix", "comments": [], "statusCheckRollup": rollup})
+        if argv[:2] == ("api", "graphql"):
+            return pulled(argv[-1], "yasyf/cc-unichat", rollup=rollup, files=("cc_unichat/changes.py",))
         if argv[:2] == ("pr", "view"):
             return json.dumps({"mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED"})
-        if argv[0] == "api" and argv[1].endswith("/files"):
-            return "cc_unichat/changes.py\n"
         if argv[0] == "api" and "/jobs" in argv[1]:
             run = argv[1].split("/runs/")[1].split("/")[0]
             if isinstance(found := jobs[run], Exception):

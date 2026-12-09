@@ -34,40 +34,15 @@ NOT_QUEUED = re.compile(
 OWN = "{commits: [.commits[] | {sha, message: .commit.message}]," \
     " files: [.files[] | {filename, status, additions, deletions, patch}]}"
 REPOS: dict[str, Repo] = {}
-GH_LINK = re.compile(r"https://github\.com/([^/\s<>()|\[\]]+/[^/\s<>()|\[\]]+)/(pull|issues)/(\d+)(?![0-9])")
 PR_REPO = r"[A-Za-z0-9][A-Za-z0-9._-]*/(?:\.[A-Za-z0-9_-]|[A-Za-z0-9_-])[A-Za-z0-9._-]*"
 PR_URL = re.compile(rf"https://github\.com/({PR_REPO})/pull/([1-9]\d*)/?")
 PR_ID = re.compile(rf"{PR_REPO}#[1-9]\d*")
 PR_HINT = "expected owner/repo#number or https://github.com/owner/repo/pull/number"
-MOVES: list[tuple[str, str, int]] = []
 MERGES: dict[str, str] = {}
 
 
 def change_id(ref: str) -> str:
     return f"{m[1]}#{m[2]}" if (m := PR_URL.fullmatch(ref)) else ref
-
-
-def github_home(repo: str, number: int) -> str:
-    return next((to for src, to, cut in MOVES if src == repo and number < cut), repo)
-
-
-def github_origin(state: State, repo: str, data: Mapping[str, Any]) -> str:
-    nums, head = data.get("numbers") or (), data.get("head") if "check" in data else None
-    live = [c for c in state.live(Change) if c.head == head] if head and not nums else ()
-    return next((o for o, n, cut in MOVES if n == repo and (
-        (nums and all(x < cut for x in nums)) or any(c.repo == o and c.number < cut for c in live))), repo)
-
-
-def rewrite_github(value: Any, change: Change | None = None) -> Any:
-    if not MOVES:
-        return value
-    if isinstance(value, str):
-        if change and (old := f"https://github.com/{change.repo}/compare/") in value:
-            value = value.replace(old, f"https://github.com/{github_home(change.repo, change.number)}/compare/")
-        return GH_LINK.sub(lambda m: f"https://github.com/{github_home(m[1], int(m[3]))}/{m[2]}/{m[3]}", value)
-    if isinstance(value, Mapping):
-        return {k: rewrite_github(v, change) for k, v in value.items()}
-    return type(value)(rewrite_github(v, change) for v in value) if isinstance(value, list | tuple) else value
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -114,6 +89,8 @@ class Change(Subject):
     heard: frozenset[str] = frozenset()
     matched: str | None = None
     faithful: bool | None = None
+    node: str = ""
+    home: str = ""
     prs: tuple[Mapping[str, Any], ...] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -124,7 +101,7 @@ class Change(Subject):
 
     @property
     def url(self) -> str:
-        return f"https://github.com/{self.repo}/pull/{self.number}"
+        return f"https://github.com/{self.home or self.repo}/pull/{self.number}"
 
     @property
     def span(self) -> str:
@@ -201,14 +178,14 @@ class Repo:
 
     async def land(self, change: Change, admin: bool = False) -> str | None:
         """Merge the green change at its head, by admin, or by auto-merge if it is not clean and the repo allows it."""
-        home, url = github_home(change.repo, change.number), rewrite_github(change.url)
+        home, url = change.home or change.repo, change.url
         pr = json.loads(await gh("pr", "view", url, "--json", "mergeable,mergeStateStatus"))
         status = "DIRTY" if pr["mergeable"] == "CONFLICTING" else pr["mergeStateStatus"]
         auto = status != "CLEAN" and not admin
         auto = auto and json.loads(await gh("api", f"repos/{home}", "--jq", ".allow_auto_merge"))
         if status == "DIRTY" or status == "BEHIND" and not auto:
             return f"It {'conflicts with' if status == 'DIRTY' else 'is behind'} {change.base} and needs a rebase."
-        method = (self.config if home == change.repo else repo(home).config).get("merge") or MERGES.get(home, "squash")
+        method = self.config.get("merge") or MERGES.get(change.repo, "squash")
         how = ["--admin"] if admin else ["--auto"] * auto
         await gh("pr", "merge", url, *how, f"--{method}", "--match-head-commit", change.head)
         return None
@@ -216,7 +193,7 @@ class Repo:
     async def withdraw(self, change: Change) -> None:
         """Take the change back out of the merge path before it lands."""
         try:
-            await gh("pr", "merge", rewrite_github(change.url), "--disable-auto")
+            await gh("pr", "merge", change.url, "--disable-auto")
         except RuntimeError as error:
             if not NOT_QUEUED.search(str(error)):
                 raise
@@ -307,14 +284,13 @@ async def plugin(name: str, clone: Path) -> Repo:
 async def load(config: Path) -> None:
     raw = tomllib.loads(config.read_text()) if config.exists() else {}
     REPOS.update({n: await plugin(n, Path(c).expanduser()) for n, c in raw.get("repos", {}).items()})
-    MOVES[:] = [(m["from"], m["to"], int(m["below"])) for m in raw.get("moves", ())]
     MERGES.clear()
     MERGES.update(raw.get("merge", {}))
 
 
 def named(state: State, repo: str, facts: Mapping[str, Any]) -> list[Change]:
     numbers, head = facts.get("numbers", ()), facts["head"] if "check" in facts else None
-    return [c for c in state.live(Change) if c.repo == repo and (c.number in numbers or c.head == head)]
+    return [c for c in state.live(Change) if (c.home or c.repo) == repo and (c.number in numbers or c.head == head)]
 
 
 def landable(state: State, change: Change) -> bool:
@@ -540,10 +516,13 @@ def was_read(state: State, event: Event) -> Result:
     change, data = state[event.subject], event.data
     if not change.open or change.head not in (data["head"], data["asked"]):
         return state, []
+    if data.get("gone"):
+        return advance(state, event, replace(change, status="closed"), [])
     effects: list[Effect] = []
     if data["head"] != change.head:
         change, effects = moved(change, data["head"], event)
     f = {k: data[k] for k in ("title", "body", "base", "branch")} | {"checks": data["checks"], "read": data["head"]}
+    f |= {k: data[k] for k in ("node", "home") if k in data}
     f |= {"status": data["state"], "files": tuple(data["files"]), "comments": tuple(data["comments"]), "fresh": False}
     change = replace(change, **f)
     if change.port_of and change.matched != change.span:
@@ -704,16 +683,46 @@ def untapped(state: State, event: Event) -> Result:
     return advance(state, event, change, drawn)
 
 
+PULL = (
+    "... on PullRequest { id repository { nameWithOwner } title body state headRefOid baseRefName headRefName"
+    " comments(first: 100) { nodes { body } } files(first: 100) { totalCount nodes { path } } commits(last: 1) {"
+    " nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {"
+    " ... on CheckRun { name conclusion status detailsUrl } ... on StatusContext { context state } } } } } } } }"
+)
+
+
+async def pull(change: Change) -> Mapping[str, Any] | None:
+    """The PR by its GitHub node id, which renames and transfers keep; by name only until the first read finds it."""
+    owner, _, name = change.repo.partition("/")
+    if change.node:
+        query = f'{{ pr: node(id: "{change.node}") {{ {PULL} }} }}'
+    else:
+        pr = f"pr: pullRequest(number: {change.number}) {{ {PULL} }}"
+        query = f'{{ r: repository(owner: "{owner}", name: "{name}") {{ {pr} }} }}'
+    try:
+        data = json.loads(await gh("api", "graphql", "-f", f"query={query}"))["data"]
+    except RuntimeError as error:
+        if '"type":"NOT_FOUND"' in str(error):
+            return None
+        raise
+    return data["pr"] if change.node else data["r"]["pr"]
+
+
 @executor("change.read")
 async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
-    change, home = (c := state[effect.data["change"]]), github_home(c.repo, c.number)
-    fields = "title,body,state,headRefOid,baseRefName,headRefName,comments,statusCheckRollup"
-    pr = json.loads(await gh("pr", "view", rewrite_github(change.url), "--json", fields))
-    files = await gh("api", "--paginate", f"repos/{home}/pulls/{change.number}/files", "--jq", ".[].filename")
+    change = state[effect.data["change"]]
+    if (pr := await pull(change)) is None:
+        return "change.read", change.id, {"asked": effect.data["head"], "head": effect.data["head"], "gone": True}
+    home = pr["repository"]["nameWithOwner"]
+    files = [f["path"] for f in pr["files"]["nodes"]]
+    if pr["files"]["totalCount"] > len(files):
+        files = (await gh("api", "--paginate", f"repos/{home}/pulls/{change.number}/files", "--jq", ".[].filename"))
+        files = files.split()
     out = {"asked": effect.data["head"], "head": pr["headRefOid"], "title": pr["title"], "body": pr["body"]}
-    out |= {"state": pr["state"].lower(), "base": pr["baseRefName"], "branch": pr["headRefName"]}
-    out |= {"files": files.splitlines(), "comments": [c["body"] for c in pr["comments"]]}
-    raw, admin = pr["statusCheckRollup"], setting(change.repo, "admin_merge", False)
+    out |= {"state": pr["state"].lower(), "base": pr["baseRefName"], "branch": pr["headRefName"], "files": files}
+    out |= {"comments": [c["body"] for c in pr["comments"]["nodes"]], "node": pr["id"], "home": home}
+    rollup = next(iter(pr["commits"]["nodes"]), {}).get("commit", {}).get("statusCheckRollup") or {}
+    raw, admin = (rollup.get("contexts") or {}).get("nodes") or [], setting(change.repo, "admin_merge", False)
     zero, checks = set(), {}
     for run in sorted({job[0] for c in raw if (job := unrun(home, c))}) if admin else ():
         try:
@@ -731,14 +740,15 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
 
 @executor("change.grade")
 async def grading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
-    c, plug = (s := state[effect.data["change"]]), REPOS.get(github_home(s.repo, s.number)) or repo(s.repo)
+    c, plug = (s := state[effect.data["change"]]), REPOS.get(s.repo) or repo(s.repo)
     kind = plug.classify(c) or ("no approval" if not setting(c.repo, "approval", True) else None)
     return "change.graded", c.id, {"head": c.head, "read": c.read, "kind": kind, "verdict": plug.gate(c)}
 
 
 @executor("change.compare")
 async def comparing(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
-    data, change, home = effect.data, (c := state[effect.data["change"]]), github_home(c.repo, c.number)
+    data, change = effect.data, (c := state[effect.data["change"]])
+    home = c.home or c.repo
     then = await own(home, data["base"], data["approved"]) if data["approved"] else {"commits": [], "files": []}
     facts = since(then, await own(home, data["base"], data["head"]))
     return "change.compared", change.id, {k: data[k] for k in ("tap", "approved", "head")} | facts
@@ -752,7 +762,7 @@ async def own(repo: str, base: str, head: str) -> Mapping[str, Any]:
 async def matching(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
     data, c = effect.data, state[effect.data["change"]]
     (name, _, number), (base, _, head) = c.port_of.partition("#"), data["span"].partition("...")
-    src, dst = github_home(name, int(number)), github_home(c.repo, c.number)
+    src, dst = name, c.home or c.repo
     pr = json.loads(await gh("pr", "view", number, "-R", src, "--json", "state,title,baseRefName,headRefOid"))
     if pr["state"] != "MERGED":
         return "change.matched", c.id, {"span": data["span"]}
@@ -773,7 +783,7 @@ def patch(title: str, side: Mapping[str, Any]) -> dict[str, Any] | None:
 async def enqueuing(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
     c, head, land = state[effect.data["change"]], effect.data["head"], effect.kind == "enqueue"
     kind = "change.landing" if land else "change.withdrawn"
-    plug = REPOS.get(github_home(c.repo, c.number)) or repo(c.repo)
+    plug = REPOS.get(c.repo) or repo(c.repo)
     if land and not (c.open and c.head == c.queued == head and c.fresh and c.verdict == "green" and landable(state, c)):
         return kind, c.id, {"head": head, "stale": True}
     try:

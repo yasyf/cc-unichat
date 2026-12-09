@@ -19,7 +19,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
 from . import context, doc, prcard
-from .changes import APPROVE, HOLD, Approval, Change, rewrite_github
+from .changes import APPROVE, HOLD, Approval, Change
 from .doc import REF
 from .effects import HOME
 from .hosts import META, local, running, seq
@@ -113,7 +113,7 @@ def produced(state: State) -> dict[str, list[dict[str, Any]]]:
     out: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for x in (x for x in [*state.of(Record), *state.of(Change)] if x.run):
         u = f"https://github.com/{x.repo}/blob/{x.commit}/{x.path}" if isinstance(x, Record) and x.commit else None
-        r = {"kind": "pr", "url": rewrite_github(x.url)} if isinstance(x, Change) else {"kind": x.kind, "path": x.path}
+        r = {"kind": "pr", "url": x.url} if isinstance(x, Change) else {"kind": x.kind, "path": x.path}
         out[x.run].append(r | {"title": x.title or x.id, "href": f"#/item/{x.id}"} | ({"url": u} if u else {}))
     return out
 
@@ -383,7 +383,7 @@ def rows(state: State, block: Mapping[str, Any], at: float) -> dict[str, Any]:
             choices = {"card": s.id, "options": opts.get("options", []), "recommended": opts.get("recommended")}
             reason = {"reason": opts["reason"]} if opts.get("reason") else {}
             out["decisions"].append(item | choices | reason | ({"answered": {"label": s.answer}} if s.answer else {}))
-    return rewrite_github(out)
+    return out
 
 
 def page_title(state: State, page: Page) -> str:
@@ -478,7 +478,7 @@ def view(state: State, id: str, at: float) -> dict[str, Any]:
         title = sub.title or short(sub.words, 96, True)
         out["ask"] = {"id": sub.id, "title": title, "words": sub.words, "open": sub.open}
         out["ask"] |= {"deliverable": goal} if (goal := context.deliverable_of(sub)) else {}
-    return rewrite_github(out)
+    return out
 
 
 def withdrawn(state: State, page: Page) -> bool:
