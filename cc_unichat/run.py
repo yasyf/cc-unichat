@@ -254,7 +254,7 @@ def command(
 
     lead = system(role) if role in ROLES else f"{prefix()}\n\n{told(role)}"
     lead = f"{lead}\n\n{config.text('roles/running.md')}" if role == "owner" else lead
-    verbs = profile.get("verbs", ["problem"])
+    verbs = profile.get("verbs", ["problem", "tell"])
     lead = f"{lead}\n\n<usage>\n{usage() if role == 'owner' else usage(*verbs)}\n</usage>"
     rules = "\n\n".join([lead, *filter(None, (*(r.rules() for r in REPOS.values()), project_rules))])
     if codex.is_codex(picked := profile["model"]):

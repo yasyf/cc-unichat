@@ -671,6 +671,8 @@ HANDLERS["judge:checkback_note"] = lambda s, e: (advise(s, e) if s[e.subject].op
 @on("tell")
 def tell(state: State, event: Event) -> Result:
     lane = state[state[event.subject].lane]
+    if event.data.get("operator"):
+        return state, [Effect("operator.tell", {"about": event.subject, "lane": lane.id, "text": event.data["text"]})]
     if live := state.subjects.get(lane.run or ""):
         return state.put(replace(live, inbox=(*live.inbox, event.seq))), []
     return deliver(state, lane.id, event, wake=False), []

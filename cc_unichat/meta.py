@@ -78,7 +78,8 @@ def forwarded(before: State, after: State, event: Event, effects: list[Effect]) 
         return after, effects
     if getattr(was, "lane", None) == META:
         return after, effects
-    return after, [*effects, Effect("operator.tell", {"ask": ask.id, "text": ask.words, "link": ask.source})]
+    text = f"The owner wrote to lane-meta ({ask.id}): “{ask.words}” {ask.source}"
+    return after, [*effects, Effect("operator.tell", {"about": ask.id, "lane": META, "kind": "owner", "text": text})]
 
 
 AFTER.append(forwarded)
@@ -87,12 +88,11 @@ AFTER.append(forwarded)
 @executor("operator.tell")
 async def tell(id: str, effect: Effect, state: State) -> Outcome:
     data = effect.data
-    text = f"The owner wrote to lane-meta ({data['ask']}): “{data['text']}” {data['link']}"
-    argv = ["--drive", "ccu", "--lane", META, "--kind", "owner", "--id", f"ccu-{data['ask']}", "--to", "operator@ccu"]
-    code, said = await spawned("cci", "post", *argv, text)
+    argv = ["--drive", "ccu", "--lane", data["lane"], "--kind", data.get("kind", "report"), "--id", f"ccu-{id}"]
+    code, said = await spawned("cci", "post", *argv, "--to", "operator@ccu", data["text"])
     if code:
         raise RuntimeError(f"cci post: {said.strip() or f'exited {code}'}")
-    return "operator.told", data["ask"], {}
+    return "operator.told", data["about"], {}
 
 
 HANDLERS["operator.told"] = lambda state, event: (state, [])

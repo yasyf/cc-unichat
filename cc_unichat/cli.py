@@ -98,7 +98,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 def usage(*verbs: str) -> str:
     named = verbs or (
         *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
-        *"reply show log ruling page spend problem".split(),
+        *"reply show log ruling page spend problem tell".split(),
         "context put",
     )
     lines = []
@@ -532,9 +532,10 @@ def show(subject: str, listed: bool, raw: bool) -> None:
 
 @main.command()
 @click.argument("text")
-def tell(text: str) -> None:
-    """Pass a note to your lane's live coordinator, which reads it at its next tool call."""
-    send("tell", os.environ["CCU_RUN"], text=text)
+@click.option("--operator", is_flag=True, help="Send it to the owner's operator instead, from any run.")
+def tell(text: str, operator: bool) -> None:
+    """Pass a note to your lane's live coordinator, which reads it at its next tool call, or to the operator."""
+    send("tell", os.environ["CCU_RUN"], text=text, **({"operator": True} if operator else {}))
 
 
 @main.command()

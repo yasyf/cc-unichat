@@ -3353,7 +3353,7 @@ def test_task_return_prompt_names_run_and_task_ids_and_owner_prompt_points_to_cc
     owner_prompt = system("owner")
     assert "ccu show" in owner_prompt and "ccu task <ask> -" in owner_prompt and "scratch files" in owner_prompt
     assert "writes nothing" in owner_prompt and "never as a call of its own" in owner_prompt
-    assert '`cci post --drive ccu --lane <your lane> --kind report --to operator "LINE"`' in owner_prompt
+    assert '`ccu tell --operator "LINE"`' in owner_prompt and "cci post" not in owner_prompt
     skill_text = (run.PLUGIN / "skills" / "coordinate" / "SKILL.md").read_text()
     assert "writes nothing" in skill_text and "never as a call of its own" in skill_text
 

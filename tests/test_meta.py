@@ -111,8 +111,20 @@ def test_his_message_routed_to_lane_meta_is_forwarded_to_the_operator_once_with_
     story = Story()
     story("owner.said", "https://acme.slack.com/archives/D1/p1", text="why is CI usage so high", channel="D1")
     routed = story("judge.answered", "ask-1", question="route", lane=META, channel="D1")
-    told = {"ask": "ask-1", "text": "why is CI usage so high", "link": "https://acme.slack.com/archives/D1/p1"}
+    text = "The owner wrote to lane-meta (ask-1): “why is CI usage so high” https://acme.slack.com/archives/D1/p1"
+    told = {"about": "ask-1", "lane": META, "kind": "owner", "text": text}
     assert [e for e in routed if e.kind == "operator.tell"] == [Effect("operator.tell", told)]
     story("owner.said", "C1/2.0", text="ship it", channel="C1")
     elsewhere = story("judge.answered", "ask-3", question="route", lane="lane-a", channel="C1")
     assert not [e for e in elsewhere if e.kind == "operator.tell"]
+
+
+def test_a_run_tells_the_operator_through_ccu_and_the_daemon_alone_names_the_drive_lane_and_kind() -> None:
+    story = Story()
+    story("owner.said", "C1/1.0", text="ship it", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    coordinator = story.state["lane-a"].run
+    told = story("tell", coordinator, run=coordinator, text="live at abc123", operator=True)
+    line = {"about": coordinator, "lane": "lane-a", "text": "live at abc123"}
+    assert told == [Effect("operator.tell", line)]
+    assert story.state[coordinator].inbox == ()

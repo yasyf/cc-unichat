@@ -1570,7 +1570,8 @@ async def test_failing_subprocess_executors_carry_command_output(
         await slack.cc_slack("send", "--channel", "C1", "--text", "hi")
 
     with pytest.raises(RuntimeError, match="cci stdout fail"):
-        await meta.tell("1.0", Effect("operator.tell", {"ask": "ask-1", "text": "hi", "link": "L"}), State())
+        told = {"about": "ask-1", "lane": "lane-meta", "kind": "owner", "text": "hi"}
+        await meta.tell("1.0", Effect("operator.tell", told), State())
 
     with pytest.raises(RuntimeError, match="git stdout fail"):
         await context.git(tmp_path, "status")
