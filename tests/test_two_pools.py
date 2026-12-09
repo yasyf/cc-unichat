@@ -329,7 +329,24 @@ async def test_box_and_local_jobs_run_through_stage1_machinery_and_survive_resta
     restarted.log.db.close()
 
 
-async def test_web_box_endpoint_keeps_agent_slot_inherits_repo_and_validates_ref(
+class BufWriter:
+    def __init__(self) -> None:
+        self.buf = b""
+
+    def write(self, data: bytes) -> None:
+        self.buf += data
+
+    async def drain(self) -> None:
+        pass
+
+    def get_extra_info(self, key: str) -> Any:
+        return ("100.64.0.1", 12345)
+
+    def close(self) -> None:
+        pass
+
+
+async def test_web_box_runs_as_a_follow_job_that_a_dropped_reply_picks_up_from_its_next_line(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     execs = {**EXECUTORS, "judge": judge, "react": react, "publish": publish, "title": title}
@@ -344,8 +361,7 @@ async def test_web_box_endpoint_keeps_agent_slot_inherits_repo_and_validates_ref
 
     execs["run.start"] = start_or_stub
     d = Daemon(Log(run.HOME / "web-box.db"), execs)
-    cfg = DEFAULT | {"caps": 1}
-    d.submit("budget.configured", BUDGET, cfg)
+    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 1})
     d.submit("owner.said", "C1/1.0", {"text": "test", "channel": "C1"})
     await settle(d)
     d.submit("task", "ask-2", {"brief": "builder 1", "role": "builder", "repo": "yasyf/cc-unichat"})
@@ -354,8 +370,7 @@ async def test_web_box_endpoint_keeps_agent_slot_inherits_repo_and_validates_ref
     t2 = f"task-{d.state.seq}"
     d.submit("run.ended", "run-3", {"outcome": "ok"})
     await settle(d)
-    assert t2 not in started_agents
-
+    lane = d.state["lane-a"]
     seen_repos: list[str | None] = []
 
     def fake_box_script(command: str, ref: str | None = None, repo: str | None = None) -> str:
@@ -365,52 +380,56 @@ async def test_web_box_endpoint_keeps_agent_slot_inherits_repo_and_validates_ref
     monkeypatch.setattr(run, "box_script", fake_box_script)
     w = web.Web(d)
 
-    class BufWriter:
-        def __init__(self) -> None:
-            self.buf = b""
-
-        def write(self, data: bytes) -> None:
-            self.buf += data
-
-        async def drain(self) -> None:
-            pass
-
-        def get_extra_info(self, key: str) -> Any:
-            return ("100.64.0.1", 12345)
-
-        def close(self) -> None:
-            pass
-
     async def fake_whois(*args: str) -> str:
         return json.dumps({"Node": {"Name": f"w-{t1}.tail.ts.net"}})
 
     monkeypatch.setattr(web, "run", fake_whois)
 
-    async def post_box(body: dict[str, Any]) -> str:
+    def post_box(body: dict[str, Any], writer: BufWriter) -> asyncio.Task[None]:
         payload = json.dumps(body).encode()
         req = f"POST /box HTTP/1.1\r\nHost: x\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload
         reader = asyncio.StreamReader()
         reader.feed_data(req)
         reader.feed_eof()
-        writer = BufWriter()
-        await w.handle(reader, writer, local=False)  # type: ignore[arg-type]
-        return writer.buf.decode()
+        return asyncio.create_task(w.handle(reader, writer, local=False))  # type: ignore[arg-type]
 
-    # Dash-prefixed ref is refused before reaching git.
-    bad_ref = await post_box({"ref": "--upload-pack=id", "command": "echo hi"})
-    assert bad_ref.startswith("HTTP/1.1 403") and "invalid --ref" in bad_ref
-    assert seen_repos == []
+    # A box caller that reaches a daemon still starting is held until it is ready, not refused.
+    d.ready = False
+    held = post_box({"ref": "--upload-pack=id", "command": "echo hi"}, bad := BufWriter())
+    await asyncio.sleep(0.05)
+    assert not held.done() and bad.buf == b""
+    d.ready = True
+    d.submit("host.woke", "host", {})  # the first event once ready
+    await asyncio.wait_for(held, timeout=5.0)
 
-    # Blocking /box runs on main's boxed() path: keeps the caller's agent slot, inherits repo, logs box.ran.
-    text = await post_box({"ref": "ci/cut-actions-minutes", "command": "echo line1; echo line2"})
+    # A dash-prefixed ref is refused before reaching git.
+    assert bad.buf.startswith(b"HTTP/1.1 403") and b"invalid --ref" in bad.buf and seen_repos == []
+
+    # The box runs as a job: it takes no agent slot, inherits the caller's repo, and streams its lines.
+    first = BufWriter()
+    dropped = post_box({"ref": "ci/cut", "command": "echo line1; sleep 1; echo line2; exit 3"}, first)
+    while b"line1\n" not in first.buf:
+        await asyncio.sleep(0.02)
+    dropped.cancel()  # the reply drops mid-run, as a daemon restart or a lost connection drops it
+    head, _, body = first.buf.decode().partition("\r\n\r\n")
+    assert head.startswith("HTTP/1.1 200 OK") and body.startswith("ccu box: following task-")
+    task = body.split()[3]
+    assert d.state[task].role == JOB and d.state[task].needs["follow"] and d.state[task].needs["ref"] == "ci/cut"
+    assert seen_repos == ["yasyf/cc-unichat"] and t2 not in started_agents
+
+    # Following again from the line it had resumes there and ends with the command's status.
+    again = BufWriter()
+    await asyncio.wait_for(post_box({"task": task, "lines": 1}, again), timeout=10.0)
+    assert again.buf.decode().endswith(f"ccu box: following {task}\nline2\nexit 3\n")
     await settle(d)
-    assert text.startswith("HTTP/1.1 200 OK")
-    assert "line1\nline2\n" in text and text.endswith("\nexit 0\n")
-    assert seen_repos == ["yasyf/cc-unichat"]
-    assert t2 not in started_agents
-    assert any(e.kind == "box.ran" for e in d.log.events())
-    assert not any(t.role == JOB for t in d.state.of(Task))
+    assert d.state[task].outcome == "failed" and d.state["lane-a"].pending == lane.pending
     assert "destroy w-1" in (fakes / "cc-remote").read_text()
+
+    # A finished job reads back whole, and another lane's task is not this run's to follow.
+    await post_box({"task": task, "lines": 0}, whole := BufWriter())
+    assert whole.buf.decode().endswith("\nline1\nline2\nexit 3\n")
+    await post_box({"task": t2, "lines": 0}, other := BufWriter())
+    assert other.buf.startswith(b"HTTP/1.1 403")
     d.log.db.close()
 
 
@@ -707,104 +726,6 @@ def test_legacy_budget_defaults_and_unconditional_cap_refill(tmp_path: Path) -> 
     assert any(r.about == "task-5" for r in after.live(Run))
     assert Log(tmp_path / "legacy.db").replay()[BUDGET].job_caps == 30
     log.db.close()
-
-
-async def test_web_box_counts_live_box_jobs_against_the_shared_limit(
-    fakes: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    execs = {**EXECUTORS, "judge": judge, "react": react, "publish": publish, "title": title}
-
-    async def start_stub(id: str, effect: Effect, state: State) -> Outcome:
-        about, role = effect.data["about"], effect.data["role"]
-        if role == JOB:
-            h = "local" if state[about].needs.get("host") == "local" else f"bx-{id}"
-            ws = {"workspace": f"wj-{id}"} if h != "local" else {}
-            return "run.started", effect.data["run"], {"host": h, "stream": f"/s/{id}.jsonl"} | ws
-        info = {"host": f"m-{id}", "workspace": f"w-{about}", "stream": f"/s/{id}.jsonl"}
-        return "run.started", effect.data["run"], info
-
-    execs["run.start"] = start_stub
-    execs["run.follow"] = lambda id, effect, state: asyncio.sleep(3600)  # never ends on its own
-    d = Daemon(Log(run.HOME / "web-box-cap.db"), execs)
-    d.submit("budget.configured", BUDGET, DEFAULT | {"job_caps": 2})
-    d.submit("owner.said", "C1/1.0", {"text": "test", "channel": "C1"})
-    await asyncio.sleep(0.05)
-    d.submit("task", "ask-2", {"brief": "builder 1", "role": "builder"})
-    t1 = f"task-{d.state.seq}"
-    d.submit("task", "ask-2", {"brief": "box job 1", "role": JOB, "needs": {"command": "echo 1", "host": BOX}})
-    d.submit("task", "ask-2", {"brief": "box job 2", "role": JOB, "needs": {"command": "echo 2", "host": BOX}})
-    await asyncio.sleep(0.05)
-    box_runs = [r for r in d.state.live(Run) if r.role == JOB]
-    assert len(box_runs) == 2
-
-    claimed = asyncio.Event()
-    real_boxed = run.boxed
-
-    async def tracked_boxed(writer: Any, ref: str | None, command: str, repo: str | None = None) -> int:
-        claimed.set()
-        return await real_boxed(writer, ref, command, repo=repo)
-
-    monkeypatch.setattr(web, "boxed", tracked_boxed)
-    monkeypatch.setattr(run, "box_script", lambda command, ref=None, repo=None: command)
-    w = web.Web(d)
-
-    class BufWriter:
-        def __init__(self) -> None:
-            self.buf = b""
-
-        def write(self, data: bytes) -> None:
-            self.buf += data
-
-        async def drain(self) -> None:
-            pass
-
-        def get_extra_info(self, key: str) -> Any:
-            return ("100.64.0.1", 12345)
-
-        def close(self) -> None:
-            pass
-
-    async def fake_whois(*args: str) -> str:
-        return json.dumps({"Node": {"Name": f"w-{t1}.tail.ts.net"}})
-
-    monkeypatch.setattr(web, "run", fake_whois)
-
-    payload = json.dumps({"command": "echo shared"}).encode()
-    req = f"POST /box HTTP/1.1\r\nHost: x\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload
-    reader = asyncio.StreamReader()
-    reader.feed_data(req)
-    reader.feed_eof()
-    writer = BufWriter()
-    box_task = asyncio.create_task(w.handle(reader, writer, local=False))  # type: ignore[arg-type]
-
-    # While 2 box jobs fill job_caps=2, /box must wait and not claim a third box.
-    await asyncio.sleep(0.05)
-    assert not claimed.is_set() and not box_task.done()
-
-    # Ending one box job wakes /box even if a local job is added (local jobs do not consume box slots).
-    d.submit("run.ended", box_runs[0].id, {"outcome": "ok", "result": "done"})
-    await asyncio.wait_for(box_task, timeout=5.0)
-    assert claimed.is_set() and w.boxes == 0
-    assert writer.buf.decode().startswith("HTTP/1.1 200 OK")
-    assert "shared\n" in writer.buf.decode()
-
-    # With 1 box job + 1 local job (2 total jobs == job_caps), /box still proceeds because only 1 box is live.
-    d.submit("task", "ask-2", {"brief": "local job", "role": JOB, "needs": {"command": "echo l", "host": "local"}})
-    await asyncio.sleep(0.05)
-    assert len([r for r in d.state.live(Run) if r.role == JOB]) == 2
-    r2 = asyncio.StreamReader()
-    r2.feed_data(req)
-    r2.feed_eof()
-    w2 = BufWriter()
-    await asyncio.wait_for(w.handle(r2, w2, local=False), timeout=5.0)  # type: ignore[arg-type]
-    assert w2.buf.decode().startswith("HTTP/1.1 200 OK") and w.boxes == 0
-
-    for t in list(d.running):
-        t.cancel()
-    await asyncio.gather(*list(d.running), return_exceptions=True)
-    if d.timer:
-        d.timer.cancel()
-    d.log.db.close()
 
 
 @pytest.mark.parametrize("seed", range(100))

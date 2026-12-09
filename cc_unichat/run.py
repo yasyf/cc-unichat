@@ -371,7 +371,6 @@ def prompt(
     return json.dumps(head | (resumed_body if resumed else cold), default=sorted).encode()
 
 
-BOXES = asyncio.Semaphore(PROFILES["hosts"]["boxes"])
 JOB_PY = (
     "import json, subprocess, sys\n"
     "p = subprocess.Popen(['bash', '-lc', sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,"
@@ -404,37 +403,41 @@ def box_script(command: str, ref: str | None = None, repo: str | None = None) ->
     return f"{at} && {fetch} && {command}"
 
 
-async def boxed(writer: asyncio.StreamWriter, ref: str | None, command: str, repo: str | None = None) -> int:
-    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n")
-    try:
-        return await claimed(writer, ref, command, repo)
-    except Exception as e:
-        writer.write(f"\nccu box: {e}\n".encode())
-        await writer.drain()
-        raise
+async def keyed(machine: str, only: list[str] | None = None) -> None:
+    if only != []:
+        await output(*remote("keys", "push", *(["--only", ",".join(only)] if only else []), machine))
 
 
-async def claimed(writer: asyncio.StreamWriter, ref: str | None, command: str, repo: str | None) -> int:
-    hosts = PROFILES["hosts"]
-    async with BOXES:
-        await refresh_remote_config(claim := remote("pool", "claim", f"ccu-box-{uuid.uuid4().hex[:8]}"))
-        box = json.loads(await output(*claim))
-        try:
-            if (only := hosts["box_keys"]) != []:
-                await output(*remote("keys", "push", *(["--only", ",".join(only)] if only else []), box["machine"]))
-            script = box_script(command, ref=ref, repo=repo)
-            pipe, both = asyncio.subprocess.PIPE, asyncio.subprocess.STDOUT
-            argv = [*remote("step", box["machine"]), "--", "bash", "-lc", script]
-            step = await asyncio.create_subprocess_exec(*argv, stdout=pipe, stderr=both)
-            async for line in step.stdout or ():
-                writer.write(line)
-                await writer.drain()
-            code = await step.wait()
-            writer.write(f"\nexit {code}\n".encode())
-            await writer.drain()
-            return code
-        finally:
-            await output(*remote("destroy", box["workspace"]))
+Read = dict[str, tuple[int, list[str], int | None]]
+
+
+def box_lines(state: State, task: str, seen: Read) -> tuple[list[str], int | None]:
+    """Every line a box job has printed, across its retried runs, and its exit status once it has one.
+
+    seen keeps each run's read offset, lines and exit status, so a follower reads only what was appended. A line is
+    one splitlines() piece of a job.out text, which is how the client's httpx reader splits it back.
+    """
+    lines: list[str] = []
+    for r in sorted((r for r in state.of(Run) if r.about == task), key=lambda r: seq(r.id)):
+        offset, out, code = seen.get(r.id, (0, [], None))
+        if r.stream and Path(r.stream).is_file():
+            with open(r.stream, "rb") as spool:
+                spool.seek(offset)
+                chunk = spool.read()
+            done, offset = chunk[: chunk.rfind(b"\n") + 1], offset + chunk.rfind(b"\n") + 1
+            for event in map(parse_json, done.splitlines()):
+                if event.get("type") == "job.out":
+                    out = [*out, *((event.get("text") or "").splitlines() or [""])]
+                code = event.get("exit", code) if event.get("type") == "result" else code
+                code = event["code"] if event.get("type") == "ccu.exit" and code is None else code
+        seen[r.id] = offset, out, code
+        lines += out
+        if r.open:
+            return lines, None
+        if r.outcome in ("ok", "failed"):
+            return lines, 1 if code is None else code
+        lines.append(f"ccu box: {r.id} ended {r.outcome}: {r.result}")
+    return lines, None if not isinstance(t := state.subjects.get(task), Task) or t.open else 1
 
 
 def remote(*verb: str) -> list[str]:
@@ -589,12 +592,12 @@ async def start_job(
             pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, None, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
         if not head:
-            c = json.loads(await output(*remote("pool", "claim", step)))
+            await refresh_remote_config(claim := remote("pool", "claim", step))
+            c = json.loads(await output(*claim))
             head = {"type": "ccu.start", "driver": BOX, "host": c["machine"], "workspace": c["workspace"], "step": step}
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
-            keys = PROFILES["hosts"].get("box_keys") or ()
-            await output(*remote("keys", "push", *(("--only", ",".join(keys)) if keys else ()), head["host"]))
+            await keyed(head["host"], PROFILES["hosts"].get("box_keys"))
         script = box_script(cmd, ref=ref, repo=task.repo)
         argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
         pid = detach(argv, stream, b"", gate)

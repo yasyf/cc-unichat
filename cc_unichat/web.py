@@ -5,13 +5,13 @@ import hashlib
 import json
 import secrets
 import ssl
-import time
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from . import config, context, effects, hosts, pages, spend, webhook
+from . import run as runner
 from .changes import APPROVE, Approval, Change, rewrite_github, spawned
 from .daemon import STARTING, Daemon
 from .doc import REF
@@ -20,7 +20,7 @@ from .hosts import META, seq
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
 from .reduce import HANDLERS, JUDGE_LEASE, MAIN, Result, lane_of, on, owning, route
-from .run import boxed, steps
+from .run import box_lines, steps
 from .threads import placed
 
 PORT, TOKEN, PAGE = 41330, b"{{token}}", 200
@@ -345,7 +345,8 @@ class Web:
         self.daemon, self.owner, self.shown = daemon, owner, ""
         self.token = webhook.secret(daemon.log.path.parent, "web-token").decode()
         self.streams: dict[asyncio.Event, dict[str, Any]] = {}
-        self.boxes, self.box_slot = 0, asyncio.Event()
+        self.followers: dict[asyncio.Event, str] = {}
+        self.awake = asyncio.Event()  # set by the first event once the daemon is ready
         daemon.watchers.append(self.changed)
         sql, db = f"create index moments on events (seq) where {MOMENTS}", daemon.log.db
         row = db.execute("select sql from sqlite_master where type='index' and name='moments'").fetchone()
@@ -372,7 +373,11 @@ class Web:
         raise WebError(f"not a control the dashboard draws: {action}")
 
     def changed(self, before: State, after: State, event: Event) -> None:
-        self.box_slot.set()
+        moved = after.subjects.get(event.subject)
+        self.awake.set()
+        for woke, task in self.followers.items():
+            if event.subject == task or (isinstance(moved, Run) and moved.about == task):
+                woke.set()
         if not self.streams or (shown := digest(view := project(after, self.daemon.now()))) == self.shown:
             return
         self.shown, m = shown, moment(event, after, *lane_index(after))
@@ -382,16 +387,6 @@ class Web:
             p |= {"seq": after.seq, "view": view, "news": [*p.get("news", []), *told][-PAGE:]}
             p["moments"] = [*p.get("moments", []), *said][-PAGE:]
             woke.set()
-
-    async def claim_box(self) -> None:
-        while True:
-            jc = getattr(self.daemon.state.subjects.get("budget"), "job_caps", None)
-            jobs = [r for r in self.daemon.state.live(Run) if r.role == hosts.JOB and r.held is None]
-            if self.boxes + sum(hosts.host(r) == hosts.BOX for r in jobs) < (hosts.BOXES if jc is None else int(jc)):
-                self.boxes += 1
-                return
-            self.box_slot.clear()
-            await self.box_slot.wait()
 
     def page(self, after: int = 0, before: int | None = None) -> dict[str, Any]:
         events = self.daemon.log.page(MOMENTS, after, before or self.daemon.state.seq + 1, PAGE)
@@ -429,6 +424,8 @@ class Web:
             headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:] if line)}
             path = target.split("?")[0]
             signed = secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
+            if path == "/box" and not self.daemon.ready:  # a box caller rides through a restart: hold it till ready
+                await self.awake.wait()
             run_steps = path.startswith("/api/run/") and path.endswith("/steps")
             if not self.daemon.ready and (path in ("/stream", "/history", "/act", "/ccu", "/box") or run_steps):
                 if path == "/stream":
@@ -457,26 +454,7 @@ class Web:
                         err = {"refused": f"no open remote run for {node or 'peer'}"}
                         reply = response(403, json.dumps(err).encode())
                     elif path == "/box":
-                        caller, cmd, ref = live[0], body.get("command"), body.get("ref")
-                        ct = self.daemon.state.subjects.get(caller.about)
-                        repo = body.get("repo") or (ct.repo if isinstance(ct, Task) else None)
-                        if not isinstance(cmd, str) or not cmd.strip():
-                            reply = response(403, json.dumps({"refused": "a job needs a command"}).encode())
-                        elif repo and not hosts.VALID_REPO.fullmatch(repo):
-                            reply = response(403, json.dumps({"refused": f"invalid --repo {repo!r}"}).encode())
-                        elif ref is not None and (not isinstance(ref, str) or not hosts.VALID_REF.fullmatch(ref)):
-                            reply = response(403, json.dumps({"refused": f"invalid --ref {ref!r}"}).encode())
-                        else:
-                            await self.claim_box()
-                            started, code = time.monotonic(), None
-                            try:
-                                code = await boxed(writer, ref, cmd, repo=repo)
-                            finally:
-                                self.boxes -= 1
-                                self.box_slot.set()
-                                ran = {"ref": ref, "exit": code, "seconds": round(time.monotonic() - started)}
-                                self.daemon.submit("box.ran", caller.id, ran)
-                            return
+                        return await self.box(writer, live[0], body)
                     else:
                         data = {**(body.get("data") or {}), "run": live[0].id}
                         ans = self.daemon.answer({**body, "data": data}, local=False)
@@ -493,6 +471,53 @@ class Web:
             pass
         finally:
             writer.close()
+
+    async def box(self, writer: asyncio.StreamWriter, caller: Run, body: Mapping[str, Any]) -> None:
+        """Start a box job for a remote run, or follow one it started, writing its lines from the lines-th on.
+
+        The job runs detached like any other, so a dropped connection or a daemon restart loses nothing: the
+        caller posts {"task", "lines"} again and the reply carries on from the next line, ending with exit N.
+        """
+        task, state = body.get("task"), self.daemon.state
+        if task is None:
+            needs = {"command": body.get("command"), "host": hosts.BOX, "follow": True}
+            needs |= {"ref": body["ref"]} if body.get("ref") is not None else {}
+            data = {"run": caller.id, "brief": body.get("command"), "role": hosts.JOB, "needs": needs}
+            data |= {"repo": body["repo"]} if body.get("repo") else {}
+            ans = self.daemon.answer({"kind": "task", "subject": "", "data": data}, local=False)
+            task = None if "refused" in ans else f"task-{ans['seq']}"
+        else:
+            ok = isinstance(t := state.subjects.get(task), Task) and t.role == hosts.JOB and t.lane == caller.lane
+            ans = {} if ok else {"refused": f"{task} is not a box job of this run's lane"}
+        if task is None or "refused" in ans:
+            writer.write(response(403, json.dumps(ans).encode()))
+            return await writer.drain()
+        writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nccu box: following {task}\n".encode())
+        moved, sent, seen = asyncio.Event(), int(body.get("lines") or 0), {}
+        self.followers[moved] = task
+        try:
+            while True:
+                moved.clear()
+                lines, code = box_lines(self.daemon.state, task, seen)
+                writer.write("".join(f"{line}\n" for line in lines[sent:]).encode())
+                sent = max(sent, len(lines))
+                if code is not None:
+                    writer.write(f"exit {code}\n".encode())
+                    return await writer.drain()
+                await writer.drain()
+                live = [Path(r.stream) for r in self.daemon.state.live(Run) if r.about == task and r.stream]
+                if not (live and live[-1].is_file()):
+                    await moved.wait()
+                    continue
+                with open(live[-1], "rb") as spool, runner.watched(spool) as wake:
+                    waits = [asyncio.ensure_future(wake()), asyncio.ensure_future(moved.wait())]
+                    try:
+                        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        for waiting in waits:
+                            waiting.cancel()
+        finally:
+            self.followers.pop(moved, None)
 
     async def act(self, body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
         if not allowed or body.get("fromCustom"):

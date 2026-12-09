@@ -408,8 +408,9 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     state = state.put(replace(task, wait=None, outcome=outcome))
                     batch = task.needs.get("batch") and outcome == "ok"
                     rest = batch and any(t.ask == task.ask for t in state.live(Task))
-                    state = deliver(state, task.lane, event, task.ask, wake=not rest)
-                    state, effects = settle(state, task.lane, event)
+                    if not task.needs.get("follow"):  # a ccu box caller reads its result itself
+                        state = deliver(state, task.lane, event, task.ask, wake=not rest)
+                        state, effects = settle(state, task.lane, event)
             state, more = schedule(state, event)
             if run.stream is None or not holds(run) or kept:
                 return state, [*effects, *more]

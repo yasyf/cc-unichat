@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import math
 import os
@@ -32,6 +33,8 @@ from .sim.live import prefix_tokens, run, unready
 from .speak import ROLES
 
 TASK_ROLES = sorted((r for r in PROFILES["role"] if r not in ROLES), key=lambda role: role != "implement")
+
+BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
 
 
 class Said(click.ParamType):
@@ -249,24 +252,45 @@ def decide(ask: str, doc: Any, replaces: str | None, apart: bool, ledger: str | 
 @main.command(context_settings={"ignore_unknown_options": True})
 @click.option("--ref", help="The branch or commit you pushed; the machine checks it out first.")
 @click.option("--repo", help="The repository as owner/repo; defaults to the task's repo or the box checkout.")
-@click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
-def box(ref: str | None, repo: str | None, command: tuple[str, ...]) -> None:
+@click.option("--follow", "task", metavar="TASK", help="Follow a box job started earlier instead of a new one.")
+@click.argument("command", nargs=-1, type=click.UNPROCESSED)
+def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str, ...]) -> None:
     """Run one build or test on a fresh machine of its own, print its output, and exit with its status.
 
     The machine fetches the ref, or the default branch without one, from --repo, else from the GitHub repo the
-    current directory's clone pushes to, else from the task's repo or the box checkout.
+    current directory's clone pushes to, else from the task's repo or the box checkout. It runs as a job in the shared
+    pool, so a dropped connection or a daemon restart only pauses the output: ccu box reconnects and carries on.
     """
+    if not (task or command):
+        raise click.UsageError("name a COMMAND, or --follow TASK")
     url = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
     repo = repo or (m[1] if (m := re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)) else None)
     body = {"command": shlex.join(command)} | ({"ref": ref} if ref else {}) | ({"repo": repo} if repo else {})
-    code = None
-    with httpx.stream("POST", f"{os.environ['CCU_URL'].rstrip('/')}/box", json=body, timeout=None) as reply:
-        for line in reply.iter_lines():
-            click.echo(line)
-            code = int(line.removeprefix("exit ")) if re.fullmatch(r"exit -?\d+", line) else code
-    if code is None:
-        click.echo(f"ccu box: the daemon answered HTTP {reply.status_code} and sent no exit status", err=True)
-    raise SystemExit(1 if code is None else code)
+    lines, url = 0, f"{os.environ['CCU_URL'].rstrip('/')}/box"
+    with httpx.Client(transport=httpx.HTTPTransport(retries=BOX_CONNECTS), timeout=None) as client:
+        for _ in range(BOX_RECONNECTS):
+            try:
+                with client.stream("POST", url, json=body if task is None else {"task": task, "lines": lines}) as reply:
+                    said = reply.iter_lines()
+                    if reply.status_code != 200:
+                        raise click.ClickException(f"ccu box: {''.join(said)}")
+                    first = next(said, None)
+                    if first and (m := re.fullmatch(r"ccu box: following (\S+)", first)):
+                        if task is None:
+                            click.echo(f"ccu box: {m[1]}; ccu box --follow {m[1]} picks it up again", err=True)
+                        task, first = m[1], None
+                    for line in itertools.chain(() if first is None else (first,), said):
+                        if code := re.fullmatch(r"exit (-?\d+)", line):
+                            raise SystemExit(int(code[1]))
+                        click.echo(line)
+                        lines += 1
+            except httpx.ConnectError:
+                break
+            except httpx.TransportError:
+                pass
+            if task is None:
+                raise click.ClickException("ccu box: the daemon dropped the request before it named the job")
+    raise click.ClickException(f"ccu box: the daemon is gone; {task} runs on, and ccu box --follow {task} picks it up")
 
 
 @main.command(context_settings={"ignore_unknown_options": True})
