@@ -436,7 +436,7 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
         said = await spawnllm.call(f"{prompt}\n\n{text}", backend=small(key))
     except BackendCallError:
         said = await spawnllm.call(f"{prompt}\n\n{text}", backend=small(config.secret(name, fresh=True) or key))
-    return "titled", about, {"title": said.strip(), "text": text}
+    return "titled", about, {"title": said.replace("\0", "").strip(), "text": text}
 
 
 def small(key: str) -> OpenAiEndpointBackend:

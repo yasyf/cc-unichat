@@ -257,12 +257,13 @@ def test_an_incompatible_head_revokes_retracts_the_old_card_and_re_asks_naming_w
     story("github", "o/r", **pull("g1", H2))
     read(story, H2)
     grade(story, H2, verdict="green")
+    story.state = story.state.put(replace(story.state[PR], home="o/renamed"))
     effects = verdict(story, False, **MIGRATION)
     assert enqueues(effects) == []
     change = story.state[PR]
     assert (change.tap, change.approved, change.approval) == (None, None, f"{PR}@2222222")
     assert change.changed == (
-        f"[Changed since your approval](https://github.com/o/r/compare/{H1}...{H2}): store each upload's attempt"
+        f"[Changed since your approval](https://github.com/o/renamed/compare/{H1}...{H2}): store each upload's attempt"
         " count. Files: db/0042_attempts.sql (added, +1 -0)"
     )
     assert card(asdict(change), "", None)["body"].startswith(change.changed)
