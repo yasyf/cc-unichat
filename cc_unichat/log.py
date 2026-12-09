@@ -198,12 +198,6 @@ class Log:
         meta += [(f"sent:{about}", json.dumps(enc(pair))) for about, pair in sent.items()]
         self.db.executemany(UPSERT_META, meta)
 
-    def fold(self) -> State:
-        state = State()
-        for event in self.events():
-            state, _ = reduce(state, event)
-        return state
-
     def replay(self, *, rebuild: bool = False) -> State:
         loaded = None if rebuild else read_state(self.db)
         if loaded is not None:
@@ -234,9 +228,6 @@ class Log:
                     rows = [row(s) for s in state.subjects.values() if type(s).__name__ in moved]
                     self.db.executemany(UPSERT_SUB, rows)
         return state
-
-    def rebuild(self) -> State:
-        return self.replay(rebuild=True)
 
     def sent(self) -> Sent:
         out: Sent = {}
@@ -278,13 +269,9 @@ class Log:
             self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
         return after, box
 
-    def finish(self, id: str) -> None:
-        self.db.execute("delete from outbox where id = ?", (id,))
-
     def pending(self) -> Outbox:
         rows = self.db.execute("select id, kind, data from outbox order by rowid")
         return [(id, Effect(kind, json.loads(data))) for id, kind, data in rows]
 
     def drop(self, *ids: str) -> None:
-        if ids:
-            self.db.execute(f"delete from outbox where id in ({', '.join('?' * len(ids))})", ids)
+        self.db.execute(f"delete from outbox where id in ({', '.join('?' * len(ids))})", ids)

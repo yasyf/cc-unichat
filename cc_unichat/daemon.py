@@ -198,7 +198,7 @@ class Daemon:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         if outcome is None:
-            self.log.finish(id)
+            self.log.drop(id)
             return
         self.submit(*outcome, done=id)
 

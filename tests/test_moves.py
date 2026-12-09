@@ -11,6 +11,7 @@ from cc_unichat.changes import Change, Repo, github_home, rewrite_github
 from cc_unichat.log import Log
 from cc_unichat.model import Effect, Post, State
 from tests.test_changes import COMPARE, H1, H2, READ, landing
+from tests.test_log import fold
 from tests.test_reduce import Story
 from tests.test_slack import Fake
 from tests.test_webhook import KEY, Recorder, headers
@@ -432,11 +433,11 @@ async def test_replaying_a_sample_log_is_byte_identical_with_and_without_move_co
         return json.dumps(payload, sort_keys=True, default=sorted).encode()
 
     configure(monkeypatch, move=False, merge={})
-    without_cfg = log.fold()
+    without_cfg = fold(log)
     bytes_without = dump(without_cfg)
 
     configure(monkeypatch, move=True, merge={OLD: "rebase"})
-    with_cfg = log.fold()
+    with_cfg = fold(log)
     bytes_with = dump(with_cfg)
 
     assert with_cfg == without_cfg

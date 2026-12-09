@@ -45,6 +45,13 @@ from tests import schema
 from tests.walk import walk
 
 
+def fold(log: Log) -> State:
+    state = State()
+    for event in log.events():
+        state, _ = reduce.reduce(state, event)
+    return state
+
+
 def test_replay_rebuilds_the_live_state_and_emits_no_effects(tmp_path: Path) -> None:
     events = Log(tmp_path / "log.db")
     state, outbox = events.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
@@ -70,7 +77,7 @@ def test_a_rebuild_drops_deadlines_history_never_fired_so_it_runs_no_past_effect
     state, _ = events.append(state, 5000.0, "owner.said", "C1/2.0", {"text": "later", "channel": "C1"})
     assert [id for _, id in clock.deadlines(state)] == ["run-2", "run-3", "ask-4"]
 
-    rebuilt = Log(tmp_path / "log.db").rebuild()
+    rebuilt = Log(tmp_path / "log.db").replay(rebuild=True)
 
     assert clock.deadlines(rebuilt) == clock.deadlines(state)[2:]
     assert rebuilt["run-2"].wait is None and rebuilt["run-3"].wait is None
@@ -92,7 +99,7 @@ def test_a_rebuild_starts_no_side_run_for_a_message_history_already_answered(tmp
     state, _ = events.append(state, 5000.0, "owner.said", "C1/5.0", {"text": "later", "channel": "C1"})
     assert state["ask-4"].front == "run-5" and state["run-5"].role == "side"
 
-    rebuilt = Log(tmp_path / "log.db").rebuild()
+    rebuilt = Log(tmp_path / "log.db").replay(rebuild=True)
 
     assert "run-5" not in rebuilt.subjects and rebuilt["ask-4"].front is None and rebuilt["ask-4"].wait is None
     assert rebuilt["run-7"] == replace(state["run-7"], wait=None) and rebuilt["run-2"].inbox == (4, 6, 9)
@@ -581,7 +588,7 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
         for expected, ev, _ in walk(seed, 50):
             wstate, _ = wlog.append(wstate, ev.at, ev.kind, ev.subject, ev.data)
             assert wstate == replace(expected, seq=wstate.seq)
-        replayed, folded = Log(walk_db).replay(), Log(walk_db).fold()
+        replayed, folded = Log(walk_db).replay(), fold(Log(walk_db))
         assert replayed == wstate and list(replayed.subjects) == list(wstate.subjects)
         assert folded == wstate and list(folded.subjects) == list(wstate.subjects)
 
@@ -1047,10 +1054,10 @@ def test_tail_fold_error_refuses_to_start_naming_event_seq(tmp_path: Path, monke
 
     # Deliberate operator rebuild still fails if reduce raises, and succeeds once reduce works.
     with pytest.raises(RuntimeError, match="tail fold boom"):
-        Log(db_path).rebuild()
+        Log(db_path).replay(rebuild=True)
     monkeypatch.setattr(log, "reduce", real_reduce)
-    rebuilt = Log(db_path).rebuild()
-    assert rebuilt == Log(db_path).fold() and "task-4" in rebuilt.subjects
+    rebuilt = Log(db_path).replay(rebuild=True)
+    assert rebuilt == fold(Log(db_path)) and "task-4" in rebuilt.subjects
 
 
 def test_loaded_subject_order_matches_live_order_after_many_rewrites(tmp_path: Path) -> None:
@@ -1084,7 +1091,7 @@ def test_loaded_subject_order_matches_live_order_after_many_rewrites(tmp_path: P
     live_order = list(state.subjects)
     loaded = log.read_state(Log(db_path).db)
     replayed = Log(db_path).replay()
-    folded = Log(db_path).fold()
+    folded = fold(Log(db_path))
     assert loaded is not None
     assert loaded == state and list(loaded.subjects) == live_order
     assert replayed == state and list(replayed.subjects) == live_order
@@ -1119,7 +1126,7 @@ def test_fold_is_pure_and_rebuild_rewrites_saved_state(tmp_path: Path, monkeypat
     monkeypatch.setitem(reduce.HANDLERS, "deadline.fired", v2_fired)
 
     writable = Log(db_path)
-    folded = writable.fold()
+    folded = fold(writable)
     assert writable.db.total_changes == 0
     assert "deadline.fired:KeyError" not in folded.defects
     assert writable.db.execute("select id, kind, data from subjects order by rowid").fetchall() == before_subjects
@@ -1132,7 +1139,7 @@ def test_fold_is_pure_and_rebuild_rewrites_saved_state(tmp_path: Path, monkeypat
         src.backup(dst)
     ro_path.chmod(0o444)
     try:
-        assert Log(ro_path, readonly=True).fold() == folded
+        assert fold(Log(ro_path, readonly=True)) == folded
     finally:
         ro_path.chmod(0o644)
 
@@ -1227,7 +1234,7 @@ def test_dropped_budget_flags_in_saved_state_and_old_events_load_and_fold_cleanl
     replayed = Log(db_path).replay()
     assert replayed == state and replayed.defects == {}
 
-    folded = Log(db_path).fold()
+    folded = fold(Log(db_path))
     assert folded == state and folded.defects == {}
 
     after, _ = events.append(replayed, 3.0, "budget.configured", BUDGET, DEFAULT)
