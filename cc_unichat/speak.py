@@ -93,8 +93,7 @@ def say(state: State, event: Event) -> Result:
         effects = [*retracted, *woken]
     operator = ("run", None) in data.items() and (lane := reduce.lane_of(state, event.subject))
     if operator:
-        ask = reduce.owning(state, event.subject)
-        state = reduce.deliver(state, lane, event, ask.id if ask else None)
+        state = reduce.deliver(state, lane, event, ask.id if (ask := reduce.owning(state, event.subject)) else None)
     if any(isinstance(block, Change) for block in Doc.of(post.doc).blocks):
         state, more = publish(state, event, post)
     else:
@@ -144,9 +143,7 @@ def checked(state: State, event: Event) -> Result:
     return advise(state, event), effects
 
 
-@on("judge:advice")
-def noted(state: State, event: Event) -> Result:
-    return advise(state, event), []
+on("judge:advice")(lambda state, event: (advise(state, event), []))
 
 
 def released(state: State, event: Event, post: Post) -> Result:
@@ -155,16 +152,14 @@ def released(state: State, event: Event, post: Post) -> Result:
     if isinstance(state[post.about], Decision):
         return publish(state, event, replace(post, draft=False))
     found, lane = reduce.owning(state, post.about), reduce.lane_of(state, post.about)
-    ask = found.id if found else None
     bind = post.lands is not None and found is not None and not post.done
     covers = reduce.covers_for(state, found) if bind else None
     state, effects = publish(state, event, replace(post, draft=False, covers=covers))
     if bind and (gap := state[found.id]).stall is not None:
         state = state.put(replace(gap, misses=0, stall=None))
-    about = state[post.about]
-    if post.done and isinstance(about, Ask):
+    if isinstance(about := state[post.about], Ask) and post.done:
         return state.put(replace(about, wait=until(post.id))), effects
-    if ask is None or not state[ask].open or lane is None:
+    if found is None or not state[found.id].open or lane is None:
         return state, effects
     state, more = settle(state, lane, event, ended=state[lane].run is None)
     return state, [*effects, *more]

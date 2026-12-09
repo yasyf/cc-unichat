@@ -139,13 +139,8 @@ def routed(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str,
         priorities, opens = [new, *priorities], {new: 1}
     elif opened == "project" and project == MAIN:
         project, opens = new, {new: 2}
-    return {
-        "lane": (priorities or [project])[0],
-        "project": project,
-        "priorities": priorities,
-        "opens": opens,
-        "channel": data["channel"],
-    }
+    lane = (priorities or [project])[0]
+    return {"lane": lane, "project": project, "priorities": priorities, "opens": opens, "channel": data["channel"]}
 
 
 @question("route", routed)
@@ -157,16 +152,9 @@ def route(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
         labels = [o.label for o in doc.options.options] if doc.options else []
         return {"message": message.words, "card": {"question": question, "options": labels}}, {"answers": ANSWERS}
     lanes = {lane.id: lane for lane in state.of(Lane)}
-    context = {
-        "message": message.words,
-        "lanes": {
-            id: {
-                "kind": "priority" if lane.rank < 2 else "project",
-                "asks": [a.words for a in state.live(Ask) if id in (a.lane, a.project) and a.id != message.id],
-            }
-            for id, lane in lanes.items()
-        },
-    }
+    asks = {id: [a.words for a in state.live(Ask) if id in (a.lane, a.project) and a.id != message.id] for id in lanes}
+    kinds = {id: "priority" if lane.rank < 2 else "project" for id, lane in lanes.items()}
+    context = {"message": message.words, "lanes": {id: {"kind": kinds[id], "asks": asks[id]} for id in lanes}}
     projects = {MAIN: "No other project fits, or the message is about the work as a whole."} | {
         id: f"The project whose open asks are `lanes.{id}.asks`."
         for id, lane in lanes.items()
@@ -203,14 +191,13 @@ ADVICE = Note(
     " first appears, and a table or picture where one shows the point faster. Give each sentence of `post` to"
     " reconsider exactly as written in `quote`, with a short note to the writer; give none if there is nothing."
 )
+SHOWN = set("kind title text happened matters caption source columns rows label detail cost recommended reason".split())
 
 
 def advised(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str, Any]:
     about = state[data["about"]]
     docs = (
-        []
-        if isinstance(about, Page | Task)
-        else [about.doc, *([about.doc["thread"]] if "thread" in about.doc else [])]
+        [] if isinstance(about, Page | Task) else [about.doc, *([about.doc["thread"]] if "thread" in about.doc else [])]
     )
     found = [problem for doc in docs for problem in problems(Doc.of(doc), state)]
     said = [f"“{c['quote']}”: {c['note']}" for c in answers.get("note", [])]
@@ -222,16 +209,12 @@ def advice(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Quest
     about = state[data["about"]]
     if isinstance(about, Page | Task):
         ask = owning(state, about.ask if isinstance(about, Task) else about.about)
-        shown = {"kind", "title", "text", "happened", "matters", "caption", "source", "columns", "rows", "label",
-                 "detail", "cost", "recommended", "reason"}
-        drawn = about.brief if isinstance(about, Task) else {
-            "title": about.title,
-            "blocks": [
-                {k: v for k, v in b.items() if k in shown}
-                | ({"options": [{k: o[k] for k in shown & o.keys()} for o in b["options"]]} if "options" in b else {})
-                for b in about.blocks
-            ],
-        }
+        blocks = [
+            {k: v for k, v in b.items() if k in SHOWN}
+            | ({"options": [{k: o[k] for k in SHOWN & o.keys()} for o in b["options"]]} if "options" in b else {})
+            for b in ([] if isinstance(about, Task) else about.blocks)
+        ]
+        drawn = about.brief if isinstance(about, Task) else {"title": about.title, "blocks": blocks}
         return {"post": drawn, "wrote": [ask.words] if ask else [], "owner": data.get("owner", [])}, {"note": ADVICE}
     asked = [ask := owning(state, about.about), *unanswered(state, about)]
     wrote = [a.words for a in asked if a]
@@ -470,6 +453,4 @@ def titled(state: State, event: Event) -> Result:
     return state, []
 
 
-@on("judge.held")
-def held(state: State, event: Event) -> Result:
-    return state, [Effect("judge", dict(event.data))]
+on("judge.held")(lambda state, event: (state, [Effect("judge", dict(event.data))]))

@@ -1,10 +1,3 @@
-"""ccu's settings and prompt files: the package < the target repo's `.claude/unichat/` < `~/.config/unichat/`.
-
-The target repo is the state config's `[repos]` entry the machine layer names as `repo`, or the only one, read at its
-clone's `origin/HEAD` when ccu starts. Only the machine layer sets `[secrets]`. The daemon refuses to start on a
-`problems()` entry; every other command goes on without the layer it names, so `ccu stop` always works.
-"""
-
 from __future__ import annotations
 
 import os
@@ -12,6 +5,7 @@ import re
 import subprocess
 import tomllib
 from collections.abc import Mapping
+from contextlib import suppress
 from functools import cache
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
@@ -24,8 +18,7 @@ KEYS: dict[str, str] = {}
 SETTINGS: dict[str, Any] = {}
 
 
-class ConfigError(Exception):
-    """A layer ccu was told to read and cannot, named by its file and key."""
+class ConfigError(Exception): ...
 
 
 def user_dir() -> Path:
@@ -113,56 +106,44 @@ def layers() -> tuple[list[dict[str, Any]], list[str]]:
 
 
 def settings() -> dict[str, Any]:
-    """The merged settings: one dict for the process's life, refilled in place once `SETTINGS` is cleared."""
     return SETTINGS or SETTINGS.update(merged(merged(*layers()[0][:2]), layers()[0][2])) or SETTINGS
 
 
 def raw(path: str) -> str | None:
-    """The file at `path` under `cc_unichat/` from the highest layer that holds it, or None."""
     if (mine := user_dir() / inside(path)).is_file():
         return mine.read_text()
-    try:
+    with suppress(ConfigError):
         if (found := repo_file(path)) is not None:
             return found
-    except ConfigError:
-        pass
     return packaged.read_text() if (packaged := files(__package__).joinpath(path)).is_file() else None
 
 
 def listed(folder: str) -> list[str]:
-    """The `.toml` files directly under `folder` in the target repo and on this machine."""
-    try:
-        at = target()
-        out = git(at[1], "ls-tree", "--name-only", at[2], f".claude/unichat/{inside(folder)}/").stdout if at else ""
-    except ConfigError:
-        out = ""
+    out = ""
+    with suppress(ConfigError):
+        if at := target():
+            out = git(at[1], "ls-tree", "--name-only", at[2], f".claude/unichat/{inside(folder)}/").stdout
     mine = [f"{folder}/{p.name}" for p in (user_dir() / folder).glob("*.toml")]
     return sorted({*(p.removeprefix(".claude/unichat/") for p in out.split() if p.endswith(".toml")), *mine})
 
 
 def text(path: str) -> str:
-    """The prompt file at `path` from its highest layer, each `{{slot}}` in it filled from `[words]`."""
     if (found := raw(path)) is None:
         raise FileNotFoundError(f"{path} is in no layer: the package, .claude/unichat/ or {user_dir()}")
     return SLOT.sub(lambda m: str(settings().get("words", {}).get(m[1], m[0])), found)
 
 
 def grammars() -> dict[str, str]:
-    """Each grammar `[site] grammars` lists as `grammars/<name>.js`, by file name, from its highest layer."""
     paths = [p for p in settings()["site"]["grammars"] if GRAMMAR.fullmatch(str(p))]
     return {PurePosixPath(p).name: found for p in paths if (found := raw(p)) is not None}
 
 
-def where(*keys: str) -> str:
-    def has(table: Any, keys: tuple[str, ...]) -> bool:
-        return not keys or isinstance(table, Mapping) and keys[0] in table and has(table[keys[0]], keys[1:])
-
+def where(table: str, key: str) -> str:
     named = [*zip((*LAYERS, f"{user_dir()}/config.toml"), layers()[0])][::-1]
-    return next((f for f, table in named if has(table, keys)), "no layer")
+    return next((f for f, t in named if isinstance(t.get(table), Mapping) and key in t[table]), "no layer")
 
 
 def problems() -> list[str]:
-    """What keeps ccu from running as its layers say, each naming its file and key."""
     every, at, unread = settings(), found(), layers()[1]
     out = [*([str(at)] if isinstance(at, ConfigError) else []), *unread]
     keys = {r: ("model", "effort", "host", "help")[: 3 if r in ("owner", "side") else 4] for r in every["role"]}
@@ -182,19 +163,16 @@ def argv(secret: Any) -> list[str] | None:
 
 
 def secret(name: str, *, fresh: bool = False) -> str | None:
-    """`[secrets] name`'s value: its command runs at first use, and again when `fresh`; None when it gives none."""
     if fresh or name not in KEYS:
-        try:
-            done = (command := argv(settings()["secrets"].get(name))) and subprocess.run(
-                command, capture_output=True, text=True, timeout=10)
-        except (OSError, subprocess.TimeoutExpired):
-            done = None
+        done = None
+        with suppress(OSError, subprocess.TimeoutExpired):
+            command = argv(settings()["secrets"].get(name))
+            done = command and subprocess.run(command, capture_output=True, text=True, timeout=10)
         KEYS[name] = done.stdout.strip() if done and not done.returncode else ""
     return KEYS[name] or None
 
 
 def kept() -> set[str]:
-    """The secrets no run inherits: each set `inherit = false`, and the title key, which ccu alone uses."""
     kept = {n for n, s in settings()["secrets"].items() if isinstance(s, Mapping) and s.get("inherit") is False}
     return kept | {settings()["title"]["key_env"]}
 

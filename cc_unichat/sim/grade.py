@@ -17,13 +17,8 @@ def grounded(state: State, subject: Subject, seen: frozenset[str] = frozenset())
 
 
 def dangling(state: State) -> list[str]:
-    return [
-        f"{s.id}->{id}"
-        for s in state.subjects.values()
-        if s.wait
-        for id in s.wait.until
-        if id not in state.subjects or not state[id].open
-    ]
+    waits = [(s.id, id) for s in state.subjects.values() if s.wait for id in s.wait.until]
+    return [f"{s}->{id}" for s, id in waits if id not in state.subjects or not state[id].open]
 
 
 def stalled(state: State) -> list[str]:
@@ -54,11 +49,8 @@ def says(trace: Trace) -> list[float]:
 
 def routes(trace: Trace) -> list[tuple[float, bool]]:
     asked = {f"ask-{e.seq}": e.at for e in trace.events if e.kind == "owner.said"}
-    return [
-        (e.at - asked[e.subject], any("sonnet" in call["model"] for call in e.data.get("spent", ())))
-        for e in trace.events
-        if e.kind == "judge.answered" and e.data.get("question") == "route"
-    ]
+    routed = [e for e in trace.events if e.kind == "judge.answered" and e.data.get("question") == "route"]
+    return [(e.at - asked[e.subject], any("sonnet" in c["model"] for c in e.data.get("spent", ()))) for e in routed]
 
 
 def p(share: float, samples: list[float]) -> float:
@@ -85,11 +77,8 @@ def model_calls(trace: Trace) -> int:
 
 
 def caused(trace: Trace, kind: str, cause: str | list[str]) -> bool:
-    return {
-        trace.events[int(e.data["effect"].split(".")[0]) - 1].kind
-        for e in trace.events
-        if e.kind == kind and "effect" in e.data
-    } == ({cause} if isinstance(cause, str) else set(cause))
+    seqs = (int(e.data["effect"].split(".")[0]) for e in trace.events if e.kind == kind and "effect" in e.data)
+    return {trace.events[seq - 1].kind for seq in seqs} == ({cause} if isinstance(cause, str) else set(cause))
 
 
 def grade(scenario: Scenario, *traces: Trace) -> list[str]:
