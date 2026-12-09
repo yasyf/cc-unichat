@@ -59,14 +59,10 @@ def argv(
     return [*cmd, *tail, *(["resume", resume] if resume else ()), "-"]
 
 
-def hooks_config(python: str = sys.executable) -> dict[str, Any]:
-    entry = {"type": "command", "command": f"{shlex.quote(python)} -m cc_unichat.codex", "timeout": 10}
-    return {"hooks": {"PostToolUse": [{"hooks": [entry]}]}}
-
-
 def prepare_home(home: Path) -> Path:
     home.mkdir(parents=True, exist_ok=True)
-    want, target = json.dumps(hooks_config(), indent=2) + "\n", home / "hooks.json"
+    entry = {"type": "command", "command": f"{shlex.quote(sys.executable)} -m cc_unichat.codex", "timeout": 10}
+    want, target = json.dumps({"hooks": {"PostToolUse": [{"hooks": [entry]}]}}, indent=2) + "\n", home / "hooks.json"
     if not target.is_file() or target.read_text() != want:
         target.write_text(want)
     return home
@@ -81,13 +77,8 @@ def dollars(
     prices: Mapping[str, Mapping[str, float]] = PRICES,
 ) -> float:
     r = prices[model]
-    parts = (
-        uncached * r["input_tokens"],
-        cache_read * r["cache_read_input_tokens"],
-        cache_write * r["cache_write_input_tokens"],
-        output * r["output_tokens"],
-    )
-    return sum(parts) / 1_000_000
+    keys = ("input_tokens", "cache_read_input_tokens", "cache_write_input_tokens", "output_tokens")
+    return sum(n * r[k] for n, k in zip((uncached, cache_read, cache_write, output), keys)) / 1_000_000
 
 
 class Translator:

@@ -68,7 +68,6 @@ def as_cites(value: Any) -> tuple[str, ...]:
 
 
 def parse(text: str) -> tuple[dict[str, Any], str]:
-    """Parse flat YAML-style frontmatter from a context record, returning `(meta, body)`."""
     if not (m := FRONT.match(text)):
         return {}, text
     meta: dict[str, Any] = {}
@@ -194,7 +193,6 @@ def affected_lanes(state: State, repo_name: str, lane_id: str | None) -> list[st
 
 
 def index_rows(state: State, ctx: str) -> list[str]:
-    """One-line index entries for every merged record in the bound context project."""
     prefix, rows = f"{project_of(ctx)}/", []
     for r in sorted((r for r in state.of(Record) if r.commit and r.id.startswith(prefix)), key=lambda r: r.id):
         line = f"{r.id} [{r.kind} {r.status}] {r.title}" + (f" cites:{','.join(r.cites)}" if r.cites else "")
@@ -203,7 +201,6 @@ def index_rows(state: State, ctx: str) -> list[str]:
 
 
 async def owner_words(ctx: str) -> dict[str, str]:
-    """The bound project's `RULES.md`, `brief.md` and `constraints/` records at `origin/HEAD`, verbatim, by path."""
     repo_name, base = split_context(ctx)
     if (target := REPOS.get(repo_name)) is None or (clone := target.clone) is None:
         return {}
@@ -226,7 +223,6 @@ async def notes_for(ctx: str, lane: str) -> dict[str, str]:
 
 
 async def rules_for(ctx: str) -> str:
-    """The bound project's rules, then the owner's brief and constraints verbatim, for every run's system prompt."""
     words = await owner_words(ctx)
     told = [f"`{path}`, the owner's words verbatim:\n\n{text}" for path, text in words.items() if path != "RULES.md"]
     return "\n\n".join(filter(None, [words.get("RULES.md", ""), *told]))
@@ -579,14 +575,9 @@ def checkout_dir(repo_name: str, home: Path | None = None) -> Path:
 
 
 def diff_paths(out: str) -> tuple[list[str], list[str]]:
-    present, removed = [], []
-    for parts in (line.split("\t") for line in out.splitlines() if "\t" in line):
-        if parts[0] == "D":
-            removed.append(parts[1])
-        else:
-            removed += [parts[1]] if parts[0].startswith("R") and len(parts) >= 3 else []
-            present.append(parts[-1])
-    return present, removed
+    rows = [line.split("\t") for line in out.splitlines() if "\t" in line]
+    removed = [p[1] for p in rows if p[0] == "D" or (p[0].startswith("R") and len(p) >= 3)]
+    return [p[-1] for p in rows if p[0] != "D"], removed
 
 
 def record_entry(project: str, path: str, content: str) -> dict[str, Any] | None:
