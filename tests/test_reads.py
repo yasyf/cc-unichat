@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import changes, cli
-from cc_unichat.changes import Change, named
+from cc_unichat.changes import Approval, Change, PastQueue, named
 from cc_unichat.daemon import Daemon
 from cc_unichat.log import Log
 from cc_unichat.model import Effect, Run
@@ -278,26 +278,35 @@ async def test_repeated_late_reports_for_original_node_ignore_changed_head_and_n
     assert not story.state[FREE].open
 
     # Even with a changed head (and even if GitHub says OPEN), the same authoritative node never spawns or reopens.
-    probe = story("change.reported", FREE, run="run-4", head=H3, ready=True)
+    story("task", "ask-2", brief="other task")
+    other_run = next(r.id for r in story.state.live(Run) if r.role == "builder" and r.id != "run-4")
+    probe = story("change.reported", FREE, run=other_run, head=H3, ready=True)
     assert await drive(story, probe) == []
     assert [c.id for c in story.state.of(Change)] == [FREE] and not story.state[FREE].open
     assert story.state[FREE].head == H1
 
     # NOT_FOUND during a closed-change probe is harmless and records no defect.
     mode["gone"] = True
-    probe = story("change.reported", FREE, run="run-4", head=H2, ready=True)
+    probe = story("change.reported", FREE, run=other_run, head=H2, ready=True)
     assert await drive(story, probe) == []
     assert [c.id for c in story.state.of(Change)] == [FREE] and story.state.defects == {}
 
-    # A genuinely different PR node creates a new Change; once it closes, late reports for IT are ignored too.
+    # A genuinely different PR node still rejects the old run, and lets a new run register it;
+    # once it closes, late reports for IT are ignored too.
     mode |= {"gone": False, "node": "PR_new", "head": H2, "state": "OPEN"}
-    probe = story("change.reported", FREE, run="run-4", head=H2, ready=True)
+    assert story("change.reported", FREE, run="run-4", head=H2, ready=True) == []
+    assert [c.id for c in story.state.of(Change)] == [FREE]
+
+    probe = story("change.reported", FREE, run=other_run, head=H2, ready=True)
     await drive(story, probe)
     new = next(c for c in story.state.of(Change) if c.id != FREE)
     story("github", "yasyf/cc-unichat", **pull("g-new-merge", H2, action="closed", state="merged", number=201))
     assert not story.state[new.id].open
     mode |= {"head": H3, "state": "MERGED"}
-    probe = story("change.reported", FREE, run="run-4", head=H3, ready=True)
+    assert story("change.reported", FREE, run=other_run, head=H3, ready=True) == []
+    story("task", "ask-2", brief="third task")
+    third_run = next(r.id for r in story.state.live(Run) if r.role == "builder" and r.id not in ("run-4", other_run))
+    probe = story("change.reported", FREE, run=third_run, head=H3, ready=True)
     assert await drive(story, probe) == []
     assert {c.id for c in story.state.of(Change)} == {FREE, new.id}
 
@@ -315,14 +324,161 @@ async def test_concurrent_duplicate_reports_for_reused_number_create_one_change(
     feed_read(story, H1, PR, node="PR_old", home="o/r")
     story("github", "o/r", **pull("g-merge", H1, action="closed", state="merged", number=7))
 
-    p1 = story("change.reported", PR, run="run-4", head=H2)
-    p2 = story("change.reported", PR, run="run-4", head=H2, lead={"headline": "Fix identity"})
+    story("task", "ask-2", brief="replacement")
+    new_run = next(r.id for r in story.state.live(Run) if r.role == "builder" and r.id != "run-4")
+    p1 = story("change.reported", PR, run=new_run, head=H2)
+    p2 = story("change.reported", PR, run=new_run, head=H2, lead={"headline": "Fix identity"})
     await drive(story, p1)
     await drive(story, p2)
 
     created = [c for c in story.state.of(Change) if c.id != PR]
     assert len(created) == 1
     assert created[0].node == "PR_new" and created[0].lead == {"headline": "Fix identity"}
+
+
+@pytest.mark.anyio
+async def test_stale_report_from_old_run_with_past_queue_never_creates_or_mutates_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ok = {"name": "Socket", "conclusion": "SUCCESS", "status": "COMPLETED", "detailsUrl": "https://socket.dev"}
+    current = {"node": "PR_old", "head": H1, "state": "OPEN", "title": "old PR"}
+
+    async def fake_gh(*argv: str) -> str:
+        return pulled_pr(
+            argv[-1],
+            "yasyf/cc-unichat",
+            node=current["node"],
+            head=current["head"],
+            state=current["state"],
+            title=current["title"],
+            rollup=[ok],
+        )
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1, ready=True)
+    await drive(story, [Effect("change.read", {"change": FREE, "head": H1})])
+    story("github", "yasyf/cc-unichat", **pull("g-old-merge", H1, action="closed", state="merged", number=201))
+    assert not story.state[FREE].open
+
+    # New #201 appears on GitHub at H2 before any new run reports it.
+    current = {"node": "PR_new", "head": H2, "state": "OPEN", "title": "new PR"}
+
+    # Late report from old run-4 for H1 requesting past-queue must produce no record, card, or merge action.
+    stale = story("change.reported", FREE, run="run-4", head=H1, ready=True, past_queue="urgent")
+    assert stale == []
+    assert [c.id for c in story.state.of(Change)] == [FREE]
+    assert list(story.state.of(PastQueue)) == [] and list(story.state.of(Approval)) == []
+
+    # Even if a different run sends a stale H1 report with past-queue while GitHub shows H2, it binds to H1 (no-op).
+    story("owner.said", "C1/2.0", text="follow up", channel="C1")
+    new_ask = f"ask-{story.state.seq}"
+    story("judge.answered", new_ask, question="route", lane="lane-a", channel="C1")
+    story("task", new_ask, brief="new replacement")
+    new_run = next(r.id for r in story.state.live(Run) if r.role == "builder" and r.id != "run-4")
+
+    mismatched = story("change.reported", FREE, run=new_run, head=H1, ready=True, past_queue="urgent")
+    assert await drive(story, mismatched) == []
+    assert [c.id for c in story.state.of(Change)] == [FREE]
+    assert list(story.state.of(PastQueue)) == [] and list(story.state.of(Approval)) == []
+
+    # A legitimate new run reporting H2 registers the replacement credited to the new ask and run.
+    probe = story("change.reported", FREE, run=new_run, head=H2, ready=True)
+    effects = await drive(story, probe)
+    new = next(c for c in story.state.of(Change) if c.id != FREE)
+    assert (new.ask, new.run, new.head, new.node, new.title, new.open) == (
+        new_ask,
+        new_run,
+        H2,
+        "PR_new",
+        "new PR",
+        True,
+    )
+    assert Effect("change.grade", {"change": new.id, "head": H2}) in effects
+    assert list(story.state.of(PastQueue)) == [] and enqueues(effects) == []
+
+    # Late reports from old run-4 (unsuffixed or suffixed, any head) and stale H1 reports cannot mutate the replacement.
+    lane = story.state["lane-a"].run
+    for target in (FREE, new.id):
+        for head in (H1, H2):
+            stale_mut = story(
+                "change.reported", target, run="run-4", head=head, ready=False, why="old", past_queue="no"
+            )
+            assert stale_mut == []
+    assert story("change.reported", FREE, run=lane, head=H1, ready=False, why="stale", past_queue="no") == []
+    assert (story.state[new.id].head, story.state[new.id].ready, story.state[new.id].why) == (H2, True, "")
+    assert list(story.state.of(PastQueue)) == []
+
+
+@pytest.mark.anyio
+async def test_concurrent_reads_preserve_not_ready_hold_for_new_head_and_never_apply_to_another_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def setup(gh_head: dict[str, str]) -> tuple[Story, str]:
+        async def fake_gh(*argv: str) -> str:
+            return pulled_pr(argv[-1], "o/r", node="PR_new", head=gh_head["head"], state="OPEN", title="new PR")
+
+        monkeypatch.setattr(changes, "gh", fake_gh)
+        story = free_story()
+        story("change.reported", PR, run="run-4", head=H1)
+        feed_read(story, H1, PR, node="PR_old", home="o/r")
+        story("github", "o/r", **pull("g-merge", H1, action="closed", state="merged", number=7))
+        story("task", "ask-2", brief="replacement")
+        new_run = next(r.id for r in story.state.live(Run) if r.role == "builder" and r.id != "run-4")
+        return story, new_run
+
+    # 1. Same head H2: later hold finishes first, earlier ready finishes second -> hold must not vanish.
+    story, new_run = setup({"head": H2})
+    p1 = story("change.reported", PR, run=new_run, head=H2, ready=True)
+    p2 = story("change.reported", PR, run=new_run, head=H2, ready=False, why="hold H2")
+    await drive(story, p2)
+    await drive(story, p1)
+    new = next(c for c in story.state.of(Change) if c.id != PR)
+    assert (new.head, new.ready, new.why) == (H2, False, "hold H2")
+
+    # 2. Same head H2: hold sent first, metadata-only update sent second and finishes first -> hold must not vanish.
+    story, new_run = setup({"head": H2})
+    p1 = story("change.reported", PR, run=new_run, head=H2, ready=False, why="hold H2")
+    p2 = story("change.reported", PR, run=new_run, head=H2, lead={"headline": "Fix"})
+    await drive(story, p2)
+    await drive(story, p1)
+    new = next(c for c in story.state.of(Change) if c.id != PR)
+    assert (new.head, new.ready, new.why, new.lead) == (H2, False, "hold H2", {"headline": "Fix"})
+
+    # 3. Head advances H2 -> H3 concurrently: H3 hold finishes after H2 read -> advances to H3 and keeps hold.
+    gh_head = {"head": H2}
+    story, new_run = setup(gh_head)
+    p1 = story("change.reported", PR, run=new_run, head=H2, ready=True)
+    p2 = story("change.reported", PR, run=new_run, head=H3, ready=False, why="hold H3")
+    await drive(story, p1)
+    gh_head["head"] = H3
+    await drive(story, p2)
+    new = next(c for c in story.state.of(Change) if c.id != PR)
+    assert (new.head, new.ready, new.why) == (H3, False, "hold H3")
+
+    # 4. Head advances H2 -> H3 concurrently, H3 hold finishes first, older H2 read finishes second -> stays held at H3.
+    gh_head = {"head": H3}
+    story, new_run = setup(gh_head)
+    p1 = story("change.reported", PR, run=new_run, head=H2, ready=True)
+    p2 = story("change.reported", PR, run=new_run, head=H3, ready=False, why="hold H3")
+    await drive(story, p2)
+    gh_head["head"] = H2
+    await drive(story, p1)
+    new = next(c for c in story.state.of(Change) if c.id != PR)
+    assert (new.head, new.ready, new.why) == (H3, False, "hold H3")
+
+    # 5. Hold reported for H2 whose read sees H3 on GitHub must never apply H2's hold to H3 (before or after creation).
+    gh_head = {"head": H3}
+    story, new_run = setup(gh_head)
+    hold_h2 = story("change.reported", PR, run=new_run, head=H2, ready=False, why="hold H2")
+    ready_h3 = story("change.reported", PR, run=new_run, head=H3, ready=True)
+    assert await drive(story, hold_h2) == []
+    assert [c.id for c in story.state.of(Change)] == [PR]
+    await drive(story, ready_h3)
+    new = next(c for c in story.state.of(Change) if c.id != PR)
+    assert (new.head, new.ready, new.why) == (H3, True, "")
+    assert await drive(story, hold_h2) == []
+    assert (story.state[new.id].head, story.state[new.id].ready, story.state[new.id].why) == (H3, True, "")
 
 
 @pytest.mark.anyio
@@ -375,7 +531,13 @@ async def test_cli_and_daemon_accept_reused_number_and_keep_old_record_addressab
         daemon.submit("github", "o/r", merged)
         assert not daemon.state[PR].open
 
+        daemon.submit("task", "ask-1", {"brief": "open new PR", "role": "operator"})
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+        op_run_2 = next(r.id for r in daemon.state.of(Run) if r.role == "operator" and r.id != op_run)
+
         state |= {"node": "PR_new", "head": H2, "state": "OPEN", "title": "new PR"}
+        monkeypatch.setenv("CCU_RUN", op_run_2)
         res = await asyncio.to_thread(
             CliRunner().invoke, cli.main, ["change", "https://github.com/o/r/pull/7", "--head", H2]
         )

@@ -26,7 +26,7 @@ from typing import Any, BinaryIO
 import httpx
 
 from . import codex, config, context, effects, hosts, reduce, spend
-from .changes import REPOS, Approval, Change, identities, repo, spawned
+from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
@@ -50,7 +50,6 @@ ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = (
     "id", "kind", "role", "status", "outcome", "title", "words", "supersedes", "head", "ready", "queued", "checks"
 )
-CHANGE_REF = re.compile(r"[\w.-]+/[\w.-]+#\d+")
 PLUGIN = Path(__file__).with_name("plugin")
 Spool = tuple[dict[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
 
@@ -323,11 +322,14 @@ def returned(state: State, event: Event) -> dict[str, Any]:
     if event.kind in ("run.ended", "deadline.fired") and isinstance(r := state.subjects.get(event.subject), Run):
         if r.open or not isinstance(task := state.subjects.get(r.about), Task):
             return {}
-        runs, named = {x.id for x in state.of(Run) if x.about == task.id}, set(CHANGE_REF.findall(task.brief))
+        runs, named = {x.id for x in state.of(Run) if x.about == task.id}, set(CHANGE_ID.findall(task.brief))
+        live_for = {f"{c.home or c.repo}#{c.number}" for c in state.live(Change)}
         changes = [
             open_row(state, c, False)
             for c in state.of(Change)
-            if c.run in runs or c.id in named or (c.open and f"{c.repo}#{c.number}" in named)
+            if c.run in runs
+            or (c.id in named and (c.open or c.id not in live_for))
+            or (c.open and f"{c.home or c.repo}#{c.number}" in named)
         ]
         log = Path(r.stream).with_suffix(".log") if r.stream and r.outcome != "ok" and not r.result else None
         why = {"why": lines[-1]} if log and log.is_file() and (lines := log.read_text().strip().splitlines()) else {}

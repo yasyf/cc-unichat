@@ -294,6 +294,10 @@
       "default": false,
       "type": "str"
     },
+    "head_seq": {
+      "default": true,
+      "type": "int"
+    },
     "heard": {
       "default": true,
       "type": "frozenset[str]"
@@ -365,6 +369,10 @@
     "ready": {
       "default": true,
       "type": "bool"
+    },
+    "ready_seq": {
+      "default": true,
+      "type": "int"
     },
     "repo": {
       "default": false,
