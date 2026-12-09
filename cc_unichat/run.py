@@ -48,18 +48,7 @@ USAGE |= {"cache_write": "cache_creation_input_tokens"}
 LANE_QUIET = frozenset({"pending", "held", "run", "wait", "asks", "misses"})
 ITEM_QUIET, RUN_QUIET = frozenset({"wait", "misses"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = (
-    "id",
-    "kind",
-    "role",
-    "status",
-    "outcome",
-    "title",
-    "words",
-    "supersedes",
-    "head",
-    "ready",
-    "queued",
-    "checks",
+    "id", "kind", "role", "status", "outcome", "title", "words", "supersedes", "head", "ready", "queued", "checks"
 )
 CHANGE_REF = re.compile(r"[\w.-]+/[\w.-]+#\d+")
 PLUGIN = Path(__file__).with_name("plugin")
@@ -184,14 +173,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
     last = max(owners, key=lambda r: r.finished or 0.0) if owners else None
     after = (last.started or 0.0) if last else 0.0
     live_tasks = {t.id for t in all_tasks if t.outcome != "stopped"}
-    unseen = {
-        r.about
-        for r in state.of(Run)
-        if r.about in live_tasks
-        and r.role != "judge"
-        and r.finished is not None
-        and (last is None or r.finished > after)
-    }
+    fresh = [r for r in state.of(Run) if r.about in live_tasks and r.role != "judge" and r.finished is not None]
+    unseen = {r.about for r in fresh if last is None or r.finished > after}
     tasks = [t for t in all_tasks if t.open or t.id in unseen]
     runs = [r for r in state.of(Run) if r.about in {t.id for t in tasks if t.open} and r.role != "judge"]
     scopes = ruling_scopes(state, subject, seen, lane)
@@ -211,19 +194,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     out |= ({"earlier_runs": earlier} if tries else {}) | {"rulings": [asdict(r) for r in applying]}
-    if is_lane:
-        done = [
-            r
-            for r in state.of(Run)
-            if r.about in live_tasks
-            and r.role != "judge"
-            and r.finished is not None
-            and r.finished > after
-            and r.result is not None
-        ]
-        if done:
-            done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
-            out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
+    if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
+        done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
+        out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
     bound = state[lane] if lane and isinstance(state.subjects.get(lane), Lane) else None
     out |= {"ledger": list(recent)} if bound and (recent := bound.ledger[bound.briefed :]) else {}
     out |= {"brief": bound.brief} if bound and bound.brief else {}
@@ -274,12 +247,7 @@ def projection_diff(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict
 
 
 def command(
-    role: str,
-    resume: str | None,
-    local: bool,
-    model: str | None = None,
-    project_rules: str = "",
-    root: bool = True,
+    role: str, resume: str | None, local: bool, model: str | None = None, project_rules: str = "", root: bool = True
 ) -> list[str]:
     session, profile = PROFILES["session"], PROFILES["role"][role]
     from .cli import usage
@@ -312,7 +280,6 @@ def command(
 
 
 def remember_secrets() -> None:
-    """Runs each inherited `[secrets]` command once, at daemon start, so every run inherits the variable it names."""
     for name in PROFILES["secrets"].keys() - config.kept():
         if value := config.secret(name):
             os.environ[name] = value
@@ -433,11 +400,6 @@ def box_script(command: str, ref: str | None = None, repo: str | None = None) ->
     return f"{at} && {fetch} && {command}"
 
 
-async def keyed(machine: str, only: list[str] | None = None) -> None:
-    if only != []:
-        await output(*remote("keys", "push", *(["--only", ",".join(only)] if only else []), machine))
-
-
 async def boxed(writer: asyncio.StreamWriter, ref: str | None, command: str, repo: str | None = None) -> int:
     writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n")
     try:
@@ -454,7 +416,8 @@ async def claimed(writer: asyncio.StreamWriter, ref: str | None, command: str, r
         await refresh_remote_config(claim := remote("pool", "claim", f"ccu-box-{uuid.uuid4().hex[:8]}"))
         box = json.loads(await output(*claim))
         try:
-            await keyed(box["machine"], hosts["box_keys"])
+            if (only := hosts["box_keys"]) != []:
+                await output(*remote("keys", "push", *(["--only", ",".join(only)] if only else []), box["machine"]))
             script = box_script(command, ref=ref, repo=repo)
             pipe, both = asyncio.subprocess.PIPE, asyncio.subprocess.STDOUT
             argv = [*remote("step", box["machine"]), "--", "bash", "-lc", script]
@@ -728,15 +691,11 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
-        elif attaching:
-            if not had_head:
-                info = found[1]
-                head = {"type": "ccu.start", "host": info["host"], "workspace": info["workspace"], "step": info["step"]}
-                if not gate.exists():
-                    stream.write_bytes((json.dumps(head) + "\n").encode() + info["body"])
-        elif resuming_box:
-            info = found[1]
-            head = {"type": "ccu.start", "host": info["host"], "workspace": info["workspace"], "step": step}
+        elif found:
+            head = {"type": "ccu.start", "host": (info := found[1])["host"], "workspace": info["workspace"]}
+            head["step"] = info["step"] if attaching else step
+            if attaching and not gate.exists():
+                stream.write_bytes((json.dumps(head) + "\n").encode() + info["body"])
         elif not had_head:
             await refresh_remote_config(claim := remote("pool", "claim", step))
             c = json.loads(await output(*claim))
@@ -980,13 +939,8 @@ async def kept(state: State, about: str) -> tuple[str, dict[str, Any]] | None:
     except (OSError, ValueError) as error:
         return "ambiguous", {"why": f"prior stream unreadable for {last.host} ({last.workspace}): {error}"}
     last_step = last_head.get("step")
-    if (
-        last_head.get("type") != "ccu.start"
-        or last_head.get("host") != last.host
-        or last_head.get("workspace") != last.workspace
-        or not isinstance(last_step, str)
-        or not last_step
-    ):
+    head_ok = [last_head.get(k) for k in ("type", "host", "workspace")] == ["ccu.start", last.host, last.workspace]
+    if not (head_ok and isinstance(last_step, str) and last_step):
         return "ambiguous", {"why": f"prior step id missing for {last.host} ({last.workspace})"}
     attach = ("attach", {"host": last.host, "workspace": last.workspace, "step": last_step, "body": prior_body})
     if workspaces is None:
@@ -1034,13 +988,6 @@ async def renewing(host: str) -> None:
 
 
 def renew(host: str | None) -> asyncio.Task[None] | None:
-    """Start a background key push to a remote host whose earliest key expires within RENEW.
-
-    The token reaches the host once at launch and lasts an hour; past it the host's gh reads fall back to
-    the launcher's own token, whose quota every remote run shares. A host this daemon has not pushed to,
-    such as one it re-attached after a restart, is pushed at once. One push runs per host at a time,
-    bounded by RENEW_TIMEOUT, off the follow and check paths so a slow push never stalls heartbeats.
-    """
     if not host or host in RENEWING or KEYS.get(host, 0.0) - time.time() > RENEW:
         return None
     KEYS[host] = time.time() + RENEW + 60
