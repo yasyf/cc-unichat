@@ -10,7 +10,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import clock, context, doc, hosts, prcard, reduce, spend
+from . import changes, clock, context, doc, hosts, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -22,6 +22,13 @@ STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset({"say", "decide", "page", "task", "task.stopped", "ruling", "change.reported",
                    "lane.configured", "context.put", "lane.asked", "ask.deliverable", "curated", "problem",
                    "tell"})
+
+
+def normalize_change(subject: Any, data: Mapping[str, Any]) -> tuple[Any, Mapping[str, Any]]:
+    subject = changes.change_id(subject) if isinstance(subject, str) else subject
+    if isinstance(port_of := data.get("port_of"), str):
+        data = {**data, "port_of": changes.change_id(port_of)}
+    return subject, data
 
 
 def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) -> str | None:
@@ -87,6 +94,16 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             doc.check_options(doc.Doc.of(data["doc"]) and data["doc"], reasons=True)
         except doc.DocError as error:
             return str(error)
+    if kind == "change.reported":
+        subject, data = normalize_change(subject, data)
+        if not isinstance(subjects.get(subject), Change) and (
+            not isinstance(subject, str) or not changes.PR_ID.fullmatch(subject)
+        ):
+            return f"invalid PR {subject!r}: {changes.PR_HINT}"
+        if (port_of := data.get("port_of")) is not None and (
+            not isinstance(port_of, str) or not changes.PR_ID.fullmatch(port_of)
+        ):
+            return f"invalid --port-of {port_of!r}: {changes.PR_HINT}"
     if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)):
         return why
     if kind == "change.reported" and subject not in subjects and not data.get("head"):
@@ -269,6 +286,8 @@ class Daemon:
             if isinstance(t, Task):
                 subject = subject or t.ask
                 data = {**data, "repo": t.repo} if not data.get("repo") and t.repo else data
+        if kind == "change.reported":
+            subject, data = normalize_change(subject, data)
         if (why := refusal(self.state, {**request, "subject": subject, "data": data}, local=local)) is not None:
             return {"refused": why}
         trial = Event(self.state.seq + 1, self.now(), kind, subject, json.loads(json.dumps(data)))

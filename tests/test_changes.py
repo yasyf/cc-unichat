@@ -931,6 +931,135 @@ async def test_change_reported_from_a_non_task_run_is_refused_at_the_tool_bounda
         daemon.timer.cancel()
 
 
+@pytest.mark.anyio
+async def test_ccu_change_normalizes_canonical_pr_urls_to_one_change_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    reads: list[tuple[str, str]] = []
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def read_pr(id: str, effect: Effect, state: State) -> Outcome:
+        reads.append((effect.data["change"], effect.data["head"]))
+        return "reacted", id, {}
+
+    async def judge(id: str, effect: Effect, state: State) -> Outcome:
+        data = {"question": effect.data["question"], "lane": "lane-a", "channel": "C1"}
+        return "judge.answered", effect.data["about"], data
+
+    executors = {
+        "react": noop,
+        "judge": judge,
+        "run.start": noop,
+        "change.read": read_pr,
+        "title": noop,
+        "canvas": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), executors)
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    daemon.submit("task", "ask-1", {"brief": "open PR", "role": "operator"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    owner_run = next(r.id for r in daemon.state.of(Run) if r.role == "owner")
+    operator_run = next(r.id for r in daemon.state.of(Run) if r.role == "operator")
+    canonical, url = "yasyf/cc-unichat#291", "https://github.com/yasyf/cc-unichat/pull/291"
+
+    async with await daemon.listen(tmp_path / "ccu.sock"):
+        monkeypatch.setenv("CCU_RUN", operator_run)
+        for ref in (url, canonical, f"{url}/"):
+            res = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", ref, "--head", H1])
+            assert res.exit_code == 0, (ref, res.output)
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+
+        assert [c.id for c in daemon.state.of(Change)] == [canonical]
+        record = daemon.state[canonical]
+        assert (record.repo, record.number, record.head, record.ready, record.approved, record.marked) == (
+            "yasyf/cc-unichat",
+            291,
+            H1,
+            True,
+            None,
+            None,
+        )
+        assert reads == [(canonical, H1)]
+        assert [e.subject for e in daemon.log.events() if e.kind == "change.reported"] == [canonical] * 3
+
+        shorthand_first = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", "o/r#12", "--head", H2])
+        url_second = await asyncio.to_thread(
+            CliRunner().invoke, cli.main, ["change", "https://github.com/o/r/pull/12", "--head", H2]
+        )
+        assert shorthand_first.exit_code == 0 and url_second.exit_code == 0
+        assert [c.id for c in daemon.state.of(Change) if c.repo == "o/r"] == ["o/r#12"]
+        assert daemon.state["o/r#12"].head == H2 and daemon.state["o/r#12"].ready is True
+
+        monkeypatch.setenv("CCU_RUN", owner_run)
+        held = await asyncio.to_thread(
+            CliRunner().invoke, cli.main, ["change", "https://github.com/o/r/pull/12", "--hold", "waiting"]
+        )
+        assert held.exit_code == 0
+        assert daemon.state["o/r#12"].ready is False and daemon.state["o/r#12"].why == "waiting"
+
+        monkeypatch.setenv("CCU_RUN", operator_run)
+        ported = await asyncio.to_thread(
+            CliRunner().invoke,
+            cli.main,
+            ["change", "https://github.com/o/r/pull/13", "--head", H2, "--port-of", "https://github.com/o/r/pull/12"],
+        )
+        assert ported.exit_code == 0
+        assert daemon.state["o/r#13"].port_of == "o/r#12"
+
+        raw_req = {
+            "kind": "change.reported",
+            "subject": "https://github.com/o/.github/pull/1/",
+            "data": {"run": operator_run, "head": H1, "port_of": "https://github.com/o/r/pull/12/"},
+        }
+        assert "seq" in daemon.answer(raw_req)
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+        assert daemon.state["o/.github#1"].port_of == "o/r#12"
+
+        seq_before = daemon.state.seq
+        bad_refs = (
+            "https://github.com/o/r/issues/10",
+            "https://github.com/o/r/pull/10/files",
+            "https://github.com/o/r/pull/10?w=1",
+            "https://github.com/o/r/pull/10#issuecomment-1",
+            "https://github.com/o/r/pull/10#999",
+            "https://github.com/o/r/pull/0",
+            "https://github.com/o/r/pull/007",
+            "http://github.com/o/r/pull/10",
+            "https://evil.com/o/r/pull/10",
+            "https://github.com.evil.com/o/r/pull/10",
+            "https://user@github.com/o/r/pull/10",
+            "https://github.com/o/../pull/10",
+            "https://github.com/o/r/pull/10\n",
+            "o/r",
+            "o/r#abc",
+            "o/r#0",
+        )
+        for bad in bad_refs:
+            cli_bad = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", bad, "--head", H1])
+            assert cli_bad.exit_code == 2, (bad, cli_bad.output)
+            req = {"kind": "change.reported", "subject": bad, "data": {"run": operator_run, "head": H1}}
+            ans_bad = daemon.answer(req)
+            assert "refused" in ans_bad and "invalid PR" in ans_bad["refused"], (bad, ans_bad)
+            port_req = {
+                "kind": "change.reported",
+                "subject": "o/r#15",
+                "data": {"run": operator_run, "head": H1, "port_of": bad},
+            }
+            port_bad = daemon.answer(port_req)
+            assert "refused" in port_bad and "invalid --port-of" in port_bad["refused"], (bad, port_bad)
+        assert daemon.state.seq == seq_before and daemon.state.defects == {}
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
 def test_a_pr_card_is_addressed_to_its_asks_slack_thread() -> None:
     thread = "https://acme.slack.com/archives/C1/p1700000000000100"
     story = Story()

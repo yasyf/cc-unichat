@@ -127,6 +127,30 @@ def test_cli_ledger_forwards_on_action_verbs_and_lane(monkeypatch: pytest.Monkey
     assert bare.exit_code == 2 and "--ledger" in bare.output
 
 
+def test_cli_change_normalizes_pr_urls_and_keeps_usage_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(cli, "send", lambda kind, subject, **data: sent.append((kind, subject, data)))
+    url = "https://github.com/yasyf/cc-unichat/pull/291"
+    for argv in (
+        ["change", url, "--head", "abc1234"],
+        ["change", f"{url}/", "--head", "abc1234"],
+        ["change", "yasyf/cc-unichat#291", "--head", "abc1234"],
+        ["change", url, "--head", "abc1234", "--port-of", "https://github.com/o/r/pull/12"],
+    ):
+        result = CliRunner().invoke(main, argv)
+        assert result.exit_code == 0, (argv, result.output)
+    assert sent == [
+        ("change.reported", "yasyf/cc-unichat#291", {"head": "abc1234"}),
+        ("change.reported", "yasyf/cc-unichat#291", {"head": "abc1234"}),
+        ("change.reported", "yasyf/cc-unichat#291", {"head": "abc1234"}),
+        ("change.reported", "yasyf/cc-unichat#291", {"head": "abc1234", "port_of": "o/r#12"}),
+    ]
+    bad = CliRunner().invoke(main, ["change", "https://github.com/o/r/issues/12", "--head", "abc1234"])
+    bad_port = CliRunner().invoke(main, ["change", "o/r#1", "--head", "abc1234", "--port-of", "https://evil.com/o/r/pull/12"])
+    assert bad.exit_code == 2 and bad_port.exit_code == 2 and len(sent) == 4
+    assert "[--port-of TEXT]" in cli.usage("change")
+
+
 @pytest.mark.anyio
 async def test_budget_released_remote_run_gets_ccu_url_at_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

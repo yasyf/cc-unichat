@@ -402,6 +402,12 @@ def forward_to_parent(id: str, comment: str, done: bool) -> None:
 def change(pr: str, **kw: Any) -> None:
     """Report a PR as owner/repo#number: the one a builder opened, or what changed about it."""
     why, ready, stored = kw.pop("why"), kw.pop("ready"), kw.pop("stored")
+    if not changes.PR_ID.fullmatch(pr := changes.change_id(pr)):
+        raise click.BadParameter(changes.PR_HINT, param_hint="PR")
+    if (port_of := kw.get("port_of")) is not None:
+        if not changes.PR_ID.fullmatch(port_of := changes.change_id(port_of)):
+            raise click.BadParameter(changes.PR_HINT, param_hint="--port-of")
+        kw["port_of"] = port_of
     fields = {k: v for k, v in kw.items() if v is not None} | ({"stored": list(stored)} if stored else {})
     send("change.reported", pr, **fields, **({"ready": False, "why": why} if why else {"ready": True} if ready else {}))
 

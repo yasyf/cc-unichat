@@ -35,8 +35,16 @@ OWN = "{commits: [.commits[] | {sha, message: .commit.message}]," \
     " files: [.files[] | {filename, status, additions, deletions, patch}]}"
 REPOS: dict[str, Repo] = {}
 GH_LINK = re.compile(r"https://github\.com/([^/\s<>()|\[\]]+/[^/\s<>()|\[\]]+)/(pull|issues)/(\d+)(?![0-9])")
+PR_REPO = r"[A-Za-z0-9][A-Za-z0-9._-]*/(?:\.[A-Za-z0-9_-]|[A-Za-z0-9_-])[A-Za-z0-9._-]*"
+PR_URL = re.compile(rf"https://github\.com/({PR_REPO})/pull/([1-9]\d*)/?")
+PR_ID = re.compile(rf"{PR_REPO}#[1-9]\d*")
+PR_HINT = "expected owner/repo#number or https://github.com/owner/repo/pull/number"
 MOVES: list[tuple[str, str, int]] = []
 MERGES: dict[str, str] = {}
+
+
+def change_id(ref: str) -> str:
+    return f"{m[1]}#{m[2]}" if (m := PR_URL.fullmatch(ref)) else ref
 
 
 def github_home(repo: str, number: int) -> str:
