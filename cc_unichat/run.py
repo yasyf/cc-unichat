@@ -697,7 +697,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
-            head |= {"base": codex.total_usage(HOME / "codex", fork)} if fork else {}
+            head |= {"base": codex.token_usage(HOME / "codex", fork)} if fork else {}
         elif found:
             head = {"type": "ccu.start", "host": (info := found[1])["host"], "workspace": info["workspace"]}
             head["step"] = info["step"] if attaching else step
@@ -814,6 +814,8 @@ def ending(result: Mapping[str, Any] | None, code: int | None, offset: int, why:
     dollars = sum(c.get("costUSD", 0.0) for c in usage.values())
     out = {"outcome": "lost" if code is None else "ok" if ok else "failed", "tokens": tokens, "dollars": dollars}
     out |= {"model": max(usage, key=lambda m: usage[m].get("costUSD", 0.0), default=None)}
+    last = codex.token_usage(HOME / "codex", sid, kind="last") if (sid := result.get("session_id")) else {}
+    out |= {"context": last["input_tokens"]} if last else {}
     text = result.get("result") or (why if code is None else None)
     return out | {"session": result.get("session_id"), "result": text, "offset": offset}
 

@@ -75,14 +75,14 @@ def gate(verbs: Sequence[str], python: str = sys.executable) -> str:
     return f'hooks.PreToolUse=[{{matcher="Bash",hooks=[{{type="command",command={cmd},timeout=10}}]}}]'
 
 
-def total_usage(home: Path, session: str) -> dict[str, int]:
+def token_usage(home: Path, session: str, *, kind: str = "total") -> dict[str, int]:
     if (rollout := next(home.glob(f"sessions/*/*/*/rollout-*-{session}.jsonl"), None)) is None:
         return {}
     for line in reversed(rollout.read_bytes().splitlines()):
         row = parse_json(line)
         p = row.get("payload") if row.get("type") == "event_msg" else None
         info = p.get("info") if isinstance(p, Mapping) and p.get("type") == "token_count" else None
-        if isinstance(info, Mapping) and (usage := info.get("total_token_usage")):
+        if isinstance(info, Mapping) and (usage := info.get(f"{kind}_token_usage")):
             return {str(k): int(v) for k, v in usage.items()}
     return {}
 
