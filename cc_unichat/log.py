@@ -178,9 +178,9 @@ class Log:
         rows = self.db.execute(f"select seq, at, kind, subject, data from events {where} order by seq", params)
         return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in rows]
 
-    def page(self, where: str, after: int, before: int, limit: int) -> list[Event]:
+    def page(self, where: str, after: int, before: int, limit: int, params: Sequence[str] = ()) -> list[Event]:
         query = f"select seq, at, kind, subject, data from events where seq > ? and seq < ? and ({where})"
-        rows = self.db.execute(f"{query} order by seq desc limit ?", (after, before, limit)).fetchall()
+        rows = self.db.execute(f"{query} order by seq desc limit ?", (after, before, *params, limit)).fetchall()
         return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in reversed(rows)]
 
     def persist(self, before: State, after: State, sent: Sent, *, full: bool = False,

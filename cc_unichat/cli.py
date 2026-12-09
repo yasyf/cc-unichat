@@ -98,7 +98,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 def usage(*verbs: str) -> str:
     named = verbs or (
         *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
-        *"reply show ruling page spend problem".split(),
+        *"reply show log ruling page spend problem".split(),
         "context put",
     )
     lines = []
@@ -552,6 +552,19 @@ def problem(words: str) -> None:
     """Report what is wrong with your task or this harness, such as a missing file, a credential that fails or a tool
     that fails without an error, so it gets fixed when it happens again."""
     send("problem", "problem", words=words)
+
+
+@main.command(name="log")
+@click.argument("subject", required=False, default="")
+@click.option("--kind", default="", help="Only events of this kind, such as effect.failed or run.ended.")
+@click.option("--text", default="", help="Only events whose JSON data holds this text, such as an error's words.")
+@click.option("--after", type=int, default=0, help="Only events after this seq.")
+@click.option("--before", type=int, default=0, help="Only events before this seq.")
+@click.option("--limit", type=int, default=50, help="At most this many, the newest in the range.")
+def logged(subject: str, kind: str, text: str, after: int, before: int, limit: int) -> None:
+    """Print the event log's rows about SUBJECT, or every subject, one JSON line each, oldest first."""
+    for event in rpc("log", subject, of=kind, text=text, after=after, before=before, limit=limit)["events"]:
+        click.echo(json.dumps(event, default=sorted))
 
 
 @main.command(name="spend")

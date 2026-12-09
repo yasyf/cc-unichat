@@ -653,7 +653,15 @@ async def test_a_remote_peer_acts_only_as_its_own_open_run_and_an_unmapped_peer_
         assert status == 200 and shown["workspace"] == "pool-a"
 
         before = daemon.state.seq
-        assert await ccu_post(port, {"kind": "spend", "subject": ""}) == (403, {"refused": "spend"})
+        status, spent = await ccu_post(port, {"kind": "spend", "subject": ""})
+        assert status == 200 and "by" in spent
+        status, logged = await ccu_post(port, {"kind": "log", "subject": PR, "data": {"of": "change.reported"}})
+        assert status == 200 and [(e["kind"], e["data"]["run"]) for e in logged["events"]] == [
+            ("change.reported", run_a)
+        ]
+        status, logged = await ccu_post(port, {"kind": "log", "subject": "", "data": {"text": "keep it", "limit": 5}})
+        assert status == 200 and [e["seq"] for e in logged["events"]] == [ruled.seq]
+        assert daemon.state.seq == before
         assert await ccu_post(port, {"kind": "decision.answered", "subject": "dec-1", "data": {"answer": "Merge"}}) == (
             403,
             {"refused": "decision.answered"},

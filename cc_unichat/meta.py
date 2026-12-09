@@ -35,8 +35,8 @@ def earn(state: State, event: Event, defect: Defect) -> Result:
     total = count(state, defect)
     seen = total - defect.tasked
     words = (
-        f"The defect {', '.join(defect.signatures)} happened {seen} times. Find its cause in the log and make the"
-        " whole class impossible, removing the patches it made necessary."
+        f"The defect {', '.join(defect.signatures)} happened {seen} times. Find its cause in the log, which `ccu log`"
+        " reads from any host, and make the whole class impossible, removing the patches it made necessary."
     )
     lane = state.subjects.get(META) or Lane(id=META, wait=OWNER, channel=dashboard(META))
     rank = 1 if any(s.startswith(BLOCKING) for s in defect.signatures) else lane.rank

@@ -490,6 +490,38 @@ async def test_cli_spend_prints_a_short_summary_and_json_returns_the_full_rollup
 
 
 @pytest.mark.anyio
+async def test_cli_log_prints_the_rows_a_subject_kind_text_and_range_pick_oldest_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 0.0)
+    for n in range(1, 6):
+        daemon.submit("reacted", f"run-{n % 2}", {"error": f"TimeoutError({n})"})
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+
+            async def logged(*args: str) -> list[dict[str, Any]]:
+                out = await asyncio.to_thread(CliRunner().invoke, cli.main, ["log", *args])
+                assert out.exit_code == 0, out.output
+                return [json.loads(line) for line in out.output.splitlines()]
+
+            every = await logged("--kind", "reacted")
+            about = await logged("run-1", "--limit", "2")
+            said = await logged("--text", "TimeoutError(4)")
+            ranged = await logged("--after", str(every[1]["seq"]), "--before", str(every[4]["seq"]))
+            none = await logged("--kind", "owner.said")
+    finally:
+        daemon.log.db.close()
+
+    assert [e["data"]["error"] for e in every] == [f"TimeoutError({n})" for n in range(1, 6)]
+    assert [e["data"]["error"] for e in about] == ["TimeoutError(3)", "TimeoutError(5)"]
+    assert [e["subject"] for e in said] == ["run-0"]
+    assert [e["data"]["error"] for e in ranged] == ["TimeoutError(3)", "TimeoutError(4)"]
+    assert none == []
+
+
+@pytest.mark.anyio
 async def test_cli_task_and_say_validate_and_pass_eta(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.delenv("CCU_URL", raising=False)

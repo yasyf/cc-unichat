@@ -254,8 +254,13 @@ class Daemon:
             if fresh := run.inbox[run.read:]:
                 self.submit("inbox.read", subject, {"read": len(run.inbox)})
             return {"items": [{"kind": e.kind, "text": mail(e)} for e in self.log.events(list(fresh))]}
-        if local and kind == "spend":
+        if kind == "spend":
             return spend.summary(self.state, self.now())
+        if kind == "log":  # read-only, so a remote run reads the log its brief names as this Mac does
+            of, text, before = data.get("of", ""), data.get("text", ""), data.get("before") or self.state.seq + 1
+            where, terms = "(? in ('', kind)) and (? in ('', subject)) and instr(data, ?) > 0", (of, subject, text)
+            got = self.log.page(where, data.get("after", 0), before, data.get("limit", 50), terms)
+            return {"events": [asdict(e) for e in got]}
         if kind == "task" and ((request.get("data") or {}).get("needs") or {}).get("fyi"):
             subject = found.id if (found := reduce.owning(self.state, subject)) else subject
         if kind == "task" and data.get("role") == hosts.JOB:
