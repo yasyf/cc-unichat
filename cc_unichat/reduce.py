@@ -119,9 +119,7 @@ def post_key(post: Post) -> tuple[int, int, float, str]:
     return (0, int(part), post.at, post.id) if part.isdigit() else (1, 0, post.at, post.id)
 
 
-def answered_in_thread(state: State, ask: Ask | None) -> bool:
-    if ask is None:
-        return False
+def answered_in_thread(state: State, ask: Ask) -> bool:
     get, src = state.subjects.get, permalink(ask.source, True) if ask.source.startswith((WEB, "https://")) else None
     seen = {p.id for p in told(state, ask)}
     return any(
@@ -142,7 +140,7 @@ def place(state: State, about: str, to: str | None = None, apart: bool = False) 
     channel = state[lane].channel if lane and lane in state.subjects else model.dashboard(about)
     web, s = channel.startswith(WEB), ask.source if ask is not None else ""
     ok = s.startswith((WEB, "https://")) if web else s.startswith("https://") and f"/archives/{channel}/" in s
-    if to or apart or (ok and not answered_in_thread(state, ask)):
+    if to or apart or (ok and ask is not None and not answered_in_thread(state, ask)):
         return to or (None if apart else s)
     roots = sorted(
         (p for p in state.of(Post) if not p.to and p.ref and not p.gone
@@ -162,16 +160,11 @@ def addressed(
     state: State, event: Event, id: str, about: str, doc: Mapping[str, Any], to: str | None = None, apart: bool = False,
     **fields: Any
 ) -> Post:
-    lane = lane_of(state, about)
-    channel = state[lane].channel if lane else model.dashboard(about)
+    channel = state[lane].channel if (lane := lane_of(state, about)) else model.dashboard(about)
     return Post(
         id=id, wait=OWNER, about=about, channel=channel, doc=doc, at=event.at, to=place(state, about, to, apart),
         **fields,
     )
-
-
-def post(state: State, event: Event, about: str, doc: Mapping[str, Any]) -> Result:
-    return publish(state, event, addressed(state, event, f"post-{event.seq}", about, doc))
 
 
 def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None = None) -> Result:
@@ -221,8 +214,7 @@ def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
 
 
 def reopen(state: State, event: Event, ask: Ask) -> Result:
-    state = deliver(state.put(replace(ask, front=None, wait=OWNER)), ask.lane, event, ask.id)
-    return settle(state, ask.lane, event)
+    return settle(deliver(state.put(replace(ask, front=None, wait=OWNER)), ask.lane, event, ask.id), ask.lane, event)
 
 
 def deliver(state: State, lane: str, event: Event, ask: str | None = None, wake: bool = True) -> State:
@@ -285,8 +277,7 @@ def work_gap(state: State, ask: Ask, at: float) -> str | None:
         return None
     if not (said := [p for p in updates_for(state, ask) if p.lands is not None and p.covers is not None]):
         return "nothing you told the owner names what is running and roughly when it lands"
-    last = said[-1]
-    added = sorted({t.id for t in work} - last.covers)
+    added = sorted({t.id for t in work} - (last := said[-1]).covers)
     if added or at > last.lands:
         return f"running work changed or slipped since {last.id}" + (f" (new: {', '.join(added)})" if added else "")
     return None
@@ -510,9 +501,7 @@ def daemon_started(state: State, event: Event) -> Result:
 
 @on("run.alive")
 def alive(state: State, event: Event) -> Result:
-    if not (run := state[event.subject]).open:
-        return state, []
-    if task_stopped(state, run):
+    if not (run := state[event.subject]).open or task_stopped(state, run):
         return state, []
     data, lease = event.data, Wait(deadline=event.at + RUN_LEASE)
     run = replace(run, wait=lease, progress=data.get("progress", run.progress), pid=data.get("pid", run.pid))
@@ -613,8 +602,7 @@ def picks(state: State, event: Event) -> Result:
     decision = state[event.subject]
     if decision.open or decision.answer != event.data["answer"]:
         return state, []
-    picked = event.data["picked"]
-    picked = tuple(picked) if isinstance(picked, list) else (picked,) * bool(picked)
+    picked = tuple(p) if isinstance(p := event.data["picked"], list) else (p,) * bool(p)
     return state.put(replace(decision, picked=picked)), []
 
 
@@ -647,8 +635,7 @@ def stop_task(state: State, event: Event) -> Result:
     runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     lease = Wait(deadline=event.at + CHECK_LEASE)
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
-    parent_task = task.role == "parent"
-    out = "answered" if parent_task else "stopped"
+    out = "answered" if (parent_task := task.role == "parent") else "stopped"
     state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
     asks = [a for a in state.live(Ask) if a.lane == task.lane and a.front is None and a.misses < 2]
     if parent_task or (state[task.lane].run is None and any(not waiting(state, a) for a in asks)):
@@ -659,7 +646,6 @@ def stop_task(state: State, event: Event) -> Result:
 
 @on("judge:checkback")
 def checkback(state: State, event: Event) -> Result:
-    """Folds answers logged while a redundant check-back was stopped; checkback_note asks now and only advises."""
     if not event.data["redundant"]:
         return state, []
     return stop_task(state, replace(event, data={**event.data, "why": CHECKBACK_WHY}))
@@ -685,10 +671,9 @@ HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(s[e.subject], read=e.data["
 @on("lane.asked")
 def asked(state: State, event: Event) -> Result:
     id, data = f"ask-{event.seq}", event.data
-    parent = data.get("parent")
     words, brief = (state[data["from"]].words, data["text"]) if "from" in data else (data["text"], None)
-    ask = Ask(id=id, wait=OWNER, words=words, brief=brief, source=id, about=data.get("about"), parent=parent,
-              deliverable=data.get("deliverable", ""))
+    ask = Ask(id=id, wait=OWNER, words=words, brief=brief, source=id, about=data.get("about"),
+              parent=data.get("parent"), deliverable=data.get("deliverable", ""))
     return route(state.put(ask), event, ask, event.subject)
 
 
@@ -781,11 +766,7 @@ HANDLERS["host.released"] = lambda s, e: (s.drop(e.subject), [])
 HANDLERS |= dict.fromkeys(
     ("transport.heard", "reacted", "post.retracted", "person.said", "owner.reacted"), lambda s, e: (s, [])
 )
-
-
-@on("effect.failed")
-def failed(state: State, event: Event) -> Result:
-    return state.defect(f"effect.failed:{event.data['kind']}"), []
+HANDLERS["effect.failed"] = lambda s, e: (s.defect(f"effect.failed:{e.data['kind']}"), [])
 
 
 def lane_work(state: State) -> tuple[list[Lane], dict[str, set[str]], dict[str, set[str]], set[str], list[Any]]:
