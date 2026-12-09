@@ -48,9 +48,6 @@ def earn(state: State, event: Event, defect: Defect) -> Result:
 
 
 def tallied(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
-    # A cluster is one counted fault, its founder, plus the reports runs wrote about it. A counted signature is
-    # already its own exact class, so it is never judged into another: a cluster named by every signature it
-    # gathered drew each new fault in, and one blocking member made the whole cluster earn a task at its first hit.
     kept = {s for d in state.of(Defect) for i, s in enumerate(d.signatures) if not i or s.startswith(REPORTED)}
     strays = {s for d in state.of(Defect) for s in d.signatures} - kept
     for d in [d for d in state.of(Defect) if strays.intersection(d.signatures)]:

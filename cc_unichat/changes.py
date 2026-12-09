@@ -232,10 +232,7 @@ def setting(name: str, key: str, default: bool) -> bool:
 
 
 def identities() -> tuple[str, dict[str, str]]:
-    """The script writing a git include for each `[repos]` email on a remote host, and the env that reads them.
-
-    The host's keys set user.email in git's command-line scope, above a clone's own config, so the includes
-    ride that scope after them, each read only in a clone whose GitHub remote matches its glob."""
+    # The host's keys set user.email in git's command-line scope, so the includes ride that scope after them.
     repos = [(glob, c["email"]) for glob, c in PROFILES.get("repos", {}).items() if c.get("email")]
     found = [(glob, email, f"~/.config/ccu/identity-{i}.gitconfig") for i, (glob, email) in enumerate(repos)]
     remotes = ("https://github.com/{}", "git@github.com:{}", "ssh://git@github.com/{}")
@@ -248,17 +245,6 @@ def identities() -> tuple[str, dict[str, str]]:
 def unrun(home: str, check: Mapping[str, Any]) -> tuple[str, int] | None:
     m = re.match(rf"https://github\.com/{re.escape(home)}/actions/runs/(\d+)/job/(\d+)", check.get("detailsUrl") or "")
     return (m[1], int(m[2])) if m and (check.get("conclusion") or "").lower() == "failure" else None
-
-
-async def stepless(home: str, raw: list[Mapping[str, Any]]) -> set[int]:
-    zero: set[int] = set()
-    for run in sorted({job[0] for c in raw if (job := unrun(home, c))}):
-        try:
-            jobs = json.loads(await gh("api", f"repos/{home}/actions/runs/{run}/jobs?per_page=100", "--jq", ".jobs"))
-        except (RuntimeError, ValueError):
-            continue
-        zero |= {j["id"] for j in jobs if isinstance(j.get("steps"), list) and not j["steps"]}
-    return zero
 
 
 def worst(state: str) -> int:
@@ -728,7 +714,13 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
     out |= {"state": pr["state"].lower(), "base": pr["baseRefName"], "branch": pr["headRefName"]}
     out |= {"files": files.splitlines(), "comments": [c["body"] for c in pr["comments"]]}
     raw, admin = pr["statusCheckRollup"], setting(change.repo, "admin_merge", False)
-    zero, checks = await stepless(home, raw) if admin else set(), {}
+    zero, checks = set(), {}
+    for run in sorted({job[0] for c in raw if (job := unrun(home, c))}) if admin else ():
+        try:
+            jobs = json.loads(await gh("api", f"repos/{home}/actions/runs/{run}/jobs?per_page=100", "--jq", ".jobs"))
+        except (RuntimeError, ValueError):
+            continue
+        zero |= {j["id"] for j in jobs if isinstance(j.get("steps"), list) and not j["steps"]}
     for check in raw:
         name = check.get("name") or check["context"]
         at = (check.get("conclusion") or check.get("status") or check["state"]).lower()

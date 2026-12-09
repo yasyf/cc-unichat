@@ -20,7 +20,7 @@ SCOPED = re.compile(r"[a-z0-9][a-z0-9_./-]*:\s*(?=\S)")
 HEADING = re.compile(r"#{1,2}[ \t]+(.+?)[ \t#]*")
 FENCE_LINE = re.compile(r"[ \t]*```")
 COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
-CODE = re.compile(r"^[ \t]*```.*?^[ \t]*```|`[^`\n]*`|https?://\S+", re.DOTALL | re.MULTILINE)
+CODE = re.compile(r"(^[ \t]*```.*?^[ \t]*```|`[^`\n]*`|https?://\S+)", re.DOTALL | re.MULTILINE)
 TRAILER = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+:[ \t]+\S.*")
 HTML_TAG = re.compile(
     r"</?(?:a|b|br|code|del|details|div|em|h[1-6]|hr|i|img|ins|kbd|li|ol|p|picture|pre|source|span|strong|sub"
@@ -135,11 +135,7 @@ def without_records(text: str) -> str:
 
 
 def without_html(text: str) -> str:
-    kept, at = [], 0
-    for code in CODE.finditer(text):
-        kept += [HTML_TAG.sub("", text[at : code.start()]), code[0]]
-        at = code.end()
-    return "".join(kept) + HTML_TAG.sub("", text[at:])
+    return "".join(part if i % 2 else HTML_TAG.sub("", part) for i, part in enumerate(CODE.split(text)))
 
 
 def words(found: Mapping[str, str], *headings: str) -> str:
@@ -150,7 +146,5 @@ def words(found: Mapping[str, str], *headings: str) -> str:
 def comment_refresher(comments: Sequence[str]) -> str:
     for body in reversed(comments):
         if heading := REFRESHER_HEADING.search(body):
-            rest = body[heading.end() :]
-            end = NEXT_HEADING.search(rest)
-            return without_records(without_html(rest[: end.start() if end else None])).strip()
+            return without_records(without_html(NEXT_HEADING.split(body[heading.end() :], maxsplit=1)[0])).strip()
     return ""
