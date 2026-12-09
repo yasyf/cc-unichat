@@ -218,7 +218,7 @@ function renderDocs(host = document) {
 function subjectRow(item) {
   const status = item.status ?? (item.open ? 'working' : 'done');
   const dot = statusDot(status);
-  const note = status === 'failed' || status === 'held' ? item.reason : status === 'working' ? item.progress : item.answer ? `Answered: ${item.answer}` : '';
+  const note = status === 'failed' || status === 'held' || status === 'stopped' ? item.reason : status === 'working' ? item.progress : item.answer ? `Answered: ${item.answer}` : '';
   const attempts = (item.attempts ?? []).map((a) => `<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · ${esc(a.role)}: ${esc(a.reason)}</p>`).join('');
   const brief = item.brief && item.brief !== item.title ? `<details class="brief-disclosure" data-key="brief-${esc(item.id)}"><summary>Full brief</summary>${markdown(item.brief, `brief-${item.id}`)}</details>` : '';
   return `<div class="work-row" data-key="row-${esc(item.id)}"><a class="work-row-head" href="${esc(itemHref(item.id))}"><span class="work-row-title"><span class="status-dot ${dot}"></span><span>${inline(item.title)}</span></span><span class="work-status ${dot}">${esc(status)}</span></a>${note ? `<p class="work-note ${dot}">${esc(note)}</p>` : ''}${attempts}${brief}</div>`;
@@ -922,7 +922,7 @@ function itemHTML() {
     const st = data.status ?? (data.open ? 'working' : 'done');
     const attempts = (data.attempts ?? []).map((a) => `<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · ${esc(a.role)}: ${esc(a.reason)}</p>`).join('');
     const brief = data.brief ? `<details class="brief-disclosure" data-key="task-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(data.brief, `task-brief-${route.id}`)}</details>` : '';
-    return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${attempts}${brief}${data.runs.map((id) => view.runs.find((r) => r.id === id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask')}${thread(route.id)}</article>`;
+    return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map((id) => view.runs.find((r) => r.id === id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask')}${thread(route.id)}</article>`;
   }
   return `<article class="item-page" data-key="item-${esc(route.id)}"><cc-page id="cc-page-run" data-key="cc-run-${esc(route.id)}" data-preserve></cc-page>${relatedItems(data.ask ? [data.ask] : data.about ? [data.about] : [], 'Working on')}${thread(route.id)}</article>`;
 }
@@ -1224,6 +1224,8 @@ document.addEventListener('click', (event) => {
   if (answer) { act(`answer:${answer.dataset.answer}`, answer.dataset.value, { receiptId: answer.dataset.answer, label: answer.dataset.value, answer: true, head: answer.dataset.head }); return; }
   const undo = event.target.closest('[data-undo]');
   if (undo) { act(`undo:${undo.dataset.undo}`, '', { receiptId: undo.dataset.undo, label: 'Undo' }).then((ok) => { if (ok) undone(undo.dataset.undo); }); return; }
+  const stop = event.target.closest('[data-stop]');
+  if (stop) { const why = prompt('Stop this task? Why?', 'You stopped this on the dashboard.'); if (why) act(`stop:${stop.dataset.stop}`, why, { label: 'Stopped' }); return; }
   const next = event.target.closest('[data-step]');
   if (next) { step(Number(next.dataset.step)); return; }
   const visual = event.target.closest('.visual-host');

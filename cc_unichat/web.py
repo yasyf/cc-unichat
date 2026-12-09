@@ -153,7 +153,7 @@ def project(state: State, at: float) -> dict[str, Any]:
         t_ids, c_ids = [t.id for t in tasks_by[a.id]], [c.id for c in chgs_by[a.id]]
         out["asks"][a.id] = row | {"tasks": t_ids, "changes": c_ids, "decisions": [d.id for d in decs_by[a.id]]}
     out["tasks"] = {
-        t.id: {f: getattr(t, f) for f in ("id", "brief", "ask", "lane", "rank", "open", "outcome")}
+        t.id: {f: getattr(t, f) for f in ("id", "brief", "ask", "lane", "rank", "open", "outcome", "role")}
         | {"title": t.title or pages.short(t.brief, title=True), "runs": [r.id for r in runs_by[t.id]]}
         | dict(zip(("status", "reason", "progress", "attempts"),
                    pages.task_info(state, t, runs_by[t.id], absorbed.get(t.id, ()))))
@@ -378,6 +378,8 @@ class Web:
             case "review", Change(id=id, head=head):
                 text = "Opened this change on the dashboard to review it"
                 return "owner.said", f"{WEB}review/{id}@{head}", {"text": text, "about": id}
+            case "stop", Task(id=id):
+                return "task.stopped", id, {"why": value, "source": "web"}
             case "ask", _:
                 id, _, about = rest.partition(":")
                 return "owner.said", f"{WEB}{id}", {"text": value} | ({"about": about} if about else {})

@@ -169,8 +169,9 @@ def task_info(state: State, task: Task, runs: Sequence[Run], prior: Sequence[dic
                       "reason": failure(r.outcome, r.result)} for r in runs if not r.open and r.outcome not in OK]
     progress = next((r.progress for r in reversed(runs) if r.progress), None) if task.open else None
     if not task.open:
-        why = None if task.outcome in OK else failure(task.outcome, runs[-1].result if runs else None)
-        return ("done" if task.outcome in OK else "failed"), why, None, attempts
+        said = "done" if task.outcome in OK else "stopped" if task.outcome == "stopped" else "failed"
+        reason = task.why if said == "stopped" else runs[-1].result if runs else None
+        return said, None if said == "done" else failure(task.outcome, reason), None, attempts
     if due := due_at(state, task):
         return due, None, None, attempts
     held = run_status(state, live[-1])[1] if live and all(r.held is not None for r in live) else None

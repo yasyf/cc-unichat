@@ -374,6 +374,61 @@ async def test_a_tap_the_daemon_refuses_is_an_error_on_the_dashboard(tmp_path: P
         task.cancel()
 
 
+@pytest.mark.anyio
+async def test_stop_on_the_dashboard_stops_the_task_and_its_run_with_his_reason(tmp_path: Path) -> None:
+    stopped: list[str] = []
+
+    async def react(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data["ref"], {}
+
+    async def route(id: str, effect: Effect, state: State) -> Outcome:
+        return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a"}
+
+    async def started(id: str, effect: Effect, state: State) -> Outcome:
+        return "run.started", effect.data["run"], {"host": "sim"}
+
+    async def stop_run(id: str, effect: Effect, state: State) -> Outcome:
+        stopped.append(effect.data["run"])
+        return "run.ended", effect.data["run"], {"outcome": "stopped"}
+
+    async def titled(id: str, effect: Effect, state: State) -> Outcome:
+        return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
+
+    log = Log(tmp_path / "log.db")
+    executors = {"react": react, "judge": route, "run.start": started, "run.stop": stop_run, "title": titled}
+    daemon = Daemon(log, executors)
+
+    async def drain() -> None:
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix the flake", "channel": "C1"})
+    await drain()
+    daemon.submit("task", "ask-1", {"brief": "fix it"})
+    await drain()
+    task = next(t.id for t in daemon.state.of(Task))
+    run = next(r.id for r in daemon.state.live(Run) if r.about == task)
+    channel = web.Web(daemon)
+    assert web.project(daemon.state, daemon.now())["tasks"][task]["role"] == "builder"
+
+    status, reply = await channel.act({"action": f"stop:{task}", "value": "not needed anymore"}, allowed=True)
+    assert status == 200
+    seq = json.loads(reply.partition(b"\r\n\r\n")[2])["seq"]
+    [event] = log.events([seq])
+    assert (event.kind, event.subject, event.data) == (
+        "task.stopped",
+        task,
+        {"why": "not needed anymore", "source": "web"},
+    )
+    assert not daemon.state[task].open and daemon.state[task].outcome == "stopped"
+    assert daemon.state[task].why == "not needed anymore"
+    await drain()
+    assert stopped == [run]
+    assert not daemon.state[run].open and daemon.state[run].outcome == "stopped"
+    row = web.project(daemon.state, daemon.now())["tasks"][task]
+    assert (row["status"], row["reason"]) == ("stopped", "stopped: not needed anymore")
+
+
 async def posted(port: int, origin: str, token: str | None, payload: dict[str, object] | None = None) -> bytes:
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     body = json.dumps(payload or {"action": "ask:q1", "value": "hi"}).encode()
@@ -1232,7 +1287,7 @@ async def test_run_steps_route_requires_dashboard_token_and_paginates_stream(tmp
 async def test_act_refuses_every_write_action_from_a_custom_frame(tmp_path: Path) -> None:
     daemon = Daemon(Log(tmp_path / "log.db"), {})
     channel = web.Web(daemon)
-    for action in ("answer:dec-1", "key:dec-1", "undo:dec-1", "ask:q1", "review:o/r#1"):
+    for action in ("answer:dec-1", "key:dec-1", "undo:dec-1", "ask:q1", "review:o/r#1", "stop:task-1"):
         status, reply = await channel.act({"action": action, "value": "Merge", "fromCustom": True}, allowed=True)
         assert status == 403
         assert json.loads(reply.partition(b"\r\n\r\n")[2])["error"] == web.CUSTOM
@@ -1240,7 +1295,7 @@ async def test_act_refuses_every_write_action_from_a_custom_frame(tmp_path: Path
     port = server.sockets[0].getsockname()[1]
     here = f"http://127.0.0.1:{port}"
     try:
-        for action in ("answer:dec-1", "key:dec-1", "undo:dec-1", "ask:q1", "review:o/r#1"):
+        for action in ("answer:dec-1", "key:dec-1", "undo:dec-1", "ask:q1", "review:o/r#1", "stop:task-1"):
             payload = {"action": action, "value": "Merge", "fromCustom": True}
             assert await posted(port, here, channel.token, payload) == b"HTTP/1.1 403 Forbidden"
         assert daemon.state.seq == 0
