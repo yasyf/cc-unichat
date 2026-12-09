@@ -356,7 +356,7 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
         lane = replace(lane, channel=data["channel"])
     ask = replace(ask, project=data.get("project"), priorities=tuple(data.get("priorities", ())))
     if lane.run and ask.source != ask.id and ask.source not in state.subjects:
-        run, effect = start(event, "side", ask.id, lane_id, events=[seq(ask.id)])
+        run, effect = start(event, "side", ask.id, lane_id, events=[seq(ask.id)], fork=lane.run)
         live = state[lane.run]
         told = replace(live, inbox=(*live.inbox, seq(ask.id)))
         return state.put(lane, run, told, replace(ask, lane=lane_id, front=run.id, wait=until(run.id))), [effect]

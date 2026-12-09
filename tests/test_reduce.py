@@ -82,7 +82,7 @@ def test_his_message_to_a_busy_lane_is_answered_by_a_side_run_that_hands_it_to_t
     live_ended = story("run.ended", "run-2", outcome="ok")
     handed = story("run.ended", "run-6", outcome="ok", result="told him X; he wants Y")
 
-    start = {"run": "run-6", "role": "side", "about": "ask-5", "lane": "lane-a", "events": [5]}
+    start = {"run": "run-6", "role": "side", "about": "ask-5", "lane": "lane-a", "events": [5], "fork": "run-2"}
     assert Effect("run.start", start) in side
     assert all(e.kind != "run.start" for e in live_ended)
     assert [(e.data["role"], e.data["events"]) for e in handed if e.kind == "run.start"] == [("owner", [8])]

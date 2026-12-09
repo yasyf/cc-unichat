@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .hosts import PROFILES
+from .hosts import PROFILES, parse_json
 
 PACKAGE, PRICES = Path(__file__).parent, PROFILES["prices"]
 OAIAPI = (
@@ -68,6 +68,23 @@ def prepare_home(home: Path) -> Path:
     return home
 
 
+def gate(verbs: Sequence[str], python: str = sys.executable) -> str:
+    cmd = json.dumps(shlex.join([python, "-m", "cc_unichat.codex", "gate", *verbs]), ensure_ascii=False)
+    return f'hooks.PreToolUse=[{{matcher="Bash",hooks=[{{type="command",command={cmd},timeout=10}}]}}]'
+
+
+def total_usage(home: Path, session: str) -> dict[str, int]:
+    if (rollout := next(home.glob(f"sessions/*/*/*/rollout-*-{session}.jsonl"), None)) is None:
+        return {}
+    for line in reversed(rollout.read_bytes().splitlines()):
+        row = parse_json(line)
+        p = row.get("payload") if row.get("type") == "event_msg" else None
+        info = p.get("info") if isinstance(p, Mapping) and p.get("type") == "token_count" else None
+        if isinstance(info, Mapping) and (usage := info.get("total_token_usage")):
+            return {str(k): int(v) for k, v in usage.items()}
+    return {}
+
+
 def dollars(
     model: str,
     uncached: int,
@@ -84,6 +101,7 @@ def dollars(
 class Translator:
     def __init__(self, model: str = "", prices: Mapping[str, Mapping[str, float]] = PRICES) -> None:
         self.model, self.prices, self.session, self.text = model, prices, None, ""
+        self.base: Mapping[str, Any] = {}
 
     def _error(self, msg: str) -> dict[str, Any]:
         return {"type": "result", "subtype": "error", "is_error": True, "session_id": self.session, "result": msg}
@@ -92,6 +110,7 @@ class Translator:
         match event.get("type"):
             case "ccu.start":
                 self.model = str(event["model"]) if event.get("model") else self.model
+                self.base = event.get("base") or {}
                 return event
             case "thread.started":
                 self.session = event.get("thread_id")
@@ -118,9 +137,9 @@ class Translator:
                     case _:
                         return {}
             case "turn.completed":
-                u = event.get("usage") or {}
-                raw_in, cr = int(u.get("input_tokens") or 0), int(u.get("cached_input_tokens") or 0)
-                cw, out = int(u.get("cache_write_input_tokens") or 0), int(u.get("output_tokens") or 0)
+                u, b = event.get("usage") or {}, self.base
+                keys = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
+                raw_in, cr, cw, out = (int(u.get(k) or 0) - int(b.get(k) or 0) for k in keys)
                 uncached, mu = max(0, raw_in - cr - cw), {}
                 if self.model:
                     usd = dollars(self.model, uncached, cr, cw, out, self.prices)
@@ -149,5 +168,38 @@ def inbox_hook() -> None:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": msg}}))
 
 
+def plain(cmd: str) -> bool:
+    quote, i, n = "", 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote == "'":
+            quote = "" if ch == "'" else quote
+        elif ch == "\\":
+            if i + 1 >= n:
+                return False
+            i += 1
+        elif ch == quote:
+            quote = ""
+        elif not quote and ch in ("'", '"'):
+            quote = ch
+        elif ch == "`" or cmd[i : i + 2] == "$(" or (not quote and (ch in ";|&<>()\n" or cmd[i : i + 2] == "$'")):
+            return False
+        i += 1
+    return not quote
+
+
+def gate_hook(verbs: Sequence[str]) -> None:
+    ti = parse_json(sys.stdin.read()).get("tool_input")
+    cmd = ti.get("command") if isinstance(ti, Mapping) else None
+    if isinstance(cmd, str) and plain(cmd):
+        words = shlex.split(cmd)
+        if len(words) >= 2 and words[0] == "ccu" and words[1] in verbs:
+            return
+    named = [f"ccu {v}" for v in verbs]
+    allowed = f"{', '.join(named[:-1])} and {named[-1]}" if len(named) > 1 else "".join(named)
+    print(f"a side chat runs only {allowed}, one command per call", file=sys.stderr)
+    raise SystemExit(2)
+
+
 if __name__ == "__main__":
-    inbox_hook()
+    gate_hook(sys.argv[2:]) if sys.argv[1:2] == ["gate"] else inbox_hook()

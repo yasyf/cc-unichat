@@ -85,12 +85,11 @@ codex_config = [
 ]
 
 [role.side]
-model = "opus"
+model = "gpt-6.2-astra"
 effort = "medium"
 host = "local"
 resume = false
 verbs = ["say", "show", "search", "tell"]
-args = ["--permission-mode", "dontAsk"]
 
 [role.builder]
 model = "opus"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import math
 import os
@@ -19,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import codex, context, effects, intake, run, spend
+from cc_unichat import cli, codex, context, effects, intake, run, spend
 from cc_unichat.changes import REPOS, Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -1260,12 +1261,12 @@ def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
     profile = PROFILES["role"][role]
     assert profile["effort"] in ("high", "medium")
     assert "--advisor" not in argv
-    if role == "owner":
+    if codex.is_codex(profile["model"]):
         assert profile["model"] == "gpt-6.2-astra" and profile["effort"] == "medium"
         assert "advisor" not in profile
         assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == "gpt-6.2-astra"
         overrides = codex_overrides(argv)
-        for want in (
+        want = [
             "model_reasoning_effort=medium",
             codex.OAIAPI,
             "model_provider=oaiapi",
@@ -1273,19 +1274,23 @@ def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
             "features.skip_host_skill_discovery=true",
             codex.SHELL_ENV,
             "features.hooks=true",
-            'web_search="disabled"',
-            "features.view_image=false",
-            "skills.bundled.enabled=false",
-            "skills.include_instructions=false",
-            'personality="none"',
-            "include_apps_instructions=false",
-            "include_collaboration_mode_instructions=false",
-            'model_reasoning_summary="none"',
-        ):
-            assert want in overrides
-        inst_raw = next(item.split("=", 1)[1] for item in overrides if item.startswith("model_instructions_file="))
-        assert Path(json.loads(inst_raw)) == Path(codex.__file__).parent / "roles" / "codex.md"
-        plugin = [str(run.PLUGIN)]
+        ]
+        if role == "owner":
+            want += [
+                'web_search="disabled"',
+                "features.view_image=false",
+                "skills.bundled.enabled=false",
+                "skills.include_instructions=false",
+                'personality="none"',
+                "include_apps_instructions=false",
+                "include_collaboration_mode_instructions=false",
+                'model_reasoning_summary="none"',
+            ]
+            inst_raw = next(item.split("=", 1)[1] for item in overrides if item.startswith("model_instructions_file="))
+            assert Path(json.loads(inst_raw)) == Path(codex.__file__).parent / "roles" / "codex.md"
+        for item in want:
+            assert item in overrides
+        plugin = [str(run.PLUGIN)] if profile.get("plugin") else []
     else:
         assert profile["model"] in ("opus", "sonnet")
         assert "--advisor" not in argv
@@ -1308,7 +1313,7 @@ def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
     assert env["HOOKS_CCN_REPOS"] == ""
     assert env["HOOKS_CCN_LEDGER_NOTE"] == "off"
     assert env["CLAUDE_CODE_PROMPT_CACHE_TTL"] == "5m"
-    if role == "owner":
+    if codex.is_codex(profile["model"]):
         assert env["CODEX_HOME"] == str(run.HOME / "codex")
         assert (run.HOME / "codex" / "hooks.json").is_file()
     else:
@@ -1417,7 +1422,7 @@ def test_roles_get_the_models_the_owner_set() -> None:
     picked = {role: (p["model"], p["effort"], p["host"]) for role, p in PROFILES["role"].items()}
     assert picked == {
         "owner": ("gpt-6.2-astra", "medium", "local"),
-        "side": ("opus", "medium", "local"),
+        "side": ("gpt-6.2-astra", "medium", "local"),
         "builder": ("opus", "high", "remote"),
         "rote": ("sonnet", "medium", "remote"),
         "operator": ("opus", "high", "local"),
@@ -1448,10 +1453,13 @@ def test_every_role_reads_his_voice_rules_before_its_own_prompt(role: str) -> No
     assert rules_of(command(role, None, True)).startswith(prefix())
 
 
-def test_the_side_chat_is_told_the_block_format_of_its_say_since_its_first_call_posts() -> None:
-    argv = command("side", None, True)
-    prompt = argv[argv.index("--append-system-prompt") + 1]
-    assert 'Each block is {"kind": ..., ...}: text {"text"}' in prompt and "{target|words}" in prompt
+def test_the_side_chat_is_told_the_block_format_of_its_say_since_its_first_call_posts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    state = State().put(Run(id="run-6", wait=None, role="side", about="ask-5"))
+    body = json.loads(run.prompt(state, {"run": "run-6", "role": "side", "about": "ask-5", "events": []}))["role"]
+    assert 'Each block is {"kind": ..., ...}: text {"text"}' in body and "{target|words}" in body
 
 
 def test_a_loaded_repos_rules_follow_every_roles_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1461,7 +1469,7 @@ def test_a_loaded_repos_rules_follow_every_roles_prompt(monkeypatch: pytest.Monk
         argv = command(role, None, role != "builder")
         prompt = rules_of(argv)
         assert prompt.count("Land through") == 1
-        if argv[0] == "codex":
+        if argv[0] == "codex" and PROFILES["role"][role].get("plugin"):
             assert "</usage>\n\nLand through the queue.\n\n" in prompt
         else:
             assert prompt.endswith("\n\nLand through the queue.")
@@ -1590,28 +1598,42 @@ async def test_owner_wake_respects_per_role_resume_setting(tmp_path: Path, monke
     assert "resume" not in seen[1] and seen[1][-1] == "-"
 
 
-async def test_a_side_run_starts_fresh_with_his_thread_and_the_coordinators_work_in_its_first_message(
+async def test_a_side_run_forks_the_live_coordinators_codex_session_ephemerally(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
     seen: list[tuple[list[str], bytes]] = []
     monkeypatch.setattr(run, "detach", lambda argv, stream, body, *a, **kw: (seen.append((argv, body)), 7)[1])
+    live = tmp_path / "live.jsonl"
+    live.write_text(json.dumps({"type": "thread.started", "thread_id": "t-live"}) + "\n")
+    base = {
+        "input_tokens": 352796,
+        "cached_input_tokens": 340000,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 1200,
+    }
+    rollout = tmp_path / "codex" / "sessions" / "2026" / "12" / "09" / "rollout-x-t-live.jsonl"
+    rollout.parent.mkdir(parents=True)
+    row = {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": base}}}
+    rollout.write_text(json.dumps(row) + "\n")
     story = routed()
-    story("run.started", "run-2", stream=str(tmp_path / "live.jsonl"), pid=7)
-    story("run.alive", "run-2", progress="Merging the gate")
+    story("run.started", "run-2", stream=str(live), pid=7)
     story("owner.said", "C1/2.0", text="and this", channel="C1")
     routing = story("judge.answered", "ask-5", question="route", lane="lane-a", channel="C1")
     side = next(e for e in routing if e.kind == "run.start")
 
-    assert (await run.start("5.0", side, story.state))[0] == "run.started"
+    kind, _, started = await run.start("5.0", side, story.state)
+    assert kind == "run.started"
 
     argv, body = seen[0]
-    assert "--resume" not in argv and "--advisor" not in argv
-    assert argv[argv.index("--allowedTools") - 1] == "dontAsk"
-    verbs = ["say", "show", "search", "tell"]
-    assert argv[argv.index("--allowedTools") + 1] == ",".join(f"Bash(ccu {verb} *)" for verb in verbs)
-    aside = json.loads(body)["aside"]
-    assert aside["coordinator"] == {"run": "run-2", "doing": "Merging the gate", "tasks": []}
+    assert argv[-4:] == ["--ephemeral", "fork", "t-live", "-"]
+    gate = next(item for item in codex_overrides(argv) if item.startswith("hooks.PreToolUse="))
+    assert "cc_unichat.codex gate say show search tell" in gate
+    assert rules_of(argv) == rules_of(command("owner", None, True))
+    parsed = json.loads(body)
+    assert "aside" not in parsed
+    assert parsed["role"] == f"{run.told('side')}\n\n<usage>\n{cli.usage('say', 'show', 'search', 'tell')}\n</usage>"
+    assert run.header(Path(started["stream"]))[0]["base"] == base
 
 
 def test_a_late_start_of_a_remote_run_whose_lease_already_lapsed_releases_its_host() -> None:
@@ -3737,6 +3759,63 @@ def test_codex_inbox_hook_emits_additional_context(
     monkeypatch.delenv("CCU_RUN")
     codex.inbox_hook()
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("cmd", "allowed"),
+    [
+        pytest.param("""ccu say ask-1 '{"title": "a; b | c $(x)"}'""", True, id="say-with-quoted-metachars"),
+        pytest.param("ccu tell 'note'", True, id="tell-with-note"),
+        pytest.param("cci post --to operator@ccu x", False, id="non-ccu-command"),
+        pytest.param("ccu task ask-1 x", False, id="disallowed-ccu-verb"),
+        pytest.param("ccu say ask-1 x; gh pr merge 1", False, id="semicolon-chain"),
+        pytest.param("ccu show x | head", False, id="pipe"),
+        pytest.param('ccu say ask-1 "$(gh pr merge 1)"', False, id="command-substitution"),
+        pytest.param('ccu say ask-1 "`gh pr merge 1`"', False, id="backtick-substitution"),
+        pytest.param("ccu say ask-1 'unbalanced", False, id="unbalanced-quote"),
+    ],
+)
+def test_codex_gate_hook_allows_only_plain_configured_ccu_verbs(
+    cmd: str, allowed: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    verbs = ("say", "show", "search", "tell")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"tool_input": {"command": cmd}})))
+    if allowed:
+        codex.gate_hook(verbs)
+        assert capsys.readouterr().err == ""
+    else:
+        with pytest.raises(SystemExit) as exited:
+            codex.gate_hook(verbs)
+        assert exited.value.code == 2
+        want = "a side chat runs only ccu say, ccu show, ccu search and ccu tell, one command per call"
+        assert want in capsys.readouterr().err
+
+
+def test_codex_translator_subtracts_fork_base_before_pricing() -> None:
+    base = {
+        "input_tokens": 352796,
+        "cached_input_tokens": 340000,
+        "cache_write_input_tokens": 10000,
+        "output_tokens": 2000,
+    }
+    totals = {
+        "input_tokens": 436466,
+        "cached_input_tokens": 422000,
+        "cache_write_input_tokens": 10000,
+        "output_tokens": 2500,
+    }
+    tr = codex.Translator()
+    tr.translate({"type": "ccu.start", "host": "local", "model": "gpt-6.2-astra", "base": base})
+    tr.translate({"type": "thread.started", "thread_id": "t-fork"})
+    res = tr.translate({"type": "turn.completed", "usage": totals})
+    usage = res["modelUsage"]["gpt-6.2-astra"]
+    assert usage == {
+        "inputTokens": 1670,
+        "outputTokens": 500,
+        "cacheReadInputTokens": 82000,
+        "cacheCreationInputTokens": 0,
+        "costUSD": pytest.approx(codex.dollars("gpt-6.2-astra", 1670, 82000, 0, 500)),
+    }
 
 
 def test_returned_says_why_a_run_failed_and_what_a_check_back_was_for(tmp_path: Path) -> None:

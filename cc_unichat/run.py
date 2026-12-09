@@ -246,11 +246,26 @@ def projection_diff(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict
     return delta
 
 
+def live_session(live: Run) -> str:
+    if not live.stream:
+        raise RuntimeError(f"{live.id} has no stream")
+    with Path(live.stream).open("rb") as lines:
+        for line in lines:
+            if isinstance(tid := parse_json(line).get("thread_id"), str) and tid:
+                return tid
+    raise RuntimeError(f"{live.id} has no thread_id in {live.stream}")
+
+
 def command(
-    role: str, resume: str | None, local: bool, model: str | None = None, project_rules: str = "", root: bool = True
+    role: str, resume: str | None, local: bool, model: str | None = None, project_rules: str = "",
+    root: bool = True, fork: str | None = None,
 ) -> list[str]:
-    session, profile = PROFILES["session"], PROFILES["role"][role]
     from .cli import usage
+
+    if fork is not None:
+        base = command("owner", None, local, model, project_rules, root=root)[:-1]
+        return [*base, "-c", codex.gate(PROFILES["role"][role]["verbs"]), "--ephemeral", "fork", fork, "-"]
+    session, profile = PROFILES["session"], PROFILES["role"][role]
 
     lead = system(role) if role in ROLES else f"{prefix()}\n\n{told(role)}"
     lead = f"{lead}\n\n{config.text('roles/running.md')}" if role == "owner" else lead
@@ -274,7 +289,6 @@ def command(
         argv += ["--advisor", advisor]
     argv += ["--plugin-dir", str(PLUGIN)] if profile.get("plugin") else []
     argv += ["--settings", json.dumps(session["settings"] | extra), *profile.get("args", ())]
-    argv += ["--allowedTools", ",".join(f"Bash(ccu {verb} *)" for verb in verbs)] if "verbs" in profile else []
     argv += ["--append-system-prompt", rules, "--mcp-config", json.dumps({"mcpServers": profile.get("mcp", {})})]
     return [*argv, "--resume", resume] if resume else argv
 
@@ -334,37 +348,27 @@ def prompt(
     changed: Mapping[str, Any] | None = None,
     notes: Mapping[str, str] | None = None,
 ) -> bytes:
+    from .cli import usage
+
     log, run = Log(HOME / "log.db"), state[data["run"]]
-    told = [s for s in run.inbox[run.read :] if s not in data.get("events", [])]
-    evs = log.events([*data.get("events", []), *told])
+    inbox = [s for s in run.inbox[run.read :] if s not in data.get("events", [])]
+    evs = log.events([*data.get("events", []), *inbox])
     log.db.close()
     clean = [{k: v for k, v in e.data.items() if k not in DROP} if e.kind == "run.ended" else e.data for e in evs]
     events = [asdict(e) | {"data": d} | returned(state, e) for e, d in zip(evs, clean)]
     about, ended = data["about"], [r for r in state.of(Run) if r.about == data["about"] and r.finished]
     ctx = max(ended, key=lambda r: r.finished).context if ended else 0
     resumed_body = ({"changed": changed} if changed else {}) | {"session": {"context": ctx}}
-    cold = {"aside": aside(state, about)} if data["role"] == "side" else {"projection": projection(state, about)}
+    cold: dict[str, Any] = (
+        {"role": f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>"}
+        if data["role"] == "side"
+        else {"projection": projection(state, about)}
+    )
     cold |= {"notes": notes} if notes else {}
     goals = deliverable_items(state, about) if isinstance(state.subjects.get(about), Lane) else []
     now = {"now": spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z"), "events": events}
     head = ({"deliverables": goals} if goals else {}) | now
     return json.dumps(head | (resumed_body if resumed else cold), default=sorted).encode()
-
-
-def aside(state: State, about: str) -> dict[str, Any]:
-    ask, link = state[about], reduce.permalink
-    lane, thread = state[ask.lane], link(ask.source, thread=True)
-    ours = [(link(p.ref), {"we said": p.doc}) for p in state.of(Post) if p.ref and link(p.ref, thread=True) == thread]
-    asked = [(link(a.source), {"owner said": a.words}) for a in state.of(Ask) if link(a.source, thread=True) == thread]
-    scopes = {lane.id, *(a.id for a in state.live(Ask) if a.lane == lane.id)}
-    tasks = [{"id": t.id, "title": t.title or t.brief[:160]} for t in state.live(Task) if t.ask in scopes]
-    live = state.subjects.get(lane.run or "")
-    return {
-        "thread": [said for _, said in sorted(ours + asked, key=lambda pair: pair[0] or "")],
-        "brief": lane.brief,
-        "deliverables": deliverable_items(state, lane.id),
-        "coordinator": {"run": live.id, "doing": live.progress, "tasks": tasks} if isinstance(live, Run) else None,
-    }
 
 
 BOXES = asyncio.Semaphore(PROFILES["hosts"]["boxes"])
@@ -686,11 +690,13 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         attaching = bool(found and found[0] == "attach") or (sprite and had_head and head.get("step") != step)
         resuming_box = bool(found and found[0] == "resume")
         resume = found[1]["session"] if resuming_box else resume
-        argv = command(data["role"], resume, not sprite, picked, project_rules, root=root)
+        fork = live_session(state[data["fork"]]) if data.get("fork") else None
+        argv = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
         trees = await checkouts(id) if not sprite and profile.get("checkout") and not gate.exists() else []
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
+            head |= {"base": codex.total_usage(HOME / "codex", fork)} if fork else {}
         elif found:
             head = {"type": "ccu.start", "host": (info := found[1])["host"], "workspace": info["workspace"]}
             head["step"] = info["step"] if attaching else step
