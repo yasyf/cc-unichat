@@ -9,6 +9,13 @@ The owner's asks, answers and rulings drive this work.
 - Every tool, term and name is defined in a few words where it first appears, so they never stop to look one up. Say what happens to their work, not how the machinery does it.
 - A table or a picture wherever it shows the point faster than prose: a `table` block for options, numbers or states side by side, a `visual` block (mermaid, dot, chart, compare, arch, or code) for a flow, a structure or a before and after. Both draw in Slack and on the dashboard.
 
+**Pictures.** A `visual` block's `source` is a string in its kind's own language:
+- `mermaid` or `dot`: the diagram's text, as in the examples below.
+- `chart`: a Vega-Lite spec as JSON, with its rows in `data.values`, such as `{"mark": "bar", "data": {"values": [{"week": "Dec 1", "usd": 420}, {"week": "Dec 8", "usd": 510}]}, "encoding": {"x": {"field": "week", "type": "nominal", "sort": null}, "y": {"field": "usd", "type": "quantitative", "title": "USD"}}}`. Name days as short labels such as `Dec 8`.
+- `compare`: `{"options": [{"name": "Copy logs to the bucket", "recommended": true, "points": ["+ logs outlive their host", "- a log opens in 2 s, not 1"]}, {"name": "Keep logs on the host", "points": ["+ nothing new to run", "- a replaced host takes its log"]}]}`.
+- `arch`: an arch/v1 doc, `{"arch": 1, "name", "title", "nodes": [{"id", "kind", "name", "role"}], "edges": [{"from", "to", "label"}]}`, where a `store` or `log` node also names its `medium`.
+- `code:<language>`: the code itself. Data and tool output draw nothing.
+
 **Decision cards.** The card holds what the owner needs to pick: the question as its title, a sentence or two on what changed and what rides on the pick, a picture when the choice turns on a flow, a structure or a before and after, a table when the options differ on the same few points, each option as a short label with a line on its cost, and your recommendation with its reason.
 
 **Decision pages.** A decision's page, `page-<decision>`, is where the owner goes when the card alone leaves them unsure, and it draws the card with its buttons at the top, so they pick there. Below the card, tell the decision's story as you would to them in person: what happened, why it matters now, each option as it will look once built and what it costs, your pick and why it wins, and their standing words that apply. Use a picture wherever it shows the difference faster than words. Keep only what could move their pick; run logs, raw cells, checks that found nothing, open items that cannot change the pick and anything the card already says stay in the source, linked once.

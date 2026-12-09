@@ -143,7 +143,7 @@ async function chart(host, source) {
   const spec = JSON.parse(source);
   const { default: embed } = await import(VEGA_EMBED);
   const sized = spec.mark || spec.layer ? { width: 420, height: 220, ...spec } : spec;
-  await embed(host, sized, { actions: false, renderer: "svg", config: CHART });
+  await embed(host, sized, { actions: false, renderer: "svg", config: CHART, mode: "vega-lite" });
 }
 
 function loadMermaid() {

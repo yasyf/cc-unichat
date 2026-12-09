@@ -80,8 +80,8 @@ export function hosted(block) {
 
 export function diagram(visual, source, caption) {
   const cap = caption ? { caption } : {};
-  if (visual === 'mermaid' || visual === 'dot') return { kind: 'diagram', format: visual, source, ...cap };
-  if (visual === 'arch' || visual === 'chart' || visual === 'compare') {
+  if (visual === 'mermaid' || visual === 'dot' || visual === 'chart') return { kind: 'diagram', format: visual, source, ...cap };
+  if (visual === 'arch' || visual === 'compare') {
     let parsed;
     try {
       parsed = JSON.parse(source);
@@ -89,7 +89,6 @@ export function diagram(visual, source, caption) {
       return { kind: 'code', source, ...cap };
     }
     if (visual === 'arch') return { kind: 'diagram', arch: parsed, ...cap };
-    if (visual === 'chart') return { kind: 'chart', ...(Array.isArray(parsed?.data) ? parsed : { spec: parsed }), ...cap };
     const { options = [] } = parsed ?? {};
     return { kind: 'compare', options: options.map(({ name, title, ...o }) => ({ ...o, title: title ?? name })), ...(caption ? { text: caption } : {}) };
   }
