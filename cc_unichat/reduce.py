@@ -396,10 +396,11 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
         case "owner":
             return settle(state.put(replace(state[run.lane], run=None)), run.lane, event, ended=True)
         case _:
-            task, effects = state[run.about], []
+            task, effects, kept = state[run.about], [], False
             if task.open:
                 tried = [r.outcome for r in state.of(Run) if r.about == task.id].count(outcome)
                 lost = outcome == "lost"
+                kept = lost and host(run) == "remote"
                 state = state.defect(f"host.lost:{host(run)}") if lost else state
                 if tried == 1 and (outcome == "unstarted" or lost):
                     state = state.put(replace(task, wait=OWNER))
@@ -410,7 +411,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     state = deliver(state, task.lane, event, task.ask, wake=not rest)
                     state, effects = settle(state, task.lane, event)
             state, more = schedule(state, event)
-            if run.stream is None or not holds(run):
+            if run.stream is None or not holds(run) or kept:
                 return state, [*effects, *more]
             state, released = release(state, event, run.id, run.stream)
             return state, [*effects, *more, *released]

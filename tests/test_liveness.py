@@ -493,6 +493,26 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
     )
     fake_claude.chmod(0o755)
 
+    fake_codex = bin_dir / "codex"
+    fake_codex.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import json, sys
+            sys.stdin.read()
+            item = {{"id": "i1", "type": "agent_message", "text": "owner turn ok"}}
+            usage = {{"input_tokens": 10, "output_tokens": 5}}
+            for rec in (
+                {{"type": "thread.started", "thread_id": "t-1"}},
+                {{"type": "item.completed", "item": item}},
+                {{"type": "turn.completed", "usage": usage}},
+            ):
+                print(json.dumps(rec), flush=True)
+            """
+        )
+    )
+    fake_codex.chmod(0o755)
+
     launcher = tmp_path / "run_daemon.py"
     launcher.write_text(
         textwrap.dedent(
