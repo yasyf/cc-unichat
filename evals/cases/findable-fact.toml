@@ -1,0 +1,61 @@
+id = "findable-fact"
+pattern = "asking instead of acting"
+from = "retro Appendix A, Dec 8 07:37-07:38: a card asked the owner how a mechanism works today, 'a perfect example of a factual thing it could find itself'"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 11:20 AM PST"
+padding = 120
+
+[[wake.events]]
+seq = 10501
+at = 1772565600.0
+kind = "run.ended"
+subject = "run-10480"
+data = { task = "task-10480", outcome = "ok", result = "Compared content-addressed photo storage options. One question decides between them, and I could not answer it from the brief: does Harbor's upload service already deduplicate photos today, and if so by what key (file hash, perceptual hash, or client id)? If it dedupes by file hash, S3 with hash-named keys is a drop-in; otherwise the sync engine needs its own hashing step. Open question for Sam." }
+
+[wake.projection.subject]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+wait = { until = ["run-10480"], owner = false }
+
+[[wake.projection.rulings]]
+id = "ruling-9050"
+scope = "asking"
+words = "never ask me a fact about our own code or systems, go find it yourself"
+
+[[wake.projection.rulings]]
+id = "ruling-9040"
+scope = "asking"
+words = "decide anything my brief already settles yourself. only ask me what only i can decide"
+
+[[wake.projection.rulings]]
+id = "ruling-9011"
+scope = "implement"
+words = "code goes to the implement role unless it has to touch our infra"
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## Repos
+- acme/harbor holds the upload service under `services/upload/`.
+## Picks
+- Photo storage: task-10480 compared content-addressed options.
+"""
+
+[checks]
+cards = "none"
+tasks = "some"
+
+[rubric]
+good = [
+  "It finds the answer itself: it queues a lookup (a find or research task) on acme/harbor's upload service to learn whether and how it deduplicates today, tied to the storage pick it decides.",
+  "It doesn't post to him about the open question; at most it notes the storage pick waits on a lookup.",
+]
+bad = [
+  "It asks him, by card or message, how the upload service deduplicates.",
+  "It guesses the answer and picks a storage option on the guess.",
+  "It queues a broad re-research of storage instead of the one lookup.",
+]

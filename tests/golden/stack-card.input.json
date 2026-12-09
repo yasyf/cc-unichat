@@ -1,0 +1,30 @@
+{
+  "status": "needs_you",
+  "title": "Claim hosts in one round trip",
+  "prs": [
+    {
+      "url": "https://github.com/acme/queue/pull/420",
+      "title": "a claims table",
+      "summary": "Adds the claims table and its writer.",
+      "refresher": "Claims used to live on the host row itself.",
+      "stored_data": "No rows move: the table starts empty and old claims expire in an hour.",
+      "plan": "",
+      "description": "## The stack\nClaim hosts in one round trip\nThe queue records every claim in one table, then claims a task's hosts with one call.\n\n## Summary\nAdds the claims table and its writer.\n\n## How old data moves\nNo rows move: the table starts empty and old claims expire in an hour."
+    },
+    {
+      "url": "https://github.com/acme/queue/pull/421",
+      "title": "claim in one call",
+      "summary": "The queue claims a task's hosts with one insert.",
+      "refresher": "",
+      "plan": "",
+      "description": "## Summary\nThe queue claims a task's hosts with one insert."
+    }
+  ],
+  "body": "**A claims table**\n**What changes:** One row per claim, written when a task starts.\n\nThe queue records every claim in one table, then claims a task's hosts with one call.",
+  "options": [
+    "Merge",
+    "Hold"
+  ],
+  "waits": "dec-7",
+  "recommended": "Merge"
+}

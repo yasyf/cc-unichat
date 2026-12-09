@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from cc_unichat import changes, curate, meta, pages, reduce, spend
+from cc_unichat.curate import AFTER_SECONDS, LEASE, Curation
+from cc_unichat.daemon import refusal
+from cc_unichat.doc import Doc
+from cc_unichat.model import Ask, Effect, Event, Post, Run, Wait
+from cc_unichat.slack import Slack, View, folded, layout
+from cc_unichat.spend import BUDGET, DEFAULT
+from tests.test_reduce import ASKED, Story
+
+THREAD = "https://acme.slack.com/archives/C1/p1700000000000100"
+KEY = "C1/1700000000000100"
+
+
+def threaded() -> Story:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("owner.said", THREAD, text="ship it", channel="C1")
+    story("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
+    return story
+
+
+def said(story: Story, text: str, **data: object) -> str:
+    post = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": text}]}, **data)[0].data["post"]
+    story("post.published", post, ref=f"{THREAD[:-3]}{story.state.seq:03d}?thread_ts=1700000000.000100&cid=C1")
+    return post
+
+
+def test_a_threads_posts_are_curated_once_the_burst_settles_and_the_newest_always_stays() -> None:
+    story = threaded()
+    first, second, third = (said(story, text) for text in ("started", "half done", "done"))
+    assert story.state["curate-lane-a"].wait.deadline == AFTER_SECONDS
+    story.at = AFTER_SECONDS
+    effects = story("deadline.fired", "curate-lane-a", deadline=AFTER_SECONDS)
+    assert effects == [Effect("judge", {"question": "curate", "about": "curate-lane-a", "thread": KEY})]
+    assert story.state["curate-lane-a"].wait.deadline == AFTER_SECONDS + LEASE
+    context, questions = curate.ask(story.state, effects[0].data)
+    assert list(context["posts"]) == [first, second, third] and list(questions) == [first, second]
+    assert context["owner_words"] == ["ship it"] and context["posts"][first]["answers"] == "ship it"
+    effects = story("judge.answered", "curate-lane-a", question="curate", fold=[second], remove=[first])
+    assert effects == [Effect("publish", {"post": second}), Effect("retract", {"post": first})]
+    assert story.state[second].folded and story.state[first].gone and not story.state["curate-lane-a"].open
+    story.at += 1
+    said(story, "one more")
+    later = story.state["curate-lane-a"]
+    story.at = later.wait.deadline
+    effects = story("deadline.fired", "curate-lane-a", deadline=later.wait.deadline)
+    assert curate.ask(story.state, effects[0].data)[1].keys() == {third}
+    assert story("curated", "lane-a", keep=[second]) == [Effect("publish", {"post": second})]
+    assert not story.state[second].folded
+
+
+def test_a_republished_old_post_arms_no_pass_and_a_pass_with_nothing_to_weigh_closes_without_asking() -> None:
+    story = threaded()
+    story.at = 1.0
+    post = said(story, "done")
+    story.at = story.state["curate-lane-a"].wait.deadline
+    assert story("deadline.fired", "curate-lane-a", deadline=story.at) == []
+    story("post.published", post, ref=story.state[post].ref)
+    assert not story.state["curate-lane-a"].open
+    story("curated", "lane-a", fold=[], remove=[])
+    assert story.state["curate-lane-a"].wait.deadline == story.at
+    assert story("deadline.fired", "curate-lane-a", deadline=story.at) == []
+    story.at += 1
+    story.state = story.state.put(Curation(id="curate-lane-a", wait=Wait(deadline=story.at), lane="lane-a", since=1e9))
+    assert story("deadline.fired", "curate-lane-a", deadline=story.at) == []
+    assert not story.state["curate-lane-a"].open
+
+
+def test_a_removed_root_with_replies_is_folded_so_the_replies_keep_their_parent() -> None:
+    story = threaded()
+    alone, root = (root_post(story, text, n) for text, n in (("paused", 800), ("kickoff", 900)))
+    story("say", "lane-a", doc={"blocks": [{"kind": "text", "text": "step 1"}]}, to=story.state[root].ref)
+    effects = story("curated", "lane-a", remove=[alone, root])
+    assert effects == [Effect("retract", {"post": alone}), Effect("publish", {"post": root})]
+    assert story.state[alone].gone and story.state[root].folded and not story.state[root].gone
+
+
+def root_post(story: Story, text: str, n: int) -> str:
+    post = story("say", "lane-a", doc={"blocks": [{"kind": "text", "text": text}]})[0].data["post"]
+    story("post.published", post, ref=f"https://acme.slack.com/archives/C1/p1700000000000{n}")
+    return post
+
+
+def test_curating_refuses_a_decisions_card_and_another_lanes_post() -> None:
+    story = threaded()
+    story("decide", "ask-2", doc=ASKED)
+    card = next(p.id for p in story.state.of(Post) if p.about.startswith("dec-"))
+    story("judge.answered", card, question="post")
+    story("post.published", card, ref=f"{THREAD}?thread_ts=1700000000.000100")
+    assert "resurfaces on its own" in (curate.refused(story.state.subjects, "lane-a", {"fold": [card]}) or "")
+    post = said(story, "done")
+    assert curate.refused(story.state.subjects, "lane-b", {"remove": [post]}) == f"{post} is not in lane-b"
+    refused = curate.refused(story.state.subjects, "lane-a", {"remove": ["post-404"]})
+    assert refused == "post-404 is no post the owner can see"
+
+
+def test_a_post_that_withdraws_an_earlier_one_removes_it_only_once_it_is_out() -> None:
+    story = threaded()
+    old = said(story, "the numbers: 5")
+    new = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "the numbers: 6"}]}, withdraws=old)
+    new = new[0].data["post"]
+    assert not story.state[old].gone
+    effects = story("post.published", new, ref=f"{THREAD[:-3]}999?thread_ts=1700000000.000100&cid=C1")
+    assert Effect("retract", {"post": old}) in effects and story.state[old].gone
+
+
+def test_a_folded_post_draws_as_one_collapsed_container_titled_by_its_first_line() -> None:
+    doc = Doc.of({"title": "Picks re-checked", "blocks": [{"kind": "text", "text": "8 change"}]})
+    (fold,) = folded(layout(doc, View())).blocks
+    shown = (fold["type"], fold["title"]["text"], fold["is_collapsible"], fold["default_collapsed"])
+    assert shown == ("container", "Picks re-checked", True, True)
+    assert [b["type"] for b in fold["child_blocks"]] == ["section"]
+
+
+def test_a_post_that_waits_on_him_leads_with_its_open_card_until_he_answers_it() -> None:
+    story = threaded()
+    story("decide", "ask-2", doc=ASKED)
+    card = next(p.id for p in story.state.of(Post) if p.about.startswith("dec-"))
+    story("judge.answered", card, question="post")
+    story("post.published", card, ref=f"{THREAD[:-3]}150?thread_ts=1700000000.000100&cid=C1")
+    waits = [{"kind": "text", "text": "the pick is up"}, {"kind": "text", "text": f"{{{story.state[card].about}|it}}"}]
+    post = story("say", "ask-2", doc={"blocks": waits})[0].data["post"]
+    story("post.published", post, ref=f"{THREAD[:-3]}160?thread_ts=1700000000.000100&cid=C1")
+    slack = Slack(unused, Path())
+    drawn = asyncio.run(slack.draw(story.state[post], story.state))
+    assert drawn.text == "Needs you: the pick is up"
+    assert drawn.blocks[0]["elements"][0]["text"].startswith(f"🙋 *Needs you:* <{THREAD[:-3]}150")
+    assert [b["text"]["text"] for b in drawn.blocks[1:-1]] == ["the pick is up"]
+    asked = story.state[card].about
+    assert [(e["text"]["text"], e["action_id"].split(":")[-1]) for e in drawn.blocks[-1]["elements"][:2]] == [
+        ("a", "0"),
+        ("b", "1"),
+    ]
+    assert drawn.blocks[-1]["elements"][-1]["text"]["text"] == "Other" and asked.startswith("dec-")
+    effects = story("decision.answered", story.state[card].about, answer="a")
+    assert Effect("publish", {"post": post}) in effects
+    drawn = asyncio.run(slack.draw(story.state[post], story.state))
+    assert (drawn.text, [b["text"]["text"] for b in drawn.blocks]) == ("the pick is up", ["the pick is up"])
+
+
+def test_a_page_post_about_an_open_decision_carries_its_buttons_and_a_stray_decision_page_is_refused() -> None:
+    story = threaded()
+    story("decide", "ask-2", doc=ASKED)
+    decision = next(d for d in story.state.subjects if d.startswith("dec-"))
+    page = {"title": "The whole story", "blocks": [{"kind": "text", "text": "Pick on the card."}]}
+    story("page", decision, page="page-story", **page)
+    post = next(p for p in story.state.of(Post) if p.about == "page-story")
+    drawn = asyncio.run(Slack(unused, Path()).draw(post, story.state))
+    assert [e["text"]["text"] for e in drawn.blocks[-1]["elements"]] == ["a", "b", "Other"]
+    assert refusal(story.state, {"kind": "page", "subject": "ask-2", "data": {"page": "page-dec-1", **page}}) == (
+        "page-dec-1 names no decision: a decision's page is drawn by ccu decide, and ccu decide --replace redraws it"
+    )
+
+
+async def unused(*_: str) -> dict[str, str]:
+    return {}
+
+
+def test_ccu_curate_reaches_the_daemon_only_for_the_runs_own_lane() -> None:
+    story = threaded()
+    post = said(story, "Tests are running")
+    request = {"kind": "curated", "subject": "lane-a", "data": {"run": None, "fold": [post], "remove": []}}
+    assert refusal(story.state, request, local=True) is None
+    state = story.state.put(Run(id="run-a", wait=Wait(deadline=1.0), role="owner", about="ask-2", lane="lane-a"))
+    other = {**request, "subject": "lane-b", "data": {**request["data"], "run": "run-a"}}
+    assert refusal(state, other, local=True) == "lane-b is outside this run's lane"
+
+
+def test_a_pass_asks_the_judge_only_about_threads_with_an_older_post_to_weigh() -> None:
+    story = threaded()
+    root_post(story, "paused", 800)
+    said(story, "started")
+    said(story, "done")
+    story.at = story.state["curate-lane-a"].wait.deadline
+    effects = story("deadline.fired", "curate-lane-a", deadline=story.at)
+    assert effects == [Effect("judge", {"question": "curate", "about": "curate-lane-a", "thread": KEY})]
+
+
+def test_post_published_for_unknown_post_with_curation_on_does_not_raise_or_arm() -> None:
+    story = threaded()
+    before = story.state.subjects
+    missing = "post-yasyf/cc-unichat#123@50bc61d.9873"
+    story("post.published", missing, ref=f"{THREAD[:-3]}999?thread_ts=1700000000.000100&cid=C1")
+    assert story.state.defects == {"post.published:KeyError": 1}
+    assert {k: v for k, v in story.state.subjects.items() if not k.startswith("defect-")} == before
+    assert not any(isinstance(s, Curation) for s in story.state.subjects.values())
+
+    orphan = Post(id="post-orphan", wait=None, about="ask-404", channel="C1", doc={"blocks": []}, at=1.0, ref=THREAD)
+    after = story.state.put(orphan)
+    event = Event(story.state.seq + 1, 1.0, "post.published", orphan.id, {"ref": THREAD})
+    assert curate.armed(story.state, after, event, []) == (after, [])
+    assert curate.shown(after, "lane-a") == []
+
+
+def test_after_and_wake_hooks_ignore_absent_subjects_without_raising() -> None:
+    story = threaded()
+    before = story.state.subjects
+    effects = story("judge.held", "post-404", question="post", about="post-404")
+    assert story.state.subjects == before and story.state.defects == {}
+    assert effects == [Effect("judge", {"question": "post", "about": "post-404"})]
+
+    run = Run(id="run-gone", wait=Wait(deadline=10.0), role="owner", about="lane-a", lane="lane-a")
+    ev = Event(story.state.seq + 1, 1.0, "run.ended", run.id, {"outcome": "ok", "dollars": 1.0})
+    assert spend.record(story.state.put(run), story.state, ev, []) == (story.state, [])
+
+    child = Ask(id="ask-child", wait=Wait(deadline=10.0), words="sub", source="ask-child", parent="ask-2")
+    assert reduce.closed_child(story.state.put(child), story.state, ev, []) == (story.state, [])
+
+    dangling = meta.Defect(id="defect-old", wait=None, signatures=("old:Err",), ask="ask-404")
+    with_defect = story.state.put(dangling)
+    assert meta.tallied(with_defect, with_defect, ev, []) == (with_defect, [])
+
+    pr = changes.Change(
+        id="o/r#1",
+        wait=Wait(deadline=10.0),
+        repo="o/r",
+        number=1,
+        ask="ask-2",
+        lane="lane-a",
+        head="a" * 40,
+        active=1.0,
+        approval="o/r#1@aaaaaaa",
+    )
+    assert changes.waited(story.state.put(pr), pr) == Wait(deadline=1.0 + changes.IDLE)
+
+    page = pages.Page(id="page-empty", wait=None, about="ask-404", lane=None, title="Empty", at=1.0)
+    with_page = story.state.put(page)
+    assert pages.link(with_page, ev, page).about == page.id
+
+
+def test_curate_removes_a_post_that_never_drew_and_the_card_of_a_closed_decision() -> None:
+    story = threaded()
+    story("decide", "ask-2", doc=ASKED)
+    card = next(p for p in story.state.of(Post) if p.about.startswith("dec-"))
+    story("judge.answered", card.id, question="post")
+    stuck = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "never drew"}]})[0].data["post"]
+    assert story.state[stuck].ref is None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [stuck]}) == f"{stuck} is no post the owner can see"
+    assert story("curated", "lane-a", remove=[stuck]) == [] and story.state[stuck].gone
+    story("post.published", card.id, ref=f"{THREAD[:-3]}150?thread_ts=1700000000.000100&cid=C1")
+    assert "resurfaces" in (curate.refused(story.state.subjects, "lane-a", {"remove": [card.about]}) or "")
+    story("decision.answered", card.about, answer="a")
+    assert curate.refused(story.state.subjects, "lane-a", {"remove": [card.about]}) is None
+    assert Effect("retract", {"post": card.id}) in story("curated", "lane-a", remove=[card.about])

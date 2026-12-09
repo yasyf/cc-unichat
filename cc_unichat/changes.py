@@ -1,0 +1,786 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shlex
+import tomllib
+import types
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
+from fnmatch import fnmatchcase
+from pathlib import Path
+from typing import Any
+
+from . import doc
+from .effects import executor
+from .hosts import PROFILES
+from .model import OWNER, Decision, Effect, Event, Post, Run, State, Subject, Task, Wait
+from .reduce import HANDLERS, RULES, WAKE, Result, addressed, deliver, on, publish, redraw, settle, withdraw
+from .speak import unaddressed
+
+APPROVE, HOLD, PAST, QUEUE = "Merge", "Hold", "Merge past the queue", "Keep it in the queue"
+IDLE, VERDICT_LEASE, COMPARED, PORTED, TAIL = 3600.0, 120.0, 300, 20_000, 2048
+RED = frozenset({"failure", "error", "cancelled", "timed_out", "action_required", "startup_failure"})
+GREEN = frozenset({"success", "neutral", "skipped"})
+CONFIG, PLUGIN = ".claude/unichat/config.toml", ".claude/unichat/plugin.py"
+HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+NOT_QUEUED = re.compile(
+    r"not[ _-]queued|not in (?:the )?queue|not currently submitted to (?:the )?queue|"
+    r"auto[- ]merge is not (?:enabled|allowed)|not set to auto[- ]merge",
+    re.IGNORECASE,
+)
+OWN = "{commits: [.commits[] | {sha, message: .commit.message}]," \
+    " files: [.files[] | {filename, status, additions, deletions, patch}]}"
+REPOS: dict[str, Repo] = {}
+GH_LINK = re.compile(r"https://github\.com/([^/\s<>()|\[\]]+/[^/\s<>()|\[\]]+)/(pull|issues)/(\d+)(?![0-9])")
+MOVES: list[tuple[str, str, int]] = []
+MERGES: dict[str, str] = {}
+
+
+def github_home(repo: str, number: int) -> str:
+    return next((to for src, to, cut in MOVES if src == repo and number < cut), repo)
+
+
+def github_origin(state: State, repo: str, data: Mapping[str, Any]) -> str:
+    nums, head = data.get("numbers") or (), data.get("head") if "check" in data else None
+    live = [c for c in state.live(Change) if c.head == head] if head and not nums else ()
+    return next((o for o, n, cut in MOVES if n == repo and (
+        (nums and all(x < cut for x in nums)) or any(c.repo == o and c.number < cut for c in live))), repo)
+
+
+def rewrite_github(value: Any, change: Change | None = None) -> Any:
+    if not MOVES:
+        return value
+    if isinstance(value, str):
+        if change and (old := f"https://github.com/{change.repo}/compare/") in value:
+            value = value.replace(old, f"https://github.com/{github_home(change.repo, change.number)}/compare/")
+        return GH_LINK.sub(lambda m: f"https://github.com/{github_home(m[1], int(m[3]))}/{m[2]}/{m[3]}", value)
+    if isinstance(value, Mapping):
+        return {k: rewrite_github(v, change) for k, v in value.items()}
+    return type(value)(rewrite_github(v, change) for v in value) if isinstance(value, list | tuple) else value
+
+
+@dataclass(frozen=True, kw_only=True)
+class Change(Subject):
+    repo: str
+    number: int
+    ask: str
+    lane: str
+    head: str
+    active: float
+    run: str | None = None
+    title: str = ""
+    body: str = ""
+    status: str = "open"
+    base: str | None = None
+    branch: str | None = None
+    port_of: str | None = None
+    files: tuple[str, ...] = ()
+    read: str | None = None
+    comments: tuple[str, ...] = ()
+    checks: Mapping[str, str] = field(default_factory=dict)
+    reviewed: tuple[Mapping[str, str], ...] = ()
+    lead: Mapping[str, str] = field(default_factory=dict)
+    staging: str = ""
+    stored: tuple[str, ...] = ()
+    changed: str = ""
+    ready: bool = True
+    marked: str | None = None
+    why: str = ""
+    kind: str | None = None
+    graded: str | None = None
+    verdict: str | None = None
+    fresh: bool = False
+    approval: str | None = None
+    tap: Mapping[str, Any] | None = None
+    approved: str | None = None
+    scope: str = ""
+    judging: str | None = None
+    judged: float = 0.0
+    queued: str | None = None
+    past: str | None = None
+    bypass: str | None = None
+    idles: int = 0
+    heard: frozenset[str] = frozenset()
+    matched: str | None = None
+    faithful: bool | None = None
+    prs: tuple[Mapping[str, Any], ...] = field(init=False)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        row = {"url": self.url, "title": self.title, "body": self.body, "state": self.status.upper()}
+        row |= {"comments": list(self.comments), "lead": dict(self.lead), "staging": self.staging}
+        object.__setattr__(self, "prs", (row,))
+
+    @property
+    def url(self) -> str:
+        return f"https://github.com/{self.repo}/pull/{self.number}"
+
+    @property
+    def span(self) -> str:
+        return f"{self.base}...{self.head}"
+
+    @property
+    def porting(self) -> bool:
+        return self.port_of is not None and self.faithful is None
+
+    @property
+    def held(self) -> bool:
+        return self.tap is not None and self.approved is None and not self.scope
+
+    @property
+    def refused(self) -> str | None:
+        """Why the change's card offers no Merge, or None when it does."""
+        if self.status != "open":
+            return f"GitHub reads it {self.status}"
+        return self.why if not self.ready else f"Merges without your tap: {self.kind}" if self.kind else None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Approval(Decision):
+    change: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class PastQueue(Decision):
+    change: str
+    head: str
+
+
+class Repo:
+    """What a target repository says about its changes, subclassed in its `.claude/unichat/plugin.py`.
+
+    `classify` and `gate` are pure functions of a Change; the daemon calls them outside the reducer and
+    records each answer as an event stamped with the head it was given for.
+    """
+
+    def __init__(self, name: str, config: Mapping[str, Any], clone: Path | None = None) -> None:
+        self.name, self.config, self.clone = name, config, clone
+
+    def classify(self, change: Change) -> str | None:
+        """The class under which the change merges without the owner's tap, or None when it needs their approval.
+
+        A file under the config's `tap` globs always needs a tap. Otherwise the first of `classes` that matches
+        names it: a `title` rule matches only a change its builder opened as a port, and its pattern's group must be
+        the number of the PR ported, which GitHub shows merged and the judge read as the same change at this head;
+        a `paths` rule matches when its globs cover every file. Else the config's `class`.
+        """
+        if any(fnmatchcase(p, g) for p in change.files for g in self.config.get("tap", ())):
+            return None
+        for rule in self.config.get("classes", ()):
+            m = re.search(rule["title"], change.title) if "title" in rule else None
+            if m and change.faithful is True and change.port_of.rpartition("#")[2] == m[1]:
+                return rule["name"]
+            globs = rule.get("paths")
+            if globs and change.files and all(any(fnmatchcase(p, g) for g in globs) for p in change.files):
+                return rule["name"]
+        return self.config.get("class")
+
+    def rules(self) -> str:
+        """The repository's standing rules, which every session reads after its role prompt."""
+        return self.config.get("rules", "")
+
+    def context(self) -> str | None:
+        """The repository's context directory root, or None when it holds none."""
+        return self.config.get("context")
+
+    def gate(self, change: Change) -> str:
+        """`green`, `pending` or `red`, for the change's checks at its head."""
+        states = set(change.checks.values()) - {"unrun"}
+        return "red" if states & RED else "green" if states and states <= GREEN else "pending"
+
+    async def land(self, change: Change, admin: bool = False) -> str | None:
+        """Merge the green change at its head, by admin, or by auto-merge if it is not clean and the repo allows it."""
+        home, url = github_home(change.repo, change.number), rewrite_github(change.url)
+        pr = json.loads(await gh("pr", "view", url, "--json", "mergeable,mergeStateStatus"))
+        status = "DIRTY" if pr["mergeable"] == "CONFLICTING" else pr["mergeStateStatus"]
+        auto = status != "CLEAN" and not admin
+        auto = auto and json.loads(await gh("api", f"repos/{home}", "--jq", ".allow_auto_merge"))
+        if status == "DIRTY" or status == "BEHIND" and not auto:
+            return f"It {'conflicts with' if status == 'DIRTY' else 'is behind'} {change.base} and needs a rebase."
+        method = (self.config if home == change.repo else repo(home).config).get("merge") or MERGES.get(home, "squash")
+        how = ["--admin"] if admin else ["--auto"] * auto
+        await gh("pr", "merge", url, *how, f"--{method}", "--match-head-commit", change.head)
+        return None
+
+    async def withdraw(self, change: Change) -> None:
+        """Take the change back out of the merge path before it lands."""
+        try:
+            await gh("pr", "merge", rewrite_github(change.url), "--disable-auto")
+        except RuntimeError as error:
+            if not NOT_QUEUED.search(str(error)):
+                raise
+
+
+def repo(name: str) -> Repo:
+    return REPOS.get(name) or Repo(name, {})
+
+
+def setting(name: str, key: str, default: bool) -> bool:
+    found = (c[key] for glob, c in PROFILES.get("repos", {}).items() if fnmatchcase(name, glob) and key in c)
+    return bool(next(found, default))
+
+
+def identities() -> tuple[str, dict[str, str]]:
+    """The script writing a git include for each `[repos]` email on a remote host, and the env that reads them.
+
+    The host's keys set user.email in git's command-line scope, above a clone's own config, so the includes
+    ride that scope after them, each read only in a clone whose GitHub remote matches its glob."""
+    repos = [(glob, c["email"]) for glob, c in PROFILES.get("repos", {}).items() if c.get("email")]
+    found = [(glob, email, f"~/.config/ccu/identity-{i}.gitconfig") for i, (glob, email) in enumerate(repos)]
+    remotes = ("https://github.com/{}", "git@github.com:{}", "ssh://git@github.com/{}")
+    urls = [(u.format(glob) + end, path) for glob, _, path in found for u in remotes for end in ("", ".git")]
+    reads = " ".join(f"'includeIf.hasconfig:remote.*.url:{url}.path'='{path}'" for url, path in urls)
+    writes = [f"git config --file {path} user.email {shlex.quote(email)}" for _, email, path in found]
+    return " && ".join(["mkdir -p ~/.config/ccu", *writes]), {"GIT_CONFIG_PARAMETERS": reads} if reads else {}
+
+
+def unrun(home: str, check: Mapping[str, Any]) -> tuple[str, int] | None:
+    m = re.match(rf"https://github\.com/{re.escape(home)}/actions/runs/(\d+)/job/(\d+)", check.get("detailsUrl") or "")
+    return (m[1], int(m[2])) if m and (check.get("conclusion") or "").lower() == "failure" else None
+
+
+async def stepless(home: str, raw: list[Mapping[str, Any]]) -> set[int]:
+    zero: set[int] = set()
+    for run in sorted({job[0] for c in raw if (job := unrun(home, c))}):
+        try:
+            jobs = json.loads(await gh("api", f"repos/{home}/actions/runs/{run}/jobs?per_page=100", "--jq", ".jobs"))
+        except (RuntimeError, ValueError):
+            continue
+        zero |= {j["id"] for j in jobs if isinstance(j.get("steps"), list) and not j["steps"]}
+    return zero
+
+
+def worst(state: str) -> int:
+    return 3 if state in RED else 0 if state in GREEN else 1 if state == "unrun" else 2
+
+
+def clip(text: str, limit: int) -> str:
+    return "" if limit <= 0 else text if len(text) <= limit else f"…{text[-(limit - 1) :]}" if limit > 1 else text[-1:]
+
+
+def tail(out: bytes, err: bytes, limit: int = TAIL) -> str:
+    o, e = out.decode(errors="replace").strip(), err.decode(errors="replace").strip()
+    if e and o:
+        room = max(0, limit - len("stderr: \nstdout: "))
+        eb = min(len(e), max(room // 2, room - len(o)))
+        return f"stderr: {clip(e, eb)}\nstdout: {clip(o, room - eb)}"
+    return clip(e or o, limit)
+
+
+async def spawned(*argv: str, stdin: str | None = None) -> tuple[int, str]:
+    pipe = asyncio.subprocess.PIPE
+    p = await asyncio.create_subprocess_exec(*argv, stdin=pipe if stdin is not None else None, stdout=pipe, stderr=pipe)
+    try:
+        out, err = await p.communicate(stdin.encode() if stdin is not None else None)
+    except BaseException:
+        if p.returncode is None:
+            p.kill()
+            await p.wait()
+        raise
+    code = p.returncode or 0
+    return code, out.decode() if code == 0 else tail(out, err)
+
+
+async def gh(*argv: str) -> str:
+    code, said = await spawned("gh", *argv)
+    if code:
+        raise RuntimeError(f"gh {' '.join(argv)}: {said.strip() or f'exited {code}'}")
+    return said
+
+
+async def plugin(name: str, clone: Path) -> Repo:
+    code, text = await spawned("git", "-C", str(clone), "show", f"origin/HEAD:{CONFIG}")
+    if code:
+        missing, listed = await spawned("git", "-C", str(clone), "ls-tree", "origin/HEAD", CONFIG)
+        if missing or listed:
+            raise RuntimeError(f"{name} ({clone}): {text.strip() or f'exited {code}'}")
+        return Repo(name, {}, clone)
+    if "plugin" not in (config := tomllib.loads(text)):
+        return Repo(name, config, clone)
+    code, source = await spawned("git", "-C", str(clone), "show", f"origin/HEAD:{PLUGIN}")
+    if code:
+        raise FileNotFoundError(f"{name}: {CONFIG} names {config['plugin']} but origin/HEAD has no {PLUGIN}")
+    module = types.ModuleType(f"unichat_plugin_{name.replace('/', '_').replace('-', '_')}")
+    exec(compile(source, str(clone / PLUGIN), "exec"), module.__dict__)
+    if not issubclass(made := getattr(module, config["plugin"]), Repo):
+        raise TypeError(f"{name}: {config['plugin']} in {PLUGIN} is no subclass of Repo")
+    return made(name, config, clone)
+
+
+async def load(config: Path) -> None:
+    raw = tomllib.loads(config.read_text()) if config.exists() else {}
+    REPOS.update({n: await plugin(n, Path(c).expanduser()) for n, c in raw.get("repos", {}).items()})
+    MOVES[:] = [(m["from"], m["to"], int(m["below"])) for m in raw.get("moves", ())]
+    MERGES.clear()
+    MERGES.update(raw.get("merge", {}))
+
+
+def named(state: State, repo: str, facts: Mapping[str, Any]) -> list[Change]:
+    numbers, head = facts.get("numbers", ()), facts["head"] if "check" in facts else None
+    return [c for c in state.live(Change) if c.repo == repo and (c.number in numbers or c.head == head)]
+
+
+def landable(state: State, change: Change) -> bool:
+    if not (change.ready and change.graded == change.head and (change.kind or change.approved == change.head)):
+        return False
+    if change.kind == "no approval" and change.marked != change.head:
+        return False
+    below = next((c for c in state.live(Change) if c.repo == change.repo and c.branch == change.base), None)
+    return change.base is None or below is None or landable(state, below)
+
+
+def checking(change: Change, span: str) -> bool:
+    return change.open and change.porting and change.matched == change.span == span
+
+
+def asks(change: Change) -> bool:
+    held = change.kind or change.tap or change.judging or change.porting
+    return change.ready and change.graded is not None and not held
+
+
+def waited(state: State, change: Change) -> Wait:
+    if change.approval and (approval := state.subjects.get(change.approval)) and approval.open:
+        return Wait(until=frozenset({change.approval}), deadline=change.active + IDLE)
+    if change.held or change.idles > 1:
+        return OWNER
+    if change.judging or checking(change, change.span):
+        return Wait(deadline=change.judged + VERDICT_LEASE)
+    return Wait(deadline=change.active + IDLE)
+
+
+def judge(change: Change, event: Event) -> tuple[Change, list[Effect]]:
+    bound = {"tap": change.tap["seq"], "approved": change.approved, "head": change.head}
+    effect = Effect("change.compare", {"change": change.id, "base": change.base, **bound})
+    return replace(change, judging=change.head, judged=event.at), [effect]
+
+
+def binds(change: Change, data: Mapping[str, Any]) -> bool:
+    bound = (data["tap"], data["approved"], data["head"])
+    return change.open and change.judging is not None and (change.tap["seq"], change.approved, change.judging) == bound
+
+
+def moved(change: Change, head: str, event: Event) -> tuple[Change, list[Effect]]:
+    lead = {k: v for k, v in change.lead.items() if k in ("headline", "why")}
+    change = replace(change, head=head, checks={}, files=(), verdict=None, fresh=False, past=None, faithful=None)
+    change = replace(change, lead=lead, tap=None if change.held else change.tap)
+    return (change, []) if change.approved is None and not change.scope or change.judging else judge(change, event)
+
+
+def revoked(change: Change, facts: Mapping[str, Any]) -> Change:
+    url = f"https://github.com/{change.repo}/compare/{change.approved}...{change.head}"
+    commits = "; ".join(message.splitlines()[0] for message in facts.get("commits", ()))
+    raw = facts.get("files", ())
+    files = ", ".join(f"{f['file']} ({f['status']}, +{f['additions']} -{f['deletions']})" for f in raw)
+    changed = f"[Changed since your approval]({url})" + (f": {commits}" if commits else "")
+    changed += f". Files: {files}" if files else ""
+    return replace(change, tap=None, approved=None, scope="", judging=None, changed=changed)
+
+
+def patched(file: Mapping[str, Any]) -> list[str]:
+    return [HUNK.sub("@@", line) for line in file["patch"].splitlines()]
+
+
+def since(then: Mapping[str, Any], now: Mapping[str, Any]) -> dict[str, Any]:
+    if any(len(side["files"]) >= COMPARED or any(not f.get("patch") for f in side["files"]) for side in (then, now)):
+        return {}
+    before = {f["filename"]: patched(f) for f in then["files"]}
+    after = {f["filename"]: (f["status"], patched(f)) for f in now["files"]}
+    files = []
+    for name in sorted(before.keys() | after.keys()):
+        old, (status, new) = before.get(name, []), after.get(name, ("dropped from the pull request", []))
+        if old == new:
+            continue
+        old, new = [line for line in old if line[:1] in "+-"], [line for line in new if line[:1] in "+-"]
+        kept = sum(block.size for block in SequenceMatcher(None, old, new, autojunk=False).get_matching_blocks())
+        files.append({"file": name, "status": status, "additions": len(new) - kept, "deletions": len(old) - kept})
+    shas, messages = {c["sha"] for c in then["commits"]}, {c["message"] for c in then["commits"]}
+    commits = [c["message"] for c in now["commits"] if c["sha"] not in shas and c["message"] not in messages]
+    return {"same_patch": not files, "commits": commits, "files": files}
+
+
+def read(change: Change) -> Effect:
+    return Effect("change.read", {"change": change.id, "head": change.head})
+
+
+def grade(change: Change) -> Effect:
+    return Effect("change.grade", {"change": change.id, "head": change.head})
+
+
+def offer(change: Change) -> dict[str, Any]:
+    recommended = HOLD if change.verdict == "red" else APPROVE
+    options = {"kind": "options", "options": [{"label": APPROVE}, {"label": HOLD}], "recommended": recommended}
+    failed = ", ".join(name for name, at in change.checks.items() if at in RED) or "a check"
+    green = "its checks pass" if change.verdict == "green" else "no check has failed yet"
+    options["reason"] = f"{failed} failed" if change.verdict == "red" else green
+    return {"blocks": [{"kind": "change", "change": change.id}, options]}
+
+
+def advance(state: State, event: Event, change: Change, effects: list[Effect], tell: bool = False) -> Result:
+    prior, updated = state.subjects.get(change.id), None
+    bypass = state.subjects.get(change.bypass) if change.bypass else None
+    if bypass is not None and bypass.open and (bypass.head != change.head or change.status != "open"):
+        state, retracted = withdraw(state, event, bypass.id)
+        change, effects = replace(change, bypass=None), [*effects, *retracted]
+    approval = state.subjects.get(change.approval) if change.approval else None
+    if change.status != "open":
+        state = state.put(replace(approval, wait=None)) if approval is not None and approval.open else state
+        change, tell = replace(change, wait=None), True
+    else:
+        ok = landable(state, change)
+        if change.queued and not (change.queued == change.head and ok and change.verdict in ("green", "pending")):
+            effects = [*effects, Effect("withdraw", {"change": change.id, "head": change.queued})]
+            change = replace(change, queued=None)
+        current = approval is not None and approval.open and approval.id == f"{change.id}@{change.head[:7]}"
+        if asks(change) and not current:
+            id, body = f"{change.id}@{change.head[:7]}", offer(change)
+            if change.approval and change.approval != id:
+                state, retracted = withdraw(state, event, change.approval)
+                effects = [*effects, *retracted]
+            state = state.put(Approval(id=id, wait=OWNER, ask=change.ask, lane=change.lane, doc=body, change=change.id))
+            state, posted = publish(state, event, addressed(state, event, f"post-{id}.{event.seq}", id, body))
+            change, effects, updated = replace(change, approval=id), [*effects, *posted], id
+        elif approval is not None and approval.open and not asks(change):
+            state, retracted = withdraw(state, event, approval.id)
+            effects = [*effects, *retracted]
+        elif current and approval.doc != (body := offer(change)):
+            state, more = redraw(state.put(replace(approval, doc=body)), event, approval.id, body)
+            effects, updated = [*effects, *more], approval.id
+        if ok and change.verdict == "green" and change.fresh and change.queued != change.head:
+            effects = [*effects, Effect("enqueue", {"change": change.id, "head": change.head})]
+            change = replace(change, queued=change.head)
+        change = replace(change, wait=waited(state, change))
+    if prior is not None and prior.prs != change.prs:
+        for d in [d for d in state.of(Decision) if d.id != updated]:
+            if any(isinstance(b, doc.Change) and b.change == change.id for b in doc.Doc.of(d.doc).blocks):
+                state, more = redraw(state, event, d.id)
+                effects = [*effects, *more]
+    state = state.put(change)
+    state, more = settle(deliver(state, change.lane, event, change.ask) if tell else state, change.lane, event)
+    effects = [*effects, *more]
+    for upper in [c for c in state.live(Change) if change.branch and c.repo == change.repo and c.base == change.branch]:
+        state, more = advance(state, event, upper, [])
+        effects = [*effects, *more]
+    return state, effects
+
+
+@on("change.reported")
+def reported(state: State, event: Event) -> Result:
+    data, effects = event.data, []
+    if (change := state.subjects.get(event.subject)) is None:
+        task = state[state[r := data["run"]].about]
+        name, _, number = event.subject.partition("#")
+        kw = {"id": event.subject, "wait": None, "repo": name, "number": int(number), "ask": task.ask}
+        change = Change(**kw, lane=task.lane, head=data["head"], active=event.at, run=r, port_of=data.get("port_of"))
+        effects = [read(change)]
+    elif not change.open:
+        return state, []
+    before = change.head
+    if data.get("head", change.head) != change.head:
+        change, judged = moved(change, data["head"], event)
+        effects = [*effects, *judged, read(change)]
+    extra = {k: data[k] for k in ("lead", "staging") if k in data}
+    extra |= {"stored": tuple(data["stored"])} if "stored" in data else {}
+    if "ready" in data:
+        clear = {"queued": None} if data["ready"] else {"marked": None}
+        extra |= {"ready": data["ready"], "why": data.get("why", "")} | clear
+    run = state.subjects.get(data.get("run"))
+    lane = isinstance(run, Run) and run.role == "owner" and run.lane == change.lane
+    if data.get("ready") and lane and data.get("head") == before and not setting(change.repo, "approval", True):
+        extra |= {"marked": before}
+    change = replace(change, active=event.at, idles=0, **extra)
+    if "past_queue" in data and (id := f"{change.id}@{change.head[:7]}.past") not in state.subjects:
+        options = {"kind": "options", "options": [{"label": PAST}, {"label": QUEUE}], "recommended": QUEUE}
+        options["reason"] = "the queue tests it against the changes ahead"
+        card = {"title": f"{PAST}? {data['past_queue']}", "blocks": [{"kind": "change", "change": change.id}, options]}
+        state = state.put(
+            PastQueue(id=id, wait=OWNER, ask=change.ask, lane=change.lane, doc=card, change=change.id, head=change.head)
+        )
+        state, posted = publish(state, event, addressed(state, event, f"post-{id}.{event.seq}", id, card))
+        change, effects = replace(change, bypass=id), [*effects, *posted]
+    return advance(state, event, change, effects)
+
+
+@on("github")
+def delivered(state: State, event: Event) -> Result:
+    effects: list[Effect] = []
+    for change in named(state, event.subject, event.data):
+        state, more = heard(state, event, state[change.id])
+        effects += more
+    return state, effects
+
+
+def heard(state: State, event: Event, change: Change) -> Result:
+    data, effects, tell = event.data, [], False
+    if data["guid"] in change.heard:
+        return state, []
+    change = replace(change, heard=change.heard | {data["guid"]}, active=event.at, idles=0)
+    match data["event"]:
+        case "pull_request":
+            fields = {k: data[k] for k in ("title", "body", "base", "branch") if k in data}
+            if fields.get("base", change.base) != change.base:
+                change, effects = replace(change, faithful=None, verdict=None, fresh=False), [read(change)]
+            change, tell = replace(change, status=data["state"], **fields), data["action"] == "dequeued"
+            if data["head"] != change.head:
+                change, effects = moved(change, data["head"], event)
+                effects = [*effects, read(change)]
+        case "pull_request_review":
+            review = data["review"]
+            change, tell = replace(change, reviewed=(*change.reviewed, review)), review["state"] == "CHANGES_REQUESTED"
+        case "check_run" | "status" if data["head"] == change.head:
+            red = data["event"] == "check_run" and set(data["check"].values()) & RED
+            admin = red and setting(change.repo, "admin_merge", False)
+            seen = admin and change.read == change.head and all(change.checks.get(k) == "unrun" for k in data["check"])
+            if not seen:
+                change = replace(change, checks={**change.checks, **data["check"]}, fresh=False)
+                effects = [(read if admin else grade)(change)] if change.read == change.head else []
+        case "issue_comment":
+            change = replace(change, comments=(*change.comments, data["comment"]))
+    return advance(state, event, change, effects, tell)
+
+
+@on("change.read")
+def was_read(state: State, event: Event) -> Result:
+    change, data = state[event.subject], event.data
+    if not change.open or change.head not in (data["head"], data["asked"]):
+        return state, []
+    effects: list[Effect] = []
+    if data["head"] != change.head:
+        change, effects = moved(change, data["head"], event)
+    f = {k: data[k] for k in ("title", "body", "base", "branch")} | {"checks": data["checks"], "read": data["head"]}
+    f |= {"status": data["state"], "files": tuple(data["files"]), "comments": tuple(data["comments"]), "fresh": False}
+    change = replace(change, **f)
+    if change.port_of and change.matched != change.span:
+        change = replace(change, matched=change.span, faithful=None, judged=event.at)
+        effects = [*effects, Effect("change.port", {"change": change.id, "span": change.span})]
+    return advance(state, event, change, [*effects, grade(change)])
+
+
+@on("change.graded")
+def graded(state: State, event: Event) -> Result:
+    change, data = state[event.subject], event.data
+    if not change.open or data["head"] != change.head or data["read"] != change.head:
+        return state, []
+    red = data["verdict"] == "red" != change.verdict
+    change = replace(change, graded=change.head, kind=data.get("kind"), verdict=data["verdict"], fresh=True)
+    return advance(state, event, change, [], tell=red)
+
+
+@on("change.landing")
+def landing(state: State, event: Event) -> Result:
+    change, head, failed = state[event.subject], event.data["head"], event.data.keys() & {"error", "held"}
+    if "stale" in event.data and change.open and change.queued == head:
+        return advance(state, event, replace(change, queued=None), [])
+    if not change.open or "stale" in event.data or bool(failed) != (change.queued == head):
+        return state, []
+    if not failed:
+        return state, [Effect("withdraw", {"change": change.id, "head": head})]
+    held = {"ready": False, "why": event.data["held"], "queued": None} if "held" in event.data else {}
+    return advance(state, event, replace(change, active=event.at, idles=0, **held), [], tell=True)
+
+
+@on("change.withdrawn")
+def withdrawn(state: State, event: Event) -> Result:
+    change = state[event.subject]
+    if "error" not in event.data or not change.open:
+        return state, []
+    return advance(state.defect("change.withdraw"), event, change, [], tell=True)
+
+
+@on("change.compared")
+def compared(state: State, event: Event) -> Result:
+    change, data = state[event.subject], event.data
+    if not binds(change, data):
+        return state, []
+    if data["head"] != change.head:
+        return advance(state, event, *judge(change, event))
+    facts = {k: data[k] for k in ("tap", "approved", "head", "same_patch", "commits", "files") if k in data}
+    asked = {"question": "compatible", "about": change.id}
+    return state, [Effect("judge", asked | facts | ({"scope": change.scope} if change.scope else {}))]
+
+
+@on("change.matched")
+def matched(state: State, event: Event) -> Result:
+    change, data = state[event.subject], event.data
+    if not checking(change, data["span"]):
+        return state, []
+    if "source" not in data:
+        return advance(state, event, replace(change, faithful=False), [])
+    return state, [Effect("judge", {"question": "port", "about": change.id, **data})]
+
+
+@on("judge:port")
+def ported_judged(state: State, event: Event) -> Result:
+    change = state[event.subject]
+    if not checking(change, event.data["span"]):
+        return state, []
+    if not event.data["faithful"]:
+        return advance(state, event, replace(change, faithful=False), [])
+    change = replace(change, faithful=True, graded=None)
+    return advance(state, event, change, [grade(change)])
+
+
+HANDLERS["host.woke"] = HANDLERS["github.missed"] = lambda state, event: (state, [read(c) for c in state.live(Change)])
+core_judged = HANDLERS["judge.answered"]
+core_decided, core_undone = HANDLERS["decision.answered"], HANDLERS["decision.undone"]
+HOLD_CARD = "an approval card is withdrawn by holding its change: ccu change PR --hold WHY"
+RULES["say"] = lambda s, i, d: unaddressed(s, i, d) or HOLD_CARD * isinstance(s.get(d.get("withdraws")), Approval)
+RULES["change.reported"] = lambda s, id, d: None if (
+    isinstance(s.get(id), Change) or isinstance(r := s.get(d.get("run")), Run) and isinstance(s.get(r.about), Task)
+) else f"{id} can only be reported by a task's run"
+
+
+@on("judge.answered")
+def judged(state: State, event: Event) -> Result:
+    change = state.subjects.get(event.subject)
+    if not isinstance(change, Change) or event.data.get("question") == "port":
+        return core_judged(state, event)
+    if not binds(change, event.data):
+        return state, []
+    if change.judging != change.head:
+        return advance(state, event, *judge(change, event))
+    if event.data["compatible"]:
+        return advance(state, event, replace(change, approved=change.head, judging=None), [])
+    updated = replace(change, scope="", judging=None) if change.approved is None else revoked(change, event.data)
+    return advance(state, event, updated, [], tell=change.approved is None)
+
+
+def expired(state: State, event: Event, change: Change) -> Result:
+    if change.judging:
+        return advance(state, event, revoked(change, {}), [])
+    if checking(change, change.span):
+        return advance(state, event, replace(change, faithful=False), [])
+    if change.approval and (card := state.subjects.get(change.approval)) is not None and card.open:
+        return advance(state, event, replace(change, active=event.at), [read(change)])
+    change = replace(change, active=event.at, idles=change.idles + 1)
+    if change.idles > 1:
+        return advance(state.defect("change.idle"), event, change, [])
+    return advance(state, event, change, [read(change)], tell=True)
+
+
+WAKE[Change] = expired
+
+
+@on("decision.answered")
+def tapped(state: State, event: Event) -> Result:
+    approval = state.subjects.get(event.subject)
+    if not isinstance(approval, Approval | PastQueue):
+        return core_decided(state, event)
+    change, answer = state[approval.change], event.data["answer"]
+    if not approval.open or not change.open:
+        posts = [p for p in state.of(Post) if p.about == approval.id and p.ref and not p.gone]
+        return state, [Effect("publish", {"post": p.id, "force": True}) for p in posts]
+    if isinstance(approval, PastQueue):
+        state, drawn = redraw(state.put(replace(approval, wait=None, answer=answer)), event, approval.id)
+        if answer != PAST or approval.head != change.head:
+            return advance(state, event, replace(change, bypass=None), drawn, tell=True)
+        return advance(state, event, replace(change, past=change.head, bypass=None, queued=None), drawn)
+    if event.data.get("head") != change.head or change.read != change.head:
+        return redraw(state, event, approval.id)
+    state = state.put(replace(approval, wait=None, answer=answer))
+    tap = {**event.data, "seq": event.seq, "at": event.at}
+    approved, scope = change.head if answer == APPROVE else None, "" if answer in (APPROVE, HOLD) else answer
+    change = replace(change, tap=tap, approved=approved, scope=scope, changed="", active=event.at, idles=0)
+    stale = approved and not (change.verdict == "green" and change.fresh)
+    change, follow = judge(change, event) if scope else (change, [read(change)] if stale else [])
+    state, drawn = redraw(state, event, approval.id)
+    return advance(state, event, change, [*drawn, *follow], tell=answer != APPROVE)
+
+
+@on("decision.undone")
+def untapped(state: State, event: Event) -> Result:
+    approval = state.subjects.get(event.subject)
+    if not isinstance(approval, Approval | PastQueue):
+        return core_undone(state, event)
+    change = state[approval.change]
+    current = approval.head == change.head if isinstance(approval, PastQueue) else approval.id == change.approval
+    if approval.open or approval.answer is None or not current or not change.open:
+        return state, []
+    if isinstance(approval, PastQueue):
+        state, drawn = redraw(state.put(replace(approval, wait=OWNER, answer=None)), event, approval.id)
+        change = replace(change, past=None, bypass=approval.id)
+    else:
+        body = offer(change)
+        state = state.put(replace(approval, wait=OWNER, answer=None, doc=body))
+        change = replace(change, tap=None, approved=None, scope="", judging=None, active=event.at, idles=0)
+        same = asks(change) and approval.id == f"{change.id}@{change.head[:7]}"
+        state, drawn = redraw(state, event, approval.id, body) if same else (state, [])
+    return advance(state, event, change, drawn)
+
+
+@executor("change.read")
+async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
+    change, home = (c := state[effect.data["change"]]), github_home(c.repo, c.number)
+    fields = "title,body,state,headRefOid,baseRefName,headRefName,comments,statusCheckRollup"
+    pr = json.loads(await gh("pr", "view", rewrite_github(change.url), "--json", fields))
+    files = await gh("api", "--paginate", f"repos/{home}/pulls/{change.number}/files", "--jq", ".[].filename")
+    out = {"asked": effect.data["head"], "head": pr["headRefOid"], "title": pr["title"], "body": pr["body"]}
+    out |= {"state": pr["state"].lower(), "base": pr["baseRefName"], "branch": pr["headRefName"]}
+    out |= {"files": files.splitlines(), "comments": [c["body"] for c in pr["comments"]]}
+    raw, admin = pr["statusCheckRollup"], setting(change.repo, "admin_merge", False)
+    zero, checks = await stepless(home, raw) if admin else set(), {}
+    for check in raw:
+        name = check.get("name") or check["context"]
+        at = (check.get("conclusion") or check.get("status") or check["state"]).lower()
+        at = "unrun" if (job := unrun(home, check)) and job[1] in zero else at
+        checks[name] = max(at, checks.get(name, at), key=worst) if admin else at
+    return "change.read", change.id, out | {"checks": checks}
+
+
+@executor("change.grade")
+async def grading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
+    c, plug = (s := state[effect.data["change"]]), REPOS.get(github_home(s.repo, s.number)) or repo(s.repo)
+    kind = plug.classify(c) or ("no approval" if not setting(c.repo, "approval", True) else None)
+    return "change.graded", c.id, {"head": c.head, "read": c.read, "kind": kind, "verdict": plug.gate(c)}
+
+
+@executor("change.compare")
+async def comparing(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
+    data, change, home = effect.data, (c := state[effect.data["change"]]), github_home(c.repo, c.number)
+    then = await own(home, data["base"], data["approved"]) if data["approved"] else {"commits": [], "files": []}
+    facts = since(then, await own(home, data["base"], data["head"]))
+    return "change.compared", change.id, {k: data[k] for k in ("tap", "approved", "head")} | facts
+
+
+async def own(repo: str, base: str, head: str) -> Mapping[str, Any]:
+    return json.loads(await gh("api", f"repos/{repo}/compare/{base}...{head}", "--jq", OWN))
+
+
+@executor("change.port")
+async def matching(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
+    data, c = effect.data, state[effect.data["change"]]
+    (name, _, number), (base, _, head) = c.port_of.partition("#"), data["span"].partition("...")
+    src, dst = github_home(name, int(number)), github_home(c.repo, c.number)
+    pr = json.loads(await gh("pr", "view", number, "-R", src, "--json", "state,title,baseRefName,headRefOid"))
+    if pr["state"] != "MERGED":
+        return "change.matched", c.id, {"span": data["span"]}
+    s = patch(pr["title"], await own(src, pr["baseRefName"], pr["headRefOid"]))
+    p = patch(c.title, await own(dst, base, head))
+    return "change.matched", c.id, {"span": data["span"]} | ({"source": s, "port": p} if s and p else {})
+
+
+def patch(title: str, side: Mapping[str, Any]) -> dict[str, Any] | None:
+    files = [{k: f[k] for k in ("filename", "status", "patch")} for f in side["files"]]
+    if not 0 < len(files) < COMPARED or not all(f["patch"] for f in files):
+        return None
+    return {"title": title, "files": files} if sum(len(f["patch"]) for f in files) <= PORTED else None
+
+
+@executor("enqueue")
+@executor("withdraw")
+async def enqueuing(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
+    c, head, land = state[effect.data["change"]], effect.data["head"], effect.kind == "enqueue"
+    kind = "change.landing" if land else "change.withdrawn"
+    plug = REPOS.get(github_home(c.repo, c.number)) or repo(c.repo)
+    if land and not (c.open and c.head == c.queued == head and c.fresh and c.verdict == "green" and landable(state, c)):
+        return kind, c.id, {"head": head, "stale": True}
+    try:
+        admin = {"admin": True} if setting(c.repo, "admin_merge", False) else {}
+        held = await (plug.land(c, **admin) if land else plug.withdraw(replace(c, head=head)))
+    except Exception as error:
+        if not land and not isinstance(error, OSError) and NOT_QUEUED.search(str(error)):
+            return kind, c.id, {"head": head}
+        return kind, c.id, {"head": head, "error": repr(error)}
+    return kind, c.id, {"head": head} | ({"held": held} if held else {})

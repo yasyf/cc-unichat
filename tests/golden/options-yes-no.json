@@ -1,0 +1,48 @@
+{
+  "text": "Restart the stuck builder?",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "Restart the stuck builder?",
+        "emoji": true
+      }
+    },
+    {
+      "type": "actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Yes",
+            "emoji": true
+          },
+          "action_id": "ccu:dec-7:0",
+          "value": "Yes"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "No",
+            "emoji": true
+          },
+          "action_id": "ccu:dec-7:1",
+          "value": "No"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Other",
+            "emoji": true
+          },
+          "action_id": "ccu:other:dec-7",
+          "value": "{\"id\": \"dec-7\", \"label\": \"Other\", \"q\": \"Restart the stuck builder?\", \"o\": [\"Yes\", \"No\"]}"
+        }
+      ]
+    }
+  ]
+}

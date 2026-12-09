@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Initial scaffolding.
+- Unified `cursor` host driver (`CursorCloud` API v1 client) picked by the `implement` role in `profiles.toml`, with Server-Sent Events streaming and `Last-Event-ID` resume, gemini token pricing, warm follow-up with 409 steer retry, cancel on stop, archive on release, and `CURSOR_API_KEY` / `~/.config/cursor/api-key` auth.
+- Claude Code marketplace (`.claude-plugin/marketplace.json`) exposing the `ccu@cc-unichat` plugin, and a `capt-hook` pack under `cc_unichat/plugin/capt-hook/` whose `run_inbox` hook injects a run's new `ccu inbox` mail after each tool call. Runs set `HOOKS_CCU` and `HOOKS_CCU_RUN`, since `capt-hookd` forwards only `HOOKS_`-prefixed variables to hooks.
+- Every run enables the captain-hook plugin, and a run on this Mac loads only the `cc-notes` hook pack plus, in a role that loads the `ccu` plugin, ccu's own pack (`CAPT_HOOK_PACKS`, from `[session]` `packs`), so a coordinator's `ccu steer`, `ask`, `decide` or `task` shows the owner's closest recorded answers first, without the target repo's guards or capt-hook's builtin nudges.
+- Local runs set `HOOKS_CCN_REPOS` to every configured `[repos]` clone, `os.pathsep`-separated, and `HOOKS_CCN_LEDGER_NOTE=off`, so cc-notes' relay hook finds the owner's answers from a run outside any repo, and a run spends no call on cc-notes' SessionStart ledger note.
+
+[Unreleased]: https://github.com/yasyf/cc-unichat/commits/main

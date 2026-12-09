@@ -1,0 +1,60 @@
+from __future__ import annotations
+
+from cc_unichat import slack
+from cc_unichat.doc import Doc, Status
+from cc_unichat.model import Effect
+from cc_unichat.resurface import AGAIN
+from tests.test_reduce import ASKED, Story, routed
+
+
+def asked(story: Story) -> Story:
+    story("decide", "ask-1", doc=ASKED)
+    story("run.ended", "run-2", outcome="ok")
+    story("post.published", "post-3", ref="C1/2.0")
+    return story
+
+
+def test_an_open_decision_is_redrawn_at_the_bottom_of_its_channel_each_interval_until_he_answers() -> None:
+    story = asked(routed())
+    deadline = story.state["dec-3"].wait.deadline
+    assert deadline == AGAIN[2] and story.state["dec-3"].wait.owner
+    story.at = deadline
+    effects = story("deadline.fired", "dec-3", deadline=deadline)
+    assert effects == [Effect("retract", {"post": "post-3"}), Effect("publish", {"post": "post-6.dec-3"})]
+    again = story.state["post-6.dec-3"]
+    assert (again.about, again.channel, again.to, story.state["post-3"].gone) == ("dec-3", "C1", None, True)
+    line = "Still waiting on you, first asked Thu 12:00 AM. It holds up “ship it”."
+    assert Doc.of(again.doc).blocks[-1] == Status("waiting", line)
+    assert story.state["dec-3"].wait.deadline == deadline + AGAIN[2]
+    next_time = story.state["dec-3"].wait.deadline
+    story("decision.answered", "dec-3", answer="a")
+    story.at = next_time
+    assert story("deadline.fired", "dec-3", deadline=next_time) == []
+
+
+def test_a_decision_an_incident_waits_on_comes_back_sooner() -> None:
+    story = Story()
+    story("owner.said", "C1/1.0", text="staging is down", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-hot", rank=0, channel="C1")
+    story("decide", "ask-1", doc=ASKED)
+    assert story.state["dec-3"].wait.deadline == AGAIN[0] < AGAIN[2]
+
+
+def test_a_resurfaced_decision_broadcasts_in_the_asks_thread() -> None:
+    thread = "https://acme.slack.com/archives/C1/p1700000000000100"
+    story = Story()
+    story("owner.said", thread, text="ship it", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("decide", "ask-1", doc=ASKED)
+    story("run.ended", "run-2", outcome="ok")
+    first = story.state["post-3"]
+    assert (first.to, first.broadcast) == (thread, False)
+    assert slack.target(first) == ["reply", "--url", thread]
+    story("post.published", "post-3", ref=f"{thread[:-3]}200?thread_ts=1700000000.000100&cid=C1")
+    deadline = story.state["dec-3"].wait.deadline
+    story.at = deadline
+    effects = story("deadline.fired", "dec-3", deadline=deadline)
+    assert effects == [Effect("retract", {"post": "post-3"}), Effect("publish", {"post": "post-6.dec-3"})]
+    again = story.state["post-6.dec-3"]
+    assert (again.to, again.broadcast) == (thread, True)
+    assert slack.target(again) == ["reply", "--url", thread, "--broadcast"]

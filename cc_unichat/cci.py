@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from .changes import REPOS, Change, github_origin
+from .daemon import Daemon
+from .effects import Executor, Outcome
+from .intake import CONNECT, Follower
+from .model import Effect, State
+from .webhook import deliver
+
+ADDRESS = ("127.0.0.1", 7377)
+DRIVES = {"github": ("github",), "trunk": ("ejected",), "context": ("ccu.context",), "ccu": ()}
+CCU_FIELDS = ("kind", "lane", "text", "seq", "id", "re", "topic", "refs", "to")
+EVENTS = {"pull_request": "pull_request", "review": "pull_request_review", "check": "check_run"}
+SHUT = ("closed", "merged")
+
+
+def drives() -> set[str]:
+    follow = {drive for repo in REPOS.values() for drive in repo.config.get("follow", ())} | {"ccu"}
+    return follow | ({"context"} if any(repo.context() for repo in REPOS.values()) else set())
+
+
+def github(record: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    fields, prs = record["fields"], record["refs"].get("prs", [])
+    attrs, outcome, head = fields["attrs"], fields["outcome"], fields["commit"]
+    if record["topic"] not in EVENTS or record["topic"] == "check" and outcome == "completed":
+        return None
+    numbers = [int(pr.rpartition("#")[2]) for pr in prs]
+    match record["topic"]:
+        case "pull_request":
+            found = {"action": outcome, "head": head, "state": outcome if outcome in SHUT else "open"}
+            found |= {"base": attrs["base"], "branch": attrs["branch"]}
+            found |= {"body": record["body"]["body"]} if record.get("body") else {}
+        case "review":
+            found = {"review": {"login": attrs["reviewer"], "state": outcome.upper(), "head": head}}
+        case _:
+            found = {"head": head, "check": {attrs["check"]: outcome}}
+    repo = attrs.get("repo") or prs[0].rpartition("#")[0]
+    return repo, {"guid": record["id"], "event": EVENTS[record["topic"]], "numbers": numbers, **found}
+
+
+def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
+    if record.get("drive") == "ccu":
+        if isinstance(raw_seq := record["seq"], bool):
+            raise TypeError("ccu record seq must be an int")
+        data = {k: record[k] for k in CCU_FIELDS if k in record} | {"seq": int(raw_seq)}
+        if path := (record.get("refs") or {}).get("path"):
+            data["text"] = Path(path).read_text()
+        if (to := record.get("to")) is not None and not isinstance(to, list):
+            raise TypeError("ccu record to must be a list")
+        daemon.submit("cci.record", "cci:ccu", data)
+    elif record.get("drive") == "context" or record.get("kind") in ("context", "ccu.context"):
+        body = record["body"]
+        if isinstance(body, Mapping):
+            text = body["text"] if "text" in body else body["body"]
+            raw_name = body.get("name") or (record.get("refs") or {}).get("path") or ""
+        elif isinstance(body, str):
+            text, raw_name = body, (record.get("refs") or {}).get("path") or ""
+        else:
+            raise TypeError(f"unsupported ccu.context body: {type(body).__name__}")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("empty ccu.context body")
+        name = raw_name.replace("\\", "/").rsplit("/", 1)[-1] if isinstance(raw_name, str) and raw_name else ""
+        data = {"text": text, "cci": record["seq"]} | ({"name": name} if name else {})
+        daemon.submit("context.put", record.get("lane") or "", data)
+    elif record["drive"] == "trunk":
+        name, _, num = (ref := record["refs"]["prs"][0]).partition("#")
+        key = f"{github_origin(daemon.state, name, {'numbers': [int(num)]})}#{num}" if num.isdigit() else ref
+        if isinstance(change := daemon.state.subjects.get(key), Change) and change.open and change.queued:
+            daemon.submit("change.landing", change.id, {"head": change.queued, "error": record["text"]})
+    elif (found := github(record)) is not None:
+        deliver(daemon, *found)
+
+
+def follower(daemon: Daemon) -> Executor:
+    async def follow(id: str, effect: Effect, state: State) -> Outcome:
+        drive, attempt = effect.data["drive"], {"attempt": effect.data["attempt"]}
+        subject = f"cci:{drive}"
+        params = [f"drive={drive}", *(f"kind={kind}" for kind in DRIVES[drive])]
+        if isinstance(stream := state.subjects.get(subject), Follower) and stream.cursor:
+            params.append(f"since={stream.cursor}")
+        writer: asyncio.StreamWriter | None = None
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(*ADDRESS, limit=25 * 1024 * 1024), CONNECT)
+            writer.write(f"GET /v1/stream?{'&'.join(params)} HTTP/1.0\r\nAccept: text/event-stream\r\n\r\n".encode())
+            status = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), CONNECT)).split(b" ", 2)[1]
+            if status != b"200":
+                return "cci.lost", subject, {**attempt, "error": f"answered {status.decode()}"}
+            daemon.submit("cci.up", subject, attempt)
+            if drive not in ("context", "ccu"):
+                daemon.submit("github.missed", drive, {})
+            async for line in reader:
+                if not line.startswith(b"data: "):
+                    continue
+                try:
+                    take(daemon, json.loads(line[6:]))
+                except (ValueError, LookupError, TypeError, AttributeError) as error:
+                    daemon.submit("cci.unread", subject, {"error": repr(error)})
+            return "cci.lost", subject, {**attempt, "error": "the stream ended"}
+        except Exception as error:
+            return "cci.lost", subject, {**attempt, "error": repr(error)}
+        finally:
+            if writer:
+                writer.close()
+
+    return follow

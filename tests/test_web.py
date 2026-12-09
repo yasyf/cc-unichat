@@ -1,0 +1,1239 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from cc_unichat import cli, pages, picture, web
+from cc_unichat.clock import deadlines
+from cc_unichat.daemon import Daemon
+from cc_unichat.effects import Outcome
+from cc_unichat.hosts import META
+from cc_unichat.log import Log
+from cc_unichat.model import Ask, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
+from cc_unichat.reduce import MAIN, PUBLISH_TRIES
+from cc_unichat.spend import BUDGET, Raise
+from tests.test_changes import APPROVAL, H1, H2, PR, READ, built
+from tests.test_reduce import Story
+
+QUESTION = {"title": "Roll back?", "blocks": [{"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]}]}
+SEE = {"blocks": [{"kind": "text", "text": "see {dec-9|the question} and {lane-hot|the incident}"}]}
+
+
+def board() -> Story:
+    story = built(verdict="green")
+    story("owner.said", "C2/2.0", text="staging is down", channel="C2")
+    story("judge.answered", "ask-7", question="route", lane="lane-hot", channel="C2", rank=0, project="Reliability")
+    story("decide", "ask-7", doc=QUESTION)
+    story("owner.said", "C3/3.0", text="blue-green this week", channel="C3")
+    story(
+        "judge.answered",
+        "ask-10",
+        question="route",
+        lane="lane-bg",
+        channel="C3",
+        rank=1,
+        project="Database",
+        priorities=["lane-bg"],
+    )
+    story("decide", "ask-10", doc=QUESTION | {"title": "Writes first?"})
+    story("run.ended", "run-8", outcome="ok")
+    story("run.ended", "run-11", outcome="ok")
+    return story
+
+
+def spoken(story: Story, about: str, text: str, done: bool = False) -> str:
+    story("say", about, doc={"blocks": [{"kind": "text", "text": text}]}, done=done)
+    post = f"post-{story.state.seq}"
+    story("judge.answered", post, question="post")
+    story("post.published", post, ref=story.state[post].to or "https://acme.slack.com/archives/C1/p1", drawn="d")
+    return post
+
+
+def ids(queue: list[dict]) -> list[str]:
+    return [i["id"] for i in queue]
+
+
+def test_the_queue_puts_decisions_and_pr_approvals_together_most_urgent_first() -> None:
+    queue = web.project(board().state, 0.0)["queue"]
+    assert ids(queue) == ["dec-9", "dec-12", APPROVAL]
+    assert [(i["kind"], i["rank"]) for i in queue] == [("decision", 0), ("decision", 1), ("change", 2)]
+    assert queue[0]["why"] == "Incident · holds up “Staging is down”"
+    assert queue[1]["why"] == "Priority: Blue-green this week · holds up “Blue-green this week”"
+    assert queue[2]["why"] == "holds up “Fix the flake”"
+    assert queue[2]["unlocks"] == [{"id": "ask-1", "kind": "ask", "title": "Fix the flake"}]
+    assert all(i["runs"] == [] for i in queue)
+    assert queue[2]["options"] == ["Merge", "Hold"]
+
+
+def test_within_a_rank_what_blocks_more_comes_first() -> None:
+    story = board()
+    story("decide", "ask-1", doc=QUESTION | {"title": "Which flake?"})
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "on it"}]})
+    queue = web.project(story.state, 0.0)["queue"]
+    rest = [i for i in queue if i["rank"] == 2]
+    assert [i["blocks"] for i in rest] == sorted((i["blocks"] for i in rest), reverse=True)
+
+
+def test_an_item_he_is_asking_about_drops_until_the_answer_comes_back() -> None:
+    story = board()
+    story("owner.said", "web/q1", text="why not friday?", about="dec-9")
+    queue = web.project(story.state, 0.0)["queue"]
+    assert ids(queue)[-1] == "dec-9"
+    assert queue[-1]["why"].startswith("Being answered")
+    spoken(story, f"ask-{story.state.seq}", "Friday misses the freeze.", done=True)
+    assert ids(web.project(story.state, 0.0)["queue"])[0] == "dec-9"
+
+
+def test_a_filter_keeps_the_ranked_order_and_only_that_projects_items() -> None:
+    queue = web.project(board().state, 0.0)["queue"]
+    assert [i["id"] for i in queue if i["project"] == "Database"] == ["dec-12"]
+    assert [i["id"] for i in queue if "lane-bg" in (i["lane"], *i["priorities"])] == ["dec-12"]
+    assert [i["id"] for i in queue if i["kind"] == "change"] == [APPROVAL]
+    assert [i["id"] for i in queue if i["kind"] == "decision"] == ["dec-9", "dec-12"]
+
+
+def test_every_open_ask_sits_in_exactly_one_project_and_each_priority_lists_its_asks() -> None:
+    view = web.project(board().state, 0.0)
+    placed = [a for p in view["projects"] for lane in p["lanes"] for a in lane["asks"]]
+    assert sorted(placed) == sorted(view["asks"]) and len(placed) == len(set(placed))
+    assert {p["id"]: p["asks"] for p in view["priorities"]} == {"lane-hot": ["ask-7"], "lane-bg": ["ask-10"]}
+    assert {lane["id"]: lane["kind"] for lane in view["lanes"]}["lane-a"] == "project"
+
+
+def test_the_top_band_holds_only_what_he_can_act_on_and_incidents() -> None:
+    assert web.project(board().state, 0.0)["band"] == {"decisions": 2, "changes": 1, "incidents": ["ask-7"]}
+
+
+def test_an_answered_item_leaves_the_queue_and_undo_brings_it_back() -> None:
+    story = board()
+    story("decision.answered", "dec-9", answer="Yes", source="web")
+    view = web.project(story.state, 0.0)
+    assert "dec-9" not in ids(view["queue"])
+    story("decision.undone", "dec-9", source="web")
+    assert "dec-9" in ids(web.project(story.state, 0.0)["queue"])
+
+
+def test_references_open_the_exact_dashboard_view_never_slack() -> None:
+    story = board()
+    story("say", "ask-7", doc=SEE)
+    story("post.published", f"post-{story.state.seq}", ref="https://acme.slack.com/archives/C2/p1", drawn="d")
+    state = story.state
+    links = web.project(state, 0.0)["links"]
+    pages = {k: v for k, v in links.items() if k.startswith("page-")}
+    assert {k: v for k, v in links.items() if k not in pages} == {
+        "dec-9": "#/queue/dec-9",
+        "lane-hot": "#/priority/lane-hot",
+    }
+    assert pages and all(v == f"#/page/{k}" for k, v in pages.items())
+    assert web.href(state, "dec-9") == "#/queue/dec-9"
+    assert web.href(state, PR) == f"#/queue/{APPROVAL}"
+    assert web.href(state, "lane-a") == "#/lane/lane-a"
+    assert web.href(state, "ask-1") == "#/item/ask-1"
+    post = next(p for p in state.of(Post) if p.about == "ask-7")
+    assert web.href(state, post.id) == "#/item/ask-7"
+
+
+def test_a_run_shows_its_live_progress() -> None:
+    story = board()
+    story("task", "ask-7", brief="rotate the secret")
+    run = f"run-{story.state.seq}"
+    story("run.alive", run, progress="rotated 2 of 3 secrets")
+    view = web.project(story.state, 0.0)
+    assert next(r for r in view["runs"] if r["id"] == run)["progress"] == "rotated 2 of 3 secrets"
+    assert view["tasks"][story.state[run].about]["progress"] == "rotated 2 of 3 secrets"
+
+
+def test_cost_rolls_up_every_runs_dollars() -> None:
+    story = board()
+    story("run.ended", "run-3", outcome="ok", dollars=1.25, model="opus")
+    cost = web.project(story.state, 0.0)["cost"]
+    assert cost["dollars"] == 1.25 and cost["by"]["role"]["builder"] == 1.25 and cost["by"]["model"]["opus"] == 1.25
+
+
+def test_the_nav_is_exactly_the_screens_he_kept() -> None:
+    nav = web.project(board().state, 0.0)["nav"]
+    assert [(n["id"], n["href"]) for n in nav] == [
+        ("queue", "#/queue"),
+        ("now", "#/now"),
+        ("agents", "#/agents"),
+        ("history", "#/history"),
+    ]
+    site = (web.SITE / "app.js").read_text()
+    for gone in ("#/plan", "#/status", "#/chat", "#/asks", "#/review"):
+        assert gone not in site
+
+
+def test_a_push_that_adds_an_item_or_a_reply_tells_him() -> None:
+    story = board()
+    before = story.state
+    story("decide", "ask-1", doc=QUESTION | {"title": "Which flake?"})
+    assert web.news(before, story.state) == [
+        {"title": "Needs you", "body": "Which flake?", "href": f"#/queue/dec-{story.state.seq}"}
+    ]
+    before = story.state
+    spoken(story, "ask-10", "Writes go first.")
+    assert web.news(before, story.state) == [{"title": "Reply", "body": "Writes go first.", "href": "#/item/ask-10"}]
+    before = story.state
+    story("reacted", "C1/1.0", emoji="eyes")
+    assert web.news(before, story.state) == []
+
+
+def test_hotkeys_do_their_action() -> None:
+    state = board().state
+    merge = {"answer": "Merge", "source": "web", "head": H1}
+    assert web.pressed(state[APPROVAL], "a", H1) == ("decision.answered", APPROVAL, merge)
+    assert web.pressed(state["dec-9"], "2", None) == (
+        "decision.answered",
+        "dec-9",
+        {"answer": "No", "source": "web", "head": None},
+    )
+    with pytest.raises(web.WebError):
+        web.pressed(state["dec-9"], "a", None)
+    with pytest.raises(web.WebError):
+        web.pressed(state["dec-9"], "u", None)
+
+
+def test_a_question_on_an_item_reaches_that_items_lane_naming_it() -> None:
+    story = board()
+    effects = story("owner.said", "web/q1", text="why not friday?", about="dec-9")
+    ask = story.state[f"ask-{story.state.seq}"]
+    assert ask.about == "dec-9"
+    assert (ask.lane, ask.project) == ("lane-hot", "Reliability")
+    assert [e.kind for e in effects if e.kind != "react"] == ["run.start", "title"]
+    assert story.state.seq in next(e for e in effects if e.kind == "run.start").data["events"]
+
+
+def test_a_general_message_from_the_web_is_routed_and_its_eyes_stay_off_slack() -> None:
+    story = Story()
+    effects = story("owner.said", "web/m1", text="what's left on the database?")
+    assert [e.kind for e in effects] == ["react", "judge", "title"]
+    assert story("owner.said", "web/m1", text="what's left on the database?") == []
+
+
+@pytest.mark.anyio
+async def test_slack_never_sees_a_web_reaction_post_or_retraction() -> None:
+    story = Story()
+    story("owner.said", "web/m1", text="status?")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel=None)
+    post = spoken(story, "ask-1", "Two wait on you.")
+    state = story.state
+    react = Effect("react", {"ref": "web/m1", "emoji": "eyes"})
+    assert await web.reacted("1.0", react, state) == ("reacted", "web/m1", {"emoji": "eyes"})
+    assert (await web.published("2.0", Effect("publish", {"post": post}), state))[:2] == ("post.published", post)
+    assert await web.retracted("3.0", Effect("retract", {"post": post}), state) == ("post.retracted", post, {})
+
+
+@pytest.mark.anyio
+async def test_a_reply_to_a_web_ask_lands_on_the_web() -> None:
+    story = Story()
+    story("owner.said", "web/m1", text="status?")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel=None)
+    published = spoken(story, "ask-1", "Two wait on you.", done=True)
+    post = story.state[published]
+    assert (post.to, post.ref) == ("web/m1", "web/m1")
+    assert (await web.published("x", Effect("publish", {"post": post.id}), story.state))[:2] == (
+        "post.published",
+        post.id,
+    )
+    assert not story.state["ask-1"].open
+    assert web.project(story.state, 0.0)["asks"] == {}
+
+
+def test_a_web_ask_on_a_slack_lane_posts_top_level_to_the_channel() -> None:
+    story = Story()
+    story("owner.said", "web/m1", text="status?")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    published = spoken(story, "ask-1", "Two wait on you.", done=True)
+    post = story.state[published]
+    assert (post.channel, post.to) == ("C1", None)
+
+
+def test_opening_a_pr_starts_one_review_run_per_head() -> None:
+    story = board()
+    state = story.state
+    daemon = type("D", (), {"state": state})()
+    heard = web.Web.heard(type("W", (), {"daemon": daemon})(), f"review:{PR}", "")
+    effects = story(*heard[:2], **heard[2])
+    assert [(e.kind, e.data["role"]) for e in effects if e.kind == "run.start"] == [("run.start", "side")]
+    assert story(*heard[:2], **heard[2]) == []
+
+
+def test_the_dashboard_answers_the_same_event_slack_does() -> None:
+    daemon = type("D", (), {"state": board().state})()
+    channel = type("W", (), {"daemon": daemon})()
+    assert web.Web.heard(channel, "answer:dec-9", "Yes") == (
+        "decision.answered",
+        "dec-9",
+        {"answer": "Yes", "source": "web", "head": None},
+    )
+    assert web.Web.heard(channel, "undo:dec-9", "") == ("decision.undone", "dec-9", {"source": "web"})
+    assert web.Web.heard(channel, "ask:q2:dec-9", "why?") == (
+        "owner.said",
+        "web/q2",
+        {"text": "why?", "about": "dec-9"},
+    )
+    with pytest.raises(web.WebError):
+        web.Web.heard(channel, "say:ask-1", "{}")
+
+
+def test_history_reads_the_moments_from_the_log() -> None:
+    events = [
+        Event(1, 10.0, "owner.said", "C1/1.0", {"text": "ship the damn thing"}),
+        Event(2, 11.0, "reacted", "C1/1.0", {"emoji": "eyes"}),
+        Event(3, 12.0, "github", "o/r", {"state": "merged", "title": "fix: flake"}),
+    ]
+    assert web.history(events) == [
+        {
+            "seq": 1,
+            "at": 10.0,
+            "kind": "owner.said",
+            "subject": "C1/1.0",
+            "label": "You asked",
+            "text": "ship the damn thing",
+        },
+        {"seq": 3, "at": 12.0, "kind": "merged", "subject": "o/r", "label": "PR merged", "text": "fix: flake"},
+    ]
+
+
+def test_static_files_never_leave_the_site() -> None:
+    assert web.served("/../web.py", "t")[0] == 404
+    assert web.served("/%2e%2e/web.py", "t")[0] == 404
+    assert web.served("/visuals.js", "t")[0] == 200
+    assert web.served("/node_modules/cc-ui/package.json", "t")[0] == 200
+    assert web.served("/node_modules/../web.py", "t")[0] == 404
+    status, page = web.served("/", "s3cret")
+    assert status == 200 and b'name="ccu-token" content="s3cret"' in page
+
+
+async def frames(reader: asyncio.StreamReader) -> dict:
+    while not (line := await reader.readline()).startswith(b"data: "):
+        pass
+    return json.loads(line.removeprefix(b"data: "))
+
+
+@pytest.mark.anyio
+async def test_a_change_pushes_exactly_once_and_an_idle_stream_sends_nothing(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(b"GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+    first = await frames(reader)
+    assert first["view"]["queue"] == [] and first["history"] == []
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    pushed = await frames(reader)
+    assert list(pushed["view"]["asks"]) == ["ask-1"] and pushed["moments"][0]["kind"] == "owner.said"
+    daemon.submit("reacted", "C1/1.0", {"emoji": "eyes"})
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(frames(reader), 0.3)
+    writer.close()
+    for task in daemon.running:
+        task.cancel()
+    server.close()
+
+
+@pytest.mark.anyio
+async def test_a_write_from_off_the_tailnet_owner_is_refused(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    status, reply = await channel.act({"action": "ask:q1", "value": "hi"}, allowed=False)
+    message = json.loads(reply.partition(b"\r\n\r\n")[2])["error"]
+    assert status == 403 and daemon.state.seq == 0
+    assert "{" not in message and "}" not in message and "reload" in message.lower()
+    status, reply = await channel.act({"action": "say:ask-1", "value": "{}"}, allowed=True)
+    bad = json.loads(reply.partition(b"\r\n\r\n")[2])["error"]
+    assert status == 400 and daemon.state.seq == 0 and "{" not in bad and "}" not in bad
+    site = (web.SITE / "app.js").read_text()
+    assert "await response.text() ||" not in site and "(await response.json()).error" in site
+    for task in daemon.running:
+        task.cancel()
+
+
+@pytest.mark.anyio
+async def test_a_tap_the_daemon_refuses_is_an_error_on_the_dashboard(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix the flake", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", "ask-1", {"brief": "fix it"})
+    daemon.submit("change.reported", PR, {"run": "run-3", "head": H1})
+    daemon.submit("change.read", PR, {"asked": H1, "head": H1, **READ})
+    daemon.submit("change.graded", PR, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
+    channel = web.Web(daemon)
+    status, reply = await channel.act({"action": f"answer:{APPROVAL}", "value": "Merge", "head": H2}, allowed=True)
+    stale = json.loads(reply.partition(b"\r\n\r\n")[2])["error"]
+    assert status == 409 and daemon.state[APPROVAL].open and "{" not in stale and "}" not in stale
+    status, _ = await channel.act({"action": f"answer:{APPROVAL}", "value": "Merge", "head": H1}, allowed=True)
+    assert status == 200 and daemon.state[PR].approved == H1
+    for task in daemon.running:
+        task.cancel()
+
+
+async def posted(port: int, origin: str, token: str | None, payload: dict[str, object] | None = None) -> bytes:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    body = json.dumps(payload or {"action": "ask:q1", "value": "hi"}).encode()
+    signed = "" if token is None else f"X-Ccu-Token: {token}\r\n"
+    head = f"POST /act HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\n{signed}"
+    head += f"Content-Length: {len(body)}\r\n\r\n"
+    writer.write(head.encode() + body)
+    reply = await reader.read()
+    writer.close()
+    return reply.split(b"\r\n")[0]
+
+
+@pytest.mark.anyio
+async def test_only_a_page_the_dashboard_served_can_write(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    here = f"http://127.0.0.1:{port}"
+    assert await posted(port, "https://example.com", channel.token) == b"HTTP/1.1 403 Forbidden"
+    assert await posted(port, here, None) == b"HTTP/1.1 403 Forbidden"
+    assert await posted(port, here, "a-guess") == b"HTTP/1.1 403 Forbidden"
+    assert daemon.state.seq == 0
+    assert await posted(port, here, channel.token) == b"HTTP/1.1 200 OK"
+    assert daemon.state.seq >= 1
+    assert channel.token not in channel.snapshot().decode()
+    assert channel.token not in json.dumps([e.data for e in daemon.log.events()])
+    for task in daemon.running:
+        task.cancel()
+    server.close()
+
+
+@pytest.mark.anyio
+async def test_a_restarted_daemon_keeps_its_token_and_accepts_answers_from_an_open_tab(tmp_path: Path) -> None:
+    first_daemon = Daemon(Log(tmp_path / "log.db"), {})
+    first_daemon.submit("owner.said", "web/1", {"text": "keep it as built?"})
+    first_daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    first_daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    decision_id = f"dec-{first_daemon.state.seq}"
+    first = web.Web(first_daemon)
+    assert (tmp_path / "web-token").stat().st_mode & 0o777 == 0o600
+    for task in first_daemon.running:
+        task.cancel()
+    if first_daemon.timer:
+        first_daemon.timer.cancel()
+    await asyncio.gather(*first_daemon.running, return_exceptions=True)
+    first_daemon.log.db.close()
+
+    second_daemon = Daemon(Log(tmp_path / "log.db"), {})
+    second = web.Web(second_daemon)
+    assert second.token == first.token
+    server = await asyncio.start_server(lambda r, w: second.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        answer = {"action": f"answer:{decision_id}", "value": "Yes"}
+        assert await posted(port, f"http://127.0.0.1:{port}", first.token, answer) == b"HTTP/1.1 200 OK"
+        assert second_daemon.state[decision_id].answer == "Yes"
+        assert not second_daemon.state[decision_id].open
+        other_dir = tmp_path / "other"
+        other_dir.mkdir()
+        other_daemon = Daemon(Log(other_dir / "log.db"), {})
+        assert web.Web(other_daemon).token != first.token
+        other_daemon.log.db.close()
+    finally:
+        server.close()
+        for task in second_daemon.running:
+            task.cancel()
+        if second_daemon.timer:
+            second_daemon.timer.cancel()
+
+
+def test_a_tapped_pr_shows_his_answer_and_leaves_the_queue() -> None:
+    story = board()
+    story("decision.answered", APPROVAL, answer="Merge", source="web", head=H1)
+    view = web.project(story.state, 0.0)
+    assert view["changes"][PR]["tap"] == "Merge"
+    assert APPROVAL not in ids(view["queue"])
+
+
+async def opened(
+    channel: web.Web, last: int | None = None
+) -> tuple[asyncio.Server, asyncio.StreamReader, asyncio.StreamWriter]:
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+    resume = f"Last-Event-ID: {last}\r\n" if last is not None else ""
+    writer.write(f"GET /stream HTTP/1.1\r\nHost: x\r\n{resume}\r\n".encode())
+    return server, reader, writer
+
+
+@pytest.mark.anyio
+async def test_a_slow_client_holds_one_pending_projection_that_carries_every_moment(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    server, reader, writer = await opened(channel)
+    await frames(reader)
+    for n in range(3):
+        daemon.submit("owner.said", f"C1/{n}.0", {"text": f"ask {n}", "channel": "C1"})
+    [pending] = channel.streams.values()
+    assert pending["seq"] == 3 and list(pending["view"]["asks"]) == ["ask-1", "ask-2", "ask-3"]
+    pushed = await frames(reader)
+    assert [m["text"] for m in pushed["moments"]] == ["ask 0", "ask 1", "ask 2"]
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(frames(reader), 0.3)
+    writer.close()
+    for task in daemon.running:
+        task.cancel()
+    server.close()
+
+
+@pytest.mark.anyio
+async def test_history_is_a_bounded_page_older_pages_come_by_cursor_and_a_reconnect_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(web, "PAGE", 2)
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    for n in range(4):
+        daemon.submit("owner.said", f"C1/{n}.0", {"text": f"ask {n}", "channel": "C1"})
+        daemon.submit("reacted", f"C1/{n}.0", {"emoji": "eyes"})
+    server, reader, writer = await opened(channel)
+    first = await frames(reader)
+    assert [m["seq"] for m in first["history"]] == [5, 7] and first["more"] == 5 and first["since"] == 0
+    assert [m["seq"] for m in channel.page(before=first["more"])["history"]] == [1, 3]
+    writer.close()
+    server.close()
+    server, reader, writer = await opened(channel, last=6)
+    resumed = await frames(reader)
+    assert [m["seq"] for m in resumed["history"]] == [7] and resumed["since"] == 6 and resumed["more"] is None
+    writer.close()
+    for task in daemon.running:
+        task.cancel()
+    server.close()
+
+
+@pytest.mark.anyio
+async def test_a_web_message_routed_to_a_lane_with_no_channel_reaches_the_dashboard_and_nothing_retries() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone="America/New_York")
+    story("owner.said", "C1/1.0", text="build it", channel="C1")
+    story("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
+    story("run.alive", "run-3", progress="Bash: make", dollars=1.0)
+    story("owner.said", "web/e2e-cursor-1", text="what's left?")
+    effects = story("judge.answered", "ask-5", question="route", lane="lane-main", channel=None)
+    assert story.state["lane-main"].channel == "web/lane-main"
+    raised = next(story.state.of(Raise))
+    assert raised.lane == "lane-main"
+    post = next(p for p in story.state.of(Post) if p.about == raised.id)
+    assert post.where == "web/e2e-cursor-1"
+    publish = next(e for e in effects if e.kind == "publish" and e.data["post"] == post.id)
+    kind, subject, data = await web.published("6.0", publish, story.state)
+    assert (kind, subject, data["ref"]) == ("post.published", post.id, "web/e2e-cursor-1")
+    story(kind, subject, **data)
+    pending = [Effect("publish", {"post": p.id}) for p in story.state.of(Post) if p.open]
+    for _ in range(PUBLISH_TRIES + 1):
+        for effect in pending:
+            if (sent := story.state[effect.data["post"]]).where.startswith("web/"):
+                kind, subject, data = await web.published("x", effect, story.state)
+                story(kind, subject, **data)
+            else:
+                story("post.published", sent.id, ref=f"https://acme.slack.com/archives/C1/p{sent.at}", drawn="d")
+        pending = []
+        for deadline, id in deadlines(story.state):
+            story.at = deadline
+            fired = story("deadline.fired", id, deadline=deadline)
+            assert Effect("publish", {"post": post.id}) not in fired
+            pending += [e for e in fired if e.kind == "publish"]
+    assert not story.state[post.id].open and story.state[post.id].ref == "web/e2e-cursor-1"
+    assert all(p.where for p in story.state.of(Post))
+    assert not [s for s in story.state.defects if s.startswith(("effect.failed", "post.lost"))]
+
+
+def test_a_reply_to_a_web_ask_in_a_lane_with_no_channel_goes_back_to_where_he_asked() -> None:
+    story = Story()
+    story("owner.said", "web/e2e-cursor-1", text="what's left?")
+    story("judge.answered", "ask-1", question="route", lane="lane-main", channel=None)
+    published = spoken(story, "ask-1", "Nothing is left.", done=True)
+    post = story.state[published]
+    assert (post.to, post.channel, post.ref) == ("web/e2e-cursor-1", "web/lane-main", "web/e2e-cursor-1")
+    assert not story.state["ask-1"].open
+
+
+@pytest.mark.anyio
+async def test_a_meta_lane_with_no_channel_posts_its_answer_on_the_dashboard() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone="America/New_York")
+    assert story.state[META].channel == "web/lane-meta"
+    story("owner.said", "defect-27.0", text="make the whole class impossible")
+    story("judge.answered", "ask-2", question="route", lane=META, channel=None)
+    effects = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "Fixed."}]}, done=True)
+    assert story.state["post-4"].where == "web/lane-meta"
+    kind, subject, data = await web.published("5.0", next(e for e in effects if e.kind == "publish"), story.state)
+    story(kind, subject, **data)
+    assert not story.state["ask-2"].open
+
+
+def test_a_slack_message_adopts_its_channel_for_a_lane_the_dashboard_opened() -> None:
+    story = Story()
+    story("owner.said", "web/m1", text="status?")
+    story("judge.answered", "ask-1", question="route", lane="lane-main", channel=None)
+    story("owner.said", "C9/2.0", text="and now?", channel="C9")
+    story("judge.answered", "ask-3", question="route", lane="lane-main", channel="C9")
+    assert story.state["lane-main"].channel == "C9"
+    story("owner.said", "web/m2", text="again?")
+    story("judge.answered", "ask-5", question="route", lane="lane-main", channel=None)
+    assert story.state["lane-main"].channel == "C9"
+
+
+async def ccu_post(port: int, payload: dict) -> tuple[int, dict]:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    body = json.dumps(payload).encode()
+    head = f"POST /ccu HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+    writer.write(head + body)
+    raw = await reader.read()
+    writer.close()
+    status, _, data = raw.partition(b"\r\n\r\n")
+    return int(status.split(b" ")[1]), json.loads(data)
+
+
+@pytest.mark.anyio
+async def test_a_remote_peer_acts_only_as_its_own_open_run_and_an_unmapped_peer_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", id, {}
+
+    executors = {k: noop for k in ("react", "judge", "run.start", "run.follow", "host.release", "change.read", "title")}
+    daemon = Daemon(Log(tmp_path / "log.db"), executors)
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix a", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", "ask-1", {"brief": "work a", "role": "builder"})
+    run_a = next(r.id for r in daemon.state.of(Run) if r.role == "builder")
+    daemon.submit("run.started", run_a, {"stream": "/s/a.jsonl", "pid": 1, "host": "m-a", "workspace": "pool-a"})
+    daemon.submit("owner.said", "C2/2.0", {"text": "fix b", "channel": "C2"})
+    ask_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask_b, {"question": "route", "lane": "lane-b", "channel": "C2"})
+    daemon.submit("task", ask_b, {"brief": "work b", "role": "builder"})
+    run_b = next(r.id for r in daemon.state.of(Run) if r.role == "builder" and r.id != run_a)
+    daemon.submit("run.started", run_b, {"stream": "/s/b.jsonl", "pid": 2, "host": "m-b", "workspace": "pool-b"})
+    daemon.submit("task", ask_b, {"brief": "done", "role": "rote"})
+    run_done = next(r.id for r in daemon.state.of(Run) if r.role == "rote")
+    daemon.submit("run.started", run_done, {"stream": "/s/d.jsonl", "pid": 3, "host": "m-d", "workspace": "pool-done"})
+    daemon.submit("run.ended", run_done, {"outcome": "ok"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+
+    peer: list[str | None] = ["pool-a"]
+
+    async def fake_run(*args: str) -> str | None:
+        if peer[0] is None:
+            return None
+        node = {"Name": f"{peer[0]}.example.invalid."}
+        return json.dumps({"Node": node, "UserProfile": {"LoginName": "tagged-devices"}})
+
+    monkeypatch.setattr(web, "run", fake_run)
+    channel = web.Web(daemon)
+    tailnet = await asyncio.start_server(lambda r, w: channel.handle(r, w, False), "127.0.0.1", 0)
+    loopback = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port, local_port = tailnet.sockets[0].getsockname()[1], loopback.sockets[0].getsockname()[1]
+    try:
+        status, reply = await ccu_post(
+            port, {"kind": "change.reported", "subject": PR, "data": {"run": run_b, "head": H1}}
+        )
+        assert status == 200 and "seq" in reply
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+        assert (daemon.state[PR].ask, daemon.state[PR].lane) == ("ask-1", "lane-a")
+        reported = next(e for e in daemon.log.events() if e.kind == "change.reported" and e.subject == PR)
+        assert reported.data["run"] == run_a
+
+        status, reply = await ccu_post(
+            port, {"kind": "ruling", "subject": "ci", "data": {"run": run_b, "words": "keep it fast"}}
+        )
+        assert status == 200 and "seq" in reply
+        ruled = next(e for e in daemon.log.events() if e.kind == "ruling" and e.subject == "ci")
+        assert ruled.data["run"] == run_a
+
+        status, shown = await ccu_post(port, {"kind": "show", "subject": run_a})
+        assert status == 200 and shown["workspace"] == "pool-a"
+
+        before = daemon.state.seq
+        assert await ccu_post(port, {"kind": "spend", "subject": ""}) == (403, {"refused": "spend"})
+        assert await ccu_post(port, {"kind": "decision.answered", "subject": "dec-1", "data": {"answer": "Merge"}}) == (
+            403,
+            {"refused": "decision.answered"},
+        )
+
+        peer[0] = "pool-stranger"
+        assert await ccu_post(port, {"kind": "ruling", "subject": "x", "data": {"words": "no"}}) == (
+            403,
+            {"refused": "no open remote run for pool-stranger"},
+        )
+        peer[0] = "pool-done"
+        assert await ccu_post(port, {"kind": "ruling", "subject": "x", "data": {"words": "no"}}) == (
+            403,
+            {"refused": "no open remote run for pool-done"},
+        )
+        peer[0] = None
+        assert await ccu_post(port, {"kind": "ruling", "subject": "x", "data": {"words": "no"}}) == (
+            403,
+            {"refused": "no open remote run for peer"},
+        )
+        peer[0] = "pool-a"
+        assert await ccu_post(local_port, {"kind": "ruling", "subject": "x", "data": {"words": "no"}}) == (
+            403,
+            {"refused": "no open remote run for peer"},
+        )
+        assert daemon.state.seq == before
+    finally:
+        tailnet.close()
+        loopback.close()
+        for task in daemon.running:
+            task.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+
+
+@pytest.mark.anyio
+async def test_a_builders_ccu_change_over_the_tailnet_route_creates_the_change_and_its_approve_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", id, {}
+
+    async def read_pr(id: str, effect: Effect, state: State) -> Outcome:
+        head = effect.data["head"]
+        return "change.read", effect.data["change"], {"asked": head, "head": head, **READ}
+
+    async def grade_pr(id: str, effect: Effect, state: State) -> Outcome:
+        head = effect.data["head"]
+        return "change.graded", effect.data["change"], {"head": head, "read": head, "kind": None, "verdict": "green"}
+
+    async def publish(id: str, effect: Effect, state: State) -> Outcome:
+        return "post.published", effect.data["post"], {"ref": f"C1/{id}"}
+
+    executors = {
+        "react": noop,
+        "judge": noop,
+        "run.start": noop,
+        "run.follow": noop,
+        "change.read": read_pr,
+        "change.grade": grade_pr,
+        "publish": publish,
+        "title": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), executors)
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix the flake", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", "ask-1", {"brief": "fix it", "role": "builder"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    builder_run = next(r.id for r in daemon.state.of(Run) if r.role == "builder")
+    daemon.submit(
+        "run.started",
+        builder_run,
+        {"stream": "/s/b.jsonl", "pid": 1, "host": "m-1", "workspace": "pool-builder"},
+    )
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+
+    peer = ["pool-builder"]
+
+    async def fake_run(*args: str) -> str | None:
+        node = {"Name": f"{peer[0]}.example.invalid."}
+        return json.dumps({"Node": node, "UserProfile": {"LoginName": "tagged-devices"}})
+
+    monkeypatch.setattr(web, "run", fake_run)
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, False), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    monkeypatch.setenv("CCU_URL", f"http://127.0.0.1:{port}/")
+    lead = {"headline": "Fix flake", "why": "Flaky CI", "what": "Fixes retry", "downstream": "None"}
+    args = ["change", PR, "--head", H1, "--ready", "--lead", json.dumps(lead)]
+    try:
+        result = await asyncio.to_thread(CliRunner().invoke, cli.main, args)
+        assert result.exit_code == 0, result.output
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+        change = daemon.state[PR]
+        assert (change.ask, change.lane, change.head, change.ready) == ("ask-1", "lane-a", H1, True)
+        assert dict(change.lead) == lead
+        approval = daemon.state[APPROVAL]
+        assert approval.open and approval.wait.owner and approval.change == PR
+        assert any(p.about == APPROVAL and p.ref for p in daemon.state.of(Post))
+
+        peer[0] = "pool-other"
+        refused = await asyncio.to_thread(CliRunner().invoke, cli.main, args)
+        assert refused.exit_code == 1
+        assert "no open remote run for pool-other" in refused.output
+    finally:
+        server.close()
+        for task in daemon.running:
+            task.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+
+
+@pytest.mark.anyio
+async def test_dashboard_projection_hides_ids_separates_held_runs_and_translates_tools(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    ceilings = {"0": 100.0, "1": 100.0, "2": 100.0}
+    daemon.submit("budget.configured", BUDGET, {"ceilings": ceilings, "meta": 0.0, "zone": "America/Los_Angeles"})
+    daemon.submit("owner.said", "web/1", {"text": "Add a slugify function to textkit"})
+    daemon.submit("judge.answered", "ask-2", {"question": "route", "lane": "lane-main", "channel": None})
+    ended = {"outcome": "ok", "dollars": 0.27, "model": "claude-opus-5-5", "result": "Started implementation."}
+    daemon.submit("run.ended", "run-3", ended)
+    brief1 = "Add a slugify function to textkit with tests. Branch off main."
+    daemon.submit("task", "ask-2", {"brief": brief1, "role": "implement", "repo": "o/r"})
+    daemon.submit("run.ended", "run-5", {"outcome": "unstarted", "result": "KeyError: 'cursor_env'"})
+    daemon.submit("run.ended", "run-6-task-5", {"outcome": "unstarted", "result": "KeyError: 'cursor_env'"})
+    brief2 = "Write code in o/r: add a slugify function to textkit with tests."
+    daemon.submit("task", "ask-2", {"brief": brief2, "role": "builder"})
+    daemon.submit("run.started", "run-8", {"host": "sprite-1", "stream": "/s/8.jsonl", "pid": 1})
+    daemon.submit(
+        "run.alive",
+        "run-8",
+        {
+            "offset": 1,
+            "progress": "Bash: git checkout -b add-slugify && cat > textkit/__init__.py <<'EOF'",
+            "dollars": 0.15,
+            "tokens": {"claude-opus-5-5/cache_write": 61430},
+        },
+    )
+    daemon.submit("effect.failed", "eff-1", {"kind": "run.start"})
+    view = web.project(daemon.state, daemon.now())
+
+    assert [p["name"] for p in view["projects"]] == ["Your asks"]
+    assert {lane["id"]: lane["name"] for lane in view["lanes"]} == {
+        "lane-main": "Your asks",
+        META: "System improvements",
+    }
+    assert view["asks"]["ask-2"]["tasks"] == ["task-8"]
+    assert view["tasks"]["task-8"]["attempts"][0]["reason"] == "unstarted: KeyError: 'cursor_env'"
+    builder = next(r for r in view["runs"] if r["id"] == "run-8")
+    assert (builder["live"], builder["status"], builder["label"], builder["model"]) == (
+        True,
+        "working",
+        "Builder",
+        "claude-opus-5-5",
+    )
+    assert builder["progress"] == "Bash: git checkout -b add-slugify && cat > textkit/__init__.py <<'EOF'"
+    assert (builder["ask"], builder["for_title"]) == ("ask-2", "Add a slugify function to textkit")
+    assert not any(r["role"] == "judge" for r in view["runs"])
+    assert any(r["id"] == "run-3" and r["label"] == "Coordinator" for r in view["runs"])
+    low = {"ceilings": {"0": 100.0, "1": 100.0, "2": 0.40}, "meta": 0.0, "zone": "America/Los_Angeles"}
+    daemon.submit("budget.configured", BUDGET, low)
+    daemon.submit("task", "ask-2", {"brief": "Add README examples", "role": "builder"})
+    view2 = web.project(daemon.state, daemon.now())
+    held = [r for r in view2["runs"] if r["status"] == "held"]
+    assert len(held) == 1
+    assert (held[0]["live"], held[0]["held"], held[0]["label"]) == (False, "Spend ceiling reached", "Builder")
+    assert "unknown" not in view["cost"]["by"]["model"]
+    assert {k: v for k, v in view["cost"]["by"]["model"].items() if v > 0} == pytest.approx({"claude-opus-5-5": 0.42})
+    for task in daemon.running:
+        task.cancel()
+
+
+@pytest.mark.anyio
+async def test_history_from_real_log_names_what_finished_for_which_ask_and_why(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    daemon.submit("owner.said", "web/1", {"text": "Add a slugify function to textkit"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-main", "channel": None})
+    daemon.submit("run.ended", "run-2", {"outcome": "ok", "dollars": 0.27, "result": "Dispatched implementation task."})
+    daemon.submit("task", "ask-1", {"brief": "Add a slugify function to textkit", "role": "implement", "repo": "o/r"})
+    daemon.submit("run.ended", "run-4", {"outcome": "unstarted", "result": "KeyError: 'cursor_env'"})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    daemon.submit("decision.answered", "dec-6", {"answer": "Yes"})
+
+    hist = channel.page()["history"]
+    assert all("swears" not in m for m in hist)
+    asked = next(m for m in hist if m["kind"] == "owner.said")
+    assert (asked["label"], asked["ask"]) == ("You asked", "ask-1")
+    owner_done = next(m for m in hist if m["subject"] == "run-2")
+    assert (owner_done["label"], owner_done["status"], owner_done["ask"], owner_done["dollars"]) == (
+        "Coordinator finished",
+        "done",
+        "ask-1",
+        0.27,
+    )
+    assert owner_done["text"] == "Add a slugify function to textkit"
+    assert owner_done["for_title"] == "Add a slugify function to textkit"
+    failed = next(m for m in hist if m["subject"] == "run-4")
+    assert (failed["label"], failed["status"], failed["ask"]) == ("Implementer failed", "failed", "ask-1")
+    assert failed["text"] == "unstarted: KeyError: 'cursor_env'"
+    decided = next(m for m in hist if m["kind"] == "decision.answered")
+    assert (decided["label"], decided["text"], decided["ask"]) == ("You decided", "Roll back?: Yes", "ask-1")
+    for task in daemon.running:
+        task.cancel()
+
+
+@pytest.mark.anyio
+async def test_merged_prs_from_change_read_count_once_and_upgrade_the_moments_index(tmp_path: Path) -> None:
+    log = Log(tmp_path / "log.db")
+    log.db.execute(
+        "create index moments on events (seq) where kind in ('owner.said', 'decision.answered', 'decide', 'run.ended')"
+        " or kind = 'github' and json_extract(data, '$.state') = 'merged'"
+    )
+    daemon = Daemon(log, {})
+    channel = web.Web(daemon)
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix the flake", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", "ask-1", {"brief": "fix it"})
+    daemon.submit("change.reported", PR, {"run": "run-3", "head": H1})
+    daemon.submit("change.read", PR, {"asked": H1, "head": H1, **READ})
+    daemon.submit("change.read", PR, {"asked": H1, "head": H1, **(READ | {"state": "merged"})})
+    daemon.submit("change.read", PR, {"asked": H1, "head": H1, **(READ | {"state": "merged"})})
+    hook = {"guid": "g1", "event": "pull_request", "numbers": [7], "state": "merged", "head": H1}
+    daemon.submit("github", "o/r", hook)
+    merged = [m for m in channel.page()["history"] if m["kind"] == "merged"]
+    assert len(merged) == 1 and merged[0]["subject"] == PR and merged[0]["text"] == READ["title"]
+    for task in daemon.running:
+        task.cancel()
+
+
+def test_ask_projection_lists_pages_answering_it() -> None:
+    story = board()
+    story("page", "ask-7", title="Outage report", blocks=[{"kind": "text", "text": "Details."}])
+    page_id = f"page-{story.state.seq}"
+    view = web.project(story.state, 0.0)
+    assert view["asks"]["ask-7"]["pages"] == [{"id": page_id, "title": "Outage report"}]
+    assert view["pages"][page_id]["ask"]["id"] == "ask-7"
+
+
+def test_task_title_is_brief_first_line_and_multi_ask_runs_keep_lane_title() -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Rename textkit to something less generic")
+    story("judge.answered", "ask-1", question="route", lane="lane-main", channel=None)
+    brief = "Rename the package to textwright\nRepo yasyf/ccu-rehearsal, branch off main (head f91a2a2)."
+    story("task", "ask-1", brief=brief, role="builder")
+    story("decide", "ask-1", doc=QUESTION | {"title": "Pick a package name"})
+    story("run.ended", "run-2", outcome="ok", dollars=0.20, result="Dispatched the rename task.")
+    story("owner.said", "web/2", text="Make me a page explaining textkit's public API")
+    story("judge.answered", "ask-6", question="route", lane="lane-main", channel=None)
+
+    view = web.project(story.state, 0.0)
+    assert view["tasks"]["task-3"]["title"] == "Rename the package to textwright"
+    assert pages.shown(story.state, "task-3", pages.runs_by(story.state))["title"] == "Rename the package to textwright"
+    assert view["decisions"]["dec-4"]["title"] == "Pick a package name"
+    assert view["queue"][0]["why"] == "holds up “Rename textkit to something less generic”"
+    coord = next(r for r in view["runs"] if r["id"] == "run-2")
+    assert (coord["ask"], coord["for_title"]) == (None, "Your asks")
+    assert coord["summary"] == "Your asks"
+    site = (web.SITE / "app.js").read_text()
+    assert "seenBelongs" in site and "groupRuns" in site
+
+
+def test_project_computes_lane_state_in_one_pass_and_scales_linearly(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_web_seq, real_pages_seq, real_of = web.seq, pages.seq, State.of
+    counts: dict[str, int] = {"seq": 0, "reads": 0}
+
+    def counted_web_seq(id: str) -> int:
+        counts["seq"] += 1
+        return real_web_seq(id)
+
+    def counted_pages_seq(id: str) -> int:
+        counts["seq"] += 1
+        return real_pages_seq(id)
+
+    def counted_of(self: State, cls: type):
+        counts["reads"] += len(self.subjects)
+        return real_of(self, cls)
+
+    monkeypatch.setattr(web, "seq", counted_web_seq)
+    monkeypatch.setattr(pages, "seq", counted_pages_seq)
+    monkeypatch.setattr(State, "of", counted_of)
+
+    def measure(n: int) -> tuple[int, int]:
+        lane = Lane(id=MAIN, wait=None, channel="web://lane-main")
+        page = pages.Page(id=f"page-{MAIN}", wait=None, about=MAIN, lane=MAIN, title="Your asks", at=0.0)
+        coord = Run(id="run-0", wait=None, role="owner", about=MAIN, lane=MAIN, outcome="ok")
+        subjects: list[Subject] = [lane, page, coord]
+        for i in range(1, n + 1):
+            aid, tid, rid = f"ask-{i}", f"task-{i}", f"run-{i}"
+            subjects.extend(
+                (
+                    Ask(id=aid, wait=until(tid), words=f"ship item {i}", source=f"web/{i}", lane=MAIN),
+                    Task(id=tid, wait=until(rid), brief=f"implement item {i}", ask=aid, lane=MAIN),
+                    Run(id=rid, wait=Wait(deadline=60.0), role="builder", about=tid, lane=MAIN),
+                )
+            )
+        state = State().put(*subjects)
+        counts.update(seq=0, reads=0)
+        view = web.project(state, 0.0)
+        assert len(view["asks"]) == n and len(view["lanes"][0]["asks"]) == n
+        return counts["seq"], counts["reads"]
+
+    seq_1, reads_1 = measure(1)
+    seq_200, reads_200 = measure(200)
+    assert seq_200 <= 250 * seq_1
+    assert reads_200 <= 250 * reads_1
+
+
+def test_worker_run_shows_task_title_and_outcome_never_raw_result_text() -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Add titlecase to textkit")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
+    brief = "Rebase the titlecase PR onto main\nRepo yasyf/ccu-rehearsal, branch add-titlecase."
+    story("task", "ask-1", brief=brief, role="rote")
+    story("run.alive", "run-3", progress="Bash: git push --force-with-lease")
+    raw_worker = (
+        "PR #5 is now rebased onto main (`eb620fd`) and force-pushed to `add-titlecase`. "
+        "`gh pr view 5` reports `MERGEABLE`."
+    )
+    raw_coord = "Waiting for your merge tap on PR #5."
+    story("run.ended", "run-3", outcome="ok", dollars=0.06, model="claude-sonnet-5-5", result=raw_worker)
+    story("run.ended", "run-2", outcome="ok", dollars=0.20, model="claude-opus-5-5", result=raw_coord)
+
+    view = web.project(story.state, 0.0)
+    worker = next(r for r in view["runs"] if r["id"] == "run-3")
+    assert (worker["status"], worker["outcome"], worker["progress"]) == ("done", "ok", None)
+    assert (worker["summary"], worker["for_title"]) == ("Rebase the titlecase PR onto main", "Add titlecase to textkit")
+    coord = next(r for r in view["runs"] if r["id"] == "run-2")
+    assert (coord["status"], coord["outcome"], coord["summary"]) == ("done", "ok", "Add titlecase to textkit")
+    assert (worker["result"], coord["result"]) == (raw_worker, raw_coord)
+    assert {"started", "finished", "produced"} <= set(worker)
+    events = [
+        Event(5, 0.0, "run.ended", "run-3", {"outcome": "ok", "dollars": 0.06, "result": raw_worker}),
+        Event(6, 0.0, "run.ended", "run-2", {"outcome": "ok", "dollars": 0.20, "result": raw_coord}),
+    ]
+    dumped = json.dumps([{k: v for k, v in r.items() if k != "result"} for r in view["runs"]]) + json.dumps(
+        web.history(events, story.state)
+    )
+    for secret in ("eb620fd", "add-titlecase", "gh pr view", "Waiting for your merge tap"):
+        assert secret not in dumped
+
+
+def test_cost_projection_has_no_cache_tile_and_one_row_per_model() -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Add titlecase to textkit")
+    triage = [{"model": "claude-sonnet-5-5", "tokens": {"input": 100}, "dollars": 0.03}]
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None, spent=triage, dollars=0.03)
+    story("task", "ask-1", brief="Add titlecase", role="rote")
+    tokens = {"claude-sonnet-5-5/cache_write": 1000, "claude-sonnet-5-5/cache_read": 5000}
+    story("run.ended", "run-3", outcome="ok", model="claude-sonnet-5-5", dollars=0.66, tokens=tokens)
+
+    view = web.project(story.state, 0.0)
+    by_model = {k: v for k, v in view["cost"]["by"]["model"].items() if v > 0}
+    assert by_model == pytest.approx({"claude-sonnet-5-5": 0.69})
+    assert "sonnet" not in view["cost"]["by"]["model"]
+    site = (web.SITE / "app.js").read_text()
+    assert "Cache writes / reads" not in site
+    assert r".replace(/\*([^*\n]+)\*/g, '<strong>$1</strong>')" in site
+    assert r".replace(/\*([^*\n]+)\*/g, '<em>$1</em>')" not in site
+    assert r".replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>')" in site
+
+
+def test_the_queue_in_progress_panel_excludes_done_asks() -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Add slugify to textkit")
+    first = f"ask-{story.state.seq}"
+    story("judge.answered", first, question="route", lane=MAIN, channel=None)
+    turn = story.state[MAIN].run
+    spoken(story, first, "Slugify is in.", done=True)
+    story("run.ended", turn, outcome="ok")
+    story("owner.said", "web/2", text="Add titlecase to textkit")
+    second = f"ask-{story.state.seq}"
+    story("judge.answered", second, question="route", lane=MAIN, channel=None)
+
+    view = web.project(story.state, 0.0)
+    assert first not in view["asks"]
+    assert pages.ask_status(story.state, story.state[first], pages.runs_by(story.state)) == ("done", None)
+    assert view["asks"][second]["status"] == "working"
+    site = (web.SITE / "app.js").read_text()
+    assert "!a.about && a.status !== 'done'" in site
+
+
+def test_an_ask_summary_shows_only_open_tasks_while_keeping_done_tasks_for_full_view() -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Add README examples")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
+    story("task", "ask-1", brief="Check whether the README examples pull request (#4) has merged", at=60.0)
+    done_task = f"task-{story.state.seq}"
+    story("deadline.fired", done_task, deadline=60.0)
+    story("task", "ask-1", brief="Check whether the README examples pull request (#4) has merged", at=120.0)
+    open_task = f"task-{story.state.seq}"
+
+    view = web.project(story.state, 0.0)
+    assert view["asks"]["ask-1"]["tasks"] == [done_task, open_task]
+    assert (view["tasks"][done_task]["open"], view["tasks"][done_task]["status"]) == (False, "done")
+    assert view["tasks"][open_task]["open"] is True
+    site = (web.SITE / "app.js").read_text()
+    summary = site.split("function askSummaryHTML", 1)[1].split("\nfunction ", 1)[0]
+    assert ".filter((t) => t && t.open)" in summary
+    full_view = site.split("if (item.kind === 'Ask')", 1)[1].split("if (item.kind === 'Task')", 1)[0]
+    assert "data.tasks.map((id) => view.tasks[id]).filter(Boolean)" in full_view
+
+
+def test_a_fresh_rote_run_shows_no_short_profile_name_on_the_agents_page() -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Add titlecase to textkit")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
+    story("task", "ask-1", brief="Add titlecase", role="rote")
+    story("run.started", "run-3", host="sprite-1", stream="/s/3.jsonl", pid=1)
+    story("run.alive", "run-3", offset=1, progress="starting")
+    view = web.project(story.state, 0.0)
+    rote = next(r for r in view["runs"] if r["id"] == "run-3")
+    assert rote["model"] is None
+    assert "sonnet" not in view["cost"]["by"]["model"] and "unknown" not in view["cost"]["by"]["model"]
+    story("run.alive", "run-3", offset=2, progress="Editing", dollars=0.04, tokens={"claude-sonnet-5-5/input": 800})
+    view = web.project(story.state, 0.0)
+    rote = next(r for r in view["runs"] if r["id"] == "run-3")
+    assert rote["model"] == "claude-sonnet-5-5"
+    assert "sonnet" not in view["cost"]["by"]["model"]
+
+
+def test_run_rows_carry_result_timestamps_and_produced_records() -> None:
+    story = Story()
+    story("lane.configured", "lane-store", model="opus", context="o/docs:context/store-v2", channel="C1")
+    story("context.indexed", "o/docs", commit="sha0", base="context/store-v2", project="store-v2", records=[])
+    story("lane.asked", "lane-store", text="Research lexer")
+    story("task", "ask-3", brief="Research lexer", role="research")
+    story("context.put", "lane-store", run="run-4", name="chunk.md", text="---\nkind: chunk\n---\n# Lexer\n")
+    story(
+        "context.indexed",
+        "o/docs",
+        commit="sha1",
+        records=[
+            {
+                "id": "store-v2/CH01",
+                "project": "store-v2",
+                "kind": "chunk",
+                "path": "context/store-v2/plans/CH01-lexer.md",
+                "title": "Lexer",
+                "status": "open",
+                "cites": [],
+                "lane": "lane-store",
+            }
+        ],
+    )
+    story("run.ended", "run-4", outcome="ok", result="Filed CH01.")
+    view = web.project(story.state, 10.0)
+    row = next(r for r in view["runs"] if r["id"] == "run-4")
+    assert row["result"] == "Filed CH01."
+    assert row["started"] is not None and row["finished"] is not None
+    assert row["has_steps"] is False
+    assert row["produced"] == [
+        {
+            "kind": "chunk",
+            "path": "context/store-v2/plans/CH01-lexer.md",
+            "title": "Lexer",
+            "href": "#/item/store-v2/CH01",
+            "url": "https://github.com/o/docs/blob/sha1/context/store-v2/plans/CH01-lexer.md",
+        }
+    ]
+
+
+@pytest.mark.anyio
+async def test_run_steps_route_requires_dashboard_token_and_paginates_stream(tmp_path: Path) -> None:
+    stream = tmp_path / "run-2.jsonl"
+    stream.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "ccu.start", "host": "local"}),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "a.py"}]},
+                    }
+                ),
+            ]
+        )
+        + "\n"
+    )
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "check files"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("run.started", "run-2", {"host": "local", "stream": str(stream), "pid": 1})
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def get(path: str, token: str | None) -> tuple[bytes, bytes]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        hdr = "" if token is None else f"X-Ccu-Token: {token}\r\n"
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
+        raw = await reader.read()
+        writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        return head.split(b"\r\n")[0], body
+
+    try:
+        assert (await get("/api/run/run-2/steps", None))[0] == b"HTTP/1.1 403 Forbidden"
+        assert (await get("/api/run/run-2/steps", "wrong"))[0] == b"HTTP/1.1 403 Forbidden"
+        assert (await get("/api/run/run-999/steps", channel.token))[0] == b"HTTP/1.1 404 Not Found"
+        status, body = await get("/api/run/run-2/steps?after=0", channel.token)
+        assert status == b"HTTP/1.1 200 OK"
+        payload = json.loads(body)
+        assert payload["next"] is None and len(payload["steps"]) == 1
+        assert (payload["steps"][0]["tool"], payload["steps"][0]["ok"], payload["steps"][0]["output"]) == (
+            "Bash",
+            True,
+            "a.py",
+        )
+    finally:
+        server.close()
+        for task in daemon.running:
+            task.cancel()
+
+
+@pytest.mark.anyio
+async def test_act_refuses_every_write_action_from_a_custom_frame(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    for action in ("answer:dec-1", "key:dec-1", "undo:dec-1", "ask:q1", "review:o/r#1"):
+        status, reply = await channel.act({"action": action, "value": "Merge", "fromCustom": True}, allowed=True)
+        assert status == 403
+        assert json.loads(reply.partition(b"\r\n\r\n")[2])["error"] == web.CUSTOM
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    here = f"http://127.0.0.1:{port}"
+    try:
+        for action in ("answer:dec-1", "key:dec-1", "undo:dec-1", "ask:q1", "review:o/r#1"):
+            payload = {"action": action, "value": "Merge", "fromCustom": True}
+            assert await posted(port, here, channel.token, payload) == b"HTTP/1.1 403 Forbidden"
+        assert daemon.state.seq == 0
+        assert await posted(port, here, channel.token, {"action": "ask:q1", "value": "hi"}) == b"HTTP/1.1 200 OK"
+        assert daemon.state.seq >= 1
+    finally:
+        server.close()
+        for task in daemon.running:
+            task.cancel()
+
+    app_js = (web.SITE / "app.js").read_text()
+    assert "fromCustom: true" in app_js
+    assert "pendingCustomHash" in app_js and "if (routeFromCustom ||" in app_js
+
+
+@pytest.mark.anyio
+async def test_picture_served_refuses_parent_traversal_while_allowing_root_symlinks(tmp_path: Path) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top secret")
+    linked_dir = tmp_path / "linked"
+    linked_dir.mkdir()
+    (linked_dir / "asset.js").write_text("export const ok = 1;")
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "visual.html").write_text("<html></html>")
+    (root / "node_modules").symlink_to(linked_dir)
+
+    async def get(port: int, path: str) -> tuple[bytes, bytes]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+        await writer.drain()
+        raw = await reader.read()
+        writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        return head.splitlines()[0], body
+
+    async with await asyncio.start_server(picture.served(root), "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        assert await get(port, "/visual.html") == (b"HTTP/1.1 200 OK", b"<html></html>")
+        assert await get(port, "/node_modules/asset.js") == (b"HTTP/1.1 200 OK", b"export const ok = 1;")
+        for bad in ("/../secret.txt", "/%2e%2e/secret.txt", "/a/../../secret.txt", "/%2e%2e%2fsecret.txt"):
+            status, body = await get(port, bad)
+            assert status == b"HTTP/1.1 404 Not Found" and body == b""

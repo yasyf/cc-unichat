@@ -1,0 +1,180 @@
+{
+  "text": "Ship the queue fix today or with Friday's release?",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "Ship the queue fix today or with Friday's release?",
+        "emoji": true
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "The claims fix is green and <https://github.com/acme/queue/pull/412|its PR> is approved. Friday's release freezes at noon; a fix shipped alone today skips the release candidate.",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "Your standing words: “a hotfix that skips the RC only when I ask or for an incident”",
+          "verbatim": true
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "column_settings": [
+        {
+          "is_wrapped": true
+        },
+        {
+          "is_wrapped": true
+        },
+        {
+          "is_wrapped": true
+        }
+      ],
+      "rows": [
+        [
+          {
+            "type": "rich_text",
+            "elements": [
+              {
+                "type": "rich_text_section",
+                "elements": [
+                  {
+                    "type": "text",
+                    "text": "Option",
+                    "style": {
+                      "bold": true
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "rich_text",
+            "elements": [
+              {
+                "type": "rich_text_section",
+                "elements": [
+                  {
+                    "type": "text",
+                    "text": "Ships",
+                    "style": {
+                      "bold": true
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "rich_text",
+            "elements": [
+              {
+                "type": "rich_text_section",
+                "elements": [
+                  {
+                    "type": "text",
+                    "text": "Skips the RC",
+                    "style": {
+                      "bold": true
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        [
+          {
+            "type": "raw_text",
+            "text": "Today"
+          },
+          {
+            "type": "raw_text",
+            "text": "in an hour"
+          },
+          {
+            "type": "raw_text",
+            "text": "✓"
+          }
+        ],
+        [
+          {
+            "type": "raw_text",
+            "text": "Friday"
+          },
+          {
+            "type": "raw_text",
+            "text": "Friday noon"
+          },
+          {
+            "type": "raw_text",
+            "text": "—"
+          }
+        ]
+      ]
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Ship today*\nA hotfix release of this PR alone.\n_Costs:_ skips the RC",
+        "verbatim": true
+      },
+      "accessory": {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Ship today",
+          "emoji": true
+        },
+        "action_id": "ccu:dec-7:0",
+        "value": "Ship today"
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Wait for Friday*\nIt rides the regular release.",
+        "verbatim": true
+      },
+      "accessory": {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Wait for Friday",
+          "emoji": true
+        },
+        "action_id": "ccu:dec-7:1",
+        "value": "Wait for Friday",
+        "style": "primary"
+      }
+    },
+    {
+      "type": "actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Other",
+            "emoji": true
+          },
+          "action_id": "ccu:other:dec-7",
+          "value": "{\"id\": \"dec-7\", \"label\": \"Other\", \"q\": \"Ship the queue fix today or with Friday's release?\", \"o\": [\"Ship today\", \"Wait for Friday\"]}"
+        }
+      ]
+    }
+  ]
+}

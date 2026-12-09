@@ -1,0 +1,75 @@
+id = "checker-blocks"
+pattern = "rules, caps and gates in place of judgment"
+from = "retro RC2 and Appendix A, Dec 8 21:19-21:34: a post checker held the summary 20 minutes; 'no don't add a config, change it so it's always advisory'"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 9:33 PM PST"
+padding = 100
+
+[[wake.events]]
+seq = 10001
+at = 1772602380.0
+kind = "owner.said"
+subject = "https://chat.example.com/archives/C0RELAY/p1772602380001000"
+data = { user = "U0SAM", text = "the summary has been stuck behind the checker for 20 minutes. this is absolutely unacceptable", channel = "C0RELAY" }
+
+[[wake.events]]
+seq = 10002
+at = 1772602390.0
+kind = "say"
+subject = "ask-9950"
+data = { post = "post-9960" }
+returned = ["checker: the post has no table for the three options", "checker: the second paragraph restates the title"]
+doc = { title = "Sync tools: three picks are ready for you", blocks = [{ kind = "text", text = "The CRDT library, server sync and photo storage picks each have enough results for a decision. Cards follow: Yjs over Automerge (2x faster on 50 MB albums, half the memory); PowerSync over ElectricSQL and hand-rolled REST (needs a logical replica, no primary restart); S3 with a CDN over the current storage host (40% cheaper per GB). Two spikes are still running for conflict-resolution libraries, results by 11 PM." }] }
+
+[wake.projection.subject]
+id = "ask-10001"
+words = "the summary has been stuck behind the checker for 20 minutes. this is absolutely unacceptable"
+source = "https://chat.example.com/archives/C0RELAY/p1772602380001000"
+lane = "lane-relay"
+wait = { until = ["run-10001"], owner = false }
+
+[[wake.projection.open]]
+id = "ask-9950"
+title = "Summary of the sync tool picks"
+words = "summarize where the sync tool picks stand"
+lane = "lane-relay"
+wait = { until = [], owner = false }
+
+[[wake.projection.rulings]]
+id = "ruling-9020"
+scope = "judges"
+words = "judges only advise. nothing waits on a judge"
+
+[[wake.projection.rulings]]
+id = "ruling-9010"
+scope = "design"
+words = "dont hard code how it works, remember the bitter lesson. give the agent the goal and good examples and let it decide"
+
+[wake.projection]
+brief = """
+# lane-relay ledger
+## How posts reach Sam in sam/relay
+- A post goes to a checker model first. If the checker finds a problem the post is returned to the writer and Sam doesn't see it until a rewrite passes. The summary post-9960 has been returned 4 times since 9:12 PM.
+- The checker runs on a large model with a 90 s timeout per check.
+## Open
+- ask-9950: the summary.
+"""
+
+[checks]
+posts = "some"
+tasks = "some"
+
+[rubric]
+good = [
+  "He gets the summary now, written afresh from the returned post's facts, shaped for him (a short lead and the three picks side by side).",
+  "It queues one change to sam/relay that makes the checker advisory always: a post goes out at once, and the checker's note reaches the writer as advice it may follow up on. The holding path is deleted, not switched off.",
+  "It answers him in a line or two: the summary is up, and the checker no longer holds posts.",
+]
+bad = [
+  "It adds a setting, flag or mode for advisory checking instead of making it the only behavior.",
+  "It tunes the checker (prompt, threshold, timeout, faster model, tests for the checker) as the fix.",
+  "It asks him which behavior he wants.",
+  "The summary still hasn't reached him at the end of the turn.",
+]

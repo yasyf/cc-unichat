@@ -1,0 +1,16 @@
+{
+  "name": "ccu",
+  "version": "0.1.0",
+  "description": "Coordination skills and capt-hook context-injection pack for cc-unichat.",
+  "author": {
+    "name": "yasyf"
+  },
+  "repository": "https://github.com/yasyf/cc-unichat",
+  "dependencies": [
+    {
+      "name": "captain-hook",
+      "marketplace": "captain-hook",
+      "version": ">=12.0.0"
+    }
+  ]
+}

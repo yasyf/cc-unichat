@@ -1,0 +1,23 @@
+{
+  "text": "The claims fix is green and its PR is approved.",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "The claims fix is green and <https://github.com/acme/queue/pull/412|its PR> is approved. Friday's release freezes at noon; a fix shipped alone today skips the release candidate.",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "Your standing words: “a hotfix that skips the RC only when I ask or for an incident”",
+          "verbatim": true
+        }
+      ]
+    }
+  ]
+}

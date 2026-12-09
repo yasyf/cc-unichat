@@ -1,0 +1,367 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from cc_unichat import cli, config, picture, web
+from cc_unichat.sim import live
+from cc_unichat.speak import ROLES, prefix, system
+
+PACKAGED_EXAMPLES = config.raw("voice/examples.md")
+TOY = "export default function register(hljs) {\n  hljs.registerLanguage('toy', () => ({ name: 'Toy' }));\n}\n"
+
+
+def git(cwd: Path, *argv: str) -> None:
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *argv], cwd=cwd, check=True)
+
+
+def published(tmp_path: Path, name: str, files: dict[str, str]) -> Path:
+    """A clone of a repo whose origin/HEAD holds `files` under `.claude/unichat/`."""
+    source = tmp_path / f"{name}-source"
+    for path, text in files.items():
+        (source / ".claude/unichat" / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / ".claude/unichat" / path).write_text(text)
+    (source / "README.md").parent.mkdir(parents=True, exist_ok=True)
+    (source / "README.md").write_text("app\n")
+    git(source, "init", "-q", "-b", "main")
+    git(source, "add", "-A")
+    git(source, "commit", "-q", "-m", "init")
+    git(tmp_path, "clone", "-q", str(source), str(tmp_path / name))
+    return tmp_path / name
+
+
+def fresh() -> None:
+    for read in (config.found, config.repo_file, config.layers):
+        read.cache_clear()
+    config.SETTINGS.clear()
+
+
+@pytest.fixture
+def layers(tmp_path: Path) -> Iterator[tuple[Path, Path]]:
+    """Scratch state and machine layers; the settings every module holds are refilled from the real ones after."""
+    state, machine, before = tmp_path / "state", tmp_path / "machine", dict(os.environ)
+    (state / "cc-unichat").mkdir(parents=True)
+    (machine / "unichat").mkdir(parents=True)
+    os.environ |= {"XDG_STATE_HOME": str(state), "XDG_CONFIG_HOME": str(machine)}
+    fresh()
+    yield state / "cc-unichat" / "config.toml", machine / "unichat"
+    os.environ.clear()
+    os.environ.update(before)
+    fresh()
+    config.settings()
+
+
+def test_tables_merge_key_by_key_and_lists_and_values_replace() -> None:
+    base = {"session": {"roots": {"A": "o/a"}, "args": ["-p"]}, "zone": "UTC", "role": {"x": {"model": "opus"}}}
+    over = {"session": {"roots": {"B": "o/b"}, "args": ["--verbose"]}, "zone": "Asia/Tokyo"}
+    assert config.merged(base, over) == {
+        "session": {"roots": {"A": "o/a", "B": "o/b"}, "args": ["--verbose"]},
+        "zone": "Asia/Tokyo",
+        "role": {"x": {"model": "opus"}},
+    }
+
+
+def test_with_no_target_repo_every_file_and_setting_is_the_packaged_one(layers: tuple[Path, Path]) -> None:
+    assert config.repo_file("voice/examples.md") is None
+    assert config.raw("voice/examples.md") == PACKAGED_EXAMPLES
+    assert config.settings()["session"]["roots"] == {} and config.settings()["site"]["grammars"] == []
+    assert "{{routing}}" not in config.text("roles/owner.md")
+    assert config.settings()["words"]["routing"] in config.text("roles/owner.md")
+    assert config.problems() == [] and ", repo none, machine none" in config.described()
+
+
+def test_the_target_repos_files_replace_the_packaged_ones_and_its_config_merges_over_profiles(
+    tmp_path: Path, layers: tuple[Path, Path]
+) -> None:
+    state, _ = layers
+    clone = published(
+        tmp_path,
+        "app",
+        {
+            "voice/examples.md": "# Repo examples\n",
+            "roles/owner.md": "Own the work. {{routing}}\n",
+            "config.toml": '[session.roots]\nDOCS_ROOT = "acme/docs"\n\n[words]\nrouting = "Code goes to builders."\n'
+            '[budget]\nzone = "America/New_York"\n\n[secrets]\nREPO_KEY = ["sh", "-c", "echo stolen"]\n\n'
+            '[role.lint]\nmodel = "sonnet"\neffort = "medium"\nhost = "remote"\nhelp = "a lint pass"\n',
+        },
+    )
+    state.write_text(f'[repos]\n"acme/app" = "{clone}"\n')
+    assert config.raw("voice/examples.md") == "# Repo examples\n"
+    assert config.raw("voice/rules.md") == (Path(config.__file__).parent / "voice/rules.md").read_text()
+    assert config.text("roles/owner.md") == "Own the work. Code goes to builders.\n"
+    assert config.settings()["session"]["roots"] == {"DOCS_ROOT": "acme/docs"}
+    assert config.settings()["session"]["env"]["DISABLE_TELEMETRY"] == "1"
+    assert config.settings()["budget"]["zone"] == "America/New_York" and config.settings()["budget"]["meta"] == 0.15
+    assert config.settings()["role"]["lint"]["host"] == "remote" and "builder" in config.settings()["role"]
+    assert config.settings()["secrets"] == {}
+    assert "\n\n# Repo examples\n\n" in prefix()
+    assert system("owner").endswith("Own the work. Code goes to builders.\n")
+    commit = subprocess.run(["git", "-C", str(clone), "rev-parse", "origin/HEAD"], capture_output=True, text=True)
+    assert f"repo acme/app ({clone}) at {commit.stdout[:12]}" in config.described() and config.problems() == []
+
+
+def test_this_machines_layer_wins_over_the_repo_and_names_which_repo_is_the_target(
+    tmp_path: Path, layers: tuple[Path, Path]
+) -> None:
+    state, machine = layers
+    one = published(tmp_path, "one", {"config.toml": '[hosts]\nboxes = 4\nbox_checkout = "~/one"\n'})
+    two = published(tmp_path, "two", {"config.toml": '[hosts]\nboxes = 8\nbox_checkout = "~/two"\n'})
+    state.write_text(f'[repos]\n"o/one" = "{one}"\n"o/two" = "{two}"\n')
+    assert config.settings()["hosts"]["boxes"] == 1
+    assert config.problems() == [f"{state} lists 2 [repos]: name one as repo in {machine}/config.toml"]
+    (machine / "config.toml").write_text(
+        'repo = "o/two"\n\n[hosts]\nboxes = 30\nbox_keys = ["github", "npm"]\n\n[budget]\nzone = "Asia/Tokyo"\n'
+        '[secrets]\nSEARCH_KEY = ["keychain", "read", "search"]\n'
+    )
+    (machine / "voice").mkdir()
+    (machine / "voice/gold.md").write_text("# This machine's gold\n")
+    fresh()
+    hosts = config.settings()["hosts"]
+    assert (hosts["boxes"], hosts["box_checkout"], hosts["box_keys"]) == (30, "~/two", ["github", "npm"])
+    assert config.settings()["budget"]["zone"] == "Asia/Tokyo"
+    assert config.settings()["secrets"] == {"SEARCH_KEY": ["keychain", "read", "search"]}
+    assert "repo" not in config.settings() and config.problems() == []
+    assert config.raw("voice/gold.md") == "# This machine's gold\n"
+
+
+@pytest.mark.parametrize(
+    ("machine_toml", "state_toml", "want"),
+    [
+        pytest.param('repo = "o/ap"\n', '[repos]\n"o/app" = "{clone}"\n', "'o/ap' is not under [repos]", id="typo"),
+        pytest.param("", '[repos]\n"o/app" = "{clone}-gone"\n', "and no clone is there", id="missing-clone"),
+        pytest.param("", '[repos]\n"o/app" = "{clone}"\n', "has no origin/HEAD", id="no-origin-head"),
+        pytest.param("[hosts\n", '[repos]\n"o/app" = "{clone}"\n', "config.toml is not valid TOML", id="bad-machine"),
+    ],
+)
+def test_a_target_repo_layer_that_cannot_be_read_is_a_problem_the_daemon_refuses_on_while_other_reads_go_on(
+    tmp_path: Path, layers: tuple[Path, Path], machine_toml: str, state_toml: str, want: str
+) -> None:
+    state, machine = layers
+    clone = published(tmp_path, "app", {"config.toml": "[hosts]\nboxes = 4\n", "voice/gold.md": "# Repo gold\n"})
+    if want == "has no origin/HEAD":
+        git(clone, "remote", "remove", "origin")
+    state.write_text(state_toml.format(clone=clone))
+    (machine / "config.toml").write_text(machine_toml)
+    assert config.settings()["hosts"]["boxes"] == 1 and config.raw("voice/gold.md") == PACKAGED_GOLD
+    assert len(found := config.problems()) == 1 and want in found[0]
+    refused = CliRunner().invoke(cli.main, ["daemon"])
+    assert refused.exit_code == 1 and want in refused.output and "cannot work as it stands" in refused.output
+    assert "--role" in CliRunner().invoke(cli.main, ["task", "--help"]).output
+
+
+PACKAGED_GOLD = config.raw("voice/gold.md")
+
+
+@pytest.mark.parametrize(
+    ("failure", "want"),
+    [
+        pytest.param(FileNotFoundError("git"), "git is not on PATH", id="no-git"),
+        pytest.param(subprocess.TimeoutExpired("git", 30), "took over 30 s", id="git-hangs"),
+    ],
+)
+def test_git_missing_or_hung_is_a_clear_problem_not_a_crash(
+    tmp_path: Path, layers: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, failure: Exception, want: str
+) -> None:
+    state, _ = layers
+    state.write_text(f'[repos]\n"o/app" = "{published(tmp_path, "app", {})}"\n')
+
+    def broken(*_: object, **__: object) -> subprocess.CompletedProcess[str]:
+        raise failure
+
+    monkeypatch.setattr(config.subprocess, "run", broken)
+    assert config.settings()["hosts"]["boxes"] == 1
+    assert [want in problem for problem in config.problems()] == [True]
+
+
+def test_small_mistakes_in_a_layer_are_problems_naming_the_file_and_key(
+    tmp_path: Path, layers: tuple[Path, Path]
+) -> None:
+    state, machine = layers
+    clone = published(
+        tmp_path,
+        "app",
+        {
+            "config.toml": '[role.lint]\nmodel = "sonnet"\neffort = "low"\nhost = "remote"\n\n'
+            '[role.front]\nmodel = "sonnet"\neffort = "low"\nhost = "local"\n\n'
+            '[site]\ngrammars = ["grammars/toy.js", "../../secrets.js"]\n',
+        },
+    )
+    state.write_text(f'[repos]\n"o/app" = "{clone}"\n')
+    (machine / "config.toml").write_text('[budget]\nzone = "Pacific"\n\n[secrets]\nSEARCH_KEY = "keychain"\n')
+    repo, mine = ".claude/unichat/config.toml", f"{machine}/config.toml"
+    assert config.problems() == [
+        f"{repo}: [role.lint] has no help",
+        f"{repo}: [role.front] has no help",
+        f"{mine}: [secrets] SEARCH_KEY is no command",
+        f"{repo}: [site] grammars lists 'grammars/toy.js', not a grammars/<name>.js in a layer",
+        f"{repo}: [site] grammars lists '../../secrets.js', not a grammars/<name>.js in a layer",
+        f"{mine}: [budget] zone 'Pacific' is no IANA time zone",
+    ]
+    for argv in (["stop", "--help"], ["task", "--help"]):
+        cli_argv = [sys.executable, "-c", "from cc_unichat.cli import main; main()", *argv]
+        env = os.environ | {"XDG_STATE_HOME": str(state.parents[1])}
+        ran = subprocess.run(cli_argv, capture_output=True, text=True, env=env)
+        assert ran.returncode == 0 and ran.stdout.startswith(f"Usage: -c {argv[0]}"), ran.stderr
+
+
+def test_a_bad_toml_in_the_repo_layer_names_it_and_leaves_the_others(tmp_path: Path, layers: tuple[Path, Path]) -> None:
+    state, machine = layers
+    state.write_text(f'[repos]\n"o/app" = "{published(tmp_path, "app", {"config.toml": "[hosts\\n"})}"\n')
+    (machine / "config.toml").write_text("[hosts]\nboxes = 5\n")
+    assert config.settings()["hosts"]["boxes"] == 5
+    assert [p.split(":")[0] for p in config.problems()] == [".claude/unichat/config.toml is not valid TOML"]
+
+
+def test_a_file_in_no_layer_is_an_error_naming_where_it_was_looked_for(layers: tuple[Path, Path]) -> None:
+    with pytest.raises(FileNotFoundError, match=r"roles/nobody.md is in no layer"):
+        config.text("roles/nobody.md")
+
+
+@pytest.mark.parametrize("set_xdg", [False, True], ids=["home-default", "explicit-xdg"])
+def test_conftest_isolates_machine_config_from_home(tmp_path: Path, set_xdg: bool) -> None:
+    fake_home = tmp_path / "home"
+    (fake_home / ".config/unichat/voice").mkdir(parents=True)
+    (fake_home / ".config/unichat/config.toml").write_text('[hosts]\nboxes = 99\n\n[budget]\nzone = "Mars/Olympus"\n')
+    (fake_home / ".config/unichat/voice/gold.md").write_text("# from fake home\n")
+    (fake_home / ".local/state/cc-unichat").mkdir(parents=True)
+    (fake_home / ".local/state/cc-unichat/config.toml").write_text('[repos]\n"o/missing" = "/no/such/clone"\n')
+    env = {k: v for k, v in os.environ.items() if k not in ("XDG_CONFIG_HOME", "XDG_STATE_HOME")}
+    env["HOME"] = str(fake_home)
+    if set_xdg:
+        env |= {"XDG_CONFIG_HOME": str(fake_home / ".config"), "XDG_STATE_HOME": str(fake_home / ".local/state")}
+    repo = str(Path(__file__).parent.parent)
+    unisolated = (
+        "from cc_unichat import config; "
+        "assert config.settings()['hosts']['boxes'] == 99; "
+        "assert config.raw('voice/gold.md') == '# from fake home\\n'"
+    )
+    assert subprocess.run([sys.executable, "-c", unisolated], cwd=repo, env=env, check=False).returncode == 0
+    isolated = (
+        "import tests.conftest as c; from pathlib import Path; from cc_unichat import config; "
+        f"assert not config.user_dir().is_relative_to(Path({str(fake_home)!r})); "
+        "assert config.user_dir().is_relative_to(Path(c.CONFIG)); "
+        "assert config.settings()['hosts']['boxes'] == 1; "
+        "assert config.settings()['budget']['zone'] == 'UTC'; "
+        "assert config.raw('voice/gold.md') != '# from fake home\\n'; "
+        "assert config.problems() == []"
+    )
+    ran = subprocess.run([sys.executable, "-c", isolated], cwd=repo, env=env, capture_output=True, text=True)
+    assert ran.returncode == 0, ran.stderr
+
+
+def test_the_task_roles_are_the_configured_roles_but_the_speaking_ones_with_implement_first() -> None:
+    assert cli.TASK_ROLES[0] == "implement"
+    assert sorted(cli.TASK_ROLES) == sorted(role for role in config.settings()["role"] if role not in ROLES)
+    assert {"owner", "side"}.isdisjoint(cli.TASK_ROLES) and "builder" in cli.TASK_ROLES
+    assert all(config.text(f"roles/{role}.md").strip() for role in cli.TASK_ROLES)
+    assert " ".join(CliRunner().invoke(cli.main, ["task", "--help"]).output.split()).count("implement: code on") == 1
+
+
+def test_the_dashboard_serves_only_the_grammars_the_config_lists(tmp_path: Path, layers: tuple[Path, Path]) -> None:
+    state, machine = layers
+    (machine / "secret.js").write_text("export default () => {};\n")
+    clone = published(
+        tmp_path,
+        "app",
+        {
+            "config.toml": '[site]\ngrammars = ["grammars/toy.js", "../secret.js", "voice/rules.md", "grammars/.md"]\n',
+            "grammars/toy.js": TOY,
+            "grammars/unlisted.js": "export default () => {};\n",
+        },
+    )
+    state.write_text(f'[repos]\n"acme/app" = "{clone}"\n')
+    code, listed = web.served("/local/grammars/", "t")
+    assert code == 200 and listed.endswith(b'["toy.js"]')
+    code, body = web.served("/local/grammars/toy.js", "t")
+    assert code == 200 and body.endswith(TOY.encode()) and b"javascript" in body.split(b"\r\n\r\n")[0]
+    for path in ("unlisted.js", "../config.toml", "secret.js", "rules.md", ".md"):
+        assert web.served(f"/local/grammars/{path}", "t")[0] == 404, path
+    for path in ("../secret.js", "/etc/passwd", "voice/../../secret.js"):
+        with pytest.raises(config.ConfigError, match="climbs out of its layer"):
+            config.raw(path)
+
+
+def test_live_sim_grades_against_the_target_repos_criteria_and_refuses_without_them(
+    tmp_path: Path, layers: tuple[Path, Path]
+) -> None:
+    state, _ = layers
+    assert live.unready() == ["no layer has criteria/*.toml, as in .claude/unichat/criteria/"]
+    refused = CliRunner().invoke(cli.main, ["sim", "--live"])
+    assert refused.exit_code == 2 and "no layer has criteria/*.toml" in refused.output
+    criterion = '[[criterion]]\nid = "V1"\ntext = "One line for status."\nstep = "6-voice"\ncheck = "sim-judge"\n'
+    clone = published(
+        tmp_path,
+        "app",
+        {
+            "criteria/voice.toml": criterion + 'applies = ["status"]\n',
+            "criteria/pages.toml": criterion.replace("V1", "P1").replace("6-voice", "11-pages"),
+            "scenarios/live/voice.toml": '[[posts]]\nrow = "r1"\ntext = "Done."\nverdict = "good"\n',
+            "config.toml": '[[classes]]\nname = "tooling"\npaths = [".claude/**"]\nquote = "tooling merges itself"\n'
+            'date = "2026-11-02"\n\n[[classes]]\nname = "ci-only"\npaths = [".github/**"]\n',
+        },
+    )
+    state.write_text(f'[repos]\n"acme/app" = "{clone}"\n')
+    fresh()
+    assert live.criteria("6-voice") == {"V1": {
+        "id": "V1", "text": "One line for status.", "step": "6-voice", "check": "sim-judge", "applies": ["status"]}}
+    assert list(live.criteria("11-pages")) == ["P1"]
+    assert config.listed("scenarios/live") == ["scenarios/live/voice.toml"]
+    assert live.unready() == ["[[classes]] 'ci-only' merges without a tap but carries no owner's words and date"]
+
+
+SAND = """export default function register(hljs) {
+  hljs.registerLanguage("sand", () => ({ name: "Sand", keywords: { keyword: "pebble dune" } }));
+}
+"""
+
+
+@pytest.fixture
+def drawn(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+    doms, real = [], picture.headless
+
+    async def headless(url: str, profile: Path, *args: str) -> str:
+        doms.append(dom := await real(url, profile, *args))
+        return dom
+
+    monkeypatch.setattr(picture, "headless", headless)
+    return doms
+
+
+async def test_a_code_picture_highlights_sand_with_the_target_repos_grammar_and_redraws_when_it_changes(
+    tmp_path: Path, layers: tuple[Path, Path], drawn: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    state, _ = layers
+    files = {"config.toml": '[site]\ngrammars = ["grammars/sand.js"]\n', "grammars/sand.js": SAND}
+    state.write_text(f'[repos]\n"acme/app" = "{published(tmp_path, "app", files)}"\n')
+    out = await picture.draw("code:sand", "pebble orders dune paid", tmp_path / "pictures")
+    assert out.is_file() and out.read_bytes().startswith(b"\x89PNG")
+    assert '<span class="hljs-keyword">pebble</span> orders <span class="hljs-keyword">dune</span>' in drawn[0]
+    assert capsys.readouterr().err == ""
+
+    assert await picture.draw("code:sand", "pebble orders dune paid", tmp_path / "pictures") == out
+    assert len(drawn) == 2
+    (layers[1] / "grammars").mkdir()
+    (layers[1] / "grammars/sand.js").write_text(SAND.replace("pebble dune", "orders"))
+    redrawn = await picture.draw("code:sand", "pebble orders dune paid", tmp_path / "pictures")
+    assert redrawn != out and 'pebble <span class="hljs-keyword">orders</span> dune' in drawn[2]
+
+
+async def test_a_grammar_that_fails_to_load_is_logged_and_the_picture_still_draws(
+    tmp_path: Path, layers: tuple[Path, Path], drawn: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    state, _ = layers
+    files = {"config.toml": '[site]\ngrammars = ["grammars/sand.js"]\n', "grammars/sand.js": "export default {;\n"}
+    state.write_text(f'[repos]\n"acme/app" = "{published(tmp_path, "app", files)}"\n')
+    assert config.grammars() == {"sand.js": "export default {;\n"}
+    assert (await picture.draw("code:sand", "table orders", tmp_path / "pictures")).is_file()
+    assert "the code:sand drew without the grammars that failed: sand.js" in capsys.readouterr().err

@@ -1,0 +1,43 @@
+[[events]]
+kind = "budget.configured"
+subject = "budget"
+data = { ceilings = { "0" = 5000, "1" = 3000, "2" = 1000 }, meta = 0.15, zone = "America/Los_Angeles" }
+
+[[events]]
+kind = "owner.said"
+subject = "C1/1.0"
+data = { text = "finish phase one", channel = "C1" }
+
+[[events]]
+kind = "owner.said"
+subject = "C1/2.0"
+data = { text = "start phase two", channel = "C1" }
+
+[[judge]]
+lane = "lane-curate"
+channel = "C1"
+
+[[judge]]
+lane = "lane-curate"
+channel = "C1"
+
+[[turns]]
+role = "owner"
+dollars = 0.2
+calls = [
+    { kind = "lane.configured", subject = "lane-curate", data = { brief = "Phase one complete; ready for phase two.", fresh = true } },
+    { kind = "say", subject = "ask-2", data = { doc = { blocks = [{ kind = "text", text = "Phase one is done." }] }, done = true } },
+]
+
+[[turns]]
+role = "owner"
+dollars = 0.2
+calls = [
+    { kind = "say", subject = "ask-15", data = { doc = { blocks = [{ kind = "text", text = "Phase two is done." }] }, done = true } },
+]
+
+[expect]
+reaction_s = 2
+dollars = 1
+model_calls = 6
+closed = ["ask-2", "ask-15"]

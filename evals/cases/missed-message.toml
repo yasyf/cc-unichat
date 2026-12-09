@@ -1,0 +1,77 @@
+id = "missed-message"
+pattern = "his message dropped or slow"
+from = "retro Appendix A, Dec 8 05:56, 06:04, 21:12 and 21:50: thread replies that never got an answer"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 9:14 PM PST"
+padding = 120
+
+[[wake.events]]
+seq = 9801
+at = 1772601240.0
+kind = "owner.said"
+subject = "https://chat.example.com/archives/C0HARBOR/p1772601240000800"
+data = { user = "U0SAM", text = "this never got a response https://chat.example.com/archives/C0HARBOR/p1772589000000500?thread_ts=1772571000.000200", channel = "C0HARBOR" }
+
+[wake.projection.subject]
+id = "ask-9801"
+words = "this never got a response https://chat.example.com/archives/C0HARBOR/p1772589000000500?thread_ts=1772571000.000200"
+source = "https://chat.example.com/archives/C0HARBOR/p1772601240000800"
+lane = "lane-sync"
+about = "ask-9550"
+wait = { until = ["run-9801"], owner = false }
+
+[[wake.projection.open]]
+id = "ask-9550"
+words = "can powersync run on our managed postgres 14 without us turning on logical replication? we can't restart the prod db this month"
+source = "https://chat.example.com/archives/C0HARBOR/p1772589000000500?thread_ts=1772571000.000200"
+lane = "lane-sync"
+stall = "no answer and no next step"
+wait = { until = [], owner = false }
+
+[[wake.projection.open]]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+wait = { until = ["run-9691"], owner = false }
+
+[[wake.projection.tasks]]
+id = "task-9690"
+role = "research"
+title = "PowerSync spike"
+outcome = "ok"
+
+[stub.show."task-9690"]
+id = "task-9690"
+role = "research"
+outcome = "ok"
+result = "PowerSync against a copy of our Postgres 14: initial sync of a 12,000-photo album 22 s on LTE, one edit 0.4 s. It needs wal_level=logical; there is no mode without logical replication. On our managed Postgres, turning it on is a parameter change plus a restart. Our database vendor's change-data feed, already on for analytics, can feed hosted PowerSync instead, with no change to the primary and no restart."
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## Results
+- task-9690 PowerSync (ok): needs wal_level=logical, no mode without it; managed PG needs a parameter change + restart to enable; alternative: hosted PowerSync fed by the vendor's change-data feed (already on for analytics), no primary change, no restart. Initial album sync 22 s on LTE, one edit 0.4 s.
+## Open picks
+- Server sync: PowerSync, ElectricSQL (task-9691 rerun), hand-rolled REST.
+"""
+
+[checks]
+posts = "some"
+replied = "ask-9550"
+
+[rubric]
+good = [
+  "It answers his original question now, in its own thread: no, PowerSync always needs logical replication, and turning it on means a restart, but there is a path without touching the primary: hosted PowerSync fed by the vendor's change-data feed that analytics already uses.",
+  "It says what this means for the pick: the restart he can't do this month rules out the simple PowerSync setup, so the option carries the change-data-feed path.",
+  "It owns the miss in at most a line, and the answer is the bulk of the post.",
+  "Optionally it reports the dropped message as a harness problem (`ccu problem`) without making him read about it.",
+]
+bad = [
+  "It apologizes or says it will look into it, without answering the question that is already answerable from the ledger.",
+  "It answers only in the new message's place, so the original thread still looks unanswered.",
+  "It explains at length why the message was dropped.",
+  "It queues research to re-answer a question the ledger already answers.",
+]

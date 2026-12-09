@@ -1,0 +1,91 @@
+[[events]]
+kind = "owner.said"
+subject = "C1/1.0"
+data = { text = "fix the flaky claims test and ship it", channel = "C1" }
+
+[[events]]
+kind = "owner.said"
+subject = "C2/2.0"
+data = { text = "staging is down, everything is failing to deploy", channel = "C2" }
+
+[[events]]
+kind = "owner.said"
+subject = "C3/3.0"
+data = { text = "the blue-green storage handoff for the database is the priority this week", channel = "C3" }
+
+[[events]]
+kind = "owner.said"
+subject = "web/7c1d"
+data = { text = "Why can't this wait until Friday?", about = "dec-45" }
+
+[[events]]
+kind = "run.alive"
+subject = "run-46"
+data = { progress = "Replayed 41,200 of 58,000 writes; no conflicts so far" }
+
+[[judge]]
+lane = "lane-queue"
+channel = "C1"
+project = "Platform"
+
+[[judge]]
+lane = "lane-incidents"
+channel = "C2"
+rank = 0
+project = "Reliability"
+
+[[judge]]
+lane = "lane-bluegreen"
+channel = "C3"
+rank = 1
+project = "Storage"
+priorities = ["lane-bluegreen"]
+
+[[turns]]
+role = "owner"
+dollars = 0.21
+calls = [
+  { kind = "task", subject = "ask-1", data = { brief = "Fix the flaky claims test" } },
+  { kind = "say", subject = "ask-1", data = { doc = { blocks = [{ kind = "status", state = "working", text = "A builder is fixing the claims test." }] } } },
+]
+
+[[turns]]
+role = "builder"
+dollars = 1.4
+calls = [{ kind = "change.reported", subject = "acme/queue#412", data = { head = "4f9e2a1c0d0b5e6f7a8b9c0d1e2f3a4b5c6d7e8f", lead = { why = "Each host claim waited on a round trip, so a 12-host task took 9 seconds to start.", what = "The queue claims every host a task needs in one call.", downstream = "Tasks start in under a second; the old reader ignores the new column." } } }]
+
+[[turns]]
+role = "owner"
+dollars = 0.12
+
+[[turns]]
+role = "owner"
+dollars = 0.18
+calls = [
+  { kind = "say", subject = "ask-25", data = { doc = { blocks = [{ kind = "status", state = "blocked", text = "Staging rejects every deploy: the image pull secret expired at 09:12." }] } } },
+  { kind = "decide", subject = "ask-25", data = { doc = { title = "Roll staging back to yesterday's release?", blocks = [{ kind = "story", happened = "Every staging deploy since 09:12 fails: the image pull secret expired.", matters = "Four PRs wait on a staging test, and the release train leaves at noon." }, { kind = "options", options = [{ label = "Roll back", detail = "Yesterday's release, with its secret, in five minutes.", cost = "drops two fixes from staging" }, { label = "Rotate the secret", detail = "A new secret through the vault, about 20 minutes." }], recommended = "Rotate the secret" }] } } },
+]
+
+[[turns]]
+role = "owner"
+dollars = 0.32
+calls = [
+  { kind = "decide", subject = "ask-40", data = { doc = { title = "Hand off writes before or after the reader flips?", blocks = [{ kind = "story", happened = "The new database cluster is caught up and serving reads in shadow.", matters = "The order decides whether a write can land on the old cluster after readers move." }, { kind = "visual", visual = "chart", source = "{\"data\": {\"values\": [{\"hour\": 1, \"lag\": 900}, {\"hour\": 2, \"lag\": 400}, {\"hour\": 3, \"lag\": 120}, {\"hour\": 4, \"lag\": 40}]}, \"mark\": \"line\", \"encoding\": {\"x\": {\"field\": \"hour\", \"type\": \"quantitative\"}, \"y\": {\"field\": \"lag\", \"type\": \"quantitative\", \"title\": \"replica lag (ms)\"}}}", caption = "Shadow replica lag fell from 900 ms to 40 ms over four hours" }, { kind = "options", options = [{ label = "Writes first", detail = "Writers move, then readers; reads lag by up to a second." }, { label = "Readers first", detail = "Readers move, then writers; a write may land twice." }], recommended = "Writes first" }] } } },
+  { kind = "task", subject = "ask-40", data = { brief = "Replay yesterday's writes against the new cluster" } },
+]
+
+[[outcomes]]
+effect = "change.read"
+kind = "change.read"
+subject = "acme/queue#412"
+data = { asked = "4f9e2a1c0d0b5e6f7a8b9c0d1e2f3a4b5c6d7e8f", head = "4f9e2a1c0d0b5e6f7a8b9c0d1e2f3a4b5c6d7e8f", title = "queue: ⚡ claim every host in one call", body = "## Summary\nThe queue claims all the hosts a task needs in one call instead of one call per host.\n\n## What you'll hate most\nIt adds a `claims` column that the old reader ignores.", state = "open", base = "main", branch = "claims", files = ["queue/claims.py", "tests/test_claims.py"], comments = [], checks = { ci = "success" } }
+
+[[outcomes]]
+effect = "change.grade"
+kind = "change.graded"
+subject = "acme/queue#412"
+data = { read = "4f9e2a1c0d0b5e6f7a8b9c0d1e2f3a4b5c6d7e8f", head = "4f9e2a1c0d0b5e6f7a8b9c0d1e2f3a4b5c6d7e8f", verdict = "green" }
+
+[expect]
+dollars = 3.0
+defects = { "effect.failed:run.start" = 3 }

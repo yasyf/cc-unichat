@@ -1,0 +1,108 @@
+{
+  "text": "claim every host in one call",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "🙋 claim every host in one call",
+        "emoji": true
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Why this exists:* Each claim waited on a round trip, so a 12-host task took 9 seconds to start.",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "divider"
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*claim every host in one call*\n<https://github.com/acme/queue/pull/412|queue PR 412>",
+        "verbatim": true
+      },
+      "accessory": {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Open",
+          "emoji": true
+        },
+        "action_id": "ccu:open:github-412",
+        "url": "https://github.com/acme/queue/pull/412"
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Summary*\nThe queue claims all the hosts a task needs in one call instead of one call per host.\n\n*Refresher*\nA task names the hosts it needs; the queue claims each before the task starts.\n\n*What you'll hate most*\nIt adds a `claims` column that the old reader ignores.",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "context",
+      "block_id": "card-wait",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "Tap an option, or tap Other to write your own answer.",
+          "verbatim": true
+        }
+      ]
+    },
+    {
+      "type": "actions",
+      "block_id": "card-actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Merge (Recommended)",
+            "emoji": true
+          },
+          "action_id": "ccu:dec-7:0",
+          "value": "{\"label\": \"Merge\", \"head\": \"4444444444444444444444444444444444444444\"}",
+          "style": "primary"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Hold",
+            "emoji": true
+          },
+          "action_id": "ccu:dec-7:1",
+          "value": "{\"label\": \"Hold\", \"head\": \"4444444444444444444444444444444444444444\"}"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Other",
+            "emoji": true
+          },
+          "action_id": "ccu:other:dec-7",
+          "value": "{\"id\": \"dec-7\", \"label\": \"Other\", \"q\": \"claim every host in one call\", \"o\": [\"Merge\", \"Hold\"], \"head\": \"4444444444444444444444444444444444444444\"}"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Explain more",
+            "emoji": true
+          },
+          "action_id": "ccu:explain:dec-7",
+          "value": "Explain"
+        }
+      ]
+    }
+  ]
+}

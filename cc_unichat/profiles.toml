@@ -1,0 +1,173 @@
+[caps]
+0 = 10
+1 = 6
+2 = 3
+
+[hosts]
+local = 12
+boxes = 1
+box_checkout = ""
+box_repo = ""  # the repo box_checkout holds; set both in a repo or machine layer
+box_keys = ["github", "github_app"]
+renew_before = 1200
+cursor_owners = ["yasyf"]
+
+[resurface]
+0 = 900
+1 = 3600
+2 = 14400
+
+[curate]
+after = 1800
+lease = 600
+
+[budget]
+long_run_hours = 4.0
+ceilings = { 0 = 5000, 1 = 3000, 2 = 3500 }
+caps = 10
+meta = 0.15
+zone = "UTC"  # this machine's zone belongs in ~/.config/unichat/config.toml
+
+[session]
+args = [
+    "--output-format", "stream-json", "--verbose",
+    "--permission-mode", "bypassPermissions",
+    "--setting-sources", "project,local",
+]
+settings = { autoMemoryEnabled = false, skillListingMaxDescChars = 300, enabledPlugins = { "captain-hook@captain-hook" = true } }
+packs = ["cc-notes@cc-notes"]
+disallowed = ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]
+denied = []
+
+[session.roots]
+
+[session.env]
+CLAUDE_CODE_AUTO_COMPACT_WINDOW = "350000"
+CLAUDE_CODE_PROMPT_CACHE_TTL = "5m"
+DISABLE_AUTOUPDATER = "1"
+CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING = "1"
+CLAUDE_CODE_DISABLE_MOUSE = "1"
+CLAUDE_CODE_SYNTAX_HIGHLIGHT = "false"
+CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES = "1"
+CLAUDE_CODE_ENABLE_AWAY_SUMMARY = "false"
+CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION = "false"
+CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY = "1"
+DISABLE_COST_WARNINGS = "1"
+DISABLE_INSTALLATION_CHECKS = "1"
+CLAUDE_CODE_AUTO_CONNECT_IDE = "false"
+CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL = "1"
+ENABLE_CLAUDEAI_MCP_SERVERS = "false"
+DISABLE_TELEMETRY = "1"
+DISABLE_ERROR_REPORTING = "1"
+CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF = "1"
+CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS = "1"
+CLAUDE_CODE_DISABLE_BUNDLED_SKILLS = "1"
+CLAUDE_CODE_PLUGIN_DIR_WATCH = "false"
+CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL = "1"
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+
+[role.owner]
+model = "gpt-6.2-astra"
+effort = "medium"
+host = "local"
+resume = true
+plugin = true
+instructions = "roles/codex.md"
+codex_config = [
+    'web_search="disabled"',
+    "features.view_image=false",
+    "skills.bundled.enabled=false",
+    "skills.include_instructions=false",
+    'personality="none"',
+    "include_apps_instructions=false",
+    "include_collaboration_mode_instructions=false",
+    'model_reasoning_summary="none"',
+]
+
+[role.side]
+model = "opus"
+effort = "medium"
+host = "local"
+resume = false
+verbs = ["say", "show", "search", "tell"]
+args = ["--permission-mode", "dontAsk"]
+
+[role.builder]
+model = "opus"
+effort = "high"
+host = "remote"
+help = "a remote machine, for work that needs the target repo's build, running heavy builds and tests on extra machines"
+
+[role.rote]
+model = "sonnet"
+effort = "medium"
+host = "remote"
+help = "a mechanical remote task, such as opening a branch's PR"
+
+[role.implement]
+model = "gemini-4-neon"
+effort = "high"
+host = "cursor"
+help = "code on a cloud VM, pushed to a branch"
+
+[role.operator]
+model = "opus"
+checkout = true
+strict_mcp = false
+effort = "high"
+host = "local"
+plugin = true
+help = "work that needs the owner's machine identity"
+
+[role.find]
+model = "sonnet"
+effort = "medium"
+host = "local"
+help = "a lookup of files, symbols, records or pages"
+
+[role.research]
+model = "opus"
+checkout = true
+strict_mcp = false
+plugin = true
+effort = "medium"
+host = "local"
+help = "reading and checks, no code"
+
+[role.review]
+model = "opus"
+effort = "high"
+host = "local"
+help = "a challenge of a plan or diff"
+
+[words]
+routing = "Pick the role whose `--role` help fits the work."
+
+[speak]
+unfurls = []
+
+# Set only in ~/.config/unichat/config.toml: NAME = [argv], or { command = [argv], inherit = false } to keep it
+# out of every run. [title] key_env is always kept out.
+[secrets]
+
+[title]
+url = "https://api.cerebras.ai/v1"
+model = "gpt-oss-120b"
+key_env = "CEREBRAS_API_KEY"
+
+[site]
+grammars = []
+
+[prices]
+fable = { input_tokens = 8.0, output_tokens = 40.0, cache_read_input_tokens = 0.2, ephemeral_5m_input_tokens = 10.0, ephemeral_1h_input_tokens = 16.0 }
+opus = { input_tokens = 4.0, output_tokens = 20.0, cache_read_input_tokens = 0.2, ephemeral_5m_input_tokens = 5.0, ephemeral_1h_input_tokens = 8.0 }
+sonnet = { input_tokens = 2.0, output_tokens = 10.0, cache_read_input_tokens = 0.1, ephemeral_5m_input_tokens = 2.5, ephemeral_1h_input_tokens = 4.0 }
+haiku = { input_tokens = 0.1, output_tokens = 0.5, cache_read_input_tokens = 0.01, ephemeral_5m_input_tokens = 0.125, ephemeral_1h_input_tokens = 0.2 }
+gemini = { input_tokens = 3.0, output_tokens = 15.0, cache_read_input_tokens = 0.15, ephemeral_5m_input_tokens = 0.0, ephemeral_1h_input_tokens = 0.0 }
+"gpt-6.2-sol" = { input_tokens = 2.0, output_tokens = 10.0, cache_read_input_tokens = 0.1, cache_write_input_tokens = 2.5 }
+"gpt-6.2-astra" = { input_tokens = 8.0, output_tokens = 40.0, cache_read_input_tokens = 0.4, cache_write_input_tokens = 10.0 }
+
+[repos."yasyf/*"]
+approval = false
+admin_merge = true
+email = "709645+yasyf@users.noreply.github.com"

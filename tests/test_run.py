@@ -1,0 +1,3200 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import select
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from cc_unichat import codex, context, effects, intake, run, spend
+from cc_unichat.changes import REPOS, Approval, Change, Repo
+from cc_unichat.daemon import Daemon
+from cc_unichat.effects import EXECUTORS, Outcome
+from cc_unichat.hosts import CAPS, PROFILES, queued
+from cc_unichat.log import Log
+from cc_unichat.model import (
+    OWNER,
+    Ask,
+    Decision,
+    Effect,
+    Event,
+    Lane,
+    Post,
+    Record,
+    Ruling,
+    Run,
+    State,
+    Task,
+    Wait,
+    until,
+)
+from cc_unichat.reduce import RUN_LEASE
+from cc_unichat.run import command, environment, warm
+from cc_unichat.speak import prefix, system
+from cc_unichat.spend import BUDGET, DEFAULT, Budget
+
+from .test_reduce import ASKED, Story, routed
+
+pytestmark = pytest.mark.anyio
+
+FIXTURES = Path(__file__).parent / "fixtures"
+MAC = FIXTURES / "claude-2.1.326.jsonl"
+SPRITE = FIXTURES / "claude-2.1.285.jsonl"
+CODEX = FIXTURES / "codex-0.160.1.jsonl"
+CLAUDE_OWNER = {
+    "model": "opus",
+    "advisor": "fable",
+    "effort": "high",
+    "host": "local",
+    "resume": True,
+    "plugin": True,
+    "env": {"DISABLE_AUTO_COMPACT": "1"},
+    "args": ["--tools", "Bash,Skill"],
+}
+CC_REMOTE = """#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_LOG/cc-remote"
+case "$1 $2" in
+  "pool claim") [ -z "${FAKE_REFUSE:-}" ] || { echo "no warm workspace" >&2; exit 1; }
+    echo '{"workspace": "w-1", "machine": "m-1", "allocation": "warm"}' ;;
+  "keys push") [ -n "${FAKE_KEYS:-}" ] && printf '%s\\n' "$FAKE_KEYS" || echo '{"machine": "m-1"}' ;;
+  "step attach") tail -c "+$(( $6 + 1 ))" "$FAKE_STREAM" ;;
+  "destroy w-1") [ -z "${FAKE_DESTROY:-}" ] || { echo "no workspace is recorded" >&2; exit 1; } ;;
+  status*) echo '{"workspaces": '"${FAKE_RECORDED:-null}"'}' ;;
+  step*) while [ "$1" != "--" ]; do shift; done; shift; HOME="$FAKE_LOG/box" exec "$@" ;;
+esac
+"""
+UV = """#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_LOG/uv"
+"""
+
+
+def result(fixture: Path) -> dict:
+    return json.loads(fixture.read_text().splitlines()[-1])
+
+
+def fake_agent(name: str, stream_var: str) -> str:
+    return f"""#!/bin/sh
+{{ printf '%s' "$*" | tr '\\n' ' '; echo; }} >> "$FAKE_LOG/{name}"
+cat > "$FAKE_LOG/stdin.$$"
+pwd -P > "$FAKE_LOG/cwd"
+git log -1 --format=%s > "$FAKE_LOG/head" 2> /dev/null
+(unset CLICOLOR_FORCE CLICOLOR; ls ..) > "$FAKE_LOG/siblings"
+echo "${{DOCS_ROOT:-}}" > "$FAKE_LOG/roots"
+if [ -n "${{FAKE_SAY:-}}" ]; then
+  $FAKE_CCU say "$FAKE_SAY" '{{"blocks": [{{"kind": "text", "text": "on it"}}]}}' --done > /dev/null
+fi
+head -n "${{FAKE_SPLIT:-0}}" "${stream_var}"
+if [ -n "${{FAKE_GATE:-}}" ]; then while [ ! -e "$FAKE_GATE" ]; do sleep 0.02; done; fi
+sleep "${{FAKE_PAUSE:-0}}"
+tail -n "+$(( ${{FAKE_SPLIT:-0}} + 1 ))" "${stream_var}"
+"""
+
+
+def pin_claude_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(PROFILES["role"], "owner", dict(CLAUDE_OWNER))
+
+
+def codex_overrides(argv: list[str]) -> list[str]:
+    return [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
+
+
+def rules_of(argv: list[str]) -> str:
+    if argv[0] == "codex":
+        raw = next(
+            item.split("=", 1)[1] for item in codex_overrides(argv) if item.startswith("developer_instructions=")
+        )
+        return json.loads(raw)
+    return argv[argv.index("--append-system-prompt") + 1]
+
+
+@contextmanager
+def ticking(spool: object) -> Iterator[object]:
+    yield lambda: asyncio.sleep(0.02)
+
+
+@pytest.fixture(autouse=True)
+def woken(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "SENT", {})
+    monkeypatch.setattr(run, "REFRESHING", {})
+    if not hasattr(select, "kqueue"):
+        monkeypatch.setattr(run, "watched", ticking)
+
+
+@pytest.fixture
+def fakes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    bin, log = tmp_path / "bin", tmp_path / "log"
+    bin.mkdir()
+    log.mkdir()
+    for name, body in (
+        ("claude", fake_agent("claude", "FAKE_STREAM")),
+        ("codex", fake_agent("codex", "FAKE_CODEX_STREAM")),
+        ("cc-remote", CC_REMOTE),
+        ("uv", UV),
+    ):
+        (bin / name).write_text(body)
+        (bin / name).chmod(0o755)
+    home = tmp_path / "state" / "cc-unichat"
+    home.mkdir(parents=True)
+    (home / "config.toml").write_text(f'[remote]\ncommand = ["{bin / "cc-remote"}"]\nflags = ["--config", "c.yaml"]\n')
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run, "ALIVE", 0.2)
+    monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("FAKE_LOG", str(log))
+    monkeypatch.setenv("FAKE_STREAM", str(MAC))
+    monkeypatch.setenv("FAKE_CODEX_STREAM", str(CODEX))
+    monkeypatch.setenv("FAKE_CCU", f"{sys.executable} -m cc_unichat")
+    return log
+
+
+async def judge(id: str, effect: Effect, state: State) -> Outcome:
+    answers = {"route": {"lane": "lane-a", "channel": "C1"}, "post": {"waits": False, "breaks": []}}
+    question = effect.data["question"]
+    return "judge.answered", effect.data["about"], {"question": question, **answers[question]}
+
+
+async def react(id: str, effect: Effect, state: State) -> Outcome:
+    return "reacted", effect.data["ref"], {}
+
+
+async def publish(id: str, effect: Effect, state: State) -> Outcome:
+    return "post.published", effect.data["post"], {"ref": "C1/2.0"}
+
+
+async def title(id: str, effect: Effect, state: State) -> Outcome:
+    return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
+
+
+def daemon(home: Path) -> Daemon:
+    executors = {**EXECUTORS, "judge": judge, "react": react, "publish": publish, "title": title}
+    return Daemon(Log(home / "log.db"), executors)
+
+
+async def settle(daemon: Daemon) -> None:
+    while pending := [task for task in daemon.running if not task.done()]:
+        await asyncio.gather(*pending)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
+def kinds(daemon: Daemon, kind: str, subject: str) -> list[Event]:
+    return [event for event in daemon.log.events() if event.kind == kind and event.subject == subject]
+
+
+async def until_true(check: object) -> None:
+    for _ in range(500):
+        if check():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("never happened")
+
+
+async def test_a_local_run_streams_its_tool_calls_progress_and_cost(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_claude_owner(monkeypatch)
+    monkeypatch.setenv("FAKE_SPLIT", "3")
+    monkeypatch.setenv("FAKE_PAUSE", "0.6")
+    monkeypatch.setenv("FAKE_SAY", "ask-1")
+    server = daemon(run.HOME)
+    async with await server.listen(run.HOME / "ccu.sock"):
+        server.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+        await settle(server)
+    [started] = [event for event in server.log.events() if event.kind == "run.started"]
+    id = started.subject
+    assert started.data["host"] == "local" and started.data["pid"] > 0
+    [said] = kinds(server, "say", "ask-1")
+    assert said.data["run"] == id
+    alive = kinds(server, "run.alive", id)
+    assert [e.data["progress"] for e in alive if e.data["progress"]][:1] == ["Print hi"]
+    assert len(alive) < len(MAC.read_text().splitlines())
+    [ended] = kinds(server, "run.ended", id)
+    assert ended.data["outcome"] == "ok"
+    assert ended.data["dollars"] == result(MAC)["total_cost_usd"]
+    assert ended.data["tokens"]["claude-sonnet-5-5/cache_write"] == 8391
+    assert ended.data["session"] == result(MAC)["session_id"]
+    assert server.state[id].dollars == result(MAC)["total_cost_usd"]
+    assert not server.state["ask-1"].open
+    assert (fakes / "cwd").read_text().strip() == str((run.HOME / "runs").resolve())
+    argv = (fakes / "claude").read_text()
+    assert "--model opus --effort high --strict-mcp-config --advisor fable" in argv
+    assert "--output-format stream-json --verbose" in argv
+
+
+async def test_a_checkout_role_works_in_fresh_checkouts_of_every_clone_and_removes_them_when_it_exits(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(PROFILES["role"]["owner"], "checkout", True)
+
+    def git(*argv: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True)
+
+    clones = {}
+    for name in ("mono", "docs"):
+        origin, clone, pusher = tmp_path / f"{name}.git", tmp_path / name, tmp_path / f"{name}-pusher"
+        git("init", "-q", "--bare", str(origin))
+        git("clone", "-q", str(origin), str(pusher))
+        git("-C", str(pusher), "commit", "-q", "--allow-empty", "-m", "old")
+        git("-C", str(pusher), "push", "-q", "origin", "HEAD")
+        git("clone", "-q", str(origin), str(clone))
+        git("-C", str(clone), "checkout", "-q", "-b", "someone-elses-branch")
+        git("-C", str(pusher), "commit", "-q", "--allow-empty", "-m", f"{name} today")
+        git("-C", str(pusher), "push", "-q", "origin", "HEAD")
+        clones[name] = clone
+        monkeypatch.setitem(REPOS, f"o/{name}", Repo(f"o/{name}", {}, clone))
+    monkeypatch.setitem(PROFILES["session"], "roots", {"DOCS_ROOT": "o/docs"})
+    server = daemon(run.HOME)
+    async with await server.listen(run.HOME / "ccu.sock"):
+        server.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+        await settle(server)
+    cwd = Path((fakes / "cwd").read_text().strip())
+    assert cwd.name == "mono" and cwd.parent.parent == (run.HOME / "checkouts").resolve()
+    assert (fakes / "head").read_text().strip() == "mono today"
+    assert (fakes / "siblings").read_text().split() == ["docs", "mono"]
+    assert (fakes / "roots").read_text().strip() == str(cwd.parent / "docs")
+    await until_true(lambda: not cwd.parent.exists())
+    for clone in clones.values():
+        listed = subprocess.run(["git", "-C", str(clone), "worktree", "list"], capture_output=True, text=True)
+        assert len(listed.stdout.splitlines()) == 1
+        assert (
+            subprocess.run(
+                ["git", "-C", str(clone), "branch", "--show-current"], capture_output=True, text=True
+            ).stdout.strip()
+            == "someone-elses-branch"
+        )
+
+
+@pytest.fixture
+def clone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    def git(*argv: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True)
+
+    origin, clone = tmp_path / "mono.git", tmp_path / "mono"
+    git("init", "-q", "--bare", str(origin))
+    git("clone", "-q", str(origin), str(clone))
+    git("-C", str(clone), "commit", "-q", "--allow-empty", "-m", "today")
+    git("-C", str(clone), "push", "-q", "origin", "HEAD")
+    monkeypatch.setitem(REPOS, "o/mono", Repo("o/mono", {}, clone))
+    return clone
+
+
+def worktrees(clone: Path) -> int:
+    listed = subprocess.run(["git", "-C", str(clone), "worktree", "list"], capture_output=True, text=True)
+    return len(listed.stdout.splitlines())
+
+
+async def test_a_start_cut_short_by_a_restart_checks_out_again_over_its_own_tree(clone: Path) -> None:
+    first = await run.checkouts("run-7")
+    second = await run.checkouts("run-7")
+
+    assert first == second and (second[0] / ".git").exists()
+    assert worktrees(clone) == 2
+
+
+async def test_a_start_that_fails_after_its_checkout_leaves_no_checkout_behind(
+    clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(run, "detach", lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn failed")))
+    events, state = Log(tmp_path / "log.db"), State()
+    for kind, subject, data in (
+        ("budget.configured", BUDGET, DEFAULT),
+        ("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        ("judge.answered", "ask-2", {"question": "route", "lane": "lane-a"}),
+    ):
+        state, outbox = events.append(state, time.time(), kind, subject, data)
+    [start] = [e for _, e in outbox if e.kind == "run.start"]
+
+    kind, _, ended = await run.start("2.0", start, state)
+
+    assert kind == "run.ended" and ended["outcome"] == "unstarted"
+    assert not (tmp_path / "home" / "checkouts" / "2.0").exists() and worktrees(clone) == 1
+
+
+@pytest.mark.parametrize(
+    ("fails", "expected_head"),
+    [
+        pytest.param(2, "mono today", id="succeeds-on-second-retry"),
+        pytest.param(99, "old", id="falls-back-to-origin-head"),
+    ],
+)
+async def test_a_checkout_retries_failed_fetch_twice_and_falls_back_to_origin_head(
+    fakes: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fails: int,
+    expected_head: str,
+) -> None:
+    monkeypatch.setitem(PROFILES["role"]["owner"], "checkout", True)
+    real_git = shutil.which("git")
+    assert real_git is not None
+
+    def git(*argv: str) -> None:
+        subprocess.run([real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True)
+
+    origin, clone, pusher = tmp_path / "mono.git", tmp_path / "mono", tmp_path / "mono-pusher"
+    git("init", "-q", "--bare", str(origin))
+    git("clone", "-q", str(origin), str(pusher))
+    git("-C", str(pusher), "commit", "-q", "--allow-empty", "-m", "old")
+    git("-C", str(pusher), "push", "-q", "origin", "HEAD")
+    git("clone", "-q", str(origin), str(clone))
+    git("-C", str(clone), "checkout", "-q", "-b", "someone-elses-branch")
+    git("-C", str(clone), "commit", "-q", "--allow-empty", "-m", "local wip")
+    git("-C", str(pusher), "commit", "-q", "--allow-empty", "-m", "mono today")
+    git("-C", str(pusher), "push", "-q", "origin", "HEAD")
+    monkeypatch.setitem(REPOS, "o/mono", Repo("o/mono", {}, clone))
+
+    wrapper = tmp_path / "bin" / "git"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$3" = "fetch" ]; then\n'
+        '  n=$(cat "$FAKE_LOG/fetches" 2>/dev/null || echo 0)\n'
+        "  n=$((n + 1))\n"
+        '  echo "$n" > "$FAKE_LOG/fetches"\n'
+        f'  if [ "$n" -le {fails} ]; then\n'
+        '    echo "fatal: unable to access: Recv failure: Operation timed out" >&2\n'
+        "    exit 128\n"
+        "  fi\n"
+        "fi\n"
+        f'exec {shlex.quote(real_git)} "$@"\n'
+    )
+    wrapper.chmod(0o755)
+
+    monkeypatch.setenv("FAKE_SAY", "ask-1")
+    server = daemon(run.HOME)
+    async with await server.listen(run.HOME / "ccu.sock"):
+        server.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+        await settle(server)
+
+    [started] = [event for event in server.log.events() if event.kind == "run.started"]
+    [ended] = kinds(server, "run.ended", started.subject)
+    assert ended.data["outcome"] == "ok"
+    assert not server.state["ask-1"].open
+    assert (fakes / "fetches").read_text().strip() == "3"
+    assert (fakes / "head").read_text().strip() == expected_head
+    warnings = [line for line in capsys.readouterr().err.splitlines() if "origin/HEAD" in line]
+    if fails > 2:
+        assert len(warnings) == 1 and "Recv failure: Operation timed out" in warnings[0]
+    else:
+        assert warnings == []
+    cwd = Path((fakes / "cwd").read_text().strip())
+    await until_true(lambda: not cwd.parent.exists())
+
+
+async def test_a_daemon_restart_reattaches_to_its_running_session(fakes: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pin_claude_owner(monkeypatch)
+    gate = fakes / "gate"
+    monkeypatch.setenv("FAKE_SPLIT", "2")
+    monkeypatch.setenv("FAKE_GATE", str(gate))
+    first = daemon(run.HOME)
+    first.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+
+    def launched() -> list[Event]:
+        return [event for event in first.log.events() if event.kind == "run.started"]
+
+    await until_true(lambda: launched() and len(Path(launched()[0].data["stream"]).read_text().splitlines()) >= 3)
+    id = launched()[0].subject
+    for task in list(first.running):
+        task.cancel()
+    await asyncio.gather(*first.running, return_exceptions=True)
+    first.log.db.close()
+
+    second = daemon(run.HOME)
+    second.resume()
+    gate.touch()
+    await settle(second)
+    [ended] = kinds(second, "run.ended", id)
+    assert ended.data["outcome"] == "ok" and ended.data["dollars"] == result(MAC)["total_cost_usd"]
+    assert len(kinds(second, "run.started", id)) == 1
+    assert len((fakes / "claude").read_text().splitlines()) == 2
+
+
+async def test_a_replayed_start_launches_once_and_recovers_the_launched_pid(fakes: Path) -> None:
+    state = Story()
+    state("owner.said", "C1/1.0", text="ship it", channel="C1")
+    state("judge.answered", "ask-1", question="route", lane="lane-a")
+    effect = Effect("run.start", {"run": "run-2", "role": "owner", "about": "lane-a", "lane": "lane-a"})
+    kind, _, data = await run.start("2.0", effect, state.state)
+    assert kind == "run.started" and data["pid"] > 0
+    gate = run.HOME / "runs" / "2.0.pid"
+    await until_true(lambda: gate.exists() and gate.read_text().strip())
+    Path(data["stream"]).write_bytes(b"")
+    again = await run.start("2.0", effect, state.state)
+    assert again == ("run.started", "run-2", {"stream": data["stream"], "pid": data["pid"], "host": "local", "read": 0})
+    launched = fakes / "codex"
+    await until_true(lambda: launched.exists() and launched.read_text().endswith("\n"))
+    assert len(launched.read_text().splitlines()) == 1
+
+
+async def test_a_second_launch_on_the_same_gate_exits_before_running_anything(tmp_path: Path) -> None:
+    stream, gate = tmp_path / "1.0.jsonl", tmp_path / "1.0.pid"
+    run.detach(["sh", "-c", "echo one"], stream, b"", gate)
+    run.detach(["sh", "-c", "echo two"], stream, b"", gate)
+    await until_true(lambda: stream.exists() and "ccu.exit" in stream.read_text())
+    await asyncio.sleep(0.2)
+    assert stream.read_text().count("ccu.exit") == 1
+    assert run.detach(["sh", "-c", "echo three"], stream, b"", gate) == int(gate.read_text())
+
+
+async def test_a_replayed_remote_start_with_a_claim_but_no_step_launches_that_step_and_claims_nothing(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    head = {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-6-0"}
+    (run.HOME / "runs").mkdir()
+    (run.HOME / "runs" / "6.0.jsonl").write_text(json.dumps(head) + "\n")
+    state = Story()
+    state("owner.said", "C1/1.0", text="ship it", channel="C1")
+    state("judge.answered", "ask-1", question="route", lane="lane-a")
+    state("task", "ask-1", brief="build it")
+    effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    kind, _, data = await run.start("6.0", effect, state.state)
+    assert (kind, data["host"], data["workspace"]) == ("run.started", "m-1", "w-1") and data["pid"] > 0
+    logged = fakes / "cc-remote"
+    await until_true(lambda: len(logged.read_text().splitlines()) >= 4)
+    calls = logged.read_text().splitlines()
+    assert not [c for c in calls if c.startswith("pool claim")]
+    assert calls[1] == f"step m-1 --config c.yaml -- uv tool install -q -p 3.13 {run.CCU}"
+    assert calls[2].startswith("step m-1 --config c.yaml -- sh -c mkdir -p ~/.config/ccu")
+    assert calls[3].startswith("step --id ccu-6-0 --stdin m-1")
+
+
+async def test_a_refused_claim_ends_the_run_at_once_requeues_its_task_once_then_tells_the_lane_owner(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_REFUSE", "1")
+    story = routed()
+    story("task", "ask-1", brief="build it")
+    effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    kind, subject, data = await run.start("3.0", effect, story.state)
+    assert (kind, subject, data["outcome"]) == ("run.ended", "run-3", "unstarted")
+    assert "no warm workspace" in data["result"]
+    retried = story(kind, subject, **data)
+    [again] = [e.data["run"] for e in retried if e.kind == "run.start"]
+    assert story.state["task-3"].open and story.state["task-3"].wait == until(again)
+    story("run.ended", again, outcome="unstarted", result="RuntimeError: no warm workspace")
+    assert (story.state["task-3"].open, story.state["task-3"].outcome) == (False, "unstarted")
+    story("run.ended", "run-2", outcome="ok")
+    assert story.state["lane-a"].run is not None
+
+
+def spool(tmp: Path, head: dict, body: bytes) -> Path:
+    path = tmp / "spool.jsonl"
+    path.write_bytes(json.dumps(head).encode() + b"\n" + body)
+    return path
+
+
+def dead() -> int:
+    process = subprocess.Popen(["true"])
+    process.wait()
+    return process.pid
+
+
+async def test_a_lapsed_lease_reads_the_stream_before_calling_a_run_lost(tmp_path: Path) -> None:
+    lines = MAC.read_bytes().splitlines(keepends=True)
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, b"".join(lines[:2]))
+    gate = path.with_suffix(".pid")
+    pid = run.detach(["sleep", "30"], path, b"", gate)
+    try:
+        await until_true(lambda: gate.exists() and gate.read_text().strip())
+        living = Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="lane-a", stream=str(path), pid=pid)
+        state = State().put(living)
+        assert await run.check("9.0", Effect("run.check", {"run": "run-1"}), state) == (
+            "run.alive",
+            "run-1",
+            {"progress": "Print hi"},
+        )
+        assert path.read_bytes().count(b"\n") == 3
+    finally:
+        os.killpg(pid, 9)
+        os.waitpid(pid, 0)
+
+    gone_pid = dead()
+    gone = State().put(
+        Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="lane-a", stream=str(path), pid=gone_pid)
+    )
+    why = f"lost: local process {gone_pid} is gone"
+    checked = await run.check("9.0", Effect("run.check", {"run": "run-1"}), gone)
+    lost = ("run.ended", "run-1", {"outcome": "lost", "result": why, "offset": path.stat().st_size})
+    assert checked == lost
+    effect = Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": 0})
+    assert await run.follow("9.1", effect, gone) == lost
+    assert await run.check("9.2", Effect("run.check", {"run": "run-1"}), gone) == lost
+
+
+async def test_progress_carries_the_spend_so_far_priced_from_each_messages_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 0.2)
+    lines = MAC.read_bytes().splitlines(keepends=True)
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, b"".join(lines[:2]))
+    living = Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="lane-a", stream=str(path))
+    effect = Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": 0})
+    kind, _, data = await run.follow("9.0", effect, State().put(living))
+    first = (2 * 2.0 + 16 * 10.0 + 11460 * 0.1 + 8310 * 4.0) / 1_000_000
+    assert kind == "run.alive" and data["dollars"] == pytest.approx(first)
+    model = "claude-sonnet-5-5"
+    assert data["tokens"] == {f"{model}/input": 2, f"{model}/output": 16, f"{model}/cache_read": 11460} | {
+        f"{model}/cache_write": 8310
+    }
+    with path.open("ab") as out:
+        out.write(lines[1] + lines[4])
+    updated = Run(
+        id="run-1",
+        wait=Wait(deadline=1.0),
+        role="owner",
+        about="lane-a",
+        stream=str(path),
+        dollars=data["dollars"],
+        tokens=data["tokens"],
+    )
+    again = Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": data["offset"]})
+    kind2, _, data2 = await run.follow("9.1", again, State().put(updated))
+    second = (2 * 2.0 + 3 * 10.0 + 19770 * 0.1 + 81 * 2.5) / 1_000_000
+    assert kind2 == "run.alive" and data2["dollars"] == pytest.approx(first + second)
+    assert data2["tokens"] == {f"{model}/input": 4, f"{model}/output": 19, f"{model}/cache_read": 31230} | {
+        f"{model}/cache_write": 8391
+    }
+
+
+def test_fable_usage_is_priced_at_fable_rates() -> None:
+    usage = {
+        "input_tokens": 1000,
+        "output_tokens": 500,
+        "cache_read_input_tokens": 10000,
+        "cache_creation_input_tokens": 300,
+        "cache_creation": {"ephemeral_5m_input_tokens": 200, "ephemeral_1h_input_tokens": 100},
+    }
+    dollars, tokens = run.cost({"model": "claude-fable-5-2", "usage": usage})
+    want = (1000 * 8.0 + 500 * 40.0 + 10000 * 0.2 + 200 * 10.0 + 100 * 16.0) / 1_000_000
+    assert dollars == pytest.approx(want)
+    assert run.cost({"model": "claude-fable-5-2", "usage": usage | {"inference_geo": "us"}})[0] == pytest.approx(
+        want * 1.1
+    )
+    assert tokens == {
+        "claude-fable-5-2/input": 1000,
+        "claude-fable-5-2/output": 500,
+        "claude-fable-5-2/cache_read": 10000,
+        "claude-fable-5-2/cache_write": 300,
+    }
+
+
+def test_ending_sums_model_usage_cost_and_resumed_runs_subtract_prior_session_spend() -> None:
+    first = {
+        "subtype": "success",
+        "is_error": False,
+        "session_id": "s-1",
+        "total_cost_usd": 99.0,
+        "result": "ok",
+        "modelUsage": {
+            "claude-opus-5-5": {"inputTokens": 10, "outputTokens": 842, "costUSD": 0.42},
+            "claude-fable-5-2": {"inputTokens": 500, "outputTokens": 100, "costUSD": 1.10},
+        },
+    }
+    second = {
+        **first,
+        "modelUsage": {
+            "claude-opus-5-5": {"inputTokens": 20, "outputTokens": 1200, "costUSD": 0.65},
+            "claude-fable-5-2": {"inputTokens": 900, "outputTokens": 150, "costUSD": 2.00},
+            "claude-sonnet-5-5": {"inputTokens": 5, "outputTokens": 400, "costUSD": 0.15},
+        },
+    }
+    end1, end2 = run.ending(first, 0, 10), run.ending(second, 0, 20)
+    assert end1["dollars"] == pytest.approx(1.52) and end2["dollars"] == pytest.approx(2.80)
+    story = Story()
+    story("owner.said", "C1/1.0", text="ship it", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a")
+    story("run.alive", "run-2", offset=5, dollars=0.10, tokens={"claude-opus-5-5/output": 18})
+    assert story.state["run-2"].dollars == pytest.approx(0.10)
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "done"}]}, done=True)
+    story("run.ended", "run-2", **end1)
+    assert story.state["run-2"].dollars == pytest.approx(1.52)
+    assert story.state["run-2"].tokens["claude-opus-5-5/output"] == 842
+    story("owner.said", "C1/2.0", text="next", channel="C1")
+    story("judge.answered", "ask-6", question="route", lane="lane-a")
+    story("run.ended", "run-7", **end2)
+    assert story.state["run-7"].dollars == pytest.approx(1.28)
+    assert story.state["run-7"].tokens["claude-opus-5-5/output"] == 358
+
+
+async def test_stopping_a_run_ends_the_process_it_launched_removes_its_checkout_and_never_ends_one_it_did_not(
+    tmp_path: Path,
+) -> None:
+    stream = spool(tmp_path, {"type": "ccu.start", "host": "local"}, b"")
+    gate = stream.with_suffix(".pid")
+    clone, tree = tmp_path / "clone", tmp_path / "checkouts" / "9.0" / "clone"
+    subprocess.run(["git", "init", "-q", str(clone)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(clone),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "a",
+        ],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(clone), "worktree", "add", "-q", "--detach", str(tree)], check=True)
+    pid = run.detach(["sleep", "30"], stream, b"", gate, trees=[tree])
+    await until_true(lambda: gate.exists() and gate.read_text().strip())
+    launched = Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="a", stream=str(stream), pid=pid)
+    kind, _, data = await run.stop("9.0", Effect("run.stop", {"run": "run-1"}), State().put(launched))
+    assert (kind, data["outcome"]) == ("run.ended", "lost") and data["result"].startswith("stopped")
+    assert os.waitpid(pid, 0)[1] != 0
+    assert not tree.parent.exists()
+    assert (
+        len(
+            subprocess.run(
+                ["git", "-C", str(clone), "worktree", "list"], capture_output=True, text=True
+            ).stdout.splitlines()
+        )
+        == 1
+    )
+    stranger = subprocess.Popen(["sleep", "30"])
+    other = Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="a", stream=str(stream), pid=stranger.pid)
+    await run.stop("9.1", Effect("run.stop", {"run": "run-1"}), State().put(other))
+    assert stranger.poll() is None
+    stranger.terminate()
+    stranger.wait()
+
+
+async def test_a_builder_runs_on_a_claimed_sprite_with_its_whole_brief_and_releases_it(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    monkeypatch.setattr(effects, "URL", "https://mac.tail.ts.net:41330/")
+    server = daemon(run.HOME)
+    server.submit("owner.said", "C1/1.0", {"text": "fix the flaky test", "channel": "C1"})
+    await settle(server)
+    server.submit("ruling", "ci", {"words": "retry only the failed tests"})
+    seq = server.submit("task", "ask-1", {"brief": "fix the flaky test", "role": "builder"}).seq
+    await settle(server)
+    calls = (fakes / "cc-remote").read_text().splitlines()
+    assert calls[0] == f"pool claim ccu-{seq}-0 --config c.yaml"
+    assert calls[1] == "keys push m-1 --config c.yaml"
+    assert calls[2] == f"step m-1 --config c.yaml -- uv tool install -q -p 3.13 {run.CCU}"
+    assert calls[3].startswith("step m-1 --config c.yaml -- sh -c mkdir -p ~/.config/ccu && git config --file ")
+    assert calls[4].startswith(f"step --id ccu-{seq}-0 --stdin m-1 --config c.yaml -- env ")
+    assert f"CCU_RUN=run-{seq}" in calls[4]
+    assert "CCU_URL=https://mac.tail.ts.net:41330/" in calls[4]
+    assert "CLAUDE_CODE_PROMPT_CACHE_TTL=5m" in calls[4]
+    assert "claude -p --output-format stream-json" in calls[4] and "--model opus --effort high" in calls[4]
+    assert calls[-1] == "destroy w-1 --config c.yaml"
+    assert (fakes / "uv").read_text().strip() == f"tool install -q -p 3.13 {run.CCU}"
+    [ended] = kinds(server, "run.ended", f"run-{seq}")
+    assert ended.data["outcome"] == "ok" and ended.data["dollars"] == result(SPRITE)["total_cost_usd"]
+    assert server.state[f"run-{seq}"].host == "m-1"
+    assert server.state[f"run-{seq}"].workspace == "w-1"
+    assert server.state[f"run-{seq}"].attach == [
+        str(fakes.parent / "bin" / "cc-remote"),
+        "attach",
+        "w-1",
+        "--config",
+        "c.yaml",
+    ]
+    assert kinds(server, "host.released", f"release-run-{seq}")
+    assert f"release-run-{seq}" not in server.state.subjects
+    briefs = [json.loads(path.read_text()) for path in fakes.glob("stdin.*")]
+    [projection] = [
+        b["projection"] for b in briefs if "projection" in b and b["projection"]["subject"]["id"].startswith("task-")
+    ]
+    assert projection["subject"]["brief"] == "fix the flaky test"
+    assert {s["id"] for s in projection["lineage"]} == {"ask-1", "lane-a"}
+    assert [r["words"] for r in projection["rulings"]] == ["retry only the failed tests"]
+
+
+COMMITS = """#!/bin/sh
+for clone in $FAKE_CLONES; do
+  git -C "$clone" commit -q --allow-empty -m x
+  git -C "$clone" log -1 --format='%ae %ce' >> "$FAKE_LOG/emails.$CCU_RUN"
+done
+cat "$FAKE_STREAM"
+"""
+
+
+async def test_a_remote_run_commits_to_a_yasyf_clone_as_the_noreply_address_and_to_any_other_as_the_host_keys_say(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clones = []
+    urls = ("https://github.com/yasyf/cc-unichat.git", "git@github.com:yasyf/cc-slack", "https://github.com/acme/app")
+    for url in urls:
+        clones.append(clone := tmp_path / "clones" / url.rsplit("/", 1)[1])
+        subprocess.run(["git", "init", "-q", str(clone)], check=True)
+        subprocess.run(["git", "-C", str(clone), "remote", "add", "origin", url], check=True)
+    (fakes.parent / "bin" / "claude").write_text(COMMITS)
+    keys = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "user.name", "GIT_CONFIG_VALUE_0": "Ada Lovelace"}
+    for name, value in (keys | {"GIT_CONFIG_KEY_1": "user.email", "GIT_CONFIG_VALUE_1": "dev@acme.example"}).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("FAKE_CLONES", " ".join(map(str, clones)))
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    server = daemon(run.HOME)
+    server.submit("owner.said", "C1/1.0", {"text": "fix the flaky test", "channel": "C1"})
+    await settle(server)
+    seq = server.submit("task", "ask-1", {"brief": "fix the flaky test", "role": "builder"}).seq
+    await settle(server)
+    noreply, other = "709645+yasyf@users.noreply.github.com", "dev@acme.example"
+    assert (fakes / f"emails.run-{seq}").read_text().splitlines() == [f"{noreply} {noreply}"] * 2 + [f"{other} {other}"]
+
+
+async def test_a_dropped_builder_client_reattaches_to_its_spool_on_the_sprite(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1", "machine": "m-1"}]')
+    held = b"".join(SPRITE.read_bytes().splitlines(keepends=True)[:15])
+    head = {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-6-0"}
+    path = spool(tmp_path, head, held)
+    state = State().put(
+        Run(id="run-6", wait=Wait(deadline=1.0), role="builder", about="t", stream=str(path), pid=dead())
+    )
+    kind, _, data = await run.check("9.0", Effect("run.check", {"run": "run-6"}), state)
+    assert kind == "run.alive" and data["pid"] > 0
+    offset, ended = 0, ("", "", {})
+    for _ in range(50):
+        follow_eff = Effect("run.follow", {"run": "run-6", "stream": str(path), "offset": offset})
+        ended = await run.follow("9.1", follow_eff, state)
+        if ended[0] == "run.ended":
+            break
+        assert ended[0] == "run.alive"
+        offset = ended[2]["offset"]
+    assert ended[0] == "run.ended" and ended[2]["outcome"] == "ok"
+    assert f"step attach m-1 ccu-6-0 --offset {len(held)} --config c.yaml" in (fakes / "cc-remote").read_text()
+    body = path.read_bytes().splitlines()[1:-1]
+    assert b"\n".join(body) + b"\n" == SPRITE.read_bytes()
+
+
+def test_queued_tasks_start_in_rank_then_seq_order_within_each_rank_cap_and_each_cap_hit_is_a_defect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(CAPS, 1, 1)
+    monkeypatch.setitem(CAPS, 2, 1)
+    story = Story()
+    story("owner.said", "C1/1.0", text="a", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", rank=2)
+    story("owner.said", "C2/1.0", text="b", channel="C2")
+    story("judge.answered", "ask-3", question="route", lane="lane-b", rank=1)
+    assert story.kinds(story("task", "ask-1", brief="a1")) == ["run.start", "title"]
+    assert story.kinds(story("task", "ask-1", brief="a2")) == ["judge", "title"]
+    assert story.kinds(story("task", "ask-3", brief="b1")) == ["run.start", "title"]
+    assert story.kinds(story("task", "ask-3", brief="b2")) == ["judge", "title"]
+    assert story.kinds(story("task", "ask-1", brief="a3")) == ["title"]
+    assert story.state.defects == {"cap.host:2": 2, "cap.host:1": 1}
+    assert [t.id for t in queued(story.state)] == ["task-8", "task-6", "task-9"]
+    assert story.state["task-6"].wait == until("run-5")
+    started = story("run.ended", "run-7", outcome="ok")
+    assert [e.data["about"] for e in started if e.kind == "run.start" and e.data["role"] == "builder"] == ["task-8"]
+    started = story("run.ended", "run-5", outcome="ok")
+    assert [e.data["about"] for e in started if e.kind == "run.start" and e.data["role"] == "builder"] == ["task-6"]
+    assert story.state["task-9"].wait == until("run-11-task-6")
+    assert story.state["task-5"].outcome == "ok" and story.state["task-5"].wait is None
+
+
+def test_incidents_outrank_priorities_which_outrank_the_rest() -> None:
+    assert CAPS[0] > CAPS[1] > CAPS[2] >= 1
+
+
+COMMAND_ROLES = sorted(role for role, p in PROFILES["role"].items() if p["host"] != "cursor")
+
+
+@pytest.mark.parametrize("role", COMMAND_ROLES)
+def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
+    role: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    argv = command(role, None, True)
+    profile = PROFILES["role"][role]
+    assert profile["effort"] in ("high", "medium")
+    assert "--advisor" not in argv
+    if role == "owner":
+        assert profile["model"] == "gpt-6.2-astra" and profile["effort"] == "medium"
+        assert "advisor" not in profile
+        assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == "gpt-6.2-astra"
+        overrides = codex_overrides(argv)
+        for want in (
+            "model_reasoning_effort=medium",
+            codex.OAIAPI,
+            "model_provider=oaiapi",
+            "features.multi_agent=false",
+            "features.skip_host_skill_discovery=true",
+            codex.SHELL_ENV,
+            "features.hooks=true",
+            'web_search="disabled"',
+            "features.view_image=false",
+            "skills.bundled.enabled=false",
+            "skills.include_instructions=false",
+            'personality="none"',
+            "include_apps_instructions=false",
+            "include_collaboration_mode_instructions=false",
+            'model_reasoning_summary="none"',
+        ):
+            assert want in overrides
+        inst_raw = next(item.split("=", 1)[1] for item in overrides if item.startswith("model_instructions_file="))
+        assert Path(json.loads(inst_raw)) == Path(codex.__file__).parent / "roles" / "codex.md"
+        plugin = [str(run.PLUGIN)]
+    else:
+        assert profile["model"] in ("opus", "sonnet")
+        assert "--advisor" not in argv
+        assert argv[argv.index("--disallowedTools") + 1] == "AskUserQuestion,EnterPlanMode,ExitPlanMode"
+        assert ("--strict-mcp-config" in argv) is (role not in ("operator", "research"))
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        assert settings["autoMemoryEnabled"] is False
+        assert settings["claudeMdExcludes"] == [
+            str(Path.home() / ".claude" / "CLAUDE.md"),
+            str(run.HOME / "checkouts/**"),
+        ]
+        assert "allowedMcpServers" not in settings and argv.count("--disallowedTools") == 1
+        assert settings["enabledPlugins"] == {"captain-hook@captain-hook": True}
+        plugin = [argv[argv.index("--plugin-dir") + 1]] if "--plugin-dir" in argv else []
+    monkeypatch.setattr(run, "REPOS", {})
+    env = environment("run-1", role)
+    assert env["CCU_RUN"] == env["HOOKS_CCU_RUN"] == "run-1"
+    assert Path(env["HOOKS_CCU"]).name == "ccu"
+    assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == ["cc-notes@cc-notes", *plugin]
+    assert env["HOOKS_CCN_REPOS"] == ""
+    assert env["HOOKS_CCN_LEDGER_NOTE"] == "off"
+    assert env["CLAUDE_CODE_PROMPT_CACHE_TTL"] == "5m"
+    if role == "owner":
+        assert env["CODEX_HOME"] == str(run.HOME / "codex")
+        assert (run.HOME / "codex" / "hooks.json").is_file()
+    else:
+        assert "CODEX_HOME" not in env
+    first, second = tmp_path / "mono", tmp_path / "docs"
+    monkeypatch.setattr(
+        run,
+        "REPOS",
+        {"o/mono": Repo("o/mono", {}, first), "o/none": Repo("o/none", {}), "o/docs": Repo("o/docs", {}, second)},
+    )
+    configured = environment("run-1", role)
+    assert configured["HOOKS_CCN_REPOS"] == os.pathsep.join([str(first), str(second)])
+    assert configured["HOOKS_CCN_LEDGER_NOTE"] == "off"
+
+
+SEARCH = {"search": {"type": "http", "url": "https://mcp.example/mcp", "headers": {"x-api-key": "${SEARCH_KEY:-}"}}}
+
+
+def test_a_roles_configured_mcp_servers_and_denied_tools_reach_it_and_a_builder_gets_neither(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert "mcp" not in PROFILES["role"]["owner"]
+    pin_claude_owner(monkeypatch)
+    monkeypatch.setitem(PROFILES["role"], "owner", PROFILES["role"]["owner"] | {"mcp": SEARCH})
+    monkeypatch.setitem(PROFILES["session"], "denied", ["mcp__plugin_metrics__delete_*", "mcp__plugin_metrics__edit_*"])
+    owner, builder = command("owner", None, True), command("builder", None, False)
+    assert json.loads(owner[owner.index("--mcp-config") + 1])["mcpServers"] == SEARCH
+    assert json.loads(builder[builder.index("--mcp-config") + 1]) == {"mcpServers": {}}
+    assert [owner[i + 1] for i, arg in enumerate(owner) if arg == "--disallowedTools"] == [
+        "AskUserQuestion,EnterPlanMode,ExitPlanMode",
+        "mcp__plugin_metrics__delete_*,mcp__plugin_metrics__edit_*",
+    ]
+
+
+def test_checkout_and_a_strict_mcp_config_are_two_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(PROFILES["role"], "find", PROFILES["role"]["find"] | {"checkout": True})
+    monkeypatch.setitem(PROFILES["role"], "review", PROFILES["role"]["review"] | {"strict_mcp": False})
+    assert "--strict-mcp-config" in command("find", None, True)
+    assert "--strict-mcp-config" not in command("review", None, True)
+
+
+def test_the_daemon_runs_each_secret_command_once_and_every_run_inherits_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[list[str]] = []
+
+    def secret(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        asked.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "search-secret\n", "")
+
+    monkeypatch.setattr(run.subprocess, "run", secret)
+    monkeypatch.setitem(PROFILES, "secrets", {"SEARCH_KEY": ["keychain", "read", "search-key"]})
+    monkeypatch.setitem(PROFILES["role"], "research", PROFILES["role"]["research"] | {"mcp": SEARCH})
+    monkeypatch.setenv("SEARCH_KEY", "")
+    run.remember_secrets()
+    envs = [environment(f"run-{n}", role) for n in range(100) for role in ("owner", "operator", "research")]
+    assert asked == [["keychain", "read", "search-key"]]
+    assert {env["SEARCH_KEY"] for env in envs} == {"search-secret"}
+    argv = command("research", None, True)
+    assert json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["search"]["headers"] == {
+        "x-api-key": "${SEARCH_KEY:-}"
+    }
+    assert not any("search-secret" in arg for arg in argv)
+
+
+def test_a_secret_set_inherit_false_is_read_only_when_used_and_never_reaches_a_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[list[str]] = []
+
+    def secret(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        asked.append(argv)
+        return subprocess.CompletedProcess(argv, 0, f"{argv[-1]}-secret\n", "")
+
+    monkeypatch.setattr(run.subprocess, "run", secret)
+    kept = {"command": ["keychain", "read", "deploy"], "inherit": False}
+    monkeypatch.setitem(PROFILES, "secrets", {"SEARCH_KEY": ["keychain", "read", "search"], "DEPLOY_KEY": kept})
+    monkeypatch.setenv("DEPLOY_KEY", "from-the-shell")
+    run.remember_secrets()
+    assert asked == [["keychain", "read", "search"]] and "DEPLOY_KEY" not in environment("run-1", "owner")
+    assert run.config.secret("DEPLOY_KEY") == "deploy-secret" and asked[-1] == ["keychain", "read", "deploy"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        FileNotFoundError("keychain"),
+        subprocess.TimeoutExpired("keychain", 10),
+        subprocess.CompletedProcess([], 44, "", "The specified item could not be found in the keychain.\n"),
+    ],
+)
+def test_a_missing_hung_or_failing_secret_command_starts_runs_with_no_key(
+    monkeypatch: pytest.MonkeyPatch, failure: BaseException | subprocess.CompletedProcess[str]
+) -> None:
+    def secret(*_: object, **__: object) -> subprocess.CompletedProcess[str]:
+        if isinstance(failure, BaseException):
+            raise failure
+        return failure
+
+    monkeypatch.setattr(run.subprocess, "run", secret)
+    monkeypatch.setitem(PROFILES, "secrets", {"SEARCH_KEY": ["keychain", "read", "search-key"]})
+    monkeypatch.delenv("SEARCH_KEY", raising=False)
+    run.remember_secrets()
+    assert "SEARCH_KEY" not in environment("run-1", "research")
+
+
+def test_roles_get_the_models_the_owner_set() -> None:
+    picked = {role: (p["model"], p["effort"], p["host"]) for role, p in PROFILES["role"].items()}
+    assert picked == {
+        "owner": ("gpt-6.2-astra", "medium", "local"),
+        "side": ("opus", "medium", "local"),
+        "builder": ("opus", "high", "remote"),
+        "rote": ("sonnet", "medium", "remote"),
+        "operator": ("opus", "high", "local"),
+        "find": ("sonnet", "medium", "local"),
+        "research": ("opus", "medium", "local"),
+        "review": ("opus", "high", "local"),
+        "implement": ("gemini-4-neon", "high", "cursor"),
+    }
+    advisors = {role: p.get("advisor") for role, p in PROFILES["role"].items() if "advisor" in p}
+    assert advisors == {}
+    assert PROFILES["role"]["owner"]["instructions"] == "roles/codex.md"
+    for role in COMMAND_ROLES:
+        for lane_model in (None, "fable", "opus"):
+            argv = command(role, None, PROFILES["role"][role]["host"] == "local", model=lane_model)
+            assert "--advisor" not in argv
+    owner = command("owner", None, True)
+    told = rules_of(owner)
+    assert told.startswith(system("owner")) and "ccu task ASK BRIEF [--at ETA]" in told
+    assert "ccu ask LANE WORDS [--parent ASK]" in told
+    assert "ccu context put FILES... [--name TEXT] [--lane TEXT]" in told
+    for role in ("builder", "rote"):
+        text = run.told(role)
+        assert "ccu change" in text and "ccu say" in text and "Nothing on the owner's Mac is reachable" not in text
+
+
+@pytest.mark.parametrize("role", COMMAND_ROLES)
+def test_every_role_reads_his_voice_rules_before_its_own_prompt(role: str) -> None:
+    assert rules_of(command(role, None, True)).startswith(prefix())
+
+
+def test_the_side_chat_is_told_the_block_format_of_its_say_since_its_first_call_posts() -> None:
+    argv = command("side", None, True)
+    prompt = argv[argv.index("--append-system-prompt") + 1]
+    assert 'Each block is {"kind": ..., ...}: text {"text"}' in prompt and "{target|words}" in prompt
+
+
+def test_a_loaded_repos_rules_follow_every_roles_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"rules": "Land through the queue."}))
+    monkeypatch.setitem(REPOS, "o/s", Repo("o/s", {}))
+    for role in COMMAND_ROLES:
+        argv = command(role, None, role != "builder")
+        prompt = rules_of(argv)
+        assert prompt.count("Land through") == 1
+        if argv[0] == "codex":
+            assert "</usage>\n\nLand through the queue.\n\n" in prompt
+        else:
+            assert prompt.endswith("\n\nLand through the queue.")
+
+
+def test_a_turn_resumes_only_while_the_cache_is_warm_and_always_gets_the_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    lane = Lane(id="lane-a", wait=until("run-9"), channel="C1")
+    ended = Run(id="run-2", wait=None, role="owner", about="lane-a", outcome="ok", session="s-1", finished=100.0)
+    state = State().put(lane, ended)
+    assert warm(state, "lane-a", 100.0 + run.WARM - 1) == "s-1"
+    assert warm(state, "lane-a", 100.0 + run.WARM + 1) is None
+    gpt = state.put(replace(ended, model="gpt-6.2-astra"))
+    assert warm(gpt, "lane-a", 100.0 + codex.WARM - 1) == "s-1"
+    assert warm(gpt, "lane-a", 100.0 + codex.WARM + 1) is None
+    assert warm(state.put(Run(**{**ended.__dict__, "outcome": "failed"})), "lane-a", 101.0) is None
+    turn = json.loads(run.prompt(state, {"run": "run-2", "role": "owner", "about": "lane-a", "events": []}))
+    assert turn["events"] == [] and turn["projection"]["subject"]["id"] == "lane-a"
+    assert command("owner", "s-1", True)[-3:] == ["resume", "s-1", "-"]
+
+
+def test_a_cold_turn_is_handed_the_events_it_wakes_for_not_their_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    log, state = Log(tmp_path / "log.db"), State()
+    for kind, subject, data in (
+        ("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        ("judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}),
+        ("decide", "ask-1", {"doc": ASKED}),
+        ("decision.answered", "dec-3", {"answer": "b"}),
+        ("run.ended", "run-2", {"outcome": "ok"}),
+    ):
+        state, outbox = log.append(state, 0.0, kind, subject, data)
+    [turn] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
+    [answered] = json.loads(run.prompt(state, turn))["events"]
+    assert (answered["kind"], answered["subject"], answered["data"]) == ("decision.answered", "dec-3", {"answer": "b"})
+    assert "returned" not in answered
+
+
+def test_a_returned_post_carries_its_return_reasons_in_the_lanes_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    log, state = Log(tmp_path / "log.db"), State()
+    sent = {"title": "All eight tool tests done", "blocks": [{"kind": "text", "text": "Done."}]}
+    for kind, subject, data in (
+        ("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        ("judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}),
+        ("task", "ask-1", {"brief": "work"}),
+        ("say", "ask-1", {"run": "run-2", "doc": sent}),
+        ("judge.answered", "post-4", {"question": "post"}),
+        ("post.published", "post-4", {"ref": "https://s/archives/C1/p1"}),
+        ("run.ended", "run-2", {"outcome": "ok"}),
+    ):
+        state, _ = log.append(state, 0.0, kind, subject, data)
+    said = {"blocks": [{"kind": "text", "text": "Fixed."}]}
+    state, _ = log.append(state, 0.0, "say", "ask-1", {"doc": said})
+    post = f"post-{state.seq}"
+    state, _ = log.append(state, 0.0, "judge.answered", post, {"question": "post"})
+    refusal = {"kind": "publish", "error": "SlackRefused('channel_not_found')", "refused": {"post": post}}
+    state, outbox = log.append(state, 0.0, "effect.failed", "9.0", refusal)
+    [again] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
+    [refused] = json.loads(run.prompt(state, again))["events"]
+    assert (refused["kind"], refused["doc"]) == ("effect.failed", said)
+    assert "SlackRefused('channel_not_found')" in refused["returned"][0]
+
+
+def test_a_tell_sent_before_the_coordinator_starts_reaches_its_first_prompt_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    log, state = Log(tmp_path / "log.db"), State()
+    state, _ = log.append(state, 0.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    state, outbox = log.append(state, 0.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"})
+    [lead] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
+    state, _ = log.append(state, 0.0, "owner.said", "C1/2.0", {"text": "use the consensus design", "channel": "C1"})
+    state, _ = log.append(state, 0.0, "judge.answered", "ask-3", {"question": "route", "lane": "lane-a"})
+    side = state["ask-3"].front
+    state, _ = log.append(state, 0.0, "tell", side, {"run": side, "text": "he overruled the card"})
+    assert state[lead["run"]].stream is None
+
+    told = [e for e in json.loads(run.prompt(state, lead))["events"] if e["kind"] == "tell"]
+    assert [e["data"]["text"] for e in told] == ["he overruled the card"]
+    started = {"stream": "/s/2.jsonl", "pid": 7, "host": "local", "read": len(state[lead["run"]].inbox)}
+    state, _ = log.append(state, 0.0, "run.started", lead["run"], started)
+    coordinator = state[lead["run"]]
+    assert coordinator.read == len(coordinator.inbox) and coordinator.inbox[coordinator.read :] == ()
+
+
+def test_a_builders_final_result_is_on_its_end_event_its_run_and_its_lane_owners_projection() -> None:
+    ended = run.ending(result(SPRITE), 0, 9)
+    assert ended["result"] == "finished"
+    story = routed()
+    story("task", "ask-1", brief="build it\nwith detail")
+    live = run.projection(story.state, "lane-a")
+    assert live["tasks"] == [{"id": "task-3", "role": "builder", "title": "build it\nwith detail", "outcome": None}]
+    assert live["runs"] == [{"id": "run-3", "role": "builder", "outcome": None, "dollars": 0.0}]
+    assert all(s["id"] not in ("task-3", "run-3") for s in live["open"])
+    story("run.ended", "run-3", **ended)
+    assert story.state["run-3"].result == "finished"
+    closed = run.projection(story.state, "lane-a")
+    assert closed["tasks"] == [{"id": "task-3", "role": "builder", "title": "build it\nwith detail", "outcome": "ok"}]
+    assert "brief" not in closed["tasks"][0] and closed["runs"] == []
+
+
+async def test_owner_wake_respects_per_role_resume_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    seen: list[list[str]] = []
+    monkeypatch.setattr(run, "detach", lambda argv, *a, **kw: (seen.append(argv), 7)[1])
+    story = Story()
+    story("owner.said", "C1/1.0", text="ship it", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a")
+    prior = Run(
+        id="run-0", wait=None, role="owner", about="lane-a", outcome="ok", session="s-warm", finished=time.time()
+    )
+    state = story.state.put(prior)
+    monkeypatch.setitem(run.SENT, "lane-a", ("run-0", run.projection(state, "lane-a")))
+    effect = Effect("run.start", {"run": "run-2", "role": "owner", "about": "lane-a", "lane": "lane-a"})
+    assert (await run.start("2.0", effect, state))[0] == "run.started"
+    assert seen[0][-3:] == ["resume", "s-warm", "-"]
+    monkeypatch.setitem(PROFILES["role"]["owner"], "resume", False)
+    assert (await run.start("2.1", effect, state))[0] == "run.started"
+    assert "resume" not in seen[1] and seen[1][-1] == "-"
+
+
+async def test_a_side_run_starts_fresh_with_his_thread_and_the_coordinators_work_in_its_first_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    seen: list[tuple[list[str], bytes]] = []
+    monkeypatch.setattr(run, "detach", lambda argv, stream, body, *a, **kw: (seen.append((argv, body)), 7)[1])
+    story = routed()
+    story("run.started", "run-2", stream=str(tmp_path / "live.jsonl"), pid=7)
+    story("run.alive", "run-2", progress="Merging the gate")
+    story("owner.said", "C1/2.0", text="and this", channel="C1")
+    routing = story("judge.answered", "ask-5", question="route", lane="lane-a", channel="C1")
+    side = next(e for e in routing if e.kind == "run.start")
+
+    assert (await run.start("5.0", side, story.state))[0] == "run.started"
+
+    argv, body = seen[0]
+    assert "--resume" not in argv and "--advisor" not in argv
+    assert argv[argv.index("--allowedTools") - 1] == "dontAsk"
+    verbs = ["say", "show", "search", "tell"]
+    assert argv[argv.index("--allowedTools") + 1] == ",".join(f"Bash(ccu {verb} *)" for verb in verbs)
+    aside = json.loads(body)["aside"]
+    assert aside["coordinator"] == {"run": "run-2", "doing": "Merging the gate", "tasks": []}
+
+
+def test_a_late_start_of_a_remote_run_whose_lease_already_lapsed_releases_its_host() -> None:
+    story = routed()
+    story("task", "ask-1", brief="build it")
+    story.at = RUN_LEASE
+    story("deadline.fired", "run-3", deadline=RUN_LEASE)
+    assert story.state["run-3"].outcome == "lost"
+    effects = story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1")
+    assert effects == [Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})]
+    assert story.state["release-run-3"].open
+
+
+def test_a_failed_host_release_is_retried_on_its_deadline_until_it_is_released() -> None:
+    story = routed()
+    story("task", "ask-1", brief="build it")
+    story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1")
+    release = Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
+    assert release in story("run.ended", "run-3", outcome="ok")
+    story("effect.failed", "5.2", kind="host.release", error="RuntimeError('no route to host')")
+    held = story.state["release-run-3"]
+    assert held.open
+    story.at = held.wait.deadline
+    assert story("deadline.fired", "release-run-3", deadline=story.at) == [release]
+    story("host.released", "release-run-3", host="m-1", workspace="w-1")
+    assert "release-run-3" not in story.state.subjects
+    defects = dict(story.state.defects)
+    assert story("host.released", "release-run-3", host="m-1", workspace="w-1") == []
+    assert dict(story.state.defects) == defects
+
+
+async def test_a_release_whose_destroy_fails_counts_only_once_the_workspace_is_gone(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = spool(tmp_path, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-6-0"}, b"")
+    effect = Effect("host.release", {"release": "release-run-6", "stream": str(path)})
+    monkeypatch.setenv("FAKE_DESTROY", "1")
+    released = ("host.released", "release-run-6", {"host": "m-1", "workspace": "w-1"})
+    assert await run.release("9.0", effect, State()) == released
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    with pytest.raises(RuntimeError, match="no workspace is recorded"):
+        await run.release("9.1", effect, State())
+
+
+async def test_the_follower_reads_only_what_was_appended_each_time_it_is_woken(tmp_path: Path) -> None:
+    body = MAC.read_bytes() + (run.EXIT + "0}\n").encode()
+    path = tmp_path / "spool.jsonl"
+    path.write_bytes(body[:7])
+    cuts = iter(range(7, len(body), 997))
+    woken = 0
+
+    async def wake() -> None:
+        nonlocal woken
+        woken += 1
+        with path.open("ab") as out:
+            out.write(body[next(cuts) :][:997])
+
+    following = Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="a", stream=str(path))
+    with path.open("rb") as spool:
+        kind, _, data = await run.appended(spool, following, 0, wake)
+    assert (kind, data["outcome"], data["offset"]) == ("run.ended", "ok", len(body))
+    assert data["dollars"] == result(MAC)["total_cost_usd"]
+    assert woken == -(-(len(body) - 7) // 997)
+
+
+async def test_a_follower_left_on_a_long_silent_run_ends_when_the_run_is_stopped(tmp_path: Path) -> None:
+    lines = MAC.read_bytes().splitlines(keepends=True)
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, b"".join(lines[:2]))
+    effect = Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": 0})
+    living = State().put(Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="a", stream=str(path)))
+    following = asyncio.ensure_future(run.follow("9.0", effect, living))
+    await asyncio.sleep(0.1)
+    assert not following.done()
+    stopped = await run.stop("9.1", Effect("run.stop", {"run": "run-1"}), living)
+    assert stopped[:2] == ("run.ended", "run-1") and stopped[2]["outcome"] == "lost"
+    assert await asyncio.wait_for(following, 5) == (
+        "run.ended",
+        "run-1",
+        {"outcome": "lost", "result": stopped[2]["result"], "offset": stopped[2]["offset"]},
+    )
+
+
+@pytest.mark.skipif(not hasattr(select, "kqueue"), reason="the daemon runs on macOS; Linux stubs the wake")
+async def test_the_spool_watch_wakes_on_an_append_without_a_child_process(tmp_path: Path) -> None:
+    path = tmp_path / "spool.jsonl"
+    path.write_bytes(b"")
+    with path.open("rb") as spool, run.watched(spool) as wake:
+        asyncio.get_running_loop().call_soon(path.write_bytes, b"x\n")
+        await asyncio.wait_for(wake(), 5)
+
+
+async def test_stopping_a_run_for_a_stopped_task_records_the_lanes_reason(tmp_path: Path) -> None:
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, b"")
+    task = Task(
+        id="task-1",
+        wait=None,
+        ask="ask-1",
+        lane="lane-a",
+        brief="rename",
+        outcome="stopped",
+        why="owner undid dec-161",
+    )
+    live = Run(id="run-1", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a", stream=str(path))
+    kind, subject, data = await run.stop("9.0", Effect("run.stop", {"run": "run-1"}), State().put(task, live))
+    assert (kind, subject, data["outcome"], data["result"]) == (
+        "run.ended",
+        "run-1",
+        "stopped",
+        "stopped by its lane: owner undid dec-161",
+    )
+
+    unstarted = Run(id="run-2", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a")
+    assert await run.stop("9.1", Effect("run.stop", {"run": "run-2"}), State().put(task, unstarted)) == (
+        "run.ended",
+        "run-2",
+        {"outcome": "stopped", "result": "stopped by its lane: owner undid dec-161"},
+    )
+
+    (lapsed_dir := tmp_path / "lapsed").mkdir()
+    lapsed_path = spool(lapsed_dir, {"type": "ccu.start", "host": "local"}, b"")
+    open_task = Task(id="task-2", wait=until("run-3"), ask="ask-1", lane="lane-a", brief="still open")
+    lapsed = Run(
+        id="run-3", wait=Wait(deadline=1.0), role="operator", about="task-2", lane="lane-a", stream=str(lapsed_path)
+    )
+    k3, _, d3 = await run.stop("9.2", Effect("run.stop", {"run": "run-3"}), State().put(open_task, lapsed))
+    assert (k3, d3["outcome"], d3["result"]) == (
+        "run.ended",
+        "lost",
+        "stopped: no heartbeat through its checks",
+    )
+
+
+def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path) -> None:
+    claude = Path(__file__).parent / "fixtures/claude-2.1.326.jsonl"
+    page = run.steps(claude)
+    assert page["next"] is None and len(page["steps"]) == 1
+    [step] = page["steps"]
+    assert (step["tool"], step["arg"], step["ok"], step["output"]) == ("Bash", "echo hi", True, "hi")
+
+    big = "x" * 5000
+    cursor = tmp_path / "cursor.jsonl"
+    cursor.write_text(
+        "\n".join(
+            [
+                "not json noise",
+                json.dumps(
+                    {"type": "cursor.tool_call", "callId": "c1", "name": "Shell", "args": {"command": "pytest"}}
+                ),
+                json.dumps({"type": "cursor.tool_call", "callId": "c1", "name": "Shell", "result": {"success": big}}),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "c2",
+                        "name": "Read",
+                        "args": {"path": "a.py"},
+                        "result": {"error": "nope"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "c3",
+                        "name": "Edit",
+                        "args": {"path": "b.py"},
+                        "result": {"success": "ok"},
+                    }
+                ),
+            ]
+        )
+        + "\n"
+    )
+    first = run.steps(cursor, after=0, size=2)
+    assert first["next"] == 2 and [s["id"] for s in first["steps"]] == ["c1", "c2"]
+    assert first["steps"][0]["arg"] == "pytest" and first["steps"][0]["ok"] is True
+    assert len(first["steps"][0]["output"]) == 4000
+    assert first["steps"][1]["ok"] is False
+    second = run.steps(cursor, after=2, size=2)
+    assert second["next"] is None and [s["id"] for s in second["steps"]] == ["c3"]
+
+
+async def test_resumed_owner_wake_omits_projection_and_strips_run_ended_noise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    seen: list[tuple[list[str], bytes]] = []
+    monkeypatch.setattr(run, "detach", lambda argv, stream, body, *a, **kw: (seen.append((argv, body)), 7)[1])
+    log, state = Log(tmp_path / "log.db"), State()
+    for kind, subject, data in (
+        ("budget.configured", BUDGET, DEFAULT),
+        ("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        ("judge.answered", "ask-2", {"question": "route", "lane": "lane-a"}),
+    ):
+        state, outbox = log.append(state, time.time(), kind, subject, data)
+    [first] = [effect for _, effect in outbox if effect.kind == "run.start"]
+    kind, subject, started = await run.start("3.0", first, state)
+    assert kind == "run.started"
+    state, _ = log.append(state, time.time(), kind, subject, started)
+    seen.clear()
+    for kind, subject, data in (
+        ("task", "ask-2", {"brief": "work"}),
+        ("run.ended", "run-3", {"outcome": "ok", "session": "s-warm"}),
+        (
+            "run.ended",
+            "run-5",
+            {
+                "outcome": "ok",
+                "result": "done",
+                "tokens": {"m/input": 9},
+                "dollars": 0.4,
+                "session": "s-t",
+                "offset": 12,
+            },
+        ),
+    ):
+        state, outbox = log.append(state, time.time(), kind, subject, data)
+    [turn] = [effect for _, effect in outbox if effect.kind == "run.start"]
+    assert (await run.start("7.0", turn, state))[0] == "run.started"
+    resumed = json.loads(seen[0][1])
+    assert seen[0][0][-3:] == ["resume", "s-warm", "-"] and "projection" not in resumed
+    assert resumed["changed"] == {"tasks": [{"id": "task-5", "role": "builder", "title": "work", "outcome": "ok"}]}
+    [ended] = resumed["events"]
+    assert ended["data"] == {"outcome": "ok", "result": "done"}
+
+    now = time.time()
+    warm_task = Task(
+        id="task-9",
+        wait=Wait(deadline=now + 60.0),
+        ask="ask-2",
+        lane="lane-a",
+        role="research",
+        brief="Check the new spec",
+        needs={"scope": "v2"},
+    )
+    prior_task = Run(
+        id="run-8",
+        wait=None,
+        role="research",
+        about="task-9",
+        lane="lane-a",
+        outcome="ok",
+        session="s-task",
+        started=now - 10.0,
+        finished=now - 1.0,
+    )
+    live_task = Run(id="run-9", wait=Wait(deadline=now + 60.0), role="research", about="task-9", lane="lane-a")
+    task_eff = Effect("run.start", {"run": "run-9", "role": "research", "about": "task-9", "lane": "lane-a"})
+    assert (await run.start("7.3", task_eff, state.put(warm_task, prior_task, live_task)))[0] == "run.started"
+    non_owner = json.loads(seen[1][1])
+    assert seen[1][0][-2:] == ["--resume", "s-task"]
+    assert non_owner["projection"]["subject"]["id"] == "task-9"
+    assert non_owner["projection"]["subject"]["brief"] == "Check the new spec"
+    assert non_owner["projection"]["subject"]["needs"] == {"scope": "v2"}
+
+    monkeypatch.setitem(PROFILES["role"]["owner"], "resume", False)
+    assert (await run.start("7.1", turn, state))[0] == "run.started"
+    fresh = json.loads(seen[2][1])
+    assert "resume" not in seen[2][0] and seen[2][0][-1] == "-" and fresh["projection"]["subject"]["id"] == "lane-a"
+
+
+async def test_fresh_lane_cuts_off_warm_sessions_and_carries_missed_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run.time, "time", lambda: 210.0)
+    seen: list[tuple[list[str], bytes]] = []
+    monkeypatch.setattr(run, "detach", lambda argv, stream, body, *a, **kw: (seen.append((argv, body)), 7)[1])
+    log, state = Log(tmp_path / "log.db"), State()
+    timeline = (
+        (201.0, "budget.configured", BUDGET, DEFAULT),
+        (202.0, "lane.configured", "lane-b", {}),
+        (203.0, "lane.asked", "lane-b", {"text": "Collect both findings"}),
+        (203.5, "run.started", "run-3", {"host": "local", "stream": "/unused"}),
+        (204.0, "task", "ask-3", {"brief": "first", "role": "research", "needs": {"batch": True}}),
+        (205.0, "task", "ask-3", {"brief": "second", "role": "research", "needs": {"batch": True}}),
+        (206.0, "run.ended", "run-3", {"outcome": "ok", "session": "pre-upgrade-session"}),
+        (207.0, "run.ended", "run-5", {"outcome": "ok", "result": "First sibling found a release blocker"}),
+        (208.0, "lane.configured", "lane-b", {"fresh": True}),
+        (209.0, "run.ended", "run-6", {"outcome": "ok", "result": "Second sibling finished"}),
+    )
+    for at, kind, subject, data in timeline:
+        state, outbox = log.append(state, at, kind, subject, data)
+    assert state["lane-b"].curated == 208.0
+    assert warm(state, "lane-b", 210.0) == "pre-upgrade-session"
+    assert warm(state, "lane-b", 210.0, since=state["lane-b"].curated) is None
+    [turn] = [effect for _, effect in outbox if effect.kind == "run.start"]
+    assert (await run.start("10.0", turn, state))[0] == "run.started"
+    argv, raw = seen[0]
+    payload = json.loads(raw)
+    assert "resume" not in argv and argv[-1] == "-" and "session" not in payload
+    assert payload["projection"]["returns"] == [
+        {"task": "task-5", "run": "run-5", "outcome": "ok", "result": "First sibling found a release blocker"},
+        {"task": "task-6", "run": "run-6", "outcome": "ok", "result": "Second sibling finished"},
+    ]
+
+    prior_task = Task(id="task-0", wait=None, ask="ask-3", lane="lane-b", role="research", brief="old", outcome="ok")
+    prior_run = Run(
+        id="run-0",
+        wait=None,
+        role="research",
+        about="task-0",
+        lane="lane-b",
+        outcome="ok",
+        finished=202.5,
+        result="Already seen",
+    )
+    with_prior = run.projection(state.put(prior_task, prior_run), "lane-b")
+    assert all(item["run"] != "run-0" for item in with_prior["returns"])
+
+    restarted, _ = log.append(state, 250.0, "budget.configured", BUDGET, DEFAULT)
+    assert restarted["lane-b"].curated == 208.0
+
+
+def test_warm_returns_none_when_newest_run_failed() -> None:
+    ok = Run(id="run-1", wait=None, role="owner", about="lane-a", outcome="ok", session="s-1", finished=100.0)
+    bad = Run(id="run-2", wait=None, role="owner", about="lane-a", outcome="failed", session="s-2", finished=110.0)
+    assert warm(State().put(ok, bad), "lane-a", 120.0) is None
+    assert warm(State().put(ok), "lane-a", 120.0) == "s-1"
+
+
+async def test_curated_brief_fresh_restart_and_context_meter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "ALIVE", 0.05)
+    lines = MAC.read_bytes().splitlines(keepends=True)
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, b"".join(lines[:2]))
+    living = Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="lane-a", stream=str(path))
+    first = Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": 0})
+    k1, _, d1 = await run.follow("1.0", first, State().put(living))
+    assert k1 == "run.alive" and d1["context"] == 2 + 11460 + 8310
+    with path.open("ab") as out:
+        out.write(b"".join(lines[2:]) + run.EXIT.encode() + b"0}\n")
+    second = Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": d1["offset"]})
+    k2, _, d2 = await run.follow("1.1", second, State().put(living))
+    assert k2 == "run.ended" and d2["context"] == 2 + 19770 + 81
+
+    prior = Run(
+        id="run-1",
+        wait=None,
+        role="owner",
+        about="lane-a",
+        outcome="ok",
+        session="s-1",
+        started=90.0,
+        finished=100.0,
+        context=84213,
+    )
+    lane = Lane(id="lane-a", wait=until("run-9"), channel="C1", brief="Goal: ship", curated=95.0)
+    state = State().put(lane, prior)
+    assert warm(state, "lane-a", 110.0, since=lane.curated) is None
+    assert warm(state, "lane-a", 110.0, since=80.0) == "s-1"
+    wake = {"run": "run-1", "role": "owner", "about": "lane-a", "events": []}
+    resumed = json.loads(run.prompt(state, wake, resumed=True))
+    assert resumed.pop("now") and resumed == {"events": [], "session": {"context": 84213}}
+    restarted = json.loads(run.prompt(state, wake, resumed=False))
+    assert restarted["projection"]["brief"] == "Goal: ship" and "brief" not in restarted["projection"]["subject"]
+    bare = state.put(Lane(id="lane-b", wait=until("run-9"), channel="C1"))
+    empty = json.loads(run.prompt(bare, {"run": "run-1", "role": "owner", "about": "lane-b", "events": []}))
+    assert "brief" not in empty["projection"]
+
+
+async def test_only_root_coordinator_gets_advisor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pin_claude_owner(monkeypatch)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    seen: list[list[str]] = []
+    monkeypatch.setattr(run, "detach", lambda argv, *a, **kw: (seen.append(argv), 7)[1])
+    root_default = Lane(id="lane-root", wait=until("run-1"), channel="C1")
+    root_opus = Lane(id="lane-opus", wait=until("run-2"), channel="C1", model="opus")
+    child = Lane(id="lane-child", wait=until("run-3"), channel="C1", model="fable", parent="lane-root")
+    state = State().put(root_default, root_opus, child)
+    for idx, lid in enumerate(("lane-root", "lane-opus", "lane-child"), 1):
+        r = Run(id=f"run-{idx}", wait=Wait(deadline=1.0), role="owner", about=lid, lane=lid)
+        eff = Effect("run.start", {"run": r.id, "role": "owner", "about": lid, "lane": lid})
+        assert (await run.start(f"{idx}.0", eff, state.put(r)))[0] == "run.started"
+    assert seen[0][seen[0].index("--advisor") + 1] == "fable"
+    assert seen[1][seen[1].index("--advisor") + 1] == "opus"
+    assert "--advisor" not in seen[2]
+
+
+def test_a_warm_wake_gets_one_short_line_per_changed_subject_and_reads_the_rest_with_show() -> None:
+    lane_old = Lane(
+        id="lane-a",
+        wait=until("run-1"),
+        channel="C1",
+        run="run-1",
+        pending=(1,),
+        held=(2,),
+        asks=frozenset({"ask-1"}),
+        context="o/r:ctx/proj",
+        indexed="c1",
+        brief="Phase one",
+    )
+    ask_keep = Ask(id="ask-1", wait=until("run-1"), words="keep me", source="C1/1", lane="lane-a", misses=0)
+    ask_edit = Ask(id="ask-2", wait=until("run-1"), words="edit me", source="C1/2", lane="lane-a", misses=0)
+    dec_drop = Decision(id="dec-1", wait=Wait(deadline=10.0), ask="ask-1", lane="lane-a", doc=ASKED)
+    task_done = Task(id="task-1", wait=until("run-10"), ask="ask-1", lane="lane-a", brief="finish it")
+    task_live = Task(id="task-2", wait=until("run-11"), ask="ask-1", lane="lane-a", brief="still going")
+    run_done = Run(id="run-10", wait=Wait(deadline=20.0), role="builder", about="task-1", lane="lane-a", dollars=0.1)
+    run_live = Run(id="run-11", wait=Wait(deadline=20.0), role="builder", about="task-2", lane="lane-a", dollars=0.2)
+    ruling_old = Ruling(id="ruling-1", wait=None, words="old rule", scope="lane-a", at=1.0)
+    rec_old = Record(
+        id="proj/RL001",
+        wait=None,
+        kind="ruling",
+        path="ctx/proj/rulings/RL001.md",
+        title="Old",
+        status="open",
+        lane="lane-a",
+        commit="c1",
+        repo="o/r",
+    )
+    before_state = State().put(
+        lane_old, ask_keep, ask_edit, dec_drop, task_done, task_live, run_done, run_live, ruling_old, rec_old
+    )
+    before = run.projection(before_state, "lane-a")
+
+    lane_new = replace(
+        lane_old,
+        wait=until("run-9"),
+        run="run-9",
+        pending=(7,),
+        held=(),
+        asks=frozenset(),
+        model="fable",
+        indexed="c2",
+        brief="Phase two",
+    )
+    ask_keep_new = replace(ask_keep, wait=until("run-9"), misses=1)
+    ask_edit_new = replace(ask_edit, wait=until("run-9"), title="Edited title")
+    dec_drop_closed = replace(dec_drop, wait=None, answer="a")
+    dec_added = Decision(id="dec-2", wait=Wait(deadline=30.0), ask="ask-1", lane="lane-a", doc=ASKED)
+    task_done_new = replace(task_done, wait=None, outcome="ok")
+    task_added = Task(id="task-3", wait=until("run-12"), ask="ask-2", lane="lane-a", role="research", brief="look up")
+    run_owner = Run(id="run-1", wait=None, role="owner", about="lane-a", outcome="ok", started=10.0, finished=20.0)
+    run_done_new = replace(run_done, wait=None, outcome="ok", finished=50.0, result="done", dollars=0.9)
+    run_live_new = replace(run_live, wait=Wait(deadline=40.0), dollars=1.5)
+    run_added = Run(id="run-12", wait=Wait(deadline=40.0), role="research", about="task-3", lane="lane-a", dollars=0.05)
+    ruling_new = Ruling(id="ruling-2", wait=None, words="new rule", scope="ask-1", at=2.0, supersedes="ruling-1")
+    rec_new = Record(
+        id="proj/RL002",
+        wait=None,
+        kind="ruling",
+        path="ctx/proj/rulings/RL002.md",
+        title="New",
+        status="open",
+        lane="lane-a",
+        commit="c2",
+        repo="o/r",
+    )
+    budget = Budget(id=BUDGET, wait=None, ceilings={"0": 1.0, "1": 1.0, "2": 1.0}, meta=0.15, zone="UTC")
+    after_state = before_state.drop("ruling-1").put(
+        budget,
+        lane_new,
+        ask_keep_new,
+        ask_edit_new,
+        dec_drop_closed,
+        dec_added,
+        task_done_new,
+        task_added,
+        run_owner,
+        run_done_new,
+        run_live_new,
+        run_added,
+        ruling_new,
+        rec_new,
+    )
+    after = run.projection(after_state, "lane-a")
+    assert after["returns"] == [{"task": "task-1", "run": "run-10", "outcome": "ok", "result": "done"}]
+
+    delta = run.projection_diff(before, after)
+    assert "returns" not in delta and delta["caps"] == "changed"
+    assert delta["brief"] == "changed"
+    assert delta["open"][0] == {"id": "ask-1", "kind": "ask", "words": "keep me"}
+    assert delta["open"][1] == {"id": "ask-2", "kind": "ask", "title": "Edited title", "words": "edit me"}
+    assert delta["open"][2] == {"id": "dec-2", "kind": "decision", "title": "Which?"}
+    assert [row["id"] for row in delta["open"]] == ["ask-1", "ask-2", "dec-2", "dec-1"]
+    assert delta["open"][-1] == {"id": "dec-1", "removed": True}
+    assert delta["tasks"] == [
+        {"id": "task-1", "role": "builder", "title": "finish it", "outcome": "ok"},
+        {"id": "task-3", "role": "research", "title": "look up"},
+    ]
+    assert delta["runs"] == [{"id": "run-12", "role": "research"}, {"id": "run-10", "removed": True}]
+    assert delta["rulings"] == [
+        {"id": "ruling-2", "words": "new rule", "supersedes": "ruling-1"},
+        {"id": "ruling-1", "removed": True},
+    ]
+    assert len(json.dumps(delta)) < len(json.dumps(after, default=sorted)) / 2
+
+    cleared = run.projection(after_state.put(replace(lane_new, brief="")), "lane-a")
+    clear_delta = run.projection_diff(after, cleared)
+    assert clear_delta["brief"] is None
+
+
+def test_cold_projection_with_pr_change_and_finished_tasks_stays_small() -> None:
+    brief = "Goal: shrink cold wakes\n" + ("background detail " * 1000)
+    lane = Lane(id="lane-a", wait=until("run-9"), channel="C1", brief=brief)
+    ask = Ask(id="ask-1", wait=until("run-9"), words="land the PR", source="C1/1", lane="lane-a")
+    pr = Change(
+        id="o/r#42",
+        wait=Wait(deadline=100.0),
+        repo="o/r",
+        number=42,
+        ask="ask-1",
+        lane="lane-a",
+        head="deadbeef",
+        active=10.0,
+        title="Shrink cold wake",
+        body="x" * 20_000,
+        status="open",
+        base="main",
+        files=tuple(f"pkg/mod_{i}.py" for i in range(100)),
+        comments=tuple(f"bot comment {i}: " + ("y" * 500) for i in range(30)),
+        checks={"ci": "success", "lint": "success", "typecheck": "success"},
+        reviewed=tuple({"author": "alice", "body": "z" * 400} for _ in range(20)),
+        ready=True,
+        verdict="green",
+        heard=frozenset(f"c-{i}" for i in range(50)),
+    )
+    budget = Budget(id=BUDGET, wait=None, ceilings={"0": 1.0, "1": 1.0, "2": 1.0}, meta=0.15, zone="UTC")
+    owner = Run(id="run-100", wait=None, role="owner", about="lane-a", outcome="ok", started=500.0, finished=510.0)
+    history = [
+        item
+        for i in range(1, 61)
+        for item in (
+            Task(id=f"task-{i}", wait=None, ask="ask-1", lane="lane-a", brief=f"old work {i}", outcome="ok"),
+            Run(
+                id=f"run-{i}",
+                wait=None,
+                role="builder",
+                about=f"task-{i}",
+                lane="lane-a",
+                outcome="ok",
+                started=float(i),
+                finished=float(i) + 1.0,
+                result="r" * 200,
+            ),
+        )
+    ]
+    stopped_task = Task(id="task-61", wait=None, ask="ask-1", lane="lane-a", brief="cancelled", outcome="stopped")
+    stopped_run = Run(
+        id="run-61", wait=None, role="builder", about="task-61", lane="lane-a", outcome="stopped", finished=520.0
+    )
+    open_task = Task(id="task-62", wait=until("run-62"), ask="ask-1", lane="lane-a", brief="keep going")
+    open_run = Run(id="run-62", wait=Wait(deadline=600.0), role="builder", about="task-62", lane="lane-a")
+    done_task = Task(id="task-63", wait=None, ask="ask-1", lane="lane-a", brief="just finished", outcome="ok")
+    done_run = Run(
+        id="run-63",
+        wait=None,
+        role="research",
+        about="task-63",
+        lane="lane-a",
+        outcome="ok",
+        finished=530.0,
+        result="ready to merge",
+    )
+    failed_task = Task(id="task-64", wait=None, ask="ask-1", lane="lane-a", brief="flaked", outcome="failed")
+    failed_run = Run(
+        id="run-64", wait=None, role="builder", about="task-64", lane="lane-a", outcome="failed", finished=535.0
+    )
+    state = State().put(
+        budget,
+        lane,
+        ask,
+        pr,
+        owner,
+        *history,
+        stopped_task,
+        stopped_run,
+        open_task,
+        open_run,
+        done_task,
+        done_run,
+        failed_task,
+        failed_run,
+    )
+
+    proj = run.projection(state, "lane-a")
+    assert proj["brief"] == brief and "brief" not in proj["subject"]
+    pr_row = next(row for row in proj["open"] if row["id"] == "o/r#42")
+    assert pr_row == {
+        "id": "o/r#42",
+        "kind": "change",
+        "status": "open",
+        "title": "Shrink cold wake",
+        "head": "deadbeef",
+        "ready": True,
+        "checks": "green",
+    }
+    assert not ({"body", "files", "comments", "heard", "prs", "reviewed"} & pr_row.keys())
+    assert [t["id"] for t in proj["tasks"]] == ["task-62", "task-63", "task-64"]
+    assert proj["returns"] == [{"task": "task-63", "run": "run-63", "outcome": "ok", "result": "ready to merge"}]
+
+    raw = json.dumps(proj, default=sorted)
+    assert raw.count("Goal: shrink cold wakes") == 1
+    assert len(raw) - len(brief) < 2_500
+
+    task_proj = run.projection(state, "task-62")
+    assert task_proj["subject"]["brief"] == "keep going" and task_proj["brief"] == brief
+    assert all("brief" not in item for item in task_proj["lineage"] if item["id"] == "lane-a")
+
+
+def test_cold_projection_keeps_everything_coordinator_needs_for_next_step() -> None:
+    budget = Budget(
+        id=BUDGET,
+        wait=None,
+        ceilings={"0": 1.0, "1": 1.0, "2": 1.0},
+        meta=0.15,
+        zone="UTC",
+    )
+    lane = Lane(id="lane-a", wait=until("run-9"), channel="C1", brief="Ship v2", context="o/r:ctx/proj", indexed="c1")
+    ask_stalled = Ask(
+        id="ask-1",
+        wait=until("run-9"),
+        title="Fix auth",
+        words="auth is broken",
+        source="C1/1",
+        lane="lane-a",
+        misses=1,
+        stall="waiting on builder",
+    )
+    post_sent = Post(
+        id="post-1",
+        wait=None,
+        about="ask-1",
+        channel="C1",
+        doc={"blocks": [{"kind": "text", "text": "patching token now"}]},
+        at=10.0,
+        ref="C1/2",
+    )
+    post_ret = Post(
+        id="post-2",
+        wait=None,
+        about="ask-1",
+        channel="C1",
+        doc={"blocks": [{"kind": "text", "text": "draft"}]},
+        at=12.0,
+        returned=("say what changed",),
+    )
+    ask_ok = Ask(id="ask-2", wait=until("run-9"), words="check CI", source="C1/3", lane="lane-a")
+    pr = Change(
+        id="o/r#7",
+        wait=Wait(deadline=100.0),
+        repo="o/r",
+        number=7,
+        ask="ask-2",
+        lane="lane-a",
+        head="abc1234",
+        active=10.0,
+        title="Add tests",
+        status="open",
+        ready=False,
+        checks={"ci": "failure"},
+    )
+    approval = Approval(id="o/r#7@abc1234", wait=OWNER, ask="ask-2", lane="lane-a", doc={"blocks": []}, change="o/r#7")
+    decision = Decision(id="dec-1", wait=OWNER, ask="ask-1", lane="lane-a", doc=ASKED)
+    deviation = Record(
+        id="proj/DV001",
+        wait=OWNER,
+        kind="deviation",
+        path="ctx/proj/deviations/DV001.md",
+        title="Scope drifted",
+        status="open",
+        lane="lane-a",
+        commit="c1",
+        repo="o/r",
+    )
+    ruling = Ruling(id="ruling-1", wait=None, words="keep it small", scope="lane-a", at=5.0)
+    owner = Run(id="run-1", wait=None, role="owner", about="lane-a", outcome="ok", started=20.0, finished=25.0)
+    task_open = Task(id="task-1", wait=until("run-2"), ask="ask-1", lane="lane-a", title="Patch token", brief="patch")
+    run_open = Run(
+        id="run-2",
+        wait=Wait(deadline=90.0),
+        role="builder",
+        about="task-1",
+        lane="lane-a",
+        started=30.0,
+        progress="editing",
+    )
+    task_done = Task(
+        id="task-2",
+        wait=None,
+        ask="ask-2",
+        lane="lane-a",
+        role="research",
+        title="Read logs",
+        brief="read",
+        outcome="ok",
+    )
+    run_done = Run(
+        id="run-3",
+        wait=None,
+        role="research",
+        about="task-2",
+        lane="lane-a",
+        outcome="ok",
+        started=26.0,
+        finished=35.0,
+        result="flake in auth",
+    )
+    task_old = Task(id="task-0", wait=None, ask="ask-1", lane="lane-a", title="Old work", brief="old", outcome="ok")
+    run_old = Run(
+        id="run-0",
+        wait=None,
+        role="builder",
+        about="task-0",
+        lane="lane-a",
+        outcome="ok",
+        started=1.0,
+        finished=15.0,
+        result="done long ago",
+    )
+    state = State().put(
+        budget,
+        lane,
+        ask_stalled,
+        post_sent,
+        post_ret,
+        ask_ok,
+        pr,
+        approval,
+        decision,
+        deviation,
+        ruling,
+        owner,
+        task_open,
+        run_open,
+        task_done,
+        run_done,
+        task_old,
+        run_old,
+    )
+
+    proj = run.projection(state, "lane-a")
+    by_id = {row["id"]: row for row in proj["open"]}
+    assert by_id["ask-1"]["kind"] == "ask"
+    assert by_id["ask-1"]["title"] == "Fix auth" and by_id["ask-1"]["words"] == "auth is broken"
+    assert by_id["ask-1"]["stalled"]["reason"] == "waiting on builder"
+    assert by_id["ask-1"]["stalled"]["open_under_it"] == ["dec-1", "task-1"]
+    assert by_id["ask-1"]["stalled"]["returned"] == [{"post": "post-2", "why": ("say what changed",)}]
+    assert [row["task"] for row in by_id["ask-1"]["running"]] == ["task-1"]
+    assert by_id["ask-1"]["last_told"]["post"] == "post-1"
+    assert by_id["ask-1"]["last_told"]["summary"] == "patching token now"
+    assert by_id["ask-2"] == {"id": "ask-2", "kind": "ask", "words": "check CI", "running": [], "last_told": None}
+    assert by_id["o/r#7"] == {
+        "id": "o/r#7",
+        "kind": "change",
+        "status": "open",
+        "title": "Add tests",
+        "head": "abc1234",
+        "ready": False,
+        "checks": "red",
+    }
+    assert by_id["o/r#7@abc1234"] == {"id": "o/r#7@abc1234", "kind": "approval", "title": "Add tests"}
+    assert by_id["dec-1"] == {"id": "dec-1", "kind": "decision", "title": "Which?"}
+    assert by_id["proj/DV001"] == {"id": "proj/DV001", "kind": "record", "status": "open", "title": "Scope drifted"}
+    assert [t["id"] for t in proj["tasks"]] == ["task-1", "task-2"]
+    assert [r["id"] for r in proj["runs"]] == ["run-2"]
+    assert proj["returns"] == [{"task": "task-2", "run": "run-3", "outcome": "ok", "result": "flake in auth"}]
+    assert [r["words"] for r in proj["rulings"]] == ["keep it small"]
+    assert proj["brief"] == "Ship v2" and "brief" not in proj["subject"]
+    assert proj["context"] == ["proj/DV001 [deviation open] Scope drifted"]
+    assert "caps" in proj
+
+    green_pr = replace(pr, head="def5678", ready=True, checks={"ci": "success"}, verdict="green")
+    delta = run.projection_diff(proj, run.projection(state.put(green_pr), "lane-a"))
+    assert delta["open"] == [
+        {
+            "id": "o/r#7",
+            "kind": "change",
+            "status": "open",
+            "title": "Add tests",
+            "head": "def5678",
+            "ready": True,
+            "checks": "green",
+        }
+    ]
+
+
+async def test_quiet_wake_with_only_bookkeeping_changes_sends_no_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    seen: list[tuple[list[str], bytes]] = []
+    monkeypatch.setattr(run, "detach", lambda argv, stream, body, *a, **kw: (seen.append((argv, body)), 7)[1])
+    log, state = Log(tmp_path / "log.db"), State()
+    for kind, subject, data in (
+        ("budget.configured", BUDGET, DEFAULT),
+        ("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        ("judge.answered", "ask-2", {"question": "route", "lane": "lane-a"}),
+    ):
+        state, outbox = log.append(state, time.time(), kind, subject, data)
+    state, _ = log.append(state, time.time(), "task", "ask-2", {"brief": "watch", "role": "research"})
+    task_id, task_run = f"task-{state.seq}", f"run-{state.seq}"
+    [first] = [effect for _, effect in outbox if effect.kind == "run.start"]
+    kind, subject, started = await run.start("3.0", first, state)
+    assert kind == "run.started"
+    state, _ = log.append(state, time.time(), kind, subject, started)
+    state, _ = log.append(state, time.time(), "run.alive", task_run, {"dollars": 2.5, "offset": 10})
+    state, _ = log.append(
+        state, time.time(), "run.ended", "run-3", {"outcome": "ok", "session": "s-warm", "context": 1234}
+    )
+    state = state.put(replace(state["lane-a"], held=(state.seq,)))
+    state, outbox = log.append(
+        state, time.time(), "cci.record", "cci:ccu", {"kind": "report", "text": "b", "seq": 1, "to": ["lane-a"]}
+    )
+    [second] = [effect for _, effect in outbox if effect.kind == "run.start"]
+    seen.clear()
+    assert (await run.start("8.0", second, state))[0] == "run.started"
+    argv, raw = seen[0]
+    payload = json.loads(raw)
+    assert argv[-3:] == ["resume", "s-warm", "-"]
+    assert "projection" not in payload and "changed" not in payload
+    assert payload["session"] == {"context": 1234}
+    assert state[task_id].open and state[task_run].dollars == 2.5
+
+
+async def test_ruling_added_superseded_and_removed_shows_only_in_its_lanes_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    seen: list[tuple[list[str], bytes]] = []
+    monkeypatch.setattr(run, "detach", lambda argv, stream, body, *a, **kw: (seen.append((argv, body)), 7)[1])
+    log, state = Log(tmp_path / "log.db"), State()
+    state, _ = log.append(state, time.time(), "budget.configured", BUDGET, DEFAULT)
+    state, _ = log.append(state, time.time(), "lane.configured", "lane-a", {"channel": "C1", "context": "o/r:ctx/proj"})
+    state, _ = log.append(state, time.time(), "lane.configured", "lane-b", {"channel": "C2"})
+    state, _ = log.append(state, time.time(), "lane.configured", "lane-idle", {"channel": "C3"})
+
+    asks: dict[str, str] = {}
+    for idx, lane_id in enumerate(("lane-a", "lane-b"), 1):
+        state, outbox = log.append(state, time.time(), "lane.asked", lane_id, {"text": f"work {lane_id}"})
+        asks[lane_id] = f"ask-{state.seq}"
+        [start_eff] = [e for _, e in outbox if e.kind == "run.start"]
+        state, _ = log.append(
+            state, time.time(), "task", asks[lane_id], {"brief": f"open {lane_id}", "role": "research"}
+        )
+        kind, subj, started = await run.start(f"init-{idx}.0", start_eff, state)
+        state, _ = log.append(state, time.time(), kind, subj, started)
+        state, _ = log.append(
+            state, time.time(), "run.ended", start_eff.data["run"], {"outcome": "ok", "session": f"s-{lane_id}"}
+        )
+
+    async def wake_both(seq_num: int) -> dict[str, tuple[list[str], dict[str, Any]]]:
+        nonlocal state
+        state, outbox = log.append(
+            state,
+            time.time(),
+            "cci.record",
+            "cci:ccu",
+            {"kind": "report", "text": f"wake {seq_num}", "seq": seq_num, "to": ["lane-a", "lane-b"]},
+        )
+        out: dict[str, tuple[list[str], dict[str, Any]]] = {}
+        for i, eff in enumerate(e for _, e in outbox if e.kind == "run.start"):
+            seen.clear()
+            k, s, data = await run.start(f"w{seq_num}.{i}", eff, state)
+            assert k == "run.started"
+            out[eff.data["lane"]] = (seen[0][0], json.loads(seen[0][1]))
+            state, _ = log.append(state, time.time(), k, s, data)
+            state, _ = log.append(
+                state,
+                time.time(),
+                "run.ended",
+                eff.data["run"],
+                {"outcome": "ok", "session": f"s-{eff.data['lane']}"},
+            )
+        return out
+
+    state, _ = log.append(state, time.time(), "ruling", "lane-a", {"words": "Hold all deploys"})
+    r_lane = f"ruling-{state.seq}"
+    state, _ = log.append(state, time.time(), "ruling", asks["lane-a"], {"words": "Keep feature flag"})
+    r_ask = f"ruling-{state.seq}"
+    rec1 = {
+        "id": "proj/RL001",
+        "project": "proj",
+        "kind": "ruling",
+        "path": "ctx/proj/rulings/RL001.md",
+        "title": "Use WAL",
+        "status": "open",
+        "words": "Use WAL",
+        "lane": "lane-a",
+    }
+    state, _ = log.append(
+        state,
+        time.time(),
+        "context.indexed",
+        "o/r",
+        {"commit": "c1", "base": "ctx/proj", "project": "proj", "lane": "lane-a", "records": [rec1], "removed": []},
+    )
+    woke1 = await wake_both(1)
+    argv_a, body_a = woke1["lane-a"]
+    argv_b, body_b = woke1["lane-b"]
+    assert argv_a[-3:] == ["resume", "s-lane-a", "-"] and "projection" not in body_a
+    assert {r["id"] for r in body_a["changed"]["rulings"]} == {r_lane, r_ask, "ruling-proj/RL001"}
+    assert argv_b[-3:] == ["resume", "s-lane-b", "-"] and "projection" not in body_b and "changed" not in body_b
+
+    state, _ = log.append(state, time.time(), "ruling", "lane-a", {"words": "Deploys allowed", "supersedes": r_lane})
+    r_sup = f"ruling-{state.seq}"
+    rec2 = {
+        "id": "proj/RL002",
+        "project": "proj",
+        "kind": "ruling",
+        "path": "ctx/proj/rulings/RL002.md",
+        "title": "Use MVCC",
+        "status": "open",
+        "words": "Use MVCC",
+        "supersedes": "RL001",
+        "lane": "lane-a",
+    }
+    state, _ = log.append(
+        state,
+        time.time(),
+        "context.indexed",
+        "o/r",
+        {"commit": "c2", "records": [{**rec1, "status": "superseded"}, rec2], "removed": []},
+    )
+    woke2 = await wake_both(2)
+    _, body_a2 = woke2["lane-a"]
+    _, body_b2 = woke2["lane-b"]
+    added2 = {r["id"]: r for r in body_a2["changed"]["rulings"] if not r.get("removed")}
+    assert set(added2) == {r_sup, "ruling-proj/RL002"}
+    assert added2[r_sup]["supersedes"] == r_lane and added2["ruling-proj/RL002"]["supersedes"] == "ruling-proj/RL001"
+    assert [r["id"] for r in body_a2["changed"]["rulings"] if r.get("removed")] == ["ruling-proj/RL001"]
+    assert "changed" not in body_b2
+
+    state, _ = log.append(
+        state,
+        time.time(),
+        "context.indexed",
+        "o/r",
+        {"commit": "c3", "records": [], "removed": ["ctx/proj/rulings/RL002.md"]},
+    )
+    woke3 = await wake_both(3)
+    _, body_a3 = woke3["lane-a"]
+    _, body_b3 = woke3["lane-b"]
+    assert body_a3["changed"]["rulings"] == [{"id": "ruling-proj/RL002", "removed": True}]
+    assert "changed" not in body_b3
+
+    state, _ = log.append(state, time.time(), "ruling", "ci", {"words": "Retry only failed"})
+    r_global = f"ruling-{state.seq}"
+    assert {r["id"] for r in run.projection(state, "lane-idle")["rulings"]} == {r_global}
+    assert r_ask not in {r["id"] for r in run.projection(state, "lane-b")["rulings"]}
+    assert r_ask in {r["id"] for r in run.projection(state, "lane-a")["rulings"]}
+
+
+async def test_a_restart_forgets_the_sent_projection_and_starts_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    seen: list[tuple[list[str], bytes]] = []
+    monkeypatch.setattr(run, "detach", lambda argv, stream, body, *a, **kw: (seen.append((argv, body)), 7)[1])
+    log, state = Log(tmp_path / "log.db"), State()
+    for kind, subject, data in (
+        ("budget.configured", BUDGET, DEFAULT),
+        ("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        ("judge.answered", "ask-2", {"question": "route", "lane": "lane-a"}),
+    ):
+        state, outbox = log.append(state, time.time(), kind, subject, data)
+    [first] = [e for _, e in outbox if e.kind == "run.start"]
+    state, _ = log.append(state, time.time(), "task", "ask-2", {"brief": "work", "role": "research"})
+    kind, subj, started = await run.start("3.0", first, state)
+    assert kind == "run.started"
+    assert run.SENT["lane-a"][0] == first.data["run"]
+    state, _ = log.append(state, time.time(), kind, subj, started)
+    state, _ = log.append(state, time.time(), "run.ended", first.data["run"], {"outcome": "ok", "session": "s-warm"})
+    run.SENT.clear()
+
+    state, outbox = log.append(
+        state, time.time(), "cci.record", "cci:ccu", {"kind": "report", "text": "ping", "seq": 1, "to": ["lane-a"]}
+    )
+    assert isinstance(state["cci:ccu"], intake.Follower)
+    [second] = [e for _, e in outbox if e.kind == "run.start"]
+    seen.clear()
+    kind2, subj2, started2 = await run.start("7.0", second, state)
+    assert kind2 == "run.started"
+    argv, raw = seen[0]
+    payload = json.loads(raw)
+    assert "resume" not in argv and argv[-1] == "-"
+    assert payload["projection"]["subject"]["id"] == "lane-a"
+    assert "changed" not in payload and "session" not in payload
+    assert run.SENT["lane-a"][0] == second.data["run"]
+
+    state, _ = log.append(state, time.time(), kind2, subj2, started2)
+    state, _ = log.append(state, time.time(), "run.ended", second.data["run"], {"outcome": "ok", "session": "s-fresh"})
+    state, outbox = log.append(
+        state, time.time(), "cci.record", "cci:ccu", {"kind": "report", "text": "again", "seq": 2, "to": ["lane-a"]}
+    )
+    [third] = [e for _, e in outbox if e.kind == "run.start"]
+    seen.clear()
+    assert (await run.start("10.0", third, state))[0] == "run.started"
+    argv3, raw3 = seen[0]
+    payload3 = json.loads(raw3)
+    assert argv3[-3:] == ["resume", "s-fresh", "-"]
+    assert "projection" not in payload3 and "changed" not in payload3
+
+
+def test_a_cold_owner_wake_carries_its_lane_notes_and_a_warm_one_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    Log(tmp_path / "log.db").db.close()
+    owner = Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="lane-a")
+    state = State().put(Lane(id="lane-a", wait=OWNER, channel="C1"), owner)
+    notes = {"read": "abc123", "text": "# Notes\nwaiting on task-9"}
+    wake = {"run": owner.id, "role": "owner", "about": "lane-a"}
+    cold = json.loads(run.prompt(state, wake, notes=notes))
+    assert cold["notes"] == notes and "projection" in cold
+    warm = json.loads(run.prompt(state, wake, resumed=True, notes=notes))
+    assert "notes" not in warm and "projection" not in warm
+
+
+def test_a_daemon_restart_remembers_each_lanes_last_sent_projection_from_the_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "SENT", {})
+    log, state = Log(tmp_path / "log.db"), State()
+    state, _ = log.append(state, 0.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    state, outbox = log.append(state, 0.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"})
+    [first] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
+    started, outbox = log.append(state, 0.0, "run.ended", first["run"], {"outcome": "ok"})
+    [again] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
+    assert run.replay_remembering_sent(log) == log.replay()
+    assert run.SENT == {"lane-a": (again["run"], run.projection(started, "lane-a"))} and again["run"] != first["run"]
+
+
+def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_told_and_caps() -> None:
+    lane = Lane(id="lane-a", wait=until("run-owner"), channel="C1", run="run-owner", rank=2)
+    child = Lane(id="lane-child", wait=until("task-2"), channel="C1", parent="lane-a", rank=2)
+    ask = Ask(
+        id="ask-1",
+        wait=until("task-1", "task-cb", "ask-child"),
+        words="run spikes",
+        source="C1/1.0",
+        lane="lane-a",
+        misses=1,
+        stall="running work changed or slipped since post-5",
+    )
+    ask_child = Ask(
+        id="ask-child", wait=until("task-2"), words="sub", source="ask-child", lane="lane-child", parent="ask-1"
+    )
+    t1 = Task(
+        id="task-1",
+        wait=until("run-1"),
+        ask="ask-1",
+        lane="lane-a",
+        role="builder",
+        brief="Spike A",
+        needs={"eta": 1_796_778_000.0},
+    )
+    t_cb = Task(id="task-cb", wait=Wait(deadline=1_796_779_000.0), ask="ask-1", lane="lane-a", brief="Check back")
+    t2 = Task(id="task-2", wait=until("run-2"), ask="ask-child", lane="lane-child", role="implement", brief="Spike B")
+    r1 = Run(
+        id="run-1",
+        wait=Wait(deadline=2000.0),
+        role="builder",
+        about="task-1",
+        lane="lane-a",
+        host="m-4",
+        started=1_796_774_400.0,
+        progress="Bash: ccu box --ref spike/a",
+    )
+    r2 = Run(
+        id="run-2",
+        wait=Wait(deadline=2000.0),
+        role="implement",
+        about="task-2",
+        lane="lane-child",
+        host="cursor:bc-1",
+        started=1_796_775_000.0,
+    )
+    ro = Run(
+        id="run-owner",
+        wait=Wait(deadline=2000.0),
+        role="owner",
+        about="lane-a",
+        lane="lane-a",
+        started=1_796_776_000.0,
+    )
+    p1 = Post(
+        id="post-5",
+        wait=None,
+        about="ask-1",
+        channel="C1",
+        doc={"blocks": [{"kind": "text", "text": "Spike A is running, landing around 5 PM."}]},
+        at=1_796_774_700.0,
+        ref="https://acme.slack.com/archives/C1/p5",
+        covers=frozenset({"task-1"}),
+        lands=1_796_778_000.0,
+    )
+    base = Budget(
+        id=BUDGET,
+        wait=None,
+        ceilings={"0": 100.0, "1": 100.0, "2": 100.0},
+        meta=0.15,
+        zone="America/Los_Angeles",
+        caps=10,
+    )
+    on_prompt = rules_of(command("owner", None, True))
+    assert "`caps` in your projection" in on_prompt
+
+    on_state = State().put(base, lane, child, ask, ask_child, t1, t_cb, t2, r1, r2, ro, p1)
+    proj = run.projection(on_state, "lane-a")
+    assert proj["caps"] == {
+        "agents": {"in_use": 1, "cap": 10, "scope": "lane"},
+        "jobs": {"in_use": 0, "cap": run.hosts.BOXES, "scope": "shared"},
+        "local": {"in_use": 1, "cap": 12, "scope": "machine"},
+    }
+    [shown] = [item for item in proj["open"] if item["id"] == "ask-1"]
+    assert [row["task"] for row in shown["running"]] == ["task-1"]
+    assert shown["running"][0]["host"] == "m-4" and shown["running"][0]["progress"] == "Bash: ccu box --ref spike/a"
+    assert shown["running"][0]["started"].endswith("PST") and shown["running"][0]["lands"].endswith("PST")
+    assert shown["last_told"]["post"] == "post-5" and shown["last_told"]["covers"] == ["task-1"]
+    assert shown["last_told"]["lands"].endswith("PST")
+    assert shown["stalled"]["reason"] == "running work changed or slipped since post-5"
+
+
+async def test_a_remote_host_gets_its_keys_again_before_its_github_app_token_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    hour = datetime.fromtimestamp(time.time() + 3600, UTC).isoformat()
+
+    async def pushing(*argv: str) -> bytes:
+        calls.append(argv)
+        return json.dumps({"machine": "m-1", "expires": hour}).encode()
+
+    monkeypatch.setattr(run, "output", pushing)
+    monkeypatch.setattr(run, "remote", lambda *verb: list(verb))
+    monkeypatch.setattr(run, "KEYS", {})
+    monkeypatch.setattr(run, "RENEWING", {})
+    task = run.renew("m-1")
+    assert task is not None and run.renew("m-1") is None
+    await task
+    assert run.renew("m-1") is None and calls == [("keys", "push", "m-1")] and run.RENEWING == {}
+    run.KEYS["m-1"] = time.time() + run.RENEW - 1
+    task = run.renew("m-1")
+    assert task is not None
+    await task
+    assert calls == [("keys", "push", "m-1")] * 2
+
+    soon = datetime.fromtimestamp(time.time() + 10, UTC).isoformat()
+    run.pushed("m-1", json.dumps({"machine": "m-1", "expires": soon}).encode())
+    assert run.KEYS["m-1"] - time.time() > run.RENEW and run.renew("m-1") is None
+
+    for reply in (RuntimeError("cc-remote keys exited 1: mint failed"), b"[]", b'{"expires": 123}'):
+
+        async def bad(*argv: str, reply: bytes | Exception = reply) -> bytes:
+            calls.append(argv)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        monkeypatch.setattr(run, "output", bad)
+        run.KEYS["m-1"] = 0.0
+        task = run.renew("m-1")
+        assert task is not None
+        await task
+        assert run.KEYS["m-1"] - time.time() > run.RENEW and run.renew("m-1") is None
+
+    assert len(calls) == 5 and run.renew(None) is None
+    run.pushed("m-2", b'{"machine": "m-2"}')
+    assert run.renew("m-2") is None and len(calls) == 5 and run.KEYS["m-2"] == math.inf
+
+
+async def test_a_hung_key_push_never_blocks_follow_or_probe_and_runs_one_push_per_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    started, release = asyncio.Event(), asyncio.Event()
+
+    hour = datetime.fromtimestamp(time.time() + 3600, UTC).isoformat()
+
+    async def hung(*argv: str) -> bytes:
+        calls.append(argv)
+        started.set()
+        await release.wait()
+        return json.dumps({"machine": "m-1", "expires": hour}).encode()
+
+    async def ok(*args: object) -> tuple[str, str, dict]:
+        return "run.alive", "run-1", {}
+
+    monkeypatch.setattr(run, "output", hung)
+    monkeypatch.setattr(run, "remote", lambda *verb: list(verb))
+    monkeypatch.setattr(run, "KEYS", {})
+    monkeypatch.setattr(run, "RENEWING", {})
+    monkeypatch.setattr(run.Host, "follow", ok)
+    monkeypatch.setattr(run.Host, "probe", ok)
+    spool = lambda head: (head, 0, None, None, None, {}, 0, None)  # noqa: E731
+    stream, box = tmp_path / "s.jsonl", Run(id="run-1", wait=Wait(deadline=1.0), role="builder", about="a", host="m-2")
+    assert await run.BOX_HOST.follow(box, stream, spool({"host": "m-1"}), 0, State()) == ("run.alive", "run-1", {})
+    await started.wait()
+    assert await run.BOX_HOST.probe(box, stream, spool({"host": "m-1"}), "9.0", State()) == ("run.alive", "run-1", {})
+    run.KEYS["m-1"] = 0.0
+    assert run.renew("m-1") is None
+    assert await run.BOX_HOST.probe(box, stream, spool({}), "9.0", State()) == ("run.alive", "run-1", {})
+    await asyncio.sleep(0)
+    assert calls == [("keys", "push", "m-1"), ("keys", "push", "m-2")]
+    release.set()
+    await asyncio.gather(*list(run.RENEWING.values()))
+    assert run.RENEWING == {}
+
+
+async def test_a_timed_out_key_push_kills_its_child_and_backs_off(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pid_file = tmp_path / "push.pid"
+    monkeypatch.setattr(run, "remote", lambda *verb: ["sh", "-c", 'echo $$ > "$1"; exec sleep 60', "_", str(pid_file)])
+    monkeypatch.setattr(run, "KEYS", {})
+    monkeypatch.setattr(run, "RENEWING", {})
+    monkeypatch.setattr(run, "RENEW_TIMEOUT", 0.2)
+    task = run.renew("m-1")
+    assert task is not None
+    await task
+    pid = int(pid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert run.RENEWING == {} and run.KEYS["m-1"] - time.time() > run.RENEW
+
+
+async def test_start_ignores_unparseable_keys_push_output_and_clears_cached_expiry(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    monkeypatch.setenv("FAKE_KEYS", "[1]")
+    monkeypatch.setattr(run, "KEYS", {"m-1": time.time() + 7200})
+    story = routed()
+    story("task", "ask-1", brief="build it")
+    effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    kind, _, data = await run.start("6.0", effect, story.state)
+    assert (kind, data["host"]) == ("run.started", "m-1") and "m-1" not in run.KEYS
+
+
+def make_remote_config_repo(tmp_path: Path, *, repo_url: str = "https://github.com/acme/mono") -> tuple[Path, Path]:
+    def git(*argv: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True)
+
+    origin, pusher = tmp_path / "origin.git", tmp_path / "pusher"
+    git("init", "--bare", "-b", "dev", str(origin))
+    git("clone", str(origin), str(pusher))
+    (pusher / "tools" / "cc-remote").mkdir(parents=True)
+    (pusher / "tools" / "cc-remote" / "config.yaml").write_text(f"repository: {repo_url}\nref: dev\n")
+    (pusher / "tools" / "cc-remote" / "inventory.yaml").write_text("ccx: 0.96.48\ncaptain_hook: 12.122.4\n")
+    (pusher / "tools" / "cc-remote" / "payload-url").write_text("#!/bin/sh\necho ok\n")
+    (pusher / "tools" / "cc-remote" / "payload-url").chmod(0o755)
+    (pusher / "tools" / "artifact.sh").write_text("#!/bin/sh\necho presigned\n")
+    (pusher / "tools" / "artifact.sh").chmod(0o755)
+    git("-C", str(pusher), "add", ".")
+    git("-C", str(pusher), "commit", "-m", "v1")
+    git("-C", str(pusher), "push", "-u", "origin", "dev")
+    return origin, pusher
+
+
+async def test_remote_config_refreshes_when_stale_and_swaps_atomically(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def git(*argv: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True)
+
+    (gitconfig := tmp_path / "gitconfig").write_text("[fetch]\n\tprune = true\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    origin, pusher = make_remote_config_repo(tmp_path)
+    clone = tmp_path / "mono"
+    git("clone", str(origin), str(clone))
+    monkeypatch.setitem(REPOS, "acme/mono", Repo("acme/mono", {}, clone))
+
+    root = run.HOME / "remote-config-dev"
+    cfg = root / "tools" / "cc-remote" / "config.yaml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("repository: https://github.com/acme/mono\nref: dev\n")
+    (cfg.parent / "inventory.yaml").write_text("ccx: 0.89.18\n")
+    now = 1_800_000_000.0
+    os.utime(cfg, (now - 600, now - 600))
+    monkeypatch.setattr(run.time, "time", lambda: now)
+
+    bin_dir = fakes.parent / "bin"
+    (run.HOME / "config.toml").write_text(
+        f'[remote]\ncommand = ["{bin_dir / "cc-remote"}"]\nflags = ["--config", "{cfg}"]\n'
+    )
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    story = routed()
+    story("task", "ask-1", brief="build it")
+    effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    kind, _, _ = await run.start("6.0", effect, story.state)
+    assert kind == "run.started"
+    assert root.is_symlink()
+    assert (cfg.parent / "inventory.yaml").read_text() == "ccx: 0.96.48\ncaptain_hook: 12.122.4\n"
+    assert (root / "tools" / "artifact.sh").stat().st_mode & 0o111
+    assert (cfg.parent / "payload-url").stat().st_mode & 0o111
+    ref_sha = subprocess.run(
+        ["git", "-C", str(clone), "rev-parse", run.REMOTE_CONFIG_REF], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert ref_sha
+    first_target = root.resolve()
+
+    (pusher / "README.md").write_text("unrelated\n")
+    git("-C", str(pusher), "add", "README.md")
+    git("-C", str(pusher), "commit", "-m", "readme")
+    git("-C", str(pusher), "push", "origin", "dev")
+    now += 400.0
+    await run.refresh_remote_config()
+    assert root.resolve() == first_target
+
+    (pusher / "tools" / "cc-remote" / "inventory.yaml").write_text("ccx: 0.97.0\n")
+    git("-C", str(pusher), "add", "tools/cc-remote/inventory.yaml")
+    git("-C", str(pusher), "commit", "-m", "v2")
+    git("-C", str(pusher), "push", "origin", "dev")
+    now += 400.0
+    await run.refresh_remote_config()
+    second_target = root.resolve()
+    assert second_target != first_target
+    assert (cfg.parent / "inventory.yaml").read_text() == "ccx: 0.97.0\n"
+
+    (pusher / "tools" / "cc-remote" / "inventory.yaml").write_text("ccx: 0.98.0\n")
+    git("-C", str(pusher), "add", "tools/cc-remote/inventory.yaml")
+    git("-C", str(pusher), "commit", "-m", "v3")
+    git("-C", str(pusher), "push", "origin", "dev")
+    now += 400.0
+    await run.refresh_remote_config()
+    versions = run.HOME / ".remote-config-dev.d"
+    kept = [p for p in versions.iterdir() if not p.name.startswith(".") and p.is_dir()]
+    assert len(kept) == 2 and root.resolve() in kept
+    assert (cfg.parent / "inventory.yaml").read_text() == "ccx: 0.98.0\n"
+    assert capsys.readouterr().err == ""
+
+
+async def test_remote_config_skips_refresh_when_fresh_and_dedupes_concurrent_refreshes(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, _ = make_remote_config_repo(tmp_path)
+    clone = tmp_path / "mono"
+    subprocess.run(["git", "clone", str(origin), str(clone)], check=True, capture_output=True)
+    monkeypatch.setitem(REPOS, "acme/mono", Repo("acme/mono", {}, clone))
+    root = run.HOME / "remote-config-dev"
+    cfg = root / "tools" / "cc-remote" / "config.yaml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("repository: https://github.com/acme/mono\nref: dev\n")
+    (cfg.parent / "inventory.yaml").write_text("ccx: current\n")
+    now = 1_800_000_000.0
+    os.utime(cfg, (now - 10, now - 10))
+    monkeypatch.setattr(run.time, "time", lambda: now)
+    (run.HOME / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nflags = ["--config", "{cfg}"]\n')
+
+    git_calls: list[tuple[str, ...]] = []
+    real_git = context.git
+
+    async def spy_git(repo_dir: Path, *args: str) -> str:
+        git_calls.append(args)
+        return await real_git(repo_dir, *args)
+
+    monkeypatch.setattr(context, "git", spy_git)
+    await run.refresh_remote_config()
+    assert git_calls == []
+    assert (cfg.parent / "inventory.yaml").read_text() == "ccx: current\n"
+
+    now += 400.0
+    await asyncio.gather(run.refresh_remote_config(), run.refresh_remote_config(), run.refresh_remote_config())
+    fetches = [a for a in git_calls if a[0] == "fetch"]
+    assert len(fetches) == 1 and f"+dev:{run.REMOTE_CONFIG_REF}" in fetches[0]
+    assert not any("FETCH_HEAD" in a for a in git_calls)
+    assert (cfg.parent / "inventory.yaml").read_text() == "ccx: 0.96.48\ncaptain_hook: 12.122.4\n"
+
+    git_calls.clear()
+    now += 10.0
+    await run.refresh_remote_config()
+    assert git_calls == []
+
+
+async def test_remote_config_refresh_failure_keeps_old_copy_and_logs(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clone = tmp_path / "mono"
+    subprocess.run(["git", "init", "-q", str(clone)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(clone), "remote", "add", "origin", str(tmp_path / "missing.git")],
+        check=True,
+        capture_output=True,
+    )
+    monkeypatch.setitem(REPOS, "acme/mono", Repo("acme/mono", {}, clone))
+    root = run.HOME / "remote-config-dev"
+    cfg = root / "tools" / "cc-remote" / "config.yaml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("repository: https://github.com/acme/mono\nref: dev\n")
+    (cfg.parent / "inventory.yaml").write_text("ccx: 0.89.18\n")
+    now = 1_800_000_000.0
+    os.utime(cfg, (now - 600, now - 600))
+    monkeypatch.setattr(run.time, "time", lambda: now)
+
+    bin_dir = fakes.parent / "bin"
+    (run.HOME / "config.toml").write_text(
+        f'[remote]\ncommand = ["{bin_dir / "cc-remote"}"]\nflags = ["--config", "{cfg}"]\n'
+    )
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    story = routed()
+    story("task", "ask-1", brief="build it")
+    effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    kind, _, _ = await run.start("6.0", effect, story.state)
+    assert kind == "run.started"
+    assert (cfg.parent / "inventory.yaml").read_text() == "ccx: 0.89.18\n"
+    err = capsys.readouterr().err
+    assert "remote config refresh failed" in err and "keeping existing copy: RuntimeError:" in err
+    versions = run.HOME / ".remote-config-dev.d"
+    assert not [p for p in versions.iterdir() if not p.name.startswith(".")]
+    assert not list(versions.glob(".archive-*.tar"))
+
+
+async def test_remote_config_failed_fetch_backs_off_for_ttl_and_logs_error_type(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clone = tmp_path / "mono"
+    clone.mkdir()
+    monkeypatch.setitem(REPOS, "acme/mono", Repo("acme/mono", {}, clone))
+    root = run.HOME / "remote-config-dev"
+    cfg = root / "tools" / "cc-remote" / "config.yaml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("repository: https://github.com/acme/mono\nref: dev\n")
+    (cfg.parent / "inventory.yaml").write_text("ccx: 0.89.18\n")
+    now = 1_800_000_000.0
+    os.utime(cfg, (now - 600, now - 600))
+    monkeypatch.setattr(run.time, "time", lambda: now)
+
+    bin_dir = fakes.parent / "bin"
+    (run.HOME / "config.toml").write_text(
+        f'[remote]\ncommand = ["{bin_dir / "cc-remote"}"]\nflags = ["--config", "{cfg}"]\n'
+    )
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+
+    fetches: list[tuple[str, ...]] = []
+
+    async def timeout_git(repo_dir: Path, *args: str) -> str:
+        fetches.append(args)
+        raise TimeoutError()
+
+    monkeypatch.setattr(context, "git", timeout_git)
+    story = routed()
+    story("task", "ask-1", brief="build one")
+    story("task", "ask-1", brief="build two")
+    e1 = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    e2 = Effect("run.start", {"run": "run-4", "role": "builder", "about": "task-4", "lane": "lane-a"})
+
+    kind1, _, _ = await run.start("6.0", e1, story.state)
+    assert kind1 == "run.started"
+    assert len(fetches) == 1
+    assert "TimeoutError:" in capsys.readouterr().err
+
+    now += 10.0
+    kind2, _, _ = await run.start("7.0", e2, story.state)
+    assert kind2 == "run.started"
+    assert len(fetches) == 1
+    assert capsys.readouterr().err == ""
+
+    now += 400.0
+    await run.refresh_remote_config()
+    assert len(fetches) == 2
+    assert "TimeoutError:" in capsys.readouterr().err
+
+    marker = root / ".ccu-refreshed"
+    marker.write_text("deadbeef\n")
+    os.utime(marker, (now - 600, now - 600))
+    await run.refresh_remote_config()
+    await run.refresh_remote_config()
+    assert len(fetches) == 3
+    assert "TimeoutError:" in capsys.readouterr().err
+
+
+async def test_remote_config_skips_paths_outside_home_or_unregistered_repos(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "user-checkout" / "tools" / "cc-remote" / "config.yaml"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("repository: https://github.com/acme/mono\nref: dev\n")
+    (run.HOME / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nflags = ["--config", "{outside}"]\n')
+
+    async def boom(*args: Any) -> str:
+        raise AssertionError(f"git must not run: {args}")
+
+    monkeypatch.setattr(context, "git", boom)
+    await run.refresh_remote_config()
+    assert not (tmp_path / "user-checkout").is_symlink()
+
+    cfg = run.HOME / "remote-config-dev" / "tools" / "cc-remote" / "config.yaml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("repository: https://github.com/unknown/repo\nref: dev\n")
+    (run.HOME / "config.toml").write_text(f'[remote]\ncommand = ["cc-remote"]\nflags = ["--config", "{cfg}"]\n')
+    await run.refresh_remote_config()
+    assert not (run.HOME / "remote-config-dev").is_symlink()
+
+
+def test_cold_projection_carries_only_ledger_lines_since_last_brief_while_show_keeps_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="Ship feature", ledger="first decision")
+    ask_id = f"ask-{story.state.seq}"
+    owner_run = story.state["lane-a"].run
+    assert owner_run is not None
+    story("task", ask_id, brief="Build PR", ledger="second decision")
+    task_id = f"task-{story.state.seq}"
+
+    before_brief = run.projection(story.state, "lane-a")
+    assert before_brief["ledger"] == ["first decision", "second decision"]
+    assert "ledger" not in before_brief["subject"] and "briefed" not in before_brief["subject"]
+
+    story("lane.configured", "lane-a", brief="Summarized phase 1", fresh=True)
+    at_brief = run.projection(story.state, "lane-a")
+    assert at_brief["brief"] == "Summarized phase 1"
+    assert "ledger" not in at_brief
+    assert "first decision" not in json.dumps(at_brief, default=sorted)
+    assert "second decision" not in json.dumps(at_brief, default=sorted)
+
+    story("task", ask_id, brief="Follow-up", ledger="third decision")
+    after_brief = run.projection(story.state, "lane-a")
+    assert after_brief["brief"] == "Summarized phase 1"
+    assert after_brief["ledger"] == ["third decision"]
+    assert "first decision" not in json.dumps(after_brief, default=sorted)
+
+    task_proj = run.projection(story.state, task_id)
+    assert task_proj["ledger"] == ["third decision"]
+    assert "first decision" not in json.dumps(task_proj, default=sorted)
+
+    cold = json.loads(
+        run.prompt(story.state, {"run": owner_run, "role": "owner", "about": "lane-a", "events": []}, resumed=False)
+    )
+    assert cold["projection"]["brief"] == "Summarized phase 1"
+    assert cold["projection"]["ledger"] == ["third decision"]
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.state = story.state
+    try:
+        shown = daemon.answer({"kind": "show", "subject": "lane-a"})
+    finally:
+        daemon.log.db.close()
+    assert shown["ledger"] == ("first decision", "second decision", "third decision")
+    assert shown["brief"] == "Summarized phase 1"
+
+
+def test_task_return_prompt_names_run_and_task_ids_and_owner_prompt_points_to_ccu_show(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    long_brief = "Review parser migration\n\n" + "\n".join(f"Section {i}: " + ("brief " * 15) for i in range(15)) + "\n"
+    long_result = "Findings\n\n" + "\n".join(f"- Finding {i}: " + ("evidence " * 15) for i in range(15)) + "\n"
+    log, state = Log(tmp_path / "log.db"), State()
+    outbox: list[tuple[str, Effect]] = []
+    try:
+        for kind, subject, data in (
+            ("budget.configured", BUDGET, DEFAULT),
+            ("lane.configured", "lane-a", {"model": "opus"}),
+            ("lane.asked", "lane-a", {"text": "review PR"}),
+            ("run.started", "run-3", {"host": "local", "stream": "/unused"}),
+            ("task", "ask-3", {"brief": long_brief, "role": "review"}),
+            ("run.ended", "run-3", {"outcome": "ok", "session": "s-owner"}),
+            (
+                "run.ended",
+                "run-5",
+                {
+                    "outcome": "ok",
+                    "result": long_result,
+                    "tokens": {"m/input": 10},
+                    "dollars": 0.25,
+                    "session": "s-rev",
+                    "offset": 99,
+                },
+            ),
+        ):
+            state, outbox = log.append(state, time.time(), kind, subject, data)
+    finally:
+        log.db.close()
+
+    [turn] = [effect for _, effect in outbox if effect.kind == "run.start"]
+    resumed = json.loads(run.prompt(state, turn.data, resumed=True))
+    [ended] = resumed["events"]
+    assert ended["subject"] == "run-5" and ended["task"] == "task-5"
+    assert ended["data"] == {"outcome": "ok", "result": long_result}
+
+    cold = json.loads(run.prompt(state, turn.data, resumed=False))
+    [cold_ended] = cold["events"]
+    assert cold_ended["subject"] == "run-5" and cold_ended["task"] == "task-5"
+
+    assert run.returned(state, Event(6, 0.0, "run.ended", "run-3", {"outcome": "ok"})) == {}
+
+    owner_prompt = system("owner")
+    assert "ccu show" in owner_prompt and "ccu task <ask> -" in owner_prompt and "scratch files" in owner_prompt
+    assert "writes nothing" in owner_prompt and "never as a call of its own" in owner_prompt
+    assert '`cci post --drive ccu --lane <your lane> --kind report --to operator "LINE"`' in owner_prompt
+    skill_text = (run.PLUGIN / "skills" / "coordinate" / "SKILL.md").read_text()
+    assert "writes nothing" in skill_text and "never as a call of its own" in skill_text
+
+
+def test_an_open_check_back_shows_its_lane_when_it_wakes() -> None:
+    story = routed()
+    story("task", "ask-1", brief="check the push run", at=7200.0, role="find")
+    [row] = run.projection(story.state, "lane-a")["tasks"]
+    assert row["outcome"] is None and row["wakes"] == spend.clock(story.state, 7200.0)
+    story.at = 7200.0
+    story("deadline.fired", row["id"], deadline=7200.0)
+    assert story.state[row["id"]].outcome == "due"
+    assert all("wakes" not in t for t in run.projection(story.state, "lane-a")["tasks"])
+
+
+def test_returned_carries_task_outcome_and_its_changes_short_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    lane = Lane(id="lane-a", wait=until("run-1"), channel="C1")
+    ask = Ask(id="ask-1", wait=until("run-1"), words="ship fix", source="C1/1", lane="lane-a")
+    owner = Run(id="run-1", wait=Wait(deadline=100.0), role="owner", about="lane-a", lane="lane-a")
+    plain_task = Task(id="task-2", wait=None, ask="ask-1", lane="lane-a", brief="check logs", outcome="ok")
+    plain_run = Run(id="run-2", wait=None, role="research", about="task-2", lane="lane-a", outcome="ok")
+    pr_task = Task(id="task-3", wait=None, ask="ask-1", lane="lane-a", brief="open pr", outcome="stopped")
+    first_run = Run(id="run-3", wait=None, role="builder", about="task-3", lane="lane-a", outcome="lost")
+    retry_run = Run(id="run-4", wait=None, role="builder", about="task-3", lane="lane-a", outcome="ok")
+    live_task = Task(id="task-5", wait=until("run-5"), ask="ask-1", lane="lane-a", brief="still running")
+    live_run = Run(id="run-5", wait=Wait(deadline=200.0), role="builder", about="task-5", lane="lane-a")
+    named_task = Task(
+        id="task-6", wait=None, ask="ask-1", lane="lane-a", brief="Rebase o/r#221; o/r#2210 is unrelated", outcome="ok"
+    )
+    named_run = Run(id="run-6", wait=None, role="rote", about="task-6", lane="lane-a", outcome="ok")
+    merged = Change(
+        id="o/r#221",
+        wait=None,
+        repo="o/r",
+        number=221,
+        ask="ask-1",
+        lane="lane-a",
+        head="deadbeef",
+        active=50.0,
+        run="run-3",
+        title="Refuse unloadable state",
+        body="long body " * 200,
+        status="merged",
+        files=("cc_unichat/log.py",),
+        comments=("long comment " * 200,),
+        checks={"ci": "success"},
+        ready=True,
+        verdict="green",
+    )
+    state = State().put(lane, ask, owner, plain_task, plain_run, pr_task, first_run, retry_run, live_task, live_run)
+    state = state.put(named_task, named_run)
+    state = state.put(merged)
+
+    assert run.returned(state, Event(10, 0.0, "run.ended", "run-2", {"outcome": "ok"})) == {
+        "task": "task-2",
+        "outcome": "ok",
+    }
+    expected_change = {
+        "id": "o/r#221",
+        "kind": "change",
+        "status": "merged",
+        "title": "Refuse unloadable state",
+        "head": "deadbeef",
+        "ready": True,
+        "checks": "green",
+    }
+    for ev in (
+        Event(11, 0.0, "run.ended", "run-4", {"outcome": "ok"}),
+        Event(12, 0.0, "deadline.fired", "run-3", {"deadline": 50.0}),
+    ):
+        got = run.returned(state, ev)
+        assert got == {"task": "task-3", "outcome": "stopped", "changes": [expected_change]}
+        assert not ({"body", "comments", "prs", "files", "reviewed"} & got["changes"][0].keys())
+
+    assert run.returned(state, Event(14, 0.0, "run.ended", "run-6", {"outcome": "ok"})) == {
+        "task": "task-6",
+        "outcome": "ok",
+        "changes": [expected_change],
+    }
+
+    assert run.returned(state, Event(13, 0.0, "deadline.fired", "run-5", {"deadline": 200.0})) == {}
+
+    log, live_state = Log(tmp_path / "log.db"), State()
+    outbox: list[tuple[str, Effect]] = []
+    try:
+        for kind, subject, data in (
+            ("budget.configured", BUDGET, DEFAULT),
+            ("lane.configured", "lane-a", {"model": "opus"}),
+            ("lane.asked", "lane-a", {"text": "land PR"}),
+            ("run.started", "run-3", {"host": "local", "stream": "/unused"}),
+            ("task", "ask-3", {"brief": "open PR", "role": "builder"}),
+            ("change.reported", "o/r#99", {"run": "run-5", "head": "a" * 40}),
+            ("run.ended", "run-3", {"outcome": "ok", "session": "s-owner"}),
+            ("run.ended", "run-5", {"outcome": "ok", "result": "opened #99"}),
+        ):
+            live_state, outbox = log.append(live_state, time.time(), kind, subject, data)
+    finally:
+        log.db.close()
+
+    live_state = live_state.put(replace(live_state["o/r#99"], wait=None, status="merged", verdict="green"))
+    [turn] = [effect for _, effect in outbox if effect.kind == "run.start"]
+    [cold_ev] = json.loads(run.prompt(live_state, turn.data, resumed=False))["events"]
+    [warm_ev] = json.loads(run.prompt(live_state, turn.data, resumed=True))["events"]
+    for ev in (cold_ev, warm_ev):
+        assert ev["task"] == "task-5" and ev["outcome"] == "ok"
+        assert ev["changes"] == [
+            {
+                "id": "o/r#99",
+                "kind": "change",
+                "status": "merged",
+                "head": "a" * 40,
+                "ready": True,
+                "checks": "green",
+            }
+        ]
+
+
+def test_codex_command_builds_fresh_and_resumed_argv_with_skills_instructions_and_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = PROFILES["role"]["owner"] | {
+        "model": "gpt-6.2-sol",
+        "effort": "high",
+        "instructions": "roles/codex.md",
+        "codex_config": ['web_search="disabled"', "features.view_image=false"],
+    }
+    monkeypatch.setitem(PROFILES["role"], "owner", profile)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
+
+    fresh = command("owner", None, True, model="fable", project_rules="Keep it short.")
+    resumed = command("owner", "01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2", True)
+
+    assert fresh[:8] == [
+        "codex",
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust",
+        "-m",
+        "gpt-6.2-sol",
+    ]
+    assert fresh[-1] == "-" and "resume" not in fresh and "--advisor" not in fresh
+    assert resumed[-3:] == ["resume", "01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2", "-"]
+    assert not any("openai-secret" in arg for arg in fresh)
+
+    overrides = [fresh[i + 1] for i, arg in enumerate(fresh) if arg == "-c"]
+    for want in (
+        "model_reasoning_effort=high",
+        codex.OAIAPI,
+        "model_provider=oaiapi",
+        "features.multi_agent=false",
+        "features.skip_host_skill_discovery=true",
+        codex.SHELL_ENV,
+        "features.hooks=true",
+        'web_search="disabled"',
+        "features.view_image=false",
+    ):
+        assert want in overrides
+
+    inst_raw = next(item.split("=", 1)[1] for item in overrides if item.startswith("model_instructions_file="))
+    assert Path(json.loads(inst_raw)) == Path(codex.__file__).parent / "roles" / "codex.md"
+
+    dev_raw = next(item.split("=", 1)[1] for item in overrides if item.startswith("developer_instructions="))
+    dev = json.loads(dev_raw)
+    assert dev.startswith(system("owner")) and "<usage>" in dev and "Keep it short." in dev
+    for skill in sorted((run.PLUGIN / "skills").glob("*/SKILL.md")):
+        assert skill.read_text().strip() in dev
+
+    env = environment("run-1", "owner")
+    assert env["CODEX_HOME"] == str(tmp_path / "codex")
+    hooks = json.loads((tmp_path / "codex" / "hooks.json").read_text())
+    [hook] = hooks["hooks"]["PostToolUse"][0]["hooks"]
+    assert hook["type"] == "command" and "-m cc_unichat.codex" in hook["command"]
+
+
+def test_codex_stream_drives_summary_steps_inspect_and_ending(tmp_path: Path) -> None:
+    raw_events = [json.loads(line) for line in CODEX.read_text().splitlines()]
+    expected_msg = (
+        "Recorded the corrected constraints and queued the server and Android tool comparisons. "
+        "Sam has the update; no decision is needed from him. The dashboard page refresh failed and was reported."
+    )
+    assert [run.summary(e) for e in raw_events] == [
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        expected_msg,
+        None,
+    ]
+    empty_msg = {"type": "item.completed", "item": {"id": "item_6", "type": "agent_message", "text": ""}}
+    assert run.summary(empty_msg) is None
+
+    page = run.steps(CODEX)
+    assert page["next"] is None
+    assert [(s["id"], s["tool"], s["ok"]) for s in page["steps"]] == [
+        ("item_2", "Bash", True),
+        ("item_3", "Bash", False),
+        ("item_4", "Bash", True),
+    ]
+    assert page["steps"][0]["arg"] == '/bin/zsh -lc "ccu show ask-8800 --json"'
+    assert page["steps"][0]["output"] == '{"id": "ask-8800", "title": "Pick the sync engine\'s tools"}\n'
+    assert page["steps"][1]["output"] == '{"seq": 1}\nerror: page failed\n'
+
+    path = spool(
+        tmp_path,
+        {"type": "ccu.start", "host": "local", "model": "gpt-6.2-astra"},
+        CODEX.read_bytes() + run.EXIT.encode() + b"0}\n",
+    )
+    info = run.inspect_stream(path)
+    assert info[4] == expected_msg and info[5] == {}
+    outcome = run.ended_from(Run(id="run-1", wait=OWNER, role="owner", about="lane-a"), info)
+    assert outcome is not None
+    kind, subject, data = outcome
+    assert (kind, subject) == ("run.ended", "run-1")
+    assert data["outcome"] == "ok"
+    assert data["session"] == "01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2"
+    assert data["model"] == "gpt-6.2-astra"
+    assert data["result"] == expected_msg
+    assert data["tokens"] == {
+        "gpt-6.2-astra/input": 300,
+        "gpt-6.2-astra/output": 1564,
+        "gpt-6.2-astra/cache_read": 64572,
+        "gpt-6.2-astra/cache_write": 23304,
+    }
+    want_astra = (300 * 8.0 + 64572 * 0.4 + 23304 * 10.0 + 1564 * 40.0) / 1_000_000
+    assert data["dollars"] == pytest.approx(want_astra)
+    assert "context" not in data
+
+    want_sol = (300 * 2.0 + 64572 * 0.1 + 23304 * 2.5 + 1564 * 10.0) / 1_000_000
+    assert codex.dollars("gpt-6.2-sol", 300, 64572, 23304, 1564) == pytest.approx(want_sol)
+
+    tr = codex.Translator("gpt-6.2-sol")
+    tr.translate({"type": "thread.started", "thread_id": "t-err"})
+    tr.translate({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "real text"}})
+    tr.translate({"type": "item.completed", "item": {"id": "i2", "type": "agent_message", "text": ""}})
+    res_ok = tr.translate({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 10}})
+    assert res_ok["result"] == "real text"
+    failed = tr.translate({"type": "turn.failed", "error": {"message": "rate limited"}})
+    assert run.ending(failed, 1, 50) == {
+        "outcome": "failed",
+        "tokens": {},
+        "dollars": 0.0,
+        "model": None,
+        "session": "t-err",
+        "result": "rate limited",
+        "offset": 50,
+    }
+    err_ev = tr.translate({"type": "error", "message": "upstream reset"})
+    assert run.ending(err_ev, 1, 60)["result"] == "upstream reset"
+
+
+def test_codex_resumed_session_subtracts_cumulative_usage(tmp_path: Path) -> None:
+    first_dir, second_dir = tmp_path / "first", tmp_path / "second"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first_path = spool(
+        first_dir,
+        {"type": "ccu.start", "host": "local", "model": "gpt-6.2-sol"},
+        CODEX.read_bytes() + run.EXIT.encode() + b"0}\n",
+    )
+    second_body = (
+        "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2"}),
+                json.dumps(
+                    {"type": "item.completed", "item": {"id": "item_9", "type": "agent_message", "text": "next"}}
+                ),
+                json.dumps(
+                    {
+                        "type": "turn.completed",
+                        "usage": {
+                            "input_tokens": 190000,
+                            "cached_input_tokens": 152000,
+                            "cache_write_input_tokens": 37000,
+                            "output_tokens": 3564,
+                        },
+                    }
+                ),
+                run.EXIT + "0}",
+            ]
+        ).encode()
+        + b"\n"
+    )
+    head = {"type": "ccu.start", "host": "local", "model": "gpt-6.2-sol"}
+    second_path = spool(second_dir, head, second_body)
+
+    r1 = run.ended_from(Run(id="run-2", wait=OWNER, role="owner", about="lane-a"), run.inspect_stream(first_path))
+    r2 = run.ended_from(Run(id="run-7", wait=OWNER, role="owner", about="lane-a"), run.inspect_stream(second_path))
+    assert r1 is not None and r2 is not None
+    dollars1 = (300 * 2.0 + 64572 * 0.1 + 23304 * 2.5 + 1564 * 10.0) / 1_000_000
+    dollars2 = (1000 * 2.0 + 152000 * 0.1 + 37000 * 2.5 + 3564 * 10.0) / 1_000_000
+
+    story = Story()
+    story("owner.said", "C1/1.0", text="ship it", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a")
+    story("run.alive", "run-2", offset=5, dollars=0.0, tokens={})
+    assert story.state["run-2"].dollars == 0.0
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "done"}]}, done=True)
+    story("run.ended", "run-2", **r1[2])
+    assert story.state["run-2"].dollars == pytest.approx(dollars1)
+    assert story.state["run-2"].tokens == {
+        "gpt-6.2-sol/input": 300,
+        "gpt-6.2-sol/output": 1564,
+        "gpt-6.2-sol/cache_read": 64572,
+        "gpt-6.2-sol/cache_write": 23304,
+    }
+    story("owner.said", "C1/2.0", text="next", channel="C1")
+    story("judge.answered", "ask-6", question="route", lane="lane-a")
+    story("run.ended", "run-7", **r2[2])
+    assert story.state["run-7"].dollars == pytest.approx(dollars2 - dollars1)
+    assert story.state["run-7"].tokens == {
+        "gpt-6.2-sol/input": 700,
+        "gpt-6.2-sol/output": 2000,
+        "gpt-6.2-sol/cache_read": 87428,
+        "gpt-6.2-sol/cache_write": 13696,
+    }
+
+
+async def test_codex_appended_streams_progress_then_result_across_offset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 0.05)
+    lines = CODEX.read_bytes().splitlines(keepends=True)
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local", "model": "gpt-6.2-astra"}, b"".join(lines[:11]))
+    living = Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="lane-a", stream=str(path))
+    first = Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": 0})
+    k1, _, d1 = await run.follow("1.0", first, State().put(living))
+    assert k1 == "run.alive" and d1["dollars"] == 0.0 and d1["tokens"] == {} and d1["context"] == 0
+    assert d1["progress"].startswith("Recorded the corrected constraints")
+
+    with path.open("ab") as out:
+        out.write(lines[11] + run.EXIT.encode() + b"0}\n")
+    second = Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": d1["offset"]})
+    k2, _, d2 = await run.follow("1.1", second, State().put(living))
+    assert k2 == "run.ended" and d2["outcome"] == "ok" and d2["model"] == "gpt-6.2-astra"
+    assert d2["session"] == "01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2"
+    assert d2["result"].startswith("Recorded the corrected constraints")
+    assert "context" not in d2
+
+
+def test_codex_inbox_hook_emits_additional_context(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[list[str]] = []
+
+    def fake_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "owner.said: stop the build\n", "")
+
+    monkeypatch.setattr(codex.subprocess, "run", fake_run)
+    monkeypatch.setenv("CCU_RUN", "run-9")
+    monkeypatch.setenv("HOOKS_CCU", "/bin/ccu")
+    codex.inbox_hook()
+    assert seen == [["/bin/ccu", "inbox"]]
+    out = json.loads(capsys.readouterr().out)
+    assert out == {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": (
+                "New mail for this run while you work. Fold it into what you are doing:\n\n"
+                "```\nowner.said: stop the build\n```"
+            ),
+        }
+    }
+
+    monkeypatch.setattr(codex.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
+    codex.inbox_hook()
+    assert capsys.readouterr().out == ""
+
+    monkeypatch.delenv("CCU_RUN")
+    codex.inbox_hook()
+    assert capsys.readouterr().out == ""
+
+
+def test_returned_says_why_a_run_failed_and_what_a_check_back_was_for(tmp_path: Path) -> None:
+    (tmp_path / "7.0.log").write_text("cc-remote: step ccu-7-0\ncc-remote: boat attach error (box_unresponsive)\n\n")
+    task = Task(id="task-7", wait=None, ask="ask-1", lane="lane-a", brief="rebase o/r#5", outcome="failed")
+    died = Run(
+        id="run-7",
+        wait=None,
+        role="builder",
+        about="task-7",
+        lane="lane-a",
+        outcome="failed",
+        stream=str(tmp_path / "7.0.jsonl"),
+    )
+    quiet = replace(died, id="run-8", stream=str(tmp_path / "8.0.jsonl"))
+    told = replace(died, id="run-9", result="box gone, nothing pushed")
+    check = Task(
+        id="task-10",
+        wait=None,
+        ask="ask-1",
+        lane="lane-a",
+        brief="Check-back: did release.yml run green?",
+        outcome="due",
+    )
+    queued = Change(
+        id="o/r#5",
+        wait=None,
+        repo="o/r",
+        number=5,
+        ask="ask-1",
+        lane="lane-a",
+        head="h1",
+        active=1.0,
+        status="open",
+        queued="h1",
+        verdict="green",
+    )
+    state = State().put(task, died, quiet, told, check, queued)
+
+    assert run.returned(state, Event(1, 0.0, "run.ended", "run-7", {"outcome": "failed"}))["why"] == (
+        "cc-remote: boat attach error (box_unresponsive)"
+    )
+    assert "why" not in run.returned(state, Event(2, 0.0, "run.ended", "run-8", {"outcome": "failed"}))
+    assert "why" not in run.returned(state, Event(3, 0.0, "run.ended", "run-9", {"outcome": "failed"}))
+    assert run.returned(state, Event(4, 0.0, "deadline.fired", "task-10", {"deadline": 1.0})) == {
+        "task": "task-10",
+        "brief": "Check-back: did release.yml run green?",
+    }
+    assert (
+        run.returned(state, Event(5, 0.0, "run.ended", "run-7", {"outcome": "failed"}))["changes"][0]["queued"] == "h1"
+    )

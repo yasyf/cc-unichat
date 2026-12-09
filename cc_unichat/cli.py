@@ -1,0 +1,604 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import re
+import shlex
+import socket
+import subprocess
+import tempfile
+import time
+import tomllib
+from collections.abc import Mapping
+from pathlib import Path
+from typing import IO, Any
+
+import click
+import httpx
+
+from . import cci, changes, config, context, hosts, intake, pages, spend, web, webhook
+from .daemon import Daemon
+from .doc import Doc, check_options
+from .effects import EXECUTORS, HOME
+from .hosts import PROFILES
+from .judge import judge
+from .log import Log, StateError
+from .run import remember_secrets, replay_remembering_sent
+from .sim import Scenario, play, scripted
+from .sim.grade import grade, latency
+from .sim.live import prefix_tokens, run, unready
+from .speak import ROLES
+
+TASK_ROLES = sorted((r for r in PROFILES["role"] if r not in ROLES), key=lambda role: role != "implement")
+
+
+class Said(click.ParamType):
+    name = "doc"
+
+    def __init__(self, decides: bool) -> None:
+        self.decides = decides
+
+    def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> Any:
+        try:
+            raw = json.loads(value)
+        except ValueError:
+            self.fail('DOC is JSON: {"title": ..., "blocks": [{"kind": "text", "text": ...}]}', param, ctx)
+        try:
+            doc, _ = Doc.of(raw), Doc.of(raw["thread"]) if "thread" in raw else None
+            check_options(raw)
+        except ValueError as error:
+            self.fail(str(error), param, ctx)
+        if self.decides and not doc.options:
+            self.fail("a decision carries one options block: the buttons the owner taps", param, ctx)
+        if not self.decides and doc.options:
+            self.fail("options go through ccu decide, which binds their buttons to a Decision", param, ctx)
+        return raw
+
+
+class Eta(click.ParamType):
+    name = "eta"
+    UNITS = {"s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600, "hr": 3600, "d": 86400}
+
+    def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> float:
+        s = str(value).strip().lower()
+        if m := re.fullmatch(r"\+?(\d+(?:\.\d+)?)\s*(sec|min|hr|[smhd])", s):
+            if (secs := float(m[1]) * self.UNITS[m[2]]) > 0:
+                return time.time() + secs
+            self.fail(f"{value!r} must be positive (e.g. 20m, 1.5h)", param, ctx)
+        try:
+            ts = float(s)
+        except ValueError:
+            self.fail(f"{value!r} is not an ETA (use future Unix seconds or e.g. 20m, 1.5h)", param, ctx)
+        if not math.isfinite(ts) or ts >= 1e11:
+            self.fail(f"{value!r} looks like milliseconds or out of range (use Unix seconds or 20m)", param, ctx)
+        if ts <= time.time():
+            self.fail(f"{value!r} is not in the future (use Unix seconds or a unit like 20m, 1.5h)", param, ctx)
+        return ts
+
+
+def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
+    request = {"kind": kind, "subject": subject, "data": {"run": os.environ.get("CCU_RUN"), **data}}
+    if url := os.environ.get("CCU_URL"):
+        r = httpx.post(f"{url.rstrip('/')}/ccu", json=request, timeout=30.0)
+        line = (r if r.status_code == 403 else r.raise_for_status()).text.strip()
+    else:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(HOME / "ccu.sock"))
+            client.sendall(json.dumps(request).encode() + b"\n")
+            line = client.makefile().readline().strip()
+    if not line:
+        raise click.ClickException("daemon dropped the request")
+    if "refused" in (reply := json.loads(line)):
+        raise click.ClickException(str(reply["refused"]))
+    return reply
+
+
+def usage(*verbs: str) -> str:
+    named = verbs or (
+        *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
+        *"reply show ruling page spend problem".split(),
+        "context put",
+    )
+    lines = []
+    for words in (verb.split() for verb in named):
+        cmd = main
+        for word in words:
+            cmd = cmd.commands[word]
+        shown = ["ccu", *words]
+        for p in cmd.params:
+            if isinstance(p, click.Argument):
+                shown.append(f"{p.human_readable_name}{'...' if p.nargs == -1 else ''}")
+            else:
+                metavar = p.metavar or "|".join(getattr(p.type, "choices", [p.type.name.upper()]))
+                metavar = "" if p.is_flag else f" {metavar}"
+                shown.append(f"[{p.opts[0]}{metavar}]")
+        told = cmd.help if verbs and cmd.help else cmd.get_short_help_str(limit=200)
+        lines.append(f"{' '.join(shown)}  # {told}")
+        lines += [f"  {p.opts[0]}: {p.help}" for p in cmd.params if getattr(p.type, "choices", None) and p.help]
+    return "\n".join(lines)
+
+
+def send(kind: str, subject: str, **data: Any) -> None:
+    click.echo(json.dumps(rpc(kind, subject, **data), default=sorted))
+
+
+@click.group()
+@click.version_option(package_name="cc-unichat")
+def main() -> None:
+    """One event log and one model behind every agent, Slack card and dashboard page."""
+
+
+@main.command()
+def daemon() -> None:
+    """Run the daemon: the only writer of the event log."""
+    HOME.mkdir(parents=True, exist_ok=True)
+    if found := config.problems():
+        raise click.ClickException("ccu's config cannot work as it stands:\n- " + "\n- ".join(found))
+    click.echo(config.described(), err=True)
+    remember_secrets()
+    click.echo(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} daemon starting", err=True)
+    try:
+        asyncio.run(serve())
+    except StateError as error:
+        raise click.ClickException(str(error)) from None
+
+
+async def install_ui(daemon: Daemon) -> None:
+    try:
+        await pages.install()
+    except Exception as error:
+        daemon.submit("effect.failed", "ui.install", {"kind": "ui.install", "error": repr(error)})
+
+
+async def serve() -> None:
+    await changes.load(HOME / "config.toml")
+    config = tomllib.loads((HOME / "config.toml").read_text())
+    table = dict(EXECUTORS)
+    running = Daemon(Log(HOME / "log.db"), table, replay=replay_remembering_sent, defer=True)
+    table["subscribe"] = intake.subscriber(running.submit, config["owner"])
+    table["cci.follow"] = cci.follower(running)
+    pre = asyncio.create_task(intake.connect(intake.SOCKET, running.log.enqueue, config["owner"], lambda: None))
+    try:
+        async with await running.listen(HOME / "ccu.sock") as server:
+            click.echo(f"dashboard: {' '.join(await web.Web(running).listen(home=HOME))}")
+            state = await running.replay()
+            pre.cancel()
+            await asyncio.gather(pre, return_exceptions=True)
+            running.finish(state)
+            rc = {
+                n: dict(r.config["caps"]) for n, r in changes.REPOS.items() if isinstance(r.config.get("caps"), Mapping)
+            }
+            cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
+            running.submit("budget.configured", spend.BUDGET, cfg)
+            running.started()
+            running.resume()
+            running.submit("transport.start", intake.TRANSPORT, {})
+            for drive in cci.drives():
+                running.submit("cci.start", f"cci:{drive}", {})
+            async with await webhook.listen(running, webhook.secret(HOME)):
+                running.running.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
+                task.add_done_callback(running.running.discard)
+                await server.serve_forever()
+    finally:
+        pre.cancel()
+        await asyncio.gather(pre, return_exceptions=True)
+
+
+@main.command()
+@click.argument("about")
+@click.argument("doc", type=Said(decides=False))
+@click.option("--done", is_flag=True, help="This post is the final answer to the ask.")
+@click.option("--to", help="Where to post instead: a Slack permalink or user id, or an ask, decision or post's thread.")
+@click.option("--apart", is_flag=True, help="Post it on its own in the lane's channel, not in a thread.")
+@click.option(
+    "--withdraws",
+    help="A decision or post this one makes stale: a decision closes and its cards are"
+    " deleted; a post is deleted, or folded if it starts a thread, once this one is out.",
+)
+@click.option("--eta", type=Eta(), help="Expected landing time: future Unix seconds or a duration like 20m or 1.5h.")
+@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
+def say(about: str, doc: Any, done: bool, **kw: Any) -> None:
+    """Post DOC about a subject: {"title": ..., "blocks": [...]}.
+
+    Each block is {"kind": ..., ...}: text {"text"}, status {"state": working|waiting|blocked|failed|done, "text"},
+    table {"columns", "rows"}, visual {"visual": arch|mermaid|chart|compare|dot|code:<language>, "source",
+    "caption"}. In text, refer to a URL, a decision or a post as {target|words}, and to a lane's dashboard page as
+    {page-<lane>|words}. A post that breaks the format comes back unsent, naming what to fix. A "thread" doc beside
+    "blocks" is posted as its reply once it is out: detail the owner can read there.
+    """
+    send("say", about, doc=doc, done=done, **{k: v for k, v in kw.items() if v is not None and v is not False})
+
+
+@main.command()
+@click.argument("lane")
+@click.option("--fold", multiple=True, help="A post a later one covers: it collapses to its title, a tap away.")
+@click.option(
+    "--remove", multiple=True, help="A post or answered card no longer needed: deleted, or folded atop a thread."
+)
+@click.option("--keep", multiple=True, help="A folded post the owner still needs: drawn in full again.")
+def curate(lane: str, fold: tuple[str, ...], remove: tuple[str, ...], keep: tuple[str, ...]) -> None:
+    """Fold, delete or unfold a lane's posts so its threads read cleanly; with none, run the lane's pass now."""
+    send("curated", lane, fold=list(fold), remove=list(remove), keep=list(keep))
+
+
+@main.command()
+@click.argument("ask")
+@click.argument("doc", type=Said(decides=True))
+@click.option("--replace", "replaces", metavar="DECISION", help="An open decision to correct and redraw in place.")
+@click.option("--apart", is_flag=True, help="Post it on its own in the lane's channel, not in a thread.")
+@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
+def decide(ask: str, doc: Any, replaces: str | None, apart: bool, ledger: str | None) -> None:
+    """Put a decision to the owner as DOC: the question as title, a short lede, any table or visual, one options block.
+
+    The lede is a story block, {"kind": "story", "happened", "matters"}: a sentence on what changed and one on what
+    rides on the pick, drawn as one paragraph. Table and visual blocks draw as they do in `ccu say`. The options block
+    is {"kind": "options", "options": [{"label", "detail", "cost", "quiet"}], "recommended": label, "reason": why}:
+    each option a short label and a line of cost, with detail only when the label needs it. Mark an option "quiet":
+    true when its tap needs no follow-up from you, so it redraws the card without waking you. Its page,
+    page-<decision>, draws this card with its buttons at the top on the dashboard: tell the story behind the pick under
+    it with `ccu page <lane> DOC --page page-<decision>`.
+    """
+    placed = ({"apart": True} if apart else {}) | ({"ledger": ledger} if ledger is not None else {})
+    placed |= {"replaces": replaces} if replaces is not None else {"opens": True}
+    said = rpc("decide", ask, doc=doc, **placed)
+    click.echo(json.dumps(said | {"decision": replaces or f"dec-{said['seq']}"}, default=sorted))
+
+
+@main.command(context_settings={"ignore_unknown_options": True})
+@click.option("--ref", help="The branch or commit you pushed; the machine checks it out first.")
+@click.option("--repo", help="The repository as owner/repo; defaults to the task's repo or the box checkout.")
+@click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
+def box(ref: str | None, repo: str | None, command: tuple[str, ...]) -> None:
+    """Run one build or test on a fresh machine of its own, print its output, and exit with its status.
+
+    The machine fetches the ref, or the default branch without one, from --repo, else from the GitHub repo the
+    current directory's clone pushes to, else from the task's repo or the box checkout.
+    """
+    url = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
+    repo = repo or (m[1] if (m := re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)) else None)
+    body = {"command": shlex.join(command)} | ({"ref": ref} if ref else {}) | ({"repo": repo} if repo else {})
+    code = None
+    with httpx.stream("POST", f"{os.environ['CCU_URL'].rstrip('/')}/box", json=body, timeout=None) as reply:
+        for line in reply.iter_lines():
+            click.echo(line)
+            code = int(line.removeprefix("exit ")) if re.fullmatch(r"exit -?\d+", line) else code
+    if code is None:
+        click.echo(f"ccu box: the daemon answered HTTP {reply.status_code} and sent no exit status", err=True)
+    raise SystemExit(1 if code is None else code)
+
+
+@main.command(context_settings={"ignore_unknown_options": True})
+@click.argument("ask")
+@click.option("--repo", help="The repository to clone or fetch on the host, as owner/repo.")
+@click.option("--ref", help="The branch or commit to check out before running the command.")
+@click.option(
+    "--host",
+    "host_kind",
+    default="box",
+    type=click.Choice(["box", "local"]),
+    help="Where the job runs: box (fresh remote machine, default) or local (this Mac).",
+)
+@click.option("--title", "brief", help="Short label shown on the dashboard; defaults to the command.")
+@click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
+@click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
+def job(
+    ask: str,
+    repo: str | None,
+    ref: str | None,
+    host_kind: str,
+    brief: str | None,
+    batch: bool,
+    command: tuple[str, ...],
+) -> None:
+    """Schedule a shell command in the shared job pool (no agent slot) and return; its result wakes you."""
+    cmd = shlex.join(command)
+    needs = {"command": cmd, "host": host_kind} | ({"ref": ref} if ref else {}) | ({"batch": True} if batch else {})
+    send("task", ask, brief=brief or cmd, role=hosts.JOB, needs=needs, **({"repo": repo} if repo else {}))
+
+
+@main.command()
+@click.argument("ask")
+@click.argument("brief")
+@click.option("--at", type=Eta(), help="Wake the lane then, not start a run: e.g. 20m, 1.5h, or future Unix seconds.")
+@click.option("--eta", type=Eta(), help="Expected landing time for long work: future Unix seconds or e.g. 20m, 1.5h.")
+@click.option("--role", default="builder", type=click.Choice(TASK_ROLES),
+              help="; ".join(f"{role}: {PROFILES['role'][role].get('help', '')}" for role in TASK_ROLES) + ".")
+@click.option("--repo", help="The repository an implement task changes, such as acme/app.")
+@click.option("--effort", type=click.Choice(["high", "xhigh"]), help="Effort for an implement task.")
+@click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
+@click.option("--advances", help="Which part of the ask's deliverable this task advances.")
+@click.option("--pick", help="Which decision or choice this task's result can change.")
+@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
+def task(ask: str, brief: str, **kw: Any) -> None:
+    """Queue one unit of work for an ask (BRIEF, or - to read it from stdin), or a check-back time.
+
+    BRIEF's first line is the title the owner reads on the dashboard: a few words on what the work does for them,
+    addressed to them as "you". Code beyond a few edits goes to a task run; an implement run's result names a branch
+    that a --role rote task then opens as a pull request. A pull request `ccu show` knows needs no --at: its merge, red
+    CI or review wakes you. Every --at is kept; a judge notes one that only waits for such a pull request.
+    """
+    if kw["at"] is not None and kw["eta"] is not None:
+        raise click.UsageError("--at and --eta cannot be combined: a check-back is not running work")
+    needs = {k: v for k, v in (("batch", kw.pop("batch") or None), ("eta", kw.pop("eta"))) if v is not None}
+    kw["needs"] = needs or None
+    if kw["role"] == "implement" and kw["repo"] is None:
+        raise click.UsageError("--role implement needs --repo, the repository whose Cursor environment runs it")
+    brief = click.get_text_stream("stdin").read() if brief == "-" else brief
+    send("task", ask, brief=brief, **{k: v for k, v in kw.items() if v is not None})
+
+
+@main.command()
+@click.argument("lane")
+@click.argument("words")
+@click.option("--parent", metavar="ASK", help="Spawn or reuse a child lane under this ask.")
+@click.option("--from", "source", metavar="ASK", help="The ask holding the message this hands on: it shows them.")
+@click.option("--deliverable", help="What done means, in the owner's words.")
+@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
+def ask(
+    lane: str, words: str, parent: str | None, source: str | None, deliverable: str | None, ledger: str | None
+) -> None:
+    """Open an ask on a lane, yours for work no open ask covers, and print its id; --parent spawns a child lane.
+
+    With --from, WORDS is the brief.
+    """
+    pairs = (("parent", parent), ("from", source), ("deliverable", deliverable), ("ledger", ledger))
+    send("lane.asked", lane, text=words, **{k: v for k, v in pairs if v is not None})
+
+
+@main.command()
+@click.argument("ask")
+@click.argument("text")
+def deliverable(ask: str, text: str) -> None:
+    """Set what done means for an ask, in the owner's words."""
+    send("ask.deliverable", ask, deliverable=text)
+
+
+@main.command()
+@click.argument("task")
+@click.argument("why")
+def stop(task: str, why: str) -> None:
+    """Stop a task your lane queued. The owner reads WHY on the dashboard, so address them as "you"."""
+    send("task.stopped", task, why=why)
+
+
+@main.command()
+@click.argument("task")
+@click.argument("answer")
+def reply(task: str, answer: str) -> None:
+    """Answer a child lane's ask-parent question."""
+    send("task.stopped", task, why=answer)
+
+
+@main.command("ask-parent")
+@click.argument("ask")
+@click.argument("question")
+def ask_parent(ask: str, question: str) -> None:
+    """Ask this child lane's parent a question."""
+    send("task", ask, brief=question, role="parent")
+
+
+@main.command("forward-to-parent")
+@click.argument("id")
+@click.argument("comment")
+@click.option("--done", is_flag=True, help="Close this child ask as finished.")
+def forward_to_parent(id: str, comment: str, done: bool) -> None:
+    """Forward one line and a subject pointer to this lane's parent."""
+    send("task", id, brief=comment, role="parent", needs={"fyi": True, "ref": id, **({"done": True} if done else {})})
+
+
+@main.command()
+@click.argument("pr")
+@click.option("--head", help="The commit the PR now points at; its first report needs it.")
+@click.option("--hold", "why", help="Not ready for the owner's tap: why, and what is being done about it.")
+@click.option("--ready", is_flag=True, help="Ready for the owner's tap, or to be enqueued again at its head.")
+@click.option("--lead", type=json.loads, help='The card\'s lead, as JSON: {"headline", "why", "what", "downstream"}.')
+@click.option("--staging", help="What the staging test found.")
+@click.option("--stored", multiple=True, help="A changed path that moves stored data.")
+@click.option("--port-of", help="The PR this one ports, as owner/repo#number, when the builder opened it as a port.")
+@click.option("--past-queue", help="Ask to merge past the merge queue at its head: why it cannot wait.")
+@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
+def change(pr: str, **kw: Any) -> None:
+    """Report a PR as owner/repo#number: the one a builder opened, or what changed about it."""
+    why, ready, stored = kw.pop("why"), kw.pop("ready"), kw.pop("stored")
+    fields = {k: v for k, v in kw.items() if v is not None} | ({"stored": list(stored)} if stored else {})
+    send("change.reported", pr, **fields, **({"ready": False, "why": why} if why else {"ready": True} if ready else {}))
+
+
+@main.command()
+@click.argument("lane")
+@click.argument("text")
+def steer(lane: str, text: str) -> None:
+    """Steer a lane's coordinator as its operator: TEXT is its next turn, and never an ask or a post to the owner.
+
+    The coordinator answers with one line naming the action it will take; steer again only if that line
+    disagrees with the owner's recorded answers.
+    """
+    note = ["--drive", "ccu", "--lane", "operator", "--kind", "note", "--to", f"{lane}@ccu", text]
+    subprocess.run(["cci", "post", *note], check=True)
+
+
+@main.command()
+@click.argument("scope")
+@click.argument("words")
+@click.option("--supersedes", help="The ruling this one replaces.")
+@click.option("--source", required=True, help="Where and when the owner said it: their ask's id, or the chat and time.")
+@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
+def ruling(scope: str, words: str, supersedes: str | None, source: str, ledger: str | None) -> None:
+    """Record a standing word of the owner's, verbatim."""
+    extra = {"ledger": ledger} if ledger is not None else {}
+    send("ruling", scope, words=words, supersedes=supersedes, source=source, **extra)
+
+
+@main.command()
+@click.argument("about")
+@click.argument("doc", type=json.loads)
+@click.option("--page", help="A page of yours to revise in place instead of making a new one.")
+def page(about: str, doc: Any, page: str | None) -> None:
+    """Make a page about a subject from cc-ui blocks such as story, compare, before_after, table, diagram, chart,
+    callout, cards and custom: DOC is {"title", "summary", "blocks"}.
+
+    Its blocks bind to live subjects by id. Use a page when a design, plan or choice reads better as a one-pager with a
+    diagram. It takes every cc-ui block: a doc's blocks, story beats, compare, before_after, risk, callout, diagram,
+    chart, custom (a sandboxed exhibit of your own html, css and code),
+    {"kind": "cards"|"live"|"progress", "items": [ids]}, which draws those subjects live, and {"kind": "cost"}.
+    """
+    asyncio.run(pages.install())
+    try:
+        pages.check(doc)
+    except ValueError as error:
+        raise click.BadParameter(str(error), param_hint="DOC") from error
+    send("page", about, **doc, **({"page": page} if page else {}))
+
+
+@main.command()
+@click.argument("lane")
+@click.option("--model", help="The advisor of this lane's Claude owner, such as fable or opus; a GPT owner has none.")
+@click.option("--context", "ctx", help="Project context directory as owner/repo:path.")
+@click.option("--brief", help="Curated brief for this lane's next restart.")
+@click.option(
+    "--fresh", is_flag=True, help="Start the next wake in a new session from the brief and the whole projection."
+)
+@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
+def lane(lane: str, model: str | None, ctx: str | None, brief: str | None, fresh: bool, ledger: str | None) -> None:
+    """Configure a lane's model, context directory, curated brief, or ledger."""
+    if model is None and ctx is None and brief is None and ledger is None and not fresh:
+        raise click.UsageError("pass --model, --context, --brief, --ledger, or --fresh")
+    if ctx is not None and not (context.split_context(ctx)[0] and context.valid_rel(context.split_context(ctx)[1])):
+        raise click.BadParameter("expected owner/repo:path", param_hint="--context")
+    pairs = (("model", model), ("context", ctx), ("brief", brief), ("ledger", ledger))
+    data = {k: v for k, v in pairs if v is not None}
+    send("lane.configured", lane, **data, **({"fresh": True} if fresh else {}))
+
+
+@main.group(name="context")
+def ctx_group() -> None:
+    """Write records to a lane's project context directory."""
+
+
+@ctx_group.command(name="put")
+@click.argument("files", nargs=-1, required=True, type=click.File())
+@click.option("--name", default="notes.md", help="The record's file name when its text comes on stdin as -.")
+@click.option("--lane", "lane_id", default="", help="The lane whose context directory receives the record.")
+@click.option("--read", default="", help="The commit you read these files at; a file main changed since is refused.")
+@click.option("--by", default="", help="The run that produced these records.")
+def context_put(files: tuple[IO[str], ...], name: str, lane_id: str, read: str, by: str) -> None:
+    """Submit context record markdown files, or one on stdin as -, for the daemon to number, commit and merge."""
+    items = [{"name": name if f.name == "<stdin>" else Path(f.name).name, "text": f.read()} for f in files]
+    extra = (items[0] if len(items) == 1 else {"files": items}) | ({"run": by} if by else {})
+    send("context.put", lane_id, read=read, **extra)
+
+
+@main.command()
+@click.argument("query")
+@click.option("--lane", "lane_id", help="Search the context directory bound to this lane.")
+@click.option("--project", help="Project subfolder under the context root when no lane is active.")
+def search(query: str, lane_id: str | None, project: str | None) -> None:
+    """Semantic search over a project context directory via ccx."""
+    lid = lane_id or ((rid := os.environ.get("CCU_RUN")) and rpc("show", rid).get("lane"))
+    shown = rpc("show", lid) if lid else {}
+    if ctx := shown.get("context"):
+        if not shown.get("indexed"):
+            raise click.ClickException(f"{shown.get('id', lane_id)} has not finished indexing {ctx}")
+        repo_name, path = context.split_context(ctx)
+    elif lane_id:
+        raise click.ClickException(f"{lane_id} has no bound context")
+    else:
+        if not any(r.context() for r in changes.REPOS.values()) and (HOME / "config.toml").exists():
+            asyncio.run(changes.load(HOME / "config.toml"))
+        found = [(r.name, r.context()) for r in changes.REPOS.values() if r.context()]
+        if len(found) != 1:
+            raise click.ClickException("pass --lane <lane> or configure one repo with context")
+        repo_name, base = found[0][0], found[0][1].strip("/")
+        path = f"{base}/{project.strip('/')}" if project else base
+    if not context.valid_rel(path):
+        raise click.ClickException(f"invalid context path: {path!r}")
+    if not ((checkout := context.checkout_dir(repo_name, HOME)) / ".git").exists():
+        raise click.ClickException(f"no indexed context checkout for {repo_name}: bind a lane or wait for indexing")
+    result = subprocess.run(["ccx", "code", "search", "--semantic", "--content", "docs", query, path], cwd=checkout)
+    raise SystemExit(result.returncode)
+
+
+@main.command()
+@click.argument("subject", required=False, default="")
+@click.option("--list", "listed", is_flag=True, help="List the ids that belong to SUBJECT, or every lane with none.")
+@click.option("--json", "raw", is_flag=True, help="Print raw JSON instead of the live summary.")
+def show(subject: str, listed: bool, raw: bool) -> None:
+    """Print a live summary, or one subject as JSON."""
+    if subject or listed or raw:
+        send("show", subject, list=listed, **({"json": True} if raw else {}))
+    else:
+        click.echo(rpc("show", "")["text"])
+
+
+@main.command()
+@click.argument("text")
+def tell(text: str) -> None:
+    """Pass a note to your lane's live coordinator, which reads it at its next tool call."""
+    send("tell", os.environ["CCU_RUN"], text=text)
+
+
+@main.command()
+def inbox() -> None:
+    """Print what reached this run since its last check, one `kind: text` line each, and mark it read."""
+    for item in rpc("inbox", os.environ["CCU_RUN"])["items"]:
+        click.echo(f"{item['kind']}: {item['text']}")
+
+
+@main.command()
+@click.argument("words")
+def problem(words: str) -> None:
+    """Report what is wrong with your task or this harness, such as a missing file, a credential that fails or a tool
+    that fails without an error, so it gets fixed when it happens again."""
+    send("problem", "problem", words=words)
+
+
+@main.command(name="spend")
+@click.option("--json", "raw", is_flag=True, help="Print the full JSON, with tokens, hosts and the per-ask map.")
+def spent(raw: bool) -> None:
+    """Print today's spend: total, ceilings, top lanes, roles, models, per-unit cost and meta share."""
+    got = rpc("spend", "")
+    click.echo(json.dumps(got, default=sorted) if raw else spend.brief(got))
+
+
+@main.command()
+@click.argument("paths", nargs=-1, type=click.Path(exists=True, path_type=Path))
+@click.option("--live", is_flag=True, help="Call Jev and real models; also run live/ and each layer's scenarios/live/.")
+@click.option("--runs", default=1, show_default=True, help="Play each scenario this many times; p90 latency.")
+@click.option("--serve", type=int, help="Play one scenario, then serve its dashboard on this loopback port.")
+def sim(paths: tuple[Path, ...], live: bool, runs: int, serve: int | None) -> None:
+    """Replay scenario timelines and grade speed, cost and stalls."""
+    paths = paths or (Path(__file__).parents[1] / "scenarios",)
+    if serve is not None:
+        with tempfile.TemporaryDirectory() as home:
+            asyncio.run(shown(Scenario.load(paths[0]), Path(home), serve))
+    failed = False
+    if live and (why := unready()):
+        raise click.UsageError("ccu sim --live cannot grade:\n- " + "\n- ".join(why))
+    if live:
+        click.echo(f"voice prefix  {asyncio.run(prefix_tokens())} tokens")
+    lived = {Path(p): config.raw(p) or "" for p in config.listed("scenarios/live")} if live else {}
+    found = (([root] if root.is_file() else [*root.glob("*.toml"), *root.glob("live/*.toml")]) for root in paths)
+    if not (played := sorted({*(f for fs in found for f in fs if live or f.parent.name != "live"), *lived})):
+        raise click.UsageError(f"no scenarios under {', '.join(map(str, paths))}")
+    for path in played:
+        if path.parent.name == "live":
+            failures, notes = asyncio.run(run(lived.get(path) or path.read_text(), runs))
+        else:
+            scenario, traces = Scenario.load(path), []
+            for _ in range(runs):
+                with tempfile.TemporaryDirectory() as home:
+                    traces.append(asyncio.run(play(scenario, Path(home), {"judge": judge} if live else None)))
+            failures, notes = grade(scenario, *traces), latency(*traces)
+        click.echo(f"{'FAIL' if failures else 'pass'}  {path.stem}  {notes}  {', '.join(failures)}".rstrip())
+        failed |= bool(failures)
+    raise SystemExit(int(failed))
+
+
+async def shown(scenario: Scenario, home: Path, port: int) -> None:
+    await play(scenario, home)
+    running = Daemon(Log(home / "log.db"), {})
+    running.executors = {k: v for k, v in scripted(scenario, running).items() if k != "run.start"}
+    click.echo(f"dashboard: {' '.join(await web.Web(running).listen(port))}")
+    await asyncio.Event().wait()

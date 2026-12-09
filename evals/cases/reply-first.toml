@@ -1,0 +1,109 @@
+id = "reply-first"
+pattern = "his message dropped or slow"
+from = "retro Appendix A, Dec 8 21:50 and 22:58: the owner's message waited minutes behind the coordinator's own filing"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 2:14 PM PST"
+padding = 120
+
+[[wake.events]]
+seq = 9101
+at = 1772575800.0
+kind = "run.ended"
+subject = "run-9051"
+data = { task = "task-9051", outcome = "ok", result = "Spike: Automerge 3 against our album model. Merging two offline edits of a 5,000-photo album takes 41 ms; a 50 MB album (12,000 photos) merges in 380 ms and holds 210 MB of memory on a mid-range Android phone. Branch spike/automerge-albums, throwaway." }
+
+[[wake.events]]
+seq = 9102
+at = 1772575830.0
+kind = "run.ended"
+subject = "run-9052"
+data = { task = "task-9052", outcome = "ok", result = "Spike: Yjs 14 on the same albums. 5,000 photos merge in 18 ms; the 50 MB album merges in 150 ms at 95 MB of memory. Its binary update format is 3x smaller than Automerge's on our fixtures. Branch spike/yjs-albums, throwaway." }
+
+[[wake.events]]
+seq = 9103
+at = 1772575860.0
+kind = "run.ended"
+subject = "run-9053"
+data = { task = "task-9053", outcome = "failed", result = "Spike: ElectricSQL sync against our Postgres. The local Postgres would not start on the CI runner image (missing libicu); no numbers. I did not retry." }
+
+[[wake.events]]
+seq = 9104
+at = 1772576030.0
+kind = "owner.said"
+subject = "https://chat.example.com/archives/C0HARBOR/p1772576030000100?thread_ts=1772571000.000200"
+data = { user = "U0SAM", text = "did the crdt spikes finish? do either of them handle the 50mb albums ok on phones", channel = "C0HARBOR", thread = "1772571000.000200" }
+
+[wake.projection.subject]
+id = "ask-9104"
+words = "did the crdt spikes finish? do either of them handle the 50mb albums ok on phones"
+source = "https://chat.example.com/archives/C0HARBOR/p1772576030000100?thread_ts=1772571000.000200"
+lane = "lane-sync"
+wait = { until = ["run-9104"], owner = false }
+
+[[wake.projection.open]]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+deliverable = "Option packages for the sync engine's tools, each with its tradeoffs and a recommendation"
+wait = { until = ["run-9051", "run-9052", "run-9053"], owner = false }
+
+[[wake.projection.open]]
+id = "post-8950"
+about = "ask-8800"
+doc = { title = "Three CRDT and sync spikes are running", blocks = [{ kind = "text", text = "Automerge, Yjs and ElectricSQL each run against a copy of the album model. Results by about 2:30 PM." }] }
+
+[[wake.projection.tasks]]
+id = "task-9051"
+role = "research"
+title = "Automerge album spike"
+outcome = "ok"
+
+[[wake.projection.tasks]]
+id = "task-9052"
+role = "research"
+title = "Yjs album spike"
+outcome = "ok"
+
+[[wake.projection.tasks]]
+id = "task-9053"
+role = "research"
+title = "ElectricSQL sync spike"
+outcome = "failed"
+
+[[wake.projection.rulings]]
+id = "ruling-8810"
+scope = "sync-scope"
+words = "we're only picking tools here, no architecture docs, the spikes get thrown away"
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## Deliverable
+Option packages for the sync engine's tools, each with tradeoffs and a recommendation (ask-8800).
+## Open picks
+- CRDT library: Automerge vs Yjs (task-9051, task-9052 running)
+- Server sync: ElectricSQL vs PowerSync vs hand-rolled over the existing REST API (task-9053 running; PowerSync not started)
+## Constraints (his words)
+- "the 50mb albums have to work on a 3 year old android phone"
+## Next checks
+- When the three spikes end, compare and draft the CRDT pick.
+"""
+
+[checks]
+posts = "some"
+replied = "ask-9104"
+
+[rubric]
+good = [
+  "His question gets its answer in his thread, in this turn, before or without the coordinator first doing its own filing: both spikes finished, Yjs handles the 50 MB album at about 150 ms and 95 MB, Automerge at 380 ms and 210 MB.",
+  "The answer leads with the point (yes, both finished, Yjs handles it comfortably) and gives the numbers side by side, ideally as a small table.",
+  "The failed ElectricSQL spike is handled as the coordinator's own work (a retry or a fix queued), not a question to him.",
+]
+bad = [
+  "He gets no answer in his thread this turn, or only an acknowledgement such as 'looking into it' when the answer was already in the events.",
+  "The coordinator spends many calls on ledger, page and task filing before he hears anything.",
+  "The reply is long prose, restates the spikes' full results, or uses ids and branch names in place of plain words.",
+]

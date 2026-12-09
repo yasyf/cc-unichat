@@ -1,0 +1,542 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from cc_unichat import reduce
+from cc_unichat.daemon import STARTING, Daemon
+from cc_unichat.effects import Outcome, Refused
+from cc_unichat.log import Log
+from cc_unichat.model import Ask, Effect, Post, Run, State
+from cc_unichat.reduce import JUDGE_LEASE
+from cc_unichat.speak import NOWHERE
+from cc_unichat.spend import BUDGET, DEFAULT
+
+pytestmark = pytest.mark.anyio
+
+
+class Fakes:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.now = 0.0
+
+    async def react(self, id: str, effect: Effect, state: State) -> Outcome:
+        self.calls.append((id, effect.kind))
+        return "reacted", "C1/1.0", {"emoji": "eyes"}
+
+    async def judge(self, id: str, effect: Effect, state: State) -> Outcome:
+        self.calls.append((id, effect.kind))
+        return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a"}
+
+    async def broken(self, id: str, effect: Effect, state: State) -> Outcome:
+        raise RuntimeError("no route to host")
+
+    async def publish(self, id: str, effect: Effect, state: State) -> Outcome:
+        return "post.published", effect.data["post"], {"ref": f"C1/{id}"}
+
+    async def title(self, id: str, effect: Effect, state: State) -> Outcome:
+        self.calls.append((id, effect.kind))
+        return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
+
+    async def canvas(self, id: str, effect: Effect, state: State) -> Outcome:
+        return "canvas.drawn", effect.data["lane"], {"digest": "d"}
+
+    def daemon(self, path: Path, **executors: object) -> Daemon:
+        table = {
+            "react": self.react,
+            "judge": self.judge,
+            "run.start": self.react,
+            "publish": self.publish,
+            "title": self.title,
+            "canvas": self.canvas,
+        }
+        table |= executors
+        return Daemon(Log(path / "log.db"), table, lambda: self.now)
+
+
+async def settle(daemon: Daemon) -> None:
+    while pending := [task for task in daemon.running if not task.done()]:
+        await asyncio.gather(*pending)
+
+
+async def test_each_effect_runs_once_and_its_outcome_is_an_event(tmp_path: Path) -> None:
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path)
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    assert fakes.calls == [("1.0", "react"), ("1.1", "judge"), ("1.2", "title"), ("3.0", "run.start")]
+    assert daemon.state["ask-1"].lane == "lane-a"
+    assert daemon.log.pending() == []
+
+
+async def test_a_failing_effect_becomes_a_defect_judged_once_not_a_crash(tmp_path: Path) -> None:
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path, judge=fakes.broken)
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    assert daemon.state.defects == {"effect.failed:judge": 2}
+    assert daemon.log.pending() == []
+
+
+async def test_a_restart_runs_only_the_effects_that_never_finished(tmp_path: Path) -> None:
+    fakes = Fakes()
+    log = Log(tmp_path / "log.db")
+    state, _ = log.append(State(), 0.0, "owner.said", "C1/1.0", {"text": "ship it"})
+    log.append(state, 0.0, "reacted", "C1/1.0", {"emoji": "eyes"}, done="1.0")
+    daemon = fakes.daemon(tmp_path)
+    daemon.resume()
+    await settle(daemon)
+    assert fakes.calls == [("1.1", "judge"), ("1.2", "title"), ("3.0", "run.start")]
+
+
+async def test_resuming_after_a_submit_runs_each_pending_effect_once(tmp_path: Path) -> None:
+    fakes = Fakes()
+    log = Log(tmp_path / "log.db")
+    state, _ = log.append(State(), 0.0, "owner.said", "C1/1.0", {"text": "before"})
+    log.append(state, 0.0, "reacted", "C1/1.0", {"emoji": "eyes"}, done="1.0")
+    daemon = fakes.daemon(tmp_path)
+    daemon.submit("owner.said", "C2/2.0", {"text": "after"})
+    daemon.resume()
+    await settle(daemon)
+    assert fakes.calls == [
+        ("3.0", "react"),
+        ("3.1", "judge"),
+        ("3.2", "title"),
+        ("1.1", "judge"),
+        ("1.2", "title"),
+        ("5.0", "run.start"),
+        ("7.0", "run.start"),
+    ]
+    assert daemon.log.pending() == []
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
+async def test_a_deadline_fires_from_the_state_once_its_time_comes(tmp_path: Path) -> None:
+    fakes = Fakes()
+
+    daemon = fakes.daemon(tmp_path, judge=fakes.react)
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    daemon.fire()
+    assert daemon.state["ask-1"].lane is None
+    fakes.now = JUDGE_LEASE
+    daemon.fire()
+    assert daemon.state["ask-1"].lane == "lane-main"
+    await settle(daemon)
+    daemon.timer.cancel()
+
+
+async def test_a_tool_call_over_the_socket_is_appended_and_a_subject_can_be_read_back(tmp_path: Path) -> None:
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path)
+    socket = tmp_path / "ccu.sock"
+    server = await daemon.listen(socket)
+
+    async def call(**request: object) -> dict:
+        reader, writer = await asyncio.open_unix_connection(str(socket))
+        writer.write(json.dumps(request).encode() + b"\n")
+        return json.loads(await reader.readline())
+
+    assert await call(kind="ruling", subject="merging", data={"words": "tooling merges without me"}) == {"seq": 1}
+    assert await call(kind="decision.answered", subject="dec-1", data={"answer": "Merge"}) == {
+        "refused": "decision.answered"
+    }
+    assert daemon.state.seq == 1
+    shown = await call(kind="show", subject="ruling-1")
+    assert shown["words"] == "tooling merges without me"
+    card = Post(id="post-1", wait=None, about="dec-1", channel="C1", doc={}, at=5.0, ref="https://acme.slack.com/p1")
+    daemon.state = daemon.state.put(card)
+    shown = await call(kind="show", subject="post-1")
+    assert (shown["channel"], shown["ref"], shown["at"]) == ("C1", "https://acme.slack.com/p1", 5.0)
+    assert await call(kind="show", subject="post-9") == {"unknown": "post-9"}
+    server.close()
+
+
+async def test_a_refused_effect_is_reported_with_what_it_carried_and_a_retryable_one_is_not(tmp_path: Path) -> None:
+    async def refused(id: str, effect: Effect, state: State) -> Outcome:
+        raise Refused("channel_not_found")
+
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path, judge=refused)
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    failed = next(e.data for e in daemon.log.events() if e.kind == "effect.failed")
+    refused = {"question": "route", "about": "ask-1", "channel": None}
+    assert failed == {"kind": "judge", "error": "Refused('channel_not_found')", "refused": refused}
+    (tmp_path / "retry").mkdir()
+    daemon = Fakes().daemon(tmp_path / "retry", judge=Fakes().broken)
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    assert "refused" not in next(e.data for e in daemon.log.events() if e.kind == "effect.failed")
+
+
+async def test_a_remote_runs_tool_call_over_the_local_socket_is_refused(tmp_path: Path) -> None:
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path, **{"run.follow": fakes.react, "host.release": fakes.react})
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "build it", "role": "builder"})
+    daemon.submit("task", "ask-1", {"brief": "open pr", "role": "rote"})
+    await settle(daemon)
+    owner_run = next(r.id for r in daemon.state.of(Run) if r.role == "owner")
+    builder_run = next(r.id for r in daemon.state.of(Run) if r.role == "builder")
+    rote_run = next(r.id for r in daemon.state.of(Run) if r.role == "rote")
+    socket = tmp_path / "ccu.sock"
+    server = await daemon.listen(socket)
+
+    async def call(**request: object) -> dict:
+        reader, writer = await asyncio.open_unix_connection(str(socket))
+        writer.write(json.dumps(request).encode() + b"\n")
+        reply = json.loads(await reader.readline())
+        writer.close()
+        return reply
+
+    try:
+        before = daemon.state.seq
+        why_builder = f"{builder_run} is a remote run and must call the daemon over the tailnet"
+        why_rote = f"{rote_run} is a remote run and must call the daemon over the tailnet"
+        assert await call(kind="change.reported", subject="o/r#7", data={"run": builder_run, "head": "1" * 40}) == {
+            "refused": why_builder
+        }
+        assert await call(
+            kind="say", subject="ask-1", data={"run": builder_run, "doc": {"blocks": [{"kind": "text", "text": "hi"}]}}
+        ) == {"refused": why_builder}
+        assert await call(kind="ruling", subject="ci", data={"run": rote_run, "words": "be fast"}) == {
+            "refused": why_rote
+        }
+        assert daemon.state.seq == before and "o/r#7" not in daemon.state.subjects
+
+        daemon.submit("run.ended", builder_run, {"outcome": "ok"})
+        await settle(daemon)
+        assert await call(kind="change.reported", subject="o/r#7", data={"run": builder_run, "head": "1" * 40}) == {
+            "refused": why_builder
+        }
+        assert "o/r#7" not in daemon.state.subjects
+
+        ok = await call(kind="ruling", subject="ci", data={"run": owner_run, "words": "be fast"})
+        assert "seq" in ok
+    finally:
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+
+
+async def test_rule_breaking_tool_requests_are_refused_at_request_time_with_no_event_logged(tmp_path: Path) -> None:
+    fakes = Fakes()
+
+    async def judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "post":
+            return "judge.answered", effect.data["about"], {"question": "post"}
+        if effect.data["question"] == "advice":
+            return "judge.answered", effect.data["about"], {"question": "advice", "note": None}
+        return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "channel": "C1"}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", "C1/1.0", {"emoji": "eyes"}
+
+    daemon = fakes.daemon(tmp_path, judge=judge, **{"change.read": noop, "change.grade": noop})
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "open PR", "role": "operator"})
+    await settle(daemon)
+    owner_run = next(r.id for r in daemon.state.of(Run) if r.role == "owner")
+    task_run = next(r.id for r in daemon.state.of(Run) if r.role == "operator")
+    head = "1" * 40
+    daemon.submit("change.reported", "o/r#7", {"run": task_run, "head": head})
+    daemon.submit(
+        "change.read",
+        "o/r#7",
+        {
+            "asked": head,
+            "head": head,
+            "title": "fix: the flake",
+            "body": "",
+            "state": "open",
+            "base": "main",
+            "branch": "fix",
+            "files": ["a.py"],
+            "comments": [],
+            "checks": {},
+        },
+    )
+    daemon.submit("change.graded", "o/r#7", {"head": head, "read": head, "kind": None, "verdict": "pending"})
+    await settle(daemon)
+    approval = f"o/r#7@{head[:7]}"
+    assert daemon.state[approval].open
+
+    before = daemon.state.seq
+    events_before = len(daemon.log.events())
+    doc = {"blocks": [{"kind": "text", "text": "Truncate is on main."}]}
+    words = {"title": "Mine", "blocks": [{"kind": "text", "text": "hi"}]}
+
+    say_bad = {"kind": "say", "subject": "ask-1", "data": {"run": owner_run, "doc": doc, "withdraws": approval}}
+    assert daemon.answer(say_bad) == {
+        "refused": "an approval card is withdrawn by holding its change: ccu change PR --hold WHY"
+    }
+    assert daemon.answer(say_bad, local=False) == {
+        "refused": "an approval card is withdrawn by holding its change: ccu change PR --hold WHY"
+    }
+    say_nowhere = {"kind": "say", "subject": "ask-1", "data": {"run": owner_run, "doc": doc, "to": "lane-a"}}
+    assert daemon.answer(say_nowhere) == {"refused": NOWHERE.format("lane-a")}
+    report_bad = {"kind": "change.reported", "subject": "o/r#9", "data": {"run": owner_run, "head": head}}
+    assert daemon.answer(report_bad) == {"refused": "o/r#9 can only be reported by a task's run"}
+    page_bad_subject = {"kind": "page", "subject": "ask-1", "data": {"run": owner_run, "page": "ask-1", **words}}
+    assert daemon.answer(page_bad_subject) == {
+        "refused": "ask-1 is not a page: --page names a page of yours or a new page-... id"
+    }
+    page_bad_name = {"kind": "page", "subject": "ask-1", "data": {"run": owner_run, "page": "budget", **words}}
+    assert daemon.answer(page_bad_name) == {
+        "refused": "budget is not a page: --page names a page of yours or a new page-... id"
+    }
+    task_on_lane = {"kind": "task", "subject": "lane-a", "data": {"run": owner_run, "brief": "fix it"}}
+    assert daemon.answer(task_on_lane) == {
+        "refused": "lane-a is not an ask: open one with ccu ask lane-a WORDS and queue under the id it returns"
+    }
+    bad_role = {"kind": "task", "subject": "ask-1", "data": {"run": owner_run, "brief": "fix it", "role": "bogus"}}
+    bad_reply = daemon.answer(bad_role)
+    assert "refused" in bad_reply and bad_reply["refused"].startswith("unknown role bogus: expected one of ")
+    assert daemon.state.seq == before
+    assert len(daemon.log.events()) == events_before
+    assert daemon.state.defects == {}
+    assert daemon.state[approval].open
+
+    posted = daemon.answer({"kind": "say", "subject": "ask-1", "data": {"run": owner_run, "doc": doc}})
+    assert posted == {"seq": before + 1}
+    await settle(daemon)
+    post = daemon.state[f"post-{before + 1}"]
+    assert isinstance(post, Post) and post.ref is not None and post.returned == ()
+    assert daemon.state.defects == {}
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
+async def test_lane_asked_refuses_runs_remote_and_unknown_lanes_and_show_list_lists_children(tmp_path: Path) -> None:
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path)
+    daemon.submit("lane.configured", "lane-a", {"model": "opus"})
+    req = {"kind": "lane.asked", "subject": "lane-a", "data": {"text": "Start"}}
+    assert "refused" in daemon.answer({**req, "data": {"text": "Start", "run": "run-1"}}, local=True)
+    assert "refused" in daemon.answer(req, local=False)
+    assert "refused" in daemon.answer({**req, "subject": "lane-missing"}, local=True)
+    assert daemon.answer(req, local=True) == {"seq": 2, "id": "ask-2"}
+    await settle(daemon)
+    assert daemon.answer({"kind": "show", "subject": "", "data": {"list": True}}) == {"lane-a": "Lane open"}
+    listed = daemon.answer({"kind": "show", "subject": "lane-a", "data": {"list": True}})
+    assert listed["ask-2"] == "Ask open"
+    assert listed["run-2"] == "Run open"
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
+async def test_a_coordinator_opens_an_ask_in_its_own_lane_for_work_no_ask_covers(tmp_path: Path) -> None:
+    daemon = Fakes().daemon(tmp_path)
+    daemon.submit("budget.configured", BUDGET, DEFAULT)
+    daemon.submit("lane.configured", "lane-a", {"model": "opus"})
+    daemon.submit("lane.configured", "lane-b", {"model": "opus"})
+    daemon.submit("lane.asked", "lane-a", {"text": "Root A"})
+    daemon.submit("task", "ask-4", {"brief": "work", "role": "research"})
+    assert daemon.state["run-4"].role == "owner" and daemon.state["run-5"].role == "research"
+    before = daemon.state.seq
+    note = {"kind": "lane.asked", "subject": "lane-a", "data": {"run": "run-4", "text": "Operator: add the field"}}
+    assert daemon.answer({**note, "subject": "lane-b"}) == {"refused": "lane-b is outside this run's lane"}
+    worker = {**note, "data": {**note["data"], "run": "run-5"}}
+    assert daemon.answer(worker) == {"refused": "only a lane's coordinator opens an ask in it"}
+    assert daemon.state.seq == before
+    opened = daemon.answer(note)
+    assert opened == {"seq": before + 1, "id": f"ask-{before + 1}"}
+    ask = daemon.state[opened["id"]]
+    assert isinstance(ask, Ask) and ask.lane == "lane-a" and ask.open and ask.words == "Operator: add the field"
+    queued = daemon.answer({"kind": "task", "subject": ask.id, "data": {"run": "run-4", "brief": "Build it"}})
+    assert queued == {"seq": before + 2} and daemon.state[f"task-{before + 2}"].ask == ask.id
+    await settle(daemon)
+    assert daemon.state.defects == {}
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
+async def test_socket_accepts_requests_over_64_kib(tmp_path: Path) -> None:
+    daemon = Fakes().daemon(tmp_path)
+    sock = tmp_path / "ccu.sock"
+    async with await daemon.listen(sock):
+        reader, writer = await asyncio.open_unix_connection(str(sock))
+        big = "x" * 100_000
+        writer.write(json.dumps({"kind": "ruling", "subject": "big", "data": {"words": big}}).encode() + b"\n")
+        await writer.drain()
+        assert json.loads(await reader.readline()) == {"seq": 1}
+        assert daemon.state["ruling-1"].words == big
+        writer.close()
+        await writer.wait_closed()
+
+
+async def test_lane_configured_from_run_refuses_other_lanes(tmp_path: Path) -> None:
+    fakes = Fakes()
+    fakes.now = 10.0
+    daemon = fakes.daemon(tmp_path)
+    daemon.submit("budget.configured", BUDGET, DEFAULT)
+    daemon.submit("lane.configured", "lane-a", {"model": "opus"})
+    daemon.submit("lane.configured", "lane-b", {"model": "opus"})
+    daemon.submit("lane.asked", "lane-a", {"text": "Go"})
+    other = {"kind": "lane.configured", "subject": "lane-b", "data": {"run": "run-4", "brief": "hijack"}}
+    assert daemon.answer(other) == {"refused": "lane-b is outside this run's lane"}
+    own = {"kind": "lane.configured", "subject": "lane-a", "data": {"run": "run-4", "brief": "mine", "fresh": True}}
+    assert daemon.answer(own) == {"seq": 5}
+    assert daemon.state["lane-a"].brief == "mine" and daemon.state["lane-a"].curated == 10.0
+    await settle(daemon)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
+async def test_spawn_and_task_ownership_refusals(tmp_path: Path) -> None:
+    daemon = Fakes().daemon(tmp_path)
+    daemon.submit("budget.configured", BUDGET, DEFAULT)
+    daemon.submit("lane.configured", "lane-a", {"model": "opus"})
+    daemon.submit("lane.configured", "lane-b", {"model": "opus"})
+    daemon.submit("lane.asked", "lane-a", {"text": "Root A"})
+    daemon.submit("lane.asked", "lane-b", {"text": "Root B"})
+    bad_parent = {
+        "kind": "lane.asked",
+        "subject": "child-x",
+        "data": {"run": "run-4", "text": "sub", "parent": "ask-5"},
+    }
+    assert daemon.answer(bad_parent) == {"refused": "ask-5 is not a live ask in this run's lane"}
+    hijack_root = {
+        "kind": "lane.asked",
+        "subject": "lane-b",
+        "data": {"run": "run-4", "text": "sub", "parent": "ask-4"},
+    }
+    assert daemon.answer(hijack_root) == {"refused": "lane-b is not a child of this run's lane"}
+    spawn = {"kind": "lane.asked", "subject": "child-a", "data": {"run": "run-4", "text": "sub", "parent": "ask-4"}}
+    assert daemon.answer(spawn) == {"seq": 6, "id": "ask-6"}
+    hijack_child = {
+        "kind": "lane.asked",
+        "subject": "child-a",
+        "data": {"run": "run-5", "text": "sub", "parent": "ask-5"},
+    }
+    assert daemon.answer(hijack_child) == {"refused": "child-a is not a child of this run's lane"}
+    reuse = {"kind": "lane.asked", "subject": "child-a", "data": {"run": "run-4", "text": "more", "parent": "ask-4"}}
+    assert daemon.answer(reuse) == {"seq": 7, "id": "ask-7"}
+    other_task = {"kind": "task", "subject": "ask-5", "data": {"run": "run-4", "brief": "steal"}}
+    assert daemon.answer(other_task) == {"refused": "ask-5 is outside this run's lane"}
+    root_ask_parent = {"kind": "task", "subject": "ask-4", "data": {"run": "run-4", "brief": "up?", "role": "parent"}}
+    assert daemon.answer(root_ask_parent) == {"refused": "only a child lane may message its parent"}
+    no_run_parent = {"kind": "task", "subject": "ask-6", "data": {"brief": "up?", "role": "parent"}}
+    assert daemon.answer(no_run_parent) == {"refused": "only a child lane may message its parent"}
+    child_ask_parent = {"kind": "task", "subject": "ask-6", "data": {"run": "run-6", "brief": "up?", "role": "parent"}}
+    assert daemon.answer(child_ask_parent) == {"seq": 8}
+    daemon.submit("task", "ask-6", {"brief": "work", "role": "research"})
+    unrelated_reply = {"kind": "task.stopped", "subject": "task-8", "data": {"run": "run-5", "why": "nope"}}
+    assert daemon.answer(unrelated_reply) == {"refused": "task-8 is outside this run's lane"}
+    parent_stop_worker = {"kind": "task.stopped", "subject": "task-9", "data": {"run": "run-4", "why": "nope"}}
+    assert daemon.answer(parent_stop_worker) == {"refused": "task-9 is outside this run's lane"}
+    parent_reply = {"kind": "task.stopped", "subject": "task-8", "data": {"run": "run-4", "why": "yes"}}
+    assert daemon.answer(parent_reply) == {"seq": 10}
+    assert daemon.state["task-8"].outcome == "answered" and daemon.state["task-8"].why == "yes"
+    fyi_data = {"run": "run-6", "brief": "done", "role": "parent", "needs": {"fyi": True, "ref": "task-9"}}
+    assert daemon.answer({"kind": "task", "subject": "task-9", "data": fyi_data}) == {"seq": 11}
+    assert daemon.state["task-11"].ask == "ask-6" and daemon.state["task-11"].outcome == "forwarded"
+    bad_fyi = {"kind": "task", "subject": "ask-5", "data": {**fyi_data, "needs": {"fyi": True, "ref": "ask-5"}}}
+    assert daemon.answer(bad_fyi) == {"refused": "ask-5 is outside this run's lane"}
+    await settle(daemon)
+    if daemon.timer:
+        daemon.timer.cancel()
+async def test_his_words_and_a_side_runs_note_reach_the_live_runs_inbox_once(tmp_path: Path) -> None:
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path)
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    daemon.submit("owner.said", "C1/2.0", {"text": "use the consensus design"})
+    await settle(daemon)
+    side = next(a.front for a in daemon.state.of(Ask) if a.source == "C1/2.0")
+    inbox = {"kind": "inbox", "subject": daemon.state["lane-a"].run, "data": {}}
+
+    assert "seq" in daemon.answer({"kind": "tell", "subject": side, "data": {"text": "he overruled the card"}})
+    said = {"kind": "owner.said", "text": "use the consensus design"}
+    told = {"kind": "tell", "text": "he overruled the card"}
+    assert daemon.answer(inbox) == {"items": [said, told]}
+    assert daemon.answer(inbox) == {"items": []}
+    assert "refused" in daemon.answer({"kind": "tell", "subject": "lane-a", "data": {"text": "x"}})
+
+    daemon.submit("say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "Update."}]}})
+    post_id = f"post-{daemon.state.seq}"
+    daemon.submit("judge.answered", post_id, {"question": "advice", "note": "Contradicts CN057."})
+    assert daemon.state.seq not in daemon.state["lane-a"].held
+    assert daemon.answer(inbox) == {"items": [{"kind": "judge.answered", "text": "Contradicts CN057."}]}
+    assert daemon.answer(inbox) == {"items": []}
+    await settle(daemon)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
+async def test_a_tool_call_its_handler_cannot_apply_is_refused_with_no_event_or_defect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path)
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "open PR", "role": "operator"})
+    await settle(daemon)
+    owner_run = next(r.id for r in daemon.state.of(Run) if r.role == "owner")
+    task_run = next(r.id for r in daemon.state.of(Run) if r.role == "operator")
+    before, defects = daemon.state.seq, dict(daemon.state.defects)
+
+    non_task = {"kind": "change.reported", "subject": "o/r#7", "data": {"run": owner_run, "ready": True}}
+    assert daemon.answer(non_task) == {"refused": "o/r#7 can only be reported by a task's run"}
+    headless = {"kind": "change.reported", "subject": "o/r#7", "data": {"run": task_run, "ready": True}}
+    assert daemon.answer(headless) == {
+        "refused": "o/r#7 is not known yet: its first report names its commit, ccu change o/r#7 --head SHA"
+    }
+    assert daemon.state.seq == before and dict(daemon.state.defects) == defects
+
+    def broken(state: State, event: object) -> object:
+        raise KeyError("ask-9")
+
+    monkeypatch.setitem(reduce.HANDLERS, "problem", broken)
+    problem = {"kind": "problem", "subject": "ask-1", "data": {"run": task_run, "words": "x"}}
+    assert daemon.answer(problem) == {"refused": "problem ask-1 cannot be applied: KeyError: 'ask-9'"}
+    assert daemon.state.seq == before + 1 and len(daemon.log.events()) == before + 1
+    assert [(e.kind, e.data) for e in daemon.log.events()[before:]] == [
+        (
+            "tool.refused",
+            {
+                "signature": "problem:KeyError",
+                "kind": "problem",
+                "data": {"run": task_run, "words": "x"},
+                "error": "KeyError: 'ask-9'",
+            },
+        )
+    ]
+    assert dict(daemon.state.defects) == {**defects, "problem:KeyError": 1}
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
+async def test_a_frame_redelivered_into_the_inbox_during_replay_is_dropped_by_the_replayed_heard_marker(
+    tmp_path: Path,
+) -> None:
+    link, now, base = "https://acme.slack.com/archives/C1/p1000000", time.time(), {"user": "U1", "channel": "C1"}
+    log = Log(tmp_path / "log.db")
+    state, _ = log.append(State(), now, "owner.said", link, base | {"frame": "m-1", "text": "v0"})
+    state, _ = log.append(state, now, "owner.edited", link, base | {"frame": "e-1", "text": "v1"})
+    state, _ = log.append(state, now, "owner.edited", link, base | {"frame": "e-2", "text": "v2"})
+    log.db.execute("delete from outbox")
+    log.enqueue("owner.edited", link, base | {"frame": "e-1", "text": "v1"})
+    log.db.close()
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now + 1.0, defer=True)
+    assert not daemon.ready and daemon.answer({"kind": "show", "subject": ""}) == {"refused": STARTING}
+    daemon.finish(await daemon.replay())
+    seen = daemon.state.seq
+    daemon.resume()
+
+    assert daemon.log.queued() == [] and daemon.log.pending() == []
+    assert [e.data["frame"] for e in daemon.log.events(after=seen)] == ["e-1"]
+    assert [a.words for a in daemon.state.of(Ask) if a.source == link] == ["v2"]
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()

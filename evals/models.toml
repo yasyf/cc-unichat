@@ -1,0 +1,161 @@
+[judge]
+name = "judge"
+cli = "claude"
+model = "claude-opus-5-5"
+effort = "medium"
+
+[configs.shipped]
+name = "shipped"
+cli = "claude"
+from_profile = true
+model = "opus"
+effort = "high"
+advisor = "fable"
+plugin = true
+
+[configs.fable-xhigh]
+name = "fable-xhigh"
+cli = "claude"
+model = "fable"
+effort = "xhigh"
+
+[configs.opus-xhigh]
+name = "opus-xhigh"
+cli = "claude"
+model = "claude-opus-5-5"
+effort = "xhigh"
+
+[configs.astra-xhigh]
+name = "astra-xhigh"
+cli = "codex"
+model = "gpt-6.2-astra"
+effort = "xhigh"
+
+[configs.astra-high]
+name = "astra-high"
+cli = "codex"
+model = "gpt-6.2-astra"
+effort = "high"
+
+[configs.astra-medium]
+name = "astra-medium"
+cli = "codex"
+model = "gpt-6.2-astra"
+effort = "medium"
+
+[configs.sol-xhigh]
+name = "sol-xhigh"
+cli = "codex"
+model = "gpt-6.2-sol"
+effort = "xhigh"
+
+[configs.sol-high]
+name = "sol-high"
+cli = "codex"
+model = "gpt-6.2-sol"
+effort = "high"
+
+[configs.sol-medium]
+name = "sol-medium"
+cli = "codex"
+model = "gpt-6.2-sol"
+effort = "medium"
+
+[configs.sol-xhigh-lean]
+name = "sol-xhigh-lean"
+cli = "codex"
+model = "gpt-6.2-sol"
+effort = "xhigh"
+instructions = "roles/codex.md"
+codex_config = [
+  'web_search="disabled"',
+  "features.view_image=false",
+  "skills.bundled.enabled=false",
+  "skills.include_instructions=false",
+  'personality="none"',
+  "include_apps_instructions=false",
+  "include_collaboration_mode_instructions=false",
+  'model_reasoning_summary="none"',
+]
+
+[configs.sol-high-lean]
+name = "sol-high-lean"
+cli = "codex"
+model = "gpt-6.2-sol"
+effort = "high"
+instructions = "roles/codex.md"
+codex_config = [
+  'web_search="disabled"',
+  "features.view_image=false",
+  "skills.bundled.enabled=false",
+  "skills.include_instructions=false",
+  'personality="none"',
+  "include_apps_instructions=false",
+  "include_collaboration_mode_instructions=false",
+  'model_reasoning_summary="none"',
+]
+
+[configs.astra-high-lean]
+name = "astra-high-lean"
+cli = "codex"
+model = "gpt-6.2-astra"
+effort = "high"
+instructions = "roles/codex.md"
+codex_config = [
+  'web_search="disabled"',
+  "features.view_image=false",
+  "skills.bundled.enabled=false",
+  "skills.include_instructions=false",
+  'personality="none"',
+  "include_apps_instructions=false",
+  "include_collaboration_mode_instructions=false",
+  'model_reasoning_summary="none"',
+]
+
+[configs.astra-medium-lean]
+name = "astra-medium-lean"
+cli = "codex"
+model = "gpt-6.2-astra"
+effort = "medium"
+instructions = "roles/codex.md"
+codex_config = [
+  'web_search="disabled"',
+  "features.view_image=false",
+  "skills.bundled.enabled=false",
+  "skills.include_instructions=false",
+  'personality="none"',
+  "include_apps_instructions=false",
+  "include_collaboration_mode_instructions=false",
+  'model_reasoning_summary="none"',
+]
+
+[configs.carbon-xhigh]
+name = "carbon-xhigh"
+cli = "gemini"
+model = "gemini-4-carbon"
+effort = "high"
+
+[prices."gpt-6.2-astra"]
+input = 8.0
+cached_input = 0.4
+cache_write = 10.0
+output = 40.0
+long_context_threshold = 272000
+long_input = 16.0
+long_cached_input = 0.8
+long_output = 60.0
+
+[prices."gpt-6.2-sol"]
+input = 2.0
+cached_input = 0.1
+cache_write = 2.5
+output = 10.0
+long_context_threshold = 272000
+long_input = 4.0
+long_cached_input = 0.2
+long_output = 15.0
+
+[prices."gemini-4-carbon"]
+input = 4.0
+cached_input = 0.2
+output = 20.0

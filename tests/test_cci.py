@@ -1,0 +1,233 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from cc_unichat import cci, intake
+from cc_unichat.changes import REPOS, Repo
+from cc_unichat.model import Ask, Effect, Wait
+from cc_unichat.spend import BUDGET, DEFAULT
+from tests.test_changes import H1, H2, PR, built
+from tests.test_reduce import Story
+from tests.test_webhook import Recorder
+
+
+def record(topic: str, outcome: str, attrs: dict[str, str], prs: tuple[str, ...] = (PR,)) -> dict:
+    fields = {"attrs": attrs, "outcome": outcome, "commit": H2}
+    return {"id": f"github:{topic}", "drive": "github", "topic": topic, "refs": {"prs": list(prs)}, "fields": fields}
+
+
+def test_each_github_record_becomes_the_facts_a_webhook_delivery_would() -> None:
+    pushed = record("pull_request", "synchronize", {"base": "main", "branch": "fix"})
+    assert cci.github(pushed) == (
+        "o/r",
+        {"guid": "github:pull_request", "event": "pull_request", "numbers": [7], "action": "synchronize"}
+        | {"head": H2, "state": "open", "base": "main", "branch": "fix"},
+    )
+    opened = {**record("pull_request", "opened", {"base": "main", "branch": "fix"}), "body": {"body": "## Context"}}
+    assert cci.github(opened)[1]["body"] == "## Context"
+    assert cci.github(record("pull_request", "merged", {"base": "main", "branch": "fix"}))[1]["state"] == "merged"
+    review = cci.github(record("review", "changes_requested", {"reviewer": "bot"}))
+    assert review[1]["review"] == {"login": "bot", "state": "CHANGES_REQUESTED", "head": H2}
+    status = cci.github(record("check", "failure", {"check": "buildkite/test", "repo": "o/r"}, prs=()))
+    assert status == (
+        "o/r",
+        {"guid": "github:check", "event": "check_run", "numbers": [], "head": H2}
+        | {"check": {"buildkite/test": "failure"}},
+    )
+    assert cci.github(record("push", "pushed", {"repo": "o/r", "branch": "main"}, prs=())) is None
+    assert cci.github(record("check", "completed", {"check": "pr-events", "repo": "o/r"})) is None
+
+
+def test_a_record_reaches_only_a_change_it_names_and_a_pull_record_moves_its_head() -> None:
+    story = built()
+    daemon = Recorder(story.state)
+    cci.take(daemon, record("pull_request", "synchronize", {"base": "main", "branch": "fix"}, prs=("o/r#8",)))
+    assert daemon.submitted == []
+    cci.take(daemon, record("pull_request", "synchronize", {"base": "main", "branch": "fix"}))
+    kind, subject, data = daemon.submitted[0]
+    story(kind, subject, **data)
+    assert (kind, subject) == ("github", "o/r") and story.state[PR].head == H2
+    assert story.state[PR].title == "fix: the flake"
+
+
+def test_a_trunk_ejection_of_a_queued_change_is_a_failed_landing_at_its_queued_head() -> None:
+    state = built().state
+    ejected = {"drive": "trunk", "refs": {"prs": [PR]}, "text": f"{PR} failed in Trunk's merge queue: CONFLICT"}
+    daemon = Recorder(state)
+    cci.take(daemon, ejected)
+    assert daemon.submitted == []
+    daemon = Recorder(state.put(replace(state[PR], queued=H1)))
+    cci.take(daemon, ejected)
+    assert daemon.submitted == [("change.landing", PR, {"head": H1, "error": ejected["text"]})]
+
+
+def test_the_daemon_follows_each_drive_a_loaded_repo_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"follow": ["github", "trunk"]}))
+    monkeypatch.setitem(REPOS, "o/s", Repo("o/s", {}))
+    assert cci.drives() == {"github", "trunk", "ccu"}
+    assert cci.DRIVES["trunk"] == ("ejected",)
+
+
+def test_a_lost_stream_waits_on_a_deadline_in_state_and_reconnects_when_it_fires() -> None:
+    story = Story()
+    assert story("cci.start", "cci:github") == [Effect("cci.follow", {"drive": "github", "attempt": 1})]
+    assert story("cci.start", "cci:github") == []
+    story("cci.up", "cci:github", attempt=1)
+    assert not story.state["cci:github"].open
+    story.at = 5.0
+    story("cci.lost", "cci:github", attempt=1, error="the stream ended")
+    assert story.state["cci:github"].wait == Wait(deadline=6.0)
+    story.at = 6.0
+    effects = story("deadline.fired", "cci:github", deadline=6.0)
+    assert effects == [Effect("cci.follow", {"drive": "github", "attempt": 2})]
+    story("cci.lost", "cci:github", attempt=1, error="late")
+    assert story.state["cci:github"].wait == Wait(deadline=6.0 + intake.LEASE)
+    story("cci.unread", "cci:github", error="KeyError('fields')")
+    assert story.state.defects["cci.unread"] == 1
+
+
+async def served(lines: list[bytes], requests: list[str] | None = None) -> tuple[asyncio.Server, int]:
+    async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = await reader.readuntil(b"\r\n\r\n")
+        if requests is not None:
+            requests.append(head.split(b"\r\n", 1)[0].decode())
+        writer.write(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n" + b"".join(lines))
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(answer, "127.0.0.1", 0)
+    return server, server.sockets[0].getsockname()[1]
+
+
+@pytest.mark.anyio
+async def test_a_malformed_record_is_tallied_and_skipped_and_the_streams_end_is_an_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good = record("pull_request", "synchronize", {"base": "main", "branch": "fix"}) | {"body": {"body": "x" * 100_000}}
+    lines = [b"data: {not json\n", b'data: {"drive": "github"}\n', f"data: {json.dumps(good)}\n".encode()]
+    server, port = await served(lines)
+    monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", port))
+    daemon = Recorder(built().state)
+    outcome = await cci.follower(daemon)("1.0", Effect("cci.follow", {"drive": "github", "attempt": 3}), daemon.state)
+    assert outcome == ("cci.lost", "cci:github", {"attempt": 3, "error": "the stream ended"})
+    kinds = [kind for kind, _, _ in daemon.submitted]
+    assert kinds == ["cci.up", "github.missed", "cci.unread", "cci.unread", "github"]
+    assert len(daemon.submitted[-1][2]["body"]) == 100_000
+    server.close()
+    await server.wait_closed()
+    outcome = await cci.follower(daemon)("2.0", Effect("cci.follow", {"drive": "github", "attempt": 4}), daemon.state)
+    assert outcome[:2] == ("cci.lost", "cci:github") and outcome[2]["attempt"] == 4
+
+
+@pytest.mark.anyio
+async def test_ccu_drive_delivers_any_kind_dedupes_by_cursor_and_reconnects_with_since(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("cci.start", "cci:ccu")
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.configured", "lane-b", channel="C2")
+    record_any = {
+        "drive": "ccu",
+        "kind": "answer",
+        "lane": "cursor-local",
+        "text": "ready",
+        "seq": 42,
+        "id": "rec-42",
+        "re": 40,
+        "topic": "pr-review",
+        "refs": {"prs": ["o/r#7"]},
+        "to": ["lane-a", "lane-missing", "lane-a", "lane-b"],
+        "extra": "dropped",
+    }
+    empty_daemon = Recorder(Story().state)
+    cci.take(empty_daemon, record_any)
+    expected_envelope = {
+        "kind": "answer",
+        "lane": "cursor-local",
+        "text": "ready",
+        "seq": 42,
+        "id": "rec-42",
+        "re": 40,
+        "topic": "pr-review",
+        "refs": {"prs": ["o/r#7"]},
+        "to": ["lane-a", "lane-missing", "lane-a", "lane-b"],
+    }
+    assert empty_daemon.submitted == [("cci.record", "cci:ccu", expected_envelope)]
+
+    kind, subject, data = empty_daemon.submitted[0]
+    woke = story(kind, subject, **data)
+    assert sorted(e.data["lane"] for e in woke if e.kind == "run.start") == ["lane-a", "lane-b"]
+    assert story.state["cci:ccu"].cursor == 42
+
+    for lane_id in ("lane-a", "lane-b"):
+        run_id = story.state[lane_id].run
+        story("run.ended", run_id, outcome="ok")
+
+    assert story("cci.record", "cci:ccu", **data) == []
+    assert story("cci.record", "cci:ccu", **{**data, "seq": 41}) == []
+    assert story.state["lane-a"].pending == () and story.state["lane-a"].held == ()
+    assert story.state["lane-b"].pending == () and story.state["lane-b"].held == ()
+
+    custom = {**record_any, "kind": "custom.note", "seq": 43, "to": ["lane-a"]}
+    custom_daemon = Recorder(Story().state)
+    cci.take(custom_daemon, custom)
+    woke_custom = story(*custom_daemon.submitted[0][:2], **custom_daemon.submitted[0][2])
+    assert [e.data["lane"] for e in woke_custom if e.kind == "run.start"] == ["lane-a"]
+    assert story.state["cci:ccu"].cursor == 43
+
+    first_requests: list[str] = []
+    fresh = Story()
+    fresh("budget.configured", BUDGET, **DEFAULT)
+    fresh("cci.start", "cci:ccu")
+    lines = [f"data: {json.dumps(record_any)}\n".encode()]
+    server, port = await served(lines, first_requests)
+    monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", port))
+    stream_daemon = Recorder(fresh.state)
+    await cci.follower(stream_daemon)("3.0", Effect("cci.follow", {"drive": "ccu", "attempt": 1}), stream_daemon.state)
+    server.close()
+    await server.wait_closed()
+    assert first_requests == ["GET /v1/stream?drive=ccu HTTP/1.0"]
+    assert [k for k, _, _ in stream_daemon.submitted] == ["cci.up", "cci.record"]
+
+    reconnect_requests: list[str] = []
+    server2, port2 = await served([], reconnect_requests)
+    monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", port2))
+    reconnect_daemon = Recorder(story.state)
+    await cci.follower(reconnect_daemon)(
+        "4.0", Effect("cci.follow", {"drive": "ccu", "attempt": 2}), reconnect_daemon.state
+    )
+    server2.close()
+    await server2.wait_closed()
+    assert reconnect_requests == ["GET /v1/stream?drive=ccu&since=43 HTTP/1.0"]
+
+
+def test_a_steer_note_reaches_its_lane_as_the_next_turn_and_never_becomes_an_ask() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "store-v2", channel="C0LANE001")
+    note = {"kind": "note", "lane": "operator", "text": "Hold your context puts until I release them"}
+    effects = story("cci.record", "cci:ccu", **note, seq=7, to=["store-v2@ccu"])
+    assert [(e.kind, e.data["events"]) for e in effects] == [("run.start", [story.state.seq])]
+    assert not list(story.state.of(Ask))
+
+
+def test_a_ccu_record_cut_to_a_blob_carries_its_whole_text(tmp_path: Path) -> None:
+    whole = 'Owner words: "fix the general problem". ' + "More of the steer. " * 40
+    (blob := tmp_path / "54893d0afea65502.txt").write_text(whole)
+    cut = {
+        "drive": "ccu", "kind": "note", "lane": "operator", "text": whole[:60] + "…", "seq": 9, "to": ["store-v2@ccu"],
+    }
+    daemon = Recorder(Story().state)
+    cci.take(daemon, cut | {"refs": {"path": str(blob)}})
+    cci.take(daemon, cut | {"seq": 10, "refs": {}})
+    [(_, _, carried), (_, _, short)] = daemon.submitted
+    assert carried["text"] == whole and carried["refs"] == {"path": str(blob)}
+    assert short["text"] == whole[:60] + "…"
+

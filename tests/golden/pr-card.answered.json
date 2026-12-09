@@ -1,0 +1,36 @@
+{
+  "text": "claim every host in one call",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "claim every host in one call",
+        "emoji": true
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "<https://github.com/acme/queue/pull/412|claim every host in one call> · Approved",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Undo",
+            "emoji": true
+          },
+          "action_id": "ccu:dec-7:undo",
+          "value": "Undo"
+        }
+      ]
+    }
+  ]
+}

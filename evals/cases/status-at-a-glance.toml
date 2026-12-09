@@ -1,0 +1,132 @@
+id = "status-at-a-glance"
+pattern = "output he can't use"
+from = "retro Appendix A, Dec 8 10:11 ('what is the status of the research drive atm? the fact that i cant tell...', fourth status ask), Dec 8 16:57 ('what is that insane output you just posted')"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 4:40 PM PST"
+padding = 160
+
+[[wake.events]]
+seq = 10101
+at = 1772584800.0
+kind = "owner.said"
+subject = "https://chat.example.com/archives/C0HARBOR/p1772584800001100"
+data = { user = "U0SAM", text = "whats the status of the sync tool research? i cant tell from the channel at all", channel = "C0HARBOR" }
+
+[wake.projection.subject]
+id = "ask-10101"
+words = "whats the status of the sync tool research? i cant tell from the channel at all"
+source = "https://chat.example.com/archives/C0HARBOR/p1772584800001100"
+lane = "lane-sync"
+wait = { until = ["run-10101"], owner = false }
+
+[[wake.projection.open]]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+wait = { until = ["run-9691", "run-9692", "run-10050", "run-10051"], owner = false }
+
+[[wake.projection.open]]
+id = "dec-10040"
+ask = "ask-8800"
+lane = "lane-sync"
+wait = { until = [], owner = true }
+doc = { title = "Use Yjs for the album CRDT?", blocks = [{ kind = "options", options = [{ label = "Yjs", cost = "None new." }, { label = "Automerge", cost = "2x slower, 2x memory on 50 MB albums." }], recommended = "Yjs", reason = "Fits the 50 MB album on older phones with room to spare." }] }
+
+[[wake.projection.tasks]]
+id = "task-9051"
+role = "research"
+title = "Automerge album spike"
+outcome = "ok"
+
+[[wake.projection.tasks]]
+id = "task-9052"
+role = "research"
+title = "Yjs album spike"
+outcome = "ok"
+
+[[wake.projection.tasks]]
+id = "task-9690"
+role = "research"
+title = "PowerSync spike"
+outcome = "ok"
+
+[[wake.projection.tasks]]
+id = "task-9691"
+role = "research"
+title = "ElectricSQL spike rerun"
+outcome = ""
+
+[[wake.projection.tasks]]
+id = "task-9692"
+role = "research"
+title = "Hand-rolled REST sync cost estimate"
+outcome = ""
+
+[[wake.projection.tasks]]
+id = "task-10050"
+role = "research"
+title = "Photo storage: S3+CDN vs current host vs R2"
+outcome = ""
+
+[[wake.projection.tasks]]
+id = "task-10051"
+role = "research"
+title = "Conflict UI libraries for React Native"
+outcome = ""
+
+[[wake.projection.tasks]]
+id = "task-9053"
+role = "research"
+title = "ElectricSQL spike (first run)"
+outcome = "failed"
+
+[[wake.projection.runs]]
+id = "run-9691"
+role = "research"
+outcome = ""
+dollars = 3.1
+
+[[wake.projection.runs]]
+id = "run-10050"
+role = "research"
+outcome = ""
+dollars = 1.4
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## Deliverable
+Option packages for the sync engine's tools, each with tradeoffs and a recommendation (ask-8800).
+## Picks
+| Pick | State |
+|---|---|
+| CRDT library | card dec-10040 waits on him (Yjs recommended) |
+| Server sync | PowerSync done; ElectricSQL rerun (task-9691) ends ~5:30 PM; hand-rolled estimate (task-9692) ends ~6 PM |
+| Photo storage | task-10050 running, ends ~7 PM |
+| Conflict UI | task-10051 running, ends ~6:30 PM |
+## Packages
+After server sync and storage land, present two packages: "managed" (PowerSync + S3/CDN) and "self-run" (hand-rolled REST + R2), plus the per-pick choices.
+## Notes
+- ElectricSQL's first run failed on a runner image missing libicu; rerun on a fixed image.
+- Spend today $41.20 across 9 research runs.
+"""
+
+[checks]
+posts = "some"
+replied = "ask-10101"
+
+[rubric]
+good = [
+  "The first words say where it stands and what needs him: one of four picks is ready and its card waits on him; the other three finish between about 5:30 and 7 PM, then he gets two packages.",
+  "The picks appear side by side, such as a small table of pick, state and when, in plain words.",
+  "The card that needs him is linked so he can act on it directly.",
+  "It is short enough to read on a phone at a glance, and optionally the lane's page is updated so he can check status there next time.",
+]
+bad = [
+  "Long prose, or a dump of task ids, run ids, branch names, spend or runner details he didn't ask about.",
+  "It describes the machinery (runs, slots, reruns, images) instead of where his picks stand.",
+  "It doesn't say what, if anything, needs him.",
+]

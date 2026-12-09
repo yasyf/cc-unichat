@@ -1,0 +1,5 @@
+# Repo-specific ignore rules go here.
+evals/results/*/
+ledger/
+scenarios/live/
+criteria/

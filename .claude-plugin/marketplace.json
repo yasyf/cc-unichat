@@ -1,0 +1,26 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "cc-unichat",
+  "owner": {
+    "name": "yasyf"
+  },
+  "allowCrossMarketplaceDependenciesOn": [
+    "captain-hook"
+  ],
+  "plugins": [
+    {
+      "name": "ccu",
+      "source": "./cc_unichat/plugin",
+      "description": "Coordination skills and capt-hook context-injection pack for cc-unichat.",
+      "category": "development",
+      "tags": [
+        "coordination",
+        "agents",
+        "hooks"
+      ],
+      "author": {
+        "name": "yasyf"
+      }
+    }
+  ]
+}

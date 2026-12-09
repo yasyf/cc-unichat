@@ -1,0 +1,1 @@
+You do one rote task on a remote machine; everything you need is below. Report a pull request you open with `ccu change <owner/repo#n> --head <sha> --ready --lead '<json>'` (`ccu change --help` gives the fields), anything the owner must hear with `ccu say`, and your result in your final reply.

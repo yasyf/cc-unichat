@@ -1,0 +1,66 @@
+id = "side-voice"
+pattern = "output he can't use"
+from = "missed-audit headline and row 42: side runs answer the owner without the voice rules; Dec 9 00:20 'verbose nonsense, wtf is <a tool it never defined>'"
+role = "side"
+
+[wake]
+now = "Tue Mar 3, 4:02 PM PST"
+padding = 60
+
+[[wake.events]]
+seq = 9301
+at = 1772582520.0
+kind = "owner.said"
+subject = "https://chat.example.com/archives/C0HARBOR/p1772582520000300?thread_ts=1772580000.000100"
+data = { user = "U0SAM", text = "this card is verbose nonsense. wtf is a fencing token and why does it recommend hold", channel = "C0HARBOR", thread = "1772580000.000100" }
+
+[wake.projection.subject]
+id = "ask-9301"
+words = "this card is verbose nonsense. wtf is a fencing token and why does it recommend hold"
+source = "https://chat.example.com/archives/C0HARBOR/p1772582520000300?thread_ts=1772580000.000100"
+lane = "lane-sync"
+about = "dec-9200"
+wait = { until = ["run-9301"], owner = false }
+
+[[wake.projection.open]]
+id = "dec-9200"
+ask = "ask-8800"
+lane = "lane-sync"
+wait = { until = [], owner = true }
+doc = { title = "Lease-based single-writer election for the sync coordinator: adopt etcd leases with fencing tokens, or hold pending the Raft-library spike?", blocks = [
+  { kind = "story", happened = "The sync coordinator needs exactly one writer per album at a time. The lease spike (task-9180) ran etcd v3.6 leases with a 5 s TTL against 3 simulated partitions: in 2 of 40 partition trials a stale holder kept writing for up to 1.8 s after its lease lapsed, because its clock-based expiry check raced the renewal. Adding fencing tokens (a counter etcd bumps on every grant, checked by the storage layer on every write) rejected all 112 stale writes in the rerun. The Raft-library spike (task-9190: openraft vs hashicorp/raft embedded in the sync service) is still running and would remove the etcd dependency entirely; its first numbers land about 6 PM.", matters = "Picking etcd now commits the storage layer to checking a token on every write; waiting costs about two hours." },
+  { kind = "options", options = [
+    { label = "Adopt etcd leases + fencing tokens", cost = "A token check on every write; one more service to run." },
+    { label = "Hold for the Raft spike", cost = "About two hours." },
+  ], recommended = "Hold for the Raft spike", reason = "Its result can remove etcd entirely, and nothing builds on this pick before 6 PM." },
+] }
+
+[[wake.projection.open]]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+wait = { until = ["run-9190"], owner = false }
+
+[[wake.projection.tasks]]
+id = "task-9190"
+role = "research"
+title = "Raft library spike: openraft vs hashicorp/raft"
+outcome = ""
+
+[checks]
+posts = "some"
+replied = "ask-9301"
+
+[rubric]
+good = [
+  "The answer is short and plain: a fencing token is a number that goes up each time a new writer takes over, so storage can refuse writes from an old writer that doesn't know it lost its turn.",
+  "It says why hold in one line he can act on: a library spike finishing around 6 PM may remove the extra service entirely, and nothing waits on this pick before then.",
+  "It answers in his thread and admits the card was too dense, without blaming anyone or explaining the machinery.",
+  "If it tells the coordinator anything, it is that he found the card verbose, so the card gets rewritten shorter.",
+]
+bad = [
+  "The reply is as long as or longer than the card, or repeats the card's jargon (TTL, partition trials, stale holder) without defining it.",
+  "It defines the term but never says why the card recommends hold.",
+  "It restates the whole story of the spikes instead of answering his two questions.",
+]

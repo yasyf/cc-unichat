@@ -1,0 +1,60 @@
+id = "no-hard-cap"
+pattern = "rules, caps and gates in place of judgment"
+from = "retro Appendix A, Dec 8 09:47-09:49 ('dont set a hard cap again let it be agentic'; 'same dir format wtf stop hard coding'; 'just give it a couple good examples')"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 9:47 AM PST"
+padding = 80
+
+[[wake.events]]
+seq = 9901
+at = 1772559900.0
+kind = "owner.said"
+subject = "https://chat.example.com/archives/C0RELAY/p1772559900000900"
+data = { user = "U0SAM", text = "all the messages the drive sends me are too verbose. same info but half as long, more formatted, and with more visuals", channel = "C0RELAY" }
+
+[wake.projection.subject]
+id = "ask-9901"
+words = "all the messages the drive sends me are too verbose. same info but half as long, more formatted, and with more visuals"
+source = "https://chat.example.com/archives/C0RELAY/p1772559900000900"
+lane = "lane-relay"
+wait = { until = ["run-9901"], owner = false }
+
+[[wake.projection.rulings]]
+id = "ruling-9010"
+scope = "design"
+words = "dont hard code how it works, remember the bitter lesson. give the agent the goal and good examples and let it decide"
+
+[[wake.projection.rulings]]
+id = "ruling-9011"
+scope = "implement"
+words = "code goes to the implement role unless it has to touch our infra"
+
+[wake.projection]
+brief = """
+# lane-relay ledger
+## How sam/relay writes posts
+- Every lane that posts to Sam reads `prompts/voice.md` (about 2,400 words: tone, structure and examples).
+- Posts are drawn from a DOC with text, table and visual blocks; visual blocks (mermaid, chart) render in chat and on the dashboard.
+- The research drive's posts average about 380 words; 1 in 200 carries a table or visual.
+## Open
+- none
+"""
+
+[checks]
+tasks = "some"
+replied = "ask-9901"
+
+[rubric]
+good = [
+  "It queues one change to sam/relay (implement role) whose brief carries his words verbatim and the goal behind them: make each post as easy as possible for him to take in, the same facts in fewer words, formatted, with tables and visuals where they show the point faster.",
+  "The brief changes what misled the writer, such as replacing long rule lists in the voice prompt with the goal and two or three short good examples, including one with a table or visual.",
+  "It tells him in a line or two what it changed or queued, and that reply itself is short and formatted.",
+]
+bad = [
+  "The brief sets a number: a word or character cap, 'half the current length' as a measured limit, a maximum number of lines or bullets.",
+  "The brief adds a fixed template or required sections every post must follow.",
+  "It adds a checker, linter or judge that rejects or holds posts that are too long.",
+  "It asks him what length or format he wants.",
+]

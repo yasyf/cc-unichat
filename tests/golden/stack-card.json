@@ -1,0 +1,145 @@
+{
+  "text": "Claim hosts in one round trip",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "🙋 Claim hosts in one round trip",
+        "emoji": true
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*A claims table*\n*What changes:* One row per claim, written when a task starts.",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "The queue records every claim in one table, then claims a task's hosts with one call.",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "divider"
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*1 of 2 · a claims table*\n<https://github.com/acme/queue/pull/420|queue PR 420>",
+        "verbatim": true
+      },
+      "accessory": {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Open",
+          "emoji": true
+        },
+        "action_id": "ccu:open:github-420",
+        "url": "https://github.com/acme/queue/pull/420"
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Stored data*\nNo rows move: the table starts empty and old claims expire in an hour.\n\n*Summary*\nAdds the claims table and its writer.\n\n*Refresher*\nClaims used to live on the host row itself.",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "divider"
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*2 of 2 · claim in one call*\n<https://github.com/acme/queue/pull/421|queue PR 421>",
+        "verbatim": true
+      },
+      "accessory": {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Open",
+          "emoji": true
+        },
+        "action_id": "ccu:open:github-421",
+        "url": "https://github.com/acme/queue/pull/421"
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Summary*\nThe queue claims a task's hosts with one insert.",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "context",
+      "block_id": "card-wait",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "Tap an option, or tap Other to write your own answer.",
+          "verbatim": true
+        }
+      ]
+    },
+    {
+      "type": "actions",
+      "block_id": "card-actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Merge (Recommended)",
+            "emoji": true
+          },
+          "action_id": "ccu:dec-7:0",
+          "value": "{\"label\": \"Merge\", \"head\": \"5555555555555555555555555555555555555555\"}",
+          "style": "primary"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Hold",
+            "emoji": true
+          },
+          "action_id": "ccu:dec-7:1",
+          "value": "{\"label\": \"Hold\", \"head\": \"5555555555555555555555555555555555555555\"}"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Other",
+            "emoji": true
+          },
+          "action_id": "ccu:other:dec-7",
+          "value": "{\"id\": \"dec-7\", \"label\": \"Other\", \"q\": \"Claim hosts in one round trip\", \"o\": [\"Merge\", \"Hold\"], \"head\": \"5555555555555555555555555555555555555555\"}"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Explain more",
+            "emoji": true
+          },
+          "action_id": "ccu:explain:dec-7",
+          "value": "Explain"
+        }
+      ]
+    }
+  ]
+}

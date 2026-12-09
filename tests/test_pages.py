@@ -1,0 +1,986 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import subprocess
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+from click.testing import CliRunner
+
+from cc_unichat import cli, pages, run, slack, web
+from cc_unichat.cli import main
+from cc_unichat.daemon import TOOLS, refusal
+from cc_unichat.doc import DocError
+from cc_unichat.hosts import META
+from cc_unichat.log import Log
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Run, State, Subject, Task, until
+from cc_unichat.reduce import MAIN, PUBLISH_LEASE, PUBLISH_TRIES, reduce
+from cc_unichat.spend import BUDGET, DEFAULT, summary
+from tests.cases import QUESTION
+from tests.test_reduce import Story, routed
+
+LINK = {"kind": "text", "text": "{page-dec-4|The whole story, with each option drawn out}"}
+BOARD = {"title": "The claims rollout", "blocks": [{"kind": "cards", "items": ["dec-4"]}, {"kind": "cost"}]}
+
+
+def asked() -> object:
+    story = routed()
+    story("ruling", "lane-a", words="a hotfix skips the RC only when I ask")
+    story("decide", "ask-1", doc=QUESTION)
+    return story
+
+
+def test_a_decision_gets_a_page_and_its_slack_card_links_it() -> None:
+    story = asked()
+    assert story.state["dec-4"].doc["blocks"][-1] == LINK
+    page = story.state["page-dec-4"]
+    assert (page.about, page.lane, page.title) == ("dec-4", "lane-a", QUESTION["title"])
+    assert slack.resolved("page-dec-4", story.state) == pages.url("page-dec-4")
+
+
+def test_replacing_a_decision_reuses_its_page_and_updates_its_title() -> None:
+    story = asked()
+    story("post.published", "post-4", ref="C1/4.0")
+    revised = {**QUESTION, "title": "Ship the corrected batch Friday?"}
+    effects = story("decide", "ask-1", doc=revised, replaces="dec-4")
+    assert effects == [
+        Effect("publish", {"post": "post-4"}),
+        Effect("title", {"about": "dec-4", "text": "Ship the corrected batch Friday?"}),
+    ]
+    assert [p.id for p in story.state.of(pages.Page) if p.about == "dec-4"] == ["page-dec-4"]
+    assert "page-dec-6" not in story.state.subjects
+    assert story.state["page-dec-4"].title == "Ship the corrected batch Friday?"
+    assert story.state["dec-4"].doc["blocks"].count(LINK) == 1
+    assert pages.view(story.state, "page-dec-4", 0.0)["title"] == "Ship the corrected batch Friday?"
+
+
+def test_a_decision_page_embeds_only_its_live_card_until_the_lane_writes_its_story() -> None:
+    story = asked()
+    view = pages.view(story.state, "page-dec-4", 0.0)
+    [card] = view["blocks"]
+    assert [(i["id"], i["kind"], i["open"], i["status"]) for i in view["rows"][card["id"]]["items"]] == [
+        ("dec-4", "decision", True, "waiting on you")
+    ]
+    story("decision.answered", "dec-4", answer="Wait for Friday")
+    view2 = pages.view(story.state, "page-dec-4", 0.0)
+    [card] = view2["blocks"]
+    item = view2["rows"][card["id"]]["items"][0]
+    assert (item["open"], item["status"], item["answer"]) == (False, "done", "Wait for Friday")
+    assert view2["rows"][card["id"]]["decisions"][0]["answered"] == {"label": "Wait for Friday"}
+
+
+def test_a_new_lane_gets_a_page_titled_by_its_ask_with_no_bare_channel_post() -> None:
+    story = routed()
+    page = story.state["page-lane-a"]
+    assert page.title == "ship it"
+    assert [p for p in story.state.of(Post) if p.about == page.id] == []
+    assert slack.resolved("page-lane-a", story.state) == pages.url("page-lane-a")
+    story("owner.said", "C1/2.0", text="and the docs", channel="C1")
+    story("judge.answered", "ask-3", question="route", lane="lane-a", channel="C1")
+    assert story.state["page-lane-a"].title == "ship it"
+    assert [p for p in story.state.of(Post) if p.about == page.id] == []
+    view = pages.view(story.state, page.id, 0.0)
+    assert [b["kind"] for b in view["blocks"]] == ["live"]
+    assert [i["id"] for i in view["rows"][view["blocks"][0]["id"]]["items"]] == ["ask-1", "ask-3"]
+
+
+def test_a_lane_opened_by_name_gets_an_ask_titled_page_with_no_bare_post() -> None:
+    story = Story()
+    story("owner.said", "https://acme.slack.com/archives/C1/p1000000", text="Add slugify to textkit", channel="C1")
+    effects = story(
+        "judge.answered", "ask-1", question="route", lane="lane-ask-1", opens={"lane-ask-1": 2}, channel="C1"
+    )
+    assert story.state["page-lane-ask-1"].title == "Add slugify to textkit"
+    assert not any(e.kind == "publish" for e in effects)
+    assert list(story.state.of(Post)) == []
+
+
+def test_a_page_for_a_slack_ask_posts_its_link_in_the_asks_thread() -> None:
+    story = Story()
+    link = "https://acme.slack.com/archives/C1/p1000000"
+    story("owner.said", link, text="Add slugify to textkit", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-main", channel="C1")
+    story("page", "ask-1", title="Slugify plan", blocks=[{"kind": "text", "text": "Details."}])
+    [linked] = [p for p in story.state.of(Post) if p.about == "page-3"]
+    assert (linked.channel, linked.to, linked.doc["blocks"][0]["text"]) == ("C1", link, "{page-3|Slugify plan}")
+
+
+def test_a_thread_answer_with_a_lane_page_link_replies_in_the_asks_thread() -> None:
+    story = Story()
+    link = "https://acme.slack.com/archives/C1/p1000000"
+    story("owner.said", link, text="Add slugify to textkit", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-main", channel="C1")
+    story("task", "ask-1", brief="Add slugify to textkit")
+    text = "Cloud build could not start; writing locally instead — {page-lane-main|slugify in textkit}."
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": text}]})
+    story("judge.answered", "post-4", question="post")
+    story("run.ended", "run-2", outcome="ok")
+    post = story.state["post-4"]
+    assert (post.channel, post.to, post.returned) == ("C1", link, ())
+    assert slack.resolved("page-lane-main", story.state) == pages.url("page-lane-main")
+    assert story.state["ask-1"].wait == until("task-3")
+
+
+def test_a_page_an_agent_makes_is_bound_to_live_subjects_and_a_revision_redraws_in_place() -> None:
+    story = asked()
+    story("page", "ask-1", **BOARD)
+    page = story.state["page-5"]
+    assert (page.about, page.lane) == ("ask-1", "lane-a")
+    [linked] = [p for p in story.state.of(Post) if p.about == "page-5"]
+    view = pages.view(story.state, "page-5", 0.0)
+    assert view["rows"][view["blocks"][0]["id"]]["items"][0]["kind"] == "decision"
+    assert view["rows"][view["blocks"][1]["id"]] == {"cost": summary(story.state, 0.0)}
+    story("post.published", linked.id, ref="https://acme.slack.com/archives/C1/p1")
+    effects = story("page", "ask-1", page="page-5", title="The claims rollout, day two", blocks=BOARD["blocks"])
+    advice = Effect("judge", {"question": "advice", "about": "page-5"})
+    assert effects == [Effect("publish", {"post": linked.id}), advice]
+    assert story.state["page-5"].title == "The claims rollout, day two"
+    assert len([p for p in story.state.of(Post) if p.about == "page-5"]) == 1
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"blocks": [{"kind": "cost"}]},
+        {"title": "t", "blocks": []},
+        {"title": "t", "blocks": [{"kind": "unknown_kind"}]},
+        {"title": "t", "blocks": ["not-a-block"]},
+        {"title": "Broken", "blocks": [{"kind": "table", "columns": ["Name"]}]},
+        {"title": "Broken", "blocks": [{"kind": "table", "columns": ["Name"], "rows": []}]},
+        {"title": "Broken", "blocks": [{"kind": "tasks"}]},
+        {"title": "Broken", "blocks": [{"kind": "tasks", "scope": "bad"}]},
+        {"title": "Broken", "blocks": [{"kind": "story", "happened": "x"}]},
+        {"title": "Broken", "blocks": [{"kind": "custom"}]},
+        {"title": "Broken", "blocks": [{"kind": "text", "text": "hi", "extra": 1}]},
+    ],
+)
+def test_a_page_that_cannot_draw_is_refused_at_the_boundary(raw: dict) -> None:
+    with pytest.raises(DocError):
+        pages.check(raw)
+
+
+def test_an_unexpected_field_error_names_the_fields_the_block_takes() -> None:
+    raw = {"title": "Board", "blocks": [{"kind": "cards", "cards": ["dec-1"]}]}
+    with pytest.raises(DocError) as raised:
+        pages.check(raw)
+    expected = (
+        "page['blocks'][0]: unexpected field 'cards'; "
+        "takes ['fold', 'group', 'id', 'items', 'kind', 'scope', 'text', 'title']"
+    )
+    assert str(raised.value) == expected
+
+
+def test_ccu_page_checks_the_page_before_it_reaches_the_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    assert CliRunner().invoke(main, ["page", "ask-1", json.dumps({"title": "t", "blocks": []})]).exit_code == 2
+    broken = {"title": "Broken", "blocks": [{"kind": "table", "columns": ["Name"]}]}
+    assert CliRunner().invoke(main, ["page", "ask-1", json.dumps(broken)]).exit_code == 2
+    assert CliRunner().invoke(main, ["page", "ask-1", json.dumps(BOARD)]).exit_code == 1
+    assert "page" in TOOLS
+
+
+def test_the_cost_page_and_the_dashboard_draw_the_same_numbers_as_ccu_spend() -> None:
+    story = asked()
+    cost_view = pages.view(story.state, pages.COST, 0.0)
+    assert cost_view["blocks"] == [{"id": "b0", "kind": "cost"}]
+    assert cost_view["rows"] == {"b0": {"cost": summary(story.state, 0.0)}}
+    assert {p["id"] for p in pages.listed(story.state)} == {"page-dec-4", "page-lane-a"}
+    view = web.project(story.state, 0.0)
+    assert view["cost"] == summary(story.state, 0.0)
+    assert view["pages"] == {id: pages.view(story.state, id, 0.0) for id in ("cost", "page-lane-a", "page-dec-4")}
+
+
+def test_the_page_tool_writes_only_a_page_of_its_own_or_a_new_page_id() -> None:
+    story = asked()
+    words = {"title": "Mine", "blocks": [{"kind": "text", "text": "hi"}]}
+    for bad in ("ask-1", "budget"):
+        assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": bad, **words}}) == (
+            f"{bad} is not a page: --page names a page of yours or a new page-... id"
+        )
+    for ok in ("page-mine", "page-dec-4", None):
+        data = words if ok is None else {"page": ok, **words}
+        assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": data}) is None
+    story("page", "ask-1", page="ask-1", **words)
+    story("page", "ask-1", page="budget", **words)
+    assert story.state["ask-1"].words == "ship it" and "budget" not in story.state.subjects
+    assert story.state.defects["page:PermissionError"] == 2
+    story("page", "ask-1", page="page-mine", **words)
+    story("page", "ask-1", page="page-dec-4", **words)
+    assert story.state["page-mine"].title == story.state["page-dec-4"].title == "Mine"
+
+
+def test_replaying_a_pre_pr_lane_link_post_records_no_defect_and_keeps_it_resolvable(tmp_path: Path) -> None:
+    log = Log(tmp_path / "log.db")
+    ask_url = "https://acme.slack.com/archives/C1/p1000000"
+    link_url = "https://acme.slack.com/archives/C1/p2000000"
+    answer = {"blocks": [{"kind": "text", "text": "See {post-2|the lane post}."}]}
+    events = [
+        (1.0, "owner.said", ask_url, {"text": "Add slugify to textkit", "channel": "C1"}),
+        (2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (3.0, "post.published", "post-2", {"ref": link_url, "drawn": "deadbeef"}),
+        (4.0, "say", "ask-1", {"doc": answer, "done": True}),
+        (5.0, "judge.answered", "post-4", {"question": "post"}),
+        (6.0, "post.published", "post-4", {"ref": "https://acme.slack.com/archives/C1/p3000000", "drawn": "cafe"}),
+        (7.0, "owner.said", "https://acme.slack.com/archives/C1/p4000000", {"text": "Check cost", "channel": "C1"}),
+        (8.0, "judge.answered", "ask-7", {"question": "route", "lane": "lane-b", "channel": "C1"}),
+        (8.0 + PUBLISH_LEASE, "deadline.fired", "post-8", {"deadline": 8.0 + PUBLISH_LEASE}),
+        (39.0, "post.published", "post-8", {"ref": "https://acme.slack.com/archives/C1/p5000000", "drawn": "feed"}),
+        (40.0, "owner.said", "web/e2e-1", {"text": "Fix relay worktree"}),
+        (41.0, "judge.answered", "ask-11", {"question": "route", "lane": "lane-c", "channel": None}),
+        (41.1, "effect.failed", "12.0", {"kind": "publish", "error": "no channel"}),
+        (41.2, "judge.answered", "defect-13.0", {"question": "defect", "cluster": "new"}),
+        (71.0, "deadline.fired", "post-12", {"deadline": 41.0 + PUBLISH_LEASE}),
+        (71.1, "effect.failed", "15.0", {"kind": "publish", "error": "no channel"}),
+        (101.0, "deadline.fired", "post-12", {"deadline": 71.0 + PUBLISH_LEASE}),
+        (101.1, "effect.failed", "17.0", {"kind": "publish", "error": "no channel"}),
+        (131.0, "deadline.fired", "post-12", {"deadline": 101.0 + PUBLISH_LEASE}),
+        (131.1, "judge.answered", "defect-19.0", {"question": "defect", "cluster": "defect-13.0"}),
+        (140.0, "owner.said", "https://acme.slack.com/archives/C1/p6000000", {"text": "Refused post", "channel": "C1"}),
+        (141.0, "judge.answered", "ask-21", {"question": "route", "lane": "lane-d", "channel": "C1"}),
+        (
+            141.1,
+            "effect.failed",
+            "22.0",
+            {"kind": "publish", "error": "channel_not_found", "refused": {"post": "post-22"}},
+        ),
+        (171.0, "deadline.fired", "post-22", {"deadline": 141.0 + PUBLISH_LEASE}),
+    ]
+    log.db.executemany(
+        "insert into events (at, kind, subject, data) values (?, ?, ?, ?)",
+        [(at, kind, subject, json.dumps(data)) for at, kind, subject, data in events],
+    )
+    state = log.replay()
+    assert dict(state.defects) == {"effect.failed:publish": 4, "post.lost": 1}
+    post = state["post-2"]
+    assert (post.about, post.channel, post.to, post.ref, post.drawn, post.open, post.at, post.tries) == (
+        "page-lane-a",
+        "C1",
+        None,
+        link_url,
+        "deadbeef",
+        False,
+        2.0,
+        1,
+    )
+    assert (state["post-8"].about, state["post-8"].ref, state["post-8"].open, state["post-8"].tries) == (
+        "page-lane-b",
+        "https://acme.slack.com/archives/C1/p5000000",
+        False,
+        2,
+    )
+    lost = state["post-12"]
+    assert (lost.about, lost.channel, lost.to, lost.ref, lost.open, lost.at, lost.tries) == (
+        "page-lane-c",
+        "web/lane-c",
+        None,
+        None,
+        False,
+        41.0,
+        PUBLISH_TRIES,
+    )
+    assert state["defect-13.0"].signatures == ("effect.failed:publish", "post.lost")
+    assert not state["defect-19.0"].open and state["defect-19.0"].signatures == ()
+    refused = state["post-22"]
+    assert (refused.about, refused.open, bool(refused.returned)) == ("page-lane-d", False, True)
+    assert slack.resolved("post-2", state) == link_url
+    assert web.href(state, "post-2") == "#/page/page-lane-a"
+    assert state["post-4"].returned == ()
+    assert [e for e in reduce(state, Event(25, 180.0, "daemon.started", "daemon", {}))[1] if e.kind != "canvas"] == []
+    bad, _ = reduce(state, Event(25, 180.0, "post.published", "post-999", {"ref": link_url}))
+    assert bad.defects["post.published:KeyError"] == 1
+    bad_due, _ = reduce(state, Event(25, 180.0, "deadline.fired", "post-999", {"deadline": 30.0}))
+    assert bad_due.defects["deadline.fired:KeyError"] == 1
+    refused_data = {"kind": "publish", "error": "x", "refused": {"post": "post-999"}}
+    bad_refused, _ = reduce(state, Event(25, 180.0, "effect.failed", "999.0", refused_data))
+    assert bad_refused.defects["effect.failed:KeyError"] == 1
+
+
+def test_a_refused_retract_never_restores_a_missing_legacy_page_post() -> None:
+    story = Story()
+    story("owner.said", "https://acme.slack.com/archives/C1/p1000000", text="Add slugify", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    assert story.state["page-lane-a"].post == "post-2" and "post-2" not in story.state.subjects
+    effects = story("effect.failed", "3.0", kind="retract", error="message_not_found", refused={"post": "post-2"})
+    assert "post-2" not in story.state.subjects and not any(e.kind == "publish" for e in effects)
+    assert [e for e in story("daemon.started", "daemon") if e.kind != "canvas"] == []
+
+
+def test_lane_and_page_titles_name_the_work_never_internal_ids() -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Add a slugify function to textkit. Open a PR when ready.")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
+    assert pages.lane_name(story.state, MAIN) == "Your asks"
+    assert pages.lane_name(story.state, META) == "System improvements"
+    assert pages.view(story.state, f"page-{MAIN}", 0.0)["title"] == "Add a slugify function to textkit"
+    assert pages.listed(story.state)[0]["title"] == "Add a slugify function to textkit"
+    story("owner.said", "web/2", text="Trim stale logs")
+    story("judge.answered", "ask-3", question="route", lane=MAIN, channel=None)
+    assert pages.view(story.state, f"page-{MAIN}", 0.0)["title"] == "Your asks"
+    story("owner.said", "C2/1.0", text="Fix the query cache", channel="C2")
+    story("judge.answered", "ask-5", question="route", lane="lane-db", channel="C2", project="Database")
+    assert pages.lane_name(story.state, "lane-db") == "Database"
+    assert pages.view(story.state, "page-lane-db", 0.0)["title"] == "Fix the query cache"
+
+
+def test_retried_failed_task_collapses_into_one_unit_with_plain_reason_and_short_title() -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Add a slugify function to textkit")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
+    brief1 = (
+        "Add a `slugify` function to the textkit package in yasyf/ccu-rehearsal, with tests. "
+        "Branch off main. Lowercase ASCII only, words joined by hyphens. Report the branch name and test command."
+    )
+    brief2 = (
+        "Write code in yasyf/ccu-rehearsal: add a `slugify` function to the textkit package, with tests, on a new "
+        "branch off main. Lowercase ASCII only, words joined by hyphens. Do not open a pull request."
+    )
+    story("task", "ask-1", brief=brief1, role="implement", repo="yasyf/ccu-rehearsal")
+    story("run.ended", "run-3", outcome="unstarted", result="KeyError: 'cursor_env'")
+    story("run.ended", "run-4-task-3", outcome="unstarted", result="KeyError: 'cursor_env'")
+    story("task", "ask-1", brief=brief2, role="builder")
+    story("run.alive", "run-6", progress="Bash: git checkout -b add-slugify && cat > textkit/__init__.py <<'EOF'")
+
+    view = pages.view(story.state, f"page-{MAIN}", 0.0)
+    tasks_block = next(b for b in view["blocks"] if b["kind"] == "tasks")
+    task_rows = view["rows"][tasks_block["id"]]["tasks"]
+    assert len(task_rows) == 1
+    [unit] = task_rows
+    assert unit["id"] == "task-6" and unit["state"] == "working"
+    assert unit["title"] != brief2 and len(unit["title"]) <= 97 and unit["brief"] == brief2
+    assert unit["progress"] == "Bash: git checkout -b add-slugify && cat > textkit/__init__.py <<'EOF'"
+    assert unit["attempts"] == [
+        {
+            "id": "task-3",
+            "role": "Implementer",
+            "status": "failed",
+            "reason": "unstarted: KeyError: 'cursor_env'",
+        }
+    ]
+
+    story("task", "ask-1", brief="Update README examples for installation", role="builder")
+    story("run.ended", "run-8", outcome="failed", result="RuntimeError: missing fixture")
+    view2 = pages.view(story.state, f"page-{MAIN}", 0.0)
+    tasks2 = next(b for b in view2["blocks"] if b["kind"] == "tasks")
+    assert [(i["id"], i["state"], i.get("reason")) for i in view2["rows"][tasks2["id"]]["tasks"]] == [
+        ("task-6", "working", None),
+        ("task-8", "failed", "failed: RuntimeError: missing fixture"),
+    ]
+
+
+def test_a_single_ask_lane_page_does_not_repeat_the_ask_as_its_first_row() -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Add a slugify function to textkit")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
+    view = pages.view(story.state, f"page-{MAIN}", 0.0)
+    assert view["title"] == "Add a slugify function to textkit"
+    assert view["blocks"] == [{"id": "b0", "kind": "status", "state": "working", "text": "Working on it"}]
+    story("task", "ask-1", brief="Add slugify to textkit", role="builder")
+    view2 = pages.view(story.state, f"page-{MAIN}", 0.0)
+    assert [b["kind"] for b in view2["blocks"]] == ["tasks"]
+    story("owner.said", "web/2", text="Trim stale logs")
+    story("judge.answered", "ask-4", question="route", lane=MAIN, channel=None)
+    view3 = pages.view(story.state, f"page-{MAIN}", 0.0)
+    assert [b["kind"] for b in view3["blocks"]] == ["live", "tasks"]
+
+
+def test_a_page_about_an_ask_carries_that_ask_even_after_it_closes() -> None:
+    story = routed()
+    story("page", "ask-1", title="Public API", blocks=[{"kind": "text", "text": "Summary."}])
+    page_id = f"page-{story.state.seq}"
+    assert pages.view(story.state, page_id, 0.0)["ask"] == {
+        "id": "ask-1",
+        "title": "Ship it",
+        "words": "ship it",
+        "open": True,
+    }
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
+    post = f"post-{story.state.seq}"
+    story("judge.answered", post, question="post")
+    story("post.published", post, ref="https://acme.slack.com/archives/C1/p1", drawn="d")
+    assert pages.view(story.state, page_id, 0.0)["ask"]["open"] is False
+
+
+def test_rows_resolves_scopes_produced_prs_and_glance_summary() -> None:
+    story = routed()
+    story("task", "ask-1", brief="Open the PR", role="builder")
+    story("change.reported", "o/r#1", run="run-3", head="abc1234", title="Add widget")
+    story("decide", "ask-1", doc=QUESTION)
+    glance = {"tone": "warn", "status": "1 waiting on you", "next": "Pick rollout timing"}
+    blocks = [{"kind": "tasks", "scope": "lane:lane-a"}, {"kind": "waits", "scope": "all"}]
+    pages.check({"title": "Drive status", "summary": "Short summary", "glance": glance, "blocks": blocks})
+    story("page", "ask-1", title="Drive status", summary="Short summary", glance=glance, blocks=blocks)
+    page_id = f"page-{story.state.seq}"
+
+    drawn = pages.view(story.state, page_id, 0.0)
+    assert drawn["summary"] == "Short summary" and drawn["glance"] == glance
+    task_slice = drawn["rows"]["b0"]
+    assert [t["id"] for t in task_slice["tasks"]] == ["task-3"]
+    assert task_slice["tasks"][0]["record"] == {
+        "kind": "pr",
+        "title": "o/r#1",
+        "url": "https://github.com/o/r/pull/1",
+        "href": "#/item/o/r#1",
+    }
+    wait_slice = drawn["rows"]["b1"]
+    assert [d["id"] for d in wait_slice["decisions"]] == ["dec-5"]
+    assert [p["id"] for p in wait_slice["prs"]] == ["o/r#1"]
+    assert wait_slice["prs"][0]["options"] == ["Merge", "Hold"]
+
+
+def test_a_saved_page_whose_subject_is_gone_still_draws_from_its_blocks() -> None:
+    story = routed()
+    story("task", "ask-1", brief="clean up host")
+    story("run.started", "run-3", host="m-1", stream="/s/3.jsonl", pid=1)
+    story("run.ended", "run-3", outcome="ok")
+    assert "release-run-3" in story.state.subjects
+    blocks = [{"kind": "text", "text": "Sprite w-1 cleaned up."}]
+    story("page", "release-run-3", title="Host release note", blocks=blocks)
+    page_id = f"page-{story.state.seq}"
+    story("host.released", "release-run-3", host="m-1", workspace="w-1")
+    assert "release-run-3" not in story.state.subjects
+
+    drawn = pages.view(story.state, page_id, 0.0)
+    assert drawn == {
+        "id": page_id,
+        "title": "Host release note",
+        "about": "release-run-3",
+        "blocks": [{"id": "b0", **blocks[0]}],
+        "rows": {},
+    }
+    assert web.project(story.state, 0.0)["pages"][page_id] == drawn
+
+
+def test_units_groups_tasks_in_one_pass_and_scales_linearly(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_short, real_seq, real_of = pages.short, pages.seq, State.of
+    counts: dict[str, int] = {"short": 0, "seq": 0, "reads": 0, "attr": 0}
+
+    def counted_short(*args: object, **kwargs: object) -> str:
+        counts["short"] += 1
+        return real_short(*args, **kwargs)
+
+    def counted_seq(id: str) -> int:
+        counts["seq"] += 1
+        return real_seq(id)
+
+    def counted_of(self: State, cls: type):
+        counts["reads"] += len(self.subjects)
+        return real_of(self, cls)
+
+    class Seen(Task):
+        def __getattribute__(self, name: str) -> object:
+            if name in ("group", "outcome"):
+                counts["attr"] += 1
+            return super().__getattribute__(name)
+
+    monkeypatch.setattr(pages, "short", counted_short)
+    monkeypatch.setattr(pages, "seq", counted_seq)
+    monkeypatch.setattr(State, "of", counted_of)
+
+    def run_ok(n: int) -> tuple[int, int, int]:
+        counts.update(short=0, seq=0, reads=0, attr=0)
+        ask = Ask(id="ask-1", wait=OWNER, words="batch", source="web/1", lane=MAIN)
+        tasks = [
+            Task(id=f"task-{i + 1}", wait=None, brief=f"step {i}", ask="ask-1", lane=MAIN, outcome="ok")
+            for i in range(n)
+        ]
+        ids = [t.id for t in tasks]
+        kept, absorbed = pages.units(State().put(ask, *tasks), ids)
+        assert kept == ids and absorbed == {}
+        return counts["short"], counts["seq"], counts["reads"]
+
+    def run_retried(n: int) -> int:
+        counts.update(short=0, seq=0, reads=0, attr=0)
+        subjects: list[Subject] = [Ask(id="ask-1", wait=OWNER, words="batch", source="web/1", lane=MAIN)]
+        ids: list[str] = []
+        for i in range(n):
+            f_id, ok_id = f"task-{2 * i + 1}", f"task-{2 * i + 2}"
+            ids.extend((f_id, ok_id))
+            subjects.extend(
+                (
+                    Seen(id=f_id, wait=None, brief=f"build alpha{i} beta{i}", ask="ask-1", lane=MAIN, outcome="failed"),
+                    Run(
+                        id=f"run-{2 * i + 1}", wait=None, role="implement", about=f_id, outcome="failed", result="boom"
+                    ),
+                    Seen(id=ok_id, wait=None, brief=f"retry alpha{i} beta{i}", ask="ask-1", lane=MAIN, outcome="ok"),
+                )
+            )
+        kept, absorbed = pages.units(State().put(*subjects), ids)
+        assert len(kept) == n and len(absorbed) == n
+        assert all(absorbed[f"task-{2 * i + 2}"][0]["id"] == f"task-{2 * i + 1}" for i in range(n))
+        return counts["short"] + counts["seq"] + counts["reads"] + counts["attr"]
+
+    def run_unmatched(n: int) -> int:
+        counts.update(short=0, seq=0, reads=0, attr=0)
+        subjects: list[Subject] = []
+        ids: list[str] = []
+        for i in range(n):
+            aid, t1, t2 = f"ask-{i + 1}", f"task-{2 * i + 1}", f"task-{2 * i + 2}"
+            ids.extend((t1, t2))
+            subjects.extend(
+                (
+                    Ask(id=aid, wait=OWNER, words=f"batch {i}", source=f"web/{i}", lane=MAIN),
+                    Seen(id=t1, wait=None, brief=f"alpha{i} topic{i}", ask=aid, lane=MAIN, outcome="failed"),
+                    Seen(id=t2, wait=None, brief=f"omega{i} other{i}", ask=aid, lane=MAIN, outcome="failed"),
+                )
+            )
+        kept, absorbed = pages.units(State().put(*subjects), ids)
+        assert kept == ids and absorbed == {}
+        return counts["short"] + counts["seq"] + counts["reads"] + counts["attr"]
+
+    assert run_ok(1) == (0, 1, 0) and run_ok(200) == (0, 200, 0)
+    assert run_retried(200) <= 250 * run_retried(1)
+    assert run_unmatched(200) <= 250 * run_unmatched(1)
+
+
+def test_timer_task_and_its_ask_show_looks_again_time_in_the_budgets_zone_not_working(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(DEFAULT, "zone", "America/Los_Angeles")
+    at = datetime(2026, 12, 3, 18, 56, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp()
+    story = Story()
+    story("owner.said", "web/1", text="Add a README section for slugify")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
+    story("task", "ask-1", brief="Check whether the README PR merged", at=at)
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Checking back at 6:56 PM."}]})
+    story("judge.answered", "post-4", question="post", waits=False, breaks=[])
+    story("post.published", "post-4", ref="web/post-4")
+
+    assert pages.task_info(story.state, story.state["task-3"], ()) == ("looks again at 6:56 PM", None, None, [])
+    assert pages.ask_status(story.state, story.state["ask-1"], pages.runs_by(story.state)) == ("working", None)
+
+    story("run.ended", "run-2", outcome="ok")
+    assert pages.ask_status(story.state, story.state["ask-1"], pages.runs_by(story.state)) == (
+        "looks again at 6:56 PM",
+        None,
+    )
+    assert pages.shown(story.state, "task-3", pages.runs_by(story.state))["status"] == "looks again at 6:56 PM"
+    view = web.project(story.state, 0.0)
+    assert view["tasks"]["task-3"]["status"] == "looks again at 6:56 PM"
+    assert view["asks"]["ask-1"]["status"] == "looks again at 6:56 PM"
+
+
+def test_a_withdrawn_decision_leaves_listed_while_answered_and_open_decisions_remain() -> None:
+    story = routed()
+    story("decide", "ask-1", doc=QUESTION)
+    story("decide", "ask-1", doc=QUESTION)
+    story("decide", "ask-1", doc=QUESTION)
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Withdrawn."}]}, withdraws="dec-3")
+    story("decision.answered", "dec-4", answer="Wait for Friday")
+    assert not story.state["dec-3"].open and story.state["dec-3"].answer is None
+    assert not story.state["dec-4"].open and story.state["dec-4"].answer == "Wait for Friday"
+    assert story.state["dec-5"].open
+    assert {p["id"] for p in pages.listed(story.state)} == {"page-lane-a", "page-dec-4", "page-dec-5"}
+    assert story.state.defects == {}
+
+
+def test_a_lane_channel_canvas_draws_its_page_once_per_change_and_on_every_daemon_start() -> None:
+    story = routed()
+    story("canvas.drawn", "lane-a", digest="d0")
+    assert [e for e in story("decide", "ask-1", doc=QUESTION) if e.kind == "canvas"] == [
+        Effect("canvas", {"lane": "lane-a", "at": story.at})
+    ]
+    card = next(p.id for p in story.state.of(Post) if p.about.startswith("dec-"))
+    story("judge.answered", card, question="post")
+    ref = "https://acme.slack.com/archives/C1/p1700000000000300"
+    assert [e for e in story("post.published", card, ref=ref) if e.kind == "canvas"] == []
+    drawn = slack.canvas(story.state, "lane-a", 0.0)
+    assert drawn.startswith("# Ship it\n\n**Waiting on you:** [") and f"]({ref})" in drawn
+    assert drawn.endswith(f"[The whole page on the dashboard]({pages.url('page-lane-a')})")
+    story("canvas.drawn", "lane-a", digest="d1")
+    assert (story.state["lane-a"].canvas, story.state["lane-a"].canvassing) == ("d1", False)
+    assert Effect("canvas", {"lane": "lane-a", "at": story.at}) in story("post.published", card, ref=ref)
+    assert Effect("canvas", {"lane": "lane-a", "at": story.at}) in story("daemon.started", "daemon")
+
+
+async def test_a_canvas_draw_cc_slack_refuses_is_drawn_again_on_the_next_page_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    story = routed()
+    story("canvas.drawn", "lane-a", digest="d0")
+    effect = next(e for e in story("decide", "ask-1", doc=QUESTION) if e.kind == "canvas")
+    said = [
+        "canvas needs text, the page's markdown, and file_id, the canvas to redraw, or name, the title of a new one"
+    ]
+
+    async def spawned(*argv: str, stdin: str | None = None) -> tuple[int, str]:
+        return (1, said.pop()) if said else (0, "{}")
+
+    monkeypatch.setattr(slack.changes, "spawned", spawned)
+    kind, lane, data = await slack.canvas_draw("1.0", effect, story.state)
+    assert (kind, lane, data["digest"]) == ("canvas.drawn", "lane-a", None) and "name, the title" in data["refused"]
+    story(kind, lane, **data)
+    assert (story.state["lane-a"].canvas, story.state["lane-a"].canvassing) == (None, False)
+    assert story.state.defects == {}
+    card = next(p.id for p in story.state.of(Post) if p.about.startswith("dec-"))
+    again = next(
+        e for e in story("post.published", card, ref="https://acme.slack.com/archives/C1/p1") if e.kind == "canvas"
+    )
+    kind, lane, data = await slack.canvas_draw("2.0", again, story.state)
+    assert (kind, lane, "refused" in data) == ("canvas.drawn", "lane-a", False) and data["digest"]
+
+
+def test_a_lane_page_draws_no_hitch_sentences_and_its_coordinator_hears_which_task_waits_for_a_machine() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("owner.said", "C1/1.0", text="ship it", channel="C1")
+    story("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
+    for i in range(DEFAULT["caps"]):
+        story("task", "ask-2", brief=f"work {i}")
+    story("task", "ask-2", brief="Spike the reads")
+    queued = next(t.id for t in story.state.of(Task) if t.brief == "Spike the reads")
+    assert [b["kind"] for b in pages.view(story.state, "page-lane-a", 0.0)["blocks"]] == ["tasks"]
+    told = run.projection(story.state, "lane-a")["tasks"]
+    busy = {t["id"]: t["slots_all_busy"] for t in told if "slots_all_busy" in t}
+    assert busy == {queued: DEFAULT["caps"]}
+    story("decide", "ask-2", doc=QUESTION)
+    dec = next(d.id for d in story.state.of(Decision))
+    story("page", "lane-a", page=f"page-{dec}", title="Which day?", blocks=[{"kind": "text", "text": "Friday."}])
+    assert [b["kind"] for b in pages.view(story.state, f"page-{dec}", 0.0)["blocks"]] == ["cards", "text"]
+    story.state = story.state.put(replace(story.state["ask-2"], misses=2))
+    assert "Stuck" not in slack.canvas(story.state, "lane-a", 0.0)
+    assert "machines are busy" not in slack.canvas(story.state, "lane-a", 0.0)
+
+
+def test_a_page_draws_at_once_and_its_advice_reaches_the_running_turn_once() -> None:
+    story = routed()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("decide", "ask-1", doc=QUESTION)
+    dec = next(d.id for d in story.state.of(Decision))
+    first = {"title": "Which day?", "blocks": [{"kind": "text", "text": "Friday is safer."}]}
+    effects = story("page", "lane-a", page=f"page-{dec}", **first)
+    assert effects[-1] == Effect("judge", {"question": "advice", "about": f"page-{dec}"})
+    assert pages.view(story.state, f"page-{dec}", 0.0)["blocks"] == [
+        {"id": "b0", "kind": "cards", "items": [dec]},
+        {"id": "b1", "kind": "text", "text": "Friday is safer."},
+    ]
+    story("judge.answered", f"page-{dec}", question="advice", note="Lead with the caveat.")
+    assert story.state.seq in story.state["run-2"].inbox and story.state.seq not in story.state["lane-a"].held
+
+
+def test_a_typed_answer_asks_the_judge_which_option_it_picks() -> None:
+    story = asked()
+    assert [e for e in story("decision.answered", "dec-4", answer="Wait for Friday") if e.kind == "judge"] == []
+    story("decision.undone", "dec-4")
+    typed = "friday works, and tell the team"
+    effects = story("decision.answered", "dec-4", answer=typed)
+    assert Effect("judge", {"question": "picks", "about": "dec-4"}) in effects
+    story("judge.answered", "dec-4", question="picks", answer=typed, picked=["Wait for Friday", "Ship today"])
+    assert story.state["dec-4"].picked == ("Wait for Friday", "Ship today")
+    story("judge.answered", "dec-4", question="picks", answer=typed, picked="Wait for Friday")
+    assert story.state["dec-4"].picked == ("Wait for Friday",)
+
+
+def test_page_and_web_cards_carry_and_render_recommendation_reason() -> None:
+    story = routed()
+    story("budget.configured", BUDGET, **DEFAULT)
+    doc = {
+        "title": "Ship today?",
+        "blocks": [
+            {
+                "kind": "options",
+                "options": [{"label": "Today"}, {"label": "Friday"}],
+                "recommended": "Friday",
+                "reason": "Rides the weekly release",
+            }
+        ],
+    }
+    story("decide", "ask-1", doc=doc)
+    dec_id = next(d.id for d in story.state.of(Decision))
+    story("task", "ask-1", brief="fix")
+    story("change.reported", "o/r#7", run=f"run-{story.state.seq}", head="1" * 40)
+    story(
+        "change.read",
+        "o/r#7",
+        asked="1" * 40,
+        head="1" * 40,
+        title="fix: flake",
+        body="",
+        state="open",
+        base="main",
+        branch="fix",
+        files=["a.py"],
+        comments=[],
+        checks={"test (3.13)": "failure"},
+    )
+    story("change.graded", "o/r#7", head="1" * 40, read="1" * 40, kind=None, verdict="red")
+
+    view = pages.view(story.state, "page-lane-a", 0.0)
+    cards = next(b for b in view["blocks"] if b["kind"] == "waits")
+    rows = view["rows"][cards["id"]]
+    assert rows["decisions"][0]["id"] == dec_id
+    assert rows["decisions"][0]["recommended"] == "Friday"
+    assert rows["decisions"][0]["reason"] == "Rides the weekly release"
+    assert rows["prs"][0]["recommended"] == "Hold"
+    assert rows["prs"][0]["reason"] == "test (3.13) failed"
+
+    proj = web.project(story.state, 0.0)
+    app_opts = next(b for b in proj["decisions"]["o/r#7@1111111"]["doc"]["blocks"] if b["kind"] == "options")
+    assert (app_opts["recommended"], app_opts["reason"]) == ("Hold", "test (3.13) failed")
+    site = (web.SITE / "app.js").read_text()
+    assert "block?.reason ? ` — ${inline(block.reason)}`" in site
+    assert "block.reason ? ` — ${inline(block.reason)}`" in site
+
+
+def test_duplicate_block_ids_are_refused() -> None:
+    dup = {
+        "title": "Status",
+        "blocks": [
+            {"id": "dup-1", "kind": "text", "text": "First"},
+            {"id": "dup-1", "kind": "text", "text": "Second"},
+        ],
+    }
+    with pytest.raises(DocError, match="dup-1"):
+        pages.check(dup)
+    pages.check(
+        {
+            "title": "Status",
+            "blocks": [
+                {"id": "a", "kind": "text", "text": "First"},
+                {"kind": "text", "text": "Unkeyed"},
+                {"id": "b", "kind": "text", "text": "Second"},
+            ],
+        }
+    )
+
+
+def test_empty_waits_block_says_what_fields_it_needs() -> None:
+    with pytest.raises(DocError) as exc:
+        pages.check({"title": "Waiting", "blocks": [{"kind": "waits"}]})
+    msg = str(exc.value)
+    assert "needs one of" in msg
+    assert "is not valid under any" not in msg
+    for field in ("scope", "items", "questions", "prs"):
+        assert field in msg
+
+
+def test_options_block_with_reason_validates_and_missing_cc_ui_fails_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    page = {
+        "title": "Ship today?",
+        "blocks": [
+            {
+                "kind": "options",
+                "options": [{"label": "Today"}, {"label": "Friday"}],
+                "recommended": "Friday",
+                "reason": "Rides the weekly release",
+            }
+        ],
+    }
+    pages.check(page)
+
+    monkeypatch.setattr(pages, "MODULES", tmp_path / "missing")
+    with pytest.raises(DocError, match="not installed"):
+        pages.check(page)
+
+
+def test_fixture_page_with_every_emitted_block_kind_validates_under_v040() -> None:
+    installed_pkg = json.loads((pages.MODULES / "cc-ui/package.json").read_text())
+    assert installed_pkg["version"] == "0.4.0"
+    arch_doc = {
+        "arch": 1,
+        "name": "handover",
+        "title": "Write path during the handover",
+        "nodes": [{"id": "api", "name": "API", "role": "handles writes", "kind": "service"}],
+    }
+    chart_spec = {
+        "mark": "line",
+        "data": {"values": [{"hour": 1, "lag": 900}, {"hour": 2, "lag": 40}]},
+        "encoding": {"x": {"field": "hour"}, "y": {"field": "lag"}},
+    }
+    compare_spec = {
+        "options": [
+            {"name": "Copy once", "points": ["- 4m downtime"]},
+            {"name": "Dual-write", "recommended": True, "points": ["+ zero downtime"]},
+        ]
+    }
+    fixture = {
+        "title": "All blocks under cc-ui v0.4.0",
+        "blocks": [
+            {"id": "b-text", "kind": "text", "text": "Overview:\n\n```mermaid\nflowchart LR\n  A --> B\n```"},
+            {"id": "b-table", "kind": "table", "columns": ["Option", "Work"], "rows": [["A", "1d"], ["B", "3d"]]},
+            {"id": "b-arch", "kind": "visual", "visual": "arch", "source": json.dumps(arch_doc), "caption": "Map"},
+            {
+                "id": "b-mermaid",
+                "kind": "visual",
+                "visual": "mermaid",
+                "source": "flowchart LR\n  A --> B",
+                "caption": "Flow",
+            },
+            {"id": "b-dot", "kind": "visual", "visual": "dot", "source": "digraph { a -> b }", "caption": "Graph"},
+            {"id": "b-chart", "kind": "visual", "visual": "chart", "source": json.dumps(chart_spec), "caption": "Lag"},
+            {
+                "id": "b-compare",
+                "kind": "visual",
+                "visual": "compare",
+                "source": json.dumps(compare_spec),
+                "caption": "Tradeoffs",
+            },
+            {
+                "id": "b-options",
+                "kind": "options",
+                "options": [
+                    {"label": "Ship today", "detail": "Immediate cutover.", "cost": "4m downtime"},
+                    {"label": "Wait for Friday", "detail": "Rides the train.", "cost": "2 days"},
+                ],
+                "recommended": "Wait for Friday",
+                "reason": "Avoids skipping the RC",
+            },
+            {"id": "b-cards", "kind": "cards", "scope": "all"},
+            {"id": "b-change", "kind": "change", "change": "acme/queue#42"},
+            {"id": "b-status", "kind": "status", "state": "working", "text": "Two tasks running."},
+            {"id": "b-staging", "kind": "staging", "scope": "lane:lane-a"},
+            {"id": "b-stack", "kind": "stack", "prs": ["acme/queue#42"]},
+            {"id": "b-approve", "kind": "approve", "scope": "all"},
+            {"id": "b-waits", "kind": "waits", "scope": "all"},
+            {"id": "b-cost", "kind": "cost"},
+            {"id": "b-metrics", "kind": "metrics", "scope": "all"},
+            {
+                "id": "b-custom",
+                "kind": "custom",
+                "html": "<div id='app'></div>",
+                "code": "kit.live(() => {})",
+                "height": 120,
+            },
+        ],
+    }
+    pages.check(fixture)
+
+
+@pytest.mark.anyio
+async def test_install_renames_atomically_and_replaces_older_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "package.json").write_text(json.dumps({"dependencies": {"cc-ui": "github:yasyf/cc-ui#v0.4.0"}}))
+    (site / "bun.lock").write_text("")
+    modules = tmp_path / "state/ui/node_modules"
+    monkeypatch.setattr(pages, "SITE", site)
+    monkeypatch.setattr(pages, "MODULES", modules)
+
+    async def failing_bun(cmd: list[str], *, cwd: Path, stdout: Any = None) -> None:
+        (cwd / "node_modules/cc-ui").mkdir(parents=True)
+        (cwd / "node_modules/cc-ui/partial.js").write_text("half")
+        raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(pages.anyio, "run_process", failing_bun)
+    with pytest.raises(subprocess.CalledProcessError):
+        await pages.install()
+    assert not modules.exists()
+    assert not (site / "node_modules").exists()
+    assert [p.name for p in modules.parent.iterdir() if p.name.startswith(".install-")] == []
+
+    async def clean_bun(cmd: list[str], *, cwd: Path, stdout: Any = None) -> None:
+        assert cmd == ["bun", "install", "--frozen-lockfile"]
+        assert cwd.parent == modules.parent and cwd != modules
+        assert (cwd / "package.json").is_file() and (cwd / "bun.lock").is_file()
+        ui = cwd / "node_modules/cc-ui"
+        ui.mkdir(parents=True)
+        (ui / "partial.js").write_text("half")
+        assert not modules.exists()
+        (ui / "package.json").write_text(json.dumps({"version": "0.4.0"}))
+        (ui / "dist").mkdir()
+        (ui / "dist/cc-page.js").write_text("export {};")
+
+    monkeypatch.setattr(pages.anyio, "run_process", clean_bun)
+    await pages.install()
+    assert pages.installed()
+    assert (modules / "cc-ui/dist/cc-page.js").is_file()
+    assert not (site / "node_modules").exists()
+    assert [p.name for p in modules.parent.iterdir() if p.name.startswith(".install-")] == []
+
+    old_ui = modules / "cc-ui"
+    (old_ui / "package.json").write_text(json.dumps({"version": "0.3.0"}))
+    (old_ui / "old-only.txt").write_text("stale")
+
+    async def upgrade_bun(cmd: list[str], *, cwd: Path, stdout: Any = None) -> None:
+        assert (old_ui / "old-only.txt").is_file()
+        ui = cwd / "node_modules/cc-ui"
+        ui.mkdir(parents=True)
+        (ui / "package.json").write_text(json.dumps({"version": "0.4.0"}))
+
+    monkeypatch.setattr(pages.anyio, "run_process", upgrade_bun)
+    await pages.install()
+    assert pages.installed()
+    assert not (modules / "cc-ui/old-only.txt").exists()
+    assert not (site / "node_modules").exists()
+    assert [p.name for p in modules.parent.iterdir() if p.name.startswith(".install-")] == []
+
+    entered, release = 0, asyncio.Event()
+
+    async def racing_bun(cmd: list[str], *, cwd: Path, stdout: Any = None) -> None:
+        nonlocal entered
+        ui = cwd / "node_modules/cc-ui"
+        ui.mkdir(parents=True)
+        (ui / "package.json").write_text(json.dumps({"version": "0.4.0"}))
+        entered += 1
+        if entered == 2:
+            release.set()
+        await release.wait()
+
+    shutil.rmtree(modules)
+    monkeypatch.setattr(pages.anyio, "run_process", racing_bun)
+    await asyncio.gather(pages.install(), pages.install())
+    assert pages.installed()
+    assert not (site / "node_modules").exists()
+    assert [p.name for p in modules.parent.iterdir() if p.name.startswith(".install-")] == []
+
+
+def test_a_decision_page_draws_its_card_first_whether_empty_or_redrawn_about_its_lane() -> None:
+    story = routed()
+    story("decide", "ask-1", doc=QUESTION)
+    dec = f"dec-{story.state.seq}"
+
+    empty = pages.view(story.state, f"page-{dec}", 0.0)
+    assert empty["blocks"] == [{"id": "b0", "kind": "cards", "items": [dec]}]
+    assert [d["id"] for d in empty["rows"]["b0"]["decisions"]] == [dec]
+
+    body = [
+        {"kind": "text", "text": "Today's flow."},
+        {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  A --> B"},
+    ]
+    story("page", "lane-a", page=f"page-{dec}", title="Which day?", blocks=body)
+    assert story.state[f"page-{dec}"].about == "lane-a"
+
+    drawn = pages.view(story.state, f"page-{dec}", 0.0)
+    assert drawn["blocks"] == [
+        {"id": "b0", "kind": "cards", "items": [dec]},
+        {"id": "b1", "kind": "text", "text": "Today's flow."},
+        {"id": "b2", "kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  A --> B"},
+    ]
+    assert [d["id"] for d in drawn["rows"]["b0"]["decisions"]] == [dec]
+
+
+def test_listed_judges_decision_pages_by_their_id_even_when_redrawn_or_orphaned() -> None:
+    story = routed()
+    story("decide", "ask-1", doc=QUESTION)
+    first = f"dec-{story.state.seq}"
+    story("decide", "ask-1", doc=QUESTION)
+    second = f"dec-{story.state.seq}"
+
+    story("page", "lane-a", page=f"page-{first}", title="Story", blocks=[{"kind": "text", "text": "Details."}])
+    assert story.state[f"page-{first}"].about == "lane-a"
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Withdrawn."}]}, withdraws=first)
+
+    orphan = pages.Page(
+        id="page-dec-56810",
+        wait=None,
+        about="lane-a",
+        lane="lane-a",
+        title="Stale",
+        at=0.0,
+        blocks=({"kind": "text", "text": "Old."},),
+    )
+    story.state = story.state.put(orphan)
+
+    assert pages.withdrawn(story.state, story.state[f"page-{first}"]) is True
+    assert pages.withdrawn(story.state, orphan) is True
+    assert pages.withdrawn(story.state, story.state[f"page-{second}"]) is False
+    assert {p["id"] for p in pages.listed(story.state)} == {"page-lane-a", f"page-{second}"}

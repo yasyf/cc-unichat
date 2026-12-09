@@ -1,0 +1,1218 @@
+{
+  "Approval": {
+    "answer": {
+      "default": true,
+      "type": "str | None"
+    },
+    "ask": {
+      "default": false,
+      "type": "str | None"
+    },
+    "change": {
+      "default": false,
+      "type": "str"
+    },
+    "doc": {
+      "default": false,
+      "type": "Mapping[str, Any]"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "picked": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Ask": {
+    "about": {
+      "default": true,
+      "type": "str | None"
+    },
+    "brief": {
+      "default": true,
+      "type": "str | None"
+    },
+    "deleted": {
+      "default": true,
+      "type": "bool"
+    },
+    "deliverable": {
+      "default": true,
+      "type": "str"
+    },
+    "doing": {
+      "default": true,
+      "type": "str"
+    },
+    "front": {
+      "default": true,
+      "type": "str | None"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": true,
+      "type": "str | None"
+    },
+    "misses": {
+      "default": true,
+      "type": "int"
+    },
+    "parent": {
+      "default": true,
+      "type": "str | None"
+    },
+    "priorities": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "project": {
+      "default": true,
+      "type": "str | None"
+    },
+    "source": {
+      "default": false,
+      "type": "str"
+    },
+    "stall": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    },
+    "words": {
+      "default": false,
+      "type": "str"
+    }
+  },
+  "Budget": {
+    "agent_stalls": {
+      "default": true,
+      "type": "bool"
+    },
+    "canvases": {
+      "default": true,
+      "type": "bool"
+    },
+    "caps": {
+      "default": true,
+      "type": "Mapping[str, int] | int | None"
+    },
+    "ceilings": {
+      "default": false,
+      "type": "Mapping[str, float]"
+    },
+    "curated": {
+      "default": true,
+      "type": "bool"
+    },
+    "curates": {
+      "default": true,
+      "type": "bool"
+    },
+    "front_pages": {
+      "default": true,
+      "type": "bool"
+    },
+    "hosted": {
+      "default": true,
+      "type": "bool"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "job_caps": {
+      "default": true,
+      "type": "int | None"
+    },
+    "judged_decisions": {
+      "default": true,
+      "type": "bool"
+    },
+    "judged_pages": {
+      "default": true,
+      "type": "bool"
+    },
+    "judged_tasks": {
+      "default": true,
+      "type": "bool"
+    },
+    "lane_caps": {
+      "default": true,
+      "type": "bool"
+    },
+    "live_runs": {
+      "default": true,
+      "type": "bool"
+    },
+    "long_run_hours": {
+      "default": true,
+      "type": "float | None"
+    },
+    "meta": {
+      "default": false,
+      "type": "float"
+    },
+    "meta_raises": {
+      "default": true,
+      "type": "bool"
+    },
+    "owed_replies": {
+      "default": true,
+      "type": "bool"
+    },
+    "own_threads": {
+      "default": true,
+      "type": "bool"
+    },
+    "owner_first": {
+      "default": true,
+      "type": "bool"
+    },
+    "owner_owed": {
+      "default": true,
+      "type": "bool"
+    },
+    "place_by_reply": {
+      "default": true,
+      "type": "bool"
+    },
+    "recount": {
+      "default": true,
+      "type": "bool"
+    },
+    "repo_caps": {
+      "default": true,
+      "type": "Mapping[str, Mapping[str, int]]"
+    },
+    "says_running": {
+      "default": true,
+      "type": "bool"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "upkeep_slot": {
+      "default": true,
+      "type": "bool"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    },
+    "zone": {
+      "default": false,
+      "type": "str"
+    }
+  },
+  "Change": {
+    "active": {
+      "default": false,
+      "type": "float"
+    },
+    "approval": {
+      "default": true,
+      "type": "str | None"
+    },
+    "approved": {
+      "default": true,
+      "type": "str | None"
+    },
+    "ask": {
+      "default": false,
+      "type": "str"
+    },
+    "base": {
+      "default": true,
+      "type": "str | None"
+    },
+    "body": {
+      "default": true,
+      "type": "str"
+    },
+    "branch": {
+      "default": true,
+      "type": "str | None"
+    },
+    "bypass": {
+      "default": true,
+      "type": "str | None"
+    },
+    "changed": {
+      "default": true,
+      "type": "str"
+    },
+    "checks": {
+      "default": true,
+      "type": "Mapping[str, str]"
+    },
+    "comments": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "faithful": {
+      "default": true,
+      "type": "bool | None"
+    },
+    "files": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "fresh": {
+      "default": true,
+      "type": "bool"
+    },
+    "graded": {
+      "default": true,
+      "type": "str | None"
+    },
+    "head": {
+      "default": false,
+      "type": "str"
+    },
+    "heard": {
+      "default": true,
+      "type": "frozenset[str]"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "idles": {
+      "default": true,
+      "type": "int"
+    },
+    "judged": {
+      "default": true,
+      "type": "float"
+    },
+    "judging": {
+      "default": true,
+      "type": "str | None"
+    },
+    "kind": {
+      "default": true,
+      "type": "str | None"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "lead": {
+      "default": true,
+      "type": "Mapping[str, str]"
+    },
+    "marked": {
+      "default": true,
+      "type": "str | None"
+    },
+    "matched": {
+      "default": true,
+      "type": "str | None"
+    },
+    "number": {
+      "default": false,
+      "type": "int"
+    },
+    "past": {
+      "default": true,
+      "type": "str | None"
+    },
+    "port_of": {
+      "default": true,
+      "type": "str | None"
+    },
+    "queued": {
+      "default": true,
+      "type": "str | None"
+    },
+    "read": {
+      "default": true,
+      "type": "str | None"
+    },
+    "ready": {
+      "default": true,
+      "type": "bool"
+    },
+    "repo": {
+      "default": false,
+      "type": "str"
+    },
+    "reviewed": {
+      "default": true,
+      "type": "tuple[Mapping[str, str], ...]"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
+    },
+    "scope": {
+      "default": true,
+      "type": "str"
+    },
+    "staging": {
+      "default": true,
+      "type": "str"
+    },
+    "status": {
+      "default": true,
+      "type": "str"
+    },
+    "stored": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "tap": {
+      "default": true,
+      "type": "Mapping[str, Any] | None"
+    },
+    "title": {
+      "default": true,
+      "type": "str"
+    },
+    "verdict": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    },
+    "why": {
+      "default": true,
+      "type": "str"
+    }
+  },
+  "Curation": {
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "since": {
+      "default": true,
+      "type": "float"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Decision": {
+    "answer": {
+      "default": true,
+      "type": "str | None"
+    },
+    "ask": {
+      "default": false,
+      "type": "str | None"
+    },
+    "doc": {
+      "default": false,
+      "type": "Mapping[str, Any]"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "picked": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Defect": {
+    "ask": {
+      "default": true,
+      "type": "str | None"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "signatures": {
+      "default": false,
+      "type": "tuple[str, ...]"
+    },
+    "tasked": {
+      "default": true,
+      "type": "int"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Follower": {
+    "attempt": {
+      "default": true,
+      "type": "int"
+    },
+    "cursor": {
+      "default": true,
+      "type": "int"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "tries": {
+      "default": true,
+      "type": "int"
+    },
+    "up": {
+      "default": true,
+      "type": "float | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Heard": {
+    "at": {
+      "default": false,
+      "type": "float"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "kind": {
+      "default": false,
+      "type": "str"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Lane": {
+    "asks": {
+      "default": true,
+      "type": "frozenset[str]"
+    },
+    "brief": {
+      "default": true,
+      "type": "str"
+    },
+    "briefed": {
+      "default": true,
+      "type": "int"
+    },
+    "canvas": {
+      "default": true,
+      "type": "str | None"
+    },
+    "canvassing": {
+      "default": true,
+      "type": "bool"
+    },
+    "channel": {
+      "default": false,
+      "type": "str"
+    },
+    "context": {
+      "default": true,
+      "type": "str | None"
+    },
+    "curated": {
+      "default": true,
+      "type": "float"
+    },
+    "held": {
+      "default": true,
+      "type": "tuple[int, ...]"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "indexed": {
+      "default": true,
+      "type": "str | None"
+    },
+    "ledger": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "model": {
+      "default": true,
+      "type": "str | None"
+    },
+    "parent": {
+      "default": true,
+      "type": "str | None"
+    },
+    "pending": {
+      "default": true,
+      "type": "tuple[int, ...]"
+    },
+    "rank": {
+      "default": true,
+      "type": "int"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Page": {
+    "about": {
+      "default": false,
+      "type": "str"
+    },
+    "at": {
+      "default": false,
+      "type": "float"
+    },
+    "blocks": {
+      "default": true,
+      "type": "tuple[Mapping[str, Any], ...]"
+    },
+    "doc": {
+      "default": true,
+      "type": "Mapping[str, Any] | None"
+    },
+    "head": {
+      "default": true,
+      "type": "Mapping[str, Any] | None"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str | None"
+    },
+    "post": {
+      "default": true,
+      "type": "str | None"
+    },
+    "returned": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "title": {
+      "default": true,
+      "type": "str"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "PastQueue": {
+    "answer": {
+      "default": true,
+      "type": "str | None"
+    },
+    "ask": {
+      "default": false,
+      "type": "str | None"
+    },
+    "change": {
+      "default": false,
+      "type": "str"
+    },
+    "doc": {
+      "default": false,
+      "type": "Mapping[str, Any]"
+    },
+    "head": {
+      "default": false,
+      "type": "str"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "picked": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Pending": {
+    "error": {
+      "default": true,
+      "type": "str"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": true,
+      "type": "str | None"
+    },
+    "op": {
+      "default": false,
+      "type": "str"
+    },
+    "path": {
+      "default": true,
+      "type": "str | None"
+    },
+    "record": {
+      "default": true,
+      "type": "str | None"
+    },
+    "records": {
+      "default": true,
+      "type": "tuple[tuple[str, str], ...]"
+    },
+    "repo": {
+      "default": false,
+      "type": "str"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Post": {
+    "about": {
+      "default": false,
+      "type": "str"
+    },
+    "at": {
+      "default": false,
+      "type": "float"
+    },
+    "broadcast": {
+      "default": true,
+      "type": "bool"
+    },
+    "channel": {
+      "default": false,
+      "type": "str"
+    },
+    "covers": {
+      "default": true,
+      "type": "frozenset[str] | None"
+    },
+    "doc": {
+      "default": false,
+      "type": "Mapping[str, Any]"
+    },
+    "done": {
+      "default": true,
+      "type": "bool"
+    },
+    "draft": {
+      "default": true,
+      "type": "bool"
+    },
+    "drawn": {
+      "default": true,
+      "type": "str | None"
+    },
+    "folded": {
+      "default": true,
+      "type": "bool"
+    },
+    "gone": {
+      "default": true,
+      "type": "bool"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lands": {
+      "default": true,
+      "type": "float | None"
+    },
+    "needs": {
+      "default": true,
+      "type": "bool"
+    },
+    "ref": {
+      "default": true,
+      "type": "str | None"
+    },
+    "returned": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "supersedes": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "to": {
+      "default": true,
+      "type": "str | None"
+    },
+    "tries": {
+      "default": true,
+      "type": "int"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Raise": {
+    "amount": {
+      "default": false,
+      "type": "float"
+    },
+    "answer": {
+      "default": true,
+      "type": "str | None"
+    },
+    "ask": {
+      "default": false,
+      "type": "str | None"
+    },
+    "day": {
+      "default": false,
+      "type": "str"
+    },
+    "doc": {
+      "default": false,
+      "type": "Mapping[str, Any]"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "key": {
+      "default": false,
+      "type": "str"
+    },
+    "label": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "picked": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Record": {
+    "cites": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "commit": {
+      "default": true,
+      "type": "str"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "kind": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": true,
+      "type": "str | None"
+    },
+    "path": {
+      "default": false,
+      "type": "str"
+    },
+    "pr": {
+      "default": true,
+      "type": "int | None"
+    },
+    "repo": {
+      "default": true,
+      "type": "str"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
+    },
+    "status": {
+      "default": false,
+      "type": "str"
+    },
+    "title": {
+      "default": true,
+      "type": "str"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Release": {
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "stream": {
+      "default": false,
+      "type": "str"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Ruling": {
+    "at": {
+      "default": false,
+      "type": "float"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "scope": {
+      "default": false,
+      "type": "str"
+    },
+    "source": {
+      "default": true,
+      "type": "str"
+    },
+    "supersedes": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    },
+    "words": {
+      "default": false,
+      "type": "str"
+    }
+  },
+  "Run": {
+    "about": {
+      "default": false,
+      "type": "str"
+    },
+    "asks": {
+      "default": true,
+      "type": "frozenset[str]"
+    },
+    "attach": {
+      "default": true,
+      "type": "list[str] | None"
+    },
+    "context": {
+      "default": true,
+      "type": "int"
+    },
+    "dollars": {
+      "default": true,
+      "type": "float"
+    },
+    "finished": {
+      "default": true,
+      "type": "float | None"
+    },
+    "held": {
+      "default": true,
+      "type": "Mapping[str, Any] | None"
+    },
+    "host": {
+      "default": true,
+      "type": "str | None"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "inbox": {
+      "default": true,
+      "type": "tuple[int, ...]"
+    },
+    "lane": {
+      "default": true,
+      "type": "str | None"
+    },
+    "lapses": {
+      "default": true,
+      "type": "int"
+    },
+    "model": {
+      "default": true,
+      "type": "str | None"
+    },
+    "outcome": {
+      "default": true,
+      "type": "str | None"
+    },
+    "pid": {
+      "default": true,
+      "type": "int | None"
+    },
+    "progress": {
+      "default": true,
+      "type": "str | None"
+    },
+    "read": {
+      "default": true,
+      "type": "int"
+    },
+    "result": {
+      "default": true,
+      "type": "str | None"
+    },
+    "role": {
+      "default": false,
+      "type": "str"
+    },
+    "session": {
+      "default": true,
+      "type": "str | None"
+    },
+    "started": {
+      "default": true,
+      "type": "float | None"
+    },
+    "stream": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "tokens": {
+      "default": true,
+      "type": "Mapping[str, int]"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    },
+    "warned": {
+      "default": true,
+      "type": "bool"
+    },
+    "workspace": {
+      "default": true,
+      "type": "str | None"
+    }
+  },
+  "Subject": {
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
+  "Task": {
+    "advances": {
+      "default": true,
+      "type": "str"
+    },
+    "ask": {
+      "default": false,
+      "type": "str"
+    },
+    "brief": {
+      "default": false,
+      "type": "str"
+    },
+    "effort": {
+      "default": true,
+      "type": "str | None"
+    },
+    "group": {
+      "default": true,
+      "type": "str | None"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "needs": {
+      "default": true,
+      "type": "Mapping[str, Any]"
+    },
+    "outcome": {
+      "default": true,
+      "type": "str | None"
+    },
+    "pick": {
+      "default": true,
+      "type": "str"
+    },
+    "rank": {
+      "default": true,
+      "type": "int"
+    },
+    "repo": {
+      "default": true,
+      "type": "str | None"
+    },
+    "role": {
+      "default": true,
+      "type": "str"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    },
+    "why": {
+      "default": true,
+      "type": "str | None"
+    }
+  },
+  "Transport": {
+    "attempt": {
+      "default": true,
+      "type": "int"
+    },
+    "cursor": {
+      "default": true,
+      "type": "int"
+    },
+    "error": {
+      "default": true,
+      "type": "str | None"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lost": {
+      "default": true,
+      "type": "float | None"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "tries": {
+      "default": true,
+      "type": "int"
+    },
+    "up": {
+      "default": true,
+      "type": "float | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  }
+}

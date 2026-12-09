@@ -1,0 +1,28 @@
+[[events]]
+kind = "owner.said"
+subject = "C1/1.0"
+data = { text = "fix the flaky test", channel = "C1" }
+
+[[judge]]
+lane = "lane-ci"
+channel = "C1"
+
+[[turns]]
+role = "owner"
+dollars = 0.2
+calls = [{ kind = "task", subject = "ask-1", data = { brief = "fix the flaky test" } }]
+
+[[turns]]
+role = "builder"
+dollars = 1.5
+
+[[turns]]
+role = "owner"
+dollars = 0.2
+calls = [{ kind = "say", subject = "ask-1", data = { doc = { blocks = [{ kind = "text", text = "*The flaky checkout test is fixed.* It waited a fixed two seconds for the page; it now waits for the page to load. {https://github.com/acme/app/pull/12|The fix} is open for review." }] }, done = true } }]
+
+[expect]
+reaction_s = 2
+dollars = 2
+model_calls = 5
+closed = ["ask-1", "task-6"]

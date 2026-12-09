@@ -1,0 +1,28 @@
+{
+    "commits": [
+        {
+            "message": "uploads retry once before failing",
+            "sha": "36e0efa22d2976f8f6e8655ec58d6dea82efaabe"
+        },
+        {
+            "message": "store each upload's attempt count",
+            "sha": "f93c5dfba1bbaaab5bee255e6de58ef860bcabb3"
+        }
+    ],
+    "files": [
+        {
+            "additions": 1,
+            "deletions": 0,
+            "filename": "fixture/migrations/0042_upload_attempts.sql",
+            "patch": "@@ -0,0 +1 @@\n+ALTER TABLE uploads ADD COLUMN attempts integer NOT NULL DEFAULT 0;",
+            "status": "added"
+        },
+        {
+            "additions": 11,
+            "deletions": 0,
+            "filename": "fixture/retry.py",
+            "patch": "@@ -0,0 +1,11 @@\n+import logging\n+\n+log = logging.getLogger(__name__)\n+\n+\n+def upload(send, body):\n+    try:\n+        return send(body, attempt=2)\n+    except TimeoutError:\n+        log.warning(\"upload timed out, retyring once\")\n+        return send(body, attempt=2)",
+            "status": "added"
+        }
+    ]
+}

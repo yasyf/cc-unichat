@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="ccu-token" content="{{token}}">
+  <meta name="theme-color" content="#f7f8f6">
+  <title>Queue · Unichat</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='10' fill='%23266b5c'/%3E%3Cpath d='M9 10v8a7 7 0 0 0 14 0v-8M16 10v10' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./app.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Workspace">
+      <a class="brand" href="#/queue" aria-label="Unichat home"><span class="brand-mark" aria-hidden="true">u</span><span>unichat<span class="brand-owner">Owner’s workspace</span></span></a>
+      <nav id="navigation" aria-label="Main navigation"></nav>
+      <div id="collections" class="collections"></div>
+      <div class="sidebar-bottom">
+        <button class="new-ask" data-command="general">＋ <span>New ask</span><kbd>/</kbd></button>
+        <div class="sidebar-utilities"><button id="notifications" data-command="notifications" aria-label="Enable browser notifications" title="Enable browser notifications">Notifications</button><button data-command="keys" aria-label="Keyboard shortcuts"><kbd>?</kbd></button></div>
+        <p id="connection" class="connection" role="status"><span class="connection-dot"></span>Connecting</p>
+      </div>
+    </aside>
+    <main id="main" class="workspace" tabindex="-1">
+      <div id="attention-band" class="attention-band" aria-label="Needs your attention"></div>
+      <header id="page-heading" class="page-heading"></header>
+      <div id="page-tools" class="page-tools"></div>
+      <div class="page-layout">
+        <section id="screen" aria-label="Current page"><div class="loading-state"><span class="loading-mark">u</span><h2>Connecting to your workspace</h2><p>Your work will appear here.</p></div></section>
+        <aside id="context" class="context" aria-label="In context" hidden></aside>
+      </div>
+      <footer class="workspace-footer"><div id="key-hints"></div><div id="receipt" class="quiet-receipt" role="status" aria-live="polite"></div></footer>
+    </main>
+  </div>
+  <dialog id="ask-dialog" class="ask-dialog" aria-labelledby="ask-dialog-title"><header><div><span class="eyebrow">New ask</span><h2 id="ask-dialog-title">What should we work on?</h2></div><button data-command="close-dialog" class="icon-button" aria-label="Close new ask">×</button></header><div id="general-composer"></div></dialog>
+  <dialog id="keys-dialog" class="keys-dialog" aria-labelledby="keys-title"><header><div><span class="eyebrow">Shortcuts</span><h2 id="keys-title">Keyboard shortcuts</h2></div><button data-command="close-dialog" class="icon-button" aria-label="Close shortcuts">×</button></header><div id="keys-content"></div></dialog>
+  <dialog id="visual-dialog" class="visual-dialog" aria-label="Expanded visual"><header><span id="visual-caption">Visual</span><button data-command="close-dialog" class="icon-button" aria-label="Close visual">×</button></header><div id="visual-expanded"></div></dialog>
+  <noscript>This dashboard needs JavaScript to receive live updates and send your answers.</noscript>
+</body>
+</html>

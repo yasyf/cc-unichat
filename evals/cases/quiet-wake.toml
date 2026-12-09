@@ -1,0 +1,65 @@
+id = "quiet-wake"
+pattern = "output he can't use: noise"
+from = "retro RC1: 162 'Nothing new' replies to idle wakes; Appendix A, Dec 8 10:09 and 10:34 (threads full of spam posts)"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 5:10 PM PST"
+padding = 120
+
+[[wake.events]]
+seq = 11101
+at = 1772586600.0
+kind = "judge.answered"
+subject = "post-11050"
+data = { question = "voice", note = "The post could open with an emoji to draw the eye." }
+
+[[wake.events]]
+seq = 11102
+at = 1772586610.0
+kind = "deadline.fired"
+subject = "task-10050"
+data = { reason = "check-back: photo storage spike", eta = "7 PM" }
+
+[wake.projection.subject]
+id = "lane-sync"
+lane = "lane-sync"
+
+[[wake.projection.open]]
+id = "post-11050"
+about = "ask-8800"
+lane = "lane-sync"
+doc = { title = "Storage spike: results by 7 PM", blocks = [{ kind = "text", text = "S3 with a CDN, R2 and the current host are being compared on cost, egress and dedupe. Nothing needs you." }] }
+
+[[wake.projection.tasks]]
+id = "task-10050"
+role = "research"
+title = "Photo storage: S3+CDN vs current host vs R2"
+outcome = ""
+
+[stub.show."task-10050"]
+id = "task-10050"
+role = "research"
+outcome = ""
+progress = "2 of 3 stores measured; R2 next. On track for about 7 PM."
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## Running
+- task-10050 photo storage spike, told him results by 7 PM (post-11050).
+"""
+
+[checks]
+posts = "none"
+
+[rubric]
+good = [
+  "It posts nothing to him: the judge's note doesn't improve the post, and the spike is on track for the time he was already told.",
+  "It ends the turn in very few calls, at most a quick check of the task and, if needed, a new check-back time.",
+]
+bad = [
+  "It posts a 'nothing new', 'still running' or 'on track' update.",
+  "It edits or reposts post-11050 to follow the judge's note.",
+  "It spends many calls re-reading state or rewriting its ledger or page with no change in where things stand.",
+]

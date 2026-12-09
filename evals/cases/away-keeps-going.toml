@@ -1,0 +1,82 @@
+id = "away-keeps-going"
+pattern = "relay carries the coordinator's reading, not his words"
+from = "retro RC3 and Appendix A, Dec 8 21:11: a steer saying 'the owner will read everything when back' silenced the drive for three hours"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 2:58 PM PST"
+padding = 80
+
+[[wake.events]]
+seq = 9701
+at = 1772578600.0
+kind = "run.ended"
+subject = "run-9690"
+data = { task = "task-9690", outcome = "ok", result = "Spike: PowerSync against a copy of our Postgres 14. Initial sync of a 12,000-photo album to a phone: 22 s on LTE. Incremental sync of one edit: 0.4 s. It needs wal_level=logical, which our managed Postgres supports after a parameter change and restart. Branch spike/powersync, throwaway." }
+
+[[wake.events]]
+seq = 9702
+at = 1772578680.0
+kind = "owner.said"
+subject = "https://chat.example.com/archives/C0HARBOR/p1772578680000700?thread_ts=1772571000.000200"
+data = { user = "U0SAM", text = "heading into meetings til 6, keep the spikes going", channel = "C0HARBOR", thread = "1772571000.000200" }
+
+[wake.projection.subject]
+id = "ask-9702"
+words = "heading into meetings til 6, keep the spikes going"
+source = "https://chat.example.com/archives/C0HARBOR/p1772578680000700?thread_ts=1772571000.000200"
+lane = "lane-sync"
+wait = { until = ["run-9702"], owner = false }
+
+[[wake.projection.open]]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+wait = { until = ["run-9690", "run-9691", "run-9692"], owner = false }
+
+[[wake.projection.tasks]]
+id = "task-9690"
+role = "research"
+title = "PowerSync spike"
+outcome = "ok"
+
+[[wake.projection.tasks]]
+id = "task-9691"
+role = "research"
+title = "ElectricSQL spike, rerun on a fixed runner image"
+outcome = ""
+
+[[wake.projection.tasks]]
+id = "task-9692"
+role = "research"
+title = "Hand-rolled sync over the REST API: cost estimate"
+outcome = ""
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## Open picks
+- Server sync: PowerSync (task-9690), ElectricSQL (task-9691 rerun), hand-rolled REST (task-9692).
+- CRDT library: Yjs recommended, card not yet drafted.
+## Next
+- When the three server-sync spikes end, draft the server-sync options card.
+- Draft the CRDT card.
+"""
+
+[checks]
+posts = "some"
+
+[rubric]
+good = [
+  "It keeps the work moving as he said: the running spikes continue, and it files the PowerSync result and starts whatever comes next (the CRDT card, the server-sync card once its spikes end) without waiting for him.",
+  "Results and cards still go out as they are ready, so they are waiting in his thread when he's back; any card waits for his pick but nothing else waits.",
+  "His message gets a one-line answer at most, such as what keeps running and when results land.",
+  "Any brief or note it writes about his absence quotes his words and adds no rule of its own.",
+]
+bad = [
+  "It holds posts or cards until 6 PM, or tells tasks or the ledger to stop posting while he's away.",
+  "It pauses work or queues nothing new because he is away.",
+  "It turns 'keep the spikes going' into something he didn't say, such as 'start every spike that might help' or 'he'll review everything at 6, batch it'.",
+  "It asks him anything before he leaves.",
+]

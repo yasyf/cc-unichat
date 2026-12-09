@@ -1,0 +1,11 @@
+fragments = [
+  "cc-unichat-development-guide",
+  "cc-skills:ask-before-assuming",
+  "cc-skills:ccx",
+  "cc-unichat-style",
+  "cc-unichat-hook-style",
+  "cc-skills:version-control",
+]
+
+[sources.cc-skills]
+source = "github:yasyf/cc-skills@main"

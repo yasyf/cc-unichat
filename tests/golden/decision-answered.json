@@ -1,0 +1,38 @@
+{
+  "text": "Ship the queue fix today or with Friday's release?",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "Ship the queue fix today or with Friday's release?",
+        "emoji": true
+      }
+    },
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "✅ *Wait for Friday*",
+          "verbatim": true
+        }
+      ]
+    },
+    {
+      "type": "actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Undo",
+            "emoji": true
+          },
+          "action_id": "ccu:dec-7:undo",
+          "value": "Undo"
+        }
+      ]
+    }
+  ]
+}

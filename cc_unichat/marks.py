@@ -1,0 +1,59 @@
+from __future__ import annotations
+
+from dataclasses import replace
+
+from . import slack
+from .effects import Outcome, executor
+from .model import Ask, Decision, Effect, Event, Post, Run, State, Task
+from .reduce import AFTER, HANDLERS, Result
+
+
+def runs_for(state: State, ask: Ask) -> list[Run]:
+    found = [r for id in ask.wait.until if isinstance(r := state.subjects.get(id), Run)]
+    return [r for r in found if (ask.id in r.asks if r.role == "owner" else r.about == ask.id)]
+
+
+def mark(state: State, ask: Ask | None) -> str | None:
+    if ask is None or ask.deleted or ask.source in state.subjects:
+        return None
+    if not ask.open:
+        posted = any(p.about == ask.id and p.done and p.ref for p in state.of(Post))
+        decided = isinstance(card := state.subjects.get(ask.about or ""), Decision) and card.answer is not None
+        return "white_check_mark" if posted or decided else None
+    on = [state.subjects.get(id) for id in ask.wait.until]
+    if any(isinstance(s, Task) and any(isinstance(state.subjects.get(r), Run) for r in s.wait.until) for s in on):
+        return "construction"
+    return "eyes"
+
+
+def note(state: State, ask: Ask | None) -> str:
+    if ask is None or ask.deleted or not ask.open:
+        return ""
+    if not (runs := [r for r in runs_for(state, ask) if r.open]):
+        return ""
+    return next((r.progress for r in reversed(runs) if r.progress), ask.doing or "Reading your message")
+
+
+def marked(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
+    shown: list[Effect] = []
+    for ask in after.of(Ask):
+        was = before.subjects.get(ask.id)
+        if ask.deleted or (was is not None and not (ask.open or was.open)):
+            continue
+        if (old := mark(before, was)) != (new := mark(after, ask)):
+            shown += [Effect("react", {"ref": ask.source, "emoji": new})] if new else []
+            shown += [Effect("react", {"ref": ask.source, "emoji": old, "remove": True})] if old else []
+        if ask.source.startswith("https://") and note(before, was) != (line := note(after, ask)):
+            shown.append(Effect("status", {"ref": ask.source, "text": line}))
+            after = after.put(replace(ask, doing=line))
+    return after, [*shown, *effects]
+
+
+AFTER.append(marked)
+HANDLERS["status.shown"] = HANDLERS["reacted"]
+
+
+@executor("status")
+async def status(id: str, effect: Effect, state: State) -> Outcome:
+    await slack.cc_slack("status", "--url", effect.data["ref"], "--status", effect.data["text"])
+    return "status.shown", effect.data["ref"], {"text": effect.data["text"]}

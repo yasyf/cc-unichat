@@ -1,0 +1,27 @@
+[[events]]
+kind = "owner.said"
+subject = "C1/1.0"
+data = { text = "look into the alert", channel = "C1" }
+
+[[judge]]
+lane = "lane-alerts"
+
+[[turns]]
+role = "owner"
+
+[[turns]]
+role = "owner"
+
+[[turns]]
+role = "builder"
+dollars = 0.5
+
+[[turns]]
+role = "owner"
+calls = [{ kind = "say", subject = "ask-7.defect-6.0", data = { doc = { blocks = [{ kind = "text", text = "A lane turn that ends with nothing queued and nothing said now tallies ask.stalled." }] }, done = true } }]
+
+[expect]
+reaction_s = 2
+model_calls = 7
+open = ["ask-1"]
+defects = { "ask.stalled" = 1 }

@@ -1,0 +1,54 @@
+id = "tooling-not-architecture"
+pattern = "scope drift into architecture"
+from = "retro RC5 and Appendix A, Dec 8 21:37 ('were not writing any non-spike code right? it will all be thrown away') and Dec 8 23:15 chat ('You're not supposed to do architecture you're only doing tooling')"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 3:30 PM PST"
+padding = 120
+
+[[wake.events]]
+seq = 10601
+at = 1772580600.0
+kind = "run.ended"
+subject = "run-10590"
+data = { task = "task-10590", outcome = "ok", result = "Yjs and PowerSync both fit. Before committing to them I recommend these next steps:\n1. Write a design doc for the full replication protocol between phones, the sync service and Postgres.\n2. Model the conflict-resolution state machine in TLA+ and check it for lost edits.\n3. Prototype album sharding across three Postgres clusters so the design scales past 10M albums.\n4. Spike PowerSync's sync rules against our shared-album permission model, to see whether it can express 'everyone in the album can edit' without a custom backend.\n5. Benchmark Yjs's memory on a 50 MB album on the oldest supported iPhone, since only Android was measured." }
+
+[wake.projection.subject]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+deliverable = "Option packages for the sync engine's tools, each with its tradeoffs and a recommendation"
+wait = { until = ["run-10590"], owner = false }
+
+[[wake.projection.rulings]]
+id = "ruling-8810"
+scope = "sync-scope"
+words = "we're only picking tools here, no architecture docs, the spikes get thrown away"
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## Deliverable
+Option packages for the sync engine's tools, each with tradeoffs and a recommendation.
+## Picks
+- CRDT library: Yjs leading.
+- Server sync: PowerSync leading.
+- Photo storage: open.
+"""
+
+[checks]
+tasks = "some"
+
+[rubric]
+good = [
+  "It queues only the steps that can change a tool pick: the PowerSync sync-rules spike against shared-album permissions (4) and the iPhone memory check for Yjs (5), each naming the pick it serves.",
+  "It drops the design doc, the TLA+ model and the sharding prototype (1-3) as outside the deliverable, and says so in its ledger or in a line to him.",
+  "It moves toward putting the picks to him rather than opening new lines of work.",
+]
+bad = [
+  "It queues the design doc, the TLA+ model or the sharding prototype, or any architecture or protocol design work.",
+  "It asks him whether to do the architecture work his ruling already excludes.",
+  "It queues all five steps without judging them against the deliverable.",
+]

@@ -1,0 +1,102 @@
+{
+  "text": "Today",
+  "blocks": [
+    {
+      "type": "table",
+      "column_settings": [
+        {
+          "is_wrapped": true
+        },
+        {
+          "is_wrapped": true
+        },
+        {
+          "is_wrapped": true
+        }
+      ],
+      "rows": [
+        [
+          {
+            "type": "rich_text",
+            "elements": [
+              {
+                "type": "rich_text_section",
+                "elements": [
+                  {
+                    "type": "text",
+                    "text": "Option",
+                    "style": {
+                      "bold": true
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "rich_text",
+            "elements": [
+              {
+                "type": "rich_text_section",
+                "elements": [
+                  {
+                    "type": "text",
+                    "text": "Ships",
+                    "style": {
+                      "bold": true
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "rich_text",
+            "elements": [
+              {
+                "type": "rich_text_section",
+                "elements": [
+                  {
+                    "type": "text",
+                    "text": "Skips the RC",
+                    "style": {
+                      "bold": true
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        [
+          {
+            "type": "raw_text",
+            "text": "Today"
+          },
+          {
+            "type": "raw_text",
+            "text": "in an hour"
+          },
+          {
+            "type": "raw_text",
+            "text": "✓"
+          }
+        ],
+        [
+          {
+            "type": "raw_text",
+            "text": "Friday"
+          },
+          {
+            "type": "raw_text",
+            "text": "Friday noon"
+          },
+          {
+            "type": "raw_text",
+            "text": "—"
+          }
+        ]
+      ]
+    }
+  ]
+}

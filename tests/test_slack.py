@@ -1,0 +1,702 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from cc_unichat import intake, marks, picture, prcard, reduce, slack
+from cc_unichat.doc import Doc
+from cc_unichat.effects import Refused
+from cc_unichat.model import Effect, Post, State
+from cc_unichat.slack import Drawn, Slack, SlackError, View, layout, rebind
+from tests.cases import CASES, DECISION, GOLDEN, MERGE, QUESTION, rendered
+from tests.changes import ONE
+from tests.test_reduce import Story, routed
+
+ROOT = "https://acme.slack.com/archives/C1/p1700000000000000"
+OTHER = json.dumps({"id": DECISION, "label": "Other", "q": QUESTION["title"], "o": ["Ship today", "Wait for Friday"]})
+BARE_URL = re.compile(r"(?<![<|])https?://")
+
+
+class Fake:
+    def __init__(self, *failures: str) -> None:
+        self.calls: list[tuple[str, ...]] = []
+        self.cards: list[dict[str, Any]] = []
+        self.failures = list(failures)
+
+    async def __call__(self, *args: str) -> dict[str, Any]:
+        self.calls.append(args)
+        if self.failures:
+            raise SlackError(self.failures.pop(0))
+        match args:
+            case ("card", "render", "--card", path):
+                self.cards.append(json.loads(Path(path).read_text()))
+                return {"blocks": rendered("pr-card")}
+            case ("send", *_):
+                return {"permalink": f"https://acme.slack.com/archives/C1/p1700000000{len(self.calls):06d}"}
+            case ("reply", *_):
+                found = reduce.PERMALINK.search(flag(args, "--url"))
+                assert found is not None
+                ch, ts = found[1], f"{found[3]}.{found[4]}" if found[3] else f"{found[2][:-6]}.{found[2][-6:]}"
+                url = f"https://acme.slack.com/archives/{ch}/p1700000000{len(self.calls):06d}"
+                return {"permalink": f"{url}?thread_ts={ts}&cid={ch}"}
+        return {}
+
+    def sent(self, verb: str) -> list[tuple[str, ...]]:
+        return [call for call in self.calls if call[0] == verb]
+
+
+def flag(call: tuple[str, ...], name: str) -> str:
+    return call[call.index(name) + 1]
+
+
+def texts(blocks: list[dict[str, Any]]) -> str:
+    return json.dumps(blocks, ensure_ascii=False)
+
+
+def buttons(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    found = [b.get("accessory", {}) for b in blocks] + [e for b in blocks for e in b.get("elements", ())]
+    return [e for e in found if e.get("type") == "button"]
+
+
+def actions(blocks: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    return [(e["action_id"], e.get("value", "")) for e in buttons(blocks) if "action_id" in e]
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> Fake:
+    fake = Fake()
+    monkeypatch.setattr(slack, "cc_slack", fake)
+    return fake
+
+
+def checked(story: Any, said: list[Effect]) -> list[Effect]:
+    return said
+
+
+async def run(story: Any, effect: Effect) -> Any:
+    executor = slack.published if effect.kind == "publish" else slack.reacted
+    kind, subject, data = await executor("x", effect, story.state)
+    return story(kind, subject, **data)
+
+
+def asked() -> Any:
+    story = routed()
+    story("decide", "ask-1", doc=QUESTION)
+    return story
+
+
+def published_effect(story: Any) -> Effect:
+    return next(e for e in reversed(story.effects) if e.kind == "publish")
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_each_block_kind_and_card_draws_as_its_golden(name: str) -> None:
+    assert CASES[name]() == json.loads((GOLDEN / f"{name}.json").read_text())
+
+
+def test_a_decision_card_lists_each_option_once_beside_its_own_button_and_offers_other() -> None:
+    blocks = CASES["options-rich"]()["blocks"]
+    assert actions(blocks) == [
+        (f"ccu:{DECISION}:0", "Ship today"),
+        (f"ccu:{DECISION}:1", "Wait for Friday"),
+        (f"ccu:other:{DECISION}", OTHER),
+    ]
+    assert [b["type"] for b in blocks].count("table") == 1
+
+
+def test_options_without_detail_draw_as_one_actions_row_and_rows_never_repeat_a_buttons_label() -> None:
+    bare = {
+        "title": "Which ellipsis should truncate use?",
+        "blocks": [
+            {
+                "kind": "options",
+                "options": [{"label": "Keep single …"}, {"label": "Use ASCII ..."}, {"label": "Drop ellipsis"}],
+            }
+        ],
+    }
+    drawn = layout(Doc.of(bare), View(DECISION)).blocks
+    assert [b["type"] for b in drawn] == ["header", "actions"]
+    assert [e["text"]["text"] for e in drawn[1]["elements"]] == [
+        "Keep single …",
+        "Use ASCII ...",
+        "Drop ellipsis",
+        "Other",
+    ]
+    assert actions(drawn)[:3] == [
+        (f"ccu:{DECISION}:0", "Keep single …"),
+        (f"ccu:{DECISION}:1", "Use ASCII ..."),
+        (f"ccu:{DECISION}:2", "Drop ellipsis"),
+    ]
+
+    detailed = {
+        "title": "Which ellipsis should truncate use?",
+        "blocks": [
+            {
+                "kind": "options",
+                "options": [
+                    {"label": "Keep single …", "detail": "No change; truncate stays as merged."},
+                    {"label": "Use ASCII ...", "detail": "Three ASCII periods instead of ….", "cost": "2 extra chars"},
+                    {"label": "Drop ellipsis"},
+                ],
+                "recommended": "Keep single …",
+            }
+        ],
+    }
+    drawn = layout(Doc.of(detailed), View(DECISION)).blocks
+    assert [b["type"] for b in drawn] == ["header", "section", "section", "actions"]
+    assert drawn[1]["text"]["text"] == "*Keep single …*\nNo change; truncate stays as merged."
+    assert drawn[1]["accessory"]["text"]["text"] == "Keep single …"
+    assert drawn[1]["text"]["text"] != drawn[1]["accessory"]["text"]["text"]
+    assert drawn[2]["text"]["text"] == "*Use ASCII ...*\nThree ASCII periods instead of ….\n_Costs:_ 2 extra chars"
+    assert drawn[2]["accessory"]["text"]["text"] == "Use ASCII ..."
+    assert drawn[2]["text"]["text"] != drawn[2]["accessory"]["text"]["text"]
+    assert [e["text"]["text"] for e in drawn[3]["elements"]] == ["Drop ellipsis", "Other"]
+    assert actions(drawn)[:3] == [
+        (f"ccu:{DECISION}:0", "Keep single …"),
+        (f"ccu:{DECISION}:1", "Use ASCII ..."),
+        (f"ccu:{DECISION}:2", "Drop ellipsis"),
+    ]
+
+
+def test_every_control_on_a_drawn_card_maps_to_an_input_event() -> None:
+    for name in ("options-rich", "options-yes-no", "pr-card", "stack-card", "decision-answered"):
+        for action, value in actions(CASES[name]()["blocks"]):
+            match intake.heard(action, value):
+                case None:
+                    assert action.startswith(("ccu:open:", "ccu:other:"))
+                case ("decision.answered", decision, {"answer": answer}):
+                    assert (decision, answer) == (DECISION, json.loads(value)["label"] if value[:1] == "{" else value)
+                case ("decision.explain", decision, {}):
+                    assert decision == DECISION
+                case heard:
+                    assert heard == ("decision.undone", DECISION, {})
+    other = next(json.loads(v) for a, v in actions(CASES["pr-card"]()["blocks"]) if a.startswith("ccu:other:"))
+    wrote = json.dumps(other | {"label": "B in A's style"})
+    assert intake.heard(f"ccu:wrote:{DECISION}", wrote) == (
+        "decision.answered",
+        DECISION,
+        {"answer": "B in A's style", "head": other["head"]},
+    )
+    with pytest.raises(ValueError):
+        intake.heard("cc-slack-card:wait:0:dec-7", "Merge")
+
+
+def test_the_pr_card_keeps_cc_slacks_layout_with_the_daemons_controls_and_no_clock() -> None:
+    blocks = rebind(rendered("pr-card"), DECISION, "1" * 40, "", {})
+    assert not [action for action, _ in actions(blocks) if action.startswith("cc-slack-card:")]
+    assert "card-tag" not in [b.get("block_id") for b in blocks]
+    assert [b["type"] for b in blocks][-1] == "actions"
+    with pytest.raises(SlackError):
+        unknown = [{"type": "actions", "elements": [{"type": "button", "action_id": "cc-slack-card:new:x"}]}]
+        rebind(unknown, DECISION, "1" * 40, "", {})
+
+
+def test_a_pr_card_shows_no_shas_or_filler_sections() -> None:
+    drawn = texts(CASES["pr-card"]()["blocks"])
+    assert "4f9e2a1c" not in drawn
+    assert not re.search(r"(?i)waits on|where it stands", drawn)
+
+
+async def test_a_post_that_names_an_open_decision_carries_its_card_in_the_thread_and_no_bare_url(fake: Fake) -> None:
+    story = asked()
+    await run(story, published_effect(story))
+    said = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "One question waits: {dec-3|ship day}."}]})
+    effects = checked(story, said)
+    await run(story, effects[0])
+    root = story.state[effects[0].data["post"]]
+    sent = fake.sent("send")[-1]
+    assert f"<{story.state['post-3'].ref}|ship day>" in flag(sent, "--blocks")
+    assert not BARE_URL.search(flag(sent, "--blocks"))
+    card = story.state[f"{root.id}.dec-3"]
+    assert (card.about, card.to) == ("dec-3", root.ref)
+    await run(story, story.effects[-1])
+    assert slack.resolved("dec-3", story.state) == story.state[f"{root.id}.dec-3"].ref
+    reply = fake.sent("reply")[-1]
+    assert flag(reply, "--url") == root.ref
+    assert ("ccu:dec-3:1", "Wait for Friday") in actions(json.loads(flag(reply, "--blocks")))
+    assert story("post.published", root.id, ref=root.ref, drawn=root.drawn) == []
+
+
+async def test_an_answer_redraws_every_card_of_the_decision_collapsed_with_undo_and_undo_brings_buttons_back(
+    fake: Fake,
+) -> None:
+    story = asked()
+    await run(story, published_effect(story))
+    effects = story("decision.answered", "dec-3", answer="Wait for Friday")
+    await run(story, effects[0])
+    edited = json.loads(flag(fake.sent("edit")[-1], "--blocks"))
+    assert actions(edited) == [("ccu:dec-3:undo", "Undo")]
+    assert "✅ *Wait for Friday*" in texts(edited)
+    effects = story("decision.undone", "dec-3")
+    await run(story, effects[0])
+    assert ("ccu:dec-3:0", "Ship today") in actions(json.loads(flag(fake.sent("edit")[-1], "--blocks")))
+
+
+async def test_a_publish_rerun_after_a_restart_never_posts_twice(fake: Fake) -> None:
+    story = asked()
+    effect = published_effect(story)
+    first = await slack.published("x", effect, story.state)
+    retried = story("deadline.fired", "post-3", deadline=story.state["post-3"].wait.deadline)
+    await slack.published("y", retried[0], story.state)
+    assert [flag(call, "--request-key") for call in fake.sent("send")] == ["0-post-3", "0-post-3"]
+    story(*first[:2], **first[2])
+    await run(story, effect)
+    assert len(fake.sent("send")) == 2
+    assert fake.sent("edit") == []
+
+
+async def test_a_forced_publish_edits_a_post_even_when_its_drawing_is_unchanged(fake: Fake) -> None:
+    story = asked()
+    effect = published_effect(story)
+    await run(story, effect)
+    await run(story, Effect("publish", {**effect.data, "force": True}))
+    assert len(fake.sent("edit")) == 1
+
+
+async def test_a_restart_redraws_no_post(fake: Fake) -> None:
+    story = asked()
+    await run(story, published_effect(story))
+    assert [e for e in story("daemon.started", "daemon") if e.kind == "publish"] == []
+    assert fake.sent("edit") == []
+
+
+async def test_a_post_goes_to_its_thread_its_person_or_its_lane_channel(fake: Fake) -> None:
+    for to, verb, where in ((ROOT, "reply", ROOT), ("U2", "send", "U2"), (None, "send", "C1")):
+        story = routed()
+        said = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "hi"}]}, **({"to": to} if to else {}))
+        effects = checked(story, said)
+        await run(story, effects[0])
+        call = fake.calls[-1]
+        assert call[0] == verb and where in call and "--request-key" in call
+        assert flag(call, "--sender") == "claude · Ship it"
+    story = Story()
+    story("owner.said", ROOT, text="check status", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-main", channel="C1")
+    effects = checked(story, story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "all green"}]}))
+    await run(story, effects[0])
+    assert flag(fake.calls[-1], "--sender") == "claude · Your asks"
+
+
+async def test_a_post_to_an_ask_decision_or_post_lands_where_that_subjects_thread_is(fake: Fake) -> None:
+    story = asked()
+    await run(story, published_effect(story))
+    card = story.state["post-3"].ref
+    for to, verb, where in (("dec-3", "reply", card), ("post-3", "reply", card), ("ask-1", "send", "C1")):
+        effects = checked(story, story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "hi"}]}, to=to))
+        await run(story, effects[0])
+        assert fake.calls[-1][0] == verb and where in fake.calls[-1]
+    assert story.state.defects == {}
+
+
+async def test_an_answer_to_his_slack_message_replies_in_its_thread(fake: Fake) -> None:
+    story = routed()
+    story("owner.said", ROOT, text="whats the status", channel="C1")
+    story("judge.answered", "ask-3", question="route", lane="lane-a", channel="C1")
+    effects = checked(story, story("say", "ask-3", doc={"blocks": [{"kind": "text", "text": "in review"}]}, done=True))
+    await run(story, next(e for e in effects if e.kind == "publish"))
+    call = fake.calls[-1]
+    assert call[0] == "reply" and flag(call, "--url") == ROOT
+
+
+async def test_a_retract_of_a_message_already_gone_is_done(monkeypatch: pytest.MonkeyPatch) -> None:
+    post = Post(id="post-1", wait=None, about="ask-1", channel="C1", doc={}, at=0.0, ref=ROOT)
+    effect, state = Effect("retract", {"post": "post-1"}), State().put(post)
+    monkeypatch.setattr(slack, "cc_slack", Fake("slack: message_not_found"))
+    assert await slack.retracted("x", effect, state) == ("post.retracted", "post-1", {})
+    monkeypatch.setattr(slack, "cc_slack", Fake("slack: ratelimited"))
+    with pytest.raises(SlackError):
+        await slack.retracted("x", effect, state)
+
+
+async def test_a_reaction_goes_to_the_message_it_marks(fake: Fake) -> None:
+    story = routed()
+    await run(story, Effect("react", {"ref": ROOT, "emoji": "eyes"}))
+    await run(story, Effect("react", {"ref": ROOT, "emoji": "eyes", "remove": True}))
+    assert fake.calls == [
+        ("react", "--url", ROOT, "--name", "eyes"),
+        ("react", "--url", ROOT, "--name", "eyes", "--remove"),
+    ]
+
+
+async def test_a_loader_line_is_set_and_cleared_in_his_messages_thread(fake: Fake) -> None:
+    for text in ("Reading where it stands", ""):
+        shown = await marks.status("x", Effect("status", {"ref": ROOT, "text": text}), State())
+        assert shown == ("status.shown", ROOT, {"text": text})
+    assert fake.calls == [("status", "--url", ROOT, "--status", t) for t in ("Reading where it stands", "")]
+
+
+def test_a_reference_resolves_to_slack_for_open_and_answered_cards_and_to_words_before_publish() -> None:
+    story = asked()
+    doc = Doc.of({"blocks": [{"kind": "text", "text": "{dec-3|ship day} {post-3|the card} {ask-1|the ask}"}]})
+    assert slack.links(doc, story.state) == {}
+    before = texts(layout(doc, View(links=slack.links(doc, story.state))).blocks)
+    assert "ship day" in before and "<" not in before
+    story("post.published", "post-3", ref=ROOT, drawn="d")
+    assert slack.links(doc, story.state) == {"dec-3": ROOT, "post-3": ROOT}
+    opened = texts(layout(doc, View(links=slack.links(doc, story.state))).blocks)
+    assert f"<{ROOT}|ship day>" in opened and f"<{ROOT}|the card>" in opened and "the ask" in opened
+    deadline = story.state["dec-3"].wait.deadline
+    story.at = deadline
+    story("deadline.fired", "dec-3", deadline=deadline)
+    assert slack.links(doc, story.state) == {}
+    newer = f"{ROOT[:-1]}9"
+    story("post.published", "post-5.dec-3", ref=newer, drawn="d2")
+    assert slack.links(doc, story.state) == {"dec-3": newer}
+    assert f"<{newer}|ship day>" in texts(layout(doc, View(links=slack.links(doc, story.state))).blocks)
+    story("decision.answered", "dec-3", answer="Ship today")
+    assert slack.links(doc, story.state) == {"dec-3": newer}
+    drawn = layout(doc, View(links=slack.links(doc, story.state)))
+    assert f"<{newer}|ship day>" in texts(drawn.blocks) and "the ask" in texts(drawn.blocks)
+
+
+def test_a_tap_is_recorded_against_its_decision_with_no_card_or_session_alive() -> None:
+    story = asked()
+    kind, subject, data = intake.heard("ccu:dec-3:1", "Wait for Friday")
+    story(kind, subject, **data)
+    assert story.state["dec-3"].answer == "Wait for Friday"
+
+
+async def test_a_post_in_a_cards_own_thread_does_not_draw_the_card_under_itself(fake: Fake) -> None:
+    story = asked()
+    await run(story, published_effect(story))
+    card = story.state["post-3"].ref
+    doc = {"blocks": [{"kind": "text", "text": "Ask me about {dec-3|this} here."}]}
+    effects = checked(story, story("say", "ask-1", doc=doc, to=card))
+    assert await run(story, effects[0]) == []
+    assert [p.id for p in story.state.of(Post) if p.about == "dec-3"] == ["post-3"]
+
+
+def test_a_pr_card_title_fits_cc_slacks_limit_without_cutting_a_word() -> None:
+    words = "claim every host in one call " * 8
+    title = prcard.titled(words)
+    assert len(title) <= prcard.TITLE_CHARS and title.endswith("…") and words.startswith(f"{title[:-1]} ")
+    assert prcard.titled("  claim  hosts ") == "claim hosts"
+
+
+def test_a_resurfaced_pr_card_says_it_still_waits_until_he_answers() -> None:
+    raw = {
+        "blocks": [
+            {"kind": "change", "change": "change-1"},
+            MERGE,
+            {"kind": "status", "state": "waiting", "text": "Still waiting on you"},
+        ]
+    }
+    shown = {"changes": {"change-1": ONE}, "cards": {"change-1": rendered("pr-card")}}
+    assert "Still waiting on you" in texts(layout(Doc.of(raw), View(DECISION, **shown)).blocks)
+    assert "Still waiting on you" not in texts(layout(Doc.of(raw), View(DECISION, answer="Merge", **shown)).blocks)
+
+
+@pytest.mark.parametrize(("said", "refused"), [("slack: channel_not_found", True), ("slack: ratelimited", False)])
+async def test_slack_refusing_a_post_is_terminal_and_anything_else_may_be_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, said: str, refused: bool
+) -> None:
+    bin = tmp_path / "cc-slack"
+    bin.write_text(f"#!/bin/sh\necho '{said}' >&2\nexit 1\n")
+    bin.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    with pytest.raises(SlackError) as raised:
+        await slack.cc_slack("send", "--channel", "C1")
+    assert (isinstance(raised.value, Refused), str(raised.value)) == (refused, said)
+
+
+async def test_a_pr_cards_waits_action_ids_and_request_key_satisfy_cc_slacks_pattern_and_taps_answer_it(
+    fake: Fake,
+) -> None:
+    pattern = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+    channel = Slack(fake, GOLDEN)
+    long_repo = "very-long-organization-name/extremely-long-repository-name-here"
+    for pr in ("yasyf/ccu-rehearsal#2", "yasyf/my_repo:v2#99", f"{long_repo}#12345"):
+        story = routed()
+        story.at = 1_796_340_363.336
+        story("task", "ask-1", brief="open the pr")
+        story("change.reported", pr, run="run-3", head=ONE["head"])
+        story(
+            "change.read",
+            pr,
+            asked=ONE["head"],
+            head=ONE["head"],
+            title=ONE["title"],
+            body="",
+            state="open",
+            base="main",
+            branch="fix",
+            files=["a.py"],
+            comments=[],
+            checks={},
+        )
+        story("change.graded", pr, head=ONE["head"], read=ONE["head"], verdict="pending")
+        decision_id = f"{pr}@{ONE['head'][:7]}"
+        post = next(p for p in story.state.of(Post) if p.about == decision_id)
+        await channel.publish(post, story.state)
+        assert pattern.match(fake.cards[-1]["waits"])
+        sent = fake.sent("send")[-1]
+        assert pattern.match(flag(sent, "--request-key"))
+        drawn_actions = actions(json.loads(flag(sent, "--blocks")))
+        assert drawn_actions
+        for action_id, value in drawn_actions:
+            assert pattern.match(action_id)
+            match intake.heard(action_id, value):
+                case None:
+                    assert action_id.startswith(("ccu:open:", "ccu:other:"))
+                case ("decision.answered", subject, {"answer": answer, "head": head}):
+                    assert (subject, head) == (decision_id, ONE["head"])
+                    assert answer in ("Merge", "Hold")
+                case ("decision.explain", subject, {}):
+                    assert subject == decision_id
+                case unexpected:
+                    raise AssertionError(unexpected)
+        merge = next((a, v) for a, v in drawn_actions if a.endswith(":0"))
+        kind, subject, data = intake.heard(*merge)
+        story(kind, subject, **data)
+        assert story.state[decision_id].answer == "Merge"
+        other = next(json.loads(v) for a, v in drawn_actions if a.startswith("ccu:other:"))
+        assert intake.heard(f"ccu:wrote:{decision_id}", json.dumps(other | {"label": "Ship tomorrow"})) == (
+            "decision.answered",
+            decision_id,
+            {"answer": "Ship tomorrow", "head": ONE["head"]},
+        )
+        undo_button = slack.undo(decision_id)["elements"][0]
+        assert pattern.match(undo_button["action_id"])
+        assert intake.heard(undo_button["action_id"], undo_button["value"]) == ("decision.undone", decision_id, {})
+
+
+def test_an_answered_pr_card_draws_what_the_tap_did_without_a_stale_label_line() -> None:
+    raw = {"blocks": [{"kind": "change", "change": "change-1"}, MERGE]}
+    cases = (
+        ("Merge", "Approved"),
+        ("Hold", "Held"),
+        ("Merge past the queue", "Approved past the queue"),
+        ("Keep it in the queue", "Kept in the queue"),
+        ("Ship after lunch", "Ship after lunch"),
+    )
+    for answer, expected in cases:
+        drawn = layout(Doc.of(raw), View(DECISION, answer=answer, changes={"change-1": ONE}))
+        assert f"· {expected}" in texts(drawn.blocks)
+        assert "Merged" not in texts(drawn.blocks)
+        assert not [b for b in drawn.blocks if b["type"] == "context"]
+        assert actions(drawn.blocks) == [(f"ccu:{DECISION}:undo", "Undo")]
+    for state_name, label in (("MERGED", "🟣 Merged"), ("CLOSED", "⚪ Closed without merging")):
+        landed = ONE | {"prs": [{**ONE["prs"][0], "state": state_name}]}
+        shown = layout(Doc.of(raw), View(DECISION, answer="Merge", changes={"change-1": landed}))
+        assert f"· {label}" in texts(shown.blocks)
+        assert not [b for b in shown.blocks if b["type"] == "context"]
+        assert actions(shown.blocks) == []
+
+
+def test_no_drawn_card_has_a_button_with_an_empty_value_and_explain_still_resolves_its_decision() -> None:
+    for name in ("pr-card", "stack-card", "options-rich", "options-yes-no", "decision-answered", "pr-card.answered"):
+        drawn = buttons(CASES[name]()["blocks"])
+        assert drawn
+        assert all("value" not in button or button["value"] for button in drawn)
+    for decision_id in (DECISION, "yasyf/ccu-rehearsal#5@33fc94e", f"{'a' * 60}#5@33fc94e"):
+        drawn = buttons(rebind(rendered("pr-card"), decision_id, ONE["head"], "", {}))
+        assert all("value" not in button or button["value"] for button in drawn)
+        explain = next(b for b in drawn if b["action_id"].startswith("ccu:explain:"))
+        assert explain["value"]
+        assert intake.heard(explain["action_id"], explain["value"]) == ("decision.explain", decision_id, {})
+
+
+@pytest.mark.anyio
+async def test_channel_created_calls_transport_channel_create_private_with_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "config.toml").write_text('owner = "UOWNER"\n')
+    monkeypatch.setattr(slack, "HOME", tmp_path)
+    seen: list[tuple[str, ...]] = []
+
+    async def fake_spawned(*argv: str, stdin: str | None = None) -> tuple[int, str]:
+        seen.append(argv)
+        return 0, json.dumps({"channel": "C98765432", "name": "ccu-store-v2"})
+
+    monkeypatch.setattr(slack.changes, "spawned", fake_spawned)
+    outcome = await slack.channel_created("1.0", Effect("channel.create", {"lane": "store-v2"}), State())
+    assert outcome == ("lane.configured", "store-v2", {"channel": "C98765432"})
+    assert seen == [
+        ("cc-slack", "transport", "channel-create", "--name", "ccu-store-v2", "--private", "--user", "UOWNER")
+    ]
+
+
+def test_a_table_with_a_blank_column_header_draws_with_no_empty_text_element() -> None:
+    doc = Doc.of({"blocks": [{"kind": "table", "columns": ["", "A"], "rows": [["", "1"]]}]})
+    [drawn] = layout(doc, View()).blocks
+    headers = [cell["elements"][0]["elements"][0]["text"] for cell in drawn["rows"][0]]
+    assert headers == ["—", "A"]
+    assert all(
+        el["text"]
+        for row in drawn["rows"]
+        for cell in row
+        for el in (cell["elements"][0]["elements"] if cell["type"] == "rich_text" else [cell])
+    )
+    spaced = Doc.of({"blocks": [{"kind": "table", "columns": ["   ", "A"], "rows": [[" ", "1"]]}]})
+    [drawn_spaced] = layout(spaced, View()).blocks
+    assert [cell["elements"][0]["elements"][0]["text"] for cell in drawn_spaced["rows"][0]] == ["—", "A"]
+
+
+def test_recommended_reason_renders_on_decision_and_pr_approval_cards() -> None:
+    detailed = {
+        "title": "Ship today?",
+        "blocks": [
+            {
+                "kind": "options",
+                "options": [
+                    {"label": "Ship today", "detail": "Hotfix release."},
+                    {"label": "Wait for Friday", "detail": "Rides the regular release."},
+                ],
+                "recommended": "Wait for Friday",
+                "reason": "Avoids skipping the RC",
+            }
+        ],
+    }
+    drawn = layout(Doc.of(detailed), View(DECISION)).blocks
+    expected = "*Wait for Friday*\nRides the regular release.\n_Recommended:_ Avoids skipping the RC"
+    assert drawn[2]["text"]["text"] == expected
+    assert drawn[2]["accessory"]["text"]["text"] == "Wait for Friday"
+
+    bare = {
+        "title": "Ship today?",
+        "blocks": [
+            {
+                "kind": "options",
+                "options": [{"label": "Yes"}, {"label": "No"}],
+                "recommended": "Yes",
+                "reason": "Staging is green",
+            }
+        ],
+    }
+    bare_drawn = layout(Doc.of(bare), View(DECISION)).blocks
+    assert bare_drawn[1]["type"] == "section"
+    assert bare_drawn[1]["text"]["text"] == "*Yes*\n_Recommended:_ Staging is green"
+    assert bare_drawn[1]["accessory"]["text"]["text"] == "Yes"
+
+    pr_doc = {
+        "blocks": [
+            {"kind": "change", "change": "change-1"},
+            {
+                "kind": "options",
+                "options": [{"label": "Merge"}, {"label": "Hold"}],
+                "recommended": "Hold",
+                "reason": "Hold: test (3.13) failed",
+            },
+        ]
+    }
+    pr_drawn = layout(
+        Doc.of(pr_doc),
+        View(DECISION, changes={"change-1": ONE}, cards={"change-1": rendered("pr-card")}),
+    ).blocks
+    assert pr_drawn[-1]["type"] == "actions"
+    assert pr_drawn[-2] == slack.context("_Recommended:_ Hold: test (3.13) failed")
+
+
+async def test_hear_names_channels_and_a_canvas_draws_through_the_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[tuple[str, ...], str | None]] = []
+
+    async def fake_spawned(*argv: str, stdin: str | None = None) -> tuple[int, str]:
+        seen.append((argv, stdin))
+        return 0, "{}"
+
+    monkeypatch.setattr(slack.changes, "spawned", fake_spawned)
+    monkeypatch.setitem(slack.changes.REPOS, "o/r", slack.changes.Repo("o/r", {"hear": ["C0", "C2"]}, Path(".")))
+    heard = await slack.hear("1.0", Effect("hear", {"channels": ["C1", "C2"]}), State())
+    assert heard == ("transport.heard", "transport", {"channels": ["C0", "C1", "C2"]})
+    await slack.cc_slack("canvas", "--channel", "C1", "--title", "Lane A", stdin="# Lane A")
+    assert seen == [
+        (("cc-slack", "transport", "hear", "--channel", "C0", "--channel", "C1", "--channel", "C2"), None),
+        (("cc-slack", "transport", "canvas", "--channel", "C1", "--title", "Lane A"), "# Lane A"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_an_unstubbed_hear_in_a_test_never_renames_the_live_daemons_channels() -> None:
+    with pytest.raises(SlackError, match="tests never reach the live cc-slack daemon"):
+        await slack.hear("1.0", Effect("hear", {"channels": ["web/lane-a", "web/lane-meta"]}), State())
+
+
+@pytest.mark.anyio
+async def test_missing_cc_ui_fails_picture_draw_and_slack_omits_the_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(picture, "MODULES", tmp_path / "missing")
+    with pytest.raises(picture.PictureError, match="not installed"):
+        await picture.draw("mermaid", "flowchart LR\n  A --> B", tmp_path / "pics")
+
+    story = routed()
+    post = Post(
+        id="post-2",
+        wait=None,
+        about="ask-1",
+        channel="C1",
+        at=0.0,
+        doc={
+            "title": "Flow",
+            "blocks": [
+                {"kind": "text", "text": "Summary."},
+                {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  A --> B", "caption": "Diagram"},
+            ],
+        },
+    )
+    drawn = await Slack(Fake(), tmp_path / "pics").draw(post, story.state)
+    assert drawn.text == "Flow"
+    assert [b["type"] for b in drawn.blocks] == ["header", "section"]
+    assert drawn.undrawn == ("cc-ui is not installed yet",)
+
+
+@pytest.mark.anyio
+async def test_slack_publish_reports_undrawn_pictures_and_omits_key_when_drawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    story = routed()
+    post = Post(
+        id="post-2",
+        wait=None,
+        about="ask-1",
+        channel="C1",
+        at=0.0,
+        doc={
+            "title": "Flow",
+            "blocks": [
+                {"kind": "text", "text": "Summary."},
+                {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  A --> B", "caption": "Diagram"},
+            ],
+        },
+    )
+
+    async def fail(kind: str, source: str, folder: Path) -> Path:
+        raise picture.PictureError("boom")
+
+    monkeypatch.setattr(picture, "draw", fail)
+    fake = Fake()
+    channel = Slack(fake, tmp_path / "pics")
+    failed = await channel.publish(post, story.state)
+    assert failed[0] == "post.published" and failed[1] == "post-2"
+    assert failed[2]["undrawn"] == ["boom"]
+    assert set(failed[2]) == {"ref", "drawn", "undrawn"}
+
+    folded_drawn = await channel.draw(replace(post, folded=True), story.state)
+    assert folded_drawn.undrawn == ("boom",)
+    assert Drawn("Flow", []).digest == Drawn("Flow", [], ("boom",)).digest
+
+    sent_post = replace(post, ref=failed[2]["ref"], drawn=failed[2]["drawn"])
+    unchanged = await channel.publish(sent_post, story.state)
+    expected = {"ref": sent_post.ref, "drawn": sent_post.drawn, "undrawn": ["boom"]}
+    assert unchanged == ("post.published", "post-2", expected)
+    assert fake.sent("edit") == []
+
+    async def ok(kind: str, source: str, folder: Path) -> Path:
+        return folder / "ok.png"
+
+    monkeypatch.setattr(picture, "draw", ok)
+    drawn = await channel.publish(post, story.state)
+    assert drawn[0] == "post.published" and drawn[1] == "post-2"
+    assert "undrawn" not in drawn[2]
+    assert set(drawn[2]) == {"ref", "drawn"}
+
+    updated = await channel.publish(sent_post, story.state)
+    assert updated == ("post.published", "post-2", {"ref": sent_post.ref, "drawn": drawn[2]["drawn"]})
+    assert "undrawn" not in updated[2]
+    assert len(fake.sent("edit")) == 1

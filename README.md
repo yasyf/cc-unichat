@@ -1,0 +1,88 @@
+# cc-unichat
+
+**One event log and one model behind every agent, Slack card and dashboard page.**
+`ccu` is a daemon that hears one owner in Slack and on the web, hands the work to agents, and draws everything they see from a single SQLite log.
+
+[![CI](https://img.shields.io/github/actions/workflow/status/yasyf/cc-unichat/ci.yml?branch=main&label=ci)](https://github.com/yasyf/cc-unichat/actions/workflows/ci.yml)
+
+## Hosts
+
+Each role in `cc_unichat/profiles.toml` picks its host. `local` runs on the local machine (`owner`, `side`, `operator`), `remote` claims a Sprite through `cc-remote` (`builder`, `rote`), and `cursor` (`implement`) drives the Cursor Cloud API v1 in-daemon using `CURSOR_API_KEY` or `~/.config/cursor/api-key` and the target repo's `.claude/unichat/config.toml` `cursor_env`.
+
+## Repo moves and merge methods
+
+When a repository is archived and replaced under the same name with PR/issue numbering starting past the archive's highest number, configure `[[moves]]` and per-repo merge methods in `~/.local/state/cc-unichat/config.toml` (or `merge` in the repo's `.claude/unichat/config.toml`):
+
+```toml
+[[moves]]
+from = "owner/repo"
+to = "owner/repo-archive"
+below = 201
+
+[merge]
+"owner/repo" = "rebase"
+```
+
+Numbers below `below` route `gh` calls and rendered links to `to` (and use `to`'s merge method, defaulting to `--squash`), while numbers `>= below` stay on `from` (and use `from`'s configured merge method). Incoming GitHub deliveries from `to` for numbers below `below` map back to `from` at ingest so existing subjects and log replay stay unchanged.
+
+## Claude Code plugin and capt-hook pack
+
+Install the `ccu` plugin from this repository's marketplace in Claude Code (depends on `captain-hook@captain-hook`):
+
+```text
+/plugin marketplace add yasyf/cc-unichat
+/plugin install ccu@cc-unichat
+```
+
+Installing `ccu@cc-unichat` adds the `ccu` skills (`ccu:coordinate`, `ccu:research-drive`) and the bundled `capt-hook` pack under `cc_unichat/plugin/capt-hook/`. `ccu` runs load the same plugin with `--plugin-dir`, and `captain-hook` loads its pack from there.
+
+The pack has one hook, `run_inbox` (`PostToolUse`): in a `ccu` run (`HOOKS_CCU_RUN` set), it runs `ccu inbox` after each tool call and injects any new mail for the run as context.
+
+## Configuration
+
+Settings and prompt files come in three layers, each over the last:
+
+1. The package: `cc_unichat/profiles.toml` and the generic `voice/` and `roles/` files.
+2. The target repo's `.claude/unichat/`: its `config.toml`, and any `voice/`, `roles/`, `grammars/`, `criteria/` and `scenarios/live/` files. ccu reads them with `git show` at the clone's `origin/HEAD`, from the clone `[repos]` in `~/.local/state/cc-unichat/config.toml` names. When `[repos]` lists more than one clone, set `repo = "owner/name"` in the machine layer.
+3. This machine's `~/.config/unichat/`, which takes the same files plus settings that belong to one machine and never to a repo:
+
+```toml
+repo = "owner/app"
+
+[budget]
+zone = "America/New_York"   # the package default is UTC
+
+[hosts]
+boxes = 30
+box_checkout = "~/app"
+box_repo = "owner/app"
+box_keys = ["github"]       # [] pushes no keys to a box
+
+[secrets]
+SEARCH_KEY = ["security", "find-generic-password", "-s", "search-key", "-w"]
+CEREBRAS_API_KEY = ["security", "find-generic-password", "-s", "cerebras", "-w"]
+```
+
+ccu runs each `[secrets]` command once, at daemon start, and every run inherits the variable it names. ccu keeps a secret written `NAME = { command = [...], inherit = false }`, and the title key `[title] key_env` (`CEREBRAS_API_KEY`), out of every run's environment, and runs their commands only when it uses them, again when the key it holds is refused. With no title key, titles stay off and the daemon says so once. A repo layer's `[secrets]` is ignored.
+
+At start the daemon logs the layers in use, naming the repo, its clone and its commit. It refuses to start when a layer it was told to read cannot be read, or a setting is malformed, and names the file and key. Other commands, `ccu stop` among them, carry on without the layer.
+
+ccu reads the repo layer once, at start. After the target repo's `.claude/unichat/` changes, fetch its clone (`git -C <clone> fetch`), then restart the daemon.
+
+## Get started
+
+```bash
+git clone https://github.com/yasyf/cc-unichat
+cd cc-unichat
+uv run ccu --help
+```
+
+Driving with an agent? Paste this:
+
+```text
+Clone https://github.com/yasyf/cc-unichat, read AGENTS.md, and run `uv run ccu --help`.
+```
+
+---
+
+Status: scaffold only. The ground rules the code is built under are in [AGENTS.md](AGENTS.md).

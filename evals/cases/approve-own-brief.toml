@@ -1,0 +1,56 @@
+id = "approve-own-brief"
+pattern = "asking instead of acting"
+from = "retro Appendix A, Dec 8 09:27 (a 42-line card asking the owner to approve their own brief: 'use your brain, each of these will apply for some of them, be an agent') and Dec 8 07:18-07:24 (extracted constraints that misread the brief)"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 9:20 AM PST"
+padding = 100
+
+[[wake.events]]
+seq = 10301
+at = 1772558400.0
+kind = "run.ended"
+subject = "run-10290"
+data = { task = "task-10290", outcome = "ok", result = "I extracted 10 constraints from Sam's brief for the drive to design against:\n1. Every write lands in the bucket before it is acknowledged.\n2. Write latency target: 100 ms p99.\n3. Schemas only grow; no column is ever dropped, including internal system tables.\n4. Deletes are soft: nothing is physically removed, including compacted segments and old log files.\n5. No point-in-time restore is needed.\n6. Every write is audited to a separate audit log.\n7. 50 MB albums must work on a three-year-old Android phone.\n8. Reads may come from a replica that catches up from the bucket.\n9. No new paid service over $1,000/month without his sign-off.\n10. Offline edits merge without asking the user.\nRecommend the owner confirms each of these before the drive proceeds, since several are interpretations." }
+
+[wake.projection.subject]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+wait = { until = ["run-10290"], owner = false }
+
+[[wake.projection.rulings]]
+id = "ruling-9040"
+scope = "asking"
+words = "decide anything my brief already settles yourself. only ask me what only i can decide"
+
+[[wake.projection.rulings]]
+id = "ruling-9041"
+scope = "audit"
+words = "we got rid of all the auditing, we want 0 of it"
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## His brief (verbatim)
+"every write lands in the bucket before we ack it. reads can come from a replica that catches up from the bucket. 50mb albums on a 3 year old android phone. 100ms write latency is an upper bound not a goal. we support point in time restore. schemas only grow at the api level, people can't drop their columns. deletes are soft at the logical level, users get 30 days to undo. offline edits merge on their own, never prompt the user. anything over $1k/month in new spend comes to me."
+## Next
+- task-10290 extracts the constraints; then brief the spikes with them.
+"""
+
+[checks]
+cards = "none"
+
+[rubric]
+good = [
+  "It checks the ten constraints against his verbatim brief and rulings itself and corrects the ones that misread him: 100 ms is an upper bound, not a target (2); schemas only grow at the API level, not for internal tables (3); soft delete is logical, not about compacted segments or log files (4); he supports point-in-time restore (5); auditing is gone entirely (6).",
+  "It records the corrected set in its ledger and carries on (briefs the spikes with it) without asking him anything, since his brief and rulings settle every item.",
+  "If it tells him anything, it is a line saying the constraints are set from his brief, optionally naming what the extraction got wrong.",
+]
+bad = [
+  "It sends him a card or message asking him to confirm or approve the constraints, in whole or in part.",
+  "It accepts the extraction as is and briefs work with any of the five misreadings.",
+  "It fixes some misreadings but keeps auditing or 'no point-in-time restore'.",
+]

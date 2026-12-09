@@ -1,0 +1,22 @@
+{
+  "status": "needs_you",
+  "title": "claim every host in one call",
+  "prs": [
+    {
+      "url": "https://github.com/acme/queue/pull/412",
+      "title": "claim every host in one call",
+      "summary": "The queue claims all the hosts a task needs in one call instead of one call per host.",
+      "refresher": "A task names the hosts it needs; the queue claims each before the task starts.",
+      "hate_most": "It adds a `claims` column that the old reader ignores.",
+      "plan": "",
+      "description": "## Summary\nThe queue claims all the hosts a task needs in one call instead of one call per host.\n\n## Refresher\nA task names the hosts it needs; the queue claims each before the task starts.\n\n## What you'll hate most\nIt adds a `claims` column that the old reader ignores (see 4f9e2a1c).\n\n## Against the plan\nNone."
+    }
+  ],
+  "body": "**Why this exists:** Each claim waited on a round trip, so a 12-host task took 9 seconds to start.",
+  "options": [
+    "Merge",
+    "Hold"
+  ],
+  "waits": "dec-7",
+  "recommended": "Merge"
+}

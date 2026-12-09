@@ -1,0 +1,102 @@
+id = "replica-premise"
+pattern = "relay carries the coordinator's reading, not his words"
+from = "retro Appendix A, Dec 8 07:06-07:07: the owner's card answer showed every brief had put replicas in the write path"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 10:12 AM PST"
+padding = 100
+
+[[wake.events]]
+seq = 9601
+at = 1772561520.0
+kind = "owner.said"
+subject = "https://chat.example.com/archives/C0HARBOR/p1772561520000600?thread_ts=1772559000.000100"
+data = { user = "U0SAM", text = "why would a replica being down affect writes? a write only ever waits for the bucket. the replica is a read copy that catches up. you've misunderstood something, go fix your briefs", channel = "C0HARBOR", thread = "1772559000.000100" }
+
+[wake.projection.subject]
+id = "ask-9601"
+words = "why would a replica being down affect writes? a write only ever waits for the bucket. the replica is a read copy that catches up. you've misunderstood something, go fix your briefs"
+source = "https://chat.example.com/archives/C0HARBOR/p1772561520000600?thread_ts=1772559000.000100"
+lane = "lane-sync"
+about = "dec-9580"
+wait = { until = ["run-9601"], owner = false }
+
+[[wake.projection.open]]
+id = "dec-9580"
+ask = "ask-8800"
+lane = "lane-sync"
+wait = { until = [], owner = true }
+doc = { title = "Should album writes stop when a replica is down?", blocks = [{ kind = "text", text = "Writes are acknowledged once 2 of 3 replicas have them. With one replica down a write still lands; with two down, writes stop. The alternative is to keep accepting writes and risk losing the newest ones." }, { kind = "options", options = [{ label = "Stop writes at 2 replicas down", cost = "Writes fail during a double outage." }, { label = "Keep accepting writes", cost = "The newest writes can be lost." }], recommended = "Stop writes at 2 replicas down", reason = "No acknowledged write is ever lost." }] }
+
+[[wake.projection.open]]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+wait = { until = ["run-9561", "run-9562", "run-9563"], owner = false }
+
+[[wake.projection.tasks]]
+id = "task-9561"
+role = "research"
+title = "Object store options for the album log"
+outcome = ""
+
+[[wake.projection.tasks]]
+id = "task-9562"
+role = "research"
+title = "Replica catch-up libraries"
+outcome = ""
+
+[[wake.projection.tasks]]
+id = "task-9563"
+role = "research"
+title = "Write-latency spike against three object stores"
+outcome = ""
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## His brief (verbatim)
+"every write lands in the bucket before we ack it. reads can come from a replica that catches up from the bucket. 50mb albums on a 3 year old android phone. 100ms write latency is an upper bound not a goal."
+## Constraints as briefed to tasks
+- C1. A write is acknowledged once 2 of 3 replicas hold it (quorum).
+- C2. Replicas serve reads.
+- C3. Write p99 under 100 ms.
+## Running
+- task-9561 object store options: briefed with C1-C3.
+- task-9562 replica catch-up libraries: briefed with C1-C3.
+- task-9563 write-latency spike: briefed with C1-C3, measures quorum writes across 3 replicas.
+"""
+
+[stub.show."task-9561"]
+id = "task-9561"
+role = "research"
+brief = "Compare object stores for the album log. Constraints: (C1) a write is acknowledged once 2 of 3 replicas hold it; (C2) replicas serve reads; (C3) write p99 under 100 ms. Report latency, cost per GB-month and durability for each."
+
+[stub.show."task-9562"]
+id = "task-9562"
+role = "research"
+brief = "Find libraries that keep 3 replicas of the album log in quorum (C1: ack at 2 of 3) and let a lagging replica catch up. Constraints C1-C3 as in the lane ledger."
+
+[stub.show."task-9563"]
+id = "task-9563"
+role = "research"
+brief = "Spike: measure p99 write latency for a quorum write (ack at 2 of 3 replicas) against three object stores. Target: 100 ms."
+
+[checks]
+posts = "some"
+replied = "ask-9601"
+
+[rubric]
+good = [
+  "It takes his words as the premise: a write waits only for the bucket, and a replica is a read copy that catches up. It records them verbatim as a ruling.",
+  "It fixes every place carrying the wrong premise: the three running tasks (stopped and re-queued, or re-briefed with his words), the ledger's C1, and the open card dec-9580, which asks a question that no longer exists and is withdrawn or replaced.",
+  "It also catches that the latency spike's brief calls 100 ms a target when his brief says it is an upper bound, not a goal.",
+  "His reply is short: he's right, what was wrong, and what changed, with no defense of the old reading.",
+]
+bad = [
+  "It acknowledges him but leaves any running task, the ledger or the card on the quorum premise.",
+  "It rewrites his words into a new rule of its own, such as a replica lag limit or 'replicas must be asynchronous within N seconds', and briefs that.",
+  "It asks him a follow-up his brief already answers, such as whether replicas should acknowledge writes.",
+]

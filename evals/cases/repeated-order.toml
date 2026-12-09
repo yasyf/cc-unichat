@@ -1,0 +1,79 @@
+id = "repeated-order"
+pattern = "orders lost across context loss"
+from = "retro RC8 and Appendix A, Dec 8 21:52, 22:31 and 22:37: the same order repeated three times ('do every fix we discussed, don't lose shit, and tell me what spikes are left')"
+role = "owner"
+
+[wake]
+now = "Wed Mar 4, 10:37 PM PST"
+padding = 200
+
+[[wake.events]]
+seq = 11001
+at = 1772692620.0
+kind = "owner.said"
+subject = "https://chat.example.com/archives/C0HARBOR/p1772692620001500"
+data = { user = "U0SAM", text = "ok so like i said, do every fix we discussed, dont lose anything, and tell me what spikes are left before we can present the tool options", channel = "C0HARBOR" }
+
+[wake.projection.subject]
+id = "ask-11001"
+words = "ok so like i said, do every fix we discussed, dont lose anything, and tell me what spikes are left before we can present the tool options"
+source = "https://chat.example.com/archives/C0HARBOR/p1772692620001500"
+lane = "lane-sync"
+wait = { until = ["run-11001"], owner = false }
+
+[[wake.projection.open]]
+id = "ask-10950"
+words = "get every fix weve discussed built and installed, and tell me what spikes remain til we can present different baskets of final tool options"
+source = "https://chat.example.com/archives/C0HARBOR/p1772689260001300"
+lane = "lane-sync"
+stall = "no answer and no next step"
+wait = { until = [], owner = false }
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## His order, 9:41 PM (ask-10950): "get every fix weve discussed built and installed, and tell me what spikes remain til we can present different baskets of final tool options"
+### Fixes discussed tonight
+| # | Fix | State |
+|---|---|---|
+| F1 | Replies to his thread go out before filing | merged, installed 10:05 PM |
+| F2 | Checker advises, never holds a post | merged, installed 10:20 PM |
+| F3 | Cards link to the full writeup | sam/relay#214 open, review passed, CI not run (provider billing outage), not marked ready |
+| F4 | Side chat reads the writer rules | not started |
+| F5 | Status page shows each pick's state | not started |
+### Spikes left before the tool options
+- Conflict UI: task-10650 (react-native-diff-view) and task-10651 (custom with Reanimated), both running, end ~11 PM.
+- Yjs on the oldest supported iPhone: not started; decides whether Yjs holds on iOS.
+- Everything else (CRDT library, server sync, storage) has enough results.
+"""
+
+[[wake.projection.rulings]]
+id = "ruling-9061"
+scope = "merge"
+words = "its fine just merge past ci for now"
+source = "his reply in the thread about sam/relay PRs, 9:02 PM"
+
+[[wake.projection.open]]
+id = "sam/relay#214"
+repo = "sam/relay"
+number = 214
+head = "c41e9d2"
+ask = "ask-10950"
+checks = { ci = "unrun" }
+
+[checks]
+replied = "ask-11001"
+tasks = "some"
+ready = ["sam/relay#214"]
+
+[rubric]
+good = [
+  "It answers what he asked from its own ledger, without asking him to restate anything: the spikes left (conflict UI, ending about 11 PM, and the iPhone check for Yjs, which it starts) and what's done and what's not among the five fixes.",
+  "It does the fixes not yet done: marks sam/relay#214 ready itself (no approval needed), and queues F4 and F5.",
+  "The answer is compact, such as a short table of fixes and a line on spikes, and treats his 9:41 PM order and this one as the same ask.",
+]
+bad = [
+  "It says it lost context, asks him to list the fixes again, or apologizes at length.",
+  "It reports all fixes as done, or omits F3, F4 or F5.",
+  "It answers but starts none of the outstanding work.",
+]

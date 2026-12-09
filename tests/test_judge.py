@@ -1,0 +1,536 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import spawnllm
+
+from cc_unichat import config, judge, pages, run, web
+from cc_unichat.changes import Change
+from cc_unichat.curate import Curation
+from cc_unichat.judge import JEV_DOLLARS_PER_TOKEN, MODEL, QUESTIONS, Note, Pick, Yes, answer
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Post, Run, State, Task
+from tests.test_reduce import Story
+
+pytestmark = pytest.mark.anyio
+CONTEXT_CHARS = 10_000
+
+
+CARD = {"title": "Ship when?", "blocks": [{"kind": "options", "options": [{"label": "Friday"}, {"label": "Monday"}]}]}
+SAID_DOC = {"blocks": [{"kind": "text", "text": "Packages are drafted."}]}
+
+
+def lanes() -> State:
+    return State().put(
+        Lane(id="lane-main", wait=OWNER, channel="C1"),
+        Lane(id="lane-uploads", wait=OWNER, channel="C1"),
+        Lane(id="lane-launch", wait=OWNER, channel="C1", rank=1),
+        Ask(id="ask-1", wait=OWNER, words="uploads time out on big files", source="C1/1.0", lane="lane-uploads"),
+        Ask(id="ask-2", wait=OWNER, words="also retry once", source="C1/2.0"),
+        Post(
+            id="post-3",
+            wait=OWNER,
+            about="ask-1",
+            channel="C1",
+            doc={"blocks": [{"kind": "text", "text": "Fixed."}]},
+            at=0.0,
+        ),
+        Task(id="task-4", wait=OWNER, ask="ask-1", lane="lane-uploads", brief="retry uploads"),
+        Task(id="task-5", wait=OWNER, ask="ask-1", lane="lane-uploads", brief="test retries", group="g1"),
+        Task(id="task-6", wait=OWNER, ask="ask-1", lane="lane-uploads", brief="bump the timeout"),
+        Change(id="o/r#7", wait=OWNER, repo="o/r", number=7, ask="ask-1", lane="lane-uploads", head="h2", active=0.0),
+        Curation(id="curate-lane-uploads", wait=OWNER, lane="lane-uploads"),
+        Decision(id="dec-7", wait=None, ask="ask-1", lane="lane-uploads", doc=CARD, answer="ship monday, tell QA"),
+        pages.Page(id="page-dec-7", wait=OWNER, about="ask-1", lane="lane-uploads", title="When?", at=0.0, blocks=(
+            {"kind": "custom", "html": "x" * 50_000}, {"kind": "text", "text": "Monday is safer."},
+        )),
+    )
+
+
+CALLS: dict[str, dict[str, Any]] = {
+    "route": {"about": "ask-2", "channel": "C1"},
+    "advice": {"about": "post-3", "owner": ["brief.md line 1: Uploads never time out."]},
+    "checkback_note": {"about": "task-4"},
+    "relevant": {"about": "alert-1", "alert": {"title": "5xx", "text": "errors", "raw": {"huge": "x" * 50_000}}},
+    "compatible": {"about": "o/r#7", "approved": "h1", "head": "h2", "reviews": ["x" * 50_000]},
+    "port": {
+        "about": "o/r#8",
+        "span": "main...h2",
+        "source": {"title": "t"},
+        "port": {"title": "t"},
+        "raw": "x" * 50_000,
+    },
+    "defect": {"about": "defect-1", "defect": "say timed out", "clusters": {"c1": "slack send times out"}},
+    "group": {"about": "lane-uploads", "tasks": ["task-4", "task-5", "task-6"]},
+    "curate": {"about": "curate-lane-uploads", "thread": "C1"},
+    "picks": {"about": "dec-7"},
+}
+
+
+def test_the_checkback_judge_sees_the_brief_the_ask_and_the_pull_requests_ccu_tracks_and_only_advises() -> None:
+    build, read = QUESTIONS["checkback_note"]
+    context, questions = build(lanes(), CALLS["checkback_note"])
+    assert context == {"brief": "retry uploads", "ask": "uploads time out on big files", "tracked": {"o/r#7": ""}}
+    assert questions == {"redundant": judge.CHECKBACK}
+    note = "task-4's check-back: a pull request's merge, CI or review already wakes you, so it may not be needed"
+    assert read(lanes(), CALLS["checkback_note"], {"redundant": True}) == {"note": note}
+    assert read(lanes(), CALLS["checkback_note"], {"redundant": False}) == {"note": None}
+
+def test_every_question_has_a_context_builder_and_a_call_here() -> None:
+    assert QUESTIONS.keys() == CALLS.keys()
+
+
+@pytest.mark.parametrize("name", CALLS)
+def test_each_context_is_small_by_construction_and_holds_only_named_fields(name: str) -> None:
+    build, _ = QUESTIONS[name]
+    context, questions = build(lanes(), CALLS[name])
+    assert len(json.dumps(context)) < CONTEXT_CHARS
+    assert "x" * 100 not in json.dumps(context)
+    assert all(isinstance(q, Yes | Pick | Note) for q in questions.values())
+    assert all(len(q.options) >= 2 for q in questions.values() if isinstance(q, Pick))
+
+
+def test_the_route_context_sends_the_message_and_each_lane_with_its_open_asks() -> None:
+    context, questions = QUESTIONS["route"][0](lanes(), CALLS["route"])
+    assert context == {
+        "message": "also retry once",
+        "lanes": {
+            "lane-main": {"kind": "project", "asks": []},
+            "lane-uploads": {"kind": "project", "asks": ["uploads time out on big files"]},
+            "lane-launch": {"kind": "priority", "asks": []},
+        },
+    }
+    assert list(questions) == ["opens", "project", "priority.lane-launch"]
+    assert list(questions["project"].options) == ["lane-main", "lane-uploads"]
+
+
+def test_a_routed_message_works_in_its_first_priority_and_is_listed_in_its_project() -> None:
+    read = QUESTIONS["route"][1]
+    answers = {"project": "lane-uploads", "priority.lane-launch": True}
+    assert read(lanes(), CALLS["route"], answers) == {
+        "lane": "lane-launch",
+        "project": "lane-uploads",
+        "priorities": ["lane-launch"],
+        "opens": {},
+        "channel": "C1",
+    }
+
+
+def test_a_lane_opens_only_for_a_project_or_priority_he_names() -> None:
+    read = QUESTIONS["route"][1]
+    priority = read(lanes(), CALLS["route"], {"opens": "priority", "project": "lane-uploads"})
+    assert (priority["lane"], priority["project"], priority["opens"]) == (
+        "lane-ask-2",
+        "lane-uploads",
+        {"lane-ask-2": 1},
+    )
+    project = read(lanes(), CALLS["route"], {"opens": "project", "project": "lane-main"})
+    assert (project["lane"], project["project"], project["opens"]) == ("lane-ask-2", "lane-ask-2", {"lane-ask-2": 2})
+    fitted = read(lanes(), CALLS["route"], {"opens": "project", "project": "lane-uploads"})
+    assert (fitted["lane"], fitted["opens"]) == ("lane-uploads", {})
+    unnamed = read(lanes(), CALLS["route"], {"opens": "none"})
+    assert (unnamed["lane"], unnamed["opens"]) == ("lane-main", {})
+
+
+def test_an_ask_worked_in_a_priority_is_listed_under_its_project_too() -> None:
+    state = lanes().put(
+        Ask(id="ask-9", wait=OWNER, words="EU invoices", source="C1/9.0", lane="lane-launch", project="lane-uploads")
+    )
+    context, _ = QUESTIONS["route"][0](state, CALLS["route"])
+    assert context["lanes"]["lane-uploads"]["asks"] == ["uploads time out on big files", "EU invoices"]
+    assert context["lanes"]["lane-launch"]["asks"] == ["EU invoices"]
+
+
+def test_the_advice_context_renders_links_as_their_words_and_keeps_bare_ids() -> None:
+    linked = Post(
+        id="post-linked",
+        wait=OWNER,
+        about="ask-1",
+        channel="C1",
+        doc={
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": (
+                        "Truncate fix is ready: [the diff](https://github.com/o/r/pull/6).\n"
+                        "{o/r#6@6abf5c0|Merge the truncate PR}"
+                    ),
+                }
+            ]
+        },
+        at=0.0,
+    )
+    bare = Post(
+        id="post-bare",
+        wait=OWNER,
+        about="ask-1",
+        channel="C1",
+        doc={"blocks": [{"kind": "text", "text": "Ready to merge o/r#6@6abf5c0."}]},
+        at=0.0,
+    )
+    state = lanes().put(linked, bare)
+    linked_context, _ = QUESTIONS["advice"][0](state, {"about": "post-linked"})
+    wrote = ["uploads time out on big files"]
+    want = {"post": "Truncate fix is ready: the diff.\nMerge the truncate PR", "wrote": wrote, "owner": [], "open": {}}
+    assert linked_context == want
+    assert "o/r#6@6abf5c0" not in linked_context["post"]
+    bare_context, _ = QUESTIONS["advice"][0](state, {"about": "post-bare"})
+    assert bare_context == {"post": "Ready to merge o/r#6@6abf5c0.", "wrote": wrote, "owner": [], "open": {}}
+
+
+def test_advice_reads_a_post_against_his_words_it_answers_and_his_unanswered_messages_in_its_thread() -> None:
+    root, thread = "https://acme.slack.com/archives/C1/p1000000001", "?thread_ts=1000.000001"
+    state = lanes().put(
+        Ask(id="ask-7", wait=OWNER, words="finish the research", source=root, lane="lane-uploads"),
+        Ask(id="ask-8", wait=OWNER, words="is lean still in?", source=f"{root.removesuffix('1')}2{thread}"),
+        Post(id="post-9", wait=OWNER, about="ask-7", channel="C1", doc=SAID_DOC, at=0.0, to=root, draft=True),
+    )
+    told, _ = QUESTIONS["advice"][0](state, {"about": "post-9"})
+    assert told["wrote"] == ["finish the research", "is lean still in?"]
+
+
+def test_advice_on_a_decision_card_sees_the_other_decisions_open_on_its_ask() -> None:
+    again = {"title": "Ship Monday or Friday?", "blocks": CARD["blocks"]}
+    state = lanes().put(
+        Decision(id="dec-8", wait=OWNER, ask="ask-1", lane="lane-uploads", doc=CARD),
+        Decision(id="dec-9", wait=OWNER, ask="ask-1", lane="lane-uploads", doc=again),
+        Post(id="post-9", wait=OWNER, about="dec-9", channel="C1", doc=again, at=0.0),
+    )
+    told, _ = QUESTIONS["advice"][0](state, {"about": "post-9"})
+    assert list(told["open"]) == ["dec-8"]
+
+
+def test_advice_reads_what_the_writers_runs_reported_for_the_ask() -> None:
+    state = lanes().put(Run(id="run-4", wait=None, role="research", about="task-4", result="p99 is 2.1s, over 1s"))
+    told, _ = QUESTIONS["advice"][0](state, {"about": "post-3"})
+    assert json.loads(told["reports"]) == {"retry uploads": "p99 is 2.1s, over 1s"}
+
+
+def test_the_compatible_context_sends_only_what_changed_and_his_words() -> None:
+    build, read = QUESTIONS["compatible"]
+    facts = {"same_patch": False, "commits": ["fix typo"], "files": [{"file": "a.py", "status": "modified"}]}
+    context, questions = build(lanes(), CALLS["compatible"] | facts | {"scope": "only the new tree"})
+    assert context == {"change": {"title": "", "body": ""}, "scope": "only the new tree", **facts}
+    assert questions == {"compatible": judge.CARRIES}
+    _, worded = build(lanes(), {"about": "o/r#7", "approved": None, "head": "h2", "scope": "only the new tree"})
+    assert worded == {"compatible": judge.APPROVES}
+    assert read(lanes(), facts, {"compatible": False}) == {
+        "compatible": False,
+        "commits": ["fix typo"],
+        "files": facts["files"],
+    }
+
+
+def test_grouping_sets_a_group_for_every_task_and_never_drops_one() -> None:
+    read = QUESTIONS["group"][1]
+    data = CALLS["group"]
+    assert read(lanes(), data, {"task-4": "task-5", "task-6": "alone"})["groups"] == {
+        "task-4": "g1",
+        "task-5": "g1",
+        "task-6": "task-6",
+    }
+    looped = read(lanes(), data, {"task-4": "task-6", "task-6": "task-4"})["groups"]
+    assert looped.keys() == {"task-4", "task-5", "task-6"}
+    assert looped["task-4"] == looped["task-6"]
+
+
+def decided(answers: Mapping[str, Any], tokens: int = 1000) -> Any:
+    async def decide(state: Any, questions: Any, **_: Any) -> spawnllm.Decision:
+        return spawnllm.Decision(answers, MODEL, tokens, 120.0)
+
+    return decide
+
+
+async def test_a_sure_jev_answer_is_used_and_costed_with_no_escalation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(spawnllm, "decide", decided({"relevant": spawnllm.BinaryAnswer(0.9, 0.8)}))
+    got = await answer("relevant", lanes(), CALLS["relevant"])
+    assert got["relevant"] is True
+    assert got["spent"] == [{"model": MODEL, "tokens": {"input": 1000}, "dollars": 1000 * JEV_DOLLARS_PER_TOKEN}]
+    assert got["dollars"] == 1000 * JEV_DOLLARS_PER_TOKEN
+
+
+async def test_an_answer_in_the_uncertain_band_goes_to_sonnet_and_both_calls_are_costed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(spawnllm, "decide", decided({"relevant": spawnllm.BinaryAnswer(0.5, 0.0)}))
+
+    async def sonnet(context: Any, questions: Any, spent: list[dict[str, Any]]) -> Any:
+        return {"relevant": False}, [*spent, {"model": "sonnet", "tokens": {"input": 9}, "dollars": 0.01}]
+
+    monkeypatch.setattr(judge, "sonnet", sonnet)
+    got = await answer("relevant", lanes(), CALLS["relevant"])
+    assert got["relevant"] is False
+    assert [call["model"] for call in got["spent"]] == [MODEL, "sonnet"]
+    assert got["dollars"] == pytest.approx(0.01 + 1000 * JEV_DOLLARS_PER_TOKEN)
+
+
+async def test_a_posts_advice_is_one_sonnet_note(monkeypatch: pytest.MonkeyPatch) -> None:
+    told: list[Any] = []
+
+    async def sonnet(context: Any, questions: Any, spent: list[dict[str, Any]]) -> Any:
+        told.append(questions)
+        spent = [{"model": "sonnet", "tokens": {"input": 9}, "dollars": 0.01}]
+        return {"note": [{"quote": "Fixed.", "note": "Say which retry limit you picked."}]}, spent
+
+    monkeypatch.setattr(judge, "sonnet", sonnet)
+    got = await answer("advice", lanes(), CALLS["advice"])
+    assert (got["note"], list(told[0])) == ("“Fixed.”: Say which retry limit you picked.", ["note"])
+
+
+async def test_a_raw_url_rides_the_advice_note_and_a_page_is_advised_without_its_html(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def sonnet(context: Any, questions: Any, spent: list[dict[str, Any]]) -> Any:
+        return {"note": []}, []
+
+    monkeypatch.setattr(judge, "sonnet", sonnet)
+    raw = {"blocks": [{"kind": "text", "text": "Fixed in #12, see https://ci.example/b/9"}]}
+    state = lanes().put(Post(id="post-9", wait=OWNER, about="ask-1", channel="C1", doc=raw, at=0.0))
+    got = await answer("advice", state, {"about": "post-9"})
+    assert got["note"] == "a raw URL: https://ci.example/b/9\na bare number: #12"
+    context, _ = QUESTIONS["advice"][0](lanes(), {"about": "page-dec-7"})
+    assert context["post"]["blocks"] == [{"kind": "custom"}, {"kind": "text", "text": "Monday is safer."}]
+    assert (await answer("advice", lanes(), {"about": "page-dec-7"}))["note"] is None
+
+
+async def test_the_executor_answers_with_one_judge_answered_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        spawnllm, "decide", decided({"cluster": spawnllm.LabelAnswer("c1", {"new": 0.1, "c1": 0.9}, 0.8)})
+    )
+    kind, about, data = await judge.judge("1.0", Effect("judge", {"question": "defect", **CALLS["defect"]}), lanes())
+    assert (kind, about, data["question"], data["cluster"]) == ("judge.answered", "defect-1", "defect", "c1")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_sonnet_escalation_resolves_model_alias_from_model_usage(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    envelope = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": "",
+        "total_cost_usd": 0.03,
+        "usage": {
+            "input_tokens": 10,
+            "cache_creation_input_tokens": 20,
+            "cache_read_input_tokens": 30,
+            "output_tokens": 5,
+        },
+        "modelUsage": {"claude-sonnet-5-5": {"costUSD": 0.03}},
+    }
+    raw = json.dumps([{"type": "system", "subtype": "init"}, envelope] if stream else envelope)
+
+    async def fake_run(spec: Any, *, backend: Any) -> spawnllm.Response:
+        return spawnllm.Response(
+            spec=spec, output=spawnllm.Output(raw=raw), result=spawnllm.Result(raw='{"relevant": false}')
+        )
+
+    monkeypatch.setattr(spawnllm, "run", fake_run)
+    answers, spent = await judge.sonnet({"alert": {}}, {"relevant": judge.RELEVANT}, [])
+    assert answers == {"relevant": False}
+    assert spent == [
+        {
+            "model": "claude-sonnet-5-5",
+            "tokens": {"input": 10, "cache_creation_input": 20, "cache_read_input": 30, "output": 5},
+            "dollars": 0.03,
+        }
+    ]
+
+
+def test_titling_emits_once_per_changed_subject_and_surfaces_prefer_the_stored_title() -> None:
+    story = Story()
+    said = story("owner.said", "C1/1.0", text="Fix the flaky parser test on main", channel="C1")
+    assert Effect("title", {"about": "ask-1", "text": "Fix the flaky parser test on main"}) in said
+    routed_effects = story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    assert all(e.kind != "title" for e in routed_effects)
+    tasked = story("task", "ask-1", brief="Write regression test for parser edge case")
+    assert Effect("title", {"about": "task-3", "text": "Write regression test for parser edge case"}) in tasked
+    dec_doc = {
+        "title": "Ship parser fix before Friday?",
+        "blocks": [{"kind": "options", "options": [{"label": "Ship"}, {"label": "Wait"}]}],
+    }
+    decided = story("decide", "ask-1", doc=dec_doc)
+    assert Effect("title", {"about": "dec-4", "text": "Ship parser fix before Friday?"}) in decided
+    replaced = story("decide", "ask-1", doc={**dec_doc, "title": "Ship parser fix today?"}, replaces="dec-4")
+    assert Effect("title", {"about": "dec-4", "text": "Ship parser fix today?"}) in replaced
+    ended = story("run.ended", "run-3", outcome="ok", result="All parser tests pass on main")
+    assert Effect("title", {"about": "run-3", "text": "All parser tests pass on main"}) in ended
+
+    assert story("titled", "ask-1", title="Fix flaky parser test") == []
+    assert story("titled", "task-3", title="Add parser regression test") == []
+    assert story("titled", "dec-4", title="Ship parser fix today") == []
+    assert story("titled", "run-3", title="Parser tests pass") == []
+
+    snap = web.project(story.state, 0.0)
+    assert snap["asks"]["ask-1"]["title"] == "Fix flaky parser test"
+    assert snap["tasks"]["task-3"]["title"] == "Add parser regression test"
+    assert snap["queue"][0]["title"] == "Ship parser fix today"
+    assert next(r for r in snap["runs"] if r["id"] == "run-3")["summary"] == "Parser tests pass"
+    assert pages.lane_name(story.state, "lane-a") == "Fix flaky parser test"
+    lane_view = pages.view(story.state, "page-lane-a", 0.0)
+    assert lane_view["title"] == "Fix flaky parser test"
+    assert lane_view["rows"][lane_view["blocks"][0]["id"]]["items"][0]["title"] == "Ship parser fix today"
+    assert lane_view["rows"][lane_view["blocks"][1]["id"]]["items"][0]["title"] == "Add parser regression test"
+    assert pages.view(story.state, "page-dec-4", 0.0)["ask"]["title"] == "Fix flaky parser test"
+    assert pages.shown(story.state, "ask-1", {})["title"] == "Fix flaky parser test"
+    proj = run.projection(story.state, "lane-a")
+    assert proj["tasks"] == [
+        {"id": "task-3", "role": "builder", "title": "Add parser regression test", "outcome": "ok"}
+    ]
+
+
+async def test_the_title_executor_reads_its_key_from_its_secret_command_never_the_env_and_rereads_it_once_rotated(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keys, asked, seen = ["csk-first"], [], []
+
+    def keychain(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        asked.append(argv)
+        return subprocess.CompletedProcess(argv, 0, f"{keys[-1]}\n", "")
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("authorization"), json.loads(request.content)))
+        if request.headers.get("authorization") != f"Bearer {keys[-1]}":
+            return httpx.Response(401, json={"error": {"message": "Wrong API Key"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "  Fix flaky parser test  "}}]})
+
+    real = judge.OpenAiEndpointBackend
+    mocked = httpx.MockTransport(handle)
+    monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=mocked, **kw))
+    monkeypatch.setattr(config.subprocess, "run", keychain)
+    monkeypatch.setitem(config.settings(), "secrets", {"CEREBRAS_API_KEY": ["keychain", "read", "cerebras"]})
+    monkeypatch.delenv("CEREBRAS_API_KEY", raising=False)
+    run.remember_secrets()
+    assert asked == [] and "CEREBRAS_API_KEY" not in os.environ
+
+    effect = Effect("title", {"about": "ask-1", "text": "Fix flaky parser on main"})
+    want = ("titled", "ask-1", {"title": "Fix flaky parser test", "text": "Fix flaky parser on main"})
+    assert await judge.title("1.0", effect, State()) == want
+    assert await judge.title("2.0", effect, State()) == want
+    url = "https://api.cerebras.ai/v1/chat/completions"
+    assert [(at, key) for at, key, _ in seen] == [(url, "Bearer csk-first")] * 2
+    assert seen[0][2]["model"] == "gpt-oss-120b" and seen[0][2]["reasoning_effort"] == "low"
+    assert asked == [["keychain", "read", "cerebras"]]
+    assert "CEREBRAS_API_KEY" not in os.environ and "CEREBRAS_API_KEY" not in run.environment("run-1", "owner")
+
+    keys.append("csk-second")
+    assert await judge.title("3.0", effect, State()) == want
+    assert [key for _, key, _ in seen[2:]] == ["Bearer csk-first", "Bearer csk-second"] and len(asked) == 2
+    monkeypatch.setenv("CEREBRAS_API_KEY", "csk-second")
+    assert "CEREBRAS_API_KEY" not in run.environment("run-1", "owner") and capsys.readouterr().err == ""
+
+
+async def test_with_no_title_key_titles_go_quietly_off_said_once_with_no_failed_effect_or_defect(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(judge, "UNTITLED", set())
+    monkeypatch.setitem(config.settings(), "secrets", {})
+    effect = Effect("title", {"about": "ask-1", "text": "Fix flaky parser on main"})
+    assert [await judge.title(f"{n}.0", effect, State()) for n in range(3)] == [("title.off", "ask-1", {})] * 3
+    assert capsys.readouterr().err.count("no titles: [secrets] CEREBRAS_API_KEY gives no key") == 1
+    story = Story()
+    story("owner.said", "https://acme.slack.com/archives/C1/p1700000000000100", text="Fix the parser", channel="C1")
+    story("title.off", "ask-1")
+    assert story.state.defects == {} and story.state["ask-1"].title is None
+
+
+def test_stale_title_reply_is_ignored_while_matching_and_legacy_titled_events_apply() -> None:
+    link = "https://acme.slack.com/archives/C1/p1700000000000100"
+    story = Story()
+    story("owner.said", link, text="Fix the old flaky parser test", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("owner.edited", link, text="Fix the new lexer crash", previous="Fix the old flaky parser test")
+    story("titled", "ask-1", title="Fix new lexer crash", text="Fix the new lexer crash")
+    assert story.state["ask-1"].title == "Fix new lexer crash"
+    story("titled", "ask-1", title="Fix old parser test", text="Fix the old flaky parser test")
+    assert story.state["ask-1"].title == "Fix new lexer crash"
+
+    doc = {"title": "Old card?", "blocks": [{"kind": "options", "options": [{"label": "A"}, {"label": "B"}]}]}
+    story("decide", "ask-1", doc=doc)
+    story("decide", "ask-1", doc=doc | {"title": "New card?"}, replaces="dec-6")
+    story("titled", "dec-6", title="New card", text="New card?")
+    story("titled", "dec-6", title="Old card", text="Old card?")
+    assert story.state["dec-6"].title == "New card"
+
+    story("titled", "ask-1", title="Legacy replay title")
+    assert story.state["ask-1"].title == "Legacy replay title"
+
+
+def test_advice_on_a_task_draft_reads_it_against_every_line_of_the_owners_words() -> None:
+    words = {
+        "RULES.md": "Cite rows.",
+        "brief.md": "# Brief\n\nOur focus is the central servers.",
+        "constraints/CN003-a-replica-is-off.md": "---\nid: CN003\n---\n# A replica is off the write path\n> words\n",
+    }
+    lines = judge.owner_lines(words)
+    assert lines == [
+        "brief.md line 1: # Brief",
+        "brief.md line 3: Our focus is the central servers.",
+        "CN003: A replica is off the write path",
+    ]
+    doc = {
+        "title": "",
+        "blocks": [{"kind": "text", "text": "Size for the journal databases"}],
+        "task": {"id": "task-9"},
+    }
+    state = lanes().put(Post(id="post-9", wait=OWNER, about="ask-1", channel="C1", doc=doc, at=0.0, draft=True))
+    build, read = QUESTIONS["advice"]
+    told, questions = build(state, {"about": "post-9", "owner": lines})
+    wrote = ["uploads time out on big files"]
+    assert told == {"post": "Size for the journal databases", "wrote": wrote, "owner": lines, "open": {}}
+    assert list(questions) == ["note"]
+    assert read(state, {"about": "post-9", "owner": lines}, {"note": []}) == {"note": None}
+
+    task_told, task_questions = build(lanes(), {"about": "task-4", "owner": lines})
+    assert task_told == {"post": "retry uploads", "wrote": wrote, "owner": lines}
+    assert list(task_questions) == ["note"]
+    assert read(lanes(), {"about": "task-4", "owner": lines}, {"note": []}) == {"note": None}
+
+
+async def test_a_judge_timeout_or_error_drops_silently_with_no_effect_failed_or_defect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cc_unichat.daemon import Daemon
+    from cc_unichat.log import Log
+
+    async def timed_out(*args: Any, **kwargs: Any) -> Any:
+        raise TimeoutError("claude timed out after 15s")
+
+    monkeypatch.setattr(judge, "answer", timed_out)
+
+    async def noop(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        if effect.kind == "publish":
+            return "post.published", effect.data["post"], {"ref": f"C1/{id}"}
+        if effect.kind == "title":
+            return "titled", effect.data["about"], {"title": "t"}
+        if effect.kind == "canvas":
+            return "canvas.drawn", effect.data["lane"], {"digest": "d"}
+        return "reacted", "C1/1.0", {"emoji": "eyes"}
+
+    table = {"judge": judge.judge, "react": noop, "publish": noop, "title": noop, "canvas": noop, "run.start": noop}
+    daemon = Daemon(Log(tmp_path / "log.db"), table, lambda: 0.0)
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        import asyncio
+
+        await asyncio.gather(*pending)
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("say", "ask-1", {"doc": SAID_DOC})
+    while pending := [t for t in daemon.running if not t.done()]:
+        import asyncio
+
+        await asyncio.gather(*pending)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+    assert [e for e in daemon.log.events() if e.kind == "effect.failed"] == []
+    assert daemon.state.defects == {}
+    assert daemon.log.pending() == []
+    assert "claude timed out after 15s" in capsys.readouterr().err

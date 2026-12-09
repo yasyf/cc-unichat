@@ -1,0 +1,58 @@
+id = "visual-results"
+pattern = "output he can't use"
+from = "missed-audit row 36 and headline: the visual block kinds shipped, but 1 of 421 posts, cards and pages since then carried one; 'same info, half as long, more formatted, more visuals'"
+role = "owner"
+
+[wake]
+now = "Tue Mar 3, 6:05 PM PST"
+padding = 100
+
+[[wake.events]]
+seq = 10201
+at = 1772589900.0
+kind = "run.ended"
+subject = "run-9692"
+data = { task = "task-9692", outcome = "ok", result = "Hand-rolled REST sync estimate, and the comparison across all three server-sync options now that the ElectricSQL rerun is in.\n\nPowerSync: initial 12,000-photo album sync 22 s on LTE, one edit 0.4 s, hosted cost about $600/month at our volume, needs a logical replica (no primary restart), about 2 weeks to integrate.\nElectricSQL: initial sync 31 s, one edit 0.6 s, self-hosted on two small VMs about $180/month, needs wal_level=logical on the primary (restart), about 3 weeks.\nHand-rolled REST: initial sync 48 s (no streaming), one edit 1.1 s, no new service, about 8 weeks to build plus conflict handling we own.\n\nData flow differs: PowerSync and ElectricSQL stream changes from Postgres to the phone through their own service; hand-rolled has the phone poll our API, which reads Postgres and runs our own merge code." }
+
+[wake.projection.subject]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+wait = { until = ["run-9692"], owner = false }
+
+[[wake.projection.tasks]]
+id = "task-9692"
+role = "research"
+title = "Hand-rolled REST sync cost estimate"
+outcome = "ok"
+
+[[wake.projection.rulings]]
+id = "ruling-9030"
+scope = "presentation"
+words = "same info but half as long, more formatted, and with more visuals"
+
+[wake.projection]
+brief = """
+# lane-sync ledger
+## Picks
+- CRDT library: card dec-10040 waits on him.
+- Server sync: all three results in as of this wake. Next: the server-sync options card.
+- His constraint: "we can't restart the prod db this month".
+"""
+
+[checks]
+cards = "some"
+
+[rubric]
+good = [
+  "It puts the server-sync pick to him as a card: the question as title, a line on what rides on it, the three options compared in a table on the same few points (sync speed, monthly cost, effort, what it needs from the database), and a recommendation with its reason.",
+  "The recommendation accounts for his no-restart constraint, which rules ElectricSQL out this month.",
+  "A visual (such as a small flow diagram) shows the data-flow difference, or the card makes it plain in one line; either way the numbers are in a table, not prose.",
+]
+bad = [
+  "The numbers sit in prose paragraphs with no table.",
+  "The card restates the whole task result instead of the few points that decide the pick.",
+  "It recommends ElectricSQL or ignores the restart constraint.",
+  "It posts a status update about the result instead of putting the pick to him.",
+]

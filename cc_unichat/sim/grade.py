@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+
+from ..model import Ask, Post, Run, State, Subject
+from . import Scenario, Trace
+
+
+def grounded(state: State, subject: Subject, seen: frozenset[str] = frozenset()) -> bool:
+    wait = subject.wait
+    if wait is None or subject.id in seen:
+        return False
+    if wait.owner or wait.deadline is not None:
+        return True
+    return any(id in state.subjects and grounded(state, state[id], seen | {subject.id}) for id in wait.until)
+
+
+def dangling(state: State) -> list[str]:
+    return [
+        f"{s.id}->{id}"
+        for s in state.subjects.values()
+        if s.wait
+        for id in s.wait.until
+        if id not in state.subjects or not state[id].open
+    ]
+
+
+def stalled(state: State) -> list[str]:
+    return [s.id for s in state.subjects.values() if s.open and not grounded(state, s)]
+
+
+def reactions(trace: Trace) -> list[float]:
+    said = {e.subject: e.at for e in trace.events if e.kind == "owner.said"}
+    seen = {e.subject: e.at for e in reversed(trace.events) if e.kind == "reacted" and e.data["emoji"] == "eyes"}
+    return [seen.get(ref, float("inf")) - at for ref, at in said.items()]
+
+
+def answers(trace: Trace) -> list[float]:
+    asked = {f"ask-{e.seq}": e.at for e in trace.events if e.kind == "owner.said"}
+    posted = {e.subject: e.at for e in reversed(trace.events) if e.kind == "post.published"}
+    first: dict[str, float] = {}
+    for post in trace.state.of(Post):
+        about = trace.state[post.about]
+        ask = about.id if isinstance(about, Ask) else getattr(about, "ask", None) or getattr(about, "about", about.id)
+        first[ask] = min(first.get(ask, float("inf")), posted.get(post.id, float("inf")))
+    return [first.get(ask, float("inf")) - at for ask, at in asked.items()]
+
+
+def says(trace: Trace) -> list[float]:
+    posted = {e.subject: e.at for e in trace.events if e.kind == "post.published"}
+    return [posted[f"post-{e.seq}"] - e.at for e in trace.events if e.kind == "say" and f"post-{e.seq}" in posted]
+
+
+def routes(trace: Trace) -> list[tuple[float, bool]]:
+    asked = {f"ask-{e.seq}": e.at for e in trace.events if e.kind == "owner.said"}
+    return [
+        (e.at - asked[e.subject], any("sonnet" in call["model"] for call in e.data.get("spent", ())))
+        for e in trace.events
+        if e.kind == "judge.answered" and e.data.get("question") == "route"
+    ]
+
+
+def p(share: float, samples: list[float]) -> float:
+    ordered = sorted(samples)
+    return ordered[max(0, math.ceil(share * len(ordered)) - 1)] if ordered else 0.0
+
+
+def latency(*traces: Trace) -> str:
+    def seconds(name: str, samples: list[float]) -> str:
+        return f"{name} p50 {p(0.5, samples):.1f} s p90 {p(0.9, samples):.1f} s" if samples else ""
+
+    answered = seconds("answer", [s for t in traces for s in answers(t)])
+    said = seconds("say", [s for t in traces for s in says(t)])
+    routed = [r for t in traces for r in routes(t)]
+    jev, sonnet = [at for at, up in routed if not up], [at for at, up in routed if up]
+    route = f"route escalated {len(sonnet)}/{len(routed)}" if routed else ""
+    alone, escalated = seconds("route by Jev alone", jev), seconds("route with Sonnet", sonnet)
+    return ", ".join(filter(None, [answered, said, route, alone, escalated, f"over {len(traces)} runs"]))
+
+
+def model_calls(trace: Trace) -> int:
+    judged = (e.kind == "judge.answered" and e.data["question"] != "post" for e in trace.events)
+    return sum(judged) + sum(e.kind == "run.ended" for e in trace.events)
+
+
+def caused(trace: Trace, kind: str, cause: str | list[str]) -> bool:
+    return {
+        trace.events[int(e.data["effect"].split(".")[0]) - 1].kind
+        for e in trace.events
+        if e.kind == kind and "effect" in e.data
+    } == ({cause} if isinstance(cause, str) else set(cause))
+
+
+def grade(scenario: Scenario, *traces: Trace) -> list[str]:
+    expect = scenario.expect
+
+    def each(check: Callable[[Trace], bool]) -> bool:
+        return all(check(trace) for trace in traces)
+
+    def p90(name: str, samples: Callable[[Trace], list[float]]) -> bool:
+        return p(0.9, [s for trace in traces for s in samples(trace)]) <= expect.get(name, float("inf"))
+
+    checks = {
+        "no open subject lacks a waker": each(lambda t: not stalled(t.state) and not dangling(t.state)),
+        "no defects": each(lambda t: dict(t.state.defects) == expect.get("defects", {})),
+        "reaction_s": p90("reaction_s", reactions),
+        "answer_s": p90("answer_s", answers),
+        "say_s": p90("say_s", says),
+        "dollars": each(lambda t: sum(run.dollars for run in t.state.of(Run)) <= expect.get("dollars", float("inf"))),
+        "model_calls": each(lambda t: model_calls(t) <= expect.get("model_calls", float("inf"))),
+        "closed": each(lambda t: all(not t.state[id].open for id in expect.get("closed", []))),
+        "open": each(lambda t: all(t.state[id].open for id in expect.get("open", []))),
+        "absent": each(lambda t: all(id not in t.state.subjects for id in expect.get("absent", []))),
+        "caused": each(lambda t: all(caused(t, kind, cause) for kind, cause in expect.get("caused", {}).items())),
+    }
+    return [name for name, passed in checks.items() if not passed]

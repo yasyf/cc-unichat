@@ -1,0 +1,62 @@
+[[events]]
+kind = "owner.said"
+subject = "C1/1.0"
+data = { text = "fix the flaky test", channel = "C1" }
+
+[[events]]
+kind = "decision.answered"
+subject = "o/r#7@aaaaaaa"
+data = { answer = "Merge", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", source = "slack" }
+
+[[events]]
+kind = "github"
+subject = "o/r"
+data = { guid = "g1", event = "pull_request", action = "closed", numbers = [7], head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", title = "fix: the flaky test", body = "", state = "merged", base = "main", branch = "fix-flake" }
+
+[[judge]]
+lane = "lane-ci"
+channel = "C1"
+
+[[turns]]
+role = "owner"
+dollars = 0.2
+calls = [{ kind = "task", subject = "ask-1", data = { brief = "fix the flaky test" } }]
+
+[[turns]]
+role = "builder"
+dollars = 1.5
+calls = [{ kind = "change.reported", subject = "o/r#7", data = { head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }]
+
+[[turns]]
+role = "owner"
+dollars = 0.2
+calls = [{ kind = "change.reported", subject = "o/r#7", data = { ready = true, lead = { headline = "Fix the flaky test", why = "It waited a fixed two seconds.", what = "Wait for the page to load.", downstream = "CI stops flaking." } } }]
+
+[[turns]]
+role = "owner"
+dollars = 0.2
+calls = [{ kind = "say", subject = "ask-1", data = { doc = { blocks = [{ kind = "text", text = "Merged." }] }, done = true } }]
+
+[[outcomes]]
+effect = "change.read"
+kind = "change.read"
+subject = "o/r#7"
+data = { asked = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", title = "fix: the flaky test", body = "", state = "open", base = "main", branch = "fix-flake", files = ["tests/test_flaky.py"], comments = [], checks = { ci = "success" } }
+
+[[outcomes]]
+effect = "change.grade"
+kind = "change.graded"
+subject = "o/r#7"
+data = { read = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", verdict = "green" }
+
+[[outcomes]]
+effect = "enqueue"
+kind = "change.landing"
+subject = "o/r#7"
+data = { head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+
+[expect]
+reaction_s = 2
+dollars = 2.5
+closed = ["ask-1", "o/r#7", "o/r#7@aaaaaaa"]
+caused = { "change.landing" = "decision.answered" }

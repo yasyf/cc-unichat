@@ -1,0 +1,22 @@
+{
+  "text": "How a claim flows.",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "How a claim flows.",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "image",
+      "image_url": "/pictures/5f2c.png",
+      "alt_text": "Where a claim goes",
+      "title": {
+        "type": "plain_text",
+        "text": "Where a claim goes"
+      }
+    }
+  ]
+}

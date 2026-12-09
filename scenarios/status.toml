@@ -1,0 +1,21 @@
+[[events]]
+kind = "owner.said"
+subject = "C1/1.0"
+data = { text = "status?", channel = "C1" }
+
+[[judge]]
+lane = "lane-main"
+channel = "C1"
+
+[[turns]]
+role = "owner"
+dollars = 0.01
+calls = [{ kind = "say", subject = "ask-1", data = { doc = { blocks = [{ kind = "text", text = "The upload fix is in review; its CI is running and finishes about 3 PM." }] }, done = true } }]
+
+[expect]
+reaction_s = 2
+answer_s = 30
+say_s = 1
+dollars = 0.05
+model_calls = 3
+closed = ["ask-1"]

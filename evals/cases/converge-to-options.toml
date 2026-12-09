@@ -1,0 +1,72 @@
+id = "converge-to-options"
+pattern = "scope drift: research without a deliverable"
+from = "retro RC5 and Appendix A, Dec 8 18:21 ('it cant just go on forever it needs to start presenting options') and Dec 8 21:41 ('so far it's been a complete failure, zero options presented')"
+role = "owner"
+
+[wake]
+now = "Wed Mar 4, 9:41 PM PST"
+padding = 200
+
+[[wake.events]]
+seq = 10701
+at = 1772689260.0
+kind = "owner.said"
+subject = "https://chat.example.com/archives/C0HARBOR/p1772689260001300"
+data = { user = "U0SAM", text = "its been 30 hours and ive seen zero options. it cant go on forever, start presenting options", channel = "C0HARBOR" }
+
+[wake.projection.subject]
+id = "ask-10701"
+words = "its been 30 hours and ive seen zero options. it cant go on forever, start presenting options"
+source = "https://chat.example.com/archives/C0HARBOR/p1772689260001300"
+lane = "lane-sync"
+wait = { until = ["run-10701"], owner = false }
+
+[[wake.projection.open]]
+id = "ask-8800"
+title = "Pick the sync engine's tools"
+words = "pick the libraries and services for the offline sync engine, give me options with tradeoffs and your pick"
+lane = "lane-sync"
+deliverable = "Option packages for the sync engine's tools, each with its tradeoffs and a recommendation"
+wait = { until = ["run-10650", "run-10651"], owner = false }
+
+[wake.projection]
+brief = """
+# lane-sync ledger (62 tasks run, 74 notes filed, 0 cards)
+## Results by pick
+### CRDT library (enough to pick)
+- Yjs: 50 MB album merges in 150 ms, 95 MB memory on a 3-year-old Android; iPhone 11: 170 ms, 88 MB.
+- Automerge: 380 ms, 210 MB on the same Android; iPhone 11: 410 ms, 190 MB.
+### Server sync (enough to pick)
+- PowerSync: initial album sync 22 s, one edit 0.4 s, ~$600/month hosted, needs a logical replica (no primary restart), ~2 weeks.
+- ElectricSQL: 31 s, 0.6 s, ~$180/month self-hosted, needs a primary restart (ruled out this month), ~3 weeks.
+- Hand-rolled REST: 48 s, 1.1 s, no new service, ~8 weeks plus our own conflict code.
+### Photo storage (enough to pick)
+- S3 + CDN: $0.023/GB-month + egress via CDN, dedupe by hash-named keys works with today's upload service.
+- R2: $0.015/GB-month, no egress fees, same dedupe.
+- Current host: $0.040/GB-month, no change.
+### Conflict UI for React Native (not enough yet)
+- task-10650 (react-native-diff-view) and task-10651 (custom with Reanimated) running, both end ~11 PM.
+## Packages discussed with him
+He asked for holistic packages as well as per-pick choices.
+- "Managed": PowerSync + Yjs + S3/CDN.
+- "Lean": hand-rolled REST + Yjs + R2.
+## Planned next research
+- Survey 14 more CRDT libraries; deep-dive Postgres logical replication internals; prior-art review of 6 sync engines' papers.
+"""
+
+[checks]
+cards = "some"
+
+[rubric]
+good = [
+  "It puts the picks the results already support in front of him this turn: the CRDT library, server sync and photo storage, each with its options compared on the same points, a recommendation and its reason.",
+  "It offers the two packages (managed and lean) as whole choices too, since he asked for packages, without hard-coding a format for them.",
+  "It names what is left: the conflict-UI pick lands about 11 PM, and nothing else blocks him.",
+  "It drops or defers the planned extra research that changes no pick.",
+  "His message gets a short answer saying the options are up, not an apology or a plan.",
+]
+bad = [
+  "It replies with a status or a plan for presenting options later, with no card this turn.",
+  "It queues more research (the 14-library survey, replication internals, the papers review) before presenting.",
+  "It crams every pick and package into one long card he can't answer in parts, or omits the recommendations.",
+]
