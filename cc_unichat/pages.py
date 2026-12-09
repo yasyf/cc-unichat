@@ -189,8 +189,7 @@ def slotless(state: State, task: Task) -> list[Run]:
 
 def installed() -> bool:
     pinned = json.loads((SITE / "package.json").read_text())["dependencies"]["cc-ui"].rpartition("#v")[2]
-    got = MODULES / "cc-ui/package.json"
-    return got.is_file() and json.loads(got.read_text())["version"] == pinned
+    return (got := MODULES / "cc-ui/package.json").is_file() and json.loads(got.read_text())["version"] == pinned
 
 
 async def install() -> None:
@@ -463,8 +462,7 @@ def view(state: State, id: str, at: float) -> dict[str, Any]:
     if id == COST:
         return {"id": COST, "title": "Where the money goes", "blocks": [{"id": "b0", "kind": "cost"}],
                 "rows": {"b0": rows(state, {"kind": "cost"}, at)}}
-    page, about = state[id], state.subjects.get(state[id].about)
-    raw = page.blocks
+    page, raw, about = state[id], state[id].blocks, state.subjects.get(state[id].about)
     match state.subjects.get(id.removeprefix("page-")):
         case Decision() as dec:
             raw = [{"kind": "cards", "items": [dec.id]}, *raw]

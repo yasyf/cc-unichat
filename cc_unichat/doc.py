@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
@@ -136,9 +136,21 @@ def block(raw: Mapping[str, Any]) -> Block:
         case {"kind": "story", "happened": str(happened), "matters": str(matters)}:
             return Story(happened, matters, tuple(raw.get("rulings", ())))
         case {"kind": "options", "options": [_, _, *_] as options}:
-            return choices(options, raw.get("recommended"), raw.get("reason"))
+            opts = tuple(map(option, options))
+            labels = [o.label for o in opts]
+            if long := [label for label in labels if not 0 < len(label) <= LABEL_CHARS]:
+                raise DocError(f"button labels run 1 to {LABEL_CHARS} characters; put the rest in detail: {long}")
+            if len(set(labels)) < len(labels):
+                raise DocError(f"each option appears once: {labels}")
+            if (recommended := raw.get("recommended")) is not None and recommended not in labels:
+                raise DocError(f"the recommended option {recommended!r} is not one of {labels}")
+            if (reason := raw.get("reason")) and recommended is None:
+                raise DocError("a reason goes with a recommended option")
+            return Options(opts, recommended, str(reason or "").strip())
         case {"kind": "table", "columns": [_, *_] as columns, "rows": [_, *_] as rows}:
-            return table(columns, rows)
+            if bad := [row for row in rows if len(row) != len(columns)]:
+                raise DocError(f"each row has one cell per column {list(columns)}: {bad}")
+            return Table(tuple(columns), tuple(tuple(row) for row in rows))
         case {"kind": "visual", "visual": str(kind), "source": str(source), "caption": str(caption)}:
             if kind.split(":")[0] not in VISUALS:
                 raise DocError(f"{kind} is no kind of visual: {', '.join(VISUALS)}, code as code:<language>")
@@ -148,20 +160,6 @@ def block(raw: Mapping[str, Any]) -> Block:
         case {"kind": "change", "change": str(change)}:
             return Change(change)
     raise DocError(f"not a doc block: {raw!r}")
-
-
-def choices(raw: Sequence[Mapping[str, str]], recommended: str | None, reason: str | None = None) -> Options:
-    options = tuple(map(option, raw))
-    labels = [o.label for o in options]
-    if long := [label for label in labels if not 0 < len(label) <= LABEL_CHARS]:
-        raise DocError(f"button labels run 1 to {LABEL_CHARS} characters; put the rest in detail: {long}")
-    if len(set(labels)) < len(labels):
-        raise DocError(f"each option appears once: {labels}")
-    if recommended is not None and recommended not in labels:
-        raise DocError(f"the recommended option {recommended!r} is not one of {labels}")
-    if reason and recommended is None:
-        raise DocError("a reason goes with a recommended option")
-    return Options(options, recommended, str(reason or "").strip())
 
 
 def option(raw: Mapping[str, str]) -> Option:
@@ -179,9 +177,3 @@ def check_options(raw: Mapping[str, Any], reasons: bool = False) -> None:
                 raise DocError(f"an option takes only label, detail, cost and quiet, not {bad}: {o!r}")
         if reasons and b.get("recommended") is not None and not str(b.get("reason") or "").strip():
             raise DocError("a recommended option needs a reason explaining why")
-
-
-def table(columns: Sequence[str], rows: Sequence[Sequence[str]]) -> Table:
-    if bad := [row for row in rows if len(row) != len(columns)]:
-        raise DocError(f"each row has one cell per column {list(columns)}: {bad}")
-    return Table(tuple(columns), tuple(tuple(row) for row in rows))

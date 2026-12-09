@@ -79,8 +79,7 @@ async def reacted(id: str, effect: Effect, state: State) -> Outcome:
 
 
 def lane_index(state: State) -> tuple[dict[str, list[Ask]], dict[str, str]]:
-    names = {MAIN: "Your asks", META: "System improvements"}
-    names |= {ln.id: pages.lane_name(state, ln.id) for ln in state.of(Lane)}
+    names = {id: pages.lane_name(state, id) for id in (MAIN, META, *(ln.id for ln in state.of(Lane)))}
     return pages.grouped(state.of(Ask), lambda a: a.lane), names
 
 
@@ -248,8 +247,7 @@ def options(decision: Decision) -> list[str]:
 
 def href(state: State, target: str) -> str:
     """Where a reference opens on the dashboard: the exact view of the subject, never Slack."""
-    s = state.subjects.get(target)
-    if isinstance(s, Post):
+    if isinstance(s := state.subjects.get(target), Post):
         return href(state, s.about)
     if isinstance(s, Decision) or (isinstance(s, Change) and s.approval and state[s.approval].open):
         return f"#/queue/{s.id if isinstance(s, Decision) else s.approval}"
@@ -277,16 +275,13 @@ def about_title(state: State | None, id: str | None, lane_asks: Mapping[str, Seq
                 names: Mapping[str, str]) -> tuple[str | None, str | None]:
     if not (state and id):
         return None, None
-    sub = state.subjects.get(id)
-    if isinstance(sub, Run) and isinstance(lane := state.subjects.get(sub.about), Lane):
-        asks = lane_asks.get(lane.id, ())
-        if len(asks) == 1:
+    if isinstance(sub := state.subjects.get(id), Run) and isinstance(lane := state.subjects.get(sub.about), Lane):
+        if len(asks := lane_asks.get(lane.id, ())) == 1:
             return asks[0].id, asks[0].title or pages.short(asks[0].words, 72, True)
         return None, names[lane.id]
     if isinstance(ask := state.subjects.get(spend.ask_of(state, id) or ""), Ask):
         return ask.id, ask.title or pages.short(ask.words, 72, True)
-    lane = spend.lane_of(state, id)
-    return (None, names.get(lane)) if lane else (None, None)
+    return None, names.get(lane) if (lane := spend.lane_of(state, id)) else None
 
 
 def moment(event: Event, state: State | None, lane_asks: Mapping[str, Sequence[Ask]],
@@ -434,10 +429,8 @@ class Web:
             headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:] if line)}
             path = target.split("?")[0]
             signed = secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
-            if not self.daemon.ready and (
-                path in ("/stream", "/history", "/act", "/ccu", "/box")
-                or (path.startswith("/api/run/") and path.endswith("/steps"))
-            ):
+            run_steps = path.startswith("/api/run/") and path.endswith("/steps")
+            if not self.daemon.ready and (path in ("/stream", "/history", "/act", "/ccu", "/box") or run_steps):
                 if path == "/stream":
                     return
                 if method == "POST":
@@ -448,7 +441,7 @@ class Web:
                 return await self.stream(writer, int(headers.get("last-event-id") or 0))
             elif method == "GET" and path == "/history":
                 reply = response(200, json.dumps(self.page(before=int(target.partition("=")[2]))).encode())
-            elif method == "GET" and path.startswith("/api/run/") and path.endswith("/steps"):
+            elif method == "GET" and run_steps:
                 r, q = self.daemon.state.subjects.get(path[9:-6]), target.partition("after=")[2].split("&")[0]
                 p = Path(r.stream) if isinstance(r, Run) and r.stream else None
                 out = {"error": FORBIDDEN} if not signed else steps(p, int(q or 0)) if p and p.is_file() else None
