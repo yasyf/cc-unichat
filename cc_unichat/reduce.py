@@ -713,6 +713,28 @@ def permalink(ref: str | None, thread: bool = False) -> str | None:
     return f"{found[1]}/{found[3]}{found[4]}" if thread and found[3] else f"{found[1]}/{found[2]}"
 
 
+def about(state: State, root: str) -> Subject | None:
+    if ask := next((a for a in state.of(Ask) if permalink(a.source) == root), None):
+        return ask
+    posts = list(state.of(Post))
+    post = next((p for p in posts if permalink(p.ref) == root), None) or next(
+        (p for p in reversed(posts) if permalink(p.to) == root), None
+    )
+    return state[post.about] if post else None
+
+
+def named(state: State, ref: str) -> str | None:
+    """The id of the subject REF names: its id, the Slack link or message frame of the message that opened it or of
+    its post, or the one id REF begins, as ask-64875 begins ask-64875.defect-64636.0."""
+    if ref in state.subjects:
+        return ref
+    frame = ref.removeprefix("message:").replace(".", "") if ref.startswith("message:") else None
+    if (key := permalink(ref) or frame) and (found := about(state, key)):
+        return found.id
+    longer = [id for id in state.subjects if id.startswith(f"{ref}.")]
+    return longer[0] if len(longer) == 1 else None
+
+
 def legacy_card(state: State, event: Event, id: str) -> State:
     parent_id, sep, dec_id = id.partition(".")
     parent, dec = state.subjects.get(parent_id), state.subjects.get(dec_id)

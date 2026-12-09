@@ -10,7 +10,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, hosts, prcard, reduce, spend, threads
+from . import changes, clock, context, doc, hosts, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -286,7 +286,7 @@ class Daemon:
         if kind == "change.reported":
             subject, data = normalize_change(subject, data)
         if kind in TOOLS - MAKES:  # every other tool is about a subject it names, in any form its runs hold
-            if (found := threads.named(self.state, subject)) is None:
+            if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
             subject = found
         if (why := refusal(self.state, {**request, "subject": subject, "data": data}, local=local)) is not None:

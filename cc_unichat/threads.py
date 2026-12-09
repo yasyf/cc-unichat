@@ -4,32 +4,10 @@ from dataclasses import replace
 
 from .changes import Approval
 from .doc import Doc
-from .model import OWNER, Ask, Decision, Event, Lane, Post, State, Subject, dashboard
-from .reduce import HANDLERS, Result, lane_of, on, owning, permalink, route
+from .model import OWNER, Ask, Decision, Event, Lane, State, Subject, dashboard
+from .reduce import HANDLERS, Result, about, lane_of, on, owning, route
 
 core_said, core_routed = HANDLERS["owner.said"], HANDLERS["judge:route"]
-
-
-def about(state: State, root: str) -> Subject | None:
-    if ask := next((a for a in state.of(Ask) if permalink(a.source) == root), None):
-        return ask
-    posts = list(state.of(Post))
-    post = next((p for p in posts if permalink(p.ref) == root), None) or next(
-        (p for p in reversed(posts) if permalink(p.to) == root), None
-    )
-    return state[post.about] if post else None
-
-
-def named(state: State, ref: str) -> str | None:
-    """The id of the subject REF names: its id, the Slack link or message frame of the message that opened it or of
-    its post, or the one id REF begins, as ask-64875 begins ask-64875.defect-64636.0."""
-    if ref in state.subjects:
-        return ref
-    frame = ref.removeprefix("message:").replace(".", "") if ref.startswith("message:") else None
-    if (key := permalink(ref) or frame) and (found := about(state, key)):
-        return found.id
-    longer = [id for id in state.subjects if id.startswith(f"{ref}.")]
-    return longer[0] if len(longer) == 1 else None
 
 
 def bound(state: State, channel: str, thread: str) -> tuple[str, Ask | None, Decision | None] | None:
