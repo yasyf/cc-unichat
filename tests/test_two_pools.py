@@ -495,6 +495,170 @@ async def test_cli_job_and_daemon_refusals(monkeypatch: pytest.MonkeyPatch, tmp_
     d.log.db.close()
 
 
+async def test_remote_builder_delegates_mac_work_to_operator_task_under_same_ask(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    builder_argv = run.command("builder", None, False)
+    builder_prompt = builder_argv[builder_argv.index("--append-system-prompt") + 1]
+    assert "ccu task <ask>" in builder_prompt
+    assert "--role operator" in builder_prompt
+    assert "--advances" in builder_prompt and "--pick" in builder_prompt
+    assert "lane coordinator, not you" in builder_prompt
+    assert "report the operator task ID, and do not wait for it" in builder_prompt
+    assert "judgment" not in builder_prompt
+    assert "--host local" not in builder_prompt
+
+    sent: list[dict[str, Any]] = []
+
+    def capture_rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
+        sent.append({"kind": kind, "subject": subject, "data": data})
+        return {"seq": 0}
+
+    monkeypatch.setattr(cli, "rpc", capture_rpc)
+    runner = CliRunner()
+    res_inline = runner.invoke(
+        cli.main,
+        [
+            "task",
+            "ask-2",
+            "Rebake remote image and retire stale machines",
+            "--role",
+            "operator",
+            "--advances",
+            "Updated remote image live",
+            "--pick",
+            "Confirm inventory matches pinned image",
+        ],
+    )
+    assert res_inline.exit_code == 0, res_inline.output
+    res_stdin = runner.invoke(
+        cli.main,
+        ["task", "ask-2", "-", "--role", "operator"],
+        input="Provision disposable Mac and run macOS wake test on ref feat\n",
+    )
+    assert res_stdin.exit_code == 0, res_stdin.output
+    res_local_job = runner.invoke(
+        cli.main,
+        ["job", "ask-2", "--host", "local", "--", "echo", "mac"],
+    )
+    assert res_local_job.exit_code == 0, res_local_job.output
+    assert len(sent) == 3
+
+    started: list[tuple[str, str]] = []
+    woke: list[tuple[str, dict[str, Any]]] = []
+
+    async def start_stub(id: str, effect: Effect, state: State) -> Outcome:
+        role, about = effect.data["role"], effect.data["about"]
+        started.append((role, about))
+        if role == "owner":
+            woke.append((about, run.projection(state, about)))
+            return "run.ended", effect.data["run"], {"outcome": "ok"}
+        if role == "builder":
+            info = {"host": "m-1", "workspace": "w-builder", "stream": f"/s/{id}.jsonl"}
+            return "run.started", effect.data["run"], info
+        return "run.started", effect.data["run"], {"host": "local", "stream": f"/s/{id}.jsonl"}
+
+    execs = {**EXECUTORS, "judge": judge, "react": react, "publish": publish, "title": title, "run.start": start_stub}
+    execs["run.follow"] = lambda id, effect, state: asyncio.sleep(3600)
+    d = Daemon(Log(tmp_path / "delegate.db"), execs)
+    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 1})
+    d.submit("owner.said", "C1/1.0", {"text": "mac work", "channel": "C1"})
+    await asyncio.sleep(0.05)
+    d.submit("owner.said", "C2/1.0", {"text": "other lane", "channel": "C2"})
+    other_ask = f"ask-{d.state.seq}"
+    d.submit("judge.answered", other_ask, {"question": "route", "lane": "lane-b", "channel": "C2"})
+    d.submit("task", "ask-2", {"brief": "build change", "role": "builder", "repo": "yasyf/cc-unichat"})
+    await asyncio.sleep(0.05)
+    b_run = next(r.id for r in d.state.live(Run) if r.role == "builder")
+    w = web.Web(d)
+
+    class BufWriter:
+        def __init__(self) -> None:
+            self.buf = b""
+
+        def write(self, data: bytes) -> None:
+            self.buf += data
+
+        async def drain(self) -> None:
+            pass
+
+        def get_extra_info(self, key: str) -> Any:
+            return ("100.64.0.1", 12345)
+
+        def close(self) -> None:
+            pass
+
+    async def fake_whois(*args: str) -> str:
+        return json.dumps({"Node": {"Name": "w-builder.tail.ts.net"}})
+
+    monkeypatch.setattr(web, "run", fake_whois)
+
+    async def post_ccu(req_body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        payload = json.dumps(req_body).encode()
+        raw = f"POST /ccu HTTP/1.1\r\nHost: x\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload
+        reader = asyncio.StreamReader()
+        reader.feed_data(raw)
+        reader.feed_eof()
+        writer = BufWriter()
+        await w.handle(reader, writer, local=False)  # type: ignore[arg-type]
+        head, _, body = writer.buf.decode().partition("\r\n\r\n")
+        return int(head.split(" ")[1]), json.loads(body)
+
+    code1, reply1 = await post_ccu(sent[0])
+    code2, reply2 = await post_ccu(sent[1])
+    code_bad_job, reply_bad_job = await post_ccu(sent[2])
+    code_other_lane, reply_other_lane = await post_ccu({**sent[0], "subject": other_ask})
+    await asyncio.sleep(0.05)
+
+    assert code1 == 200 and "seq" in reply1
+    assert code2 == 200 and "seq" in reply2
+    assert code_bad_job == 403 and "box jobs" in reply_bad_job["refused"]
+    assert code_other_lane == 403 and "outside this run's lane" in reply_other_lane["refused"]
+
+    op1 = d.state[f"task-{reply1['seq']}"]
+    op2 = d.state[f"task-{reply2['seq']}"]
+    assert op1.ask == "ask-2" and op1.lane == "lane-a" and op1.role == "operator"
+    assert op1.advances == "Updated remote image live" and op1.pick == "Confirm inventory matches pinned image"
+    assert op2.ask == "ask-2" and op2.lane == "lane-a" and op2.role == "operator"
+    assert "macOS wake test" in op2.brief
+    assert ("operator", op1.id) in started and ("operator", op2.id) in started
+
+    op1_run = next(r for r in d.state.live(Run) if r.about == op1.id)
+    op2_run = next(r for r in d.state.live(Run) if r.about == op2.id)
+    assert op1_run.host == "local" and op2_run.host == "local"
+
+    woke.clear()
+    d.submit("run.ended", b_run, {"outcome": "ok", "result": "Delegated Mac steps to operator"})
+    await asyncio.sleep(0.05)
+    assert d.state["ask-2"].open and stalled(d.state) == []
+
+    woke.clear()
+    d.submit("run.ended", op1_run.id, {"outcome": "ok", "result": "Rebaked image and retired old boxes"})
+    d.submit("run.ended", op2_run.id, {"outcome": "ok", "result": "macOS wake test passed on disposable Mac"})
+    await asyncio.sleep(0.05)
+    assert d.state[op1.id].outcome == "ok" and d.state[op2.id].outcome == "ok"
+    lane_returns = [item for lane_id, proj in woke if lane_id == "lane-a" for item in proj.get("returns", ())]
+    assert {
+        "task": op1.id,
+        "run": op1_run.id,
+        "outcome": "ok",
+        "result": "Rebaked image and retired old boxes",
+    } in lane_returns
+    assert {
+        "task": op2.id,
+        "run": op2_run.id,
+        "outcome": "ok",
+        "result": "macOS wake test passed on disposable Mac",
+    } in lane_returns
+
+    for t in list(d.running):
+        t.cancel()
+    await asyncio.gather(*list(d.running), return_exceptions=True)
+    if d.timer:
+        d.timer.cancel()
+    d.log.db.close()
+
+
 async def test_repo_caps_loaded_from_repo_config_toml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     remotes = tmp_path / "r"
     files = {".claude/unichat/config.toml": "[caps]\nagents = 4\njobs = 12\n"}
