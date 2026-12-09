@@ -640,7 +640,7 @@ async def test_cursor_run_stop_for_stopped_task_cancels_agent_with_lanes_reason(
         "run.ended",
         "run-1",
         "stopped",
-        "stopped by its lane: owner undid dec-161",
+        "stopped: owner undid dec-161",
     )
 
 

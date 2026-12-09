@@ -43,7 +43,7 @@ dollars = 0.1
 effect = "run.stop"
 kind = "run.ended"
 subject = "run-21"
-data = { outcome = "stopped", result = "stopped by its lane: owner undid dec-7" }
+data = { outcome = "stopped", result = "stopped: owner undid dec-7" }
 
 [[slack]]
 id = "tap:C1/2.0/ccu:dec-7:1"

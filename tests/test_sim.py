@@ -50,7 +50,7 @@ async def test_an_undone_decision_stops_the_task_and_run_it_started(tmp_path: Pa
     assert (stopped.open, stopped.outcome, stopped.result) == (
         False,
         "stopped",
-        "stopped by its lane: owner undid dec-7",
+        "stopped: owner undid dec-7",
     )
 
 

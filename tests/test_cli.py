@@ -240,7 +240,7 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
 
 
 @pytest.mark.anyio
-async def test_cli_stop_refuses_non_tasks_and_other_lanes_and_stops_its_own(
+async def test_cli_stop_refuses_non_tasks_and_other_lanes_and_stops_its_own_while_the_owner_stops_any(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli, "HOME", tmp_path)
@@ -297,12 +297,12 @@ async def test_cli_stop_refuses_non_tasks_and_other_lanes_and_stops_its_own(
             other_lane = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["stop", task_b, "wrong lane"], env={"CCU_RUN": owner_a}
             )
-            no_run = await asyncio.to_thread(CliRunner().invoke, cli.main, ["stop", task_a, "no caller"], env={})
             assert not_task.exit_code == 1 and not_task.output.strip() == f"Error: {ask_a} is not a task"
             assert missing.exit_code == 1 and missing.output.strip() == f"Error: {NAMELESS.format('task-999')}"
             assert other_lane.exit_code == 1
             assert other_lane.output.strip() == f"Error: {task_b} is outside this run's lane"
-            assert no_run.exit_code == 1 and no_run.output.strip() == f"Error: {task_a} is outside this run's lane"
+            remote = {"kind": "task.stopped", "subject": task_b, "data": {"run": None, "why": "remote, no run"}}
+            assert daemon.answer(remote, local=False) == {"refused": f"{task_b} is outside this run's lane"}
             assert daemon.state[task_a].open and daemon.state[task_b].open and stopped == []
 
             ok = await asyncio.to_thread(
@@ -315,6 +315,12 @@ async def test_cli_stop_refuses_non_tasks_and_other_lanes_and_stops_its_own(
             assert not daemon.state[run_a].open and daemon.state[run_a].outcome == "stopped"
             assert stopped == [run_a]
             assert daemon.state[task_b].open and daemon.state[run_b].open
+
+            owner = await asyncio.to_thread(CliRunner().invoke, cli.main, ["stop", task_b, "owner stopped it"], env={})
+            assert owner.exit_code == 0 and "seq" in json.loads(owner.output)
+            await drain()
+            assert not daemon.state[task_b].open and daemon.state[task_b].why == "owner stopped it"
+            assert not daemon.state[run_b].open and stopped == [run_a, run_b]
             assert daemon.state.defects == {}
     finally:
         if daemon.timer:
