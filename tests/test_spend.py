@@ -459,5 +459,5 @@ def test_lane_caps_give_each_lane_its_own_cap_so_lane_meta_runs_independently() 
     for i in range(3):
         effects += story("task", "ask-2", brief=f"spike {i}", role="builder")
     assert [e.data["about"] for e in effects if e.kind == "run.start" and e.data["lane"] == META] == ["task-91"]
-    assert sorted(t.id for t in queued(story.state) if t.lane == META) == ["task-92"]
+    assert sorted(t.id for t in queued(story.state) if t.lane == META and t.ask == "ask-2") == ["task-92"]
     assert len([t for t in queued(story.state) if t.lane == "lane-1"]) == 1

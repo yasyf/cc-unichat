@@ -16,7 +16,7 @@ from cc_unichat import changes, cli, run, web
 from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
-from cc_unichat.hosts import BOX, JOB, lane_caps
+from cc_unichat.hosts import BOX, JOB, META, lane_caps
 from cc_unichat.log import Log
 from cc_unichat.model import Ask, Effect, Event, Run, State, Task, until
 from cc_unichat.reduce import reduce
@@ -80,7 +80,7 @@ def test_ten_busy_agents_allow_thirty_shared_jobs_across_lanes_and_finished_job_
 
     # 31st job on lane-c queues against all 30 shared running jobs across lane-a and lane-b.
     effs_31 = story("task", ask_c, brief="bench c0", role=JOB, needs={"command": "echo c0", "host": BOX})
-    assert not [e for e in effs_31 if e.kind == "run.start"]
+    assert not [e for e in effs_31 if e.kind == "run.start" and e.data["lane"] != META]
     job_31 = f"task-{story.state.seq}"
     assert story.state[job_31].wait == until(*job_runs)
 

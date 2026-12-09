@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from cc_unichat.hosts import META
+from cc_unichat.meta import Defect
 from cc_unichat.model import Ask, Effect, State, Task, until
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import Story
@@ -13,35 +14,40 @@ def judged(story: Story, defect: str, cluster: str = "new") -> list[Effect]:
     return story("judge.answered", defect, question="defect", cluster=cluster)
 
 
-def test_a_new_defect_is_tallied_and_judged_once_against_the_known_clusters() -> None:
+def test_a_counted_fault_is_its_own_class_and_only_a_report_is_judged_against_each_clusters_founder() -> None:
     story = Story()
-    assert story("no.such.kind", "x") == [
-        Effect("judge", {"question": "defect", "about": "defect-1.0", "defect": FAULT, "clusters": {}})
-    ]
-    judged(story, "defect-1.0")
-    assert "judge" not in story.kinds(story("no.such.kind", "y"))
-    effects = story("other.kind", "x")
-    assert effects[0].data["clusters"] == {"defect-1.0": FAULT}
-    assert story.state.defects == {FAULT: 2, "other.kind:KeyError": 1}
+    assert "judge" not in story.kinds(story("no.such.kind", "x"))
+    assert (story.state["defect-1.0"].signatures, story.state["defect-1.0"].open) == ((FAULT,), False)
+    [judge] = [e for e in story("problem", "problem", words="the exa key is rejected") if e.kind == "judge"]
+    assert judge.data == {"question": "defect", "about": "defect-2.0", "defect": "reported: the exa key is rejected",
+                          "clusters": {"defect-1.0": FAULT}}
+    judged(story, "defect-2.0", "defect-1.0")
+    assert "judge" not in story.kinds(story("other.kind", "x"))
+    [judge] = [e for e in story("problem", "problem", words="exa returns 401") if e.kind == "judge"]
+    assert judge.data["clusters"] == {"defect-1.0": FAULT, "defect-4.0": "other.kind:KeyError"}
+    assert story.state["defect-1.0"].signatures == (FAULT, "reported: the exa key is rejected")
 
 
-def test_a_defect_that_matches_a_known_cluster_joins_it_and_counts_toward_it() -> None:
+def test_a_cluster_that_gathered_other_counted_faults_keeps_its_founder_and_reports_and_strays_stand_alone() -> None:
     story = Story()
+    story.state = State().defect("effect.failed:publish").defect("ask.stalled").defect("reported: box fails")
+    signatures = ("effect.failed:publish", "ask.stalled", "reported: box fails")
+    story.state = story.state.put(Defect(id="defect-27.0", wait=None, signatures=signatures, tasked=3))
+    story("effect.failed", "e1", kind="status")
+    assert story.state["defect-27.0"].signatures == ("effect.failed:publish", "reported: box fails")
+    assert story.state["defect-27.0"].tasked == 2
+    strays = {d.signatures: d.tasked for d in story.state.of(Defect) if d.id != "defect-27.0" and d.signatures}
+    assert strays == {("ask.stalled",): 1, ("effect.failed:status",): 0}
+    assert not list(story.state.of(Task))
+    story.state = story.state.defect("ask.stalled")
     story("no.such.kind", "x")
-    judged(story, "defect-1.0")
-    story("other.kind", "x")
-    judged(story, "defect-3.0", "defect-1.0")
-    cluster = story.state["defect-1.0"]
-    assert cluster.signatures == (FAULT, "other.kind:KeyError")
-    assert story.state["defect-3.0"].signatures == ()
-    tasks = list(story.state.of(Task))
-    assert [(t.lane, story.state[t.ask].source) for t in tasks] == [(META, "defect-1.0")]
+    [task] = story.state.of(Task)
+    assert task.rank == 1 and task.brief.startswith("The defect ask.stalled happened 1 times.")
 
 
 def test_a_cluster_earns_one_task_only_when_it_recurs_and_none_while_its_work_is_open() -> None:
     story = Story()
     story("no.such.kind", "x")
-    judged(story, "defect-1.0")
     assert not list(story.state.of(Task))
     effects = story("no.such.kind", "x")
     task = next(story.state.of(Task))
@@ -68,24 +74,23 @@ def test_a_defect_that_blocks_an_ask_earns_a_task_at_once_ahead_of_other_work() 
     story = Story()
     story.state = State().defect("ask.stalled")
     story("reacted", "C1/1.0", emoji="eyes")
-    judged(story, "defect-1.0")
     task = next(story.state.of(Task))
     assert (task.lane, task.rank) == (META, 1)
 
 
-def test_a_cluster_whose_judge_never_answers_stands_alone() -> None:
+def test_a_report_whose_judge_never_answers_stands_alone() -> None:
     story = Story()
-    story("no.such.kind", "x")
+    story("problem", "problem", words="the exa key is rejected")
     deadline = story.state["defect-1.0"].wait.deadline
     story("deadline.fired", "defect-1.0", deadline=deadline)
-    assert not story.state["defect-1.0"].open and story.state["defect-1.0"].signatures == (FAULT,)
+    signatures = ("reported: the exa key is rejected",)
+    assert not story.state["defect-1.0"].open and story.state["defect-1.0"].signatures == signatures
 
 
 def test_a_defect_that_recurs_while_its_fix_is_built_earns_no_second_task_until_it_recurs_after_the_fix() -> None:
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
     story("no.such.kind", "x")
-    judged(story, "defect-2.0")
     story("no.such.kind", "x")
     first = next(story.state.of(Task))
     for _ in range(4):

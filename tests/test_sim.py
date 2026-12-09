@@ -28,7 +28,6 @@ async def test_a_twice_silent_owner_tallies_a_stall_that_earns_meta_work(tmp_pat
         "titled",
         "run.ended",
         "run.ended",
-        "judge.answered",
         "titled",
         "titled",
         "run.ended",

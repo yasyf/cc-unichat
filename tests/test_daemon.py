@@ -73,12 +73,12 @@ async def test_each_effect_runs_once_and_its_outcome_is_an_event(tmp_path: Path)
     assert daemon.log.pending() == []
 
 
-async def test_a_failing_effect_becomes_a_defect_judged_once_not_a_crash(tmp_path: Path) -> None:
+async def test_a_failing_effect_becomes_one_unjudged_defect_not_a_crash(tmp_path: Path) -> None:
     fakes = Fakes()
     daemon = fakes.daemon(tmp_path, judge=fakes.broken)
     daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
     await settle(daemon)
-    assert daemon.state.defects == {"effect.failed:judge": 2}
+    assert daemon.state.defects == {"effect.failed:judge": 1}
     assert daemon.log.pending() == []
 
 

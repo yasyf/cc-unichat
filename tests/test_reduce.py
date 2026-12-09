@@ -8,9 +8,9 @@ import pytest
 
 from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import refusal
-from cc_unichat.hosts import CAPS
+from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, Stall, State, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, Stall, State, Task, Wait, until
 from cc_unichat.pages import Page
 from cc_unichat.reduce import CHECK_LEASE, JUDGE_LEASE, PUBLISH_TRIES, RUN_LEASE, place, reduce, settle
 from cc_unichat.run import projection
@@ -147,9 +147,9 @@ def test_a_turn_that_leaves_an_ask_with_no_next_step_is_rewoken_once_then_tallie
     assert story.kinds(effects) == ["run.start"]
     assert story.state["ask-1"].misses == 1
     effects = story("run.ended", "run-3", outcome="ok")
-    assert effects == [
-        Effect("judge", {"question": "defect", "about": "defect-4.0", "defect": "ask.stalled", "clusters": {}}),
-    ]
+    [fix] = [t for t in story.state.of(Task) if t.lane == META]
+    assert fix.rank == 1 and [e.data["about"] for e in effects if e.kind == "run.start"] == [fix.id]
+    assert "judge" not in story.kinds(effects)
     assert not list(story.state.of(Decision))
     assert story.state["ask-1"].wait == OWNER
     assert story.state.defects == {"ask.stalled": 1}
@@ -251,8 +251,8 @@ def test_an_unpublished_post_is_retried_then_counted_lost() -> None:
 def test_an_event_the_reducer_cannot_handle_is_a_defect_and_changes_nothing_else() -> None:
     story = routed()
     before = story.state.subjects
-    assert story.kinds(story("no.such.kind", "x")) == ["judge"]
-    assert story.kinds(story("say", "ask-404", doc=SAID)) == ["judge"]
+    assert story.kinds(story("no.such.kind", "x")) == []
+    assert story.kinds(story("say", "ask-404", doc=SAID)) == []
     assert {k: v for k, v in story.state.subjects.items() if not k.startswith("defect-")} == before
     assert story.state.defects == {"no.such.kind:KeyError": 1, "say:KeyError": 1}
     assert story.state.seq == 4
@@ -570,7 +570,7 @@ def test_replacing_an_answered_closed_non_decision_or_foreign_decision_is_refuse
     assert check("ask-1", "o/r#1@abc") == "o/r#1@abc is not a replaceable decision"
 
     before_doc = story.state["dec-5"].doc
-    assert [e.data["question"] for e in story("decide", "ask-3", doc=updated, replaces="dec-5")] == ["defect"]
+    assert story("decide", "ask-3", doc=updated, replaces="dec-5") == []
     assert story.state["dec-5"].doc == before_doc
     assert story.state.defects == {"decide:PermissionError": 1}
 
@@ -1049,7 +1049,7 @@ def test_a_lost_builder_run_is_recorded_against_its_host_and_relaunched_once_kno
     story("run.started", again.id, host="m-2", workspace="w-2", stream="/s/again.jsonl", pid=8)
     woken = story("run.ended", again.id, outcome="lost")
     assert story.state["task-4"].outcome == "lost"
-    assert [e.data["role"] for e in woken if e.kind == "run.start"] == ["owner"]
+    assert [e.data["role"] for e in woken if e.kind == "run.start" and e.data["lane"] != META] == ["owner"]
 
 
 def test_a_check_back_or_card_does_not_clear_a_work_gap_stall() -> None:
@@ -1076,7 +1076,7 @@ def test_a_check_back_or_card_does_not_clear_a_work_gap_stall() -> None:
         },
     )
     again = story("run.ended", story.state["lane-a"].run, outcome="ok")
-    assert [e for e in again if e.kind == "run.start"] == []
+    assert [e for e in again if e.kind == "run.start" and e.data["lane"] != META] == []
     assert story.state["ask-2"].misses == 2 and story.state.defects == {"ask.stalled": 1}
 
 
@@ -1108,7 +1108,7 @@ def test_long_work_without_update_stalls_once_then_eta_update_satisfies_and_new_
     story("judge.answered", vague_post, question="post")
     story("post.published", vague_post, ref="https://acme.slack.com/archives/C1/p1")
     again = story("run.ended", stalled_run, outcome="ok")
-    assert [e for e in again if e.kind == "run.start"] == []
+    assert [e for e in again if e.kind == "run.start" and e.data["lane"] != META] == []
     assert story.state["ask-2"].misses == 2 and story.state.defects == {"ask.stalled": 1}
     assert story.state["lane-a"].wait and not story.state["lane-a"].wait.owner
 

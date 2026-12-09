@@ -14,7 +14,7 @@ from cc_unichat import changes, cli, hosts, run, spend, web
 from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
-from cc_unichat.hosts import CURSOR, CursorCloud, holds, host, local
+from cc_unichat.hosts import CURSOR, META, CursorCloud, holds, host, local
 from cc_unichat.log import Log
 from cc_unichat.model import Ask, Effect, Lane, Release, Run, State, Task, Wait
 from cc_unichat.reduce import RUN_LEASE
@@ -1092,7 +1092,7 @@ async def test_env_create_failure_ends_task_with_clear_reason_in_daemon(
     if daemon.timer:
         daemon.timer.cancel()
 
-    tasks = list(daemon.state.of(Task))
+    tasks = [t for t in daemon.state.of(Task) if t.lane != META]
     assert len(tasks) == 1 and not tasks[0].open and tasks[0].outcome == "unstarted"
     runs = [r for r in daemon.state.of(Run) if r.role == "implement"]
     expected = "Cursor environment create failed for yasyf/cc-ui: HTTP 400 repository_access: Repository not accessible"

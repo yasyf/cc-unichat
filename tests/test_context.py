@@ -548,8 +548,7 @@ async def test_failed_context_write_and_read_wake_lane_with_identity(
     )
     assert state["store-v2/CH02"].status == "failed"
     assert state.defects == {"effect.failed:context.write": 1}
-    assert [e.kind for _, e in ef_woke] == ["run.start", "judge"]
-    assert ef_woke[1][1].data["question"] == "defect"
+    assert [e.kind for _, e in ef_woke] == ["run.start"]
     ef_payload = json.loads(run.prompt(state, ef_woke[0][1].data))
     assert ef_payload["events"][0]["context"]["record"] == "store-v2/CH02"
     assert "blocked" in ef_payload["events"][0]["context"]["error"]

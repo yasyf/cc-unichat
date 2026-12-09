@@ -284,8 +284,8 @@ def test_replaying_a_pre_pr_lane_link_post_records_no_defect_and_keeps_it_resolv
         41.0,
         PUBLISH_TRIES,
     )
-    assert state["defect-13.0"].signatures == ("effect.failed:publish", "post.lost")
-    assert not state["defect-19.0"].open and state["defect-19.0"].signatures == ()
+    assert state["defect-13.0"].signatures == ("effect.failed:publish",)
+    assert not state["defect-19.0"].open and state["defect-19.0"].signatures == ("post.lost",)
     refused = state["post-22"]
     assert (refused.about, refused.open, bool(refused.returned)) == ("page-lane-d", False, True)
     assert slack.resolved("post-2", state) == link_url

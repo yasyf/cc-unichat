@@ -23,7 +23,7 @@ from cc_unichat import codex, context, effects, intake, run, spend
 from cc_unichat.changes import REPOS, Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
-from cc_unichat.hosts import CAPS, PROFILES, queued
+from cc_unichat.hosts import CAPS, META, PROFILES, queued
 from cc_unichat.log import Log
 from cc_unichat.model import (
     OWNER,
@@ -412,6 +412,7 @@ async def test_a_daemon_restart_reattaches_to_its_running_session(fakes: Path, m
         task.cancel()
     await asyncio.gather(*first.running, return_exceptions=True)
     first.log.db.close()
+    assert len((fakes / "claude").read_text().splitlines()) == 1
 
     second = daemon(run.HOME)
     second.resume()
@@ -420,7 +421,7 @@ async def test_a_daemon_restart_reattaches_to_its_running_session(fakes: Path, m
     [ended] = kinds(second, "run.ended", id)
     assert ended.data["outcome"] == "ok" and ended.data["dollars"] == result(MAC)["total_cost_usd"]
     assert len(kinds(second, "run.started", id)) == 1
-    assert len((fakes / "claude").read_text().splitlines()) == 2
+    assert (fakes / "claude").read_text().splitlines()[1].endswith(f"--resume {second.state[id].session}")
 
 
 async def test_a_replayed_start_launches_once_and_recovers_the_launched_pid(fakes: Path) -> None:
@@ -1115,7 +1116,7 @@ async def test_a_builder_runs_on_a_claimed_sprite_with_its_whole_brief_and_relea
     seq = server.submit("task", "ask-1", {"brief": "fix the flaky test", "role": "builder"}).seq
     await settle(server)
     calls = (fakes / "cc-remote").read_text().splitlines()
-    assert calls[0] == f"pool claim ccu-{seq}-0 --config c.yaml"
+    calls = calls[calls.index(f"pool claim ccu-{seq}-0 --config c.yaml") :]
     assert calls[1] == "keys push m-1 --config c.yaml"
     assert calls[2] == f"step m-1 --config c.yaml -- uv tool install -q -p 3.13 {run.CCU}"
     assert calls[3].startswith("step m-1 --config c.yaml -- sh -c mkdir -p ~/.config/ccu && git config --file ")
@@ -1125,7 +1126,7 @@ async def test_a_builder_runs_on_a_claimed_sprite_with_its_whole_brief_and_relea
     assert "CLAUDE_CODE_PROMPT_CACHE_TTL=5m" in calls[4]
     assert "claude -p --output-format stream-json" in calls[4] and "--model opus --effort high" in calls[4]
     assert calls[-1] == "destroy w-1 --config c.yaml"
-    assert (fakes / "uv").read_text().strip() == f"tool install -q -p 3.13 {run.CCU}"
+    assert set((fakes / "uv").read_text().splitlines()) == {f"tool install -q -p 3.13 {run.CCU}"}
     [ended] = kinds(server, "run.ended", f"run-{seq}")
     assert ended.data["outcome"] == "ok" and ended.data["dollars"] == result(SPRITE)["total_cost_usd"]
     assert server.state[f"run-{seq}"].host == "m-1"
@@ -1141,7 +1142,7 @@ async def test_a_builder_runs_on_a_claimed_sprite_with_its_whole_brief_and_relea
     assert f"release-run-{seq}" not in server.state.subjects
     briefs = [json.loads(path.read_text()) for path in fakes.glob("stdin.*")]
     [projection] = [
-        b["projection"] for b in briefs if "projection" in b and b["projection"]["subject"]["id"].startswith("task-")
+        b["projection"] for b in briefs if "projection" in b and b["projection"]["subject"]["id"] == f"task-{seq}"
     ]
     assert projection["subject"]["brief"] == "fix the flaky test"
     assert {s["id"] for s in projection["lineage"]} == {"ask-1", "lane-a"}
@@ -1219,10 +1220,12 @@ def test_queued_tasks_start_in_rank_then_seq_order_within_each_rank_cap_and_each
     story("owner.said", "C2/1.0", text="b", channel="C2")
     story("judge.answered", "ask-3", question="route", lane="lane-b", rank=1)
     assert story.kinds(story("task", "ask-1", brief="a1")) == ["run.start", "title"]
-    assert story.kinds(story("task", "ask-1", brief="a2")) == ["judge", "title"]
+    assert story.kinds(story("task", "ask-1", brief="a2")) == ["title"]
     assert story.kinds(story("task", "ask-3", brief="b1")) == ["run.start", "title"]
-    assert story.kinds(story("task", "ask-3", brief="b2")) == ["judge", "title"]
-    assert story.kinds(story("task", "ask-1", brief="a3")) == ["title"]
+    assert story.kinds(story("task", "ask-3", brief="b2")) == ["title"]
+    a3 = story("task", "ask-1", brief="a3")
+    [fix] = [t.id for t in story.state.of(Task) if t.lane == META]
+    assert [e.data["about"] for e in a3 if e.kind == "run.start"] == [fix] and "title" in story.kinds(a3)
     assert story.state.defects == {"cap.host:2": 2, "cap.host:1": 1}
     assert [t.id for t in queued(story.state)] == ["task-8", "task-6", "task-9"]
     assert story.state["task-6"].wait == until("run-5")

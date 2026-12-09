@@ -8,7 +8,7 @@ from .hosts import META
 from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait, dashboard
 from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, on, schedule, settle
 
-BLOCKING = "ask."
+BLOCKING, REPORTED = "ask.", "reported: "
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -48,14 +48,21 @@ def earn(state: State, event: Event, defect: Defect) -> Result:
 
 
 def tallied(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
-    known = {s for d in state.of(Defect) for s in d.signatures}
-    for n, signature in enumerate(s for s in state.defects if s not in known):
-        named = {d.id: ", ".join(d.signatures) for d in clusters(state)}
-        defect = Defect(
-            id=f"defect-{event.seq}.{n}", wait=Wait(deadline=event.at + JUDGE_LEASE), signatures=(signature,)
-        )
+    # A cluster is one counted fault, its founder, plus the reports runs wrote about it. A counted signature is
+    # already its own exact class, so it is never judged into another: a cluster named by every signature it
+    # gathered drew each new fault in, and one blocking member made the whole cluster earn a task at its first hit.
+    kept = {s for d in state.of(Defect) for i, s in enumerate(d.signatures) if not i or s.startswith(REPORTED)}
+    strays = {s for d in state.of(Defect) for s in d.signatures} - kept
+    for d in [d for d in state.of(Defect) if strays.intersection(d.signatures)]:
+        trimmed = replace(d, signatures=tuple(s for s in d.signatures if s not in strays))
+        state = state.put(replace(trimmed, tasked=min(d.tasked, count(state, trimmed))))
+    for n, signature in enumerate(s for s in state.defects if s not in kept):
+        reported, seen = signature.startswith(REPORTED), state.defects[signature] if signature in strays else 0
+        wait = Wait(deadline=event.at + JUDGE_LEASE) if reported else None
+        defect = Defect(id=f"defect-{event.seq}.{n}", wait=wait, signatures=(signature,), tasked=seen)
+        named = {d.id: d.signatures[0] for d in clusters(state)}
         judge = {"question": "defect", "about": defect.id, "defect": signature, "clusters": named}
-        state, effects = state.put(defect), [*effects, Effect("judge", judge)]
+        state, effects = state.put(defect), [*effects, *([Effect("judge", judge)] if reported else [])]
     fixed = [d for d in clusters(state) if d.ask and (ask := state.subjects.get(d.ask)) and not ask.open]
     state = state.put(*(replace(d, ask=None, tasked=count(state, d)) for d in fixed))
     for defect in [d for d in clusters(state) if earns(state, d)]:
@@ -92,7 +99,7 @@ async def tell(id: str, effect: Effect, state: State) -> Outcome:
 
 
 HANDLERS["operator.told"] = lambda state, event: (state, [])
-HANDLERS["problem"] = lambda state, event: (state.defect(f"reported: {event.data['words']}"), [])
+HANDLERS["problem"] = lambda state, event: (state.defect(f"{REPORTED}{event.data['words']}"), [])
 HANDLERS["tool.refused"] = lambda state, event: (state.defect(event.data["signature"]), [])
 
 

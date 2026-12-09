@@ -18,7 +18,7 @@ dollars = 0.5
 
 [[turns]]
 role = "owner"
-calls = [{ kind = "say", subject = "ask-7.defect-6.0", data = { doc = { blocks = [{ kind = "text", text = "A lane turn that ends with nothing queued and nothing said now tallies ask.stalled." }] }, done = true } }]
+calls = [{ kind = "say", subject = "ask-6.defect-6.0", data = { doc = { blocks = [{ kind = "text", text = "A lane turn that ends with nothing queued and nothing said now tallies ask.stalled." }] }, done = true } }]
 
 [expect]
 reaction_s = 2

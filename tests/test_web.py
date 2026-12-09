@@ -464,7 +464,11 @@ async def opened(
 
 @pytest.mark.anyio
 async def test_a_slow_client_holds_one_pending_projection_that_carries_every_moment(tmp_path: Path) -> None:
-    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    async def hang(id: str, effect: Effect, state: State) -> Outcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    daemon = Daemon(Log(tmp_path / "log.db"), dict.fromkeys(("react", "judge", "title"), hang))
     channel = web.Web(daemon)
     server, reader, writer = await opened(channel)
     await frames(reader)
