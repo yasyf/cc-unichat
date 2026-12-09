@@ -87,7 +87,8 @@ async def handle(daemon: Daemon, key: bytes, reader: asyncio.StreamReader, write
 
 
 async def listen(daemon: Daemon, key: bytes, port: int = PORT) -> asyncio.Server:
-    """Serve GitHub's signed deliveries on loopback from the daemon's own loop, then catch up on what was missed."""
+    """Serve GitHub's signed deliveries on loopback from the daemon's loop, then catch up unless cci follows github."""
     server = await asyncio.start_server(partial(handle, daemon, key), "127.0.0.1", port, limit=25 * 1024 * 1024)
-    daemon.submit("github.missed", "github", {})
+    if not any("github" in repo.config.get("follow", ()) for repo in REPOS.values()):
+        daemon.submit("github.missed", "github", {})
     return server

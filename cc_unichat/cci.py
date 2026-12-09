@@ -95,7 +95,7 @@ def follower(daemon: Daemon) -> Executor:
             if status != b"200":
                 return "cci.lost", subject, {**attempt, "error": f"answered {status.decode()}"}
             daemon.submit("cci.up", subject, attempt)
-            if drive not in ("context", "ccu"):
+            if drive == "github":
                 daemon.submit("github.missed", drive, {})
             async for line in reader:
                 if not line.startswith(b"data: "):
