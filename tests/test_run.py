@@ -56,6 +56,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 MAC = FIXTURES / "claude-2.1.326.jsonl"
 SPRITE = FIXTURES / "claude-2.1.285.jsonl"
 CODEX = FIXTURES / "codex-0.160.1.jsonl"
+ROLLOUT = FIXTURES / "codex-0.160.1-rollout.jsonl"
 CLAUDE_OWNER = {
     "model": "opus",
     "advisor": "fable",
@@ -499,6 +500,11 @@ def spool(tmp: Path, head: dict, body: bytes) -> Path:
     path = tmp / "spool.jsonl"
     path.write_bytes(json.dumps(head).encode() + b"\n" + body)
     return path
+
+
+def rollout(home: Path) -> None:
+    (day := home / "codex" / "sessions" / "2026" / "12" / "09").mkdir(parents=True)
+    shutil.copy(ROLLOUT, day / "rollout-2026-12-09T10-02-11-01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2.jsonl")
 
 
 def dead() -> int:
@@ -3647,7 +3653,17 @@ def test_codex_command_builds_fresh_and_resumed_argv_with_skills_instructions_an
     assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == ["cc-notes@cc-notes", str(run.PLUGIN)]
 
 
-def test_codex_stream_drives_summary_steps_inspect_and_ending(tmp_path: Path) -> None:
+def test_a_failed_codex_turn_records_its_last_calls_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    rollout(tmp_path)
+    failed = {"type": "result", "subtype": "error", "is_error": True, "result": "upstream 500"}
+    session = {"session_id": "01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2"}
+    assert run.ending(failed | session, 1, 0)["context"] == 46176
+    assert "context" not in run.ending(failed | {"session_id": "claude-session"}, 1, 0)
+
+
+def test_codex_stream_drives_summary_steps_inspect_and_ending(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
     raw_events = [json.loads(line) for line in CODEX.read_text().splitlines()]
     expected_msg = (
         "Recorded the corrected constraints and queued the server and Android tool comparisons. "
@@ -3705,6 +3721,9 @@ def test_codex_stream_drives_summary_steps_inspect_and_ending(tmp_path: Path) ->
     want_astra = (300 * 8.0 + 64572 * 0.4 + 23304 * 10.0 + 1564 * 40.0) / 1_000_000
     assert data["dollars"] == pytest.approx(want_astra)
     assert "context" not in data
+    rollout(tmp_path)
+    owner = Run(id="run-1", wait=OWNER, role="owner", about="lane-a")
+    assert run.ended_from(owner, info) == ("run.ended", "run-1", data | {"context": 46176})
 
     want_sol = (300 * 2.0 + 64572 * 0.1 + 23304 * 2.5 + 1564 * 10.0) / 1_000_000
     assert codex.dollars("gpt-6.2-sol", 300, 64572, 23304, 1564) == pytest.approx(want_sol)
@@ -3729,7 +3748,9 @@ def test_codex_stream_drives_summary_steps_inspect_and_ending(tmp_path: Path) ->
     assert run.ending(err_ev, 1, 60)["result"] == "upstream reset"
 
 
-def test_codex_resumed_session_subtracts_cumulative_usage(tmp_path: Path) -> None:
+def test_codex_resumed_session_subtracts_cumulative_usage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    rollout(tmp_path)
     first_dir, second_dir = tmp_path / "first", tmp_path / "second"
     first_dir.mkdir()
     second_dir.mkdir()
@@ -3773,11 +3794,12 @@ def test_codex_resumed_session_subtracts_cumulative_usage(tmp_path: Path) -> Non
     story = Story()
     story("owner.said", "C1/1.0", text="ship it", channel="C1")
     story("judge.answered", "ask-1", question="route", lane="lane-a")
-    story("run.alive", "run-2", offset=5, dollars=0.0, tokens={})
-    assert story.state["run-2"].dollars == 0.0
+    story("run.alive", "run-2", offset=5, dollars=0.0, tokens={}, context=0)
+    assert (story.state["run-2"].dollars, story.state["run-2"].context) == (0.0, 0)
     story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "done"}]}, done=True)
     story("run.ended", "run-2", **r1[2])
     assert story.state["run-2"].dollars == pytest.approx(dollars1)
+    assert story.state["run-2"].context == 46176
     assert story.state["run-2"].tokens == {
         "gpt-6.2-sol/input": 300,
         "gpt-6.2-sol/output": 1564,
@@ -3788,6 +3810,7 @@ def test_codex_resumed_session_subtracts_cumulative_usage(tmp_path: Path) -> Non
     story("judge.answered", "ask-6", question="route", lane="lane-a")
     story("run.ended", "run-7", **r2[2])
     assert story.state["run-7"].dollars == pytest.approx(dollars2 - dollars1)
+    assert story.state["run-7"].context == 46176
     assert story.state["run-7"].tokens == {
         "gpt-6.2-sol/input": 700,
         "gpt-6.2-sol/output": 2000,
@@ -3800,6 +3823,8 @@ async def test_codex_appended_streams_progress_then_result_across_offset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "ALIVE", 0.05)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    rollout(tmp_path)
     lines = CODEX.read_bytes().splitlines(keepends=True)
     path = spool(tmp_path, {"type": "ccu.start", "host": "local", "model": "gpt-6.2-astra"}, b"".join(lines[:11]))
     living = Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="lane-a", stream=str(path))
@@ -3815,7 +3840,7 @@ async def test_codex_appended_streams_progress_then_result_across_offset(
     assert k2 == "run.ended" and d2["outcome"] == "ok" and d2["model"] == "gpt-6.2-astra"
     assert d2["session"] == "01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2"
     assert d2["result"].startswith("Recorded the corrected constraints")
-    assert "context" not in d2
+    assert d2["context"] == 46176
 
 
 def test_codex_inbox_hook_emits_additional_context(
