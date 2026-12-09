@@ -1583,7 +1583,7 @@ async def test_failing_subprocess_executors_carry_command_output(
     fake_chrome = script("chrome", chrome_body)
     monkeypatch.setenv("CHROME", str(fake_chrome))
     with pytest.raises(picture.PictureError) as exc:
-        await picture.headless("http://127.0.0.1/test", tmp_path / "profile", "--dump-dom")
+        await picture.capture("http://127.0.0.1/test", tmp_path / "profile")
     assert len(str(exc.value)) <= changes.TAIL and "CHROME_ERR" in str(exc.value) and "CHROME_OUT" in str(exc.value)
 
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import hashlib
 import html
 import json
@@ -12,6 +14,7 @@ import tempfile
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote
 
 from . import config
@@ -35,7 +38,10 @@ html,body{margin:0;background:#fff}
 .smap-readout:not(:has(> :not(.smap-hint))){display:none}
 </style></head>
 <body><div id="visual"></div><script type="application/json" id="source">SOURCE</script>
-<script type="module">import { draw, LOCAL } from "./visuals.js";
+<script>window.__done = new Promise((r) => { window.__finish = r; });
+addEventListener("error", () => { if (!window.__started) window.__finish(); });</script>
+<script type="module" onerror="window.__finish()">import { draw, LOCAL } from "./visuals.js";
+window.__started = true;
 const host = document.getElementById("visual");
 const shown = JSON.parse(document.getElementById("source").textContent);
 try {
@@ -46,17 +52,96 @@ try {
   document.documentElement.dataset.drawn = `${Math.ceil(box.width)}x${Math.ceil(box.height)}`;
 } catch (error) {
   document.documentElement.dataset.drawn = String(error?.message ?? error);
+} finally {
+  window.__finish();
 }
 </script></body></html>
 """
 DRAWN = re.compile(r'<html[^>]*\bdata-drawn="([^"]*)"')
 SIZE = re.compile(r"(\d+)x(\d+)")
-LOAD_FAILED = re.compile(r"Page load failed: (\S+)")
-Handler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
 FAILED, LOCAL = re.compile(r'<html[^>]*\bdata-grammars="([^"]+)"'), "/local/grammars/"
+WAIT_DRAWN = "Promise.resolve(window.__done)"
+Handler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
+Clip = Callable[[str], tuple[int, int]]
 
 
 class PictureError(Exception): ...
+
+
+class DevTools(asyncio.Protocol):
+    def __init__(self) -> None:
+        self._buf, self._seq, self._closed = bytearray(), 0, False
+        self._write: asyncio.WriteTransport | None = None
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._loaded: set[str] = set()
+        self._waiters: dict[str, asyncio.Future[None]] = {}
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        if isinstance(transport, asyncio.WriteTransport):
+            self._write = transport
+
+    def data_received(self, data: bytes) -> None:
+        start, pos = len(self._buf), 0
+        self._buf.extend(data)
+        while (end := self._buf.find(0, max(pos, start))) >= 0:
+            self._dispatch(json.loads(self._buf[pos:end]))
+            pos = start = end + 1
+        if pos:
+            del self._buf[:pos]
+
+    def _dispatch(self, message: dict[str, Any]) -> None:
+        if (mid := message.get("id")) is not None:
+            if (fut := self._pending.pop(mid, None)) and not fut.done():
+                fut.set_result(message)
+            return
+        if message.get("method") == "Page.lifecycleEvent" and (p := message.get("params", {})).get("name") == "load":
+            self._loaded.add(lid := p["loaderId"])
+            if (fut := self._waiters.pop(lid, None)) and not fut.done():
+                fut.set_result(None)
+
+    def eof_received(self) -> bool:
+        self.fail()
+        return False
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self.fail()
+
+    def fail(self) -> None:
+        self._closed = True
+        for waiters in (self._pending, self._waiters):
+            for fut in waiters.values():
+                if not fut.done():
+                    fut.set_exception(EOFError())
+            waiters.clear()
+
+    async def call(self, method: str, params: dict[str, Any] | None = None, session: str = "") -> dict[str, Any]:
+        if self._closed or self._write is None:
+            raise EOFError()
+        self._seq += 1
+        extra = ({"params": params} if params else {}) | ({"sessionId": session} if session else {})
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[self._seq] = fut
+        self._write.write(json.dumps({"id": self._seq, "method": method} | extra).encode() + b"\0")
+        reply = await fut
+        if error := reply.get("error"):
+            raise PictureError(error.get("message", str(error)))
+        return reply["result"]
+
+    async def loaded(self, loader_id: str) -> None:
+        if loader_id in self._loaded:
+            return
+        if self._closed:
+            raise EOFError()
+        fut = asyncio.get_running_loop().create_future()
+        self._waiters[loader_id] = fut
+        await fut
+
+    async def evaluate(self, expression: str, session: str) -> Any:
+        params = {"expression": expression, "awaitPromise": True, "returnByValue": True}
+        reply = await self.call("Runtime.evaluate", params, session)
+        if details := reply.get("exceptionDetails"):
+            raise PictureError(details.get("exception", {}).get("description") or details.get("text", "eval failed"))
+        return reply["result"].get("value")
 
 
 def named(kind: str, source: str, grammars: dict[str, str]) -> str:
@@ -78,6 +163,16 @@ async def draw(kind: str, source: str, folder: Path) -> Path:
         raise PictureError("cc-ui is not installed yet")
     folder.mkdir(parents=True, exist_ok=True)
     shown = json.dumps({"kind": kind, "source": source}).replace("</", "<\\/")
+
+    def verdict(dom: str) -> tuple[int, int]:
+        if failed := FAILED.search(dom):
+            print(f"the {kind} drew without the grammars that failed: {html.unescape(failed[1])}", file=sys.stderr)
+        if not (drawn := DRAWN.search(dom)):
+            raise PictureError(f"Chrome gave no verdict on the {kind}")
+        if not (size := SIZE.fullmatch(said := html.unescape(drawn[1]))):
+            raise PictureError(said)
+        return int(size[1]), int(size[2])
+
     with tempfile.TemporaryDirectory(prefix="ccu-visual-") as scratch:
         (root := Path(scratch) / "site").mkdir()
         (root / "visual.html").write_text(PAGE.replace("SOURCE", shown, 1))
@@ -86,20 +181,8 @@ async def draw(kind: str, source: str, folder: Path) -> Path:
         (root / "node_modules").symlink_to(MODULES)
         async with await asyncio.start_server(served(root, grammars), "127.0.0.1", 0) as server:
             page = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/visual.html"
-            profile = Path(scratch) / "profile"
-            dom = await headless(page, profile, f"--window-size={WINDOW},{WINDOW}", "--dump-dom")
-            if failed := FAILED.search(dom):
-                print(f"the {kind} drew without the grammars that failed: {html.unescape(failed[1])}", file=sys.stderr)
-            if not (drawn := DRAWN.search(dom)):
-                raise PictureError(f"Chrome gave no verdict on the {kind}")
-            if not (size := SIZE.fullmatch(said := html.unescape(drawn[1]))):
-                raise PictureError(said)
-            shot = Path(scratch) / "shot.png"
-            await headless(page, profile, f"--window-size={size[1]},{size[2]}",
-                           f"--force-device-scale-factor={SCALE}", f"--screenshot={shot}")
-            if not shot.is_file():
-                raise PictureError(f"Chrome wrote no screenshot of the {kind}")
-            shutil.move(shot, out)
+            _, png = await capture(page, Path(scratch) / "profile", scale=SCALE, wait=WAIT_DRAWN, clip=verdict)
+            out.write_bytes(png)
     return out
 
 
@@ -129,24 +212,103 @@ def served(root: Path, grammars: dict[str, str] | None = None) -> Handler:
     return handle
 
 
-async def headless(url: str, profile: Path, *args: str) -> str:
+def mapped(read_fd: int, write_fd: int) -> Callable[[], None]:
+    def remap() -> None:
+        r, w = read_fd, write_fd
+        if w == 3:
+            w = os.dup(w)
+        if r != 3:
+            os.dup2(r, 3)
+        if w != 4:
+            os.dup2(w, 4)
+        os.set_inheritable(3, True)
+        os.set_inheritable(4, True)
+
+    return remap
+
+
+async def drive(
+    devtools: DevTools, url: str, size: tuple[int, int], scale: int, wait: str, clip: Clip | None
+) -> tuple[str, bytes]:
+    width, height = size
+    target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+    session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+    await devtools.call("Page.enable", session=session)
+    await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+    metrics = {"width": width, "height": height, "deviceScaleFactor": scale, "mobile": False}
+    await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+    nav = await devtools.call("Page.navigate", {"url": url}, session)
+    if error := nav.get("errorText"):
+        raise PictureError(f"Chrome could not load {url}: {error}")
+    await devtools.loaded(nav["loaderId"])
+    if wait:
+        await devtools.evaluate(wait, session)
+    dom = str(await devtools.evaluate("document.documentElement.outerHTML", session))
+    params: dict[str, Any] = {"format": "png"}
+    if clip is not None:
+        cw, ch = clip(dom)
+        box = {"x": 0, "y": 0, "width": cw, "height": ch, "scale": 1}
+        params |= {"clip": box, "captureBeyondViewport": True}
+    shot = await devtools.call("Page.captureScreenshot", params, session)
+    return dom, base64.b64decode(shot["data"])
+
+
+async def capture(
+    url: str,
+    profile: Path,
+    *,
+    size: tuple[int, int] = (WINDOW, WINDOW),
+    scale: int = 1,
+    wait: str = "",
+    clip: Clip | None = None,
+) -> tuple[str, bytes]:
+    width, height = size
     flags = ("--headless=new", "--incognito", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
-             f"--user-data-dir={profile}", "--virtual-time-budget=15000", "--use-mock-keychain")
-    pipe = asyncio.subprocess.PIPE
-    process = await asyncio.create_subprocess_exec(chrome(), *flags, *args, url, stdout=pipe, stderr=pipe)
+             f"--user-data-dir={profile}", "--use-mock-keychain", "--remote-debugging-pipe",
+             f"--window-size={width},{height}")
+    executable, (to_r, to_w), (from_r, from_w) = chrome(), os.pipe(), os.pipe()
+    unowned, closables = {to_r, to_w, from_r, from_w}, []
+    process: asyncio.subprocess.Process | None = None
+    comm: asyncio.Task[tuple[bytes, bytes]] | None = None
     try:
         async with asyncio.timeout(CHROME_SECONDS):
-            out, err = await process.communicate()
+            pipe = asyncio.subprocess.PIPE
+            process = await asyncio.create_subprocess_exec(
+                executable, *flags, pass_fds=(3, 4), preexec_fn=mapped(to_r, from_w), stdout=pipe, stderr=pipe
+            )
+            for fd in (to_r, from_w):
+                unowned.remove(fd)
+                os.close(fd)
+            comm = asyncio.create_task(process.communicate())
+            loop, devtools = asyncio.get_running_loop(), DevTools()
+            for fd, mode, connect in ((from_r, "rb", loop.connect_read_pipe), (to_w, "wb", loop.connect_write_pipe)):
+                stream = os.fdopen(fd, mode, buffering=0)
+                unowned.remove(fd)
+                closables.append(stream)
+                transport, _ = await connect(lambda: devtools, stream)
+                closables.remove(stream)
+                closables.append(transport)
+            try:
+                return await drive(devtools, url, size, scale, wait, clip)
+            except EOFError:
+                out, err = await comm
+                raise PictureError(tail(out, err) or f"Chrome exited {process.returncode}") from None
     except TimeoutError:
-        process.kill()
-        await process.wait()
         raise PictureError(f"Chrome took over {CHROME_SECONDS} s to draw {url}") from None
-    if failed := LOAD_FAILED.search(err.decode(errors="replace")):
-        raise PictureError(f"Chrome could not load {url}: {failed[1]}")
-    decoded = out.decode(errors="replace")
-    if process.returncode and not DRAWN.search(decoded):
-        raise PictureError(tail(out, err) or f"Chrome exited {process.returncode}")
-    return decoded
+    finally:
+        for handle in closables:
+            handle.close()
+        for fd in unowned:
+            os.close(fd)
+        if process is not None:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+            if comm is not None:
+                comm.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await comm
 
 
 def chrome() -> str:

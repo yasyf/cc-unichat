@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import struct
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -321,19 +322,42 @@ SAND = """export default function register(hljs) {
 """
 
 
+def png_box(path: Path) -> tuple[int, int]:
+    data = path.read_bytes()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR"
+    return struct.unpack(">II", data[16:24])
+
+
+def drawn_box(dom: str) -> tuple[int, int]:
+    match = picture.DRAWN.search(dom)
+    assert match is not None
+    size = picture.SIZE.fullmatch(match[1])
+    assert size is not None
+    return int(size[1]) * picture.SCALE, int(size[2]) * picture.SCALE
+
+
 @pytest.fixture
 def drawn(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     try:
         picture.chrome()
     except picture.PictureError as error:
         pytest.skip(str(error))
-    doms, real = [], picture.headless
+    doms, real = [], picture.capture
 
-    async def headless(url: str, profile: Path, *args: str) -> str:
-        doms.append(dom := await real(url, profile, *args))
-        return dom
+    async def capture(
+        url: str,
+        profile: Path,
+        *,
+        size: tuple[int, int] = (picture.WINDOW, picture.WINDOW),
+        scale: int = 1,
+        wait: str = "",
+        clip: picture.Clip | None = None,
+    ) -> tuple[str, bytes]:
+        dom, png = await real(url, profile, size=size, scale=scale, wait=wait, clip=clip)
+        doms.append(dom)
+        return dom, png
 
-    monkeypatch.setattr(picture, "headless", headless)
+    monkeypatch.setattr(picture, "capture", capture)
     return doms
 
 
@@ -344,16 +368,17 @@ async def test_a_code_picture_highlights_sand_with_the_target_repos_grammar_and_
     files = {"config.toml": '[site]\ngrammars = ["grammars/sand.js"]\n', "grammars/sand.js": SAND}
     state.write_text(f'[repos]\n"acme/app" = "{published(tmp_path, "app", files)}"\n')
     out = await picture.draw("code:sand", "pebble orders dune paid", tmp_path / "pictures")
-    assert out.is_file() and out.read_bytes().startswith(b"\x89PNG")
+    assert out.is_file() and len(drawn) == 1 and png_box(out) == drawn_box(drawn[0])
     assert '<span class="hljs-keyword">pebble</span> orders <span class="hljs-keyword">dune</span>' in drawn[0]
     assert capsys.readouterr().err == ""
 
     assert await picture.draw("code:sand", "pebble orders dune paid", tmp_path / "pictures") == out
-    assert len(drawn) == 2
+    assert len(drawn) == 1
     (layers[1] / "grammars").mkdir()
     (layers[1] / "grammars/sand.js").write_text(SAND.replace("pebble dune", "orders"))
     redrawn = await picture.draw("code:sand", "pebble orders dune paid", tmp_path / "pictures")
-    assert redrawn != out and 'pebble <span class="hljs-keyword">orders</span> dune' in drawn[2]
+    assert redrawn != out and len(drawn) == 2 and png_box(redrawn) == drawn_box(drawn[1])
+    assert 'pebble <span class="hljs-keyword">orders</span> dune' in drawn[1]
 
 
 async def test_a_grammar_that_fails_to_load_is_logged_and_the_picture_still_draws(
@@ -363,5 +388,6 @@ async def test_a_grammar_that_fails_to_load_is_logged_and_the_picture_still_draw
     files = {"config.toml": '[site]\ngrammars = ["grammars/sand.js"]\n', "grammars/sand.js": "export default {;\n"}
     state.write_text(f'[repos]\n"acme/app" = "{published(tmp_path, "app", files)}"\n')
     assert config.grammars() == {"sand.js": "export default {;\n"}
-    assert (await picture.draw("code:sand", "table orders", tmp_path / "pictures")).is_file()
+    out = await picture.draw("code:sand", "table orders", tmp_path / "pictures")
+    assert out.is_file() and len(drawn) == 1 and png_box(out) == drawn_box(drawn[0])
     assert "the code:sand drew without the grammars that failed: sand.js" in capsys.readouterr().err
