@@ -868,6 +868,15 @@ async def test_history_from_real_log_names_what_finished_for_which_ask_and_why(t
     )
     assert owner_done["text"] == "Add a slugify function to textkit"
     assert owner_done["for_title"] == "Add a slugify function to textkit"
+
+    turns = {}
+    for dollars, used in ((0.31, 100), (0.50, 160)):
+        turn = next(r.id for r in daemon.state.live(Run) if r.role == "owner")
+        ended = {"outcome": "ok", "dollars": dollars, "session": "s1", "tokens": {"input": used}}
+        daemon.submit("run.ended", turn, ended)
+        turns[turn] = next(m for m in channel.page()["history"] if m["subject"] == turn)["dollars"]
+        daemon.submit("lane.asked", "lane-main", {"text": "and a test for it"})
+    assert list(turns.values()) == pytest.approx([0.31, 0.19])
     failed = next(m for m in hist if m["subject"] == "run-4")
     assert (failed["label"], failed["status"], failed["ask"]) == ("Implementer failed", "failed", "ask-1")
     assert failed["text"] == "unstarted: KeyError: 'cursor_env'"

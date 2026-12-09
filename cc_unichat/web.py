@@ -325,7 +325,8 @@ def moment(event: Event, state: State | None, lane_asks: Mapping[str, Sequence[A
             task = about.title or pages.short(about.brief, 72, True) if isinstance(about, Task) else None
             done = (sub.title if isinstance(sub, Run) else None) or task or for_title or "Turn completed"
             said = {"label": f"{role} {'finished' if ok else 'failed'}", "status": "done" if ok else "failed"}
-            said |= {"text": done if ok else pages.failure(outcome, res), "dollars": data.get("dollars", 0.0)}
+            paid = sub.dollars if isinstance(sub, Run) else data.get("dollars", 0.0)
+            said |= {"text": done if ok else pages.failure(outcome, res), "dollars": paid}
         case _:
             return None
     kind = "merged" if event.kind in ("github", "change.read") else event.kind
