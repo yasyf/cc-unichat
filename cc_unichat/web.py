@@ -488,7 +488,7 @@ class Web:
         if (task := body.get("task")) is None:
             needs = {k: body[k] for k in ("command", "ref") if body.get(k) is not None} | {"host": hosts.BOX}
             data = {"run": caller.id, "brief": body.get("command"), "role": JOB, "repo": body.get("repo")}
-            data["needs"] = needs | {"follow": True}
+            data["needs"] = needs | {"follow": caller.id}
             ans = self.daemon.answer({"kind": "task", "subject": "", "data": data}, local=False)
             task = f"task-{ans.get('seq')}"
         elif not isinstance(t := self.daemon.state.subjects.get(task), Task) or (t.role, t.lane) != (JOB, caller.lane):

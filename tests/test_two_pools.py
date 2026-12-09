@@ -108,6 +108,25 @@ def test_ten_busy_agents_allow_thirty_shared_jobs_across_lanes_and_finished_job_
     assert after_proj["caps"]["jobs"] == {"in_use": 30, "cap": 30, "scope": "shared"}
 
 
+def test_a_box_job_reports_to_its_lane_only_once_the_run_that_follows_it_has_ended() -> None:
+    story = two_pool_story(job_caps=2)
+    effs = story("task", "ask-2", brief="build", role="builder")
+    builder = next(e.data["run"] for e in effs if e.kind == "run.start" and e.data["role"] == "builder")
+    story("run.ended", "run-3", outcome="ok")
+    box = {"command": "make", "host": BOX, "follow": builder}
+    jobs = [
+        next(e.data["run"] for e in story("task", "ask-2", brief=b, role=JOB, needs=box) if e.kind == "run.start")
+        for b in ("box 1", "box 2")
+    ]
+
+    story("run.ended", jobs[0], outcome="ok", result="read by the run that follows it")
+    assert story.state.seq not in story.state["lane-a"].pending + story.state["lane-a"].held
+
+    story("run.ended", builder, outcome="stopped", result="stopped: superseded")
+    story("run.ended", jobs[1], outcome="ok", result="nobody follows it now")
+    assert story.state.seq in story.state["lane-a"].pending
+
+
 def test_widening_caps_refills_queued_agents_and_jobs_while_unchanged_config_does_not() -> None:
     story = two_pool_story(caps=2, job_caps=2)
     story("task", "ask-2", brief="agent 0", role="builder")
