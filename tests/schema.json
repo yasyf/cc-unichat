@@ -298,6 +298,10 @@
       "default": true,
       "type": "frozenset[str]"
     },
+    "home": {
+      "default": true,
+      "type": "str"
+    },
     "id": {
       "default": false,
       "type": "str"
@@ -333,6 +337,10 @@
     "matched": {
       "default": true,
       "type": "str | None"
+    },
+    "node": {
+      "default": true,
+      "type": "str"
     },
     "number": {
       "default": false,
