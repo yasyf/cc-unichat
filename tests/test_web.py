@@ -8,6 +8,7 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import cli, pages, picture, web
+from cc_unichat.changes import Change
 from cc_unichat.clock import deadlines
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
@@ -1249,3 +1250,57 @@ async def test_picture_served_refuses_parent_traversal_while_allowing_root_symli
         for bad in ("/../secret.txt", "/%2e%2e/secret.txt", "/a/../../secret.txt", "/%2e%2e%2fsecret.txt"):
             status, body = await get(port, bad)
             assert status == b"HTTP/1.1 404 Not Found" and body == b""
+
+
+@pytest.mark.anyio
+async def test_history_routes_reused_pr_number_titles_and_asks_separately(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    daemon.submit("owner.said", "C1/1.0", {"text": "old ask", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", "ask-1", {"brief": "old work"})
+    daemon.submit("change.reported", PR, {"run": "run-3", "head": H1})
+    daemon.submit("change.read", PR, {"asked": H1, "head": H1, **(READ | {"title": "old PR", "node": "PR_old"})})
+    old_merge = {
+        "guid": "g1", "event": "pull_request", "action": "closed",
+        "numbers": [7], "state": "merged", "head": H1, "title": "old PR",
+    }
+    daemon.submit("github", "o/r", old_merge)
+
+    daemon.submit("owner.said", "C1/2.0", {"text": "new ask", "channel": "C1"})
+    new_ask = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", new_ask, {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", new_ask, {"brief": "new work"})
+    new_run = next(r.id for r in daemon.state.of(Run) if r.role == "builder" and r.id != "run-3")
+    daemon.submit("change.reported", PR, {"run": new_run, "head": H2})
+
+    # While probe is still in flight, the new report must not borrow the old closed PR's title or ask.
+    pending_opened = [m for m in channel.page()["history"] if m["kind"] == "change.reported"]
+    assert (pending_opened[-1]["ask"], pending_opened[-1]["text"]) == (new_ask, PR)
+
+    report = {"run": new_run, "head": H2, "seq": daemon.state.seq}
+    daemon.submit(
+        "change.read",
+        PR,
+        {"asked": H2, "head": H2, **(READ | {"title": "new PR", "node": "PR_new", "home": "o/r", "report": report})},
+    )
+    new = next(c for c in daemon.state.of(Change) if c.id != PR)
+    new_merge = {
+        "guid": "g2", "event": "pull_request", "action": "closed",
+        "numbers": [7], "state": "merged", "head": H2, "title": "new PR",
+    }
+    daemon.submit("github", "o/r", new_merge)
+
+    hist = channel.page()["history"]
+    opened = [m for m in hist if m["kind"] == "change.reported"]
+    merged = [m for m in hist if m["kind"] == "merged"]
+    assert [(m["subject"], m["ask"], m["text"]) for m in opened] == [
+        (PR, "ask-1", "old PR"),
+        (new.id, new_ask, "new PR"),
+    ]
+    assert [(m["subject"], m["ask"], m["text"]) for m in merged] == [
+        (PR, "ask-1", "old PR"),
+        (new.id, new_ask, "new PR"),
+    ]
+    for task in daemon.running:
+        task.cancel()

@@ -3868,3 +3868,47 @@ def test_returned_says_why_a_run_failed_and_what_a_check_back_was_for(tmp_path: 
     assert (
         run.returned(state, Event(5, 0.0, "run.ended", "run-7", {"outcome": "failed"}))["changes"][0]["queued"] == "h1"
     )
+
+
+def test_returned_matches_suffixed_change_ids_and_routes_unsuffixed_to_live_replacement() -> None:
+    old = Change(
+        id="o/r#221",
+        wait=None,
+        repo="o/r",
+        number=221,
+        ask="ask-1",
+        lane="lane-a",
+        head="h1",
+        active=1.0,
+        title="old PR",
+        status="merged",
+        verdict="green",
+    )
+    live = Change(
+        id="o/r#221.42",
+        wait=Wait(deadline=10.0),
+        repo="o/r",
+        number=221,
+        ask="ask-2",
+        lane="lane-a",
+        head="h2",
+        active=2.0,
+        title="new PR",
+        status="open",
+        verdict="green",
+    )
+    t_suffixed = Task(id="task-1", wait=None, ask="ask-2", lane="lane-a", brief="Review o/r#221.42.", outcome="ok")
+    r_suffixed = Run(id="run-1", wait=None, role="review", about="task-1", lane="lane-a", outcome="ok")
+    t_bare = Task(id="task-2", wait=None, ask="ask-2", lane="lane-a", brief="Review o/r#221.", outcome="ok")
+    r_bare = Run(id="run-2", wait=None, role="review", about="task-2", lane="lane-a", outcome="ok")
+    state = State().put(old, live, t_suffixed, r_suffixed, t_bare, r_bare)
+
+    got_suffixed = run.returned(state, Event(10, 0.0, "run.ended", "run-1", {"outcome": "ok"}))
+    assert [c["id"] for c in got_suffixed["changes"]] == ["o/r#221.42"]
+
+    got_bare = run.returned(state, Event(11, 0.0, "run.ended", "run-2", {"outcome": "ok"}))
+    assert [c["id"] for c in got_bare["changes"]] == ["o/r#221.42"]
+
+    closed_new = state.put(replace(live, wait=None, status="merged"))
+    got_suffixed_closed = run.returned(closed_new, Event(12, 0.0, "run.ended", "run-1", {"outcome": "ok"}))
+    assert [c["id"] for c in got_suffixed_closed["changes"]] == ["o/r#221.42"]

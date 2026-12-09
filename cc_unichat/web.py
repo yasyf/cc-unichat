@@ -12,7 +12,7 @@ from typing import Any
 
 from . import config, context, effects, hosts, pages, spend, webhook
 from . import run as runner
-from .changes import APPROVE, Approval, Change, spawned
+from .changes import APPROVE, PR_ID, Approval, Change, resolve_change, spawned
 from .daemon import STARTING, Daemon
 from .doc import REF
 from .effects import EXECUTORS, Outcome, executor
@@ -301,13 +301,23 @@ def moment(event: Event, state: State | None, lane_asks: Mapping[str, Sequence[A
             said = {"label": "Decision opened", "text": title(data["doc"])}
         case "github" | "change.read" if data.get("state") == "merged" and "report" not in data:
             if event.kind == "github" and len(nums := data.get("numbers") or ()) == 1:
-                cid = f"{event.subject}#{nums[0]}"
+                matched = (
+                    resolve_change(state, event.subject, nums[0], head=data.get("head"), title=data.get("title"))
+                    if state
+                    else None
+                )
+                cid = matched.id if matched else f"{event.subject}#{nums[0]}"
                 subject, (ask_id, for_title) = cid, about_title(state, cid, lane_asks, names)
-                sub = state.subjects.get(subject) if state else None
+                sub = matched or (state.subjects.get(subject) if state else None)
             text = data.get("title") or (sub.title if isinstance(sub, Change) and sub.title else subject)
             said = {"label": "PR merged", "text": text}
         case "change.reported" if "head" in data:
-            said = {"label": "PR opened", "text": sub.title if isinstance(sub, Change) and sub.title else event.subject}
+            if state and PR_ID.fullmatch(event.subject):
+                repo_name, _, num = event.subject.partition("#")
+                sub = resolve_change(state, repo_name, int(num), run=data.get("run"), head=data.get("head"))
+                subject = sub.id if sub is not None else event.subject
+                ask_id, for_title = about_title(state, sub.id if sub is not None else data.get("run"), lane_asks, names)
+            said = {"label": "PR opened", "text": sub.title if isinstance(sub, Change) and sub.title else subject}
         case "run.ended":
             role, outcome = pages.role_name(sub.role) if isinstance(sub, Run) else "Agent", data["outcome"]
             ok, res = outcome in pages.OK, data.get("result") or (sub.result if isinstance(sub, Run) else None)
