@@ -45,8 +45,8 @@ ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset({"tokens", "dollars", "session", "offset"})
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
-LANE_QUIET = frozenset({"pending", "held", "run", "wait", "asks", "misses"})
-ITEM_QUIET, RUN_QUIET = frozenset({"wait", "misses"}), frozenset({"wait", "dollars"})
+LANE_QUIET = frozenset({"pending", "held", "run", "wait", "asks"})
+ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = (
     "id", "kind", "role", "status", "outcome", "title", "words", "supersedes", "head", "ready", "queued", "checks"
 )
@@ -68,14 +68,6 @@ def warm(state: State, about: str, now: float, *, cursor: bool = False, since: f
     return r.session if (r := warm_run(state, about, now, cursor=cursor, since=since)) else None
 
 
-def stalled(state: State, ask: object) -> dict[str, Any]:
-    if not (isinstance(ask, Ask) and ask.misses):
-        return {}
-    unseen = [{"post": p.id, "why": p.returned} for p in reduce.told(state, ask) if p.returned][-1:]
-    info = {"open_under_it": sorted(reduce.waiting(state, ask)), "returned": unseen}
-    return {"stalled": info | ({"reason": ask.stall} if ask.stall else {})}
-
-
 def task_row(state: State, t: Task) -> dict[str, Any]:
     r = next((r for r in reversed(list(state.live(Run))) if r.about == t.id and r.role != "judge"), None)
     st = ("held" if r.held is not None else "running") if r else "queued"
@@ -93,7 +85,6 @@ def ask_facts(state: State, ask: object) -> dict[str, Any]:
     last: dict[str, Any] | None = None
     if pub := [p for p in reduce.updates_for(state, ask) if p.ref]:
         last = {"post": (p := pub[-1]).id, "at": spend.clock(state, p.at), "summary": flat(p.doc)[:200]}
-        last |= {"covers": sorted(p.covers)} if p.covers is not None else {}
         last |= {"lands": spend.clock(state, p.lands)} if p.lands is not None else {}
     return {"running": [task_row(state, t) for t in live], "last_told": last}
 
@@ -116,7 +107,7 @@ def open_row(state: State, s: Subject, show_run: bool) -> dict[str, Any]:
             raw |= {"checks": s.verdict or repo(s.repo).gate(s)}
         case Record():
             raw |= {"status": s.status}
-    return short_row(raw) | stalled(state, s) | (ask_facts(state, s) if show_run else {})
+    return short_row(raw) | (ask_facts(state, s) if show_run else {})
 
 
 def subject_row(s: Subject) -> dict[str, Any]:

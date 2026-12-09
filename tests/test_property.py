@@ -11,7 +11,8 @@ from cc_unichat.sim.grade import dangling, stalled
 from tests.walk import enqueue_paths, walk
 
 EXPECTED = (
-    "ask.stalled", "post.lost", "change.idle", "cap.host:", "stopped.", "cci.unread", "box.failed", "host.lost:",
+    "owner.unanswered", "turn.failed", "post.lost", "change.idle", "cap.host:", "stopped.", "cci.unread", "box.failed",
+    "host.lost:",
 )
 
 

@@ -152,14 +152,10 @@ def released(state: State, event: Event, post: Post) -> Result:
     if isinstance(state[post.about], Decision):
         return publish(state, event, replace(post, draft=False))
     found, lane = reduce.owning(state, post.about), reduce.lane_of(state, post.about)
-    bind = post.lands is not None and found is not None and not post.done
-    covers = reduce.covers_for(state, found) if bind else None
-    state, effects = publish(state, event, replace(post, draft=False, covers=covers))
-    if bind and (gap := state[found.id]).stall is not None:
-        state = state.put(replace(gap, misses=0, stall=None))
+    state, effects = publish(state, event, replace(post, draft=False))
     if isinstance(about := state[post.about], Ask) and post.done:
         return state.put(replace(about, wait=until(post.id))), effects
     if found is None or not state[found.id].open or lane is None:
         return state, effects
-    state, more = settle(state, lane, event, ended=state[lane].run is None)
+    state, more = settle(state, lane, event)
     return state, [*effects, *more]

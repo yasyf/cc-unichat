@@ -247,17 +247,10 @@ def task_eta(needs: Mapping[str, Any]) -> float | None:
     return float(eta) if isinstance(eta := needs.get("eta"), int | float) and not isinstance(eta, bool) else None
 
 
-def live_tasks(state: State, ask: Ask, tracked: bool = False) -> list[Task]:
+def live_tasks(state: State, ask: Ask) -> list[Task]:
     ids = {ask.id} | child_asks(state, ask.id)
     return [t for t in state.live(Task) if t.ask in ids and t.lane == ask.lane
-            and t.wait.deadline is None and t.role != "parent" and (not tracked or task_eta(t.needs) is not None)]
-
-
-def covers_for(state: State, ask: Ask) -> frozenset[str]:
-    ids = {ask.id} | child_asks(state, ask.id)
-    drafts = {t["id"] for p in state.live(Post) if (t := p.doc.get("task")) and t["ask"] in ids
-              and t["lane"] == ask.lane and task_eta(t.get("needs", {})) is not None}
-    return frozenset({t.id for t in live_tasks(state, ask, True)} | drafts)
+            and t.wait.deadline is None and t.role != "parent"]
 
 
 def owner_ask(state: State, ask: Ask) -> bool:
@@ -270,30 +263,9 @@ def updates_for(state: State, ask: Ask) -> list[Post]:
             and "task" not in p.doc]
 
 
-def work_gap(state: State, ask: Ask, at: float) -> str | None:
-    if not owner_ask(state, ask):
-        return None
-    if not (work := live_tasks(state, ask, True)) or any(p.draft for p in state.live(Post) if p.about == ask.id):
-        return None
-    if not (said := [p for p in updates_for(state, ask) if p.lands is not None and p.covers is not None]):
-        return "nothing you told the owner names what is running and roughly when it lands"
-    added = sorted({t.id for t in work} - (last := said[-1]).covers)
-    if added or at > last.lands:
-        return f"running work changed or slipped since {last.id}" + (f" (new: {', '.join(added)})" if added else "")
-    return None
-
-
 def told(state: State, ask: Ask) -> list[Post]:
     tied = {s.id for s in state.subjects.values() if ask.id in (getattr(s, "ask", 0), getattr(s, "parent", 0))}
     return [p for p in state.of(Post) if p.about in tied | {ask.id}]
-
-
-def replied(state: State, ask: Ask) -> bool:
-    posts = told(state, ask)
-    last = [p for p in posts if not p.returned][-1:] or posts[-1:]
-    on = [state.subjects[id] for id in waiting(state, ask)]
-    busy = any(isinstance(s, Ask) or isinstance(s, Task) and s.wait.until for s in on)
-    return ask.source in state.subjects.keys() - {ask.id} or (not last[0].returned if last else busy)
 
 
 def unanswered(state: State, post: Post) -> list[Ask]:
@@ -302,23 +274,9 @@ def unanswered(state: State, post: Post) -> list[Ask]:
     return [a for a in state.live(Ask) if a.id not in told and permalink(a.source) and permalink(a.source, True) == at]
 
 
-def settle(state: State, lane_id: str, event: Event, ended: bool = False) -> Result:
-    asks, effects = [a for a in state.live(Ask) if a.lane == lane_id and a.front is None], []
-    if ended and not state[lane_id].pending:
-        for ask in asks:
-            ok = waiting(state, ask) and replied(state, ask)
-            gap = work_gap(state, ask, event.at) if ok else None
-            if ok and gap is None:
-                if ask.misses or ask.stall is not None:
-                    state = state.put(replace(ask, misses=0, stall=None))
-                continue
-            misses = 0 if not ok and ask.stall is not None else ask.misses
-            state = state.put(replace(ask, misses=misses + 1, stall=gap))
-            if misses == 0:
-                state = deliver(state, lane_id, event, ask.id)
-            elif misses == 1:
-                state = state.defect("ask.stalled")
-    lane = state[lane_id]
+def settle(state: State, lane_id: str, event: Event) -> Result:
+    """Wake the lane if it has news, then wait each ask on what is open under it, or on the owner once nothing is."""
+    asks, effects, lane = [a for a in state.live(Ask) if a.lane == lane_id and a.front is None], [], state[lane_id]
     if lane.run is None and lane.pending:
         run_id = f"run-{event.seq}.{lane_id}" if f"run-{event.seq}" in state.subjects else f"run-{event.seq}"
         events = list(dict.fromkeys((*lane.held, *lane.pending)))
@@ -328,8 +286,6 @@ def settle(state: State, lane_id: str, event: Event, ended: bool = False) -> Res
     state = state.put(replace(lane, wait=until(lane.run) if lane.run else OWNER))
     for ask in (state[a.id] for a in asks):
         on = waiting(state, ask) | ({lane.run} if lane.run else set())
-        if not on and ask.misses < 2:
-            raise model.Stall(ask.id)
         state = state.put(replace(ask, wait=until(*on) if on else OWNER))
     return state, effects
 
@@ -369,6 +325,31 @@ def schedule(state: State, event: Event) -> Result:
     return state, effects
 
 
+def unheard(state: State, ask: Ask) -> bool:
+    return owner_ask(state, ask) and ask.source != ask.id and ask.open and not waiting(state, ask) and all(
+        p.returned for p in told(state, ask)
+    )
+
+
+def retried(state: State, event: Event, run: Run) -> State:
+    """A turn that fails, or leaves an owner's message unheard, runs once more with it; the next miss is tallied."""
+    turns = [r for r in state.of(Run) if r.role == "owner" and r.lane == run.lane and r.finished is not None]
+    turns = sorted(turns, key=lambda r: r.finished)[::-1]
+    busy = bool(state[run.lane].pending)
+    for id in run.asks or {None}:
+        lost = isinstance(ask := state.subjects.get(id), Ask) and unheard(state, ask)
+        if run.outcome == "ok" and not lost:
+            continue
+        missed = [(id in r.asks if id else not r.asks) and (lost or r.outcome != "ok") for r in turns]
+        if not (missed + [False]).index(False) % 2:
+            state = state.defect("owner.unanswered" if run.outcome == "ok" else "turn.failed")
+        elif busy:
+            state = state.put(replace(lane := state[run.lane], asks=lane.asks | {id} - {None}))
+        else:
+            state = deliver(state, run.lane, event, id)
+    return state
+
+
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data = event.data
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
@@ -384,7 +365,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             state = state.put(replace(ask, front=None, wait=until(*done))) if ask.open else state
             return deliver(state, run.lane, event, wake=False), []
         case "owner":
-            return settle(state.put(replace(state[run.lane], run=None)), run.lane, event, ended=True)
+            return settle(retried(state.put(replace(state[run.lane], run=None)), event, run), run.lane, event)
         case _:
             task, effects, kept = state[run.about], [], False
             if task.open:
@@ -557,7 +538,7 @@ def decide(state: State, event: Event) -> Result:
     target, doc = state[event.subject], event.data["doc"]
     match target:
         case Ask(id=ask_id, lane=str(lane)):
-            state = state.put(replace(target, misses=0)) if target.stall is None else state
+            pass
         case Lane(id=lane):
             ask_id = f"ask-{event.seq}" if event.data.get("opens") and "replaces" not in event.data else None
             ask = [Ask(id=ask_id, wait=OWNER, words=label(state, doc), source=ask_id, lane=lane)] if ask_id else []
@@ -568,8 +549,6 @@ def decide(state: State, event: Event) -> Result:
             raise ValueError(f"{event.subject} cannot own a decision")
     if (old_id := event.data.get("replaces")) is not None:
         decision = replace(state[old_id], doc=doc)
-        if decision.ask and isinstance(ask := state.subjects.get(decision.ask), Ask) and ask.stall is None:
-            state = state.put(replace(ask, misses=0))
         return redraw(state.put(decision), event, decision.id, decision.doc)
     decision = Decision(id=f"dec-{event.seq}", wait=OWNER, ask=ask_id, lane=lane, doc=doc)
     state = state.put(decision)
@@ -612,8 +591,7 @@ def task(state: State, event: Event) -> Result:
     fields = dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=data.get("needs", {}), group=data.get("group"))
     fields |= dict(rank=state[ask.lane].rank, role=data.get("role", "builder"), repo=data.get("repo"))
     fields |= dict(effort=data.get("effort")) | {k: data[k] for k in ("advances", "pick") if k in data}
-    reset = replied(state, ask) and ask.stall is None
-    state, id = state.put(replace(ask, misses=0)) if reset else state, f"task-{event.seq}"
+    id = f"task-{event.seq}"
     if fields["role"] == "parent":
         pa, n = ask.parent, fields["needs"]
         up, fyi, done = state[pa].lane if pa else state[ask.lane].parent, bool(n.get("fyi")), bool(n.get("done"))
@@ -637,8 +615,8 @@ def stop_task(state: State, event: Event) -> Result:
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"
     state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
-    asks = [a for a in state.live(Ask) if a.lane == task.lane and a.front is None and a.misses < 2]
-    if parent_task or (state[task.lane].run is None and any(not waiting(state, a) for a in asks)):
+    left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
+    if parent_task or (state[task.lane].run is None and left):
         state = deliver(state, task.lane, event, task.ask)
     state, effects = settle(state, task.lane, event)
     return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]

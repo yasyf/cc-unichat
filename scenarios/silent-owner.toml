@@ -1,3 +1,5 @@
+# An owner's message that a lane turn ends without answering, with nothing queued under it, gets one more turn;
+# a second silent turn tallies owner.unanswered and leaves the ask waiting on the owner, with no meta work yet.
 [[events]]
 kind = "owner.said"
 subject = "C1/1.0"
@@ -12,16 +14,8 @@ role = "owner"
 [[turns]]
 role = "owner"
 
-[[turns]]
-role = "builder"
-dollars = 0.5
-
-[[turns]]
-role = "owner"
-calls = [{ kind = "say", subject = "ask-6.defect-6.0", data = { doc = { blocks = [{ kind = "text", text = "A lane turn that ends with nothing queued and nothing said now tallies ask.stalled." }] }, done = true } }]
-
 [expect]
 reaction_s = 2
-model_calls = 7
+model_calls = 3
 open = ["ask-1"]
-defects = { "ask.stalled" = 1 }
+defects = { "owner.unanswered" = 1 }
