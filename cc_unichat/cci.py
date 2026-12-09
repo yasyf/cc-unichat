@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .changes import REPOS, Change, github_origin
+from .changes import REPOS, Change, github_origin, spawned
 from .daemon import Daemon
-from .effects import Executor, Outcome
-from .intake import CONNECT, Follower
+from .effects import Executor, Outcome, executor
+from .intake import CCU, CONNECT, Follower
 from .model import Effect, State
+from .reduce import HANDLERS
 from .webhook import deliver
 
 ADDRESS = ("127.0.0.1", 7377)
@@ -18,6 +20,7 @@ DRIVES = {"github": ("github",), "trunk": ("ejected",), "context": ("ccu.context
 CCU_FIELDS = ("kind", "lane", "text", "seq", "id", "re", "topic", "refs", "to")
 EVENTS = {"pull_request": "pull_request", "review": "pull_request_review", "check": "check_run"}
 SHUT = ("closed", "merged")
+SESSION = "ccu-daemon"
 
 
 def drives() -> set[str]:
@@ -109,3 +112,16 @@ def follower(daemon: Daemon) -> Executor:
                 writer.close()
 
     return follow
+
+
+@executor("cci.reads")
+async def reads(id: str, effect: Effect, state: State) -> Outcome:
+    tags = [f"--tag=reads:{lane}@ccu" for lane in effect.data["lanes"]] or ["--tag="]
+    cmd = ("env", f"CCI_SESSION_ID={SESSION}", "cci", "announce", "--role", "daemon", "--pid", str(os.getpid()))
+    code, said = await spawned(*cmd, *tags)
+    if code:
+        raise RuntimeError(f"cci announce: {said.strip() or f'exited {code}'}")
+    return "cci.read", CCU, {}
+
+
+HANDLERS["cci.read"] = lambda state, event: (state, [])

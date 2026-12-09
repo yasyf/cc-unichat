@@ -558,6 +558,9 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
             async def fake_title(id, effect, state):
                 return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
 
+            async def fake_cci_reads(id, effect, state):
+                return "cci.read", "cci:ccu", {}
+
             run.ALIVE = 0.2
             cli.EXECUTORS = {
                 **cli.EXECUTORS,
@@ -565,6 +568,7 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
                 "react": fake_react,
                 "publish": fake_publish,
                 "title": fake_title,
+                "cci.reads": fake_cci_reads,
             }
             asyncio.run(cli.serve())
             """

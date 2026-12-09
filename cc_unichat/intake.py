@@ -20,6 +20,8 @@ LEASE = 3 * CONNECT
 NAMESPACE = "ccu"
 REDELIVERY = 3 * 3600.0
 HEALTHY = 60.0
+CCU = "cci:ccu"
+LANE_CREATORS = ("lane.configured", "lane.asked", "judge.answered", "deadline.fired", "budget.configured")
 
 Submit = Callable[[str, str, Mapping[str, Any]], Any]
 
@@ -183,6 +185,18 @@ def hearing(before: State, after: State, event: Event, effects: list[Effect]) ->
 
 
 AFTER.append(hearing)
+
+
+def reading(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
+    up = isinstance(f := after.subjects.get(CCU), Follower) and f.up is not None
+    arrived = event.kind == "cci.up" and event.subject == CCU and before.subjects.get(CCU) != f
+    if not (up and (arrived or event.kind in LANE_CREATORS)):
+        return after, effects
+    was, now = (sorted(lane.id for lane in s.of(Lane)) for s in (before, after))
+    return after, [*effects, *[Effect("cci.reads", {"lanes": now})] * (arrived or was != now)]
+
+
+AFTER.append(reading)
 
 
 @on("cci.unread")
