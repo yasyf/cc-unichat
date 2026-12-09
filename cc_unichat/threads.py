@@ -41,12 +41,6 @@ def placed(event: Event, by: Ask | None) -> Event:
     return replace(event, data=data)
 
 
-def picked(card: Decision, words: str) -> str | None:
-    options = Doc.of(card.doc).options
-    labels = [o.label for o in options.options] if options else []
-    return next((label for label in labels if label.casefold() == words.strip().casefold()), None)
-
-
 def answer(state: State, event: Event, ask: Ask, card: Decision, words: str) -> Result:
     change = state[card.change] if isinstance(card, Approval) else None
     head = change.head if change and card.id.endswith(f"@{change.head[:7]}") else None
@@ -71,9 +65,10 @@ def said(state: State, event: Event) -> Result:
     lane, by, card = found
     if card is not None:
         state = state.put(ask := replace(ask, about=card.id))
-        if (label := picked(card, ask.words)) is None:
+        words, options = ask.words.strip().casefold(), Doc.of(card.doc).options
+        if not (labels := [o.label for o in options.options if o.label.casefold() == words] if options else []):
             return state, effects
-        state, more = answer(state, event, ask, card, label)
+        state, more = answer(state, event, ask, card, labels[0])
         return state, [*(e for e in effects if e.kind != "judge"), *more]
     state, more = route(state, placed(event, by), ask, lane)
     return state, [*(e for e in effects if e.kind != "judge"), *more]

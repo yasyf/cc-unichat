@@ -283,19 +283,11 @@ def box(ref: str | None, repo: str | None, command: tuple[str, ...]) -> None:
 @click.option("--title", "brief", help="Short label shown on the dashboard; defaults to the command.")
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
 @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
-def job(
-    ask: str,
-    repo: str | None,
-    ref: str | None,
-    host_kind: str,
-    brief: str | None,
-    batch: bool,
-    command: tuple[str, ...],
-) -> None:
+def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
     """Schedule a shell command in the shared job pool (no agent slot) and return; its result wakes you."""
-    cmd = shlex.join(command)
-    needs = {"command": cmd, "host": host_kind} | ({"ref": ref} if ref else {}) | ({"batch": True} if batch else {})
-    send("task", ask, brief=brief or cmd, role=hosts.JOB, needs=needs, **({"repo": repo} if repo else {}))
+    repo, needs = kw["repo"], {"command": (cmd := shlex.join(command)), "host": kw["host_kind"]}
+    needs |= ({"ref": kw["ref"]} if kw["ref"] else {}) | ({"batch": True} if kw["batch"] else {})
+    send("task", ask, brief=kw["brief"] or cmd, role=hosts.JOB, needs=needs, **({"repo": repo} if repo else {}))
 
 
 @main.command()

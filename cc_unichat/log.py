@@ -27,12 +27,10 @@ SCALARS = (str, int, float, bool, type(None))
 
 Outbox = list[tuple[str, Effect]]
 Sent = dict[str, tuple[str, dict[str, Any]]]
-# Type-change converters only: (SubjectClassName, field_name) -> converter(old_value).
 MIGRATE: dict[tuple[str, str], Callable[[Any], Any]] = {}
 
 
-class StateError(RuntimeError):
-    """Saved state cannot be loaded or caught up."""
+class StateError(RuntimeError): ...
 
 
 def kinds(cls: type[Subject] = Subject) -> dict[str, type[Subject]]:
@@ -163,8 +161,6 @@ def unfired(state: State, before: float) -> State:
 
 
 class Log:
-    """SQLite event log with persisted folded state and transactional outbox."""
-
     def __init__(self, path: Path | str, *, readonly: bool = False) -> None:
         self.path = Path(path)
         target = f"{self.path.resolve().as_uri()}?mode=ro" if readonly else path
@@ -203,17 +199,12 @@ class Log:
         self.db.executemany(UPSERT_META, meta)
 
     def fold(self) -> State:
-        """Pure full fold from seq 0; never reads or writes saved state."""
         state = State()
         for event in self.events():
             state, _ = reduce(state, event)
         return state
 
     def replay(self, *, rebuild: bool = False) -> State:
-        """Load saved state, fold the tail and persist; raise StateError on error.
-
-        With rebuild=True, re-derives history from seq 0 under today's rules and may differ from the live state.
-        """
         loaded = None if rebuild else read_state(self.db)
         if loaded is not None:
             self.sent()
@@ -245,7 +236,6 @@ class Log:
         return state
 
     def rebuild(self) -> State:
-        """Re-derive history from seq 0 under today's rules and rewrite saved state; may differ from the live state."""
         return self.replay(rebuild=True)
 
     def sent(self) -> Sent:

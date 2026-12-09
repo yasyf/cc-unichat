@@ -131,13 +131,8 @@ def short_comment(text: str) -> str:
     paras = [p.strip() for p in re.split(r"\n[ \t]*\n+", clean) if p.strip()]
     if not paras:
         return ""
-    head = lead_block(paras[0])
-    if (
-        paras[0].startswith("#")
-        and "\n" not in paras[0]
-        and len(paras) > 1
-        and not paras[1].lstrip().startswith(("#", "|", "```", "<", "---"))
-    ):
+    head, titled = lead_block(paras[0]), paras[0].startswith("#") and "\n" not in paras[0] and len(paras) > 1
+    if titled and not paras[1].startswith(("#", "|", "```", "<", "---")):
         return f"{head}\n\n{lead_block(paras[1])}"
     return head
 
