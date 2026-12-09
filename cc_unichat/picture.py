@@ -289,10 +289,14 @@ async def capture(
                 closables.remove(stream)
                 closables.append(transport)
             try:
-                return await drive(devtools, url, size, scale, wait, clip)
+                drawn = await drive(devtools, url, size, scale, wait, clip)
             except EOFError:
                 out, err = await comm
                 raise PictureError(tail(out, err) or f"Chrome exited {process.returncode}") from None
+            with contextlib.suppress(EOFError):
+                await devtools.call("Browser.close")
+            await comm
+            return drawn
     except TimeoutError:
         raise PictureError(f"Chrome took over {CHROME_SECONDS} s to draw {url}") from None
     finally:
