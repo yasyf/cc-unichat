@@ -209,6 +209,9 @@ async def test_cursor_retry_after_lost_uses_fresh_agent_stop_cancels_latest_and_
             case ("POST", path) if path.endswith("/archive"):
                 archived.append(path)
                 return httpx.Response(200, json={})
+            case ("GET", "/v1/agents/bc-solo/usage"):
+                assert req.url.params["runId"] == "r-solo"
+                return httpx.Response(200, json={"runs": [{"usage": {"inputTokens": 7}, "cost": {"chargedCents": 2}}]})
             case ("GET", "/v1/agents/bc-shared/usage"):
                 return httpx.Response(200, json={"totalUsage": {"inputTokens": 100, "outputTokens": 50}})
             case ("GET", path) if path.startswith("/v1/agents/") and path.count("/") == 3:
