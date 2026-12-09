@@ -1581,6 +1581,9 @@ async def test_failing_subprocess_executors_carry_command_output(
     with pytest.raises(RuntimeError, match="cci stdout fail"):
         told = {"about": "ask-1", "lane": "lane-meta", "kind": "owner", "text": "hi"}
         await meta.tell("1.0", Effect("operator.tell", told), State())
+    lane = {"about": "run-1", "lane": "lane-a", "text": "hi", "to": "stall-fx"}
+    refused = {"text": "cci did not deliver to stall-fx: cci stdout fail"}
+    assert await meta.tell("1.0", Effect("operator.tell", lane), State()) == ("operator.told", "run-1", refused)
 
     with pytest.raises(RuntimeError, match="git stdout fail"):
         await context.git(tmp_path, "status")

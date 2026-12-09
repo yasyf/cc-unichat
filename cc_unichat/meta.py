@@ -89,13 +89,15 @@ AFTER.append(forwarded)
 async def tell(id: str, effect: Effect, state: State) -> Outcome:
     data = effect.data
     argv = ["--drive", "ccu", "--lane", data["lane"], "--kind", data.get("kind", "report"), "--id", f"ccu-{id}"]
-    code, said = await spawned("cci", "post", *argv, "--to", "operator@ccu", data["text"])
+    code, said = await spawned("cci", "post", *argv, "--to", data.get("to", "operator@ccu"), data["text"])
+    if code and "to" in data:
+        return "operator.told", data["about"], {"text": f"cci did not deliver to {data['to']}: {said.strip()}"}
     if code:
         raise RuntimeError(f"cci post: {said.strip() or f'exited {code}'}")
     return "operator.told", data["about"], {}
 
 
-HANDLERS["operator.told"] = lambda state, event: (state, [])
+HANDLERS["operator.told"] = lambda state, event: HANDLERS["tell"](state, event) if "text" in event.data else (state, [])
 HANDLERS["problem"] = lambda state, event: (state.defect(f"{REPORTED}{event.data['words']}"), [])
 HANDLERS["tool.refused"] = lambda state, event: (state.defect(event.data["signature"]), [])
 

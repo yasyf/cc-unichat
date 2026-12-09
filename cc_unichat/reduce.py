@@ -18,6 +18,7 @@ PUBLISH_LEASE = 30.0
 PUBLISH_TRIES = 3
 RELEASE_LEASE = 120.0
 MAIN = "lane-main"
+CCI_LANE = re.compile(r"[\w.:/-]+(?:@[\w.-]+)?")
 CHECKBACK_WHY = (
     "A pull request wakes you when it merges, closes, goes red or gets a review, so this check-back is not needed."
 )
@@ -635,14 +636,25 @@ HANDLERS["judge:checkback_note"] = lambda s, e: (advise(s, e) if s[e.subject].op
 @on("tell")
 def tell(state: State, event: Event) -> Result:
     lane = state[state[event.subject].lane]
-    if event.data.get("operator"):
-        return state, [Effect("operator.tell", {"about": event.subject, "lane": lane.id, "text": event.data["text"]})]
+    if event.data.get("operator") or "to" in event.data:
+        told = {"about": event.subject, "lane": lane.id, "text": event.data["text"]}
+        return state, [Effect("operator.tell", told | ({"to": event.data["to"]} if "to" in event.data else {}))]
     if live := state.subjects.get(lane.run or ""):
         return state.put(replace(live, inbox=(*live.inbox, event.seq))), []
     return deliver(state, lane.id, event, wake=False), []
 
 
-RULES["tell"] = lambda s, subject, _: None if isinstance(s.get(subject), Run) else "ccu tell runs inside a ccu run"
+def tell_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if not isinstance(subjects.get(subject), Run):
+        return "ccu tell runs inside a ccu run"
+    if (to := data.get("to")) is not None and not (isinstance(to, str) and CCI_LANE.fullmatch(to)):
+        return f"--to names one cci lane, as LANE or LANE@DRIVE, not {to!r}"
+    if to is not None and to.partition("@")[0].lower() in ("owner", "all", "owner-relay"):
+        return f"{to} reaches the owner, who hears a lane only through ccu say, decide and page"
+    return None
+
+
+RULES["tell"] = tell_refusal
 HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(s[e.subject], read=e.data["read"])), [])
 
 
