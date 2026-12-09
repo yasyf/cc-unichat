@@ -399,7 +399,7 @@ async def test_the_title_executor_reads_its_key_from_its_secret_command_never_th
         seen.append((str(request.url), request.headers.get("authorization"), json.loads(request.content)))
         if request.headers.get("authorization") != f"Bearer {keys[-1]}":
             return httpx.Response(401, json={"error": {"message": "Wrong API Key"}})
-        return httpx.Response(200, json={"choices": [{"message": {"content": "  Fix flaky parser test  "}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "  Fix flaky parser test\u0000  "}}]})
 
     real = judge.OpenAiEndpointBackend
     mocked = httpx.MockTransport(handle)

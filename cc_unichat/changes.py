@@ -367,7 +367,7 @@ def moved(change: Change, head: str, event: Event) -> tuple[Change, list[Effect]
 
 
 def revoked(change: Change, facts: Mapping[str, Any]) -> Change:
-    url = f"https://github.com/{change.repo}/compare/{change.approved}...{change.head}"
+    url = f"https://github.com/{change.home or change.repo}/compare/{change.approved}...{change.head}"
     commits = "; ".join(message.splitlines()[0] for message in facts.get("commits", ()))
     raw = facts.get("files", ())
     files = ", ".join(f"{f['file']} ({f['status']}, +{f['additions']} -{f['deletions']})" for f in raw)
