@@ -956,6 +956,7 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
 
 
 @pytest.mark.anyio
+@pytest.mark.usefixtures("quiet_meta")
 async def test_slack_messages_acked_before_crash_mid_replay_survive_without_loss_or_duplication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
