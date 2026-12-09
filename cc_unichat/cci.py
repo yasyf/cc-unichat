@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from .changes import REPOS, Change, github_origin, spawned
+from .changes import REPOS, named, spawned
 from .daemon import Daemon
 from .effects import Executor, Outcome, executor
 from .intake import CCU, CONNECT, Follower
@@ -72,10 +72,10 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
         data = {"text": text, "cci": record["seq"]} | ({"name": name} if name else {})
         daemon.submit("context.put", record.get("lane") or "", data)
     elif record["drive"] == "trunk":
-        name, _, num = (ref := record["refs"]["prs"][0]).partition("#")
-        key = f"{github_origin(daemon.state, name, {'numbers': [int(num)]})}#{num}" if num.isdigit() else ref
-        if isinstance(change := daemon.state.subjects.get(key), Change) and change.open and change.queued:
-            daemon.submit("change.landing", change.id, {"head": change.queued, "error": record["text"]})
+        name, _, num = record["refs"]["prs"][0].partition("#")
+        for change in named(daemon.state, name, {"numbers": [int(num)] if num.isdigit() else []}):
+            if change.queued:
+                daemon.submit("change.landing", change.id, {"head": change.queued, "error": record["text"]})
     elif (found := github(record)) is not None:
         deliver(daemon, *found)
 

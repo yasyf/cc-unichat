@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import model
-from .changes import RED, REPOS, gh, github_home, repo, spawned
+from .changes import RED, REPOS, gh, repo, spawned
 from .doc import REF
 from .effects import HOME, Outcome, Refused, executor
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, Wait, until
@@ -667,8 +667,7 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
         return "context.failed", record_id, err
 
 
-async def pr_changes(repo_name: str, number: int, commit: str) -> tuple[str, list[str], list[str]]:
-    home = github_home(repo_name, number)
+async def pr_changes(home: str, number: int, commit: str) -> tuple[str, list[str], list[str]]:
     pr = json.loads(await gh("pr", "view", str(number), "-R", home, "--json", "mergeCommit"))
     jq = ".[] | {filename, status, previous_filename}"
     raw = await gh("api", "--paginate", "--jq", jq, f"repos/{home}/pulls/{number}/files")
