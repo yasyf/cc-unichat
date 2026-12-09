@@ -131,7 +131,7 @@ def served(root: Path, grammars: dict[str, str] | None = None) -> Handler:
 
 async def headless(url: str, profile: Path, *args: str) -> str:
     flags = ("--headless=new", "--incognito", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
-             f"--user-data-dir={profile}", "--virtual-time-budget=15000")
+             f"--user-data-dir={profile}", "--virtual-time-budget=15000", "--use-mock-keychain")
     pipe = asyncio.subprocess.PIPE
     process = await asyncio.create_subprocess_exec(chrome(), *flags, *args, url, stdout=pipe, stderr=pipe)
     try:
