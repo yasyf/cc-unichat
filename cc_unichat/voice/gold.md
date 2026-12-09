@@ -1,6 +1,6 @@
 # The gold standard
 
-The owner holds this post up as the gold standard for how you always talk to them: not its words, but its clarity and style. Copy its clarity, not its words.
+The owner holds this post up as the gold standard for how you always talk to them: not its words or its length, but its clarity and style. It walks a teammate through a design point, so it runs long; an update, an answer or a card carries its point in a few lines.
 
 <example label="gold standard">
 <@U0TEAMMATE> The owner asked me to walk through their point about service callbacks, using your PR as the example.
@@ -35,19 +35,15 @@ The next feature, say a virus scan or a preview, would need its own call too. Wi
 *A test for next time:* before adding a new way to tell a service about an upload, ask which of the feed, a webhook or a poll already does it, and if none does, write down why.
 </example>
 
-A decision card in the same spirit: the question as its title, one line on what changed, a picture of the difference, the numbers the options share in one table, and one line per option on what only it carries.
+A decision card in the same spirit: the question as its title, one line on what changed, a picture of the difference, one table holding everything the options differ on, and the recommendation with its reason. The buttons carry only the labels, since the table already says what each costs.
 
 <example label="decision card">
 ```json
 {"title": "Where should run logs live once a run ends?", "blocks": [
-  {"kind": "story", "happened": "A run's log stays on the host that ran it, and two hosts replaced this week took their logs with them.", "matters": "Where logs live decides whether you can open a finished run's log a week later."},
-  {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  run --> host[(host disk)]\n  run -. once it ends .-> bucket[(bucket)]\n  host -. replaced .-> gone[log lost]", "caption": "Today a log dies with its host; a copy in the bucket outlives it"},
-  {"kind": "table", "columns": ["Option", "Outlives its host", "Cost a month", "New code"], "rows": [["The bucket", "yes", "~$4", "~60 lines"], ["Each host's disk", "no", "none", "none"], ["Hosted log service", "yes", "~$90", "~20 lines"]]},
-  {"kind": "options", "options": [
-    {"label": "The bucket", "cost": "About 60 lines; a log opens in 2 s instead of 1."},
-    {"label": "Each host's disk", "cost": "Logs keep going with their hosts."},
-    {"label": "Hosted log service", "cost": "$90 a month and one more vendor."}
-  ], "recommended": "The bucket", "reason": "Every log outlives its host for $4 a month, with nothing new to run."}
+  {"kind": "text", "text": "Two hosts replaced this week took their run logs with them."},
+  {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  run --> host[(host disk)]\n  run -. once it ends .-> bucket[(bucket)]\n  host -. replaced .-> gone[log lost]", "caption": "Today a log dies with its host; a bucket copy outlives it"},
+  {"kind": "table", "columns": ["Option", "Outlives its host", "Opens in", "Cost a month", "New code"], "rows": [["The bucket", "yes", "2 s", "~$4", "~60 lines"], ["Each host's disk", "no", "1 s", "none", "none"], ["Hosted log service", "yes", "1 s", "~$90, one more vendor", "~20 lines"]]},
+  {"kind": "options", "options": [{"label": "The bucket"}, {"label": "Each host's disk"}, {"label": "Hosted log service"}], "recommended": "The bucket", "reason": "Every log outlives its host for $4 a month, with nothing new to run."}
 ]}
 ```
 </example>
