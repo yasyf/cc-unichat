@@ -274,7 +274,7 @@ async def capture(
         async with asyncio.timeout(CHROME_SECONDS):
             pipe = asyncio.subprocess.PIPE
             process = await asyncio.create_subprocess_exec(
-                executable, *flags, pass_fds=(3, 4), preexec_fn=mapped(to_r, from_w), stdout=pipe, stderr=pipe
+                executable, *flags, close_fds=False, preexec_fn=mapped(to_r, from_w), stdout=pipe, stderr=pipe
             )
             for fd in (to_r, from_w):
                 unowned.remove(fd)
