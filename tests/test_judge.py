@@ -386,6 +386,26 @@ def test_titling_emits_once_per_changed_subject_and_surfaces_prefer_the_stored_t
     ]
 
 
+@pytest.mark.parametrize(
+    ("outcome", "result"),
+    [
+        pytest.param("stopped", "stopped: owner undid dec-7", id="stopped"),
+        pytest.param("lost", "lost: local process 4242 is gone", id="lost"),
+        pytest.param("unstarted", "KeyError: 'cursor_env'", id="unstarted"),
+        pytest.param("failed", "RuntimeError: missing fixture", id="failed"),
+    ],
+)
+def test_a_run_that_did_not_finish_ok_is_never_titled_from_its_reason(outcome: str, result: str) -> None:
+    story = Story()
+    story("owner.said", "C1/1.0", text="Fix the flaky parser test on main", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("task", "ask-1", brief="Write regression test for parser edge case")
+    ended = story("run.ended", "run-3", outcome=outcome, result=result)
+    assert [e for e in ended if e.kind == "title"] == []
+    row = next(r for r in web.project(story.state, 0.0)["runs"] if r["id"] == "run-3")
+    assert (row["summary"], row["result"]) == ("Write regression test for parser edge case", result)
+
+
 async def test_the_title_executor_reads_its_key_from_its_secret_command_never_the_env_and_rereads_it_once_rotated(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
