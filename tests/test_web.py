@@ -887,6 +887,31 @@ async def test_history_from_real_log_names_what_finished_for_which_ask_and_why(t
 
 
 @pytest.mark.anyio
+async def test_a_stopped_run_shows_once_in_history_with_its_reason_said_once(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    daemon.submit("owner.said", "web/1", {"text": "Add a slugify function to textkit"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-main", "channel": None})
+    daemon.submit("task", "ask-1", {"brief": "Add a slugify function to textkit", "role": "implement", "repo": "o/r"})
+    why = "stopped: Reviewed head is merged"
+    daemon.submit("run.ended", "run-3", {"outcome": "stopped", "result": why})
+    daemon.submit("run.ended", "run-3", {"outcome": "lost", "result": why})
+
+    daemon.submit("task", "ask-1", {"brief": "Add its tests", "role": "implement", "repo": "o/r"})
+    late = next(r for r in daemon.state.live(Run) if r.role == "implement")
+    daemon.submit("deadline.fired", late.id, {"deadline": late.wait.deadline})
+    assert not daemon.state[late.id].open
+    daemon.submit("run.ended", late.id, {"outcome": "stopped", "result": "stopped: superseded"})
+
+    ended = [m for m in channel.page()["history"] if m["subject"] in ("run-3", late.id)]
+    assert [(m["subject"], m["text"]) for m in ended] == [("run-3", why), (late.id, "stopped: superseded")]
+    first = (ended[0]["label"], ended[0]["status"], ended[0]["at"])
+    assert first == ("Implementer failed", "failed", daemon.state["run-3"].finished)
+    for task in daemon.running:
+        task.cancel()
+
+
+@pytest.mark.anyio
 async def test_merged_prs_from_change_read_count_once_and_upgrade_the_moments_index(tmp_path: Path) -> None:
     log = Log(tmp_path / "log.db")
     log.db.execute(

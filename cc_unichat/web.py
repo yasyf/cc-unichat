@@ -339,9 +339,9 @@ def history(events: Iterable[Event], state: State | None = None) -> list[dict[st
     lane_asks, names = lane_index(state) if state else ({}, {})
     seen, out = set(), []
     for m in (m for e in events if (m := moment(e, state, lane_asks, names))):
-        if m["kind"] != "merged" or m["subject"] not in seen:
+        if m["kind"] not in ("merged", "run.ended") or m["subject"] not in seen:
             out.append(m)
-            seen.update((m["subject"],) if m["kind"] == "merged" else ())
+            seen.update((m["subject"],) if m["kind"] in ("merged", "run.ended") else ())
     return out
 
 

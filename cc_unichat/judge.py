@@ -410,7 +410,7 @@ async def judge(id: str, effect: Effect, state: State) -> Outcome | None:
 
 
 def raw(s: Subject | None) -> str | None:
-    field = {Ask: "words", Task: "brief", Run: "result"}.get(type(s), "_")
+    field = {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and s.outcome == "ok" else "_")
     return s.doc.get("title") if isinstance(s, Decision) else getattr(s, field, None)
 
 

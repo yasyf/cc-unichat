@@ -83,7 +83,7 @@ def lane_name(state: State, lane_id: str, one_ask: bool = False) -> str:
 
 
 def failure(outcome: str | None, result: str | None = None) -> str:
-    return f"{outcome}: {short(result or '', 120)}"
+    return f"{outcome}: {short((result or '').removeprefix(f'{outcome}: '), 120)}"
 
 
 def run_status(state: State, run: Run) -> tuple[str, str | None, str | None]:

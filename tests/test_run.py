@@ -1768,6 +1768,19 @@ async def test_stopping_a_run_for_a_stopped_task_records_the_lanes_reason(tmp_pa
     )
 
 
+async def test_stopping_a_run_whose_stream_already_holds_its_result_keeps_that_cost_and_session(
+    tmp_path: Path,
+) -> None:
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, MAC.read_bytes())
+    task = Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", brief="rename", outcome="stopped", why="merged")
+    live = Run(id="run-1", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a", stream=str(path))
+    kind, _, data = await run.stop("9.0", Effect("run.stop", {"run": "run-1"}), State().put(task, live))
+    done = result(MAC)
+    assert (kind, data["outcome"], data["result"]) == ("run.ended", "stopped", "stopped: merged")
+    assert (data["dollars"], data["session"], data["model"]) == (0.0125, done["session_id"], "claude-sonnet-5-5")
+    assert data["tokens"]["claude-sonnet-5-5/output"] == done["modelUsage"]["claude-sonnet-5-5"]["outputTokens"]
+
+
 def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path) -> None:
     claude = Path(__file__).parent / "fixtures/claude-2.1.326.jsonl"
     page = run.steps(claude)
