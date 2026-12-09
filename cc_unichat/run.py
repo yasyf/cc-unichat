@@ -356,9 +356,11 @@ def prompt(
         else {"projection": projection(state, about)}
     )
     cold |= {"notes": notes} if notes else {}
-    goals = deliverable_items(state, about) if isinstance(state.subjects.get(about), Lane) else []
+    lane = isinstance(state.subjects.get(about), Lane)
+    goals = deliverable_items(state, about) if lane else []
+    running = [row for t in state.live(Task) if lane and t.lane == about and "run" in (row := task_row(state, t))]
     now = {"now": spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z"), "events": events}
-    head = ({"deliverables": goals} if goals else {}) | now
+    head = ({"deliverables": goals} if goals else {}) | now | ({"running": running} if running else {})
     return json.dumps(head | (resumed_body if resumed else cold), default=sorted).encode()
 
 
@@ -749,6 +751,8 @@ def summary(event: Mapping[str, Any]) -> str | None:
                     return str(said).strip().splitlines()[0][:200]
         case "cursor.assistant" if text := (event.get("text") or "").strip():
             return text.splitlines()[0][:200]
+        case "cursor.thinking" if text := (event.get("text") or "").strip():
+            return f"thinking: {text.splitlines()[0].strip('* ')}"[:200]
         case "cursor.tool_call":
             d = next(iter(a.values()), "") if isinstance(a := event.get("args"), Mapping) and a else (a or "")
             return f"{event.get('name', 'tool')}: {str(d).splitlines()[0] if str(d) else ''}"[:200]
