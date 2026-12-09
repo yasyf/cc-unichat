@@ -495,6 +495,7 @@ async def test_cli_job_and_daemon_refusals(monkeypatch: pytest.MonkeyPatch, tmp_
     d.log.db.close()
 
 
+@pytest.mark.usefixtures("quiet_meta")
 async def test_remote_builder_delegates_mac_work_to_operator_task_under_same_ask(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

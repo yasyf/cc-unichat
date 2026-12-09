@@ -80,5 +80,13 @@ def no_remembered_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def quiet_meta(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A box test's own stalls and losses earn lane-meta no fix task, whose builder would take the test's box."""
+    from cc_unichat import meta
+
+    monkeypatch.setattr(meta, "earns", lambda state, defect: False)
+
+
+@pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"

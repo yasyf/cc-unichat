@@ -732,6 +732,7 @@ def test_a_run_that_never_reported_a_result_was_lost(
     assert ended == {"outcome": outcome, "offset": 10} | ({"result": result} if result else {})
 
 
+@pytest.mark.usefixtures("quiet_meta")
 async def test_a_builder_cut_off_mid_work_resumes_its_session_on_the_same_box(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -768,6 +769,7 @@ async def test_a_builder_cut_off_mid_work_resumes_its_session_on_the_same_box(
     assert "--resume" not in cold and resumed.endswith("--resume 37b41fd0-30c3-4480-8913-fb6cef305d18")
 
 
+@pytest.mark.usefixtures("quiet_meta")
 async def test_a_builder_whose_stream_fails_while_its_step_is_still_running_reattaches_without_a_second_writer(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -830,6 +832,7 @@ async def test_a_builder_whose_stream_fails_while_its_step_is_still_running_reat
     "mode",
     ["status_fails", "probe_fails", "no_lock", "no_exit_or_pid"],
 )
+@pytest.mark.usefixtures("quiet_meta")
 async def test_a_builder_with_unknown_step_state_reattaches_read_only_through_transient_outage_and_recovers(
     mode: str, fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -890,6 +893,7 @@ async def test_a_builder_with_unknown_step_state_reattaches_read_only_through_tr
 
 
 @pytest.mark.parametrize("mode", ["status_fails", "probe_fails"])
+@pytest.mark.usefixtures("quiet_meta")
 async def test_a_builder_with_unknown_step_state_keeps_workspace_when_read_only_attach_never_recovers(
     mode: str, fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -924,6 +928,7 @@ async def test_a_builder_with_unknown_step_state_keeps_workspace_when_read_only_
 @pytest.mark.parametrize(
     "mode", ["missing_stream", "status_fails_missing_stream", "missing_step", "glued_exit", "data_after_exit"]
 )
+@pytest.mark.usefixtures("quiet_meta")
 async def test_a_builder_with_unreadable_stream_or_untrustworthy_offset_never_attaches_or_launches_a_second_writer(
     mode: str, fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -972,6 +977,7 @@ async def test_a_builder_with_unreadable_stream_or_untrustworthy_offset_never_at
     assert (fakes / "box" / "saved.txt").read_text().strip() == "wip-commit"
 
 
+@pytest.mark.usefixtures("quiet_meta")
 async def test_a_lost_builder_reattaches_exit_zero_resumes_dead_pgrp_and_keeps_workspace_on_retry_loss(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
