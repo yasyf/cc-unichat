@@ -2824,12 +2824,33 @@ def test_every_lane_turn_shows_each_live_run_with_its_start_and_latest_step_even
     suite = Task(id="task-4", wait=until("run-4"), ask="ask-2", lane="lane-a", role="job", brief="Full suite")
     other = Task(id="task-5", wait=until("run-5"), ask="ask-9", lane="lane-b", role="implement", brief="Elsewhere")
     runs = [
-        Run(id="run-3", wait=Wait(deadline=2000.0), role="implement", about="task-3", lane="lane-a",
-            host="cursor:bc-1", started=1_796_852_172.0, progress="run_terminal_cmd: uv run pytest"),
-        Run(id="run-4", wait=Wait(deadline=2000.0), role="job", about="task-4", lane="lane-a", host="bx_1",
-            started=1_796_848_380.0),
-        Run(id="run-5", wait=Wait(deadline=2000.0), role="implement", about="task-5", lane="lane-b",
-            started=1_796_852_172.0),
+        Run(
+            id="run-3",
+            wait=Wait(deadline=2000.0),
+            role="implement",
+            about="task-3",
+            lane="lane-a",
+            host="cursor:bc-1",
+            started=1_796_852_172.0,
+            progress="run_terminal_cmd: uv run pytest",
+        ),
+        Run(
+            id="run-4",
+            wait=Wait(deadline=2000.0),
+            role="job",
+            about="task-4",
+            lane="lane-a",
+            host="bx_1",
+            started=1_796_848_380.0,
+        ),
+        Run(
+            id="run-5",
+            wait=Wait(deadline=2000.0),
+            role="implement",
+            about="task-5",
+            lane="lane-b",
+            started=1_796_852_172.0,
+        ),
         Run(id="run-owner", wait=Wait(deadline=2000.0), role="owner", about="lane-a", lane="lane-a"),
     ]
     state = State().put(zone, lane, defect, ask, fix, suite, other, *runs)
@@ -2838,10 +2859,25 @@ def test_every_lane_turn_shows_each_live_run_with_its_start_and_latest_step_even
 
     body = json.loads(run.prompt(state, wake, resumed=True))
     assert body["running"] == [
-        {"task": "task-3", "role": "implement", "title": "Fix it", "status": "running", "run": "run-3",
-         "host": "cursor:bc-1", "progress": "run_terminal_cmd: uv run pytest", "started": "Wed 1:36 PM PST"},
-        {"task": "task-4", "role": "job", "title": "Full suite", "status": "running", "run": "run-4", "host": "bx_1",
-         "started": "Wed 12:33 PM PST"},
+        {
+            "task": "task-3",
+            "role": "implement",
+            "title": "Fix it",
+            "status": "running",
+            "run": "run-3",
+            "host": "cursor:bc-1",
+            "progress": "run_terminal_cmd: uv run pytest",
+            "started": "Wed 1:36 PM PST",
+        },
+        {
+            "task": "task-4",
+            "role": "job",
+            "title": "Full suite",
+            "status": "running",
+            "run": "run-4",
+            "host": "bx_1",
+            "started": "Wed 12:33 PM PST",
+        },
     ]
     assert json.loads(run.prompt(state, wake))["running"] == body["running"]
     task_turn = {"run": "run-3", "about": "task-3", "role": "implement", "events": []}
@@ -3590,6 +3626,12 @@ def test_codex_command_builds_fresh_and_resumed_argv_with_skills_instructions_an
     hooks = json.loads((tmp_path / "codex" / "hooks.json").read_text())
     [hook] = hooks["hooks"]["PostToolUse"][0]["hooks"]
     assert hook["type"] == "command" and "-m cc_unichat.codex" in hook["command"]
+    [pre] = hooks["hooks"]["PreToolUse"]
+    assert pre == {
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": "CAPT_HOOK_PROVIDER=codex capt-hook run PreToolUse", "timeout": 10}],
+    }
+    assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == ["cc-notes@cc-notes", str(run.PLUGIN)]
 
 
 def test_codex_stream_drives_summary_steps_inspect_and_ending(tmp_path: Path) -> None:
