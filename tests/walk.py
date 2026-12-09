@@ -152,6 +152,7 @@ def moves(state: State, random: Random, slack: bool) -> Iterator[tuple[str, str,
                         yield "task", ask.id, {"brief": "build", "role": role, **needs}
                         yield "task", ask.id, {"brief": "check back", "at": state.seq + 100.0}
                 if subject.role == "owner":
+                    yield "lane.asked", subject.lane, {"text": "note for later", "run": subject.id}
                     lane_obj = state[subject.lane]
                     own_asks = [a for a in state.live(Ask) if a.lane == subject.lane]
                     if not lane_obj.parent:
