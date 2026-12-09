@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,9 @@ from cc_unichat.model import Ask, Effect, Post, Run, State
 from cc_unichat.reduce import JUDGE_LEASE
 from cc_unichat.speak import NOWHERE
 from cc_unichat.spend import BUDGET, DEFAULT
+
+REPLY = {"title": "No reason.", "blocks": [{"kind": "text", "text": "They were held for checks."}]}
+THREAD_LINK = "https://acme.slack.com/archives/C1/p1000000002000002?thread_ts=1000000001.000001&cid=C1"
 
 pytestmark = pytest.mark.anyio
 
@@ -514,6 +518,40 @@ async def test_a_tool_call_its_handler_cannot_apply_is_refused_with_no_event_or_
     assert dict(daemon.state.defects) == {**defects, "problem:KeyError": 1}
     if daemon.timer:
         daemon.timer.cancel()
+
+
+@pytest.mark.parametrize(
+    ("about", "named"),
+    [
+        pytest.param("https://acme.slack.com/archives/C1/p1000000002000002", "ask-1", id="his-message-link"),
+        pytest.param(THREAD_LINK, "ask-1", id="his-message-link-in-its-thread"),
+        pytest.param("message:C1/1000000002.000002", "ask-1", id="his-message-frame"),
+        pytest.param("ask-70", "ask-70.defect-3.0", id="the-one-id-it-begins"),
+    ],
+)
+async def test_a_tool_names_its_subject_in_any_form_its_run_holds(tmp_path: Path, about: str, named: str) -> None:
+    daemon = Fakes().daemon(tmp_path)
+    daemon.submit("owner.said", THREAD_LINK, {"text": "why the wait", "user": "U1", "channel": "C1"})
+    await settle(daemon)
+    daemon.state = daemon.state.put(replace(daemon.state["ask-1"], id="ask-70.defect-3.0", source="ask-70.defect-3.0"))
+    run = next(r.id for r in daemon.state.of(Run) if r.role == "owner")
+    said = daemon.answer({"kind": "say", "subject": about, "data": {"run": run, "doc": REPLY}})
+    assert said == {"seq": daemon.state.seq} and daemon.log.events()[-1].subject == named
+    assert daemon.state[f"post-{daemon.state.seq}"].about == named and not daemon.state.defects
+
+
+async def test_a_tool_naming_nothing_is_refused_in_words_with_no_event_or_defect(tmp_path: Path) -> None:
+    daemon = Fakes().daemon(tmp_path)
+    daemon.submit("owner.said", THREAD_LINK, {"text": "why the wait", "user": "U1", "channel": "C1"})
+    await settle(daemon)
+    run, before = next(r.id for r in daemon.state.of(Run) if r.role == "owner"), daemon.state.seq
+    calls = (("say", {"doc": REPLY}), ("page", {"title": "x", "blocks": []}), ("tell", {"text": "x"}))
+    for kind, data in calls:
+        assert daemon.answer({"kind": kind, "subject": "ask-9", "data": {"run": run, **data}}) == {
+            "refused": "ask-9 names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show"
+            " lists them"
+        }
+    assert daemon.state.seq == before and not daemon.state.defects
 
 
 async def test_a_frame_redelivered_into_the_inbox_during_replay_is_dropped_by_the_replayed_heard_marker(

@@ -10,7 +10,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, hosts, prcard, reduce, spend
+from . import changes, clock, context, doc, hosts, prcard, reduce, spend, threads
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -22,6 +22,8 @@ STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset({"say", "decide", "page", "task", "task.stopped", "ruling", "change.reported",
                    "lane.configured", "context.put", "lane.asked", "ask.deliverable", "curated", "problem",
                    "tell"})
+MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
+NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 
 
 def normalize_change(subject: Any, data: Mapping[str, Any]) -> tuple[Any, Mapping[str, Any]]:
@@ -283,6 +285,10 @@ class Daemon:
                 data = {**data, "repo": t.repo} if not data.get("repo") and t.repo else data
         if kind == "change.reported":
             subject, data = normalize_change(subject, data)
+        if kind in TOOLS - MAKES:  # every other tool is about a subject it names, in any form its runs hold
+            if (found := threads.named(self.state, subject)) is None:
+                return {"refused": NAMELESS.format(subject)}
+            subject = found
         if (why := refusal(self.state, {**request, "subject": subject, "data": data}, local=local)) is not None:
             return {"refused": why}
         trial = Event(self.state.seq + 1, self.now(), kind, subject, json.loads(json.dumps(data)))

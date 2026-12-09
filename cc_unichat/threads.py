@@ -20,6 +20,18 @@ def about(state: State, root: str) -> Subject | None:
     return state[post.about] if post else None
 
 
+def named(state: State, ref: str) -> str | None:
+    """The id of the subject REF names: its id, the Slack link or message frame of the message that opened it or of
+    its post, or the one id REF begins, as ask-64875 begins ask-64875.defect-64636.0."""
+    if ref in state.subjects:
+        return ref
+    frame = ref.removeprefix("message:").replace(".", "") if ref.startswith("message:") else None
+    if (key := permalink(ref) or frame) and (found := about(state, key)):
+        return found.id
+    longer = [id for id in state.subjects if id.startswith(f"{ref}.")]
+    return longer[0] if len(longer) == 1 else None
+
+
 def bound(state: State, channel: str, thread: str) -> tuple[str, Ask | None, Decision | None] | None:
     match about(state, f"{channel}/{thread.replace('.', '')}"):
         case Ask(lane=str(lane)) as ask:

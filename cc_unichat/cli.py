@@ -205,8 +205,9 @@ async def serve() -> None:
 def say(about: str, doc: Any, done: bool, **kw: Any) -> None:
     """Post DOC about a subject: {"title": ..., "blocks": [...]}.
 
-    Each block is {"kind": ..., ...}: text {"text"}, status {"state": working|waiting|blocked|failed|done, "text"},
-    table {"columns", "rows"}, visual {"visual": arch|mermaid|chart|compare|dot|code:<language>, "source",
+    ABOUT is an ask, decision, post or task: its id, or the Slack link of the message that opened it. Each block is
+    {"kind": ..., ...}: text {"text"}, status {"state": working|waiting|blocked|failed|done, "text"}, table
+    {"columns", "rows"}, visual {"visual": arch|mermaid|chart|compare|dot|code:<language>, "source",
     "caption"}. In text, refer to a URL, a decision or a post as {target|words}, and to a lane's dashboard page as
     {page-<lane>|words}. A post that breaks the format comes back unsent, naming what to fix. A "thread" doc beside
     "blocks" is posted as its reply once it is out: detail the owner can read there.

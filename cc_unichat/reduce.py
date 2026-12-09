@@ -162,7 +162,6 @@ def addressed(
     state: State, event: Event, id: str, about: str, doc: Mapping[str, Any], to: str | None = None, apart: bool = False,
     **fields: Any
 ) -> Post:
-    state[about]
     lane = lane_of(state, about)
     channel = state[lane].channel if lane else model.dashboard(about)
     return Post(

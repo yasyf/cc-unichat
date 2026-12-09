@@ -16,7 +16,7 @@ from click.testing import CliRunner
 from cc_unichat import changes, cli, effects, intake, pages, run, spend, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
-from cc_unichat.daemon import STARTING, Daemon
+from cc_unichat.daemon import NAMELESS, STARTING, Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Run, State, Task, Wait, until
@@ -299,7 +299,7 @@ async def test_cli_stop_refuses_non_tasks_and_other_lanes_and_stops_its_own(
             )
             no_run = await asyncio.to_thread(CliRunner().invoke, cli.main, ["stop", task_a, "no caller"], env={})
             assert not_task.exit_code == 1 and not_task.output.strip() == f"Error: {ask_a} is not a task"
-            assert missing.exit_code == 1 and missing.output.strip() == "Error: task-999 is not a task"
+            assert missing.exit_code == 1 and missing.output.strip() == f"Error: {NAMELESS.format('task-999')}"
             assert other_lane.exit_code == 1
             assert other_lane.output.strip() == f"Error: {task_b} is outside this run's lane"
             assert no_run.exit_code == 1 and no_run.output.strip() == f"Error: {task_a} is outside this run's lane"
