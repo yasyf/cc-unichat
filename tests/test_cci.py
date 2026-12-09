@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from cc_unichat import cci, intake
+from cc_unichat import cci, intake, webhook
 from cc_unichat.changes import REPOS, Repo
 from cc_unichat.model import Ask, Effect, Wait
 from cc_unichat.spend import BUDGET, DEFAULT
@@ -123,6 +123,30 @@ async def test_a_malformed_record_is_tallied_and_skipped_and_the_streams_end_is_
     await server.wait_closed()
     outcome = await cci.follower(daemon)("2.0", Effect("cci.follow", {"drive": "github", "attempt": 4}), daemon.state)
     assert outcome[:2] == ("cci.lost", "cci:github") and outcome[2]["attempt"] == 4
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("follow", "reconnected"),
+    [(["github", "trunk"], 2), (["trunk"], 1), ([], 1)],
+    ids=["cci-github-and-trunk", "cci-trunk-only", "webhook-only"],
+)
+async def test_a_start_and_each_cci_reconnect_read_the_live_changes_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, follow: list[str], reconnected: int
+) -> None:
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"follow": follow}))
+    server, port = await served([])
+    monkeypatch.setattr(cci, "ADDRESS", ("127.0.0.1", port))
+    daemon = Recorder(built().state)
+    listening = await webhook.listen(daemon, webhook.secret(tmp_path), port=0)
+    for attempt, reads in ((1, 1), (2, reconnected)):
+        for drive in sorted(cci.drives()):
+            await cci.follower(daemon)("1.0", Effect("cci.follow", {"drive": drive, "attempt": attempt}), daemon.state)
+        missed = [(kind, subject) for kind, subject, _ in daemon.submitted if kind == "github.missed"]
+        assert missed == [("github.missed", "github")] * reads
+    listening.close()
+    server.close()
+    await asyncio.gather(listening.wait_closed(), server.wait_closed())
 
 
 @pytest.mark.anyio

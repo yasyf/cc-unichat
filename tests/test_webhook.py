@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from cc_unichat import config, webhook
+from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import SLEPT, Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
@@ -137,6 +138,18 @@ async def test_the_daemon_loop_serves_deliveries_and_catches_up_when_it_starts(t
     assert [kind for kind, _, _ in daemon.submitted] == ["github.missed", "github", "github"]
     assert len(daemon.submitted[-1][2]["body"]) == 100_000
     assert (tmp_path / "webhook-secret").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.anyio
+async def test_the_daemon_loop_leaves_the_catch_up_to_the_cci_github_drive_when_a_repo_follows_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"follow": ["github"]}))
+    daemon = Recorder(built().state)
+    server = await listen(daemon, secret(tmp_path), port=0)
+    server.close()
+    await server.wait_closed()
+    assert daemon.submitted == []
 
 
 @pytest.mark.anyio
