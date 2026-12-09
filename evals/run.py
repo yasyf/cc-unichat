@@ -21,8 +21,6 @@ Case schema (``evals/cases/<id>.toml``):
         padding (int, optional): Number of deterministic distractor items
             appended to ``projection.open`` (seeded by ``id``, never colliding
             with case ids or lanes).
-        role (str, optional): Side profile prompt for ``side`` wakes; filled
-            from ``profiles.toml`` when omitted.
         events (list[table]): Wake events matching ``run.prompt()``.
         projection (table): Projection state (``subject``, ``open``, ``tasks``,
             ``rulings``, ``brief``).
@@ -66,7 +64,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from cc_unichat import codex
+from cc_unichat import codex, picture
 
 EVALS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EVALS_DIR.parent
@@ -250,7 +248,6 @@ class RolePrompt:
     profile: dict[str, Any]
     session_env: dict[str, str]
     session_settings: dict[str, Any]
-    side_prompt: str
 
 
 @dataclass(frozen=True)
@@ -413,7 +410,6 @@ print(json.dumps({
     "profile": dict(run.PROFILES["role"][role]),
     "session_env": dict(run.PROFILES["session"]["env"]),
     "session_settings": dict(run.PROFILES["session"]["settings"]),
-    "side_prompt": run.PROFILES["role"]["side"]["prompt"],
 }))
 """
     with tempfile.TemporaryDirectory(prefix="ccu-eval-prompt-") as scratch:
@@ -437,7 +433,6 @@ print(json.dumps({
         profile=data["profile"],
         session_env=data["session_env"],
         session_settings=data["session_settings"],
-        side_prompt=data["side_prompt"],
     )
 
 
@@ -566,14 +561,12 @@ def generate_padding(case: Case) -> list[dict[str, Any]]:
     return items
 
 
-def build_wake_payload(case: Case, role_prompt: RolePrompt) -> dict[str, Any]:
+def build_wake_payload(case: Case) -> dict[str, Any]:
     payload = copy.deepcopy(case.wake)
     projection = payload.setdefault("projection", {})
     open_items = list(projection.get("open") or [])
     open_items.extend(generate_padding(case))
     projection["open"] = open_items
-    if case.role == "side" and "role" not in payload:
-        payload = {"role": role_prompt.side_prompt, **payload}
     return payload
 
 
@@ -679,6 +672,7 @@ def build_base_env(
         "EVAL_STUB_SEQ": str(meta_dir / "seq"),
         "EVAL_CASE_FILE": str(meta_dir / "case.json"),
         "EVAL_REAL_RG": real_rg,
+        "EVAL_UI_MODULES": str(picture.MODULES),
         "CCU_RUN": f"eval-{case_id}-{config_name}",
     }
 
@@ -1366,7 +1360,7 @@ def execute_one_run(
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(text, encoding="utf-8")
 
-    wake_payload = build_wake_payload(case, role_prompt)
+    wake_payload = build_wake_payload(case)
     (meta_dir / "case.json").write_text(
         json.dumps({"projection": wake_payload["projection"], "show": case.stub_show}, ensure_ascii=False),
         encoding="utf-8",
@@ -1485,7 +1479,8 @@ def execute_one_run(
     return run_record
 
 
-def judge_schema() -> dict[str, Any]:
+def judge_schema(case_snapshot: dict[str, Any]) -> dict[str, Any]:
+    good, bad = len(case_snapshot["good"]), len(case_snapshot["bad"])
     return {
         "type": "object",
         "additionalProperties": False,
@@ -1493,6 +1488,8 @@ def judge_schema() -> dict[str, Any]:
         "properties": {
             "good": {
                 "type": "array",
+                "minItems": good,
+                "maxItems": good,
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
@@ -1505,6 +1502,8 @@ def judge_schema() -> dict[str, Any]:
             },
             "bad": {
                 "type": "array",
+                "minItems": bad,
+                "maxItems": bad,
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
@@ -1630,7 +1629,7 @@ def judge_one_run(
     run_record = json.loads((raw_dir / "run.json").read_text(encoding="utf-8"))
     case_snapshot = json.loads((raw_dir / "case.json").read_text(encoding="utf-8"))
     prompt_text = build_judge_input(case_snapshot, run_record)
-    schema = judge_schema()
+    schema = judge_schema(case_snapshot)
 
     with tempfile.TemporaryDirectory(prefix="ccu-eval-judge-") as scratch:
         scratch_dir = Path(scratch)

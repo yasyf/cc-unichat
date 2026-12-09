@@ -10,11 +10,13 @@ import click
 from stub_log import log_call, next_seq
 
 sys.path.insert(0, os.environ["EVAL_PACKAGE"])
-from cc_unichat import cli  # noqa: E402
+from cc_unichat import cli, pages  # noqa: E402
+
+pages.MODULES = Path(os.environ["EVAL_UI_MODULES"])
 
 ARGS = sys.argv[1:]
 VERB = " ".join(["ccu", *ARGS[: 2 if ARGS[:1] == ["context"] else 1]])
-REPLIES = {"say": ("post", "post"), "decide": ("decision", "dec"), "task": ("task", "task"), "lane.asked": ("ask", "ask")}
+REPLIES = {"say": ("post", "post"), "task": ("task", "task"), "lane.asked": ("ask", "ask")}
 
 
 def find_in_projection(projection: dict[str, Any], subject: str) -> Any | None:
@@ -57,6 +59,8 @@ def rpc(kind: str, subject: str, **data: Any) -> Any:
     log_call(VERB, ["ccu", *ARGS])
     if kind == "show":
         return shown(subject, data)
+    if kind == "log":
+        return {"events": []}
     n = next_seq()
     if kind in REPLIES:
         key, prefix = REPLIES[kind]
