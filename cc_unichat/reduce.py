@@ -308,7 +308,8 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
         told = replace(live, inbox=(*live.inbox, seq(ask.id)))
         return state.put(lane, run, told, replace(ask, lane=lane_id, front=run.id, wait=until(run.id))), [effect]
     state = state.put(lane, replace(ask, lane=lane_id, front=None, wait=OWNER))
-    return settle(deliver(state, lane_id, event, ask.id), lane_id, event)
+    own = lane.run is not None and data.get("run") == lane.run
+    return settle(deliver(state, lane_id, event, ask.id, wake=not own), lane_id, event)
 
 
 def schedule(state: State, event: Event) -> Result:

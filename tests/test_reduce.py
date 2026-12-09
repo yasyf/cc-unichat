@@ -114,6 +114,14 @@ def test_another_lanes_ask_to_a_busy_lane_waits_for_its_next_turn() -> None:
     assert story.state["lane-a"].pending == (3,)
 
 
+def test_an_ask_the_lanes_live_coordinator_opens_itself_joins_its_next_turn_without_waking_it() -> None:
+    story = routed()
+    effects = story("lane.asked", "lane-a", text="note for later", run="run-2")
+    assert all(e.kind != "run.start" for e in effects)
+    assert (story.state["lane-a"].pending, story.state["lane-a"].held) == ((), (3,))
+    assert story.state["ask-3"].open and "ask-3" not in story.state["lane-a"].asks
+
+
 def test_a_task_runs_a_builder_and_its_end_wakes_the_owner() -> None:
     story = routed()
     effects = story("task", "ask-1", brief="build it")
