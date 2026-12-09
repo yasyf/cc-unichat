@@ -135,6 +135,43 @@ def subject_row(s: Subject) -> dict[str, Any]:
     return {k: v for k, v in asdict(s).items() if k not in skip}
 
 
+def lineage_set(edges: Sequence[tuple[str, str]], *seeds: str) -> set[str]:
+    if not seeds:
+        return set()
+    up: dict[str, set[str]] = {}
+    down: dict[str, set[str]] = {}
+    for parent, child in edges:
+        up.setdefault(child, set()).add(parent)
+        down.setdefault(parent, set()).add(child)
+
+    def walk(adj: Mapping[str, set[str]]) -> set[str]:
+        found, todo = set(seeds), list(seeds)
+        while todo:
+            for nxt in adj.get(todo.pop(), ()):
+                if nxt not in found:
+                    found.add(nxt)
+                    todo.append(nxt)
+        return found
+
+    return walk(up) | walk(down)
+
+
+def ruling_scopes(state: State, subject: Subject, seen: set[str], lane: str | None) -> set[str]:
+    lane_edges = [(ln.parent, ln.id) for ln in state.of(Lane) if ln.parent]
+    lane_edges += [
+        (up.lane, a.lane)
+        for a in state.of(Ask)
+        if a.lane and a.parent and isinstance(up := state.subjects.get(a.parent), Ask) and up.lane and up.lane != a.lane
+    ]
+    family = lineage_set(lane_edges, lane) if lane else set()
+    if isinstance(subject, Lane):
+        ask_edges = [(a.parent, a.id) for a in state.of(Ask) if a.parent and a.lane in family]
+        return seen | family | lineage_set(ask_edges, *(a.id for a in state.live(Ask) if a.lane in family))
+    ask_edges = [(a.parent, a.id) for a in state.of(Ask) if a.parent]
+    aid = subject.id if isinstance(subject, Ask) else getattr(subject, "ask", None)
+    return seen | family | (lineage_set(ask_edges, aid) if aid else set())
+
+
 def projection(state: State, about: str) -> dict[str, Any]:
     subject = state[about]
     ids = [about, getattr(subject, "ask", None), getattr(subject, "lane", None)]
@@ -157,7 +194,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     }
     tasks = [t for t in all_tasks if t.open or t.id in unseen]
     runs = [r for r in state.of(Run) if r.about in {t.id for t in tasks if t.open} and r.role != "judge"]
-    scopes = seen | asks if isinstance(subject, Lane) else seen
+    scopes = ruling_scopes(state, subject, seen, lane)
     applying = [r for r in state.of(Ruling) if r.scope in scopes or r.scope not in state.subjects]
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
     is_lane = isinstance(subject, Lane)

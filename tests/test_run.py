@@ -2554,6 +2554,163 @@ async def test_ruling_added_superseded_and_removed_shows_only_in_its_lanes_diff(
     assert r_ask in {r["id"] for r in run.projection(state, "lane-a")["rulings"]}
 
 
+def test_parent_child_lane_family_rulings_travel_to_coordinators_and_tasks_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    Log(tmp_path / "log.db").db.close()
+
+    parent = Lane(id="lane-parent", wait=until("ask-1"), channel="C1")
+    child = Lane(id="lane-child", wait=None, channel="C1", parent="lane-parent")
+    grandchild = Lane(id="lane-grandchild", wait=until("ask-4"), channel="C1", parent="lane-child")
+    sibling = Lane(id="lane-sibling", wait=until("ask-5"), channel="C1", parent="lane-parent")
+    other = Lane(id="lane-other", wait=until("ask-6"), channel="C2")
+
+    ask_parent = Ask(id="ask-1", wait=until("task-1"), words="main work", source="C1/1", lane="lane-parent")
+    ask_parent_2 = Ask(id="ask-2", wait=until("task-2"), words="follow-up work", source="C1/2", lane="lane-parent")
+    ask_child = Ask(id="ask-3", wait=None, words="sub work", source="ask-3", lane="lane-child", parent="ask-1")
+    ask_grandchild = Ask(
+        id="ask-4", wait=until("task-4"), words="leaf work", source="ask-4", lane="lane-grandchild", parent="ask-3"
+    )
+    ask_sibling = Ask(
+        id="ask-5", wait=until("task-5"), words="side work", source="ask-5", lane="lane-sibling", parent="ask-1"
+    )
+    ask_other = Ask(id="ask-6", wait=until("task-6"), words="unrelated", source="C2/1", lane="lane-other")
+
+    task_parent = Task(id="task-1", wait=OWNER, ask="ask-1", lane="lane-parent", brief="parent build")
+    task_parent_2 = Task(id="task-2", wait=OWNER, ask="ask-2", lane="lane-parent", brief="follow-up")
+    task_child = Task(id="task-3", wait=OWNER, ask="ask-3", lane="lane-child", brief="child build")
+    task_grandchild = Task(id="task-4", wait=OWNER, ask="ask-4", lane="lane-grandchild", brief="leaf build")
+    task_sibling = Task(id="task-5", wait=OWNER, ask="ask-5", lane="lane-sibling", brief="side build")
+    task_other = Task(id="task-6", wait=OWNER, ask="ask-6", lane="lane-other", brief="other build")
+
+    run_parent_owner = Run(id="run-10", wait=OWNER, role="owner", about="lane-parent", lane="lane-parent")
+    run_parent_task = Run(id="run-11", wait=OWNER, role="builder", about="task-2", lane="lane-parent")
+    run_other_task = Run(id="run-12", wait=OWNER, role="builder", about="task-6", lane="lane-other")
+
+    r_global_1 = Ruling(id="ruling-1", wait=None, words="global first", scope="policy", at=1.0)
+    r_parent = Ruling(id="ruling-2", wait=None, words="parent choice", scope="lane-parent", at=2.0)
+    r_other = Ruling(id="ruling-3", wait=None, words="other choice", scope="lane-other", at=3.0)
+    r_child = Ruling(id="ruling-4", wait=None, words="child choice", scope="lane-child", at=4.0)
+    r_sibling = Ruling(id="ruling-5", wait=None, words="sibling choice", scope="lane-sibling", at=5.0)
+    r_grandchild = Ruling(id="ruling-6", wait=None, words="leaf choice", scope="lane-grandchild", at=6.0)
+    r_child_ask = Ruling(id="ruling-7", wait=None, words="child ask choice", scope="ask-3", at=7.0)
+    r_global_2 = Ruling(id="ruling-8", wait=None, words="global second", scope="style", at=8.0)
+
+    state = State().put(
+        parent,
+        child,
+        grandchild,
+        sibling,
+        other,
+        ask_parent,
+        ask_parent_2,
+        ask_child,
+        ask_grandchild,
+        ask_sibling,
+        ask_other,
+        task_parent,
+        task_parent_2,
+        task_child,
+        task_grandchild,
+        task_sibling,
+        task_other,
+        run_parent_owner,
+        run_parent_task,
+        run_other_task,
+        r_global_1,
+        r_parent,
+        r_other,
+        r_child,
+        r_sibling,
+        r_grandchild,
+        r_child_ask,
+        r_global_2,
+    )
+
+    def ruling_ids(about: str) -> list[str]:
+        return [r["id"] for r in run.projection(state, about)["rulings"]]
+
+    assert ruling_ids("lane-parent") == [
+        "ruling-1",
+        "ruling-2",
+        "ruling-4",
+        "ruling-5",
+        "ruling-6",
+        "ruling-7",
+        "ruling-8",
+    ]
+    assert ruling_ids("task-1") == [
+        "ruling-1",
+        "ruling-2",
+        "ruling-4",
+        "ruling-5",
+        "ruling-6",
+        "ruling-7",
+        "ruling-8",
+    ]
+    assert ruling_ids("task-2") == [
+        "ruling-1",
+        "ruling-2",
+        "ruling-4",
+        "ruling-5",
+        "ruling-6",
+        "ruling-8",
+    ]
+    assert ruling_ids("lane-child") == [
+        "ruling-1",
+        "ruling-2",
+        "ruling-4",
+        "ruling-6",
+        "ruling-7",
+        "ruling-8",
+    ]
+    assert ruling_ids("task-3") == [
+        "ruling-1",
+        "ruling-2",
+        "ruling-4",
+        "ruling-6",
+        "ruling-7",
+        "ruling-8",
+    ]
+    assert ruling_ids("lane-grandchild") == [
+        "ruling-1",
+        "ruling-2",
+        "ruling-4",
+        "ruling-6",
+        "ruling-7",
+        "ruling-8",
+    ]
+    assert ruling_ids("task-4") == [
+        "ruling-1",
+        "ruling-2",
+        "ruling-4",
+        "ruling-6",
+        "ruling-7",
+        "ruling-8",
+    ]
+    assert ruling_ids("lane-sibling") == ["ruling-1", "ruling-2", "ruling-5", "ruling-8"]
+    assert ruling_ids("task-5") == ["ruling-1", "ruling-2", "ruling-5", "ruling-8"]
+    assert ruling_ids("lane-other") == ["ruling-1", "ruling-3", "ruling-8"]
+    assert ruling_ids("task-6") == ["ruling-1", "ruling-3", "ruling-8"]
+
+    owner_body = json.loads(run.prompt(state, {"run": "run-10", "role": "owner", "about": "lane-parent"}))
+    task_body = json.loads(run.prompt(state, {"run": "run-11", "role": "builder", "about": "task-2"}))
+    other_body = json.loads(run.prompt(state, {"run": "run-12", "role": "builder", "about": "task-6"}))
+    assert [r["id"] for r in owner_body["projection"]["rulings"]] == ruling_ids("lane-parent")
+    assert [r["id"] for r in task_body["projection"]["rulings"]] == ruling_ids("task-2")
+    assert [r["id"] for r in other_body["projection"]["rulings"]] == ruling_ids("task-6")
+
+    before_parent = run.projection(state, "lane-parent")
+    before_other = run.projection(state, "lane-other")
+    r_child_new = Ruling(id="ruling-9", wait=None, words="new child choice", scope="lane-child", at=9.0)
+    updated = state.put(r_child_new)
+    assert run.projection_diff(before_parent, run.projection(updated, "lane-parent")) == {
+        "rulings": [{"id": "ruling-9", "words": "new child choice"}]
+    }
+    assert run.projection_diff(before_other, run.projection(updated, "lane-other")) == {}
+
+
 async def test_a_restart_forgets_the_sent_projection_and_starts_fresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
