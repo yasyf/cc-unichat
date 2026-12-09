@@ -9,11 +9,17 @@ from typing import Any
 
 import pytest
 
+from cc_unichat import config, webhook
 from cc_unichat.daemon import SLEPT, Daemon
+from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
-from cc_unichat.model import State
+from cc_unichat.model import Effect, Event, State
+from cc_unichat.reduce import reduce
 from cc_unichat.webhook import facts, listen, secret, take
 from tests.test_changes import H1, H2, built
+from tests.test_config import git, layers, published
+
+_ = layers
 
 KEY = b"k" * 32
 PULL = {
@@ -84,6 +90,34 @@ def test_an_unsigned_delivery_is_refused_and_one_naming_no_change_is_dropped() -
     assert daemon.submitted == [
         ("github", "o/r", {"guid": "g1", "event": "pull_request", **facts("pull_request", PULL)})
     ]
+
+
+def test_only_a_merge_into_the_config_repo_asks_for_its_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(webhook, "found", lambda: ("o/r", Path("/clone"), H1))
+    daemon, shut = Recorder(built().state), {**PULL["pull_request"], "number": 8, "state": "closed"}
+    for repo, merged in (("o/r", True), ("o/other", True), ("o/r", False)):
+        pull = {"pull_request": shut | {"merged": merged}, "repository": {"full_name": repo}}
+        body = json.dumps(PULL | pull).encode()
+        assert take(daemon, KEY, headers(body), body) == 200
+    assert daemon.submitted == [("config.merged", "o/r", {"base": "main"})]
+    merged = Event(seq=1, at=0.0, kind="config.merged", subject="o/r", data={"base": "main"})
+    assert reduce(State(), merged)[1] == [Effect("config.fetch", {"base": "main"})]
+
+
+@pytest.mark.anyio
+async def test_a_config_fetch_rereads_the_merged_default_branch_and_skips_another_base(
+    tmp_path: Path, layers: tuple[Path, Path]
+) -> None:
+    clone = published(tmp_path, "app", {"voice/gold.md": "# Old gold\n"})
+    layers[0].write_text(f'[repos]\n"acme/app" = "{clone}"\n')
+    assert config.raw("voice/gold.md") == "# Old gold\n"
+    (source := tmp_path / "app-source" / ".claude/unichat/voice/gold.md").write_text("# New gold\n")
+    git(tmp_path / "app-source", "commit", "-qam", "gold")
+    fetch = EXECUTORS["config.fetch"]
+    assert await fetch("e1", Effect("config.fetch", {"base": "release"}), State()) is None
+    assert config.raw("voice/gold.md") == "# Old gold\n"
+    assert await fetch("e2", Effect("config.fetch", {"base": "main"}), State()) is None
+    assert config.raw("voice/gold.md") == source.read_text()
 
 
 @pytest.mark.anyio

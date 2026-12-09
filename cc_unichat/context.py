@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import model
+from . import config, model
 from .changes import RED, REPOS, gh, repo, spawned
 from .doc import REF
 from .effects import HOME, Outcome, Refused, executor
@@ -564,9 +564,21 @@ async def git(clone: Path, *args: str) -> str:
 FETCHING: dict[Path, asyncio.Lock] = {}
 
 
-async def fetch(clone: Path) -> None:
+async def fetch(clone: Path, *refs: str) -> None:
     async with FETCHING.setdefault(clone, asyncio.Lock()):
-        await git(clone, "fetch", "origin")
+        await git(clone, "fetch", "origin", *refs)
+
+
+@executor("config.fetch")
+async def refetch(id: str, effect: Effect, state: State) -> Outcome:
+    _, clone, _ = config.target()
+    if (await git(clone, "rev-parse", "--abbrev-ref", "origin/HEAD")).strip() == f"origin/{effect.data['base']}":
+        await fetch(clone, effect.data["base"])
+        config.found.cache_clear(), config.repo_file.cache_clear()
+    return None
+
+
+HANDLERS["config.merged"] = lambda state, event: (state, [Effect("config.fetch", {"base": event.data["base"]})])
 
 
 def checkout_dir(repo_name: str, home: Path | None = None) -> Path:

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .changes import REPOS, named
+from .config import found
 from .context import check_failed
 from .daemon import Daemon
 
@@ -50,9 +51,13 @@ def deliver(daemon: Daemon, repo: str, data: Mapping[str, Any], commit: str | No
         daemon.submit("github", repo, data)
     for rec_id, err in check_failed(daemon.state, repo, data):
         daemon.submit("context.failed", rec_id, err)
-    if data["event"] == "pull_request" and data["state"] == "merged" and (t := REPOS.get(repo)) and t.context():
+    if data["event"] != "pull_request" or data["state"] != "merged":
+        return
+    if (t := REPOS.get(repo)) and t.context():
         merged = {"commit": commit or data["head"]} | ({"number": data["numbers"][0]} if data["numbers"] else {})
         daemon.submit("context.merged", repo, merged)
+    if isinstance(at := found(), tuple) and at[0] == repo:
+        daemon.submit("config.merged", repo, {"base": data["base"]})
 
 
 def take(daemon: Daemon, key: bytes, headers: Mapping[str, str], body: bytes) -> int:
