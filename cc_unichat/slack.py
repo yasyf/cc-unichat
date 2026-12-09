@@ -105,12 +105,11 @@ class Slack:
         }
         pictures: dict[Visual, Path] = {}
         undrawn: list[str] = []
-        for b in doc.blocks:
-            if isinstance(b, Visual):
-                try:
-                    pictures[b] = await picture.draw(b.visual, b.source, self.pictures)
-                except picture.PictureError as error:
-                    undrawn.append(str(error))
+        for b in [v for v in doc.blocks if isinstance(v, Visual)]:
+            try:
+                pictures[b] = await picture.draw(b.visual, b.source, self.pictures)
+            except picture.PictureError as error:
+                undrawn.append(str(error))
         asked = frozenset(t for t in doc.refs if isinstance(state.subjects.get(t), Decision))
         lines = any(isinstance(b, Text) and (m := REF.fullmatch(b.text.strip())) and m[1] in asked for b in doc.blocks)
         open = {t: w for text in doc.texts for t, w in REF.findall(text) if t in asked and state[t].open}
@@ -227,9 +226,8 @@ def canvas(state: State, lane: str, at: float) -> str:
 def canvassed(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     subject = after.subjects.get(event.subject)
     about = after.subjects.get(getattr(subject, "about", None) or "")
-    drawn = isinstance(subject, pages.Page | Decision | changes.Change | Task | Ask) or isinstance(
-        about, Decision | changes.Change
-    )
+    drawn = isinstance(subject, pages.Page | Decision | changes.Change | Task | Ask)
+    drawn = drawn or isinstance(about, Decision | changes.Change)
     if event.kind == "daemon.started":
         ids = [lane.id for lane in after.of(Lane)]
     else:
@@ -315,13 +313,15 @@ def layout(doc: Doc, view: View) -> Drawn:
     text = doc.title or next(ln for ln in HEADING.sub(r"\1", BOLD.sub(r"\1\2", raw)).splitlines() if ln.strip())
     head = [{"type": "header", "text": {"type": "plain_text", "text": doc.title, "emoji": True}}] if doc.title else []
     if doc.options and view.decision and view.answer is not None:
-        return Drawn(
-            text, [*head, context(f"✅ *{escape(TAPPED.get(view.answer, view.answer))}*"), undo(view.decision)]
-        )
+        answered = [*head, context(f"✅ *{escape(TAPPED.get(view.answer, view.answer))}*"), undo(view.decision)]
+        return Drawn(text, answered)
     view = replace(view, question=text)
     marks = [context("🙋 *Needs you:* " + " · ".join(link(view.links.get(t, ""), w) for t, w in view.needs))]
     body = [*head, *(marks if view.needs else []), *(drawn for b in doc.blocks for drawn in blocks(b, view))]
-    asks = [answers(options, id, replace(view, question=q)) for id, (q, options) in view.waiting.items()]
+    asks = [
+        {"type": "actions", "elements": [*tapped(options, id), other(options, id, replace(view, question=q))]}
+        for id, (q, options) in view.waiting.items()
+    ]
     return Drawn(f"Needs you: {text}" if view.needs else text, [*body, *asks])
 
 
@@ -374,14 +374,8 @@ def choices(options: Options, decision: str, view: View) -> list[dict[str, Any]]
         for o, (txt, b) in zip(options.options, items)
         if txt.strip()
     ]
-    return [
-        *rows,
-        {"type": "actions", "elements": [*(b for txt, b in items if not txt.strip()), other(options, decision, view)]},
-    ]
-
-
-def answers(options: Options, decision: str, view: View) -> dict[str, Any]:
-    return {"type": "actions", "elements": [*tapped(options, decision), other(options, decision, view)]}
+    loose = [b for txt, b in items if not txt.strip()]
+    return [*rows, {"type": "actions", "elements": [*loose, other(options, decision, view)]}]
 
 
 def tapped(options: Options, decision: str) -> list[dict[str, Any]]:

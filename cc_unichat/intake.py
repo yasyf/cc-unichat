@@ -71,12 +71,9 @@ def event_of(frame: Mapping[str, Any], owner: str) -> tuple[str, str, dict[str, 
     ref, base = frame["link"], {"frame": frame["id"], "user": frame["user"]}
     match frame["kind"]:
         case "message":
-            return (
-                "owner.said" if frame["user"] == owner else "person.said",
-                ref,
-                {**base, "text": frame.get("text", ""), "channel": frame["channel"]}
-                | ({"thread": frame["thread_ts"]} if frame.get("thread_ts") else {}),
-            )
+            said = {**base, "text": frame.get("text", ""), "channel": frame["channel"]}
+            thread = {"thread": frame["thread_ts"]} if frame.get("thread_ts") else {}
+            return ("owner.said" if frame["user"] == owner else "person.said"), ref, said | thread
         case _ if frame["user"] != owner:
             return None
         case "edit":
@@ -167,16 +164,13 @@ def start(state: State, event: Event) -> Result:
 def moved(state: State, event: Event) -> Result:
     if not ((was := state.subjects.get(event.subject)) and was.attempt == event.data["attempt"]):
         return state, []
+    transport = isinstance(was, Transport)
     if event.kind.endswith(".up"):
-        extra = {"error": None, "lost": None} if isinstance(was, Transport) else {}
+        extra = {"error": None, "lost": None} if transport else {}
         return state.put(replace(was, wait=None, up=event.at, **extra)), []
     tries = 0 if was.up is not None and event.at - was.up >= HEALTHY else was.tries
     wait = Wait(deadline=event.at + min(60.0, 2.0 ** min(tries, 6)))
-    fields = (
-        {"error": event.data["error"], "lost": was.lost if was.lost is not None else event.at}
-        if isinstance(was, Transport)
-        else {}
-    )
+    fields = {"error": event.data["error"], "lost": event.at if was.lost is None else was.lost} if transport else {}
     return state.put(replace(was, wait=wait, tries=tries + 1, up=None, **fields)), []
 
 
@@ -224,9 +218,7 @@ AFTER.insert(0, once)
 
 
 def told(state: State, lane: str | None, event: Event, ask: str | None = None) -> Result:
-    if lane is None:
-        return state, []
-    return settle(deliver(state, lane, event, ask), lane, event)
+    return (state, []) if lane is None else settle(deliver(state, lane, event, ask), lane, event)
 
 
 def source(state: State, ref: str) -> Ask | None:
@@ -236,16 +228,14 @@ def source(state: State, ref: str) -> Ask | None:
 
 @on("owner.edited")
 def edited(state: State, event: Event) -> Result:
-    ask = source(state, event.subject)
-    if ask is None or ask.words == event.data["text"]:
+    if (ask := source(state, event.subject)) is None or ask.words == event.data["text"]:
         return state, []
     return told(state.put(replace(ask, words=event.data["text"])), ask.lane, event, ask.id)
 
 
 @on("owner.deleted")
 def deleted(state: State, event: Event) -> Result:
-    ask = source(state, event.subject)
-    if ask is None:
+    if (ask := source(state, event.subject)) is None:
         return state, []
     state = state.put(replace(ask, wait=None, deleted=True))
     return told(state, ask.lane, event, ask.id) if ask.open else (state, [])

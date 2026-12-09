@@ -211,17 +211,8 @@ def configured(state: State, event: Event) -> Result:
     was = state.subjects.get(BUDGET)
     data, ceilings = event.data, {str(rank): float(dollars) for rank, dollars in event.data["ceilings"].items()}
     wait, get = Wait(deadline=bounds(event.at, data["zone"])[1]), data.get
-    plan = Budget(
-        id=BUDGET,
-        wait=wait,
-        ceilings=ceilings,
-        meta=data["meta"],
-        zone=data["zone"],
-        caps=get("caps"),
-        long_run_hours=get("long_run_hours"),
-        job_caps=get("job_caps"),
-        repo_caps=get("repo_caps") or {},
-    )
+    optional = {k: get(k) for k in ("caps", "long_run_hours", "job_caps")} | {"repo_caps": get("repo_caps") or {}}
+    plan = Budget(id=BUDGET, wait=wait, ceilings=ceilings, meta=data["meta"], zone=data["zone"], **optional)
     lane = state.subjects.get(META) or Lane(id=META, wait=OWNER, channel=dashboard(META))
     state = state.put(plan, replace(lane, channel=data.get("channel", lane.channel)))
     regrade = [read(c) for c in state.live(Change) if c.kind is None and not setting(c.repo, "approval", True)]
@@ -232,8 +223,7 @@ def configured(state: State, event: Event) -> Result:
 
 @on("run.held")
 def unlaunched(state: State, event: Event) -> Result:
-    run = state[event.subject]
-    if not run.open or run.held is not None or not state[run.about].open:
+    if not (run := state[event.subject]).open or run.held is not None or not state[run.about].open:
         return state, []
     return state.put(replace(run, held=dict(event.data), started=None)), []
 
@@ -307,10 +297,8 @@ def live(state: State, at: float) -> str:
     runs = []
     for r in sorted((r for r in state.live(Run) if r.held is None), key=lambda r: (r.started or at, r.id)):
         box = f"{r.host} ({r.workspace})" if r.host and r.workspace and r.workspace != r.host else r.host or r.workspace
-        runs.append(
-            f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}"
-            + (f"  {box}" if box else "")
-        )
+        tail = f"  {box}" if box else ""
+        runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
     queue = [
         f"  {t.id}  {t.role}  {t.lane}  {(t.title or t.brief.strip().split('\n', 1)[0] or t.id)[:60]}"
         for t in queued(state)
