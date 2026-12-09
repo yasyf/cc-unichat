@@ -280,13 +280,13 @@ async def test_box_and_local_jobs_run_through_stage1_machinery_and_survive_resta
         "brief": "local feat",
         "role": JOB,
         "repo": "o/local",
-        "needs": {"command": "cat v.txt", "ref": "feat", "host": "local"},
+        "needs": {"command": 'cat v.txt; echo " $CCU_RUN"', "ref": "feat", "host": "local"},
     }
     d.submit("task", "ask-2", loc_data)
     await settle(d)
     loc_task = next(t for t in d.state.of(Task) if t.role == JOB and t.brief == "local feat")
     loc_run = next(r for r in d.state.of(Run) if r.about == loc_task.id)
-    assert loc_task.outcome == "ok" and loc_run.host == "local" and (loc_run.result or "").strip() == "v2"
+    assert loc_task.outcome == "ok" and loc_run.host == "local" and (loc_run.result or "").split() == ["v2", loc_run.id]
     assert (clone / "v.txt").read_text() == "v1"
     assert "lane-a" in woke
     d.log.db.close()

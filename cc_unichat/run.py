@@ -578,7 +578,8 @@ async def start_job(
             head = {"type": "ccu.start", "host": "local"}
             if not gate.exists():
                 stream.write_text(json.dumps(head) + "\n")
-            pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, None, trees)
+            env = os.environ | {"CCU_RUN": data["run"]}
+            pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
         if not head:
             await refresh_remote_config(claim := remote("pool", "claim", step))
@@ -1195,7 +1196,7 @@ def inspect_stream(stream: Path) -> Spool:
 async def stop(id: str, effect: Effect, state: State) -> Outcome:
     run = state[effect.data["run"]]
     if isinstance(task := state.subjects.get(run.about), Task) and task.outcome == "stopped":
-        extra = {"outcome": "stopped", "result": f"stopped by its lane: {task.why}"}
+        extra = {"outcome": "stopped", "result": f"stopped: {task.why}"}
     else:
         extra = {"result": "stopped: no heartbeat through its checks"}
     if not run.stream:

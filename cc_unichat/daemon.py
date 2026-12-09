@@ -44,7 +44,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         if not isinstance(target := subjects.get(subject), Task):
             return f"{subject} is not a task"
         parent_reply = target.role == "parent" and state[target.lane].parent == lane
-        ok = bool(lane and (lane == target.lane or parent_reply))
+        ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
         return None if ok else f"{subject} is outside this run's lane"
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"

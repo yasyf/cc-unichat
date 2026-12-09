@@ -1743,14 +1743,14 @@ async def test_stopping_a_run_for_a_stopped_task_records_the_lanes_reason(tmp_pa
         "run.ended",
         "run-1",
         "stopped",
-        "stopped by its lane: owner undid dec-161",
+        "stopped: owner undid dec-161",
     )
 
     unstarted = Run(id="run-2", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a")
     assert await run.stop("9.1", Effect("run.stop", {"run": "run-2"}), State().put(task, unstarted)) == (
         "run.ended",
         "run-2",
-        {"outcome": "stopped", "result": "stopped by its lane: owner undid dec-161"},
+        {"outcome": "stopped", "result": "stopped: owner undid dec-161"},
     )
 
     (lapsed_dir := tmp_path / "lapsed").mkdir()
