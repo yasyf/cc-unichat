@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -9,9 +10,22 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import run
+from cc_unichat.changes import identities
 from cc_unichat.cli import main
 from cc_unichat.model import Event, State
 from cc_unichat.reduce import reduce
+
+SEED = (
+    "git init -q --bare -b main remote.git && git init -q -b main seed && git -C seed commit -q --allow-empty -m root"
+    ' && git -C seed commit -q --allow-empty -m next && git -C seed push -q "$PWD/remote.git" main'
+)
+UNRELATED = (
+    "git init -q -b feat work && git -C work commit -q --allow-empty -m private"
+    ' && git -C work remote add origin "$PWD/remote.git"'
+)
+MERGED = (
+    f"{UNRELATED} && git -C work fetch -q origin && git -C work merge -q --allow-unrelated-histories -m m origin/main"
+)
 
 
 @pytest.mark.parametrize(
@@ -56,6 +70,32 @@ def test_a_box_for_another_repos_ref_fetches_it_from_that_repo_in_a_fresh_clone(
     monkeypatch.setitem(run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": "", "box_repo": ""})
     with pytest.raises(RuntimeError, match="box_checkout"):
         run.box_script("make", ref="dev")
+
+
+@pytest.mark.parametrize(
+    ("work", "refused"),
+    [
+        pytest.param(
+            "git clone -q remote.git work && git -C work checkout -q -b feat", False, id="a-branch-of-its-main"
+        ),
+        pytest.param('git clone -q --depth 1 "file://$PWD/remote.git" work', False, id="a-branch-of-a-shallow-clone"),
+        pytest.param(UNRELATED, True, id="history-its-main-never-held"),
+        pytest.param(MERGED, True, id="that-history-with-its-main-merged-in"),
+    ],
+)
+def test_a_box_push_refuses_history_the_remotes_default_branch_never_held(
+    tmp_path: Path, work: str, refused: bool
+) -> None:
+    setup, config = identities()
+    names = {f"GIT_{who}_{what}": "t" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}
+    env = os.environ | names | {"HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"} | config
+    script = f"{setup} && {SEED} && {work} && git -C work commit -q --allow-empty -m feat"
+    subprocess.run(["sh", "-c", script], cwd=tmp_path, env=env, check=True)
+    push = ["git", "-C", "work", "push", "-q", "origin", "HEAD:feat"]
+    pushed = subprocess.run(push, cwd=tmp_path, env=env, capture_output=True, text=True)
+    landed = ["git", "-C", "remote.git", "rev-parse", "-q", "--verify", "feat"]
+    held = subprocess.run(landed, cwd=tmp_path, env=env, capture_output=True).returncode == 0
+    assert (pushed.returncode != 0, "ccu: refusing to push" in pushed.stderr, held) == (refused, refused, not refused)
 
 
 class Reply:

@@ -25,6 +25,26 @@ IDLE, VERDICT_LEASE, COMPARED, PORTED, TAIL = 3600.0, 120.0, 300, 20_000, 2048
 RED = frozenset({"failure", "error", "cancelled", "timed_out", "action_required", "startup_failure"})
 GREEN = frozenset({"success", "neutral", "skipped"})
 CONFIG, PLUGIN = ".claude/unichat/config.toml", ".claude/unichat/plugin.py"
+PRE_PUSH = """#!/bin/sh
+export GIT_NO_REPLACE_OBJECTS=1
+shallow=$(git rev-parse --path-format=absolute --git-path shallow)
+[ -f "$shallow" ] || shallow=/dev/null
+tips=$(while read -r _ sha _ _; do case $sha in (*[!0]*) echo "$sha" ;; esac; done)
+roots=$(echo "$tips" | git rev-list --max-parents=0 --stdin | grep -vxFf "$shallow")
+[ -n "$roots" ] || exit 0
+git fetch -q --no-tags --no-write-fetch-head "$2" +HEAD:refs/ccu/push-check </dev/null 2>/dev/null || {
+  heads=$(git ls-remote --heads "$2" </dev/null) && [ -z "$heads" ] && exit 0
+  echo "ccu: refusing to push to $2: its default branch could not be fetched to check this push's history." >&2
+  exit 1
+}
+trap 'git update-ref -d refs/ccu/push-check' EXIT
+for root in $roots; do
+  git merge-base --is-ancestor "$root" refs/ccu/push-check && continue
+  echo "ccu: refusing to push to $2: this push's history starts at $root, which that remote's default branch \
+does not hold. Branch from a fresh fetch of it instead." >&2
+  exit 1
+done
+"""
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 NOT_QUEUED = re.compile(
     r"not[ _-]queued|not in (?:the )?queue|not currently submitted to (?:the )?queue|"
@@ -237,9 +257,12 @@ def identities() -> tuple[str, dict[str, str]]:
     found = [(glob, email, f"~/.config/ccu/identity-{i}.gitconfig") for i, (glob, email) in enumerate(repos)]
     remotes = ("https://github.com/{}", "git@github.com:{}", "ssh://git@github.com/{}")
     urls = [(u.format(glob) + end, path) for glob, _, path in found for u in remotes for end in ("", ".git")]
-    reads = " ".join(f"'includeIf.hasconfig:remote.*.url:{url}.path'='{path}'" for url, path in urls)
+    hook = ["'hook.ccu-history.event'='pre-push'", "'hook.ccu-history.command'='~/.config/ccu/pre-push'"]
+    reads = " ".join([*hook, *(f"'includeIf.hasconfig:remote.*.url:{url}.path'='{path}'" for url, path in urls)])
     writes = [f"git config --file {path} user.email {shlex.quote(email)}" for _, email, path in found]
-    return " && ".join(["mkdir -p ~/.config/ccu", *writes]), {"GIT_CONFIG_PARAMETERS": reads} if reads else {}
+    script = " ".join(map(shlex.quote, PRE_PUSH.splitlines()))
+    guard = f"printf '%s\\n' {script} > ~/.config/ccu/pre-push && chmod +x ~/.config/ccu/pre-push"
+    return " && ".join(["mkdir -p ~/.config/ccu", *writes, guard]), {"GIT_CONFIG_PARAMETERS": reads}
 
 
 def unrun(home: str, check: Mapping[str, Any]) -> tuple[str, int] | None:
