@@ -1618,6 +1618,7 @@ async def test_a_side_run_forks_the_live_coordinators_codex_session_ephemerally(
     rollout.write_text(json.dumps(row) + "\n")
     story = routed()
     story("run.started", "run-2", stream=str(live), pid=7)
+    story("run.alive", "run-2", progress="Merging the gate")
     story("owner.said", "C1/2.0", text="and this", channel="C1")
     routing = story("judge.answered", "ask-5", question="route", lane="lane-a", channel="C1")
     side = next(e for e in routing if e.kind == "run.start")
