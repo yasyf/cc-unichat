@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -10,9 +9,9 @@ from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import refusal
 from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, Stall, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Run, State, Task, Wait, until
 from cc_unichat.pages import Page
-from cc_unichat.reduce import CHECK_LEASE, JUDGE_LEASE, PUBLISH_TRIES, RUN_LEASE, place, reduce, settle
+from cc_unichat.reduce import CHECK_LEASE, JUDGE_LEASE, PUBLISH_TRIES, RUN_LEASE, place, reduce
 from cc_unichat.run import projection
 from cc_unichat.spend import BUDGET, DEFAULT
 
@@ -138,21 +137,36 @@ def test_events_that_arrive_mid_turn_are_delivered_in_the_next_turn() -> None:
     assert story.state["lane-a"].pending == (4,)
     effects = story("run.ended", "run-2", outcome="ok")
     assert effects[0].data["events"] == [4]
-    assert story.state["ask-1"].misses == 0
 
 
-def test_a_turn_that_leaves_an_ask_with_no_next_step_is_rewoken_once_then_tallies_ask_stalled() -> None:
+def test_an_owner_message_a_turn_leaves_unanswered_gets_one_more_turn_then_waits_on_him_tallied() -> None:
     story = routed()
-    effects = story("run.ended", "run-2", outcome="ok")
-    assert story.kinds(effects) == ["run.start"]
-    assert story.state["ask-1"].misses == 1
-    effects = story("run.ended", "run-3", outcome="ok")
-    [fix] = [t for t in story.state.of(Task) if t.lane == META]
-    assert fix.rank == 1 and [e.data["about"] for e in effects if e.kind == "run.start"] == [fix.id]
-    assert "judge" not in story.kinds(effects)
-    assert not list(story.state.of(Decision))
-    assert story.state["ask-1"].wait == OWNER
-    assert story.state.defects == {"ask.stalled": 1}
+    [turn] = [e.data for e in story("run.ended", "run-2", outcome="ok") if e.kind == "run.start"]
+    assert turn["role"] == "owner" and story.state[turn["run"]].asks == frozenset({"ask-1"})
+    assert story.state.defects == {}
+    assert story("run.ended", turn["run"], outcome="ok") == [] and story.state["lane-a"].run is None
+    assert story.state["ask-1"].wait == OWNER and story.state.defects == {"owner.unanswered": 1}
+    assert not [t for t in story.state.of(Task) if t.lane == META]
+
+
+def test_an_owner_message_with_a_reply_or_work_under_it_gets_no_second_turn() -> None:
+    story = routed()
+    story("say", "ask-1", doc=SAID)
+    assert story("run.ended", "run-2", outcome="ok") == [] and story.state.defects == {}
+    assert story.state["ask-1"].wait == OWNER and story.state["lane-a"].run is None
+
+
+def test_a_failed_lane_turn_is_tried_once_more_with_its_asks_and_a_second_failure_waits_for_news() -> None:
+    story = routed()
+    effects = story("run.ended", "run-2", outcome="unstarted")
+    [turn] = [e.data for e in effects if e.kind == "run.start"]
+    assert turn["role"] == "owner" and story.state[turn["run"]].asks == frozenset({"ask-1"})
+    assert story("run.ended", turn["run"], outcome="lost") == []
+    assert story.state["lane-a"].run is None and story.state["ask-1"].wait == OWNER
+    assert story.state.defects == {"turn.failed": 1}
+    story("lane.asked", "lane-a", text="check this")
+    later = story.state["lane-a"].run
+    assert [e.data["role"] for e in story("run.ended", later, outcome="lost") if e.kind == "run.start"] == ["owner"]
 
 
 def test_a_final_answer_publishes_at_once_then_closes_the_ask_and_marks_the_message() -> None:
@@ -587,8 +601,7 @@ def test_a_timed_checkback_is_judged_and_a_redundant_one_is_kept_with_a_note_to_
     note = "task-3's check-back: a pull request's merge, CI or review already wakes you, so it may not be needed"
     assert story("judge.answered", "task-3", question="checkback_note", note=note) == []
     assert story.state["task-3"].open and story.state["task-3"].wait == Wait(deadline=900.0)
-    turn = story.state["lane-a"].run
-    assert story.state["lane-a"].held == () and story.state[turn].inbox == (story.state.seq,)
+    assert story.state["lane-a"].run is None and story.state["lane-a"].held == (story.state.seq,)
 
 
 def test_a_checkback_the_judge_keeps_quietly_leaves_the_lane_untouched() -> None:
@@ -704,12 +717,10 @@ def test_lane_card_with_opened_ask_can_be_replaced_through_its_lane_or_ask() -> 
     assert check("ask-1", "dec-5") == "dec-5 belongs to ask-5, not ask-1"
     assert check("lane-a", "dec-7") == "dec-7 belongs to ask-5, not lane-a"
 
-    story.state = story.state.put(replace(story.state["ask-5"], misses=1))
     assert story("decide", "lane-a", doc=updated, replaces="dec-5") == [
         Effect("publish", {"post": "post-5"}),
         Effect("title", {"about": "dec-5", "text": "Updated?"}),
     ]
-    assert story.state["ask-5"].misses == 0
     assert story.state["dec-5"].doc["title"] == "Updated?" and story.state["dec-5"].ask == "ask-5"
     assert story("decide", "ask-5", doc=again, replaces="dec-5") == [
         Effect("publish", {"post": "post-5"}),
@@ -717,19 +728,6 @@ def test_lane_card_with_opened_ask_can_be_replaced_through_its_lane_or_ask() -> 
     ]
     assert story.state["dec-5"].doc["title"] == "Updated again?" and story.state["dec-5"].ask == "ask-5"
     assert story.state.defects == {}
-
-
-def test_settle_raises_stall_when_open_ask_has_no_waker() -> None:
-    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
-    ask = Ask(id="ask-1", wait=OWNER, words="hi", source="C1/1.0", lane="lane-a")
-    state = State().put(lane, ask)
-    event = Event(1, 0.0, "say", "ask-1", {})
-    try:
-        settle(state, "lane-a", event)
-    except Stall as err:
-        assert err.args == ("ask-1",)
-    else:
-        raise AssertionError("expected Stall")
 
 
 def test_quiet_option_tap_redraws_without_waking_and_normal_tap_still_wakes() -> None:
@@ -1002,36 +1000,6 @@ def said(text: str) -> dict[str, Any]:
     return {"blocks": [{"kind": "text", "text": text}]}
 
 
-def test_a_builders_returned_post_does_not_stall_an_ask_he_saw_answered_while_its_task_runs() -> None:
-    story = Story()
-    story("budget.configured", BUDGET, **DEFAULT)
-    story("owner.said", "C1/1.0", text="spike it", channel="C1")
-    story("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
-    story("task", "ask-2", brief="Spike the reads")
-    story("say", "ask-2", doc=said("The spike is running."))
-    story("judge.answered", "post-5", question="post")
-    story("post.published", "post-5", ref="https://acme.slack.com/archives/C1/p5")
-    story("run.ended", "run-3", outcome="ok")
-    story("say", "task-4", doc=said("Blocked on access."))
-    story("judge.answered", "post-9", question="post")
-    story("effect.failed", "9.0", kind="publish", error="SlackRefused('x')", refused={"post": "post-9"})
-    story("run.ended", story.state["lane-a"].run, outcome="ok")
-    assert story.state["ask-2"].misses == 0 and "ask.stalled" not in story.state.defects
-
-
-def test_a_stalled_ask_wakes_its_owner_marked_with_what_it_lacks_then_records_a_defect_and_posts_nothing() -> None:
-    story = Story()
-    story("budget.configured", BUDGET, **DEFAULT)
-    story("owner.said", "C1/1.0", text="ship it", channel="C1")
-    story("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
-    assert story.kinds(story("run.ended", "run-3", outcome="ok")) == ["run.start"]
-    [ask] = [a for a in projection(story.state, "lane-a")["open"] if a["id"] == "ask-2"]
-    assert ask["stalled"] == {"open_under_it": [], "returned": []}
-    effects = story("run.ended", "run-4", outcome="ok")
-    assert "publish" not in story.kinds(effects) and not any(d.ask == "ask-2" for d in story.state.live(Decision))
-    assert story.state.defects == {"ask.stalled": 1} and story.state["ask-2"].wait.owner
-
-
 def test_a_lost_builder_run_is_recorded_against_its_host_and_relaunched_once_knowing_it_then_wakes_the_lane() -> None:
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
@@ -1050,170 +1018,6 @@ def test_a_lost_builder_run_is_recorded_against_its_host_and_relaunched_once_kno
     woken = story("run.ended", again.id, outcome="lost")
     assert story.state["task-4"].outcome == "lost"
     assert [e.data["role"] for e in woken if e.kind == "run.start" and e.data["lane"] != META] == ["owner"]
-
-
-def test_a_check_back_or_card_does_not_clear_a_work_gap_stall() -> None:
-    story = Story()
-    story.at = 1_796_770_000.0
-    story("budget.configured", BUDGET, **DEFAULT)
-    story("owner.said", "C1/1.0", text="benchmark compaction", channel="C1")
-    story("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
-    story("task", "ask-2", brief="Run compaction spike", needs={"eta": story.at + 1800.0})
-    story("run.started", "run-4", host="m-1", stream="/s/4.jsonl", pid=1)
-    story("run.ended", "run-3", outcome="ok")
-    assert story.state["ask-2"].misses == 1 and story.state["ask-2"].stall is not None
-
-    story("task", "ask-2", brief="Check back later", at=story.at + 900.0)
-    story(
-        "decide",
-        "ask-2",
-        doc={
-            "title": "Keep going?",
-            "blocks": [
-                {"kind": "story", "happened": "x", "matters": "y"},
-                {"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]},
-            ],
-        },
-    )
-    again = story("run.ended", story.state["lane-a"].run, outcome="ok")
-    assert [e for e in again if e.kind == "run.start" and e.data["lane"] != META] == []
-    assert story.state["ask-2"].misses == 2 and story.state.defects == {"ask.stalled": 1}
-
-
-def test_long_work_without_update_stalls_once_then_eta_update_satisfies_and_new_eta_or_slippage_rearms() -> None:
-    story = Story()
-    story.at = 1_796_770_000.0
-    story("budget.configured", BUDGET, **DEFAULT)
-    story("owner.said", "C1/1.0", text="benchmark compaction", channel="C1")
-    story("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
-    eta1 = story.at + 1800.0
-    story("task", "ask-2", brief="Run compaction spike", needs={"eta": eta1})
-    story("run.started", "run-4", host="m-1", stream="/s/4.jsonl", pid=1)
-    story("task", "ask-2", brief="Quick rote task", role="rote")
-    story("task", "ask-2", brief="Check back later", at=story.at + 900.0)
-
-    woken = story("run.ended", "run-3", outcome="ok")
-    assert [e.data["role"] for e in woken if e.kind == "run.start"] == ["owner"]
-    assert story.state["ask-2"].misses == 1 and story.state["ask-2"].stall is not None
-    [ask_view] = [a for a in projection(story.state, "lane-a")["open"] if a["id"] == "ask-2"]
-    assert "task-4" in ask_view["stalled"]["open_under_it"]
-    assert "what is running and roughly when it lands" in ask_view["stalled"]["reason"]
-    assert ask_view["last_told"] is None
-    assert [row["task"] for row in ask_view["running"]] == ["task-4", "task-6"]
-    assert "lands" in ask_view["running"][0] and "lands" not in ask_view["running"][1]
-
-    stalled_run = story.state["lane-a"].run
-    story("say", "ask-2", doc=said("Working on it."))
-    vague_post = f"post-{story.state.seq}"
-    story("judge.answered", vague_post, question="post")
-    story("post.published", vague_post, ref="https://acme.slack.com/archives/C1/p1")
-    again = story("run.ended", stalled_run, outcome="ok")
-    assert [e for e in again if e.kind == "run.start" and e.data["lane"] != META] == []
-    assert story.state["ask-2"].misses == 2 and story.state.defects == {"ask.stalled": 1}
-    assert story.state["lane-a"].wait and not story.state["lane-a"].wait.owner
-
-    story.at += 60.0
-    story("cci.record", "cci:ccu", kind="note", lane="operator", text="status", seq=1, to=["lane-a"])
-    turn = story.state["lane-a"].run
-    story("say", "ask-2", doc=said("Compaction spike is running, landing around 4:00 PM."), eta=eta1)
-    good_post = f"post-{story.state.seq}"
-    story("judge.answered", good_post, question="post")
-    assert story.state[good_post].covers == frozenset({"task-4"}) and story.state[good_post].lands == eta1
-    story("post.published", good_post, ref="https://acme.slack.com/archives/C1/p2")
-    assert [e for e in story("run.ended", turn, outcome="ok") if e.kind == "run.start"] == []
-    assert story.state["ask-2"].misses == 0 and story.state["ask-2"].stall is None
-    assert story.state["lane-a"].wait and not story.state["lane-a"].wait.owner
-
-    story.at = eta1 - 60.0
-    story("cci.record", "cci:ccu", kind="note", lane="operator", text="fyi", seq=2, to=["lane-a"])
-    story("task", "ask-2", brief="Another unmarked helper", role="builder")
-    assert [e for e in story("run.ended", story.state["lane-a"].run, outcome="ok") if e.kind == "run.start"] == []
-    assert story.state["ask-2"].misses == 0
-
-    story.at = eta1 + 300.0
-    story("cci.record", "cci:ccu", kind="note", lane="operator", text="check", seq=3, to=["lane-a"])
-    slipped = story("run.ended", story.state["lane-a"].run, outcome="ok")
-    assert [e.data["role"] for e in slipped if e.kind == "run.start"] == ["owner"]
-    assert story.state["ask-2"].misses == 1
-    [slip_view] = [a for a in projection(story.state, "lane-a")["open"] if a["id"] == "ask-2"]
-    assert "slipped" in slip_view["stalled"]["reason"] and good_post in slip_view["stalled"]["reason"]
-
-    eta2 = story.at + 1800.0
-    turn = story.state["lane-a"].run
-    story("say", "ask-2", doc=said("Revised landing time for spike 1."), eta=eta2)
-    revised = f"post-{story.state.seq}"
-    story("judge.answered", revised, question="post")
-    assert story.state[revised].covers == frozenset({"task-4"})
-    story("post.published", revised, ref="https://acme.slack.com/archives/C1/p3")
-    story("task", "ask-2", brief="Second tracked spike", needs={"eta": eta2 + 600.0})
-    second_task = f"task-{story.state.seq}"
-    changed = story("run.ended", turn, outcome="ok")
-    assert [e.data["role"] for e in changed if e.kind == "run.start"] == ["owner"]
-    assert story.state[revised].covers == frozenset({"task-4"})
-    [chg_view] = [a for a in projection(story.state, "lane-a")["open"] if a["id"] == "ask-2"]
-    assert second_task in chg_view["stalled"]["reason"]
-
-    eta3 = story.at + 2400.0
-    turn = story.state["lane-a"].run
-    story("say", "ask-2", doc=said("Two spikes running; landing by 5:05 PM."), eta=eta3)
-    both_post = f"post-{story.state.seq}"
-    story("judge.answered", both_post, question="post")
-    story("post.published", both_post, ref="https://acme.slack.com/archives/C1/p4")
-    assert [e for e in story("run.ended", turn, outcome="ok") if e.kind == "run.start"] == []
-    assert story.state["ask-2"].misses == 0
-    assert story.state[both_post].covers == frozenset({"task-4", second_task})
-    story("run.ended", "run-4", outcome="ok")
-    assert [e for e in story("run.ended", story.state["lane-a"].run, outcome="ok") if e.kind == "run.start"] == []
-    assert story.state["ask-2"].misses == 0
-
-
-def test_unmarked_checkback_and_other_lane_tasks_do_not_stall_and_judged_task_draft_binds_covers() -> None:
-    story = Story()
-    story.at = 100.0
-    story("budget.configured", BUDGET, **DEFAULT)
-    story("lane.configured", "lane-a", channel="C1", context="o/docs:context/p")
-    story("owner.said", "C1/1.0", text="check compaction", channel="C1")
-    story("judge.answered", "ask-3", question="route", lane="lane-a", channel="C1")
-
-    story("task", "ask-3", brief="Check back soon", at=200.0)
-    story("lane.asked", "lane-child", text="sub-work", parent="ask-3")
-    child_ask = f"ask-{story.state.seq}"
-    story("task", child_ask, brief="Child long spike", needs={"eta": 500.0})
-    assert [e for e in story("run.ended", story.state["lane-a"].run, outcome="ok") if e.kind == "run.start"] == []
-    assert story.state["ask-3"].misses == 0
-    [view] = [a for a in projection(story.state, "lane-a")["open"] if a["id"] == "ask-3"]
-    assert view["running"] == []
-
-    story("deadline.fired", "task-4", deadline=200.0)
-    turn = story.state["lane-a"].run
-    started = story("task", "ask-3", brief="Compaction spike", role="builder", needs={"eta": 500.0})
-    task_id = f"task-{story.state.seq}"
-    assert [e.data["role"] for e in started if e.kind == "run.start"] == ["builder"]
-    story("say", "ask-3", doc=said("Starting compaction spike, landing at 500."), eta=500.0)
-    say_post = f"post-{story.state.seq}"
-    assert story.state[say_post].covers == frozenset({task_id})
-    assert [e for e in story("run.ended", turn, outcome="ok") if e.kind == "run.start"] == []
-    assert story.state["ask-3"].misses == 0
-
-
-def test_original_no_next_step_stall_still_fires_after_a_work_gap_stall() -> None:
-    story = Story()
-    story.at = 100.0
-    story("budget.configured", BUDGET, **DEFAULT)
-    story("owner.said", "C1/1.0", text="benchmark", channel="C1")
-    story("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
-    story("task", "ask-2", brief="Spike", needs={"eta": 500.0})
-    story("run.ended", "run-3", outcome="ok")
-    assert story.state["ask-2"].misses == 1
-    story("run.ended", story.state["lane-a"].run, outcome="ok")
-    assert story.state["ask-2"].misses == 2 and story.state["ask-2"].stall is not None
-    story("run.ended", "run-4", outcome="ok")
-    woke = story("run.ended", story.state["lane-a"].run, outcome="ok")
-    assert [e.data["role"] for e in woke if e.kind == "run.start"] == ["owner"]
-    assert story.state["ask-2"].misses == 1 and story.state["ask-2"].stall is None
-    quiet = story("run.ended", story.state["lane-a"].run, outcome="ok")
-    assert [e for e in quiet if e.kind == "run.start"] == []
-    assert story.state["ask-2"].misses == 2 and story.state.defects == {"ask.stalled": 2}
 
 
 def test_lane_wait_owner_only_on_open_decisions_and_deviations_never_become_owner_waits() -> None:
@@ -1268,32 +1072,6 @@ def test_lane_wait_owner_only_on_open_decisions_and_deviations_never_become_owne
     assert story.state["lane-a"].wait is None
     assert story.state["p/DV-lane-a-01"].wait is None
     assert pages.shown(story.state, "p/DV-lane-a-01", {})["status"] == "working"
-
-
-def test_lost_post_does_not_satisfy_and_child_asks_do_not_stall_for_slack_updates() -> None:
-    story = Story()
-    story.at = 100.0
-    story("budget.configured", BUDGET, **DEFAULT)
-    story("owner.said", "C1/1.0", text="root ask", channel="C1")
-    story("judge.answered", "ask-2", question="route", lane="lane-root", channel="C1")
-    story("task", "ask-2", brief="Spike A", needs={"eta": 500.0})
-    story("say", "ask-2", doc=said("Running Spike A, lands at 500."), eta=500.0)
-    lost_post = f"post-{story.state.seq}"
-    story("judge.answered", lost_post, question="post")
-    for _ in range(PUBLISH_TRIES):
-        story("deadline.fired", lost_post, deadline=story.state[lost_post].wait.deadline)
-    assert not story.state[lost_post].open and story.state[lost_post].ref is None
-    woken = story("run.ended", "run-3", outcome="ok")
-    assert [e.data["role"] for e in woken if e.kind == "run.start"] == ["owner"]
-    assert story.state["ask-2"].misses == 1
-
-    story("lane.asked", "lane-child", text="sub-work", parent="ask-2")
-    child_ask = f"ask-{story.state.seq}"
-    child_run = story.state["lane-child"].run
-    story("task", child_ask, brief="Child spike", needs={"eta": 500.0})
-    assert [e for e in story("run.ended", child_run, outcome="ok") if e.kind == "run.start"] == []
-    assert story.state[child_ask].misses == 0
-    assert story.state["lane-child"].wait and not story.state["lane-child"].wait.owner
 
 
 def test_posts_for_a_reply_ask_answer_in_his_thread_then_start_and_follow_their_own_thread() -> None:

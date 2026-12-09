@@ -4,7 +4,6 @@ import asyncio
 import json
 import shutil
 import subprocess
-from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -642,7 +641,6 @@ def test_a_lane_page_draws_no_hitch_sentences_and_its_coordinator_hears_which_ta
     dec = next(d.id for d in story.state.of(Decision))
     story("page", "lane-a", page=f"page-{dec}", title="Which day?", blocks=[{"kind": "text", "text": "Friday."}])
     assert [b["kind"] for b in pages.view(story.state, f"page-{dec}", 0.0)["blocks"]] == ["cards", "text"]
-    story.state = story.state.put(replace(story.state["ask-2"], misses=2))
     assert "Stuck" not in slack.canvas(story.state, "lane-a", 0.0)
     assert "machines are busy" not in slack.canvas(story.state, "lane-a", 0.0)
 

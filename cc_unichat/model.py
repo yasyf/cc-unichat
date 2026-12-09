@@ -78,8 +78,6 @@ class Ask(Subject):
     project: str | None = None
     priorities: tuple[str, ...] = ()
     front: str | None = None
-    misses: int = 0
-    stall: str | None = None
     about: str | None = None
     deleted: bool = False
     parent: str | None = None
@@ -132,7 +130,6 @@ class Post(Subject):
     needs: bool = False
     folded: bool = False
     supersedes: str | None = None
-    covers: frozenset[str] | None = None
     lands: float | None = None
 
     @property

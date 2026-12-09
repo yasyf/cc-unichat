@@ -18,24 +18,10 @@ async def test_a_scenario_meets_what_it_expects(path: Path, tmp_path: Path) -> N
     assert grade(scenario, await play(scenario, tmp_path)) == []
 
 
-async def test_a_twice_silent_owner_tallies_a_stall_that_earns_meta_work(tmp_path: Path) -> None:
+async def test_a_twice_silent_turn_tallies_owner_unanswered_and_waits_on_the_owner(tmp_path: Path) -> None:
     trace = await play(Scenario.load(Path(__file__).parent.parent / "scenarios/silent-owner.toml"), tmp_path)
-    assert trace.state["ask-1"].wait == OWNER
-    assert [event.kind for event in trace.events] == [
-        "owner.said",
-        "reacted",
-        "judge.answered",
-        "titled",
-        "run.ended",
-        "run.ended",
-        "titled",
-        "titled",
-        "run.ended",
-        "say",
-        "run.ended",
-        "post.published",
-        "judge.answered",
-    ]
+    assert trace.state["ask-1"].wait == OWNER and trace.state.defects == {"owner.unanswered": 1}
+    assert [event.kind for event in trace.events].count("run.ended") == 2
 
 
 async def test_a_missed_expectation_is_named(tmp_path: Path) -> None:

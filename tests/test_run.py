@@ -2025,8 +2025,8 @@ def test_a_warm_wake_gets_one_short_line_per_changed_subject_and_reads_the_rest_
         indexed="c1",
         brief="Phase one",
     )
-    ask_keep = Ask(id="ask-1", wait=until("run-1"), words="keep me", source="C1/1", lane="lane-a", misses=0)
-    ask_edit = Ask(id="ask-2", wait=until("run-1"), words="edit me", source="C1/2", lane="lane-a", misses=0)
+    ask_keep = Ask(id="ask-1", wait=until("run-1"), words="keep me", source="C1/1", lane="lane-a")
+    ask_edit = Ask(id="ask-2", wait=until("run-1"), words="edit me", source="C1/2", lane="lane-a")
     dec_drop = Decision(id="dec-1", wait=Wait(deadline=10.0), ask="ask-1", lane="lane-a", doc=ASKED)
     task_done = Task(id="task-1", wait=until("run-10"), ask="ask-1", lane="lane-a", brief="finish it")
     task_live = Task(id="task-2", wait=until("run-11"), ask="ask-1", lane="lane-a", brief="still going")
@@ -2060,7 +2060,7 @@ def test_a_warm_wake_gets_one_short_line_per_changed_subject_and_reads_the_rest_
         indexed="c2",
         brief="Phase two",
     )
-    ask_keep_new = replace(ask_keep, wait=until("run-9"), misses=1)
+    ask_keep_new = replace(ask_keep, wait=until("run-9"))
     ask_edit_new = replace(ask_edit, wait=until("run-9"), title="Edited title")
     dec_drop_closed = replace(dec_drop, wait=None, answer="a")
     dec_added = Decision(id="dec-2", wait=Wait(deadline=30.0), ask="ask-1", lane="lane-a", doc=ASKED)
@@ -2250,8 +2250,6 @@ def test_cold_projection_keeps_everything_coordinator_needs_for_next_step() -> N
         words="auth is broken",
         source="C1/1",
         lane="lane-a",
-        misses=1,
-        stall="waiting on builder",
     )
     post_sent = Post(
         id="post-1",
@@ -2369,9 +2367,7 @@ def test_cold_projection_keeps_everything_coordinator_needs_for_next_step() -> N
     by_id = {row["id"]: row for row in proj["open"]}
     assert by_id["ask-1"]["kind"] == "ask"
     assert by_id["ask-1"]["title"] == "Fix auth" and by_id["ask-1"]["words"] == "auth is broken"
-    assert by_id["ask-1"]["stalled"]["reason"] == "waiting on builder"
-    assert by_id["ask-1"]["stalled"]["open_under_it"] == ["dec-1", "task-1"]
-    assert by_id["ask-1"]["stalled"]["returned"] == [{"post": "post-2", "why": ("say what changed",)}]
+    assert "stalled" not in by_id["ask-1"]
     assert [row["task"] for row in by_id["ask-1"]["running"]] == ["task-1"]
     assert by_id["ask-1"]["last_told"]["post"] == "post-1"
     assert by_id["ask-1"]["last_told"]["summary"] == "patching token now"
@@ -2809,7 +2805,7 @@ def test_a_daemon_restart_remembers_each_lanes_last_sent_projection_from_the_log
     state, _ = log.append(state, 0.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
     state, outbox = log.append(state, 0.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"})
     [first] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
-    started, outbox = log.append(state, 0.0, "run.ended", first["run"], {"outcome": "ok"})
+    started, outbox = log.append(state, 0.0, "run.ended", first["run"], {"outcome": "unstarted"})
     [again] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
     assert run.replay_remembering_sent(log) == log.replay()
     assert run.SENT == {"lane-a": (again["run"], run.projection(started, "lane-a"))} and again["run"] != first["run"]
@@ -2824,8 +2820,6 @@ def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_tol
         words="run spikes",
         source="C1/1.0",
         lane="lane-a",
-        misses=1,
-        stall="running work changed or slipped since post-5",
     )
     ask_child = Ask(
         id="ask-child", wait=until("task-2"), words="sub", source="ask-child", lane="lane-child", parent="ask-1"
@@ -2876,7 +2870,6 @@ def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_tol
         doc={"blocks": [{"kind": "text", "text": "Spike A is running, landing around 5 PM."}]},
         at=1_796_774_700.0,
         ref="https://acme.slack.com/archives/C1/p5",
-        covers=frozenset({"task-1"}),
         lands=1_796_778_000.0,
     )
     base = Budget(
@@ -2901,9 +2894,8 @@ def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_tol
     assert [row["task"] for row in shown["running"]] == ["task-1"]
     assert shown["running"][0]["host"] == "m-4" and shown["running"][0]["progress"] == "Bash: ccu box --ref spike/a"
     assert shown["running"][0]["started"].endswith("PST") and shown["running"][0]["lands"].endswith("PST")
-    assert shown["last_told"]["post"] == "post-5" and shown["last_told"]["covers"] == ["task-1"]
+    assert shown["last_told"]["post"] == "post-5"
     assert shown["last_told"]["lands"].endswith("PST")
-    assert shown["stalled"]["reason"] == "running work changed or slipped since post-5"
 
 
 async def test_a_remote_host_gets_its_keys_again_before_its_github_app_token_expires(
