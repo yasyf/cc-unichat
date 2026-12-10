@@ -316,6 +316,18 @@ function optionReason(el, card) {
   return block?.reason ? { ...card, reason: block.reason } : card;
 }
 
+function isPrimaryDecision(id) {
+  return (route.page === 'page' && route.id === `page-${id}`) || (route.page === 'item' && route.id === id);
+}
+
+function pageCardTitle(page) {
+  const decId = pageDecisionId(page);
+  if (!decId) return null;
+  return view.decisions?.[decId]?.title
+    || Object.values(page.rows ?? {}).flatMap((r) => r.decisions ?? []).find((d) => d.id === decId)?.title
+    || null;
+}
+
 function renderHostedCard(card) {
   const id = card.card ?? card.id;
   const queued = view.queue.find((q) => q.id === id || q.change === id);
@@ -328,6 +340,7 @@ function renderHostedCard(card) {
   }
   if (card.blockKind === 'options' && card.options?.length) return optionComparison(card);
   if (card.kind === 'decision' && card.options?.length) {
+    const primary = isPrimaryDecision(id);
     const picks = card.picked?.length ? card.picked : card.answered ? [card.answered.label] : [];
     const story = `${card.happened ? `<section class="story-beat"><span class="eyebrow">What happened</span><p>${inline(card.happened)}</p></section>` : ''}${card.matters ? `<section class="story-beat matters"><span class="eyebrow">Why it matters</span><p>${inline(card.matters)}</p></section>` : ''}`;
     const buttons = card.options.map((o, i) => {
@@ -336,7 +349,7 @@ function renderHostedCard(card) {
       const chosen = picks.includes(label);
       return `<button class="choice ${rec ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" disabled><span class="choice-top"><span class="choice-label">${esc(label)}</span><kbd>${i + 1}</kbd></span>${rec ? `<span class="recommendation">Recommended${card.reason ? ` — ${inline(card.reason)}` : ''}</span>` : ''}${o.detail ? `<span class="choice-detail">${inline(o.detail)}</span>` : ''}${o.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(o.cost)}</span>` : ''}</button>`;
     }).join('');
-    return `<article class="focus-card embedded-card" data-key="card-${esc(id)}"><div class="card-body"><div class="card-top"><span class="type-label">Decision</span></div><h3 class="card-title">${esc(card.title)}</h3>${story ? `<div class="card-story">${story}</div>` : ''}<section class="decision-actions"><div class="choices">${buttons}</div>${card.answered ? `<p class="answered">Answered: ${esc(card.answered.label)}</p>` : ''}</section></div></article>`;
+    return `<article class="focus-card embedded-card" data-key="card-${esc(id)}"><div class="card-body">${primary ? '' : `<div class="card-top"><span class="type-label">Decision</span></div><h3 class="card-title">${esc(card.title)}</h3>`}${story ? `<div class="card-story">${story}</div>` : ''}<section class="decision-actions"><div class="choices">${buttons}</div>${card.answered ? `<p class="answered">Answered: ${esc(card.answered.label)}</p>` : ''}</section></div></article>`;
   }
   return `<article class="embedded-change">${subjectRow({ id: card.id, title: card.title, status: card.status ?? (card.answered ? 'done' : 'waiting on you'), answer: card.answered?.label })}</article>`;
 }
@@ -719,7 +732,7 @@ function focusCard(item, embedded = false) {
   const change = item.change ? view.changes[item.change] : null;
   const runs = item.runs.map((id) => view.runs.find((r) => r.id === id)).filter(Boolean);
   const heading = embedded ? 'h3' : 'h2';
-  const full = !embedded && route.page === 'item';
+  const full = (!embedded && route.page === 'item') || isPrimaryDecision(item.id);
   const dropSelfLink = full || (route.page === 'page' && route.id === `page-${item.id}`);
   const doc = decision?.doc && dropSelfLink ? { ...decision.doc, blocks: decision.doc.blocks.filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${item.id}|`))) } : decision?.doc;
   return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}${item.kind === 'change' ? 'Pull request' : 'Decision'}</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${filteredQueue().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.change || item.id), esc(item.title))}</${heading}><div class="card-reason"${full && decision && !decision.open ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div><div class="card-story" data-key="story-${esc(item.id)}">${change ? `${change.lead?.why ? `<section class="story-beat"><span class="eyebrow">Why this exists</span><p>${inline(change.lead.why)}</p></section>` : ''}${change.lead?.what ? `<section class="story-beat"><span class="eyebrow">What changes</span><p>${inline(change.lead.what)}</p></section>` : ''}${change.lead?.downstream ? `<section class="story-beat matters"><span class="eyebrow">What happens next</span><p>${inline(change.lead.downstream)}</p></section>` : ''}${riskPreview(change.body) ? `<section class="risk-preview"><span class="eyebrow">The tradeoff</span><div class="clamp-two">${markdown(riskPreview(change.body), `risk-${item.id}`)}</div></section>` : ''}${checks(change, item.change)}${change.refused ? `<p class="action-error">${esc(change.refused)}</p>` : ''}` : docPage(doc, `story-${item.id}`, { choices: false })}</div>${choices(item)}<div class="card-bottom">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id) : ''}</article>`;
@@ -1221,7 +1234,7 @@ function subject(id) {
   if (view.decisions[id]) return { kind: 'Decision', title: view.decisions[id].title, data: view.decisions[id] };
   if (id.startsWith('dec-') && view.pages?.[`page-${id}`]) {
     const page = view.pages[`page-${id}`];
-    return { kind: 'Decision', title: page.title, data: { page, ask: page.ask?.id } };
+    return { kind: 'Decision', title: pageCardTitle(page) || page.title, data: { page, ask: page.ask?.id } };
   }
   const run = view.runs.find((run) => run.id === id) || fetchedRuns.get(id) || null;
   if (run) return { kind: 'Run', title: runHeading(run), data: run };
@@ -1348,8 +1361,8 @@ function renderPage() {
   } else if (route.page === 'page' && view.pages?.[route.id]) {
     const page = view.pages[route.id];
     const decId = pageDecisionId(page);
-    title = page.title; eyebrow = 'Page'; subtitle = '';
-    const askLine = page.ask ? `<p class="page-ask">${page.ask.title === page.title ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(page.ask.title))}`}</p>` : '';
+    title = pageCardTitle(page) || page.title; eyebrow = decId ? 'Decision' : 'Page'; subtitle = '';
+    const askLine = page.ask ? `<p class="page-ask">${page.ask.title === title ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(page.ask.title))}`}</p>` : '';
     html = `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${decId ? thread(decId) : ''}</div>`;
   } else if (route.page === 'item') {
     const item = subject(route.id);
