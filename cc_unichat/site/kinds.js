@@ -5,14 +5,33 @@
 // kinds.schema.json is their schema, beside cc-ui's. `diagram` is the one place a diagram turns into
 // a cc-ui block.
 
-const helpers = (kit) => ({
-  open: (id, words) => `<a href="#" data-kit-open="#/item/${encodeURIComponent(id)}">${kit.esc(words)}</a>`,
-  dot: (status) => `<span class="dot ${/fail|red|refused/i.test(status) ? 'bad' : /done|merged|green|pass|ready/i.test(status) ? 'good' : /wait|held|block/i.test(status) ? 'warn' : ''}"></span>`,
-  money: (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n ?? 0),
-  empty: (words) => `<p class="empty">${kit.esc(words)}</p>`,
-  approve: (pr) => `<button class="kit-btn primary" data-kit-answer="${kit.esc(pr.card)}" data-label="Approve">Approve</button>`,
-  draw: (render) => kit.live((rows) => kit.patch(document.getElementById('app'), render(rows ?? {}))),
-});
+const helpers = (kit) => {
+  const plain = (text) => (String(text ?? '').split(/\r?\n/).find((line) => line.trim()) ?? '')
+    .replace(/\{[^|{}]+\|([^{}]+)\}/g, '$1')
+    .replace(/!?\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s*#+\s*/, '')
+    .replace(/(^|\s)#+\s+/g, '$1')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/`/g, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/(^|[^\w])\*([^*\n]+)\*(?!\w)/g, '$1$2')
+    .replace(/\*\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return {
+    plain,
+    open: (id, words) => {
+      const text = plain(words);
+      return `<a class="clamp-label" href="#" data-kit-open="#/item/${encodeURIComponent(id)}" title="${kit.esc(text)}">${kit.esc(text)}</a>`;
+    },
+    dot: (status) => `<span class="dot ${/fail|red|refused/i.test(status) ? 'bad' : /done|merged|green|pass|ready/i.test(status) ? 'good' : /wait|held|block/i.test(status) ? 'warn' : ''}"></span>`,
+    money: (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n ?? 0),
+    empty: (words) => `<p class="empty">${kit.esc(words)}</p>`,
+    approve: (pr) => `<button class="kit-btn primary" data-kit-answer="${kit.esc(pr.card)}" data-label="Approve">Approve</button>`,
+    draw: (render) => kit.live((rows) => kit.patch(document.getElementById('app'), render(rows ?? {}))),
+  };
+};
 
 const RENDERERS = {
   staging: (kit, h) => h.draw(({ prs = [] }) => prs.length
@@ -57,10 +76,10 @@ const RENDERERS = {
     const maxLane = laneRows[0]?.[1] || 0;
     const laneChart = laneRows.length
       ? `<section class="cost-section"><b>Spend by lane${cost.day ? ` · ${kit.esc(cost.day)}` : ' today'}</b><div class="bar-chart">${laneRows.map(([id, v]) => {
-        const label = lanes[id] || (id === 'unknown' ? 'Unassigned' : id);
-        const name = lanes[id] ? `<a href="#" data-kit-open="#/lane/${encodeURIComponent(id)}">${kit.esc(label)}</a>` : kit.esc(label);
+        const label = h.plain(lanes[id] || (id === 'unknown' ? 'Unassigned' : id));
+        const name = lanes[id] ? `<a href="#" data-kit-open="#/lane/${encodeURIComponent(id)}" title="${kit.esc(label)}">${kit.esc(label)}</a>` : kit.esc(label);
         const width = Math.max(2, Math.round((v / maxLane) * 100));
-        return `<div class="bar-row"><span class="bar-label">${name}</span><span class="bar-track"><span class="bar-fill" style="width:${width}%"></span></span><strong class="bar-val">${h.money(v)}</strong></div>`;
+        return `<div class="bar-row"><span class="bar-label" title="${kit.esc(label)}">${name}</span><span class="bar-track"><span class="bar-fill" style="width:${width}%"></span></span><strong class="bar-val">${h.money(v)}</strong></div>`;
       }).join('')}</div></section>`
       : '';
     const askRows = Object.entries(cost.by?.ask ?? {}).filter(([, v]) => v > 0).sort(([, a], [, b]) => b - a);
@@ -73,7 +92,10 @@ const RENDERERS = {
       : '';
     const group = (title, map, names, fallback) => {
       const entries = Object.entries(map ?? {}).filter(([, v]) => v > 0).sort(([, a], [, b]) => b - a);
-      const body = entries.map(([k, v]) => `<div class="pair"><span>${kit.esc(names[k] || (k === 'unknown' ? fallback : k))}</span><strong>${h.money(v)}</strong></div>`).join('');
+      const body = entries.map(([k, v]) => {
+        const text = h.plain(names[k] || (k === 'unknown' ? fallback : k));
+        return `<div class="pair"><span title="${kit.esc(text)}">${kit.esc(text)}</span><strong>${h.money(v)}</strong></div>`;
+      }).join('');
       return `<section><b>${title}</b>${body || '<p class="empty">None yet.</p>'}</section>`;
     };
     const breakdown = total > 0
@@ -110,7 +132,8 @@ const CSS = `#app{display:grid;gap:8px}
 .cost-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
 .fold{padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}.fold summary{cursor:pointer;color:var(--muted);font-size:13px}.fold[open] summary{margin-bottom:8px}
 .groups{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}
-.pair{display:flex;justify-content:space-between;gap:8px}
+.pair{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}.pair>strong{flex-shrink:0}
+.clamp-label,.cost-list .pair>span,.groups .pair>span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;min-width:0}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--accent)}.dot.bad{background:var(--bad)}.dot.good{background:var(--good)}.dot.warn{background:var(--warn)}
 .empty,.note{color:var(--muted);margin:0}a{color:var(--accent)}`;
 

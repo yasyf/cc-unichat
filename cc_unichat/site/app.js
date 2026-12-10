@@ -5,6 +5,22 @@ import { diagram, hosted, isDrive } from './kinds.js';
 
 const $ = (selector, host = document) => host.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function plainLabel(text) {
+  const first = String(text ?? '').split(/\r?\n/).find((line) => line.trim()) ?? '';
+  return first
+    .replace(/\{[^|{}]+\|([^{}]+)\}/g, '$1')
+    .replace(/!?\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s*#+\s*/, '')
+    .replace(/(^|\s)#+\s+/g, '$1')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/`/g, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/(^|[^\w])\*([^*\n]+)\*(?!\w)/g, '$1$2')
+    .replace(/\*\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 const money = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n ?? 0);
 const itemHref = (id) => `#/item/${encodeURIComponent(id)}`;
 const laneHref = (id) => `#/lane/${encodeURIComponent(id)}`;
@@ -151,6 +167,12 @@ const errorFold = (key, raw) => raw ? `<details class="error-fold" data-key="err
 
 function humanizeRow(row) {
   if (!row || typeof row !== 'object') return;
+  if (row.title) row.title = plainLabel(row.title);
+  if (row.summary) row.summary = plainLabel(row.summary);
+  if (row.for_title) row.for_title = plainLabel(row.for_title);
+  if (row.task_title) row.task_title = plainLabel(row.task_title);
+  if (row.record?.title) row.record.title = plainLabel(row.record.title);
+  for (const p of row.produced ?? []) if (p?.title) p.title = plainLabel(p.title);
   if ('progress' in row) row.progress = humanizeProgress(row.progress);
   if ('reason' in row) {
     const d = describeFailure(row.reason);
@@ -170,6 +192,11 @@ function humanizePageRows(page) {
       for (const item of list ?? []) {
         humanizeRow(item);
         if (item?.live && !item.progress && lastRunProgress.has(item.id)) item.progress = lastRunProgress.get(item.id);
+      }
+    }
+    for (const dict of [slice.asks, slice.lanes]) {
+      if (dict && typeof dict === 'object' && !Array.isArray(dict)) {
+        for (const [k, v] of Object.entries(dict)) if (typeof v === 'string') dict[k] = plainLabel(v);
       }
     }
   }
@@ -202,15 +229,22 @@ function humanizeView(next) {
   }
   for (const id of [...lastTaskProgress.keys()]) if (!openTasks.has(id)) lastTaskProgress.delete(id);
   for (const a of Object.values(next.asks ?? {})) humanizeRow(a);
+  for (const l of next.lanes ?? []) {
+    if (l.name) l.name = plainLabel(l.name);
+    if (l.title) l.title = plainLabel(l.title);
+  }
+  for (const p of next.priorities ?? []) if (p.name) p.name = plainLabel(p.name);
+  for (const p of next.listed ?? []) if (p.title) p.title = plainLabel(p.title);
   for (const p of Object.values(next.pages ?? {})) humanizePageRows(p);
   return next;
 }
 
 function humanizeMoments(list) {
   return (list ?? []).map((m) => {
-    if (m.status !== 'failed' && m.status !== 'stopped') return m;
-    const d = describeFailure(m.text);
-    return { ...m, text: d.text, ...(d.raw ? { raw_error: d.raw } : {}) };
+    const clean = m.for_title ? { ...m, for_title: plainLabel(m.for_title) } : m;
+    if (clean.status !== 'failed' && clean.status !== 'stopped') return clean;
+    const d = describeFailure(clean.text);
+    return { ...clean, text: d.text, ...(d.raw ? { raw_error: d.raw } : {}) };
   });
 }
 
@@ -362,7 +396,7 @@ function subjectRow(item) {
         : closedSummary(item.closed, item.closed_at);
   const attempts = (item.attempts ?? []).map((a, i) => `<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · ${esc(a.role)}: ${esc(a.reason)}</p>${errorFold(`${item.id}-att-${i}`, a.raw_reason)}`).join('');
   const brief = item.brief && item.brief !== item.title ? `<details class="brief-disclosure" data-key="brief-${esc(item.id)}"><summary>Full brief</summary>${markdown(item.brief, `brief-${item.id}`)}</details>` : '';
-  return `<div class="work-row" data-key="row-${esc(item.id)}"><a class="work-row-head" href="${esc(itemHref(item.id))}"><span class="work-row-title"><span class="status-dot ${dot}"></span><span>${inline(item.title)}</span></span><span class="work-status ${dot}">${esc(status)}</span></a>${note ? `<p class="work-note ${dot}">${esc(note)}</p>` : ''}${errorFold(item.id, item.raw_reason)}${attempts}${brief}</div>`;
+  return `<div class="work-row" data-key="row-${esc(item.id)}"><a class="work-row-head" href="${esc(itemHref(item.id))}"><span class="work-row-title"><span class="status-dot ${dot}"></span><span title="${esc(plainLabel(item.title))}">${esc(plainLabel(item.title))}</span></span><span class="work-status ${dot}">${esc(status)}</span></a>${note ? `<p class="work-note ${dot}">${esc(note)}</p>` : ''}${errorFold(item.id, item.raw_reason)}${attempts}${brief}</div>`;
 }
 
 function toCcRunRow(r) {
@@ -450,6 +484,8 @@ const CC_PAGE_STYLE = `
 .cc-hosted-visual .visual-code{max-width:100%}
 .cc-visual-bar{display:flex;justify-content:flex-end}
 .cc-visual-open{font-size:12px;color:var(--cc-accent,#266b5c);text-decoration:underline;text-decoration-color:#c3d9ca;text-underline-offset:3px}
+.cc-task-rec{align-items:flex-start}
+.cc-task-rec>span,.cc-task-title,.cc-produced-head .cc-link,.cc-produced-head>span:not(.cc-rec-kind){display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;text-align:left}
 @media (max-width:720px){
   .cc-visual-frame svg.cc-diagram-svg{width:100%;min-width:var(--cc-diagram-min,0px);max-width:var(--cc-diagram-max,none)}
   .cc-table-scroll{overflow-x:visible;border:0;border-radius:0}
@@ -1209,7 +1245,7 @@ function askSummaryHTML(id, ask, { showProject = false } = {}) {
     ...decisions.map((d) => subjectRow({ id: d.id, title: d.title, status: 'waiting on you' })),
     ...made.map((p) => `<div class="work-row" data-key="page-row-${esc(p.id)}"><a class="work-row-head" href="#/page/${encodeURIComponent(p.id)}"><span class="work-row-title"><span class="status-dot done"></span><span>${esc(p.title)}</span></span><span class="work-status done">Page ↗</span></a></div>`),
   ];
-  return `<article class="ask-card" data-key="ask-card-${esc(id)}"><a class="ask-card-head" href="${esc(itemHref(id))}"><span class="work-row-title"><span class="status-dot ${liveStep ? 'live' : dot}"></span><strong${expandedHeadings.has(id) ? ' class="expanded"' : ''} data-clamp-head="${esc(id)}" title="${esc(ask.title)}">${inline(ask.title)}</strong></span><span class="ask-card-meta">${progressRing(counts.done, counts.total, countScopeText('this ask', counts))}<span class="work-status ${dot}">${esc(meta)}</span></span></a>${liveStep ? `<p class="ask-live"><span class="status-dot live"></span><span>${esc(liveStep)}</span></p>` : ''}${wordsDisclosure(`card-${id}`, ask)}${parts.length ? `<div class="ask-units">${parts.join('')}</div>` : ''}</article>`;
+  return `<article class="ask-card" data-key="ask-card-${esc(id)}"><a class="ask-card-head" href="${esc(itemHref(id))}"><span class="work-row-title"><span class="status-dot ${liveStep ? 'live' : dot}"></span><strong${expandedHeadings.has(id) ? ' class="expanded"' : ''} data-clamp-head="${esc(id)}" title="${esc(plainLabel(ask.title))}">${esc(plainLabel(ask.title))}</strong></span><span class="ask-card-meta">${progressRing(counts.done, counts.total, countScopeText('this ask', counts))}<span class="work-status ${dot}">${esc(meta)}</span></span></a>${liveStep ? `<p class="ask-live"><span class="status-dot live"></span><span>${esc(liveStep)}</span></p>` : ''}${wordsDisclosure(`card-${id}`, ask)}${parts.length ? `<div class="ask-units">${parts.join('')}</div>` : ''}</article>`;
 }
 
 function laneCardHTML(entry, projectName) {
@@ -1725,16 +1761,16 @@ function guessKind(id) {
 
 function relatedItems(ids, label, allowMissing = false) {
   const items = (ids ?? []).map((id) => [id, subject(id) ?? (allowMissing ? { title: id, kind: guessKind(id) } : null)]).filter(([, s]) => s);
-  return items.length ? `<section class="related-items"><h3 class="eyebrow">${label}</h3>${items.map(([id, s]) => link(itemHref(id), `<span>${inline(s.title)}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row')).join('')}</section>` : '';
+  return items.length ? `<section class="related-items"><h3 class="eyebrow">${label}</h3>${items.map(([id, s]) => link(itemHref(id), `<span>${esc(plainLabel(s.title))}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row')).join('')}</section>` : '';
 }
 
 function runBelongsHTML(run) {
   const rows = [];
   const task = run.about && taskOf(run.about);
-  if (task) rows.push(link(itemHref(task.id), `<span>${inline(task.title)}</span><span class="muted">Task ↗</span>`, 'related-row'));
+  if (task) rows.push(link(itemHref(task.id), `<span>${esc(plainLabel(task.title))}</span><span class="muted">Task ↗</span>`, 'related-row'));
   if (run.ask) {
     const askTitle = askOf(run.ask)?.title || run.for_title || run.ask;
-    rows.push(link(itemHref(run.ask), `<span>${inline(askTitle)}</span><span class="muted">Ask ↗</span>`, 'related-row'));
+    rows.push(link(itemHref(run.ask), `<span>${esc(plainLabel(askTitle))}</span><span class="muted">Ask ↗</span>`, 'related-row'));
   }
   if (run.lane) {
     const href = view.priorities.some((p) => p.id === run.lane) ? priorityHref(run.lane) : lanePageHref(run.lane);
@@ -1798,7 +1834,7 @@ function itemHTML() {
     const isOpenRelated = (id) => Boolean(decisionOf(id)?.open || (changeOf(id) && !['merged', 'closed'].includes(changeOf(id).status)));
     const openRelated = allRelated.filter(isOpenRelated);
     const closedRelated = allRelated.filter((id) => !isOpenRelated(id));
-    const closedSection = closedRelated.length ? `<details class="ask-fold" data-key="past-related-${esc(route.id)}"><summary>Past decisions &amp; changes (${closedRelated.length})</summary><div class="ask-fold-body">${closedRelated.map((id) => { const s = subject(id) ?? { title: id, kind: guessKind(id) }; return link(itemHref(id), `<span>${inline(s.title)}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row'); }).join('')}</div></details>` : '';
+    const closedSection = closedRelated.length ? `<details class="ask-fold" data-key="past-related-${esc(route.id)}"><summary>Past decisions &amp; changes (${closedRelated.length})</summary><div class="ask-fold-body">${closedRelated.map((id) => { const s = subject(id) ?? { title: id, kind: guessKind(id) }; return link(itemHref(id), `<span>${esc(plainLabel(s.title))}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row'); }).join('')}</div></details>` : '';
     const pagesSection = made.length ? `<section class="related-items"><h3 class="eyebrow">Pages</h3>${made.map((p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(p.title)}</span><span class="muted">Page ↗</span>`, 'related-row')).join('')}</section>` : '';
     const newestPosts = data.posts.slice().reverse();
     const leadPage = askLeadPage(route.id, data);
