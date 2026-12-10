@@ -285,8 +285,7 @@ def port(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questio
 @question("compatible", carried)
 def compatible(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
     change = state[data["about"]]
-    context = {"change": {"title": change.title, "body": change.body}}
-    context |= named(data, ("scope", "same_patch", "commits", "files"))
+    context = {"change": change.title} | named(data, ("scope", "same_patch", "commits", "files"))
     return context, {"compatible": CARRIES if data.get("approved") else APPROVES}
 
 

@@ -278,7 +278,7 @@ def test_the_compatible_context_sends_only_what_changed_and_his_words() -> None:
     build, read = QUESTIONS["compatible"]
     facts = {"same_patch": False, "commits": ["fix typo"], "files": [{"file": "a.py", "status": "modified"}]}
     context, questions = build(lanes(), CALLS["compatible"] | facts | {"scope": "only the new tree"})
-    assert context == {"change": {"title": "", "body": ""}, "scope": "only the new tree", **facts}
+    assert context == {"change": "", "scope": "only the new tree", **facts}
     assert questions == {"compatible": judge.CARRIES}
     _, worded = build(lanes(), {"about": "o/r#7", "approved": None, "head": "h2", "scope": "only the new tree"})
     assert worded == {"compatible": judge.APPROVES}
