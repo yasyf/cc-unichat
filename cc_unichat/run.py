@@ -284,13 +284,18 @@ def command(
     return [*argv, "--resume", resume] if resume else argv
 
 
-def remember_secrets() -> None:
-    for name in PROFILES["secrets"].keys() - config.kept():
-        if value := config.secret(name):
+async def remember_secrets(*, fresh: bool = False) -> list[str]:
+    missing: list[str] = []
+    for name in sorted(config.settings()["secrets"].keys() - config.kept()):
+        if value := await config.secret(name, fresh=fresh):
             os.environ[name] = value
+        else:
+            missing.append(name)
+    return missing
 
 
-def environment(run: str, role: str) -> dict[str, str]:
+async def environment(run: str, role: str) -> dict[str, str]:
+    await remember_secrets()
     kept, prefixes = config.kept(), ("CLAUDE_CODE_SESSION", "CLAUDECODE")
     inherited = {k: v for k, v in os.environ.items() if k not in kept and not k.startswith(prefixes)}
     session, profile = PROFILES["session"], PROFILES["role"][role]
@@ -588,6 +593,7 @@ async def start_job(
             head = {"type": "ccu.start", "host": "local"}
             if not gate.exists():
                 stream.write_text(json.dumps(head) + "\n")
+            await remember_secrets()
             env = os.environ | {"CCU_RUN": data["run"]}
             pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
@@ -625,6 +631,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         project_rules = await context.rules_for(bound.context) if bound and bound.context else ""
         if profile["host"] == CURSOR:
             if not head.get("agent_id"):
+                await remember_secrets()
                 task, client = state[data["about"]], cursor_client()
                 aid = data.get("agent_id") or task.needs.get("agent_id")
                 aid = aid or (warm(state, task.id, time.time(), cursor=True) if profile.get("resume", True) else None)
@@ -728,7 +735,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
             argv = [*remote("step", "--id", step, "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
-        local = environment(data["run"], data["role"])
+        local = {} if sprite else await environment(data["run"], data["role"])
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
         pid = detach(argv, stream, body, gate, None if sprite else local, trees)
     except Exception as error:

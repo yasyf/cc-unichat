@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import cli, codex, config, context, effects, intake, reduce, run, spend
+from cc_unichat import changes, cli, codex, config, context, effects, intake, reduce, run, spend
 from cc_unichat.changes import REPOS, Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -1276,7 +1276,7 @@ COMMAND_ROLES = sorted(role for role, p in PROFILES["role"].items() if p["host"]
 
 
 @pytest.mark.parametrize("role", COMMAND_ROLES)
-def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
+async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
     role: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path / "home")
@@ -1330,7 +1330,7 @@ def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
         assert settings["enabledPlugins"] == {"captain-hook@captain-hook": True}
         plugin = [argv[argv.index("--plugin-dir") + 1]] if "--plugin-dir" in argv else []
     monkeypatch.setattr(run, "REPOS", {})
-    env = environment("run-1", role)
+    env = await environment("run-1", role)
     assert env["CCU_RUN"] == env["HOOKS_CCU_RUN"] == "run-1"
     assert Path(env["HOOKS_CCU"]).name == "ccu"
     assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == ["cc-notes@cc-notes", *plugin]
@@ -1348,7 +1348,7 @@ def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
         "REPOS",
         {"o/mono": Repo("o/mono", {}, first), "o/none": Repo("o/none", {}), "o/docs": Repo("o/docs", {}, second)},
     )
-    configured = environment("run-1", role)
+    configured = await environment("run-1", role)
     assert configured["HOOKS_CCN_REPOS"] == os.pathsep.join([str(first), str(second)])
     assert configured["HOOKS_CCN_LEDGER_NOTE"] == "off"
 
@@ -1379,19 +1379,21 @@ def test_checkout_and_a_strict_mcp_config_are_two_settings(monkeypatch: pytest.M
     assert "--strict-mcp-config" not in command("review", None, True)
 
 
-def test_the_daemon_runs_each_secret_command_once_and_every_run_inherits_it(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_the_daemon_runs_each_secret_command_once_and_every_run_inherits_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     asked: list[list[str]] = []
 
-    def secret(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        asked.append(argv)
-        return subprocess.CompletedProcess(argv, 0, "search-secret\n", "")
+    async def secret(*argv: str, **_: object) -> tuple[int, str]:
+        asked.append(list(argv))
+        return 0, "search-secret\n"
 
-    monkeypatch.setattr(run.subprocess, "run", secret)
+    monkeypatch.setattr(changes, "spawned", secret)
     monkeypatch.setitem(PROFILES, "secrets", {"SEARCH_KEY": ["keychain", "read", "search-key"]})
     monkeypatch.setitem(PROFILES["role"], "research", PROFILES["role"]["research"] | {"mcp": SEARCH})
     monkeypatch.setenv("SEARCH_KEY", "")
-    run.remember_secrets()
-    envs = [environment(f"run-{n}", role) for n in range(100) for role in ("owner", "operator", "research")]
+    assert await run.remember_secrets() == []
+    envs = [await environment(f"run-{n}", role) for n in range(100) for role in ("owner", "operator", "research")]
     assert asked == [["keychain", "read", "search-key"]]
     assert {env["SEARCH_KEY"] for env in envs} == {"search-secret"}
     argv = command("research", None, True)
@@ -1401,45 +1403,123 @@ def test_the_daemon_runs_each_secret_command_once_and_every_run_inherits_it(monk
     assert not any("search-secret" in arg for arg in argv)
 
 
-def test_a_secret_set_inherit_false_is_read_only_when_used_and_never_reaches_a_run(
+async def test_a_secret_set_inherit_false_is_read_only_when_used_and_never_reaches_a_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     asked: list[list[str]] = []
 
-    def secret(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        asked.append(argv)
-        return subprocess.CompletedProcess(argv, 0, f"{argv[-1]}-secret\n", "")
+    async def secret(*argv: str, **_: object) -> tuple[int, str]:
+        asked.append(list(argv))
+        return 0, f"{argv[-1]}-secret\n"
 
-    monkeypatch.setattr(run.subprocess, "run", secret)
+    monkeypatch.setattr(changes, "spawned", secret)
     kept = {"command": ["keychain", "read", "deploy"], "inherit": False}
     monkeypatch.setitem(PROFILES, "secrets", {"SEARCH_KEY": ["keychain", "read", "search"], "DEPLOY_KEY": kept})
     monkeypatch.setenv("DEPLOY_KEY", "from-the-shell")
-    run.remember_secrets()
-    assert asked == [["keychain", "read", "search"]] and "DEPLOY_KEY" not in environment("run-1", "owner")
-    assert run.config.secret("DEPLOY_KEY") == "deploy-secret" and asked[-1] == ["keychain", "read", "deploy"]
+    assert await run.remember_secrets() == []
+    assert asked == [["keychain", "read", "search"]] and "DEPLOY_KEY" not in await environment("run-1", "owner")
+    assert await run.config.secret("DEPLOY_KEY") == "deploy-secret" and asked[-1] == ["keychain", "read", "deploy"]
 
 
 @pytest.mark.parametrize(
-    "failure",
+    ("failure", "why"),
     [
-        FileNotFoundError("keychain"),
-        subprocess.TimeoutExpired("keychain", 10),
-        subprocess.CompletedProcess([], 44, "", "The specified item could not be found in the keychain.\n"),
+        pytest.param(FileNotFoundError("keychain"), "FileNotFoundError", id="missing-binary"),
+        pytest.param(TimeoutError(), "TimeoutError", id="timeout"),
+        pytest.param(
+            (44, "The specified item could not be found in the keychain.\nsecond stderr line\n"),
+            "exit 44: The specified item could not be found in the keychain.",
+            id="nonzero-exit",
+        ),
+        pytest.param((0, "   \n"), "exit 0: empty output", id="empty-output"),
     ],
 )
-def test_a_missing_hung_or_failing_secret_command_starts_runs_with_no_key(
-    monkeypatch: pytest.MonkeyPatch, failure: BaseException | subprocess.CompletedProcess[str]
+async def test_a_failed_secret_read_logs_once_and_retries_until_it_loads(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: BaseException | tuple[int, str],
+    why: str,
 ) -> None:
-    def secret(*_: object, **__: object) -> subprocess.CompletedProcess[str]:
-        if isinstance(failure, BaseException):
-            raise failure
-        return failure
+    calls, failing = 0, True
 
-    monkeypatch.setattr(run.subprocess, "run", secret)
+    async def secret(*_: str, **__: object) -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        if failing:
+            if isinstance(failure, BaseException):
+                raise failure
+            return failure
+        return 0, "super-secret-value\n"
+
+    monkeypatch.setattr(changes, "spawned", secret)
     monkeypatch.setitem(PROFILES, "secrets", {"SEARCH_KEY": ["keychain", "read", "search-key"]})
     monkeypatch.delenv("SEARCH_KEY", raising=False)
-    run.remember_secrets()
-    assert "SEARCH_KEY" not in environment("run-1", "research")
+
+    assert await run.remember_secrets() == ["SEARCH_KEY"]
+    assert "SEARCH_KEY" not in config.KEYS
+    startup_err = capsys.readouterr().err.splitlines()
+    assert len(startup_err) == 1
+    assert "SEARCH_KEY" in startup_err[0] and "keychain read search-key" in startup_err[0] and why in startup_err[0]
+    assert "second stderr line" not in startup_err[0] and "super-secret-value" not in startup_err[0]
+
+    assert "SEARCH_KEY" not in await environment("run-1", "research")
+    first_err = capsys.readouterr().err.splitlines()
+    assert len(first_err) == 1 and "SEARCH_KEY" in first_err[0] and why in first_err[0]
+
+    failing = False
+    assert (await environment("run-2", "research"))["SEARCH_KEY"] == "super-secret-value"
+    assert (await environment("run-3", "research"))["SEARCH_KEY"] == "super-secret-value"
+    assert calls == 3 and "super-secret-value" not in capsys.readouterr().err
+
+
+async def test_a_real_secret_command_recovers_without_leaking_its_value_or_blocking_the_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    value_file, marker = tmp_path / "secret.txt", tmp_path / "seen"
+    value_file.write_text("top-secret-exa-token")
+    reader = tmp_path / "read-secret"
+    reader.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        f"val = pathlib.Path({str(value_file)!r}).read_text()\n"
+        f"marker = pathlib.Path({str(marker)!r})\n"
+        "if not marker.exists():\n"
+        "    marker.write_text('1')\n"
+        "    print(val)\n"
+        "    print('keychain locked\\nsecond line', file=sys.stderr)\n"
+        "    sys.exit(44)\n"
+        "marker.write_text(str(int(marker.read_text()) + 1))\n"
+        "print(val)\n"
+    )
+    reader.chmod(0o755)
+    monkeypatch.setitem(PROFILES, "secrets", {"SEARCH_KEY": [str(reader)]})
+    monkeypatch.delenv("SEARCH_KEY", raising=False)
+
+    assert "SEARCH_KEY" not in await environment("run-1", "owner")
+    err_lines = capsys.readouterr().err.splitlines()
+    assert len(err_lines) == 1
+    assert "SEARCH_KEY" in err_lines[0] and str(reader) in err_lines[0] and "exit 44: keychain locked" in err_lines[0]
+    assert "second line" not in err_lines[0] and "top-secret-exa-token" not in err_lines[0]
+
+    assert (await environment("run-2", "owner"))["SEARCH_KEY"] == "top-secret-exa-token"
+    assert (await environment("run-3", "owner"))["SEARCH_KEY"] == "top-secret-exa-token"
+    assert marker.read_text() == "2" and capsys.readouterr().err == ""
+
+    slow = [sys.executable, "-c", "import time; time.sleep(5)"]
+    monkeypatch.setitem(PROFILES, "secrets", {"SLOW_KEY": slow})
+    monkeypatch.setattr(config, "SECRET_TIMEOUT", 0.05)
+    ticks = 0
+
+    async def tick() -> None:
+        nonlocal ticks
+        for _ in range(3):
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    got, _ = await asyncio.gather(config.secret("SLOW_KEY"), tick())
+    assert got is None and ticks == 3 and "SLOW_KEY" not in config.KEYS
+    timeout_err = capsys.readouterr().err.splitlines()
+    assert len(timeout_err) == 1 and "SLOW_KEY" in timeout_err[0] and "TimeoutError" in timeout_err[0]
 
 
 def test_roles_get_the_models_the_owner_set() -> None:
@@ -3658,7 +3738,7 @@ def test_returned_carries_task_outcome_and_its_changes_short_rows(
         ]
 
 
-def test_codex_command_builds_fresh_and_resumed_argv_with_skills_instructions_and_overrides(
+async def test_codex_command_builds_fresh_and_resumed_argv_with_skills_instructions_and_overrides(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     profile = PROFILES["role"]["owner"] | {
@@ -3711,7 +3791,7 @@ def test_codex_command_builds_fresh_and_resumed_argv_with_skills_instructions_an
     for skill in sorted((run.PLUGIN / "skills").glob("*/SKILL.md")):
         assert skill.read_text().strip() in dev
 
-    env = environment("run-1", "owner")
+    env = await environment("run-1", "owner")
     assert env["CODEX_HOME"] == str(tmp_path / "codex")
     hooks = json.loads((tmp_path / "codex" / "hooks.json").read_text())
     [post] = hooks["hooks"]["PostToolUse"]

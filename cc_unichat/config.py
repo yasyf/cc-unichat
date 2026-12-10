@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+import shlex
 import subprocess
+import sys
+import time
 import tomllib
 from collections.abc import Mapping
 from contextlib import suppress
@@ -14,6 +18,7 @@ from zoneinfo import available_timezones
 
 SLOT, GRAMMAR = re.compile(r"\{\{(\w+)\}\}"), re.compile(r"grammars/[\w-]+\.js")
 LAYERS = ("cc_unichat/profiles.toml", ".claude/unichat/config.toml")
+SECRET_TIMEOUT = 10.0
 KEYS: dict[str, str] = {}
 SETTINGS: dict[str, Any] = {}
 
@@ -162,14 +167,32 @@ def argv(secret: Any) -> list[str] | None:
     return command if isinstance(command, list) and command and all(isinstance(a, str) for a in command) else None
 
 
-def secret(name: str, *, fresh: bool = False) -> str | None:
-    if fresh or name not in KEYS:
-        done = None
-        with suppress(OSError, subprocess.TimeoutExpired):
-            command = argv(settings()["secrets"].get(name))
-            done = command and subprocess.run(command, capture_output=True, text=True, timeout=10)
-        KEYS[name] = done.stdout.strip() if done and not done.returncode else ""
-    return KEYS[name] or None
+def secret_failed(name: str, command: list[str], why: str) -> None:
+    now, shown = time.strftime("%Y-%m-%d %H:%M:%S %Z"), shlex.join(command).replace("\r", " ").replace("\n", " ")
+    print(f"{now} ccu: secret {name} failed ({shown}): {why}", file=sys.stderr, flush=True)
+
+
+async def secret(name: str, *, fresh: bool = False) -> str | None:
+    from . import changes
+
+    if not fresh and (cached := KEYS.get(name)):
+        return cached
+    if not (command := argv(settings()["secrets"].get(name))):
+        return None
+    try:
+        code, said = await asyncio.wait_for(changes.spawned(*command, err_only=True), SECRET_TIMEOUT)
+    except (OSError, TimeoutError, subprocess.TimeoutExpired) as error:
+        secret_failed(name, command, type(error).__name__)
+        return None
+    if code:
+        first = next((line.strip() for line in said.splitlines() if line.strip()), "")
+        secret_failed(name, command, f"exit {code}: {first}" if first else f"exit {code}")
+        return None
+    if not (value := said.strip()):
+        secret_failed(name, command, "exit 0: empty output")
+        return None
+    KEYS[name] = value
+    return value
 
 
 def kept() -> set[str]:

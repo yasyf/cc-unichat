@@ -1540,6 +1540,19 @@ async def test_spawned_failure_carries_bounded_stderr_and_stdout_tail() -> None:
     )
     assert code == 1 and non_utf8.endswith("END_BIN")
 
+    code, err_only = await changes.spawned(
+        sys.executable,
+        "-c",
+        "import sys; print('secret-on-stdout'); print('first err\\nsecond err', file=sys.stderr); sys.exit(44)",
+        err_only=True,
+    )
+    assert (code, err_only) == (44, "first err\nsecond err\n")
+
+    code, quiet = await changes.spawned(
+        sys.executable, "-c", "import sys; print('secret-on-stdout'); sys.exit(44)", err_only=True
+    )
+    assert (code, quiet) == (44, "")
+
 
 @pytest.mark.anyio
 async def test_failing_subprocess_executors_carry_command_output(
