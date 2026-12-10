@@ -2134,9 +2134,9 @@ function renderCcPages() {
         const text = tasksBlockScope(b, page);
         return text ? { ...b, text } : b;
       });
-    const decId = pageDecisionId(page);
-    const listed = decId ? view.listed?.find((p) => p.id === page.id) : null;
-    const settled = listed?.answer ? answeredLine(answeredSummary(decId, listed.answer, listed.answered_at, listed)) : listed?.closed ? closedSummary(listed.closed, listed.closed_at) : null;
+    const pageDec = pageDecisionId(page);
+    const listed = pageDec ? view.listed?.find((p) => p.id === page.id) : null;
+    const settled = listed?.answer ? answeredLine(answeredSummary(pageDec, listed.answer, listed.answered_at, listed)) : listed?.closed ? closedSummary(listed.closed, listed.closed_at) : null;
     const glance = settled && page.glance ? { ...page.glance, status: settled } : page.glance;
     const doc = { title: pageLabel(page), ...(page.summary ? { summary: page.summary } : {}), ...(glance ? { glance } : {}), blocks };
     const rowsMap = { all: { runs: view.runs.map(toCcRunRow) }, ...(page.rows ?? {}) };
