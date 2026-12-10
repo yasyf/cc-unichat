@@ -58,3 +58,37 @@ def test_a_resurfaced_decision_broadcasts_in_the_asks_thread() -> None:
     again = story.state["post-6.dec-3"]
     assert (again.to, again.broadcast) == (thread, True)
     assert slack.target(again) == ["reply", "--url", thread, "--broadcast"]
+
+
+def test_a_card_introduced_by_a_root_post_lives_under_it_only_and_broadcasts_only_on_resurface() -> None:
+    story = routed()
+    story("decide", "ask-1", doc=ASKED, apart=True)
+    root_card = "https://acme.slack.com/archives/C1/p1700000000000200"
+    story("post.published", "post-3", ref=root_card)
+    said = story(
+        "say",
+        "ask-1",
+        doc={"blocks": [{"kind": "text", "text": "Summary ready: {dec-3|which one}."}], "title": "Summary"},
+        apart=True,
+    )
+    summary_id = said[0].data["post"]
+    summary_ref = "https://acme.slack.com/archives/C1/p1700000000000300"
+    effects = story("post.published", summary_id, ref=summary_ref)
+    assert effects == [Effect("retract", {"post": "post-3"}), Effect("publish", {"post": f"{summary_id}.dec-3"})]
+    assert story.state["post-3"].gone
+    threaded_card = story.state[f"{summary_id}.dec-3"]
+    assert (threaded_card.to, threaded_card.broadcast) == (summary_ref, False)
+    assert slack.target(threaded_card) == ["reply", "--url", summary_ref]
+
+    card_ref = "https://acme.slack.com/archives/C1/p1700000000000301?thread_ts=1700000000.000300&cid=C1"
+    redrew = story("post.published", f"{summary_id}.dec-3", ref=card_ref)
+    assert redrew == [Effect("publish", {"post": summary_id})]
+
+    deadline = story.state["dec-3"].wait.deadline
+    story.at = deadline
+    resurfaced = story("deadline.fired", "dec-3", deadline=deadline)
+    again_id = resurfaced[1].data["post"]
+    assert resurfaced == [Effect("retract", {"post": f"{summary_id}.dec-3"}), Effect("publish", {"post": again_id})]
+    again = story.state[again_id]
+    assert (again.to, again.broadcast) == (summary_ref, True)
+    assert slack.target(again) == ["reply", "--url", summary_ref, "--broadcast"]
