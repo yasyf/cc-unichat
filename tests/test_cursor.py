@@ -1177,3 +1177,91 @@ def test_replay_semantics_unchanged_for_unconfigured_implement_task(tmp_path: Pa
     assert replayed == state
     assert replayed["task-3"].repo == "yasyf/cc-ui" and replayed["task-3"].outcome == "ok"
     log.db.close()
+
+
+@pytest.mark.anyio
+async def test_stopping_a_live_cursor_run_emits_one_stopped_ended_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened, cancelled = asyncio.Event(), asyncio.Event()
+    archived: list[str] = []
+
+    class CancelledStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield sse("assistant", {"text": "working"}, eid="e1")
+            opened.set()
+            await cancelled.wait()
+            yield sse("status", {"agentId": "bc-stop", "runId": "cr-stop", "status": "CANCELLED"}, eid="e2")
+
+        async def aclose(self) -> None:
+            pass
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                return httpx.Response(201, json={"agent": {"id": "bc-stop"}, "run": {"id": "cr-stop"}})
+            case ("GET", "/v1/agents/bc-stop/stream"):
+                return httpx.Response(200, stream=CancelledStream())
+            case ("POST", "/v1/agents/bc-stop/runs/cr-stop/cancel"):
+                cancelled.set()
+                return httpx.Response(200, json={"status": "CANCELLED"})
+            case ("GET", "/v1/agents/bc-stop/runs/cr-stop"):
+                return httpx.Response(200, json={"id": "cr-stop", "status": "CANCELLED"})
+            case ("GET", "/v1/agents/bc-stop/usage"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "totalUsage": {"inputTokens": 2000, "outputTokens": 1000},
+                        "cost": {"rawCostCents": 2.1, "chargedCents": 3.45},
+                    },
+                )
+            case ("POST", "/v1/agents/bc-stop/archive"):
+                archived.append(req.url.path)
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    configure(tmp_path, monkeypatch, handler)
+    home = tmp_path / "home"
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(home / "log.db"), executors)
+    daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    daemon.submit("task", "ask-1", {"brief": "fix it", "role": "implement", "repo": "o/r"})
+    await opened.wait()
+    run_id = next(r.id for r in daemon.state.of(Run) if r.role == "implement")
+    task_id = daemon.state[run_id].about
+
+    daemon.submit("task.stopped", task_id, {"why": "superseded"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+    [ended] = [e for e in daemon.log.events() if e.kind == "run.ended" and e.subject == run_id]
+    assert ended.data["outcome"] == "stopped"
+    assert ended.data["result"] == "stopped: superseded"
+    assert ended.data["dollars"] == pytest.approx(0.0345)
+    assert archived == ["/v1/agents/bc-stop/archive"]
+    assert daemon.log.pending() == []
+    daemon.log.db.close()
