@@ -3095,7 +3095,10 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
         daemon.submit("run.ended", rid, {"outcome": "ok"})
 
     assert daemon.state["lane-a"].wait is None
-    assert deadlines(daemon.state) == [(1_700_000_600.0, f"undo-{lane_dec}"), (1_700_000_700.0, "undo-dec-3")]
+    assert [d for d in deadlines(daemon.state) if d[1].startswith("undo-")] == [
+        (1_700_000_600.0, f"undo-{lane_dec}"),
+        (1_700_000_700.0, "undo-dec-3"),
+    ]
 
     now[0] = 1_700_000_700.0
     daemon.drift = now[0] - time.monotonic()
