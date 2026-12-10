@@ -440,8 +440,7 @@ def raw(s: Subject | None, state: State) -> str | None:
 
 
 def title_order(s: Subject) -> tuple[int, str]:
-    parts = s.id.split("-")
-    part = parts[1].split(".", 1)[0] if len(parts) > 1 else ""
+    part = s.id.split("-")[1].split(".", 1)[0] if "-" in s.id else ""
     return (int(part) if part.isdigit() else -1, s.id)
 
 
