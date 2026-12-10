@@ -943,12 +943,32 @@ function askSummaryHTML(id, ask, { showProject = false } = {}) {
   return `<article class="ask-card" data-key="ask-card-${esc(id)}"><a class="ask-card-head" href="${esc(itemHref(id))}"><span class="work-row-title"><span class="status-dot ${liveStep ? 'live' : dot}"></span><strong${expandedHeadings.has(id) ? ' class="expanded"' : ''} data-clamp-head="${esc(id)}" title="${esc(ask.title)}">${inline(ask.title)}</strong></span><span class="ask-card-meta">${progressRing(counts.done, counts.total, countScopeText('this ask', counts))}<span class="work-status ${dot}">${esc(meta)}</span></span></a>${liveStep ? `<p class="ask-live"><span class="status-dot live"></span><span>${esc(liveStep)}</span></p>` : ''}${wordsDisclosure(`card-${id}`, ask)}${parts.length ? `<div class="ask-units">${parts.join('')}</div>` : ''}</article>`;
 }
 
+function laneCardHTML(entry, projectName) {
+  const lane = view.lanes.find((l) => l.id === entry.id);
+  const askIds = entry.asks.filter((id) => view.asks[id]);
+  const liveRuns = view.runs.filter((r) => r.lane === entry.id && r.live);
+  const openTasks = askIds.flatMap((id) => view.asks[id].tasks.map((tid) => view.tasks[tid]).filter(Boolean));
+  const counts = lane?.tasks?.total ? lane.tasks : taskCounts(openTasks);
+  const title = lane?.title || lane?.name || projectName || entry.id;
+  const href = lane?.page ? `#/page/${encodeURIComponent(lane.page)}` : lanePageHref(entry.id);
+  const summary = lane?.summary || '';
+  const dot = liveRuns.length ? 'live' : askIds.length ? (counts.failed && !counts.working ? 'failed' : 'working') : (counts.failed && !counts.done ? 'failed' : 'done');
+  const badge = askIds.length
+    ? `${askIds.length} open ${askIds.length === 1 ? 'ask' : 'asks'}${liveRuns.length ? ` · ${liveRuns.length} running` : ''}`
+    : liveRuns.length ? `${liveRuns.length} running` : 'Done';
+  const asksHTML = askIds.length ? `<div class="workstream-body">${askIds.map((id) => askSummaryHTML(id, view.asks[id])).join('')}</div>` : '';
+  return `<article class="workstream-card lane-card" data-key="lane-card-${esc(entry.id)}"><div class="workstream-head"><h3>${link(href, `<span class="status-dot ${dot}"></span><span>${esc(title)}</span>`)}</h3><span class="lane-head-meta">${progressRing(counts.done, counts.total)}<span class="work-status ${dot}">${esc(badge)}</span></span></div>${summary ? `<p class="lane-glance">${inline(summary)}</p>` : ''}${asksHTML}</article>`;
+}
+
 function nowHTML() {
   if (!view.projects.length) return '<div class="empty-state"><h2>Nothing open right now.</h2><p>New asks will appear here as work starts.</p></div>';
   const cards = view.projects.map((project) => {
-    const askIds = [...new Set(project.lanes.flatMap((l) => l.asks))].filter((id) => view.asks[id]);
-    if (!askIds.length) return '';
-    return `<section class="workstream-card" data-key="proj-${esc(project.key)}"><div class="workstream-head"><h2>${link(projectHref(project.key), `<span class="project-symbol"></span>${esc(project.name)}`)}</h2><span class="muted">${askIds.length} open ${askIds.length === 1 ? 'ask' : 'asks'}</span></div><div class="workstream-body">${askIds.map((id) => askSummaryHTML(id, view.asks[id])).join('')}</div></section>`;
+    if (!project.lanes.length) return '';
+    const askCount = new Set(project.lanes.flatMap((l) => l.asks).filter((id) => view.asks[id])).size;
+    const countLabel = askCount
+      ? `${askCount} open ${askCount === 1 ? 'ask' : 'asks'}`
+      : `${project.lanes.length} ${project.lanes.length === 1 ? 'workstream' : 'workstreams'}`;
+    return `<section class="project-group" data-key="proj-${esc(project.key)}"><div class="project-group-head"><h2>${link(projectHref(project.key), `<span class="project-symbol"></span>${esc(project.name)}`)}</h2><span class="muted">${esc(countLabel)}</span></div>${project.lanes.map((entry) => laneCardHTML(entry, project.name)).join('')}</section>`;
   }).filter(Boolean).join('');
   return `${cards || '<div class="empty-state"><h2>Nothing open right now.</h2></div>'}${shouldShowMap('now') ? `<div class="section-heading"><h2>Work map</h2><span class="muted">Scroll to zoom</span></div>${mapHTML('now')}` : ''}`;
 }
@@ -1051,7 +1071,11 @@ function agentsHTML() {
 function scopeHTML() {
   const asks = scopeAsks();
   const status = route.page === 'lane' && view.pages?.[`page-${route.id}`] ? `<section class="lane-status"><cc-page id="cc-page-lane" data-key="cc-page-lane-${esc(route.id)}" data-preserve></cc-page></section>` : '';
-  return `<div class="scope-page">${status}<div class="scope-overview"><div class="eyebrow">${route.page === 'priority' ? 'Across projects' : 'Open asks'}</div><div class="workstream-body">${asks.map(([id, ask]) => askSummaryHTML(id, ask, { showProject: route.page === 'priority' })).join('') || '<p class="muted empty-inline">No open work here.</p>'}</div></div>${filteredQueue('all').length ? `<div class="section-heading"><h2>Needs your call <span class="count-pill">${filteredQueue().length}</span></h2></div>${filters()}${queueHTML()}` : ''}${shouldShowMap('now') ? `<div class="section-heading"><h2>Work map</h2><span class="muted">Scroll to zoom</span></div>${mapHTML('now')}` : ''}</div>`;
+  const proj = route.page === 'project' ? projectFor(route.id) : null;
+  const overview = proj?.lanes?.length
+    ? proj.lanes.map((entry) => laneCardHTML(entry, proj.name)).join('')
+    : `<div class="scope-overview"><div class="eyebrow">${route.page === 'priority' ? 'Across projects' : 'Open asks'}</div><div class="workstream-body">${asks.map(([id, ask]) => askSummaryHTML(id, ask, { showProject: route.page === 'priority' })).join('') || '<p class="muted empty-inline">No open work here.</p>'}</div></div>`;
+  return `<div class="scope-page">${status}${overview}${filteredQueue('all').length ? `<div class="section-heading"><h2>Needs your call <span class="count-pill">${filteredQueue().length}</span></h2></div>${filters()}${queueHTML()}` : ''}${shouldShowMap('now') ? `<div class="section-heading"><h2>Work map</h2><span class="muted">Scroll to zoom</span></div>${mapHTML('now')}` : ''}</div>`;
 }
 
 function shouldShowMap(type) {
@@ -1076,7 +1100,7 @@ function mapDocument(type) {
     return { id, name, role: role || name, kind, ...(extra.progress ? { about: extra.progress } : {}), ...(extra.badges ? { badges: extra.badges } : {}), ...(children.length ? { nodes: children } : {}) };
   };
   const badgeTone = (status) => status === 'done' ? 'ok' : status === 'failed' ? 'fail' : status === 'working' ? 'info' : 'warn';
-  const sumCounts = (list) => list.reduce((acc, c) => ({ done: acc.done + c.done, failed: acc.failed + c.failed, working: acc.working + c.working, stopped: acc.stopped + c.stopped, total: acc.total + c.total }), { done: 0, failed: 0, working: 0, stopped: 0, total: 0 });
+  const sumCounts = (list) => list.reduce((acc, c) => ({ done: acc.done + c.done, failed: acc.failed + c.failed, working: acc.working + c.working, stopped: acc.stopped + (c.stopped || 0), total: acc.total + c.total }), { done: 0, failed: 0, working: 0, stopped: 0, total: 0 });
   const runNode = (run, path) => {
     const label = run.label || roleLabel(run.role);
     const status = run.status ?? (run.live ? 'working' : 'done');
@@ -1139,14 +1163,19 @@ function mapDocument(type) {
     const laneCounts = [];
     const lanes = project.lanes.map((entry) => {
       const asks = entry.asks.filter((id) => mine.has(id) && view.asks[id]).map((id) => [id, view.asks[id]]);
-      if (!asks.length) return null;
       const lane = view.lanes.find((l) => l.id === entry.id);
       const live = view.runs.filter((r) => r.lane === entry.id && r.live);
       const held = view.runs.filter((r) => r.lane === entry.id && r.status === 'held');
-      const status = [`${asks.length} ${asks.length === 1 ? 'ask' : 'asks'}`, live.length ? `${live.length} running` : '', held.length ? `${held.length} held` : ''].filter(Boolean).join(' · ');
-      const counts = sumCounts(asks.map(([, a]) => taskCounts(a.tasks.map((id) => view.tasks[id]).filter(Boolean))));
+      const counts = lane?.tasks?.total
+        ? lane.tasks
+        : sumCounts(asks.map(([, a]) => taskCounts(a.tasks.map((id) => view.tasks[id]).filter(Boolean))));
+      const status = asks.length
+        ? [`${asks.length} ${asks.length === 1 ? 'ask' : 'asks'}`, live.length ? `${live.length} running` : '', held.length ? `${held.length} held` : ''].filter(Boolean).join(' · ')
+        : lane?.summary || (live.length ? `${live.length} running` : counts.total ? `${counts.done}/${counts.total} done` : 'Done');
+      const href = lane?.page ? `#/page/${encodeURIComponent(lane.page)}` : laneHref(entry.id);
       laneCounts.push(counts);
-      return node(`${project.key}/${entry.id}`, lane?.name || project.name, status, 'service', laneHref(entry.id), asks.map((ask) => workNode(ask, `${project.key}/${entry.id}`)), { lane: entry.id, counts, countScope: countScopeText(`this lane, ${asks.length} open ${asks.length === 1 ? 'ask' : 'asks'}`, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') });
+      const scope = asks.length ? `this lane, ${asks.length} open ${asks.length === 1 ? 'ask' : 'asks'}` : 'this lane, all asks';
+      return node(`${project.key}/${entry.id}`, lane?.title || lane?.name || project.name, status, 'service', href, asks.map((ask) => workNode(ask, `${project.key}/${entry.id}`)), { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') });
     }).filter(Boolean);
     if (!lanes.length) return null;
     const projectCounts = sumCounts(laneCounts);
@@ -1507,15 +1536,21 @@ function renderPage() {
     title = 'Your queue'; eyebrow = 'Queue'; subtitle = n ? `${n} ${n === 1 ? 'item needs' : 'items need'} your call` : '';
     html = queueHTML();
   } else if (['project', 'lane', 'priority'].includes(route.page)) {
-    title = route.page === 'project' ? projectFor(route.id)?.name : collectionName(route.id);
+    const proj = route.page === 'project' ? projectFor(route.id) : null;
+    title = proj ? proj.name : collectionName(route.id);
     eyebrow = route.page === 'project' ? 'Project' : route.page === 'priority' ? '↗ Priority' : 'Workstream';
     const n = scopeAsks().length;
-    subtitle = route.page === 'priority' ? `Across projects · ${n} open ${n === 1 ? 'ask' : 'asks'}` : `${n} open ${n === 1 ? 'ask' : 'asks'}`;
+    subtitle = route.page === 'priority'
+      ? `Across projects · ${n} open ${n === 1 ? 'ask' : 'asks'}`
+      : n || !proj?.lanes?.length
+        ? `${n} open ${n === 1 ? 'ask' : 'asks'}`
+        : `${proj.lanes.length} ${proj.lanes.length === 1 ? 'workstream' : 'workstreams'}`;
     html = scopeHTML();
   } else if (route.page === 'now') {
     const nAsks = Object.keys(view.asks).length;
+    const nLanes = view.projects.reduce((sum, p) => sum + p.lanes.length, 0);
     title = 'Now'; eyebrow = 'Now';
-    subtitle = [nAsks ? `${nAsks} open ${nAsks === 1 ? 'ask' : 'asks'}` : '', liveRuns.length ? `${liveRuns.length} running` : '', heldRuns.length ? `${heldRuns.length} held` : ''].filter(Boolean).join(' · ') || 'No open work';
+    subtitle = [nAsks ? `${nAsks} open ${nAsks === 1 ? 'ask' : 'asks'}` : '', liveRuns.length ? `${liveRuns.length} running` : '', heldRuns.length ? `${heldRuns.length} held` : ''].filter(Boolean).join(' · ') || (nLanes ? `${nLanes} ${nLanes === 1 ? 'workstream' : 'workstreams'}` : 'No open work');
     html = nowHTML();
   } else if (route.page === 'agents') {
     title = 'Agents'; eyebrow = 'Agents';

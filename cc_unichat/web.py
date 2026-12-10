@@ -99,7 +99,14 @@ def project(state: State, at: float) -> dict[str, Any]:
     """Everything the dashboard draws at time `at`, as one JSON value: a pure function of the daemon's state."""
     held, asks = holders(state), list(state.live(Ask))
     asked, live_changes = {a.id for a in asks}, list(state.live(Change))
-    tasks = [t for t in state.of(Task) if t.open or t.ask in asked]
+    all_tasks = list(state.of(Task))
+    tasks = [t for t in all_tasks if t.open or t.ask in asked]
+    lane_counts: dict[str, dict[str, int]] = defaultdict(lambda: {"done": 0, "failed": 0, "working": 0, "total": 0})
+    for t in all_tasks:
+        if t.lane and t.outcome != "stopped":
+            c = lane_counts[t.lane]
+            c["total"] += 1
+            c["working" if t.open else "done" if t.outcome in pages.OK else "failed"] += 1
     kept_tasks, absorbed = pages.units(state, [t.id for t in tasks])
     kept, decisions = set(kept_tasks), [d for d in state.of(Decision) if d.open or d.ask in asked]
     posts_by, since_by, docs = defaultdict(list), {}, [d.doc for d in decisions]
@@ -111,26 +118,53 @@ def project(state: State, at: float) -> dict[str, Any]:
         since_by[p.about] = min(p.at, since_by.get(p.about, p.at))
     targets = {t for doc in docs for t, _ in REF.findall(json.dumps(doc))}
     names = lane_names(state)
+    lane_asks = pages.grouped(state.of(Ask), lambda a: a.lane)
     by_proj: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
-    active, asks_by_lane, busy_decs = {}, defaultdict(list), set()
+    active, asks_by_lane, busy_decs, placed = {}, defaultdict(list), set(), set()
     for a in asks:
-        by_proj[project_name(a, names)][a.lane or ""].append(a.id)
+        by_proj[project_name(state, a, names)][a.lane or ""].append(a.id)
         if a.lane:
+            placed.add(a.lane)
             active[a.lane] = min(s := seq(a.id), active.get(a.lane, s))
         for lid in {lid for lid in (a.lane, *a.priorities) if lid}:
             asks_by_lane[lid].append(a.id)
         if a.about and a.wait and a.wait.until:
             busy_decs.add(a.about)
+    staff = [r for r in state.of(Run) if r.role != "judge"]
+    run_at: dict[str, float] = {}
+    for r in staff:
+        if lid := r.lane or spend.lane_of(state, r.id):
+            run_at[lid] = max(run_at.get(lid, 0.0), r.finished or r.started or 0.0)
     queue = sorted(
         (item(state, d, held, d.id in busy_decs, since_by.get(d.id), names) for d in decisions if d.open),
         key=lambda i: (i["answering"], i["rank"], -i["blocks"], i["since"] or 0.0, i["id"]),
     )
-    lanes = [{"id": ln.id, "name": names[ln.id], "rank": ln.rank, "run": ln.run,
-              "kind": "priority" if ln.rank < 2 else "project", "asks": asks_by_lane[ln.id]} for ln in state.of(Lane)]
-    ps = sorted(by_proj.items())
-    projs = [{"name": p, "key": p, "lanes": [{"id": i, "asks": a} for i, a in d.items()]} for p, d in ps]
+    lanes, lane_at = [], {}
+    for ln in state.of(Lane):
+        page = p if isinstance(p := state.subjects.get(f"page-{ln.id}"), pages.Page) else None
+        head = (page.head or {}) if page else {}
+        summary = head.get("summary") or (head.get("glance") or {}).get("status") or ""
+        lane_at[ln.id] = at_ln = max(page.at if page else 0.0, run_at.get(ln.id, 0.0))
+        row = {"id": ln.id, "name": names[ln.id], "rank": ln.rank, "run": ln.run, "at": at_ln}
+        row |= {"kind": "priority" if ln.rank < 2 else "project", "asks": asks_by_lane[ln.id]}
+        row |= {"title": page.title if page and page.blocks else names[ln.id], "summary": summary}
+        lanes.append(row | {"page": page.id if page else None, "tasks": dict(lane_counts[ln.id])})
+        if ln.id not in placed and (
+            lane_asks.get(ln.id) or lane_counts[ln.id]["total"] or ln.id in run_at or (page and (page.blocks or head))
+        ):
+            named = next((a.project for a in lane_asks.get(ln.id, ()) if a.project and a.project != MAIN), None)
+            default = names[ln.id] if ln.context or ln.id == META else names[MAIN]
+            by_proj[names.get(named, named) if named else default].setdefault(ln.id, [])
+    projs = [
+        {"name": p, "key": p, "lanes": [
+            {"id": i, "asks": a} for i, a in sorted(d.items(), key=lambda x: (not x[1], -lane_at.get(x[0], 0.0), x[0]))
+        ]}
+        for p, d in sorted(
+            by_proj.items(),
+            key=lambda kv: (not any(kv[1].values()), -max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0]),
+        )
+    ]
     shown = asked | {t.id for t in tasks} | {c.id for c in live_changes}
-    staff = [r for r in state.of(Run) if r.role != "judge"]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
     shown |= {r.id for r in staff[-20:]} | {r.id for r in staff if r.about in active and seq(r.id) >= active[r.about]}
     runs = [run_row(state, r, names, made_by) for r in staff if r.open or {r.id, r.about} & shown]
@@ -148,7 +182,7 @@ def project(state: State, at: float) -> dict[str, Any]:
         row |= {"has_work": s.has_work, "his": a.parent is None and a.source not in state.subjects}
         row |= {"deliverable": goal} if (goal := context.deliverable_of(a)) else {}
         row |= {"title": a.title or pages.short(a.words, 72, True), "status": s.status, "reason": s.reason}
-        row |= {"blocks": len(blocking(held, a.id)), "project": project_name(a, names), "rank": rank(state, a)}
+        row |= {"blocks": len(blocking(held, a.id)), "project": project_name(state, a, names), "rank": rank(state, a)}
         row |= {"priorities": list(a.priorities), "posts": posts_by[a.id], "on": list(s.on)}
         cs = dict.fromkeys([*(c.id for c in chgs_by[a.id]), *(c for c in s.controls if isinstance(state[c], Change))])
         ds = dict.fromkeys([*(d.id for d in decs_by[a.id]), *(c for c in s.controls if isinstance(state[c], Decision))])
@@ -166,7 +200,7 @@ def project(state: State, at: float) -> dict[str, Any]:
         row = {f: getattr(c, f) for f in fs} | {"files": list(c.files), "lead": dict(c.lead), "checks": dict(c.checks)}
         row |= {"reviewed": list(c.reviewed), "stored": list(c.stored)}
         row |= {"tap": c.tap["answer"] if c.tap else None, "approval": app}
-        out["changes"][c.id] = row | {"project": project_name(ask, names) if isinstance(ask, Ask) else None}
+        out["changes"][c.id] = row | {"project": project_name(state, ask, names) if isinstance(ask, Ask) else None}
     for d in decisions:
         ch = d.change if isinstance(d, Approval) else None
         row = {f: getattr(d, f) for f in ("id", "answer", "picked", "open", "ask", "lane")}
@@ -199,9 +233,12 @@ def rank(state: State, ask: Ask | None) -> int:
     return min((lane.rank for lane in lanes if isinstance(lane, Lane)), default=2)
 
 
-def project_name(ask: Ask, names: Mapping[str, str]) -> str:
-    lid = ask.project if ask.project and ask.project != MAIN else (META if ask.lane == META else MAIN)
-    return names.get(lid, lid)
+def project_name(state: State, ask: Ask, names: Mapping[str, str]) -> str:
+    if ask.project and ask.project != MAIN:
+        return names.get(ask.project, ask.project)
+    if ask.lane == META or (isinstance(ln := state.subjects.get(ask.lane or ""), Lane) and ln.context):
+        return names.get(ask.lane, ask.lane)
+    return names.get(MAIN, MAIN)
 
 
 def item(state: State, decision: Decision, held: Mapping[str, set[str]], busy: bool,
@@ -222,7 +259,7 @@ def item(state: State, decision: Decision, held: Mapping[str, set[str]], busy: b
     unlocks, head = [r for _, _, r in rows], change.title if change else title(decision.doc) or decision.title
     out = {"id": decision.id, "kind": "change" if change else "decision", "lane": decision.lane, "rank": level}
     out |= {"title": head, "ask": ask.id if ask else None, "runs": [], "answering": busy, "since": since}
-    project = project_name(ask, names) if ask else names.get(decision.lane)
+    project = project_name(state, ask, names) if ask else names.get(decision.lane)
     out |= {"project": project, "change": change.id if change else None}
     out |= {"priorities": list(ask.priorities) if ask else [], "blocks": len(unlocks), "unlocks": unlocks}
     if busy:

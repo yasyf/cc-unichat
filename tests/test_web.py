@@ -2205,5 +2205,35 @@ def test_full_render_computes_ask_summaries_and_live_by_once(monkeypatch: pytest
     assert counts == {"ask_summaries": 1, "live_by": 1}
 
 
+def test_finished_lane_stays_on_now_with_page_summary_and_task_counts() -> None:
+    story = Story()
+    story("lane.configured", "ssql-v2", context="o/docs:context/ssql-v2", channel="C1")
+    story("lane.configured", "lane-empty", channel="C2")
+    story("lane.asked", "ssql-v2", text="Research SandSQL v2 tooling")
+    story("task", "ask-3", brief="Audit parser choices", role="research")
+    story("run.ended", "run-4", outcome="ok", result="Done.")
+    story("say", "ask-3", doc={"blocks": [{"kind": "text", "text": "Complete."}]}, done=True)
+    story("post.published", "post-6", ref="https://acme.slack.com/archives/C1/p6", drawn="h1")
+    story(
+        "page",
+        "ask-3",
+        page="page-ssql-v2",
+        title="SandSQL v2 tooling research is complete",
+        summary="All 33 tooling decisions are recorded.",
+        blocks=[{"kind": "text", "text": "Nothing remains open."}],
+    )
+    view = web.project(story.state, 50.0)
+    assert view["asks"] == {}
+    assert [p["name"] for p in view["projects"]] == ["ssql-v2"]
+    assert view["projects"][0]["lanes"] == [{"id": "ssql-v2", "asks": []}]
+    lane = next(ln for ln in view["lanes"] if ln["id"] == "ssql-v2")
+    assert (lane["title"], lane["summary"], lane["page"]) == (
+        "SandSQL v2 tooling research is complete",
+        "All 33 tooling decisions are recorded.",
+        "page-ssql-v2",
+    )
+    assert lane["tasks"] == {"done": 1, "failed": 0, "working": 0, "total": 1}
+
+
 
 
