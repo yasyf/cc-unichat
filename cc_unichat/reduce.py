@@ -779,11 +779,9 @@ def published(state: State, event: Event) -> Result:
         for covered in [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]:
             state, more = publish(state, event, covered)
             effects += more
-    if post.gone:
-        state, more = publish(state, event, replace(post, gone=False, folded=post.folded if withdrawn else True))
-        return state, [*effects, *more]
-    if not was.ref and (post.folded or withdrawn):
-        state, more = publish(state, event, post)
+    if post.gone or (not was.ref and (post.folded or withdrawn)):
+        updated = replace(post, gone=False, folded=post.folded if withdrawn else True) if post.gone else post
+        state, more = publish(state, event, updated)
         return state, [*effects, *more]
     if post.folded:
         return state, effects
