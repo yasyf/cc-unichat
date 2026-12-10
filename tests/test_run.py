@@ -2955,6 +2955,7 @@ def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_tol
         host="m-4",
         started=1_796_774_400.0,
         progress="Bash: ccu box --ref spike/a",
+        stepped=1_796_776_200.0,
     )
     r2 = Run(
         id="run-2",
@@ -3005,6 +3006,7 @@ def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_tol
     assert [row["task"] for row in shown["running"]] == ["task-1"]
     assert shown["running"][0]["host"] == "m-4" and shown["running"][0]["progress"] == "Bash: ccu box --ref spike/a"
     assert shown["running"][0]["started"].endswith("PST") and shown["running"][0]["lands"].endswith("PST")
+    assert (shown["running"][0]["started"], shown["running"][0]["stepped"]) == ("Tue 4:00 PM PST", "Tue 4:30 PM PST")
     assert shown["last_told"]["post"] == "post-5"
     assert shown["last_told"]["lands"].endswith("PST")
 
