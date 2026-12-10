@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -1297,3 +1298,67 @@ async def test_stopping_a_live_cursor_run_emits_one_stopped_ended_event(
     assert archived == ["/v1/agents/bc-stop/archive"]
     assert daemon.log.pending() == []
     daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_cursor_follow_emits_alive_on_step_change_with_step_floor_and_keeps_alive_when_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 30.0)
+    monkeypatch.setattr(run, "STEP", 0.06)
+    gate1, gate2 = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                return httpx.Response(201, json={"agent": {"id": "bc-step"}, "run": {"id": "run-step"}})
+            case ("GET", "/v1/agents/bc-step/stream"):
+                calls += 1
+                if calls == 1:
+                    chunks = [sse("tool_call", {"name": "Read", "args": {"path": "hosts.py"}}, eid="e1")]
+                    return httpx.Response(200, stream=SSEStream(chunks, gate=gate1))
+                chunks = [sse("status", {"status": "RUNNING"}, eid="e2")]
+                return httpx.Response(200, stream=SSEStream(chunks, gate=gate2))
+            case ("GET", "/v1/agents/bc-step/runs/run-step"):
+                return httpx.Response(200, json={"id": "run-step", "status": "RUNNING"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, handler, rules="")
+    state = task_state()
+    _, _, started = await run.start(
+        "1.0", Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}), state
+    )
+    live = Run(
+        id="run-1",
+        wait=Wait(deadline=1.0),
+        role="implement",
+        about="task-1",
+        stream=started["stream"],
+        host=started["host"],
+    )
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    k1, _, d1 = await asyncio.wait_for(
+        run.follow(
+            "1.1", Effect("run.follow", {"run": "run-1", "stream": started["stream"], "offset": 0}), state.put(live)
+        ),
+        1.0,
+    )
+    assert k1 == "run.alive" and d1["progress"] == "Read: hosts.py"
+    assert 0.04 <= loop.time() - t0 < 1.0
+
+    same = replace(live, progress="Read: hosts.py")
+    task2 = asyncio.create_task(
+        run.follow(
+            "1.2",
+            Effect("run.follow", {"run": "run-1", "stream": started["stream"], "offset": d1["offset"]}),
+            state.put(same),
+        )
+    )
+    await asyncio.sleep(0.12)
+    assert not task2.done()
+    task2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task2

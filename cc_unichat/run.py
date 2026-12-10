@@ -34,7 +34,7 @@ from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run
 from .pages import AskSummary, ask_status, ask_summaries, deliverable_items, runs_by, slotless
 from .speak import ROLES, flat, prefix, system, told
 
-WARM, ALIVE, EXIT, PRICES = 240.0, 30.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
+WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
@@ -781,8 +781,10 @@ def summary(event: Mapping[str, Any]) -> str | None:
             for block in event["message"]["content"]:
                 if block["type"] == "text" and block["text"].strip():
                     return block["text"].strip().splitlines()[0][:200]
-                if block["type"] == "tool_use" and (said := block["input"].get("description")):
-                    return str(said).strip().splitlines()[0][:200]
+                if block["type"] == "tool_use" and block.get("name") != "ToolSearch":
+                    info = step_input(block["input"])
+                    if said := info.get("description") or info.get("title") or info.get("arg"):
+                        return (said if "description" in info else f"{block['name']} {said}")[:200]
         case "cursor.assistant" if text := (event.get("text") or "").strip():
             return text.splitlines()[0][:200]
         case "cursor.thinking" if text := (event.get("text") or "").strip():
@@ -1187,7 +1189,10 @@ class CursorHost(Host):
             async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
                 while True:
                     try:
-                        due = None if not saw else max(0.0, since + ALIVE - loop.time())
+                        window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
+                        due = None if not saw else since + window - loop.time()
+                        if due is not None and due <= 0:
+                            raise TimeoutError
                         eid, kind, data = await asyncio.wait_for(anext(it), due)
                     except TimeoutError:
                         out = {"offset": stream.stat().st_size} | ({"progress": progress} if progress else {})
@@ -1282,7 +1287,8 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
                     return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
                 case _:
                     progress = summary(event) or progress
-        due = None if result or offset == start else since + ALIVE - loop.time()
+        window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
+        due = None if result or offset == start else since + window - loop.time()
         try:
             if due is not None and due <= 0:
                 raise TimeoutError

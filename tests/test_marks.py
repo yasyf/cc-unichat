@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
+from cc_unichat import marks
+from cc_unichat import slack as slack_mod
 from cc_unichat.intake import event_of
 from cc_unichat.marks import mark, note
-from cc_unichat.model import Effect
+from cc_unichat.model import Effect, State
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import ASKED, SAID, Story, routed
 
@@ -192,3 +197,42 @@ def test_loader_line_and_ask_progress_follow_live_task_runs_and_keep_step_across
 
     story("run.ended", "run-7", outcome="ok")
     assert note(story.state, story.state["ask-1"]) == "Bash: uv run pytest"
+
+
+async def test_status_executor_is_latest_wins_per_ref_without_overlapping_subprocesses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = "https://acme.slack.com/archives/C1/p1800000000000200"
+    active: dict[str, int] = {}
+    max_active: dict[str, int] = {}
+    seen: list[tuple[str, str]] = []
+    first_started, release_first = asyncio.Event(), asyncio.Event()
+
+    async def fake_cc_slack(*args: str, stdin: str | None = None) -> dict[str, str]:
+        ref, text = args[2], args[4]
+        active[ref] = active.get(ref, 0) + 1
+        max_active[ref] = max(max_active.get(ref, 0), active[ref])
+        seen.append((ref, text))
+        try:
+            if ref == LINK and text == "first":
+                first_started.set()
+                await release_first.wait()
+        finally:
+            active[ref] -= 1
+        return {}
+
+    monkeypatch.setattr(slack_mod, "cc_slack", fake_cc_slack)
+    t1 = asyncio.create_task(marks.status("1.0", Effect("status", {"ref": LINK, "text": "first"}), State()))
+    await first_started.wait()
+    t2 = asyncio.create_task(marks.status("2.0", Effect("status", {"ref": LINK, "text": "stale"}), State()))
+    t3 = asyncio.create_task(marks.status("3.0", Effect("status", {"ref": LINK, "text": "latest"}), State()))
+    t_other = asyncio.create_task(marks.status("4.0", Effect("status", {"ref": other, "text": "other"}), State()))
+    assert await asyncio.wait_for(t_other, 0.5) == ("status.shown", other, {"text": "other"})
+    assert active[LINK] == 1
+    release_first.set()
+    r1, r2, r3 = await asyncio.wait_for(asyncio.gather(t1, t2, t3), 0.5)
+    assert max_active[LINK] == 1
+    assert r1 == ("status.shown", LINK, {"text": "first"})
+    assert r2 is None
+    assert r3 == ("status.shown", LINK, {"text": "latest"})
+    assert [text for ref, text in seen if ref == LINK] == ["first", "latest"]
