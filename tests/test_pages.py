@@ -1598,7 +1598,7 @@ def test_completed_lane_page_treats_superseded_failures_as_history_and_leads_wit
     story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Research complete."}]}, done=True)
     story("post.published", f"post-{story.state.seq}", ref="web/p1")
 
-    view = pages.view(story.state, "page-lane-a", story.t)
+    view = pages.view(story.state, "page-lane-a", story.at)
     tasks_block = next(b for b in view["blocks"] if b["kind"] == "tasks")
     rows = view["rows"][tasks_block["id"]]["tasks"]
     assert [(r["id"], r["state"], r.get("reason")) for r in rows] == [
