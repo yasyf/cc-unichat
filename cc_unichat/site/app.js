@@ -594,19 +594,6 @@ function labelTables(root) {
   }
 }
 
-const runStepsNext = new Map();
-
-function labelRunSteps(root) {
-  for (const details of root.querySelectorAll('details[data-cc-steps-run]')) {
-    const pill = details.querySelector(':scope > summary .cc-pill');
-    if (!pill) continue;
-    const more = Boolean(details.querySelector('.cc-steps-more')) || runStepsNext.get(details.dataset.ccStepsRun) != null;
-    const base = pill.textContent.replace(/^First\s+/i, '');
-    const want = more ? `First ${base}` : base;
-    if (pill.textContent !== want) pill.textContent = want;
-  }
-}
-
 function sizeDiagramSvg(frame, kind) {
   if (!['mermaid', 'dot', 'chart'].includes(kind)) return;
   const svg = frame.querySelector('svg');
@@ -801,7 +788,6 @@ async function ccLoadSteps(runId, after) {
   });
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
   const page = await res.json();
-  runStepsNext.set(runId, page.next ?? null);
   return { ...page, steps: (page.steps ?? []).map(humanizeRunStep) };
 }
 
@@ -974,10 +960,7 @@ function wireCcPage(el) {
   el._wired = true;
   if (el.shadowRoot) {
     syncShadowPageStyles(el.shadowRoot);
-    new MutationObserver(() => {
-      labelTables(el.shadowRoot);
-      labelRunSteps(el.shadowRoot);
-    }).observe(el.shadowRoot, { childList: true, subtree: true, characterData: true });
+    new MutationObserver(() => labelTables(el.shadowRoot)).observe(el.shadowRoot, { childList: true, subtree: true });
   }
   el.cardRenderer = (card, host) => {
     hostedCardData.set(host, card);
@@ -1078,10 +1061,7 @@ function syncCcPage(el, given, rowsMap) {
     el.doc = doc;
   }
   el.updateRows(rowsMap);
-  if (el.shadowRoot) {
-    labelTables(el.shadowRoot);
-    labelRunSteps(el.shadowRoot);
-  }
+  if (el.shadowRoot) labelTables(el.shadowRoot);
   decorateCitations(el, rowsMap);
   for (const host of el.querySelectorAll(':scope > .cc-card-host')) {
     const card = hostedCardData.get(host);
