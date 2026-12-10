@@ -268,7 +268,7 @@ def tail(out: bytes, err: bytes, limit: int = TAIL) -> str:
     return clip(e or o, limit)
 
 
-async def spawned(*argv: str, stdin: str | None = None) -> tuple[int, str]:
+async def spawned(*argv: str, stdin: str | None = None, warned: bool = False) -> tuple[int, str]:
     pipe = asyncio.subprocess.PIPE
     p = await asyncio.create_subprocess_exec(*argv, stdin=pipe if stdin is not None else None, stdout=pipe, stderr=pipe)
     try:
@@ -279,7 +279,7 @@ async def spawned(*argv: str, stdin: str | None = None) -> tuple[int, str]:
             await p.wait()
         raise
     code = p.returncode or 0
-    return code, out.decode() if code == 0 else tail(out, err)
+    return code, (err if warned else out).decode() if code == 0 else tail(out, err)
 
 
 async def gh(*argv: str) -> str:
