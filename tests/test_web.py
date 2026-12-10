@@ -1340,7 +1340,10 @@ def test_empty_turn_is_idle_not_done_or_waiting_on_him() -> None:
 
     assert story.state[ask].wait == OWNER
     assert statuses(story, ask) == (("idle", None), "idle")
-    assert pages.derived(story.state, story.state["lane-a"]) == [{"kind": "status", "state": "waiting", "text": "Idle"}]
+    sums = pages.ask_summaries(story.state, pages.runs_by(story.state))
+    assert pages.derived(story.state, story.state["lane-a"], sums) == [
+        {"kind": "status", "state": "waiting", "text": "Idle"}
+    ]
     assert [r["status"] for r in run.projection(story.state, "lane-a")["open"] if r["id"] == ask] == ["idle"]
     story("lane.asked", "lane-a", text="Follow-up work")
     follow_up = f"ask-{story.state.seq}"
@@ -1351,7 +1354,10 @@ def test_empty_turn_is_idle_not_done_or_waiting_on_him() -> None:
         ask: "idle",
         follow_up: "working",
     }
-    derived_rows = pages.rows(story.state, pages.derived(story.state, story.state["lane-a"])[0], 0.0)["items"]
+    by = pages.runs_by(story.state)
+    sums = pages.ask_summaries(story.state, by)
+    block = pages.derived(story.state, story.state["lane-a"], sums)[0]
+    derived_rows = pages.rows(story.state, block, 0.0, by, sums, {})["items"]
     assert {i["id"]: i["status"] for i in derived_rows} == {ask: "idle", follow_up: "working"}
     assert active_queue_asks({"follow_up": web.project(story.state, 0.0)}) == {"follow_up": [follow_up]}
 
@@ -1425,7 +1431,7 @@ def test_six_idle_lane_asks_read_idle_across_every_surface_while_live_timer_stay
     assert [view["asks"][id]["status"] for id in six_ids] == ["idle"] * 6
     assert view["queue"] == []
     assert view["asks"]["ask-7"]["status"] == pages.due_at(state, timer)
-    derived_rows = pages.rows(state, pages.derived(state, state[META])[0], 0.0)["items"]
+    derived_rows = pages.rows(state, pages.derived(state, state[META], sums)[0], 0.0, by, sums, {})["items"]
     assert [(i["id"], i["status"]) for i in derived_rows] == [(id, "idle") for id in six_ids]
     assert "Waiting on you" not in slack.canvas(state, META, 0.0)
     assert "owner" not in spend.live(state, 0.0)
@@ -1441,7 +1447,9 @@ def test_six_idle_lane_asks_read_idle_across_every_surface_while_live_timer_stay
     assert [woken_view["asks"][id]["status"] for id in six_ids] == ["idle"] * 6
     assert [woken_view["asks"][id]["on"] for id in six_ids] == [[]] * 6
     assert [(r["id"], r["status"]) for r in run.projection(woken, META)["open"]] == [(id, "idle") for id in six_ids]
-    woken_rows = pages.rows(woken, pages.derived(woken, woken[META])[0], 0.0)["items"]
+    w_by = pages.runs_by(woken)
+    w_sums = pages.ask_summaries(woken, w_by)
+    woken_rows = pages.rows(woken, pages.derived(woken, woken[META], w_sums)[0], 0.0, w_by, w_sums, {})["items"]
     assert [(i["id"], i["status"]) for i in woken_rows] == [(id, "idle") for id in six_ids]
 
     assigned_run = Run(
@@ -1453,7 +1461,10 @@ def test_six_idle_lane_asks_read_idle_across_every_surface_while_live_timer_stay
     assert [(id, assigned_view["asks"][id]["status"]) for id in six_ids] == expected
     assert [assigned_view["asks"][id]["on"] for id in six_ids] == [["run-99"], [], [], [], [], []]
     assert [(r["id"], r["status"]) for r in run.projection(assigned, META)["open"]] == expected
-    assigned_rows = pages.rows(assigned, pages.derived(assigned, assigned[META])[0], 0.0)["items"]
+    a_by = pages.runs_by(assigned)
+    a_sums = pages.ask_summaries(assigned, a_by)
+    block = pages.derived(assigned, assigned[META], a_sums)[0]
+    assigned_rows = pages.rows(assigned, block, 0.0, a_by, a_sums, {})["items"]
     assert [(i["id"], i["status"]) for i in assigned_rows] == expected
     assert active_queue_asks({"idle": view, "woken": woken_view, "assigned": assigned_view}) == {
         "idle": ["ask-7"],
@@ -1532,7 +1543,10 @@ def test_rendering_many_idle_or_unanswered_asks_scales_linearly(monkeypatch: pyt
         assert calls == {"waiting": 0, "told": 0}
         proj_steps = counted.steps
         counted.steps = 0
-        rows = pages.rows(state, pages.derived(state, state[META])[0], 0.0)["items"]
+        by = pages.runs_by(state)
+        sums = pages.ask_summaries(state, by)
+        block = pages.derived(state, state[META], sums)[0]
+        rows = pages.rows(state, block, 0.0, by, sums, pages.produced(state))["items"]
         assert len(rows) == n and all(r["status"] == "idle" for r in rows)
         assert calls == {"waiting": 0, "told": 0}
         return len(state.subjects), web_steps, proj_steps, counted.steps
@@ -2126,8 +2140,8 @@ def test_rendering_a_deep_chain_of_asks_scales_linearly() -> None:
         assert [(r["id"], r["status"]) for r in proj["open"]] == [("ask-1", "waiting on you")]
         proj_steps = counted.steps
         counted.steps = 0
-        live = next(b for b in pages.derived(state, state["lane-b"]) if b["kind"] == "live")
-        rows = pages.rows(state, live, 0.0)["items"]
+        live = next(b for b in pages.derived(state, state["lane-b"], sums) if b["kind"] == "live")
+        rows = pages.rows(state, live, 0.0, by, sums, pages.produced(state))["items"]
         assert len(rows) == n - 1
         return n, sum_steps, web_steps, proj_steps, counted.steps
 
@@ -2137,6 +2151,58 @@ def test_rendering_a_deep_chain_of_asks_scales_linearly() -> None:
     assert web_200 / n200 <= web_3 / n3 + 2
     assert proj_200 / n200 <= proj_3 / n3 + 2
     assert rows_200 / n200 <= rows_3 / n3 + 2
+
+
+def test_full_render_computes_ask_summaries_and_live_by_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    dec_doc = {"title": "Ship it?", "blocks": [{"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]}]}
+    subjects: list[Subject] = [
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Lane(id="lane-b", wait=OWNER, channel="C2"),
+        pages.Page(id="page-lane-a", wait=None, about="lane-a", lane="lane-a", title="Lane A", at=1.0),
+        pages.Page(id="page-lane-b", wait=None, about="lane-b", lane="lane-b", title="Lane B", at=1.0),
+    ]
+    for i in range(1, 21):
+        lid = "lane-a" if i <= 10 else "lane-b"
+        aid, tid, did = f"ask-{i}", f"task-{i}", f"dec-{i}"
+        subjects.extend(
+            (
+                Ask(id=aid, wait=until(tid, did), words=f"Ask {i}", source=f"web/{i}", lane=lid),
+                Task(id=tid, wait=OWNER, ask=aid, lane=lid, role="builder", brief=f"Task {i}"),
+                Decision(id=did, wait=OWNER, ask=aid, lane=lid, doc=dec_doc, title=f"Dec {i}"),
+                pages.Page(id=f"page-{did}", wait=None, about=did, lane=lid, title=f"Dec {i}", at=float(i)),
+                pages.Page(
+                    id=f"page-tasks-{i}", wait=None, about=aid, lane=lid, title=f"Tasks {i}", at=float(i),
+                    blocks=({"kind": "tasks", "items": [tid]},),
+                ),
+            )
+        )
+    state = State().put(*subjects)
+    counts = {"ask_summaries": 0, "live_by": 0}
+    orig_summaries, orig_live = pages.ask_summaries, pages.live_by
+
+    def counted_summaries(*a: object, **k: object) -> object:
+        counts["ask_summaries"] += 1
+        return orig_summaries(*a, **k)
+
+    def counted_live(*a: object, **k: object) -> object:
+        counts["live_by"] += 1
+        return orig_live(*a, **k)
+
+    monkeypatch.setattr(pages, "ask_summaries", counted_summaries)
+    monkeypatch.setattr(run, "ask_summaries", counted_summaries)
+    monkeypatch.setattr(pages, "live_by", counted_live)
+
+    view = web.project(state, 0.0)
+    assert len(view["asks"]) == 20 and len(view["pages"]) == 43
+    assert counts == {"ask_summaries": 1, "live_by": 1}
+
+    counts.update(ask_summaries=0, live_by=0)
+    assert "Waiting on you" in slack.canvas(state, "lane-a", 0.0)
+    assert counts == {"ask_summaries": 1, "live_by": 1}
+
+    counts.update(ask_summaries=0, live_by=0)
+    assert len(run.projection(state, "lane-a")["open"]) == 20
+    assert counts == {"ask_summaries": 1, "live_by": 1}
 
 
 

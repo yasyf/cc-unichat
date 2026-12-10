@@ -1064,7 +1064,8 @@ def test_lane_page_appends_derived_blocks_skipping_bound_kinds_and_resolves_step
             {"label": "Next", "items": [t2, t1]},
         ],
     }
-    resolved = pages.rows(state, prog, 0.0)["items"]
+    by = pages.runs_by(state)
+    resolved = pages.rows(state, prog, 0.0, by, pages.ask_summaries(state, by), {})["items"]
     assert [(i["id"], i["status"]) for i in resolved] == [(t1, "done"), ("p/CH01", "done"), (t2, "working")]
 
 
@@ -1094,7 +1095,10 @@ def test_decisions_keep_their_doc_title_and_answered_decisions_bind_as_cards() -
     assert web.news(before, story.state)[0]["body"] == doc["title"]
 
     story("decision.answered", dec_id, answer="Lower to $2,000")
-    scoped = pages.rows(story.state, {"kind": "cards", "scope": "lane:lane-a"}, 0.0)["decisions"]
+    by = pages.runs_by(story.state)
+    scoped = pages.rows(
+        story.state, {"kind": "cards", "scope": "lane:lane-a"}, 0.0, by, pages.ask_summaries(story.state, by), {}
+    )["decisions"]
     assert len(scoped) == 1
     card = scoped[0]
     assert card["id"] == dec_id and card["title"] == doc["title"]
@@ -1163,19 +1167,20 @@ def test_parent_lane_page_surfaces_child_decision_and_pr_controls_for_rule_13() 
         Ask(id="ask-2", wait=until("dec-9"), words="Confirm cutover", source="ask-2", lane="lane-b", parent="ask-1"),
         Decision(id="dec-9", wait=OWNER, ask="ask-2", lane="lane-b", doc=dec_doc, title="Cut over traffic now?"),
     )
-    sums = pages.ask_summaries(state, pages.runs_by(state))
+    by = pages.runs_by(state)
+    sums = pages.ask_summaries(state, by)
     assert pages.ask_status(state["ask-1"], sums) == ("waiting on you", None)
     assert sums["ask-1"].has_work is False
     assert sums["ask-1"].controls == ("dec-9",)
 
-    blocks = pages.derived(state, state["lane-a"])
+    blocks = pages.derived(state, state["lane-a"], sums)
     assert blocks[0] == {"kind": "waits", "title": "Waiting on you", "items": ["dec-9"]}
     view = pages.view(state, "page-lane-a", 0.0)
     waits = next(b for b in view["blocks"] if b["kind"] == "waits")
     cards = view["rows"][waits["id"]]["decisions"]
     assert [c["id"] for c in cards] == ["dec-9"]
     assert [o["label"] for o in cards[0]["options"]] == ["Cut over", "Hold"]
-    scoped = pages.rows(state, {"kind": "waits", "scope": "lane:lane-a"}, 0.0)["decisions"]
+    scoped = pages.rows(state, {"kind": "waits", "scope": "lane:lane-a"}, 0.0, by, sums, {})["decisions"]
     assert [c["id"] for c in scoped] == ["dec-9"]
     assert "Waiting on you" in slack.canvas(state, "lane-a", 0.0)
     assert "Cut over traffic now?" in slack.canvas(state, "lane-a", 0.0)
