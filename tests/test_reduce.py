@@ -333,6 +333,7 @@ def test_run_output_records_what_the_run_is_doing() -> None:
     story = routed()
     story("run.alive", "run-2", progress="reading the diff")
     story("run.alive", "run-2")
+    story("run.alive", "run-2", offset=5, progress=None, dollars=0.1, tokens={}, context=10)
     assert story.state["run-2"].progress == "reading the diff"
 
 
