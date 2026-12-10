@@ -5,14 +5,14 @@
     "": {
       "name": "cc-unichat-site",
       "dependencies": {
-        "cc-ui": "github:yasyf/cc-ui#v0.4.2",
+        "cc-ui": "github:yasyf/cc-ui#v0.4.3",
       },
     },
   },
   "packages": {
     "ajv": ["ajv@8.20.0", "", { "dependencies": { "fast-deep-equal": "^3.1.3", "fast-uri": "^3.0.1", "json-schema-traverse": "^1.0.0", "require-from-string": "^2.0.2" } }, "sha512-Thbli+OlOj+iMPYFBVBfJ3OmCAnaSyNn4M1vz9T6Gka5Jt9ba/HIR56joy65tY6kx/FCF5VXNB819Y7/GUrBGA=="],
 
-    "cc-ui": ["cc-ui@github:yasyf/cc-ui#4a03223", { "dependencies": { "ajv": "^8.17.1", "playwright-core": "^1.52.0" }, "bin": { "cc-ui": "./bin/cc-ui.ts" } }, "yasyf-cc-ui-4a03223", "sha512-/3yGREBwPBWSsRq/CgCIDBD/HuhcuyeJ4U8Y/jhH0DcLylbLmXN715Wcs2aL7F7VYR0QzYCbaPC1bRoRpYgMWg=="],
+    "cc-ui": ["cc-ui@github:yasyf/cc-ui#89a6931", { "dependencies": { "ajv": "^8.17.1", "playwright-core": "^1.52.0" }, "bin": { "cc-ui": "./bin/cc-ui.ts" } }, "yasyf-cc-ui-89a6931", "sha512-pSrdFuSYqIaQowO70jGYEDExTWiRoieaYqHYpWGAqY6HzAvDChQzga07lfz8hRpXV+6AqU22Gq5M/vwi0XghcA=="],
 
     "fast-deep-equal": ["fast-deep-equal@3.1.3", "", {}, "sha512-f3qQ9oQy9j2AhBe/H9VC91wLmKBCCU/gDOnKNAYG5hswO7BLKj09Hc5HYNz9cGI++xlpDCIgDaitVs03ATR84Q=="],
 
