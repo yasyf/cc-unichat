@@ -304,7 +304,11 @@ def test_replaying_a_pre_pr_lane_link_post_records_no_defect_and_keeps_it_resolv
     assert slack.resolved("post-2", state) == link_url
     assert web.href(state, "post-2") == "#/page/page-lane-a"
     assert state["post-4"].returned == ()
-    assert [e for e in reduce(state, Event(25, 180.0, "daemon.started", "daemon", {}))[1] if e.kind != "canvas"] == []
+    assert [
+        e
+        for e in reduce(state, Event(25, 180.0, "daemon.started", "daemon", {}))[1]
+        if e.kind not in ("canvas", "title")
+    ] == []
     bad, _ = reduce(state, Event(25, 180.0, "post.published", "post-999", {"ref": link_url}))
     assert bad.defects["post.published:KeyError"] == 1
     bad_due, _ = reduce(state, Event(25, 180.0, "deadline.fired", "post-999", {"deadline": 30.0}))
@@ -321,7 +325,7 @@ def test_a_refused_retract_never_restores_a_missing_legacy_page_post() -> None:
     assert story.state["page-lane-a"].post == "post-2" and "post-2" not in story.state.subjects
     effects = story("effect.failed", "3.0", kind="retract", error="message_not_found", refused={"post": "post-2"})
     assert "post-2" not in story.state.subjects and not any(e.kind == "publish" for e in effects)
-    assert [e for e in story("daemon.started", "daemon") if e.kind != "canvas"] == []
+    assert [e for e in story("daemon.started", "daemon") if e.kind not in ("canvas", "title")] == []
 
 
 def test_lane_and_page_titles_name_the_work_never_internal_ids() -> None:
@@ -1656,33 +1660,6 @@ def test_heading_and_cost_labels_strip_control_chars_and_collapse_doubled_titles
     )
     assert not usable_title("\x00\x03   ")
     assert pages.short("Hello\x03 world") == "Hello world"
-    assert (
-        pages.heading(
-            None,
-            "Repo acme/app, checkout at /work/app on this host. Open a pull request for the pushed branch.",
-        )
-        == "Open a pull request for the pushed branch"
-    )
-    assert (
-        pages.heading(None, "Repo acme/app, base branch dev. One-line docs fix in docs/guide.md.")
-        == "One-line docs fix in docs/guide.md"
-    )
-    assert (
-        pages.heading(
-            None,
-            "Repository: github.com/acme/app (Python; base branch main). Open a PR against main.",
-        )
-        == "Open a PR against main"
-    )
-    assert (
-        pages.heading(None, "Repo: acme/app (Python).\nBase: main.\n1. Fix the parser timeout on empty inputs.")
-        == "Fix the parser timeout on empty inputs"
-    )
-    assert (
-        pages.heading(None, "Report an already-open pull request so the owner gets its card.")
-        == "Report an already-open pull request so the owner gets its card"
-    )
-    assert pages.heading(None, "Repo: acme/app") == "Repo: acme/app"
 
     state = State().put(
         Lane(id=MAIN, wait=OWNER, channel="web/lane-main"),

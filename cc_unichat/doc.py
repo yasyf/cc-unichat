@@ -42,7 +42,11 @@ def usable_title(text: str | None, source: str | None = None) -> bool:
     if "**" in s or "```" in s or ";" in s or s.startswith(("#", "- ", "* ", "{", "[", "~/", "/")):
         return False
     word = r"[^\W\d_]+(?:['’][^\W\d_]+)*"
-    if source:
+    if source and any(
+        w != w.lower()
+        for part in re.split(r"(?:[.!?]+[\"'”’)\]]*(?:\s|$)|\n+)", source)
+        for w in re.findall(word, part)[1:]
+    ):
         src = re.findall(word, source)
         lower_only = {w for w in src if w.islower()} - {w.lower() for w in src if not w.islower()}
         head = re.findall(word, s)
