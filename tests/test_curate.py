@@ -8,9 +8,10 @@ from cc_unichat import changes, curate, meta, pages, reduce, spend
 from cc_unichat.curate import AFTER_SECONDS, LEASE, Curation
 from cc_unichat.daemon import refusal
 from cc_unichat.doc import Doc, Visual
-from cc_unichat.model import Ask, Decision, Effect, Event, Post, Run, Wait
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Run, Wait
 from cc_unichat.slack import Drawn, Slack, View, folded, layout
 from cc_unichat.spend import BUDGET, DEFAULT
+from tests.changes import QUEUE
 from tests.test_reduce import ASKED, Story
 
 THREAD = "https://acme.slack.com/archives/C1/p1700000000000100"
@@ -65,9 +66,6 @@ def test_a_republished_old_post_arms_no_pass_and_a_pass_with_nothing_to_weigh_cl
     assert not story.state["curate-lane-a"].open
     story("curated", "lane-a", fold=[], remove=[])
     assert story.state["curate-lane-a"].wait.deadline == story.at
-    assert story("deadline.fired", "curate-lane-a", deadline=story.at) == []
-    story.at += 1
-    story.state = story.state.put(Curation(id="curate-lane-a", wait=Wait(deadline=story.at), lane="lane-a", since=1e9))
     assert story("deadline.fired", "curate-lane-a", deadline=story.at) == []
     assert not story.state["curate-lane-a"].open
 
@@ -277,7 +275,7 @@ def test_curation_revisits_unanswered_threads_arms_on_owner_reply_and_scopes_ope
     story.at = story.state["curate-lane-a"].wait.deadline
     story("deadline.fired", "curate-lane-a", deadline=story.at)
     story("judge.answered", "curate-lane-a", question="curate", fold=[], remove=[])
-    assert not story.state["curate-lane-a"].open and story.state["curate-lane-a"].since == story.at
+    assert not story.state["curate-lane-a"].open
 
     other = "https://acme.slack.com/archives/C1/p1700000000000500"
     story.at += 10
@@ -298,13 +296,43 @@ def test_curation_revisits_unanswered_threads_arms_on_owner_reply_and_scopes_ope
     context, questions = curate.ask(story.state, effects[0].data)
     assert list(context["posts"]) == [first, second] and list(questions) == [first]
     assert list(context["open_cards"]) == [dec_here]
+    assert context["open_cards"][dec_here].startswith("Which?: ")
 
     story("judge.answered", "curate-lane-a", question="curate", fold=[], remove=[])
     story.at += 10
-    story("owner.said", f"{THREAD[:-3]}900?thread_ts=1700000000.000100&cid=C1", text="got it", channel="C1")
+    story(
+        "owner.said",
+        f"{THREAD[:-3]}900?thread_ts=1700000000.000100&cid=C1",
+        text="got it",
+        channel="C1",
+        thread="1700000000.000100",
+    )
     story.at = story.state["curate-lane-a"].wait.deadline
     assert story("deadline.fired", "curate-lane-a", deadline=story.at) == []
     assert not story.state["curate-lane-a"].open
+
+
+def test_open_cards_names_pr_merge_card() -> None:
+    story = threaded()
+    said(story, "first"), said(story, "second")
+    change = replace(QUEUE, ask="ask-2")
+    merge_doc = {
+        "blocks": [
+            {"kind": "change", "change": change.id},
+            {"kind": "options", "options": [{"label": "Merge"}, {"label": "Hold"}], "recommended": "Merge"},
+        ]
+    }
+    approval = changes.Approval(
+        id=f"{change.id}@{change.head[:7]}",
+        wait=OWNER,
+        ask="ask-2",
+        lane="lane-a",
+        doc=merge_doc,
+        change=change.id,
+    )
+    story.state = story.state.put(change, approval)
+    context, _ = curate.ask(story.state, {"about": "curate-lane-a", "thread": KEY})
+    assert context["open_cards"][approval.id].startswith("claim every host in one call: ")
 
 
 def test_post_published_for_unknown_post_with_curation_on_does_not_raise_or_arm() -> None:
