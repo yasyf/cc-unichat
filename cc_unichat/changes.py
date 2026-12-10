@@ -18,7 +18,7 @@ from .effects import executor
 from .hosts import PROFILES
 from .model import OWNER, Decision, Effect, Event, Post, Run, State, Subject, Task, Wait
 from .reduce import HANDLERS, RULES, WAKE, Result, addressed, deliver, fold_posts, on, publish, redraw, settle, withdraw
-from .speak import card_post, unaddressed
+from .speak import unaddressed
 
 APPROVE, HOLD, PAST, QUEUE = "Merge", "Hold", "Merge past the queue", "Keep it in the queue"
 IDLE, VERDICT_LEASE, COMPARED, PORTED, TAIL = 3600.0, 120.0, 300, 20_000, 2048
@@ -747,7 +747,11 @@ HOLD_CARD = "an approval card is withdrawn by holding its change: ccu change PR 
 def say_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
     w = subjects.get(data.get("withdraws") or "")
     target = subjects.get(w.about) if isinstance(w, Post) else w
-    return unaddressed(subjects, id, data) or (HOLD_CARD if isinstance(target, Approval) else card_post(subjects, data))
+    if msg := unaddressed(subjects, id, data) or (HOLD_CARD if isinstance(target, Approval) else None):
+        return msg
+    if isinstance(w, Post) and isinstance(target, Decision):
+        return f"{w.id} is the card for {target.id}; withdraw the decision by its id"
+    return None
 
 
 RULES["say"] = say_rule

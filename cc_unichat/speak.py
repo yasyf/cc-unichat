@@ -78,18 +78,9 @@ def thread(subjects: Mapping[str, Subject], to: str | None) -> str | None:
     return to if ADDRESS.match(to or "") else None
 
 
-def unaddressed(subjects: Mapping[str, Subject], _: str, data: Mapping[str, Any]) -> str | None:
-    return None if not (to := data.get("to")) or thread(subjects, to) is not None else NOWHERE.format(to)
-
-
-def card_post(subjects: Mapping[str, Subject], data: Mapping[str, Any]) -> str | None:
-    post = subjects.get(data.get("withdraws") or "")
-    if isinstance(post, Post) and isinstance(dec := subjects.get(post.about), Decision):
-        return f"{post.id} is the card for {dec.id}; withdraw the decision by its id"
-    return None
-
-
-RULES["say"] = lambda s, i, d: unaddressed(s, i, d) or card_post(s, d)
+unaddressed = RULES["say"] = lambda s, _, d: (
+    None if not (to := d.get("to")) or thread(s, to) is not None else NOWHERE.format(to)
+)
 
 
 @on("say")
