@@ -293,7 +293,7 @@ def checkback_note(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any
     tracked = {
         c.id: c.title for c in state.live(Change) if c.lane == t.lane or c.id in t.brief or f"#{c.number}" in t.brief
     }
-    return {"brief": task.brief, "ask": ask.title or ask.words, "tracked": tracked}, {"redundant": CHECKBACK}
+    return {"brief": task.brief, "ask": ask.words, "tracked": tracked}, {"redundant": CHECKBACK}
 
 
 @question("defect", lambda state, data, answers: {"cluster": answers.get("cluster", "new")})
