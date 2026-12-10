@@ -179,8 +179,9 @@ def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None
     return state, effects
 
 
-def withdraw(state: State, event: Event, id: str) -> Result:
-    state, effects = state.put(replace(state[id], wait=None)), []
+def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Result:
+    extra = {"closed": why, "closed_at": event.at} if isinstance(s := state[id], Decision) else {}
+    state, effects = state.put(replace(s, wait=None, **extra)), []
     for gone in [p for p in state.of(Post) if p.about == id and not p.gone]:
         state = state.put(replace(gone, wait=None, gone=True))
         effects += [Effect("retract", {"post": gone.id})] if gone.ref else []
@@ -212,6 +213,9 @@ def has_replies(state: State, post: Post) -> bool:
 
 def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
     state = state.put(replace(post, wait=None, returned=tuple(why)))
+    live = any(p.ref or p.open for p in state.of(Post) if p.about == post.about)
+    if isinstance(d := state.subjects.get(post.about), Decision) and d.open and not live:
+        state = state.put(replace(d, wait=None))
     ask, lane = owning(state, post.about), lane_of(state, post.about)
     if ask and (ask.open or post.done):
         return reopen(state, event, ask)

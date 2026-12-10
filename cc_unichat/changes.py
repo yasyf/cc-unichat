@@ -417,13 +417,14 @@ def offer(change: Change) -> dict[str, Any]:
 
 def advance(state: State, event: Event, change: Change, effects: list[Effect], tell: bool = False) -> Result:
     prior, updated = state.subjects.get(change.id), None
-    bypass = state.subjects.get(change.bypass) if change.bypass else None
-    if bypass is not None and bypass.open and (bypass.head != change.head or change.status != "open"):
-        state, retracted = withdraw(state, event, bypass.id)
+    bypass, closed = state.subjects.get(change.bypass) if change.bypass else None, change.status != "open"
+    if bypass is not None and bypass.open and (bypass.head != change.head or closed):
+        state, retracted = withdraw(state, event, bypass.id, f"the PR {change.status}" if closed else "the PR changed")
         change, effects = replace(change, bypass=None), [*effects, *retracted]
     approval = state.subjects.get(change.approval) if change.approval else None
-    if closed := change.status != "open":
-        state = state.put(replace(approval, wait=None)) if approval is not None and approval.open else state
+    if closed:
+        if approval is not None and approval.open:
+            state = state.put(replace(approval, wait=None, closed=f"the PR {change.status}", closed_at=event.at))
         change, tell = replace(change, wait=None), True
     else:
         ok = landable(state, change)
@@ -434,13 +435,13 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
         if asks(change) and not current:
             id, body = f"{change.id}@{change.head[:7]}", offer(change)
             if change.approval and change.approval != id:
-                state, retracted = withdraw(state, event, change.approval)
+                state, retracted = withdraw(state, event, change.approval, "the PR changed")
                 effects = [*effects, *retracted]
             state = state.put(Approval(id=id, wait=OWNER, ask=change.ask, lane=change.lane, doc=body, change=change.id))
             state, posted = publish(state, event, addressed(state, event, f"post-{id}.{event.seq}", id, body))
             change, effects, updated = replace(change, approval=id), [*effects, *posted], id
         elif approval is not None and approval.open and not asks(change):
-            state, retracted = withdraw(state, event, approval.id)
+            state, retracted = withdraw(state, event, approval.id, "the PR was held" if change.held else "withdrawn")
             effects = [*effects, *retracted]
         elif current and approval.doc != (body := offer(change)):
             state, more = redraw(state.put(replace(approval, doc=body)), event, approval.id, body)

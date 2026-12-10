@@ -25,7 +25,7 @@ const RENDERERS = {
     ? `<ul class="rows">${prs.map((pr) => `<li data-key="${kit.esc(pr.id)}">${h.dot(pr.status)}${h.open(pr.id, pr.title)}${pr.waiting ? h.approve(pr) : '<small>Needs nothing from you</small>'}</li>`).join('')}</ul>`
     : h.empty('Nothing here waits on your Approve now.')),
   waits: (kit, h) => h.draw(({ decisions = [], prs = [] }) => {
-    const asks = decisions.filter((d) => !d.answered).map((d) => `<li data-key="${kit.esc(d.id)}">${h.dot('waiting')}${h.open(d.id, d.title)}<span class="picks">${(d.options ?? []).map((o) => `<button class="kit-btn${o.label === d.recommended ? ' primary' : ''}" data-kit-answer="${kit.esc(d.card)}" data-label="${kit.esc(o.label)}">${kit.esc(o.label)}</button>`).join('')}</span></li>`);
+    const asks = decisions.filter((d) => !d.answered && !d.closed).map((d) => `<li data-key="${kit.esc(d.id)}">${h.dot('waiting')}${h.open(d.id, d.title)}<span class="picks">${(d.options ?? []).map((o) => `<button class="kit-btn${o.label === d.recommended ? ' primary' : ''}" data-kit-answer="${kit.esc(d.card)}" data-label="${kit.esc(o.label)}">${kit.esc(o.label)}</button>`).join('')}</span></li>`);
     const merges = prs.filter((pr) => pr.waiting).map((pr) => `<li data-key="${kit.esc(pr.id)}">${h.dot('waiting')}${h.open(pr.id, pr.title)}${h.approve(pr)}</li>`);
     return asks.length || merges.length ? `<ul class="rows">${[...asks, ...merges].join('')}</ul>` : h.empty('✓ Nothing here waits on you now.');
   }),
@@ -46,8 +46,23 @@ const RENDERERS = {
     const ceilings = Object.entries(cost.ceilings ?? {}).map(([rank, [used, cap]]) => {
       const ratio = cap > 0 ? Math.min(1, used / cap) : used > 0 ? 1 : 0;
       const tone = ratio >= 1 ? 'bad' : ratio >= 0.8 ? 'warn' : '';
-      return `<div class="cap-row"><div class="pair"><span>${kit.esc(capNames[rank] || rank)}</span><strong>${h.money(used)} of ${h.money(cap)}</strong></div><div class="meter"><span class="${tone}" style="width:${Math.round(ratio * 100)}%"></span></div></div>`;
+      const note = ratio >= 1
+        ? 'Ceiling reached — new runs wait for you to raise it, or until midnight.'
+        : ratio >= 0.8
+          ? 'Getting close — nothing needs you yet.'
+          : 'Nothing needs you.';
+      return `<div class="cap-row"><div class="pair"><span>${kit.esc(capNames[rank] || rank)}</span><strong>${h.money(used)} of ${h.money(cap)}</strong></div><div class="meter"><span class="${tone}" style="width:${Math.round(ratio * 100)}%"></span></div><small class="cap-note ${tone}">${note}</small></div>`;
     }).join('');
+    const laneRows = Object.entries(cost.by?.lane ?? {}).filter(([, v]) => v > 0).sort(([, a], [, b]) => b - a);
+    const maxLane = laneRows[0]?.[1] || 0;
+    const laneChart = laneRows.length
+      ? `<section class="cost-section"><b>Spend by lane${cost.day ? ` · ${kit.esc(cost.day)}` : ' today'}</b><div class="bar-chart">${laneRows.map(([id, v]) => {
+        const label = lanes[id] || (id === 'unknown' ? 'Unassigned' : id);
+        const name = lanes[id] ? `<a href="#" data-kit-open="#/lane/${encodeURIComponent(id)}">${kit.esc(label)}</a>` : kit.esc(label);
+        const width = Math.max(2, Math.round((v / maxLane) * 100));
+        return `<div class="bar-row"><span class="bar-label">${name}</span><span class="bar-track"><span class="bar-fill" style="width:${width}%"></span></span><strong class="bar-val">${h.money(v)}</strong></div>`;
+      }).join('')}</div></section>`
+      : '';
     const askRows = Object.entries(cost.by?.ask ?? {}).filter(([, v]) => v > 0).sort(([, a], [, b]) => b - a);
     const renderAsk = ([id, v]) => `<li class="pair"><span>${asks[id] ? h.open(id, asks[id]) : kit.esc(id === 'unknown' ? 'Routing & overhead' : id)}</span><strong>${h.money(v)}</strong></li>`;
     const topAsks = askRows.slice(0, 5);
@@ -64,12 +79,12 @@ const RENDERERS = {
     const breakdown = total > 0
       ? `<details class="fold"><summary>Breakdown by workstream, role, and model</summary><div class="groups">${group('By workstream', cost.by?.lane, lanes, 'Unassigned')}${group('By role', cost.by?.role, roles, 'Other')}${group('By model', cost.by?.model, {}, 'Unassigned')}</div></details>`
       : '';
-    return `<dl class="tiles">${facts.map(([k, v, sub]) => `<div class="tile"><dt>${k}</dt><dd>${v}</dd>${sub ? `<small>${sub}</small>` : ''}</div>`).join('')}</dl>${ceilings ? `<section class="cost-section"><b>Ceilings today</b><div class="caps">${ceilings}</div></section>` : ''}${asksBlock}${breakdown}`;
+    return `<dl class="tiles">${facts.map(([k, v, sub]) => `<div class="tile"><dt>${k}</dt><dd>${v}</dd>${sub ? `<small>${sub}</small>` : ''}</div>`).join('')}</dl>${ceilings ? `<section class="cost-section"><b>Ceilings today</b><div class="caps">${ceilings}</div></section>` : ''}${laneChart}${asksBlock}${breakdown}`;
   }),
   metrics: (kit, h) => h.draw(({ items = [], decisions = [], prs = [] }) => {
     if (!items.length) return h.empty('No metrics in this scope yet.');
     const tiles = [
-      ['decisions waiting', decisions.filter((d) => !d.answered).length],
+      ['decisions waiting', decisions.filter((d) => !d.answered && !d.closed).length],
       ['PRs awaiting approval', prs.filter((pr) => pr.waiting).length],
       ['ready to land', prs.filter((pr) => pr.ready).length],
       [`of ${items.length} done`, items.filter((i) => i.status === 'done').length],
@@ -87,7 +102,11 @@ const CSS = `#app{display:grid;gap:8px}
 .tile dt{color:var(--muted);font-size:12px}.tile dd{margin:0;font-weight:600;font-size:16px}.tile small{color:var(--muted);font-size:11px}
 .cost-section{display:grid;gap:6px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:#fff}
 .caps{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}.cap-row{display:grid;gap:4px}
+.cap-note{color:var(--muted);font-size:11px}.cap-note.warn{color:var(--warn)}.cap-note.bad{color:var(--bad)}
 .meter{height:5px;border-radius:999px;background:var(--line);overflow:hidden}.meter span{display:block;height:100%;background:var(--accent);border-radius:999px}.meter span.warn{background:var(--warn)}.meter span.bad{background:var(--bad)}
+.bar-chart{display:grid;gap:7px}.bar-row{display:grid;grid-template-columns:minmax(90px,170px) minmax(0,1fr) auto;align-items:center;gap:8px;font-size:13px}
+.bar-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.bar-track{height:10px;border-radius:999px;background:var(--line);overflow:hidden}
+.bar-fill{display:block;height:100%;border-radius:999px;background:var(--accent)}.bar-val{font-variant-numeric:tabular-nums;font-size:12px}
 .cost-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
 .fold{padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}.fold summary{cursor:pointer;color:var(--muted);font-size:13px}.fold[open] summary{margin-bottom:8px}
 .groups{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}

@@ -111,6 +111,8 @@ class Decision(Subject):
     doc: Mapping[str, Any]
     answer: str | None = None
     picked: tuple[str, ...] = ()
+    closed: str | None = None
+    closed_at: float | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
