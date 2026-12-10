@@ -371,26 +371,25 @@ def test_titling_emits_once_per_changed_subject_and_surfaces_prefer_the_stored_t
         "blocks": [{"kind": "options", "options": [{"label": "Ship"}, {"label": "Wait"}]}],
     }
     decided = story("decide", "ask-1", doc=dec_doc)
-    assert Effect("title", {"about": "dec-4", "text": "Ship parser fix before Friday?"}) in decided
+    assert all(e.kind != "title" for e in decided)
     replaced = story("decide", "ask-1", doc={**dec_doc, "title": "Ship parser fix today?"}, replaces="dec-4")
-    assert Effect("title", {"about": "dec-4", "text": "Ship parser fix today?"}) in replaced
+    assert all(e.kind != "title" for e in replaced)
     ended = story("run.ended", "run-3", outcome="ok", result="All parser tests pass on main")
     assert Effect("title", {"about": "run-3", "text": "All parser tests pass on main"}) in ended
 
     assert story("titled", "ask-1", title="Fix flaky parser test") == []
     assert story("titled", "task-3", title="Add parser regression test") == []
-    assert story("titled", "dec-4", title="Ship parser fix today") == []
     assert story("titled", "run-3", title="Parser tests pass") == []
 
     snap = web.project(story.state, 0.0)
     assert snap["asks"]["ask-1"]["title"] == "Fix flaky parser test"
     assert snap["tasks"]["task-3"]["title"] == "Add parser regression test"
-    assert snap["queue"][0]["title"] == "Ship parser fix today"
+    assert snap["queue"][0]["title"] == "Ship parser fix today?"
     assert next(r for r in snap["runs"] if r["id"] == "run-3")["summary"] == "Parser tests pass"
     assert pages.lane_name(story.state, "lane-a") == "Fix flaky parser test"
     lane_view = pages.view(story.state, "page-lane-a", 0.0)
     assert lane_view["title"] == "Fix flaky parser test"
-    assert lane_view["rows"][lane_view["blocks"][0]["id"]]["items"][0]["title"] == "Ship parser fix today"
+    assert lane_view["rows"][lane_view["blocks"][0]["id"]]["items"][0]["title"] == "Ship parser fix today?"
     assert lane_view["rows"][lane_view["blocks"][1]["id"]]["items"][0]["title"] == "Add parser regression test"
     assert pages.view(story.state, "page-dec-4", 0.0)["ask"]["title"] == "Fix flaky parser test"
     assert pages.shown(story.state, "ask-1", {})["title"] == "Fix flaky parser test"
@@ -460,6 +459,13 @@ async def test_the_title_executor_reads_its_key_from_its_secret_command_never_th
     monkeypatch.setenv("CEREBRAS_API_KEY", "csk-second")
     assert "CEREBRAS_API_KEY" not in run.environment("run-1", "owner") and capsys.readouterr().err == ""
 
+    titled_ask = Ask(id="ask-1", wait=OWNER, words="uploads time out", source="C1/1.0", title="Upload timeouts")
+    task_state = lanes().put(titled_ask)
+    await judge.title("4.0", Effect("title", {"about": "task-4", "text": "retry uploads"}), task_state)
+    sent = seen[-1][2]["messages"][-1]["content"]
+    assert config.text("voice/titles.md").strip() in sent
+    assert "\nKind: task\nAsk: Upload timeouts\nRecord:\nretry uploads" in sent
+
 
 async def test_with_no_title_key_titles_go_quietly_off_said_once_with_no_failed_effect_or_defect(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -490,8 +496,7 @@ def test_stale_title_reply_is_ignored_while_matching_and_legacy_titled_events_ap
     story("decide", "ask-1", doc=doc)
     story("decide", "ask-1", doc=doc | {"title": "New card?"}, replaces="dec-6")
     story("titled", "dec-6", title="New card", text="New card?")
-    story("titled", "dec-6", title="Old card", text="Old card?")
-    assert story.state["dec-6"].title == "New card"
+    assert story.state["dec-6"].title is None
 
     story("titled", "ask-1", title="Legacy replay title")
     assert story.state["ask-1"].title == "Legacy replay title"

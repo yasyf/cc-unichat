@@ -411,8 +411,7 @@ async def judge(id: str, effect: Effect, state: State) -> Outcome | None:
 
 
 def raw(s: Subject | None) -> str | None:
-    field = {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and s.outcome == "ok" else "_")
-    return s.doc.get("title") if isinstance(s, Decision) else getattr(s, field, None)
+    return getattr(s, {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and s.outcome == "ok" else "_"), None)
 
 
 def titling(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
@@ -426,17 +425,20 @@ AFTER.append(titling)
 
 @executor("title")
 async def title(id: str, effect: Effect, state: State) -> Outcome:
-    prompt = "Name this in at most eight plain words, as a heading a busy reader scans. Reply with the heading only."
     name, about, text = TITLE["key_env"], effect.data["about"], effect.data["text"]
     if not (key := config.secret(name)):
         if name not in UNTITLED:
             UNTITLED.add(name)
             print(f"no titles: [secrets] {name} gives no key; restart the daemon once it does", file=sys.stderr)
         return "title.off", about, {}
+    sub, ask = state.subjects.get(about), state.subjects.get(spend.ask_of(state, about) or "")
+    meta = [f"Kind: {type(sub).__name__.lower()}"] if sub else []
+    meta += [f"Ask: {ask.title}"] if isinstance(ask, Ask) and ask.id != about and ask.title else []
+    prompt = "\n".join([config.text("voice/titles.md").strip(), "", *meta, f"Record:\n{text}"])
     try:
-        said = await spawnllm.call(f"{prompt}\n\n{text}", backend=small(key))
+        said = await spawnllm.call(prompt, backend=small(key))
     except BackendCallError:
-        said = await spawnllm.call(f"{prompt}\n\n{text}", backend=small(config.secret(name, fresh=True) or key))
+        said = await spawnllm.call(prompt, backend=small(config.secret(name, fresh=True) or key))
     return "titled", about, {"title": said.replace("\0", "").strip(), "text": text}
 
 
