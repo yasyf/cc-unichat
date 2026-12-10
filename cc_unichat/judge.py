@@ -296,9 +296,11 @@ def checkback_noted(state: State, data: Mapping[str, Any], answers: Answers) -> 
 
 @question("checkback_note", checkback_noted)
 def checkback_note(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
-    task = state[data["about"]]
-    tracked = {c.id: c.title for c in state.live(Change)}
-    return {"brief": task.brief, "ask": state[task.ask].words, "tracked": tracked}, {"redundant": CHECKBACK}
+    task, ask = (t := state[data["about"]]), state[t.ask]
+    tracked = {
+        c.id: c.title for c in state.live(Change) if c.lane == t.lane or c.id in t.brief or f"#{c.number}" in t.brief
+    }
+    return {"brief": task.brief, "ask": ask.title or ask.words, "tracked": tracked}, {"redundant": CHECKBACK}
 
 
 def nearby_clusters(signature: str, clusters: Mapping[str, str]) -> dict[str, str]:
