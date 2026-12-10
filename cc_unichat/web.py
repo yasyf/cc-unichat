@@ -439,12 +439,6 @@ def news(before: State, after: State) -> list[dict[str, str]]:
 def about_title(state: State | None, id: str | None, names: Mapping[str, str]) -> tuple[str | None, str | None]:
     if not (state and id):
         return None, None
-    if isinstance(sub := state.subjects.get(id), Run) and isinstance(lane := state.subjects.get(sub.about), Lane):
-        asks = [a for aid in sub.asks if isinstance(a := state.subjects.get(aid), Ask)]
-        real = [a for a in asks if pages.answered_card(state, a) is None] or asks
-        if len(real) == 1:
-            return real[0].id, pages.ask_heading(state, real[0], 72)
-        return None, names[lane.id]
     if isinstance(ask := state.subjects.get(spend.ask_of(state, id) or ""), Ask):
         return ask.id, pages.ask_heading(state, ask, 72)
     return None, names.get(lane) if (lane := spend.lane_of(state, id)) else None

@@ -434,6 +434,86 @@ async def test_a_pending_advice_call_is_held_when_a_ceiling_was_reached_since_it
     assert asked in story("decision.answered", raised.id, answer=raised.label)
 
 
+def test_spend_and_web_share_one_ask_attribution_including_page_rewrites_and_checks() -> None:
+    from cc_unichat import pages, web
+    from cc_unichat.spend import ask_of
+
+    story = Story()
+    story.at = time.time()
+    story("owner.said", "C1/1.0", text="First ask", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    turn1 = story.state["lane-a"].run
+    assert turn1 is not None and story.state[turn1].asks == frozenset({"ask-1"})
+    story(
+        "decide",
+        "ask-1",
+        doc={"title": "Pick one?", "blocks": [{"kind": "options", "options": [{"label": "A"}, {"label": "B"}]}]},
+    )
+    dec_id = f"dec-{story.state.seq}"
+    dec_page = f"page-{dec_id}"
+    story("page", dec_id, page=dec_page, title="Pick one", blocks=[{"kind": "text", "text": "Details."}])
+    story(
+        "post.rewritten",
+        dec_page,
+        doc=story.state[dec_page].doc,
+        was=story.state[dec_page].doc,
+        spent=[{"model": "gemini", "tokens": {}, "dollars": 0.12}],
+    )
+    story("say", "ask-1", doc=SAID)
+    post_id = f"post-{story.state.seq}"
+    story("judge.answered", post_id, question="advice", spent=[{"model": "jev", "tokens": {}, "dollars": 0.15}])
+    story("run.ended", turn1, outcome="ok", dollars=0.20)
+
+    story("page", "lane-a", page="page-lane-a", title="Lane page", blocks=[{"kind": "text", "text": "Summary."}])
+    story(
+        "post.rewritten",
+        "page-lane-a",
+        doc=story.state["page-lane-a"].doc,
+        was=story.state["page-lane-a"].doc,
+        spent=[{"model": "gemini", "tokens": {}, "dollars": 0.30}],
+    )
+
+    story("owner.said", "C1/2.0", text="Second ask", channel="C1")
+    ask2 = f"ask-{story.state.seq}"
+    story("judge.answered", ask2, question="route", lane="lane-a", channel="C1")
+    turn2 = story.state["lane-a"].run
+    assert turn2 is not None
+    story("run.ended", turn2, outcome="ok", dollars=0.25)
+
+    multi = Run(
+        id="run-multi",
+        wait=None,
+        role="owner",
+        about="lane-a",
+        lane="lane-a",
+        asks=frozenset({"ask-1", ask2}),
+        outcome="ok",
+        dollars=0.40,
+        finished=story.at,
+    )
+    state = story.state.put(multi)
+
+    assert ask_of(state, turn1) == "ask-1"
+    assert ask_of(state, turn2) == ask2
+    assert ask_of(state, "run-multi") is None
+    assert ask_of(state, dec_page) == "ask-1"
+    assert ask_of(state, "page-lane-a") is None
+
+    view = web.project(state, story.at)
+    by_ask = view["cost"]["by"]["ask"]
+    assert by_ask["ask-1"] == pytest.approx(0.20 + 0.12 + 0.15)
+    assert by_ask[ask2] == pytest.approx(0.25)
+    assert by_ask["unknown"] == pytest.approx(0.30 + 0.40)
+    assert sum(by_ask.values()) == pytest.approx(view["cost"]["dollars"])
+    assert view["cost"]["by"]["lane"]["lane-a"] == pytest.approx(view["cost"]["dollars"])
+
+    rows = {r["id"]: r for r in view["runs"]}
+    assert rows[turn1]["ask"] == "ask-1"
+    assert rows[turn2]["ask"] == ask2
+    assert rows["run-multi"]["ask"] is None
+    assert rows["run-multi"]["for_title"] == pages.lane_name(state, "lane-a")
+
+
 def test_hosted_rank_caps_count_only_remote_and_cursor_runs() -> None:
     story = Story()
     story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
