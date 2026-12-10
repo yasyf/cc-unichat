@@ -20,6 +20,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import aclosing, contextmanager
 from dataclasses import asdict
 from datetime import datetime
+from itertools import groupby
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -796,31 +797,16 @@ CURSOR_TOOLS = {
     "run_terminal_cmd": "Shell",
     "read_file": "Read",
     "edit_file": "Edit",
-    "str_replace": "Edit",
     "write_file": "Write",
     "delete_file": "Delete",
     "grep_search": "Grep",
-    "codebase_search": "Grep",
     "file_search": "Glob",
     "web_fetch": "WebFetch",
     "web_search": "WebSearch",
 }
-ACTION_TOOLS = {
-    "Read": ("file_path", "path"),
-    "Edit": ("file_path", "path"),
-    "Write": ("file_path", "path"),
-    "MultiEdit": ("file_path", "path"),
-    "NotebookEdit": ("notebook_path", "file_path", "path"),
-    "Delete": ("file_path", "path"),
-    "Grep": ("pattern", "query"),
-    "Glob": ("globPattern", "pattern", "query"),
-    "WebFetch": ("url",),
-    "WebSearch": ("query", "searchTerm"),
-}
+ACTION_TOOLS = frozenset("Read Edit Write MultiEdit NotebookEdit Delete Grep Glob WebFetch WebSearch".split())
 SHELL_WRAP = re.compile(r"^(?:/\S+/)?(?:z|ba)?sh\s+-[a-z]*c\s+")
-STEP_ARGS = tuple(
-    "command pattern globPattern query searchTerm path file_path notebook_path url targetDirectory prompt title".split()
-)
+STEP_ARGS = tuple("command pattern globPattern query path file_path url targetDirectory prompt title".split())
 STEP_SKIP = frozenset(
     "parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior "
     "hardTimeout fileOutputThresholdBytes closeStdin timeout description explanation".split()
@@ -830,25 +816,17 @@ STEP_SKIP = frozenset(
 def cursor_tool(event: Mapping[str, Any]) -> tuple[str, Any]:
     name, args = str(event.get("name") or "tool"), event.get("args")
     if name == "mcp" and isinstance(args, Mapping):
-        server = str(args.get("serverIdentifier") or args.get("providerIdentifier") or args.get("server") or "").strip()
-        raw = args.get("name")
-        tool = str(
-            args.get("toolName") or (raw.removeprefix(f"{server}-") if server and isinstance(raw, str) else raw or name)
-        ).strip()
-        label = f"{server}: {tool}" if server and tool else tool or server or name
-        return label, args["args"] if isinstance(args.get("args"), Mapping) else args
+        return f"{args['serverIdentifier']}: {args['toolName']}", args["args"] if isinstance(
+            args.get("args"), Mapping
+        ) else args
     return CURSOR_TOOLS.get(name, name), args
 
 
 def tool_step(name: str, a: Any) -> str | None:
-    if not isinstance(a, Mapping):
-        return None
-    if desc := step_input(a).get("description"):
-        return desc[:200]
-    if keys := ACTION_TOOLS.get(name):
-        if arg := next((v.strip().splitlines()[0] for k in keys if isinstance(v := a.get(k), str) and v.strip()), ""):
-            return f"{name} {arg}"[:200]
-    return None
+    info = step_input(a) if isinstance(a, Mapping) else {}
+    if desc := info.get("description"):
+        return desc
+    return f"{name} {info['arg']}"[:200] if name in ACTION_TOOLS and "arg" in info else None
 
 
 def unwrap_shell(cmd: str) -> str:
@@ -924,25 +902,16 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
         if e.get("type") == "cursor.tool_call" and e["name"] != "ToolSearch":
             note("".join(said))
             said.clear()
-            cid, name, a = e["callId"], *cursor_tool(e)
-            row = calls.setdefault(cid, {"id": cid, "tool": name, "title": name})
+            name, a = cursor_tool(e)
+            row = calls.setdefault(e["callId"], {"id": e["callId"], "tool": name, "title": name})
             info = step_input(a) if isinstance(a, Mapping) and a else {}
-            if e["name"] == "mcp" and isinstance(e.get("args"), Mapping):
-                desc = info.get("description") or name
-                row |= {"tool": name, "title": desc, "description": desc} | (
-                    {"input": info["input"]} if "input" in info else {}
-                )
-                row.pop("arg", None)
-            elif e["name"] != "mcp":
-                row |= {"tool": name} | info
+            if e["name"] == "mcp":
+                info.pop("arg", None)
+                info |= dict.fromkeys(("title", "description"), info.get("description") or name)
+            row |= {"tool": name} | info if a else {}
             row |= {"ok": "success" in r, "output": step_output(r)} if (r := e.get("result")) else {}
     note("".join(said))
-    rows: list[dict[str, Any]] = []
-    last: tuple[Any, Any] | None = None
-    for row in calls.values():
-        if (key := (row.get("tool"), row.get("description") or row.get("title"))) != last:
-            rows.append(row)
-            last = key
+    rows = [next(g) for _, g in groupby(calls.values(), lambda r: (r["tool"], r.get("description") or r["title"]))]
     return {"steps": rows[after : after + size], "next": after + size if len(rows) > after + size else None}
 
 

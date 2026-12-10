@@ -3232,7 +3232,16 @@ def test_cursor_summary_keeps_actions_while_steps_keeps_calls_names_mcp_and_dedu
     )
     assert run.summary(call("Shell", {"command": "pytest", "explanation": "Run tests"})) == "Run tests"
     assert (
-        run.summary(call("mcp", {"toolName": "read_issue", "args": {"id": "1", "description": "Fetch issue details"}}))
+        run.summary(
+            call(
+                "mcp",
+                {
+                    "serverIdentifier": "tracker",
+                    "toolName": "read_issue",
+                    "args": {"id": "1", "description": "Fetch issue details"},
+                },
+            )
+        )
         == "Fetch issue details"
     )
 
@@ -3298,13 +3307,21 @@ def test_cursor_summary_keeps_actions_while_steps_keeps_calls_names_mcp_and_dedu
         call("mcp", callId="m2"),
         call(
             "mcp",
-            {"toolName": "read_issue", "args": {"id": "7", "description": "Fetch issue"}},
+            {
+                "serverIdentifier": "tracker",
+                "toolName": "read_issue",
+                "args": {"id": "7", "description": "Fetch issue"},
+            },
             callId="m2",
             result={"success": {"text": "open"}},
         ),
         call(
             "mcp",
-            {"toolName": "read_issue", "args": {"id": "7", "description": "Fetch issue"}},
+            {
+                "serverIdentifier": "tracker",
+                "toolName": "read_issue",
+                "args": {"id": "7", "description": "Fetch issue"},
+            },
             callId="m3",
             result={"success": {"text": "open"}},
         ),
@@ -3321,7 +3338,7 @@ def test_cursor_summary_keeps_actions_while_steps_keeps_calls_names_mcp_and_dedu
         ("r1", "Read", "a.py"),
         ("e1", "Edit", "a.py"),
         ("r4", "Read", "a.py"),
-        ("m2", "read_issue", "Fetch issue"),
+        ("m2", "tracker: read_issue", "Fetch issue"),
         ("s2", "Shell", "git diff"),
     ]
     by_id = {r["id"]: r for r in rows}
@@ -4625,6 +4642,7 @@ def test_steps_titles_prefer_tool_description_normalize_cursor_tools_and_unwrap_
                         "callId": "c3",
                         "name": "mcp",
                         "args": {
+                            "serverIdentifier": "tracker",
                             "toolName": "read_issue",
                             "args": {"url": "https://example.com/1", "description": "Fetch issue details"},
                         },
@@ -4641,7 +4659,7 @@ def test_steps_titles_prefer_tool_description_normalize_cursor_tools_and_unwrap_
         ("t2", "Bash", "git log -1 --oneline"),
         ("c1", "Shell", "Run unit tests"),
         ("c2", "Glob", "tests/*.py"),
-        ("c3", "read_issue", "Fetch issue details"),
+        ("c3", "tracker: read_issue", "Fetch issue details"),
     ]
     summary_event = {
         "type": "cursor.tool_call",
