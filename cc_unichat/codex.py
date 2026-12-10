@@ -59,6 +59,13 @@ def argv(
     return [*cmd, *tail, *(["resume", resume] if resume else ()), "-"]
 
 
+def mcp_server(spec: Mapping[str, Any]) -> str:
+    heads = spec.get("headers", {})
+    refs = {h: v[2:-1].partition(":-")[0] for h, v in heads.items() if v.startswith("${") and v.endswith("}")}
+    sent = {"http_headers": {h: v for h, v in heads.items() if h not in refs}, "env_http_headers": refs}
+    native = {k: v for k, v in spec.items() if k not in ("type", "headers")} | {k: v for k, v in sent.items() if v}
+    return json.dumps(native, separators=(",", "="), ensure_ascii=False)
+
 def prepare_home(home: Path) -> Path:
     home.mkdir(parents=True, exist_ok=True)
     entry = {"type": "command", "command": f"{shlex.quote(sys.executable)} -m cc_unichat.codex", "timeout": 10}
@@ -160,11 +167,10 @@ class Translator:
 
 
 def inbox_hook() -> None:
-    if not (run_id := os.environ.get("CCU_RUN")):
+    if not os.environ.get("CCU_RUN"):
         return
     ccu = os.environ.get("HOOKS_CCU") or str(Path(sys.executable).with_name("ccu"))
-    env = os.environ | {"CCU_RUN": run_id}
-    res = subprocess.run([ccu, "inbox"], capture_output=True, text=True, timeout=10, env=env)
+    res = subprocess.run([ccu, "inbox"], capture_output=True, text=True, timeout=10)
     if res.returncode == 0 and (news := res.stdout.strip()):
         msg = f"New mail for this run while you work. Fold it into what you are doing:\n\n```\n{news}\n```"
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": msg}}))

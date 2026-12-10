@@ -267,7 +267,8 @@ def command(
             skills = "\n\n".join(p.read_text().strip() for p in sorted((PLUGIN / "skills").glob("*/SKILL.md")))
             rules = f"{rules}\n\n{skills}" if skills else rules
         inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
-        cfg = profile.get("codex_config", ())
+        mcp = [f"mcp_servers.{name}={codex.mcp_server(spec)}" for name, spec in profile.get("mcp", {}).items()]
+        cfg = [*profile.get("codex_config", ()), *mcp]
         return codex.argv(picked, profile["effort"], rules, resume=resume, instructions=inst, config=cfg)
     excluded = [str(Path.home() / ".claude" / "CLAUDE.md"), str(HOME / "checkouts/**")]
     extra = {"claudeMdExcludes": excluded} if local else {}

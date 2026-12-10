@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -3651,6 +3652,33 @@ def test_codex_command_builds_fresh_and_resumed_argv_with_skills_instructions_an
         "hooks": [{"type": "command", "command": "CAPT_HOOK_PROVIDER=codex hook run PreToolUse", "timeout": 10}],
     }
     assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == ["cc-notes@cc-notes", str(run.PLUGIN)]
+
+
+def test_a_codex_roles_mcp_servers_reach_it_and_its_side_chats_with_header_secrets_read_from_its_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"x-api-key": "${SEARCH_KEY:-}", "x-client": "ccu"}
+    search = {"type": "http", "url": "https://mcp.example/mcp", "headers": headers}
+    tools = {"command": "tools-mcp", "args": ["--root", "/work/📚/notes"], "env": {"MODE": "read"}}
+    owner = PROFILES["role"]["owner"] | {"mcp": {"search": search, "tools": tools}}
+    monkeypatch.setitem(PROFILES["role"], "owner", owner)
+    monkeypatch.setitem(PROFILES["role"], "review", PROFILES["role"]["review"] | {"model": "gpt-6.2-sol"})
+
+    def servers(argv: list[str]) -> dict[str, Any]:
+        found = [tomllib.loads(item) for item in argv if item.startswith("mcp_servers.")]
+        return {name: spec for item in found for name, spec in item["mcp_servers"].items()}
+
+    want = {
+        "search": {
+            "url": "https://mcp.example/mcp",
+            "http_headers": {"x-client": "ccu"},
+            "env_http_headers": {"x-api-key": "SEARCH_KEY"},
+        },
+        "tools": tools,
+    }
+    assert servers(command("owner", None, True)) == want
+    assert servers(command("side", None, True, fork="01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2")) == want
+    assert servers(command("review", None, True)) == {}
 
 
 def test_a_failed_codex_turn_records_its_last_calls_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
