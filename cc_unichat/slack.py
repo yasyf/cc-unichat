@@ -83,7 +83,9 @@ class Drawn:
 
     @property
     def digest(self) -> str:
-        return hashlib.sha256(json.dumps([self.text, self.blocks], sort_keys=True).encode()).hexdigest()[:16]
+        base = hashlib.sha256(json.dumps([self.text, self.blocks], sort_keys=True).encode()).hexdigest()[:16]
+        els = (e for b in self.blocks if b.get("type") == "actions" for e in b.get("elements", ()))
+        return f"{base}:undo" if any(e.get("action_id", "").endswith(":undo") for e in els) else base
 
 
 @dataclass(frozen=True)
