@@ -447,18 +447,12 @@ def title_order(s: Subject) -> tuple[int, str]:
 def stale_title(s: Subject, state: State) -> bool:
     return bool(
         isinstance(s, Ask | Task | Run)
-        and (text := raw(s, state))
         and s.title_digest != TITLE_DIGEST
+        and (text := raw(s, state))
         and (
-            (s.title is None and s.title_digest is None)
-            or (
-                s.title
-                and (
-                    (s.open and isinstance(s, Ask | Task))
-                    or not usable_title(s.title, text)
-                    or (isinstance(s, Ask) and s.title.strip().lower() == text.strip().lower())
-                )
-            )
+            (s.open and isinstance(s, Ask | Task))
+            or not usable_title(s.title, text)
+            or (isinstance(s, Ask) and s.title.strip().lower() == text.strip().lower())
         )
     )
 
@@ -515,9 +509,7 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
         return "title.off", about, {}
     sub, ask = state.subjects.get(about), state.subjects.get(spend.ask_of(state, about) or "")
     meta = [f"Kind: {type(sub).__name__.lower()}"] if sub else []
-    meta += (
-        [f"Ask: {ask.title}"] if isinstance(ask, Ask) and ask.id != about and usable_title(ask.title, ask.words) else []
-    )
+    meta += [f"Ask: {ask.title}"] if isinstance(ask, Ask) and ask.id != about and usable_title(ask.title) else []
     body = config.text("voice/titles.md").strip()
     prompt = "\n".join([body, "", *meta, f"Record:\n{text}"])
     try:

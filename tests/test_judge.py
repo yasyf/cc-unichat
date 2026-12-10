@@ -996,6 +996,16 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
             lane="lane-a",
             outcome="ok",
         ),
+        Task(
+            id="task-old-refused",
+            wait=None,
+            brief="Repo acme/app, base branch dev. Clear stale cache entries.",
+            ask="ask-1",
+            lane="lane-a",
+            outcome="ok",
+            title=None,
+            title_digest="old",
+        ),
     )
     assert judge.stale_title(story.state["task-untitled"], story.state)
     assert judge.stale_title(story.state["task-refused"], story.state)
@@ -1009,6 +1019,17 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
     assert story.state["task-refused"].title is None
     assert story.state["task-refused"].title_digest == judge.TITLE_DIGEST
     assert not judge.stale_title(story.state["task-refused"], story.state)
+    assert judge.stale_title(story.state["task-old-refused"], story.state)
+    story(
+        "titled",
+        "task-old-refused",
+        title=None,
+        text="Repo acme/app, base branch dev. Clear stale cache entries.",
+        digest=judge.TITLE_DIGEST,
+    )
+    assert story.state["task-old-refused"].title is None
+    assert story.state["task-old-refused"].title_digest == judge.TITLE_DIGEST
+    assert not judge.stale_title(story.state["task-old-refused"], story.state)
     assert web.run_title(story.state, story.state["run-tc"]) is None
     effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
     assert {e.data["about"] for e in effects} == {"run-ids", "run-tc", "task-tc", "task-untitled"}
