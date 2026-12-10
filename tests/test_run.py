@@ -4462,3 +4462,79 @@ async def test_stopping_a_live_run_emits_one_stopped_ended_event_and_a_dead_open
     assert lost.data["outcome"] == "lost"
     assert server.log.pending() == []
     server.log.db.close()
+
+
+def test_steps_titles_prefer_tool_description_normalize_cursor_tools_and_unwrap_shell(tmp_path: Path) -> None:
+    stream = tmp_path / "steps.jsonl"
+    stream.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "t1",
+                                    "name": "Bash",
+                                    "input": {"command": "git status", "description": "Check working tree"},
+                                },
+                                {
+                                    "type": "tool_use",
+                                    "id": "t2",
+                                    "name": "Bash",
+                                    "input": {"command": '/bin/zsh -lc "git log -1 --oneline"'},
+                                },
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "c1",
+                        "name": "run_terminal_cmd",
+                        "args": {"command": "pytest -q", "description": "Run unit tests"},
+                        "result": {"success": {"stdout": "ok"}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "c2",
+                        "name": "file_search",
+                        "args": {"targetDirectory": "/repo", "globPattern": "tests/*.py"},
+                        "result": {"success": {"files": ["tests/test_a.py"]}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "c3",
+                        "name": "mcp",
+                        "args": {
+                            "toolName": "read_issue",
+                            "args": {"url": "https://example.com/1", "description": "Fetch issue details"},
+                        },
+                        "result": {"success": {"text": "done"}},
+                    }
+                ),
+            ]
+        )
+        + "\n"
+    )
+    rows = run.steps(stream)["steps"]
+    assert [(r["id"], r["tool"], r["title"]) for r in rows] == [
+        ("t1", "Bash", "Check working tree"),
+        ("t2", "Bash", "git log -1 --oneline"),
+        ("c1", "Shell", "Run unit tests"),
+        ("c2", "Glob", "tests/*.py"),
+        ("c3", "read_issue", "Fetch issue details"),
+    ]
+    summary_event = {
+        "type": "cursor.tool_call",
+        "name": "run_terminal_cmd",
+        "args": {"command": "ls", "description": "List files"},
+    }
+    assert run.summary(summary_event) == "List files"

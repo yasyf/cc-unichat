@@ -788,19 +788,57 @@ def summary(event: Mapping[str, Any]) -> str | None:
         case "cursor.thinking" if text := (event.get("text") or "").strip():
             return f"thinking: {text.splitlines()[0].strip('* ')}"[:200]
         case "cursor.tool_call":
-            info = step_input(a) if isinstance(a := event.get("args"), Mapping) else {}
-            d = info.get("description") or info.get("arg") or ("" if isinstance(a, Mapping) else str(a or ""))
-            return f"{event.get('name', 'tool')}: {d.splitlines()[0] if d else ''}"[:200]
+            name, a = cursor_tool(event)
+            info = step_input(a) if isinstance(a, Mapping) else {}
+            if desc := info.get("description"):
+                return desc[:200]
+            d = info.get("arg") or ("" if isinstance(a, Mapping) else str(a or ""))
+            return f"{name}: {d.splitlines()[0] if d else ''}"[:200]
         case "job.out" if text := (event.get("text") or "").strip():
             return text[:200]
     return None
 
 
-STEP_ARGS = ("command", "pattern", "query", "path", "file_path", "url", "targetDirectory", "prompt", "title")
+CURSOR_TOOLS = {
+    "run_terminal_cmd": "Shell",
+    "read_file": "Read",
+    "edit_file": "Edit",
+    "write_file": "Write",
+    "delete_file": "Delete",
+    "grep_search": "Grep",
+    "file_search": "Glob",
+    "list_dir": "Glob",
+}
+SHELL_WRAP = re.compile(r"^(?:/\S+/)?(?:z|ba)?sh\s+-[a-z]*c\s+")
+STEP_ARGS = (
+    "command",
+    "pattern",
+    "globPattern",
+    "query",
+    "path",
+    "file_path",
+    "url",
+    "targetDirectory",
+    "prompt",
+    "title",
+)
 STEP_SKIP = frozenset(
     "parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior "
     "hardTimeout fileOutputThresholdBytes closeStdin timeout description explanation".split()
 )
+
+
+def cursor_tool(event: Mapping[str, Any]) -> tuple[str, Any]:
+    name, args = str(event.get("name") or "tool"), event.get("args")
+    if name == "mcp" and isinstance(args, Mapping):
+        inner = args.get("toolName") or args.get("name") or name
+        return str(inner), args["args"] if isinstance(args.get("args"), Mapping) else args
+    return CURSOR_TOOLS.get(name, name), args
+
+
+def unwrap_shell(cmd: str) -> str:
+    rest = SHELL_WRAP.sub("", cmd.strip())
+    return rest[1:-1] if len(rest) >= 2 and rest[0] == rest[-1] and rest[0] in ("'", '"') else rest
 
 
 def step_input(a: Mapping[str, Any]) -> dict[str, str]:
@@ -820,7 +858,8 @@ def step_input(a: Mapping[str, Any]) -> dict[str, str]:
     else:
         text = "\n".join(f"{k}: {v if isinstance(v, str) else json.dumps(v)}" for k, v in clean.items())
     arg = str(pick).partition("\n")[0][:120]
-    return {k: v for k, v in (("arg", arg), ("description", desc), ("input", text[:4000])) if v}
+    title = desc or (unwrap_shell(arg) if isinstance(cmd, str) else arg)
+    return {k: v for k, v in (("arg", arg), ("description", desc), ("title", title), ("input", text[:4000])) if v}
 
 
 def step_output(raw: Any) -> str:
@@ -854,7 +893,8 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
         if body := text.strip():
             head = body.splitlines()[0][:120]
             extra = {"output": body[:4000]} if "\n" in body or len(body) > 120 else {}
-            calls[id] = {"id": (id := f"note-{len(calls)}"), "tool": "note", "description": head, "ok": True} | extra
+            row = {"id": (id := f"note-{len(calls)}"), "tool": "note", "description": head, "title": head, "ok": True}
+            calls[id] = row | extra
 
     for e in (tr.translate(parse_json(line)) for line in stream.read_bytes().splitlines()):
         if e.get("type") == "cursor.assistant":
@@ -863,14 +903,15 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
             if b["type"] == "text" and e.get("type") == "assistant":
                 note(b.get("text") or "")
             elif b["type"] == "tool_use" and b["name"] != "ToolSearch":
-                calls[b["id"]] = {"id": b["id"], "tool": b["name"]} | step_input(b["input"])
+                calls[b["id"]] = {"id": b["id"], "tool": b["name"], "title": b["name"]} | step_input(b["input"])
             elif b["type"] == "tool_result" and b["tool_use_id"] in calls:
                 calls[b["tool_use_id"]] |= {"ok": not b.get("is_error"), "output": step_output(b.get("content", ""))}
         if e.get("type") == "cursor.tool_call" and e["name"] != "ToolSearch":
             note("".join(said))
             said.clear()
-            row = calls.setdefault(e["callId"], {"id": e["callId"], "tool": e["name"]})
-            row |= step_input(a) if isinstance(a := e.get("args"), Mapping) and a else {}
+            name, a = cursor_tool(e)
+            row = calls.setdefault(e["callId"], {"id": e["callId"], "tool": name, "title": name})
+            row |= step_input(a) if isinstance(a, Mapping) and a else {}
             row |= {"ok": "success" in r, "output": step_output(r)} if (r := e.get("result")) else {}
     note("".join(said))
     rows = list(calls.values())
