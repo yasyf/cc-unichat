@@ -148,17 +148,13 @@ def replaced(state: State, id: str, log: Log | None) -> str:
     if log is None or not (id.startswith("dec-") or id.startswith("page-dec-")):
         return id
     prefix, did = ("page-", id[5:]) if id.startswith("page-dec-") else ("", id)
-    seen: set[str] = set()
-    while did not in seen and not isinstance(state.subjects.get(did), Decision):
-        seen.add(did)
-        if not (did.startswith("dec-") and (n := did[4:]).isdigit()):
-            break
-        events = log.events([int(n)])
-        if not events or events[0].kind != "decide" or not isinstance(target := events[0].data.get("replaces"), str):
-            break
-        did = target
-    resolved = f"{prefix}{did}"
-    return resolved if isinstance(state.subjects.get(did), Decision) and resolved in state.subjects else id
+    if isinstance(state.subjects.get(did), Decision) or not (n := did[4:]).isdigit():
+        return id
+    events = log.events([int(n)])
+    if not events or events[0].kind != "decide" or not isinstance(target := events[0].data.get("replaces"), str):
+        return id
+    resolved = f"{prefix}{target}"
+    return resolved if isinstance(state.subjects.get(target), Decision) and resolved in state.subjects else id
 
 
 def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
