@@ -17,7 +17,7 @@ from cc_unichat import cli, pages, run, slack, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
 from cc_unichat.daemon import TOOLS, refusal
-from cc_unichat.doc import DocError
+from cc_unichat.doc import DocError, usable_title
 from cc_unichat.hosts import META
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
@@ -1625,3 +1625,10 @@ def test_completed_lane_page_treats_superseded_failures_as_history_and_leads_wit
         "working": 0,
         "total": 2,
     }
+
+
+def test_short_keeps_trailing_stars_and_usable_title_rejects_need_to_answer_question() -> None:
+    assert pages.short("Search foo*") == "Search foo*"
+    assert pages.short("**Bold heading**") == "Bold heading"
+    assert not usable_title("Need to answer?")
+    assert not usable_title("Reply with the heading")

@@ -13,7 +13,7 @@ MARKDOWN_LINK = re.compile(r"\[([^\]\n]+)\]\([^)\s]+\)")
 BAD_TITLE = re.compile(
     r"(?i)^(?:brief\s+title|short\s+heading|summary\s+of\s+the\s+request|title\s+for\s+quick)\b"
     r"|^(?:ask|task|run):\s*"
-    r"|\b(?:reply\s+with\s+the\s+heading|oops,\s*i\s+need\s+only|need\s+to\s+answer\?)\b"
+    r"|\b(?:reply\s+with\s+the\s+heading\b|oops,\s*i\s+need\s+only\b|need\s+to\s+answer\b\?)"
 )
 LABEL_CHARS = 30
 TITLE_CHARS = 150
