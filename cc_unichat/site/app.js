@@ -208,6 +208,37 @@ function formatPrTitle(raw) {
   return word && !KEEP_LOWER.has(word) && /[aeiouy]/.test(word) ? rest[0].toUpperCase() + rest.slice(1) : rest;
 }
 
+function headingNames() {
+  const names = new Set(KEEP_LOWER);
+  const add = (value) => {
+    const clean = String(value ?? '').replace(/\u2011/g, '-').trim();
+    if (clean && !/\s/.test(clean) && clean === clean.toLowerCase()) names.add(clean);
+  };
+  for (const [id, c] of Object.entries(view?.changes ?? {})) {
+    const repo = c?.repo || id.split('#')[0];
+    const slash = repo.lastIndexOf('/');
+    if (slash !== -1) add(repo.slice(slash + 1));
+  }
+  for (const l of view?.lanes ?? []) add(l?.id);
+  for (const p of view?.priorities ?? []) add(p?.id);
+  for (const p of view?.projects ?? []) {
+    add(p?.key);
+    for (const l of p?.lanes ?? []) add(l?.id);
+  }
+  return names;
+}
+
+function headingCase(text) {
+  const s = String(text ?? '');
+  const match = s.match(/^(\S+?)((?:['’]s)?[:,;!?…]*)(?=\s|$)([\s\S]*)$/);
+  if (!match) return s;
+  const [, word, tail, rest] = match;
+  const norm = word.replace(/\u2011/g, '-').toLowerCase();
+  if (word !== word.toUpperCase() && headingNames().has(norm)) return `${norm}${tail}${rest}`;
+  if (/^\p{Ll}/u.test(word) && !/[\d._#/]/.test(word)) return `${word[0].toUpperCase()}${word.slice(1)}${tail}${rest}`;
+  return s;
+}
+
 function humanizeRow(row) {
   if (!row || typeof row !== 'object') return;
   if (row.title) row.title = plainLabel(row.title);
@@ -551,17 +582,20 @@ function subjectRow(item) {
         : closedSummary(item.closed, item.closed_at);
   const attempts = (item.attempts ?? []).map((a, i) => attemptNoteHTML(a, `${item.id}-att-${i}`)).join('');
   const brief = item.brief && item.brief !== item.title ? `<details class="brief-disclosure" data-key="brief-${esc(item.id)}"><summary>Full brief</summary>${markdown(item.brief, `brief-${item.id}`)}</details>` : '';
-  return `<div class="work-row" data-key="row-${esc(item.id)}"><a class="work-row-head" href="${esc(itemHref(item.id))}"><span class="work-row-title"><span class="status-dot ${dot}"></span><span title="${esc(plainLabel(item.raw_title ?? item.title))}">${esc(plainLabel(item.title))}</span></span><span class="work-status ${dot}">${esc(status)}</span></a>${note ? `<p class="work-note ${dot}">${esc(note)}</p>` : ''}${errorFold(item.id, item.raw_reason)}${attempts}${brief}</div>`;
+  const rawTitle = plainLabel(item.title);
+  const title = /^(?:task|ask|run)-/.test(item.id ?? '') ? headingCase(rawTitle) : rawTitle;
+  const titleTip = item.raw_title ? plainLabel(item.raw_title) : title;
+  return `<div class="work-row" data-key="row-${esc(item.id)}"><a class="work-row-head" href="${esc(itemHref(item.id))}"><span class="work-row-title"><span class="status-dot ${dot}"></span><span title="${esc(titleTip)}">${esc(title)}</span></span><span class="work-status ${dot}">${esc(status)}</span></a>${note ? `<p class="work-note ${dot}">${esc(note)}</p>` : ''}${errorFold(item.id, item.raw_reason)}${attempts}${brief}</div>`;
 }
 
 function toCcRunRow(r) {
   return {
     id: r.id,
     role: r.label || roleLabel(r.role),
-    title: r.summary,
+    title: r.summary ? headingCase(r.summary) : r.summary,
     model: r.model,
     host: r.host,
-    about: r.for_title || r.about,
+    about: r.for_title ? headingCase(r.for_title) : r.about,
     attach: Array.isArray(r.attach) ? r.attach.join(' ') : r.attach,
     status: r.status ?? (r.live ? 'working' : 'done'),
     reason: r.reason,
@@ -1342,7 +1376,7 @@ function renderChrome() {
   patch('#collections', collectionsHTML);
   patch('#mobile-collections', collectionsHTML);
   const band = view.band;
-  patch('#attention-band', `${band.decisions ? link('#/queue?show=decisions', `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link('#/queue?show=changes', `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((id) => link(itemHref(id), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(view.asks[id]?.title ?? '')}</span>`, 'band-incident')).join('')}`);
+  patch('#attention-band', `${band.decisions ? link('#/queue?show=decisions', `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link('#/queue?show=changes', `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((id) => link(itemHref(id), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(headingCase(view.asks[id]?.title ?? ''))}</span>`, 'band-incident')).join('')}`);
   $('#attention-band').hidden = !band.decisions && !band.changes && !band.incidents.length;
   if ($('#ask-dialog')?.open) patch('#general-composer', composer('', true));
   patch('#keys-content', `<dl class="shortcut-list">${entries(view.keys).map(([key, description]) => `<div><dt><kbd>${esc(key)}</kbd></dt><dd>${esc(description)}</dd></div>`).join('')}<div><dt><kbd>?</kbd></dt><dd>Show keyboard shortcuts</dd></div><div><dt><kbd>Esc</kbd></dt><dd>Close this sheet</dd></div></dl>`);
@@ -1376,7 +1410,7 @@ function runChip(run) {
   const status = run.status ?? (run.live ? 'working' : 'done');
   const dot = statusDot(status);
   const detail = run.progress || run.reason || status;
-  return `<span class="run-chip-wrap" data-key="chip-${esc(run.id)}">${link(itemHref(run.id), `<span class="status-dot ${dot}"></span>${esc(label)}`, 'run-chip')}<span class="run-tooltip" role="tooltip"><strong>${esc(label)}${run.model ? ` · ${esc(run.model)}` : ''}</strong><span>${esc(detail)}</span>${run.for_title ? `<small>For ${esc(run.for_title)}</small>` : ''}<small>${esc(status)}${run.dollars ? ` · ${money(run.dollars)}` : ''}${run.host ? ` · ${esc(run.host)}` : ''}</small></span></span>`;
+  return `<span class="run-chip-wrap" data-key="chip-${esc(run.id)}">${link(itemHref(run.id), `<span class="status-dot ${dot}"></span>${esc(label)}`, 'run-chip')}<span class="run-tooltip" role="tooltip"><strong>${esc(label)}${run.model ? ` · ${esc(run.model)}` : ''}</strong><span>${esc(detail)}</span>${run.for_title ? `<small>For ${esc(headingCase(run.for_title))}</small>` : ''}<small>${esc(status)}${run.dollars ? ` · ${money(run.dollars)}` : ''}${run.host ? ` · ${esc(run.host)}` : ''}</small></span></span>`;
 }
 
 function actionReceipt(id) {
@@ -1574,9 +1608,10 @@ function askSummaryHTML(id, ask, { showProject = false, hideHead = false } = {})
     ...decisions.map((d) => subjectRow({ id: d.id, title: d.title, status: 'waiting on you' })),
     ...made.map((p) => `<div class="work-row" data-key="page-row-${esc(p.id)}"><a class="work-row-head" href="#/page/${encodeURIComponent(p.id)}"><span class="work-row-title"><span class="status-dot done"></span><span>${esc(pageLabel(p))}</span></span><span class="work-status done">Page ↗</span></a></div>`),
   ];
+  const askHead = headingCase(plainLabel(ask.title));
   const head = hideHead
     ? ''
-    : `<a class="ask-card-head" href="${esc(itemHref(id))}"><span class="work-row-title"><span class="status-dot ${liveStep ? 'live' : dot}"></span><strong${expandedHeadings.has(id) ? ' class="expanded"' : ''} data-clamp-head="${esc(id)}" title="${esc(plainLabel(ask.title))}">${esc(plainLabel(ask.title))}</strong></span><span class="ask-card-meta">${progressRing(counts.done, counts.total, countScopeText('this ask', counts))}<span class="work-status ${dot}">${esc(meta)}</span></span></a>`;
+    : `<a class="ask-card-head" href="${esc(itemHref(id))}"><span class="work-row-title"><span class="status-dot ${liveStep ? 'live' : dot}"></span><strong${expandedHeadings.has(id) ? ' class="expanded"' : ''} data-clamp-head="${esc(id)}" title="${esc(askHead)}">${esc(askHead)}</strong></span><span class="ask-card-meta">${progressRing(counts.done, counts.total, countScopeText('this ask', counts))}<span class="work-status ${dot}">${esc(meta)}</span></span></a>`;
   const openLink = hideHead ? `<div class="ask-card-meta">${link(itemHref(id), 'Open ask ↗', 'full-view-link')}</div>` : '';
   return `<article class="ask-card" data-key="ask-card-${esc(id)}">${head}${liveStep ? `<p class="ask-live"><span class="status-dot live"></span><span>${esc(liveStep)}</span></p>` : ''}${wordsDisclosure(`card-${id}`, ask)}${parts.length ? `<div class="ask-units">${parts.join('')}</div>` : ''}${openLink}</article>`;
 }
@@ -1609,7 +1644,7 @@ function laneCardHTML(entry, projectName, { flat = false } = {}) {
       : liveRuns.length ? `${liveRuns.length} running` : 'Done';
   const asksHTML = askIds.length ? `<div class="workstream-body">${askIds.map((id) => askSummaryHTML(id, view.asks[id], { hideHead: Boolean(singleAsk) })).join('')}</div>` : '';
   const laneScope = countScopeText(lane?.tasks ? 'this lane, all asks' : `this lane, ${askIds.length} open ${askIds.length === 1 ? 'ask' : 'asks'}`, counts);
-  return `<article class="workstream-card lane-card" data-key="lane-card-${esc(entry.id)}"><div class="workstream-head"><h3>${link(href, `<span class="status-dot ${dot}"></span><span>${esc(title)}</span>`)}</h3><span class="lane-head-meta">${progressRing(counts.done, counts.total, laneScope)}<span class="work-status ${dot}">${esc(badge)}</span></span></div>${headline ? `<p class="lane-glance lane-headline" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(headline)}">${esc(headline)}</p>` : ''}${summary ? `<p class="lane-glance">${inline(summary)}</p>` : ''}${asksHTML}</article>`;
+  return `<article class="workstream-card lane-card" data-key="lane-card-${esc(entry.id)}"><div class="workstream-head"><h3>${link(href, `<span class="status-dot ${dot}"></span><span>${esc(headingCase(title))}</span>`)}</h3><span class="lane-head-meta">${progressRing(counts.done, counts.total, laneScope)}<span class="work-status ${dot}">${esc(badge)}</span></span></div>${headline ? `<p class="lane-glance lane-headline" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(headline)}">${esc(headline)}</p>` : ''}${summary ? `<p class="lane-glance">${inline(summary)}</p>` : ''}${asksHTML}</article>`;
 }
 
 function projectLanesHTML(project) {
@@ -1643,14 +1678,17 @@ function runRowHTML(run, { showTarget = true } = {}) {
   const status = run.status ?? (run.live ? 'working' : 'done');
   const dot = statusDot(status);
   const task = run.about && view.tasks[run.about];
-  const what = status === 'failed' || status === 'stopped' ? (run.reason || run.summary) : (run.progress || run.summary || (status === 'held' ? workstreamLabel(run.lane) : ''));
-  const dup = what && what === run.for_title;
+  const summary = run.summary ? headingCase(run.summary) : '';
+  const forTitle = run.for_title ? headingCase(run.for_title) : '';
+  const taskTitle = task?.title ? headingCase(task.title) : '';
+  const what = status === 'failed' || status === 'stopped' ? (run.reason || summary) : (run.progress || summary || (status === 'held' ? workstreamLabel(run.lane) : ''));
+  const dup = what && what === forTitle;
   const target = !showTarget
-    ? (task && task.title !== what ? link(itemHref(task.id), esc(task.title)) : '')
+    ? (task && taskTitle !== what ? link(itemHref(task.id), esc(taskTitle)) : '')
     : dup
       ? ''
-      : run.for_title
-        ? (run.ask ? `for ${link(itemHref(run.ask), esc(run.for_title))}` : run.lane ? `for ${link(lanePageHref(run.lane), esc(run.for_title))}` : `for ${esc(run.for_title)}`)
+      : forTitle
+        ? (run.ask ? `for ${link(itemHref(run.ask), esc(forTitle))}` : run.lane ? `for ${link(lanePageHref(run.lane), esc(forTitle))}` : `for ${esc(forTitle)}`)
         : (run.lane ? link(lanePageHref(run.lane), esc(workstreamLabel(run.lane))) : '');
   const facts = [run.count > 1 ? `${run.count} runs` : '', run.model, run.dollars > 0 ? money(run.dollars) : ''].filter(Boolean).join(' · ');
   const note = what ? `<p class="work-note ${dot}">${dup && run.ask ? link(itemHref(run.ask), esc(what)) : esc(what)}</p>` : '';
@@ -1744,9 +1782,10 @@ function agentsHTML() {
       const failedCount = finished.filter((r) => r.status === 'failed').length;
       const askDollars = askId ? (view.cost.by.ask?.[askId] || 0) : overheadDollars;
       const askSpend = askDollars >= 0.005 ? money(askDollars) : '';
-      const askTitle = askId
+      const rawAskTitle = askId
         ? (view.asks[askId]?.title || askRuns.find((r) => r.for_title)?.for_title || askId)
         : (askRuns.length ? 'Routing & overhead' : 'Checks and rewrites');
+      const askTitle = askId && rawAskTitle !== askId ? headingCase(rawAskTitle) : rawAskTitle;
       const askHeading = askId ? link(itemHref(askId), esc(askTitle)) : `<span>${esc(askTitle)}</span>`;
       const askMeta = [live.length ? `${live.length} running` : '', held.length ? `${held.length} held` : '', askSpend].filter(Boolean).join(' · ');
       const foldSummary = `${finished.length} finished ${finished.length === 1 ? 'run' : 'runs'}${failedCount ? ` · ${failedCount} failed` : ''}`;
@@ -1855,7 +1894,7 @@ function mapDocument(type) {
         return {
           id: task.id,
           path: `${path}/${askId}/${task.id}`,
-          title: task.title,
+          title: headingCase(task.title),
           detail: task.progress || task.reason || st,
           kind: 'worker',
           dot: statusDot(st),
@@ -1882,7 +1921,7 @@ function mapDocument(type) {
       children.push(node(`${path}/${askId}/done`, `${doneTasks.length} done`, 'open task list', 'doc', itemHref(askId), [], {
         fold: {
           title: `${doneTasks.length} completed ${doneTasks.length === 1 ? 'task' : 'tasks'}`,
-          items: doneTasks.map((t) => ({ title: plainLabel(t.title), href: itemHref(t.id), dot: 'done', meta: t.reason || '' })),
+          items: doneTasks.map((t) => ({ title: headingCase(plainLabel(t.title)), href: itemHref(t.id), dot: 'done', meta: t.reason || '' })),
         },
       }));
     }
@@ -1890,12 +1929,12 @@ function mapDocument(type) {
       children.push(node(`${path}/${askId}/stopped`, `${stoppedTasks.length} stopped`, 'open task list', 'doc', itemHref(askId), [], {
         fold: {
           title: `${stoppedTasks.length} stopped ${stoppedTasks.length === 1 ? 'task' : 'tasks'}`,
-          items: stoppedTasks.map((t) => ({ title: plainLabel(t.title), href: itemHref(t.id), dot: '', meta: t.reason || 'stopped' })),
+          items: stoppedTasks.map((t) => ({ title: headingCase(plainLabel(t.title)), href: itemHref(t.id), dot: '', meta: t.reason || 'stopped' })),
         },
       }));
     }
     const role = liveStep ? `${ask.status} · ${liveStep}` : ask.reason ? `${ask.status} · ${ask.reason}` : ask.status;
-    return node(`${path}/${askId}`, ask.title, role, 'app', itemHref(askId), children, { subject: askId, counts, countScope: countScopeText('this ask', counts), progress: liveStep, ...extra });
+    return node(`${path}/${askId}`, headingCase(ask.title), role, 'app', itemHref(askId), children, { subject: askId, counts, countScope: countScopeText('this ask', counts), progress: liveStep, ...extra });
   };
   let nodes;
   const edges = [];
@@ -2384,7 +2423,8 @@ const HISTORY_LABELS = { 'owner.said': 'You asked', 'decision.answered': 'You de
 function momentDisplay(moment) {
   const raw = moment.text || subject(moment.subject)?.title || 'View item';
   const isPr = moment.kind === 'merged' || moment.kind === 'change.reported';
-  const text = isPr ? formatPrTitle(raw) : moment.kind === 'run.ended' ? plainLabel(raw) : raw.replace(/[\u00A0\u202F]/g, ' ');
+  const isJev = !isPr && !['owner.said', 'decide', 'decision.answered'].includes(moment.kind);
+  const text = isPr ? formatPrTitle(raw) : isJev ? headingCase(plainLabel(raw)) : raw.replace(/[\u00A0\u202F]/g, ' ');
   const targetId = moment.kind === 'owner.said' ? (moment.ask || moment.subject) : moment.subject;
   const label = moment.label || HISTORY_LABELS[moment.kind] || moment.kind;
   return { raw, text, isPr, targetId, label };
@@ -2425,8 +2465,9 @@ function momentTitleHTML(targetId, label, text, title) {
 function momentGroupHTML(group, day) {
   if (group.items.length === 1) {
     const { moment, info } = group.items[0];
-    const showFor = moment.for_title && moment.for_title !== info.text && moment.for_title !== info.raw;
-    const forLink = showFor ? (moment.ask ? `for ${link(itemHref(moment.ask), esc(moment.for_title))}` : `for ${esc(moment.for_title)}`) : '';
+    const forTitle = moment.for_title ? headingCase(moment.for_title) : '';
+    const showFor = forTitle && forTitle !== info.text && moment.for_title !== info.raw;
+    const forLink = showFor ? (moment.ask ? `for ${link(itemHref(moment.ask), esc(forTitle))}` : `for ${esc(forTitle)}`) : '';
     const spendPart = moment.dollars > 0 ? money(moment.dollars) : '';
     const meta = [forLink, spendPart].filter(Boolean).join(' · ');
     const cls = moment.status === 'failed' ? 'failed' : moment.kind === 'merged' ? 'merged' : '';
@@ -2444,8 +2485,9 @@ function momentGroupHTML(group, day) {
   const sameDay = dayOf(startAt) === dayOf(endAt);
   const rows = group.items.map(({ moment, info }) => {
     const when = sameDay ? clock(moment.at) : `${dayLabel(dayOf(moment.at))}, ${clock(moment.at)}`;
-    const showFor = moment.for_title && moment.for_title !== info.text && moment.for_title !== info.raw;
-    const forPart = showFor ? (moment.ask ? `for ${link(itemHref(moment.ask), esc(moment.for_title))}` : `for ${esc(moment.for_title)}`) : '';
+    const forTitle = moment.for_title ? headingCase(moment.for_title) : '';
+    const showFor = forTitle && forTitle !== info.text && moment.for_title !== info.raw;
+    const forPart = showFor ? (moment.ask ? `for ${link(itemHref(moment.ask), esc(forTitle))}` : `for ${esc(forTitle)}`) : '';
     const spendPart = moment.dollars > 0 ? money(moment.dollars) : '';
     const ref = distinctPrs ? prRef(moment) : '';
     const extra = [ref ? esc(when) : '', moment.reason ? esc(moment.reason) : '', forPart, spendPart].filter(Boolean).join(' · ');
@@ -2510,7 +2552,7 @@ function relatedItems(ids, label, allowMissing = false) {
   const items = (ids ?? []).map((id) => [id, subject(id) ?? (allowMissing ? { title: id, kind: guessKind(id) } : null)]).filter(([, s]) => s);
   return items.length ? `<section class="related-items"><h3 class="eyebrow">${label}</h3>${items.map(([id, s]) => {
     const raw = plainLabel(s.title);
-    const display = s.kind === 'Pull request' ? formatPrTitle(raw) : raw;
+    const display = s.kind === 'Pull request' ? formatPrTitle(raw) : ['Ask', 'Task', 'Run'].includes(s.kind) ? headingCase(raw) : raw;
     return link(itemHref(id), `<span>${esc(display)}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row', s.kind === 'Pull request' ? raw : '');
   }).join('')}</section>` : '';
 }
@@ -2530,14 +2572,14 @@ function itemHTML() {
   }
   if (item.kind === 'Page') {
     const decId = pageDecisionId(data);
-    const askLine = data.ask ? `<p class="page-ask">${data.ask.title === pageLabel(data) ? link(itemHref(data.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(data.ask.id), esc(data.ask.title))}`}</p>` : '';
+    const askLine = data.ask ? `<p class="page-ask">${data.ask.title === pageLabel(data) ? link(itemHref(data.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(data.ask.id), esc(headingCase(data.ask.title)))}`}</p>` : '';
     return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(data.id)}" data-preserve></cc-page>${decId ? thread(decId) : ''}</div>`;
   }
   if (item.kind === 'Decision') {
     if (data.page) {
       if (fetchedItems.get(route.id) !== false) fetchItem(route.id);
       const page = data.page;
-      const askLine = page.ask ? `<p class="page-ask">${page.ask.title === pageLabel(page) ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(page.ask.title))}`}</p>` : '';
+      const askLine = page.ask ? `<p class="page-ask">${page.ask.title === pageLabel(page) ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(headingCase(page.ask.title)))}`}</p>` : '';
       return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${thread(route.id)}</div>`;
     }
     const decId = data.id || route.id;
@@ -2573,7 +2615,7 @@ function itemHTML() {
     const isOpenRelated = (id) => Boolean(decisionOf(id)?.open || (changeOf(id) && !['merged', 'closed'].includes(changeOf(id).status)));
     const openRelated = allRelated.filter(isOpenRelated);
     const closedRelated = allRelated.filter((id) => !isOpenRelated(id));
-    const closedSection = closedRelated.length ? `<details class="ask-fold" data-key="past-related-${esc(route.id)}"><summary>Past decisions &amp; changes (${closedRelated.length})</summary><div class="ask-fold-body">${closedRelated.map((id) => { const s = subject(id) ?? { title: id, kind: guessKind(id) }; const raw = plainLabel(s.title); const display = s.kind === 'Pull request' ? formatPrTitle(raw) : raw; return link(itemHref(id), `<span>${esc(display)}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row', s.kind === 'Pull request' ? raw : ''); }).join('')}</div></details>` : '';
+    const closedSection = closedRelated.length ? `<details class="ask-fold" data-key="past-related-${esc(route.id)}"><summary>Past decisions &amp; changes (${closedRelated.length})</summary><div class="ask-fold-body">${closedRelated.map((id) => { const s = subject(id) ?? { title: id, kind: guessKind(id) }; const raw = plainLabel(s.title); const display = s.kind === 'Pull request' ? formatPrTitle(raw) : ['Ask', 'Task', 'Run'].includes(s.kind) ? headingCase(raw) : raw; return link(itemHref(id), `<span>${esc(display)}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row', s.kind === 'Pull request' ? raw : ''); }).join('')}</div></details>` : '';
     const pagesSection = made.length ? `<section class="related-items"><h3 class="eyebrow">Pages</h3>${made.map((p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(pageLabel(p))}</span><span class="muted">Page ↗</span>`, 'related-row')).join('')}</section>` : '';
     const newestPosts = data.posts.slice().reverse();
     const leadPage = askLeadPage(route.id, data);
@@ -2656,7 +2698,7 @@ function renderPage() {
       const decId = pageDecisionId(page);
       if (decId && !decisionOf(decId) && fetchedItems.get(decId) !== false) fetchItem(decId);
       title = pageLabel(page); eyebrow = decId ? 'Decision' : 'Page'; subtitle = '';
-      const askLine = page.ask ? `<p class="page-ask">${page.ask.title === title ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(page.ask.title))}`}</p>` : '';
+      const askLine = page.ask ? `<p class="page-ask">${page.ask.title === title ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(headingCase(page.ask.title)))}`}</p>` : '';
       html = `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${decId ? thread(decId) : ''}</div>`;
     } else if (fetchedItems.get(route.id) !== false) {
       fetchItem(route.id);
@@ -2671,7 +2713,8 @@ function renderPage() {
     const loading = !item && fetchedItems.get(route.id) !== false;
     const raw = item?.data?.doc?.title || item?.title || (loading ? route.id : 'Item unavailable');
     const isPr = item?.kind === 'Pull request';
-    title = isPr ? formatPrTitle(raw) : raw;
+    const isJev = ['Ask', 'Task', 'Run'].includes(item?.kind);
+    title = isPr ? formatPrTitle(raw) : isJev ? headingCase(raw) : raw;
     titleTip = isPr ? plainLabel(raw) : '';
     eyebrow = item?.kind ?? (loading ? guessKind(route.id) : 'History');
     subtitle = item?.kind === 'Run' && runRoleModel(item.data) !== title ? runRoleModel(item.data) : '';
@@ -2695,6 +2738,22 @@ function renderPage() {
   renderContext();
 }
 
+function headingPageRows(rows) {
+  const out = {};
+  for (const [key, slice] of entries(rows)) {
+    if (!slice || typeof slice !== 'object') { out[key] = slice; continue; }
+    const next = { ...slice };
+    if (Array.isArray(slice.tasks)) next.tasks = slice.tasks.map((t) => t?.title ? { ...t, title: headingCase(t.title) } : t);
+    if (Array.isArray(slice.items)) next.items = slice.items.map((it) => it?.title && /^(?:task|ask|run)-/.test(it.id ?? '') ? { ...it, title: headingCase(it.title) } : it);
+    if (Array.isArray(slice.runs)) next.runs = slice.runs.map((r) => r ? { ...r, ...(r.summary ? { summary: headingCase(r.summary) } : {}), ...(r.title ? { title: headingCase(r.title) } : {}), ...(r.for_title ? { for_title: headingCase(r.for_title) } : {}) } : r);
+    if (slice.asks && typeof slice.asks === 'object' && !Array.isArray(slice.asks)) {
+      next.asks = Object.fromEntries(Object.entries(slice.asks).map(([k, v]) => [k, typeof v === 'string' ? headingCase(v) : v]));
+    }
+    out[key] = next;
+  }
+  return out;
+}
+
 function renderCcPages() {
   const item = route.page === 'item' ? subject(route.id) : null;
   const liveDecision = route.page === 'item' ? decisionOf(route.id) : null;
@@ -2716,15 +2775,16 @@ function renderCcPages() {
     const settled = listed?.answer ? answeredLine(answeredSummary(pageDec, listed.answer, listed.answered_at, listed)) : listed?.closed ? closedSummary(listed.closed, listed.closed_at) : null;
     const glance = settled && page.glance ? { ...page.glance, status: settled } : page.glance;
     const doc = { title: pageLabel(page), ...(page.summary ? { summary: page.summary } : {}), ...(glance ? { glance } : {}), blocks };
-    const rowsMap = { all: { runs: view.runs.map(toCcRunRow) }, ...(page.rows ?? {}) };
+    const rowsMap = { all: { runs: view.runs.map(toCcRunRow) }, ...headingPageRows(page.rows) };
     syncCcPage($(route.page === 'page' || archivedDecPage || itemPage ? '#cc-page-view' : route.page === 'lane' ? '#cc-page-lane' : '#cc-page-dec'), doc, rowsMap);
     return;
   }
   if (route.page !== 'item' || !item) return;
   if (item.kind === 'Run') {
+    const runTitle = headingCase(item.title);
     const row = toCcRunRow(item.data);
-    if (row.title === item.title) row.title = '';
-    const doc = { title: item.title, blocks: [{ id: 'b0', kind: 'run', run: item.data.id }] };
+    if (row.title === runTitle) row.title = '';
+    const doc = { title: runTitle, blocks: [{ id: 'b0', kind: 'run', run: item.data.id }] };
     syncCcPage($('#cc-page-run'), doc, { b0: { runs: [row] } });
   } else if (item.kind === 'Ask') {
     const el = $('#cc-page-ask-tasks');
@@ -2736,7 +2796,7 @@ function renderCcPages() {
       const record = runs.flatMap((r) => r.produced ?? [])[0];
       return {
         id: t.id,
-        title: t.title,
+        title: headingCase(t.title),
         role: runs[0]?.label || roleLabel(runs[0]?.role || t.role || 'builder'),
         state: t.status ?? (t.open ? 'working' : 'done'),
         started: starts.length ? Math.min(...starts) : undefined,
@@ -2785,10 +2845,16 @@ function renderContext() {
   };
   if (item?.kind === 'Run' && data.about) {
     const task = taskOf(data.about);
-    if (task) addBelong(plainLabel(task.title), link(itemHref(task.id), `<span>↳</span><span>${esc(plainLabel(task.title))}</span>`, 'context-row'));
+    if (task) {
+      const label = headingCase(plainLabel(task.title));
+      addBelong(label, link(itemHref(task.id), `<span>↳</span><span>${esc(label)}</span>`, 'context-row'));
+    }
   }
   if (ask?.project) addBelong(ask.project, link(projectHref(projectFor(ask.project)?.key ?? ask.project), `<span class="project-symbol"></span>${esc(ask.project)}`, 'context-row'));
-  if (item?.kind === 'Run' && !ask && data.ask) addBelong(data.for_title || data.ask, link(itemHref(data.ask), `<span>↳</span><span>${esc(data.for_title || data.ask)}</span>`, 'context-row'));
+  if (item?.kind === 'Run' && !ask && data.ask) {
+    const label = data.for_title ? headingCase(data.for_title) : data.ask;
+    addBelong(label, link(itemHref(data.ask), `<span>↳</span><span>${esc(label)}</span>`, 'context-row'));
+  }
   if (lane) {
     const laneName = workstreamLabel(lane);
     const laneTarget = view.priorities.some((p) => p.id === lane) ? priorityHref(lane) : lanePageHref(lane);
@@ -2799,13 +2865,13 @@ function renderContext() {
   const unlocks = queued?.unlocks ?? [];
   if (unlocks.length) {
     const kindLabel = { change: 'PR', task: 'Task', decision: 'Decision', ask: 'Ask' };
-    html += `<section class="context-section"><h2 class="eyebrow">What your call unlocks</h2>${unlocks.map((u) => `<a class="blocker-link" href="${esc(itemHref(u.id))}"${u.kind === 'change' ? ` title="${esc(u.title)}"` : ''}><strong>${esc(u.kind === 'change' ? formatPrTitle(u.title) : u.title)}</strong><span>${esc(kindLabel[u.kind] ?? u.kind)}</span></a>`).join('')}${queued.since != null ? `<p class="muted">Waiting ${relative(queued.since)}</p>` : ''}</section>`;
+    html += `<section class="context-section"><h2 class="eyebrow">What your call unlocks</h2>${unlocks.map((u) => `<a class="blocker-link" href="${esc(itemHref(u.id))}"${u.kind === 'change' ? ` title="${esc(u.title)}"` : ''}><strong>${esc(u.kind === 'change' ? formatPrTitle(u.title) : (u.kind === 'task' || u.kind === 'ask') ? headingCase(u.title) : u.title)}</strong><span>${esc(kindLabel[u.kind] ?? u.kind)}</span></a>`).join('')}${queued.since != null ? `<p class="muted">Waiting ${relative(queued.since)}</p>` : ''}</section>`;
   }
   if (runs.length) html += `<section class="context-section"><h2 class="eyebrow">On it</h2>${runs.map((r) => `<div class="context-run" data-key="context-${esc(r.id)}">${runChip(r)}${r.progress ? `<p>${esc(r.progress)}</p>` : ''}</div>`).join('')}</section>`;
   if (!ask && !selected && ['now', 'agents'].includes(route.page)) {
     const live = view.runs.filter((r) => r.live);
     const held = view.runs.filter((r) => r.status === 'held');
-    html += `<section class="context-section"><h2 class="eyebrow">Moving now</h2>${live.map((r) => `<div class="context-run" data-key="context-${esc(r.id)}">${runChip(r)}${r.progress ? `<p>${esc(r.progress)}</p>` : ''}${r.for_title ? `<p class="context-for">${r.ask ? link(itemHref(r.ask), esc(r.for_title)) : esc(r.for_title)}</p>` : ''}</div>`).join('') || '<p class="muted">No agents running.</p>'}</section>`;
+    html += `<section class="context-section"><h2 class="eyebrow">Moving now</h2>${live.map((r) => `<div class="context-run" data-key="context-${esc(r.id)}">${runChip(r)}${r.progress ? `<p>${esc(r.progress)}</p>` : ''}${r.for_title ? `<p class="context-for">${r.ask ? link(itemHref(r.ask), esc(headingCase(r.for_title))) : esc(headingCase(r.for_title))}</p>` : ''}</div>`).join('') || '<p class="muted">No agents running.</p>'}</section>`;
     if (held.length) {
       const grouped = new Map();
       for (const r of held) {
