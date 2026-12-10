@@ -260,26 +260,39 @@ function decisionRecord(id) {
   const live = view?.decisions?.[id];
   const pg = view?.pages?.[`page-${id}`];
   const pgDec = pg ? Object.values(pg.rows ?? {}).flatMap((r) => r.decisions ?? []).find((d) => d.id === id) : null;
+  const listed = view?.listed?.find((p) => p.id === `page-${id}` || p.about === id);
   const picked = live?.picked?.length ? live.picked : pgDec?.picked?.length ? pgDec.picked : null;
   const options = (live?.options ?? pgDec?.options ?? []).map((o) => typeof o === 'string' ? o : o.label);
-  return { picked, options };
+  let answeredAt = live?.answered_at ?? live?.closed_at ?? pgDec?.answered_at ?? pgDec?.closed_at ?? pgDec?.answered?.at ?? listed?.answered_at ?? listed?.closed_at ?? null;
+  if (answeredAt == null) {
+    for (let i = moments.length - 1; i >= 0; i -= 1) {
+      if (moments[i].kind === 'decision.answered' && moments[i].subject === id) {
+        answeredAt = moments[i].at;
+        break;
+      }
+    }
+  }
+  return { picked, options, answeredAt };
 }
 
-function answeredSummary(id, answer, at) {
-  const { picked, options } = decisionRecord(id);
+function answeredSummary(id, answer, answeredAt = null) {
+  const { picked, options, answeredAt: recordAt } = decisionRecord(id);
   if (picked?.length) {
     const label = picked.join(', ');
     return { picked: label, label };
   }
   if (answer && options.includes(answer)) return { picked: answer, label: answer };
-  const when = moments.find((m) => m.kind === 'decision.answered' && m.subject === id)?.at ?? at ?? view?.listed?.find((p) => p.id === `page-${id}` || p.about === id)?.at;
-  return { picked: null, label: when != null ? `answered ${clock(when)}` : 'answered' };
+  const when = answeredAt ?? recordAt;
+  if (when == null) return { picked: null, label: 'answered' };
+  const day = dayOf(when);
+  const today = view?.cost?.day ?? dayOf(Date.now() / 1000);
+  return { picked: null, label: day === today ? `answered ${clock(when)}` : `answered ${dayLabel(day)}, ${clock(when)}` };
 }
 
 function subjectRow(item) {
   const status = item.status ?? (item.open ? 'working' : 'done');
   const dot = statusDot(status);
-  const ans = item.answer ? answeredSummary(item.id, item.answer, item.at) : null;
+  const ans = item.answer ? answeredSummary(item.id, item.answer, item.answered_at ?? item.closed_at) : null;
   const note = status === 'failed' || status === 'held' || status === 'stopped' ? item.reason : status === 'working' ? item.progress : ans ? (ans.picked ? `Answered: ${ans.picked}` : ans.label) : '';
   const attempts = (item.attempts ?? []).map((a) => `<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · ${esc(a.role)}: ${esc(a.reason)}</p>`).join('');
   const brief = item.brief && item.brief !== item.title ? `<details class="brief-disclosure" data-key="brief-${esc(item.id)}"><summary>Full brief</summary>${markdown(item.brief, `brief-${item.id}`)}</details>` : '';
@@ -688,7 +701,7 @@ function sidebarPagesHTML() {
   const pageLink = (p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(p.title)}</span>`, `collection-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, p.title);
   const answeredLink = (p) => {
     const decId = p.id.startsWith('page-') ? p.id.slice(5) : p.about;
-    const sub = answeredSummary(decId, p.answer, p.at).label;
+    const sub = answeredSummary(decId, p.answer).label;
     return link(`#/page/${encodeURIComponent(p.id)}`, `<span class="nav-answered-title">${esc(p.title)}</span><small class="nav-answered-pick">${esc(sub)}</small>`, `collection-link answered-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, `${p.title} — ${sub}`);
   };
   const groupByProject = (list, keyPrefix, renderItem) => {
