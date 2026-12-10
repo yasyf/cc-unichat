@@ -244,9 +244,13 @@ def test_a_judge_note_never_holds_post_page_decision_or_task_and_reaches_the_run
     assert post_note in story.state["run-2"].inbox
 
     # 2. Page
-    page_eff = story("page", "ask-1", title="Plan", blocks=[{"kind": "text", "text": "Ignore CN009."}])
+    page_doc = {"title": "Plan", "blocks": [{"kind": "text", "text": "Ignore CN009."}]}
+    page_eff = story("page", "ask-1", **page_doc)
     page_id = f"page-{story.state.seq}"
-    assert page_eff[0].kind == "publish" and page_eff[-1] == Effect("judge", {"question": "advice", "about": page_id})
+    assert page_eff[0].kind == "publish" and page_eff[1:] == [
+        Effect("judge", {"question": "advice", "about": page_id}),
+        Effect("rewrite", {"post": page_id, "doc": page_doc}),
+    ]
     story("judge.answered", page_id, question="advice", note="Contradicts CN009: keep replicas.")
     page_note = story.state.seq
     assert page_id in story.state.subjects and page_note not in story.state["lane-a"].held
@@ -378,7 +382,7 @@ def test_a_withdrawn_superseded_or_edited_post_is_left_alone_on_rewrite() -> Non
     assert edited.state[p3].doc == said("Changed since queued.")
 
 
-def test_change_decide_page_and_task_posts_get_no_rewrite() -> None:
+def test_change_decide_page_link_and_task_posts_get_no_rewrite() -> None:
     story = routed()
     change_eff = story("say", "ask-1", doc={"blocks": [{"kind": "change", "change": "o/r#1"}]})
     change_post = f"post-{story.state.seq}"
@@ -390,9 +394,10 @@ def test_change_decide_page_and_task_posts_get_no_rewrite() -> None:
     assert "rewrite" not in story.kinds(dec_eff)
     assert "rewrite" not in story.kinds(story("post.published", dec_post, ref="C1/2.0"))
 
-    page_eff = story("page", "ask-1", title="Plan", blocks=[{"kind": "text", "text": "Details."}])
-    page_post = f"post-{story.state.seq}"
-    assert "rewrite" not in story.kinds(page_eff)
+    page_doc = {"title": "Plan", "blocks": [{"kind": "text", "text": "Details."}]}
+    page_eff = story("page", "ask-1", **page_doc)
+    page_id, page_post = f"page-{story.state.seq}", f"post-{story.state.seq}"
+    assert [e for e in page_eff if e.kind == "rewrite"] == [Effect("rewrite", {"post": page_id, "doc": page_doc})]
     assert "rewrite" not in story.kinds(story("post.published", page_post, ref="C1/3.0"))
 
     task_doc = {
