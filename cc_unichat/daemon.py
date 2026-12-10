@@ -10,7 +10,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, hosts, pages, picture, prcard, reduce, spend
+from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -283,16 +283,7 @@ class Daemon:
         following = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
-        if missing:
-            needed = set(missing)
-            by_ask = {
-                a.id: a.about
-                for a in self.state.of(Ask)
-                if a.about and a.about in needed and not a.open and pages.answered_card(self.state, a) is not None
-            }
-            answered_at = self.log.answered_at(missing, by_ask, {self.state[i].source: d for i, d in by_ask.items()})
-        else:
-            answered_at = {}
+        answered_at = self.log.last_at("decision.answered", missing)
         extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
         if stale := {
