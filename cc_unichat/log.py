@@ -8,7 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .model import Effect, Event, Run, State, Subject, Wait, until
+from .model import Effect, Event, Run, State, Subject, Undo, Wait, until
 from .reduce import reduce
 
 SCHEMA = """
@@ -154,8 +154,10 @@ def unfired(state: State, before: float) -> State:
     freed = [dataclasses.replace(a, front=None, wait=None if a.wait == until(a.front) else a.wait) for a in held]
     state = state.drop(*(r.id for r in never)).put(*freed)
     stale = [s for s in state.subjects.values() if s.wait and s.wait.deadline is not None and s.wait.deadline < before]
-    quiet = [dataclasses.replace(s, wait=dataclasses.replace(s.wait, deadline=None) or None) for s in stale]
-    return state.put(*quiet) if quiet else state
+    undone = [s.id for s in stale if isinstance(s, Undo)]
+    rest = [s for s in stale if not isinstance(s, Undo)]
+    quiet = [dataclasses.replace(s, wait=dataclasses.replace(s.wait, deadline=None) or None) for s in rest]
+    return state.drop(*undone).put(*quiet) if stale else state
 
 
 class Log:

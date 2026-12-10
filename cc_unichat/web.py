@@ -21,7 +21,7 @@ from .hosts import JOB, META, seq
 from .log import Log
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
-from .reduce import HANDLERS, JUDGE_LEASE, MAIN, Result, lane_of, on, owning, route
+from .reduce import HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, lane_of, on, owning, route, undo_until
 from .run import box_lines, steps
 from .threads import placed
 
@@ -148,8 +148,9 @@ def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Seque
     row = {f: getattr(d, f) for f in ("id", "answered_at", "closed_at", "picked", "ask", "lane")}
     row |= {"answer": pages.answer_label(d) if d.answer else None, "open": live, "doc": d.doc}
     row |= {"title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
+    row |= {"undo_until": undo_until(state, d.id), "status": "waiting on you" if live else "done"}
     closed = {"closed": c} if (c := pages.closed_line(state, d, at, posts)) else {}
-    return row | closed | {"status": "waiting on you" if live else "done", "options": options(d)}
+    return row | closed | {"options": options(d)}
 
 
 def replaced(state: State, id: str, log: Log | None) -> str:
@@ -215,7 +216,9 @@ def project(state: State, at: float) -> dict[str, Any]:
     lane_counts = {lid: pages.task_counts(state, (t.id for t in ts)) for lid, ts in by_lane.items()}
     all_posts = pages.posts_by(state)
     decisions = [
-        d for d in state.of(Decision) if (d.open or d.ask in asked) and not pages.rejected(state, d, all_posts)
+        d
+        for d in state.of(Decision)
+        if (d.open or d.ask in asked or undo_until(state, d.id) is not None) and not pages.rejected(state, d, all_posts)
     ]
     posts_by, since_by, docs = defaultdict(list), {}, [d.doc for d in decisions]
     for p in state.of(Post):
@@ -733,6 +736,8 @@ class Web:
             outcome = self.heard(body["action"], body.get("value", ""), body.get("head"))
         except WebError as error:
             return 400, response(400, json.dumps({"error": str(error)}).encode())
+        if (rule := RULES.get(outcome[0])) and (why := rule(self.daemon.state.subjects, outcome[1], outcome[2])):
+            return 409, response(409, json.dumps({"error": why}).encode())
         state = self.daemon.submit(*outcome)
         if outcome[0] == "decision.answered" and state[outcome[1]].answer is None:
             return 409, response(409, json.dumps({"error": STALE}).encode())
