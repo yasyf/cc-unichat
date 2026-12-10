@@ -44,6 +44,8 @@ LOOK = (
     " the page against each of `criteria`, answering `na` when a criterion is about something the page cannot show."
 )
 VERDICTS = {"na": "It does not apply to this post.", "pass": "The post meets it.", "fail": "The post breaks it."}
+WHOLE = {"good": "The owner would call it good.", "bad": "The owner would call it bad."}
+BREAKS = ("It clearly breaks that criterion.", "It meets it, or the criterion does not apply to this post.")
 READY = (
     "(async () => { const s = document.getElementById('screen');"
     " if (s?.querySelector('.loading-state')) await new Promise((r) => {"
@@ -81,15 +83,16 @@ def fixture(case: Mapping[str, Any]) -> State:
     return State().put(*subjects)
 
 
-async def judged(case: Mapping[str, Any], voice: dict[str, Mapping[str, Any]]) -> list[str]:
+async def judged(case: Mapping[str, Any], voice: dict[str, Mapping[str, Any]]) -> tuple[str, list[str]]:
     read = {"post": case["text"]} | ({"thread": case["thread"]} if case.get("thread") else {})
     kinds, _ = await sonnet(read, {kind: Yes(f"Is `post` of this kind: {what}") for kind, what in POSTS.items()}, [])
     found = {"any", *(kind for kind, yes in kinds.items() if yes)}
     applying = {id: c["text"] for id, c in voice.items() if found & set(c["applies"])}
     above = ", read below the earlier messages of its thread in `thread`," if "thread" in read else ""
-    questions = {id: Pick(f"Does `post`{above} meet `criteria.{id}`?", VERDICTS) for id in applying}
-    verdicts, _ = await sonnet({"voice": prefix(), "criteria": applying, **read}, questions, [])
-    return sorted(id for id, verdict in verdicts.items() if verdict == "fail")
+    questions = {id: Yes(f"Does `post`{above} clearly break `criteria.{id}`?", *BREAKS) for id in applying}
+    owner = Pick(f"Would the owner call `post`{above} good or bad?", WHOLE)
+    verdicts, _ = await sonnet({"voice": prefix(), "criteria": applying, **read}, {"owner": owner} | questions, [])
+    return str(verdicts["owner"]), sorted(id for id in applying if verdicts[id])
 
 
 async def run(text: str, runs: int) -> tuple[list[str], str]:
@@ -131,14 +134,15 @@ async def run(text: str, runs: int) -> tuple[list[str], str]:
     voice, agreed = criteria("6-voice"), {"good": [], "bad": []}
     for case in doc.get("posts", []):
         for _ in range(runs):
-            failed = await judged(case, voice)
+            said, failed = await judged(case, voice)
             if not case.get("scored", True):
-                notes.append(f"{case['row']} (not scored: {case['praised']}) read as failing {failed}")
+                notes.append(f"{case['row']} (not scored: {case['praised']}) read as {said}, breaking {failed}")
                 continue
-            disagrees = failed if case["verdict"] == "good" else not set(case.get("criteria") or failed) & set(failed)
-            agreed[case["verdict"]].append(not disagrees)
-            if disagrees:
-                failures.append(f"{case['row']}: {case['verdict']} post read as failing {failed}")
+            agreed[case["verdict"]].append(said == case["verdict"])
+            if said != case["verdict"]:
+                failures.append(f"{case['row']}: {case['verdict']} post read as {said}, breaking {failed}")
+            if (listed := case.get("criteria")) or failed:
+                notes.append(f"{case['row']} breaking {failed}" + (f" (listed {listed})" if listed else ""))
     notes += [f"{verdict} posts agree {sum(got)}/{len(got)}" for verdict, got in agreed.items() if got]
     return failures, ", ".join(filter(None, notes))
 
