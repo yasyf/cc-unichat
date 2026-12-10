@@ -15,7 +15,7 @@ channel = "C1"
 [[turns]]
 role = "owner"
 dollars = 0.1
-calls = [{ kind = "decide", subject = "ask-1", data = { doc = { blocks = [{ kind = "text", text = "Merge #41 now?" }, { kind = "options", options = [{ label = "Hold" }, { label = "Merge" }] }] } } }]
+calls = [{ kind = "decide", subject = "ask-1", data = { doc = { title = "Merge #41 now?", blocks = [{ kind = "text", text = "It is green and approved." }, { kind = "options", options = [{ label = "Hold" }, { label = "Merge" }] }] } } }]
 
 [[turns]]
 role = "owner"
