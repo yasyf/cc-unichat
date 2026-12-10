@@ -7,6 +7,7 @@ import time
 import weakref
 import zlib
 from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -1927,6 +1928,88 @@ async def test_history_rereport_of_known_pr_with_unmatched_head_keeps_title(tmp_
     assert [(m["ask"], m["text"]) for m in opened] == [("ask-1", pr_title)] * 4
     for task in daemon.running:
         task.cancel()
+
+
+def test_history_url_reported_change_resolves_to_id_and_title() -> None:
+    story = Story()
+    story("owner.said", "C1/1.0", text="old ask", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("task", "ask-1", brief="old work")
+    story("change.reported", PR, run="run-3", head=H1)
+    story("change.read", PR, asked=H1, head=H1, **(READ | {"title": "old PR", "node": "PR_old"}))
+    ev = Event(
+        story.state.seq + 1,
+        1.0,
+        "change.reported",
+        "https://github.com/o/r/pull/7",
+        {"run": "run-3", "head": H1},
+    )
+    got = web.moment(ev, story.state, web.lane_names(story.state))
+    assert got is not None
+    assert (got["label"], got["subject"], got["text"], got["ask"]) == ("PR opened", PR, "old PR", "ask-1")
+
+
+def test_history_rereport_from_other_ask_keeps_change_title() -> None:
+    story = Story()
+    story.at = 100.0
+    story("owner.said", "C1/1.0", text="first ask", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("task", "ask-1", brief="first work")
+    story("change.reported", PR, run="run-3", head=H1)
+    story("change.read", PR, asked=H1, head=H1, **(READ | {"title": "old PR", "node": "PR_1"}))
+    story.at = 110.0
+    story("owner.said", "C1/2.0", text="rebase ask", channel="C1")
+    other_ask = f"ask-{story.state.seq}"
+    story("judge.answered", other_ask, question="route", lane="lane-a", channel="C1")
+    story("task", other_ask, brief="rebase work")
+    other_run = next(r.id for r in story.state.of(Run) if r.role == "builder" and r.id != "run-3")
+
+    names = web.lane_names(story.state)
+    open_ev = Event(story.state.seq + 1, 120.0, "change.reported", PR, {"run": other_run, "head": H2})
+    got_open = web.moment(open_ev, story.state, names)
+    assert got_open is not None and got_open["subject"] == PR and got_open["text"] == "old PR"
+
+    h3 = "3" * 40
+    story.at = 130.0
+    merged = {
+        "guid": "g1",
+        "event": "pull_request",
+        "action": "closed",
+        "numbers": [7],
+        "state": "merged",
+        "head": h3,
+        "title": "old PR",
+    }
+    story("github", "o/r", **merged)
+    legacy = story.state.put(replace(story.state[PR], head_seq=0))
+    assert web.resolve_change(legacy, "o/r", 7, run=other_run, head=H2) is None
+    got_before_merge = web.moment(open_ev, legacy, web.lane_names(legacy))
+    assert got_before_merge is not None and got_before_merge["text"] == "old PR"
+
+    late_ev = Event(story.state.seq + 1, 140.0, "change.reported", PR, {"run": other_run, "head": H2})
+    got_after_merge = web.moment(late_ev, legacy, web.lane_names(legacy))
+    assert got_after_merge is not None and got_after_merge["text"] == "old PR"
+
+
+def test_history_unread_pr_report_falls_back_to_run_title() -> None:
+    story = Story()
+    story.at = 100.0
+    story("owner.said", "C1/1.0", text="land the fix", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("task", "ask-1", brief="land PR 243")
+    run_id = next(r.id for r in story.state.of(Run) if r.role == "builder")
+    result = "PR 243 held for fix-landing, not merged after checks failed."
+    heading = "PR 243 held for fix-landing, not merged"
+    story("run.ended", run_id, outcome="ok", result=result)
+    story("titled", run_id, title=heading, text=result)
+    assert "o/r#243" not in story.state.subjects
+
+    names = web.lane_names(story.state)
+    for raw in ("https://github.com/o/r/pull/243", "o/r#243"):
+        ev = Event(story.state.seq + 1, 110.0, "change.reported", raw, {"run": run_id, "head": H1})
+        got = web.moment(ev, story.state, names)
+        assert got is not None
+        assert (got["label"], got["subject"], got["text"], got["ask"]) == ("PR opened", "o/r#243", heading, "ask-1")
 
 
 def test_ask_his_distinguishes_owner_messages_from_lane_child_and_defect_briefs() -> None:

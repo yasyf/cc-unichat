@@ -15,7 +15,7 @@ from urllib.parse import unquote
 
 from . import config, context, effects, hosts, pages, spend, webhook
 from . import run as runner
-from .changes import APPROVE, PR_ID, Approval, Change, resolve_change, spawned
+from .changes import APPROVE, PR_ID, Approval, Change, change_id, resolve_change, spawned
 from .daemon import STARTING, Daemon
 from .doc import REF
 from .effects import EXECUTORS, Outcome, executor
@@ -85,13 +85,11 @@ def lane_names(state: State) -> dict[str, str]:
     return {id: pages.lane_name(state, id) for id in (MAIN, META, *(ln.id for ln in state.of(Lane)))}
 
 
-def run_title(state: State | None, r: Run) -> str | None:
-    if not pages.run_titled(r) or not (own := pages.heading(r.title, "", source=r.result)):
+def run_title(state: State | None, r: Subject | None) -> str | None:
+    if not isinstance(r, Run) or not pages.run_titled(r) or not (own := pages.heading(r.title, "", source=r.result)):
         return None
-    if state is None:
-        return own
-    about = state.subjects.get(r.about)
-    return None if isinstance(about, Ask) and pages.answered_card(state, about) is not None else own
+    about = state.subjects.get(r.about) if state else None
+    return None if state and isinstance(about, Ask) and pages.answered_card(state, about) is not None else own
 
 
 def run_row(state: State, r: Run, names: Mapping[str, str], made: Mapping[str, list[dict[str, Any]]]) -> dict[str, Any]:
@@ -454,16 +452,15 @@ def about_title(state: State | None, id: str | None, names: Mapping[str, str]) -
 
 
 def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[str, Any] | None:
-    data, subject = event.data, event.subject
+    data, subject = event.data, change_id(event.subject)
     ask_id, for_title = about_title(state, subject, names)
     sub = state.subjects.get(subject) if state else None
     match event.kind:
         case "owner.said":
             found = next((a for a in state.of(Ask) if a.source == event.subject), None) if state else None
             if found is not None and state and (card := pages.answered_card(state, found)) is not None:
-                head = pages.ask_heading(state, found, 72)
-                ans = pages.answer_label(card, found.words)
-                said, ask_id, for_title = {"label": "You decided", "text": f"{head}: {ans}"}, card.ask, None
+                text = f"{pages.ask_heading(state, found, 72)}: {pages.answer_label(card, found.words)}"
+                said, ask_id, for_title = {"label": "You decided", "text": text}, card.ask, None
             else:
                 said, ask_id, for_title = {"label": "You asked", "text": data["text"]}, found and found.id, None
         case "decision.answered":
@@ -475,23 +472,26 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             said = {"label": "Decision opened", "text": title(data["doc"])}
         case "github" | "change.read" if data.get("state") == "merged" and "report" not in data:
             if event.kind == "github" and len(nums := data.get("numbers") or ()) == 1:
-                matched = (
-                    resolve_change(state, event.subject, nums[0], head=data.get("head"), title=data.get("title"))
-                    if state
-                    else None
-                )
-                cid = matched.id if matched else f"{event.subject}#{nums[0]}"
-                subject, (ask_id, for_title) = cid, about_title(state, cid, names)
+                h, t = data.get("head"), data.get("title")
+                matched = resolve_change(state, subject, nums[0], head=h, title=t) if state else None
+                subject = matched.id if matched else f"{subject}#{nums[0]}"
+                ask_id, for_title = about_title(state, subject, names)
                 sub = matched or (state.subjects.get(subject) if state else None)
             text = data.get("title") or (sub.title if isinstance(sub, Change) and sub.title else subject)
             said = {"label": "PR merged", "text": text}
         case "change.reported" if "head" in data:
-            if state and PR_ID.fullmatch(event.subject) and (p := event.subject.partition("#")):
-                rf = about_title(state, r := data.get("run"), names)
-                same = isinstance(sub, Change) and (event.seq <= sub.head_seq or rf[0] in (None, sub.ask))
+            r = data.get("run")
+            rs = state.subjects.get(r) if state and r else None
+            if state and PR_ID.fullmatch(subject) and (p := subject.partition("#")):
+                rf = about_title(state, r, names)
+                at = min(event.at, rs.started) if isinstance(rs, Run) and rs.started is not None else event.at
+                same = isinstance(sub, Change) and (
+                    sub.open or event.seq <= sub.head_seq or at < sub.active or rf[0] in (None, sub.ask)
+                )
                 sub = resolve_change(state, p[0], int(p[2]), run=r, head=data.get("head")) or (sub if same else None)
                 subject, (ask_id, for_title) = (sub.id, about_title(state, sub.id, names)) if sub else (subject, rf)
-            said = {"label": "PR opened", "text": sub.title if isinstance(sub, Change) and sub.title else subject}
+            text = (sub.title if isinstance(sub, Change) else None) or run_title(state, rs) or subject
+            said = {"label": "PR opened", "text": text}
         case "run.ended" if not (isinstance(sub, Run) and sub.role == "owner"):
             run_sub = sub if isinstance(sub, Run) else None
             role, outcome = pages.role_name(run_sub.role) if run_sub else "Agent", data["outcome"]
@@ -499,7 +499,7 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             res = data.get("result") or (run_sub.result if run_sub else None)
             about = state.subjects.get(run_sub.about) if state and run_sub else None
             task = pages.heading(about.title, about.brief) if isinstance(about, Task) else None
-            done = (run_title(state, run_sub) if run_sub else None) or task or for_title or "Turn completed"
+            done = run_title(state, run_sub) or task or for_title or "Turn completed"
             paid = run_sub.dollars if run_sub else data.get("dollars", 0.0)
             body = res.strip() if st != "done" and isinstance(res, str) else ""
             tail = SECRET.sub(r"\1…", body.removeprefix(f"{outcome}: ")[-2000:]) if "\n" in body else ""
