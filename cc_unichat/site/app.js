@@ -1377,7 +1377,7 @@ function progressRing(done, total, scope = '') {
   return `<figure class="cc-ring progress-ring" role="img" aria-label="${esc(`${done} of ${total} tasks done${scope ? ` (${scope})` : ''}`)}"><svg viewBox="0 0 52 52" aria-hidden="true"><circle cx="26" cy="26" r="20"/><circle class="done" cx="26" cy="26" r="20" stroke-dasharray="${arc.toFixed(1)} ${circ.toFixed(1)}"/></svg><figcaption><strong>${done}</strong><span>/${total}</span>${scope ? `<span class="ring-scope">${esc(scope)}</span>` : ''}</figcaption></figure>`;
 }
 
-function askSummaryHTML(id, ask, { showProject = false } = {}) {
+function askSummaryHTML(id, ask, { showProject = false, hideHead = false } = {}) {
   const dot = statusDot(ask.status);
   const allTasks = ask.tasks.map((tid) => view.tasks[tid]).filter(Boolean);
   const counts = taskCounts(allTasks);
@@ -1395,12 +1395,25 @@ function askSummaryHTML(id, ask, { showProject = false } = {}) {
     ...decisions.map((d) => subjectRow({ id: d.id, title: d.title, status: 'waiting on you' })),
     ...made.map((p) => `<div class="work-row" data-key="page-row-${esc(p.id)}"><a class="work-row-head" href="#/page/${encodeURIComponent(p.id)}"><span class="work-row-title"><span class="status-dot done"></span><span>${esc(pageLabel(p))}</span></span><span class="work-status done">Page ↗</span></a></div>`),
   ];
-  return `<article class="ask-card" data-key="ask-card-${esc(id)}"><a class="ask-card-head" href="${esc(itemHref(id))}"><span class="work-row-title"><span class="status-dot ${liveStep ? 'live' : dot}"></span><strong${expandedHeadings.has(id) ? ' class="expanded"' : ''} data-clamp-head="${esc(id)}" title="${esc(plainLabel(ask.title))}">${esc(plainLabel(ask.title))}</strong></span><span class="ask-card-meta">${progressRing(counts.done, counts.total, countScopeText('this ask', counts))}<span class="work-status ${dot}">${esc(meta)}</span></span></a>${liveStep ? `<p class="ask-live"><span class="status-dot live"></span><span>${esc(liveStep)}</span></p>` : ''}${wordsDisclosure(`card-${id}`, ask)}${parts.length ? `<div class="ask-units">${parts.join('')}</div>` : ''}</article>`;
+  const head = hideHead
+    ? ''
+    : `<a class="ask-card-head" href="${esc(itemHref(id))}"><span class="work-row-title"><span class="status-dot ${liveStep ? 'live' : dot}"></span><strong${expandedHeadings.has(id) ? ' class="expanded"' : ''} data-clamp-head="${esc(id)}" title="${esc(plainLabel(ask.title))}">${esc(plainLabel(ask.title))}</strong></span><span class="ask-card-meta">${progressRing(counts.done, counts.total, countScopeText('this ask', counts))}<span class="work-status ${dot}">${esc(meta)}</span></span></a>`;
+  const openLink = hideHead ? `<div class="ask-card-meta">${link(itemHref(id), 'Open ask ↗', 'full-view-link')}</div>` : '';
+  return `<article class="ask-card" data-key="ask-card-${esc(id)}">${head}${liveStep ? `<p class="ask-live"><span class="status-dot live"></span><span>${esc(liveStep)}</span></p>` : ''}${wordsDisclosure(`card-${id}`, ask)}${parts.length ? `<div class="ask-units">${parts.join('')}</div>` : ''}${openLink}</article>`;
 }
 
-function laneCardHTML(entry, projectName) {
+function laneDisplayTitle(entry, projectName = '') {
+  const lane = view.lanes.find((l) => l.id === entry.id);
+  return plainLabel(lane?.title || lane?.name || projectName || entry.id);
+}
+
+function laneCardHTML(entry, projectName, { flat = false } = {}) {
   const lane = view.lanes.find((l) => l.id === entry.id);
   const askIds = entry.asks.filter((id) => view.asks[id]);
+  if (flat) {
+    if (!askIds.length) return '';
+    return `<article class="workstream-card lane-card" data-key="lane-card-${esc(entry.id)}"><div class="workstream-body">${askIds.map((id) => askSummaryHTML(id, view.asks[id])).join('')}</div></article>`;
+  }
   const liveRuns = view.runs.filter((r) => r.lane === entry.id && r.live);
   const counts = lane?.tasks ?? taskCounts(askIds.flatMap((id) => view.asks[id].tasks.map((tid) => view.tasks[tid]).filter(Boolean)));
   const title = lane?.title || lane?.name || projectName || entry.id;
@@ -1408,23 +1421,39 @@ function laneCardHTML(entry, projectName) {
   const headline = rawHeadline && rawHeadline !== plainLabel(lane?.name || title) ? rawHeadline : '';
   const href = lane?.page ? `#/page/${encodeURIComponent(lane.page)}` : lanePageHref(entry.id);
   const summary = lane?.summary && plainLabel(lane.summary) !== headline ? lane.summary : '';
+  const singleAsk = askIds.length === 1 && plainLabel(view.asks[askIds[0]].title) === plainLabel(title) ? view.asks[askIds[0]] : null;
   const dot = liveRuns.length ? 'live' : askIds.length ? (counts.failed && !counts.working ? 'failed' : 'working') : (counts.failed && !counts.done ? 'failed' : 'done');
-  const badge = askIds.length
-    ? `${askIds.length} open ${askIds.length === 1 ? 'ask' : 'asks'}${liveRuns.length ? ` · ${liveRuns.length} running` : ''}`
-    : liveRuns.length ? `${liveRuns.length} running` : 'Done';
-  const asksHTML = askIds.length ? `<div class="workstream-body">${askIds.map((id) => askSummaryHTML(id, view.asks[id])).join('')}</div>` : '';
+  const badge = singleAsk
+    ? [singleAsk.status, singleAsk.reason, liveRuns.length ? `${liveRuns.length} running` : ''].filter(Boolean).join(' · ')
+    : askIds.length
+      ? `${askIds.length} open ${askIds.length === 1 ? 'ask' : 'asks'}${liveRuns.length ? ` · ${liveRuns.length} running` : ''}`
+      : liveRuns.length ? `${liveRuns.length} running` : 'Done';
+  const asksHTML = askIds.length ? `<div class="workstream-body">${askIds.map((id) => askSummaryHTML(id, view.asks[id], { hideHead: Boolean(singleAsk) })).join('')}</div>` : '';
   return `<article class="workstream-card lane-card" data-key="lane-card-${esc(entry.id)}"><div class="workstream-head"><h3>${link(href, `<span class="status-dot ${dot}"></span><span>${esc(title)}</span>`)}</h3><span class="lane-head-meta">${progressRing(counts.done, counts.total, counts.stopped > 0 ? `excl. ${counts.stopped} stopped` : '')}<span class="work-status ${dot}">${esc(badge)}</span></span></div>${headline ? `<p class="lane-glance lane-headline" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(headline)}">${esc(headline)}</p>` : ''}${summary ? `<p class="lane-glance">${inline(summary)}</p>` : ''}${asksHTML}</article>`;
+}
+
+function projectLanesHTML(project) {
+  const projName = plainLabel(project.name);
+  const singleSame = project.lanes.length === 1 && laneDisplayTitle(project.lanes[0], project.name) === projName;
+  if (singleSame) return laneCardHTML(project.lanes[0], project.name);
+  return project.lanes.map((entry) => laneCardHTML(entry, project.name, { flat: laneDisplayTitle(entry, project.name) === projName })).join('');
 }
 
 function nowHTML() {
   if (!view.projects.length) return '<div class="empty-state"><h2>Nothing open right now.</h2><p>New asks will appear here as work starts.</p></div>';
   const cards = view.projects.map((project) => {
     if (!project.lanes.length) return '';
+    const projName = plainLabel(project.name);
+    const singleSame = project.lanes.length === 1 && laneDisplayTitle(project.lanes[0], project.name) === projName;
     const askCount = new Set(project.lanes.flatMap((l) => l.asks).filter((id) => view.asks[id])).size;
+    const shownLanes = project.lanes.filter((entry) => singleSame || laneDisplayTitle(entry, project.name) !== projName || entry.asks.some((id) => view.asks[id])).length;
     const countLabel = askCount
       ? `${askCount} open ${askCount === 1 ? 'ask' : 'asks'}`
-      : `${project.lanes.length} ${project.lanes.length === 1 ? 'workstream' : 'workstreams'}`;
-    return `<section class="project-group" data-key="proj-${esc(project.key)}"><div class="project-group-head"><h2>${link(projectHref(project.key), `<span class="project-symbol"></span>${esc(project.name)}`)}</h2><span class="muted">${esc(countLabel)}</span></div>${project.lanes.map((entry) => laneCardHTML(entry, project.name)).join('')}</section>`;
+      : `${shownLanes} ${shownLanes === 1 ? 'workstream' : 'workstreams'}`;
+    const head = singleSame
+      ? ''
+      : `<div class="project-group-head"><h2>${link(projectHref(project.key), `<span class="project-symbol"></span>${esc(project.name)}`)}</h2><span class="muted">${esc(countLabel)}</span></div>`;
+    return `<section class="project-group" data-key="proj-${esc(project.key)}">${head}${projectLanesHTML(project)}</section>`;
   }).filter(Boolean).join('');
   return `${cards || '<div class="empty-state"><h2>Nothing open right now.</h2></div>'}${shouldShowMap('now') ? `<div class="section-heading"><h2>Work map</h2><span class="muted">Scroll to zoom</span></div>${mapHTML('now')}` : ''}`;
 }
@@ -1555,7 +1584,7 @@ function scopeHTML() {
   const status = route.page === 'lane' && view.pages?.[`page-${route.id}`] ? `<section class="lane-status"><cc-page id="cc-page-lane" data-key="cc-page-lane-${esc(route.id)}" data-preserve></cc-page></section>` : '';
   const proj = route.page === 'project' ? projectFor(route.id) : null;
   const overview = proj?.lanes?.length
-    ? proj.lanes.map((entry) => laneCardHTML(entry, proj.name)).join('')
+    ? projectLanesHTML(proj)
     : `<div class="scope-overview"><div class="eyebrow">${route.page === 'priority' ? 'Across projects' : 'Open asks'}</div><div class="workstream-body">${asks.map(([id, ask]) => askSummaryHTML(id, ask, { showProject: route.page === 'priority' })).join('') || '<p class="muted empty-inline">No open work here.</p>'}</div></div>`;
   return `<div class="scope-page">${status}${overview}${filteredQueue('all').length ? `<div class="section-heading"><h2>Needs your call <span class="count-pill">${filteredQueue().length}</span></h2></div>${filters()}${queueHTML()}` : ''}${shouldShowMap('now') ? `<div class="section-heading"><h2>Work map</h2><span class="muted">Scroll to zoom</span></div>${mapHTML('now')}` : ''}</div>`;
 }
@@ -1643,8 +1672,12 @@ function mapDocument(type) {
   }
   const mine = new Set(scopeAsks().map(([id]) => id));
   nodes = view.projects.map((project) => {
+    const projName = plainLabel(project.name);
     const laneCounts = [];
-    const lanes = project.lanes.map((entry) => {
+    const children = [];
+    let singleNode = null;
+    const singleSame = project.lanes.length === 1 && laneDisplayTitle(project.lanes[0], project.name) === projName;
+    for (const entry of project.lanes) {
       const asks = entry.asks.filter((id) => mine.has(id) && view.asks[id]).map((id) => [id, view.asks[id]]);
       const lane = view.lanes.find((l) => l.id === entry.id);
       const live = view.runs.filter((r) => r.lane === entry.id && r.live);
@@ -1656,11 +1689,21 @@ function mapDocument(type) {
       const href = lane?.page ? `#/page/${encodeURIComponent(lane.page)}` : laneHref(entry.id);
       laneCounts.push(counts);
       const scope = lane?.tasks ? 'this lane, all asks' : `this lane, ${asks.length} open ${asks.length === 1 ? 'ask' : 'asks'}`;
-      return node(`${project.key}/${entry.id}`, lane?.title || lane?.name || project.name, status, 'service', href, asks.map((ask) => workNode(ask, `${project.key}/${entry.id}`)), { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') });
-    }).filter(Boolean);
-    if (!lanes.length) return null;
+      const laneName = lane?.title || lane?.name || project.name;
+      const askNodes = asks.map((ask) => workNode(ask, `${project.key}/${entry.id}`));
+      if (singleSame) {
+        singleNode = node(`${project.key}/${entry.id}`, laneName, status, 'app', href, askNodes, { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') });
+      } else if (plainLabel(laneName) === projName) {
+        children.push(...askNodes);
+      } else {
+        children.push(node(`${project.key}/${entry.id}`, laneName, status, 'service', href, askNodes, { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') }));
+      }
+    }
+    if (singleNode) return singleNode;
+    if (!children.length && !laneCounts.length) return null;
     const projectCounts = sumCounts(laneCounts);
-    return node(`project/${project.key}`, project.name, `${lanes.length} ${lanes.length === 1 ? 'workstream' : 'workstreams'}`, 'app', projectHref(project.key), lanes, { counts: projectCounts, countScope: countScopeText(`this project, ${lanes.length} ${lanes.length === 1 ? 'workstream' : 'workstreams'}`, projectCounts) });
+    const nLanes = children.length;
+    return node(`project/${project.key}`, project.name, `${nLanes} ${nLanes === 1 ? 'workstream' : 'workstreams'}`, 'app', projectHref(project.key), children, { counts: projectCounts, countScope: countScopeText(`this project, ${project.lanes.length} ${project.lanes.length === 1 ? 'workstream' : 'workstreams'}`, projectCounts) });
   }).filter(Boolean);
   return { doc: { arch: 1, name: 'Now', title: `${nodes.length} projects`, nodes, edges }, meta };
 }
@@ -1974,21 +2017,6 @@ function relatedItems(ids, label, allowMissing = false) {
   return items.length ? `<section class="related-items"><h3 class="eyebrow">${label}</h3>${items.map(([id, s]) => link(itemHref(id), `<span>${esc(plainLabel(s.title))}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row')).join('')}</section>` : '';
 }
 
-function runBelongsHTML(run) {
-  const rows = [];
-  const task = run.about && taskOf(run.about);
-  if (task) rows.push(link(itemHref(task.id), `<span>${esc(plainLabel(task.title))}</span><span class="muted">Task ↗</span>`, 'related-row'));
-  if (run.ask) {
-    const askTitle = askOf(run.ask)?.title || run.for_title || run.ask;
-    rows.push(link(itemHref(run.ask), `<span>${esc(plainLabel(askTitle))}</span><span class="muted">Ask ↗</span>`, 'related-row'));
-  }
-  if (run.lane) {
-    const href = view.priorities.some((p) => p.id === run.lane) ? priorityHref(run.lane) : lanePageHref(run.lane);
-    rows.push(link(href, `<span>${esc(workstreamLabel(run.lane))}</span><span class="muted">Workstream ↗</span>`, 'related-row'));
-  }
-  return rows.length ? `<section class="related-items"><h3 class="eyebrow">Belongs to</h3>${rows.join('')}</section>` : '';
-}
-
 function itemHTML() {
   const item = subject(route.id);
   if (!item) {
@@ -2078,7 +2106,7 @@ function itemHTML() {
   const task = data.about && taskOf(data.about);
   const taskBrief = task?.brief || data.task_brief;
   const brief = taskBrief ? `<details class="brief-disclosure run-brief" data-key="run-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(taskBrief, `run-brief-${route.id}`)}</details>` : '';
-  return `<article class="item-page" data-key="item-${esc(route.id)}">${brief}<cc-page id="cc-page-run" headless data-key="cc-run-${esc(route.id)}" data-preserve></cc-page>${runBelongsHTML(data)}${thread(route.id)}</article>`;
+  return `<article class="item-page" data-key="item-${esc(route.id)}">${brief}<cc-page id="cc-page-run" headless data-key="cc-run-${esc(route.id)}" data-preserve></cc-page>${thread(route.id)}</article>`;
 }
 
 function pageDecisionId(page) {
@@ -2252,6 +2280,10 @@ function renderContext() {
     seenBelongs.add(label);
     belongs.push(row);
   };
+  if (item?.kind === 'Run' && data.about) {
+    const task = taskOf(data.about);
+    if (task) addBelong(plainLabel(task.title), link(itemHref(task.id), `<span>↳</span><span>${esc(plainLabel(task.title))}</span>`, 'context-row'));
+  }
   if (ask?.project) addBelong(ask.project, link(projectHref(projectFor(ask.project)?.key ?? ask.project), `<span class="project-symbol"></span>${esc(ask.project)}`, 'context-row'));
   if (item?.kind === 'Run' && !ask && data.ask) addBelong(data.for_title || data.ask, link(itemHref(data.ask), `<span>↳</span><span>${esc(data.for_title || data.ask)}</span>`, 'context-row'));
   if (lane) {
