@@ -10,10 +10,12 @@ from typing import Any
 import pytest
 
 from cc_unichat import changes, config, picture, run
+from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.judge import Pick, Yes
+from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Effect, Run, State
-from cc_unichat.sim import Scenario, live, play
+from cc_unichat.sim import Scenario, after, live, play, scripted
 from cc_unichat.sim.grade import grade
 
 pytestmark = pytest.mark.anyio
@@ -69,6 +71,26 @@ async def test_curate_scenario_records_fresh_brief_and_runs_a_second_owner_turn(
     lane = trace.state["lane-curate"]
     assert lane.brief == "Phase one complete; ready for phase two." and lane.curated > 0.0
     assert len([r for r in trace.state.of(Run) if r.role == "owner" and r.about == "lane-curate"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("name", "written", "moved"),
+    [("dashboard", "ask-41", "ask-42"), ("slack-transport", "task-21", "task-22")],
+    ids=["dashboard-third-ask", "slack-transport-undone-task"],
+)
+async def test_a_late_judge_plays_the_scenario_as_written_with_its_ids_mapped_onto_the_live_trace(
+    name: str, written: str, moved: str, tmp_path: Path
+) -> None:
+    scenario = Scenario.load(Path(__file__).parent.parent / f"scenarios/{name}.toml")
+    on_time = scripted(scenario, Daemon(Log(tmp_path / "judge.db"), {}), {}, {})["judge"]
+
+    async def late(id: str, effect: Effect, state: State) -> Outcome | None:
+        await after(0.5)
+        return await on_time(id, effect, state)
+
+    trace = await play(scenario, tmp_path, {"judge": late})
+    assert grade(scenario, trace) == []
+    assert written not in trace.state.subjects and moved in trace.state.subjects
 
 
 async def dial(sock: Path, request: dict[str, Any]) -> dict[str, Any]:

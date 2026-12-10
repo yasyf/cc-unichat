@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import tempfile
 import tomllib
 from collections.abc import AsyncIterator, Mapping
 from contextlib import nullcontext
@@ -39,6 +41,8 @@ class Scenario:
 class Trace:
     state: State
     events: list[Event]
+    was: dict[int, int]
+    ids: dict[int, int]
 
 
 def after(seconds: float) -> asyncio.Future[None]:
@@ -48,7 +52,11 @@ def after(seconds: float) -> asyncio.Future[None]:
     return done
 
 
-def scripted(scenario: Scenario, daemon: Daemon) -> dict[str, Executor]:
+def renamed(data: Any, ids: Mapping[int, int]) -> Any:
+    return json.loads(re.sub(r"\b([a-z]+-)([1-9]\d*)", lambda m: f"{m[1]}{ids.get(int(m[2]), m[2])}", json.dumps(data)))
+
+
+def scripted(scenario: Scenario, daemon: Daemon, was: dict[int, int], ids: dict[int, int]) -> dict[str, Executor]:
     asked = [(answer.get("question", "route"), answer) for answer in scenario.judge]
     queues = {question: iter([a for q, a in asked if q == question]) for question, _ in asked}
     turns = {r: iter([t for t in scenario.turns if t["role"] == r]) for r in {t["role"] for t in scenario.turns}}
@@ -81,24 +89,25 @@ def scripted(scenario: Scenario, daemon: Daemon) -> dict[str, Executor]:
     async def canvas(id: str, effect: Effect, state: State) -> Outcome:
         return "canvas.drawn", effect.data["lane"], {"digest": "sim"}
 
-    async def run(id: str, effect: Effect, state: State) -> Outcome | None:
+    async def run(effect_id: str, effect: Effect, state: State) -> Outcome | None:
         turn, rid = next(turns[effect.data["role"]]), effect.data["run"]
         await after(turn.get("after", 0.0))
         if turn.get("real"):
-            return await EXECUTORS["run.start"](id, effect, state)
+            return await EXECUTORS["run.start"](effect_id, effect, state)
         if turn.get("live"):
             return "run.started", rid, {"host": "sim"}
-        for call in turn.get("calls", []):
+        for entry, call in ((c, renamed(c, ids)) for c in turn.get("calls", [])):
             req = {"kind": call["kind"], "subject": call["subject"], "data": {"run": rid, **call.get("data", {})}}
-            if why := daemon.answer(req, local=hosts.local(state[rid])).get("refused"):
+            if why := (got := daemon.answer(req, local=hosts.local(state[rid]))).get("refused"):
                 raise Refused(why)
+            ids[was.setdefault(id(entry), got["seq"])] = got["seq"]
         return "run.ended", rid, {"outcome": turn.get("outcome", "ok"), "dollars": turn.get("dollars", 0.0)}
 
     effects = [o["effect"] for o in scenario.outcomes]
     stubbed = {e: iter([s for s in scenario.outcomes if s["effect"] == e]) for e in effects}
 
     async def stub(id: str, effect: Effect, state: State) -> Outcome:
-        outcome = next(stubbed[effect.kind])
+        outcome = renamed(next(stubbed[effect.kind]), ids)
         return outcome["kind"], outcome["subject"], {**outcome.get("data", {}), "effect": id}
 
     async def subscribe(id: str, effect: Effect, state: State) -> Outcome:
@@ -106,7 +115,7 @@ def scripted(scenario: Scenario, daemon: Daemon) -> dict[str, Executor]:
 
         async def lines() -> AsyncIterator[bytes]:
             for frame in scenario.slack:
-                yield json.dumps(frame).encode()
+                yield json.dumps(renamed(frame, ids)).encode()
                 while frame.get("settle") and (more := [t for t in daemon.running if t is not me and not t.done()]):
                     await asyncio.gather(*more)
 
@@ -124,19 +133,20 @@ def scripted(scenario: Scenario, daemon: Daemon) -> dict[str, Executor]:
 
 
 async def play(scenario: Scenario, home: Path, executors: Mapping[str, Executor] | None = None) -> Trace:
-    table: dict[str, Executor] = {}
-    daemon = Daemon(Log(home / "log.db"), table)
-    table |= {**scripted(scenario, daemon), **(executors or {})}
     real = any(turn.get("real") for turn in scenario.turns)
+    was = (await play(scenario, Path(tempfile.mkdtemp(dir=home)))).was if executors and not real else {}
+    daemon, ids = Daemon(Log(home / "log.db"), {}), dict[int, int]()
+    daemon.executors = {**scripted(scenario, daemon, was, ids), **(executors or {})}
     with patch.dict(changes.REPOS, {name: changes.Repo(name, cfg) for name, cfg in scenario.repos.items()}):
         async with await daemon.listen(home / "ccu.sock") if real else nullcontext():
-            for event in scenario.events:
+            for entry, event in ((e, renamed(e, ids)) for e in scenario.events):
                 await after(event.get("after", 0.0))
                 cci.take(daemon, event["data"]) if event["kind"] == "cci" else daemon.submit(
                     event["kind"], event["subject"], event.get("data", {})
                 )
+                ids[was.setdefault(id(entry), daemon.state.seq)] = daemon.state.seq
                 while pending := [task for task in daemon.running if not task.done()]:
                     await asyncio.gather(*pending)
     if daemon.timer:
         daemon.timer.cancel()
-    return Trace(daemon.state, daemon.log.events())
+    return Trace(daemon.state, daemon.log.events(), was, ids)
