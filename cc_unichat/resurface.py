@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from .hosts import PROFILES
-from .model import OWNER, Ask, Decision, Effect, Event, Post, State, Wait
+from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Wait
 from .reduce import AFTER, WAKE, Result, fold_posts, owning, post_key, publish
 from .spend import clock
 from .web import blocking, holders, rank
@@ -30,7 +30,9 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
 
 def resurface(state: State, event: Event, decision: Decision) -> Result:
     state = state.put(due(state, event, decision))
-    shown = [p for p in state.of(Post) if p.about == decision.id and p.ref and not p.draft]
+    shown = [
+        p for p in state.of(Post) if p.about == decision.id and p.ref and not p.draft and not p.where.startswith(WEB)
+    ]
     if not (live := [p for p in shown if not p.gone]):
         return state, []
     last = max(live, key=lambda p: (not p.folded, p.at, post_key(p)))

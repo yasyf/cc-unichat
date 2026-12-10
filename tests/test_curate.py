@@ -93,8 +93,10 @@ def test_curation_cannot_delete_posts_and_only_offers_keep_or_fold() -> None:
 
     effects = story("curated", "lane-a", fold=[alone, root])
     assert effects == [Effect("publish", {"post": alone}), Effect("publish", {"post": root})]
-    assert story.state[alone].folded is True and not story.state[alone].gone
-    assert story.state[root].folded is True and story.state[root].cover is None and not story.state[root].gone
+    assert story.state[alone].folded is True and story.state[alone].cover == reply_id and not story.state[alone].gone
+    assert story.state[root].folded is True and story.state[root].cover == reply_id and not story.state[root].gone
+    story("curated", "lane-a", fold=[reply_id])
+    assert story.state[root].cover is None and not story.state[root].gone and not story.state[reply_id].gone
 
 
 def root_post(story: Story, text: str, n: int) -> str:
@@ -283,7 +285,7 @@ def test_bare_fold_and_folded_root_with_replies_say_only_folded() -> None:
     assert bare.blocks[0]["elements"][0]["elements"] == [{"type": "text", "text": "Folded"}]
 
     root = root_post(story, "kickoff", 800)
-    reply = story("say", "lane-a", doc={"blocks": [{"kind": "text", "text": "step 1"}]}, to=story.state[root].ref)[0]
+    reply = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "step 1"}]}, to=story.state[root].ref)[0]
     reply_ref = f"{story.state[root].ref[:-3]}801?thread_ts=1700000000.000800&cid=C1"
     story("post.published", reply.data["post"], ref=reply_ref)
     story("curated", "lane-a", fold=[root])
