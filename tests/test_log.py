@@ -932,7 +932,7 @@ async def test_saved_state_schema_detects_field_type_changes_and_keeps_saved_fie
 def test_migrate_hook_converts_changed_field_on_load_without_refolding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert log.MIGRATE == {}
+    assert list(log.MIGRATE) == [("Post", "folded")]
     monkeypatch.setattr(run, "SENT", {})
     db_path = tmp_path / "migrate.db"
     events, state = Log(db_path), State()
@@ -1013,6 +1013,84 @@ def test_migrate_hook_converts_changed_field_on_load_without_refolding(
         third = Log(db_path)
         assert third.replay() == loaded
         third.db.close()
+
+
+def test_migrate_folded_converts_existing_folded_posts_and_persists_cover_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "folded.db"
+    events, state = Log(db_path), State()
+    state, _ = events.append(state, 1.0, "budget.configured", BUDGET, DEFAULT)
+    thread = "https://acme.slack.com/archives/C1/p1700000000000100"
+    state, _ = events.append(state, 2.0, "owner.said", thread, {"text": "ship it", "channel": "C1"})
+    state, _ = events.append(
+        state, 3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    state, out = events.append(state, 4.0, "say", "ask-2", {"doc": {"blocks": [{"kind": "text", "text": "v1"}]}})
+    first = next(e.data["post"] for _, e in out if e.kind == "publish")
+    state, _ = events.append(
+        state, 5.0, "post.published", first, {"ref": f"{thread[:-3]}101?thread_ts=1700000000.000100&cid=C1"}
+    )
+    state, out = events.append(state, 6.0, "say", "ask-2", {"doc": {"blocks": [{"kind": "text", "text": "v2"}]}})
+    second = next(e.data["post"] for _, e in out if e.kind == "publish")
+    state, _ = events.append(
+        state, 7.0, "post.published", second, {"ref": f"{thread[:-3]}102?thread_ts=1700000000.000100&cid=C1"}
+    )
+    state, _ = events.append(state, 8.0, "curated", "lane-a", {"fold": [first]})
+    assert state[first].folded is True and state[second].folded is False
+
+    saved = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved["Post"]["folded"] = "bool"
+    events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved, sort_keys=True),))
+    events.db.close()
+
+    old_recorded = json.loads(schema.PATH.read_text())
+    old_recorded["Post"]["folded"]["type"] = "bool"
+    assert schema.check(old_recorded, schema.current()) == ([], [])
+
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        reopened = Log(db_path)
+        loaded = reopened.replay()
+        assert loaded[first].folded is True and loaded[second].folded is False
+        refreshed = json.loads(reopened.db.execute("select value from state where key = 'schema'").fetchone()[0])
+        assert refreshed["Post"]["folded"] == "bool | str"
+        reopened.db.close()
+
+        again = Log(db_path)
+        assert again.replay() == loaded and again.db.total_changes == 0
+        again.db.close()
+
+    live = Log(db_path)
+    state, _ = live.append(
+        loaded,
+        9.0,
+        "judge.answered",
+        "curate-lane-a",
+        {"question": "curate", "fold": [first], "covers": {first: second}, "remove": []},
+    )
+    assert state[first].folded == second
+    live.db.close()
+    assert Log(db_path).replay()[first].folded == second
+
+    bad_path = tmp_path / "bad-folded.db"
+    bad = Log(bad_path)
+    bad_state, _ = bad.append(State(), 1.0, "budget.configured", BUDGET, DEFAULT)
+    bad_state, _ = bad.append(bad_state, 2.0, "owner.said", thread, {"text": "ship it", "channel": "C1"})
+    bad_state, _ = bad.append(
+        bad_state, 3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    bad_state, out = bad.append(bad_state, 4.0, "say", "ask-2", {"doc": {"blocks": [{"kind": "text", "text": "v1"}]}})
+    p = next(e.data["post"] for _, e in out if e.kind == "publish")
+    bad_saved = json.loads(bad.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    bad_saved["Post"]["folded"] = "bool"
+    bad.db.execute("update state set value = ? where key = 'schema'", (json.dumps(bad_saved, sort_keys=True),))
+    raw_post = json.loads(bad.db.execute("select data from subjects where id = ?", (p,)).fetchone()[0])
+    raw_post["folded"] = "not-a-bool"
+    bad.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_post), p))
+    bad.db.close()
+    with pytest.raises(StateError, match=r"Post\.folded.*expected bool"):
+        Log(bad_path).replay()
 
 
 def test_tail_fold_error_refuses_to_start_naming_event_seq(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

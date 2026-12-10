@@ -15,7 +15,7 @@ from . import changes, intake, pages, picture, prcard
 from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
 from .model import Ask, Decision, Effect, Event, Lane, Post, State, Task
-from .reduce import AFTER, Result, lane_of, on, permalink, publish
+from .reduce import AFTER, Result, lane_of, on, publish
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
 PICTURES, TRANSPORT_VERBS = HOME / "pictures", {"send", "reply", "edit", "delete", "react", "status", "channel-create"}
@@ -131,8 +131,8 @@ class Slack:
         page = next(pgs, None)
         view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page)
         drawn = replace(layout(doc, view), undrawn=tuple(undrawn))
-        cover = got[0] if (got := covered(post, state)) else None
-        return folded(drawn, cover) if post.folded else drawn
+        cover = resolved(post.folded, state) if isinstance(post.folded, str) else ""
+        return folded(drawn, cover or None) if post.folded else drawn
 
     async def card(self, card: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
         with tempfile.NamedTemporaryFile("w", suffix=".json") as file:
@@ -254,8 +254,9 @@ def uncovered(before: State, after: State, event: Event, effects: list[Effect]) 
     if not (gone := {p.id for p in after.of(Post) if p.gone and isinstance(b := was.get(p.id), Post) and not b.gone}):
         return after, effects
     already = {e.data["post"] for e in effects if e.kind == "publish"}
-    for post in [p for p in after.of(Post) if p.folded and p.ref and not p.gone and p.id not in already]:
-        if any(c.id in gone for c in covers(post, before)):
+    for post in [p for p in after.of(Post) if isinstance(p.folded, str) and p.folded in gone and not p.gone]:
+        after = after.put(post := replace(post, folded=True))
+        if post.ref and post.id not in already:
             after, more = publish(after, event, post)
             effects = [*effects, *more]
     return after, effects
@@ -352,30 +353,6 @@ def layout(doc: Doc, view: View) -> Drawn:
     return Drawn(f"Needs you: {text}" if view.needs else text, [*body, *open_page, *asks])
 
 
-def covers(post: Post, state: State) -> list[Post]:
-    posts = [p for p in state.of(Post) if p.ref and not p.gone]
-    if newer := [p for p in posts if p.supersedes == post.id and not p.folded]:
-        return newer
-    me = state.subjects.get(post.id)
-    after = posts[posts.index(me) + 1 :] if isinstance(me, Post) and me in posts else []
-    live = [p for p in after if not p.folded and not isinstance(state.subjects.get(p.about), Decision)]
-    if post.to and post.to.startswith("https://"):
-        key = permalink(post.to, True)
-        return [p for p in live if p.to and p.to.startswith("https://") and permalink(p.to, True) == key]
-    if post.to is None:
-        lane = lane_of(state, post.about)
-        return [p for p in live if p.to is None and p.channel == post.channel and lane_of(state, p.about) == lane]
-    return []
-
-
-def covered(post: Post, state: State) -> tuple[str, str] | None:
-    if (newer := covers(post, state)) and (ref := newer[-1].ref):
-        return ref, "the newer post"
-    if (lane := lane_of(state, post.about)) and isinstance(pg := state.subjects.get(f"page-{lane}"), pages.Page):
-        return pages.url(pg.id), pg.title or "the page"
-    return None
-
-
 def pack(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     packed: list[dict[str, Any]] = []
     for item in items:
@@ -389,11 +366,8 @@ def pack(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def folded(drawn: Drawn, cover: str | None = None) -> Drawn:
-    kept = [
-        item
-        for b in drawn.blocks if b["type"] != "header"
-        for item in (sections(mrkdwn(b["text"], {})) if b["type"] == "markdown" else [b])
-    ]
+    kept = [item for b in drawn.blocks if b["type"] != "header"
+            for item in (sections(mrkdwn(b["text"], {})) if b["type"] == "markdown" else [b])]
     kept = pack(kept) if len(kept) > 10 else kept
     link_el = {"type": "link", "url": cover, "text": "a later post covers it"}
     head = [{"type": "text", "text": "Folded: "}, link_el] if cover else [{"type": "text", "text": "Folded"}]

@@ -186,14 +186,18 @@ def withdraw(state: State, event: Event, id: str) -> Result:
     return state, effects
 
 
-def tidy(state: State, event: Event, fold: tuple[str, ...], remove: tuple[str, ...]) -> Result:
+def tidy(
+    state: State, event: Event, fold: tuple[str, ...], remove: tuple[str, ...], covers: Mapping[str, str] | None = None
+) -> Result:
     effects: list[Effect] = []
     for post in (state[id] for id in (*fold, *remove)):
         if post.id in remove and not has_replies(state, post):
             state = state.put(replace(post, wait=None, gone=True))
             effects += [Effect("retract", {"post": post.id})] if post.ref else []
         else:
-            state, more = publish(state, event, replace(post, folded=True))
+            cover = (covers or {}).get(post.id)
+            live = cover if cover and isinstance(c := state.subjects.get(cover), Post) and not c.gone else True
+            state, more = publish(state, event, replace(post, folded=live))
             effects += more
     return state, effects
 
@@ -745,7 +749,7 @@ def published(state: State, event: Event) -> Result:
     if post.gone:
         return state, [Effect("retract", {"post": post.id})]
     if (old := state.subjects.get(post.supersedes or "")) and not (old.gone or old.folded):
-        state, effects = tidy(state, event, (), (old.id,))
+        state, effects = tidy(state, event, (), (old.id,), {old.id: post.id})
     if post.done and isinstance(ask := state[post.about], Ask) and ask.open:
         state = state.put(replace(ask, wait=None))
     if isinstance(state[post.about], Decision):
