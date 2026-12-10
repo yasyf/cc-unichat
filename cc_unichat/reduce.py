@@ -185,7 +185,14 @@ def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None
 
 
 def undo_until(state: State, id: str) -> float | None:
-    return u.wait.deadline if isinstance(u := state.subjects.get(f"undo-{id}"), model.Undo) and u.open else None
+    return u.wait.deadline if (u := state.subjects.get(f"undo-{id}")) and u.open else None
+
+
+def put_decision(state: State, event: Event, decision: Decision) -> State:
+    uid = f"undo-{decision.id}"
+    if decision.open or decision.closed is not None:
+        return state.drop(uid).put(decision)
+    return state.put(decision, model.Undo(id=uid, wait=Wait(deadline=event.at + UNDO_WINDOW), decision=decision.id))
 
 
 def live_cards(state: State, about: str) -> list[Post]:
@@ -209,8 +216,8 @@ def fold_posts(state: State, event: Event, posts: Collection[Post], cover: str |
 
 def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Result:
     decision = isinstance(s := state[id], Decision)
-    extra = {"closed": why, "closed_at": event.at} if decision else {}
-    state = state.put(replace(s, wait=None, **extra))
+    updated = replace(s, wait=None, closed=why, closed_at=event.at) if decision else replace(s, wait=None)
+    state = put_decision(state, event, updated) if decision else state.put(updated)
     posts = [p for p in state.of(Post) if p.about == id and not p.gone]
     return sync_posts(state, event, posts) if decision else fold_posts(state, event, posts)
 
@@ -640,7 +647,7 @@ def decided(state: State, event: Event) -> Result:
         return state, []
     wait, answer, at = (OWNER, None, None) if undo else (None, event.data["answer"], event.at)
     updated = replace(decision, wait=wait, answer=answer, answered_at=at, picked=())
-    state, drawn = redraw(state.put(updated), event, decision.id)
+    state, drawn = redraw(put_decision(state, event, updated), event, decision.id)
     options = [o for b in decision.doc.get("blocks", ()) for o in b.get("options", ())]
     picked = [o for o in options if o["label"] == answer]
     asks = [Effect("judge", {"question": "picks", "about": decision.id})] if options and not undo and not picked else []
@@ -908,26 +915,7 @@ def sync_lanes(before: State, state: State) -> State:
 RULES["decision.undone"] = lambda s, id, _: (
     None
     if not isinstance(d := s.get(id), Decision) or d.open or d.answer is None or d.closed is not None
-    else None if isinstance(u := s.get(f"undo-{id}"), model.Undo) and u.open else UNDO_PASSED
+    else None if (u := s.get(f"undo-{id}")) and u.open else UNDO_PASSED
 )
 
-
-def undo_window(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    if after.subjects is before.subjects:
-        return after, effects
-    moved = [(d, was) for d in after.of(Decision) if d is not (was := before.subjects.get(d.id))]
-    drop = [uid for d, _ in moved if (d.open or d.closed is not None) and (uid := f"undo-{d.id}") in after.subjects]
-    after = after.drop(*drop) if drop else after
-    put = [
-        model.Undo(id=f"undo-{d.id}", wait=Wait(deadline=event.at + UNDO_WINDOW), decision=d.id)
-        for d, was in moved
-        if not d.open and d.answer is not None and d.closed is None and (was is None or was.open)
-    ] + [
-        replace(u, wait=None)
-        for u in after.live(model.Undo)
-        if (ch := getattr(after.subjects.get(u.decision), "change", None)) and not after[ch].open
-    ]
-    return (after.put(*put) if put else after), effects
-
-
-AFTER.extend([closed_child, undo_window])
+AFTER.append(closed_child)
