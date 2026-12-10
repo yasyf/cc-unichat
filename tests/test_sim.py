@@ -11,6 +11,7 @@ import pytest
 
 from cc_unichat import changes, config, picture, run
 from cc_unichat.effects import EXECUTORS, Outcome
+from cc_unichat.judge import Pick, Yes
 from cc_unichat.model import OWNER, Effect, Run, State
 from cc_unichat.sim import Scenario, live, play
 from cc_unichat.sim.grade import grade
@@ -200,3 +201,77 @@ async def test_a_scripted_turn_call_ccu_refuses_fails_the_trace_and_grade(tmp_pa
     assert not [e for e in trace.events if e.kind == "decide"]
     failed = [e for e in trace.events if e.kind == "effect.failed"]
     assert len(failed) == 1 and "needs a title" in failed[0].data["error"]
+
+
+async def test_voice_posts_grade_by_whole_post_verdict_and_note_hits(monkeypatch: pytest.MonkeyPatch) -> None:
+    voice = {
+        "V1": {"text": "Be brief.", "applies": ["any"]},
+        "V2": {"text": "Skip fluff.", "applies": ["status"]},
+    }
+    answers = {
+        "good with hit": {"owner": "good", "V1": True},
+        "bad without listed hit": {"owner": "bad", "V1": True, "V2": False},
+        "bad called good": {"owner": "good", "V1": False},
+        "unscored post": {"owner": "bad", "V1": True},
+    }
+    asked: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    async def fake_sonnet(
+        context: dict[str, Any], questions: dict[str, Any], spent: list[dict[str, Any]], *, cwd: str | None = None
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        if "voice" not in context:
+            return {k: k == "status" and context["post"] == "bad without listed hit" for k in questions}, spent
+        asked.append((context, questions))
+        return answers[context["post"]], spent
+
+    monkeypatch.setattr(live, "criteria", lambda step: voice if step == "6-voice" else {})
+    monkeypatch.setattr(live, "sonnet", fake_sonnet)
+
+    toml = """
+[[posts]]
+row = "K1"
+text = "good with hit"
+verdict = "good"
+
+[[posts]]
+row = "K2"
+text = "bad without listed hit"
+thread = ["earlier"]
+verdict = "bad"
+criteria = ["V2"]
+
+[[posts]]
+row = "K3"
+text = "bad called good"
+verdict = "bad"
+criteria = ["V1"]
+
+[[posts]]
+row = "K4"
+text = "unscored post"
+verdict = "good"
+scored = false
+praised = "speed"
+"""
+    failures, notes = await live.run(toml, 1)
+
+    assert failures == ["K3: bad post read as good, breaking []"]
+    assert notes == ", ".join(
+        [
+            "K1 breaking ['V1']",
+            "K2 breaking ['V1'] (listed ['V2'])",
+            "K3 breaking [] (listed ['V1'])",
+            "K4 (not scored: speed) read as bad, breaking ['V1']",
+            "good posts agree 1/1",
+            "bad posts agree 1/2",
+        ]
+    )
+    assert list(asked[0][0]) == ["voice", "criteria", "post"]
+    assert list(asked[0][1]) == ["owner", "V1"]
+    assert asked[0][1]["owner"] == Pick("Would the owner call `post` good or bad?", live.WHOLE)
+    assert asked[0][1]["V1"] == Yes("Does `post` clearly break `criteria.V1`?", *live.BREAKS)
+    assert asked[1][1]["owner"] == Pick(
+        "Would the owner call `post`, read below the earlier messages of its thread in `thread`, good or bad?",
+        live.WHOLE,
+    )
+    assert live.fixture({"said": "hi"})["ask-0"].wait == OWNER
