@@ -2814,6 +2814,7 @@ def test_task_referenced_prior_day_runs_stay_in_view_runs_while_agents_filters_t
     story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
     story("task", "ask-1", brief="Old work", role="builder")
     old_run = f"run-{story.state.seq}"
+    story("run.ended", story.state[MAIN].run, outcome="ok", result="Queued.")
     story("run.ended", old_run, outcome="ok", result="Old done.", dollars=5.0)
     story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
     story("post.published", f"post-{story.state.seq}", ref="web/p-old")
@@ -2822,9 +2823,9 @@ def test_task_referenced_prior_day_runs_stay_in_view_runs_while_agents_filters_t
     story("owner.said", "web/live", text="Build storage index")
     live_ask = f"ask-{story.state.seq}"
     story("judge.answered", live_ask, question="route", lane="lane-storage", channel=None)
-    story("run.ended", story.state["lane-storage"].run, outcome="ok", result="Queued.")
     story("task", live_ask, brief="Write storage index", role="builder")
     task_id, first_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.ended", story.state["lane-storage"].run, outcome="ok", result="Queued.")
     story("run.started", first_run, host="local", stream="/s/first.jsonl", pid=1)
     story("run.ended", first_run, outcome="lost", result="host dropped", dollars=8.0)
     retry_run = next(r.id for r in story.state.live(Run) if r.about == task_id)
@@ -2843,6 +2844,8 @@ def test_task_referenced_prior_day_runs_stay_in_view_runs_while_agents_filters_t
     assert view["cost"]["by"]["lane"]["lane-storage"] == 2.0
     assert "agentRuns" in (web.SITE / "app.js").read_text()
 
+    story("say", live_ask, doc={"blocks": [{"kind": "text", "text": "Index built; verifying."}]})
+    story("post.published", f"post-{story.state.seq}", ref="web/p-live")
     story("run.ended", story.state["lane-storage"].run, outcome="ok", result="Noted.")
     quiet = web.project(story.state, day2 + 86_400.0)
     assert {r["id"] for r in quiet["runs"]} == {first_run, retry_run}
