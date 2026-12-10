@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from urllib.parse import quote
@@ -2408,3 +2409,81 @@ def test_answering_records_answered_at_and_undo_clears_it() -> None:
     assert after["decisions"]["dec-9"]["answered_at"] is None
     assert after["decisions"][APPROVAL]["answered_at"] is None
     assert {p["id"]: p for p in after["listed"]}["page-dec-9"]["answered_at"] is None
+
+
+@pytest.mark.anyio
+async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_late_act(tmp_path: Path) -> None:
+    now = [1_700_000_000.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    daemon.submit("decide", "lane-a", {"doc": QUESTION})
+    lane_dec = f"dec-{daemon.state.seq}"
+    lane_post = f"post-{lane_dec.removeprefix('dec-')}"
+    daemon.submit("post.published", "post-3", {"ref": "C1/3.0", "drawn": "d3"})
+    daemon.submit("post.published", lane_post, {"ref": "C1/4.0", "drawn": "d4"})
+    daemon.submit("inbox.read", "run-2", {"read": len(daemon.state["run-2"].inbox)})
+    daemon.submit("run.ended", "run-2", {"outcome": "ok"})
+    channel = web.Web(daemon)
+
+    status, _ = await channel.act({"action": "answer:dec-3", "value": "Yes"}, allowed=True)
+    assert status == 200
+    status, _ = await channel.act({"action": f"answer:{lane_dec}", "value": "No"}, allowed=True)
+    assert status == 200
+
+    view = web.project(daemon.state, now[0])
+    assert view["decisions"]["dec-3"]["undo_until"] == 1_700_000_600.0
+    assert view["decisions"][lane_dec]["undo_until"] == 1_700_000_600.0
+    assert view["pages"]["page-dec-3"]["rows"]["b0"]["decisions"][0]["undo_until"] == 1_700_000_600.0
+    assert {p["id"]: p for p in view["listed"]}["page-dec-3"]["undo_until"] == 1_700_000_600.0
+
+    status, _ = await channel.act({"action": "undo:dec-3"}, allowed=True)
+    assert status == 200 and daemon.state["dec-3"].open
+    assert web.project(daemon.state, now[0])["decisions"]["dec-3"]["undo_until"] is None
+
+    now[0] = 1_700_000_100.0
+    daemon.drift = now[0] - time.monotonic()
+    status, _ = await channel.act({"action": "answer:dec-3", "value": "No"}, allowed=True)
+    assert status == 200
+    assert web.project(daemon.state, now[0])["decisions"]["dec-3"]["undo_until"] == 1_700_000_700.0
+
+    daemon.submit("post.published", "post-3", {"ref": "C1/3.0", "drawn": "d3-ans"})
+    daemon.submit("post.published", lane_post, {"ref": "C1/4.0", "drawn": "d4-ans"})
+    daemon.submit("say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "done"}]}, "done": True})
+    done_post = f"post-{daemon.state.seq}"
+    daemon.submit("judge.answered", done_post, {"question": "post"})
+    daemon.submit("post.published", done_post, {"ref": "https://acme.slack.com/archives/C1/p9", "drawn": "d9"})
+    while rid := daemon.state["lane-a"].run:
+        daemon.submit("inbox.read", rid, {"read": len(daemon.state[rid].inbox)})
+        daemon.submit("run.ended", rid, {"outcome": "ok"})
+
+    assert daemon.state["lane-a"].wait is None
+    assert deadlines(daemon.state) == [(1_700_000_600.0, f"undo-{lane_dec}"), (1_700_000_700.0, "undo-dec-3")]
+
+    now[0] = 1_700_000_700.0
+    daemon.drift = now[0] - time.monotonic()
+    daemon.fire()
+
+    after = web.project(daemon.state, now[0])
+    assert "dec-3" not in after["decisions"] and lane_dec not in after["decisions"]
+    assert web.item_row(daemon.state, "dec-3", now[0])["undo_until"] is None
+    assert after["pages"]["page-dec-3"]["rows"]["b0"]["decisions"][0]["undo_until"] is None
+    assert {p["id"]: p for p in after["listed"]}["page-dec-3"]["undo_until"] is None
+
+    seq_before = daemon.state.seq
+    for body in ({"action": "undo:dec-3"}, {"action": "key:dec-3", "value": "u"}):
+        status, reply = await channel.act(body, allowed=True)
+        assert status == 409
+        assert json.loads(reply.partition(b"\r\n\r\n")[2]) == {"error": reduce.UNDO_PASSED}
+    assert daemon.state.seq == seq_before and daemon.state.defects == {} and not daemon.state["dec-3"].open
+
+    site = (web.SITE / "app.js").read_text()
+    assert "const canUndo = (decision) => decision?.undo_until != null" in site
+    assert "const undoButton = canUndo(decision)" in site
+    assert "canUndo(decisionOf(x))" in site
+
+    if daemon.timer:
+        daemon.timer.cancel()
+    for task in daemon.running:
+        task.cancel()

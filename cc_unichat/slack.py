@@ -16,7 +16,7 @@ from . import changes, intake, pages, picture, prcard
 from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
 from .model import Ask, Decision, Effect, Event, Lane, Post, State, Task
-from .reduce import AFTER, Result, lane_of, on, publish
+from .reduce import AFTER, Result, lane_of, on, publish, undo_until
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
 TRANSPORT_VERBS = {"send", "reply", "edit", "react", "status", "channel-create"}
@@ -71,6 +71,7 @@ class View:
     answered_at: float | None = None
     closed: str | None = None
     closed_at: float | None = None
+    undo: bool = True
 
 
 @dataclass(frozen=True)
@@ -136,7 +137,8 @@ class Slack:
         page = next(pgs, None)
         view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page)
         if dec is not None:
-            view = replace(view, answered_at=dec.answered_at, closed=closed, closed_at=dec.closed_at)
+            can_undo = undo_until(state, dec.id) is not None
+            view = replace(view, answered_at=dec.answered_at, closed=closed, closed_at=dec.closed_at, undo=can_undo)
         drawn = replace(layout(doc, view), undrawn=tuple(undrawn))
         cover = resolved(post.cover, state) if post.cover else ""
         return folded(drawn, cover or None) if post.folded else drawn
@@ -344,14 +346,14 @@ def layout(doc: Doc, view: View) -> Drawn:
                 done = f"{picked}{when(view.answered_at)}" if view.answer else ""
                 rows = [(pr, done if pr["state"] == "OPEN" and done else LANDED[pr["state"]]) for pr in c["prs"]]
                 lines = [f"{link(pr['url'], prcard.plain_title(pr['title']))} · {lbl}" for pr, lbl in rows]
-                again = [undo(view.decision)] if view.answer and view.decision and not is_landed else []
+                again = [undo(view.decision)] if view.answer and view.decision and view.undo and not is_landed else []
                 body = [{"type": "header", "text": head_t}, *sections("\n".join(lines)), *again]
         return Drawn(title, [*body, *marks])
     raw = MARKDOWN_LINK.sub(r"\1", REF.sub(r"\2", next(t for t in doc.texts if t.strip()))) if not doc.title else ""
     text = doc.title or next(ln for ln in HEADING.sub(r"\1", BOLD.sub(r"\1\2", raw)).splitlines() if ln.strip())
     head = [{"type": "header", "text": {"type": "plain_text", "text": doc.title, "emoji": True}}] if doc.title else []
     if doc.options and view.decision and (ans or out):
-        again = [undo(view.decision)] if ans and not out else []
+        again = [undo(view.decision)] if ans and view.undo and not out else []
         return Drawn(text, [*head, *ans, *out, *again])
     view = replace(view, question=text)
     marks = [context("🙋 *Needs you:* " + " · ".join(link(view.links.get(t, ""), w) for t, w in view.needs))]

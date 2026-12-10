@@ -82,6 +82,7 @@ const askOf = (id) => view.asks[id] ?? fetchedOf(id, 'ask');
 const taskOf = (id) => view.tasks[id] ?? fetchedOf(id, 'task');
 const changeOf = (id) => view.changes[id] ?? fetchedOf(id, 'change');
 const decisionOf = (id) => view.decisions[id] ?? fetchedOf(id, 'decision');
+const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
 const runOf = (id) => view.runs.find((r) => r.id === id) ?? fetchedOf(id, 'run');
 const pageOf = (id) => view.pages?.[id] ?? fetchedOf(id, 'page');
 const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
@@ -1175,8 +1176,9 @@ function choices(item) {
   const pending = receipts.has(item.id) && !receipts.get(item.id).error;
   const closed = decision && !decision.open;
   const ans = closed && decision.answer ? answeredSummary(item.id, decision.answer, decision.answered_at ?? decision.closed_at, decision) : null;
+  const undoButton = canUndo(decision) ? ` <button class="text-button" data-undo="${esc(item.id)}">Undo <kbd>u</kbd></button>` : '';
   const outcome = ans
-    ? `<p class="answered">${esc(answeredLine(ans))} <button class="text-button" data-undo="${esc(item.id)}">Undo <kbd>u</kbd></button></p>`
+    ? `<p class="answered">${esc(answeredLine(ans))}${undoButton}</p>`
     : closed && decision.closed
       ? `<p class="answered">${esc(closedSummary(decision.closed, decision.closed_at ?? decisionRecord(item.id).answeredAt))}</p>`
       : '';
@@ -2218,7 +2220,9 @@ function renderVisuals() {
 
 function renderReceipt() {
   const current = lastAnswer && receipts.get(lastAnswer.id);
-  patch('#receipt', lastAnswer ? `${current?.error ? `<span class="action-error">${esc(current.error)}</span>` : `<span>${esc(lastAnswer.label)}</span><button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>`}` : '');
+  const decision = lastAnswer && decisionOf(lastAnswer.id);
+  if (lastAnswer && !current?.pending && !current?.error && (!decision || (!decision.open && !canUndo(decision)))) lastAnswer = null;
+  patch('#receipt', lastAnswer ? `${current?.error ? `<span class="action-error">${esc(current.error)}</span>` : `<span>${esc(lastAnswer.label)}</span>${canUndo(decision) ? `<button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>` : ''}`}` : '');
 }
 
 function render() {
@@ -2502,7 +2506,8 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'j' || event.key === 'k') { if (isQueuePage()) event.preventDefault(); step(event.key === 'j' ? 1 : -1); return; }
   if (event.key === 'o' && item) { event.preventDefault(); location.hash = itemHref(item.change || item.id); return; }
   if (event.key === 'u') {
-    const id = lastAnswer?.id || (item && view.decisions[item.id]?.answer ? item.id : null);
+    const picked = [lastAnswer?.id, item && view.decisions[item.id]?.answer ? item.id : null];
+    const id = picked.find((x) => x && canUndo(decisionOf(x)));
     if (id) { event.preventDefault(); act(`key:${id}`, 'u', { receiptId: id, label: 'Undo' }).then((ok) => { if (ok) undone(id); }); }
     return;
   }

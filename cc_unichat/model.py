@@ -179,6 +179,11 @@ class Release(Subject):
 
 
 @dataclass(frozen=True, kw_only=True)
+class Undo(Subject):
+    decision: str
+
+
+@dataclass(frozen=True, kw_only=True)
 class Ruling(Subject):
     words: str
     scope: str

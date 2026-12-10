@@ -36,6 +36,7 @@ from cc_unichat.model import (
     State,
     Subject,
     Task,
+    Undo,
     Wait,
     until,
 )
@@ -566,6 +567,7 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
         Follower(id="cci:ccu", wait=None, attempt=2, tries=1, up=4.0, cursor=99),
         Transport(id="transport", wait=None, attempt=1, tries=0, up=5.0, cursor=0, error="eof", lost=3.0),
         Heard(id="heard:f1", wait=None, kind="owner.said", at=6.0),
+        Undo(id="undo-dec-1", wait=Wait(deadline=600.0), decision="dec-1"),
     ]
     kinds = log.kinds().items()
     concrete = {name for name, cls in kinds if cls is not Subject and cls.__module__.startswith("cc_unichat.")}
@@ -1305,3 +1307,30 @@ def test_dropped_budget_flags_in_saved_state_and_old_events_load_and_fold_cleanl
     after, _ = events.append(replayed, 3.0, "budget.configured", BUDGET, DEFAULT)
     saved = json.loads(events.db.execute("select data from subjects where id = ?", (BUDGET,)).fetchone()[0])
     assert not (set(dropped) & saved.keys()) and after.defects == {}
+
+
+def test_rebuild_replays_old_decision_answered_events_without_window_state(tmp_path: Path) -> None:
+    db_path = tmp_path / "old-answered.db"
+    Log(db_path).db.close()
+    conn = sqlite3.connect(db_path)
+    doc = {"title": "Ship?", "blocks": [{"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]}]}
+    rows = [
+        (1, 10.0, "owner.said", "C1/1.0", json.dumps({"text": "ship?", "channel": "C1"})),
+        (2, 11.0, "judge.answered", "ask-1", json.dumps({"question": "route", "lane": "lane-a", "channel": "C1"})),
+        (3, 12.0, "decide", "ask-1", json.dumps({"doc": doc})),
+        (4, 13.0, "post.published", "post-3", json.dumps({"ref": "C1/3.0", "drawn": "with-undo"})),
+        (5, 100.0, "decision.answered", "dec-3", json.dumps({"answer": "Yes"})),
+        (6, 2000.0, "decision.undone", "dec-3", json.dumps({})),
+        (7, 2010.0, "decision.answered", "dec-3", json.dumps({"answer": "No"})),
+        (8, 9000.0, "owner.said", "C1/9.0", json.dumps({"text": "later", "channel": "C1"})),
+    ]
+    with conn:
+        conn.executemany("insert into events values (?,?,?,?,?)", rows)
+    conn.close()
+
+    rebuilt = Log(db_path).replay(rebuild=True)
+    assert rebuilt.defects == {}
+    assert rebuilt["dec-3"].answer == "No" and not rebuilt["dec-3"].open
+    assert "undo-dec-3" not in rebuilt.subjects
+    assert reduce.undo_until(rebuilt, "dec-3") is None
+    assert reduce.RULES["decision.undone"](rebuilt.subjects, "dec-3", {}) == reduce.UNDO_PASSED

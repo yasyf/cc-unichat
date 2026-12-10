@@ -25,7 +25,7 @@ from .effects import HOME
 from .hosts import META, local, running, seq
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task
 from .picture import MODULES, SITE
-from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, unheard
+from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, undo_until, unheard
 from .spend import BUDGET, clock, lane_of, summary
 
 COST, DASHBOARD, OK = "cost", "http://127.0.0.1:41330/", ("ok", "handoff", "due", "forwarded", "answered")
@@ -386,7 +386,7 @@ def shown(state: State, id: str, by: Mapping[str, Sequence[Run]], summaries: Map
             title = state[s.change].title if isinstance(s, Approval) else s.doc.get("title") or s.title or id
             ans = {"answer": s.answer} if s.answer else {}
             live = s.open and not rejected(state, s, posts)
-            times = {"answered_at": s.answered_at, "closed_at": s.closed_at}
+            times = {"answered_at": s.answered_at, "closed_at": s.closed_at, "undo_until": undo_until(state, s.id)}
             return base | {"open": live, "title": title, "status": "waiting on you" if live else "done"} | ans | times
         case Change():
             wait_you = bool(s.approval and state[s.approval].open)
@@ -623,6 +623,7 @@ def listed(state: State, at: float = 0.0, posts: Mapping[str, Sequence[Post]] | 
         row = {"id": p.id, "title": page_title(state, p), "about": p.about, "lane": p.lane, "at": p.at}
         d = s if isinstance(s, Decision) else None
         cl = closed_line(state, d, at, posts) if d else None
-        meta = {"open": bool(s and s.open)} | {f: getattr(d, f, None) for f in ("answer", "answered_at", "closed_at")}
+        times = {f: getattr(d, f, None) for f in ("answer", "answered_at", "closed_at")}
+        meta = {"open": bool(s and s.open), "undo_until": undo_until(state, d.id) if d else None} | times
         out.append(row | ({"closed": cl} if cl else {}) | meta)
     return out

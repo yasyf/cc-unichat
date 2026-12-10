@@ -19,6 +19,8 @@ PUBLISH_LEASE = 30.0
 PUBLISH_TRIES = 3
 RELEASE_LEASE = 120.0
 RELEASE_TRIES = 3
+UNDO_WINDOW = 600.0
+UNDO_PASSED = "the ten minutes to undo this answer have passed; reply in the thread to change it"
 MAIN = "lane-main"
 CCI_LANE = re.compile(r"[\w.:/-]+(?:@[\w.-]+)?")
 CHECKBACK_WHY = (
@@ -179,6 +181,14 @@ def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None
         state, more = publish(state, event, drawn)
         effects += more
     return state, effects
+
+
+def undo_until(state: State, id: str) -> float | None:
+    return u.wait.deadline if isinstance(u := state.subjects.get(f"undo-{id}"), model.Undo) and u.open else None
+
+
+def live_cards(state: State, about: str) -> list[Post]:
+    return [p for p in state.of(Post) if p.about == about and p.ref and not (p.draft or p.gone or p.folded)]
 
 
 def sync_posts(state: State, event: Event, posts: Collection[Post]) -> Result:
@@ -488,6 +498,8 @@ def fired(state: State, event: Event) -> Result:
         case model.Release():
             state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
             return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
+        case model.Undo():
+            return sync_posts(state.put(replace(subject, wait=None)), event, live_cards(state, subject.decision))
         case Task():
             state = deliver(state.put(replace(subject, wait=None, outcome="due")), subject.lane, event, subject.ask)
             return settle(state, subject.lane, event)
@@ -521,7 +533,17 @@ def daemon_started(state: State, event: Event) -> Result:
     seen, has_seen = set(event.data.get("following", ())), "following" in event.data
     checks = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None]
     follows = [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen]
-    return state.put(*refreshed), [*checks, *follows]
+    state, effects = state.put(*refreshed), [*checks, *follows]
+    for d in [d for d in state.of(Decision) if not d.open and d.answer is not None and d.closed is None]:
+        if f"undo-{d.id}" in state.subjects:
+            continue
+        landed = (ch := getattr(d, "change", None)) is not None and not state[ch].open
+        deadline = d.answered_at + UNDO_WINDOW if not landed and d.answered_at is not None else None
+        wait = Wait(deadline=deadline) if deadline is not None and deadline > event.at else None
+        cards = [] if wait or landed else live_cards(state, d.id)
+        state, more = sync_posts(state.put(model.Undo(id=f"undo-{d.id}", wait=wait, decision=d.id)), event, cards)
+        effects += more
+    return state, effects
 
 
 @on("run.alive")
@@ -606,7 +628,7 @@ def decide(state: State, event: Event) -> Result:
 @on("decision.undone")
 def decided(state: State, event: Event) -> Result:
     decision, undo = state[event.subject], event.kind == "decision.undone"
-    if (decision.open or decision.answer is None) if undo else not decision.open:
+    if (decision.open or decision.answer is None or decision.closed is not None) if undo else not decision.open:
         return state, []
     wait, answer, at = (OWNER, None, None) if undo else (None, event.data["answer"], event.at)
     updated = replace(decision, wait=wait, answer=answer, answered_at=at, picked=())
@@ -775,11 +797,12 @@ def published(state: State, event: Event) -> Result:
         state = state.defect("picture.failed")
     about = state[post.about]
     withdrawn = isinstance(about, Decision) and about.closed is not None
+    expired = isinstance(about, Decision) and about.answer is not None and undo_until(state, about.id) is None
     if not was.ref:
         for covered in [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]:
             state, more = publish(state, event, covered)
             effects += more
-    if post.gone or (not was.ref and (post.folded or withdrawn)):
+    if post.gone or (not was.ref and (post.folded or withdrawn or expired)):
         updated = replace(post, gone=False, folded=post.folded if withdrawn else True) if post.gone else post
         state, more = publish(state, event, updated)
         return state, [*effects, *more]
@@ -872,4 +895,29 @@ def sync_lanes(before: State, state: State) -> State:
     return state.put(*moved) if moved else state
 
 
-AFTER.append(closed_child)
+RULES["decision.undone"] = lambda s, id, _: (
+    None
+    if not isinstance(d := s.get(id), Decision) or d.open or d.answer is None or d.closed is not None
+    else None if isinstance(u := s.get(f"undo-{id}"), model.Undo) and u.open else UNDO_PASSED
+)
+
+
+def undo_window(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
+    if after.subjects is before.subjects:
+        return after, effects
+    moved = [(d, was) for d in after.of(Decision) if d is not (was := before.subjects.get(d.id))]
+    drop = [uid for d, _ in moved if (d.open or d.closed is not None) and (uid := f"undo-{d.id}") in after.subjects]
+    after = after.drop(*drop) if drop else after
+    put = [
+        model.Undo(id=f"undo-{d.id}", wait=Wait(deadline=event.at + UNDO_WINDOW), decision=d.id)
+        for d, was in moved
+        if not d.open and d.answer is not None and d.closed is None and (was is None or was.open)
+    ] + [
+        replace(u, wait=None)
+        for u in after.live(model.Undo)
+        if (ch := getattr(after.subjects.get(u.decision), "change", None)) and not after[ch].open
+    ]
+    return (after.put(*put) if put else after), effects
+
+
+AFTER.extend([closed_child, undo_window])
