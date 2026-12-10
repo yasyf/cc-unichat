@@ -121,7 +121,7 @@ CCU_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "change": frozenset({"--head", "--hold", "--lead", "--staging", "--stored", "--port-of", "--past-queue"}),
     "ruling": frozenset({"--supersedes", "--source"}),
     "lane": frozenset({"--model", "--context", "--brief"}),
-    "curate": frozenset({"--fold", "--remove", "--keep"}),
+    "curate": frozenset({"--fold", "--keep"}),
     "context put": frozenset({"--lane", "--read", "--by"}),
 }
 

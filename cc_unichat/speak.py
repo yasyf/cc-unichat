@@ -67,7 +67,11 @@ def thread(subjects: Mapping[str, Subject], to: str | None) -> str | None:
         case Post(ref=ref, to=address):
             return ref or address or ""
         case Decision(ask=ask):
-            cards = (p.ref for p in subjects.values() if isinstance(p, Post) and p.about == to and p.ref and not p.gone)
+            cards = (
+                p.ref
+                for p in subjects.values()
+                if isinstance(p, Post) and p.about == to and p.ref and not (p.gone or p.folded)
+            )
             return next(cards, None) or thread(subjects, ask)
         case Ask(source=source):
             return source if permalink(source) or source.startswith(WEB) else ""
@@ -90,9 +94,9 @@ def say(state: State, event: Event) -> Result:
     if withdrawn and not supersedes:
         fallback = next((t for b in data["doc"]["blocks"] if (t := (b.get("text") or "").strip())), "withdrawn")
         why = (data["doc"].get("title") or "").strip() or fallback
-        state, retracted = withdraw(state, event, withdrawn, why.splitlines()[0][:120])
+        state, closed = withdraw(state, event, withdrawn, why.splitlines()[0][:120])
         state, woken = settle(state, state[withdrawn].lane, event)
-        effects = [*retracted, *woken]
+        effects = [*closed, *woken]
     operator = ("run", None) in data.items() and (lane := reduce.lane_of(state, event.subject))
     if operator:
         state = reduce.deliver(state, lane, event, ask.id if (ask := reduce.owning(state, event.subject)) else None)
@@ -113,7 +117,7 @@ core_published = HANDLERS["post.published"]
 def replied_in_thread(state: State, event: Event) -> Result:
     state, effects = core_published(state, event)
     post = state[event.subject]
-    if not (thread := post.doc.get("thread")) or f"{post.id}.thread" in state.subjects:
+    if post.folded or not (thread := post.doc.get("thread")) or f"{post.id}.thread" in state.subjects:
         return state, effects
     reply = Post(id=f"{post.id}.thread", wait=OWNER, about=post.about, channel=post.channel, doc=thread, at=event.at)
     state, more = publish(state, event, replace(reply, to=event.data["ref"]))

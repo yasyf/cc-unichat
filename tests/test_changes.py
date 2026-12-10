@@ -252,7 +252,7 @@ def test_a_new_head_after_approval_reads_what_changed_then_asks_whether_it_is_co
     assert enqueues(grade(story, H2, verdict="green")) == [{"change": PR, "head": H2}]
 
 
-def test_an_incompatible_head_revokes_retracts_the_old_card_and_re_asks_naming_what_changed() -> None:
+def test_an_incompatible_head_revokes_withdraws_the_old_card_and_re_asks_naming_what_changed() -> None:
     story = approved()
     story("post.published", CARD, ref="C1/9.0")
     story("github", "o/r", **pull("g1", H2))
@@ -269,7 +269,8 @@ def test_an_incompatible_head_revokes_retracts_the_old_card_and_re_asks_naming_w
     )
     assert card(asdict(change), "", None)["body"].startswith(change.changed)
     assert story.state[f"{PR}@2222222"].wait.owner
-    assert Effect("retract", {"post": CARD}) in effects and story.state[CARD].gone
+    assert Effect("publish", {"post": CARD}) in effects and "retract" not in story.kinds(effects)
+    assert story.state[APPROVAL].closed == "the PR changed" and not story.state[CARD].gone
     assert Effect("publish", {"post": f"post-{PR}@2222222.{story.state.seq}"}) in effects
 
 
@@ -455,16 +456,19 @@ def test_a_change_never_enqueues_over_an_untapped_change_below_it() -> None:
     assert story.state["o/r#8"].queued is None and story.state[PR].queued is None
 
 
-def test_a_change_not_ready_has_its_card_retracted_says_why_and_never_enqueues() -> None:
+def test_a_change_not_ready_has_its_card_withdrawn_says_why_and_never_enqueues() -> None:
     story = built(verdict="green")
     story("post.published", CARD, ref="C1/9.0")
     effects = story("change.reported", PR, ready=False, why="Waits for cutover; it deletes old-tree code still in use.")
-    assert Effect("retract", {"post": CARD}) in effects and not story.state[APPROVAL].open
+    assert Effect("publish", {"post": CARD}) in effects and "retract" not in story.kinds(effects)
+    assert not story.state[APPROVAL].open and story.state[APPROVAL].closed == "withdrawn" and not story.state[CARD].gone
     assert story.state[PR].refused == "Waits for cutover; it deletes old-tree code still in use."
     assert enqueues(story("decision.answered", APPROVAL, answer="Merge", head=H1)) == []
     effects = story("change.reported", PR, ready=True)
     assert story.state[APPROVAL].open
-    assert effects == [Effect("publish", {"post": f"post-{APPROVAL}.{story.state.seq}"})]
+    new_card = f"post-{APPROVAL}.{story.state.seq}"
+    assert effects == [Effect("publish", {"post": CARD}), Effect("publish", {"post": new_card})]
+    assert story.state[CARD].folded is True and story.state[CARD].cover == new_card and not story.state[CARD].gone
 
 
 def test_holding_a_queued_change_withdraws_it() -> None:
@@ -518,23 +522,34 @@ def test_a_review_asking_for_changes_wakes_the_lane() -> None:
     assert "run.start" in story.kinds(effects) and story.state[PR].reviewed == (review,)
 
 
-def test_saying_a_decision_is_stale_closes_it_and_retracts_its_cards() -> None:
+def test_saying_a_decision_is_stale_closes_it_and_redraws_its_cards_withdrawn() -> None:
     story = routed()
     story("decide", "ask-1", doc=QUESTION)
     story("post.published", "post-3", ref="C1/2.0")
     effects = story("say", "ask-1", doc=TEXT, withdraws="dec-3")
-    assert Effect("retract", {"post": "post-3"}) in effects
-    assert not story.state["dec-3"].open and story.state["post-3"].gone
+    assert Effect("publish", {"post": "post-3"}) in effects and "retract" not in story.kinds(effects)
+    assert not story.state["dec-3"].open and story.state["dec-3"].closed is not None and not story.state["post-3"].gone
     assert story.state["ask-1"].wait == until("run-2")
     assert story("decision.undone", "dec-3") == []
     assert story("post.retracted", "post-3") == []
 
 
-def test_a_card_published_after_it_was_withdrawn_is_retracted() -> None:
+def test_a_card_published_after_it_was_withdrawn_is_redrawn_in_place() -> None:
     story = routed()
     story("decide", "ask-1", doc=QUESTION)
-    assert "retract" not in story.kinds(story("say", "ask-1", doc=TEXT, withdraws="dec-3"))
-    assert story("post.published", "post-3", ref="C1/2.0") == [Effect("retract", {"post": "post-3"})]
+    withdrawn = story("say", "ask-1", doc=TEXT, withdraws="dec-3")
+    assert "retract" not in story.kinds(withdrawn)
+    assert [e for e in withdrawn if e.data.get("post") == "post-3"] == []
+    assert story("post.published", "post-3", ref="C1/2.0") == [Effect("publish", {"post": "post-3"})]
+    assert story("post.published", "post-3", ref="C1/2.0") == []
+    assert not story.state["post-3"].gone
+
+    story("say", "ask-1", doc=TEXT)
+    late = f"post-{story.state.seq}"
+    story.state = story.state.put(replace(story.state[late], gone=True))
+    assert story("post.published", late, ref="C1/3.0") == [Effect("publish", {"post": late})]
+    assert story.state[late].folded is True and not story.state[late].gone
+    assert story("post.published", late, ref="C1/3.0") == []
 
 
 def test_an_approval_card_is_withdrawn_only_by_holding_its_change() -> None:
@@ -1080,16 +1095,19 @@ def test_moving_a_changes_head_replaces_its_open_approval_and_withdraws_the_old_
     story("post.published", CARD, ref="C1/9.0")
     effects = story("github", "o/r", **pull("g1", H2))
     current = f"{PR}@2222222"
-    assert Effect("retract", {"post": CARD}) in effects
+    assert Effect("publish", {"post": CARD}) in effects and "retract" not in story.kinds(effects)
     assert [a.id for a in story.state.live(Approval)] == [current]
-    assert not story.state[APPROVAL].open and story.state[CARD].gone
+    assert not story.state[APPROVAL].open and story.state[APPROVAL].closed == "the PR changed"
+    assert not story.state[CARD].gone
     assert story.state[PR].approval == current and story.state[PR].wait.until == {current}
     live = [p for p in story.state.of(Post) if p.about == current and not p.gone]
     assert len(live) == 1 and Effect("publish", {"post": live[0].id}) in effects
-    assert story("decision.answered", APPROVAL, answer="Merge", head=H1, source="slack") == []
+    assert story("decision.answered", APPROVAL, answer="Merge", head=H1, source="slack") == [
+        Effect("publish", {"post": CARD, "force": True})
+    ]
     story("post.published", live[0].id, ref="C1/10.0")
     effects = story("change.reported", PR, head=H3, ready=False, why="waiting on tests")
-    assert Effect("retract", {"post": live[0].id}) in effects
+    assert Effect("publish", {"post": live[0].id}) in effects and "retract" not in story.kinds(effects)
     assert [a.id for a in story.state.live(Approval)] == []
     assert not story.state[current].open and f"{PR}@3333333" not in story.state.subjects
 

@@ -19,7 +19,7 @@ from .model import Ask, Decision, Effect, Event, Lane, Post, State, Task
 from .reduce import AFTER, Result, lane_of, on, publish
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
-TRANSPORT_VERBS = {"send", "reply", "edit", "delete", "react", "status", "channel-create"}
+TRANSPORT_VERBS = {"send", "reply", "edit", "react", "status", "channel-create"}
 TRANSPORT_VERBS |= {"hear", "canvas"}
 MARKS = {"working": "🚧", "waiting": "⏳", "blocked": "⛔", "failed": "❌", "done": "✅"}
 LANDED = {"MERGED": "🟣 Merged", "CLOSED": "⚪ Closed without merging", "OPEN": "Open"}
@@ -175,16 +175,6 @@ async def channel_created(id: str, effect: Effect, state: State) -> Outcome:
     return "lane.configured", effect.data["lane"], {"channel": made["channel"]}
 
 
-@executor("retract")
-async def retracted(id: str, effect: Effect, state: State) -> Outcome:
-    try:
-        await cc_slack("delete", "--url", state[effect.data["post"]].ref)
-    except SlackError as error:
-        if GONE not in str(error):
-            raise
-    return "post.retracted", effect.data["post"], {}
-
-
 @executor("react")
 async def reacted(id: str, effect: Effect, state: State) -> Outcome:
     removes = ["--remove"] if effect.data.get("remove") else []
@@ -208,7 +198,7 @@ def marked(before: State, after: State, event: Event, effects: list[Effect]) -> 
     was = before.subjects
     if not (moved := {d.id for d in after.of(Decision) if d is not (b := was.get(d.id)) and b and b.open != d.open}):
         return after, effects
-    for post in [p for p in after.of(Post) if p.ref and not (p.gone or p.draft) and p.about not in moved]:
+    for post in [p for p in after.of(Post) if p.ref and not (p.gone or p.folded or p.draft) and p.about not in moved]:
         if moved & set(Doc.of(post.doc).refs):
             after, more = publish(after, event, post)
             effects = [*effects, *more]
@@ -264,12 +254,13 @@ def canvassed(before: State, after: State, event: Event, effects: list[Effect]) 
 
 def uncovered(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     was = before.subjects
-    if not (gone := {p.id for p in after.of(Post) if p.gone and isinstance(b := was.get(p.id), Post) and not b.gone}):
+    hid = {p.id for p in after.of(Post) if p.folded and isinstance(b := was.get(p.id), Post) and not b.folded}
+    if not hid:
         return after, effects
     already = {e.data["post"] for e in effects if e.kind == "publish"}
-    for post in [p for p in after.of(Post) if p.folded and p.cover in gone and not p.gone]:
-        after = after.put(post := replace(post, cover=None))
-        if post.ref and post.id not in already:
+    for post in [p for p in after.of(Post) if p.folded and p.cover in hid and not p.gone]:
+        after = after.put(post := replace(post, cover=after[post.cover].cover))
+        if post.ref and post.id not in already and (post.cover is None or after[post.cover].ref):
             after, more = publish(after, event, post)
             effects = [*effects, *more]
     return after, effects
@@ -319,7 +310,11 @@ def links(doc: Doc, state: State) -> dict[str, str]:
 def resolved(target: str, state: State) -> str:
     match state.subjects.get(target):
         case Decision():
-            posts = (p.ref for p in reversed(list(state.of(Post))) if p.about == target and p.ref and not p.gone)
+            posts = (
+                p.ref
+                for p in reversed(list(state.of(Post)))
+                if p.about == target and p.ref and not (p.gone or p.folded)
+            )
             return next(posts, "")
         case Post(ref=str(ref), gone=False):
             return ref

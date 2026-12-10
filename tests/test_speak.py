@@ -143,7 +143,7 @@ def test_a_publish_that_may_succeed_later_keeps_its_lease_and_is_retried() -> No
     assert story.kinds(story("deadline.fired", "post-3", deadline=deadline)) == ["publish"]
 
 
-def test_a_restored_legacy_child_card_keeps_its_withdrawal_and_retracts_on_late_publish() -> None:
+def test_a_restored_legacy_child_card_keeps_its_withdrawal_and_redraws_on_late_publish() -> None:
     thread = "https://acme.slack.com/archives/C1/p1700000000000100"
     story = Story()
     story("owner.said", thread, text="ship it", channel="C1")
@@ -163,8 +163,8 @@ def test_a_restored_legacy_child_card_keeps_its_withdrawal_and_retracts_on_late_
         "post-4.dec-3",
         ref="https://acme.slack.com/archives/C1/p1700000000000400?thread_ts=1700000000.000100&cid=C1",
     )
-    assert effects == [Effect("retract", {"post": "post-4.dec-3"})]
-    assert story.state["post-4.dec-3"].gone is True
+    assert effects == [Effect("publish", {"post": "post-4.dec-3"})]
+    assert not story.state["post-4.dec-3"].gone and story.state["dec-3"].closed == "Withdrawn."
     assert story.state.defects == {}
 
 
