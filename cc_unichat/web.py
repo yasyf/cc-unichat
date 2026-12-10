@@ -128,9 +128,7 @@ def task_row(state: State, t: Task, runs: Sequence[Run], prior: Sequence[dict[st
     return row | dict(zip(("status", "reason", "progress", "attempts"), pages.task_info(state, t, runs, prior, at)))
 
 
-def decision_row(
-    state: State, d: Decision, at: float, posts: Mapping[str, Sequence[Post]] | None = None
-) -> dict[str, Any]:
+def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Sequence[Post]]) -> dict[str, Any]:
     ch = d.change if isinstance(d, Approval) else None
     live = d.open and not pages.rejected(state, d, posts)
     row = {f: getattr(d, f) for f in ("id", "answer", "answered_at", "closed_at", "picked", "ask", "lane")}
@@ -187,19 +185,17 @@ def project(state: State, at: float) -> dict[str, Any]:
             c["working" if t.open else "done" if t.outcome in pages.OK else "failed"] += 1
     kept_tasks, absorbed = pages.units(state, [t.id for t in tasks])
     kept = set(kept_tasks)
-    all_posts: dict[str, list[Post]] = defaultdict(list)
-    posts_by, since_by, docs = defaultdict(list), {}, []
+    all_posts = pages.posts_by(state)
+    decisions = [
+        d for d in state.of(Decision) if (d.open or d.ask in asked) and not pages.rejected(state, d, all_posts)
+    ]
+    posts_by, since_by, docs = defaultdict(list), {}, [d.doc for d in decisions]
     for p in state.of(Post):
-        all_posts[p.about].append(p)
         if p.about in asked:
             docs.append(p.doc)
             if p.ref:
                 posts_by[p.about].append({"id": p.id, "doc": p.doc, "at": p.at})
         since_by[p.about] = min(p.at, since_by.get(p.about, p.at))
-    decisions = [
-        d for d in state.of(Decision) if (d.open or d.ask in asked) and not pages.rejected(state, d, all_posts)
-    ]
-    docs.extend(d.doc for d in decisions)
     targets = {t for doc in docs for t, _ in REF.findall(json.dumps(doc))}
     names = lane_names(state)
     lane_asks = pages.grouped(state.of(Ask), lambda a: a.lane)
@@ -556,15 +552,14 @@ class Web:
                 before = int(b) if (b := target.partition("before=")[2].split("&")[0]) else None
                 reply = response(200, json.dumps(self.page(before=before)).encode())
             elif method == "GET" and api:
-                s, got = self.daemon.state, None
+                s, out = self.daemon.state, {"error": FORBIDDEN}
                 if signed and path.startswith("/api/run/"):
                     r = s.subjects.get(unquote(path[9:-6]))
                     p = Path(r.stream) if isinstance(r, Run) and r.stream else None
                     after = int(target.partition("after=")[2].split("&")[0] or 0)
-                    got = steps(p, after) if p and p.is_file() else None
+                    out = steps(p, after) if p and p.is_file() else None
                 elif signed:
-                    got = item_row(s, unquote(path[10:]), self.daemon.now())
-                out = {"error": FORBIDDEN} if not signed else got
+                    out = item_row(s, unquote(path[10:]), self.daemon.now())
                 body = json.dumps(out, default=sorted).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
