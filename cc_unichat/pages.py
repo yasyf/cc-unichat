@@ -393,13 +393,11 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
          summaries: Mapping[str, AskSummary], made: Mapping[str, Sequence[dict[str, Any]]]) -> dict[str, Any]:
     """What a cc-ui block draws live: its `items`, or every task, decision and PR under its `scope`, as they stand."""
     if block["kind"] == "cost":
-        cost = summary(state, at)
-        lanes = {id: lane_name(state, id) for id in cost["by"]["lane"] if id != "unknown"}
-        asks = {
-            id: a.title or short(a.words, 72, True)
-            for id in cost["by"]["ask"] if isinstance(a := state.subjects.get(id), Ask)
-        }
-        return {"cost": cost, "lanes": lanes, "asks": asks, "roles": {r: role_name(r) for r in cost["by"]["role"]}}
+        by = (cost := summary(state, at))["by"]
+        lanes = {id: lane_name(state, id) for id in by["lane"] if id != "unknown"}
+        found = [a for a in map(state.subjects.get, by["ask"]) if isinstance(a, Ask)]
+        asks = {a.id: a.title or short(a.words, 72, True) for a in found}
+        return {"cost": cost, "lanes": lanes, "asks": asks, "roles": {r: role_name(r) for r in by["role"]}}
     kind, _, of = block.get("scope", "all").partition(":")
     asks = {a.id for a in state.of(Ask) if {"all": a.open, "ask": of == a.id}.get(kind, of in (a.lane, *a.priorities))}
     work = (s for s in state.subjects.values() if isinstance(s, Task | Decision | Change) and type(s) is not Approval)

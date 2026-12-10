@@ -96,29 +96,23 @@ def run_row(state: State, r: Run, names: Mapping[str, str], made: Mapping[str, l
     return row | extra | {"held": h, "status": st, "reason": why_r, "ask": aid, "for_title": ftitle}
 
 
-CHANGE_FIELDS = (
-    "id repo number lane url title body head status base branch staging verdict ready refused changed".split()
-)
-
-
 def change_row(state: State, c: Change, names: Mapping[str, str]) -> dict[str, Any]:
+    fs = "id repo number lane url title body head status base branch staging verdict ready refused changed".split()
     ask, app = state.subjects.get(c.ask), c.approval if c.approval and state[c.approval].open else None
-    row = {f: getattr(c, f) for f in CHANGE_FIELDS} | {"files": list(c.files), "lead": dict(c.lead)}
+    row = {f: getattr(c, f) for f in fs} | {"files": list(c.files), "lead": dict(c.lead)}
     row |= {"checks": dict(c.checks), "reviewed": list(c.reviewed), "stored": list(c.stored), "ask": c.ask}
     row |= {"tap": c.tap["answer"] if c.tap else None, "approval": app}
     return row | {"project": project_name(state, ask, names) if isinstance(ask, Ask) else None}
 
 
 def citation(state: State, s: Ruling | Record) -> dict[str, Any]:
-    rec = state.subjects.get(s.id.removeprefix("ruling-")) if isinstance(s, Ruling) else s
-    gh = f"https://github.com/{rec.repo}/blob/{rec.commit}/{rec.path}" if isinstance(rec, Record) and rec.commit else ""
+    r = state.subjects.get(s.id.removeprefix("ruling-")) if isinstance(s, Ruling) else s
+    u = f"https://github.com/{r.repo}/blob/{r.commit}/{r.path}" if isinstance(r, Record) and r.repo and r.commit else ""
+    base = {"id": s.id} | ({"url": u} if u else {})
     if isinstance(s, Ruling):
-        row = {"id": s.id, "kind": "ruling", "words": s.words, "scope": s.scope, "at": s.at, "source": s.source}
-    else:
-        ruling = state.subjects.get(f"ruling-{s.id}")
-        words = ruling.words if isinstance(ruling, Ruling) else s.title
-        row = {"id": s.id, "kind": s.kind, "title": s.title or s.id, "words": words, "status": s.status, "path": s.path}
-    return row | ({"url": gh} if gh and isinstance(rec, Record) and rec.repo else {})
+        return base | {"kind": "ruling", "words": s.words, "scope": s.scope, "at": s.at, "source": s.source}
+    words = w.words if isinstance(w := state.subjects.get(f"ruling-{s.id}"), Ruling) else s.title
+    return base | {"kind": s.kind, "title": s.title or s.id, "words": words, "status": s.status, "path": s.path}
 
 
 def project(state: State, at: float) -> dict[str, Any]:
@@ -146,21 +140,18 @@ def project(state: State, at: float) -> dict[str, Any]:
     names = lane_names(state)
     lane_asks = pages.grouped(state.of(Ask), lambda a: a.lane)
     by_proj: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
-    active, asks_by_lane, busy_decs, placed = {}, defaultdict(list), set(), set()
+    active, asks_by_lane, busy_decs = {}, defaultdict(list), set()
     for a in asks:
         by_proj[project_name(state, a, names)][a.lane or ""].append(a.id)
         if a.lane:
-            placed.add(a.lane)
             active[a.lane] = min(s := seq(a.id), active.get(a.lane, s))
         for lid in {lid for lid in (a.lane, *a.priorities) if lid}:
             asks_by_lane[lid].append(a.id)
         if a.about and a.wait and a.wait.until:
             busy_decs.add(a.about)
     staff = [r for r in state.of(Run) if r.role != "judge"]
-    run_at: dict[str, float] = {}
-    for r in staff:
-        if lid := r.lane or spend.lane_of(state, r.id):
-            run_at[lid] = max(run_at.get(lid, 0.0), r.finished or r.started or 0.0)
+    ran = pages.grouped(staff, lambda r: r.lane or spend.lane_of(state, r.id))
+    run_at = {lid: max(r.finished or r.started or 0.0 for r in rs) for lid, rs in ran.items()}
     queue = sorted(
         (item(state, d, held, d.id in busy_decs, since_by.get(d.id), names) for d in decisions if d.open),
         key=lambda i: (i["answering"], i["rank"], -i["blocks"], i["since"] or 0.0, i["id"]),
@@ -175,7 +166,7 @@ def project(state: State, at: float) -> dict[str, Any]:
         row |= {"kind": "priority" if ln.rank < 2 else "project", "asks": asks_by_lane[ln.id]}
         row |= {"title": page.title if page and page.blocks else names[ln.id], "summary": summary}
         lanes.append(row | {"page": page.id if page else None, "tasks": dict(lane_counts[ln.id])})
-        if ln.id not in placed and (
+        if ln.id not in active and (
             lane_asks.get(ln.id) or lane_counts[ln.id]["total"] or ln.id in run_at or (page and (page.blocks or head))
         ):
             named = next((a.project for a in lane_asks.get(ln.id, ()) if a.project and a.project != MAIN), None)
@@ -257,11 +248,9 @@ def rank(state: State, ask: Ask | None) -> int:
 
 
 def project_name(state: State, ask: Ask, names: Mapping[str, str]) -> str:
-    if ask.project and ask.project != MAIN:
-        return names.get(ask.project, ask.project)
-    if ask.lane == META or (isinstance(ln := state.subjects.get(ask.lane or ""), Lane) and ln.context):
-        return names.get(ask.lane, ask.lane)
-    return names.get(MAIN, MAIN)
+    homed = ask.lane == META or isinstance(ln := state.subjects.get(ask.lane or ""), Lane) and bool(ln.context)
+    lid = ask.project if ask.project and ask.project != MAIN else ask.lane if homed else MAIN
+    return names.get(lid, lid)
 
 
 def item(state: State, decision: Decision, held: Mapping[str, set[str]], busy: bool,
@@ -499,10 +488,8 @@ class Web:
             signed = secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
             if path == "/box" and not self.daemon.ready:  # a box caller rides through a restart: hold it till ready
                 await self.awake.wait()
-            run_api, change_api = path.startswith("/api/run/"), path.startswith("/api/change/")
-            if not self.daemon.ready and (
-                path in ("/stream", "/history", "/act", "/ccu", "/box") or run_api or change_api
-            ):
+            run_api = path.startswith(("/api/run/", "/api/change/"))
+            if not self.daemon.ready and (path in ("/stream", "/history", "/act", "/ccu", "/box") or run_api):
                 if path == "/stream":
                     return
                 if method == "POST":
@@ -514,19 +501,15 @@ class Web:
             elif method == "GET" and path == "/history":
                 before = int(b) if (b := target.partition("before=")[2].split("&")[0]) else None
                 reply = response(200, json.dumps(self.page(before=before)).encode())
-            elif method == "GET" and (run_api or change_api):
-                s = self.daemon.state
-                if change_api:
-                    c = s.subjects.get(unquote(path[12:])) if signed else None
-                    got = change_row(s, c, lane_names(s)) if isinstance(c, Change) else None
-                else:
-                    step = path.endswith("/steps")
-                    r = s.subjects.get(path[9:-6] if step else path[9:]) if signed else None
-                    p = Path(r.stream) if step and isinstance(r, Run) and r.stream else None
-                    after = int(target.partition("after=")[2].split("&")[0] or 0)
-                    got = steps(p, after) if p and p.is_file() else None
-                    if not step:
-                        got = run_row(s, r, lane_names(s), pages.produced(s)) if isinstance(r, Run) else None
+            elif method == "GET" and run_api:
+                s, step = self.daemon.state, path.endswith("/steps")
+                r = s.subjects.get(path[9:-6] if step else path[9:]) if signed else None
+                p = Path(r.stream) if step and isinstance(r, Run) and r.stream else None
+                got = steps(p, int(target.partition("after=")[2].split("&")[0] or 0)) if p and p.is_file() else None
+                if not step:
+                    got = run_row(s, r, lane_names(s), pages.produced(s)) if isinstance(r, Run) else None
+                c = s.subjects.get(unquote(path[12:])) if path.startswith("/api/change/") and signed else None
+                got = change_row(s, c, lane_names(s)) if isinstance(c, Change) else got
                 out = {"error": FORBIDDEN} if not signed else got
                 body = json.dumps(out, default=sorted).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)

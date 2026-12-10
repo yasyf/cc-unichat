@@ -450,14 +450,12 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
     sub, ask = state.subjects.get(about), state.subjects.get(spend.ask_of(state, about) or "")
     meta = [f"Kind: {type(sub).__name__.lower()}"] if sub else []
     meta += [f"Ask: {ask.title}"] if isinstance(ask, Ask) and ask.id != about and ask.title else []
-    body = config.text("voice/titles.md").strip()
-    prompt = "\n".join([body, "", *meta, f"Record:\n{text}"])
+    prompt = "\n".join([config.text("voice/titles.md").strip(), "", *meta, f"Record:\n{text}"])
     try:
         said = await spawnllm.call(prompt, backend=small(key))
     except BackendCallError:
         said = await spawnllm.call(prompt, backend=small(await config.secret(name, fresh=True) or key))
-    digest = hashlib.sha256(body.encode()).hexdigest()[:16]
-    return "titled", about, {"title": said.replace("\0", "").strip(), "text": text, "digest": digest}
+    return "titled", about, {"title": said.replace("\0", "").strip(), "text": text, "digest": TITLE_DIGEST}
 
 
 def small(key: str) -> OpenAiEndpointBackend:
