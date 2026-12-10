@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import intake, marks, picture, prcard, reduce, slack
+from cc_unichat import intake, marks, pages, picture, prcard, reduce, slack
 from cc_unichat.doc import Doc
 from cc_unichat.effects import Refused
 from cc_unichat.model import Effect, Post, State
@@ -700,3 +700,52 @@ async def test_slack_publish_reports_undrawn_pictures_and_omits_key_when_drawn(
     assert updated == ("post.published", "post-2", {"ref": sent_post.ref, "drawn": drawn[2]["drawn"]})
     assert "undrawn" not in updated[2]
     assert len(fake.sent("edit")) == 1
+
+
+async def test_fyi_and_needs_you_draw_rich_lists_source_footers_and_open_page_button(tmp_path: Path) -> None:
+    story = asked()
+    story("post.published", "post-3", ref=ROOT)
+    story("page", "lane-a", title="Release plan", blocks=[{"kind": "text", "text": "Current numbers."}])
+
+    fyi_doc = {
+        "blocks": [
+            {
+                "kind": "text",
+                "text": "Measured both options:\n- fast path\n  - steady p99\n```\n- not a bullet\n```\n"
+                "Sources: {page-lane-a|Release plan} · {https://example.com/bench|Benchmarks}",
+            }
+        ]
+    }
+    fyi_id = story("say", "ask-1", doc=fyi_doc)[0].data["post"]
+    channel = Slack(Fake(), tmp_path / "pics")
+    fyi = await channel.draw(story.state[fyi_id], story.state)
+    assert [b["type"] for b in fyi.blocks] == ["section", "rich_text", "section", "context", "actions"]
+    lists = fyi.blocks[1]["elements"]
+    assert [(item["style"], item.get("indent", 0)) for item in lists] == [("bullet", 0), ("bullet", 1)]
+    assert fyi.blocks[3]["elements"][0]["text"] == (
+        f"Sources: <{pages.url('page-lane-a')}|Release plan> · <https://example.com/bench|Benchmarks>"
+    )
+    (open_btn,) = buttons(fyi.blocks)
+    assert open_btn["text"]["text"] == "Open page"
+    assert open_btn["url"] == pages.url("page-lane-a") and open_btn["action_id"] == "ccu:open:page-lane-a"
+    assert "value" not in open_btn and intake.heard(open_btn["action_id"], "") is None
+
+    plain_doc = {"blocks": [{"kind": "text", "text": "Can you decide later?"}]}
+    plain_id = story("say", "ask-1", doc=plain_doc)[0].data["post"]
+    plain = await channel.draw(story.state[plain_id], story.state)
+    assert buttons(plain.blocks) == []
+
+    trailing_doc = {
+        "blocks": [
+            {"kind": "text", "text": "Ready for your call."},
+            {"kind": "text", "text": "{page-lane-a|Release plan} · {https://example.com/bench|Benchmarks}"},
+            {"kind": "text", "text": "{dec-3|Ship today or Friday}"},
+        ]
+    }
+    waiting_id = story("say", "ask-1", doc=trailing_doc)[0].data["post"]
+    waiting = await channel.draw(story.state[waiting_id], story.state)
+    assert waiting.text == "Needs you: Ready for your call."
+    assert [b["type"] for b in waiting.blocks] == ["context", "section", "context", "actions", "actions"]
+    assert waiting.blocks[0]["elements"][0]["text"].startswith("🙋 *Needs you:* ")
+    labels = [b["text"]["text"] for b in buttons(waiting.blocks)]
+    assert labels == ["Open page", "Ship today", "Wait for Friday", "Other"]
