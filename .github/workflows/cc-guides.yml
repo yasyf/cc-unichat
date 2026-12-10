@@ -15,7 +15,7 @@ on:
       - ".pre-commit-config.yaml"
       - "AGENTS.md"
       - "CLAUDE.md"
-      - ".github/workflows/guides.yml"
+      - ".github/workflows/cc-guides.yml"
   pull_request:
     branches: [main]
     paths: *guides-paths
