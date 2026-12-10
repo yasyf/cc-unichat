@@ -678,17 +678,18 @@ function stepArg(step) {
   return '';
 }
 
+const stepLabel = (step) => step?.description?.trim() || step?.title?.trim() || '';
+
 function humanizeRunStep(step) {
-  if (!step || typeof step !== 'object' || !step.tool) return step;
-  const mapped = STEP_TOOLS[stepToolKey(step.tool)];
-  if (!mapped) return step;
+  if (!step || typeof step !== 'object') return step;
+  const label = stepLabel(step);
+  const mapped = step.tool && STEP_TOOLS[stepToolKey(step.tool)];
+  if (!mapped) return label ? { ...step, description: label } : step;
   const [verb, noun] = mapped;
-  const desc = step.description?.trim()
-    ? step.description
-    : (() => {
-      const arg = stepArg(step);
-      return arg ? `${verb} ${arg}` : noun;
-    })();
+  const desc = label || (() => {
+    const arg = stepArg(step);
+    return arg ? `${verb} ${arg}` : noun;
+  })();
   return { ...step, tool: verb, description: desc };
 }
 
