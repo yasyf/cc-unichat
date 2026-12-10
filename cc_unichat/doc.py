@@ -14,9 +14,12 @@ BAD_TITLE = re.compile(
     r"(?i)^(?:brief\s+title|short\s+heading|summary\s+of\s+the\s+request|title\s+for\s+quick)\b"
     r"|^(?:ask|task|run):\s*"
     r"|\b(?:reply\s+with\s+the\s+heading\b|oops,\s*i\s+need\s+only\b|need\s+to\s+answer\b\?)"
+    r"|\b(?:dec|ask|run|task)-\d+\b"
 )
 CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 DOUBLED = re.compile(r"(.{4,}?)(?:\s*\1)+")
+MINOR = frozenset("a an and as at by for from in into nor of off on onto or per the to up via vs with".split())
+TITLE_STRIP = "()[]\"'“”‘’.,:;!?—–"
 LABEL_CHARS = 30
 TITLE_CHARS = 150
 
@@ -26,15 +29,28 @@ def clean_title(text: str | None) -> str:
         return ""
     s = CTRL.sub("", text).strip()
     if "\n" not in s and len(s) <= 240 and (m := DOUBLED.fullmatch(s)):
-        return m.group(1).strip()
-    return s
+        s = m.group(1).strip()
+    if "\n" in s or not (words := s.split()):
+        return s
+    parts = [c for w in words for p in w.split("-") if (c := p.strip(TITLE_STRIP)) and any(ch.isalpha() for ch in c)]
+    titled = sum(len(c) > 1 and c[0].isupper() and c[1:].islower() for c in parts)
+    if titled < 3 or any(c.islower() and c not in MINOR for c in parts):
+        return s
+
+    def low(p: str) -> str:
+        c = p.strip(TITLE_STRIP)
+        return p.lower() if len(c) > 1 and c[0].isupper() and c[1:].islower() and not c.startswith(("I'", "I’")) else p
+
+    first = words[0].split("-")
+    head = "-".join((first[0], *(low(p) for p in first[1:])))
+    return " ".join((head, *("-".join(low(p) for p in w.split("-")) for w in words[1:])))
 
 
 def usable_title(text: str | None) -> bool:
     s = clean_title(text)
     if not s or "\n" in s or len(s) > 120:
         return False
-    if "**" in s or "```" in s or s.startswith(("#", "- ", "* ", "{", "[", "~/", "/")):
+    if "**" in s or "```" in s or ";" in s or s.startswith(("#", "- ", "* ", "{", "[", "~/", "/")):
         return False
     return BAD_TITLE.search(s) is None
 
@@ -45,6 +61,7 @@ def title_rules() -> str:
             BAD_TITLE.pattern,
             CTRL.pattern,
             DOUBLED.pattern,
+            " ".join(sorted(MINOR)),
             inspect.getsource(clean_title),
             inspect.getsource(usable_title),
         )
