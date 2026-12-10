@@ -296,12 +296,14 @@ h1:focus { outline: none; }
 .map-panel { overflow: hidden; background: #fdfefc; border: 1px solid var(--line); border-radius: var(--radius); }
 .map-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 19px; border-bottom: 1px solid var(--line); font-size: 10px; color: #87917e; }
 .map-toolbar > span:first-child { display: flex; gap: 8px; align-items: center; color: #617657; }
-.architecture { height: clamp(460px, 63vh, 780px); min-height: 360px; }
+.architecture { height: clamp(360px, 44vh, 430px); min-height: 340px; }
+.architecture:has(.smap.inside, .smap-crumbs:not(:empty)) { height: clamp(460px, 60vh, 580px); }
 .architecture > .arch { height: 100%; border: 0; border-radius: 0; }
 .architecture .arch-map, .architecture .smap { height: 100%; min-height: 0; }
 .architecture .smap { border: 0; border-radius: 0; grid-template-rows: auto minmax(0, 1fr) auto; }
 .architecture .smap > .smap-canvas { height: 100% !important; min-height: 0; max-height: none; }
 .architecture .smap.clean { --smap-paper: #fcfdfb; --smap-ink: var(--ink); --smap-line: var(--line); --wb-marker: var(--accent); --wb-marker-soft: #266b5c14; }
+.architecture .smap svg g.strip:has(> .k-ink3 ~ .k-ink3 ~ .k-ink3) { transform-box: fill-box; transform-origin: left center; transform: scale(.7); }
 .map-footnote { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 19px; font-size: 9px; color: #9aa28f; border-top: 1px solid var(--line); }
 .agents-map .architecture svg .link path { stroke-dasharray: 6 5; animation: flow 26s linear infinite; }
 .agents-map .map-live-dot { box-shadow: 0 0 0 4px #4f8c680f; animation: breathe 4s ease-in-out infinite; }
@@ -538,7 +540,8 @@ noscript { display: block; padding: 30px; text-align: center; }
   .more-history { margin-left: 80px; }
   .map-toolbar { font-size: 9px; padding: 13px; }
   .map-footnote { flex-wrap: wrap; padding: 10px 13px; }
-  .architecture { height: clamp(380px, 62vh, 560px); min-height: 360px; }
+  .architecture { height: clamp(360px, 50vh, 440px); min-height: 340px; }
+  .architecture:has(.smap.inside, .smap-crumbs:not(:empty)) { height: clamp(480px, 66vh, 580px); }
   .architecture .smap-hint, .architecture .smap-readout:not(:has(> :not(.smap-hint))) { display: none; }
   .table-scroll { overflow-x: visible; border: 0; border-radius: 0; }
   .table-scroll table, .table-scroll tbody { display: block; width: 100%; }
@@ -706,7 +709,7 @@ noscript { display: block; padding: 30px; text-align: center; }
 .nav-answered > summary span { margin-left: auto; font-variant-numeric: tabular-nums; }
 .answered-link { flex-direction: column; align-items: flex-start; gap: 2px; color: var(--muted); }
 .answered-link .nav-answered-title { width: 100%; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
-.answered-link .nav-answered-pick { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; color: var(--faint); }
+.answered-link .nav-answered-pick { width: 100%; white-space: normal; overflow-wrap: anywhere; font-size: 10px; line-height: 1.35; color: var(--faint); }
 .work-note.live, .ask-progress { color: #3f7a58; }
 .cite-link { appearance: none; background: none; border: 0; padding: 0; font: inherit; color: var(--accent); text-decoration: underline dotted var(--accent); text-underline-offset: 3px; cursor: help; }
 .cite-pop { position: fixed; z-index: 90; max-width: 360px; padding: 12px 14px; background: var(--paper); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14); font-size: 12.5px; line-height: 1.5; color: var(--ink); }

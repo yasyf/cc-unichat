@@ -20,7 +20,7 @@ const CHART = {
   view: { stroke: null },
   range: { category: CATEGORICAL },
   axis: { domainColor: "#c9c8c4", gridColor: "#ecebe8", tickColor: "#c9c8c4", labelColor: MUTED, titleColor: MUTED, labelFontSize: 11, titleFontSize: 11, titleFontWeight: 500 },
-  axisX: { labelAngle: 0 },
+  axisX: { labelAngle: 0, labelOverlap: true },
   legend: { labelColor: MUTED, titleColor: MUTED, labelFontSize: 11, titleFontSize: 11 },
   title: { color: INK, fontSize: 13, fontWeight: 600, anchor: "start" },
   mark: { tooltip: true, color: CATEGORICAL[0] },
@@ -59,6 +59,10 @@ const CSS = `
 .visual-option>ul{margin:0;padding:6px 10px 8px 24px}
 .visual-option>ul>li.plus::marker{content:"+  ";color:#1a7f37;font-weight:700}
 .visual-option>ul>li.minus::marker{content:"\\2212  ";color:#cf222e;font-weight:700}
+.visual-scroll-more{box-shadow:inset -22px 0 18px -18px rgba(34,43,41,.28)}
+.visual-scroll-cue{display:none;position:sticky;right:0;float:right;margin-top:4px;padding:1px 7px;border-radius:999px;background:#eef3ee;border:1px solid #d4dfd5;color:#266b5c;font:500 10px/1.5 ${SANS};pointer-events:none}
+.visual-scroll-more>.visual-scroll-cue{display:inline-block}
+.smap svg g.strip:has(> .k-ink3 ~ .k-ink3 ~ .k-ink3){transform-box:fill-box;transform-origin:left center;transform:scale(.7)}
 `;
 
 // A target repo lists grammars under [site] grammars in its .claude/unichat/config.toml; the daemon serves them at
@@ -71,6 +75,7 @@ export const LOCAL = fetch(new URL("./local/grammars/", import.meta.url))
   .then((each) => each.flat(), failed("list"));
 
 const styled = new WeakMap();
+const scrollWatchers = new WeakMap();
 let mermaidLoaded;
 let vizLoaded;
 let mermaidCount = 0;
@@ -139,11 +144,172 @@ async function compare(document, source) {
   return grid;
 }
 
+function chartWidth(host) {
+  const doc = host.ownerDocument;
+  if (doc.documentElement.hasAttribute("data-print")) return 680;
+  const win = doc.defaultView;
+  if (host.id === "visual-expanded") return Math.min(1080, Math.max(300, (win?.innerWidth || 1080) - 104));
+  if (host.clientWidth > 0) {
+    const pad = win.getComputedStyle(host);
+    const inner = host.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight);
+    return Math.min(WIDEST, Math.max(240, Math.floor(inner)));
+  }
+  const screenW = doc.getElementById("screen")?.clientWidth || win?.innerWidth || 720;
+  return Math.min(WIDEST, Math.max(240, Math.floor(screenW - (screenW <= 680 ? 104 : 120))));
+}
+
+function categoryLabels(spec, channel) {
+  const values = spec.data?.values;
+  if (!Array.isArray(values) || !channel?.field) return [];
+  const seen = new Set();
+  for (const row of values) {
+    if (row && row[channel.field] != null) seen.add(String(row[channel.field]));
+  }
+  return [...seen];
+}
+
+function isCategorical(channel, labels) {
+  if (!channel?.field) return false;
+  if (channel.type === "nominal" || channel.type === "ordinal") return true;
+  if (!channel.type) return labels.some((s) => Number.isNaN(Number(s)));
+  return false;
+}
+
+function isQuantitative(channel) {
+  return Boolean(channel?.field || channel?.aggregate) && (!channel.type || channel.type === "quantitative");
+}
+
+function wrapExpr(maxChars) {
+  return `length(datum.label) > ${maxChars} ? split(replace(datum.label, /(.{1,${maxChars}})\\s+/g, '$1\\n'), '\\n') : datum.label`;
+}
+
+function wrapTitle(title, maxChars) {
+  if (typeof title !== "string" || title.length <= maxChars) return title;
+  const lines = [];
+  for (const word of title.split(/\s+/)) {
+    const last = lines.at(-1);
+    if (!last || last.length + 1 + word.length > maxChars) lines.push(word);
+    else lines[lines.length - 1] = `${last} ${word}`;
+  }
+  return lines.length > 1 ? lines : title;
+}
+
+function horizontalBar(enc, cat, num, labels, targetWidth, hasHeight) {
+  const narrow = targetWidth < 400;
+  const count = labels.length;
+  const maxLen = labels.reduce((m, s) => Math.max(m, s.length), 0);
+  const labelLimit = Math.round(targetWidth * (narrow ? 0.44 : 0.36));
+  const wrapChars = Math.max(12, Math.floor(labelLimit / 6.2));
+  const wrapped = maxLen > wrapChars;
+  const xTitleMax = Math.max(16, Math.floor((targetWidth - labelLimit - 24) / 6.2));
+  const rawTitle = num.title ?? num.axis?.title;
+  const encoding = {
+    ...enc,
+    x: {
+      ...num,
+      ...(typeof rawTitle === "string" ? { title: wrapTitle(rawTitle, xTitleMax) } : {}),
+      axis: { tickCount: narrow ? 4 : 6, labelOverlap: true, ...num.axis },
+    },
+    y: {
+      ...cat,
+      axis: {
+        labelLimit,
+        labelLineHeight: 13,
+        labelOverlap: false,
+        ...(wrapped ? { labelExpr: wrapExpr(wrapChars) } : {}),
+        ...cat.axis,
+      },
+    },
+  };
+  const extra = narrow && typeof rawTitle === "string" && rawTitle.length > xTitleMax ? 78 : 64;
+  const height = !hasHeight && count > 1 ? Math.max(180, Math.min(520, count * (wrapped ? 44 : 36) + extra)) : undefined;
+  return { encoding, height };
+}
+
+function adaptChart(spec, targetWidth) {
+  if (!spec.mark && !spec.layer) return spec;
+  const next = { ...spec };
+  if (next.width == null) next.width = targetWidth;
+  else if (typeof next.width === "number") next.width = Math.min(next.width, targetWidth);
+  const markType = typeof next.mark === "string" ? next.mark : next.mark?.type;
+  const enc = next.encoding;
+  const narrow = targetWidth < 400;
+  if (enc) {
+    const xLabels = categoryLabels(next, enc.x);
+    const yLabels = categoryLabels(next, enc.y);
+    const estPlotW = Math.max(120, (typeof next.width === "number" ? next.width : targetWidth) - 70);
+    if (markType === "bar" && !next.layer && enc.x && enc.y && !enc.xOffset && !enc.x2 && isCategorical(enc.x, xLabels) && isQuantitative(enc.y)) {
+      const count = xLabels.length;
+      const maxLen = xLabels.reduce((m, s) => Math.max(m, s.length), 0);
+      const slotW = estPlotW / Math.max(1, count);
+      if (count > 1 && (maxLen * 6.5 + 14 > slotW || maxLen >= 14 || count > 7)) {
+        const adapted = horizontalBar(enc, enc.x, enc.y, xLabels, targetWidth, next.height != null);
+        next.encoding = adapted.encoding;
+        if (adapted.height != null) next.height = adapted.height;
+      }
+    } else if (markType === "bar" && !next.layer && enc.x && enc.y && isCategorical(enc.y, yLabels) && isQuantitative(enc.x)) {
+      const adapted = horizontalBar(enc, enc.y, enc.x, yLabels, targetWidth, next.height != null);
+      next.encoding = adapted.encoding;
+      if (adapted.height != null) next.height = adapted.height;
+    } else if (enc.x && isCategorical(enc.x, xLabels)) {
+      const count = xLabels.length;
+      const maxLen = xLabels.reduce((m, s) => Math.max(m, s.length), 0);
+      const slotW = estPlotW / Math.max(1, count);
+      if (count > 1 && maxLen * 6.5 + 14 > slotW) {
+        next.encoding = {
+          ...enc,
+          x: {
+            ...enc.x,
+            axis: {
+              labelAngle: -35,
+              labelAlign: "right",
+              labelBaseline: "top",
+              labelOverlap: false,
+              labelLimit: Math.round(targetWidth * 0.45),
+              ...enc.x.axis,
+            },
+          },
+        };
+      }
+    }
+  }
+  if (next.height == null) next.height = narrow ? 220 : 260;
+  if (!next.autosize && typeof next.width === "number" && typeof next.height === "number" && !next.facet && !next.repeat && !next.hconcat && !next.vconcat && !next.concat) {
+    next.autosize = { type: "fit", contains: "padding" };
+  }
+  return next;
+}
+
+function watchScrollable(host) {
+  if (host.ownerDocument.documentElement.hasAttribute("data-print")) return;
+  scrollWatchers.get(host)?.();
+  let cue = host.querySelector(":scope > .visual-scroll-cue");
+  if (!cue) {
+    cue = Object.assign(host.ownerDocument.createElement("span"), { className: "visual-scroll-cue", textContent: "Scroll →" });
+    cue.setAttribute("aria-hidden", "true");
+    host.append(cue);
+  }
+  const update = () => {
+    const more = host.scrollWidth - host.clientWidth > 2 && host.scrollLeft + host.clientWidth < host.scrollWidth - 2;
+    host.classList.toggle("visual-scroll-more", more);
+  };
+  const ro = new ResizeObserver(update);
+  ro.observe(host);
+  host.addEventListener("scroll", update, { passive: true });
+  requestAnimationFrame(update);
+  scrollWatchers.set(host, () => {
+    ro.disconnect();
+    host.removeEventListener("scroll", update);
+  });
+}
+
 async function chart(host, source) {
   const spec = JSON.parse(source);
   const { default: embed } = await import(VEGA_EMBED);
-  const sized = spec.mark || spec.layer ? { width: 420, height: 220, ...spec } : spec;
+  const sized = adaptChart(spec, chartWidth(host));
   await embed(host, sized, { actions: false, renderer: "svg", config: CHART, mode: "vega-lite" });
+  if (host.ownerDocument.documentElement.hasAttribute("data-print")) host.classList.remove("fit-x", "fit-y");
+  watchScrollable(host);
 }
 
 function loadMermaid() {
