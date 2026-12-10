@@ -3621,3 +3621,238 @@ def test_site_failure_reasons_name_the_failing_line_and_drop_bare_status() -> No
     assert "raw_error" not in got["moments"][0]
     assert got["moments"][8]["raw_error"] == "Testing archive\n...api error ValidationException\nMac release failed"
     assert got["moments"][9]["raw_error"] == "step 1\nbuild error: exit status 1\ndone"
+
+
+def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> None:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_fn: bool = False) -> str:
+        prefix = f"{'async ' if async_fn else ''}function {name}"
+        body = site.split(prefix, 1)[1].split("\n}\n", 1)[0]
+        return f"{prefix}{body}\n}}"
+
+    helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst workstreamLabel", 1)[0]
+    lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
+    humanizers = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
+    history_labels = (
+        "const HISTORY_LABELS"
+        + site.split("const HISTORY_LABELS", 1)[1].split("\n\nfunction momentDisplay", 1)[0]
+    )
+    script = "\n".join(
+        [
+            "let view = {",
+            "  zone: 'America/Los_Angeles',",
+            "  cost: { day: '2026-12-10' },",
+            "  links: {}, asks: {}, tasks: {}, changes: {}, decisions: {},",
+            "  runs: [], pages: {}, citations: {}, queue: [],",
+            "};",
+            "let historyRange = null;",
+            "let route = { page: 'history', id: '', params: new URLSearchParams() };",
+            "const location = { hash: '#/history' };",
+            "const lastRunProgress = new Map();",
+            "const lastTaskProgress = new Map();",
+            "const CSS = { escape: (s) => s };",
+            "const $ = (sel) => sel === 'meta[name=ccu-token]' ? { content: 'tok' } : null;",
+            "const pageLabel = (p) => p.title;",
+            "const answeredSummary = () => ({ label: '' });",
+            "const answeredLine = () => '';",
+            "const markdown = () => '';",
+            "const actionReceipt = () => '';",
+            "const runChip = () => '';",
+            "const thread = () => '';",
+            "let renders = 0;",
+            "const render = () => { renders += 1; };",
+            helpers,
+            lookups,
+            humanizers,
+            history_labels,
+            *(
+                fn(name)
+                for name in (
+                    "safeHref",
+                    "link",
+                    "inline",
+                    "formatWhen",
+                    "formatTimeRange",
+                    "closedSummary",
+                    "subjectRow",
+                    "historyRangeLabel",
+                    "momentDisplay",
+                    "foldHistoryMoments",
+                    "momentGroupHTML",
+                    "subject",
+                    "guessKind",
+                    "relatedItems",
+                    "itemHTML",
+                )
+            ),
+            fn("fetchItem", async_fn=True),
+            "const bareTask = {",
+            "  id: 'task-63748', title: 'Run release check', open: false, status: 'done', ask: null, runs: [],",
+            "  attempts: [",
+            "    { id: 'run-1', role: 'Builder', status: 'failed', reason: 'failed' },",
+            "    { id: 'run-2', role: 'Builder', status: 'failed', reason: 'failed: bad ref' },",
+            "    { id: 'run-3', role: 'Worker', status: 'failed', reason: 'lost' },",
+            "    { id: 'run-4', role: 'Builder', status: 'failed', reason: 'unstarted' },",
+            "    { id: 'run-5', role: 'Builder', status: 'failed', reason: 'unstarted: no box' },",
+            "  ],",
+            "};",
+            "humanizeRow(bareTask);",
+            "view.tasks['task-63748'] = bareTask;",
+            "route = { page: 'item', id: 'task-63748', params: new URLSearchParams() };",
+            "location.hash = '#/item/task-63748';",
+            "const taskPageHtml = itemHTML();",
+            "const rowHtml = subjectRow(bareTask);",
+            "const askListAttempts = bareTask.attempts.map((a) => attemptOutcome(a));",
+            "const pageRows = { rows: { b0: { tasks: [{ id: 'task-63748',",
+            "  attempts: [{ id: 'run-1', role: 'Builder', status: 'failed', reason: 'failed' }] }] } } };",
+            "humanizePageRows(pageRows);",
+            "route = { page: 'history', id: '', params: new URLSearchParams() };",
+            "location.hash = '#/history';",
+            "const q = \"Pay for cc-unichat's CI past the free minutes, or run it elsewhere?\";",
+            "const startAt = Date.parse('2026-12-10T00:34:00-08:00') / 1000;",
+            "const endAt = Date.parse('2026-12-10T02:44:00-08:00') / 1000;",
+            "const seven = [",
+            "  { seq: 7, at: endAt, kind: 'decide', subject: 'dec-7', text: q },",
+            "  { seq: 6, at: startAt + 6000, kind: 'decide', subject: 'dec-6', text: q },",
+            "  { seq: 5, at: startAt + 5000, kind: 'decide', subject: 'dec-5', text: q },",
+            "  { seq: 4, at: startAt + 4000, kind: 'decide', subject: 'dec-4', text: q },",
+            "  { seq: 3, at: startAt + 3000, kind: 'decide', subject: 'dec-3', text: q },",
+            "  { seq: 2, at: startAt + 1500, kind: 'decide', subject: 'dec-2', text: q },",
+            "  { seq: 1, at: startAt, kind: 'decide', subject: 'dec-1', text: q },",
+            "];",
+            "const folded = foldHistoryMoments(seven);",
+            "const foldedHtml = folded.map((g) => momentGroupHTML(g, null)).join('');",
+            "const twoDiff = foldHistoryMoments([",
+            "  { seq: 12, at: endAt, kind: 'decide', subject: 'dec-12', text: 'Ship v2 now?' },",
+            "  { seq: 11, at: startAt, kind: 'decide', subject: 'dec-11', text: 'Rotate deploy key?' },",
+            "]);",
+            "const twoDiffHtml = twoDiff.map((g) => momentGroupHTML(g, null)).join('');",
+            "const threeAsks = foldHistoryMoments([",
+            "  { seq: 23, at: endAt, kind: 'owner.said', subject: 'web/3', ask: 'ask-3', text: 'status?' },",
+            "  { seq: 22, at: startAt + 3600, kind: 'owner.said', subject: 'web/2', ask: 'ask-2', text: 'status?' },",
+            "  { seq: 21, at: startAt, kind: 'owner.said', subject: 'web/1', ask: 'ask-1', text: 'status?' },",
+            "]);",
+            "const threeAsksHtml = threeAsks.map((g) => momentGroupHTML(g, null)).join('');",
+            "const pr1 = 'reduce: 🐛 a box release counts as a defect only after three tries in a row fail';",
+            "const pr2 = 'boat: 🐛 destroy ends once Boat accepts the delete, not when its data is erased';",
+            "const prPlain = 'Show failed job reasons';",
+            "const prCcUi = 'cc-ui: 🐛 v0.4.4 …';",
+            "const prSiteCcUi = 'site: 🔖 cc-ui v0.4.4, whose run block says First 50 calls';",
+            "const prMulti = 'web, site: 🐛 stream gzipped per-key view deltas';",
+            "const mergedHtml = momentGroupHTML(",
+            "  foldHistoryMoments([{ seq: 30, at: endAt, kind: 'merged', subject: 'o/r#9', text: pr1 }])[0],",
+            "  null,",
+            ");",
+            "historyRange = {",
+            "  from: Date.parse('2026-12-09T07:06:00-08:00') / 1000,",
+            "  to: Date.parse('2026-12-10T04:11:00-08:00') / 1000,",
+            "  complete: false,",
+            "};",
+            "const crossDay = historyRangeLabel();",
+            "historyRange = { from: startAt, to: endAt, complete: false };",
+            "const sameDayToday = historyRangeLabel();",
+            "historyRange = {",
+            "  from: Date.parse('2026-12-09T07:06:00-08:00') / 1000,",
+            "  to: Date.parse('2026-12-09T11:30:00-08:00') / 1000,",
+            "  complete: false,",
+            "};",
+            "const sameDayPrior = historyRangeLabel();",
+            "const fetchedUrls = [];",
+            "globalThis.fetch = async (url) => {",
+            "  fetchedUrls.push(url);",
+            "  return {",
+            "    ok: true,",
+            "    json: async () => ({ kind: 'ask', id: 'ask-15557', title: 'Fix history headings', tasks: [] }),",
+            "  };",
+            "};",
+            "view.tasks['task-23907'] = {",
+            "  id: 'task-23907', title: 'Check headings', open: false, status: 'done',",
+            "  ask: 'ask-15557', runs: [], attempts: [],",
+            "};",
+            "route = { page: 'item', id: 'task-23907', params: new URLSearchParams() };",
+            "location.hash = '#/item/task-23907';",
+            "renders = 0;",
+            "const beforeAskFetch = itemHTML();",
+            "await new Promise((r) => setTimeout(r, 0));",
+            "const afterAskFetch = itemHTML();",
+            "console.log(JSON.stringify({",
+            "  taskPageHtml, rowHtml, askListAttempts,",
+            "  pageAttempt: pageRows.rows.b0.tasks[0].attempts[0].reason,",
+            "  foldedCount: folded.length, foldedItems: folded[0].items.length, foldedHtml,",
+            "  twoDiffCount: twoDiff.length, twoDiffHtml,",
+            "  threeAsksHtml,",
+            "  prs: {",
+            "    pr1: formatPrTitle(pr1),",
+            "    pr2: formatPrTitle(pr2),",
+            "    plain: formatPrTitle(prPlain),",
+            "    ccUi: formatPrTitle(prCcUi),",
+            "    siteCcUi: formatPrTitle(prSiteCcUi),",
+            "    multi: formatPrTitle(prMulti),",
+            "  },",
+            "  mergedHtml,",
+            "  ranges: { crossDay, sameDayToday, sameDayPrior },",
+            "  fetchedUrls, renders, beforeAskFetch, afterAskFetch,",
+            "}));",
+        ]
+    )
+    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True)
+    got = json.loads(proc.stdout)
+
+    bare = '<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · Builder</p>'
+    with_reason = (
+        '<p class="attempt-note"><span class="status-dot failed"></span>'
+        "Earlier attempt failed · Builder: Bad ref</p>"
+    )
+    assert bare in got["taskPageHtml"] and "Earlier attempt failed · Builder:</p>" not in got["taskPageHtml"]
+    assert with_reason in got["taskPageHtml"]
+    assert bare in got["rowHtml"] and "Earlier attempt failed · Builder:</p>" not in got["rowHtml"]
+    assert with_reason in got["rowHtml"]
+    assert got["askListAttempts"] == [
+        "Failed",
+        "Failed: Bad ref",
+        "Stopped responding",
+        "Couldn't start",
+        "Couldn't start: no box",
+    ]
+    assert got["pageAttempt"] == "Failed"
+
+    escaped_q = "Pay for cc-unichat&#39;s CI past the free minutes, or run it elsewhere?"
+    assert got["foldedCount"] == 1 and got["foldedItems"] == 7
+    assert got["foldedHtml"].count(escaped_q) == 1
+    assert "<summary>asked 7 times · 12:34 AM – 2:44 AM</summary>" in got["foldedHtml"]
+    for i in range(1, 8):
+        assert f'href="#/item/dec-{i}"' in got["foldedHtml"]
+    assert got["twoDiffCount"] == 2 and "moment-fold" not in got["twoDiffHtml"]
+    assert "Ship v2 now?" in got["twoDiffHtml"] and "Rotate deploy key?" in got["twoDiffHtml"]
+    assert "<summary>3 times · 12:34 AM – 2:44 AM</summary>" in got["threeAsksHtml"]
+
+    assert got["prs"] == {
+        "pr1": "A box release counts as a defect only after three tries in a row fail",
+        "pr2": "Destroy ends once Boat accepts the delete, not when its data is erased",
+        "plain": "Show failed job reasons",
+        "ccUi": "cc-ui: 🐛 v0.4.4 …",
+        "siteCcUi": "cc-ui v0.4.4, whose run block says First 50 calls",
+        "multi": "Stream gzipped per-key view deltas",
+    }
+    assert (
+        '<a href="#/item/o%2Fr%239" '
+        'title="reduce: 🐛 a box release counts as a defect only after three tries in a row fail">'
+        "A box release counts as a defect only after three tries in a row fail</a>"
+    ) in got["mergedHtml"]
+
+    assert got["ranges"] == {
+        "crossDay": "Dec 9, 7:06 AM – Dec 10, 4:11 AM",
+        "sameDayToday": "12:34 AM – 2:44 AM",
+        "sameDayPrior": "Dec 9, 7:06 AM – 11:30 AM",
+    }
+
+    assert got["fetchedUrls"] == ["/api/item/ask-15557"]
+    assert got["renders"] == 1
+    assert "ask-15557" not in got["beforeAskFetch"]
+    assert (
+        '<section class="related-items"><h3 class="eyebrow">The original ask</h3>'
+        '<a href="#/item/ask-15557" class="related-row">'
+        '<span>Fix history headings</span><span class="muted">Ask ↗</span></a></section>'
+    ) in got["afterAskFetch"]
+    assert ">ask-15557<" not in got["afterAskFetch"]
