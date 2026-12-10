@@ -358,7 +358,7 @@ def prompt(
     ctx = max(ended, key=lambda r: r.finished).context if ended else 0
     resumed_body = ({"changed": changed} if changed else {}) | {"session": {"context": ctx}}
     cold: dict[str, Any] = (
-        {"role": f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>"}
+        {"role": f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>", "ask": about}
         if data["role"] == "side"
         else {"projection": projection(state, about)}
     )
