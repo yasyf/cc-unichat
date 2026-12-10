@@ -4549,7 +4549,7 @@ def test_site_finished_test_work_leaves_now_and_history() -> None:
             "  { seq: 7, at: 700, kind: 'run.ended', subject: 'run-7', ask: 'ask-sched',",
             "    for_title: 'Test schedules would have cut runner usage', text: 'Cut usage' },",
             "];",
-            "const loaded = humanizeMoments(rawMoments);",
+            "const loaded = mergeMoments([], humanizeMoments(rawMoments));",
             "view.asks['ask-open'].open = false;",
             "headingNameSet = null;",
             "const afterClose = mergeMoments(loaded, []);",
@@ -4578,3 +4578,316 @@ def test_site_finished_test_work_leaves_now_and_history() -> None:
     assert got["opsRole"] == "1 workstream"
     assert got["loadedSeqs"] == [2, 3, 6, 7]
     assert got["afterCloseSeqs"] == [3, 7]
+
+
+def test_site_finished_proof_lane_leaves_now() -> None:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        body = site.split(prefix, 1)[1].split("\n}\n", 1)[0]
+        return f"{prefix}{body}\n}}"
+
+    helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
+    lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
+    humanizers = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
+    script = "\n".join(
+        [
+            "let view = {",
+            "  zone: 'America/Los_Angeles',",
+            "  cost: { day: '2026-12-10' },",
+            "  links: {}, tasks: {}, changes: {}, decisions: {}, runs: [], pages: {},",
+            "  citations: {}, queue: [], priorities: [],",
+            "  lanes: [",
+            "    { id: 'ccu-proof', name: 'Operator check of ccu task completed',",
+            "      title: 'Operator check of ccu task completed', asks: ['ask-73400'] },",
+            "    { id: 'lane-gha', name: 'Cut GHA minutes', title: 'Cut GHA minutes', asks: ['ask-gha'] },",
+            "  ],",
+            "  projects: [",
+            "    { key: 'Your asks', name: 'Your asks', lanes: [",
+            "      { id: 'ccu-proof', asks: ['ask-73400'] },",
+            "      { id: 'lane-gha', asks: ['ask-gha'] },",
+            "    ] },",
+            "  ],",
+            "  asks: {",
+            "    'ask-73400': {",
+            "      id: 'ask-73400', title: 'Operator check of ccu task completed', project: 'Your asks',",
+            "      lane: 'ccu-proof', priorities: [], status: 'done', open: false,",
+            "      tasks: [], posts: [], changes: [], decisions: [], on: [],",
+            "    },",
+            "    'ask-gha': {",
+            "      id: 'ask-gha', title: 'Cut GHA minutes', project: 'Your asks',",
+            "      lane: 'lane-gha', priorities: [], status: 'working', open: true,",
+            "      tasks: [], posts: [], changes: [], decisions: [], on: [],",
+            "    },",
+            "  },",
+            "};",
+            "let moments = [];",
+            "const route = { page: 'now', id: '', params: new URLSearchParams() };",
+            "const location = { hash: '#/now' };",
+            "const lastRunProgress = new Map();",
+            "const lastTaskProgress = new Map();",
+            "const expandedHeadings = new Set();",
+            "const wordsDisclosure = () => '';",
+            "const pageLabel = (p) => p.title;",
+            "const answeredSummary = () => ({ label: '' });",
+            "const answeredLine = () => '';",
+            "const markdown = () => '';",
+            helpers,
+            lookups,
+            humanizers,
+            *(
+                fn(name)
+                for name in (
+                    "safeHref",
+                    "link",
+                    "token",
+                    "decodeSlack",
+                    "shortUrl",
+                    "slackLink",
+                    "plainSlack",
+                    "inline",
+                    "formatWhen",
+                    "formatTimeRange",
+                    "closedSummary",
+                    "subjectRow",
+                    "collectionName",
+                    "projectFor",
+                    "scopeAsks",
+                    "taskCounts",
+                    "countScopeText",
+                    "progressRing",
+                    "askSummaryHTML",
+                    "laneDisplayTitle",
+                    "laneCardHTML",
+                    "projectLanesHTML",
+                    "nowHTML",
+                    "shouldShowMap",
+                    "mapHTML",
+                    "mapDocument",
+                    "humanizeMoments",
+                    "isFinishedTestMoment",
+                    "mergeMoments",
+                )
+            ),
+            "const walkNames = (list) => list.flatMap((n) => [n.name, ...walkNames(n.nodes ?? [])]);",
+            "headingNameSet = null;",
+            "const nowClosed = nowHTML();",
+            "const mapClosed = mapDocument('now').doc;",
+            "const closedRole = mapClosed.nodes.find((n) => n.name === 'Your asks')?.role ?? null;",
+            "const closedHistory = mergeMoments([], humanizeMoments([",
+            "  { seq: 10, at: 100, kind: 'run.ended', subject: 'run-10', ask: 'ask-73400',",
+            "    for_title: 'Operator check of ccu task completed', text: 'Proof done' },",
+            "]));",
+            "view.projects[0].lanes[0].asks = [];",
+            "view.lanes[0].asks = [];",
+            "delete view.asks['ask-73400'];",
+            "headingNameSet = null;",
+            "const nowPruned = nowHTML();",
+            "const mapPruned = mapDocument('now').doc;",
+            "const prunedRole = mapPruned.nodes.find((n) => n.name === 'Your asks')?.role ?? null;",
+            "view.asks['ask-73400'] = {",
+            "  id: 'ask-73400', title: 'Operator check of ccu task completed', project: 'Your asks',",
+            "  lane: 'ccu-proof', priorities: [], status: 'working', open: true,",
+            "  tasks: [], posts: [], changes: [], decisions: [], on: [],",
+            "};",
+            "view.projects[0].lanes[0].asks = ['ask-73400'];",
+            "view.lanes[0].asks = ['ask-73400'];",
+            "headingNameSet = null;",
+            "const nowOpen = nowHTML();",
+            "const mapOpen = mapDocument('now').doc;",
+            "const openRole = mapOpen.nodes.find((n) => n.name === 'Your asks')?.role ?? null;",
+            "console.log(JSON.stringify({",
+            "  nowClosed,",
+            "  closedMapNames: walkNames(mapClosed.nodes),",
+            "  closedRole,",
+            "  closedHistorySeqs: closedHistory.map((m) => m.seq),",
+            "  nowPruned,",
+            "  prunedMapNames: walkNames(mapPruned.nodes),",
+            "  prunedRole,",
+            "  nowOpen,",
+            "  openMapNames: walkNames(mapOpen.nodes),",
+            "  openRole,",
+            "}));",
+        ]
+    )
+    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True)
+    got = json.loads(proc.stdout)
+    assert "Operator check of ccu task completed" not in got["nowClosed"]
+    assert "Cut GHA minutes" in got["nowClosed"]
+    assert "Operator check of ccu task completed" not in got["closedMapNames"]
+    assert "Cut GHA minutes" in got["closedMapNames"]
+    assert got["closedRole"] == "1 workstream"
+    assert got["closedHistorySeqs"] == [10]
+    assert "Operator check of ccu task completed" not in got["nowPruned"]
+    assert "Operator check of ccu task completed" not in got["prunedMapNames"]
+    assert got["prunedRole"] == "1 workstream"
+    assert "Operator check of ccu task completed" in got["nowOpen"]
+    assert "Operator check of ccu task completed" in got["openMapNames"]
+    assert got["openRole"] == "2 workstreams"
+
+
+def test_site_post_titles_and_progress_word_clip() -> None:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        body = site.split(prefix, 1)[1].split("\n}\n", 1)[0]
+        return f"{prefix}{body}\n}}"
+
+    helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
+    lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
+    humanizers = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
+    long_step = (
+        "Checked claim, renew, liveness, and release across run.py and hosts.py; "
+        "heartbeat only tracks whether the process is alive and never renews a host lease "
+        'because for recovery the only "lease" is a 120 s retry de'
+    )
+    assert len(long_step) == 210
+    short_step = "Read the claim, renew, liveness and release code paths in run.py"
+    boundary_step = "a" * 90 + " " + "b" * 9 + " tail"
+    script = "\n".join(
+        [
+            "let view = {",
+            "  zone: 'America/Los_Angeles',",
+            "  cost: { day: '2026-12-10' },",
+            "  links: {}, tasks: {}, changes: {}, decisions: {}, runs: [], pages: {},",
+            "  citations: {}, queue: [], lanes: [], priorities: [], projects: [],",
+            "  asks: {",
+            "    'ask-78496': {",
+            "      id: 'ask-78496', title: 'How does heartbeat interact with host leases?',",
+            "      status: 'done', open: true, tasks: [], changes: [], decisions: [], on: [],",
+            "      posts: [",
+            "        { id: 'post-old', at: 1000, doc: {",
+            "          title: 'Started tracing heartbeat and host lease code',",
+            "          blocks: [{ kind: 'text', text: 'Checking run.py and hosts.py.' }],",
+            "        } },",
+            "        { id: 'post-lead', at: 1010, doc: {",
+            '          title: "A heartbeat tracks the run; it doesn\'t renew a host lease",',
+            "          blocks: [{ kind: 'visual', visual: 'mermaid', source: 'graph LR\\nA-->B',",
+            "            caption: 'Run lifecycle' }],",
+            "        } },",
+            "      ],",
+            "    },",
+            "    'ask-reply': {",
+            "      id: 'ask-reply', about: 'ask-78496', words: 'Does restart renew it?',",
+            "      status: 'done', open: true, tasks: [], changes: [], decisions: [], on: [],",
+            "      posts: [",
+            "        { id: 'post-thread', at: 1020, doc: {",
+            "          title: 'Restart claims a fresh host instead',",
+            "          blocks: [{ kind: 'text', text: 'A new run picks an idle host.' }],",
+            "        } },",
+            "      ],",
+            "    },",
+            "    'ask-same': {",
+            '      id: \'ask-same\', title: "A heartbeat tracks the run; it doesn\'t renew a host lease",',
+            "      status: 'done', open: true, tasks: [], changes: [], decisions: [], on: [],",
+            "      posts: [",
+            "        { id: 'post-same', at: 1030, doc: {",
+            '          title: "A heartbeat tracks the run; it doesn\'t renew a host lease",',
+            "          blocks: [{ kind: 'visual', visual: 'mermaid', source: 'graph LR\\nA-->B',",
+            "            caption: 'Run lifecycle' }],",
+            "        } },",
+            "      ],",
+            "    },",
+            "  },",
+            "};",
+            "let moments = [];",
+            "let route = { page: 'item', id: 'ask-78496', params: new URLSearchParams() };",
+            "const location = { hash: '#/item/ask-78496' };",
+            "const lastRunProgress = new Map();",
+            "const lastTaskProgress = new Map();",
+            "const drafts = new Map();",
+            "const composers = new Set();",
+            "const expandedUpdates = new Set();",
+            "const receipts = new Map();",
+            "const docs = new Map();",
+            "const diagram = (visual, source, caption) => ({",
+            "  kind: 'diagram', format: visual, source, ...(caption ? { caption } : {}),",
+            "});",
+            "const fetchItem = () => {};",
+            "const wordsDisclosure = () => '';",
+            "const askLeadPage = () => null;",
+            "const pageLabel = (p) => p.title;",
+            helpers,
+            lookups,
+            humanizers,
+            *(
+                fn(name)
+                for name in (
+                    "safeHref",
+                    "link",
+                    "token",
+                    "decodeSlack",
+                    "shortUrl",
+                    "slackLink",
+                    "plainSlack",
+                    "inline",
+                    "docPage",
+                    "postPage",
+                    "prose",
+                    "formatWhen",
+                    "composer",
+                    "thread",
+                    "subject",
+                    "guessKind",
+                    "relatedItems",
+                    "itemHTML",
+                )
+            ),
+            "headingNameSet = null;",
+            "const askHtml = itemHTML();",
+            "const leadDoc = docs.get('post-post-lead');",
+            "route = { page: 'item', id: 'ask-same', params: new URLSearchParams() };",
+            "const sameHtml = itemHTML();",
+            "const nonPostHtml = docPage(",
+            "  { title: 'Decision headline', blocks: [{ kind: 'text', text: 'Details.' }] },",
+            "  'story-dec-1',",
+            "  { choices: false },",
+            ");",
+            f"const longIn = {json.dumps(long_step)};",
+            f"const shortIn = {json.dumps(short_step)};",
+            f"const boundaryIn = {json.dumps(boundary_step)};",
+            "console.log(JSON.stringify({",
+            "  askHtml,",
+            "  leadDoc,",
+            "  sameHtml,",
+            "  nonPostHtml,",
+            "  clipped: humanizeProgress(longIn),",
+            "  shortOut: humanizeProgress(shortIn),",
+            "  boundaryOut: humanizeProgress(boundaryIn),",
+            "}));",
+        ]
+    )
+    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True)
+    got = json.loads(proc.stdout)
+
+    headline = "A heartbeat tracks the run; it doesn&#39;t renew a host lease"
+    lead_heading = f'<p class="post-title">{headline}</p>'
+    assert got["askHtml"].count(headline) == 1
+    assert lead_heading in got["askHtml"]
+    assert got["askHtml"].index(lead_heading) < got["askHtml"].index('data-doc="post-post-lead"')
+    assert got["leadDoc"]["blocks"] == [
+        {"kind": "diagram", "format": "mermaid", "source": "graph LR\nA-->B", "caption": "Run lifecycle"}
+    ]
+    assert '<p class="post-title">Started tracing heartbeat and host lease code</p>' in got["askHtml"]
+    assert (
+        got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>')
+        < got["askHtml"].index('data-doc="post-post-old"')
+    )
+    assert '<p class="post-title">Restart claims a fresh host instead</p>' in got["askHtml"]
+    assert (
+        got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>')
+        < got["askHtml"].index('data-doc="thread-post-thread"')
+    )
+    assert "post-title" not in got["sameHtml"] and headline not in got["sameHtml"]
+    assert 'data-doc="post-post-same"' in got["sameHtml"]
+    assert "post-title" not in got["nonPostHtml"] and "Decision headline" not in got["nonPostHtml"]
+    assert "headless" in got["nonPostHtml"]
+
+    clipped = got["clipped"]
+    assert len(clipped) <= 101 and clipped.endswith("…")
+    prefix = clipped[:-1]
+    assert long_step.startswith(prefix) and long_step[len(prefix)] == " "
+    assert got["shortOut"] == short_step
+    assert len(got["boundaryOut"]) == 101 and got["boundaryOut"] == ("a" * 90 + " " + "b" * 9 + "…")
