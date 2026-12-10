@@ -81,6 +81,14 @@ def test_the_checkback_judge_sees_the_brief_the_ask_and_the_pull_requests_ccu_tr
     note = "task-4's check-back: a pull request's merge, CI or review already wakes you, so it may not be needed"
     assert read(lanes(), CALLS["checkback_note"], {"redundant": True}) == {"note": note}
     assert read(lanes(), CALLS["checkback_note"], {"redundant": False}) == {"note": None}
+    state = lanes().put(
+        Ask(id="ask-1", wait=OWNER, words="x" * 2000, title="Fix timeouts", source="C1/1.0", lane="lane-uploads"),
+        Change(id="o/r#8", wait=OWNER, repo="o/r", number=8, ask="ask-2", lane="lane-launch", head="h3", active=0.0),
+        Change(id="o/r#9", wait=OWNER, repo="o/r", number=9, ask="ask-2", lane="lane-launch", head="h4", active=0.0),
+        Task(id="task-4", wait=OWNER, ask="ask-1", lane="lane-uploads", brief="check o/r#9"),
+    )
+    scoped, _ = build(state, CALLS["checkback_note"])
+    assert scoped == {"brief": "check o/r#9", "ask": "Fix timeouts", "tracked": {"o/r#7": "", "o/r#9": ""}}
 
 def test_every_question_has_a_context_builder_and_a_call_here() -> None:
     assert QUESTIONS.keys() == CALLS.keys()
