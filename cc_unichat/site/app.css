@@ -719,6 +719,9 @@ noscript { display: block; padding: 30px; text-align: center; }
 .queue-clear + .queue-moving { margin-top: 0; }
 .nav-page-group { margin-top: 8px; }
 .nav-page-group-label { margin: 0 12px 3px; font-size: 10px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-page-group-link { display: block; margin: 0 6px 3px; padding: 2px 6px; border-radius: 6px; text-decoration: none; }
+.nav-page-group-link:hover { color: var(--ink); background: #eff3ec; }
+.nav-page-group-link.selected { color: var(--accent); background: #e8efe7; font-weight: 600; }
 .nav-answered { margin-top: 10px; }
 .nav-answered > summary { display: flex; align-items: center; gap: 4px; margin: 0 12px 4px; color: var(--muted); font-size: 10px; font-weight: 550; letter-spacing: .06em; text-transform: uppercase; cursor: pointer; list-style: none; }
 .nav-answered > summary::-webkit-details-marker { display: none; }
