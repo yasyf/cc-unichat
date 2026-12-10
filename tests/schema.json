@@ -32,6 +32,10 @@
       "default": true,
       "type": "str | None"
     },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"
@@ -95,6 +99,10 @@
       "type": "str | None"
     },
     "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
       "default": true,
       "type": "str | None"
     },
@@ -213,6 +221,10 @@
       "type": "bool"
     },
     "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
       "default": true,
       "type": "str | None"
     },
@@ -410,6 +422,10 @@
       "default": true,
       "type": "str"
     },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
     "verdict": {
       "default": true,
       "type": "str | None"
@@ -437,6 +453,10 @@
       "type": "float"
     },
     "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
       "default": true,
       "type": "str | None"
     },
@@ -474,6 +494,10 @@
       "default": true,
       "type": "str | None"
     },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"
@@ -500,6 +524,10 @@
       "default": true,
       "type": "str | None"
     },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"
@@ -519,6 +547,10 @@
       "type": "str"
     },
     "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
       "default": true,
       "type": "str | None"
     },
@@ -549,6 +581,10 @@
       "type": "str"
     },
     "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
       "default": true,
       "type": "str | None"
     },
@@ -630,6 +666,10 @@
       "default": true,
       "type": "str | None"
     },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"
@@ -676,6 +716,10 @@
       "default": true,
       "type": "str"
     },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"
@@ -718,6 +762,10 @@
       "default": true,
       "type": "str | None"
     },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"
@@ -757,6 +805,10 @@
       "type": "str"
     },
     "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
       "default": true,
       "type": "str | None"
     },
@@ -842,6 +894,10 @@
       "default": true,
       "type": "str | None"
     },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
     "to": {
       "default": true,
       "type": "str | None"
@@ -900,6 +956,10 @@
       "default": true,
       "type": "str | None"
     },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"
@@ -950,6 +1010,10 @@
       "default": true,
       "type": "str"
     },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"
@@ -965,6 +1029,10 @@
       "type": "str"
     },
     "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
       "default": true,
       "type": "str | None"
     },
@@ -999,6 +1067,10 @@
       "type": "str | None"
     },
     "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
       "default": true,
       "type": "str | None"
     },
@@ -1108,6 +1180,10 @@
       "default": true,
       "type": "str | None"
     },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
     "tokens": {
       "default": true,
       "type": "Mapping[str, int]"
@@ -1135,6 +1211,10 @@
       "type": "str"
     },
     "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
       "default": true,
       "type": "str | None"
     },
@@ -1200,6 +1280,10 @@
       "default": true,
       "type": "str | None"
     },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"
@@ -1231,6 +1315,10 @@
       "type": "float | None"
     },
     "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
       "default": true,
       "type": "str | None"
     },
