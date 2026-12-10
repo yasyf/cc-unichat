@@ -243,7 +243,19 @@ def canvassed(before: State, after: State, event: Event, effects: list[Effect]) 
     return after, effects
 
 
-AFTER.extend([marked, tapped, canvassed])
+def uncovered(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
+    was = before.subjects
+    if not (gone := {p.id for p in after.of(Post) if p.gone and isinstance(b := was.get(p.id), Post) and not b.gone}):
+        return after, effects
+    already = {e.data["post"] for e in effects if e.kind == "publish"}
+    for post in [p for p in after.of(Post) if p.folded and p.ref and not p.gone and p.id not in already]:
+        if any(c.id in gone for c in covers(post, before)):
+            after, more = publish(after, event, post)
+            effects = [*effects, *more]
+    return after, effects
+
+
+AFTER.extend([marked, tapped, canvassed, uncovered])
 
 
 @on("canvas.drawn")
@@ -330,35 +342,28 @@ def layout(doc: Doc, view: View) -> Drawn:
     return Drawn(f"Needs you: {text}" if view.needs else text, [*body, *open_page, *asks])
 
 
-def covered(post: Post, state: State) -> tuple[str, str] | None:
-    posts = [(p, p.ref) for p in state.of(Post) if p.ref and not p.gone]
-    if newer := [ref for p, ref in posts if p.supersedes == post.id]:
-        return newer[-1], "the newer post"
-    index = {p.id: i for i, (p, _) in enumerate(posts)}
-    after, lane = index.get(post.id, -1), lane_of(state, post.about)
-    live = [(p, r) for p, r in posts if not p.folded and not isinstance(state.subjects.get(p.about), Decision)]
-    key = permalink(post.to if post.to and post.to.startswith("https://") else post.ref, True)
-    in_thread = [(p, r) for p, r in live if p.to and p.to.startswith("https://") and permalink(p.to, True) == key]
+def covers(post: Post, state: State) -> list[Post]:
+    posts = [p for p in state.of(Post) if p.ref and not p.gone]
+    if newer := [p for p in posts if p.supersedes == post.id and not p.folded]:
+        return newer
+    me = state.subjects.get(post.id)
+    after = posts[posts.index(me) + 1 :] if isinstance(me, Post) and me in posts else []
+    live = [p for p in after if not p.folded and not isinstance(state.subjects.get(p.about), Decision)]
     if post.to and post.to.startswith("https://"):
-        later = [r for p, r in in_thread if index[p.id] > after]
-    elif post.to is None:
-        roots = [
-            r
-            for p, r in live
-            if p.to is None and p.channel == post.channel and lane_of(state, p.about) == lane and index[p.id] > after
-        ]
-        later = [r for _, r in in_thread] or roots
-    else:
-        later = []
-    if later:
-        return later[-1], "the newer post"
-    refs = (post.about, *Doc.of(post.doc).refs, *([f"page-{lane}"] if lane else ()))
-    found = (
-        (pages.url(pg.id), pg.title or "the page")
-        for r in refs
-        if isinstance(pg := state.subjects.get(r), pages.Page)
-    )
-    return next(found, None)
+        key = permalink(post.to, True)
+        return [p for p in live if p.to and p.to.startswith("https://") and permalink(p.to, True) == key]
+    if post.to is None:
+        lane = lane_of(state, post.about)
+        return [p for p in live if p.to is None and p.channel == post.channel and lane_of(state, p.about) == lane]
+    return []
+
+
+def covered(post: Post, state: State) -> tuple[str, str] | None:
+    if (newer := covers(post, state)) and (ref := newer[-1].ref):
+        return ref, "the newer post"
+    if (lane := lane_of(state, post.about)) and isinstance(pg := state.subjects.get(f"page-{lane}"), pages.Page):
+        return pages.url(pg.id), pg.title or "the page"
+    return None
 
 
 def pack(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
