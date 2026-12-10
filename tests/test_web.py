@@ -3651,7 +3651,21 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "const lastRunProgress = new Map();",
             "const lastTaskProgress = new Map();",
             "const CSS = { escape: (s) => s };",
-            "const $ = (sel) => sel === 'meta[name=ccu-token]' ? { content: 'tok' } : null;",
+            "const $ = (sel) => sel === 'meta[name=ccu-token]' ? { content: 'tok' }",
+            "  : sel === '.workspace' ? { classList: { toggle() {} } } : null;",
+            "const docs = new Map();",
+            "const document = { title: '', documentElement: { classList: { contains: () => false } } };",
+            "const patched = {};",
+            "const patch = (sel, val) => { patched[sel] = val; };",
+            "const labelTables = () => {};",
+            "const renderDocs = () => {};",
+            "const renderCcPages = () => {};",
+            "const renderMap = () => {};",
+            "const renderVisuals = () => {};",
+            "const renderContext = () => {};",
+            "const checks = () => '';",
+            "const choices = () => '';",
+            "const filters = () => '';",
             "const pageLabel = (p) => p.title;",
             "const answeredSummary = () => ({ label: '' });",
             "const answeredLine = () => '';",
@@ -3689,6 +3703,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
                     "guessKind",
                     "relatedItems",
                     "itemHTML",
+                    "renderPage",
                 )
             ),
             fn("fetchItem", async_fn=True),
@@ -3753,8 +3768,24 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "const prFlag = 'fix: --at accepts unix seconds';",
             "const prBox = 'fix: mac-box reconnects on wake';",
             "const prCi = 'CI: run weekly macOS job';",
+            "const prUrl = 'https://github.com/yasyf/cc-unichat/pull/243';",
+            "const prNoSpace = 'docs:rule';",
             "const mergedHtml = momentGroupHTML(",
             "  foldHistoryMoments([{ seq: 30, at: endAt, kind: 'merged', subject: 'o/r#9', text: pr1 }])[0],",
+            "  null,",
+            ");",
+            "const urlPrHtml = momentGroupHTML(",
+            "  foldHistoryMoments([",
+            "    { seq: 31, at: endAt, kind: 'merged', subject: 'yasyf/cc-unichat#243', text: prUrl },",
+            "  ])[0],",
+            "  null,",
+            ");",
+            "const spacedRaw = 'Fix\\u202Fccu\\u00A0box repo fetch and error output';",
+            "const plainSpaces = plainLabel(spacedRaw);",
+            "const spacedRunHtml = momentGroupHTML(",
+            "  foldHistoryMoments([",
+            "    { seq: 32, at: endAt, kind: 'run.ended', subject: 'run-99', text: spacedRaw },",
+            "  ])[0],",
             "  null,",
             ");",
             "view.links['chg-5'] = 'https://github.com/o/e/pull/5';",
@@ -3817,6 +3848,30 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "const beforeAskFetch = itemHTML();",
             "await new Promise((r) => setTimeout(r, 0));",
             "const afterAskFetch = itemHTML();",
+            "view.changes['yasyf/daemonkit#76'] = {",
+            "  id: 'yasyf/daemonkit#76',",
+            "  title: 'ci: weekly macOS legs on demand + monthly',",
+            "  status: 'merged',",
+            "  url: 'https://github.com/yasyf/daemonkit/pull/76',",
+            "  body: '',",
+            "};",
+            "route = { page: 'item', id: 'yasyf/daemonkit#76', params: new URLSearchParams() };",
+            "location.hash = '#/item/yasyf%2Fdaemonkit%2376';",
+            "renderPage();",
+            "const prItemHeading = patched['#page-heading'];",
+            "const prItemScreen = patched['#screen'];",
+            "const prItemDocTitle = document.title;",
+            "view.changes['yasyf/cc-unichat#243'] = {",
+            "  id: 'yasyf/cc-unichat#243',",
+            "  title: prUrl,",
+            "  status: 'merged',",
+            "  url: prUrl,",
+            "  body: '',",
+            "};",
+            "route = { page: 'item', id: 'yasyf/cc-unichat#243', params: new URLSearchParams() };",
+            "location.hash = '#/item/yasyf%2Fcc-unichat%23243';",
+            "renderPage();",
+            "const urlPrItemHeading = patched['#page-heading'];",
             "console.log(JSON.stringify({",
             "  taskPageHtml, rowHtml, askListAttempts,",
             "  pageAttempt: pageRows.rows.b0.tasks[0].attempts[0].reason,",
@@ -3838,11 +3893,14 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "    flag: formatPrTitle(prFlag),",
             "    box: formatPrTitle(prBox),",
             "    ci: formatPrTitle(prCi),",
+            "    url: formatPrTitle(prUrl),",
+            "    noSpace: formatPrTitle(prNoSpace),",
             "  },",
-            "  mergedHtml, fivePrsHtml, samePrThreeHtml,",
+            "  mergedHtml, urlPrHtml, plainSpaces, spacedRunHtml, fivePrsHtml, samePrThreeHtml,",
             "  slackAskHtml, slackAskInline, slackAskPlain, slackEntitiesOnce,",
             "  ranges: { crossDay, sameDayToday, sameDayPrior },",
             "  fetchedUrls, renders, beforeAskFetch, afterAskFetch,",
+            "  prItemHeading, prItemScreen, prItemDocTitle, urlPrItemHeading,",
             "}));",
         ]
     )
@@ -3893,12 +3951,22 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
         "flag": "--at accepts unix seconds",
         "box": "mac-box reconnects on wake",
         "ci": "Run weekly macOS job",
+        "url": "yasyf/cc-unichat#243",
+        "noSpace": "docs:rule",
     }
     assert (
         '<a href="#/item/o%2Fr%239" '
         'title="reduce: 🐛 a box release counts as a defect only after three tries in a row fail">'
         "A box release counts as a defect only after three tries in a row fail</a>"
     ) in got["mergedHtml"]
+    assert (
+        '<a href="#/item/yasyf%2Fcc-unichat%23243" '
+        'title="https://github.com/yasyf/cc-unichat/pull/243">'
+        "yasyf/cc-unichat#243</a>"
+    ) in got["urlPrHtml"]
+    assert got["plainSpaces"] == "Fix ccu box repo fetch and error output"
+    assert "Fix ccu box repo fetch and error output" in got["spacedRunHtml"]
+    assert "\u202f" not in got["spacedRunHtml"] and "\u00a0" not in got["spacedRunHtml"]
 
     assert (
         '<div class="moment-text">'
@@ -3960,3 +4028,16 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
         '<span>Fix history headings</span><span class="muted">Ask ↗</span></a></section>'
     ) in got["afterAskFetch"]
     assert ">ask-15557<" not in got["afterAskFetch"]
+    assert (
+        '<h1 tabindex="-1" title="ci: weekly macOS legs on demand + monthly">'
+        "Weekly macOS legs on demand + monthly</h1>"
+    ) in got["prItemHeading"]
+    assert got["prItemDocTitle"] == "Weekly macOS legs on demand + monthly · Unichat"
+    assert (
+        '<a href="https://github.com/yasyf/daemonkit/pull/76" class="subtle-button" '
+        'target="_blank" rel="noopener noreferrer">View on GitHub ↗</a>'
+    ) in got["prItemScreen"]
+    assert (
+        '<h1 tabindex="-1" title="https://github.com/yasyf/cc-unichat/pull/243">'
+        "yasyf/cc-unichat#243</h1>"
+    ) in got["urlPrItemHeading"]

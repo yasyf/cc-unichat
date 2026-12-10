@@ -18,6 +18,7 @@ function plainLabel(text) {
     .replace(/__([^_]+)__/g, '$1')
     .replace(/(^|[^\w])\*([^*\n]+)\*(?!\w)/g, '$1$2')
     .replace(/\*\*/g, '')
+    .replace(/[\u00A0\u202F]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -188,13 +189,16 @@ function attemptNoteHTML(attempt, key) {
   return `<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · ${esc(attempt.role)}${detail}</p>${errorFold(key, attempt.raw_reason)}`;
 }
 
-const COMMIT_PREFIX = /^(?:fix|feat|chore|docs|refactor|test|perf|build|ci|revert|style)(?:\([^)\n]+\))?!?:\s*(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*)*(\S[\s\S]*)$/iu;
-const MODULE_PREFIX = /^[a-z]+(?:,\s*[a-z]+)*:\s*(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*)*(\S[\s\S]*)$/u;
-const REPO_EMOJI = /^([a-z0-9]+(?:-[a-z0-9]+)+):\s*(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*)+(\S[\s\S]*)$/iu;
+const GH_PR_URL = /^https?:\/\/(?:www\.)?github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\/?$/i;
+const COMMIT_PREFIX = /^(?:fix|feat|chore|docs|refactor|test|perf|build|ci|revert|style)(?:\([^)\n]+\))?!?:\s+(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*)*(\S[\s\S]*)$/iu;
+const MODULE_PREFIX = /^[a-z]+(?:,\s*[a-z]+)*:\s+(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*)*(\S[\s\S]*)$/u;
+const REPO_EMOJI = /^([a-z0-9]+(?:-[a-z0-9]+)+):\s+(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*)+(\S[\s\S]*)$/iu;
 const KEEP_LOWER = new Set(['ccu', 'cci', 'cco', 'uv', 'bun', 'git', 'ruff', 'pytest', 'prek', 'ty', 'ci', 'ui', 'api', 'cli', 'url', 'sse', 'dom', 'json', 'toml', 'yaml']);
 
 function formatPrTitle(raw) {
-  const text = String(raw ?? '').trim();
+  const text = String(raw ?? '').replace(/[\u00A0\u202F]/g, ' ').trim();
+  const prUrl = text.match(GH_PR_URL);
+  if (prUrl) return `${prUrl[1]}#${prUrl[2]}`;
   const named = text.match(REPO_EMOJI);
   if (named) return `${named[1]}: ${named[2]}`;
   const match = text.match(COMMIT_PREFIX) ?? text.match(MODULE_PREFIX);
@@ -2380,7 +2384,7 @@ const HISTORY_LABELS = { 'owner.said': 'You asked', 'decision.answered': 'You de
 function momentDisplay(moment) {
   const raw = moment.text || subject(moment.subject)?.title || 'View item';
   const isPr = moment.kind === 'merged' || moment.kind === 'change.reported';
-  const text = isPr ? formatPrTitle(raw) : raw;
+  const text = isPr ? formatPrTitle(raw) : moment.kind === 'run.ended' ? plainLabel(raw) : raw.replace(/[\u00A0\u202F]/g, ' ');
   const targetId = moment.kind === 'owner.said' ? (moment.ask || moment.subject) : moment.subject;
   const label = moment.label || HISTORY_LABELS[moment.kind] || moment.kind;
   return { raw, text, isPr, targetId, label };
@@ -2613,7 +2617,7 @@ function pageDecisionId(page) {
 }
 
 function renderPage() {
-  let title, eyebrow, subtitle, html;
+  let title, eyebrow, subtitle, html, titleTip = '';
   docs.clear();
   const liveRuns = view.runs.filter((r) => r.live);
   const heldRuns = view.runs.filter((r) => r.status === 'held');
@@ -2665,7 +2669,10 @@ function renderPage() {
   } else if (route.page === 'item') {
     const item = subject(route.id);
     const loading = !item && fetchedItems.get(route.id) !== false;
-    title = item?.data?.doc?.title || item?.title || (loading ? route.id : 'Item unavailable');
+    const raw = item?.data?.doc?.title || item?.title || (loading ? route.id : 'Item unavailable');
+    const isPr = item?.kind === 'Pull request';
+    title = isPr ? formatPrTitle(raw) : raw;
+    titleTip = isPr ? plainLabel(raw) : '';
     eyebrow = item?.kind ?? (loading ? guessKind(route.id) : 'History');
     subtitle = item?.kind === 'Run' && runRoleModel(item.data) !== title ? runRoleModel(item.data) : '';
     html = itemHTML();
@@ -2677,7 +2684,7 @@ function renderPage() {
   document.title = `${route.page === 'item' ? title : title || eyebrow} · Unichat`;
   $('.workspace').classList.toggle('priority-page', route.page === 'priority');
   $('.workspace').classList.toggle('canvas-page', hasMap);
-  patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1">${esc(title || 'Workstream')}</h1>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>${route.page === 'item' ? '<a class="subtle-button" href="#/queue">← Queue</a>' : route.page === 'agents' && shouldShowMap('agents') ? `<button class="subtle-button" data-command="motion" aria-pressed="${document.documentElement.classList.contains('motion-paused')}">${document.documentElement.classList.contains('motion-paused') ? 'Resume motion' : 'Pause motion'}</button>` : ''}`);
+  patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1"${titleTip ? ` title="${esc(titleTip)}"` : ''}>${esc(title || 'Workstream')}</h1>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>${route.page === 'item' ? '<a class="subtle-button" href="#/queue">← Queue</a>' : route.page === 'agents' && shouldShowMap('agents') ? `<button class="subtle-button" data-command="motion" aria-pressed="${document.documentElement.classList.contains('motion-paused')}">${document.documentElement.classList.contains('motion-paused') ? 'Resume motion' : 'Pause motion'}</button>` : ''}`);
   patch('#page-tools', route.page === 'queue' ? filters() : route.page === 'history' && moments.length ? `<nav class="history-breadcrumb" aria-label="History zoom">${link('#/history', esc(historyRangeLabel()))}${route.params.get('day') ? `<span>/</span>${link(historyHref(route.params.get('day')), esc(dayLabel(route.params.get('day'))))}` : ''}${route.params.get('hour') ? `<span>/</span><span>${esc(hourClock(route.params.get('hour')))}</span>` : ''}</nav>` : '');
   patch('#screen', html);
   labelTables($('#screen'));
