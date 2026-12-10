@@ -296,7 +296,8 @@ h1:focus { outline: none; }
 .architecture { height: clamp(460px, 63vh, 780px); min-height: 360px; }
 .architecture > .arch { height: 100%; border: 0; border-radius: 0; }
 .architecture .arch-map, .architecture .smap { height: 100%; min-height: 0; }
-.architecture .smap { border: 0; border-radius: 0; }
+.architecture .smap { border: 0; border-radius: 0; grid-template-rows: auto minmax(0, 1fr) auto; }
+.architecture .smap > .smap-canvas { height: 100% !important; min-height: 0; max-height: none; }
 .architecture .smap.clean { --smap-paper: #fcfdfb; --smap-ink: var(--ink); --smap-line: var(--line); --wb-marker: var(--accent); --wb-marker-soft: #266b5c14; }
 .map-footnote { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 19px; font-size: 9px; color: #9aa28f; border-top: 1px solid var(--line); }
 .agents-map .architecture svg .link path { stroke-dasharray: 6 5; animation: flow 26s linear infinite; }
@@ -534,7 +535,7 @@ noscript { display: block; padding: 30px; text-align: center; }
   .more-history { margin-left: 80px; }
   .map-toolbar { font-size: 9px; padding: 13px; }
   .map-footnote { flex-wrap: wrap; padding: 10px 13px; }
-  .architecture { height: auto; min-height: 0; }
+  .architecture { height: clamp(380px, 62vh, 560px); min-height: 360px; }
   .architecture .smap-hint, .architecture .smap-readout:not(:has(> :not(.smap-hint))) { display: none; }
   .table-scroll { overflow-x: visible; border: 0; border-radius: 0; }
   .table-scroll table, .table-scroll tbody { display: block; width: 100%; }
