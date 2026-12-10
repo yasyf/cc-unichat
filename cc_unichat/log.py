@@ -177,6 +177,13 @@ class Log:
         rows = self.db.execute(f"{query} order by seq desc limit ?", (after, before, *params, limit)).fetchall()
         return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in reversed(rows)]
 
+    def last_at(self, kind: str, subjects: Sequence[str]) -> dict[str, float]:
+        if not subjects:
+            return {}
+        marks = ", ".join("?" * len(subjects))
+        query = f"select subject, at, max(seq) from events where kind = ? and subject in ({marks}) group by subject"
+        return {subject: at for subject, at, _ in self.db.execute(query, (kind, *subjects))}
+
     def persist(
         self,
         before: State,
