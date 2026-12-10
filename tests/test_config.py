@@ -398,7 +398,7 @@ async def test_an_empty_visual_fails_with_picture_error_while_a_valid_chart_draw
 ) -> None:
     pics = tmp_path / "pictures"
     chartjs = '{"type":"bar","data":{"labels":["a","b"],"datasets":[{"data":[1,2]}]}}'
-    with pytest.raises(picture.PictureError, match="Vega-Lite"):
+    with pytest.raises(picture.PictureError, match="Invalid specification.*mark"):
         await picture.draw("chart", chartjs, pics)
     with pytest.raises(picture.PictureError, match="drew nothing"):
         await picture.draw("compare", '{"options":[]}', pics)
