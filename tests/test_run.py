@@ -3217,10 +3217,93 @@ def test_every_lane_turn_shows_each_live_run_with_its_start_and_latest_step_even
     assert "running" not in json.loads(run.prompt(state, task_turn))
 
 
-def test_a_cursor_run_that_is_thinking_shows_its_thought_heading_as_its_step() -> None:
-    thought = {"type": "cursor.thinking", "text": "**Revising ID Strategy**\n\nI'm weighing a suffixed id.\n\n"}
-    assert run.summary(thought) == "thinking: Revising ID Strategy"
+def test_cursor_summary_and_steps_keep_actions_drop_raw_calls_and_dedupe(tmp_path: Path) -> None:
+    def call(name: str, args: Any = None, **extra: Any) -> dict[str, Any]:
+        ev: dict[str, Any] = {"type": "cursor.tool_call", "name": name, **extra}
+        return ev | ({"args": args} if args is not None else {})
+
+    thought = {"type": "cursor.thinking", "text": "**Refining Branch Name**\n\nWeighing options.\n"}
+    assert run.summary(thought) is None
     assert run.summary({"type": "cursor.thinking", "text": "  "}) is None
+    assert run.summary({"type": "cursor.assistant", "text": "Checking layout\nsecond line"}) == "Checking layout"
+
+    assert run.summary(call("run_terminal_cmd", {"command": "git status", "description": "Check status"})) == (
+        "Check status"
+    )
+    assert run.summary(call("Shell", {"command": "pytest", "explanation": "Run tests"})) == "Run tests"
+    assert (
+        run.summary(call("mcp", {"toolName": "read_issue", "args": {"id": "1", "description": "Fetch issue details"}}))
+        == "Fetch issue details"
+    )
+
+    assert run.summary(call("read_file", {"path": "app/main.py"})) == "Read app/main.py"
+    assert run.summary(call("edit_file", {"path": "app/main.py"})) == "Edit app/main.py"
+    assert run.summary(call("write_file", {"path": "app/new.py"})) == "Write app/new.py"
+    assert run.summary(call("delete_file", {"path": "app/old.py"})) == "Delete app/old.py"
+    assert run.summary(call("grep_search", {"pattern": "TODO", "path": "app"})) == "Grep TODO"
+    assert run.summary(call("file_search", {"targetDirectory": "/repo", "globPattern": "tests/*.py"})) == (
+        "Glob tests/*.py"
+    )
+    assert run.summary(call("web_fetch", {"url": "https://example.com/docs"})) == "WebFetch https://example.com/docs"
+    assert run.summary(call("web_search", {"searchTerm": "python dataclasses"})) == "WebSearch python dataclasses"
+
+    assert run.summary(call("run_terminal_cmd", {"command": "git status"})) is None
+    assert run.summary(call("Shell", {"command": "ls -la"})) is None
+    assert (
+        run.summary(call("mcp", {"name": "github-compare_commits", "args": {"base": "2fed723", "head": "13579ab"}}))
+        is None
+    )
+    assert run.summary(call("get_mcp_tools", {"server": "github", "toolName": "compare_commits"})) is None
+    assert run.summary(call("list_dir", {"targetDirectory": "/repo"})) is None
+    assert run.summary(call("read_file", {})) is None
+    assert run.summary(call("mcp")) is None
+
+    stream = tmp_path / "cursor-steps.jsonl"
+    events = [
+        {"type": "cursor.thinking", "text": "**Refining Branch Name**"},
+        call("get_mcp_tools", {"server": "github", "toolName": "compare_commits"}, callId="g1"),
+        call("get_mcp_tools", {"server": "github", "toolName": "get_pr"}, callId="g2"),
+        call("mcp", callId="m1"),
+        call(
+            "mcp",
+            {"name": "github-compare_commits", "args": {"base": "2fed723", "head": "13579ab"}},
+            callId="m1",
+            result={"success": {"text": "diff"}},
+        ),
+        call("run_terminal_cmd", {"command": "git status"}, callId="s1", result={"success": {"stdout": "ok"}}),
+        call("list_dir", {"targetDirectory": "/repo"}, callId="l1", result={"success": {"files": ["a.py"]}}),
+        call("read_file", callId="r1"),
+        call("read_file", {"path": "a.py"}, callId="r1", result={"success": {"content": "v1"}}),
+        call("read_file", {"path": "a.py"}, callId="r2", result={"success": {"content": "v1"}}),
+        call("get_mcp_tools", {"server": "github"}, callId="g3"),
+        call("read_file", {"path": "a.py"}, callId="r3", result={"success": {"content": "v1"}}),
+        call("edit_file", {"path": "a.py"}, callId="e1", result={"success": {"content": "ok"}}),
+        call("read_file", {"path": "a.py"}, callId="r4", result={"success": {"content": "v2"}}),
+        call("mcp", callId="m2"),
+        call(
+            "mcp",
+            {"toolName": "read_issue", "args": {"id": "7", "description": "Fetch issue"}},
+            callId="m2",
+            result={"success": {"text": "open"}},
+        ),
+        call(
+            "mcp",
+            {"toolName": "read_issue", "args": {"id": "7", "description": "Fetch issue"}},
+            callId="m3",
+            result={"success": {"text": "open"}},
+        ),
+        {"type": "cursor.thinking", "text": "**Planning Next Edit**"},
+        call("run_terminal_cmd", {"command": "git diff"}, callId="s2"),
+    ]
+    stream.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+    rows = run.steps(stream)["steps"]
+    assert [(r["id"], r["tool"], r["title"]) for r in rows] == [
+        ("r1", "Read", "a.py"),
+        ("e1", "Edit", "a.py"),
+        ("r4", "Read", "a.py"),
+        ("m2", "read_issue", "Fetch issue"),
+    ]
+    assert run.inspect_stream(stream)[4] == "Fetch issue"
 
 
 def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_told_and_caps(tmp_path: Path) -> None:
@@ -4055,15 +4138,8 @@ def test_codex_stream_drives_summary_steps_inspect_and_ending(tmp_path: Path, mo
 
     page = run.steps(CODEX)
     assert page["next"] is None
-    assert [(s["id"], s["tool"], s["ok"]) for s in page["steps"]] == [
-        ("item_2", "Bash", True),
-        ("item_3", "Bash", False),
-        ("item_4", "Bash", True),
-        ("note-3", "note", True),
-    ]
-    assert page["steps"][0]["arg"] == '/bin/zsh -lc "ccu show ask-8800 --json"'
-    assert page["steps"][0]["output"] == '{"id": "ask-8800", "title": "Pick the sync engine\'s tools"}\n'
-    assert page["steps"][1]["output"] == '{"seq": 1}\nerror: page failed\n'
+    assert [(s["id"], s["tool"], s["ok"]) for s in page["steps"]] == [("note-0", "note", True)]
+    assert page["steps"][0]["output"] == expected_msg
 
     path = spool(
         tmp_path,
@@ -4528,7 +4604,6 @@ def test_steps_titles_prefer_tool_description_normalize_cursor_tools_and_unwrap_
     rows = run.steps(stream)["steps"]
     assert [(r["id"], r["tool"], r["title"]) for r in rows] == [
         ("t1", "Bash", "Check working tree"),
-        ("t2", "Bash", "git log -1 --oneline"),
         ("c1", "Shell", "Run unit tests"),
         ("c2", "Glob", "tests/*.py"),
         ("c3", "read_issue", "Fetch issue details"),

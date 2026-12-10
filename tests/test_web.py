@@ -1717,7 +1717,14 @@ async def test_run_steps_route_requires_dashboard_token_and_paginates_stream(tmp
                     {
                         "type": "assistant",
                         "message": {
-                            "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "t1",
+                                    "name": "Bash",
+                                    "input": {"command": "ls", "description": "List files"},
+                                }
+                            ]
                         },
                     }
                 ),
