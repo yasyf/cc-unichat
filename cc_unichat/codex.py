@@ -62,7 +62,7 @@ def argv(
 def prepare_home(home: Path) -> Path:
     home.mkdir(parents=True, exist_ok=True)
     entry = {"type": "command", "command": f"{shlex.quote(sys.executable)} -m cc_unichat.codex", "timeout": 10}
-    relay = {"type": "command", "command": "CAPT_HOOK_PROVIDER=codex capt-hook run PreToolUse", "timeout": 10}
+    relay = {"type": "command", "command": "CAPT_HOOK_PROVIDER=codex hook run PreToolUse", "timeout": 10}
     hooks = {"PostToolUse": [{"hooks": [entry]}], "PreToolUse": [{"matcher": "Bash", "hooks": [relay]}]}
     want, target = json.dumps({"hooks": hooks}, indent=2) + "\n", home / "hooks.json"
     if not target.is_file() or target.read_text() != want:
