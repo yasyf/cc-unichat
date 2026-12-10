@@ -432,7 +432,7 @@ function optionReason(el, card) {
 }
 
 function isPrimaryDecision(id) {
-  return (route.page === 'page' && route.id === `page-${id}`) || (route.page === 'item' && route.id === id);
+  return (route.page === 'page' && route.id === `page-${id}`) || (route.page === 'item' && (route.id === id || decisionOf(route.id)?.id === id));
 }
 
 function pageCardTitle(page) {
@@ -715,6 +715,7 @@ async function fetchItem(id) {
       if (row.kind === 'run' || row.kind === 'ask' || row.kind === 'task') humanizeRow(row);
       else if (row.kind === 'page') humanizePageRows(row);
       fetchedItems.set(id, row);
+      if (row.id && row.id !== id) fetchedItems.set(row.id, row);
       if (row.kind === 'ask') for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
     }
   } catch {
@@ -1934,10 +1935,11 @@ function itemHTML() {
       const askLine = page.ask ? `<p class="page-ask">${page.ask.title === page.title ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(page.ask.title))}`}</p>` : '';
       return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${thread(route.id)}</div>`;
     }
-    const queue = view.queue.find((q) => q.id === route.id) ?? { ...data, id: route.id, kind: data.change ? 'change' : 'decision', options: data.options, rank: 2, why: data.open ? 'waiting on you' : 'done', runs: [], priorities: [] };
-    const decPage = pageOf(`page-${route.id}`);
-    const hasStory = Boolean(decPage && (decPage.summary || decPage.glance || decPage.blocks?.some((b) => !(b.kind === 'cards' && b.items?.includes(route.id)))));
-    const story = hasStory ? `<section class="decision-story"><cc-page id="cc-page-dec" headless data-key="cc-dec-${esc(route.id)}" data-preserve></cc-page></section>` : '';
+    const decId = data.id || route.id;
+    const queue = view.queue.find((q) => q.id === decId || q.id === route.id) ?? { ...data, id: decId, kind: data.change ? 'change' : 'decision', options: data.options, rank: 2, why: data.open ? 'waiting on you' : 'done', runs: [], priorities: [] };
+    const decPage = pageOf(`page-${route.id}`) ?? pageOf(`page-${decId}`);
+    const hasStory = Boolean(decPage && (decPage.summary || decPage.glance || decPage.blocks?.some((b) => !(b.kind === 'cards' && (b.items?.includes(route.id) || b.items?.includes(decId))))));
+    const story = hasStory ? `<section class="decision-story"><cc-page id="cc-page-dec" headless data-key="cc-dec-${esc(decId)}" data-preserve></cc-page></section>` : '';
     return `${focusCard(queue)}${story}`;
   }
   if (item.kind === 'Pull request') {
@@ -2082,14 +2084,15 @@ function renderPage() {
 
 function renderCcPages() {
   const item = route.page === 'item' ? subject(route.id) : null;
-  const liveDecision = route.page === 'item' && Boolean(decisionOf(route.id));
+  const liveDecision = route.page === 'item' ? decisionOf(route.id) : null;
+  const decId = liveDecision?.id || route.id;
   const archivedDecPage = route.page === 'item' && !liveDecision && route.id.startsWith('dec-') ? pageOf(`page-${route.id}`) : null;
-  const decided = liveDecision ? pageOf(`page-${route.id}`) : null;
+  const decided = liveDecision ? (pageOf(`page-${route.id}`) ?? pageOf(`page-${decId}`)) : null;
   const itemPage = item?.kind === 'Page' ? item.data : null;
   const page = route.page === 'page' ? pageOf(route.id) : route.page === 'lane' ? view.pages?.[`page-${route.id}`] : (itemPage ?? decided ?? archivedDecPage);
   if (page) {
     const blocks = (page.blocks ?? [])
-      .filter((b) => !(decided && b.kind === 'cards' && b.items?.includes(route.id)))
+      .filter((b) => !(decided && b.kind === 'cards' && (b.items?.includes(route.id) || b.items?.includes(decId))))
       .map((b) => {
         if (b.kind !== 'tasks' || b.text) return b;
         const text = tasksBlockScope(b, page);
@@ -2143,7 +2146,8 @@ function renderCcPages() {
 function renderContext() {
   if (!view) return;
   const selected = mapSelected && mapData.get(mapSelected);
-  const queued = !selected && isQueuePage() ? focused() : route.page === 'item' ? view.queue.find((q) => q.id === route.id || q.change === route.id) : null;
+  const itemId = route.page === 'item' ? (decisionOf(route.id)?.id || route.id) : null;
+  const queued = !selected && isQueuePage() ? focused() : route.page === 'item' ? view.queue.find((q) => q.id === itemId || q.change === itemId) : null;
   const subjectId = route.page === 'item' ? route.id : queued?.ask ?? selected?.subject;
   const item = subjectId ? subject(subjectId) : null;
   const data = item?.data;
@@ -2282,7 +2286,8 @@ function currentActionItem() {
   if (isQueuePage()) return focused();
   if (route.page !== 'item') return null;
   const dec = decisionOf(route.id);
-  return view.queue.find((q) => q.id === route.id || q.change === route.id) ?? (dec ? { ...dec, id: route.id, kind: dec.change ? 'change' : 'decision' } : null);
+  const id = dec?.id || route.id;
+  return view.queue.find((q) => q.id === id || q.change === id) ?? (dec ? { ...dec, id, kind: dec.change ? 'change' : 'decision' } : null);
 }
 
 async function requestNotifications() {
