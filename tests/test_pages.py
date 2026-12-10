@@ -1443,6 +1443,64 @@ def test_a_page_rewrite_that_edits_bound_blocks_restores_the_pages_own_blocks(
     assert story.state.defects == {}
 
 
+def test_a_decision_page_rewrite_keeps_every_option_label_the_draft_names() -> None:
+    story = routed()
+    decision = {
+        "title": "How should we keep CI running?",
+        "blocks": [
+            {"kind": "story", "happened": "Monthly CI quota is exhausted.", "matters": "PR checks are paused."},
+            {
+                "kind": "options",
+                "options": [
+                    {"label": "Pay ($50)", "detail": "Buy capacity now.", "cost": "$50 today"},
+                    {"label": "$0 wait", "detail": "Wait for monthly reset.", "cost": "No CI for three weeks"},
+                    {"label": "Drop it", "detail": "Pause the lane.", "cost": "Work stops"},
+                ],
+                "recommended": "Pay ($50)",
+                "reason": "Keeps PR checks moving.",
+            },
+        ],
+    }
+    story("decide", "ask-1", doc=decision)
+    dec_id = f"dec-{story.state.seq}"
+    page_id = f"page-{dec_id}"
+    orig = {
+        "title": "CI capacity options in detail",
+        "blocks": [
+            {
+                "kind": "text",
+                "text": "Pay ($50) keeps CI green right away. $0 wait means no CI for three weeks.",
+            }
+        ],
+    }
+    story("page", "ask-1", page=page_id, **orig)
+
+    dropped_leading = {
+        "title": "CI capacity options",
+        "blocks": [{"kind": "text", "text": "Pay ($50) keeps CI green; $0 waiting pauses CI for three weeks."}],
+    }
+    assert story("post.rewritten", page_id, doc=dropped_leading, was=orig) == []
+    assert story.state[page_id].doc == orig
+
+    dropped_trailing = {
+        "title": "CI capacity options",
+        "blocks": [{"kind": "text", "text": "Paying now keeps CI green; $0 wait pauses CI for three weeks."}],
+    }
+    assert story("post.rewritten", page_id, doc=dropped_trailing, was=orig) == []
+    assert story.state[page_id].doc == orig
+
+    kept = {
+        "title": "CI capacity options",
+        "blocks": [{"kind": "text", "text": "pay ($50) keeps CI green; $0 WAIT pauses CI for three weeks."}],
+    }
+    assert story("post.rewritten", page_id, doc=kept, was=orig) == []
+    assert story.state[page_id].doc == kept
+    view = pages.view(story.state, page_id, 0.0)
+    assert view["title"] == "CI capacity options"
+    assert view["blocks"] == [{"id": "b0", "kind": "cards", "items": [dec_id]}, {"id": "b1", **kept["blocks"][0]}]
+    assert story.state.defects == {}
+
+
 @pytest.mark.parametrize(
     "bad",
     [
