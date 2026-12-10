@@ -16,7 +16,7 @@ from spawnllm.backends.openai_endpoint import OpenAiEndpointBackend
 
 from . import config, context, hosts, spend
 from .changes import Approval, Change
-from .doc import Doc, usable_title
+from .doc import Doc, title_rules, usable_title
 from .effects import Outcome, executor
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, until
 from .pages import Page, answered_card, page_title
@@ -238,7 +238,13 @@ def advice(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Quest
 
 
 UNTITLED, TITLE = set[str](), config.settings()["title"]
-TITLE_DIGEST = hashlib.sha256(config.text("voice/titles.md").strip().encode()).hexdigest()[:16]
+
+
+def title_digest(body: str) -> str:
+    return hashlib.sha256(f"{body}\n{title_rules()}".encode()).hexdigest()[:16]
+
+
+TITLE_DIGEST = title_digest(config.text("voice/titles.md").strip())
 
 
 def labels(decision: Decision) -> list[str]:
@@ -440,7 +446,7 @@ def titling(before: State, after: State, event: Event, effects: list[Effect]) ->
         if s is not (p := was.get(s.id)) and (text := raw(s, after)) and text != raw(p, before)
     ]
     if event.kind == "daemon.started":
-        changed += [
+        stale = [
             s
             for s in (*after.of(Ask), *after.of(Task), *after.of(Run))
             if s.title
@@ -452,6 +458,9 @@ def titling(before: State, after: State, event: Event, effects: list[Effect]) ->
                 or (isinstance(s, Ask) and s.title.strip().lower() == (raw(s, after) or "").strip().lower())
             )
         ]
+        if stale:
+            after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in stale))
+            changed += stale
     return after, [*effects, *(Effect("title", {"about": s.id, "text": raw(s, after)}) for s in changed)]
 
 
@@ -475,7 +484,7 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
         said = await spawnllm.call(prompt, backend=small(key))
     except BackendCallError:
         said = await spawnllm.call(prompt, backend=small(await config.secret(name, fresh=True) or key))
-    digest = hashlib.sha256(body.encode()).hexdigest()[:16]
+    digest = title_digest(body)
     cleaned = said.replace("\0", "").strip()
     return "titled", about, {"title": cleaned if usable_title(cleaned) else None, "text": text, "digest": digest}
 
