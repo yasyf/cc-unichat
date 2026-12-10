@@ -458,6 +458,16 @@ def stale_title(s: Subject, state: State) -> bool:
     )
 
 
+def unfinished(s: Subject, state: State) -> bool:
+    return bool(
+        isinstance(s, Ask | Task | Run)
+        and s.title
+        and s.title_digest == TITLE_DIGEST
+        and not usable_title(s.title)
+        and raw(s, state)
+    )
+
+
 def titling(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     was = before.subjects
     changed = [
@@ -471,14 +481,16 @@ def titling(before: State, after: State, event: Event, effects: list[Effect]) ->
         if already := [s for s in stale if s.id in seen]:
             after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in already))
         inflight = sum(1 for id in seen if (s := after.subjects.get(id)) and s.title_digest == TITLE_DIGEST)
-        if batch := [s for s in stale if s.id not in seen][: max(0, RETITLE_INFLIGHT - inflight)]:
-            after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in batch))
+        retry = sorted(
+            (s for s in after.subjects.values() if s.id not in seen and unfinished(s, after)),
+            key=title_order,
+            reverse=True,
+        )
+        if batch := ([s for s in stale if s.id not in seen] + retry)[: max(0, RETITLE_INFLIGHT - inflight)]:
+            if fresh := [s for s in batch if s.title_digest != TITLE_DIGEST]:
+                after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in fresh))
             changed += batch
-    elif (event.kind == "effect.failed" and event.data.get("kind") == "title") or (
-        event.kind in ("titled", "title.off")
-        and (prev := was.get(event.subject)) is not None
-        and prev.title_digest == TITLE_DIGEST
-    ):
+    elif event.kind == "titled" and (prev := was.get(event.subject)) is not None and prev.title_digest == TITLE_DIGEST:
         if more := max((s for s in after.subjects.values() if stale_title(s, after)), key=title_order, default=None):
             after = after.put(replace(more, title_digest=TITLE_DIGEST))
             changed.append(more)
