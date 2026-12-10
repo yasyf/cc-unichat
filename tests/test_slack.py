@@ -749,3 +749,40 @@ async def test_fyi_and_needs_you_draw_rich_lists_source_footers_and_open_page_bu
     assert waiting.blocks[0]["elements"][0]["text"].startswith("🙋 *Needs you:* ")
     labels = [b["text"]["text"] for b in buttons(waiting.blocks)]
     assert labels == ["Open page", "Ship today", "Wait for Friday", "Other"]
+
+
+async def test_blank_picture_draw_fails_with_reason_and_is_not_posted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    modules = tmp_path / "node_modules"
+    (modules / "cc-ui").mkdir(parents=True)
+    (modules / "cc-ui/package.json").write_text("{}")
+    monkeypatch.setattr(picture, "MODULES", modules)
+
+    async def blank(url: str, profile: Path, **kw: Any) -> tuple[str, bytes]:
+        dom = '<html data-drawn="empty"></html>'
+        if clip := kw.get("clip"):
+            clip(dom)
+        return dom, b""
+
+    monkeypatch.setattr(picture, "capture", blank)
+    spec = '{"type":"bar","data":{"labels":["a"],"datasets":[{"data":[1]}]}}'
+    with pytest.raises(picture.PictureError, match="Vega-Lite"):
+        await picture.draw("chart", spec, tmp_path / "pics")
+
+    story = routed()
+    doc = {"blocks": [{"kind": "visual", "visual": "chart", "source": spec, "caption": "Latency"}]}
+    post = Post(id="post-9", wait=None, about="ask-1", channel="C1", doc=doc, at=1.0)
+    drawn = await Slack(Fake(), tmp_path / "pics").draw(post, story.state)
+    assert not any(b["type"] == "image" for b in drawn.blocks)
+    assert len(drawn.undrawn) == 1 and "Vega-Lite" in drawn.undrawn[0]
+
+    async def pad_only(url: str, profile: Path, **kw: Any) -> tuple[str, bytes]:
+        dom = '<html data-drawn="16x16"></html>'
+        if clip := kw.get("clip"):
+            clip(dom)
+        return dom, b""
+
+    monkeypatch.setattr(picture, "capture", pad_only)
+    with pytest.raises(picture.PictureError, match="node or edge"):
+        await picture.draw("dot", "digraph {}", tmp_path / "pics")
