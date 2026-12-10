@@ -173,7 +173,8 @@ def project(state: State, at: float) -> dict[str, Any]:
         row |= {"doc": d.doc, "title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
         out["decisions"][d.id] = row | {"status": "waiting on you" if d.open else "done", "options": options(d)}
     out |= {"cost": spend.summary(state, at), "listed": pages.listed(state), "zone": spend.budget(state).zone}
-    out["pages"] = {id: pages.view(state, id, at) for id in [pages.COST, *(p.id for p in state.of(pages.Page))]}
+    pre = (runs_by, sums, made_by)
+    out["pages"] = {id: pages.view(state, id, at, pre) for id in [pages.COST, *(p.id for p in state.of(pages.Page))]}
     return out | {"links": {t: href(state, t) for t in targets if t in state.subjects}}
 
 

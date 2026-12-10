@@ -389,7 +389,8 @@ def shown(state: State, id: str, by: Mapping[str, Sequence[Run]], summaries: Map
     return base | {"title": getattr(s, "title", None) or id, "status": "working" if s.open else "done"}
 
 
-def rows(state: State, block: Mapping[str, Any], at: float) -> dict[str, Any]:
+def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Sequence[Run]],
+         summaries: Mapping[str, AskSummary], made: Mapping[str, Sequence[dict[str, Any]]]) -> dict[str, Any]:
     """What a cc-ui block draws live: its `items`, or every task, decision and PR under its `scope`, as they stand."""
     if block["kind"] == "cost":
         return {"cost": summary(state, at)}
@@ -400,11 +401,9 @@ def rows(state: State, block: Mapping[str, Any], at: float) -> dict[str, Any]:
     picked = list(dict.fromkeys([*block.get("items", ()), *block.get("questions", ()), *block.get("prs", ()), *steps]))
     named = picked or ([block["change"]] if block.get("change") else None)
     ids = named or [s.id for s in work if s.ask in asks or kind in ("lane", "priority") and s.lane == of]
-    by = runs_by(state)
-    summaries = ask_summaries(state, by, at)
     if not named and block["kind"] == "waits":
         ids = list(dict.fromkeys([*ids, *(c for a in asks if a in summaries for c in summaries[a].controls)]))
-    (kept, absorbed), made = units(state, [i for i in ids if i in state.subjects]), produced(state)
+    kept, absorbed = units(state, [i for i in ids if i in state.subjects])
     items = [shown(state, i, by, summaries, absorbed.get(i, ()), at) for i in kept]
     out: dict[str, list[dict[str, Any]]] = {"items": items, "decisions": [], "prs": [], "tasks": []}
     for item, s in ((i, state[i["id"]]) for i in items):
@@ -436,10 +435,9 @@ def page_title(state: State, page: Page) -> str:
     return lane_name(state, page.about, True) if is_lane else page.title
 
 
-def derived(state: State, about: Lane, at: float = 0.0) -> list[dict[str, Any]]:
+def derived(state: State, about: Lane, summaries: Mapping[str, AskSummary]) -> list[dict[str, Any]]:
     lid, asks = about.id, {a.id: a for a in state.of(Ask) if a.lane == about.id}
     tasks, live = [t.id for t in state.of(Task) if t.ask in asks], [id for id, a in asks.items() if a.open]
-    summaries = ask_summaries(state, runs_by(state), at)
     wait = [s.id for s in [*state.live(Decision), *state.live(Change)] if type(s) is not Approval and s.lane == lid]
     wait = list(dict.fromkeys([*wait, *(c for id in live for c in summaries[id].controls)]))
     live_asks = [] if len(live) == 1 else live
@@ -504,25 +502,26 @@ def deliverable_blocks(state: State, about: Lane) -> list[dict[str, Any]]:
     return [{"kind": "text", "title": "Deliverables" if len(items) > 1 else "Deliverable", "text": "\n\n".join(parts)}]
 
 
-def view(state: State, id: str, at: float) -> dict[str, Any]:
+def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any] | None = None) -> dict[str, Any]:
     """A page drawn from live state: its blocks with every bound subject read as it stands now."""
     if id == COST:
         return {"id": COST, "title": "Where the money goes", "blocks": [{"id": "b0", "kind": "cost"}],
-                "rows": {"b0": rows(state, {"kind": "cost"}, at)}}
+                "rows": {"b0": {"cost": summary(state, at)}}}
+    by, s, made = pre if pre is not None else ((b := runs_by(state)), ask_summaries(state, b, at), produced(state))
     page, raw, about = state[id], state[id].blocks, state.subjects.get(state[id].about)
     match state.subjects.get(id.removeprefix("page-")):
         case Decision() as dec:
             raw = [{"kind": "cards", "items": [dec.id]}, *raw]
         case Lane() as lane:
             kept = {b["kind"] for b in raw if b["kind"] in BOUND}
-            tail = [b for b in derived(state, lane, at) if b["kind"] not in kept and (not raw or b["kind"] in BOUND)]
+            tail = [b for b in derived(state, lane, s) if b["kind"] not in kept and (not raw or b["kind"] in BOUND)]
             raw = [*deliverable_blocks(state, lane), *raw, *tail]
         case _ if not raw and isinstance(about, Decision | Lane):
-            raw = [{"kind": "cards", "items": [about.id]}] if isinstance(about, Decision) else derived(state, about, at)
+            raw = [{"kind": "cards", "items": [about.id]}] if isinstance(about, Decision) else derived(state, about, s)
     blocks = [{"id": f"b{i}"} | b for i, b in enumerate(raw)]
     sub = state.subjects.get(about.ask or "") if isinstance(about, Decision | Change | Task) else about
     out = {"id": id, "title": page_title(state, page), "about": page.about, "blocks": blocks} | (page.head or {})
-    out["rows"] = {b["id"]: rows(state, b, at) for b in blocks if b["kind"] in BOUND}
+    out["rows"] = {b["id"]: rows(state, b, at, by, s, made) for b in blocks if b["kind"] in BOUND}
     if isinstance(sub, Ask):
         out["ask"] = {"id": sub.id, "title": sub.title or short(sub.words, 96, True), "words": sub.words}
         out["ask"] |= {"open": sub.open, "his": sub.parent is None and sub.source not in state.subjects}
