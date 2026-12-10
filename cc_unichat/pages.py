@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -25,15 +25,16 @@ from .effects import HOME
 from .hosts import META, local, running, seq
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task
 from .picture import MODULES, SITE
-from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, child_of, on, publish, redraw, unheard
+from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, unheard
 from .spend import BUDGET, clock, lane_of, summary
 
 COST, DASHBOARD, OK = "cost", "http://127.0.0.1:41330/", ("ok", "handoff", "due", "forwarded", "answered")
 BOUND = set("cards live progress tasks waits approve stack staging path change cost metrics custom".split())
 KINDS = json.loads((SITE / "kinds.schema.json").read_text())
-STOP, IDLE = frozenset("a an and for from in of on the to with".split()), ("idle", "unanswered")
+STOP = frozenset("a an and for from in of on the to with".split())
 ROLES = {"owner": "Coordinator", "builder": "Builder", "implement": "Implementer", "side": "Side chat"}
 ROLES |= {"rote": "Worker", "operator": "Operator", "judge": "Triage"}
+AskSummary = namedtuple("AskSummary", "status reason has_work controls on progress")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -114,10 +115,6 @@ def runs_by(state: State) -> dict[str, list[Run]]:
     return grouped((r for r in state.of(Run) if r.role != "judge"), lambda r: r.about)
 
 
-def live_by(state: State) -> dict[str, list[Subject]]:
-    return grouped((s for s in state.subjects.values() if s.open), child_of)
-
-
 def produced(state: State) -> dict[str, list[dict[str, Any]]]:
     """What each run made, keyed by run id: its context records and the pull requests it reported."""
     out: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -159,23 +156,37 @@ def due_at(state: State, task: Task, at: float = 0.0) -> str | None:
     return f"looks again {clock(state, due, 'at %-I:%M %p' if same else '%b %-d at %-I:%M %p')}"
 
 
-def ask_status(state: State, ask: Ask, by: Mapping[str, Sequence[Run]],
-               kids: Mapping[str, Sequence[Subject]] | None = None,
-               skip: str | None = None, at: float = 0.0) -> tuple[str, str | None]:
-    if not ask.open:
-        return "done", None
-    kids = live_by(state) if kids is None else kids
-    own = (*(state[i] for i in ask.wait.until if i != skip and i in state.subjects), *kids.get(ask.id, ()))
-    live = [s for s in {s.id: s for s in own if s.open}.values()
-            if not (isinstance(s, Ask) and ask_status(state, s, by, kids, skip, at)[0] in IDLE)]
-    if any(isinstance(s, Decision) or (isinstance(s, Change) and s.approval and state[s.approval].open) for s in live):
-        return "waiting on you", None
-    if not live:
-        return ("working" if ask.wait.deadline is not None else "unanswered" if unheard(state, ask) else "idle"), None
-    if all(isinstance(s, Task) and due_at(state, s, at) for s in live):
-        return due_at(state, min(live, key=lambda t: t.wait.deadline), at), None
-    helds = [run_status(state, r)[1] for s in live for r in ([s] if isinstance(s, Run) else by.get(s.id, ())) if r.open]
-    return ("held", helds[-1]) if helds and all(helds) else ("working", None)
+def ask_summaries(state: State, by: Mapping[str, Sequence[Run]], at: float = 0.0) -> dict[str, AskSummary]:
+    kids, heard = live_by(state)
+    out, meta = {}, {}
+    for aid, own in kids.items():
+        ask, sub = state[aid], [(out[s.id], meta[s.id]) for s in own if isinstance(s, Ask)]
+        open_c = {s.id: (s.change if isinstance(s, Approval) else s.id,) for s in own if isinstance(s, Decision)}
+        open_c |= {s.id: tuple(s.id if c == s.approval else c for c in (s.approval, s.bypass) if c and state[c].open)
+                   for s in own if isinstance(s, Change)}
+        ctrls = tuple(dict.fromkeys(c for v in (*open_c.values(), *(k.controls for k, _ in sub)) for c in v))
+        due = {s.id: (s.wait.deadline, d) for s in own if isinstance(s, Task) and (d := due_at(state, s, at))}
+        tm = min((*(m[0] for _, m in sub if m[0]), *due.values()), default=None)
+        work = [s for s in own if not isinstance(s, Ask) and s.id not in due and not open_c.get(s.id)]
+        non_tm = bool(work) or ask.wait.deadline is not None or any(m[1] for _, m in sub)
+        rs = [r for s in work for r in ([s] if isinstance(s, Run) else by.get(s.id, ())) if r.open]
+        dh = [run_status(state, r)[1] or "" for r in rs]
+        hs = [h for h in (*(m[2] for _, m in sub), *dh) if h is not None]
+        held = (hs[-1] if all(hs) else "") if hs else None
+        ps = [(r.wait.deadline or r.started or 0, seq(r.id), p) for r, h in zip(rs, dh) if not h and (p := r.progress)]
+        prog, has_work = max([*(m[3] for _, m in sub if m[3]), *ps], default=None), non_tm or tm is not None
+        on_own = (s.change if isinstance(s, Approval) else s.id for s in own
+                  if not isinstance(s, Ask) or out[s.id].controls or out[s.id].has_work)
+        st, why = (("waiting on you", None) if ctrls
+                   else (("unanswered" if unheard(state, ask, heard) else "idle"), None) if not has_work
+                   else (tm[1], None) if not non_tm and tm else ("held", held) if held else ("working", None))
+        out[aid] = AskSummary(st, why, has_work, ctrls, tuple(sorted({*on_own, *ctrls})), prog[2] if prog else None)
+        meta[aid] = (tm, non_tm, held, prog)
+    return out
+
+
+def ask_status(ask: Ask, summaries: Mapping[str, AskSummary]) -> tuple[str, str | None]:
+    return (summaries[ask.id].status, summaries[ask.id].reason) if ask.open else ("done", None)
 
 
 def task_info(state: State, task: Task, runs: Sequence[Run],
@@ -349,13 +360,13 @@ BEFORE.append(
 )
 
 
-def shown(state: State, id: str, by: Mapping[str, Sequence[Run]], attempts: Sequence[dict[str, Any]] = (),
-          kids: Mapping[str, Sequence[Subject]] | None = None, at: float = 0.0) -> dict[str, Any]:
+def shown(state: State, id: str, by: Mapping[str, Sequence[Run]], summaries: Mapping[str, AskSummary],
+          attempts: Sequence[dict[str, Any]] = (), at: float = 0.0) -> dict[str, Any]:
     s, waits = state[id], sorted(state[id].wait.until) if state[id].wait else []
     base: dict[str, Any] = {"id": id, "kind": type(s).__name__.lower(), "open": s.open, "waits": waits}
     match s:
         case Ask():
-            st, reason = ask_status(state, s, by, kids, at=at)
+            st, reason = ask_status(s, summaries)
             return base | {"title": s.title or s.words, "status": st} | ({"reason": reason} if reason else {})
         case Task():
             st, reason, progress, prior = task_info(state, s, by.get(id, ()), attempts, at)
@@ -389,8 +400,12 @@ def rows(state: State, block: Mapping[str, Any], at: float) -> dict[str, Any]:
     picked = list(dict.fromkeys([*block.get("items", ()), *block.get("questions", ()), *block.get("prs", ()), *steps]))
     named = picked or ([block["change"]] if block.get("change") else None)
     ids = named or [s.id for s in work if s.ask in asks or kind in ("lane", "priority") and s.lane == of]
-    (kept, absorbed), by, kids = units(state, [i for i in ids if i in state.subjects]), runs_by(state), live_by(state)
-    items, made = [shown(state, i, by, absorbed.get(i, ()), kids, at) for i in kept], produced(state)
+    by = runs_by(state)
+    summaries = ask_summaries(state, by, at)
+    if not named and block["kind"] == "waits":
+        ids = list(dict.fromkeys([*ids, *(c for a in asks if a in summaries for c in summaries[a].controls)]))
+    (kept, absorbed), made = units(state, [i for i in ids if i in state.subjects]), produced(state)
+    items = [shown(state, i, by, summaries, absorbed.get(i, ()), at) for i in kept]
     out: dict[str, list[dict[str, Any]]] = {"items": items, "decisions": [], "prs": [], "tasks": []}
     for item, s in ((i, state[i["id"]]) for i in items):
         runs = by.get(s.id, ())
@@ -423,8 +438,10 @@ def page_title(state: State, page: Page) -> str:
 
 def derived(state: State, about: Lane, at: float = 0.0) -> list[dict[str, Any]]:
     lid, asks = about.id, {a.id: a for a in state.of(Ask) if a.lane == about.id}
-    wait = [s.id for s in [*state.live(Decision), *state.live(Change)] if type(s) is not Approval and s.lane == lid]
     tasks, live = [t.id for t in state.of(Task) if t.ask in asks], [id for id, a in asks.items() if a.open]
+    summaries = ask_summaries(state, runs_by(state), at)
+    wait = [s.id for s in [*state.live(Decision), *state.live(Change)] if type(s) is not Approval and s.lane == lid]
+    wait = list(dict.fromkeys([*wait, *(c for id in live for c in summaries[id].controls)]))
     live_asks = [] if len(live) == 1 else live
     if about.context:
         prefix = f"{context.project_of(about.context)}/"
@@ -439,7 +456,7 @@ def derived(state: State, about: Lane, at: float = 0.0) -> list[dict[str, Any]]:
     waits = [{"kind": "waits", "title": "Waiting on you", "items": wait}] if wait else []
     raw = [*waits, *({"kind": k, "items": xs} for k, xs in pairs if xs)]
     if not raw and len(live) == 1:
-        st, reason = ask_status(state, state[live[0]], runs_by(state), at=at)
+        st, reason = ask_status(state[live[0]], summaries)
         kind = {"working": "working", "held": "blocked", "done": "done"}.get(st, "waiting")
         txt = reason or ("Working on it" if st == "working" else st.capitalize())
         raw = [{"kind": "status", "state": kind, "text": txt}]

@@ -702,7 +702,7 @@ function activeQueueAsks() {
   const project = route.params.get('project');
   const priority = route.params.get('priority');
   return entries(view.asks)
-    .filter(([, a]) => !a.about && !['done', 'idle', 'unanswered', 'waiting on you'].includes(a.status)
+    .filter(([, a]) => !a.about && a.has_work
       && (show !== 'changes' || a.changes.some((cid) => view.changes[cid]))
       && (project == null || a.project === (projectFor(project)?.name ?? project))
       && (!priority || a.priorities.includes(priority) || a.lane === priority))
@@ -760,20 +760,11 @@ function progressRing(done, total) {
   return `<figure class="cc-ring progress-ring" role="img" aria-label="${esc(`${done} of ${total} tasks done`)}"><svg viewBox="0 0 52 52" aria-hidden="true"><circle cx="26" cy="26" r="20"/><circle class="done" cx="26" cy="26" r="20" stroke-dasharray="${arc.toFixed(1)} ${circ.toFixed(1)}"/></svg><figcaption><strong>${done}</strong><span>/${total}</span></figcaption></figure>`;
 }
 
-function askLiveStep(id, ask) {
-  if (ask.progress) return ask.progress;
-  const taskIds = new Set(ask.tasks);
-  const live = view.runs.filter((r) => r.live && r.progress && (r.ask === id || r.about === id || taskIds.has(r.about) || view.tasks[r.about]?.ask === id));
-  if (!live.length) return '';
-  live.sort((a, b) => (b.started ?? 0) - (a.started ?? 0) || Number(b.id.replace(/\D+/g, '')) - Number(a.id.replace(/\D+/g, '')));
-  return live[0].progress;
-}
-
 function askSummaryHTML(id, ask, { showProject = false } = {}) {
   const dot = statusDot(ask.status);
   const allTasks = ask.tasks.map((tid) => view.tasks[tid]).filter(Boolean);
   const counts = taskCounts(allTasks);
-  const liveStep = askLiveStep(id, ask);
+  const liveStep = ask.progress;
   const tasks = ask.tasks.map((tid) => view.tasks[tid]).filter((t) => t && t.open);
   const changes = ask.changes.map((cid) => view.changes[cid]).filter(Boolean);
   const decisions = ask.decisions.map((did) => view.decisions[did]).filter((d) => d && !d.change && d.open);
@@ -934,7 +925,7 @@ function mapDocument(type) {
   const workNode = ([askId, ask], path) => {
     const resolvedTasks = ask.tasks.map((id) => view.tasks[id]).filter(Boolean);
     const counts = taskCounts(resolvedTasks);
-    const liveStep = askLiveStep(askId, ask);
+    const liveStep = ask.progress;
     const children = resolvedTasks.map((task) => {
       return node(`${path}/${askId}/${task.id}`, task.title, task.progress || task.reason || task.status, 'worker', itemHref(task.id), task.runs.map((rid) => view.runs.find((r) => r.id === rid)).filter(Boolean).map((r) => runNode(r, `${path}/${askId}/${task.id}`)), { subject: task.id, progress: task.progress });
     });
@@ -1264,7 +1255,7 @@ function itemHTML() {
     const tasks = data.tasks.map((id) => view.tasks[id]).filter(Boolean);
     const made = data.pages ?? [];
     const answered = Boolean(data.posts.length || made.length);
-    const liveStep = askLiveStep(route.id, data);
+    const liveStep = data.progress;
     const statusText = data.status === 'working' && !answered && !tasks.length && !data.changes.length ? 'working on it' : data.status;
     const pagesSection = made.length ? `<section class="related-items"><h3 class="eyebrow">Pages</h3>${made.map((p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(p.title)}</span><span class="muted">Page ↗</span>`, 'related-row')).join('')}</section>` : '';
     return `<article class="item-page" data-key="item-${esc(route.id)}"><p class="item-status"><span class="status-dot ${liveStep ? 'live' : statusDot(data.status)}"></span>${esc(liveStep ? `${data.status} · ${liveStep}` : statusText)}${data.reason ? ` · ${esc(data.reason)}` : ''}</p>${wordsDisclosure(route.id, data)}${data.posts.map((post) => `<section class="post" data-key="${esc(post.id)}">${docPage(post.doc, `post-${post.id}`)}<time class="post-time">${clock(post.at)} ${esc(zoneLabel())}</time></section>`).join('')}${pagesSection}${relatedItems(data.on, 'Waiting on')}${tasks.length ? `<section class="related-items"><cc-page id="cc-page-ask-tasks" data-key="cc-ask-tasks-${esc(route.id)}" data-preserve></cc-page></section>` : ''}${relatedItems([...data.changes, ...data.decisions].filter((id) => !view.decisions[id]?.change), 'Changes & decisions')}${data.archived ? '<p class="muted"><a href="#/history">See full timeline in History →</a></p>' : thread(route.id)}</article>`;
@@ -1403,7 +1394,7 @@ function renderContext() {
   const askId = queued?.ask ?? (item?.kind === 'Ask' ? subjectId : data?.ask);
   const ask = view.asks[askId];
   const lane = queued?.lane ?? data?.lane ?? selected?.lane;
-  const runs = queued ? [] : view.runs.filter((r) => r.live && (r.about === subjectId || (askId && r.ask === askId) || (!subjectId && lane && r.lane === lane)));
+  const runs = queued ? [] : view.runs.filter((r) => r.live && (r.about === subjectId || (askId && (r.ask === askId || ask?.on?.includes(r.id))) || (!subjectId && lane && r.lane === lane)));
   let html = '';
   if (selected && !queued && route.page !== 'item') html += `<section class="context-section"><h2 class="eyebrow">In focus</h2><h3>${esc(selected.name)}</h3>${selected.counts?.total ? `<div class="context-ring">${progressRing(selected.counts.done, selected.counts.total)}</div>` : ''}<p>${inline(selected.role)}</p>${selected.progress && selected.progress !== selected.role ? `<p class="context-progress">${inline(selected.progress)}</p>` : ''}${link(selected.href, 'Open full page ↗', 'context-link')}</section>`;
   if (ask) html += `<section class="context-section"><h2 class="eyebrow">${ask.his ? 'Your words' : 'Brief'}</h2>${link(itemHref(askId), `<p class="original-ask">${ask.his ? `“${esc(ask.words)}”` : esc(ask.words)}</p>`)}<span class="context-status"><span class="status-dot ${statusDot(ask.status)}"></span>${esc(ask.status)}${ask.reason ? ` · ${esc(ask.reason)}` : ''}${ask.progress ? ` · ${esc(ask.progress)}` : ''}</span></section>`;

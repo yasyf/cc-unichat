@@ -440,7 +440,9 @@ def test_titling_emits_once_per_changed_subject_and_surfaces_prefer_the_stored_t
     assert lane_view["rows"][lane_view["blocks"][0]["id"]]["items"][0]["title"] == "Ship parser fix today?"
     assert lane_view["rows"][lane_view["blocks"][1]["id"]]["items"][0]["title"] == "Add parser regression test"
     assert pages.view(story.state, "page-dec-4", 0.0)["ask"]["title"] == "Fix flaky parser test"
-    assert pages.shown(story.state, "ask-1", {})["title"] == "Fix flaky parser test"
+    assert pages.shown(story.state, "ask-1", {}, pages.ask_summaries(story.state, {}))["title"] == (
+        "Fix flaky parser test"
+    )
     proj = run.projection(story.state, "lane-a")
     assert proj["tasks"] == [
         {"id": "task-3", "role": "builder", "title": "Add parser regression test", "outcome": "ok"}
