@@ -1709,17 +1709,15 @@ function mapDocument(type) {
       const askNodes = asks.map((ask) => workNode(ask, `${project.key}/${entry.id}`));
       if (singleSame) {
         singleNode = node(`${project.key}/${entry.id}`, laneName, status, 'app', href, askNodes, { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') });
-      } else if (plainLabel(laneName) === projName) {
-        children.push(...askNodes);
       } else {
         children.push(node(`${project.key}/${entry.id}`, laneName, status, 'service', href, askNodes, { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') }));
       }
     }
     if (singleNode) return singleNode;
-    if (!children.length && !laneCounts.length) return null;
+    if (!children.length) return null;
     const projectCounts = sumCounts(laneCounts);
-    const nLanes = children.length;
-    return node(`project/${project.key}`, project.name, `${nLanes} ${nLanes === 1 ? 'workstream' : 'workstreams'}`, 'app', projectHref(project.key), children, { counts: projectCounts, countScope: countScopeText(`this project, ${project.lanes.length} ${project.lanes.length === 1 ? 'workstream' : 'workstreams'}`, projectCounts) });
+    const laneCount = `${children.length} ${children.length === 1 ? 'workstream' : 'workstreams'}`;
+    return node(`project/${project.key}`, project.name, laneCount, 'app', projectHref(project.key), children, { counts: projectCounts, countScope: countScopeText(`this project, ${laneCount}`, projectCounts) });
   }).filter(Boolean);
   return finish({ arch: 1, name: 'Now', title: `${nodes.length} projects`, nodes, edges });
 }
