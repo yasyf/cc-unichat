@@ -775,9 +775,9 @@ def test_options_block_with_reason_validates_and_missing_cc_ui_fails_cleanly(
         pages.check(page)
 
 
-def test_fixture_page_with_every_emitted_block_kind_validates_under_v040() -> None:
+def test_fixture_page_with_every_emitted_block_kind_validates_under_v041() -> None:
     installed_pkg = json.loads((pages.MODULES / "cc-ui/package.json").read_text())
-    assert installed_pkg["version"] == "0.4.0"
+    assert installed_pkg["version"] == "0.4.1"
     arch_doc = {
         "arch": 1,
         "name": "handover",
