@@ -81,7 +81,7 @@ def lane_names(state: State) -> dict[str, str]:
 
 
 def run_title(state: State | None, r: Run) -> str | None:
-    if not pages.run_titled(r) or not (own := pages.heading(r.title, "")):
+    if not pages.run_titled(r) or not (own := pages.heading(r.title, "", source=r.result)):
         return None
     if state is None:
         return own

@@ -16,6 +16,10 @@ BAD_TITLE = re.compile(
     r"|\b(?:reply\s+with\s+the\s+heading\b|oops,\s*i\s+need\s+only\b|need\s+to\s+answer\b\?)"
     r"|\b(?:dec|ask|run|task)-\d+\b"
 )
+BAD_ID = re.compile(
+    r"\b(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{7,}\b"
+    r"|\b[a-z][a-z0-9_]*(?:(?:\.[a-z][a-z0-9_]*)+:[A-Za-z0-9_.-]+|:[A-Za-z][A-Za-z0-9_.-]*)"
+)
 CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 DOUBLED = re.compile(r"(.{4,}?)(?:\s*\1)+")
 LABEL_CHARS = 30
@@ -31,14 +35,21 @@ def clean_title(text: str | None) -> str:
     return s
 
 
-def usable_title(text: str | None) -> bool:
+def usable_title(text: str | None, source: str | None = None) -> bool:
     s = clean_title(text)
-    if not s or "\n" in s or len(s) > 120 or BAD_TITLE.search(s):
+    if not s or "\n" in s or len(s) > 120 or BAD_TITLE.search(s) or BAD_ID.search(s):
         return False
     if "**" in s or "```" in s or ";" in s or s.startswith(("#", "- ", "* ", "{", "[", "~/", "/")):
         return False
+    word = r"[^\W\d_]+(?:['’][^\W\d_]+)*"
+    if source:
+        src = re.findall(word, source)
+        lower_only = {w for w in src if w.islower()} - {w.lower() for w in src if not w.islower()}
+        head = re.findall(word, s)
+        if sum(len(w) > 1 and w[0].isupper() and not w.isupper() and w.lower() in lower_only for w in head[1:]) >= 2:
+            return False
     kept = " ".join(t for t in s.split() if not any(c.isdigit() or c in "_-\u2011/." for c in t))
-    words = re.findall(r"[^\W\d_]+(?:['’][^\W\d_]+)*", kept)
+    words = re.findall(word, kept)
     small = frozenset("a an and as at by for from in into nor of off on onto or per the to up via vs with".split())
     capped = sum(len(w) > 1 and w[0].isupper() and w[1:].islower() for w in words)
     upper = sum(len(w) > 1 and w.isupper() for w in words)
@@ -49,6 +60,7 @@ def title_rules() -> str:
     return "\n".join(
         (
             BAD_TITLE.pattern,
+            BAD_ID.pattern,
             CTRL.pattern,
             DOUBLED.pattern,
             inspect.getsource(clean_title),

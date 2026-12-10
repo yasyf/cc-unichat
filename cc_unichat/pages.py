@@ -70,9 +70,9 @@ def short(text: str, limit: int = 96, title: bool = False) -> str:
     return head[:1].upper() + head[1:] if title and head else head
 
 
-def heading(title: str | None, fallback: str, limit: int = 96) -> str:
+def heading(title: str | None, fallback: str, limit: int = 96, source: str | None = None) -> str:
     clean = clean_title(title)
-    return clean if usable_title(clean) else short(fallback, limit, True)
+    return clean if usable_title(clean, fallback if source is None else source) else short(fallback, limit, True)
 
 
 def run_titled(run: Run) -> bool:

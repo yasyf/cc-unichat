@@ -901,21 +901,36 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
         "All Pushes Originated from bx_brwr3bcb Clone",
         "Final Tooling Options Baskets for GRPC\u2011v2",
         "Replay Check of PR #123 for cc\u2011unichat",
+        "PR opened with head 10592ca9f6b…",
+        "Fast\u2011forward PR #5 to commit 3a2948c",
+        "The defect say:KeyError happened 2 times",
+        "Defect effect.failed:title still open",
     ):
         assert not usable_title(bad)
 
-    for good in (
-        "Fix multi-task queue",
-        "Check Dec 10 release",
-        "Add pre-run check",
-        "Fix CI on PR #5",
-        "Reply in Slack",
-        "Ported Unichat guidance and criteria after rebase",
-        "Add OpenDAL support for SQL cache",
-        "Fix Slack and Orca sync",
-        "Update cc-unichat, restart daemon, verify live",
+    for bad, src in (
+        ("Port Private Guidance from alice to acme\u2011org", "Port private guidance from alice to acme-org"),
+        ("Make ccu and cc-ui Repos Public Safely", "Make ccu and cc-ui repos public safely"),
+        (
+            "Raft Handovers Proven Under 100 ms, No Data Loss",
+            "Built a spike for raft with handovers proven under 100 ms and no data loss.",
+        ),
+    ):
+        assert not usable_title(bad, src)
+
+    for good, src in (
+        ("Fix multi-task queue", "Please fix the multi-task queue when two jobs race."),
+        ("Check Dec 10 release", "Check the Dec 10 release notes before tagging."),
+        ("Add pre-run check", "Add a pre-run check for missing keys."),
+        ("Fix CI on PR #5", "Fix CI on PR #5 after rebase."),
+        ("Reply in Slack", "Reply in Slack once tests finish."),
+        ("Ported Unichat guidance and criteria after rebase", "Ported Unichat guidance and criteria after rebase."),
+        ("Add OpenDAL support for SQL cache", "Add OpenDAL support for the SQL cache layer."),
+        ("Fix Slack and Orca sync", "Fix Slack and Orca sync when messages drop."),
+        ("Update cc-unichat, restart daemon, verify live", "Update cc-unichat, restart daemon, and verify live."),
     ):
         assert usable_title(good)
+        assert usable_title(good, src)
         assert clean_title(good) == good
 
     story = Story()
@@ -930,6 +945,17 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
             outcome="ok",
             result="Operator confirmed readback on staging and closed the task.",
             title="Operator confirmed readback…; withdrew dec-73904 and closed ask-73899",
+            title_digest="old",
+        ),
+        Run(
+            id="run-tc",
+            wait=None,
+            role="builder",
+            about="task-tc",
+            lane="lane-a",
+            outcome="ok",
+            result="Make ccu and cc-ui repos public safely across every branch.",
+            title="Make ccu and cc-ui Repos Public Safely",
             title_digest="old",
         ),
         Task(
@@ -953,9 +979,12 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
             title_digest="old",
         ),
     )
+    assert web.run_title(story.state, story.state["run-tc"]) is None
     effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
-    assert {e.data["about"] for e in effects} == {"run-ids", "task-tc"}
-    assert [e for e in story("daemon.started", "daemon", titling=["run-ids", "task-tc"]) if e.kind == "title"] == []
+    assert {e.data["about"] for e in effects} == {"run-ids", "run-tc", "task-tc"}
+    assert [
+        e for e in story("daemon.started", "daemon", titling=["run-ids", "run-tc", "task-tc"]) if e.kind == "title"
+    ] == []
     story(
         "titled",
         "run-ids",
@@ -965,11 +994,19 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
     )
     story(
         "titled",
+        "run-tc",
+        title="Make ccu and cc-ui repos public safely",
+        text="Make ccu and cc-ui repos public safely across every branch.",
+        digest=judge.TITLE_DIGEST,
+    )
+    story(
+        "titled",
         "task-tc",
         title="Ported Unichat guidance and criteria after rebase",
         text="Port unichat guidance after rebase",
         digest=judge.TITLE_DIGEST,
     )
+    assert web.run_title(story.state, story.state["run-tc"]) == "Make ccu and cc-ui repos public safely"
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
 
 
