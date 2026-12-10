@@ -4538,3 +4538,5 @@ def test_steps_titles_prefer_tool_description_normalize_cursor_tools_and_unwrap_
         "args": {"command": "ls", "description": "List files"},
     }
     assert run.summary(summary_event) == "List files"
+    long_cmd = "/bin/zsh -lc '" + "x" * 130 + "'"
+    assert run.step_input({"command": long_cmd})["title"] == "x" * 120
