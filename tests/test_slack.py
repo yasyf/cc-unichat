@@ -853,3 +853,64 @@ async def test_a_withdrawn_card_draws_its_question_and_withdrawn_line_with_no_bu
     assert rendered_card.blocks[0]["text"]["text"] == QUESTION["title"]
     assert rendered_card.blocks[1] == slack.context(f"Withdrawn: No longer needed · {token}")
     assert buttons(rendered_card.blocks) == []
+
+
+async def test_a_card_answered_then_withdrawn_keeps_his_answer_with_no_undo(tmp_path: Path) -> None:
+    ans_token = "<!date^1700000000^{date_short_pretty} {time}|Nov 14 22:13 UTC>"
+    wd_token = "<!date^1700003600^{date_short_pretty} {time}|Nov 14 23:13 UTC>"
+    drawn = layout(
+        Doc.of(QUESTION),
+        View(
+            DECISION,
+            answer="Wait for Friday",
+            answered_at=1_700_000_000.0,
+            closed="No longer needed",
+            closed_at=1_700_003_600.0,
+        ),
+    )
+    assert [b["type"] for b in drawn.blocks] == ["header", "context", "context"]
+    assert drawn.blocks[0]["text"]["text"] == QUESTION["title"]
+    assert drawn.blocks[1] == slack.context(f"✅ *Wait for Friday* · {ans_token}")
+    assert drawn.blocks[2] == slack.context(f"Withdrawn: No longer needed · {wd_token}")
+    assert buttons(drawn.blocks) == []
+
+    pr_raw = {
+        "blocks": [
+            {"kind": "change", "change": "change-1"},
+            MERGE,
+            {"kind": "status", "state": "waiting", "text": "Still waiting on you"},
+        ]
+    }
+    pr_drawn = layout(
+        Doc.of(pr_raw),
+        View(
+            DECISION,
+            answer="Merge",
+            changes={"change-1": ONE},
+            answered_at=1_700_000_000.0,
+            closed="the PR changed",
+            closed_at=1_700_003_600.0,
+        ),
+    )
+    assert [b["type"] for b in pr_drawn.blocks] == ["header", "context", "context"]
+    assert pr_drawn.blocks[0]["text"]["text"] == prcard.card(ONE, "", None)["title"]
+    assert pr_drawn.blocks[1] == slack.context(f"✅ *Approved* · {ans_token}")
+    assert pr_drawn.blocks[2] == slack.context(f"Withdrawn: the PR changed · {wd_token}")
+    assert buttons(pr_drawn.blocks) == []
+
+    from tests.test_changes import APPROVAL, CARD, H1, H2, MIGRATION, built, grade, pull, read, verdict
+
+    story = built(verdict="green")
+    story("post.published", CARD, ref=ROOT)
+    story.at = 1_700_000_000.0
+    story("decision.answered", APPROVAL, answer="Merge", head=H1)
+    story.at = 1_700_003_600.0
+    story("github", "o/r", **pull("g1", H2))
+    read(story, H2)
+    grade(story, H2, verdict="green")
+    verdict(story, False, **MIGRATION)
+    rendered_card = await Slack(Fake(), tmp_path / "pics").draw(story.state[CARD], story.state)
+    assert [b["type"] for b in rendered_card.blocks] == ["header", "context", "context"]
+    assert rendered_card.blocks[1] == slack.context(f"✅ *Approved* · {ans_token}")
+    assert rendered_card.blocks[2] == slack.context(f"Withdrawn: the PR changed · {wd_token}")
+    assert buttons(rendered_card.blocks) == []

@@ -331,6 +331,12 @@ def when(at: float | None) -> str:
 
 
 def layout(doc: Doc, view: View) -> Drawn:
+    ans = (
+        [context(f"✅ *{escape(TAPPED.get(view.answer, view.answer))}*{when(view.answered_at)}")]
+        if view.answer is not None
+        else []
+    )
+    out = [context(f"Withdrawn: {escape(view.closed)}{when(view.closed_at)}")] if view.closed is not None else []
     if change := next((b for b in doc.blocks if isinstance(b, Change)), None):
         c, card = view.changes[change.change], view.cards.get(change.change)
         title = doc.title or prcard.card(c, "", None)["title"]
@@ -342,8 +348,7 @@ def layout(doc: Doc, view: View) -> Drawn:
             is_landed = all(pr["state"] in ("MERGED", "CLOSED") for pr in c["prs"])
             head_t = {"type": "plain_text", "text": title, "emoji": True}
             if view.closed is not None and not is_landed:
-                line = f"Withdrawn: {escape(view.closed)}{when(view.closed_at)}"
-                body = [{"type": "header", "text": head_t}, context(line)]
+                body = [{"type": "header", "text": head_t}, *ans, *out]
             else:
                 done = f"{escape(TAPPED.get(view.answer, view.answer))}{when(view.answered_at)}" if view.answer else ""
                 rows = [(pr, done if pr["state"] == "OPEN" and done else LANDED[pr["state"]]) for pr in c["prs"]]
@@ -354,12 +359,9 @@ def layout(doc: Doc, view: View) -> Drawn:
     raw = MARKDOWN_LINK.sub(r"\1", REF.sub(r"\2", next(t for t in doc.texts if t.strip()))) if not doc.title else ""
     text = doc.title or next(ln for ln in HEADING.sub(r"\1", BOLD.sub(r"\1\2", raw)).splitlines() if ln.strip())
     head = [{"type": "header", "text": {"type": "plain_text", "text": doc.title, "emoji": True}}] if doc.title else []
-    if doc.options and view.decision and view.closed is not None:
-        return Drawn(text, [*head, context(f"Withdrawn: {escape(view.closed)}{when(view.closed_at)}")])
-    if doc.options and view.decision and view.answer is not None:
-        label = escape(TAPPED.get(view.answer, view.answer))
-        answered = [*head, context(f"✅ *{label}*{when(view.answered_at)}"), undo(view.decision)]
-        return Drawn(text, answered)
+    if doc.options and view.decision and (ans or out):
+        again = [undo(view.decision)] if ans and not out else []
+        return Drawn(text, [*head, *ans, *out, *again])
     view = replace(view, question=text)
     marks = [context("🙋 *Needs you:* " + " · ".join(link(view.links.get(t, ""), w) for t, w in view.needs))]
     body = [*head, *(marks if view.needs else [])]
