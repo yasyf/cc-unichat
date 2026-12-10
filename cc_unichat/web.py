@@ -111,7 +111,7 @@ def ask_row(state: State, a: Ask, summary: pages.AskSummary | None, held: Mappin
                                ("deliverable", context.deliverable_of(a))) if v}
     row = {f: getattr(a, f) for f in ("id", "lane", "about", "words", "open")} | {"progress": s.progress, "pages": made}
     row |= {"has_work": s.has_work, "his": a.parent is None and a.source not in state.subjects} | extra
-    row |= {"title": pages.heading(a.title, a.words, 72), "status": s.status, "reason": s.reason}
+    row |= {"title": pages.ask_heading(state, a, 72), "status": s.status, "reason": s.reason}
     row |= {"blocks": len(blocking(held, a.id)), "project": project_name(state, a, names), "rank": rank(state, a)}
     row |= {"priorities": list(a.priorities), "posts": list(posts), "on": list(s.on)}
     cs = dict.fromkeys([*(c.id for c in changes), *(c for c in s.controls if isinstance(state[c], Change))])
@@ -337,7 +337,7 @@ def item(state: State, decision: Decision, held: Mapping[str, set[str]], busy: b
         (Change, 0, "change", lambda s: s.title or s.id),
         (Task, 1, "task", lambda s: pages.heading(s.title, s.brief, 60)),
         (Decision, 2, "decision", lambda s: title(s.doc) or s.title or s.id),
-        (Ask, 3, "ask", lambda s: pages.heading(s.title, s.words, 60)),
+        (Ask, 3, "ask", lambda s: pages.ask_heading(state, s, 60)),
     )
     rows = sorted(
         (n, s.id, {"id": s.id, "kind": k, "title": f(s)})
@@ -395,7 +395,8 @@ def news(before: State, after: State) -> list[dict[str, str]]:
     for p in after.of(Post):
         was = before.subjects.get(p.id)
         if p.ref and not (was and was.ref) and isinstance(asked := after.subjects.get(p.about), Ask):
-            told.append({"title": "Reply", "body": title(p.doc) or asked.words, "href": href(after, asked.id)})
+            body = title(p.doc) or pages.ask_heading(after, asked, 72)
+            told.append({"title": "Reply", "body": body, "href": href(after, asked.id)})
     return told
 
 
@@ -403,11 +404,13 @@ def about_title(state: State | None, id: str | None, names: Mapping[str, str]) -
     if not (state and id):
         return None, None
     if isinstance(sub := state.subjects.get(id), Run) and isinstance(lane := state.subjects.get(sub.about), Lane):
-        if len(asks := [a for aid in sub.asks if isinstance(a := state.subjects.get(aid), Ask)]) == 1:
-            return asks[0].id, pages.heading(asks[0].title, asks[0].words, 72)
+        asks = [a for aid in sub.asks if isinstance(a := state.subjects.get(aid), Ask)]
+        real = [a for a in asks if pages.answered_card(state, a) is None] or asks
+        if len(real) == 1:
+            return real[0].id, pages.ask_heading(state, real[0], 72)
         return None, names[lane.id]
     if isinstance(ask := state.subjects.get(spend.ask_of(state, id) or ""), Ask):
-        return ask.id, pages.heading(ask.title, ask.words, 72)
+        return ask.id, pages.ask_heading(state, ask, 72)
     return None, names.get(lane) if (lane := spend.lane_of(state, id)) else None
 
 
@@ -417,12 +420,22 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
     sub = state.subjects.get(subject) if state else None
     match event.kind:
         case "owner.said":
-            found = next((a.id for a in state.of(Ask) if a.source == event.subject), None) if state else None
-            said, ask_id, for_title = {"label": "You asked", "text": data["text"]}, found, None
+            found = next((a for a in state.of(Ask) if a.source == event.subject), None) if state else None
+            if found is not None and state and (card := pages.answered_card(state, found)) is not None:
+                head = pages.ask_heading(state, found, 72)
+                opts = options(card)
+                ans = found.words if found.words in opts else (", ".join(card.picked) if card.picked else "answered")
+                said, ask_id, for_title = {"label": "You decided", "text": f"{head}: {ans}"}, card.ask, None
+            else:
+                said, ask_id, for_title = {"label": "You asked", "text": data["text"]}, found and found.id, None
         case "decision.answered":
             head = state[sub.change].title if isinstance(sub, Approval) else ""
             head = head or (title(sub.doc) if isinstance(sub, Decision) else "")
-            said = {"label": "You decided", "text": f"{head}: {data['answer']}" if head else data["answer"]}
+            opts = options(sub) if isinstance(sub, Decision) else []
+            ans = data["answer"] if data["answer"] in opts else (
+                ", ".join(sub.picked) if isinstance(sub, Decision) and sub.picked else "answered"
+            )
+            said = {"label": "You decided", "text": f"{head}: {ans}" if head else ans}
         case "decide":
             said = {"label": "Decision opened", "text": title(data["doc"])}
         case "github" | "change.read" if data.get("state") == "merged" and "report" not in data:

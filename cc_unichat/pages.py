@@ -72,11 +72,50 @@ def heading(title: str | None, fallback: str, limit: int = 96) -> str:
     return title.strip() if usable_title(title) else short(fallback, limit, True)
 
 
+def answered_card(state: State, ask: Ask) -> Decision | None:
+    if not isinstance(card := state.subjects.get(ask.about or ""), Decision):
+        return None
+    if ask.lane is None:
+        return card
+    if card.answer is not None and ask.words.strip().casefold() == card.answer.strip().casefold():
+        return card
+    if ask.open:
+        return None
+    owned = (Post, Task, Decision, Change, Page)
+    if any(
+        isinstance(s, owned) and (getattr(s, "ask", None) == ask.id or getattr(s, "about", None) == ask.id)
+        for s in state.subjects.values()
+    ):
+        return None
+    return card
+
+
+def card_title(state: State, card: Decision, limit: int = 96) -> str:
+    if isinstance(card, Approval) and isinstance(ch := state.subjects.get(card.change), Change) and ch.title:
+        return heading(ch.title, ch.title, limit)
+    if head := card.doc.get("title") or card.title:
+        return heading(head, head, limit)
+    blocks = card.doc.get("blocks", ())
+    text = next((t for b in blocks if (t := b.get("text") or b.get("happened") or "").strip()), "")
+    return short(text, limit, True) if text else ""
+
+
+def ask_heading(state: State, ask: Ask, limit: int = 96) -> str:
+    if (card := answered_card(state, ask)) is not None:
+        if head := card_title(state, card, limit):
+            return head
+        if isinstance(parent := state.subjects.get(card.ask or ask.parent or ""), Ask) and parent.id != ask.id:
+            return ask_heading(state, parent, limit)
+        return card.id
+    return heading(ask.title, ask.words, limit)
+
+
 def lane_name(state: State, lane_id: str, one_ask: bool = False) -> str:
     if one_ask:
         asks = [a for a in state.of(Ask) if a.lane == lane_id]
-        if len(live := [a for a in asks if a.open] or asks) == 1:
-            return heading(live[0].title, live[0].words, 72)
+        real = [a for a in asks if answered_card(state, a) is None] or asks
+        if len(live := [a for a in real if a.open] or real) == 1:
+            return ask_heading(state, live[0], 72)
     if lane_id in (MAIN, META):
         return "Your asks" if lane_id == MAIN else "System improvements"
     asks = [a for a in state.of(Ask) if a.lane == lane_id or lane_id in a.priorities]
@@ -87,9 +126,10 @@ def lane_name(state: State, lane_id: str, one_ask: bool = False) -> str:
     if isinstance(lane, Lane) and lane.context:
         return context.project_of(lane.context)
     if isinstance(origin := state.subjects.get(lane_id.removeprefix("lane-")), Ask):
-        return heading(origin.title, origin.words, 60)
+        return ask_heading(state, origin, 60)
     fallback = short(lane_id.removeprefix("lane-").replace("-", " "), 60, True)
-    return heading(asks[0].title, asks[0].words, 60) if asks else fallback
+    real = [a for a in asks if answered_card(state, a) is None] or asks
+    return ask_heading(state, real[0], 60) if real else fallback
 
 
 def failure(outcome: str | None, result: str | None = None) -> str:
@@ -391,8 +431,9 @@ def routed(state: State, event: Event) -> Result:
     state, effects = core["judge:route"](state, event)
     if not fresh or lane not in state.subjects or f"page-{lane}" in state.subjects:
         return state, effects
-    title, post = prcard.titled(state[event.subject].words), f"post-{event.seq}"
-    page = Page(id=f"page-{lane}", wait=None, about=lane, lane=lane, title=title, at=event.at, post=post)
+    ask = state[event.subject]
+    title = ask_heading(state, ask, 72) if answered_card(state, ask) else prcard.titled(ask.words)
+    page = Page(id=f"page-{lane}", wait=None, about=lane, lane=lane, title=title, at=event.at, post=f"post-{event.seq}")
     return state.put(page), effects
 
 
@@ -411,7 +452,7 @@ def shown(state: State, id: str, by: Mapping[str, Sequence[Run]], summaries: Map
         case Ask():
             st, reason = ask_status(s, summaries)
             extra = {"reason": reason} if reason else {}
-            return base | {"title": heading(s.title, s.words, 72), "status": st} | extra
+            return base | {"title": ask_heading(state, s, 72), "status": st} | extra
         case Task():
             st, reason, progress, prior = task_info(state, s, by.get(id, ()), attempts, at)
             extra = {k: v for k, v in (("reason", reason), ("progress", progress), ("attempts", prior)) if v}
@@ -443,7 +484,7 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
         cost = summary(state, at)
         lanes = {id: lane_name(state, id) for id in cost["by"]["lane"] if id != "unknown"}
         asks = {
-            id: heading(a.title, a.words, 72)
+            id: ask_heading(state, a, 72)
             for id in cost["by"]["ask"]
             if isinstance(a := state.subjects.get(id), Ask)
         }
@@ -537,7 +578,7 @@ def deliverable_items(state: State, lane_id: str) -> list[dict[str, Any]]:
         return f"{head} (pick: {t.pick})" if t.pick else head
 
     def goal_of(k: Ask) -> str:
-        return context.deliverable_of(k) or k.title or short(k.words, 72)
+        return context.deliverable_of(k) or ask_heading(state, k, 72)
 
     out, of = [], state.of
     for a in sorted((a for a in state.live(Ask) if a.lane == lane_id), key=lambda a: seq(a.id)):
@@ -565,7 +606,7 @@ def deliverable_blocks(state: State, about: Lane) -> list[dict[str, Any]]:
     parts = []
     for i in items:
         a, goal, done, total, left = state[i["id"]], i["deliverable"], i["done"], i["done_total"], i["left"]
-        head = f"### {a.title or short(a.words, 72, True)}\n" if len(items) > 1 else ""
+        head = f"### {ask_heading(state, a, 72)}\n" if len(items) > 1 else ""
         rem = "\n".join(f"- {x}" for x in left) if left else ("Waiting on final answer" if done else "Not started yet")
         tail = f"\n**Done ({total}):** {', '.join(done)}" if done else ""
         parts.append(f"{head}**Deliverable:** {goal}\n**Left:**\n{rem}{tail}")
@@ -603,7 +644,7 @@ def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None
     out = {"id": id, "title": page_title(state, page), "about": page.about, "blocks": blocks} | (page.head or {})
     out["rows"] = {b["id"]: rows(state, b, at, by, s, made, posts) for b in blocks if b["kind"] in BOUND}
     if isinstance(sub, Ask):
-        out["ask"] = {"id": sub.id, "title": sub.title or short(sub.words, 96, True), "words": sub.words}
+        out["ask"] = {"id": sub.id, "title": ask_heading(state, sub, 96), "words": sub.words}
         out["ask"] |= {"open": sub.open, "his": sub.parent is None and sub.source not in state.subjects}
         out["ask"] |= {"deliverable": goal} if (goal := context.deliverable_of(sub)) else {}
         out["ask"] |= {"your_words": words} if (words := owner_words(state, sub)) else {}

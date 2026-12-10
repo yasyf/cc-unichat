@@ -2551,3 +2551,105 @@ def test_agents_runs_and_lane_names_match_rail_across_finished_and_active_lanes(
         res_lane["title"],
         view["pages"][pages.COST]["rows"]["b0"]["lanes"]["lane-research"],
     ) == ("research", "research", "research")
+
+
+def test_free_text_answers_never_surface_as_titles_lane_names_cost_labels_or_for_titles() -> None:
+    story = Story()
+    secret = "Use option B with signing token sk_live_secret_9876543210_never_expose_in_headings"
+    story(
+        "owner.said",
+        "https://acme.slack.com/archives/C1/p1800000000000100",
+        text="Configure billing webhook",
+        channel="C1",
+    )
+    story("judge.answered", "ask-1", question="route", lane="lane-billing", channel="C1")
+    card_doc = {
+        "title": "Provide webhook secret",
+        "blocks": [{"kind": "options", "options": [{"label": "Rotate"}, {"label": "Skip"}]}],
+    }
+    story("decide", "ask-1", doc=card_doc)
+    dec_id, post_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1800000000000500")
+
+    reply_link = "https://acme.slack.com/archives/C1/p1800000000000900"
+    reply_effects = story("owner.said", reply_link, text=secret, channel="C1", thread="1800000000.000500")
+    ans_ask = f"ask-{story.state.seq}"
+    assert "title" not in story.kinds(reply_effects)
+    assert pages.ask_heading(story.state, story.state[ans_ask]) == "Provide webhook secret"
+
+    route_effects = story("judge.answered", ans_ask, question="route", answers=True, status=False, channel="C1")
+    assert "title" not in story.kinds(route_effects)
+    assert story.state[dec_id].answer == secret
+    story("titled", ans_ask, title="Brief Title Summarizing the Request")
+    story("titled", ans_ask, title=secret[:40])
+    assert story.state[ans_ask].title is None
+
+    run_id = "run-999"
+    state = story.state.put(
+        Run(
+            id=run_id,
+            wait=None,
+            role="owner",
+            about="lane-billing",
+            lane="lane-billing",
+            asks=frozenset({ans_ask}),
+            outcome="ok",
+            dollars=1.25,
+            finished=story.at,
+        )
+    )
+    untitled_doc = {"blocks": [{"kind": "options", "options": [{"label": "A"}, {"label": "B"}]}]}
+    state = state.put(
+        Decision(id="dec-bare", wait=None, ask="ask-1", lane="lane-bare", doc=untitled_doc, answer=secret),
+        Lane(id="lane-bare", wait=OWNER, channel="web/lane-bare"),
+        Ask(id="ask-bare", wait=None, words=secret, source="C1/999", about="dec-bare", lane="lane-bare"),
+        Run(
+            id="run-bare",
+            wait=None,
+            role="builder",
+            about="ask-bare",
+            lane="lane-bare",
+            outcome="ok",
+            dollars=0.75,
+            finished=story.at,
+        ),
+    )
+
+    view = web.project(state, story.at)
+    hist = web.history(
+        [
+            Event(
+                10,
+                story.at,
+                "owner.said",
+                reply_link,
+                {"text": secret, "channel": "C1", "thread": "1800000000.000500"},
+            ),
+            Event(11, story.at, "decision.answered", dec_id, {"answer": secret}),
+            Event(12, story.at, "run.ended", "run-bare", {"outcome": "ok", "dollars": 0.75}),
+        ],
+        state,
+    )
+
+    assert pages.ask_heading(state, state[ans_ask]) == "Provide webhook secret"
+    assert pages.ask_heading(state, state["ask-bare"]) == "Configure billing webhook"
+    assert pages.lane_name(state, "lane-bare") == "Configure billing webhook"
+    assert view["pages"][pages.COST]["rows"]["b0"]["asks"]["ask-bare"] == "Configure billing webhook"
+    bare_run = next(r for r in view["runs"] if r["id"] == "run-bare")
+    assert (bare_run["for_title"], bare_run["summary"]) == ("Configure billing webhook", "Configure billing webhook")
+    billing_run = next(r for r in view["runs"] if r["id"] == run_id)
+    assert billing_run["for_title"] == "Provide webhook secret"
+
+    projected_labels = json.dumps(
+        {
+            "lanes": view["lanes"],
+            "cost_asks": view["pages"][pages.COST]["rows"]["b0"]["asks"],
+            "cost_lanes": view["pages"][pages.COST]["rows"]["b0"]["lanes"],
+            "runs": [{k: v for k, v in r.items() if k in ("for_title", "summary", "task_title")} for r in view["runs"]],
+            "asks": [{k: v for k, v in a.items() if k in ("title", "project")} for a in view["asks"].values()],
+            "listed": [{"id": p["id"], "title": p["title"], "closed": p.get("closed")} for p in view["listed"]],
+            "history": hist,
+        }
+    )
+    assert "sk_live_secret" not in projected_labels
+    assert secret[:20] not in projected_labels
