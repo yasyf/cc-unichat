@@ -138,8 +138,9 @@ def task_row(state: State, t: Task, runs: Sequence[Run], prior: Sequence[dict[st
 def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Sequence[Post]]) -> dict[str, Any]:
     ch = d.change if isinstance(d, Approval) else None
     live = d.open and not pages.rejected(state, d, posts)
-    row = {f: getattr(d, f) for f in ("id", "answer", "answered_at", "closed_at", "picked", "ask", "lane")}
-    row |= {"open": live, "doc": d.doc, "title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
+    row = {f: getattr(d, f) for f in ("id", "answered_at", "closed_at", "picked", "ask", "lane")}
+    row |= {"answer": pages.answer_label(d) if d.answer else None, "open": live, "doc": d.doc}
+    row |= {"title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
     closed = {"closed": c} if (c := pages.closed_line(state, d, at, posts)) else {}
     return row | closed | {"status": "waiting on you" if live else "done", "options": options(d)}
 
