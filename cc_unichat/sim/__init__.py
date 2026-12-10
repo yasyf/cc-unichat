@@ -4,6 +4,7 @@ import asyncio
 import json
 import tomllib
 from collections.abc import AsyncIterator, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 from .. import cci, changes
 from ..daemon import Daemon
-from ..effects import Executor, Outcome
+from ..effects import EXECUTORS, Executor, Outcome
 from ..intake import TRANSPORT, follow
 from ..log import Log
 from ..model import Effect, Event, State
@@ -80,9 +81,11 @@ def scripted(scenario: Scenario, daemon: Daemon) -> dict[str, Executor]:
     async def canvas(id: str, effect: Effect, state: State) -> Outcome:
         return "canvas.drawn", effect.data["lane"], {"digest": "sim"}
 
-    async def run(id: str, effect: Effect, state: State) -> Outcome:
+    async def run(id: str, effect: Effect, state: State) -> Outcome | None:
         turn = next(turns[effect.data["role"]])
         await after(turn.get("after", 0.0))
+        if turn.get("real"):
+            return await EXECUTORS["run.start"](id, effect, state)
         if turn.get("live"):
             return "run.started", effect.data["run"], {"host": "sim"}
         for call in turn.get("calls", []):
@@ -124,14 +127,16 @@ async def play(scenario: Scenario, home: Path, executors: Mapping[str, Executor]
     table: dict[str, Executor] = {}
     daemon = Daemon(log, table)
     table |= {**scripted(scenario, daemon), **(executors or {})}
+    real = any(turn.get("real") for turn in scenario.turns)
     with patch.dict(changes.REPOS, {name: changes.Repo(name, cfg) for name, cfg in scenario.repos.items()}):
-        for event in scenario.events:
-            await after(event.get("after", 0.0))
-            cci.take(daemon, event["data"]) if event["kind"] == "cci" else daemon.submit(
-                event["kind"], event["subject"], event.get("data", {})
-            )
-            while pending := [task for task in daemon.running if not task.done()]:
-                await asyncio.gather(*pending)
+        async with await daemon.listen(home / "ccu.sock") if real else nullcontext():
+            for event in scenario.events:
+                await after(event.get("after", 0.0))
+                cci.take(daemon, event["data"]) if event["kind"] == "cci" else daemon.submit(
+                    event["kind"], event["subject"], event.get("data", {})
+                )
+                while pending := [task for task in daemon.running if not task.done()]:
+                    await asyncio.gather(*pending)
     if daemon.timer:
         daemon.timer.cancel()
     return Trace(daemon.state, log.events())
