@@ -1661,7 +1661,8 @@ def test_the_side_chat_is_told_the_block_format_of_its_say_since_its_first_call_
     monkeypatch.setattr(run, "HOME", tmp_path)
     state = State().put(Run(id="run-6", wait=None, role="side", about="ask-5"))
     body = json.loads(run.prompt(state, {"run": "run-6", "role": "side", "about": "ask-5", "events": []}))["role"]
-    assert 'Each block is {"kind": ..., ...}: text {"text"}' in body and "{target|words}" in body
+    flat = " ".join(body.split())
+    assert 'Each block is {"kind": ..., ...}: text {"text"}' in flat and "{target|words}" in flat
 
 
 def test_a_side_chat_is_told_the_ask_its_say_answers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
