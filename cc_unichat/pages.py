@@ -81,7 +81,7 @@ def lane_name(state: State, lane_id: str, one_ask: bool = False) -> str:
         return named
     if isinstance(origin := state.subjects.get(lane_id.removeprefix("lane-")), Ask):
         return origin.title or short(origin.words, 60, True)
-    if not asks and isinstance(lane := state.subjects.get(lane_id), Lane) and lane.context:
+    if isinstance(lane := state.subjects.get(lane_id), Lane) and lane.context:
         return context.project_of(lane.context)
     fallback = short(lane_id.removeprefix("lane-").replace("-", " "), 60, True)
     return (asks[0].title or short(asks[0].words, 60, True)) if asks else fallback

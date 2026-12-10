@@ -606,12 +606,22 @@ noscript { display: block; padding: 30px; text-align: center; }
 .updates-toggle { margin-top: 16px; }
 .held-head { display: flex; align-items: center; gap: 6px; }
 .held-count { font-size: 10px; color: #9a742b; font-weight: 600; font-variant-numeric: tabular-nums; }
+.project-group { margin-bottom: 24px; }
+.project-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 2px 10px; }
+.project-group-head h2 { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; letter-spacing: -0.005em; color: var(--muted); }
+.project-group-head h2 a { display: inline-flex; align-items: center; gap: 8px; }
+.project-group-head h2 a:hover { color: var(--ink); }
+.project-group-head > .muted { font-size: 11px; }
 .workstream-card { background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px 22px; margin-bottom: 16px; }
 .workstream-card.held-card { border-color: #e6d8bd; background: #fdfcf7; }
-.workstream-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
-.workstream-head h2 { display: flex; align-items: center; gap: 9px; font-size: 14px; font-weight: 560; }
-.workstream-head h2 a { display: inline-flex; align-items: center; gap: 9px; }
+.workstream-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.workstream-head:last-child { margin-bottom: 0; }
+.workstream-head h2, .workstream-head h3 { display: flex; align-items: center; gap: 9px; font-size: 14px; font-weight: 560; }
+.workstream-head h2 a, .workstream-head h3 a { display: inline-flex; align-items: center; gap: 9px; }
 .workstream-head > .muted { font-size: 11px; }
+.lane-head-meta { display: inline-flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.lane-glance { font-size: 13px; color: var(--muted); line-height: 1.5; margin: -4px 0 12px; }
+.lane-glance:last-child { margin-bottom: 0; }
 .workstream-body { display: grid; gap: 6px; }
 .ask-card { padding: 10px 0; border-top: 1px solid #edf0e7; }
 .ask-card:first-child { border-top: 0; padding-top: 2px; }
