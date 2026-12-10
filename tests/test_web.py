@@ -1596,7 +1596,7 @@ def test_an_ask_summary_shows_only_open_tasks_while_keeping_done_tasks_for_full_
     summary = site.split("function askSummaryHTML", 1)[1].split("\nfunction ", 1)[0]
     assert ".filter((t) => t && t.open)" in summary
     full_view = site.split("if (item.kind === 'Ask')", 1)[1].split("if (item.kind === 'Task')", 1)[0]
-    assert "data.tasks.map((id) => view.tasks[id]).filter(Boolean)" in full_view
+    assert "data.tasks.map((id) => taskOf(id)).filter(Boolean)" in full_view
 
 
 def test_a_fresh_rote_run_shows_no_short_profile_name_on_the_agents_page() -> None:
