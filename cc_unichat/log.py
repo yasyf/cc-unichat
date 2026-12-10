@@ -82,9 +82,7 @@ def row(subject: Subject) -> tuple[str, str, str]:
     return subject.id, type(subject).__name__, json.dumps(fields)
 
 
-def decode(
-    cls: type[Subject], data: str, known: Collection[str], moved: Collection[str] = (), id: str = ""
-) -> Subject:
+def decode(cls: type[Subject], data: str, known: Collection[str], moved: Collection[str] = (), id: str = "") -> Subject:
     name, at = cls.__name__, ""
     try:
         if not isinstance(raw := json.loads(data), dict):
@@ -179,8 +177,15 @@ class Log:
         rows = self.db.execute(f"{query} order by seq desc limit ?", (after, before, *params, limit)).fetchall()
         return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in reversed(rows)]
 
-    def persist(self, before: State, after: State, sent: Sent, *, full: bool = False,
-                refresh: Mapping[str, Mapping[str, str]] | None = None) -> None:
+    def persist(
+        self,
+        before: State,
+        after: State,
+        sent: Sent,
+        *,
+        full: bool = False,
+        refresh: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> None:
         if full:
             self.db.execute("delete from subjects")
             self.db.execute("delete from state where key like 'sent:%'")
@@ -254,8 +259,14 @@ class Log:
         return [(id, kind, subject, json.loads(data)) for id, kind, subject, data in rows]
 
     def append(
-        self, state: State, at: float, kind: str, subject: str, data: Mapping[str, Any],
-        done: str | None = None, queued: int | None = None,
+        self,
+        state: State,
+        at: float,
+        kind: str,
+        subject: str,
+        data: Mapping[str, Any],
+        done: str | None = None,
+        queued: int | None = None,
     ) -> tuple[State, Outbox]:
         encoded = json.dumps(data)
         self.db.execute("begin immediate")

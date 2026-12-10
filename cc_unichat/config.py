@@ -151,11 +151,18 @@ def problems() -> list[str]:
     every, at, unread = settings(), found(), layers()[1]
     out = [*([str(at)] if isinstance(at, ConfigError) else []), *unread]
     keys = {r: ("model", "effort", "host", "help")[: 3 if r in ("owner", "side") else 4] for r in every["role"]}
-    out += [f"{where('role', r)}: [role.{r}] has no {k}" for r, p in every["role"].items() for k in keys[r]
-            if not isinstance(p.get(k), str)]
+    out += [
+        f"{where('role', r)}: [role.{r}] has no {k}"
+        for r, p in every["role"].items()
+        for k in keys[r]
+        if not isinstance(p.get(k), str)
+    ]
     out += [f"{where('secrets', n)}: [secrets] {n} is no command" for n, s in every["secrets"].items() if not argv(s)]
-    out += [f"{where('site', 'grammars')}: [site] grammars lists {p!r}, not a grammars/<name>.js in a layer"
-            for p in every["site"]["grammars"] if not GRAMMAR.fullmatch(str(p)) or raw(p) is None]
+    out += [
+        f"{where('site', 'grammars')}: [site] grammars lists {p!r}, not a grammars/<name>.js in a layer"
+        for p in every["site"]["grammars"]
+        if not GRAMMAR.fullmatch(str(p)) or raw(p) is None
+    ]
     if (zone := every["budget"]["zone"]) not in available_timezones():
         out.append(f"{where('budget', 'zone')}: [budget] zone {zone!r} is no IANA time zone")
     return list(dict.fromkeys(out))

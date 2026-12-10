@@ -304,6 +304,7 @@ def test_a_coordinator_never_waits_behind_local_task_runs_while_tasks_still_wait
     story("task", "ask-2", brief="one more", role="research")
     assert story.state[f"run-{story.state.seq}"].held is not None
 
+
 def test_show_counts_the_hosts_released_today_and_lists_local_runs() -> None:
     story = Story()
     lane(story, 1)

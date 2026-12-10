@@ -2015,7 +2015,12 @@ def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path
     assert page["next"] is None and len(page["steps"]) == 2
     step, note = page["steps"]
     assert (step["tool"], step["arg"], step["description"], step["input"], step["ok"], step["output"]) == (
-        "Bash", "echo hi", "Print hi", "echo hi", True, "hi",
+        "Bash",
+        "echo hi",
+        "Print hi",
+        "echo hi",
+        True,
+        "hi",
     )
     assert (note["tool"], note["description"], note["ok"]) == ("note", "done", True) and "output" not in note
 
@@ -2109,7 +2114,9 @@ def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path
     assert first["next"] == 2 and [s["id"] for s in first["steps"]] == ["note-0", "c1"]
     assert first["steps"][0]["description"] == "Checking the test suite."
     assert (first["steps"][1]["arg"], first["steps"][1]["description"], first["steps"][1]["input"]) == (
-        "pytest", "Run tests", "pytest",
+        "pytest",
+        "Run tests",
+        "pytest",
     )
     assert first["steps"][1]["ok"] is True and len(first["steps"][1]["output"]) == 4000
     assert not first["steps"][1]["output"].startswith("{")
@@ -2117,7 +2124,9 @@ def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path
     assert second["next"] is None and [s["id"] for s in second["steps"]] == ["c2", "c3", "c4", "c5"]
     assert (second["steps"][0]["ok"], second["steps"][0]["output"]) == (False, "nope")
     assert (second["steps"][1]["ok"], second["steps"][1]["input"], second["steps"][1]["output"]) == (
-        True, "b.py\n- a\n- b\n+ c\n+ d", "ok",
+        True,
+        "b.py\n- a\n- b\n+ c\n+ d",
+        "ok",
     )
     assert (second["steps"][2]["ok"], second["steps"][2]["output"]) == (True, "z.py\nx.py\ny.py")
     assert (second["steps"][3]["ok"], second["steps"][3]["output"]) == (True, "")
@@ -2418,7 +2427,11 @@ def test_a_warm_wake_gets_one_short_line_per_changed_subject_and_reads_the_rest_
     assert delta["brief"] == "changed"
     assert delta["open"][0] == {"id": "ask-1", "kind": "ask", "status": "waiting on you", "words": "keep me"}
     assert delta["open"][1] == {
-        "id": "ask-2", "kind": "ask", "status": "working", "title": "Edited title", "words": "edit me",
+        "id": "ask-2",
+        "kind": "ask",
+        "status": "working",
+        "title": "Edited title",
+        "words": "edit me",
     }
     assert delta["open"][2] == {"id": "dec-2", "kind": "decision", "title": "Which?"}
     assert [row["id"] for row in delta["open"]] == ["ask-1", "ask-2", "dec-2", "dec-1"]
@@ -2685,7 +2698,12 @@ def test_cold_projection_keeps_everything_coordinator_needs_for_next_step() -> N
     assert by_id["ask-1"]["last_told"]["post"] == "post-1"
     assert by_id["ask-1"]["last_told"]["summary"] == "patching token now"
     assert by_id["ask-2"] == {
-        "id": "ask-2", "kind": "ask", "status": "waiting on you", "words": "check CI", "running": [], "last_told": None,
+        "id": "ask-2",
+        "kind": "ask",
+        "status": "waiting on you",
+        "words": "check CI",
+        "running": [],
+        "last_told": None,
     }
     assert by_id["o/r#7"] == {
         "id": "o/r#7",
@@ -4203,7 +4221,13 @@ async def test_follow_omits_progress_when_alive_window_saw_no_step(
                 "type": "assistant",
                 "message": {
                     "id": "m1",
-                    "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "web.py", "description": "Read: web.py"}}],
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "name": "Read",
+                            "input": {"file_path": "web.py", "description": "Read: web.py"},
+                        }
+                    ],
                 },
             }
         )

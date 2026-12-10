@@ -178,7 +178,10 @@ def init_bare_repo(root: Path, name: str, branches: dict[str, dict[str, str]]) -
     subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
     subprocess.run(["git", "clone", "-q", str(bare), str(work)], check=True)
     env = os.environ | {
-        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
     }
     first_branch = next(iter(branches))
     for i, (branch, files) in enumerate(branches.items()):
@@ -201,9 +204,7 @@ def test_box_script_clones_other_repo_and_fetches_ref_fixing_exit_128(
     monkeypatch.setitem(run.PROFILES, "hosts", hosts)
     remotes, home = tmp_path / "remotes", tmp_path / "home"
     home.mkdir()
-    baked = init_bare_repo(
-        remotes, "acme/app", {"main": {"who.txt": "app-main"}, "spike/a": {"who.txt": "spike"}}
-    )
+    baked = init_bare_repo(remotes, "acme/app", {"main": {"who.txt": "app-main"}, "spike/a": {"who.txt": "spike"}})
     init_bare_repo(
         remotes, "yasyf/cc-unichat", {"main": {"who.txt": "ccu-main"}, "ci/cut-actions-minutes": {"who.txt": "cut"}}
     )
@@ -223,14 +224,18 @@ def test_box_script_clones_other_repo_and_fetches_ref_fixing_exit_128(
     # Without --repo, fetching a yasyf/cc-unichat ref from ~/app reproduces exit 128.
     old = subprocess.run(
         ["bash", "-lc", run.box_script("cat who.txt", ref="ci/cut-actions-minutes")],
-        env=env, capture_output=True, text=True,
+        env=env,
+        capture_output=True,
+        text=True,
     )
     assert old.returncode == 128
 
     # With --repo yasyf/cc-unichat, box_script starts a clone at $HOME/box/cc-unichat and fetches the ref.
     fixed = subprocess.run(
         ["bash", "-lc", run.box_script("cat who.txt", ref="ci/cut-actions-minutes", repo="yasyf/cc-unichat")],
-        env=env, capture_output=True, text=True,
+        env=env,
+        capture_output=True,
+        text=True,
     )
     assert fixed.returncode == 0 and fixed.stdout.strip() == "cut"
     assert (home / "box/cc-unichat/.git").is_dir()
@@ -238,7 +243,9 @@ def test_box_script_clones_other_repo_and_fetches_ref_fixing_exit_128(
     # With --repo acme/app (even mixed case), box_script reuses ~/app without duplicating a clone.
     reused = subprocess.run(
         ["bash", "-lc", run.box_script("cat who.txt", ref="spike/a", repo="ACME/app")],
-        env=env, capture_output=True, text=True,
+        env=env,
+        capture_output=True,
+        text=True,
     )
     assert reused.returncode == 0 and reused.stdout.strip() == "spike"
     assert not (home / "box/app").exists()
@@ -459,8 +466,22 @@ async def test_cli_job_and_daemon_refusals(monkeypatch: pytest.MonkeyPatch, tmp_
     res1 = CliRunner().invoke(
         cli.main,
         [
-            "job", "ask-2", "--repo", "yasyf/cc-unichat", "--ref", "ci/cut-actions-minutes",
-            "--host", "box", "--title", "Run tests", "--batch", "--", "uv", "run", "pytest", "-q",
+            "job",
+            "ask-2",
+            "--repo",
+            "yasyf/cc-unichat",
+            "--ref",
+            "ci/cut-actions-minutes",
+            "--host",
+            "box",
+            "--title",
+            "Run tests",
+            "--batch",
+            "--",
+            "uv",
+            "run",
+            "pytest",
+            "-q",
         ],
     )
     assert res1.exit_code == 0

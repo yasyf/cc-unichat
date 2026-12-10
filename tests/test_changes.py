@@ -1382,8 +1382,9 @@ async def test_a_no_approval_change_lands_by_admin_only_on_its_lanes_mark_at_tha
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ok = {"name": "Socket", "conclusion": "SUCCESS", "status": "COMPLETED", "detailsUrl": "https://socket.dev"}
-    calls = rollup_gh(monkeypatch, [failed("test (3.13)", f"{ACTIONS}/500/job/5001"), ok], {"500": [
-        {"id": 5001, "steps": []}]})
+    calls = rollup_gh(
+        monkeypatch, [failed("test (3.13)", f"{ACTIONS}/500/job/5001"), ok], {"500": [{"id": 5001, "steps": []}]}
+    )
     story = free_story()
     story("change.reported", FREE, run="run-4", head=H1, ready=True)
     assert enqueues(await read_and_grade(story)) == []
@@ -1446,8 +1447,7 @@ async def test_a_red_check_run_already_recorded_unrun_at_this_head_skips_rereadi
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ok = {"name": "Socket", "conclusion": "SUCCESS", "status": "COMPLETED", "detailsUrl": "https://socket.dev"}
-    rollup_gh(monkeypatch, [failed("test (3.13)", f"{ACTIONS}/500/job/5001"), ok], {"500": [
-        {"id": 5001, "steps": []}]})
+    rollup_gh(monkeypatch, [failed("test (3.13)", f"{ACTIONS}/500/job/5001"), ok], {"500": [{"id": 5001, "steps": []}]})
     story = free_story()
     story("change.reported", FREE, run="run-4", head=H1, ready=True)
     await read_and_grade(story)
@@ -1460,7 +1460,11 @@ async def test_a_red_check_run_already_recorded_unrun_at_this_head_skips_rereadi
     rerun = {"guid": "g3", "event": "check_run", "numbers": [201], "head": H1, "check": {"test (3.13)": "in_progress"}}
     assert story("github", "yasyf/cc-unichat", **rerun) == [Effect("change.grade", {"change": FREE, "head": H1})]
     failed_rerun = {
-        "guid": "g4", "event": "check_run", "numbers": [201], "head": H1, "check": {"test (3.13)": "failure"},
+        "guid": "g4",
+        "event": "check_run",
+        "numbers": [201],
+        "head": H1,
+        "check": {"test (3.13)": "failure"},
     }
     assert story("github", "yasyf/cc-unichat", **failed_rerun) == [Effect("change.read", {"change": FREE, "head": H1})]
 
@@ -1476,8 +1480,11 @@ async def test_unrun_needs_a_stepless_actions_job_on_this_repo_and_a_failure_is_
         failed("docs", f"{ACTIONS}/602/job/6021"),
         failed("other", "https://github.com/yasyf/cc-unichat-x/actions/runs/600/job/6002"),
     ]
-    jobs = {"600": [{"id": 6001, "steps": [{"n": 1}]}, {"id": 6002, "steps": []}], "601": [{"id": 6011}],
-            "602": RuntimeError("gh: 502")}
+    jobs = {
+        "600": [{"id": 6001, "steps": [{"n": 1}]}, {"id": 6002, "steps": []}],
+        "601": [{"id": 6011}],
+        "602": RuntimeError("gh: 502"),
+    }
     rollup_gh(monkeypatch, rollup, jobs)
     story = free_story()
     story("change.reported", FREE, run="run-4", head=H1)
@@ -1707,7 +1714,9 @@ async def test_withdraw_still_reports_real_errors_and_enqueue_never_ignores_not_
     monkeypatch.setattr(changes, "gh", fake_gh)
     monkeypatch.setitem(changes.REPOS, "o/r", Repo("o/r", {}))
     assert await changes.enqueuing("3.0", Effect("withdraw", {"change": PR, "head": H1}), story.state) == (
-        "change.withdrawn", PR, {"head": H1}
+        "change.withdrawn",
+        PR,
+        {"head": H1},
     )
 
     class MissingExecRepo(Repo):

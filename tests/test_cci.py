@@ -247,7 +247,12 @@ def test_a_ccu_record_cut_to_a_blob_carries_its_whole_text(tmp_path: Path) -> No
     whole = 'Owner words: "fix the general problem". ' + "More of the steer. " * 40
     (blob := tmp_path / "54893d0afea65502.txt").write_text(whole)
     cut = {
-        "drive": "ccu", "kind": "note", "lane": "operator", "text": whole[:60] + "…", "seq": 9, "to": ["store-v2@ccu"],
+        "drive": "ccu",
+        "kind": "note",
+        "lane": "operator",
+        "text": whole[:60] + "…",
+        "seq": 9,
+        "to": ["store-v2@ccu"],
     }
     daemon = Recorder(Story().state)
     cci.take(daemon, cut | {"refs": {"path": str(blob)}})

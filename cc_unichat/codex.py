@@ -64,6 +64,7 @@ def mcp_server(spec: Mapping[str, Any]) -> str:
     native = {k: v for k, v in spec.items() if k not in ("type", "headers")} | {k: v for k, v in sent.items() if v}
     return json.dumps(native, separators=(",", "="), ensure_ascii=False)
 
+
 def prepare_home(home: Path) -> Path:
     home.mkdir(parents=True, exist_ok=True)
     post = {"type": "command", "command": "CAPT_HOOK_PROVIDER=codex hook run PostToolUse", "timeout": 10}

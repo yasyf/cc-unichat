@@ -183,8 +183,17 @@ def test_lane_page_and_canvas_show_deliverable_and_what_is_left() -> None:
     story("task", "ask-3", brief="Bench parser", role="research", advances="parser", pick="sql vs nom")
     story("run.ended", "run-5", outcome="ok", result="done")
     story("decide", "ask-3", doc=QUESTION)
-    pr = Change(id="o/r#7", wait=OWNER, repo="o/r", number=7, ask="ask-3", lane="lane-a", head="abc", active=1.0,
-                title="Add spike script")
+    pr = Change(
+        id="o/r#7",
+        wait=OWNER,
+        repo="o/r",
+        number=7,
+        ask="ask-3",
+        lane="lane-a",
+        head="abc",
+        active=1.0,
+        title="Add spike script",
+    )
     story.state = story.state.put(pr)
 
     view = pages.view(story.state, "page-lane-a", 0.0)
@@ -204,18 +213,35 @@ def test_lane_page_and_canvas_show_deliverable_and_what_is_left() -> None:
     assert dec_view["ask"]["deliverable"] == "Tooling choices + spikes"
     assert web.project(story.state, 0.0)["asks"]["ask-3"]["deliverable"] == "Tooling choices + spikes"
 
-    story.state = story.state.put(Ask(id="ask-3", wait=None, words="Evaluate storage", source="ask-3", lane="lane-a",
-                                      deliverable="Tooling choices + spikes"))
+    story.state = story.state.put(
+        Ask(
+            id="ask-3",
+            wait=None,
+            words="Evaluate storage",
+            source="ask-3",
+            lane="lane-a",
+            deliverable="Tooling choices + spikes",
+        )
+    )
     closed_view = pages.view(story.state, "page-lane-a", 0.0)
     assert not any(b.get("title") == "Deliverable" for b in closed_view["blocks"])
 
 
 def test_saved_state_loads_legacy_rows_and_roundtrips_new_deliverable_fields(tmp_path: Path) -> None:
     log = Log(tmp_path / "log.db")
-    legacy_budget = {"id": BUDGET, "wait": None, "ceilings": {"0": 100.0, "1": 100.0, "2": 100.0},
-                     "meta": 0.15, "zone": "UTC"}
+    legacy_budget = {
+        "id": BUDGET,
+        "wait": None,
+        "ceilings": {"0": 100.0, "1": 100.0, "2": 100.0},
+        "meta": 0.15,
+        "zone": "UTC",
+    }
     legacy_ask = {
-        "id": "ask-1", "wait": {"~w": [[], None, True]}, "words": "legacy", "source": "C1/1", "lane": "lane-a"
+        "id": "ask-1",
+        "wait": {"~w": [[], None, True]},
+        "words": "legacy",
+        "source": "C1/1",
+        "lane": "lane-a",
     }
     legacy_task = {"id": "task-2", "wait": None, "ask": "ask-1", "lane": "lane-a", "brief": "old", "outcome": "ok"}
     legacy_lane = {"id": "lane-a", "wait": {"~w": [[], None, True]}, "channel": "C1"}

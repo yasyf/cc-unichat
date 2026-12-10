@@ -119,9 +119,7 @@ def test_say_and_decide_check_the_doc_before_it_reaches_the_daemon(
     assert (result.exit_code == 2) is refused
 
 
-def test_a_recommended_option_needs_a_reason_at_the_daemon(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_recommended_option_needs_a_reason_at_the_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "HOME", tmp_path)
     missing = {"title": "Ship?", "blocks": [options("Yes", "No", recommended="Yes")]}
     blank = {"title": "Ship?", "blocks": [options("Yes", "No", recommended="Yes", reason="   ")]}

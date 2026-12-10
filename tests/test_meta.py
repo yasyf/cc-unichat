@@ -27,8 +27,12 @@ def test_a_counted_fault_is_its_own_class_and_only_a_report_is_judged_against_ea
     assert "judge" not in story.kinds(story("no.such.kind", "x"))
     assert (story.state["defect-1.0"].signatures, story.state["defect-1.0"].open) == ((FAULT,), False)
     [judge] = [e for e in story("problem", "problem", words="the exa key is rejected") if e.kind == "judge"]
-    assert judge.data == {"question": "defect", "about": "defect-2.0", "defect": "reported: the exa key is rejected",
-                          "clusters": {"defect-1.0": FAULT}}
+    assert judge.data == {
+        "question": "defect",
+        "about": "defect-2.0",
+        "defect": "reported: the exa key is rejected",
+        "clusters": {"defect-1.0": FAULT},
+    }
     judged(story, "defect-2.0", "defect-1.0")
     assert "judge" not in story.kinds(story("other.kind", "x"))
     [judge] = [e for e in story("problem", "problem", words="exa returns 401") if e.kind == "judge"]
@@ -77,6 +81,7 @@ def test_a_problem_a_run_reports_twice_in_other_words_earns_lane_meta_one_fix_ta
     [task] = story.state.of(Task)
     assert task.lane == META
     assert "reported: the exa key is rejected" in task.brief and "reported: exa search returns 401" in task.brief
+
 
 def test_a_defect_that_blocks_an_ask_earns_a_task_at_once_ahead_of_other_work() -> None:
     story = Story()

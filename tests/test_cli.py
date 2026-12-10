@@ -146,7 +146,9 @@ def test_cli_change_normalizes_pr_urls_and_keeps_usage_unchanged(monkeypatch: py
         ("change.reported", "yasyf/cc-unichat#291", {"head": "abc1234", "port_of": "o/r#12"}),
     ]
     bad = CliRunner().invoke(main, ["change", "https://github.com/o/r/issues/12", "--head", "abc1234"])
-    bad_port = CliRunner().invoke(main, ["change", "o/r#1", "--head", "abc1234", "--port-of", "https://evil.com/o/r/pull/12"])
+    bad_port = CliRunner().invoke(
+        main, ["change", "o/r#1", "--head", "abc1234", "--port-of", "https://evil.com/o/r/pull/12"]
+    )
     assert bad.exit_code == 2 and bad_port.exit_code == 2 and len(sent) == 4
     assert "[--port-of TEXT]" in cli.usage("change")
 
@@ -697,9 +699,7 @@ def test_cli_task_dash_reads_brief_from_stdin(monkeypatch: pytest.MonkeyPatch) -
 
 
 @pytest.mark.anyio
-async def test_cli_show_returns_full_task_brief_and_run_result(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_cli_show_returns_full_task_brief_and_run_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.delenv("CCU_URL", raising=False)
     monkeypatch.delenv("CCU_RUN", raising=False)
@@ -797,8 +797,16 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
     frames: list[dict[str, Any]] = [
         {"id": "f-1", "kind": "message", "user": "U1", "channel": "C1", "ts": "1.0", "link": link1, "text": "first"},
         {"id": "f-2", "kind": "message", "user": "U1", "channel": "C1", "ts": "2.0", "link": link2, "text": "second"},
-        {"id": "f-3", "kind": "edit", "user": "U1", "channel": "C1", "ts": "1.0", "link": link1,
-         "text": "first edited", "previous": "first"},
+        {
+            "id": "f-3",
+            "kind": "edit",
+            "user": "U1",
+            "channel": "C1",
+            "ts": "1.0",
+            "link": link1,
+            "text": "first edited",
+            "previous": "first",
+        },
     ]
     acks: list[str] = []
     batch_acked, more, after_acked = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -907,9 +915,7 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
         assert await call_sock({"kind": "ruling", "subject": "x", "data": {"words": "y"}}) == {"refused": STARTING}
         web_port = servers[0].sockets[0].getsockname()[1]
         async with httpx.AsyncClient() as client:
-            r = await client.post(
-                f"http://127.0.0.1:{web_port}/ccu", json={"kind": "show", "subject": "", "data": {}}
-            )
+            r = await client.post(f"http://127.0.0.1:{web_port}/ccu", json={"kind": "show", "subject": "", "data": {}})
             assert r.status_code == 403 and r.json() == {"refused": STARTING}
             r = await client.get(f"http://127.0.0.1:{web_port}/history?before=0")
             assert r.status_code == 503 and r.json() == {"error": STARTING}
@@ -920,8 +926,15 @@ async def test_slack_intake_acks_during_slow_replay_and_applies_once_in_order_wh
         release_replay.set()
         await asyncio.wait_for(transport_up.wait(), 5.0)
         frames.append(
-            {"id": "f-4", "kind": "message", "user": "U1", "channel": "C1", "ts": "4.0",
-             "link": link4, "text": "after replay"}
+            {
+                "id": "f-4",
+                "kind": "message",
+                "user": "U1",
+                "channel": "C1",
+                "ts": "4.0",
+                "link": link4,
+                "text": "after replay",
+            }
         )
         more.set()
         await asyncio.wait_for(after_acked.wait(), 5.0)
@@ -1108,22 +1121,16 @@ async def test_show_change_shortens_prs_and_comments_while_json_and_task_run_sta
     long_result = "First paragraph of result.\n\n" + ("Detailed run output lines.\n" * 150)
     review_comment = (
         "Review of head 07095d2: **FIX FIRST**, one small fix in migration hook.\r\n\r\n"
-        "## Must fix\r\n\r\n"
-        + ("1. Long finding explanation and reproduction details.\r\n" * 100)
+        "## Must fix\r\n\r\n" + ("1. Long finding explanation and reproduction details.\r\n" * 100)
     )
     bot_summary = (
         "<!-- pr-reviewer bot summary -->\n\n"
         "> [!TIP]\n"
         "> **No blocking findings · 1 non-blocking · reviewed 07095d2**\n\n"
-        "### Non-blocking\n\n"
-        + ("- Extra nit detail.\n" * 80)
+        "### Non-blocking\n\n" + ("- Extra nit detail.\n" * 80)
     )
-    dry_run = (
-        "<!-- release-dry-run -->\n\n"
-        "### Release footers\n\n"
-        "**Footers to add:** none\n\n"
-        "### Details\n\n"
-        + ("Dry run table row.\n" * 50)
+    dry_run = "<!-- release-dry-run -->\n\n### Release footers\n\n**Footers to add:** none\n\n### Details\n\n" + (
+        "Dry run table row.\n" * 50
     )
     table_heading = "### Read in this order\n\n| File | Notes |\n|---|---|\n" + ("| `a.py` | x |\n" * 40)
     inline_list = "Fixed findings 1-2.\n- detail A\n- detail B"

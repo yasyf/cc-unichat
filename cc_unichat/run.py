@@ -48,7 +48,18 @@ USAGE |= {"cache_write": "cache_creation_input_tokens"}
 LANE_QUIET = frozenset({"pending", "held", "run", "wait", "asks"})
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = (
-    "id", "kind", "role", "status", "outcome", "title", "words", "supersedes", "head", "ready", "queued", "checks"
+    "id",
+    "kind",
+    "role",
+    "status",
+    "outcome",
+    "title",
+    "words",
+    "supersedes",
+    "head",
+    "ready",
+    "queued",
+    "checks",
 )
 PLUGIN = Path(__file__).with_name("plugin")
 Spool = tuple[dict[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
@@ -247,8 +258,13 @@ def live_session(live: Run) -> str:
 
 
 def command(
-    role: str, resume: str | None, local: bool, model: str | None = None, project_rules: str = "",
-    root: bool = True, fork: str | None = None,
+    role: str,
+    resume: str | None,
+    local: bool,
+    model: str | None = None,
+    project_rules: str = "",
+    root: bool = True,
+    fork: str | None = None,
 ) -> list[str]:
     from .cli import usage
 
@@ -781,8 +797,10 @@ def summary(event: Mapping[str, Any]) -> str | None:
 
 
 STEP_ARGS = ("command", "pattern", "query", "path", "file_path", "url", "targetDirectory", "prompt", "title")
-STEP_SKIP = frozenset("parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior "
-                      "hardTimeout fileOutputThresholdBytes closeStdin timeout description explanation".split())
+STEP_SKIP = frozenset(
+    "parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior "
+    "hardTimeout fileOutputThresholdBytes closeStdin timeout description explanation".split()
+)
 
 
 def step_input(a: Mapping[str, Any]) -> dict[str, str]:
@@ -818,8 +836,10 @@ def step_output(raw: Any) -> str:
     if k := next((k for k in ("content", "diffString", "output", "message", "text") if k in raw), None):
         return step_output(raw[k])
     if isinstance(wr := raw.get("workspaceResults"), Mapping):
-        found = [*(f for v in wr.values() for f in (v.get("files") or {}).get("files", ())),
-                 *(m["file"] for v in wr.values() for m in (v.get("content") or {}).get("matches", ()))]
+        found = [
+            *(f for v in wr.values() for f in (v.get("files") or {}).get("files", ())),
+            *(m["file"] for v in wr.values() for m in (v.get("content") or {}).get("matches", ())),
+        ]
         return "\n".join(found)[:4000]
     if isinstance(fs := raw.get("files"), list) or "pattern" in raw:
         return "\n".join(map(str, fs or ()))[:4000]
