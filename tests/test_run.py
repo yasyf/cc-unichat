@@ -1470,6 +1470,18 @@ def test_the_side_chat_is_told_the_block_format_of_its_say_since_its_first_call_
     assert 'Each block is {"kind": ..., ...}: text {"text"}' in body and "{target|words}" in body
 
 
+def test_a_side_chat_is_told_the_ask_its_say_answers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    log, state = Log(tmp_path / "log.db"), State()
+    state, _ = log.append(state, 0.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    state, _ = log.append(state, 0.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"})
+    state, _ = log.append(state, 0.0, "owner.said", "C1/2.0", {"text": "and this", "channel": "C1"})
+    state, outbox = log.append(state, 0.0, "judge.answered", "ask-3", {"question": "route", "lane": "lane-a"})
+    [side] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
+    ask = json.loads(run.prompt(state, side))["ask"]
+    assert (ask, state[ask].front, side["role"]) == ("ask-3", side["run"], "side")
+
+
 def test_a_loaded_repos_rules_follow_every_roles_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"rules": "Land through the queue."}))
     monkeypatch.setitem(REPOS, "o/s", Repo("o/s", {}))
