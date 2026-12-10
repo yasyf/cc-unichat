@@ -51,6 +51,7 @@ const icon = (name) => `<svg viewBox="0 0 20 20" width="20" height="20" fill="no
 let view = null;
 let moments = [];
 let older = null;
+let historyRange = null;
 let route = readRoute();
 let focusId = null;
 let focusIndex = 0;
@@ -1830,6 +1831,11 @@ function historyHref(day, hour) {
   return `#/history${params.size ? `?${params}` : ''}`;
 }
 
+function historyRangeLabel() {
+  if (!historyRange || historyRange.complete) return 'All days';
+  return `${formatWhen(historyRange.from)} – ${formatWhen(historyRange.to)}`;
+}
+
 function historyHTML() {
   const days = historyDays();
   const day = route.params.get('day');
@@ -1850,7 +1856,7 @@ function historyHTML() {
     const total = countFor(field, filtered);
     const max = Math.max(1, ...rows.map((r) => r[field]));
     return `<section class="chart-card"><div class="chart-card-heading"><span>${label}</span><strong>${total}</strong></div><div class="bar-chart" role="group" aria-label="${label} per ${hourly ? 'hour' : 'day'}">${rows.map((row) => `<a class="chart-bar ${hourly && hour != null && row.day === day && row.hour === hour ? 'selected' : ''}" href="${esc(historyHref(row.day, row.hour))}" style="--bar:${Math.max(3, row[field] / max * 100)}%" aria-label="${esc(`${dayLabel(row.day)}${row.hour != null ? ` ${hourClock(row.hour)}` : ''}: ${row[field]} ${label}`)}" title="${esc(`${rowLabel(row)} · ${row[field]} ${label}`)}"><span class="bar-fill ${row[field] ? '' : 'zero'}"></span></a>`).join('')}</div><div class="chart-axis"><span>${esc(axisStart)}</span><span>${esc(axisEnd)}</span></div></section>`;
-  }).join('')}</div><section class="timeline-panel" id="timeline-zoom" aria-label="Zoomable history"><div class="timeline-heading"><div><span class="eyebrow">${hour != null ? 'One hour' : day ? 'One day' : hourly ? (days.length === 1 ? dayLabel(days[0].day) : 'By hour') : 'All days'}</span><h2>${day ? `${dayLabel(day, true)}${hour != null ? ` · ${hourClock(hour)}` : ''}` : 'Activity'}</h2></div><div class="timeline-zoom">${day ? link(historyHref(hour != null && !shortSpan ? day : null), '− Zoom out', 'subtle-button') : ''}${hour == null && zoomRow ? link(historyHref(zoomRow.day, hourly ? zoomRow.hour : undefined), '+ Zoom in', 'subtle-button') : ''}</div></div><div class="timeline-scale">${(hourly ? rows.filter((row) => row.moments) : days).map((row) => `<a href="${esc(historyHref(row.day, row.hour))}" class="timeline-day"><span>${esc(rowLabel(row))}</span><span class="timeline-tick" style="--activity:${Math.min(24, 4 + row.moments * 2)}px"></span><small>${row.moments}</small></a>`).join('')}</div><p class="timeline-hint">${hourly ? 'Click an hour to zoom in.' : 'Click a day to zoom in.'} Scroll up to go deeper, down to step back. ${esc(zoneLabel())} time.</p><ol class="timeline">${[...filtered].sort((a, b) => b.at - a.at || b.seq - a.seq).slice(0, historyLimit).map((moment) => {
+  }).join('')}</div><section class="timeline-panel" id="timeline-zoom" aria-label="Zoomable history"><div class="timeline-heading"><div><span class="eyebrow">${hour != null ? 'One hour' : day ? 'One day' : hourly ? (days.length === 1 ? dayLabel(days[0].day) : 'By hour') : esc(historyRangeLabel())}</span><h2>${day ? `${dayLabel(day, true)}${hour != null ? ` · ${hourClock(hour)}` : ''}` : 'Activity'}</h2></div><div class="timeline-zoom">${day ? link(historyHref(hour != null && !shortSpan ? day : null), '− Zoom out', 'subtle-button') : ''}${hour == null && zoomRow ? link(historyHref(zoomRow.day, hourly ? zoomRow.hour : undefined), '+ Zoom in', 'subtle-button') : ''}</div></div><div class="timeline-scale">${(hourly ? rows.filter((row) => row.moments) : days).map((row) => `<a href="${esc(historyHref(row.day, row.hour))}" class="timeline-day"><span>${esc(rowLabel(row))}</span><span class="timeline-tick" style="--activity:${Math.min(24, 4 + row.moments * 2)}px"></span><small>${row.moments}</small></a>`).join('')}</div><p class="timeline-hint">${hourly ? 'Click an hour to zoom in.' : 'Click a day to zoom in.'} Scroll up to go deeper, down to step back. ${esc(zoneLabel())} time.</p><ol class="timeline">${[...filtered].sort((a, b) => b.at - a.at || b.seq - a.seq).slice(0, historyLimit).map((moment) => {
     const targetId = moment.kind === 'owner.said' ? (moment.ask || moment.subject) : moment.subject;
     const bodyText = moment.text || subject(moment.subject)?.title || 'View item';
     const showFor = moment.for_title && moment.for_title !== bodyText;
@@ -2072,7 +2078,7 @@ function renderPage() {
   $('.workspace').classList.toggle('priority-page', route.page === 'priority');
   $('.workspace').classList.toggle('canvas-page', hasMap);
   patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1">${esc(title || 'Workstream')}</h1>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>${route.page === 'item' ? '<a class="subtle-button" href="#/queue">← Queue</a>' : route.page === 'agents' && shouldShowMap('agents') ? `<button class="subtle-button" data-command="motion" aria-pressed="${document.documentElement.classList.contains('motion-paused')}">${document.documentElement.classList.contains('motion-paused') ? 'Resume motion' : 'Pause motion'}</button>` : ''}`);
-  patch('#page-tools', route.page === 'queue' ? filters() : route.page === 'history' && moments.length ? `<nav class="history-breadcrumb" aria-label="History zoom">${link('#/history', 'All days')}${route.params.get('day') ? `<span>/</span>${link(historyHref(route.params.get('day')), esc(dayLabel(route.params.get('day'))))}` : ''}${route.params.get('hour') ? `<span>/</span><span>${esc(hourClock(route.params.get('hour')))}</span>` : ''}</nav>` : '');
+  patch('#page-tools', route.page === 'queue' ? filters() : route.page === 'history' && moments.length ? `<nav class="history-breadcrumb" aria-label="History zoom">${link('#/history', esc(historyRangeLabel()))}${route.params.get('day') ? `<span>/</span>${link(historyHref(route.params.get('day')), esc(dayLabel(route.params.get('day'))))}` : ''}${route.params.get('hour') ? `<span>/</span><span>${esc(hourClock(route.params.get('hour')))}</span>` : ''}</nav>` : '');
   patch('#screen', html);
   labelTables($('#screen'));
   renderDocs($('#screen'));
@@ -2559,6 +2565,13 @@ function mergeMoments(base, incoming) {
 async function earlier() {
   const page = await (await fetch(`/history?before=${older}`)).json();
   [moments, older] = [mergeMoments(humanizeMoments(page.history), moments), page.more];
+  if (page.range) {
+    historyRange = {
+      from: page.range.from ?? historyRange?.from ?? null,
+      to: historyRange?.to ?? page.range.to ?? null,
+      complete: Boolean(page.range.complete),
+    };
+  }
   renderPage();
 }
 
@@ -2567,8 +2580,15 @@ stream.addEventListener('open', () => { setConnection('<span class="connection-d
 stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
 stream.addEventListener('message', (event) => {
   const message = JSON.parse(event.data);
-  if ('history' in message && !message.since) [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
+  if ('history' in message && !message.since) {
+    [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
+    historyRange = message.range ?? null;
+  }
   moments = mergeMoments(moments, humanizeMoments([...(message.since ? message.history : []), ...(message.moments ?? [])]));
+  if (historyRange && !historyRange.complete && moments.length) {
+    const latest = Math.max(...moments.map((m) => m.at));
+    if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
+  }
   view = humanizeView(message.view);
   for (const [id, receipt] of receipts) {
     if (!receipt.pending && !receipt.error && id in view.decisions && receipt.before !== JSON.stringify(view.decisions[id])) receipts.delete(id);
