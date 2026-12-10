@@ -95,6 +95,7 @@ class Change(Subject):
     changed: str = ""
     ready: bool = True
     marked: str | None = None
+    holder: str | None = None
     why: str = ""
     kind: str | None = None
     graded: str | None = None
@@ -516,12 +517,11 @@ def apply_report(
     }
     if "stored" in data and (seq >= change.head_seq or not change.stored):
         extra["stored"] = tuple(data["stored"])
-    if bound and "ready" in data and seq >= change.ready_seq:
-        clear = {"queued": None} if data["ready"] else {"marked": None}
+    held = not change.ready and change.why and data.get("run") != change.holder
+    if bound and "ready" in data and seq >= change.ready_seq and not (data["ready"] and held):
+        clear = {"queued": None} if data["ready"] else {"marked": None, "holder": data.get("run")}
         extra |= {"ready": data["ready"], "why": data.get("why", ""), "ready_seq": seq} | clear
-        run = state.subjects.get(data.get("run"))
-        lane = isinstance(run, Run) and run.role == "owner" and run.lane == change.lane
-        if data["ready"] and lane and data.get("head") == before and not setting(change.repo, "approval", True):
+        if data["ready"] and data.get("head") == before and not setting(change.repo, "approval", True):
             extra |= {"marked": before}
     change = replace(change, active=event.at, idles=0, **extra)
     if bound and change.status == "open" and "past_queue" in data:

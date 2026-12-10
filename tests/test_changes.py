@@ -1378,7 +1378,7 @@ async def read_and_grade(story: Story, pr: str = FREE) -> list[Effect]:
 
 
 @pytest.mark.anyio
-async def test_a_no_approval_change_lands_by_admin_only_on_its_lanes_mark_at_that_head(
+async def test_a_no_approval_change_lands_by_admin_on_any_ready_report_at_that_head(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ok = {"name": "Socket", "conclusion": "SUCCESS", "status": "COMPLETED", "detailsUrl": "https://socket.dev"}
@@ -1386,16 +1386,15 @@ async def test_a_no_approval_change_lands_by_admin_only_on_its_lanes_mark_at_tha
         monkeypatch, [failed("test (3.13)", f"{ACTIONS}/500/job/5001"), ok], {"500": [{"id": 5001, "steps": []}]}
     )
     story = free_story()
-    story("change.reported", FREE, run="run-4", head=H1, ready=True)
+    story("change.reported", FREE, run="run-4", head=H1)
     assert enqueues(await read_and_grade(story)) == []
     assert story.state[FREE].checks == {"test (3.13)": "unrun", "Socket": "success"}
     assert (story.state[FREE].kind, story.state[FREE].verdict) == ("no approval", "green")
     assert list(story.state.of(Approval)) == []
-    lane = story.state["lane-a"].run
-    assert enqueues(story("change.reported", FREE, run="run-4", head=H1, ready=True)) == []
-    assert enqueues(story("change.reported", FREE, run=lane, ready=True)) == []
+    assert enqueues(story("change.reported", FREE, run="run-4", ready=True)) == []
     assert story.state[FREE].marked is None
-    assert enqueues(story("change.reported", FREE, run=lane, head=H1, ready=True)) == [{"change": FREE, "head": H1}]
+    assert enqueues(story("change.reported", FREE, run="run-4", head=H1, ready=True)) == [{"change": FREE, "head": H1}]
+    assert story.state[FREE].marked == H1
     landed = await changes.enqueuing("3.0", Effect("enqueue", {"change": FREE, "head": H1}), story.state)
     assert landed == ("change.landing", FREE, {"head": H1})
     assert calls[-1] == ("pr", "merge", story.state[FREE].url, "--admin", "--squash", "--match-head-commit", H1)
@@ -1409,15 +1408,14 @@ async def test_a_push_between_review_and_mark_does_not_land(monkeypatch: pytest.
     ok = {"name": "Socket", "conclusion": "SUCCESS", "status": "COMPLETED", "detailsUrl": "https://socket.dev"}
     rollup_gh(monkeypatch, [ok], {})
     story = free_story()
-    story("change.reported", FREE, run="run-4", head=H1, ready=True)
+    story("change.reported", FREE, run="run-4", head=H1)
     await read_and_grade(story)
-    lane = story.state["lane-a"].run
     story("github", "yasyf/cc-unichat", **pull("g1", H2, number=201))
     read(story, H2, FREE, checks={"Socket": "success"})
     grade(story, H2, kind="no approval", verdict="green", pr=FREE)
-    assert enqueues(story("change.reported", FREE, run=lane, ready=True)) == []
+    assert enqueues(story("change.reported", FREE, run="run-4", ready=True)) == []
     assert story.state[FREE].marked is None
-    effects = story("change.reported", FREE, run=lane, head=H1, ready=True)
+    effects = story("change.reported", FREE, run="run-4", head=H1, ready=True)
     assert enqueues(effects) == [] and story.state[FREE].marked is None
     read(story, H2, FREE, checks={"Socket": "success"})
     assert enqueues(grade(story, H2, kind="no approval", verdict="green", pr=FREE)) == []
@@ -1440,6 +1438,24 @@ def test_a_hold_clears_the_mark_so_a_builders_ready_at_the_same_head_does_not_la
     assert enqueues(story("change.reported", FREE, run=lane, head=H1, ready=True)) == [{"change": FREE, "head": H1}]
     story("change.reported", FREE, run="run-4", ready=False, why="builder hold")
     assert story.state[FREE].marked is None
+
+
+def test_an_operator_hold_without_a_run_is_lifted_only_by_an_operator_ready() -> None:
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    read(story, H1, FREE, checks={"Socket": "success"})
+    grade(story, H1, kind="no approval", verdict="green", pr=FREE)
+    held = story("change.reported", FREE, run=None, ready=False, why="operator hold")
+    assert enqueues(held) == []
+    change = story.state[FREE]
+    assert (change.ready, change.why, change.holder, change.marked) == (False, "operator hold", None, None)
+    assert enqueues(story("change.reported", FREE, run="run-4", head=H1, ready=True)) == []
+    change = story.state[FREE]
+    assert (change.ready, change.why, change.holder, change.marked) == (False, "operator hold", None, None)
+    assert not changes.landable(story.state, change)
+    assert enqueues(story("change.reported", FREE, run=None, head=H1, ready=True)) == [{"change": FREE, "head": H1}]
+    change = story.state[FREE]
+    assert (change.ready, change.why, change.marked, change.queued) == (True, "", H1, H1)
 
 
 @pytest.mark.anyio
