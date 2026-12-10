@@ -132,9 +132,11 @@ def test_a_page_an_agent_makes_is_bound_to_live_subjects_and_a_revision_redraws_
     assert view["rows"][view["blocks"][0]["id"]]["items"][0]["kind"] == "decision"
     assert view["rows"][view["blocks"][1]["id"]] == {"cost": summary(story.state, 0.0)}
     story("post.published", linked.id, ref="https://acme.slack.com/archives/C1/p1")
-    effects = story("page", "ask-1", page="page-5", title="The claims rollout, day two", blocks=BOARD["blocks"])
+    revised = {"title": "The claims rollout, day two", "blocks": BOARD["blocks"]}
+    effects = story("page", "ask-1", page="page-5", **revised)
     advice = Effect("judge", {"question": "advice", "about": "page-5"})
-    assert effects == [Effect("publish", {"post": linked.id}), advice]
+    rw = Effect("rewrite", {"post": "page-5", "doc": revised})
+    assert effects == [Effect("publish", {"post": linked.id}), advice, rw]
     assert story.state["page-5"].title == "The claims rollout, day two"
     assert len([p for p in story.state.of(Post) if p.about == "page-5"]) == 1
 
@@ -649,7 +651,10 @@ def test_a_page_draws_at_once_and_its_advice_reaches_the_running_turn_once() -> 
     dec = next(d.id for d in story.state.of(Decision))
     first = {"title": "Which day?", "blocks": [{"kind": "text", "text": "Friday is safer."}]}
     effects = story("page", "lane-a", page=f"page-{dec}", **first)
-    assert effects[-1] == Effect("judge", {"question": "advice", "about": f"page-{dec}"})
+    assert effects[-2:] == [
+        Effect("judge", {"question": "advice", "about": f"page-{dec}"}),
+        Effect("rewrite", {"post": f"page-{dec}", "doc": first}),
+    ]
     assert pages.view(story.state, f"page-{dec}", 0.0)["blocks"] == [
         {"id": "b0", "kind": "cards", "items": [dec]},
         {"id": "b1", "kind": "text", "text": "Friday is safer."},
@@ -1116,7 +1121,224 @@ def test_stopped_task_is_neutral_and_never_counted_as_an_earlier_attempt_failure
     assert pages.run_status(story.state, story.state[first_run]) == ("stopped", None, "Superseded by fresh check-back")
 
 
+def test_a_page_event_queues_one_rewrite_with_the_sent_doc_and_other_page_paths_queue_none() -> None:
+    story = Story()
+    story("owner.said", "C1/1.0", text="ship it", channel="C1")
+    route_eff = story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    assert "rewrite" not in story.kinds(route_eff)
+
+    cfg_eff = story("lane.configured", "lane-b", context="o/r:docs/proj")
+    assert "rewrite" not in story.kinds(cfg_eff)
+
+    dec_eff = story("decide", "ask-1", doc=QUESTION)
+    assert "rewrite" not in story.kinds(dec_eff)
+    dec_id = next(d.id for d in story.state.of(Decision))
+    assert "rewrite" not in story.kinds(story("decide", "ask-1", doc=QUESTION, replaces=dec_id))
+
+    glance = {"tone": "warn", "status": "1 waiting on you", "next": "Pick rollout timing"}
+    sent = {
+        "title": "Long rollout status",
+        "summary": "A verbose summary paragraph.",
+        "glance": glance,
+        "blocks": [{"kind": "text", "text": "Long body."}, {"kind": "cards", "items": [dec_id]}],
+    }
+    effects = story("page", "lane-a", page=f"page-{dec_id}", run="run-2", **sent)
+    assert [e for e in effects if e.kind == "rewrite"] == [Effect("rewrite", {"post": f"page-{dec_id}", "doc": sent})]
+    assert "page" not in effects[-1].data["doc"] and "run" not in effects[-1].data["doc"]
 
 
+def test_a_valid_page_rewrite_updates_title_head_and_text_keeps_bound_blocks_and_redraws() -> None:
+    story = asked()
+    glance = {"tone": "warn", "status": "1 waiting on you", "next": "Pick rollout timing"}
+    cards, cost = {"kind": "cards", "items": ["dec-4"]}, {"kind": "cost"}
+    orig = {
+        "title": "The claims rollout — detailed narrative",
+        "summary": "A long summary explaining everything in full.",
+        "glance": glance,
+        "blocks": [{"kind": "text", "text": "Very long opening explanation."}, cards, cost],
+    }
+    story("page", "ask-1", **orig)
+    page_id = f"page-{story.state.seq}"
+    [linked] = [p for p in story.state.of(Post) if p.about == page_id]
+    story("post.published", linked.id, ref="https://acme.slack.com/archives/C1/p1")
+
+    assert story("post.rewritten", page_id, doc=orig, was=orig) == []
+
+    shorter_glance = {"tone": "warn", "status": "1 waiting", "next": "Pick timing"}
+    shorter = {
+        "title": "Claims rollout",
+        "summary": "Short summary.",
+        "glance": shorter_glance,
+        "blocks": [{"kind": "text", "text": "Short opening."}, cards, cost],
+    }
+    effects = story("post.rewritten", page_id, doc=shorter, was=orig)
+    assert effects == [Effect("publish", {"post": linked.id})]
+    assert "judge" not in story.kinds(effects) and "rewrite" not in story.kinds(effects)
+    page = story.state[page_id]
+    assert page.title == "Claims rollout"
+    assert page.head == {"summary": "Short summary.", "glance": shorter_glance}
+    assert list(page.blocks) == shorter["blocks"]
+    assert list(page.blocks)[1:] == [cards, cost]
+    view = pages.view(story.state, page_id, 0.0)
+    assert (view["title"], view["summary"], view["glance"]) == ("Claims rollout", "Short summary.", shorter_glance)
+    assert [b["kind"] for b in view["blocks"]] == ["text", "cards", "cost"]
+    assert story("post.rewritten", "page-999", doc=shorter, was=orig) == []
+    assert story.state.defects == {}
 
 
+def test_a_stale_page_rewrite_after_a_newer_page_event_changes_nothing() -> None:
+    story = asked()
+    first = {"title": "First title", "blocks": [{"kind": "text", "text": "First body."}, {"kind": "cost"}]}
+    story("page", "ask-1", **first)
+    page_id = f"page-{story.state.seq}"
+    [linked] = [p for p in story.state.of(Post) if p.about == page_id]
+    story("post.published", linked.id, ref="https://acme.slack.com/archives/C1/p1")
+
+    second = {"title": "Second title", "blocks": [{"kind": "text", "text": "Second body."}, {"kind": "cost"}]}
+    story("page", "ask-1", page=page_id, **second)
+
+    shorter = {"title": "Short first", "blocks": [{"kind": "text", "text": "Short."}, {"kind": "cost"}]}
+    effects = story("post.rewritten", page_id, doc=shorter, was=first)
+    assert effects == []
+    assert story.state[page_id].doc == second
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param(
+            {
+                "title": "Short",
+                "summary": "Short.",
+                "blocks": [
+                    {"kind": "text", "text": "Short."},
+                    {"kind": "cards", "items": ["dec-4"], "title": "Edited"},
+                    {"kind": "cost"},
+                ],
+            },
+            id="altered-bound-block",
+        ),
+        pytest.param(
+            {
+                "title": "Short",
+                "summary": "Short.",
+                "blocks": [{"kind": "text", "text": "Short."}, {"kind": "cards", "items": ["dec-4"]}],
+            },
+            id="dropped-bound-block",
+        ),
+        pytest.param(
+            {
+                "title": "Short",
+                "summary": "Short.",
+                "blocks": [
+                    {"kind": "text", "text": "Short."},
+                    {"kind": "cards", "items": ["dec-4"]},
+                    {"kind": "cost"},
+                    {"kind": "tasks", "scope": "all"},
+                ],
+            },
+            id="added-bound-block",
+        ),
+        pytest.param(
+            {
+                "title": "Short",
+                "summary": "Short.",
+                "blocks": [
+                    {"kind": "text", "text": "Short."},
+                    {"kind": "cost"},
+                    {"kind": "cards", "items": ["dec-4"]},
+                ],
+            },
+            id="reordered-bound-blocks",
+        ),
+        pytest.param(
+            {
+                "title": "Short",
+                "blocks": [
+                    {"kind": "text", "text": "Short."},
+                    {"kind": "cards", "items": ["dec-4"]},
+                    {"kind": "cost"},
+                ],
+            },
+            id="missing-top-level-key",
+        ),
+        pytest.param(
+            {
+                "title": "Short",
+                "summary": "Short.",
+                "glance": {"tone": "plain", "status": "ok", "next": "none"},
+                "blocks": [
+                    {"kind": "text", "text": "Short."},
+                    {"kind": "cards", "items": ["dec-4"]},
+                    {"kind": "cost"},
+                ],
+            },
+            id="added-top-level-key",
+        ),
+        pytest.param(
+            {"title": "Short", "summary": "Short.", "blocks": []},
+            id="check-empty-blocks",
+        ),
+        pytest.param(
+            {
+                "title": "Short",
+                "summary": "Short.",
+                "blocks": [
+                    {"kind": "text", "text": "Short.", "extra": 1},
+                    {"kind": "cards", "items": ["dec-4"]},
+                    {"kind": "cost"},
+                ],
+            },
+            id="check-unexpected-field",
+        ),
+        pytest.param(
+            {
+                "title": "Short",
+                "summary": "Short.",
+                "blocks": [
+                    {"id": "dup", "kind": "text", "text": "One."},
+                    {"id": "dup", "kind": "text", "text": "Two."},
+                    {"kind": "cards", "items": ["dec-4"]},
+                    {"kind": "cost"},
+                ],
+            },
+            id="check-duplicate-block-id",
+        ),
+        pytest.param(
+            {
+                "title": "Short",
+                "summary": "Short.",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "options": [{"label": "A", "bogus": True}, {"label": "B"}],
+                    },
+                    {"kind": "cards", "items": ["dec-4"]},
+                    {"kind": "cost"},
+                ],
+            },
+            id="check-bad-option-field",
+        ),
+        pytest.param(None, id="non-mapping-doc"),
+    ],
+)
+def test_a_bad_page_rewrite_changes_nothing(bad: Any) -> None:
+    story = asked()
+    orig = {
+        "title": "Long rollout status",
+        "summary": "Long summary.",
+        "blocks": [
+            {"kind": "text", "text": "Long prose."},
+            {"kind": "cards", "items": ["dec-4"]},
+            {"kind": "cost"},
+        ],
+    }
+    story("page", "ask-1", **orig)
+    page_id = f"page-{story.state.seq}"
+    [linked] = [p for p in story.state.of(Post) if p.about == page_id]
+    story("post.published", linked.id, ref="https://acme.slack.com/archives/C1/p1")
+
+    effects = story("post.rewritten", page_id, doc=bad, was=orig)
+    assert effects == []
+    assert story.state[page_id].doc == orig
+    assert story.state.defects == {}
