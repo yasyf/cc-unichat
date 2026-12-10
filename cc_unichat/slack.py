@@ -326,26 +326,22 @@ def when(at: float | None) -> str:
 
 
 def layout(doc: Doc, view: View) -> Drawn:
-    ans = (
-        [context(f"✅ *{escape(TAPPED.get(view.answer, view.answer))}*{when(view.answered_at)}")]
-        if view.answer is not None
-        else []
-    )
+    picked = escape(TAPPED.get(view.answer, view.answer)) if view.answer is not None else None
+    ans = [context(f"✅ *{picked}*{when(view.answered_at)}")] if picked is not None else []
     out = [context(f"Withdrawn: {escape(view.closed)}{when(view.closed_at)}")] if view.closed is not None else []
     if change := next((b for b in doc.blocks if isinstance(b, Change)), None):
         c, card = view.changes[change.change], view.cards.get(change.change)
         title = doc.title or prcard.card(c, "", None)["title"]
-        open_card = view.answer is None and view.closed is None
-        marks = [d for b in doc.blocks if isinstance(b, Status) and open_card for d in blocks(b, view)]
+        marks = [d for b in doc.blocks if isinstance(b, Status) and not (ans or out) for d in blocks(b, view)]
         if card is not None:
             body = rebind(card, view.decision, c["head"], doc.options.reason if doc.options else "", view.links)
         else:
             is_landed = all(pr["state"] in ("MERGED", "CLOSED") for pr in c["prs"])
             head_t = {"type": "plain_text", "text": title, "emoji": True}
-            if view.closed is not None and not is_landed:
+            if out and not is_landed:
                 body = [{"type": "header", "text": head_t}, *ans, *out]
             else:
-                done = f"{escape(TAPPED.get(view.answer, view.answer))}{when(view.answered_at)}" if view.answer else ""
+                done = f"{picked}{when(view.answered_at)}" if view.answer else ""
                 rows = [(pr, done if pr["state"] == "OPEN" and done else LANDED[pr["state"]]) for pr in c["prs"]]
                 lines = [f"{link(pr['url'], prcard.plain_title(pr['title']))} · {lbl}" for pr, lbl in rows]
                 again = [undo(view.decision)] if view.answer and view.decision and not is_landed else []
