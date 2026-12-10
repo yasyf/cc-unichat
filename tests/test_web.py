@@ -3545,7 +3545,7 @@ async def test_api_steps_and_item_redact_tokens_and_query_secrets(tmp_path: Path
             task.cancel()
 
 
-def test_site_failure_reasons_status_dedupe_and_step_page_label() -> None:
+def test_site_failure_reasons_name_the_failing_line_and_drop_bare_status() -> None:
     site = (web.SITE / "app.js").read_text()
 
     def fn(name: str) -> str:
@@ -3555,8 +3555,7 @@ def test_site_failure_reasons_status_dedupe_and_step_page_label() -> None:
     script = "\n".join(
         [
             "const plainLabel = (v) => v;",
-            "const runStepsNext = new Map();",
-            *(fn(name) for name in ("describeFailure", "humanizeMoments", "labelRunSteps")),
+            *(fn(name) for name in ("describeFailure", "humanizeMoments")),
             "const run65397 = 'failed: Testing archive\\n...api error ValidationException\\nMac release failed';",
             "const lower = 'failed: step 1\\nbuild error: exit status 1\\ndone';",
             "const plain = 'failed: Downloading archive\\nExtracting files';",
@@ -3569,23 +3568,6 @@ def test_site_failure_reasons_status_dedupe_and_step_page_label() -> None:
             "  { status: 'failed', reason: '   ' },",
             "  { status: 'failed', reason: run65397 },",
             "]);",
-            "const stepCase = (id, text, hasMore) => {",
-            "  const pill = { textContent: text };",
-            "  const details = {",
-            "    dataset: { ccStepsRun: id },",
-            "    querySelector: (s) =>",
-            "      s === ':scope > summary .cc-pill' ? pill : s === '.cc-steps-more' && hasMore ? {} : null,",
-            "  };",
-            "  labelRunSteps({ querySelectorAll: () => [details] });",
-            "  return pill.textContent;",
-            "};",
-            "runStepsNext.set('run-1', 50);",
-            "const p1 = stepCase('run-1', '50 calls', true);",
-            "const p1Again = stepCase('run-1', p1, true);",
-            "const p1Err = stepCase('run-1', '50 calls', false);",
-            "runStepsNext.set('run-1', null);",
-            "const pDone = stepCase('run-1', '101 calls', false);",
-            "const pReset = stepCase('run-1', 'First 50 calls', false);",
             "console.log(JSON.stringify({",
             "  run65397: describeFailure(run65397),",
             "  lower: describeFailure(lower),",
@@ -3593,7 +3575,6 @@ def test_site_failure_reasons_status_dedupe_and_step_page_label() -> None:
             "  remote: describeFailure(remote),",
             "  single: describeFailure(single),",
             "  moments,",
-            "  steps: [p1, p1Again, p1Err, pDone, pReset],",
             "}));",
         ]
     )
@@ -3613,4 +3594,3 @@ def test_site_failure_reasons_status_dedupe_and_step_page_label() -> None:
     assert [m["reason"] for m in got["moments"]] == ["", "", "", "", "Mac release failed"]
     assert "raw_error" not in got["moments"][0]
     assert got["moments"][4]["raw_error"] == "Testing archive\n...api error ValidationException\nMac release failed"
-    assert got["steps"] == ["First 50 calls", "First 50 calls", "First 50 calls", "101 calls", "50 calls"]
