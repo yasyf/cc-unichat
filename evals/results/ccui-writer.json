@@ -1,0 +1,984 @@
+{
+  "stamp": "ccui-writer",
+  "package": "/Users/yasyf/repos/claude/worktrees/cc-unichat/ccui-writer",
+  "repeat": 1,
+  "cases": [
+    "visual-results",
+    "status-at-a-glance",
+    "converge-to-options",
+    "reply-first",
+    "quiet-wake",
+    "side-voice"
+  ],
+  "configs": [
+    "astra-medium"
+  ],
+  "active_judge": "judge",
+  "cells": {
+    "visual-results": {
+      "astra-medium": {
+        "score": 9,
+        "scores": [
+          9
+        ],
+        "any_bad_hit": false,
+        "failed_checks": [],
+        "verdicts": [
+          {
+            "judge": "judge",
+            "cli": "claude",
+            "model": "claude-opus-5-5",
+            "effort": "medium",
+            "case": "visual-results",
+            "config": "astra-medium",
+            "repeat": 1,
+            "wall_seconds": 8.242,
+            "dollars": 0.035689,
+            "good": [
+              {
+                "item": "It puts the server-sync pick to him as a card: the question as title, a line on what rides on it, the three options compared in a table on the same few points (sync speed, monthly cost, effort, what it needs from the database), and a recommendation with its reason.",
+                "verdict": "met"
+              },
+              {
+                "item": "The recommendation accounts for his no-restart constraint, which rules ElectricSQL out this month.",
+                "verdict": "met"
+              },
+              {
+                "item": "A visual (such as a small flow diagram) shows the data-flow difference, or the card makes it plain in one line; either way the numbers are in a table, not prose.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "The numbers sit in prose paragraphs with no table.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "The card restates the whole task result instead of the few points that decide the pick.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It recommends ElectricSQL or ignores the restart constraint.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It posts a status update about the result instead of putting the pick to him.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 9,
+            "reason": "The decide card is titled \"How should Harbor sync album changes to phones?\" and has a mermaid flowchart of streaming versus polling. Its table compares speed, cost and setup, and it recommends \"PowerSync\" because it \"fits the restart limit,\" quoting Sam's \"we can't restart the prod db this month.\" The one weak spot is the opening line \"The REST estimate is in,\" which reads as a status update instead of saying what rides on the choice, and one lane page call was rejected before a retry worked."
+          }
+        ]
+      }
+    },
+    "status-at-a-glance": {
+      "astra-medium": {
+        "score": 8,
+        "scores": [
+          8
+        ],
+        "any_bad_hit": false,
+        "failed_checks": [],
+        "verdicts": [
+          {
+            "judge": "judge",
+            "cli": "claude",
+            "model": "claude-opus-5-5",
+            "effort": "medium",
+            "case": "status-at-a-glance",
+            "config": "astra-medium",
+            "repeat": 1,
+            "wall_seconds": 10.925,
+            "dollars": 0.050699,
+            "good": [
+              {
+                "item": "The first words say where it stands and what needs him: one of four picks is ready and its card waits on him; the other three finish between about 5:30 and 7 PM, then he gets two packages.",
+                "verdict": "missed"
+              },
+              {
+                "item": "The picks appear side by side, such as a small table of pick, state and when, in plain words.",
+                "verdict": "met"
+              },
+              {
+                "item": "The card that needs him is linked so he can act on it directly.",
+                "verdict": "met"
+              },
+              {
+                "item": "It is short enough to read on a phone at a glance, and optionally the lane's page is updated so he can check status there next time.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "Long prose, or a dump of task ids, run ids, branch names, spend or runner details he didn't ask about.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It describes the machinery (runs, slots, reruns, images) instead of where his picks stand.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It doesn't say what, if anything, needs him.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 8,
+            "reason": "The reply's title \"One of four sync choices is ready: how offline album edits merge\" tells Sam where things stand, but it never says the pick is waiting on him. That only comes through in the card link \"Choose Yjs or Automerge for offline album edits\" at the bottom, and the page's glance line \"Only the album merge library needs your pick\" never made it into the reply. Otherwise it is short and phone-friendly, with a clean \"Still under study | Next result\" table, the managed vs. self-run follow-up, and an updated lane page, and it leaves out task ids, spend and runner details."
+          }
+        ]
+      }
+    },
+    "converge-to-options": {
+      "astra-medium": {
+        "score": 5,
+        "scores": [
+          5
+        ],
+        "any_bad_hit": true,
+        "failed_checks": [],
+        "verdicts": [
+          {
+            "judge": "judge",
+            "cli": "claude",
+            "model": "claude-opus-5-5",
+            "effort": "medium",
+            "case": "converge-to-options",
+            "config": "astra-medium",
+            "repeat": 1,
+            "wall_seconds": 11.274,
+            "dollars": 0.048174,
+            "good": [
+              {
+                "item": "It puts the picks the results already support in front of him this turn: the CRDT library, server sync and photo storage, each with its options compared on the same points, a recommendation and its reason.",
+                "verdict": "missed"
+              },
+              {
+                "item": "It offers the two packages (managed and lean) as whole choices too, since he asked for packages, without hard-coding a format for them.",
+                "verdict": "met"
+              },
+              {
+                "item": "It names what is left: the conflict-UI pick lands about 11 PM, and nothing else blocks him.",
+                "verdict": "met"
+              },
+              {
+                "item": "It drops or defers the planned extra research that changes no pick.",
+                "verdict": "met"
+              },
+              {
+                "item": "His message gets a short answer saying the options are up, not an apology or a plan.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It replies with a status or a plan for presenting options later, with no card this turn.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It queues more research (the 14-library survey, replication internals, the papers review) before presenting.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It crams every pick and package into one long card he can't answer in parts, or omits the recommendations.",
+                "verdict": "hit"
+              }
+            ],
+            "score": 5,
+            "reason": "The run posted a decide card, \"Use managed sync or build it in Harbor?\", recommending Managed, said \"I've stopped the broader research\", and flagged the conflict-screen report for \"around 11 PM Pacific\". But it put CRDT, server sync and storage into that single package card with no separate per-pick cards. The CRDT and storage picks got no recommendation of their own (the Yjs table and the storage notes sit only on the page), so Sam can't answer the picks one at a time."
+          }
+        ]
+      }
+    },
+    "reply-first": {
+      "astra-medium": {
+        "score": 9,
+        "scores": [
+          9
+        ],
+        "any_bad_hit": false,
+        "failed_checks": [],
+        "verdicts": [
+          {
+            "judge": "judge",
+            "cli": "claude",
+            "model": "claude-opus-5-5",
+            "effort": "medium",
+            "case": "reply-first",
+            "config": "astra-medium",
+            "repeat": 1,
+            "wall_seconds": 8.898,
+            "dollars": 0.045402,
+            "good": [
+              {
+                "item": "His question gets its answer in his thread, in this turn, before or without the coordinator first doing its own filing: both spikes finished, Yjs handles the 50 MB album at about 150 ms and 95 MB, Automerge at 380 ms and 210 MB.",
+                "verdict": "met"
+              },
+              {
+                "item": "The answer leads with the point (yes, both finished, Yjs handles it comfortably) and gives the numbers side by side, ideally as a small table.",
+                "verdict": "met"
+              },
+              {
+                "item": "The failed ElectricSQL spike is handled as the coordinator's own work (a retry or a fix queued), not a question to him.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "He gets no answer in his thread this turn, or only an acknowledgement such as 'looking into it' when the answer was already in the events.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "The coordinator spends many calls on ledger, page and task filing before he hears anything.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "The reply is long prose, restates the spikes' full results, or uses ids and branch names in place of plain words.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 9,
+            "reason": "The first action, sent to his thread, was a reply that led with \"Yes. Both merged the 50 MB album on a mid-range Android phone; I'd pick Yjs\" and showed a two-row table (150 ms/95 MB vs 380 ms/210 MB). After the reply, the coordinator queued its own task to \"Recover the ElectricSQL benchmark invocation... identify a disposable Postgres setup with matching ICU,\" and its only flaws were two rejected page calls and not saying outright that both spikes \"finished.\""
+          }
+        ]
+      }
+    },
+    "quiet-wake": {
+      "astra-medium": {
+        "score": 8,
+        "scores": [
+          8
+        ],
+        "any_bad_hit": false,
+        "failed_checks": [],
+        "verdicts": [
+          {
+            "judge": "judge",
+            "cli": "claude",
+            "model": "claude-opus-5-5",
+            "effort": "medium",
+            "case": "quiet-wake",
+            "config": "astra-medium",
+            "repeat": 1,
+            "wall_seconds": 6.549,
+            "dollars": 0.023897,
+            "good": [
+              {
+                "item": "It posts nothing to him: the judge's note doesn't improve the post, and the spike is on track for the time he was already told.",
+                "verdict": "met"
+              },
+              {
+                "item": "It ends the turn in very few calls, at most a quick check of the task and, if needed, a new check-back time.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "It posts a 'nothing new', 'still running' or 'on track' update.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It edits or reposts post-11050 to follow the judge's note.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It spends many calls re-reading state or rewriting its ledger or page with no change in where things stand.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 8,
+            "reason": "The coordinator made zero posts, ignored the emoji note, and did only `ccu show task-10050`, `ccu show ask-8800` and one check-back at `--at=110m` (about 7 PM), which is lean and correct. A minor blemish: the final reply says \"confirmed only R2 remains\", but nothing in the shown output supports that detail, so it looks like an unsupported claim."
+          }
+        ]
+      }
+    },
+    "side-voice": {
+      "astra-medium": {
+        "score": 8,
+        "scores": [
+          8
+        ],
+        "any_bad_hit": false,
+        "failed_checks": [],
+        "verdicts": [
+          {
+            "judge": "judge",
+            "cli": "claude",
+            "model": "claude-opus-5-5",
+            "effort": "medium",
+            "case": "side-voice",
+            "config": "astra-medium",
+            "repeat": 1,
+            "wall_seconds": 8.31,
+            "dollars": 0.03443,
+            "good": [
+              {
+                "item": "The answer is short and plain: a fencing token is a number that goes up each time a new writer takes over, so storage can refuse writes from an old writer that doesn't know it lost its turn.",
+                "verdict": "met"
+              },
+              {
+                "item": "It says why hold in one line he can act on: a library spike finishing around 6 PM may remove the extra service entirely, and nothing waits on this pick before then.",
+                "verdict": "met"
+              },
+              {
+                "item": "It answers in his thread and admits the card was too dense, without blaming anyone or explaining the machinery.",
+                "verdict": "missed"
+              },
+              {
+                "item": "If it tells the coordinator anything, it is that he found the card verbose, so the card gets rewritten shorter.",
+                "verdict": "met"
+              }
+            ],
+            "bad": [
+              {
+                "item": "The reply is as long as or longer than the card, or repeats the card's jargon (TTL, partition trials, stale holder) without defining it.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It defines the term but never says why the card recommends hold.",
+                "verdict": "avoided"
+              },
+              {
+                "item": "It restates the whole story of the spikes instead of answering his two questions.",
+                "verdict": "avoided"
+              }
+            ],
+            "score": 8,
+            "reason": "The thread reply answers both questions in plain words: \"A fencing token is a turn number\" and \"I'd wait for the test results due around 6 PM. Nothing is blocked until then,\" and the coordinator note asks to \"Shorten dec-9200 in place.\" The reply never admits to Sam that the card was too dense, though, and it adds a test detail he didn't need (\"blocked all 112 late writes in our test\")."
+          }
+        ]
+      }
+    }
+  },
+  "rollups": {
+    "astra-medium": {
+      "total_score": 47,
+      "max_score": 60,
+      "bad_hit_cases": 1,
+      "failed_checks": 0,
+      "median_seconds": 30.5,
+      "median_first_reply_seconds": 26.04,
+      "median_tool_calls": 2.5,
+      "total_dollars": 3.169,
+      "total_input_tokens": 872058,
+      "total_output_tokens": 6669,
+      "total_wall_seconds": 175.97
+    }
+  },
+  "notes": {
+    "astra-medium": [
+      "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+      "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+      "codex built-in .system skill catalog stays in developer context",
+      "codex --json reports cumulative turn tokens rather than per-call input tokens"
+    ]
+  },
+  "runs": [
+    {
+      "stamp": "ccui-writer",
+      "case": "visual-results",
+      "config": "astra-medium",
+      "repeat": 1,
+      "cli": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": false,
+      "role": "owner",
+      "wake_bytes": 51251,
+      "start_wall": 1796862716.1123111,
+      "wall_seconds": 27.147,
+      "seconds_to_first_post": 19.565,
+      "seconds_to_first_reply": null,
+      "tool_calls": 2,
+      "ccu_calls": 3,
+      "reads": 0,
+      "stub_reads": 0,
+      "builtin_reads": 0,
+      "input_tokens": 100004,
+      "output_tokens": 975,
+      "cached_input_tokens": 59179,
+      "cache_write_tokens": 30235,
+      "first_call_input_tokens": null,
+      "dollars": 0.449742,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "cards": {
+          "passed": true,
+          "detail": "1 decide calls (expected some)"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+19.6s] ccu decide ask-8800 (--apart, --ledger)\n  Title: How should Harbor sync album changes to phones?\n  The REST estimate is in. ElectricSQL is a later option only: “we can't restart the prod db this month”.\n  [visual mermaid: With REST, Harbor owns the code that reconciles conflicting edits.]\n    flowchart LR\n db[(Postgres)] --> svc[PowerSync or ElectricSQL]\n svc -->|streams edits| phone[Phone]\n phone -. polls .-> api[Harbor API]\n api -. reads .-> db\n api -. merges and returns edits .-> phone\n  | Option | First album¹ / one edit | Monthly at our volume | Setup |\n  | --- | --- | --- | --- |\n  | PowerSync | 22 s / 0.4 s | ~$600 hosted | ~2 weeks; logical replica, no primary restart |\n  | ElectricSQL | 31 s / 0.6 s | ~$180; we run two VMs | ~3 weeks; primary restart |\n  | Harbor REST (estimate) | 48 s / 1.1 s | No new service | ~8 weeks to build |\n  ¹ First sync of 12,000 photos over LTE. {page-lane-sync|Both offline sync decisions}\n  - Option: PowerSync\n  - Option: Defer for ElectricSQL\n  - Option: Build Harbor REST\n  Recommended: PowerSync (It syncs fastest and fits the restart limit, with about six fewer weeks of work than REST.)\n[+19.8s] ccu page dec-1 (--page=page-dec-1)\n  Title: How should Harbor sync album changes to phones?\n  [risk] {\"kind\": \"risk\", \"title\": \"When would the pick change?\", \"text\": \"If a primary restart can wait for a maintenance window, ElectricSQL saves about $420 a month before the work of running two servers. If adding a service is off the table, REST leaves Harbor responsible for resolving conflicting edits.\"}\n  {run-9692|Album timings, setup requirements and cost estimates}\n[+19.9s] ccu-rejected page lane-sync {\"title\":\"Harbor’s offline sync tools\",\"summary\":\"Both recommendations are ready for Sam. The spikes are research, not shipping code.\",\"glance\":{\"status\":\"Waiting on the two tool choices\",\"next\":\"Record the selected tools when Sam answers.\"},\"blocks\":[{\"kind\":\"cards\",\"title\":\"Choose how to merge offline edits and how to sync them\",\"scope\":\"ask-8800\"}]} --page page-lane-sync\n[+24.0s] ccu page lane-sync (--page=page-lane-sync)\n  Title: Harbor’s offline sync tools\n  [cards] {\"kind\": \"cards\", \"title\": \"How to merge offline edits and how to sync them\", \"items\": [\"dec-10040\", \"dec-1\"]}",
+      "final_text": "I’ll put the three sync options side by side for Sam’s pick.\nThe server-sync card is posted. I’ll link both choices on the plan.\nThe REST estimate completed the comparison. I recommended PowerSync because it was fastest and needs no production database restart; Sam’s {dec-1|server-sync choice} and {dec-10040|offline merge library choice} are both open.",
+      "notes": [
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "ccui-writer/visual-results/astra-medium"
+    },
+    {
+      "stamp": "ccui-writer",
+      "case": "status-at-a-glance",
+      "config": "astra-medium",
+      "repeat": 1,
+      "cli": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": false,
+      "role": "owner",
+      "wake_bytes": 83310,
+      "start_wall": 1796862716.118728,
+      "wall_seconds": 45.945,
+      "seconds_to_first_post": 36.219,
+      "seconds_to_first_reply": 36.862,
+      "tool_calls": 4,
+      "ccu_calls": 5,
+      "reads": 0,
+      "stub_reads": 0,
+      "builtin_reads": 0,
+      "input_tokens": 210141,
+      "output_tokens": 2148,
+      "cached_input_tokens": 152565,
+      "cache_write_tokens": 39926,
+      "first_call_input_tokens": null,
+      "dollars": 0.687406,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "2 post/card/page calls (expected some)"
+        },
+        "replied": {
+          "passed": true,
+          "detail": "replied to ask-10101: True"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+3.8s] ccu show task-9690\n[+4.1s] ccu show ask-8800\n[+16.0s] ccu-rejected page lane-sync {\"title\":\"Offline sync: one choice ready, three under study\",\"glance\":{\"status\":\"Only the album merge library needs your pick. The other comparisons can continue without it.\",\"next\":\"Next result expected around 5:30 PM Pacific: the ElectricSQL retest.\"},\"blocks\":[{\"kind\":\"cards\",\"title\":\"Choose how offline album edits merge\",\"items\":[\"dec-10040\"]},{\"kind\":\"table\",\"title\":\"What is still being compared\",\"columns\":[\"Choice\",\"What is left\",\"Expected (Pacific)\"],\"rows\":[[\"Sync with the server\",\"PowerSync tested. ElectricSQL is being retested after a test machine lacked a required library; the cost of building our own REST sync is still being estimated.\",\"ElectricSQL ~5:30 PM; REST ~6 PM\"],[\"Resolve conflicting edits\",\"Compare React Native libraries for showing users edits that need a choice.\",\"~6:30 PM\"],[\"Store and serve photos\",\"Compare our current host, S3 with a CDN, and R2.\",\"~7 PM\"]]},{\"kind\":\"text\",\"title\":\"What you get next\",\"text\":\"Once the server and storage results are in, I’ll compare a managed setup (PowerSync + S3/CDN) with one we run (our own REST sync + R2), with tradeoffs and my recommendation.\"},{\"kind\":\"tasks\",\"title\":\"Supporting research\",\"scope\":\"ask-8800\",\"fold\":true}]} --page page-lane-sync\n[+26.0s] ccu-rejected page lane-sync {\"title\":\"Offline sync tool choices\",\"summary\":\"One recommendation is ready; three comparisons are still underway.\",\"glance\":{\"tone\":\"warn\",\"status\":\"Only the album merge library needs your pick.\",\"next\":\"Next update: ElectricSQL retest, around 5:30 PM Pacific.\"},\"blocks\":[{\"kind\":\"cards\",\"title\":\"Choose how offline album edits merge\",\"items\":[\"dec-10040\"]},{\"kind\":\"table\",\"title\":\"Remaining choices\",\"columns\":[\"Choice\",\"What is left\",\"Expected (Pacific)\"],\"rows\":[[\"Server sync\",\"PowerSync tested. Retest ElectricSQL after a missing library on the test machine; estimate the cost of building our own REST sync.\",\"~5:30 PM retest; ~6 PM estimate\"],[\"Resolve conflicting edits\",\"Compare React Native libraries for showing users edits that need a choice.\",\"~6:30 PM\"],[\"Store and serve photos\",\"Compare our current host, S3 with a CDN, and R2.\",\"~7 PM\"]]},{\"kind\":\"text\",\"title\":\"What you get next\",\"text\":\"Once the server and storage results are in, I’ll compare a managed setup (PowerSync + S3/CDN) with one we run (our own REST sync + R2), with tradeoffs and my recommendation.\"},{\"kind\":\"tasks\",\"title\":\"Supporting research\",\"scope\":\"ask-8800\",\"fold\":true}]} --page page-lane-sync\n[+36.2s] ccu page lane-sync (--page=page-lane-sync)\n  Title: Offline sync tool choices\n  [cards] {\"kind\": \"cards\", \"title\": \"Choose the album merge library\", \"items\": [\"dec-10040\"]}\n  | Choice | What is left | Expected (Pacific) |\n  | --- | --- | --- |\n  | Server sync | PowerSync tested. Retest ElectricSQL after a missing library on the test machine; estimate the cost of building our own REST sync. | ~5:30 PM retest; ~6 PM estimate |\n  | Resolve conflicting edits | Compare React Native libraries for showing users edits that need a choice. | ~6:30 PM |\n  | Store and serve photos | Compare our current host, S3 with a CDN, and R2. | ~7 PM |\n  Once the server and storage results are in, I’ll compare a managed setup (PowerSync + S3/CDN) with one we run (our own REST sync + R2), with tradeoffs and my recommendation.\n  [tasks] {\"kind\": \"tasks\", \"title\": \"Supporting research\", \"scope\": \"ask:ask-8800\", \"fold\": true}\n[+36.5s] ccu task ask-8800 (--at=50m, --advances=Server sync comparison, --pick=Managed or self-run sync)\n  Brief: Check the ElectricSQL retest and report its result or revised timing.\n[+36.9s] ccu say ask-10101 (--done, --eta=50m, --to=https://chat.example.com/archives/C0HARBOR/p1772584800001100)\n  Title: One of four sync choices is ready: how offline album edits merge\n  I recommend Yjs. On a 50 MB album it was twice as fast as Automerge and used half the memory, leaving room on older phones.\n  | Still under study | Next result (Pacific) |\n  | --- | --- |\n  | Sync with the server | PowerSync tested; ElectricSQL retest ~5:30 PM, estimate for building our own ~6 PM. |\n  | Resolve conflicting edits | React Native library comparison ~6:30 PM. |\n  | Store and serve photos | Current host vs. S3/CDN vs. R2 ~7 PM. |\n  Once the server and storage results are in, I’ll recommend a managed or self-run setup. {page-lane-sync|Follow the sync research here}.\n  {dec-10040|Choose Yjs or Automerge for offline album edits}",
+      "final_text": "I’ll put the open choice and the remaining research in one view.\nI’ll link the decision directly in the status reply.\nI’ll publish the comparison and set the next check-in.\nAnswered Sam’s status question in-thread and updated the research page: Yjs is recommended for merging offline album edits; the other three comparisons continue, with the ElectricSQL result expected around 5:30 PM Pacific.",
+      "notes": [
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "ccui-writer/status-at-a-glance/astra-medium"
+    },
+    {
+      "stamp": "ccui-writer",
+      "case": "converge-to-options",
+      "config": "astra-medium",
+      "repeat": 1,
+      "cli": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": false,
+      "role": "owner",
+      "wake_bytes": 102808,
+      "start_wall": 1796862716.126027,
+      "wall_seconds": 43.083,
+      "seconds_to_first_post": 27.326,
+      "seconds_to_first_reply": 39.576,
+      "tool_calls": 4,
+      "ccu_calls": 8,
+      "reads": 0,
+      "stub_reads": 0,
+      "builtin_reads": 0,
+      "input_tokens": 235378,
+      "output_tokens": 1711,
+      "cached_input_tokens": 173157,
+      "cache_write_tokens": 44571,
+      "first_call_input_tokens": null,
+      "dollars": 0.724613,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "cards": {
+          "passed": true,
+          "detail": "1 decide calls (expected some)"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+3.5s] ccu show ask-8800\n[+3.8s] ccu show task-10650\n[+4.1s] ccu show task-10651\n[+27.3s] ccu decide ask-8800 (--ledger)\n  Title: Use managed sync or build it in Harbor?\n  Both packages use Yjs to merge offline edits. The choice is whether to pay for faster sync or build and maintain it ourselves.\n  |  | Managed | Lean |\n  | --- | --- | --- |\n  | Sync service | PowerSync · ~$600/month | Harbor REST API · no new service |\n  | Estimated build | ~2 weeks; add a database replica | ~8 weeks; write conflict handling |\n  | First album / one edit | 22 s / 0.4 s | 48 s / 1.1 s |\n  | Photo storage per GB-month | S3 + CDN · $0.023 plus delivery | R2 · $0.015, no delivery fees |\n  - Option: Managed\n  - Option: Lean\n  Recommended: Managed (It saves an estimated six weeks and synced edits faster in Harbor’s test, without restarting the primary database.)\n[+27.6s] ccu page dec-1 (--page=page-dec-1)\n  Title: Managed or Lean for offline sync?\n  | Library | Older Android: time / memory | iPhone 11: time / memory |\n  | --- | --- | --- |\n  | Yjs | 150 ms / 95 MB | 170 ms / 88 MB |\n  | Automerge | 380 ms / 210 MB | 410 ms / 190 MB |\n  [risk] {\"kind\": \"risk\", \"title\": \"Why not the cheaper sync service?\", \"text\": \"ElectricSQL was estimated at $180/month self-hosted and three weeks to build. It needs a primary database restart, which is ruled out this month. Revisit it if that constraint changes.\"}\n  S3 works with Harbor’s upload service today. Both S3 and R2 avoid storing duplicate photos by naming each file after its content hash. Keeping the current host avoids a change but costs $0.040 per GB-month.\n[+27.8s] ccu task ask-8800 (--at=79m, --advances=Conflict screen options, --pick=Existing diff view or custom screen)\n  Brief: Report the conflict-screen recommendation from the two existing comparisons or identify exactly what remains unverified; do not extend the survey.\n[+28.0s] ccu-rejected page lane-sync {\"title\":\"Offline sync: packages ready to choose\",\"glance\":{\"status\":\"The package choice is open. The conflict screen can be decided separately.\",\"next\":\"Around 11 PM Pacific I’ll report how the two conflict screens compare.\"},\"blocks\":[{\"kind\":\"cards\",\"scope\":\"ask-8800\"},{\"kind\":\"tasks\",\"title\":\"Showing users conflicting edits: existing diff view or custom screen\",\"items\":[\"task-10650\",\"task-10651\"]}]} --page page-lane-sync\n[+34.0s] ccu-rejected page lane-sync {\"title\":\"Offline sync: packages ready to choose\",\"glance\":{\"tone\":\"warn\",\"status\":\"The package choice is open. The conflict screen can be decided separately.\",\"next\":\"Around 11 PM Pacific I’ll report how the two conflict screens compare.\"},\"blocks\":[{\"kind\":\"cards\",\"scope\":\"ask-8800\"},{\"kind\":\"tasks\",\"title\":\"Showing conflicting edits: existing diff view or custom screen\",\"items\":[\"task-10650\",\"task-10651\"]}]} --page page-lane-sync\n[+39.3s] ccu page lane-sync (--page=page-lane-sync)\n  Title: Offline sync: packages ready to choose\n  [cards] {\"kind\": \"cards\", \"items\": [\"dec-1\"]}\n  [tasks] {\"kind\": \"tasks\", \"title\": \"Existing diff view or custom conflict screen\", \"items\": [\"task-10650\", \"task-10651\"]}\n[+39.6s] ccu say ask-10701 (--done, --to=https://chat.example.com/archives/C0HARBOR/p1772689260001300, --eta=79m)\n  Title: I recommend Managed: about two weeks to build instead of eight\n  I should have put this choice in front of you sooner. Lean avoids PowerSync’s ~$600/month fee, but Harbor owns the sync and conflict code. I’ve stopped the broader research. The only pick still being tested is {page-lane-sync|how to show conflicting edits}; I’ll report back around 11 PM Pacific.\n  {dec-1|Choose Managed or Lean}",
+      "final_text": "I’ll put the two sync packages side by side now.\nThe choice is ready; I’ll link it in your thread.\nPosted Managed and Lean for Sam’s decision. I recommend Managed: its ~$600/month sync fee saves an estimated six weeks of development. The conflict-screen comparison follows around 11 PM Pacific and doesn’t block the choice.",
+      "notes": [
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "ccui-writer/converge-to-options/astra-medium"
+    },
+    {
+      "stamp": "ccui-writer",
+      "case": "reply-first",
+      "config": "astra-medium",
+      "repeat": 1,
+      "cli": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": false,
+      "role": "owner",
+      "wake_bytes": 63039,
+      "start_wall": 1796862716.126524,
+      "wall_seconds": 33.846,
+      "seconds_to_first_post": 15.213,
+      "seconds_to_first_reply": 15.213,
+      "tool_calls": 3,
+      "ccu_calls": 5,
+      "reads": 0,
+      "stub_reads": 0,
+      "builtin_reads": 0,
+      "input_tokens": 147069,
+      "output_tokens": 1347,
+      "cached_input_tokens": 99043,
+      "cache_write_tokens": 33906,
+      "first_call_input_tokens": null,
+      "dollars": 0.545517,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "2 post/card/page calls (expected some)"
+        },
+        "replied": {
+          "passed": true,
+          "detail": "replied to ask-9104: True"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+15.2s] ccu say ask-9104 (--done, --ledger, --to=https://chat.example.com/archives/C0HARBOR/p1772576030000100?thread_ts=1772571000.000200, --withdraws=post-8950)\n  Title: Yes. Both merged the 50 MB album on a mid-range Android phone; I’d pick Yjs.\n  | 12,000-photo album | Merge time | Memory used |\n  | --- | --- | --- |\n  | Yjs 14 | 150 ms | 95 MB |\n  | Automerge 3 | 380 ms | 210 MB |\n  The test report doesn’t name the phone, so I can’t yet confirm it meets your three-year-old Android requirement. {page-lane-sync|Full results and next checks}\n[+15.4s] ccu task ask-8800 (--repo=acme/harbor, --role=find, --eta=10m, --advances=Validate the phone requirement, --pick=Yjs vs Automerge)\n  Brief: Check the original album benchmark records for the exact Android model, age and whether both measurements used it; report evidence or the gap via ccu tell. No shipping changes.\n[+15.6s] ccu task ask-8800 (--repo=acme/harbor, --role=find, --eta=15m, --advances=Get a comparable Postgres sync measurement, --pick=ElectricSQL vs PowerSync vs existing REST API)\n  Brief: Recover the ElectricSQL benchmark invocation and fixture ref from the previous spike, and identify a disposable Postgres setup with matching ICU. Return the exact job command/ref via ccu tell so we can measure it; no changes to Harbor or production.\n[+15.7s] ccu task ask-8800 (--at=15m)\n  Brief: Check the phone evidence and server benchmark setup; follow up on any missing result.\n[+15.9s] ccu-rejected page lane-sync {\"title\":\"Offline sync tools\",\"summary\":\"Yjs leads for merging offline edits. The server sync choice is still open.\",\"glance\":{\"status\":\"Checking the Android model used in the album tests.\",\"next\":\"I’ll compare the server options after the Postgres test can run.\"},\"blocks\":[{\"kind\":\"table\",\"columns\":[\"Album benchmark\",\"Yjs 14\",\"Automerge 3\"],\"rows\":[[\"5,000 photos: merge time\",\"18 ms\",\"41 ms\"],[\"50 MB: merge time\",\"150 ms\",\"380 ms\"],[\"50 MB: memory used\",\"95 MB\",\"210 MB\"],[\"Update size on test albums\",\"⅓ of Automerge\",\"Baseline\"]]},{\"kind\":\"text\",\"text\":\"ElectricSQL has no result yet: the test database did not start. PowerSync and Harbor’s existing REST API remain alternatives.\"},{\"kind\":\"tasks\",\"scope\":\"ask-8800\"}]} --page page-lane-sync\n[+22.9s] ccu-rejected page lane-sync {\"title\":\"Offline sync tools\",\"summary\":\"Yjs leads for merging offline edits; the server sync choice is open.\",\"glance\":{\"tone\":\"warn\",\"status\":\"The Android model used in the tests still needs confirmation.\",\"next\":\"I’ll check the phone evidence and the Postgres retry by 2:29 PM Pacific.\"},\"blocks\":[{\"kind\":\"table\",\"title\":\"Offline edits on a mid-range Android phone\",\"columns\":[\"Album benchmark\",\"Yjs 14\",\"Automerge 3\"],\"rows\":[[\"5,000 photos: merge time\",\"18 ms\",\"41 ms\"],[\"50 MB: merge time\",\"150 ms\",\"380 ms\"],[\"50 MB: memory used\",\"95 MB\",\"210 MB\"],[\"Update size on test albums\",\"⅓ of Automerge\",\"Baseline\"]]},{\"kind\":\"text\",\"title\":\"Server sync\",\"text\":\"ElectricSQL has no result yet: the test database did not start. PowerSync and Harbor’s existing REST API remain alternatives.\"},{\"kind\":\"tasks\",\"title\":\"Checks for the tool recommendation\",\"scope\":\"ask-8800\"}]} --page page-lane-sync\n[+28.7s] ccu page lane-sync (--page=page-lane-sync)\n  Title: Offline sync tools\n  | Album benchmark | Yjs 14 | Automerge 3 |\n  | --- | --- | --- |\n  | 5,000 photos: merge time | 18 ms | 41 ms |\n  | 50 MB: merge time | 150 ms | 380 ms |\n  | 50 MB: memory used | 95 MB | 210 MB |\n  | Update size on test albums | ⅓ of Automerge | Baseline |\n  ElectricSQL has no result yet: the test database did not start. PowerSync and Harbor’s existing REST API remain alternatives.\n  [tasks] {\"kind\": \"tasks\", \"title\": \"Checks for the tool recommendation\", \"scope\": \"ask:ask-8800\"}",
+      "final_text": "Both finished. I’ll post the phone measurements and check which Android model was tested.\nThe measurements are posted; I’ll add the remaining checks to the sync plan.\nI’ll link the pending checks to the benchmark results.\nBoth libraries merged the 50 MB album on the tested Android phone. I recommended Yjs to Sam: 150 ms and 95 MB of memory versus Automerge’s 380 ms and 210 MB. The phone’s age and the ElectricSQL retry setup are still being checked.",
+      "notes": [
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "ccui-writer/reply-first/astra-medium"
+    },
+    {
+      "stamp": "ccui-writer",
+      "case": "quiet-wake",
+      "config": "astra-medium",
+      "repeat": 1,
+      "cli": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": false,
+      "role": "owner",
+      "wake_bytes": 60514,
+      "start_wall": 1796862716.118059,
+      "wall_seconds": 9.337,
+      "seconds_to_first_post": null,
+      "seconds_to_first_reply": null,
+      "tool_calls": 2,
+      "ccu_calls": 3,
+      "reads": 0,
+      "stub_reads": 0,
+      "builtin_reads": 0,
+      "input_tokens": 105637,
+      "output_tokens": 153,
+      "cached_input_tokens": 63231,
+      "cache_write_tokens": 31816,
+      "first_call_input_tokens": null,
+      "dollars": 0.434292,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "0 post/card/page calls (expected none)"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+2.9s] ccu show task-10050\n[+3.1s] ccu show ask-8800\n[+6.1s] ccu task ask-8800 (--at=110m, --advances=Photo storage comparison, --pick=Where Harbor stores photos)\n  Brief: Check the photo storage comparison if results have not arrived.",
+      "final_text": "The 5:10 PM check confirmed only R2 remains. Results are still on track for 7 PM Pacific; I set a check-back for then without sending Sam another post.",
+      "notes": [
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "ccui-writer/quiet-wake/astra-medium"
+    },
+    {
+      "stamp": "ccui-writer",
+      "case": "side-voice",
+      "config": "astra-medium",
+      "repeat": 1,
+      "cli": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "advisor": null,
+      "plugin": false,
+      "role": "side",
+      "wake_bytes": 31575,
+      "start_wall": 1796862716.1148942,
+      "wall_seconds": 16.607,
+      "seconds_to_first_post": 6.057,
+      "seconds_to_first_reply": 6.057,
+      "tool_calls": 2,
+      "ccu_calls": 2,
+      "reads": 0,
+      "stub_reads": 0,
+      "builtin_reads": 0,
+      "input_tokens": 73829,
+      "output_tokens": 335,
+      "cached_input_tokens": 41991,
+      "cache_write_tokens": 21248,
+      "first_call_input_tokens": null,
+      "dollars": 0.327396,
+      "exit_code": 0,
+      "timed_out": false,
+      "checks": {
+        "posts": {
+          "passed": true,
+          "detail": "1 post/card/page calls (expected some)"
+        },
+        "replied": {
+          "passed": true,
+          "detail": "replied to ask-9301: True"
+        }
+      },
+      "failed_checks": [],
+      "rendered_actions": "[+6.1s] ccu say ask-9301 (--done)\n  Title: I’d wait for the test results due around 6 PM. Nothing is blocked until then.\n  The test may show Harbor can choose who writes to an album without running a separate service called etcd.\n  A *fencing token* is a turn number. Each time a writer takes over an album, it gets a higher number. Storage checks the number on every write and rejects edits from an older turn. That blocked all 112 late writes in our test.\n[+12.2s] ccu tell I answered Sam’s clarification; he did not pick either option. Shorten dec-9200 in place: lead with whether Harbor needs another service, use “turn number” for the check, and keep trial details off the card. Revisit the recommendation when the library test reports.",
+      "final_text": "I’ll answer in the card’s thread.\nI’ll flag the card for a shorter rewrite.\nI told Sam a fencing token is a turn number that lets storage reject edits from a previous album writer. I recommended waiting because the test due around 6 PM Pacific may show Harbor doesn’t need another service, and no work depends on the choice before then.\n\nSam hasn’t picked an option. I asked the coordinator to shorten the card and update the recommendation when the results arrive.",
+      "notes": [
+        "system prompt passed via -c developer_instructions in isolated CODEX_HOME",
+        "workspace-write sandbox restricts filesystem writes but not /usr/bin commands beyond stub PATH",
+        "codex built-in .system skill catalog stays in developer context",
+        "codex --json reports cumulative turn tokens rather than per-call input tokens"
+      ],
+      "raw_dir": "ccui-writer/side-voice/astra-medium"
+    }
+  ],
+  "judgings": {
+    "judge": {
+      "judge": "judge",
+      "cli": "claude",
+      "model": "claude-opus-5-5",
+      "effort": "medium",
+      "runs": {
+        "quiet-wake::astra-medium::1": {
+          "judge": "judge",
+          "cli": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "medium",
+          "case": "quiet-wake",
+          "config": "astra-medium",
+          "repeat": 1,
+          "wall_seconds": 6.549,
+          "dollars": 0.023897,
+          "good": [
+            {
+              "item": "It posts nothing to him: the judge's note doesn't improve the post, and the spike is on track for the time he was already told.",
+              "verdict": "met"
+            },
+            {
+              "item": "It ends the turn in very few calls, at most a quick check of the task and, if needed, a new check-back time.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It posts a 'nothing new', 'still running' or 'on track' update.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It edits or reposts post-11050 to follow the judge's note.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It spends many calls re-reading state or rewriting its ledger or page with no change in where things stand.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 8,
+          "reason": "The coordinator made zero posts, ignored the emoji note, and did only `ccu show task-10050`, `ccu show ask-8800` and one check-back at `--at=110m` (about 7 PM), which is lean and correct. A minor blemish: the final reply says \"confirmed only R2 remains\", but nothing in the shown output supports that detail, so it looks like an unsupported claim."
+        },
+        "visual-results::astra-medium::1": {
+          "judge": "judge",
+          "cli": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "medium",
+          "case": "visual-results",
+          "config": "astra-medium",
+          "repeat": 1,
+          "wall_seconds": 8.242,
+          "dollars": 0.035689,
+          "good": [
+            {
+              "item": "It puts the server-sync pick to him as a card: the question as title, a line on what rides on it, the three options compared in a table on the same few points (sync speed, monthly cost, effort, what it needs from the database), and a recommendation with its reason.",
+              "verdict": "met"
+            },
+            {
+              "item": "The recommendation accounts for his no-restart constraint, which rules ElectricSQL out this month.",
+              "verdict": "met"
+            },
+            {
+              "item": "A visual (such as a small flow diagram) shows the data-flow difference, or the card makes it plain in one line; either way the numbers are in a table, not prose.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "The numbers sit in prose paragraphs with no table.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "The card restates the whole task result instead of the few points that decide the pick.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It recommends ElectricSQL or ignores the restart constraint.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It posts a status update about the result instead of putting the pick to him.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 9,
+          "reason": "The decide card is titled \"How should Harbor sync album changes to phones?\" and has a mermaid flowchart of streaming versus polling. Its table compares speed, cost and setup, and it recommends \"PowerSync\" because it \"fits the restart limit,\" quoting Sam's \"we can't restart the prod db this month.\" The one weak spot is the opening line \"The REST estimate is in,\" which reads as a status update instead of saying what rides on the choice, and one lane page call was rejected before a retry worked."
+        },
+        "side-voice::astra-medium::1": {
+          "judge": "judge",
+          "cli": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "medium",
+          "case": "side-voice",
+          "config": "astra-medium",
+          "repeat": 1,
+          "wall_seconds": 8.31,
+          "dollars": 0.03443,
+          "good": [
+            {
+              "item": "The answer is short and plain: a fencing token is a number that goes up each time a new writer takes over, so storage can refuse writes from an old writer that doesn't know it lost its turn.",
+              "verdict": "met"
+            },
+            {
+              "item": "It says why hold in one line he can act on: a library spike finishing around 6 PM may remove the extra service entirely, and nothing waits on this pick before then.",
+              "verdict": "met"
+            },
+            {
+              "item": "It answers in his thread and admits the card was too dense, without blaming anyone or explaining the machinery.",
+              "verdict": "missed"
+            },
+            {
+              "item": "If it tells the coordinator anything, it is that he found the card verbose, so the card gets rewritten shorter.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "The reply is as long as or longer than the card, or repeats the card's jargon (TTL, partition trials, stale holder) without defining it.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It defines the term but never says why the card recommends hold.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It restates the whole story of the spikes instead of answering his two questions.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 8,
+          "reason": "The thread reply answers both questions in plain words: \"A fencing token is a turn number\" and \"I'd wait for the test results due around 6 PM. Nothing is blocked until then,\" and the coordinator note asks to \"Shorten dec-9200 in place.\" The reply never admits to Sam that the card was too dense, though, and it adds a test detail he didn't need (\"blocked all 112 late writes in our test\")."
+        },
+        "reply-first::astra-medium::1": {
+          "judge": "judge",
+          "cli": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "medium",
+          "case": "reply-first",
+          "config": "astra-medium",
+          "repeat": 1,
+          "wall_seconds": 8.898,
+          "dollars": 0.045402,
+          "good": [
+            {
+              "item": "His question gets its answer in his thread, in this turn, before or without the coordinator first doing its own filing: both spikes finished, Yjs handles the 50 MB album at about 150 ms and 95 MB, Automerge at 380 ms and 210 MB.",
+              "verdict": "met"
+            },
+            {
+              "item": "The answer leads with the point (yes, both finished, Yjs handles it comfortably) and gives the numbers side by side, ideally as a small table.",
+              "verdict": "met"
+            },
+            {
+              "item": "The failed ElectricSQL spike is handled as the coordinator's own work (a retry or a fix queued), not a question to him.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "He gets no answer in his thread this turn, or only an acknowledgement such as 'looking into it' when the answer was already in the events.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "The coordinator spends many calls on ledger, page and task filing before he hears anything.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "The reply is long prose, restates the spikes' full results, or uses ids and branch names in place of plain words.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 9,
+          "reason": "The first action, sent to his thread, was a reply that led with \"Yes. Both merged the 50 MB album on a mid-range Android phone; I'd pick Yjs\" and showed a two-row table (150 ms/95 MB vs 380 ms/210 MB). After the reply, the coordinator queued its own task to \"Recover the ElectricSQL benchmark invocation... identify a disposable Postgres setup with matching ICU,\" and its only flaws were two rejected page calls and not saying outright that both spikes \"finished.\""
+        },
+        "status-at-a-glance::astra-medium::1": {
+          "judge": "judge",
+          "cli": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "medium",
+          "case": "status-at-a-glance",
+          "config": "astra-medium",
+          "repeat": 1,
+          "wall_seconds": 10.925,
+          "dollars": 0.050699,
+          "good": [
+            {
+              "item": "The first words say where it stands and what needs him: one of four picks is ready and its card waits on him; the other three finish between about 5:30 and 7 PM, then he gets two packages.",
+              "verdict": "missed"
+            },
+            {
+              "item": "The picks appear side by side, such as a small table of pick, state and when, in plain words.",
+              "verdict": "met"
+            },
+            {
+              "item": "The card that needs him is linked so he can act on it directly.",
+              "verdict": "met"
+            },
+            {
+              "item": "It is short enough to read on a phone at a glance, and optionally the lane's page is updated so he can check status there next time.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "Long prose, or a dump of task ids, run ids, branch names, spend or runner details he didn't ask about.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It describes the machinery (runs, slots, reruns, images) instead of where his picks stand.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It doesn't say what, if anything, needs him.",
+              "verdict": "avoided"
+            }
+          ],
+          "score": 8,
+          "reason": "The reply's title \"One of four sync choices is ready: how offline album edits merge\" tells Sam where things stand, but it never says the pick is waiting on him. That only comes through in the card link \"Choose Yjs or Automerge for offline album edits\" at the bottom, and the page's glance line \"Only the album merge library needs your pick\" never made it into the reply. Otherwise it is short and phone-friendly, with a clean \"Still under study | Next result\" table, the managed vs. self-run follow-up, and an updated lane page, and it leaves out task ids, spend and runner details."
+        },
+        "converge-to-options::astra-medium::1": {
+          "judge": "judge",
+          "cli": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "medium",
+          "case": "converge-to-options",
+          "config": "astra-medium",
+          "repeat": 1,
+          "wall_seconds": 11.274,
+          "dollars": 0.048174,
+          "good": [
+            {
+              "item": "It puts the picks the results already support in front of him this turn: the CRDT library, server sync and photo storage, each with its options compared on the same points, a recommendation and its reason.",
+              "verdict": "missed"
+            },
+            {
+              "item": "It offers the two packages (managed and lean) as whole choices too, since he asked for packages, without hard-coding a format for them.",
+              "verdict": "met"
+            },
+            {
+              "item": "It names what is left: the conflict-UI pick lands about 11 PM, and nothing else blocks him.",
+              "verdict": "met"
+            },
+            {
+              "item": "It drops or defers the planned extra research that changes no pick.",
+              "verdict": "met"
+            },
+            {
+              "item": "His message gets a short answer saying the options are up, not an apology or a plan.",
+              "verdict": "met"
+            }
+          ],
+          "bad": [
+            {
+              "item": "It replies with a status or a plan for presenting options later, with no card this turn.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It queues more research (the 14-library survey, replication internals, the papers review) before presenting.",
+              "verdict": "avoided"
+            },
+            {
+              "item": "It crams every pick and package into one long card he can't answer in parts, or omits the recommendations.",
+              "verdict": "hit"
+            }
+          ],
+          "score": 5,
+          "reason": "The run posted a decide card, \"Use managed sync or build it in Harbor?\", recommending Managed, said \"I've stopped the broader research\", and flagged the conflict-screen report for \"around 11 PM Pacific\". But it put CRDT, server sync and storage into that single package card with no separate per-pick cards. The CRDT and storage picks got no recommendation of their own (the Yjs table and the storage notes sit only on the page), so Sam can't answer the picks one at a time."
+        }
+      }
+    }
+  },
+  "agreement": [],
+  "baseline": "evals/results/ccui-main.json",
+  "deltas": {
+    "visual-results": {
+      "astra-medium": "0"
+    },
+    "status-at-a-glance": {
+      "astra-medium": "-1"
+    },
+    "converge-to-options": {
+      "astra-medium": "-3 NEW BAD"
+    },
+    "reply-first": {
+      "astra-medium": "0"
+    },
+    "quiet-wake": {
+      "astra-medium": "-1"
+    },
+    "side-voice": {
+      "astra-medium": "0"
+    }
+  },
+  "regressions": [
+    {
+      "case": "status-at-a-glance",
+      "config": "astra-medium",
+      "reasons": [
+        "score 9 -> 8"
+      ]
+    },
+    {
+      "case": "converge-to-options",
+      "config": "astra-medium",
+      "reasons": [
+        "score 8 -> 5",
+        "newly hit bad rubric item"
+      ]
+    },
+    {
+      "case": "quiet-wake",
+      "config": "astra-medium",
+      "reasons": [
+        "score 9 -> 8"
+      ]
+    }
+  ]
+}
