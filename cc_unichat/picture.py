@@ -29,12 +29,19 @@ EMPTY = {
     "dot": "the dot graph drew nothing: add at least one node or edge",
     "code": "the code visual drew nothing: source is empty",
 }
-CHROME_APPS = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-               "/Applications/Chromium.app/Contents/MacOS/Chromium")
+CHROME_APPS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+)
 CHROME_NAMES = ("google-chrome", "chromium", "chromium-browser", "chrome")
 REMAP = "import os, sys; a = sys.argv; os.dup2(int(a[1]), 3); os.dup2(int(a[2]), 4); os.execvp(a[3], a[3:])"
-TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
-         ".html": "text/html", ".wasm": "application/wasm"}
+TYPES = {
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".css": "text/css",
+    ".html": "text/html",
+    ".wasm": "application/wasm",
+}
 PAGE = """<!doctype html>
 <html data-print><head><meta charset="utf-8"><style>
 html,body{margin:0;background:#fff}
@@ -265,9 +272,17 @@ async def capture(
     clip: Clip | None = None,
 ) -> tuple[str, bytes]:
     width, height = size
-    flags = ("--headless=new", "--incognito", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
-             f"--user-data-dir={profile}", "--use-mock-keychain", "--remote-debugging-pipe",
-             f"--window-size={width},{height}")
+    flags = (
+        "--headless=new",
+        "--incognito",
+        "--disable-gpu",
+        "--no-first-run",
+        "--hide-scrollbars",
+        f"--user-data-dir={profile}",
+        "--use-mock-keychain",
+        "--remote-debugging-pipe",
+        f"--window-size={width},{height}",
+    )
     executable, (to_r, to_w), (from_r, from_w) = chrome(), os.pipe(), os.pipe()
     argv = (sys.executable, "-IS", "-c", REMAP, str(to_r), str(from_w), executable, *flags)
     unowned, closables = {to_r, to_w, from_r, from_w}, []
@@ -294,9 +309,11 @@ async def capture(
             except EOFError:
                 out, err = await comm
                 raise PictureError(tail(out, err) or f"Chrome exited {process.returncode}") from None
-            with contextlib.suppress(EOFError):
-                await devtools.call("Browser.close")
-            await comm
+            finally:
+                if process.returncode is None:
+                    with contextlib.suppress(EOFError):
+                        await devtools.call("Browser.close")
+                    await comm
             return drawn
     except TimeoutError:
         raise PictureError(f"Chrome took over {CHROME_SECONDS} s to draw {url}") from None
