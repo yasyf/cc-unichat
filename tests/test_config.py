@@ -156,15 +156,30 @@ def test_a_target_repo_layer_that_cannot_be_read_is_a_problem_the_daemon_refuses
     assert "--role" in CliRunner().invoke(cli.main, ["task", "--help"]).output
 
 
-def test_daemon_check_reads_every_inherited_secret_and_fails_naming_any_that_did_not_load(
+def test_daemon_check_reads_every_inherited_secret_fresh_and_exits_zero_logging_any_that_failed(
     tmp_path: Path, layers: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, machine = layers
     monkeypatch.setattr(cli, "HOME", tmp_path / "home")
-    good, bad, kept_flag = tmp_path / "good", tmp_path / "bad", tmp_path / "kept-called"
-    good.write_text(f"#!{sys.executable}\nprint('good-secret-val')\n")
+    good, good_count, bad, kept_flag = (
+        tmp_path / "good",
+        tmp_path / "good-count",
+        tmp_path / "bad",
+        tmp_path / "kept-called",
+    )
+    good.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib\n"
+        f"p = pathlib.Path({str(good_count)!r})\n"
+        "p.write_text(str(int(p.read_text()) + 1 if p.exists() else 1))\n"
+        "print('good-secret-val')\n"
+    )
     bad.write_text(
-        f"#!{sys.executable}\nimport sys\nprint('bad-secret-val')\nprint('locked', file=sys.stderr)\nsys.exit(44)\n"
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "print('bad-secret-val')\n"
+        "print('stderr-secret-token', file=sys.stderr)\n"
+        "sys.exit(44)\n"
     )
     kept = tmp_path / "kept"
     kept.write_text(
@@ -174,23 +189,28 @@ def test_daemon_check_reads_every_inherited_secret_and_fails_naming_any_that_did
         script.chmod(0o755)
     (machine / "config.toml").write_text(
         "[secrets]\n"
-        f'GOOD_KEY = [{str(good)!r}]\n'
-        f'BAD_KEY = [{str(bad)!r}]\n'
-        f'KEPT_KEY = {{ command = [{str(kept)!r}], inherit = false }}\n'
+        f"GOOD_KEY = [{str(good)!r}]\n"
+        f"BAD_KEY = [{str(bad)!r}, '--token', 'inline-bad-token']\n"
+        f"KEPT_KEY = {{ command = [{str(kept)!r}], inherit = false }}\n"
     )
     fresh()
 
-    failed = CliRunner().invoke(cli.main, ["daemon", "--check"])
-    assert failed.exit_code == 1
-    assert "BAD_KEY" in failed.output and "GOOD_KEY" not in failed.output
-    assert "good-secret-val" not in failed.output and "bad-secret-val" not in failed.output
-    assert not kept_flag.exists()
+    checked = CliRunner().invoke(cli.main, ["daemon", "--check"])
+    assert checked.exit_code == 0 and "ccu would follow" in checked.output
+    failed = [line for line in checked.output.splitlines() if "ccu: secret" in line]
+    assert len(failed) == 1
+    assert "BAD_KEY" in failed[0] and f"({bad})" in failed[0] and failed[0].endswith(": exit 44")
+    assert "GOOD_KEY" not in failed[0]
+    for leaked in ("good-secret-val", "bad-secret-val", "stderr-secret-token", "inline-bad-token", "--token"):
+        assert leaked not in checked.output
+    assert good_count.read_text() == "1" and not kept_flag.exists()
 
     bad.write_text(f"#!{sys.executable}\nprint('bad-secret-val')\n")
     passed = CliRunner().invoke(cli.main, ["daemon", "--check"])
     assert passed.exit_code == 0 and "ccu would follow" in passed.output
+    assert "ccu: secret" not in passed.output and "BAD_KEY" not in passed.output
     assert "good-secret-val" not in passed.output and "bad-secret-val" not in passed.output
-    assert not kept_flag.exists()
+    assert good_count.read_text() == "2" and not kept_flag.exists()
 
 
 PACKAGED_GOLD = config.raw("voice/gold.md")

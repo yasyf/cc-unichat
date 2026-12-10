@@ -439,7 +439,7 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
     if not (key := await config.secret(name)):
         if name not in UNTITLED:
             UNTITLED.add(name)
-            print(f"no titles: [secrets] {name} gives no key; restart the daemon once it does", file=sys.stderr)
+            print(f"no titles until [secrets] {name} gives a key", file=sys.stderr)
         return "title.off", about, {}
     sub, ask = state.subjects.get(about), state.subjects.get(spend.ask_of(state, about) or "")
     meta = [f"Kind: {type(sub).__name__.lower()}"] if sub else []

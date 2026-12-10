@@ -133,9 +133,9 @@ def main() -> None:
     """One event log and one model behind every agent, Slack card and dashboard page."""
 
 
-async def check_startup() -> list[str]:
+async def check_startup() -> None:
     await changes.load(HOME / "config.toml")
-    return await remember_secrets(fresh=True)
+    await remember_secrets(fresh=True)
 
 
 @main.command()
@@ -146,9 +146,7 @@ def daemon(check: bool) -> None:
     if found := config.problems():
         raise click.ClickException("ccu's config cannot work as it stands:\n- " + "\n- ".join(found))
     if check:
-        if missing := asyncio.run(check_startup()):
-            items = "\n- ".join(f"[secrets] {name} did not load" for name in missing)
-            raise click.ClickException(f"ccu's secrets did not load:\n- {items}")
+        asyncio.run(check_startup())
         caps = [int(n) for r in changes.REPOS.values() for n in dict(r.config.get("caps") or {}).values()]
         return click.echo(f"ccu would follow {sorted(cci.drives())} with repo caps {caps}")
     click.echo(config.described(), err=True)

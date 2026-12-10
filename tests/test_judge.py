@@ -522,7 +522,7 @@ async def test_with_no_title_key_titles_go_quietly_off_said_once_with_no_failed_
     monkeypatch.setitem(config.settings(), "secrets", {})
     effect = Effect("title", {"about": "ask-1", "text": "Fix flaky parser on main"})
     assert [await judge.title(f"{n}.0", effect, State()) for n in range(3)] == [("title.off", "ask-1", {})] * 3
-    assert capsys.readouterr().err.count("no titles: [secrets] CEREBRAS_API_KEY gives no key") == 1
+    assert capsys.readouterr().err.count("no titles until [secrets] CEREBRAS_API_KEY gives a key") == 1
     story = Story()
     story("owner.said", "https://acme.slack.com/archives/C1/p1700000000000100", text="Fix the parser", channel="C1")
     story("title.off", "ask-1")

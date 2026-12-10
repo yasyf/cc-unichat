@@ -294,10 +294,14 @@ async def remember_secrets(*, fresh: bool = False) -> list[str]:
     return missing
 
 
-async def environment(run: str, role: str) -> dict[str, str]:
+async def inherited_env() -> dict[str, str]:
     await remember_secrets()
-    kept, prefixes = config.kept(), ("CLAUDE_CODE_SESSION", "CLAUDECODE")
-    inherited = {k: v for k, v in os.environ.items() if k not in kept and not k.startswith(prefixes)}
+    blocked, prefixes = config.kept(), ("CLAUDE_CODE_SESSION", "CLAUDECODE")
+    return {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)}
+
+
+async def environment(run: str, role: str) -> dict[str, str]:
+    inherited = await inherited_env()
     session, profile = PROFILES["session"], PROFILES["role"][role]
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
@@ -593,8 +597,7 @@ async def start_job(
             head = {"type": "ccu.start", "host": "local"}
             if not gate.exists():
                 stream.write_text(json.dumps(head) + "\n")
-            await remember_secrets()
-            env = os.environ | {"CCU_RUN": data["run"]}
+            env = (await inherited_env()) | {"CCU_RUN": data["run"]}
             pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
         if not head:
