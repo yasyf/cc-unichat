@@ -441,6 +441,7 @@ def titling(before: State, after: State, event: Event, effects: list[Effect]) ->
         if s is not (p := was.get(s.id)) and (text := raw(s, after)) and text != raw(p, before)
     ]
     if event.kind == "daemon.started":
+        seen = set(event.data.get("titling", ()))
         stale = [
             s
             for s in (*after.of(Ask), *after.of(Task), *after.of(Run))
@@ -455,7 +456,7 @@ def titling(before: State, after: State, event: Event, effects: list[Effect]) ->
         ]
         if stale:
             after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in stale))
-            changed += stale
+            changed += [s for s in stale if s.id not in seen]
     return after, [*effects, *(Effect("title", {"about": s.id, "text": raw(s, after)}) for s in changed)]
 
 
