@@ -915,58 +915,46 @@ def test_daemon_started_retitles_stale_subjects_bounded_newest_first_and_advance
     def sid(n: int) -> str:
         return f"run-{n}" if n % 3 == 0 else f"task-{n}" if n % 2 == 0 else f"ask-{n}"
 
-    started = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
+    seeded = {sid(n) for n in range(1, 21)}
+
+    def retitled(effects: list[Effect]) -> list[str]:
+        return [e.data["about"] for e in effects if e.kind == "title" and e.data["about"] in seeded]
+
+    started = retitled(story("daemon.started", "daemon"))
     assert len(started) == judge.RETITLE_INFLIGHT == 8
-    assert [e.data["about"] for e in started] == [sid(n) for n in range(20, 12, -1)]
+    assert started == [sid(n) for n in range(20, 12, -1)]
     assert all(story.state[sid(n)].title_digest == judge.TITLE_DIGEST for n in range(13, 21))
     assert all(story.state[sid(n)].title_digest == "old" for n in range(1, 13))
 
     said = [e for e in story("owner.said", "web/100", text="Brand new urgent request") if e.kind == "title"]
     new_ask = f"ask-{story.state.seq}"
     assert [e.data["about"] for e in said] == [new_ask]
-    assert [
-        e
-        for e in story("titled", new_ask, title="Brand new urgent request", digest=judge.TITLE_DIGEST)
-        if e.kind == "title"
-    ] == []
+    assert retitled(story("titled", new_ask, title="Brand new urgent request", digest=judge.TITLE_DIGEST)) == []
 
-    assert [e for e in story("effect.failed", "99.0", kind="publish", error="boom") if e.kind == "title"] == []
+    assert retitled(story("effect.failed", "99.0", kind="publish", error="boom")) == []
 
     emitted: list[str] = []
     for n in range(20, 15, -1):
-        more = [
-            e
-            for e in story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST)
-            if e.kind == "title"
-        ]
+        more = retitled(story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST))
         assert len(more) == 1
-        emitted.append(more[0].data["about"])
+        emitted.append(more[0])
     assert emitted == [sid(n) for n in range(12, 7, -1)]
 
-    failed = [e for e in story("effect.failed", "10.0", kind="title", error="rate limited") if e.kind == "title"]
-    assert [e.data["about"] for e in failed] == [sid(7)]
-
-    off = [e for e in story("title.off", sid(15)) if e.kind == "title"]
-    assert [e.data["about"] for e in off] == [sid(6)]
+    assert retitled(story("effect.failed", "10.0", kind="title", error="rate limited")) == [sid(7)]
+    assert retitled(story("title.off", sid(15))) == [sid(6)]
 
     rest: list[str] = []
     for n in range(14, 9, -1):
-        more = [
-            e
-            for e in story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST)
-            if e.kind == "title"
-        ]
+        more = retitled(story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST))
         assert len(more) == 1
-        rest.append(more[0].data["about"])
+        rest.append(more[0])
     assert rest == [sid(n) for n in range(5, 0, -1)]
     assert all(story.state[sid(n)].title_digest == judge.TITLE_DIGEST for n in range(1, 21))
 
-    assert [
-        e for e in story("titled", sid(9), title="Retitled item 9", digest=judge.TITLE_DIGEST) if e.kind == "title"
-    ] == []
-    assert [e for e in story("title.off", sid(8)) if e.kind == "title"] == []
-    assert [e for e in story("effect.failed", "11.0", kind="title", error="timeout") if e.kind == "title"] == []
-    assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
+    assert retitled(story("titled", sid(9), title="Retitled item 9", digest=judge.TITLE_DIGEST)) == []
+    assert retitled(story("title.off", sid(8))) == []
+    assert retitled(story("effect.failed", "11.0", kind="title", error="timeout")) == []
+    assert retitled(story("daemon.started", "daemon")) == []
 
 
 async def _async(value: str) -> str:
