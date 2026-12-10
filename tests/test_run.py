@@ -1421,17 +1421,67 @@ async def test_a_secret_set_inherit_false_is_read_only_when_used_and_never_reach
     assert await run.config.secret("DEPLOY_KEY") == "deploy-secret" and asked[-1] == ["keychain", "read", "deploy"]
 
 
+async def test_a_local_job_filters_kept_secrets_from_its_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    reader = tmp_path / "read-search"
+    reader.write_text(f"#!{sys.executable}\nprint('search-secret')\n")
+    reader.chmod(0o755)
+    kept = {"command": [str(tmp_path / "never-run")], "inherit": False}
+    monkeypatch.setitem(PROFILES, "secrets", {"SEARCH_KEY": [str(reader)], "DEPLOY_KEY": kept})
+    monkeypatch.setenv("DEPLOY_KEY", "deploy-from-shell")
+    monkeypatch.setenv("CEREBRAS_API_KEY", "title-from-shell")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.delenv("SEARCH_KEY", raising=False)
+    keys = ("SEARCH_KEY", "DEPLOY_KEY", "CEREBRAS_API_KEY", "CLAUDECODE", "CCU_RUN")
+    script = f"import json, os; print(json.dumps({{k: os.environ.get(k) for k in {keys!r}}}))"
+    probe = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    task = Task(
+        id="task-1",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="env check",
+        role=run.JOB,
+        needs={"command": probe, "host": "local"},
+    )
+    started_run = Run(id="run-1", wait=OWNER, about="task-1", lane="lane-a", role=run.JOB)
+    state = State().put(lane, task, started_run)
+    effect = Effect("run.start", {"run": "run-1", "about": "task-1", "role": run.JOB, "lane": "lane-a"})
+    kind, subject, data = await run.start("1.0", effect, state)
+    assert (kind, subject) == ("run.started", "run-1") and data["host"] == "local"
+    running = state.put(replace(started_run, stream=data["stream"], pid=data["pid"], host="local"))
+    end_kind, end_subject, end_data = await run.follow(
+        "1.1", Effect("run.follow", {"run": "run-1", "stream": data["stream"], "offset": 0}), running
+    )
+    assert (end_kind, end_subject, end_data["outcome"]) == ("run.ended", "run-1", "ok")
+    assert json.loads(end_data["result"].strip().splitlines()[-1]) == {
+        "SEARCH_KEY": "search-secret",
+        "DEPLOY_KEY": None,
+        "CEREBRAS_API_KEY": None,
+        "CLAUDECODE": None,
+        "CCU_RUN": "run-1",
+    }
+
+
 @pytest.mark.parametrize(
     ("failure", "why"),
     [
         pytest.param(FileNotFoundError("keychain"), "FileNotFoundError", id="missing-binary"),
         pytest.param(TimeoutError(), "TimeoutError", id="timeout"),
         pytest.param(
-            (44, "The specified item could not be found in the keychain.\nsecond stderr line\n"),
-            "exit 44: The specified item could not be found in the keychain.",
+            UnicodeDecodeError("utf-8", b"\xffsecret-bytes", 0, 1, "invalid start byte"),
+            "UnicodeDecodeError",
+            id="invalid-utf8",
+        ),
+        pytest.param(
+            (44, "stderr-secret-token\nsecond stderr line\n"),
+            "exit 44",
             id="nonzero-exit",
         ),
-        pytest.param((0, "   \n"), "exit 0: empty output", id="empty-output"),
+        pytest.param((0, "   \n"), "empty output", id="empty-output"),
     ],
 )
 async def test_a_failed_secret_read_logs_once_and_retries_until_it_loads(
@@ -1452,19 +1502,28 @@ async def test_a_failed_secret_read_logs_once_and_retries_until_it_loads(
         return 0, "super-secret-value\n"
 
     monkeypatch.setattr(changes, "spawned", secret)
-    monkeypatch.setitem(PROFILES, "secrets", {"SEARCH_KEY": ["keychain", "read", "search-key"]})
+    monkeypatch.setitem(PROFILES, "secrets", {"SEARCH_KEY": ["keychain", "read", "--token", "inline-arg-secret"]})
     monkeypatch.delenv("SEARCH_KEY", raising=False)
 
     assert await run.remember_secrets() == ["SEARCH_KEY"]
     assert "SEARCH_KEY" not in config.KEYS
     startup_err = capsys.readouterr().err.splitlines()
     assert len(startup_err) == 1
-    assert "SEARCH_KEY" in startup_err[0] and "keychain read search-key" in startup_err[0] and why in startup_err[0]
-    assert "second stderr line" not in startup_err[0] and "super-secret-value" not in startup_err[0]
+    assert "SEARCH_KEY" in startup_err[0] and "(keychain)" in startup_err[0] and startup_err[0].endswith(f": {why}")
+    for leaked in (
+        "read",
+        "--token",
+        "inline-arg-secret",
+        "stderr-secret-token",
+        "second stderr line",
+        "secret-bytes",
+        "super-secret-value",
+    ):
+        assert leaked not in startup_err[0]
 
     assert "SEARCH_KEY" not in await environment("run-1", "research")
     first_err = capsys.readouterr().err.splitlines()
-    assert len(first_err) == 1 and "SEARCH_KEY" in first_err[0] and why in first_err[0]
+    assert len(first_err) == 1 and "SEARCH_KEY" in first_err[0] and first_err[0].endswith(f": {why}")
 
     failing = False
     assert (await environment("run-2", "research"))["SEARCH_KEY"] == "super-secret-value"
@@ -1475,6 +1534,8 @@ async def test_a_failed_secret_read_logs_once_and_retries_until_it_loads(
 async def test_a_real_secret_command_recovers_without_leaking_its_value_or_blocking_the_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    from cc_unichat import judge
+
     value_file, marker = tmp_path / "secret.txt", tmp_path / "seen"
     value_file.write_text("top-secret-exa-token")
     reader = tmp_path / "read-secret"
@@ -1486,24 +1547,58 @@ async def test_a_real_secret_command_recovers_without_leaking_its_value_or_block
         "if not marker.exists():\n"
         "    marker.write_text('1')\n"
         "    print(val)\n"
-        "    print('keychain locked\\nsecond line', file=sys.stderr)\n"
+        "    print('leaked-stderr-token\\nsecond line', file=sys.stderr)\n"
         "    sys.exit(44)\n"
         "marker.write_text(str(int(marker.read_text()) + 1))\n"
         "print(val)\n"
     )
     reader.chmod(0o755)
-    monkeypatch.setitem(PROFILES, "secrets", {"SEARCH_KEY": [str(reader)]})
+    monkeypatch.setitem(PROFILES, "secrets", {"SEARCH_KEY": [str(reader), "--token", "inline-cli-secret"]})
     monkeypatch.delenv("SEARCH_KEY", raising=False)
 
     assert "SEARCH_KEY" not in await environment("run-1", "owner")
     err_lines = capsys.readouterr().err.splitlines()
     assert len(err_lines) == 1
-    assert "SEARCH_KEY" in err_lines[0] and str(reader) in err_lines[0] and "exit 44: keychain locked" in err_lines[0]
-    assert "second line" not in err_lines[0] and "top-secret-exa-token" not in err_lines[0]
+    assert "SEARCH_KEY" in err_lines[0] and f"({reader})" in err_lines[0] and err_lines[0].endswith(": exit 44")
+    for leaked in ("--token", "inline-cli-secret", "leaked-stderr-token", "second line", "top-secret-exa-token"):
+        assert leaked not in err_lines[0]
 
     assert (await environment("run-2", "owner"))["SEARCH_KEY"] == "top-secret-exa-token"
     assert (await environment("run-3", "owner"))["SEARCH_KEY"] == "top-secret-exa-token"
     assert marker.read_text() == "2" and capsys.readouterr().err == ""
+
+    bad_utf8 = tmp_path / "bad-utf8"
+    bad_utf8.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'\\xff\\xfe\\x80raw-binary-secret\\n')\n"
+    )
+    bad_utf8.chmod(0o755)
+    monkeypatch.setattr(judge, "UNTITLED", set())
+    monkeypatch.setitem(PROFILES, "secrets", {"CEREBRAS_API_KEY": [str(bad_utf8), "--token", "utf8-cli-secret"]})
+    assert await config.secret("CEREBRAS_API_KEY") is None and "CEREBRAS_API_KEY" not in config.KEYS
+    utf8_err = capsys.readouterr().err.splitlines()
+    assert len(utf8_err) == 1
+    assert (
+        "CEREBRAS_API_KEY" in utf8_err[0]
+        and f"({bad_utf8})" in utf8_err[0]
+        and utf8_err[0].endswith(": UnicodeDecodeError")
+    )
+    for leaked in ("raw-binary-secret", "\\xff", "--token", "utf8-cli-secret"):
+        assert leaked not in utf8_err[0]
+
+    daemon = Daemon(Log(tmp_path / "log.db"), EXECUTORS)
+    try:
+        await daemon.execute("1.0", Effect("title", {"about": "ask-1", "text": "Fix parser"}))
+        logged = daemon.log.page("1=1", 0, daemon.state.seq + 1, 50, ())
+        assert [ev.kind for ev in logged] == ["title.off"]
+        raw_log = json.dumps([ev.data for ev in logged])
+        assert "raw-binary-secret" not in raw_log and "UnicodeDecodeError" not in raw_log
+    finally:
+        daemon.log.db.close()
+    title_err = capsys.readouterr().err
+    assert f"({bad_utf8}): UnicodeDecodeError" in title_err
+    assert "no titles until [secrets] CEREBRAS_API_KEY gives a key" in title_err
+    for leaked in ("raw-binary-secret", "\\xff", "--token", "utf8-cli-secret"):
+        assert leaked not in title_err
 
     slow = [sys.executable, "-c", "import time; time.sleep(5)"]
     monkeypatch.setitem(PROFILES, "secrets", {"SLOW_KEY": slow})
@@ -1519,7 +1614,10 @@ async def test_a_real_secret_command_recovers_without_leaking_its_value_or_block
     got, _ = await asyncio.gather(config.secret("SLOW_KEY"), tick())
     assert got is None and ticks == 3 and "SLOW_KEY" not in config.KEYS
     timeout_err = capsys.readouterr().err.splitlines()
-    assert len(timeout_err) == 1 and "SLOW_KEY" in timeout_err[0] and "TimeoutError" in timeout_err[0]
+    assert len(timeout_err) == 1
+    assert "SLOW_KEY" in timeout_err[0] and f"({sys.executable})" in timeout_err[0]
+    assert timeout_err[0].endswith(": TimeoutError")
+    assert "-c" not in timeout_err[0] and "time.sleep" not in timeout_err[0]
 
 
 def test_roles_get_the_models_the_owner_set() -> None:
