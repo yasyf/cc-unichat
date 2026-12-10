@@ -159,23 +159,31 @@ def route(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
     asks = {id: [a.title or a.words for a in live if id in (a.lane, a.project)][-ROUTE_ASKS:] for id in lanes}
     kinds = {id: "priority" if lane.rank < 2 else "project" for id, lane in lanes.items()}
     pg = {id: page_title(state, p) for id in lanes if isinstance(p := state.subjects.get(f"page-{id}"), Page)}
-    rows = {k: {"kind": kinds[k], "channel": lane.channel, "page": pg.get(k, ""), "asks": asks[k]}
-            | ({"title": lane.title} if lane.title else {}) for k, lane in lanes.items()}
+    rows = {
+        k: {"kind": kinds[k], "channel": lane.channel, "page": pg.get(k, ""), "asks": asks[k]}
+        | ({"title": lane.title} if lane.title else {})
+        for k, lane in lanes.items()
+    }
     context = {"message": message.words, "channel": data.get("channel"), "lanes": rows}
     projects = {MAIN: "No other project fits, or the message is about the work as a whole."} | {
         id: f"The project in `lanes.{id}` (`channel`, `page` title and `asks`)."
-        for id, lane in lanes.items() if lane.rank >= 2 and id != MAIN}
+        for id, lane in lanes.items()
+        if lane.rank >= 2 and id != MAIN
+    }
     questions: Questions = {"opens": OPENS}
     if len(projects) > 1:
         questions["project"] = Pick(
             "Which project in `lanes` does `message` (in `channel`) belong to: the one whose `channel`, `page` or"
             " `asks` it continues, answers, corrects, asks status of or adds to? A message in a project's own"
-            " `channel` belongs there unless it clearly names another.", projects)
+            " `channel` belongs there unless it clearly names another.",
+            projects,
+        )
     for id in (id for id, lane in lanes.items() if lane.rank < 2):
         questions[f"priority.{id}"] = Yes(
             f"Does `message` (in `channel`) belong to the priority `lanes.{id}`: does it continue, answer, correct,"
             f" ask status of or add to `lanes.{id}` (`channel`, `page` or `asks`)?",
-            no="It is about other work, even work in the same project.")
+            no="It is about other work, even work in the same project.",
+        )
     return context, questions
 
 
@@ -198,8 +206,9 @@ ADVICE = Note(
 
 def advised(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str, Any]:
     about = state[data["about"]]
-    docs = [] if isinstance(about, Page | Task) else [about.doc, *([about.doc["thread"]]
-                                                                   if "thread" in about.doc else [])]
+    docs = (
+        [] if isinstance(about, Page | Task) else [about.doc, *([about.doc["thread"]] if "thread" in about.doc else [])]
+    )
     found = [problem for doc in docs for problem in problems(Doc.of(doc), state)]
     said = [f"“{q}”: {c['note']}" if (q := c["quote"].strip()) else c["note"] for c in answers.get("note", [])]
     return {"note": "\n".join([*found, *said]) or None}
@@ -236,17 +245,21 @@ def labels(decision: Decision) -> list[str]:
     return [o["label"] for b in decision.doc.get("blocks", ()) for o in b.get("options", ())]
 
 
-@question("picks", lambda state, data, answers: {
-    "answer": state[data["about"]].answer,
-    "picked": [label for n, label in enumerate(labels(state[data["about"]])) if answers.get(str(n))],
-})
+@question(
+    "picks",
+    lambda state, data, answers: {
+        "answer": state[data["about"]].answer,
+        "picked": [label for n, label in enumerate(labels(state[data["about"]])) if answers.get(str(n))],
+    },
+)
 def picks(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
     card = state[data["about"]]
     ask = "`answer` is the owner's own words answering `card`. Does it pick `options.{}`, alone or with others?"
     no = "It names a different option, or an answer of their own that no option names."
     options = dict(enumerate(labels(card)))
     return {"card": card.doc, "answer": card.answer, "options": options}, {
-        str(n): Yes(ask.format(n), "It picks that option, alone or combined with another.", no) for n in options}
+        str(n): Yes(ask.format(n), "It picks that option, alone or combined with another.", no) for n in options
+    }
 
 
 @question("relevant", lambda state, data, answers: {"relevant": answers["relevant"]})
@@ -279,8 +292,9 @@ def checkback_noted(state: State, data: Mapping[str, Any], answers: Answers) -> 
 @question("checkback_note", checkback_noted)
 def checkback_note(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
     task, ask = (t := state[data["about"]]), state[t.ask]
-    tracked = {c.id: c.title for c in state.live(Change)
-               if c.lane == t.lane or c.id in t.brief or f"#{c.number}" in t.brief}
+    tracked = {
+        c.id: c.title for c in state.live(Change) if c.lane == t.lane or c.id in t.brief or f"#{c.number}" in t.brief
+    }
     return {"brief": task.brief, "ask": ask.words, "tracked": tracked}, {"redundant": CHECKBACK}
 
 
@@ -311,10 +325,15 @@ def group(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
     tasks = [state[id] for id in data["tasks"]]
     context = {"tasks": {task.id: {"brief": task.brief, "needs": dict(task.needs)} for task in tasks}}
     alone = {"alone": "None of them: it is separate work, even in the same code."}
-    questions: Questions = {task.id: Pick(
-        f"Which task in `tasks` does `tasks.{task.id}` belong with: the same change, so one builder does both in"
-        " one pull request?", alone | {other.id: None for other in tasks if other.id != task.id})
-        for task in tasks if task.group is None and len(tasks) > 1}
+    questions: Questions = {
+        task.id: Pick(
+            f"Which task in `tasks` does `tasks.{task.id}` belong with: the same change, so one builder does both in"
+            " one pull request?",
+            alone | {other.id: None for other in tasks if other.id != task.id},
+        )
+        for task in tasks
+        if task.group is None and len(tasks) > 1
+    }
     return context, questions
 
 
@@ -342,22 +361,31 @@ async def jev(context: dict[str, Any], questions: Questions) -> tuple[Answers, l
     return answers, spent
 
 
-async def sonnet(context: dict[str, Any], questions: Questions, spent: list[dict[str, Any]], *,
-                 cwd: str | None = None) -> tuple[Answers, list[dict[str, Any]]]:
+async def sonnet(
+    context: dict[str, Any], questions: Questions, spent: list[dict[str, Any]], *, cwd: str | None = None
+) -> tuple[Answers, list[dict[str, Any]]]:
     fields = {"quote": {"type": "string"}, "note": {"type": "string"}}
     item = {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
     QUOTED = {"type": "array", "items": item}
-    shapes = {k: {"enum": list(q.options)} if isinstance(q, Pick) else QUOTED if isinstance(q, Note)
-              else {"type": "boolean"} for k, q in questions.items()}
+    shapes = {
+        k: {"enum": list(q.options)} if isinstance(q, Pick) else QUOTED if isinstance(q, Note) else {"type": "boolean"}
+        for k, q in questions.items()
+    }
     schema = {"type": "object", "properties": shapes, "required": list(questions), "additionalProperties": False}
-    told, noted = {k: q._asdict() for k, q in questions.items()}, any(isinstance(q, Note) for q in questions.values())
+    told = {k: q._asdict() for k, q in questions.items()}
+    noted = any(isinstance(q, Note) for q in questions.values())
     claude_kw = {"tools": ("Read",), "permission_mode": "bypassPermissions"} if cwd else {"tools": ()}
     spec = RunSpec(
-        prompt=json.dumps({"state": context, "questions": told}, ensure_ascii=False), model="sonnet", schema=schema,
-        timeout=240 if cwd else NOTE_SECONDS if noted else max(SONNET_SECONDS, len(questions)), max_attempts=1,
+        prompt=json.dumps({"state": context, "questions": told}, ensure_ascii=False),
+        model="sonnet",
+        schema=schema,
+        timeout=240 if cwd else NOTE_SECONDS if noted else max(SONNET_SECONDS, len(questions)),
+        max_attempts=1,
         provider_configs={"claude": ClaudeConfig(system_prompt=SONNET_RULES, **claude_kw)},
-        **({"agent": True, "cwd": cwd} if cwd else {}))
-    response = await spawnllm.run(spec, backend=(backend := ClaudeCliBackend()))
+        **({"agent": True, "cwd": cwd} if cwd else {}),
+    )
+    backend = ClaudeCliBackend()
+    response = await spawnllm.run(spec, backend=backend)
     if response.error is not None:
         raise response.error.ex
     dollars, usage = backend.accounting(response.output.raw)
@@ -395,16 +423,16 @@ async def judge(id: str, effect: Effect, state: State) -> Outcome | None:
 
 
 def raw(s: Subject | None) -> str | None:
-    attr = {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and s.outcome == "ok" else "_")
-    return getattr(s, attr, None)
+    return getattr(s, {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and s.outcome == "ok" else "_"), None)
 
 
 def titling(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     was = before.subjects
     changed = [s for s in after.subjects.values() if s is not (p := was.get(s.id)) and raw(s) and raw(s) != raw(p)]
     if event.kind == "daemon.started":
-        changed += [s for s in (*after.live(Ask), *after.live(Task))
-                    if s.title and s.title_digest != TITLE_DIGEST and raw(s)]
+        changed += [
+            s for s in (*after.live(Ask), *after.live(Task)) if s.title and s.title_digest != TITLE_DIGEST and raw(s)
+        ]
     return after, [*effects, *(Effect("title", {"about": s.id, "text": raw(s)}) for s in changed)]
 
 
