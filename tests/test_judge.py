@@ -250,6 +250,30 @@ def test_advice_reads_what_the_writers_runs_reported_for_the_ask() -> None:
     assert json.loads(told["reports"]) == {"retry uploads": "p99 is 2.1s, over 1s"}
 
 
+def test_picks_sends_only_card_title_recommended_answer_and_option_details() -> None:
+    doc = {
+        "title": "Ship when?",
+        "blocks": [
+            {"kind": "story", "happened": "x" * 2000, "matters": "y" * 2000},
+            {
+                "kind": "options",
+                "recommended": "Friday",
+                "reason": "z" * 1000,
+                "options": [{"label": "Friday", "detail": "fast", "cost": "$10"}, {"label": "Monday"}],
+            },
+        ],
+    }
+    state = lanes().put(Decision(id="dec-7", wait=None, ask="ask-1", lane="lane-uploads", doc=doc, answer="Monday"))
+    context, questions = QUESTIONS["picks"][0](state, CALLS["picks"])
+    assert context == {
+        "card": "Ship when?",
+        "recommended": "Friday",
+        "answer": "Monday",
+        "options": {0: {"label": "Friday", "detail": "fast"}, 1: "Monday"},
+    }
+    assert list(questions) == ["0", "1"]
+
+
 def test_the_compatible_context_sends_only_what_changed_and_his_words() -> None:
     build, read = QUESTIONS["compatible"]
     facts = {"same_patch": False, "commits": ["fix typo"], "files": [{"file": "a.py", "status": "modified"}]}
