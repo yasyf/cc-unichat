@@ -2445,6 +2445,30 @@ async def test_replaced_decision_alias_and_orphan_page_resolve_to_the_answered_d
     assert web.item_row(state, unmapped.id, 10.0, log) is None
     for task in daemon.running:
         task.cancel()
+
+
+def test_now_lane_task_counts_match_the_lane_pages_unit_counts() -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Add a slugify helper")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
+    story("task", "ask-1", brief="Add slugify helper to textkit with unit tests", role="implement")
+    story("run.ended", "run-3", outcome="unstarted", result="KeyError: 'cursor_env'")
+    story("task", "ask-1", brief="Add slugify helper to textkit with unit tests", role="builder")
+    story("run.ended", "run-5", outcome="ok", result="Done.")
+    story("task", "ask-1", brief="Document slugify helper", role="builder")
+    story("run.ended", "run-7", outcome="ok", result="Done.")
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
+    story("post.published", "post-9", ref="web/post-9", drawn="h1")
+
+    view = web.project(story.state, 10.0)
+    lane = next(ln for ln in view["lanes"] if ln["id"] == MAIN)
+    page = view["pages"][f"page-{MAIN}"]
+    tasks_block = next(b for b in page["blocks"] if b["kind"] == "tasks")
+    rows = page["rows"][tasks_block["id"]]["tasks"]
+    non_stopped = [r for r in rows if r["state"] != "stopped"]
+    done = sum(1 for r in non_stopped if r["state"] == "done")
+    assert lane["tasks"] == {"done": 2, "failed": 0, "working": 0, "total": 2}
+    assert (lane["tasks"]["done"], lane["tasks"]["total"]) == (done, len(non_stopped))
     listed = {p["id"]: p for p in view["listed"]}
     assert (listed["page-dec-9"]["answered_at"], listed["page-dec-9"]["closed_at"]) == (1_700_000_123.0, None)
     assert (listed["page-dec-12"]["answered_at"], listed["page-dec-12"]["closed_at"]) == (None, 1_700_000_789.0)

@@ -192,6 +192,21 @@ def ask_status(ask: Ask, summaries: Mapping[str, AskSummary]) -> tuple[str, str 
     return (summaries[ask.id].status, summaries[ask.id].reason) if ask.open else ("done", None)
 
 
+def task_state(state: State, task: Task) -> str:
+    if task.open:
+        return "working"
+    return "done" if task.outcome in OK else "stopped" if task.outcome == "stopped" else "failed"
+
+
+def task_counts(state: State, kept: Iterable[str]) -> dict[str, int]:
+    counts = {"done": 0, "failed": 0, "working": 0, "total": 0}
+    for id in kept:
+        if isinstance(t := state.subjects.get(id), Task) and (st := task_state(state, t)) != "stopped":
+            counts["total"] += 1
+            counts[st] += 1
+    return counts
+
+
 def task_info(state: State, task: Task, runs: Sequence[Run],
               prior: Sequence[dict[str, Any]] = (), at: float = 0.0) -> tuple[Any, ...]:
     live, attempts, fine = [r for r in runs if r.open], list(prior), (*OK, "stopped")
@@ -200,7 +215,7 @@ def task_info(state: State, task: Task, runs: Sequence[Run],
                       "reason": failure(r.outcome, r.result)} for r in runs if not r.open and r.outcome not in fine]
     progress = next((r.progress for r in reversed(runs) if r.progress), None) if task.open else None
     if not task.open:
-        said = "done" if task.outcome in OK else "stopped" if task.outcome == "stopped" else "failed"
+        said = task_state(state, task)
         reason = task.why if said == "stopped" else runs[-1].result if runs else None
         return said, None if said == "done" else failure(task.outcome, reason), None, attempts
     if due := due_at(state, task, at):
@@ -468,7 +483,8 @@ def page_title(state: State, page: Page) -> str:
 def derived(state: State, about: Lane, summaries: Mapping[str, AskSummary],
             posts: Mapping[str, Sequence[Post]] | None = None) -> list[dict[str, Any]]:
     lid, asks = about.id, {a.id: a for a in state.of(Ask) if a.lane == about.id}
-    tasks, live = [t.id for t in state.of(Task) if t.ask in asks], [id for id, a in asks.items() if a.open]
+    tasks = [t.id for t in state.of(Task) if t.lane == lid or t.ask in asks]
+    live = [id for id, a in asks.items() if a.open]
     wait = [
         s.id for s in [*state.live(Decision), *state.live(Change)]
         if type(s) is not Approval and s.lane == lid and not (isinstance(s, Decision) and rejected(state, s, posts))
