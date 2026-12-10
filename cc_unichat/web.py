@@ -280,8 +280,9 @@ def project(state: State, at: float) -> dict[str, Any]:
     ]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
     today_staff = {r.id for r in spend.spent(state, at, zone) if r.role != "judge"}
+    referenced = {r.id for t in tasks for r in runs_by[t.id]}
     if today_staff:
-        runs = [run_row(state, r, names, made_by) for r in staff if r.open or r.id in today_staff]
+        runs = [run_row(state, r, names, made_by) for r in staff if r.open or r.id in today_staff or r.id in referenced]
     else:
         shown = asked | {t.id for t in tasks} | {c.id for c in live_changes}
         shown |= {r.id for r in staff[-20:]}
