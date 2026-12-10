@@ -1357,14 +1357,16 @@ function laneCardHTML(entry, projectName) {
   const openTasks = askIds.flatMap((id) => view.asks[id].tasks.map((tid) => view.tasks[tid]).filter(Boolean));
   const counts = !askIds.length && lane?.tasks?.total ? lane.tasks : taskCounts(openTasks);
   const title = lane?.title || lane?.name || projectName || entry.id;
+  const rawHeadline = plainLabel(lane?.headline);
+  const headline = rawHeadline && rawHeadline !== plainLabel(lane?.name || title) ? rawHeadline : '';
   const href = lane?.page ? `#/page/${encodeURIComponent(lane.page)}` : lanePageHref(entry.id);
-  const summary = lane?.summary || '';
+  const summary = lane?.summary && plainLabel(lane.summary) !== headline ? lane.summary : '';
   const dot = liveRuns.length ? 'live' : askIds.length ? (counts.failed && !counts.working ? 'failed' : 'working') : (counts.failed && !counts.done ? 'failed' : 'done');
   const badge = askIds.length
     ? `${askIds.length} open ${askIds.length === 1 ? 'ask' : 'asks'}${liveRuns.length ? ` · ${liveRuns.length} running` : ''}`
     : liveRuns.length ? `${liveRuns.length} running` : 'Done';
   const asksHTML = askIds.length ? `<div class="workstream-body">${askIds.map((id) => askSummaryHTML(id, view.asks[id])).join('')}</div>` : '';
-  return `<article class="workstream-card lane-card" data-key="lane-card-${esc(entry.id)}"><div class="workstream-head"><h3>${link(href, `<span class="status-dot ${dot}"></span><span>${esc(title)}</span>`)}</h3><span class="lane-head-meta">${progressRing(counts.done, counts.total)}<span class="work-status ${dot}">${esc(badge)}</span></span></div>${summary ? `<p class="lane-glance">${inline(summary)}</p>` : ''}${asksHTML}</article>`;
+  return `<article class="workstream-card lane-card" data-key="lane-card-${esc(entry.id)}"><div class="workstream-head"><h3>${link(href, `<span class="status-dot ${dot}"></span><span>${esc(title)}</span>`)}</h3><span class="lane-head-meta">${progressRing(counts.done, counts.total)}<span class="work-status ${dot}">${esc(badge)}</span></span></div>${headline ? `<p class="lane-glance lane-headline" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(headline)}">${esc(headline)}</p>` : ''}${summary ? `<p class="lane-glance">${inline(summary)}</p>` : ''}${asksHTML}</article>`;
 }
 
 function nowHTML() {
@@ -1443,9 +1445,11 @@ function agentsHTML() {
       if (!byAsk.has(key)) byAsk.set(key, []);
       byAsk.get(key).push(r);
     }
+    const lane = view.lanes.find((l) => l.id === laneId);
     const laneLive = laneRuns.filter((r) => r.live).length;
     const laneHeld = laneRuns.filter((r) => r.status === 'held').length;
-    const laneSpend = shownSpend(laneRuns);
+    const laneDollars = lane?.dollars ?? view.cost.by.lane[laneId];
+    const laneSpend = laneDollars > 0 ? `${money(laneDollars)} today` : shownSpend(laneRuns);
     const laneDot = laneLive ? 'live' : laneHeld ? 'waiting' : 'done';
     const laneSummary = [laneLive ? `${laneLive} running` : '', laneHeld ? `${laneHeld} held` : '', laneSpend || `${laneRuns.length} ${laneRuns.length === 1 ? 'run' : 'runs'} shown`].filter(Boolean).join(' · ');
     const laneTitle = workstreamLabel(laneId);
@@ -1554,7 +1558,7 @@ function mapDocument(type) {
       for (const owner of owners) for (const builder of runs.filter((r) => r.role === 'builder')) edges.push({ from: token(`${lane.id}/owner/${owner.id}`), to: token(`${lane.id}/builder/${builder.id}`), kind: 'control', label: 'Same workstream' });
       const nLive = runs.filter((r) => r.live).length;
       const nHeld = runs.filter((r) => r.status === 'held').length;
-      const laneDollars = view.cost.by.lane[lane.id];
+      const laneDollars = lane.dollars ?? view.cost.by.lane[lane.id];
       const laneSummary = [...(nLive ? [`${nLive} running`] : []), ...(nHeld ? [`${nHeld} held`] : []), laneDollars ? `${money(laneDollars)} today` : ''].filter(Boolean).join(' · ');
       return node(lane.id, lane.name, laneSummary, 'service', lane.kind === 'priority' ? priorityHref(lane.id) : laneHref(lane.id), children, { lane: lane.id });
     });
