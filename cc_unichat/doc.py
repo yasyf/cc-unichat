@@ -37,10 +37,12 @@ def usable_title(text: str | None) -> bool:
         return False
     if "**" in s or "```" in s or ";" in s or s.startswith(("#", "- ", "* ", "{", "[", "~/", "/")):
         return False
-    words = re.findall(r"[^\W\d_]+(?:['’][^\W\d_]+)*", s)
+    kept = " ".join(t for t in s.split() if not any(c.isdigit() or c in "_-\u2011/." for c in t))
+    words = re.findall(r"[^\W\d_]+(?:['’][^\W\d_]+)*", kept)
     small = frozenset("a an and as at by for from in into nor of off on onto or per the to up via vs with".split())
     capped = sum(len(w) > 1 and w[0].isupper() and w[1:].islower() for w in words)
-    return capped < 3 or any(w.islower() and w not in small for w in words)
+    upper = sum(len(w) > 1 and w.isupper() for w in words)
+    return capped < 2 or capped + upper < 3 or any(w.islower() and w not in small for w in words)
 
 
 def title_rules() -> str:
