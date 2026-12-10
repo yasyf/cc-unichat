@@ -713,7 +713,8 @@ def picks(state: State, event: Event) -> Result:
     if decision.open or decision.answer != event.data["answer"]:
         return state, []
     picked = tuple(p) if isinstance(p := event.data["picked"], list) else (p,) * bool(p)
-    return state.put(replace(decision, picked=picked)), []
+    updated = state.put(replace(decision, picked=picked))
+    return redraw(updated, event, decision.id) if picked != decision.picked else (updated, [])
 
 
 @on("task")
