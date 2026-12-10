@@ -9,6 +9,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from . import config, context, effects, hosts, pages, spend, webhook
 from . import run as runner
@@ -17,7 +18,7 @@ from .daemon import STARTING, Daemon
 from .doc import REF
 from .effects import EXECUTORS, Outcome, executor
 from .hosts import JOB, META, seq
-from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait
+from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
 from .reduce import HANDLERS, JUDGE_LEASE, MAIN, Result, lane_of, on, owning, route
 from .run import box_lines, steps
@@ -93,6 +94,31 @@ def run_row(state: State, r: Run, names: Mapping[str, str], made: Mapping[str, l
     row |= {"label": pages.role_name(r.role), "progress": r.progress if r.open else None, "has_steps": bool(r.stream)}
     row |= {"summary": r.title or extra.get("task_title") or ftitle, "tokens": dict(r.tokens), "live": st == "working"}
     return row | extra | {"held": h, "status": st, "reason": why_r, "ask": aid, "for_title": ftitle}
+
+
+CHANGE_FIELDS = (
+    "id repo number lane url title body head status base branch staging verdict ready refused changed".split()
+)
+
+
+def change_row(state: State, c: Change, names: Mapping[str, str]) -> dict[str, Any]:
+    ask, app = state.subjects.get(c.ask), c.approval if c.approval and state[c.approval].open else None
+    row = {f: getattr(c, f) for f in CHANGE_FIELDS} | {"files": list(c.files), "lead": dict(c.lead)}
+    row |= {"checks": dict(c.checks), "reviewed": list(c.reviewed), "stored": list(c.stored), "ask": c.ask}
+    row |= {"tap": c.tap["answer"] if c.tap else None, "approval": app}
+    return row | {"project": project_name(state, ask, names) if isinstance(ask, Ask) else None}
+
+
+def citation(state: State, s: Ruling | Record) -> dict[str, Any]:
+    rec = state.subjects.get(s.id.removeprefix("ruling-")) if isinstance(s, Ruling) else s
+    gh = f"https://github.com/{rec.repo}/blob/{rec.commit}/{rec.path}" if isinstance(rec, Record) and rec.commit else ""
+    if isinstance(s, Ruling):
+        row = {"id": s.id, "kind": "ruling", "words": s.words, "scope": s.scope, "at": s.at, "source": s.source}
+    else:
+        ruling = state.subjects.get(f"ruling-{s.id}")
+        words = ruling.words if isinstance(ruling, Ruling) else s.title
+        row = {"id": s.id, "kind": s.kind, "title": s.title or s.id, "words": words, "status": s.status, "path": s.path}
+    return row | ({"url": gh} if gh and isinstance(rec, Record) and rec.repo else {})
 
 
 def project(state: State, at: float) -> dict[str, Any]:
@@ -172,7 +198,8 @@ def project(state: State, at: float) -> dict[str, Any]:
     out: dict[str, Any] = {"nav": [{"id": id, "label": label, "href": f"#/{id}"} for id, label in NAV], "keys": KEYS}
     out["band"] = {"decisions": decs, "changes": chgs, "incidents": [a.id for a in asks if rank(state, a) == 0]}
     out |= {"queue": queue, "projects": projs, "priorities": [x for x in lanes if x["rank"] < 2], "lanes": lanes}
-    pages_by, sums = pages.grouped(state.of(pages.Page), lambda p: p.about), pages.ask_summaries(state, runs_by, at)
+    all_pages = list(state.of(pages.Page))
+    pages_by, sums = pages.grouped(all_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
     out |= {"asks": {}, "runs": runs, "changes": {}, "decisions": {}}
@@ -194,13 +221,7 @@ def project(state: State, at: float) -> dict[str, Any]:
                    pages.task_info(state, t, runs_by[t.id], absorbed.get(t.id, ()), at)))
         for t in tasks
     }
-    fs = "id repo number lane url title body head status base branch staging verdict ready refused changed".split()
-    for c in live_changes:
-        ask, app = state.subjects.get(c.ask), c.approval if c.approval and state[c.approval].open else None
-        row = {f: getattr(c, f) for f in fs} | {"files": list(c.files), "lead": dict(c.lead), "checks": dict(c.checks)}
-        row |= {"reviewed": list(c.reviewed), "stored": list(c.stored)}
-        row |= {"tap": c.tap["answer"] if c.tap else None, "approval": app}
-        out["changes"][c.id] = row | {"project": project_name(state, ask, names) if isinstance(ask, Ask) else None}
+    out["changes"] = {c.id: change_row(state, c, names) for c in live_changes}
     for d in decisions:
         ch = d.change if isinstance(d, Approval) else None
         row = {f: getattr(d, f) for f in ("id", "answer", "picked", "open", "ask", "lane")}
@@ -208,7 +229,9 @@ def project(state: State, at: float) -> dict[str, Any]:
         out["decisions"][d.id] = row | {"status": "waiting on you" if d.open else "done", "options": options(d)}
     out |= {"cost": spend.summary(state, at), "listed": pages.listed(state), "zone": spend.budget(state).zone}
     pre = (runs_by, sums, made_by)
-    out["pages"] = {id: pages.view(state, id, at, pre) for id in [pages.COST, *(p.id for p in state.of(pages.Page))]}
+    out["pages"] = {id: pages.view(state, id, at, pre) for id in [pages.COST, *(p.id for p in all_pages)]}
+    cited = targets | {t for p in all_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
+    out["citations"] = {t: citation(state, s) for t in cited if isinstance(s := state.subjects.get(t), Ruling | Record)}
     return out | {"links": {t: href(state, t) for t in targets if t in state.subjects}}
 
 
@@ -476,8 +499,10 @@ class Web:
             signed = secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
             if path == "/box" and not self.daemon.ready:  # a box caller rides through a restart: hold it till ready
                 await self.awake.wait()
-            run_api = path.startswith("/api/run/")
-            if not self.daemon.ready and (path in ("/stream", "/history", "/act", "/ccu", "/box") or run_api):
+            run_api, change_api = path.startswith("/api/run/"), path.startswith("/api/change/")
+            if not self.daemon.ready and (
+                path in ("/stream", "/history", "/act", "/ccu", "/box") or run_api or change_api
+            ):
                 if path == "/stream":
                     return
                 if method == "POST":
@@ -489,13 +514,19 @@ class Web:
             elif method == "GET" and path == "/history":
                 before = int(b) if (b := target.partition("before=")[2].split("&")[0]) else None
                 reply = response(200, json.dumps(self.page(before=before)).encode())
-            elif method == "GET" and run_api:
-                s, step = self.daemon.state, path.endswith("/steps")
-                r = s.subjects.get(path[9:-6] if step else path[9:]) if signed else None
-                p = Path(r.stream) if step and isinstance(r, Run) and r.stream else None
-                got = steps(p, int(target.partition("after=")[2].split("&")[0] or 0)) if p and p.is_file() else None
-                if not step:
-                    got = run_row(s, r, lane_names(s), pages.produced(s)) if isinstance(r, Run) else None
+            elif method == "GET" and (run_api or change_api):
+                s = self.daemon.state
+                if change_api:
+                    c = s.subjects.get(unquote(path[12:])) if signed else None
+                    got = change_row(s, c, lane_names(s)) if isinstance(c, Change) else None
+                else:
+                    step = path.endswith("/steps")
+                    r = s.subjects.get(path[9:-6] if step else path[9:]) if signed else None
+                    p = Path(r.stream) if step and isinstance(r, Run) and r.stream else None
+                    after = int(target.partition("after=")[2].split("&")[0] or 0)
+                    got = steps(p, after) if p and p.is_file() else None
+                    if not step:
+                        got = run_row(s, r, lane_names(s), pages.produced(s)) if isinstance(r, Run) else None
                 out = {"error": FORBIDDEN} if not signed else got
                 body = json.dumps(out, default=sorted).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
