@@ -519,6 +519,7 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
         key=lambda t: (
             order.get(t["state"], 0),
             -(t["finished"] or t["started"] or 0.0) if t["state"] in ("done", "stopped") else 0.0,
+            -seq(t["id"]) if t["state"] in ("done", "stopped") else 0,
         )
     )
     if n := len({state[t["id"]].ask for t in out["tasks"]}):

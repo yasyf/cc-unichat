@@ -1585,13 +1585,16 @@ def test_a_bad_page_rewrite_changes_nothing(bad: Any) -> None:
 
 def test_completed_lane_page_treats_superseded_failures_as_history_and_leads_with_done_work() -> None:
     story = routed()
+    story.at = 10.0
     story("task", "ask-1", brief="Probe remote pool", role="research")
     failed_task, failed_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
     story("run.ended", failed_run, outcome="unstarted", result="ReadTimeout:")
     story("run.ended", f"run-{story.state.seq}-{failed_task}", outcome="unstarted", result="ReadTimeout:")
+    story.at = 20.0
     story("task", "ask-1", brief="Benchmark WAL format", role="research")
     first_ok, first_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
     story("run.ended", first_run, outcome="ok", result="Benchmarked.")
+    story.at = 30.0
     story("task", "ask-1", brief="Write final storage summary", role="research")
     last_ok, last_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
     story("run.ended", last_run, outcome="ok", result="Summary written.")
