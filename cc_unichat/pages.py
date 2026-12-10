@@ -425,10 +425,12 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
         ids = list(dict.fromkeys([*ids, *(c for a in asks if a in summaries for c in summaries[a].controls)]))
     kept, absorbed = units(state, [i for i in ids if i in state.subjects])
     items = [shown(state, i, by, summaries, absorbed.get(i, ()), at, posts) for i in kept]
-    out: dict[str, list[dict[str, Any]]] = {"items": items, "decisions": [], "prs": [], "tasks": []}
+    out: dict[str, Any] = {"items": items, "decisions": [], "prs": [], "tasks": []}
+    task_asks: set[str] = set()
     for item, s in ((i, state[i["id"]]) for i in items):
         runs = by.get(s.id, ())
         if isinstance(s, Task):
+            task_asks.add(s.ask)
             ended = max((r.finished for r in runs if r.finished), default=None) if not s.open else None
             spent = {"started": min((r.started for r in runs if r.started), default=None), "finished": ended}
             rec = next((x for r in runs for x in made.get(r.id, ())), None)
@@ -449,6 +451,8 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
             tail = {"answered": {"label": s.answer}} if s.answer else {}
             tail |= {"closed": c} if not s.answer and (c := closed_line(state, s, at, posts)) else {}
             out["decisions"].append(item | choices | extra | tail)
+    if task_asks:
+        out["asks"] = len(task_asks)
     return out
 
 
