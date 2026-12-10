@@ -546,30 +546,20 @@ class Web:
 
     def page(self, after: int = 0, before: int | None = None) -> dict[str, Any]:
         state, cursor = self.daemon.state, before or self.daemon.state.seq + 1
-        names, count, full = lane_names(state), 0, False
-        rows: list[dict[str, Any] | None] = []
-        seen: dict[str, int] = {}
-        while count < PAGE:
+        names, full = lane_names(state), False
+        rows: dict[str | int, dict[str, Any]] = {}
+        while len(rows) < PAGE:
             chunk = self.daemon.log.page(MOMENTS, after, cursor, PAGE)
             if not chunk:
                 full = False
                 break
             cursor, full = chunk[0].seq, len(chunk) == PAGE
             for e in reversed(chunk):
-                if (m := moment(e, state, names)) is None:
-                    continue
-                if m["kind"] in ("merged", "run.ended"):
-                    if (prev := seen.get(m["subject"])) is not None:
-                        rows[prev] = None
-                    else:
-                        count += 1
-                    seen[m["subject"]] = len(rows)
-                else:
-                    count += 1
-                rows.append(m)
+                if (m := moment(e, state, names)) is not None:
+                    rows[m["subject"] if m["kind"] in ("merged", "run.ended") else m["seq"]] = m
             if not full:
                 break
-        hist = [m for m in reversed(rows) if m is not None]
+        hist = sorted(rows.values(), key=lambda m: m["seq"])
         extra = len(hist) > PAGE
         hist = hist[-PAGE:]
         has_older = extra or (full and bool(self.daemon.log.page(MOMENTS, after, cursor, 1)))
