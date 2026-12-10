@@ -369,24 +369,25 @@ def pack(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
             if len(joined := f"{prev['text']['text']}\n\n{item['text']['text']}") <= SECTION_CHARS:
                 packed[-1] = prev | {"text": prev["text"] | {"text": joined}}
                 continue
-        if prev and prev["type"] == item["type"] == "rich_text":
-            packed[-1] = prev | {"elements": [*prev["elements"], *item["elements"]]}
-            continue
         packed.append(item)
     return packed
 
 
 def folded(drawn: Drawn, cover: tuple[str, str] | None = None) -> Drawn:
-    kept = [b for b in drawn.blocks if b["type"] != "header"]
+    kept = [
+        item
+        for b in drawn.blocks
+        if b["type"] != "header"
+        for item in (sections(mrkdwn(b["text"], {})) if b["type"] == "markdown" else [b])
+    ]
     kept = pack(kept) if len(kept) > 10 else kept
     plain = {"type": "plain_text", "text": "Folded: a later post covers it"}
     subs = (f"Folded: {link(cover[0], lbl)}" for lbl in (cover[1], "covered here")) if cover else ()
     sub = next((s for s in subs if len(s) <= 150), "")
     under = {"type": "mrkdwn", "text": sub, "verbatim": True} if sub else plain
-    if not kept or len(kept) > 10 or (cover and not sub and len(kept) >= 10):
+    if not kept or len(kept) > 10:
         tail = f"Folded: {link(*cover)}" if cover else plain["text"]
         return replace(drawn, blocks=[context(f"*{escape(drawn.text[:150])}* — {tail}")])
-    kept = [*kept, context(f"Covered by {link(*cover)}")] if cover and not sub else kept
     title = {"type": "plain_text", "text": drawn.text[:150], "emoji": True}
     fold = {"type": "container", "title": title, "subtitle": under, "is_collapsible": True, "default_collapsed": True}
     return replace(drawn, blocks=[fold | {"child_blocks": kept}])
@@ -515,7 +516,8 @@ def mrkdwn(text: str, links: Mapping[str, str]) -> str:
         return f"\x00{len(kept) - 1}\x00"
 
     prose = BULLET.sub(r"\1• ", HEADING.sub(r"**\1**", escape(TOKEN.sub(tok, text))))
-    return MASK.sub(lambda m: kept[int(m[1])], BOLD.sub(lambda m: f"*{m[1] or m[2]}*", prose))
+    prose = re.sub(r"~~(.+?)~~", r"~\1~", BOLD.sub(lambda m: f"*{m[1] or m[2]}*", prose))
+    return MASK.sub(lambda m: kept[int(m[1])], prose)
 
 
 def link(url: str, words: str) -> str:
