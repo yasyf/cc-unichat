@@ -122,6 +122,8 @@ def test_references_open_the_exact_dashboard_view_never_slack() -> None:
     story = board()
     story("say", "ask-7", doc=SEE)
     story("post.published", f"post-{story.state.seq}", ref="https://acme.slack.com/archives/C2/p1", drawn="d")
+    story("page", "lane-hot", page="page-dec-9", title="Story", blocks=[{"kind": "text", "text": "Why."}])
+    story("say", "ask-7", doc={"blocks": [{"kind": "text", "text": "the {page-dec-9|whole story}"}]})
     state = story.state
     links = web.project(state, 0.0)["links"]
     pages = {k: v for k, v in links.items() if k.startswith("page-")}
@@ -426,7 +428,7 @@ async def test_stop_on_the_dashboard_stops_the_task_and_its_run_with_his_reason(
     assert stopped == [run]
     assert not daemon.state[run].open and daemon.state[run].outcome == "stopped"
     row = web.project(daemon.state, daemon.now())["tasks"][task]
-    assert (row["status"], row["reason"]) == ("stopped", "stopped: not needed anymore")
+    assert (row["status"], row["reason"]) == ("stopped", "not needed anymore")
 
 
 async def posted(port: int, origin: str, token: str | None, payload: dict[str, object] | None = None) -> bytes:
@@ -921,22 +923,15 @@ async def test_history_from_real_log_names_what_finished_for_which_ask_and_why(t
     assert all("swears" not in m for m in hist)
     asked = next(m for m in hist if m["kind"] == "owner.said")
     assert (asked["label"], asked["ask"]) == ("You asked", "ask-1")
-    owner_done = next(m for m in hist if m["subject"] == "run-2")
-    assert (owner_done["label"], owner_done["status"], owner_done["ask"], owner_done["dollars"]) == (
-        "Coordinator finished",
-        "done",
-        "ask-1",
-        0.27,
-    )
-    assert owner_done["text"] == "Add a slugify function to textkit"
-    assert owner_done["for_title"] == "Add a slugify function to textkit"
+    assert not any(m["subject"] == "run-2" for m in hist)
 
     turns = {}
     for dollars, used in ((0.31, 100), (0.50, 160)):
         turn = next(r.id for r in daemon.state.live(Run) if r.role == "owner")
         ended = {"outcome": "ok", "dollars": dollars, "session": "s1", "tokens": {"input": used}}
         daemon.submit("run.ended", turn, ended)
-        turns[turn] = next(m for m in channel.page()["history"] if m["subject"] == turn)["dollars"]
+        turns[turn] = daemon.state[turn].dollars
+        assert not any(m["subject"] == turn for m in channel.page()["history"])
         daemon.submit("lane.asked", "lane-main", {"text": "and a test for it"})
     assert list(turns.values()) == pytest.approx([0.31, 0.19])
     failed = next(m for m in hist if m["subject"] == "run-4")
@@ -966,9 +961,9 @@ async def test_a_stopped_run_shows_once_in_history_with_its_reason_said_once(tmp
     daemon.submit("run.ended", late.id, {"outcome": "stopped", "result": "stopped: superseded"})
 
     ended = [m for m in channel.page()["history"] if m["subject"] in ("run-3", late.id)]
-    assert [(m["subject"], m["text"]) for m in ended] == [("run-3", why), (late.id, "stopped: superseded")]
+    assert [(m["subject"], m["text"]) for m in ended] == [("run-3", "Reviewed head is merged"), (late.id, "superseded")]
     first = (ended[0]["label"], ended[0]["status"], ended[0]["at"])
-    assert first == ("Implementer failed", "failed", daemon.state["run-3"].finished)
+    assert first == ("Implementer stopped", "stopped", daemon.state["run-3"].finished)
     for task in daemon.running:
         task.cancel()
 
@@ -1094,6 +1089,7 @@ def test_worker_run_shows_task_title_and_outcome_never_raw_result_text() -> None
     worker = next(r for r in view["runs"] if r["id"] == "run-3")
     assert (worker["status"], worker["outcome"], worker["progress"]) == ("done", "ok", None)
     assert (worker["summary"], worker["for_title"]) == ("Rebase the titlecase PR onto main", "Add titlecase to textkit")
+    assert (worker["task_title"], worker["task_brief"]) == ("Rebase the titlecase PR onto main", brief)
     coord = next(r for r in view["runs"] if r["id"] == "run-2")
     assert (coord["status"], coord["outcome"], coord["summary"]) == ("done", "ok", "Add titlecase to textkit")
     assert (worker["result"], coord["result"]) == (raw_worker, raw_coord)
@@ -1102,9 +1098,9 @@ def test_worker_run_shows_task_title_and_outcome_never_raw_result_text() -> None
         Event(5, 0.0, "run.ended", "run-3", {"outcome": "ok", "dollars": 0.06, "result": raw_worker}),
         Event(6, 0.0, "run.ended", "run-2", {"outcome": "ok", "dollars": 0.20, "result": raw_coord}),
     ]
-    dumped = json.dumps([{k: v for k, v in r.items() if k != "result"} for r in view["runs"]]) + json.dumps(
-        web.history(events, story.state)
-    )
+    dumped = json.dumps(
+        [{k: v for k, v in r.items() if k not in ("result", "task_brief")} for r in view["runs"]]
+    ) + json.dumps(web.history(events, story.state))
     for secret in ("eb620fd", "add-titlecase", "gh pr view", "Waiting for your merge tap"):
         assert secret not in dumped
 
@@ -1400,3 +1396,122 @@ async def test_history_routes_reused_pr_number_titles_and_asks_separately(tmp_pa
     ]
     for task in daemon.running:
         task.cancel()
+
+
+def test_ask_his_distinguishes_owner_messages_from_lane_child_and_defect_briefs() -> None:
+    from cc_unichat.meta import Defect
+    from cc_unichat.model import OWNER
+
+    story = Story()
+    story("owner.said", "C1/1.0", text="ship the fix", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("owner.said", "web/2", text="check status", about="ask-1")
+    web_ask = f"ask-{story.state.seq}"
+    story("lane.asked", "lane-a", text="Owner's words: forwarded brief")
+    lane_ask = f"ask-{story.state.seq}"
+    story("lane.asked", "lane-a", text="child follow-up", parent="ask-1")
+    child_ask = f"ask-{story.state.seq}"
+    state = story.state.put(
+        Defect(id="defect-1", wait=None, signatures=("ask.stalled",)),
+        Ask(id="ask-99.defect-1", wait=OWNER, words="The defect happened", source="defect-1", lane=META),
+    )
+    asks = web.project(state, 0.0)["asks"]
+    assert asks["ask-1"]["his"] is True
+    assert asks[web_ask]["his"] is True
+    assert asks[lane_ask]["his"] is False
+    assert asks[child_ask]["his"] is False
+    assert asks["ask-99.defect-1"]["his"] is False
+
+
+@pytest.mark.anyio
+async def test_stopped_runs_are_neutral_history_dedupes_double_end_and_skips_coordinator(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    daemon.submit("owner.said", "web/1", {"text": "Check GHA runner cost"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("run.ended", "run-2", {"outcome": "ok", "result": "Handled."})
+    daemon.submit("task", "ask-1", {"brief": "Measure GHA runner cost on main", "role": "builder"})
+    run_id = f"run-{daemon.state.seq}"
+    task_id = f"task-{daemon.state.seq}"
+    daemon.submit("task.stopped", task_id, {"why": "Already merged"})
+    daemon.submit("run.ended", run_id, {"outcome": "stopped", "result": "stopped: Already merged"})
+    daemon.submit("run.ended", run_id, {"outcome": "lost", "result": "stopped: process exited"})
+
+    view = web.project(daemon.state, 0.0)
+    stopped_run = next(r for r in view["runs"] if r["id"] == run_id)
+    assert (stopped_run["status"], stopped_run["reason"]) == ("stopped", "Already merged")
+    assert (view["tasks"][task_id]["status"], view["tasks"][task_id]["reason"]) == ("stopped", "Already merged")
+
+    hist = channel.page()["history"]
+    assert not any(m["subject"] == "run-2" for m in hist)
+    ends = [m for m in hist if m["subject"] == run_id]
+    assert len(ends) == 1
+    assert (ends[0]["label"], ends[0]["status"], ends[0]["text"]) == ("Builder stopped", "stopped", "Already merged")
+    for task in daemon.running:
+        task.cancel()
+
+
+@pytest.mark.anyio
+async def test_closed_run_api_serves_run_row_with_task_title_and_brief_on_demand(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Ship old fix"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    owner_run = daemon.state[MAIN].run
+    brief = "Fix parser timeout\nInspect the slow query path and add a regression test."
+    daemon.submit("task", "ask-1", {"brief": brief, "role": "builder"})
+    old_run = f"run-{daemon.state.seq}"
+    daemon.submit("run.started", old_run, {"host": "local", "stream": str(tmp_path / "old.jsonl"), "pid": 1})
+    daemon.submit("run.ended", old_run, {"outcome": "ok", "result": "Fixed the timeout.", "dollars": 0.42})
+    daemon.submit("say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "All fixed."}]}, "done": True})
+    post_id = f"post-{daemon.state.seq}"
+    daemon.submit("post.published", post_id, {"ref": "web/post-old"})
+    daemon.submit("run.ended", owner_run, {"outcome": "ok", "result": "Done."})
+    for i in range(22):
+        daemon.submit("owner.said", f"web/later-{i}", {"text": f"Later ask {i}"})
+        ask_id = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", ask_id, {"question": "route", "lane": MAIN, "channel": None})
+        daemon.submit("run.ended", daemon.state[MAIN].run, {"outcome": "ok", "result": "Done."})
+
+    assert not any(r["id"] == old_run for r in web.project(daemon.state, 0.0)["runs"])
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def get(path: str, token: str | None) -> tuple[bytes, bytes]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        hdr = "" if token is None else f"X-Ccu-Token: {token}\r\n"
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
+        raw = await reader.read()
+        writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        return head.split(b"\r\n")[0], body
+
+    try:
+        assert (await get(f"/api/run/{old_run}", None))[0] == b"HTTP/1.1 403 Forbidden"
+        assert (await get(f"/api/run/{old_run}", "wrong"))[0] == b"HTTP/1.1 403 Forbidden"
+        assert (await get("/api/run/ask-1", channel.token))[0] == b"HTTP/1.1 404 Not Found"
+        assert (await get("/api/run/run-99999", channel.token))[0] == b"HTTP/1.1 404 Not Found"
+
+        status, body = await get(f"/api/run/{old_run}", channel.token)
+        assert status == b"HTTP/1.1 200 OK"
+        row = json.loads(body)
+        assert (row["id"], row["status"], row["outcome"]) == (old_run, "done", "ok")
+        assert (row["result"], row["for_title"]) == ("Fixed the timeout.", "Ship old fix")
+        assert (row["task_title"], row["task_brief"]) == ("Fix parser timeout", brief)
+        assert (row["ask"], row["lane"], row["has_steps"]) == ("ask-1", MAIN, True)
+
+        owner_status, owner_body = await get(f"/api/run/{owner_run}", channel.token)
+        assert owner_status == b"HTTP/1.1 200 OK"
+        owner_row = json.loads(owner_body)
+        assert "task_title" not in owner_row and "task_brief" not in owner_row
+
+        daemon.ready = False
+        assert (await get(f"/api/run/{old_run}", channel.token))[0] == b"HTTP/1.1 503 Service Unavailable"
+    finally:
+        server.close()
+        for task in daemon.running:
+            task.cancel()
+
+
+

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import replace
 
 from . import slack
 from .effects import Outcome, executor
+from .hosts import seq
 from .model import Ask, Decision, Effect, Event, Post, Run, State, Task
 from .reduce import AFTER, HANDLERS, Result
 
@@ -21,13 +23,20 @@ def mark(state: State, ask: Ask | None) -> str | None:
     return "eyes"
 
 
+def progress(state: State, ask: Ask, tasks: Iterable[Task] | None = None) -> tuple[str | None, bool]:
+    get, on = state.subjects.get, [state.subjects.get(i) for i in ask.wait.until]
+    own = [r for r in on if isinstance(r, Run) and r.open and ask.id in (r.asks if r.role == "owner" else (r.about,))]
+    tasks = [t for t in (state.of(Task) if tasks is None else tasks) if t.ask == ask.id and t.open]
+    work = [r for t in tasks for i in t.wait.until if isinstance(r := get(i), Run) and r.open]
+    seen = [(r.wait.deadline or r.started or 0.0, seq(r.id), r.progress) for r in (*own, *work) if r.progress]
+    return (max(seen)[2] if seen else None), bool(own)
+
+
 def note(state: State, ask: Ask | None) -> str:
     if ask is None or ask.deleted or not ask.open:
         return ""
-    found = [r for id in ask.wait.until if isinstance(r := state.subjects.get(id), Run) and r.open]
-    if not (runs := [r for r in found if (ask.id in r.asks if r.role == "owner" else r.about == ask.id)]):
-        return ""
-    return next((r.progress for r in reversed(runs) if r.progress), ask.doing or "Reading your message")
+    step, own = progress(state, ask)
+    return step or ((ask.doing or "Reading your message") if own else "")
 
 
 def marked(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
