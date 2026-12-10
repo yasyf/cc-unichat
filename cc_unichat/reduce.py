@@ -124,7 +124,7 @@ def answered_in_thread(state: State, ask: Ask) -> bool:
     get, src = state.subjects.get, permalink(ask.source, True) if ask.source.startswith((WEB, "https://")) else None
     seen = {p.id for p in told(state, ask)}
     return any(
-        not p.returned and not (p.gone or p.folded) and (p.ref or p.open) and "task" not in p.doc
+        not p.returned and not p.gone and (p.ref or p.open) and "task" not in p.doc
         and (p.id in seen or (
             not isinstance(x := get(p.about), Ask | Post | Run)
             and owning(state, getattr(x, "about", "") or "") == ask
@@ -144,7 +144,7 @@ def place(state: State, about: str, to: str | None = None, apart: bool = False) 
     if to or apart or (ok and ask is not None and not answered_in_thread(state, ask)):
         return to or (None if apart else s)
     roots = sorted(
-        (p for p in state.of(Post) if not p.to and p.ref and not (p.gone or p.folded)
+        (p for p in state.of(Post) if not p.to and p.ref and not p.gone
          and p.channel == channel and p.ref.startswith((WEB, "https://"))
          and permalink(p.ref) in (None, permalink(p.ref, True))),
         key=post_key,
