@@ -2323,11 +2323,11 @@ async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_ruli
         assert "Already settled" in dec_row["closed"]
 
         daemon.submit("run.ended", "run-3", {"outcome": "ok", "result": "Flake fixed."})
-        task_status, task_body = await get("/api/item/task-2", channel.token)
+        task_status, task_body = await get("/api/item/task-3", channel.token)
         assert task_status == b"HTTP/1.1 200 OK"
         task_row = json.loads(task_body)
         assert (task_row["kind"], task_row["id"], task_row["open"], task_row["status"], task_row["ask"]) == (
-            "task", "task-2", False, "done", "ask-1",
+            "task", "task-3", False, "done", "ask-1",
         )
 
         daemon.ready = False
@@ -2369,8 +2369,3 @@ def test_your_words_closed_decisions_rejected_duplicates_and_run_title() -> None
     run_row = next(r for r in view["runs"] if r["id"] == run_id)
     end = [m for m in web.history([end_ev], story.state) if m["subject"] == run_id]
     assert end and end[0]["text"] == run_row["summary"] == "Workflow Audit"
-
-
-
-
-
