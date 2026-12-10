@@ -328,8 +328,9 @@ def configured(state: State, event: Event) -> Result:
     lane = state[event.subject]
     if not lane.context or f"page-{lane.id}" in state.subjects:
         return state, effects
-    return state.put(Page(id=f"page-{lane.id}", wait=None, about=lane.id, lane=lane.id,
-                          title=context.project_of(lane.context), at=event.at)), effects
+    title = context.project_of(lane.context)
+    page = Page(id=f"page-{lane.id}", wait=None, about=lane.id, lane=lane.id, title=title, at=event.at)
+    return state.put(page), effects
 
 
 @on("decide")
@@ -348,8 +349,8 @@ def routed(state: State, event: Event) -> Result:
     state, effects = core["judge:route"](state, event)
     if not fresh or lane not in state.subjects or f"page-{lane}" in state.subjects:
         return state, effects
-    title = prcard.titled(state[event.subject].words)
-    page = Page(id=f"page-{lane}", wait=None, about=lane, lane=lane, title=title, at=event.at, post=f"post-{event.seq}")
+    title, post = prcard.titled(state[event.subject].words), f"post-{event.seq}"
+    page = Page(id=f"page-{lane}", wait=None, about=lane, lane=lane, title=title, at=event.at, post=post)
     return state.put(page), effects
 
 
@@ -392,11 +393,14 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
          summaries: Mapping[str, AskSummary], made: Mapping[str, Sequence[dict[str, Any]]]) -> dict[str, Any]:
     """What a cc-ui block draws live: its `items`, or every task, decision and PR under its `scope`, as they stand."""
     if block["kind"] == "cost":
-        by = (cost := summary(state, at))["by"]
-        lanes = {id: lane_name(state, id) for id in by["lane"] if id != "unknown"}
-        found = [a for a in map(state.subjects.get, by["ask"]) if isinstance(a, Ask)]
-        asks = {a.id: a.title or short(a.words, 72, True) for a in found}
-        return {"cost": cost, "lanes": lanes, "asks": asks, "roles": {r: role_name(r) for r in by["role"]}}
+        cost = summary(state, at)
+        lanes = {id: lane_name(state, id) for id in cost["by"]["lane"] if id != "unknown"}
+        asks = {
+            id: a.title or short(a.words, 72, True)
+            for id in cost["by"]["ask"]
+            if isinstance(a := state.subjects.get(id), Ask)
+        }
+        return {"cost": cost, "lanes": lanes, "asks": asks, "roles": {r: role_name(r) for r in cost["by"]["role"]}}
     kind, _, of = block.get("scope", "all").partition(":")
     asks = {a.id for a in state.of(Ask) if {"all": a.open, "ask": of == a.id}.get(kind, of in (a.lane, *a.priorities))}
     work = (s for s in state.subjects.values() if isinstance(s, Task | Decision | Change) and type(s) is not Approval)
@@ -413,16 +417,16 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
         runs = by.get(s.id, ())
         if isinstance(s, Task):
             ended = max((r.finished for r in runs if r.finished), default=None) if not s.open else None
+            spent = {"started": min((r.started for r in runs if r.started), default=None), "finished": ended}
             rec = next((x for r in runs for x in made.get(r.id, ())), None)
-            spent = {"started": min((r.started for r in runs if r.started), default=None), "finished": ended,
-                     "dollars": sum(r.dollars for r in runs), "record": rec, "role": role_name(s.role)}
+            spent |= {"dollars": sum(r.dollars for r in runs), "record": rec, "role": role_name(s.role)}
             out["tasks"].append(item | spent | {"state": item["status"], "href": f"#/item/{s.id}"})
         elif isinstance(s, Change) and (s.open or named):
             card = s.approval if s.approval and state[s.approval].open else None
             opts = next((b for b in state[card].doc["blocks"] if b["kind"] == "options"), {}) if card else {}
-            pr = {"card": card, "url": s.url, "head": s.head, "checks": dict(s.checks), "waiting": bool(card),
-                  "options": [APPROVE, HOLD], "ready": s.ready, "staging": s.staging}
-            out["prs"].append(item | pr | {k: opts[k] for k in ("recommended", "reason") if opts.get(k)})
+            rec = {k: opts[k] for k in ("recommended", "reason") if opts.get(k)}
+            pr = {"card": card, "url": s.url, "head": s.head, "checks": dict(s.checks), "waiting": bool(card)}
+            out["prs"].append(item | pr | {"options": [APPROVE, HOLD], "ready": s.ready, "staging": s.staging} | rec)
         elif isinstance(s, Decision) and type(s) is not Approval and (named or not rejected(state, s)):
             opts = next((b for b in s.doc["blocks"] if b["kind"] == "options"), {})
             story = next((b for b in s.doc["blocks"] if b["kind"] == "story"), {})
@@ -450,9 +454,10 @@ def derived(state: State, about: Lane, summaries: Mapping[str, AskSummary]) -> l
         prefix = f"{context.project_of(about.context)}/"
         recs = sorted((r for r in state.of(Record) if r.commit and r.id.startswith(prefix)), key=lambda r: r.id)
         cited = {ref for d in state.live(Decision) if d.lane == lid for ref in context.cited(d.doc)}
-        pairs = (("cards", [r.id for r in recs if r.kind == "deviation" and r.open and r.id not in cited]),
-                 ("live", [*(r.id for r in recs if r.kind == "edge" and r.status == "open"), *live_asks]),
-                 ("progress", [r.id for r in recs if r.kind == "chunk"]), ("tasks", tasks))
+        devs = [r.id for r in recs if r.kind == "deviation" and r.open and r.id not in cited]
+        edges = [r.id for r in recs if r.kind == "edge" and r.status == "open"]
+        chunks = [r.id for r in recs if r.kind == "chunk"]
+        pairs = (("cards", devs), ("live", [*edges, *live_asks]), ("progress", chunks), ("tasks", tasks))
     else:
         pairs = (("live", live_asks), ("tasks", tasks))
     waits = [{"kind": "waits", "title": "Waiting on you", "items": wait}] if wait else []
@@ -527,10 +532,10 @@ def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any] | None = No
     out = {"id": id, "title": page_title(state, page), "about": page.about, "blocks": blocks} | (page.head or {})
     out["rows"] = {b["id"]: rows(state, b, at, by, s, made) for b in blocks if b["kind"] in BOUND}
     if isinstance(sub, Ask):
-        extra = {k: v for k, v in (("deliverable", context.deliverable_of(sub)),
-                                   ("your_words", owner_words(state, sub))) if v}
-        out["ask"] = {"id": sub.id, "title": sub.title or short(sub.words, 96, True), "words": sub.words,
-                      "open": sub.open, "his": sub.parent is None and sub.source not in state.subjects} | extra
+        out["ask"] = {"id": sub.id, "title": sub.title or short(sub.words, 96, True), "words": sub.words}
+        out["ask"] |= {"open": sub.open, "his": sub.parent is None and sub.source not in state.subjects}
+        out["ask"] |= {"deliverable": goal} if (goal := context.deliverable_of(sub)) else {}
+        out["ask"] |= {"your_words": words} if (words := owner_words(state, sub)) else {}
     return out
 
 

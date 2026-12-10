@@ -417,12 +417,13 @@ def offer(change: Change) -> dict[str, Any]:
 
 def advance(state: State, event: Event, change: Change, effects: list[Effect], tell: bool = False) -> Result:
     prior, updated = state.subjects.get(change.id), None
-    bypass, closed = state.subjects.get(change.bypass) if change.bypass else None, change.status != "open"
-    if bypass is not None and bypass.open and (bypass.head != change.head or closed):
-        state, retracted = withdraw(state, event, bypass.id, f"the PR {change.status}" if closed else "the PR changed")
+    bypass = state.subjects.get(change.bypass) if change.bypass else None
+    if bypass is not None and bypass.open and (bypass.head != change.head or change.status != "open"):
+        why = f"the PR {change.status}" if change.status != "open" else "the PR changed"
+        state, retracted = withdraw(state, event, bypass.id, why)
         change, effects = replace(change, bypass=None), [*effects, *retracted]
     approval = state.subjects.get(change.approval) if change.approval else None
-    if closed:
+    if closed := change.status != "open":
         if approval is not None and approval.open:
             state = state.put(replace(approval, wait=None, closed=f"the PR {change.status}", closed_at=event.at))
         change, tell = replace(change, wait=None), True

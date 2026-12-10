@@ -12,7 +12,6 @@ from typing import Any
 from urllib.parse import unquote
 
 from . import config, context, effects, hosts, pages, spend, webhook
-from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, resolve_change, spawned
 from .daemon import STARTING, Daemon
 from .doc import REF
@@ -21,17 +20,20 @@ from .hosts import JOB, META, seq
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
 from .reduce import HANDLERS, JUDGE_LEASE, MAIN, Result, lane_of, on, owning, route
+from .run import box_lines, steps
 from .threads import placed
 
 PORT, TOKEN, PAGE = 41330, b"{{token}}", 200
 RANKS = ("Incident", "Priority", "")
 NAV = (("queue", "Queue"), ("now", "Now"), ("agents", "Agents"), ("history", "History"))
-KEYS = {"a": "Approve the PR in focus", "u": "Undo your answer", "1-9": "Pick that option", "j": "Next item",
-        "k": "Previous item", "o": "Open its full view", "/": "Ask about it",
-        "g": "Go to a screen: q queue, n now, a agents, h history"}
-MOMENTS = ("kind in ('owner.said', 'decision.answered', 'decide', 'run.ended') or "
-           "kind in ('github', 'change.read') and json_extract(data, '$.state') = 'merged' or "
-           "kind = 'change.reported' and json_extract(data, '$.head') is not null")
+KEYS = {"a": "Approve the PR in focus", "u": "Undo your answer", "1-9": "Pick that option", "j": "Next item"}
+KEYS |= {"k": "Previous item", "o": "Open its full view", "/": "Ask about it"}
+KEYS |= {"g": "Go to a screen: q queue, n now, a agents, h history"}
+MOMENTS = (
+    "kind in ('owner.said', 'decision.answered', 'decide', 'run.ended') or "
+    "kind in ('github', 'change.read') and json_extract(data, '$.state') = 'merged' or "
+    "kind = 'change.reported' and json_extract(data, '$.head') is not null"
+)
 STALE = "Not recorded: this card changed since it was drawn. Read it again, then answer."
 FORBIDDEN = "Not recorded: the daemon did not recognize this tab. Reload the page, then answer."
 CUSTOM = "Not recorded: custom frames may not send write actions."
@@ -46,13 +48,14 @@ core_publish, core_retract, core_react = EXECUTORS["publish"], EXECUTORS["retrac
 
 @on("owner.said")
 def said(state: State, event: Event) -> Result:
-    about = event.data.get("about")
-    home, card = (owning(state, about), state.subjects.get(about)) if about else (None, None)
+    data, about = event.data, event.data.get("about")
+    home = owning(state, about) if about else None
+    card = state.subjects.get(about) if about else None
     lane = home.lane if home is not None else lane_of(state, about) if isinstance(card, Decision) else None
     if lane is None or any(ask.source == event.subject for ask in state.of(Ask)):
         return core_said(state, event)
-    ask = Ask(id=f"ask-{event.seq}", wait=Wait(deadline=event.at + JUDGE_LEASE),
-              words=event.data["text"], source=event.subject, about=about)
+    wait = Wait(deadline=event.at + JUDGE_LEASE)
+    ask = Ask(id=f"ask-{event.seq}", wait=wait, words=data["text"], source=event.subject, about=about)
     return route(state.put(ask), placed(event, home), ask, lane)
 
 
@@ -95,9 +98,9 @@ def run_row(state: State, r: Run, names: Mapping[str, str], made: Mapping[str, l
 def change_row(state: State, c: Change, names: Mapping[str, str]) -> dict[str, Any]:
     fs = "id repo number lane url title body head status base branch staging verdict ready refused changed".split()
     ask, app = state.subjects.get(c.ask), c.approval if c.approval and state[c.approval].open else None
-    row = {f: getattr(c, f) for f in fs} | {"files": list(c.files), "lead": dict(c.lead), "checks": dict(c.checks),
-           "reviewed": list(c.reviewed), "stored": list(c.stored), "ask": c.ask,
-           "tap": c.tap["answer"] if c.tap else None, "approval": app}
+    row = {f: getattr(c, f) for f in fs} | {"files": list(c.files), "lead": dict(c.lead), "checks": dict(c.checks)}
+    row |= {"reviewed": list(c.reviewed), "stored": list(c.stored), "ask": c.ask}
+    row |= {"tap": c.tap["answer"] if c.tap else None, "approval": app}
     return row | {"project": project_name(state, ask, names) if isinstance(ask, Ask) else None}
 
 
@@ -156,14 +159,18 @@ def citation(state: State, s: Ruling | Record) -> dict[str, Any]:
 
 def project(state: State, at: float) -> dict[str, Any]:
     """Everything the dashboard draws at time `at`, as one JSON value: a pure function of the daemon's state."""
-    held, asks, live_changes = holders(state), list(state.live(Ask)), list(state.live(Change))
-    asked, all_tasks = {a.id for a in asks}, list(state.of(Task))
+    held, asks = holders(state), list(state.live(Ask))
+    asked, live_changes = {a.id for a in asks}, list(state.live(Change))
+    all_tasks = list(state.of(Task))
     tasks = [t for t in all_tasks if t.open or t.ask in asked]
     lane_counts: dict[str, dict[str, int]] = defaultdict(lambda: {"done": 0, "failed": 0, "working": 0, "total": 0})
-    for t in (t for t in all_tasks if t.lane and t.outcome != "stopped"):
-        lane_counts[t.lane]["total"] += 1
-        lane_counts[t.lane]["working" if t.open else "done" if t.outcome in pages.OK else "failed"] += 1
+    for t in all_tasks:
+        if t.lane and t.outcome != "stopped":
+            c = lane_counts[t.lane]
+            c["total"] += 1
+            c["working" if t.open else "done" if t.outcome in pages.OK else "failed"] += 1
     kept_tasks, absorbed = pages.units(state, [t.id for t in tasks])
+    kept = set(kept_tasks)
     decisions = [d for d in state.of(Decision) if (d.open or d.ask in asked) and not pages.rejected(state, d)]
     posts_by, since_by, docs = defaultdict(list), {}, [d.doc for d in decisions]
     for p in state.of(Post):
@@ -221,14 +228,13 @@ def project(state: State, at: float) -> dict[str, Any]:
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
     shown |= {r.id for r in staff[-20:]} | {r.id for r in staff if r.about in active and seq(r.id) >= active[r.about]}
     runs = [run_row(state, r, names, made_by) for r in staff if r.open or {r.id, r.about} & shown]
+    decs, chgs = sum(i["kind"] == "decision" for i in queue), sum(i["kind"] == "change" for i in queue)
     out: dict[str, Any] = {"nav": [{"id": id, "label": label, "href": f"#/{id}"} for id, label in NAV], "keys": KEYS}
-    out["band"] = {"decisions": sum(i["kind"] == "decision" for i in queue),
-                   "changes": sum(i["kind"] == "change" for i in queue),
-                   "incidents": [a.id for a in asks if rank(state, a) == 0]}
+    out["band"] = {"decisions": decs, "changes": chgs, "incidents": [a.id for a in asks if rank(state, a) == 0]}
     out |= {"queue": queue, "projects": projs, "priorities": [x for x in lanes if x["rank"] < 2], "lanes": lanes}
     all_pages = list(state.of(pages.Page))
     pages_by, sums = pages.grouped(all_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at)
-    tasks_by = pages.grouped((t for t in tasks if t.id in set(kept_tasks)), lambda t: t.ask)
+    tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
     out["asks"] = {
         a.id: ask_row(state, a, sums[a.id], held, names, posts_by[a.id], pages_by[a.id],
@@ -282,27 +288,32 @@ def project_name(state: State, ask: Ask, names: Mapping[str, str]) -> str:
 def item(state: State, decision: Decision, held: Mapping[str, set[str]], busy: bool,
          since: float | None, names: Mapping[str, str]) -> dict[str, Any]:
     ask, change = owning(state, decision.id), state[decision.change] if isinstance(decision, Approval) else None
-    kinds = ((Change, 0, "change", lambda s: s.title or s.id),
-             (Task, 1, "task", lambda s: s.title or pages.short(s.brief, 60, True)),
-             (Decision, 2, "decision", lambda s: title(s.doc) or s.title or s.id),
-             (Ask, 3, "ask", lambda s: s.title or pages.short(s.words, 60, True)))
-    rows = sorted((n, s.id, {"id": s.id, "kind": k, "title": f(s)})
-                  for i in blocking(held, decision.id) - ({change.id} if change else set())
-                  for cls, n, k, f in kinds if isinstance(s := state.subjects.get(i), cls))
+    kinds = (
+        (Change, 0, "change", lambda s: s.title or s.id),
+        (Task, 1, "task", lambda s: s.title or pages.short(s.brief, 60, True)),
+        (Decision, 2, "decision", lambda s: title(s.doc) or s.title or s.id),
+        (Ask, 3, "ask", lambda s: s.title or pages.short(s.words, 60, True)),
+    )
+    rows = sorted(
+        (n, s.id, {"id": s.id, "kind": k, "title": f(s)})
+        for i in blocking(held, decision.id) - ({change.id} if change else set())
+        for cls, n, k, f in kinds if isinstance(s := state.subjects.get(i), cls)
+    )
     level = rank(state, ask) if ask else (state[decision.lane].rank if decision.lane in state.subjects else 2)
     unlocks, head = [r for _, _, r in rows], change.title if change else title(decision.doc) or decision.title
-    out = {"id": decision.id, "kind": "change" if change else "decision", "lane": decision.lane, "rank": level,
-           "title": head, "ask": ask.id if ask else None, "runs": [], "answering": busy, "since": since,
-           "project": project_name(state, ask, names) if ask else names.get(decision.lane),
-           "change": change.id if change else None, "priorities": list(ask.priorities) if ask else [],
-           "blocks": len(unlocks), "unlocks": unlocks, "options": options(decision)}
+    out = {"id": decision.id, "kind": "change" if change else "decision", "lane": decision.lane, "rank": level}
+    out |= {"title": head, "ask": ask.id if ask else None, "runs": [], "answering": busy, "since": since}
+    project = project_name(state, ask, names) if ask else names.get(decision.lane)
+    out |= {"project": project, "change": change.id if change else None}
+    out |= {"priorities": list(ask.priorities) if ask else [], "blocks": len(unlocks), "unlocks": unlocks}
     if busy:
-        return out | {"why": "Being answered: it ranks lower until the reply comes back"}
+        return out | {"why": "Being answered: it ranks lower until the reply comes back", "options": options(decision)}
     named = [names[p] for p in ask.priorities if p in names and state[p].rank == 1] if level == 1 and ask else []
     labels = [f"“{u['title']}”" for u in unlocks]
     tail = "" if len(labels) < 2 else f" and {labels[1] if len(labels) == 2 else f'{len(labels) - 1} more'}"
     holds = f"holds up {labels[0]}{tail}" if labels else "holds nothing else up"
-    return out | {"why": " · ".join(filter(None, [f"Priority: {', '.join(named)}" if named else RANKS[level], holds]))}
+    why = " · ".join(filter(None, [f"Priority: {', '.join(named)}" if named else RANKS[level], holds]))
+    return out | {"why": why, "options": options(decision)}
 
 
 def title(doc: Mapping[str, Any]) -> str:
@@ -331,8 +342,11 @@ def href(state: State, target: str) -> str:
 def news(before: State, after: State) -> list[dict[str, str]]:
     """What a push tells the owner with a browser notification: a new item waiting on them, or a reply to their ask."""
     d_new = [d for d in after.live(Decision) if not (d.id in before.subjects and before[d.id].open)]
-    told = [{"title": "Needs you", "href": href(after, d.id),
-             "body": after[d.change].title if isinstance(d, Approval) else title(d.doc) or d.title} for d in d_new]
+    told = [
+        {"title": "Needs you", "body": after[d.change].title if isinstance(d, Approval) else title(d.doc) or d.title,
+         "href": href(after, d.id)}
+        for d in d_new
+    ]
     for p in after.of(Post):
         was = before.subjects.get(p.id)
         if p.ref and not (was and was.ref) and isinstance(asked := after.subjects.get(p.about), Ask):
@@ -361,8 +375,8 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             found = next((a.id for a in state.of(Ask) if a.source == event.subject), None) if state else None
             said, ask_id, for_title = {"label": "You asked", "text": data["text"]}, found, None
         case "decision.answered":
-            head = (state[sub.change].title if isinstance(sub, Approval) else "") or (
-                title(sub.doc) if isinstance(sub, Decision) else "")
+            head = state[sub.change].title if isinstance(sub, Approval) else ""
+            head = head or (title(sub.doc) if isinstance(sub, Decision) else "")
             said = {"label": "You decided", "text": f"{head}: {data['answer']}" if head else data["answer"]}
         case "decide":
             said = {"label": "Decision opened", "text": title(data["doc"])}
@@ -392,8 +406,8 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             about = state.subjects.get(sub.about) if state and isinstance(sub, Run) else None
             task = about.title or pages.short(about.brief, title=True) if isinstance(about, Task) else None
             done = (sub.title if isinstance(sub, Run) else None) or task or for_title or "Turn completed"
-            said = {"label": f"{role} {'finished' if st == 'done' else st}", "status": st,
-                    "dollars": sub.dollars if isinstance(sub, Run) else data.get("dollars", 0.0),
+            paid = sub.dollars if isinstance(sub, Run) else data.get("dollars", 0.0)
+            said = {"label": f"{role} {'finished' if st == 'done' else st}", "status": st, "dollars": paid,
                     "text": done if st == "done" else (pages.failure(outcome, res) or done)}
         case _:
             return None
@@ -464,15 +478,14 @@ class Web:
         was = before.subjects.get(m["subject"]) if m and m["kind"] in ("merged", "run.ended") else None
         told, said = news(before, after), [m] if m and not (isinstance(was, Change | Run) and not was.open) else []
         for woke, p in self.streams.items():
-            p |= {"seq": after.seq, "view": view, "news": [*p.get("news", []), *told][-PAGE:],
-                  "moments": [*p.get("moments", []), *said][-PAGE:]}
+            p |= {"seq": after.seq, "view": view, "news": [*p.get("news", []), *told][-PAGE:]}
+            p["moments"] = [*p.get("moments", []), *said][-PAGE:]
             woke.set()
 
     def page(self, after: int = 0, before: int | None = None) -> dict[str, Any]:
         events = self.daemon.log.page(MOMENTS, after, before or self.daemon.state.seq + 1, PAGE)
-        full = len(events) == PAGE
-        return {"history": history(events, self.daemon.state), "more": events[0].seq if full else None,
-                "since": 0 if full else after}
+        hist, full = history(events, self.daemon.state), len(events) == PAGE
+        return {"history": hist, "more": events[0].seq if full else None, "since": 0 if full else after}
 
     def snapshot(self, after: int = 0) -> bytes:
         self.shown = digest(view := project(self.daemon.state, self.daemon.now()))
@@ -488,12 +501,14 @@ class Web:
         self.owner, tls = net["login"], None
         if home and net["https"]:
             (folder := home / "web").mkdir(parents=True, exist_ok=True)
-            cert, key = str(folder / "tls.crt"), str(folder / "tls.key")
-            if await run("tailscale", "cert", "--cert-file", cert, "--key-file", key, net["name"]) is not None:
+            cert, key = folder / "tls.crt", folder / "tls.key"
+            cmd = ("tailscale", "cert", "--cert-file", str(cert), "--key-file", str(key), net["name"])
+            if await run(*cmd) is not None:
                 (tls := ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)).load_cert_chain(cert, key)
         for address in net["addresses"]:
             await asyncio.start_server(lambda r, w: self.handle(r, w, False), address, port, ssl=tls)
-        effects.URL = f"{'https' if tls else 'http'}://{net['name'] if tls else net['name'].split('.')[0]}:{port}/"
+        scheme, host = ("https", net["name"]) if tls else ("http", net["name"].split(".")[0])
+        effects.URL = f"{scheme}://{host}:{port}/"
         return [effects.URL, f"http://127.0.0.1:{port}/"]
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, local: bool) -> None:
@@ -524,20 +539,19 @@ class Web:
                     r = s.subjects.get(unquote(path[9:-6]))
                     p = Path(r.stream) if isinstance(r, Run) and r.stream else None
                     after = int(target.partition("after=")[2].split("&")[0] or 0)
-                    got = runner.steps(p, after) if p and p.is_file() else None
+                    got = steps(p, after) if p and p.is_file() else None
                 elif signed:
                     got = item_row(s, unquote(path[10:]), self.daemon.now())
                 out = {"error": FORBIDDEN} if not signed else got
-                reply = response(403 if not signed else 200 if out else 404,
-                                 json.dumps(out, default=sorted).encode() if out else b"")
+                body = json.dumps(out, default=sorted).encode() if out else b""
+                reply = response(403 if not signed else 200 if out else 404, body)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
                 body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))
                 raw = None if local else await run("tailscale", "whois", "--json", writer.get_extra_info("peername")[0])
                 who = json.loads(raw) if raw is not None else None
                 if path != "/act":
-                    node = who["Node"]["Name"].partition(".")[0] if who else None
-                    live = [r for r in self.daemon.state.live(Run)
-                            if node and r.workspace == node and hosts.host(r) == "remote"]
+                    node, runs = who["Node"]["Name"].partition(".")[0] if who else None, self.daemon.state.live(Run)
+                    live = [r for r in runs if node and r.workspace == node and hosts.host(r) == "remote"]
                     if len(live) != 1:
                         err = {"refused": f"no open remote run for {node or 'peer'}"}
                         reply = response(403, json.dumps(err).encode())
@@ -564,9 +578,9 @@ class Web:
         """Start a box job for a remote run, or follow one from its lines-th line; either reply ends with exit N."""
         ans: dict[str, Any] = {}
         if (task := body.get("task")) is None:
-            needs = {k: body[k] for k in ("command", "ref") if body.get(k) is not None}
-            data = {"run": caller.id, "brief": body.get("command"), "role": JOB, "repo": body.get("repo"),
-                    "needs": needs | {"host": hosts.BOX, "follow": caller.id}}
+            needs = {k: body[k] for k in ("command", "ref") if body.get(k) is not None} | {"host": hosts.BOX}
+            data = {"run": caller.id, "brief": body.get("command"), "role": JOB, "repo": body.get("repo")}
+            data["needs"] = needs | {"follow": caller.id}
             ans = self.daemon.answer({"kind": "task", "subject": "", "data": data}, local=False)
             task = f"task-{ans.get('seq')}"
         elif not isinstance(t := self.daemon.state.subjects.get(task), Task) or (t.role, t.lane) != (JOB, caller.lane):
@@ -580,7 +594,7 @@ class Web:
         try:
             while True:
                 moved.clear()
-                lines, code = runner.box_lines(self.daemon.state, task, seen)
+                lines, code = box_lines(self.daemon.state, task, seen)
                 said = [*lines[sent:], *[f"exit {code}"] * (code is not None)]
                 writer.write("".join(f"{line}\n" for line in said).encode())
                 sent = max(sent, len(lines))
@@ -656,14 +670,15 @@ def served(path: str, token: str) -> tuple[int, bytes]:
 async def run(*args: str) -> str | None:
     try:
         code, out = await spawned(*args)
-        return out if code == 0 else None
     except FileNotFoundError:
         return None
+    return out if code == 0 else None
 
 
 async def tailscale() -> dict[str, Any] | None:
     if (status := await run("tailscale", "status", "--self", "--peers=false", "--json")) is None:
         return None
-    me, users = (read := json.loads(status))["Self"], read["User"]
-    return {"name": me["DNSName"].rstrip("."), "addresses": me["TailscaleIPs"],
-            "login": users[str(me["UserID"])]["LoginName"], "https": bool(read.get("CertDomains"))}
+    read = json.loads(status)
+    me, https = read["Self"], bool(read.get("CertDomains"))
+    login = read["User"][str(me["UserID"])]["LoginName"]
+    return {"name": me["DNSName"].rstrip("."), "addresses": me["TailscaleIPs"], "login": login, "https": https}
