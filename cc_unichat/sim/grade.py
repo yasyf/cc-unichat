@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from ..model import Ask, Post, Run, State, Subject
-from . import Scenario, Trace
+from . import Scenario, Trace, renamed
 
 
 def grounded(state: State, subject: Subject, seen: frozenset[str] = frozenset()) -> bool:
@@ -82,25 +83,23 @@ def caused(trace: Trace, kind: str, cause: str | list[str]) -> bool:
 
 
 def grade(scenario: Scenario, *traces: Trace) -> list[str]:
-    expect = scenario.expect
-
-    def each(check: Callable[[Trace], bool]) -> bool:
-        return all(check(trace) for trace in traces)
+    def each(check: Callable[[Trace, Mapping[str, Any]], bool]) -> bool:
+        return all(check(trace, renamed(scenario.expect, trace.ids)) for trace in traces)
 
     def p90(name: str, samples: Callable[[Trace], list[float]]) -> bool:
-        return p(0.9, [s for trace in traces for s in samples(trace)]) <= expect.get(name, float("inf"))
+        return p(0.9, [s for trace in traces for s in samples(trace)]) <= scenario.expect.get(name, float("inf"))
 
     checks = {
-        "no open subject lacks a waker": each(lambda t: not stalled(t.state) and not dangling(t.state)),
-        "no defects": each(lambda t: dict(t.state.defects) == expect.get("defects", {})),
+        "no open subject lacks a waker": each(lambda t, x: not stalled(t.state) and not dangling(t.state)),
+        "no defects": each(lambda t, x: dict(t.state.defects) == x.get("defects", {})),
         "reaction_s": p90("reaction_s", reactions),
         "answer_s": p90("answer_s", answers),
         "say_s": p90("say_s", says),
-        "dollars": each(lambda t: sum(run.dollars for run in t.state.of(Run)) <= expect.get("dollars", float("inf"))),
-        "model_calls": each(lambda t: model_calls(t) <= expect.get("model_calls", float("inf"))),
-        "closed": each(lambda t: {*expect.get("closed", [])} <= {k for k, x in t.state.subjects.items() if not x.open}),
-        "open": each(lambda t: {*expect.get("open", [])} <= {k for k, x in t.state.subjects.items() if x.open}),
-        "absent": each(lambda t: all(id not in t.state.subjects for id in expect.get("absent", []))),
-        "caused": each(lambda t: all(caused(t, kind, cause) for kind, cause in expect.get("caused", {}).items())),
+        "dollars": each(lambda t, x: sum(run.dollars for run in t.state.of(Run)) <= x.get("dollars", float("inf"))),
+        "model_calls": each(lambda t, x: model_calls(t) <= x.get("model_calls", float("inf"))),
+        "closed": each(lambda t, x: {*x.get("closed", [])} <= {k for k, s in t.state.subjects.items() if not s.open}),
+        "open": each(lambda t, x: {*x.get("open", [])} <= {k for k, s in t.state.subjects.items() if s.open}),
+        "absent": each(lambda t, x: all(id not in t.state.subjects for id in x.get("absent", []))),
+        "caused": each(lambda t, x: all(caused(t, kind, cause) for kind, cause in x.get("caused", {}).items())),
     }
     return [name for name, passed in checks.items() if not passed]

@@ -650,6 +650,6 @@ def sim(paths: tuple[Path, ...], live: bool, runs: int, serve: int | None) -> No
 async def shown(scenario: Scenario, home: Path, port: int) -> None:
     await play(scenario, home)
     running = Daemon(Log(home / "log.db"), {})
-    running.executors = {k: v for k, v in scripted(scenario, running).items() if k != "run.start"}
+    running.executors = {k: v for k, v in scripted(scenario, running, {}, {}).items() if k != "run.start"}
     click.echo(f"dashboard: {' '.join(await web.Web(running).listen(port))}")
     await asyncio.Event().wait()
