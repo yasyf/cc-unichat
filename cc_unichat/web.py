@@ -243,17 +243,21 @@ def project(state: State, at: float) -> dict[str, Any]:
         (item(state, d, held, d.id in busy_decs, since_by.get(d.id), names) for d in decisions if d.open),
         key=lambda i: (i["answering"], i["rank"], -i["blocks"], i["since"] or 0.0, i["id"]),
     )
+    cost, zone = spend.summary(state, at), spend.budget(state).zone
     lanes, lane_at = [], {}
     for ln in state.of(Lane):
         page = p if isinstance(p := state.subjects.get(f"page-{ln.id}"), pages.Page) else None
         head = (page.head or {}) if page else {}
         lane_at[ln.id] = at_ln = max(page.at if page else 0.0, run_at.get(ln.id, 0.0))
-        summary = head.get("summary") or (head.get("glance") or {}).get("status") or ""
+        headline = page.title if page and page.blocks else None
+        fallback = headline if headline and headline != names[ln.id] else ""
+        summary = head.get("summary") or (head.get("glance") or {}).get("status") or fallback
         row = {"id": ln.id, "name": names[ln.id], "rank": ln.rank, "run": ln.run, "at": at_ln}
         row |= {"kind": "priority" if ln.rank < 2 else "project", "asks": asks_by_lane[ln.id]}
-        row |= {"title": page.title if page and page.blocks else names[ln.id], "summary": summary}
+        row |= {"title": names[ln.id], "headline": headline, "summary": summary}
         counts = lane_counts.get(ln.id, {"done": 0, "failed": 0, "working": 0, "total": 0})
-        lanes.append(row | {"page": page.id if page else None, "tasks": dict(counts)})
+        paid = cost["by"]["lane"].get(ln.id, 0.0)
+        lanes.append(row | {"page": page.id if page else None, "tasks": dict(counts), "dollars": paid})
         if ln.id not in active and (
             lane_asks.get(ln.id) or counts["total"] or ln.id in run_at or (page and (page.blocks or head))
         ):
@@ -274,10 +278,15 @@ def project(state: State, at: float) -> dict[str, Any]:
             key=lambda kv: (not any(kv[1].values()), -max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0]),
         )
     ]
-    shown = asked | {t.id for t in tasks} | {c.id for c in live_changes}
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
-    shown |= {r.id for r in staff[-20:]} | {r.id for r in staff if r.about in active and seq(r.id) >= active[r.about]}
-    runs = [run_row(state, r, names, made_by) for r in staff if r.open or {r.id, r.about} & shown]
+    today_staff = {r.id for r in spend.spent(state, at, zone) if r.role != "judge"}
+    if today_staff:
+        runs = [run_row(state, r, names, made_by) for r in staff if r.open or r.id in today_staff]
+    else:
+        shown = asked | {t.id for t in tasks} | {c.id for c in live_changes}
+        shown |= {r.id for r in staff[-20:]}
+        shown |= {r.id for r in staff if r.about in active and seq(r.id) >= active[r.about]}
+        runs = [run_row(state, r, names, made_by) for r in staff if r.open or {r.id, r.about} & shown]
     decs, chgs = sum(i["kind"] == "decision" for i in queue), sum(i["kind"] == "change" for i in queue)
     out: dict[str, Any] = {"nav": [{"id": id, "label": label, "href": f"#/{id}"} for id, label in NAV], "keys": KEYS}
     out["band"] = {"decisions": decs, "changes": chgs, "incidents": [a.id for a in asks if rank(state, a) == 0]}
@@ -305,8 +314,8 @@ def project(state: State, at: float) -> dict[str, Any]:
     out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at) for t in tasks}
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
     out["decisions"] = {d.id: decision_row(state, d, at, all_posts) for d in decisions}
-    out |= {"cost": spend.summary(state, at), "listed": pages.listed(state, at, all_posts)}
-    out["zone"] = spend.budget(state).zone
+    out |= {"cost": cost, "listed": pages.listed(state, at, all_posts)}
+    out["zone"] = zone
     pre = (runs_by, sums, made_by, all_posts)
     out["pages"] = {id: pages.view(state, id, at, pre) for id in [pages.COST, *(p.id for p in shown_pages)]}
     cited = targets | {t for p in all_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
