@@ -1726,3 +1726,33 @@ def test_heading_and_cost_labels_strip_control_chars_and_collapse_doubled_titles
         "ask-1": "Status update: missing item and remaining inventory",
         "ask-2": "Why recording takes an hour",
     }
+
+
+def test_a_decision_pages_unscoped_live_blocks_show_only_its_own_asks_work() -> None:
+    story = routed()
+    story("task", "ask-1", brief="Build migration script", role="builder")
+    own_task = f"task-{story.state.seq}"
+    story("decide", "ask-1", doc=QUESTION)
+    dec = f"dec-{story.state.seq}"
+    story("owner.said", "C2/1.0", text="Audit unrelated billing", channel="C2")
+    other_ask = f"ask-{story.state.seq}"
+    story("judge.answered", other_ask, question="route", lane="lane-b", channel="C2")
+    story("task", other_ask, brief="Check billing alerts", role="builder")
+    other_task = f"task-{story.state.seq}"
+    story(
+        "page",
+        "lane-a",
+        page=f"page-{dec}",
+        title="Rollout story",
+        blocks=[
+            {"kind": "tasks"},
+            {"kind": "custom", "html": "<div></div>", "code": "kit.live(() => {})", "height": 120},
+            {"kind": "tasks", "scope": "all"},
+        ],
+    )
+
+    drawn = pages.view(story.state, f"page-{dec}", 0.0)
+    assert drawn["ask"]["id"] == "ask-1"
+    assert [t["id"] for t in drawn["rows"]["b1"]["tasks"]] == [own_task]
+    assert [t["id"] for t in drawn["rows"]["b2"]["tasks"]] == [own_task]
+    assert {t["id"] for t in drawn["rows"]["b3"]["tasks"]} == {own_task, other_task}

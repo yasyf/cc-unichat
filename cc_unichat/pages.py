@@ -678,7 +678,7 @@ def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None
     page, raw, about = state[id], state[id].blocks, state.subjects.get(state[id].about)
     match state.subjects.get(id.removeprefix("page-")):
         case Decision() as dec:
-            raw = [{"kind": "cards", "items": [dec.id]}, *raw]
+            about, raw = dec, [{"kind": "cards", "items": [dec.id]}, *raw]
         case Lane() as lane:
             kept = {b["kind"] for b in raw if b["kind"] in BOUND}
             tail = [
@@ -693,8 +693,9 @@ def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None
             )
     blocks = [{"id": f"b{i}"} | b for i, b in enumerate(raw)]
     sub = state.subjects.get(about.ask or "") if isinstance(about, Decision | Change | Task) else about
+    default = {"scope": f"ask:{sub.id}"} if isinstance(sub, Ask) else {}
     out = {"id": id, "title": page_title(state, page), "about": page.about, "blocks": blocks} | (page.head or {})
-    out["rows"] = {b["id"]: rows(state, b, at, by, s, made, posts) for b in blocks if b["kind"] in BOUND}
+    out["rows"] = {b["id"]: rows(state, default | b, at, by, s, made, posts) for b in blocks if b["kind"] in BOUND}
     if isinstance(sub, Ask):
         out["ask"] = {"id": sub.id, "title": ask_heading(state, sub, 96), "words": sub.words}
         out["ask"] |= {"open": sub.open, "his": sub.parent is None and sub.source not in state.subjects}
