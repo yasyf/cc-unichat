@@ -203,10 +203,7 @@ def project(state: State, at: float) -> dict[str, Any]:
     tasks = [t for t in all_tasks if t.open or t.ask in asked]
     kept_all, absorbed = pages.units(state, [t.id for t in all_tasks])
     kept = set(kept_all)
-    by_lane = pages.grouped(
-        (state[i] for i in kept_all),
-        lambda t: t.lane or (a.lane if isinstance(a := state.subjects.get(t.ask), Ask) else None),
-    )
+    by_lane = pages.grouped((state[i] for i in kept_all), lambda t: t.lane)
     lane_counts = {lid: pages.task_counts(state, (t.id for t in ts)) for lid, ts in by_lane.items()}
     all_posts = pages.posts_by(state)
     decisions = [
