@@ -9,8 +9,23 @@ from .effects import Refused
 
 REF = re.compile(r"\{([^{}|\s]+)\|([^{}]+)\}")
 MARKDOWN_LINK = re.compile(r"\[([^\]\n]+)\]\([^)\s]+\)")
+BAD_TITLE = re.compile(
+    r"(?i)^(?:brief\s+title|short\s+heading|summary\s+of\s+the\s+request|title\s+for\s+quick)\b"
+    r"|^(?:ask|task|run):\s*"
+    r"|\b(?:reply\s+with\s+the\s+heading|oops,\s*i\s+need\s+only|need\s+to\s+answer\?)\b"
+)
 LABEL_CHARS = 30
 TITLE_CHARS = 150
+
+
+def usable_title(text: str | None) -> bool:
+    if not text or not (s := text.strip()) or "\n" in s or len(s) > 120:
+        return False
+    if "**" in s or "```" in s or s.startswith(("#", "- ", "* ", "{", "[", "~/", "/")):
+        return False
+    return BAD_TITLE.search(s) is None
+
+
 VISUALS = ("arch", "mermaid", "chart", "compare", "dot", "code")
 Mark = Literal["working", "waiting", "blocked", "failed", "done"]
 STATES = get_args(Mark)
