@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -1275,7 +1276,7 @@ def test_a_returned_unsent_draft_superseded_by_its_rewrite_is_removed_never_publ
     assert [e for e in effects if e.data.get("post") == draft] == []
 
 
-def test_answered_requires_a_live_unfolded_post_in_his_source_thread() -> None:
+def test_answered_requires_a_live_non_retracted_post_in_his_source_thread() -> None:
     root_url = "https://acme.slack.com/archives/C1/p1700000000000100"
     reply_url = "https://acme.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100&cid=C1"
     other_url = "https://acme.slack.com/archives/C1/p1700000000000800"
@@ -1314,7 +1315,11 @@ def test_answered_requires_a_live_unfolded_post_in_his_source_thread() -> None:
 
     story("curated", "store-v2", fold=[ack1])
     assert story.state[ack1].folded is True and not story.state[ack1].gone
-    story("say", ask1, doc=said("Re-answering after fold."))
+    story("say", ask1, doc=said("Follow-up after fold."))
+    assert story.state[f"post-{story.state.seq}"].to is None
+
+    story.state = story.state.put(replace(story.state[ack1], gone=True))
+    story("say", ask1, doc=said("Re-answering after legacy retract."))
     assert story.state[f"post-{story.state.seq}"].to == reply_url
 
     reply2 = "https://acme.slack.com/archives/C1/p1700000000000500?thread_ts=1700000000.000100&cid=C1"
@@ -1612,3 +1617,39 @@ def test_a_published_post_with_undrawn_pictures_tallies_one_picture_failed_defec
     story("post.published", dec_post, ref="C1/3.0", undrawn=["boom", "bang"])
     assert story.state.defects["picture.failed"] == 2
     assert story.state.defects == {"picture.failed": 2}
+
+
+def test_a_folded_thread_root_still_hosts_its_thread_and_folded_ack_keeps_ask_answered() -> None:
+    root_url = "https://acme.slack.com/archives/C1/p1700000000000100"
+    reply_url = "https://acme.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100&cid=C1"
+    ack_url = "https://acme.slack.com/archives/C1/p1700000000000300?thread_ts=1700000000.000100&cid=C1"
+
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="ship release")
+    ask1 = f"ask-{story.state.seq}"
+    story("say", ask1, doc=said("Release started."))
+    root = f"post-{story.state.seq}"
+    story("judge.answered", root, question="post")
+    story("post.published", root, ref=root_url)
+
+    story("curated", "lane-a", fold=[root])
+    assert story.state[root].folded is True and not story.state[root].gone
+    assert place(story.state, ask1) == root_url
+    story("say", ask1, doc=said("Still in the folded root's thread."))
+    assert story.state[f"post-{story.state.seq}"].to == root_url
+
+    story("owner.said", reply_url, text="check logs", channel="C1", thread="1700000000.000100")
+    ask2 = f"ask-{story.state.seq}"
+    story("say", ask2, doc=said("Logs look clean."))
+    ack = f"post-{story.state.seq}"
+    assert story.state[ack].to == reply_url
+    story("judge.answered", ack, question="post")
+    story("post.published", ack, ref=ack_url)
+
+    story("curated", "lane-a", fold=[ack])
+    assert story.state[ack].folded is True and not story.state[ack].gone
+    assert place(story.state, ask2) is None
+    story("say", ask2, doc=said("Next note after folded ack."))
+    assert story.state[f"post-{story.state.seq}"].to is None
