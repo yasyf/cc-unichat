@@ -258,7 +258,7 @@ def task_counts(state: State, kept: Iterable[str]) -> dict[str, int]:
     tasks = (t for i in kept if isinstance(t := state.subjects.get(i), Task))
     c = Counter("working" if t.open else task_info(state, t, ())[0] for t in tasks)
     counts = {k: c[k] for k in ("done", "failed", "working")}
-    return counts | {"total": sum(counts.values())}
+    return counts | {"stopped": c["stopped"], "total": sum(counts.values())}
 
 
 def task_info(

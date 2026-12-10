@@ -259,7 +259,7 @@ def project(state: State, at: float) -> dict[str, Any]:
         row = {"id": ln.id, "name": names[ln.id], "rank": ln.rank, "run": ln.run, "at": at_ln}
         row |= {"kind": "priority" if ln.rank < 2 else "project", "asks": asks_by_lane[ln.id]}
         row |= {"title": names[ln.id], "headline": headline, "summary": summary}
-        counts = lane_counts.get(ln.id, {"done": 0, "failed": 0, "working": 0, "total": 0})
+        counts = lane_counts.get(ln.id, {"done": 0, "failed": 0, "working": 0, "stopped": 0, "total": 0})
         paid = cost["by"]["lane"].get(ln.id, 0.0)
         lanes.append(row | {"page": page.id if page else None, "tasks": dict(counts), "dollars": paid})
         if ln.id not in active and (

@@ -1684,6 +1684,7 @@ def test_completed_lane_page_treats_superseded_failures_as_history_and_leads_wit
         "done": 2,
         "failed": 0,
         "working": 0,
+        "stopped": 1,
         "total": 2,
     }
 
