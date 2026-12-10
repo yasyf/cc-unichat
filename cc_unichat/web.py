@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from . import config, context, effects, hosts, pages, spend, webhook
+from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, resolve_change, spawned
 from .daemon import STARTING, Daemon
 from .doc import REF
