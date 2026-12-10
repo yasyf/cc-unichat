@@ -45,8 +45,6 @@ def shown(state: State, lane: str, *, folded: bool = False) -> list[Post]:
 
 
 def refused(subjects: Mapping[str, Subject], lane: str, data: Mapping[str, Any]) -> str | None:
-    if data.get("remove"):
-        return "curation only keeps or folds posts, never deletes them"
     for id in (*data.get("fold", ()), *data.get("keep", ())):
         if isinstance(subjects.get(id), Decision):
             return f"{id} is a decision; its card keeps its card form"
