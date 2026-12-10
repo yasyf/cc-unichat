@@ -84,7 +84,7 @@ def fixture(case: Mapping[str, Any]) -> State:
 
 
 async def judged(case: Mapping[str, Any], voice: dict[str, Mapping[str, Any]]) -> tuple[str, list[str]]:
-    read = {"post": case["text"]} | ({"thread": case["thread"]} if case.get("thread") else {})
+    read = {"post": case["text"]} | {key: case[key] for key in ("thread", "audience") if case.get(key)}
     kinds, _ = await sonnet(read, {kind: Yes(f"Is `post` of this kind: {what}") for kind, what in POSTS.items()}, [])
     found = {"any", *(kind for kind, yes in kinds.items() if yes)}
     applying = {id: c["text"] for id, c in voice.items() if found & set(c["applies"])}

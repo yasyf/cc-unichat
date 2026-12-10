@@ -259,6 +259,7 @@ verdict = "good"
 row = "K2"
 text = "bad without listed hit"
 thread = ["earlier"]
+audience = "his teammates, in a shared channel"
 verdict = "bad"
 criteria = ["V2"]
 
@@ -289,6 +290,8 @@ praised = "speed"
         ]
     )
     assert list(asked[0][0]) == ["voice", "criteria", "post"]
+    assert list(asked[1][0]) == ["voice", "criteria", "post", "thread", "audience"]
+    assert asked[1][0]["audience"] == "his teammates, in a shared channel"
     assert list(asked[0][1]) == ["owner", "V1"]
     assert asked[0][1]["owner"] == Pick("Would the owner call `post` good or bad?", live.WHOLE)
     assert asked[0][1]["V1"] == Yes("Does `post` clearly break `criteria.V1`?", *live.BREAKS)
