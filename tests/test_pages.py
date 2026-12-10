@@ -1581,3 +1581,34 @@ def test_a_bad_page_rewrite_changes_nothing(bad: Any) -> None:
     assert effects == []
     assert story.state[page_id].doc == orig
     assert story.state.defects == {}
+
+
+def test_completed_lane_page_treats_superseded_failures_as_history_and_leads_with_done_work() -> None:
+    story = routed()
+    story("task", "ask-1", brief="Probe remote pool", role="research")
+    failed_task, failed_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.ended", failed_run, outcome="unstarted", result="ReadTimeout:")
+    story("run.ended", f"run-{story.state.seq}-{failed_task}", outcome="unstarted", result="ReadTimeout:")
+    story("task", "ask-1", brief="Benchmark WAL format", role="research")
+    first_ok, first_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.ended", first_run, outcome="ok", result="Benchmarked.")
+    story("task", "ask-1", brief="Write final storage summary", role="research")
+    last_ok, last_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.ended", last_run, outcome="ok", result="Summary written.")
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Research complete."}]}, done=True)
+    story("post.published", f"post-{story.state.seq}", ref="web/p1")
+
+    view = pages.view(story.state, "page-lane-a", story.t)
+    tasks_block = next(b for b in view["blocks"] if b["kind"] == "tasks")
+    rows = view["rows"][tasks_block["id"]]["tasks"]
+    assert [(r["id"], r["state"], r.get("reason")) for r in rows] == [
+        (last_ok, "done", None),
+        (first_ok, "done", None),
+        (failed_task, "stopped", "Superseded by later work"),
+    ]
+    assert pages.task_counts(story.state, [r["id"] for r in rows]) == {
+        "done": 2,
+        "failed": 0,
+        "working": 0,
+        "total": 2,
+    }
