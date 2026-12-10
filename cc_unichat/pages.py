@@ -57,12 +57,30 @@ def role_name(name: str) -> str:
     return ROLES.get(name, name.capitalize())
 
 
+BRIEF_HEADER = re.compile(r"(?i)^(?:repos?|repository|base|branch|checkout|worktree)(?::|\s+\S+/\S+)")
+SENTENCE = re.compile(r"(?<![.\s][A-Za-z])[.!?]\s+")
+
+
+def first_work(body: str) -> str:
+    first = ""
+    for line in body.splitlines():
+        if not (s := line.strip()):
+            continue
+        raw = re.sub(r"^(?:[#*\-\s]+|\d{1,2}\.\s+)+", "", " ".join(re.sub(r"\*\*([^*]+)\*\*", r"\1", s).split()))
+        first = first or raw
+        while BRIEF_HEADER.match(raw):
+            parts = SENTENCE.split(raw, maxsplit=1)
+            raw = parts[1].strip() if len(parts) == 2 else ""
+        if raw:
+            return raw
+    return first
+
+
 def short(text: str, limit: int = 96, title: bool = False) -> str:
     body = CTRL.sub("", REF.sub(r"\2", text))
-    if not (first := next((line.strip() for line in body.splitlines() if line.strip()), "")):
+    if not (raw := first_work(body)):
         return ""
-    raw = re.sub(r"^[#*\-\s]+", "", " ".join(re.sub(r"\*\*([^*]+)\*\*", r"\1", first).split()))
-    head = re.split(r"(?<![.\s][A-Za-z])[.!?]\s+", raw, maxsplit=1)[0].rstrip(".")
+    head = SENTENCE.split(raw, maxsplit=1)[0].rstrip(".")
     if len(head) > limit and " (" in head[:limit] and head[:limit].count("(") > head[:limit].count(")"):
         head = head[: head[:limit].rfind(" (")].rstrip(" ,;:-—") or head
     if len(head) > limit:

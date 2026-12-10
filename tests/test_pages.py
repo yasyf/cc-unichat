@@ -1656,6 +1656,33 @@ def test_heading_and_cost_labels_strip_control_chars_and_collapse_doubled_titles
     )
     assert not usable_title("\x00\x03   ")
     assert pages.short("Hello\x03 world") == "Hello world"
+    assert (
+        pages.heading(
+            None,
+            "Repo acme/app, checkout at /work/app on this host. Open a pull request for the pushed branch.",
+        )
+        == "Open a pull request for the pushed branch"
+    )
+    assert (
+        pages.heading(None, "Repo acme/app, base branch dev. One-line docs fix in docs/guide.md.")
+        == "One-line docs fix in docs/guide.md"
+    )
+    assert (
+        pages.heading(
+            None,
+            "Repository: github.com/acme/app (Python; base branch main). Open a PR against main.",
+        )
+        == "Open a PR against main"
+    )
+    assert (
+        pages.heading(None, "Repo: acme/app (Python).\nBase: main.\n1. Fix the parser timeout on empty inputs.")
+        == "Fix the parser timeout on empty inputs"
+    )
+    assert (
+        pages.heading(None, "Report an already-open pull request so the owner gets its card.")
+        == "Report an already-open pull request so the owner gets its card"
+    )
+    assert pages.heading(None, "Repo: acme/app") == "Repo: acme/app"
 
     state = State().put(
         Lane(id=MAIN, wait=OWNER, channel="web/lane-main"),
