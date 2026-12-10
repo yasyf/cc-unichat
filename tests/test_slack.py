@@ -961,7 +961,8 @@ async def test_undo_window_reopens_inside_window_drops_undo_in_place_at_deadline
     assert actions(edited_blocks) == []
     assert "✅ *Wait for Friday*" in texts(edited_blocks)
 
-    pr_drawn = layout(Doc.of(MERGE), View(DECISION, answer="Merge", changes={"change-1": ONE}, undo=False))
+    pr_raw = {"blocks": [{"kind": "change", "change": "change-1"}, MERGE]}
+    pr_drawn = layout(Doc.of(pr_raw), View(DECISION, answer="Merge", changes={"change-1": ONE}, undo=False))
     assert actions(pr_drawn.blocks) == []
 
     assert reduce.RULES["decision.undone"](story.state.subjects, "dec-3", {}) == reduce.UNDO_PASSED
