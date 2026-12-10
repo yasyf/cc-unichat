@@ -330,6 +330,10 @@
       "default": true,
       "type": "frozenset[str]"
     },
+    "holder": {
+      "default": true,
+      "type": "str | None"
+    },
     "home": {
       "default": true,
       "type": "str"

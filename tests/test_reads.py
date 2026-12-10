@@ -126,24 +126,20 @@ async def test_a_reused_number_after_repo_recreation_tracks_the_new_pr_without_i
     story = free_story()
     story("change.reported", FREE, run="run-4", head=H1, ready=True)
     await drive(story, [Effect("change.read", {"change": FREE, "head": H1})])
-    grade(story, H1, kind="no approval", verdict="green", pr=FREE)
-    lane = story.state["lane-a"].run
-    assert enqueues(story("change.reported", FREE, run=lane, head=H1, ready=True)) == [{"change": FREE, "head": H1}]
+    assert enqueues(grade(story, H1, kind="no approval", verdict="green", pr=FREE)) == [{"change": FREE, "head": H1}]
     assert story.state[FREE].marked == H1 and story.state[FREE].node == "PR_old"
 
     merged = pull("g-old-merge", H1, action="closed", state="merged", number=201) | {"title": "old PR"}
     story("github", "yasyf/cc-unichat", **merged)
     assert not story.state[FREE].open and story.state[FREE].status == "merged"
 
-    # Repo recreated: a new task reports the reused PR number on the new repo.
     story("task", "ask-2", brief="second task")
     new_run = next(r.id for r in story.state.live(Run) if r.role == "builder" and r.id != "run-4")
     current = {"node": "PR_new", "head": H2, "state": "OPEN", "title": "new PR", "home": "yasyf/cc-unichat"}
 
     asked.clear()
-    probe = story("change.reported", FREE, run=new_run, head=H2, ready=True)
+    probe = story("change.reported", FREE, run=new_run, head=H2)
     assert [e.kind for e in probe] == ["change.read"] and probe[0].data["report"]["head"] == H2
-    # Before confirmation, old record stays closed and nothing is created or enqueued.
     assert [c.id for c in story.state.of(Change)] == [FREE] and not story.state[FREE].open
 
     effects = await drive(story, probe)
@@ -165,7 +161,6 @@ async def test_a_reused_number_after_repo_recreation_tracks_the_new_pr_without_i
     assert Effect("change.grade", {"change": new.id, "head": H2}) in effects
     assert enqueues(grade(story, H2, kind="no approval", verdict="green", pr=new.id)) == []
 
-    # Old record stays addressable and untouched.
     old = story.state[FREE]
     assert (old.status, old.open, old.node, old.head, old.marked, old.title) == (
         "merged",
@@ -176,18 +171,16 @@ async def test_a_reused_number_after_repo_recreation_tracks_the_new_pr_without_i
         "old PR",
     )
 
-    # Duplicate report for the new PR via repo#number is idempotent; late report from old run is ignored.
-    assert story("change.reported", FREE, run=new_run, head=H2, ready=True) == []
+    assert story("change.reported", FREE, run=new_run, head=H2) == []
     assert story("change.reported", FREE, run="run-4", head=H1, ready=False, why="old hold") == []
     assert story.state[new.id].head == H2 and story.state[new.id].ready is True
     assert len(list(story.state.of(Change))) == 2
 
-    # Stale landing / approval actions for the old change stay harmless.
     assert story("change.landing", FREE, head=H1, error="stale") == []
     assert story.state[new.id].open and story.state[new.id].queued is None
 
-    # Coordinator mark and webhooks route to the new change.
-    assert enqueues(story("change.reported", FREE, run=lane, head=H2, ready=True)) == [{"change": new.id, "head": H2}]
+    ready = story("change.reported", FREE, run=new_run, head=H2, ready=True)
+    assert enqueues(ready) == [{"change": new.id, "head": H2}]
     assert named(story.state, "yasyf/cc-unichat", {"numbers": [201]}) == [story.state[new.id]]
 
 
