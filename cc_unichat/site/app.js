@@ -434,7 +434,8 @@ function optionReason(el, card) {
 }
 
 function isPrimaryDecision(id) {
-  return (route.page === 'page' && route.id === `page-${id}`) || (route.page === 'item' && (route.id === id || decisionOf(route.id)?.id === id));
+  return (route.page === 'page' && (route.id === `page-${id}` || pageOf(route.id)?.id === `page-${id}`))
+    || (route.page === 'item' && (route.id === id || decisionOf(route.id)?.id === id || pageOf(route.id)?.id === `page-${id}`));
 }
 
 function pageCardTitle(page) {
@@ -1242,8 +1243,7 @@ function focusCard(item, embedded = false) {
   const runs = item.runs.map((id) => view.runs.find((r) => r.id === id)).filter(Boolean);
   const heading = embedded ? 'h3' : 'h2';
   const full = (!embedded && route.page === 'item') || isPrimaryDecision(item.id);
-  const dropSelfLink = full || (route.page === 'page' && route.id === `page-${item.id}`);
-  const doc = decision?.doc && dropSelfLink ? { ...decision.doc, blocks: decision.doc.blocks.filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${item.id}|`))) } : decision?.doc;
+  const doc = decision?.doc && full ? { ...decision.doc, blocks: decision.doc.blocks.filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${item.id}|`))) } : decision?.doc;
   return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}${item.kind === 'change' ? 'Pull request' : 'Decision'}</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${filteredQueue().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.change || item.id), esc(item.title))}</${heading}><div class="card-reason"${full && decision && !decision.open ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div><div class="card-story" data-key="story-${esc(item.id)}">${change ? `${change.lead?.why ? `<section class="story-beat"><span class="eyebrow">Why this exists</span><p>${inline(change.lead.why)}</p></section>` : ''}${change.lead?.what ? `<section class="story-beat"><span class="eyebrow">What changes</span><p>${inline(change.lead.what)}</p></section>` : ''}${change.lead?.downstream ? `<section class="story-beat matters"><span class="eyebrow">What happens next</span><p>${inline(change.lead.downstream)}</p></section>` : ''}${riskPreview(change.body) ? `<section class="risk-preview"><span class="eyebrow">The tradeoff</span><div class="clamp-two">${markdown(riskPreview(change.body), `risk-${item.id}`)}</div></section>` : ''}${checks(change, item.change)}${change.refused ? `<p class="action-error">${esc(change.refused)}</p>` : ''}` : docPage(doc, `story-${item.id}`, { choices: false })}</div>${choices(item)}<div class="card-bottom">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id) : ''}</article>`;
 }
 
