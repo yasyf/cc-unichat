@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from cc_unichat import meta
 from cc_unichat.daemon import refusal
 from cc_unichat.hosts import META
 from cc_unichat.meta import Defect
@@ -152,3 +159,26 @@ def test_a_run_tells_any_other_lane_through_cci_and_a_tell_cci_refuses_comes_bac
     for one in ("operator@ccu", "stall-fix", "peer:a21fa3cf/reviewer"):
         lane = {"kind": "tell", "subject": coordinator, "data": {"run": coordinator, "text": "x", "to": one}}
         assert refusal(story.state, lane) is None
+
+
+@pytest.mark.anyio
+async def test_a_tell_to_a_lane_no_session_reads_comes_back_with_what_cci_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen, fake = tmp_path / "seen", tmp_path / "cci"
+    fake.write_text(
+        f"#!{sys.executable}\nimport sys, pathlib\n"
+        f"pathlib.Path({str(seen)!r}).write_text(' '.join(sys.argv[1:]) + chr(10) + sys.stdin.read())\n"
+        "print('#7')\n"
+        "if 'gone' in sys.argv: print('cci: --to gone: no live session reads gone on drive ccu', file=sys.stderr)\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    told = {"about": "run-1", "lane": "lane-a", "text": "review attached\nthe rest"}
+    warned = await meta.tell("e1", Effect("operator.tell", told | {"to": "gone"}), State())
+    notice = "cci stored the tell to gone and said: cci: --to gone: no live session reads gone on drive ccu"
+    assert warned == ("operator.told", "run-1", {"text": notice})
+    argv = "post --drive ccu --lane lane-a --kind report --id ccu-e1 --to gone --path -"
+    assert seen.read_text() == f"{argv}\nreview attached\nthe rest"
+    read = await meta.tell("e2", Effect("operator.tell", told | {"to": "stall-fix"}), State())
+    assert read == ("operator.told", "run-1", {})
