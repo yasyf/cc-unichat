@@ -188,12 +188,20 @@ function attemptNoteHTML(attempt, key) {
   return `<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · ${esc(attempt.role)}${detail}</p>${errorFold(key, attempt.raw_reason)}`;
 }
 
+const COMMIT_PREFIX = /^(?:fix|feat|chore|docs|refactor|test|perf|build|ci|revert|style)(?:\([^)\n]+\))?!?:\s*(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*)*(\S[\s\S]*)$/iu;
+const MODULE_PREFIX = /^[a-z]+(?:,\s*[a-z]+)*:\s*(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*)*(\S[\s\S]*)$/u;
+const REPO_EMOJI = /^([a-z0-9]+(?:-[a-z0-9]+)+):\s*(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*)+(\S[\s\S]*)$/iu;
+const KEEP_LOWER = new Set(['ccu', 'cci', 'cco', 'uv', 'bun', 'git', 'ruff', 'pytest', 'prek', 'ty', 'ci', 'ui', 'api', 'cli', 'url', 'sse', 'dom', 'json', 'toml', 'yaml']);
+
 function formatPrTitle(raw) {
   const text = String(raw ?? '').trim();
-  const match = text.match(/^[a-z]+(?:,\s*[a-z]+)*:\s*(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*)?(\S[\s\S]*)$/u);
+  const named = text.match(REPO_EMOJI);
+  if (named) return `${named[1]}: ${named[2]}`;
+  const match = text.match(COMMIT_PREFIX) ?? text.match(MODULE_PREFIX);
   if (!match) return text;
   const rest = match[1];
-  return /^[a-z]+(?![\w./-])/.test(rest) ? rest[0].toUpperCase() + rest.slice(1) : rest;
+  const word = rest.match(/^[a-z]+(?![\w./-])/)?.[0];
+  return word && !KEEP_LOWER.has(word) && /[aeiouy]/.test(word) ? rest[0].toUpperCase() + rest.slice(1) : rest;
 }
 
 function humanizeRow(row) {
@@ -358,18 +366,68 @@ function link(href, words, cls = '', title = '') {
   return `<a href="${esc(safe)}"${cls ? ` class="${cls}"` : ''}${titleAttr}${safe.startsWith('https:') ? ' target="_blank" rel="noopener noreferrer"' : ''}>${words}</a>`;
 }
 
+function decodeSlack(text) {
+  return String(text ?? '').replace(/&(amp|lt|gt);/g, (_, name) => ({ amp: '&', lt: '<', gt: '>' }[name]));
+}
+
+function shortUrl(url) {
+  const path = url.pathname === '/' ? '' : url.pathname.replace(/\/+$/, '');
+  const clipped = path.length > 28 ? `${path.slice(0, 27)}…` : path;
+  return `${url.host}${clipped}`;
+}
+
+function slackLink(rawHref, rawLabel) {
+  const href = decodeSlack(rawHref);
+  try {
+    const url = new URL(href);
+    const label = rawLabel ? decodeSlack(rawLabel) : shortUrl(url);
+    return `<a href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`;
+  } catch {
+    return esc(`<${href}>`);
+  }
+}
+
+function plainSlack(text) {
+  const tokens = [];
+  const marked = String(text ?? '').replace(/<(https?:\/\/[^<>|\s]+)(?:\|([^<>]*))?>|<@([UW][A-Z0-9]+)(?:\|([^<>]+))?>|<#([CG][A-Z0-9]+)(?:\|([^<>]*))?>/g, (_, rawHref, rawLabel, userId, userName, chanId, chanName) => {
+    let textOut = '';
+    if (rawHref) {
+      const href = decodeSlack(rawHref);
+      try {
+        const url = new URL(href);
+        textOut = rawLabel ? decodeSlack(rawLabel) : shortUrl(url);
+      } catch {
+        textOut = href;
+      }
+    } else if (userId) {
+      textOut = `@${decodeSlack(userName || userId)}`;
+    } else {
+      textOut = `#${decodeSlack(chanName || chanId)}`;
+    }
+    tokens.push(textOut);
+    return `\u0000${tokens.length - 1}\u0000`;
+  });
+  return decodeSlack(marked).replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[n]);
+}
+
 function inline(text) {
   const tokens = [];
-  const marked = String(text ?? '').replace(/`([^`\n]+)`|\{([^{}|]+)\|([^{}]+)\}|!?\[([^\]]+)\]\(([^\s)]+)\)/g, (all, code, target, words, label, href) => {
+  const marked = String(text ?? '').replace(/`([^`\n]+)`|\{([^{}|]+)\|([^{}]+)\}|!?\[([^\]]+)\]\(([^\s)]+)\)|<(https?:\/\/[^<>|\s]+)(?:\|([^<>]*))?>|<@([UW][A-Z0-9]+)(?:\|([^<>]+))?>|<#([CG][A-Z0-9]+)(?:\|([^<>]*))?>/g, (all, code, target, words, label, href, slackHref, slackLabel, userId, userName, chanId, chanName) => {
     const html = code != null
-      ? `<code>${esc(code)}</code>`
-      : target && view?.citations?.[target]
-        ? `<button type="button" class="cite-link" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(words)}</button>`
-        : link(target ?? href, esc(words ?? label));
+      ? `<code>${esc(decodeSlack(code))}</code>`
+      : slackHref
+        ? slackLink(slackHref, slackLabel)
+        : userId
+          ? esc(`@${decodeSlack(userName || userId)}`)
+          : chanId
+            ? esc(`#${decodeSlack(chanName || chanId)}`)
+            : target && view?.citations?.[target]
+              ? `<button type="button" class="cite-link" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(words)}</button>`
+              : link(target ?? href, esc(words ?? label));
     tokens.push(html);
     return `\u0000${tokens.length - 1}\u0000`;
   });
-  return esc(marked).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/__([^_]+)__/g, '<strong>$1</strong>').replace(/\*([^*\n]+)\*/g, '<strong>$1</strong>').replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>').replace(/~~([^~]+)~~/g, '<s>$1</s>').replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[n]);
+  return esc(decodeSlack(marked)).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/__([^_]+)__/g, '<strong>$1</strong>').replace(/\*([^*\n]+)\*/g, '<strong>$1</strong>').replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>').replace(/~~([^~]+)~~/g, '<s>$1</s>').replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[n]);
 }
 
 function token(text) {
@@ -2340,6 +2398,26 @@ function foldHistoryMoments(list) {
   return groups;
 }
 
+function prRef(moment) {
+  const raw = moment.subject || '';
+  const id = raw.match(/^([\w.-]+\/[\w.-]+#\d+)$/);
+  if (id) return id[1];
+  const ch = changeOf(raw);
+  if (ch?.repo && ch.number != null) return `${ch.repo}#${ch.number}`;
+  const target = String(view?.links?.[raw] ?? ch?.url ?? raw);
+  const gh = target.match(/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/i);
+  if (gh) return `${gh[1]}#${gh[2]}`;
+  return raw;
+}
+
+function momentTitleHTML(targetId, label, text, title) {
+  const body = inline(text);
+  if (/<(?:a|button)\b/i.test(body)) {
+    return `<span class="moment-kind">${link(itemHref(targetId), esc(label))}</span><div class="moment-text"${title ? ` title="${esc(title)}"` : ''}>${body}</div>`;
+  }
+  return `<span class="moment-kind">${esc(label)}</span><div class="moment-text">${link(itemHref(targetId), body, '', title)}</div>`;
+}
+
 function momentGroupHTML(group, day) {
   if (group.items.length === 1) {
     const { moment, info } = group.items[0];
@@ -2349,13 +2427,15 @@ function momentGroupHTML(group, day) {
     const meta = [forLink, spendPart].filter(Boolean).join(' · ');
     const cls = moment.status === 'failed' ? 'failed' : moment.kind === 'merged' ? 'merged' : '';
     const reasonLine = moment.reason ? `<small class="moment-reason">${esc(moment.reason)}</small>` : '';
-    return `<li class="timeline-moment ${cls}" data-key="moment-${moment.seq}"><time datetime="${new Date(moment.at * 1000).toISOString()}">${day ? clock(moment.at) : `${dayLabel(dayOf(moment.at))}<span>${clock(moment.at)}</span>`}</time><span class="timeline-dot"></span><div><span class="moment-kind">${esc(info.label)}</span><div class="moment-text">${link(itemHref(info.targetId), inline(info.text), '', info.isPr ? plainLabel(info.raw) : '')}</div>${reasonLine}${errorFold(`m-${moment.seq}`, moment.raw_error)}${meta ? `<small class="moment-meta">${meta}</small>` : ''}</div></li>`;
+    return `<li class="timeline-moment ${cls}" data-key="moment-${moment.seq}"><time datetime="${new Date(moment.at * 1000).toISOString()}">${day ? clock(moment.at) : `${dayLabel(dayOf(moment.at))}<span>${clock(moment.at)}</span>`}</time><span class="timeline-dot"></span><div>${momentTitleHTML(info.targetId, info.label, info.text, info.isPr ? plainLabel(info.raw) : '')}${reasonLine}${errorFold(`m-${moment.seq}`, moment.raw_error)}${meta ? `<small class="moment-meta">${meta}</small>` : ''}</div></li>`;
   }
-  const newest = group.items[0].moment;
+  const { moment: newest, info: newestInfo } = group.items[0];
   const startAt = Math.min(...group.items.map((x) => x.moment.at));
   const endAt = Math.max(...group.items.map((x) => x.moment.at));
   const cls = group.status === 'failed' ? 'failed' : group.kind === 'merged' ? 'merged' : '';
-  const count = group.kind === 'decide' ? `asked ${group.items.length} times` : `${group.items.length} times`;
+  const prSubjects = new Set(group.items.map(({ moment }) => moment.subject).filter(Boolean));
+  const distinctPrs = group.isPr && prSubjects.size > 1;
+  const count = group.kind === 'decide' ? `asked ${group.items.length} times` : distinctPrs ? `${prSubjects.size} PRs` : `${group.items.length} times`;
   const span = formatTimeRange(startAt, endAt);
   const sameDay = dayOf(startAt) === dayOf(endAt);
   const rows = group.items.map(({ moment, info }) => {
@@ -2363,10 +2443,11 @@ function momentGroupHTML(group, day) {
     const showFor = moment.for_title && moment.for_title !== info.text && moment.for_title !== info.raw;
     const forPart = showFor ? (moment.ask ? `for ${link(itemHref(moment.ask), esc(moment.for_title))}` : `for ${esc(moment.for_title)}`) : '';
     const spendPart = moment.dollars > 0 ? money(moment.dollars) : '';
-    const extra = [moment.reason ? esc(moment.reason) : '', forPart, spendPart].filter(Boolean).join(' · ');
-    return `<li>${link(itemHref(info.targetId), esc(when), 'moment-fold-link', info.isPr ? plainLabel(info.raw) : '')}${extra ? `<span class="moment-fold-meta">${extra}</span>` : ''}${errorFold(`m-${moment.seq}`, moment.raw_error)}</li>`;
+    const ref = distinctPrs ? prRef(moment) : '';
+    const extra = [ref ? esc(when) : '', moment.reason ? esc(moment.reason) : '', forPart, spendPart].filter(Boolean).join(' · ');
+    return `<li>${link(itemHref(info.targetId), esc(ref || when), 'moment-fold-link', info.isPr ? plainLabel(info.raw) : '')}${extra ? `<span class="moment-fold-meta">${extra}</span>` : ''}${errorFold(`m-${moment.seq}`, moment.raw_error)}</li>`;
   }).join('');
-  return `<li class="timeline-moment timeline-moment-folded ${cls}" data-key="moment-group-${newest.seq}"><time datetime="${new Date(newest.at * 1000).toISOString()}">${day ? clock(newest.at) : `${dayLabel(dayOf(newest.at))}<span>${clock(newest.at)}</span>`}</time><span class="timeline-dot"></span><div><span class="moment-kind">${esc(group.label)}</span><div class="moment-text"${group.isPr ? ` title="${esc(plainLabel(group.raw))}"` : ''}>${inline(group.text)}</div><details class="moment-fold" data-key="moment-fold-${newest.seq}"><summary>${esc(`${count} · ${span}`)}</summary><ul class="moment-fold-list">${rows}</ul></details></div></li>`;
+  return `<li class="timeline-moment timeline-moment-folded ${cls}" data-key="moment-group-${newest.seq}"><time datetime="${new Date(newest.at * 1000).toISOString()}">${day ? clock(newest.at) : `${dayLabel(dayOf(newest.at))}<span>${clock(newest.at)}</span>`}</time><span class="timeline-dot"></span><div>${momentTitleHTML(newestInfo.targetId, group.label, group.text, group.isPr ? plainLabel(group.raw) : '')}<details class="moment-fold" data-key="moment-fold-${newest.seq}"><summary>${esc(`${count} · ${span}`)}</summary><ul class="moment-fold-list">${rows}</ul></details></div></li>`;
 }
 
 function historyHTML() {
@@ -2685,7 +2766,7 @@ function renderContext() {
   if (ask && item?.kind !== 'Ask') {
     const hisText = ask.his ? ask.words : ask.your_words;
     const label = hisText ? 'Your words' : 'Full brief';
-    const text = hisText || ask.words;
+    const text = hisText ? plainSlack(hisText) : ask.words;
     html += `<section class="context-section"><h2 class="eyebrow">${label}</h2>${link(itemHref(askId), `<p class="original-ask">${hisText ? `“${esc(text)}”` : esc(text)}</p>`)}<span class="context-status"><span class="status-dot ${statusDot(ask.status)}"></span>${esc(ask.status)}${ask.reason ? ` · ${esc(ask.reason)}` : ''}${ask.progress ? ` · ${esc(ask.progress)}` : ''}</span></section>`;
   }
   const belongs = [];
