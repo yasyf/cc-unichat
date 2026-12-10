@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import json
-import os
 import shlex
-import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -68,9 +66,9 @@ def mcp_server(spec: Mapping[str, Any]) -> str:
 
 def prepare_home(home: Path) -> Path:
     home.mkdir(parents=True, exist_ok=True)
-    entry = {"type": "command", "command": f"{shlex.quote(sys.executable)} -m cc_unichat.codex", "timeout": 10}
-    relay = {"type": "command", "command": "CAPT_HOOK_PROVIDER=codex hook run PreToolUse", "timeout": 10}
-    hooks = {"PostToolUse": [{"hooks": [entry]}], "PreToolUse": [{"matcher": "Bash", "hooks": [relay]}]}
+    post = {"type": "command", "command": "CAPT_HOOK_PROVIDER=codex hook run PostToolUse", "timeout": 10}
+    pre = {"type": "command", "command": "CAPT_HOOK_PROVIDER=codex hook run PreToolUse", "timeout": 10}
+    hooks = {"PostToolUse": [{"hooks": [post]}], "PreToolUse": [{"matcher": "Bash", "hooks": [pre]}]}
     want, target = json.dumps({"hooks": hooks}, indent=2) + "\n", home / "hooks.json"
     if not target.is_file() or target.read_text() != want:
         target.write_text(want)
@@ -166,16 +164,6 @@ class Translator:
                 return event
 
 
-def inbox_hook() -> None:
-    if not os.environ.get("CCU_RUN"):
-        return
-    ccu = os.environ.get("HOOKS_CCU") or str(Path(sys.executable).with_name("ccu"))
-    res = subprocess.run([ccu, "inbox"], capture_output=True, text=True, timeout=10)
-    if res.returncode == 0 and (news := res.stdout.strip()):
-        msg = f"New mail for this run while you work. Fold it into what you are doing:\n\n```\n{news}\n```"
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": msg}}))
-
-
 def plain(cmd: str) -> bool:
     quote, i, n = "", 0, len(cmd)
     while i < n:
@@ -210,4 +198,5 @@ def gate_hook(verbs: Sequence[str]) -> None:
 
 
 if __name__ == "__main__":
-    gate_hook(sys.argv[2:]) if sys.argv[1:2] == ["gate"] else inbox_hook()
+    assert sys.argv[1:2] == ["gate"]
+    gate_hook(sys.argv[2:])

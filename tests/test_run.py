@@ -3681,8 +3681,10 @@ def test_codex_command_builds_fresh_and_resumed_argv_with_skills_instructions_an
     env = environment("run-1", "owner")
     assert env["CODEX_HOME"] == str(tmp_path / "codex")
     hooks = json.loads((tmp_path / "codex" / "hooks.json").read_text())
-    [hook] = hooks["hooks"]["PostToolUse"][0]["hooks"]
-    assert hook["type"] == "command" and "-m cc_unichat.codex" in hook["command"]
+    [post] = hooks["hooks"]["PostToolUse"]
+    assert post == {
+        "hooks": [{"type": "command", "command": "CAPT_HOOK_PROVIDER=codex hook run PostToolUse", "timeout": 10}],
+    }
     [pre] = hooks["hooks"]["PreToolUse"]
     assert pre == {
         "matcher": "Bash",
@@ -3938,41 +3940,6 @@ async def test_follow_omits_progress_when_alive_window_saw_no_step(
         "1.1", Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": d1["offset"]}), State().put(living)
     )
     assert k2 == "run.alive" and "progress" not in d2
-
-
-
-def test_codex_inbox_hook_emits_additional_context(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    seen: list[list[str]] = []
-
-    def fake_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        seen.append(argv)
-        return subprocess.CompletedProcess(argv, 0, "owner.said: stop the build\n", "")
-
-    monkeypatch.setattr(codex.subprocess, "run", fake_run)
-    monkeypatch.setenv("CCU_RUN", "run-9")
-    monkeypatch.setenv("HOOKS_CCU", "/bin/ccu")
-    codex.inbox_hook()
-    assert seen == [["/bin/ccu", "inbox"]]
-    out = json.loads(capsys.readouterr().out)
-    assert out == {
-        "hookSpecificOutput": {
-            "hookEventName": "PostToolUse",
-            "additionalContext": (
-                "New mail for this run while you work. Fold it into what you are doing:\n\n"
-                "```\nowner.said: stop the build\n```"
-            ),
-        }
-    }
-
-    monkeypatch.setattr(codex.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
-    codex.inbox_hook()
-    assert capsys.readouterr().out == ""
-
-    monkeypatch.delenv("CCU_RUN")
-    codex.inbox_hook()
-    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize(
