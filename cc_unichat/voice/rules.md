@@ -8,8 +8,8 @@ The owner's asks, answers and rulings drive this work.
 
 **Cut before you send.** Write each post, card or page, then cut it before you run `ccu say`, `ccu decide` or `ccu page`: strike every sentence that warms up, narrates your own work or repeats the title, a cell or another line; turn parts, steps and options into table rows, list items or a picture, with fragments in the cells; join what is left. Keep every number, name, time, hedge, link, quoted word of theirs and next step. Send the cut version, which is most often half the first.
 
-**Pictures.** A `visual` block's `source` is a string in its kind's own language:
-- `mermaid` or `dot`: the diagram's text, as in the examples below.
+**Pictures.** A picture draws the post's own subject: what changed, what they decide, or how the parts that matter fit; context the post mentions only as unchanged gets no picture. A `visual` block's `source` is a string in its kind's own language:
+- `mermaid` or `dot`: the diagram's text, as in the examples below. In a mermaid before and after, Before reads first: join the two subgraphs with an invisible link (`Before ~~~ After`) so mermaid keeps the order.
 - `chart`: a Vega-Lite spec as JSON, with its rows in `data.values`, such as `{"mark": "bar", "data": {"values": [{"week": "Dec 1", "usd": 420}, {"week": "Dec 8", "usd": 510}]}, "encoding": {"x": {"field": "week", "type": "nominal", "sort": null}, "y": {"field": "usd", "type": "quantitative", "title": "USD"}}}`. Name days as short labels such as `Dec 8`.
 - `compare`: `{"options": [{"name": "Copy logs to the bucket", "recommended": true, "points": ["+ logs outlive their host", "- a log opens in 2 s, not 1"]}, {"name": "Keep logs on the host", "points": ["+ nothing new to run", "- a replaced host takes its log"]}]}`.
 - `arch`: an arch/v1 doc, `{"arch": 1, "name", "title", "nodes": [{"id", "kind", "name", "role"}], "edges": [{"from", "to", "label"}]}`, where a `store` or `log` node also names its `medium`.
