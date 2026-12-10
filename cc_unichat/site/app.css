@@ -631,7 +631,8 @@ noscript { display: block; padding: 30px; text-align: center; }
 .words-body.clamped { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .words-toggle { margin-top: 8px; }
 .ask-lead { margin: 0 0 14px; padding: 14px 16px; border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 10px; background: var(--panel); }
-.ask-lead-title { margin: 0 0 4px; font-size: 15px; font-weight: 600; color: var(--ink); line-height: 1.35; }
+.ask-lead-title, .post-title { margin: 0 0 4px; font-size: 15px; font-weight: 600; color: var(--ink); line-height: 1.35; }
+.thread-reply .post-title { font-size: 13px; }
 .ask-lead-summary, .ask-lead-next { margin: 0 0 6px; font-size: 13px; color: #424e46; line-height: 1.55; }
 .ask-lead-link { display: inline-block; margin-top: 2px; font-size: 12px; font-weight: 500; color: var(--accent); text-decoration: none; }
 .ask-lead-link:hover { text-decoration: underline; }
