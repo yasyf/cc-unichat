@@ -3395,3 +3395,222 @@ async def test_stream_gzip_decodes_frame_by_frame(tmp_path: Path) -> None:
             daemon.timer.cancel()
         for task in daemon.running:
             task.cancel()
+
+
+@pytest.mark.anyio
+async def test_multiline_failed_and_stopped_moments_keep_tail_and_redact_secrets(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    daemon.submit("owner.said", "web/1", {"text": "Release check"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+
+    daemon.submit("task", "ask-1", {"brief": "Run mac release", "role": "job"})
+    job_run = f"run-{daemon.state.seq}"
+    long_out = (
+        "Testing archive of cd81809\n"
+        + "x" * 2050
+        + "\nhttps://raw.githubusercontent.com/o/r/main/f.md?token=GHSAT0AAAAABCDEF\n"
+        + "api error ValidationException: Session is not in a valid state\n"
+        + "Mac release failed\n"
+    )
+    daemon.submit("run.ended", job_run, {"outcome": "failed", "result": long_out})
+
+    daemon.submit("task", "ask-1", {"brief": "Stop midway", "role": "builder"})
+    stopped_run = f"run-{daemon.state.seq}"
+    daemon.submit(
+        "run.ended", stopped_run, {"outcome": "stopped", "result": "step 1\nghp_1234567890abcdef\nexited 143"}
+    )
+
+    daemon.submit("task", "ask-1", {"brief": "Single line failure", "role": "builder"})
+    single_run = f"run-{daemon.state.seq}"
+    daemon.submit("run.ended", single_run, {"outcome": "failed", "result": "KeyError: 'cursor_env'"})
+
+    daemon.submit("task", "ask-1", {"brief": "Finish cleanly", "role": "builder"})
+    ok_run = f"run-{daemon.state.seq}"
+    daemon.submit("run.ended", ok_run, {"outcome": "ok", "result": "line 1\nline 2"})
+
+    try:
+        by_sub = {m["subject"]: m for m in channel.page()["history"]}
+        job_reason = by_sub[job_run]["reason"]
+        assert job_reason.startswith("failed: ")
+        assert "Testing archive of cd81809" not in job_reason
+        assert "GHSAT0AAAAABCDEF" not in job_reason
+        assert "?token=…" in job_reason
+        assert job_reason.endswith("Mac release failed")
+        assert len(job_reason.removeprefix("failed: ")) <= 2000
+
+        assert by_sub[stopped_run]["reason"] == "stopped: step 1\n…\nexited 143"
+        assert by_sub[single_run]["reason"] == "failed: KeyError: 'cursor_env'"
+        assert "reason" not in by_sub[ok_run]
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+
+@pytest.mark.anyio
+async def test_api_steps_and_item_redact_tokens_and_query_secrets(tmp_path: Path) -> None:
+    stream = tmp_path / "run-2.jsonl"
+    raw_output = json.dumps(
+        {
+            "download_url": "https://raw.githubusercontent.com/o/r/main/f.md?token=GHSAT0AAAAABCDEF&ref=main",
+            "signed": (
+                "https://s3.example.com/b/k?X-Amz-Credential=EXAMPLECRED%2F2026"
+                "&X-Amz-Signature=deadbeef0123456789&access_token=abc123&sig=xyz&signature=qrs"
+            ),
+            "tokens": " ".join(
+                [
+                    "ghp_1234567890abcdef",
+                    "gho_1234567890",
+                    "ghs_1234567890",
+                    "ghu_1234567890",
+                    "ghr_1234567890",
+                    "github_pat_11ABCDEFGH_0123",
+                    "sk-proj-0123456789",
+                    "xoxb-1234567890",
+                    "xoxp-1234567890",
+                    "xapp-1-A0123456789",
+                ]
+            ),
+            "safe": "task-123456789012345 ask-123456789012345 sk-123456789",
+        }
+    )
+    stream.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "ccu.start", "host": "local"}),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "m1",
+                        "name": "mcp",
+                        "args": {
+                            "serverIdentifier": "cursor-github",
+                            "toolName": "get_file_contents",
+                            "args": {"owner": "o", "repo": "r", "path": "f.md"},
+                        },
+                        "result": {"success": {"text": raw_output}},
+                    }
+                ),
+            ]
+        )
+        + "\n"
+    )
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "read file"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("run.started", "run-2", {"host": "local", "stream": str(stream), "pid": 1})
+    daemon.submit(
+        "run.ended",
+        "run-2",
+        {
+            "outcome": "ok",
+            "result": "https://raw.githubusercontent.com/o/r/main/f.md?token=GHSAT0AAAAABCDEF\nghp_1234567890abcdef",
+        },
+    )
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def get(path: str) -> tuple[bytes, bytes]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Ccu-Token: {channel.token}\r\n\r\n".encode())
+        raw = await reader.read()
+        writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        return head.split(b"\r\n")[0], body
+
+    try:
+        status, body = await get("/api/run/run-2/steps?after=0")
+        assert status == b"HTTP/1.1 200 OK"
+        payload = json.loads(body)
+        inner = json.loads(payload["steps"][0]["output"])
+        assert inner["download_url"] == "https://raw.githubusercontent.com/o/r/main/f.md?token=…&ref=main"
+        assert (
+            inner["signed"]
+            == "https://s3.example.com/b/k?X-Amz-Credential=…&X-Amz-Signature=…&access_token=…&sig=…&signature=…"
+        )
+        assert inner["tokens"] == " ".join(["…"] * 10)
+        assert inner["safe"] == "task-123456789012345 ask-123456789012345 sk-123456789"
+
+        item_status, item_body = await get("/api/item/run-2")
+        assert item_status == b"HTTP/1.1 200 OK"
+        assert json.loads(item_body)["result"] == "https://raw.githubusercontent.com/o/r/main/f.md?token=…\n…"
+    finally:
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+
+def test_site_failure_reasons_status_dedupe_and_step_page_label() -> None:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        body = site.split(f"function {name}", 1)[1].split("\n}\n", 1)[0]
+        return f"function {name}{body}\n}}"
+
+    script = "\n".join(
+        [
+            "const plainLabel = (v) => v;",
+            "const runStepsNext = new Map();",
+            *(fn(name) for name in ("describeFailure", "humanizeMoments", "labelRunSteps")),
+            "const run65397 = 'failed: Testing archive\\n...api error ValidationException\\nMac release failed';",
+            "const lower = 'failed: step 1\\nbuild error: exit status 1\\ndone';",
+            "const plain = 'failed: Downloading archive\\nExtracting files';",
+            "const remote = 'failed: ssh connect\\nbanner timeout';",
+            "const single = 'failed: bad ref';",
+            "const moments = humanizeMoments([",
+            "  { status: 'failed', reason: 'failed' },",
+            "  { status: 'failed', reason: 'failed: ' },",
+            "  { status: 'stopped', reason: 'stopped' },",
+            "  { status: 'failed', reason: '   ' },",
+            "  { status: 'failed', reason: run65397 },",
+            "]);",
+            "const stepCase = (id, text, hasMore) => {",
+            "  const pill = { textContent: text };",
+            "  const details = {",
+            "    dataset: { ccStepsRun: id },",
+            "    querySelector: (s) =>",
+            "      s === ':scope > summary .cc-pill' ? pill : s === '.cc-steps-more' && hasMore ? {} : null,",
+            "  };",
+            "  labelRunSteps({ querySelectorAll: () => [details] });",
+            "  return pill.textContent;",
+            "};",
+            "runStepsNext.set('run-1', 50);",
+            "const p1 = stepCase('run-1', '50 calls', true);",
+            "const p1Again = stepCase('run-1', p1, true);",
+            "const p1Err = stepCase('run-1', '50 calls', false);",
+            "runStepsNext.set('run-1', null);",
+            "const pDone = stepCase('run-1', '101 calls', false);",
+            "const pReset = stepCase('run-1', 'First 50 calls', false);",
+            "console.log(JSON.stringify({",
+            "  run65397: describeFailure(run65397),",
+            "  lower: describeFailure(lower),",
+            "  plain: describeFailure(plain),",
+            "  remote: describeFailure(remote),",
+            "  single: describeFailure(single),",
+            "  moments,",
+            "  steps: [p1, p1Again, p1Err, pDone, pReset],",
+            "}));",
+        ]
+    )
+    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True)
+    got = json.loads(proc.stdout)
+    assert got["run65397"] == {
+        "text": "Mac release failed",
+        "raw": "Testing archive\n...api error ValidationException\nMac release failed",
+    }
+    assert got["lower"] == {
+        "text": "Build error: exit status 1",
+        "raw": "step 1\nbuild error: exit status 1\ndone",
+    }
+    assert got["plain"] == {"text": "Failed with an error", "raw": "Downloading archive\nExtracting files"}
+    assert got["remote"] == {"text": "Failed on a remote machine", "raw": "ssh connect\nbanner timeout"}
+    assert got["single"] == {"text": "Bad ref", "raw": ""}
+    assert [m["reason"] for m in got["moments"]] == ["", "", "", "", "Mac release failed"]
+    assert "raw_error" not in got["moments"][0]
+    assert got["moments"][4]["raw_error"] == "Testing archive\n...api error ValidationException\nMac release failed"
+    assert got["steps"] == ["First 50 calls", "First 50 calls", "First 50 calls", "101 calls", "50 calls"]

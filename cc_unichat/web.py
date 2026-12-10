@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import secrets
 import ssl
 import zlib
@@ -41,6 +42,10 @@ MOMENTS = (
 STALE = "Not recorded: this card changed since it was drawn. Read it again, then answer."
 FORBIDDEN = "Not recorded: the daemon did not recognize this tab. Reload the page, then answer."
 CUSTOM = "Not recorded: custom frames may not send write actions."
+SECRET = re.compile(
+    r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
+    r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
+)
 
 
 class WebError(ValueError): ...
@@ -487,21 +492,19 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
                 ask_id, for_title = about_title(state, sub.id if sub is not None else data.get("run"), names)
             said = {"label": "PR opened", "text": sub.title if isinstance(sub, Change) and sub.title else subject}
         case "run.ended" if not (isinstance(sub, Run) and sub.role == "owner"):
-            role, outcome = pages.role_name(sub.role) if isinstance(sub, Run) else "Agent", data["outcome"]
+            run_sub = sub if isinstance(sub, Run) else None
+            role, outcome = pages.role_name(run_sub.role) if run_sub else "Agent", data["outcome"]
             st = "done" if outcome in pages.OK else "stopped" if outcome == "stopped" else "failed"
-            res = data.get("result") or (sub.result if isinstance(sub, Run) else None)
-            about = state.subjects.get(sub.about) if state and isinstance(sub, Run) else None
+            res = data.get("result") or (run_sub.result if run_sub else None)
+            about = state.subjects.get(run_sub.about) if state and run_sub else None
             task = pages.heading(about.title, about.brief) if isinstance(about, Task) else None
-            own = run_title(state, sub) if isinstance(sub, Run) else None
-            done = own or task or for_title or "Turn completed"
-            paid = sub.dollars if isinstance(sub, Run) else data.get("dollars", 0.0)
-            reason = None if st == "done" else pages.failure(outcome, res)
-            said = {
-                "label": f"{role} {'finished' if st == 'done' else st}",
-                "status": st,
-                "dollars": paid,
-                "text": done,
-            } | ({"reason": reason} if reason else {})
+            done = (run_title(state, run_sub) if run_sub else None) or task or for_title or "Turn completed"
+            paid = run_sub.dollars if run_sub else data.get("dollars", 0.0)
+            body = res.strip() if st != "done" and isinstance(res, str) else ""
+            tail = SECRET.sub(r"\1…", body.removeprefix(f"{outcome}: ")[-2000:]) if "\n" in body else ""
+            reason = None if st == "done" else f"{outcome}: {tail}" if tail else pages.failure(outcome, res)
+            lbl = f"{role} {'finished' if st == 'done' else st}"
+            said = {"label": lbl, "status": st, "dollars": paid, "text": done} | ({"reason": reason} if reason else {})
         case _:
             return None
     kind = "merged" if event.kind in ("github", "change.read") else event.kind
@@ -691,7 +694,7 @@ class Web:
                     out = steps(p, after) if p and p.is_file() else None
                 elif signed:
                     out = item_row(s, unquote(path[10:]), self.daemon.now(), self.daemon.log)
-                body = json.dumps(out, default=sorted).encode() if out else b""
+                body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
                 body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))

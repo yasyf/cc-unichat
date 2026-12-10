@@ -141,7 +141,8 @@ function describeFailure(raw) {
   const match = String(raw).match(/^(unstarted|lost|failed|stopped|None):\s*([\s\S]*)$/);
   if (!match) return { text: raw, raw: '' };
   const [, outcome, body] = match;
-  let text = body.trim();
+  const full = body.trim();
+  let text = full;
   const keyErr = text.match(/^KeyError:\s*['"]([^'"]+)['"]$/);
   if (keyErr) {
     const msg = keyErr[1] === 'cursor_env' ? 'no Cursor cloud environment configured' : `missing ${keyErr[1].replace(/_/g, ' ')}`;
@@ -159,6 +160,10 @@ function describeFailure(raw) {
   if (outcome === 'lost') {
     if (remote || rawErr) return { text: remote ? 'Lost connection to the remote machine' : 'Stopped responding', raw: text };
     return { text: !text ? 'Stopped responding' : text.toLowerCase().startsWith('stopped') ? text : `Stopped: ${text}`, raw: '' };
+  }
+  if (full.includes('\n')) {
+    const line = full.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).findLast((l) => /\b(?:fail(?:ed|ure)?|error|exited)\b/i.test(l));
+    return { text: line ? line[0].toUpperCase() + line.slice(1) : (remote ? 'Failed on a remote machine' : 'Failed with an error'), raw: full };
   }
   if (rawErr) return { text: remote ? 'Failed on a remote machine' : 'Failed with an error', raw: text };
   return { text: text ? text[0].toUpperCase() + text.slice(1) : 'Failed', raw: '' };
@@ -292,7 +297,9 @@ function humanizeMoments(list) {
     const clean = m.for_title ? { ...m, for_title: plainLabel(m.for_title) } : m;
     if ((clean.status !== 'failed' && clean.status !== 'stopped') || !clean.reason) return clean;
     const d = describeFailure(clean.reason);
-    return { ...clean, reason: d.text, ...(d.raw ? { raw_error: d.raw } : {}) };
+    const text = String(d.text ?? '').trim();
+    const reason = text && text.toLowerCase() !== String(clean.status).toLowerCase() ? text : '';
+    return { ...clean, reason, ...(d.raw ? { raw_error: d.raw } : {}) };
   });
 }
 
@@ -587,6 +594,19 @@ function labelTables(root) {
   }
 }
 
+const runStepsNext = new Map();
+
+function labelRunSteps(root) {
+  for (const details of root.querySelectorAll('details[data-cc-steps-run]')) {
+    const pill = details.querySelector(':scope > summary .cc-pill');
+    if (!pill) continue;
+    const more = Boolean(details.querySelector('.cc-steps-more')) || runStepsNext.get(details.dataset.ccStepsRun) != null;
+    const base = pill.textContent.replace(/^First\s+/i, '');
+    const want = more ? `First ${base}` : base;
+    if (pill.textContent !== want) pill.textContent = want;
+  }
+}
+
 function sizeDiagramSvg(frame, kind) {
   if (!['mermaid', 'dot', 'chart'].includes(kind)) return;
   const svg = frame.querySelector('svg');
@@ -781,6 +801,7 @@ async function ccLoadSteps(runId, after) {
   });
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
   const page = await res.json();
+  runStepsNext.set(runId, page.next ?? null);
   return { ...page, steps: (page.steps ?? []).map(humanizeRunStep) };
 }
 
@@ -953,7 +974,10 @@ function wireCcPage(el) {
   el._wired = true;
   if (el.shadowRoot) {
     syncShadowPageStyles(el.shadowRoot);
-    new MutationObserver(() => labelTables(el.shadowRoot)).observe(el.shadowRoot, { childList: true, subtree: true });
+    new MutationObserver(() => {
+      labelTables(el.shadowRoot);
+      labelRunSteps(el.shadowRoot);
+    }).observe(el.shadowRoot, { childList: true, subtree: true, characterData: true });
   }
   el.cardRenderer = (card, host) => {
     hostedCardData.set(host, card);
@@ -1054,7 +1078,10 @@ function syncCcPage(el, given, rowsMap) {
     el.doc = doc;
   }
   el.updateRows(rowsMap);
-  if (el.shadowRoot) labelTables(el.shadowRoot);
+  if (el.shadowRoot) {
+    labelTables(el.shadowRoot);
+    labelRunSteps(el.shadowRoot);
+  }
   decorateCitations(el, rowsMap);
   for (const host of el.querySelectorAll(':scope > .cc-card-host')) {
     const card = hostedCardData.get(host);
