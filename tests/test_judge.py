@@ -755,7 +755,7 @@ async def test_placeholder_and_markdown_titles_are_rejected_and_bad_closed_subje
         ("ask-md", "Inspect the ledger design"),
         ("task-bad", "Fix local launcher"),
     ):
-        story("titled", aid, title=clean, text=judge.raw(story.state[aid]), digest=judge.TITLE_DIGEST)
+        story("titled", aid, title=clean, text=judge.raw(story.state[aid], story.state), digest=judge.TITLE_DIGEST)
     story("titled", "run-bad", title="Brief Title for Quick Identification", text="Handled.", digest=judge.TITLE_DIGEST)
     assert story.state["run-bad"].title is None
     assert story.state["run-bad"].title_digest == judge.TITLE_DIGEST
@@ -778,9 +778,9 @@ async def test_placeholder_and_markdown_titles_are_rejected_and_bad_closed_subje
     _, _, data = await judge.title("3.0", Effect("title", {"about": "ask-1", "text": "Hi"}), story.state)
     assert data["title"] == "Why Recording Takes an Hour"
 
-    story("titled", "ask-1", title=doubled, text=judge.raw(story.state["ask-1"]))
+    story("titled", "ask-1", title=doubled, text=judge.raw(story.state["ask-1"], story.state))
     assert story.state["ask-1"].title == "Status Update: Missing Item and Remaining Inventory"
-    story("titled", "ask-1", title="Why Recording Takes an Hour\x03", text=judge.raw(story.state["ask-1"]))
+    story("titled", "ask-1", title="Why Recording Takes an Hour\x03", text=judge.raw(story.state["ask-1"], story.state))
     assert story.state["ask-1"].title == "Why Recording Takes an Hour"
 
 
