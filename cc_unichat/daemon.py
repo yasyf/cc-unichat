@@ -15,6 +15,7 @@ from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
 from .model import Ask, Effect, Event, Lane, Run, State, Task
+from .run import ask_facts
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
@@ -260,7 +261,7 @@ class Daemon:
                     return asdict(found) | {"runs": runs}
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
-                return asdict(found)
+                return asdict(found) | ask_facts(self.state, found)
             bare = spend.hosts if data.get("json") else lambda s, t: {"text": spend.live(s, t)}
             return {"unknown": subject} if subject else bare(self.state, self.now())
         if kind == "inbox":
