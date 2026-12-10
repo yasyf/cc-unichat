@@ -435,6 +435,7 @@ def test_rows_resolves_scopes_produced_prs_and_glance_summary() -> None:
     assert drawn["summary"] == "Short summary" and drawn["glance"] == glance
     task_slice = drawn["rows"]["b0"]
     assert [t["id"] for t in task_slice["tasks"]] == ["task-3"]
+    assert task_slice["asks"] == 1
     assert task_slice["tasks"][0]["record"] == {
         "kind": "pr",
         "title": "o/r#1",
@@ -445,6 +446,13 @@ def test_rows_resolves_scopes_produced_prs_and_glance_summary() -> None:
     assert [d["id"] for d in wait_slice["decisions"]] == ["dec-5"]
     assert [p["id"] for p in wait_slice["prs"]] == ["o/r#1"]
     assert wait_slice["prs"][0]["options"] == ["Merge", "Hold"]
+
+    story("lane.asked", "lane-a", text="Check cache")
+    ask2 = f"ask-{story.state.seq}"
+    story("task", ask2, brief="Inspect cache", role="builder")
+    lane_view = pages.view(story.state, "page-lane-a", 0.0)
+    tasks_block = next(b for b in lane_view["blocks"] if b["kind"] == "tasks")
+    assert lane_view["rows"][tasks_block["id"]]["asks"] == 2
 
 
 def test_a_saved_page_whose_subject_is_gone_still_draws_from_its_blocks() -> None:

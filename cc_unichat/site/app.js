@@ -1126,7 +1126,8 @@ function tasksBlockScope(block, page) {
   if (!tasks.length) return '';
   const scope = block.scope || '';
   if (scope.startsWith('lane:') || (!scope && (view.lanes.some((l) => l.id === page.about) || route.page === 'lane'))) {
-    return tasksCountText(tasks, 'this lane, all asks');
+    const n = page.rows[block.id].asks;
+    return tasksCountText(tasks, `this lane, across ${n} ${n === 1 ? 'ask' : 'asks'}`);
   }
   if (scope.startsWith('ask:') || (!scope && (page.about?.startsWith('ask-') || page.ask))) {
     return tasksCountText(tasks, 'this ask');
