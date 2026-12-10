@@ -4,8 +4,11 @@ import asyncio
 import json
 import subprocess
 import time
+import weakref
+import zlib
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import pytest
@@ -332,9 +335,22 @@ def test_static_files_never_leave_the_site() -> None:
     assert status == 200 and b'name="ccu-token" content="s3cret"' in page
 
 
+_STREAMS: weakref.WeakKeyDictionary[asyncio.StreamReader, tuple[Any, bytearray]] = weakref.WeakKeyDictionary()
+
+
 async def frames(reader: asyncio.StreamReader) -> dict:
-    while not (line := await reader.readline()).startswith(b"data: "):
-        pass
+    if reader not in _STREAMS:
+        head = await reader.readuntil(b"\r\n\r\n")
+        assert b"Content-Encoding: gzip\r\n" in head
+        _STREAMS[reader] = (zlib.decompressobj(31), bytearray())
+    gunzip, buf = _STREAMS[reader]
+    while b"\n\n" not in buf:
+        chunk = await reader.read(65536)
+        assert chunk
+        buf.extend(gunzip.decompress(chunk))
+    block, _, rest = bytes(buf).partition(b"\n\n")
+    buf[:] = rest
+    line = next(ln for ln in block.split(b"\n") if ln.startswith(b"data: "))
     return json.loads(line.removeprefix(b"data: "))
 
 
@@ -3212,3 +3228,157 @@ async def test_late_undo_before_timer_callback_fires_deadline_first_and_keeps_an
         daemon.timer.cancel()
     for task in daemon.running:
         task.cancel()
+
+
+@pytest.mark.anyio
+async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(tmp_path: Path) -> None:
+    now = 1_700_000_000.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "C1/1.0", {"text": "first ask", "channel": "C1"})
+    ask1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask1, {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", ask1, {"brief": "first task"})
+    daemon.submit("task", ask1, {"brief": "second task"})
+    t1, t2 = (t.id for t in daemon.state.of(Task))
+    r1 = next(r.id for r in daemon.state.live(Run) if r.about == t1)
+    r2 = next(r.id for r in daemon.state.live(Run) if r.about == t2)
+    daemon.submit("owner.said", "C1/2.0", {"text": "second ask", "channel": "C1"})
+    ask2 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask2, {"question": "route", "lane": "lane-b", "channel": "C1"})
+
+    channel = web.Web(daemon)
+    server, reader, writer = await opened(channel)
+    try:
+        first = await frames(reader)
+        assert set(first["view"]) == set(web.project(daemon.state, now))
+
+        daemon.submit("run.alive", r1, {"progress": "Read: cc_unichat/web.py"})
+        second = await frames(reader)
+        unchanged = {
+            "nav",
+            "keys",
+            "band",
+            "queue",
+            "projects",
+            "priorities",
+            "lanes",
+            "decisions",
+            "changes",
+            "cost",
+            "listed",
+            "zone",
+            "citations",
+            "links",
+        }
+        assert set(second["view"]).isdisjoint(unchanged)
+        assert list(second["view"]["runs"]) == [r1] and r2 not in second["view"]["runs"]
+        assert list(second["view"]["tasks"]) == [t1] and t2 not in second["view"]["tasks"]
+        assert "cost" not in second["view"].get("pages", {})
+
+        daemon.submit("run.alive", r1, {"progress": "Edit: cc_unichat/web.py"})
+        daemon.submit("run.alive", r2, {"progress": "Bash: git status"})
+        merged = await frames(reader)
+        assert set(merged["view"]["runs"]) == {r1, r2}
+        assert set(merged["view"]["tasks"]) == {t1, t2}
+        assert set(merged["view"]).isdisjoint(unchanged)
+
+        daemon.submit("say", ask2, {"doc": {"blocks": [{"kind": "text", "text": "done"}]}, "done": True})
+        post = f"post-{daemon.state.seq}"
+        daemon.submit("judge.answered", post, {"question": "post"})
+        daemon.submit("post.published", post, {"ref": "C1/2.0", "drawn": "d"})
+        closed = await frames(reader)
+        assert closed["view"]["asks"][ask2] is None and ask1 not in closed["view"]["asks"]
+
+        site = (web.SITE / "app.js").read_text()
+        plain = "function plainLabel" + site.split("function plainLabel", 1)[1].split("\nconst money", 1)[0]
+        body = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
+        script = "\n".join(
+            [
+                "const esc = (v) => String(v ?? '');",
+                "const lastRunProgress = new Map();",
+                "const lastTaskProgress = new Map();",
+                plain,
+                body,
+                "const norm = (x) => Array.isArray(x) ? x.map(norm) : x && typeof x === 'object'"
+                " ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, norm(x[k])])) : x;",
+                "const { messages, full, r1, r2 } = JSON.parse(await Bun.stdin.text());",
+                "let cur = null;",
+                "for (const m of messages) cur = applyView('history' in m ? null : cur, m.view);",
+                "lastRunProgress.clear(); lastTaskProgress.clear();",
+                "const fresh = applyView(null, full);",
+                "console.log(JSON.stringify({ equal: JSON.stringify(norm(cur)) === JSON.stringify(norm(fresh)),"
+                " asks: Object.keys(cur.asks),"
+                " r1: cur.runs.find((r) => r.id === r1).progress,"
+                " r2: cur.runs.find((r) => r.id === r2).progress }));",
+            ]
+        )
+        payload = {
+            "messages": [first, second, merged, closed],
+            "full": web.project(daemon.state, now),
+            "r1": r1,
+            "r2": r2,
+        }
+        proc = subprocess.run(
+            ["bun", "-e", script], input=json.dumps(payload, default=sorted), text=True, capture_output=True, check=True
+        )
+        assert json.loads(proc.stdout) == {
+            "equal": True,
+            "asks": [ask1],
+            "r1": "Editing web.py",
+            "r2": "Inspecting changes",
+        }
+    finally:
+        writer.close()
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+
+@pytest.mark.anyio
+async def test_stream_gzip_decodes_frame_by_frame(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(b"GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+        head = await reader.readuntil(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.1 200 OK\r\n")
+        assert b"Content-Type: text/event-stream\r\n" in head
+        assert b"Content-Encoding: gzip\r\n" in head
+
+        gunzip, buf = zlib.decompressobj(31), bytearray()
+
+        async def next_frame() -> tuple[bytes, dict]:
+            raw_wire = bytearray()
+            while b"\n\n" not in buf:
+                chunk = await asyncio.wait_for(reader.read(65536), 2.0)
+                assert chunk
+                raw_wire.extend(chunk)
+                buf.extend(gunzip.decompress(chunk))
+            block, _, rest = bytes(buf).partition(b"\n\n")
+            buf[:] = rest
+            line = next(ln for ln in block.split(b"\n") if ln.startswith(b"data: "))
+            return bytes(raw_wire), json.loads(line.removeprefix(b"data: "))
+
+        wire1, frame1 = await next_frame()
+        assert wire1.startswith(b"\x1f\x8b")
+        assert "history" in frame1 and "nav" in frame1["view"]
+
+        daemon.submit("owner.said", "C1/1.0", {"text": "first", "channel": "C1"})
+        wire2, frame2 = await next_frame()
+        assert wire2 and "nav" not in frame2["view"] and list(frame2["view"]["asks"]) == ["ask-1"]
+
+        daemon.submit("owner.said", "C1/2.0", {"text": "second", "channel": "C1"})
+        wire3, frame3 = await next_frame()
+        assert wire3 and "nav" not in frame3["view"] and list(frame3["view"]["asks"]) == ["ask-2"]
+    finally:
+        writer.close()
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
