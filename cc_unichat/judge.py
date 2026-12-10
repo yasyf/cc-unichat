@@ -490,7 +490,7 @@ async def rewrite(id: str, effect: Effect, state: State) -> Outcome | None:
         (g / "settings.json").write_text(json.dumps(cfg | {"tools": {"core": []}}))
         (Path(d) / "system.md").write_text(config.text("voice/rewrite.md"))
         env = {"GEMINI_SYSTEM_MD": f"{d}/system.md", "GEMINI_CLI_TRUST_WORKSPACE": "true"}
-        spec = RunSpec(json.dumps(doc, ensure_ascii=False), c["alias"], cwd=d, env=env, timeout=90, max_attempts=1)
+        spec = RunSpec(json.dumps(doc, ensure_ascii=False), c["alias"], cwd=d, env=env, timeout=180, max_attempts=1)
         res = await spawnllm.run(spec, backend=GeminiCliBackend())
     if res.error is not None:
         raise res.error.ex
