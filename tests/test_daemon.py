@@ -5,15 +5,18 @@ import json
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
-from cc_unichat import reduce
+from cc_unichat import cli, picture, reduce
 from cc_unichat.daemon import STARTING, Daemon
 from cc_unichat.effects import Outcome, Refused
 from cc_unichat.log import Log
 from cc_unichat.model import Ask, Effect, Post, Run, State
 from cc_unichat.reduce import JUDGE_LEASE
+from cc_unichat.slack import Slack
 from cc_unichat.speak import NOWHERE
 from cc_unichat.spend import BUDGET, DEFAULT
 
@@ -722,3 +725,195 @@ async def test_execute_reclassifies_lost_on_stopped_task_and_drops_second_run_en
     assert daemon.state[run_id].dollars == pytest.approx(0.042)
     assert daemon.log.pending() == []
     daemon.log.db.close()
+
+
+async def test_say_and_decide_refuse_invalid_visuals_without_appending_an_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path)
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    owner_run = next(r.id for r in daemon.state.of(Run) if r.about == "lane-a")
+
+    async def fail(kind: str, source: str, folder: Path) -> Path:
+        if kind == "chart":
+            raise picture.PictureError("Invalid specification: mark missing")
+        if kind == "dot":
+            raise picture.PictureError("the dot graph drew nothing: add at least one node or edge")
+        return folder / "ok.png"
+
+    monkeypatch.setattr(picture, "draw", fail)
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    socket = tmp_path / "ccu.sock"
+
+    async def call(**request: object) -> dict[str, Any]:
+        reader, writer = await asyncio.open_unix_connection(str(socket))
+        writer.write(json.dumps(request).encode() + b"\n")
+        await writer.drain()
+        reply = json.loads(await reader.readline())
+        writer.close()
+        await writer.wait_closed()
+        return reply
+
+    before = daemon.state.seq
+    events_before = len(daemon.log.events())
+    bad_say = {
+        "title": "Latency",
+        "blocks": [
+            {"kind": "text", "text": "P99 rose."},
+            {"kind": "visual", "visual": "chart", "source": "{}", "caption": "Latency"},
+        ],
+    }
+    bad_decide = {
+        "title": "Ship it?",
+        "blocks": [
+            {"kind": "visual", "visual": "dot", "source": "digraph {}", "caption": ""},
+            {
+                "kind": "options",
+                "options": [{"label": "Ship", "cost": "now"}, {"label": "Wait", "cost": "tomorrow"}],
+                "recommended": "Ship",
+                "reason": "checks are green",
+            },
+        ],
+    }
+    bad_thread = {
+        "title": "Status",
+        "blocks": [{"kind": "text", "text": "Green."}],
+        "thread": {"blocks": [{"kind": "visual", "visual": "chart", "source": "{}", "caption": "Breakdown"}]},
+    }
+
+    try:
+        async with await daemon.listen(socket):
+            reply = await call(kind="say", subject="ask-1", data={"run": owner_run, "doc": bad_say})
+            assert reply == {"refused": "blocks[1] (chart, 'Latency'): Invalid specification: mark missing"}
+
+            args = ["say", "ask-1", json.dumps(bad_say)]
+            said = await asyncio.to_thread(CliRunner().invoke, cli.main, args, env={"CCU_RUN": owner_run})
+            assert said.exit_code == 1
+            assert "blocks[1] (chart, 'Latency'): Invalid specification: mark missing" in said.output
+
+            req = {"run": owner_run, "doc": bad_decide, "opens": True}
+            decided = await call(kind="decide", subject="ask-1", data=req)
+            assert decided == {"refused": "blocks[0] (dot): the dot graph drew nothing: add at least one node or edge"}
+
+            threaded = await call(kind="say", subject="ask-1", data={"run": owner_run, "doc": bad_thread})
+            assert threaded == {"refused": "thread.blocks[0] (chart, 'Breakdown'): Invalid specification: mark missing"}
+
+        assert daemon.state.seq == before
+        assert len(daemon.log.events()) == events_before
+        assert daemon.state.defects == {}
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+async def test_say_with_a_valid_visual_is_accepted_and_drawn_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path)
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    owner_run = next(r.id for r in daemon.state.of(Run) if r.about == "lane-a")
+
+    drawn: list[tuple[str, str, Path]] = []
+
+    async def ok(kind: str, source: str, folder: Path) -> Path:
+        drawn.append((kind, source, folder))
+        return folder / "ok.png"
+
+    monkeypatch.setattr(picture, "draw", ok)
+    socket = tmp_path / "ccu.sock"
+    doc = {
+        "title": "Flow",
+        "blocks": [{"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  A --> B", "caption": "Flow"}],
+    }
+    before = daemon.state.seq
+
+    try:
+        async with await daemon.listen(socket):
+            reader, writer = await asyncio.open_unix_connection(str(socket))
+            req = {"kind": "say", "subject": "ask-1", "data": {"run": owner_run, "doc": doc}}
+            writer.write(json.dumps(req).encode() + b"\n")
+            await writer.drain()
+            reply = json.loads(await reader.readline())
+            writer.close()
+            await writer.wait_closed()
+        await settle(daemon)
+        assert reply == {"seq": before + 1}
+        assert drawn == [("mermaid", "flowchart LR\n  A --> B", picture.PICTURES)]
+        post = daemon.state[f"post-{before + 1}"]
+        assert isinstance(post, Post) and post.doc == doc and post.ref is not None
+        assert daemon.state.defects == {}
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+async def test_say_populates_picture_cache_so_publish_draws_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    modules = tmp_path / "node_modules"
+    (modules / "cc-ui").mkdir(parents=True)
+    (modules / "cc-ui/package.json").write_text("{}")
+    pics = tmp_path / "pictures"
+    monkeypatch.setattr(picture, "MODULES", modules)
+    monkeypatch.setattr(picture, "PICTURES", pics)
+
+    captured: list[str] = []
+
+    async def fake_capture(url: str, profile: Path, **kw: Any) -> tuple[str, bytes]:
+        captured.append(url)
+        dom = '<html data-drawn="120x60"></html>'
+        if clip := kw.get("clip"):
+            clip(dom)
+        return dom, b"png"
+
+    monkeypatch.setattr(picture, "capture", fake_capture)
+
+    sent_blocks: list[list[dict[str, Any]]] = []
+
+    async def fake_slack(*args: str) -> dict[str, Any]:
+        sent_blocks.append(json.loads(args[args.index("--blocks") + 1]))
+        return {"permalink": "https://acme.slack.com/archives/C1/p1700000000000001"}
+
+    async def publish(id: str, effect: Effect, state: State) -> Outcome:
+        return await Slack(fake_slack, picture.PICTURES).publish(state[effect.data["post"]], state)
+
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path, publish=publish)
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    owner_run = next(r.id for r in daemon.state.of(Run) if r.about == "lane-a")
+
+    socket = tmp_path / "ccu.sock"
+    doc = {
+        "title": "Flow",
+        "blocks": [{"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  A --> B", "caption": "Flow"}],
+    }
+    before = daemon.state.seq
+
+    try:
+        async with await daemon.listen(socket):
+            reader, writer = await asyncio.open_unix_connection(str(socket))
+            req = {"kind": "say", "subject": "ask-1", "data": {"run": owner_run, "doc": doc}}
+            writer.write(json.dumps(req).encode() + b"\n")
+            await writer.drain()
+            reply = json.loads(await reader.readline())
+            writer.close()
+            await writer.wait_closed()
+        await settle(daemon)
+        assert reply == {"seq": before + 1}
+        assert len(captured) == 1
+        assert len(sent_blocks) == 1
+        images = [b for b in sent_blocks[0] if b["type"] == "image"]
+        assert len(images) == 1 and Path(images[0]["image_url"]).is_file()
+        assert Path(images[0]["image_url"]).parent == pics
+        assert daemon.state.defects == {}
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()

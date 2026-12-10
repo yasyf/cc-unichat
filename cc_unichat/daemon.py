@@ -10,7 +10,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, hosts, prcard, reduce, spend
+from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -112,6 +112,28 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
     if kind == "change.reported" and subject not in subjects and not data.get("head"):
         return f"{subject} is not known yet: its first report names its commit, ccu change {subject} --head SHA"
     return None
+
+
+async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
+    parts: list[tuple[str, Mapping[str, Any]]] = [("", raw)]
+    if isinstance(thread := raw.get("thread"), Mapping):
+        parts.append(("thread.", thread))
+    parsed: list[tuple[str, doc.Doc]] = []
+    for prefix, part in parts:
+        try:
+            parsed.append((prefix, doc.Doc.of(part)))
+        except doc.DocError as error:
+            return [str(error)]
+    found: list[str] = []
+    for prefix, item in parsed:
+        for i, block in enumerate(item.blocks):
+            if isinstance(block, doc.Visual):
+                try:
+                    await picture.draw(block.visual, block.source, picture.PICTURES)
+                except picture.PictureError as error:
+                    name = f"{block.visual}, {block.caption!r}" if block.caption else block.visual
+                    found.append(f"{prefix}blocks[{i}] ({name}): {error}")
+    return found
 
 
 def mail(ev: Event) -> dict[str, str]:
@@ -312,8 +334,19 @@ class Daemon:
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
+    async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
+        if self.ready and request["kind"] in ("say", "decide"):
+            subject, data = request["subject"], request.get("data") or {}
+            if (found := reduce.named(self.state, subject)) is None:
+                return {"refused": NAMELESS.format(subject)}
+            if (why := refusal(self.state, {**request, "subject": found, "data": data}, local=local)) is not None:
+                return {"refused": why}
+            if isinstance(raw := data.get("doc"), Mapping) and (bad := await draw_visuals(raw)):
+                return {"refused": "\n".join(bad)}
+        return self.answer(request, local=local)
+
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        reply = self.answer(json.loads(await reader.readline()))
+        reply = await self.respond(json.loads(await reader.readline()))
         writer.write(json.dumps(reply, default=sorted).encode() + b"\n")
         await writer.drain()
         writer.close()
