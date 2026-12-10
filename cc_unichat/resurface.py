@@ -30,14 +30,12 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
 
 def resurface(state: State, event: Event, decision: Decision) -> Result:
     state = state.put(due(state, event, decision))
-    shown = [
-        p for p in state.of(Post) if p.about == decision.id and p.ref and not p.draft and not p.where.startswith(WEB)
-    ]
+    posts = [p for p in state.of(Post) if p.about == decision.id and not p.draft]
+    shown = [p for p in posts if p.ref and not p.where.startswith(WEB)]
     if not (live := [p for p in shown if not p.gone]):
         return state, []
     last = max(live, key=lambda p: (not p.folded, p.at, post_key(p)))
-    first = min(p.at for p in shown)
-    asked = clock(state, first, "%a %-I:%M %p")
+    asked = clock(state, min(p.at for p in shown), "%a %-I:%M %p")
     held = "; ".join(f"“{ask.words}”" for ask in waiting(state, decision))
     line = f"Still waiting on you, first asked {asked}" + (f". It holds up {held}." if held else ".")
     doc = {**decision.doc, "blocks": [*decision.doc["blocks"], {"kind": "status", "state": "waiting", "text": line}]}
@@ -45,7 +43,7 @@ def resurface(state: State, event: Event, decision: Decision) -> Result:
     again = replace(
         last, id=id, wait=OWNER, doc=doc, at=event.at, ref=None, drawn=None, broadcast=True, folded=False, cover=None
     )
-    stale = [last, *(p for p in state.of(Post) if p.about == decision.id and not (p.ref or p.draft or p.gone))]
+    stale = [last, *(p for p in posts if not (p.ref or p.gone))]
     state, folded = fold_posts(state, event, stale, id)
     state, more = publish(state, event, again)
     return state, [*folded, *more]
