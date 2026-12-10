@@ -17,6 +17,7 @@ HEARTBEAT_LIMIT = 3
 PUBLISH_LEASE = 30.0
 PUBLISH_TRIES = 3
 RELEASE_LEASE = 120.0
+RELEASE_TRIES = 3
 MAIN = "lane-main"
 CCI_LANE = re.compile(r"[\w.:/-]+(?:@[\w.-]+)?")
 CHECKBACK_WHY = (
@@ -84,8 +85,8 @@ def start(
     return run, Effect("run.start", {"run": run.id, "role": role, "about": about, "lane": lane, **brief})
 
 
-def release(state: State, event: Event, id: str, stream: str) -> Result:
-    held = model.Release(id=f"release-{id}", wait=Wait(deadline=event.at + RELEASE_LEASE), stream=stream)
+def release(state: State, event: Event, id: str, stream: str, tries: int = 0) -> Result:
+    held = model.Release(id=f"release-{id}", wait=Wait(deadline=event.at + RELEASE_LEASE), stream=stream, tries=tries)
     return state.put(held), [Effect("host.release", {"release": held.id, "stream": stream})]
 
 
@@ -447,7 +448,8 @@ def fired(state: State, event: Event) -> Result:
                 return state, []
             return reopen(state, event, about)
         case model.Release():
-            return release(state, event, subject.id.removeprefix("release-"), subject.stream)
+            state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
+            return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
         case Task():
             state = deliver(state.put(replace(subject, wait=None, outcome="due")), subject.lane, event, subject.ask)
             return settle(state, subject.lane, event)
@@ -758,7 +760,9 @@ HANDLERS["host.released"] = lambda s, e: (s.drop(e.subject), [])
 HANDLERS |= dict.fromkeys(
     ("transport.heard", "reacted", "post.retracted", "person.said", "owner.reacted"), lambda s, e: (s, [])
 )
-HANDLERS["effect.failed"] = lambda s, e: (s.defect(f"effect.failed:{e.data['kind']}"), [])
+HANDLERS["effect.failed"] = lambda s, e: (
+    s if e.data["kind"] == "host.release" else s.defect(f"effect.failed:{e.data['kind']}"), []
+)
 
 
 def lane_work(state: State) -> tuple[list[Lane], dict[str, set[str]], dict[str, set[str]], set[str], list[Any]]:
