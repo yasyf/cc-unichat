@@ -18,6 +18,7 @@ from .daemon import STARTING, Daemon
 from .doc import REF
 from .effects import EXECUTORS, Outcome, executor
 from .hosts import JOB, META, seq
+from .log import Log
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
 from .reduce import HANDLERS, JUDGE_LEASE, MAIN, Result, lane_of, on, owning, route
@@ -131,9 +132,29 @@ def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Seque
     return row | closed | {"status": "waiting on you" if live else "done", "options": options(d)}
 
 
-def item_row(state: State, id: str, at: float) -> dict[str, Any] | None:
-    if id == pages.COST or isinstance(s := state.subjects.get(id), pages.Page):
+def replaced(state: State, id: str, log: Log | None) -> str:
+    if log is None or not (id.startswith("dec-") or id.startswith("page-dec-")):
+        return id
+    prefix, did = ("page-", id[5:]) if id.startswith("page-dec-") else ("", id)
+    seen: set[str] = set()
+    while did not in seen and not isinstance(state.subjects.get(did), Decision):
+        seen.add(did)
+        if not (did.startswith("dec-") and (n := did[4:]).isdigit()):
+            break
+        events = log.events([int(n)])
+        if not events or events[0].kind != "decide" or not isinstance(target := events[0].data.get("replaces"), str):
+            break
+        did = target
+    resolved = f"{prefix}{did}"
+    return resolved if isinstance(state.subjects.get(did), Decision) and resolved in state.subjects else id
+
+
+def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
+    id = replaced(state, id, log)
+    if id == pages.COST or (isinstance(s := state.subjects.get(id), pages.Page) and not pages.withdrawn(state, s)):
         return {"kind": "page"} | pages.view(state, id, at)
+    if isinstance(s, pages.Page):
+        return None
     if isinstance(s, Ask):
         kept, _ = pages.units(state, [t.id for t in state.of(Task) if t.ask == id])
         posts = pages.posts_by(state)
@@ -244,7 +265,8 @@ def project(state: State, at: float) -> dict[str, Any]:
     out["band"] = {"decisions": decs, "changes": chgs, "incidents": [a.id for a in asks if rank(state, a) == 0]}
     out |= {"queue": queue, "projects": projs, "priorities": [x for x in lanes if x["rank"] < 2], "lanes": lanes}
     all_pages = list(state.of(pages.Page))
-    pages_by, sums = pages.grouped(all_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
+    shown_pages = [p for p in all_pages if not pages.withdrawn(state, p, all_posts)]
+    pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
     out["asks"] = {
@@ -258,7 +280,7 @@ def project(state: State, at: float) -> dict[str, Any]:
     out |= {"cost": spend.summary(state, at), "listed": pages.listed(state, at, all_posts)}
     out["zone"] = spend.budget(state).zone
     pre = (runs_by, sums, made_by, all_posts)
-    out["pages"] = {id: pages.view(state, id, at, pre) for id in [pages.COST, *(p.id for p in all_pages)]}
+    out["pages"] = {id: pages.view(state, id, at, pre) for id in [pages.COST, *(p.id for p in shown_pages)]}
     cited = targets | {t for p in all_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
     out["citations"] = {t: citation(state, s) for t in cited if isinstance(s := state.subjects.get(t), Ruling | Record)}
     return out | {"links": {t: href(state, t) for t in targets if t in state.subjects}}
@@ -553,7 +575,7 @@ class Web:
                     after = int(target.partition("after=")[2].split("&")[0] or 0)
                     out = steps(p, after) if p and p.is_file() else None
                 elif signed:
-                    out = item_row(s, unquote(path[10:]), self.daemon.now())
+                    out = item_row(s, unquote(path[10:]), self.daemon.now(), self.daemon.log)
                 body = json.dumps(out, default=sorted).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):

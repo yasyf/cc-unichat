@@ -2396,6 +2396,55 @@ def test_answering_records_answered_at_and_undo_clears_it() -> None:
     dec12_row = view["pages"]["page-dec-12"]["rows"]["b0"]["decisions"][0]
     assert (dec9_row["answered_at"], dec9_row["closed_at"]) == (1_700_000_123.0, None)
     assert (dec12_row["answered_at"], dec12_row["closed_at"]) == (None, 1_700_000_789.0)
+
+
+@pytest.mark.anyio
+async def test_replaced_decision_alias_and_orphan_page_resolve_to_the_answered_decision(tmp_path: Path) -> None:
+    log = Log(tmp_path / "log.db")
+    daemon = Daemon(log, {})
+    daemon.submit("owner.said", "web/1", {"text": "Choose a consensus library"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    first_dec = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", "ask-1", {"doc": QUESTION | {"title": "Revised pick?"}, "replaces": first_dec})
+    alias_seq = daemon.state.seq
+    daemon.submit("decision.answered", first_dec, {"answer": "Yes", "source": "web"})
+    orphan = pages.Page(
+        id=f"page-dec-{alias_seq}",
+        wait=None,
+        about=MAIN,
+        lane=MAIN,
+        title="Stale pick?",
+        at=0.0,
+        blocks=({"kind": "text", "text": "Old copy."},),
+        head={"glance": {"status": "Your pick.", "next": "Pick on the card."}},
+    )
+    unmapped = pages.Page(
+        id="page-dec-99999",
+        wait=None,
+        about=MAIN,
+        lane=MAIN,
+        title="Unmapped orphan",
+        at=0.0,
+        blocks=({"kind": "text", "text": "Stale."},),
+    )
+    state = daemon.state.put(orphan, unmapped)
+
+    view = web.project(state, 10.0)
+    assert orphan.id not in view["pages"] and unmapped.id not in view["pages"]
+    assert f"page-{first_dec}" in view["pages"]
+
+    page_hit = web.item_row(state, orphan.id, 10.0, log)
+    assert page_hit is not None and page_hit["kind"] == "page" and page_hit["id"] == f"page-{first_dec}"
+    assert page_hit["rows"]["b0"]["decisions"][0]["answer"] == "Yes"
+    assert page_hit["rows"]["b0"]["decisions"][0]["open"] is False
+
+    dec_hit = web.item_row(state, f"dec-{alias_seq}", 10.0, log)
+    assert dec_hit is not None and dec_hit["kind"] == "decision" and dec_hit["id"] == first_dec
+    assert dec_hit["answer"] == "Yes" and dec_hit["open"] is False
+    assert web.item_row(state, unmapped.id, 10.0, log) is None
+    for task in daemon.running:
+        task.cancel()
     listed = {p["id"]: p for p in view["listed"]}
     assert (listed["page-dec-9"]["answered_at"], listed["page-dec-9"]["closed_at"]) == (1_700_000_123.0, None)
     assert (listed["page-dec-12"]["answered_at"], listed["page-dec-12"]["closed_at"]) == (None, 1_700_000_789.0)
