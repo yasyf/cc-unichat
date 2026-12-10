@@ -1095,7 +1095,7 @@ function laneCardHTML(entry, projectName) {
   const askIds = entry.asks.filter((id) => view.asks[id]);
   const liveRuns = view.runs.filter((r) => r.lane === entry.id && r.live);
   const openTasks = askIds.flatMap((id) => view.asks[id].tasks.map((tid) => view.tasks[tid]).filter(Boolean));
-  const counts = lane?.tasks?.total ? lane.tasks : taskCounts(openTasks);
+  const counts = !askIds.length && lane?.tasks?.total ? lane.tasks : taskCounts(openTasks);
   const title = lane?.title || lane?.name || projectName || entry.id;
   const href = lane?.page ? `#/page/${encodeURIComponent(lane.page)}` : lanePageHref(entry.id);
   const summary = lane?.summary || '';
@@ -1313,7 +1313,7 @@ function mapDocument(type) {
       const lane = view.lanes.find((l) => l.id === entry.id);
       const live = view.runs.filter((r) => r.lane === entry.id && r.live);
       const held = view.runs.filter((r) => r.lane === entry.id && r.status === 'held');
-      const counts = lane?.tasks?.total
+      const counts = !asks.length && lane?.tasks?.total
         ? lane.tasks
         : sumCounts(asks.map(([, a]) => taskCounts(a.tasks.map((id) => view.tasks[id]).filter(Boolean))));
       const status = asks.length
