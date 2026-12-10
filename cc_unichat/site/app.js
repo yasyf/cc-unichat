@@ -253,10 +253,31 @@ function renderDocs(host = document) {
   for (const el of host.querySelectorAll('cc-page[data-doc]')) if (docs.has(el.dataset.doc)) syncCcPage(el, docs.get(el.dataset.doc), {});
 }
 
+function decisionRecord(id) {
+  const live = view?.decisions?.[id];
+  const pg = view?.pages?.[`page-${id}`];
+  const pgDec = pg ? Object.values(pg.rows ?? {}).flatMap((r) => r.decisions ?? []).find((d) => d.id === id) : null;
+  const picked = live?.picked?.length ? live.picked : pgDec?.picked?.length ? pgDec.picked : null;
+  const options = (live?.options ?? pgDec?.options ?? []).map((o) => typeof o === 'string' ? o : o.label);
+  return { picked, options };
+}
+
+function answeredSummary(id, answer, at) {
+  const { picked, options } = decisionRecord(id);
+  if (picked?.length) {
+    const label = picked.join(', ');
+    return { picked: label, label };
+  }
+  if (answer && options.includes(answer)) return { picked: answer, label: answer };
+  const when = moments.find((m) => m.kind === 'decision.answered' && m.subject === id)?.at ?? at ?? view?.listed?.find((p) => p.id === `page-${id}` || p.about === id)?.at;
+  return { picked: null, label: when != null ? `answered ${clock(when)}` : 'answered' };
+}
+
 function subjectRow(item) {
   const status = item.status ?? (item.open ? 'working' : 'done');
   const dot = statusDot(status);
-  const note = status === 'failed' || status === 'held' || status === 'stopped' ? item.reason : status === 'working' ? item.progress : item.answer ? `Answered: ${item.answer}` : '';
+  const ans = item.answer ? answeredSummary(item.id, item.answer, item.at) : null;
+  const note = status === 'failed' || status === 'held' || status === 'stopped' ? item.reason : status === 'working' ? item.progress : ans ? (ans.picked ? `Answered: ${ans.picked}` : ans.label) : '';
   const attempts = (item.attempts ?? []).map((a) => `<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · ${esc(a.role)}: ${esc(a.reason)}</p>`).join('');
   const brief = item.brief && item.brief !== item.title ? `<details class="brief-disclosure" data-key="brief-${esc(item.id)}"><summary>Full brief</summary>${markdown(item.brief, `brief-${item.id}`)}</details>` : '';
   return `<div class="work-row" data-key="row-${esc(item.id)}"><a class="work-row-head" href="${esc(itemHref(item.id))}"><span class="work-row-title"><span class="status-dot ${dot}"></span><span>${inline(item.title)}</span></span><span class="work-status ${dot}">${esc(status)}</span></a>${note ? `<p class="work-note ${dot}">${esc(note)}</p>` : ''}${attempts}${brief}</div>`;
@@ -575,16 +596,24 @@ function pageGroupName(p) {
 
 function sidebarPagesHTML() {
   const pageLink = (p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(p.title)}</span>`, `collection-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, p.title);
+  const answeredLink = (p) => {
+    const decId = p.id.startsWith('page-') ? p.id.slice(5) : p.about;
+    const sub = answeredSummary(decId, p.answer, p.at).label;
+    return link(`#/page/${encodeURIComponent(p.id)}`, `<span class="nav-answered-title">${esc(p.title)}</span><small class="nav-answered-pick">${esc(sub)}</small>`, `collection-link answered-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, `${p.title} — ${sub}`);
+  };
+  const groupByProject = (list, keyPrefix, renderItem) => {
+    const groups = new Map();
+    for (const p of list) {
+      const name = pageGroupName(p);
+      if (!groups.has(name)) groups.set(name, []);
+      groups.get(name).push(p);
+    }
+    return [...groups.entries()].map(([name, items]) => `<div class="nav-page-group" data-key="${keyPrefix}-${esc(name)}"><div class="nav-page-group-label">${esc(name)}</div>${items.map(renderItem).join('')}</div>`).join('');
+  };
   const active = view.listed.filter((p) => p.open || !p.answer).sort((a, b) => Number(Boolean(b.open)) - Number(Boolean(a.open)));
   const answered = view.listed.filter((p) => !p.open && p.answer);
-  const groups = new Map();
-  for (const p of active) {
-    const name = pageGroupName(p);
-    if (!groups.has(name)) groups.set(name, []);
-    groups.get(name).push(p);
-  }
-  const grouped = [...groups.entries()].map(([name, items]) => `<div class="nav-page-group" data-key="pg-${esc(name)}"><div class="nav-page-group-label">${esc(name)}</div>${items.map(pageLink).join('')}</div>`).join('');
-  const folded = answered.length ? `<details class="nav-answered" data-key="nav-answered"><summary>Answered <span>${answered.length}</span></summary>${answered.map((p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span class="nav-answered-title">${esc(p.title)}</span><small class="nav-answered-pick">${esc(p.answer)}</small>`, `collection-link answered-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, `${p.title} — ${p.answer}`)).join('')}</details>` : '';
+  const grouped = groupByProject(active, 'pg', pageLink);
+  const folded = answered.length ? `<details class="nav-answered" data-key="nav-answered"><summary>Answered <span>${answered.length}</span></summary>${groupByProject(answered, 'apg', answeredLink)}</details>` : '';
   return `<section><h2 class="nav-label">Pages</h2>${pageLink(view.pages.cost)}${grouped}${folded}</section>`;
 }
 
@@ -946,7 +975,7 @@ function mapDocument(type) {
     }
     for (const id of ask.decisions) {
       const decision = view.decisions[id];
-      if (decision && !decision.change) children.push(node(`${path}/${askId}/decision/${id}`, decision.title, decision.open ? 'waiting on you' : decision.answer || 'done', 'doc', itemHref(id), [], { subject: id }));
+      if (decision && !decision.change) children.push(node(`${path}/${askId}/decision/${id}`, decision.title, decision.open ? 'waiting on you' : decision.answer ? answeredSummary(id, decision.answer).label : 'done', 'doc', itemHref(id), [], { subject: id }));
     }
     const role = liveStep ? `${ask.status} · ${liveStep}` : ask.reason ? `${ask.status} · ${ask.reason}` : ask.status;
     return node(`${path}/${askId}`, ask.title, role, 'app', itemHref(askId), children, { subject: askId, counts, progress: liveStep });
