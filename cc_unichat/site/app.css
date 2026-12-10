@@ -303,7 +303,25 @@ h1:focus { outline: none; }
 .architecture .smap { border: 0; border-radius: 0; grid-template-rows: auto minmax(0, 1fr) auto; }
 .architecture .smap > .smap-canvas { height: 100% !important; min-height: 0; max-height: none; }
 .architecture .smap.clean { --smap-paper: #fcfdfb; --smap-ink: var(--ink); --smap-line: var(--line); --wb-marker: var(--accent); --wb-marker-soft: #266b5c14; }
+.architecture .smap-chips:empty { display: none; }
+.architecture .smap-crumbs { flex: 1 1 260px; max-width: 100%; }
+.architecture .smap-crumbs > b, .architecture .smap-crumbs > button { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.architecture .smap-crumbs > button { flex: 0 0 auto; max-width: 42%; }
+.architecture .smap-crumbs > b { flex: 1 1 0; }
+.architecture .smap-deeper { max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 .architecture .smap svg g.strip:has(> .k-ink3 ~ .k-ink3 ~ .k-ink3) { transform-box: fill-box; transform-origin: left center; transform: scale(.7); }
+.map-fold { border-top: 1px solid var(--line); background: #fafbf9; }
+.map-fold[hidden] { display: none; }
+.map-fold-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line); font-size: 12px; }
+.map-fold-head > div { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.map-fold-head strong { color: var(--ink); font-weight: 600; }
+.map-fold-list { max-height: 260px; overflow-y: auto; }
+.map-fold-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 8px 16px; border-bottom: 1px solid #eef0ea; font-size: 12px; color: var(--ink); }
+.map-fold-row:last-child { border-bottom: 0; }
+.map-fold-row:hover { background: #f2f5ee; }
+.map-fold-main { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.map-fold-title { overflow-wrap: anywhere; }
+.map-fold-meta { flex-shrink: 0; max-width: 40%; font-size: 11px; color: var(--muted); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .map-footnote { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 19px; font-size: 9px; color: #9aa28f; border-top: 1px solid var(--line); }
 .agents-map .architecture svg .link path { stroke-dasharray: 6 5; animation: flow 26s linear infinite; }
 .agents-map .map-live-dot { box-shadow: 0 0 0 4px #4f8c680f; animation: breathe 4s ease-in-out infinite; }
