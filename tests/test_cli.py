@@ -13,7 +13,7 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, cli, effects, intake, pages, run, spend, web
+from cc_unichat import changes, cli, config, effects, intake, pages, run, spend, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
 from cc_unichat.daemon import NAMELESS, STARTING, Daemon
@@ -68,6 +68,33 @@ def test_cli_decide_replace_sends_replaces_in_event_data(monkeypatch: pytest.Mon
 def test_cli_sim_fails_when_no_scenarios_match(tmp_path: Path) -> None:
     result = CliRunner().invoke(main, ["sim", str(tmp_path)])
     assert result.exit_code == 2 and "no scenarios" in result.output
+
+
+def test_cli_sim_live_with_path_skips_layer_scenarios(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    one = tmp_path / "live" / "one.toml"
+    one.parent.mkdir()
+    one.write_text('[[posts]]\nrow = "r1"\n')
+    played: list[str] = []
+
+    async def fake_prefix() -> int:
+        return 42
+
+    async def fake_run(text: str, runs: int) -> tuple[list[str], str]:
+        played.append(text)
+        return [], "ok"
+
+    monkeypatch.setattr(
+        config,
+        "listed",
+        lambda folder: ["scenarios/live/layer.toml"] if folder == "scenarios/live" else ["criteria/voice.toml"],
+    )
+    monkeypatch.setattr(config, "raw", lambda path: '[[posts]]\nrow = "layer"\n')
+    monkeypatch.setattr(cli, "prefix_tokens", fake_prefix)
+    monkeypatch.setattr(cli, "run", fake_run)
+    result = CliRunner().invoke(main, ["sim", "--live", str(one)])
+    assert result.exit_code == 0
+    assert played == ['[[posts]]\nrow = "r1"\n']
+    assert "pass  one  ok" in result.output and "layer" not in result.output
 
 
 def test_cli_context_put_forwards_read_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
