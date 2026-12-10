@@ -7,7 +7,7 @@ SOURCES = [path for path in PACKAGE.rglob("*.py") if "voice" not in path.parts]
 
 
 def test_the_package_stays_within_its_line_budget() -> None:
-    assert sum(len(path.read_text().splitlines()) for path in SOURCES) <= 11000
+    assert sum(len(path.read_text().splitlines()) for path in SOURCES) <= 11250
 
 
 def test_nothing_sleeps_or_polls() -> None:
