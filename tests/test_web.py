@@ -556,6 +556,13 @@ async def test_history_is_a_bounded_page_older_pages_come_by_cursor_and_a_reconn
     first = await frames(reader)
     assert [m["seq"] for m in first["history"]] == [5, 7] and first["more"] == 5 and first["since"] == 0
     assert [m["seq"] for m in channel.page(before=first["more"])["history"]] == [1, 3]
+    for query in ("", "?before=", "?before=5"):
+        r, w = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+        w.write(f"GET /history{query} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        head, _, body = (await r.read()).partition(b"\r\n\r\n")
+        w.close()
+        assert head.startswith(b"HTTP/1.1 200")
+        assert [m["seq"] for m in json.loads(body)["history"]] == ([1, 3] if query.endswith("5") else [5, 7])
     writer.close()
     server.close()
     server, reader, writer = await opened(channel, last=6)
