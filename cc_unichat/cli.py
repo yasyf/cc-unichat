@@ -184,8 +184,8 @@ async def serve() -> None:
                 n: dict(r.config["caps"]) for n, r in changes.REPOS.items() if isinstance(r.config.get("caps"), Mapping)
             }
             cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
-            running.submit("budget.configured", spend.BUDGET, cfg)
             running.started()
+            running.submit("budget.configured", spend.BUDGET, cfg)
             running.resume()
             running.submit("transport.start", intake.TRANSPORT, {})
             for drive in cci.drives():
