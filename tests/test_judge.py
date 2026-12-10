@@ -603,8 +603,8 @@ def test_daemon_started_retitles_open_asks_and_tasks_once_when_prompt_digest_cha
 
     monkeypatch.setattr(judge, "TITLE_DIGEST", "new-digest")
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == [
-        Effect("title", {"about": "ask-1", "text": "Fix parser crash"}),
         Effect("title", {"about": "task-14", "text": "Check edge cases"}),
+        Effect("title", {"about": "ask-1", "text": "Fix parser crash"}),
     ]
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
 
@@ -863,6 +863,109 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
     )
     effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
     assert {e.data["about"] for e in effects} == {"run-ids", "task-tc"}
+    assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
+
+
+def test_daemon_started_retitles_stale_subjects_bounded_newest_first_and_advances_on_completion() -> None:
+    story = Story()
+    subjects: list[Any] = [Lane(id="lane-a", wait=OWNER, channel="web/lane-a")]
+    for n in range(1, 21):
+        title = f"Title Case Heading Number {n}"
+        if n % 3 == 0:
+            subjects.append(
+                Run(
+                    id=f"run-{n}",
+                    wait=None,
+                    role="builder",
+                    about="task-1",
+                    lane="lane-a",
+                    outcome="ok",
+                    result=f"Finished item {n}",
+                    title=title,
+                    title_digest="old",
+                )
+            )
+        elif n % 2 == 0:
+            subjects.append(
+                Task(
+                    id=f"task-{n}",
+                    wait=None,
+                    brief=f"Work item {n}",
+                    ask="ask-1",
+                    lane="lane-a",
+                    outcome="ok",
+                    title=title,
+                    title_digest="old",
+                )
+            )
+        else:
+            subjects.append(
+                Ask(
+                    id=f"ask-{n}",
+                    wait=None,
+                    words=f"Request item {n}",
+                    source=f"web/{n}",
+                    lane="lane-a",
+                    title=title,
+                    title_digest="old",
+                )
+            )
+    story.state = replace(story.state.put(*subjects), seq=100)
+
+    def sid(n: int) -> str:
+        return f"run-{n}" if n % 3 == 0 else f"task-{n}" if n % 2 == 0 else f"ask-{n}"
+
+    started = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
+    assert len(started) == judge.RETITLE_INFLIGHT == 8
+    assert [e.data["about"] for e in started] == [sid(n) for n in range(20, 12, -1)]
+    assert all(story.state[sid(n)].title_digest == judge.TITLE_DIGEST for n in range(13, 21))
+    assert all(story.state[sid(n)].title_digest == "old" for n in range(1, 13))
+
+    said = [e for e in story("owner.said", "web/100", text="Brand new urgent request") if e.kind == "title"]
+    new_ask = f"ask-{story.state.seq}"
+    assert [e.data["about"] for e in said] == [new_ask]
+    assert [
+        e
+        for e in story("titled", new_ask, title="Brand new urgent request", digest=judge.TITLE_DIGEST)
+        if e.kind == "title"
+    ] == []
+
+    assert [e for e in story("effect.failed", "99.0", kind="publish", error="boom") if e.kind == "title"] == []
+
+    emitted: list[str] = []
+    for n in range(20, 15, -1):
+        more = [
+            e
+            for e in story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST)
+            if e.kind == "title"
+        ]
+        assert len(more) == 1
+        emitted.append(more[0].data["about"])
+    assert emitted == [sid(n) for n in range(12, 7, -1)]
+
+    failed = [e for e in story("effect.failed", "10.0", kind="title", error="rate limited") if e.kind == "title"]
+    assert [e.data["about"] for e in failed] == [sid(7)]
+
+    off = [e for e in story("title.off", sid(15)) if e.kind == "title"]
+    assert [e.data["about"] for e in off] == [sid(6)]
+
+    rest: list[str] = []
+    for n in range(14, 9, -1):
+        more = [
+            e
+            for e in story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST)
+            if e.kind == "title"
+        ]
+        assert len(more) == 1
+        rest.append(more[0].data["about"])
+    assert rest == [sid(n) for n in range(5, 0, -1)]
+    assert all(story.state[sid(n)].title_digest == judge.TITLE_DIGEST for n in range(1, 21))
+
+    assert [
+        e for e in story("titled", sid(9), title="Retitled item 9", digest=judge.TITLE_DIGEST) if e.kind == "title"
+    ] == []
+    assert [e for e in story("title.off", sid(8)) if e.kind == "title"] == []
+    assert [e for e in story("effect.failed", "11.0", kind="title", error="timeout") if e.kind == "title"] == []
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
 
 
