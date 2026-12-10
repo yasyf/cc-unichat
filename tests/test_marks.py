@@ -63,7 +63,7 @@ def test_a_loader_line_follows_the_lane_owners_progress_and_clears_when_its_run_
 
 def test_his_open_ask_shows_its_runs_last_step_until_a_new_run_takes_one_and_never_shows_a_title() -> None:
     story = slack()
-    story("titled", "ask-1", title="Status Update: Missing Item", text="where is the upload fix?")
+    story("titled", "ask-1", title="Status update: missing item", text="where is the upload fix?")
     story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
     assert [e.data["text"] for e in story.effects if e.kind == "status"] == ["Reading your message"]
     (first,) = story.state["ask-1"].wait.until
