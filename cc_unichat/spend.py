@@ -67,12 +67,35 @@ def lane_of(state: State, id: str) -> str | None:
     return reduce.lane_of(state, id)
 
 
+def answered_card(state: State, ask: Ask) -> Decision | None:
+    if ask.origin and isinstance(src := state.subjects.get(ask.origin), Ask) and (card := answered_card(state, src)):
+        return card
+    if not isinstance(card := state.subjects.get(ask.about or ""), Decision):
+        return None
+    if ask.lane is None or (card.answer is not None and ask.words.strip().casefold() == card.answer.strip().casefold()):
+        return card
+    if ask.open or any(
+        not isinstance(s, Ask | Run | Defect) and ask.id in (getattr(s, "ask", None), getattr(s, "about", None))
+        for s in state.subjects.values()
+    ):
+        return None
+    return card
+
+
 def ask_of(state: State, id: str) -> str | None:
-    match state.subjects.get(id):
+    match sub := state.subjects.get(id):
+        case Ask(id=aid):
+            return aid
+        case Run(about=about, asks=asks) if isinstance(state.subjects.get(about), Lane):
+            found = [a for aid in asks if isinstance(a := state.subjects.get(aid), Ask)]
+            real = [a for a in found if answered_card(state, a) is None] or found
+            return real[0].id if len(real) == 1 else None
         case Run(about=about) | Post(about=about):
             return ask_of(state, about)
-        case Lane(id=lane):
-            return max((a.id for a in state.of(Ask) if a.lane == lane), key=seq, default=None)
+        case Lane():
+            return None
+        case _ if about := getattr(sub, "about", None):
+            return ask_of(state, about)
     return found.id if (found := reduce.owning(state, id)) else None
 
 
@@ -186,7 +209,8 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
 
 
 def tell(state: State, event: Event, run: Run, key: str) -> Result:
-    day, plan, ask = today(event.at, budget(state).zone), budget(state), ask_of(state, run.id)
+    day, plan = today(event.at, budget(state).zone), budget(state)
+    ask = ask_of(state, run.id) or max((a.id for a in state.of(Ask) if a.lane == run.lane), key=seq, default=None)
     if not run.lane or run.lane not in state.subjects or any(r.key == key and r.day == day for r in state.of(Raise)):
         return state, []
     if not isinstance(state.subjects.get(ask or ""), Ask):
