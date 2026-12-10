@@ -618,12 +618,13 @@ noscript { display: block; padding: 30px; text-align: center; }
 .ask-card-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; max-width: 100%; }
 .ask-live { display: flex; align-items: baseline; gap: 7px; margin: 5px 0 0 14px; font-size: 11px; color: #3f7a58; overflow-wrap: anywhere; }
 .ask-live .status-dot { position: relative; top: -1px; }
-.progress-ring { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
-.progress-ring svg { width: 20px; height: 20px; transform: rotate(-90deg); }
+.progress-ring { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; max-width: 100%; font-variant-numeric: tabular-nums; }
+.progress-ring svg { width: 20px; height: 20px; flex-shrink: 0; transform: rotate(-90deg); }
 .progress-ring circle { fill: none; stroke: var(--line); stroke-width: 5.5; }
 .progress-ring circle.done { stroke: var(--accent); stroke-linecap: round; }
-.progress-ring figcaption { font-size: 11px; line-height: 1; color: var(--muted); white-space: nowrap; }
+.progress-ring figcaption { font-size: 11px; line-height: 1.25; color: var(--muted); }
 .progress-ring figcaption strong { font-weight: 600; color: var(--ink); }
+.progress-ring .ring-scope { margin-left: 5px; font-size: 10.5px; color: var(--muted); }
 .context-ring { margin: 4px 0 10px; }
 .architecture .smap svg .map-progress-ring rect { fill: var(--paper); stroke: var(--line); stroke-width: 1.1; }
 .architecture .smap svg .map-progress-ring circle { fill: none; stroke-width: 2.3; }
