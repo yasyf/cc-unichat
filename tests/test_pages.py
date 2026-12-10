@@ -48,10 +48,7 @@ def test_replacing_a_decision_reuses_its_page_and_updates_its_title() -> None:
     story("post.published", "post-4", ref="C1/4.0")
     revised = {**QUESTION, "title": "Ship the corrected batch Friday?"}
     effects = story("decide", "ask-1", doc=revised, replaces="dec-4")
-    assert effects == [
-        Effect("publish", {"post": "post-4"}),
-        Effect("title", {"about": "dec-4", "text": "Ship the corrected batch Friday?"}),
-    ]
+    assert effects == [Effect("publish", {"post": "post-4"})]
     assert [p.id for p in story.state.of(pages.Page) if p.about == "dec-4"] == ["page-dec-4"]
     assert "page-dec-6" not in story.state.subjects
     assert story.state["page-dec-4"].title == "Ship the corrected batch Friday?"

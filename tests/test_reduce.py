@@ -535,10 +535,7 @@ def test_replacing_a_decision_keeps_its_id_updates_its_doc_and_redraws_in_place(
     }
 
     effects = story("decide", "ask-1", doc=updated, replaces="dec-3")
-    assert effects == [
-        Effect("publish", {"post": "post-3"}),
-        Effect("title", {"about": "dec-3", "text": "Corrected?"}),
-    ]
+    assert effects == [Effect("publish", {"post": "post-3"})]
     assert [d.id for d in story.state.of(Decision)] == ["dec-3"]
     assert [p.id for p in story.state.of(Post)] == ["post-3"]
     assert [p.id for p in story.state.of(Page) if p.about.startswith("dec-")] == ["page-dec-3"]
@@ -551,10 +548,7 @@ def test_replacing_a_decision_keeps_its_id_updates_its_doc_and_redraws_in_place(
 
     story("decide", "lane-a", doc=ASKED)
     story("post.published", "post-6", ref="C1/6.0")
-    assert story("decide", "lane-a", doc=updated, replaces="dec-6") == [
-        Effect("publish", {"post": "post-6"}),
-        Effect("title", {"about": "dec-6", "text": "Corrected?"}),
-    ]
+    assert story("decide", "lane-a", doc=updated, replaces="dec-6") == [Effect("publish", {"post": "post-6"})]
     assert story.state["dec-6"].doc["title"] == "Corrected?" and story.state["page-dec-6"].title == "Corrected?"
     assert story.state.defects == {}
 
@@ -660,7 +654,11 @@ def test_lane_card_opens_an_ask_when_marked_and_replays_without_one() -> None:
     story = Story()
     story("lane.configured", "lane-a", model="fable")
     effects = story("decide", "lane-a", doc=ASKED, opens=True)
-    assert story.kinds(effects) == ["publish", "judge", "title", "title"]
+    assert effects == [
+        Effect("publish", {"post": "post-2"}),
+        Effect("judge", {"question": "advice", "about": "post-2"}),
+        Effect("title", {"about": "ask-2", "text": "Which?"}),
+    ]
     assert story.state["dec-2"].ask == "ask-2"
     ask = story.state["ask-2"]
     assert isinstance(ask, Ask) and (ask.lane, ask.words, ask.source, ask.wait) == ("lane-a", "Which?", "ask-2", OWNER)
@@ -725,15 +723,9 @@ def test_lane_card_with_opened_ask_can_be_replaced_through_its_lane_or_ask() -> 
     assert check("ask-1", "dec-5") == "dec-5 belongs to ask-5, not ask-1"
     assert check("lane-a", "dec-7") == "dec-7 belongs to ask-5, not lane-a"
 
-    assert story("decide", "lane-a", doc=updated, replaces="dec-5") == [
-        Effect("publish", {"post": "post-5"}),
-        Effect("title", {"about": "dec-5", "text": "Updated?"}),
-    ]
+    assert story("decide", "lane-a", doc=updated, replaces="dec-5") == [Effect("publish", {"post": "post-5"})]
     assert story.state["dec-5"].doc["title"] == "Updated?" and story.state["dec-5"].ask == "ask-5"
-    assert story("decide", "ask-5", doc=again, replaces="dec-5") == [
-        Effect("publish", {"post": "post-5"}),
-        Effect("title", {"about": "dec-5", "text": "Updated again?"}),
-    ]
+    assert story("decide", "ask-5", doc=again, replaces="dec-5") == [Effect("publish", {"post": "post-5"})]
     assert story.state["dec-5"].doc["title"] == "Updated again?" and story.state["dec-5"].ask == "ask-5"
     assert story.state.defects == {}
 
