@@ -450,7 +450,8 @@ class Web:
             elif method == "GET" and path == "/stream":
                 return await self.stream(writer, int(headers.get("last-event-id") or 0))
             elif method == "GET" and path == "/history":
-                reply = response(200, json.dumps(self.page(before=int(target.partition("=")[2]))).encode())
+                before = int(b) if (b := target.partition("before=")[2].split("&")[0]) else None
+                reply = response(200, json.dumps(self.page(before=before)).encode())
             elif method == "GET" and run_steps:
                 r, q = self.daemon.state.subjects.get(path[9:-6]), target.partition("after=")[2].split("&")[0]
                 p = Path(r.stream) if isinstance(r, Run) and r.stream else None
