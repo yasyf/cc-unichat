@@ -65,9 +65,11 @@ def scripted(scenario: Scenario, daemon: Daemon) -> dict[str, Executor]:
         answer = next(queues.get(question, iter(())), unread.get(question))
         return "judge.answered", effect.data["about"], {"question": question, **answer}
 
-    async def pub(id: str, effect: Effect, state: State) -> Outcome:
-        p, d = effect.data["post"], effect.data.get("doc")
-        return ("post.rewritten", p, {"doc": d, "was": d}) if d else ("post.published", p, {"ref": f"sim/{id}"})
+    async def publish(id: str, effect: Effect, state: State) -> Outcome:
+        return "post.published", effect.data["post"], {"ref": f"sim/{id}"}
+
+    async def rewrite(id: str, effect: Effect, state: State) -> Outcome:
+        return "post.rewritten", effect.data["post"], {"doc": effect.data["doc"], "was": effect.data["doc"]}
 
     async def channel_create(id: str, effect: Effect, state: State) -> Outcome:
         return "lane.configured", effect.data["lane"], {"channel": f"CSIM{effect.data['lane'].upper()[:8]}"}
@@ -95,7 +97,7 @@ def scripted(scenario: Scenario, daemon: Daemon) -> dict[str, Executor]:
         outcome = next(stubbed[effect.kind])
         return outcome["kind"], outcome["subject"], {**outcome.get("data", {}), "effect": id}
 
-    async def sub(id: str, effect: Effect, state: State) -> Outcome:
+    async def subscribe(id: str, effect: Effect, state: State) -> Outcome:
         me = asyncio.current_task()
 
         async def lines() -> AsyncIterator[bytes]:
@@ -112,8 +114,9 @@ def scripted(scenario: Scenario, daemon: Daemon) -> dict[str, Executor]:
         await follow(lines(), ack, daemon.submit, scenario.owner)
         return "transport.lost", TRANSPORT, {**attempt, "error": "the scenario has no more Slack frames"}
 
-    t = dict(react=react, hear=hear, judge=judge, publish=pub, rewrite=pub, title=title, canvas=canvas, subscribe=sub)
-    return t | {"status": react, "channel.create": channel_create, "run.start": run} | dict.fromkeys(stubbed, stub)
+    table = dict(react=react, hear=hear, judge=judge, publish=publish, title=title, canvas=canvas, subscribe=subscribe)
+    table |= dict(rewrite=rewrite, status=react) | {"channel.create": channel_create, "run.start": run}
+    return table | dict.fromkeys(stubbed, stub)
 
 
 async def play(scenario: Scenario, home: Path, executors: Mapping[str, Executor] | None = None) -> Trace:
