@@ -140,6 +140,11 @@ def test_a_folded_post_keeps_tables_images_and_links_what_covers_it_and_never_cu
     body = packed["child_blocks"][0]["text"]["text"]
     assert packed["type"] == "container" and len(packed["child_blocks"]) == 1 and "line 0" in body and "line 11" in body
 
+    areas = "\n".join(f"**Area {i}**\n- item {i}" for i in range(6))
+    (list_fold,) = folded(layout(Doc.of({"blocks": [{"kind": "text", "text": areas}]}), View()), cover).blocks
+    assert list_fold["type"] == "container" and [b["type"] for b in list_fold["child_blocks"]] == ["section"]
+    assert all(f"*Area {i}*\n• item {i}" in list_fold["child_blocks"][0]["text"]["text"] for i in range(6))
+
     images = [{"type": "image", "image_url": f"/p/{i}.png", "alt_text": f"p{i}"} for i in range(11)]
     (collapsed,) = folded(Drawn("Eleven charts", images), cover).blocks
     assert collapsed["type"] == "context"
