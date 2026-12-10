@@ -1,22 +1,26 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from .doc import Doc
 from .hosts import PROFILES
 from .judge import Pick, Questions, question
 from .model import WEB, Ask, Decision, Effect, Event, Post, State, Subject, Wait
-from .reduce import AFTER, RULES, WAKE, Result, label, lane_of, on, owning, permalink, publish, tidy
+from .reduce import AFTER, RULES, WAKE, Result, about, lane_of, on, owning, permalink, publish, tidy
 from .speak import flat
 from .spend import clock
 
 AFTER_SECONDS, LEASE = float(PROFILES["curate"]["after"]), float(PROFILES["curate"]["lease"])
+SEQ = re.compile(r"-(\d+)")
 ASK = (
     "`posts` went to the owner, a busy reader, in one Slack thread, oldest first, beside their own words there,"
-    " `owner_words`; `open_cards` are the questions still waiting on them. The goal: the thread costs them the least"
-    " to read, what still needs them stands out, nothing overwhelms them, and nothing they still need is lost."
-    " What should happen to `posts.{id}`?"
+    " `owner_words`; `open_cards` are the open decision cards waiting on them in this thread. The goal: the thread"
+    " costs them the least to read, what still needs them stands out, nothing overwhelms them, and nothing they still"
+    " need is lost. Remove duplicate acknowledgements and posts that only restate a later post or an open card; fold"
+    " superseded updates. What should happen to `posts.{id}`?"
 )
 PICKS = {"keep": "Keep it as it is.", "fold": "Fold it to its title, a tap away.", "remove": "Delete it."}
 
@@ -77,15 +81,35 @@ def curated(state: State, event: Event) -> Result:
     return state.put(now), []
 
 
+def seq_of(id: str) -> int:
+    return int(m[1]) if (m := SEQ.search(id)) else 0
+
+
+def answered(state: State, post: Post) -> bool:
+    key = permalink(post.to if post.to and post.to.startswith("https://") else post.ref, True)
+    at = seq_of(post.id)
+    return bool(key) and any(
+        a.source.startswith("https://") and permalink(a.source, True) == key and seq_of(a.id) > at
+        for a in state.of(Ask)
+    )
+
+
 def armed(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    fresh = event.kind == "post.published" and not getattr(before.subjects.get(event.subject), "ref", "")
-    if not fresh or not isinstance(post := after.subjects.get(event.subject), Post):
-        return after, effects
-    about = after.subjects.get(post.about)
-    lane = None if about is None or isinstance(about, Decision) else lane_of(after, post.about)
+    lane: str | None = None
+    if event.kind == "post.published" and not getattr(before.subjects.get(event.subject), "ref", ""):
+        if isinstance(post := after.subjects.get(event.subject), Post) and (s := after.subjects.get(post.about)):
+            lane = None if isinstance(s, Decision) else lane_of(after, post.about)
+    elif event.kind == "owner.said" and before is not after:
+        base, key = permalink(event.subject), permalink(event.subject, True)
+        if (ts := event.data.get("thread")) and (ch := event.data.get("channel")) and (base is None or key == base):
+            key = f"{ch}/{str(ts).replace('.', '')}"
+        if key and (event.data.get("thread") or (base is not None and key != base)):
+            found = about(after, key)
+            lanes = (ln for p in after.of(Post) if thread(p) == key and (ln := lane_of(after, p.about)))
+            lane = (lane_of(after, found.id) if found else None) or next(lanes, None)
     if not lane or isinstance(cur := after.subjects.get(f"curate-{lane}"), Curation) and cur.open:
         return after, effects
-    since = cur.since if isinstance(cur, Curation) else post.at - 1
+    since = cur.since if isinstance(cur, Curation) else 0.0
     due = Curation(id=f"curate-{lane}", wait=Wait(deadline=event.at + AFTER_SECONDS), lane=lane, since=since)
     return after.put(due), effects
 
@@ -93,7 +117,8 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
 def wake(state: State, event: Event, cur: Curation) -> Result:
     posts = shown(state, cur.lane)
     keys = [thread(p) for p in posts]
-    if not (threads := [k for k in dict.fromkeys(thread(p) for p in posts if p.at > cur.since) if keys.count(k) > 1]):
+    unanswered = [thread(p) for p in posts if not answered(state, p)]
+    if not (threads := [k for k in dict.fromkeys(unanswered) if keys.count(k) > 1]):
         return state.put(replace(cur, wait=None, since=event.at)), []
     state = state.put(replace(cur, wait=Wait(deadline=event.at + LEASE)))
     return state, [Effect("judge", {"question": "curate", "about": cur.id, "thread": key}) for key in threads]
@@ -109,18 +134,28 @@ def picked(state: State, data: Mapping[str, Any], answers: Mapping[str, bool | s
 
 @question("curate", picked)
 def ask(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
-    cur = state[data["about"]]
-    posts = [p for p in shown(state, cur.lane) if thread(p) == data["thread"]]
+    cur, key = state[data["about"]], data["thread"]
+    posts = [p for p in shown(state, cur.lane) if thread(p) == key]
     asked = [a for a in state.of(Ask) if a.source.startswith("https://")]
-    words = {a.id: a.words for a in state.of(Ask) if permalink(a.source, True) == data["thread"]}
+    words = {a.id: a.words for a in state.of(Ask) if permalink(a.source, True) == key}
     seen = {p.id: {"at": clock(state, p.at, "%a %-I:%M %p"), "post": flat(p.doc)} for p in posts}
     for p in posts:
         if (owner := owning(state, p.about)) in asked:
             seen[p.id]["answers"] = owner.id if owner.id in words else owner.words
-        if (root := permalink(p.ref, True)) != data["thread"]:
+        if (root := permalink(p.ref, True)) != key:
             under = [a.words for a in asked if a.source != p.ref and permalink(a.source, True) == root]
             seen[p.id] |= {"owner_replies_under_it": under} if under else {}
-    cards = [label(state, d.doc) for d in state.live(Decision) if d.lane == cur.lane]
+    refs, live = {r for p in posts for r in Doc.of(p.doc).refs}, [p for p in state.of(Post) if not p.gone]
+    cards = {
+        d.id: flat(d.doc)
+        for d in state.live(Decision)
+        if d.lane == cur.lane
+        and (
+            d.id in refs
+            or (isinstance(a := state.subjects.get(d.ask), Ask) and permalink(a.source, True) == key)
+            or any(p.about == d.id and key in (thread(p), permalink(p.ref, True)) for p in live)
+        )
+    }
     return {"posts": seen, "owner_words": words, "open_cards": cards}, {
         p.id: Pick(ASK.format(id=p.id), PICKS) for p in posts[:-1]
     }
