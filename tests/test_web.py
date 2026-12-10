@@ -2802,3 +2802,41 @@ async def test_history_page_renders_each_candidate_once_and_dedupes_across_chunk
     assert len(worker_ends) == 1 and worker_ends[0]["seq"] == first_end
     for task in daemon.running:
         task.cancel()
+
+
+def test_task_referenced_prior_day_runs_stay_in_view_runs_while_agents_filters_to_today() -> None:
+    day1, day2 = 1_700_000_000.0, 1_700_086_400.0
+    story = Story()
+    story.at = day1
+    story("owner.said", "web/old", text="Old closed ask")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
+    story("task", "ask-1", brief="Old work", role="builder")
+    old_run = f"run-{story.state.seq}"
+    story("run.ended", old_run, outcome="ok", result="Old done.", dollars=5.0)
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
+    story("post.published", f"post-{story.state.seq}", ref="web/p-old")
+    story("run.ended", story.state[MAIN].run, outcome="ok", result="Closed.")
+
+    story("owner.said", "web/live", text="Build storage index")
+    live_ask = f"ask-{story.state.seq}"
+    story("judge.answered", live_ask, question="route", lane="lane-storage", channel=None)
+    story("run.ended", story.state["lane-storage"].run, outcome="ok", result="Queued.")
+    story("task", live_ask, brief="Write storage index", role="builder")
+    task_id, first_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", first_run, host="local", stream="/s/first.jsonl", pid=1)
+    story("run.ended", first_run, outcome="lost", result="host dropped", dollars=8.0)
+    retry_run = next(r.id for r in story.state.live(Run) if r.about == task_id)
+
+    story.at = day2
+    story("run.started", retry_run, host="local", stream="/s/retry.jsonl", pid=2)
+    story("run.ended", retry_run, outcome="ok", result="Built index.", dollars=2.0)
+
+    view = web.project(story.state, day2)
+    assert view["tasks"][task_id]["runs"] == [first_run, retry_run]
+    by_id = {r["id"]: r for r in view["runs"]}
+    assert first_run in by_id and retry_run in by_id
+    assert old_run not in by_id
+    assert (by_id[first_run]["dollars"], by_id[first_run]["finished"]) == (8.0, day1)
+    assert (by_id[retry_run]["dollars"], by_id[retry_run]["finished"]) == (2.0, day2)
+    assert view["cost"]["by"]["lane"]["lane-storage"] == 2.0
+    assert "agentRuns" in (web.SITE / "app.js").read_text()
