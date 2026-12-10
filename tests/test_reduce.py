@@ -11,7 +11,7 @@ from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Run, State, Task, Wait, until
 from cc_unichat.pages import Page
-from cc_unichat.reduce import CHECK_LEASE, JUDGE_LEASE, PUBLISH_TRIES, RUN_LEASE, place, reduce
+from cc_unichat.reduce import CHECK_LEASE, JUDGE_LEASE, PUBLISH_TRIES, RUN_LEASE, deliver, place, reduce
 from cc_unichat.run import projection
 from cc_unichat.spend import BUDGET, DEFAULT
 
@@ -1414,6 +1414,161 @@ def test_ledger_appends_from_action_verbs_and_survives_brief_and_fresh() -> None
 
     story("say", "missing-subject", doc=SAID, ledger="must not append")
     assert story.state["lane-a"].ledger == (*expected, "after brief")
+
+
+def test_a_cci_record_reaches_a_live_coordinator_inbox_not_pending_and_wakes_an_idle_lane() -> None:
+    story = routed()
+    assert story.state["lane-a"].run == "run-2"
+    effects = story("cci.record", "cci:ccu", kind="claim", lane="operator", text="claimed", seq=10, to=["lane-a"])
+    rec = story.state.seq
+    assert effects == []
+    assert story.state["run-2"].inbox == (rec,)
+    assert story.state["lane-a"].pending == () and story.state["lane-a"].held == ()
+
+    story("inbox.read", "run-2", read=1)
+    story("say", "ask-1", doc=SAID, done=True)
+    ended = story("run.ended", "run-2", outcome="ok")
+    assert all(e.kind != "run.start" for e in ended)
+    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+
+    woken = story("cci.record", "cci:ccu", kind="note", lane="operator", text="next", seq=11, to=["lane-a@ccu"])
+    rec2 = story.state.seq
+    assert [(e.data["role"], e.data["events"]) for e in woken if e.kind == "run.start"] == [("owner", [rec2])]
+    assert story.state["lane-a"].pending == () and story.state["lane-a"].run == f"run-{rec2}"
+    assert story.state[f"run-{rec2}"].inbox == ()
+
+
+def test_a_tracked_pr_merging_or_closing_mid_turn_reaches_live_coordinators_once() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    for lid in ("lane-a", "lane-b"):
+        story("lane.configured", lid, channel="C1")
+    story("lane.asked", "lane-a", text="ship PR")
+    ask_a, run_a = f"ask-{story.state.seq}", story.state["lane-a"].run
+    story("task", ask_a, brief="build PR", role="builder")
+    builder = next(r.id for r in story.state.live(Run) if r.about == f"task-{story.state.seq}")
+    story("change.reported", "o/r#7", run=builder, head="1" * 40)
+
+    story("lane.asked", "lane-b", text="follow PR")
+    ask_b, run_b = f"ask-{story.state.seq}", story.state["lane-b"].run
+    story("task", ask_b, brief="Rebase o/r#7", role="research")
+
+    merged = story(
+        "change.read",
+        "o/r#7",
+        asked="1" * 40,
+        head="1" * 40,
+        state="merged",
+        title="fix",
+        body="",
+        base="main",
+        branch="fix",
+        files=[],
+        comments=[],
+        checks={},
+    )
+    merge_seq = story.state.seq
+    assert not story.state["o/r#7"].open
+    assert all(e.kind != "run.start" for e in merged)
+    assert story.state[run_a].inbox == (merge_seq,) and story.state["lane-a"].pending == ()
+    assert story.state[run_b].inbox == () and story.state["lane-b"].pending == ()
+
+    story("change.reported", "o/r#8", run=builder, head="2" * 40)
+    closed = story(
+        "github",
+        "o/r",
+        guid="g-close",
+        event="pull_request",
+        action="closed",
+        state="closed",
+        numbers=[8],
+        head="2" * 40,
+        title="old",
+        body="",
+        base="main",
+        branch="old",
+    )
+    close_seq = story.state.seq
+    assert not story.state["o/r#8"].open
+    assert all(e.kind != "run.start" for e in closed)
+    assert story.state[run_a].inbox == (merge_seq, close_seq)
+    assert story.state["lane-a"].pending == ()
+
+    story("inbox.read", run_a, read=2)
+    ended = story("run.ended", run_a, outcome="ok")
+    assert all(e.kind != "run.start" for e in ended)
+    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+
+
+def test_live_delivery_keeps_its_ask_on_the_run_so_an_unheard_ask_is_retried() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="first")
+    run = story.state["lane-a"].run
+    ev = Event(story.state.seq + 1, 0.0, "change.read", "o/r#7", {})
+    state = deliver(story.state, "lane-a", ev, "ask-9", live=True)
+    assert state[run].inbox[-1] == ev.seq and state[run].wakes == {ev.seq}
+    assert "ask-9" in state[run].asks and state["lane-a"].pending == () and state["lane-a"].asks == frozenset()
+
+
+def test_unread_inbox_mail_at_run_end_carries_over_to_the_next_turn_exactly_once() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="ship it")
+    ask, run1 = f"ask-{story.state.seq}", story.state["lane-a"].run
+    story("task", ask, brief="build PR", role="builder")
+    builder = next(r.id for r in story.state.live(Run) if r.about == f"task-{story.state.seq}")
+    story("change.reported", "o/r#7", run=builder, head="1" * 40)
+
+    story("cci.record", "cci:ccu", kind="note", lane="operator", text="first", seq=1, to=["lane-a"])
+    rec1 = story.state.seq
+    story("inbox.read", run1, read=1)
+
+    story("change.read", "o/r#7", asked="1" * 40, head="1" * 40, gone=True)
+    gone_seq = story.state.seq
+    story("say", ask, doc=SAID)
+    post1 = f"post-{story.state.seq}"
+    story("judge.answered", post1, question="advice", note="Link the card.")
+    note1 = story.state.seq
+    assert story.state[run1].inbox == (rec1, gone_seq, note1)
+    assert story.state["lane-a"].pending == () and story.state["lane-a"].held == ()
+
+    ended1 = story("run.ended", run1, outcome="ok")
+    assert [(e.data["role"], e.data["events"]) for e in ended1 if e.kind == "run.start"] == [
+        ("owner", [note1, gone_seq])
+    ]
+    run2 = story.state["lane-a"].run
+    assert run2 is not None and story.state[run2].inbox == ()
+
+    story("say", ask, doc=SAID)
+    post2 = f"post-{story.state.seq}"
+    story("judge.answered", post2, question="advice", note="Quiet advice.")
+    note2 = story.state.seq
+    ended2 = story("run.ended", run2, outcome="ok")
+    assert all(e.kind != "run.start" for e in ended2)
+    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+    assert story.state["lane-a"].held == (note2,)
+
+    woke = story("lane.asked", "lane-a", text="wake up")
+    wake_seq = story.state.seq
+    assert [(e.data["role"], e.data["events"]) for e in woke if e.kind == "run.start"] == [
+        ("owner", [note2, wake_seq])
+    ]
+    run3 = story.state["lane-a"].run
+    assert run3 is not None and story.state["lane-a"].held == ()
+    story("cci.record", "cci:ccu", kind="claim", lane="operator", text="unread claim", seq=2, to=["lane-a"])
+    rec2 = story.state.seq
+    assert story.state[run3].inbox == (rec2,) and story.state["lane-a"].pending == ()
+
+    ended3 = story("run.ended", run3, outcome="ok")
+    assert [(e.data["role"], e.data["events"]) for e in ended3 if e.kind == "run.start"] == [("owner", [rec2])]
+    run4 = story.state["lane-a"].run
+    assert run4 is not None
+    ended4 = story("run.ended", run4, outcome="ok")
+    assert all(e.kind != "run.start" for e in ended4)
+    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
 
 
 def test_a_published_post_with_undrawn_pictures_tallies_one_picture_failed_defect_per_error() -> None:

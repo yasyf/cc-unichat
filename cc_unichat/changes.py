@@ -422,7 +422,7 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
         state, retracted = withdraw(state, event, bypass.id)
         change, effects = replace(change, bypass=None), [*effects, *retracted]
     approval = state.subjects.get(change.approval) if change.approval else None
-    if change.status != "open":
+    if closed := change.status != "open":
         state = state.put(replace(approval, wait=None)) if approval is not None and approval.open else state
         change, tell = replace(change, wait=None), True
     else:
@@ -455,7 +455,8 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
                 state, more = redraw(state, event, d.id)
                 effects = [*effects, *more]
     state = state.put(change)
-    state, more = settle(deliver(state, change.lane, event, change.ask) if tell else state, change.lane, event)
+    told = deliver(state, change.lane, event, change.ask, live=closed) if tell else state
+    state, more = settle(told, change.lane, event)
     effects = [*effects, *more]
     for upper in [c for c in state.live(Change) if change.branch and c.repo == change.repo and c.base == change.branch]:
         state, more = advance(state, event, upper, [])

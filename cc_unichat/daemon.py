@@ -114,8 +114,12 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
     return None
 
 
-def mail(event: Event) -> str:
-    return str(event.data["text"] if "text" in event.data else event.data["note"])
+def mail(ev: Event) -> dict[str, str]:
+    d, body = ev.data, str(ev.data["text"] if ev.data.get("text") is not None else ev.data.get("note", ""))
+    if ev.kind in ("change.read", "github"):
+        pr = ev.subject if ev.kind == "change.read" else f"{ev.subject}#{d['numbers'][0]}"
+        return {"kind": "change", "text": f"{pr} {'closed' if d.get('gone') else d['state']}"}
+    return {"kind": ev.kind, "text": f"{d['lane']}: {body}" if ev.kind == "cci.record" and d.get("lane") else body}
 
 
 BLOCK = re.compile(r"^(?:[#>|]|```|<|[-*+] |\d+\. |---+)")
@@ -265,10 +269,9 @@ class Daemon:
             bare = spend.hosts if data.get("json") else lambda s, t: {"text": spend.live(s, t)}
             return {"unknown": subject} if subject else bare(self.state, self.now())
         if kind == "inbox":
-            run = self.state[subject]
-            if fresh := run.inbox[run.read:]:
+            if fresh := (run := self.state[subject]).inbox[run.read:]:
                 self.submit("inbox.read", subject, {"read": len(run.inbox)})
-            return {"items": [{"kind": e.kind, "text": mail(e)} for e in self.log.events(list(fresh))]}
+            return {"items": [mail(e) for e in self.log.events(list(fresh))]}
         if kind == "spend":
             return spend.summary(self.state, self.now())
         if kind == "log":  # read-only, so a remote run reads the log its brief names as this Mac does

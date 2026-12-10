@@ -213,7 +213,7 @@ def cci_record(state: State, event: Event) -> Result:
     state, effects = state.put(replace(stream, cursor=rec_seq)), []
     for target in dict.fromkeys(t.removesuffix("@ccu") for t in event.data.get("to") or () if isinstance(t, str)):
         if isinstance(state.subjects.get(target), Lane):
-            state, more = settle(deliver(state, target, event), target, event)
+            state, more = settle(deliver(state, target, event, live=True), target, event)
             effects += more
     return state, effects
 
