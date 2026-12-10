@@ -179,28 +179,12 @@ class Log:
         rows = self.db.execute(f"{query} order by seq desc limit ?", (after, before, *params, limit)).fetchall()
         return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in reversed(rows)]
 
-    def answered_at(
-        self, decisions: Sequence[str], asks: Mapping[str, str], sources: Mapping[str, str]
-    ) -> dict[str, float]:
-        if not decisions:
+    def last_at(self, kind: str, subjects: Sequence[str]) -> dict[str, float]:
+        if not subjects:
             return {}
-        where = [f"(kind = 'decision.answered' and subject in ({', '.join('?' * len(decisions))}))"]
-        params: list[str] = [*decisions]
-        if asks:
-            where.append(
-                f"(kind = 'judge.answered' and subject in ({', '.join('?' * len(asks))})"
-                " and json_extract(data, '$.question') = 'route' and json_extract(data, '$.answers') = 1)"
-            )
-            params.extend(asks)
-        if sources:
-            where.append(
-                f"(kind = 'owner.said' and subject in ({', '.join('?' * len(sources))})"
-                " and json_extract(data, '$.thread') is not null)"
-            )
-            params.extend(sources)
-        rows = self.db.execute(f"select kind, subject, at from events where {' or '.join(where)} order by seq", params)
-        lookup = {"judge.answered": asks, "owner.said": sources}
-        return {lookup[k][s] if k in lookup else s: at for k, s, at in rows}
+        marks = ", ".join("?" * len(subjects))
+        query = f"select subject, at, max(seq) from events where kind = ? and subject in ({marks}) group by subject"
+        return {subject: at for subject, at, _ in self.db.execute(query, (kind, *subjects))}
 
     def persist(self, before: State, after: State, sent: Sent, *, full: bool = False,
                 refresh: Mapping[str, Mapping[str, str]] | None = None) -> None:
