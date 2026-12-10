@@ -414,7 +414,6 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
             if isinstance(a := state.subjects.get(id), Ask)
         }
         return {"cost": cost, "lanes": lanes, "asks": asks, "roles": {r: role_name(r) for r in cost["by"]["role"]}}
-    posts = posts_by(state) if posts is None else posts
     kind, _, of = block.get("scope", "all").partition(":")
     asks = {a.id for a in state.of(Ask) if {"all": a.open, "ask": of == a.id}.get(kind, of in (a.lane, *a.priorities))}
     work = (s for s in state.subjects.values() if isinstance(s, Task | Decision | Change) and type(s) is not Approval)
@@ -427,11 +426,9 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
     kept, absorbed = units(state, [i for i in ids if i in state.subjects])
     items = [shown(state, i, by, summaries, absorbed.get(i, ()), at, posts) for i in kept]
     out: dict[str, Any] = {"items": items, "decisions": [], "prs": [], "tasks": []}
-    task_asks: set[str] = set()
     for item, s in ((i, state[i["id"]]) for i in items):
         runs = by.get(s.id, ())
         if isinstance(s, Task):
-            task_asks.add(s.ask)
             ended = max((r.finished for r in runs if r.finished), default=None) if not s.open else None
             spent = {"started": min((r.started for r in runs if r.started), default=None), "finished": ended}
             rec = next((x for r in runs for x in made.get(r.id, ())), None)
@@ -452,8 +449,8 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
             tail = {"answered": {"label": s.answer}} if s.answer else {}
             tail |= {"closed": c} if not s.answer and (c := closed_line(state, s, at, posts)) else {}
             out["decisions"].append(item | choices | extra | tail)
-    if task_asks:
-        out["asks"] = len(task_asks)
+    if n := len({state[t["id"]].ask for t in out["tasks"]}):
+        out["asks"] = n
     return out
 
 
@@ -466,7 +463,6 @@ def derived(state: State, about: Lane, summaries: Mapping[str, AskSummary],
             posts: Mapping[str, Sequence[Post]] | None = None) -> list[dict[str, Any]]:
     lid, asks = about.id, {a.id: a for a in state.of(Ask) if a.lane == about.id}
     tasks, live = [t.id for t in state.of(Task) if t.ask in asks], [id for id, a in asks.items() if a.open]
-    posts = posts_by(state) if posts is None else posts
     wait = [
         s.id for s in [*state.live(Decision), *state.live(Change)]
         if type(s) is not Approval and s.lane == lid and not (isinstance(s, Decision) and rejected(state, s, posts))
@@ -615,7 +611,6 @@ def withdrawn(state: State, page: Page, posts: Mapping[str, Sequence[Post]] | No
 
 def listed(state: State, at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None) -> list[dict[str, Any]]:
     """Every page, newest first, for the dashboard's Pages section and its filters."""
-    posts = posts_by(state) if posts is None else posts
     out = []
     for p in sorted((p for p in state.of(Page) if not withdrawn(state, p, posts)), key=lambda p: -p.at):
         s = state.subjects.get(p.id.removeprefix("page-") if p.id.startswith("page-dec-") else p.about)
