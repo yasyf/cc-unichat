@@ -1366,19 +1366,84 @@ def test_a_stale_page_rewrite_after_a_newer_page_event_changes_nothing() -> None
 
 
 @pytest.mark.parametrize(
+    ("orig_blocks", "new_blocks"),
+    [
+        pytest.param(
+            [
+                {"kind": "text", "text": "Long prose."},
+                {"kind": "tasks", "scope": "lane:lane-a", "title": "Rollout rerun ~5:30 PM"},
+                {"kind": "cards", "items": ["dec-4"], "title": "Open decisions"},
+                {"kind": "cost"},
+            ],
+            [
+                {"kind": "text", "text": "Short prose."},
+                {"kind": "tasks", "scope": "lane:lane-a", "title": "Rollout;"},
+                {"kind": "cards", "items": ["dec-4"], "title": "Edited"},
+                {"kind": "cost"},
+            ],
+            id="edited-bound-titles",
+        ),
+        pytest.param(
+            [
+                {"kind": "text", "text": "Long prose."},
+                {"kind": "cards", "items": ["dec-4"], "title": "Open decisions"},
+                {"kind": "cost"},
+            ],
+            [
+                {"kind": "text", "text": "Short prose."},
+                {"kind": "cards", "items": ["dec-999"], "title": "Edited"},
+                {"kind": "cost", "title": "Spend"},
+            ],
+            id="altered-bound-block",
+        ),
+        pytest.param(
+            [
+                {"kind": "text", "text": "Long prose."},
+                {"kind": "tasks", "scope": "lane:lane-a", "title": "First rerun ~5:30 PM"},
+                {"kind": "tasks", "scope": "all", "title": "Second rerun ~6:30 PM"},
+            ],
+            [
+                {"kind": "text", "text": "Short prose."},
+                {"kind": "tasks", "scope": "all", "title": "First;"},
+                {"kind": "tasks", "scope": "lane:lane-a", "title": "Second;"},
+            ],
+            id="repeated-bound-kinds-in-order",
+        ),
+    ],
+)
+def test_a_page_rewrite_that_edits_bound_blocks_restores_the_pages_own_blocks(
+    orig_blocks: list[dict[str, Any]], new_blocks: list[dict[str, Any]]
+) -> None:
+    story = asked()
+    orig = {"title": "Long rollout status", "summary": "Long summary.", "blocks": orig_blocks}
+    story("page", "ask-1", **orig)
+    page_id = f"page-{story.state.seq}"
+    [linked] = [p for p in story.state.of(Post) if p.about == page_id]
+    story("post.published", linked.id, ref="https://acme.slack.com/archives/C1/p1")
+
+    rewritten = {"title": "Short", "summary": "Short.", "blocks": new_blocks}
+    effects = story("post.rewritten", page_id, doc=rewritten, was=orig)
+    assert effects == [Effect("publish", {"post": linked.id})]
+    page = story.state[page_id]
+    assert (page.title, page.head) == ("Short", {"summary": "Short."})
+    assert list(page.blocks) == [new_blocks[0], *orig_blocks[1:]]
+    assert story.state.defects == {}
+
+
+@pytest.mark.parametrize(
     "bad",
     [
         pytest.param(
             {
-                "title": "Short",
-                "summary": "Short.",
+                "title": "Long rollout status",
+                "summary": "Long summary.",
                 "blocks": [
-                    {"kind": "text", "text": "Short."},
+                    {"kind": "text", "text": "Long prose."},
                     {"kind": "cards", "items": ["dec-4"], "title": "Edited"},
                     {"kind": "cost"},
                 ],
             },
-            id="altered-bound-block",
+            id="only-bound-block-edited",
         ),
         pytest.param(
             {
@@ -1480,6 +1545,18 @@ def test_a_stale_page_rewrite_after_a_newer_page_event_changes_nothing() -> None
                 ],
             },
             id="check-bad-option-field",
+        ),
+        pytest.param(
+            {"title": "Short", "summary": "Short.", "blocks": "not-a-list"},
+            id="non-list-blocks",
+        ),
+        pytest.param(
+            {
+                "title": "Short",
+                "summary": "Short.",
+                "blocks": ["not-a-block", {"kind": "cards", "items": ["dec-4"]}, {"kind": "cost"}],
+            },
+            id="non-mapping-block",
         ),
         pytest.param(None, id="non-mapping-doc"),
     ],
