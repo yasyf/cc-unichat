@@ -30,7 +30,7 @@ const projectHref = (key) => `#/project/${encodeURIComponent(key ?? '')}`;
 const entries = (value) => Object.entries(value ?? {});
 const zone = () => view?.zone;
 const zoneLabel = () => zone() ?? 'local';
-const clock = (at) => new Date(at * 1000).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: zone() });
+const clock = (at) => new Date(at * 1000).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: zone() }).replace(/\u202f/g, ' ');
 const dayOf = (at) => new Intl.DateTimeFormat('en-CA', { timeZone: zone(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(at * 1000));
 const hourOf = (at) => new Intl.DateTimeFormat('en-GB', { timeZone: zone(), hour: '2-digit', hourCycle: 'h23' }).format(new Date(at * 1000));
 const hourClock = (hour) => { const n = Number(hour); return `${n % 12 || 12}:00 ${n < 12 ? 'AM' : 'PM'}`; };
@@ -175,6 +175,27 @@ function humanizeFailure(raw) {
 
 const errorFold = (key, raw) => raw ? `<details class="error-fold" data-key="err-${esc(key)}"><summary>Details</summary><pre class="error-raw">${esc(raw)}</pre></details>` : '';
 
+function attemptOutcome(attempt) {
+  const reason = String(attempt.reason ?? '').trim();
+  if (!reason) return 'Failed';
+  if (/^(?:Failed|Stopped|Couldn't start|Lost connection)\b/i.test(reason)) return reason;
+  return `Failed: ${reason}`;
+}
+
+function attemptNoteHTML(attempt, key) {
+  const reason = String(attempt.reason ?? '').trim();
+  const detail = reason ? `: ${esc(reason)}` : '';
+  return `<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · ${esc(attempt.role)}${detail}</p>${errorFold(key, attempt.raw_reason)}`;
+}
+
+function formatPrTitle(raw) {
+  const text = String(raw ?? '').trim();
+  const match = text.match(/^[a-z]+(?:,\s*[a-z]+)*:\s*(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*)?(\S[\s\S]*)$/u);
+  if (!match) return text;
+  const rest = match[1];
+  return /^[a-z]+(?![\w./-])/.test(rest) ? rest[0].toUpperCase() + rest.slice(1) : rest;
+}
+
 function humanizeRow(row) {
   if (!row || typeof row !== 'object') return;
   if (row.title) row.title = plainLabel(row.title);
@@ -182,7 +203,7 @@ function humanizeRow(row) {
   if (row.for_title) row.for_title = plainLabel(row.for_title);
   if (row.task_title) row.task_title = plainLabel(row.task_title);
   if (row.record?.title) row.record.title = plainLabel(row.record.title);
-  for (const p of row.produced ?? []) if (p?.title) p.title = plainLabel(p.title);
+  for (const p of row.produced ?? []) if (p?.title) p.title = p.kind === 'pr' ? formatPrTitle(plainLabel(p.title)) : plainLabel(p.title);
   if ('progress' in row) row.progress = humanizeProgress(row.progress);
   if ('reason' in row) {
     const d = describeFailure(row.reason);
@@ -201,6 +222,7 @@ function humanizePageRows(page) {
     for (const list of [slice.items, slice.tasks, slice.runs]) {
       for (const item of list ?? []) {
         humanizeRow(item);
+        for (const a of item?.attempts ?? []) a.reason = attemptOutcome(a);
         if (item?.live && !item.progress && lastRunProgress.has(item.id)) item.progress = lastRunProgress.get(item.id);
       }
     }
@@ -413,6 +435,15 @@ function formatWhen(at) {
   return day === today ? clock(at) : `${dayLabel(day)}, ${clock(at)}`;
 }
 
+function formatTimeRange(from, to) {
+  const fromDay = dayOf(from);
+  const toDay = dayOf(to);
+  if (fromDay !== toDay) return `${dayLabel(fromDay)}, ${clock(from)} – ${dayLabel(toDay)}, ${clock(to)}`;
+  const start = formatWhen(from);
+  const end = clock(to);
+  return clock(from) === end ? start : `${start} – ${end}`;
+}
+
 function closedSummary(text, closedAt = null) {
   if (!text) return '';
   if (closedAt == null || /\b\d{1,2}:\d{2}\s*[AP]M\b/i.test(text)) return text;
@@ -456,9 +487,9 @@ function subjectRow(item) {
       : ans
         ? answeredLine(ans)
         : closedSummary(item.closed, item.closed_at);
-  const attempts = (item.attempts ?? []).map((a, i) => `<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · ${esc(a.role)}: ${esc(a.reason)}</p>${errorFold(`${item.id}-att-${i}`, a.raw_reason)}`).join('');
+  const attempts = (item.attempts ?? []).map((a, i) => attemptNoteHTML(a, `${item.id}-att-${i}`)).join('');
   const brief = item.brief && item.brief !== item.title ? `<details class="brief-disclosure" data-key="brief-${esc(item.id)}"><summary>Full brief</summary>${markdown(item.brief, `brief-${item.id}`)}</details>` : '';
-  return `<div class="work-row" data-key="row-${esc(item.id)}"><a class="work-row-head" href="${esc(itemHref(item.id))}"><span class="work-row-title"><span class="status-dot ${dot}"></span><span title="${esc(plainLabel(item.title))}">${esc(plainLabel(item.title))}</span></span><span class="work-status ${dot}">${esc(status)}</span></a>${note ? `<p class="work-note ${dot}">${esc(note)}</p>` : ''}${errorFold(item.id, item.raw_reason)}${attempts}${brief}</div>`;
+  return `<div class="work-row" data-key="row-${esc(item.id)}"><a class="work-row-head" href="${esc(itemHref(item.id))}"><span class="work-row-title"><span class="status-dot ${dot}"></span><span title="${esc(plainLabel(item.raw_title ?? item.title))}">${esc(plainLabel(item.title))}</span></span><span class="work-status ${dot}">${esc(status)}</span></a>${note ? `<p class="work-note ${dot}">${esc(note)}</p>` : ''}${errorFold(item.id, item.raw_reason)}${attempts}${brief}</div>`;
 }
 
 function toCcRunRow(r) {
@@ -806,13 +837,20 @@ async function fetchItem(id) {
       else if (row.kind === 'page') humanizePageRows(row);
       fetchedItems.set(id, row);
       if (row.id && row.id !== id) fetchedItems.set(row.id, row);
-      if (row.kind === 'ask') for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
+      if (row.kind === 'ask' && route.page === 'item' && (route.id === id || route.id === row.id)) {
+        for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
+      }
+      if ((row.kind === 'task' || row.kind === 'change') && row.ask && !askOf(row.ask)) fetchItem(row.ask);
     }
   } catch {
     fetchedItems.set(id, false);
   }
+  const currentItem = route.page === 'item' ? subject(route.id) : null;
   const needsRender =
-    ((route.page === 'item' || route.page === 'page') && (route.id === id || route.id === `page-${id}` || (route.page === 'item' && askOf(route.id)?.tasks?.includes(id))))
+    ((route.page === 'item' || route.page === 'page')
+      && (route.id === id
+        || route.id === `page-${id}`
+        || (route.page === 'item' && (askOf(route.id)?.tasks?.includes(id) || currentItem?.data?.ask === id))))
     || Boolean($(`[data-key="card-${CSS.escape(id)}"]`));
   if (needsRender) render();
 }
@@ -1080,7 +1118,7 @@ function embeddedChange(id) {
   const queued = view.queue.find((q) => q.change === id);
   if (queued) return focusCard(queued, true);
   if (!change) return '';
-  return `<article class="embedded-change">${link(itemHref(id), `<strong>${esc(change.title)}</strong>`)}${change.lead?.what ? `<p>${inline(change.lead.what)}</p>` : ''}${checks(change, id)}</article>`;
+  return `<article class="embedded-change">${link(itemHref(id), `<strong>${esc(formatPrTitle(change.title))}</strong>`, '', change.title)}${change.lead?.what ? `<p>${inline(change.lead.what)}</p>` : ''}${checks(change, id)}</article>`;
 }
 
 function reconcile(parent, template) {
@@ -1323,7 +1361,7 @@ function focusCard(item, embedded = false) {
   const heading = embedded ? 'h3' : 'h2';
   const full = (!embedded && route.page === 'item') || isPrimaryDecision(item.id);
   const doc = decision?.doc && full ? { ...decision.doc, blocks: decision.doc.blocks.filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${item.id}|`))) } : decision?.doc;
-  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}${item.kind === 'change' ? 'Pull request' : 'Decision'}</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${filteredQueue().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.change || item.id), esc(item.title))}</${heading}><div class="card-reason"${full && decision && !decision.open ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div><div class="card-story" data-key="story-${esc(item.id)}">${change ? `${change.lead?.why ? `<section class="story-beat"><span class="eyebrow">Why this exists</span><p>${inline(change.lead.why)}</p></section>` : ''}${change.lead?.what ? `<section class="story-beat"><span class="eyebrow">What changes</span><p>${inline(change.lead.what)}</p></section>` : ''}${change.lead?.downstream ? `<section class="story-beat matters"><span class="eyebrow">What happens next</span><p>${inline(change.lead.downstream)}</p></section>` : ''}${riskPreview(change.body) ? `<section class="risk-preview"><span class="eyebrow">The tradeoff</span><div class="clamp-two">${markdown(riskPreview(change.body), `risk-${item.id}`)}</div></section>` : ''}${checks(change, item.change)}${change.refused ? `<p class="action-error">${esc(change.refused)}</p>` : ''}` : docPage(doc, `story-${item.id}`, { choices: false })}</div>${choices(item)}<div class="card-bottom">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id) : ''}</article>`;
+  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}${item.kind === 'change' ? 'Pull request' : 'Decision'}</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${filteredQueue().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.change || item.id), esc(item.kind === 'change' ? formatPrTitle(item.title) : item.title), '', item.kind === 'change' ? item.title : '')}</${heading}><div class="card-reason"${full && decision && !decision.open ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div><div class="card-story" data-key="story-${esc(item.id)}">${change ? `${change.lead?.why ? `<section class="story-beat"><span class="eyebrow">Why this exists</span><p>${inline(change.lead.why)}</p></section>` : ''}${change.lead?.what ? `<section class="story-beat"><span class="eyebrow">What changes</span><p>${inline(change.lead.what)}</p></section>` : ''}${change.lead?.downstream ? `<section class="story-beat matters"><span class="eyebrow">What happens next</span><p>${inline(change.lead.downstream)}</p></section>` : ''}${riskPreview(change.body) ? `<section class="risk-preview"><span class="eyebrow">The tradeoff</span><div class="clamp-two">${markdown(riskPreview(change.body), `risk-${item.id}`)}</div></section>` : ''}${checks(change, item.change)}${change.refused ? `<p class="action-error">${esc(change.refused)}</p>` : ''}` : docPage(doc, `story-${item.id}`, { choices: false })}</div>${choices(item)}<div class="card-bottom">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id) : ''}</article>`;
 }
 
 function activeQueueAsks() {
@@ -1345,7 +1383,7 @@ function queueHTML() {
   const item = focused();
   const moving = activeQueueAsks();
   const top = item
-    ? `<div class="queue-layout">${focusCard(item)}${list.length > 1 ? `<aside class="queue-rail" aria-label="Ranked queue"><div class="rail-heading"><span class="eyebrow">In this queue</span><span>${list.length}</span></div><ol>${list.map((q, i) => `<li data-key="rail-${esc(q.id)}"><a href="${esc(focusHref(q.id))}" class="queue-row ${q.id === item.id ? 'selected' : ''}"${q.id === item.id ? ' aria-current="true"' : ''}><span class="row-number">${String(i + 1).padStart(2, '0')}</span><span class="row-content"><span class="row-meta">${q.rank === 0 ? '<span class="incident-dot"></span>' : ''}${esc(q.project ?? '')} · ${q.kind === 'change' ? 'PR' : 'Decision'}</span><span class="row-title">${esc(q.title)}</span><span class="row-why">${esc(q.answering ? 'Reply in progress' : q.why)}</span></span></a></li>`).join('')}</ol><div class="rail-step"><button data-step="-1" aria-label="Previous item"${focusIndex === 0 ? ' disabled' : ''}>↑ <kbd>k</kbd></button><button data-step="1" aria-label="Next item"${focusIndex === list.length - 1 ? ' disabled' : ''}>↓ <kbd>j</kbd></button></div></aside>` : ''}</div>`
+    ? `<div class="queue-layout">${focusCard(item)}${list.length > 1 ? `<aside class="queue-rail" aria-label="Ranked queue"><div class="rail-heading"><span class="eyebrow">In this queue</span><span>${list.length}</span></div><ol>${list.map((q, i) => `<li data-key="rail-${esc(q.id)}"><a href="${esc(focusHref(q.id))}" class="queue-row ${q.id === item.id ? 'selected' : ''}"${q.id === item.id ? ' aria-current="true"' : ''}><span class="row-number">${String(i + 1).padStart(2, '0')}</span><span class="row-content"><span class="row-meta">${q.rank === 0 ? '<span class="incident-dot"></span>' : ''}${esc(q.project ?? '')} · ${q.kind === 'change' ? 'PR' : 'Decision'}</span><span class="row-title"${q.kind === 'change' ? ` title="${esc(q.title)}"` : ''}>${esc(q.kind === 'change' ? formatPrTitle(q.title) : q.title)}</span><span class="row-why">${esc(q.answering ? 'Reply in progress' : q.why)}</span></span></a></li>`).join('')}</ol><div class="rail-step"><button data-step="-1" aria-label="Previous item"${focusIndex === 0 ? ' disabled' : ''}>↑ <kbd>k</kbd></button><button data-step="1" aria-label="Next item"${focusIndex === list.length - 1 ? ' disabled' : ''}>↓ <kbd>j</kbd></button></div></aside>` : ''}</div>`
     : moving.length
       ? `<div class="queue-clear"><span><span class="empty-symbol">✓</span>${view.queue.length ? 'Nothing in this view needs you.' : 'Nothing waits on you.'}</span>${view.queue.length ? link('#/queue', 'See your full queue →') : link('#/now', 'Open Now →')}</div>`
       : `<div class="empty-state"><span class="empty-symbol">✓</span><h2>${view.queue.length ? 'Nothing in this view needs you.' : 'Nothing waits on you.'}</h2><p>${view.queue.length ? link('#/queue', 'See your full queue →') : link('#/now', 'See what’s moving →')}</p></div>`;
@@ -1470,7 +1508,7 @@ function askSummaryHTML(id, ask, { showProject = false, hideHead = false } = {})
   const meta = [showProject && ask.project, statusText, ask.reason].filter(Boolean).join(' · ');
   const parts = [
     ...tasks.map((t) => subjectRow(t)),
-    ...changes.map((c) => subjectRow({ id: c.id, title: c.title, status: c.approval ? 'waiting on you' : 'working', progress: c.ready ? 'Ready for your approval' : c.verdict || '' })),
+    ...changes.map((c) => subjectRow({ id: c.id, title: formatPrTitle(c.title), raw_title: c.title, status: c.approval ? 'waiting on you' : 'working', progress: c.ready ? 'Ready for your approval' : c.verdict || '' })),
     ...decisions.map((d) => subjectRow({ id: d.id, title: d.title, status: 'waiting on you' })),
     ...made.map((p) => `<div class="work-row" data-key="page-row-${esc(p.id)}"><a class="work-row-head" href="#/page/${encodeURIComponent(p.id)}"><span class="work-row-title"><span class="status-dot done"></span><span>${esc(pageLabel(p))}</span></span><span class="work-status done">Page ↗</span></a></div>`),
   ];
@@ -1737,7 +1775,7 @@ function mapDocument(type) {
       ...ask.changes.map((id) => view.changes[id]).filter(Boolean).map((change) => ({
         id: change.id,
         path: `${path}/${askId}/change/${change.id}`,
-        title: change.title,
+        title: formatPrTitle(change.title),
         detail: change.ready ? 'Ready for approval' : change.verdict || 'working',
         kind: 'artifact',
         dot: change.approval ? 'waiting' : 'live',
@@ -2276,7 +2314,59 @@ function historyHref(day, hour) {
 
 function historyRangeLabel() {
   if (!historyRange || historyRange.complete) return 'All days';
-  return `${formatWhen(historyRange.from)} – ${formatWhen(historyRange.to)}`;
+  return formatTimeRange(historyRange.from, historyRange.to);
+}
+
+const HISTORY_LABELS = { 'owner.said': 'You asked', 'decision.answered': 'You decided', decide: 'Decision opened', merged: 'PR merged', 'change.reported': 'PR opened', 'run.ended': 'Agent finished' };
+
+function momentDisplay(moment) {
+  const raw = moment.text || subject(moment.subject)?.title || 'View item';
+  const isPr = moment.kind === 'merged' || moment.kind === 'change.reported';
+  const text = isPr ? formatPrTitle(raw) : raw;
+  const targetId = moment.kind === 'owner.said' ? (moment.ask || moment.subject) : moment.subject;
+  const label = moment.label || HISTORY_LABELS[moment.kind] || moment.kind;
+  return { raw, text, isPr, targetId, label };
+}
+
+function foldHistoryMoments(list) {
+  const groups = [];
+  for (const moment of list) {
+    const info = momentDisplay(moment);
+    const key = `${moment.kind}\0${info.label}\0${moment.status ?? ''}\0${plainLabel(info.text)}`;
+    const prev = groups.at(-1);
+    if (prev && prev.key === key) prev.items.push({ moment, info });
+    else groups.push({ key, kind: moment.kind, label: info.label, status: moment.status ?? '', text: info.text, raw: info.raw, isPr: info.isPr, items: [{ moment, info }] });
+  }
+  return groups;
+}
+
+function momentGroupHTML(group, day) {
+  if (group.items.length === 1) {
+    const { moment, info } = group.items[0];
+    const showFor = moment.for_title && moment.for_title !== info.text && moment.for_title !== info.raw;
+    const forLink = showFor ? (moment.ask ? `for ${link(itemHref(moment.ask), esc(moment.for_title))}` : `for ${esc(moment.for_title)}`) : '';
+    const spendPart = moment.dollars > 0 ? money(moment.dollars) : '';
+    const meta = [forLink, spendPart].filter(Boolean).join(' · ');
+    const cls = moment.status === 'failed' ? 'failed' : moment.kind === 'merged' ? 'merged' : '';
+    const reasonLine = moment.reason ? `<small class="moment-reason">${esc(moment.reason)}</small>` : '';
+    return `<li class="timeline-moment ${cls}" data-key="moment-${moment.seq}"><time datetime="${new Date(moment.at * 1000).toISOString()}">${day ? clock(moment.at) : `${dayLabel(dayOf(moment.at))}<span>${clock(moment.at)}</span>`}</time><span class="timeline-dot"></span><div><span class="moment-kind">${esc(info.label)}</span><div class="moment-text">${link(itemHref(info.targetId), inline(info.text), '', info.isPr ? plainLabel(info.raw) : '')}</div>${reasonLine}${errorFold(`m-${moment.seq}`, moment.raw_error)}${meta ? `<small class="moment-meta">${meta}</small>` : ''}</div></li>`;
+  }
+  const newest = group.items[0].moment;
+  const startAt = Math.min(...group.items.map((x) => x.moment.at));
+  const endAt = Math.max(...group.items.map((x) => x.moment.at));
+  const cls = group.status === 'failed' ? 'failed' : group.kind === 'merged' ? 'merged' : '';
+  const count = group.kind === 'decide' ? `asked ${group.items.length} times` : `${group.items.length} times`;
+  const span = formatTimeRange(startAt, endAt);
+  const sameDay = dayOf(startAt) === dayOf(endAt);
+  const rows = group.items.map(({ moment, info }) => {
+    const when = sameDay ? clock(moment.at) : `${dayLabel(dayOf(moment.at))}, ${clock(moment.at)}`;
+    const showFor = moment.for_title && moment.for_title !== info.text && moment.for_title !== info.raw;
+    const forPart = showFor ? (moment.ask ? `for ${link(itemHref(moment.ask), esc(moment.for_title))}` : `for ${esc(moment.for_title)}`) : '';
+    const spendPart = moment.dollars > 0 ? money(moment.dollars) : '';
+    const extra = [moment.reason ? esc(moment.reason) : '', forPart, spendPart].filter(Boolean).join(' · ');
+    return `<li>${link(itemHref(info.targetId), esc(when), 'moment-fold-link', info.isPr ? plainLabel(info.raw) : '')}${extra ? `<span class="moment-fold-meta">${extra}</span>` : ''}${errorFold(`m-${moment.seq}`, moment.raw_error)}</li>`;
+  }).join('');
+  return `<li class="timeline-moment timeline-moment-folded ${cls}" data-key="moment-group-${newest.seq}"><time datetime="${new Date(newest.at * 1000).toISOString()}">${day ? clock(newest.at) : `${dayLabel(dayOf(newest.at))}<span>${clock(newest.at)}</span>`}</time><span class="timeline-dot"></span><div><span class="moment-kind">${esc(group.label)}</span><div class="moment-text"${group.isPr ? ` title="${esc(plainLabel(group.raw))}"` : ''}>${inline(group.text)}</div><details class="moment-fold" data-key="moment-fold-${newest.seq}"><summary>${esc(`${count} · ${span}`)}</summary><ul class="moment-fold-list">${rows}</ul></details></div></li>`;
 }
 
 function historyHTML() {
@@ -2286,6 +2376,7 @@ function historyHTML() {
   const shortSpan = historyShortSpan();
   const hourly = Boolean(day) || shortSpan;
   const filtered = moments.filter((m) => (!day || dayOf(m.at) === day) && (hour == null || hourOf(m.at) === hour));
+  const grouped = foldHistoryMoments([...filtered].sort((a, b) => b.at - a.at || b.seq - a.seq));
   const rows = hourly ? historyHours(day) : days;
   const multiDay = hourly && rows.length > 1 && rows[0].day !== rows.at(-1).day;
   const rowLabel = (row) => row.hour != null ? (multiDay ? `${dayLabel(row.day)} ${hourClock(row.hour)}` : hourClock(row.hour)) : dayLabel(row.day);
@@ -2293,23 +2384,12 @@ function historyHTML() {
   const axisEnd = rows.length ? rowLabel(rows.at(-1)) : '';
   const metrics = [['merged', 'PRs merged'], ['asks', 'Asks'], ['decisions', 'Decisions']];
   const zoomRow = rows.find((row) => row.moments) ?? rows.at(-1);
-  const labels = { 'owner.said': 'You asked', 'decision.answered': 'You decided', decide: 'Decision opened', merged: 'PR merged', 'change.reported': 'PR opened', 'run.ended': 'Agent finished' };
   const countFor = (field, list) => list.filter((m) => field === 'merged' ? m.kind === 'merged' : field === 'asks' ? m.kind === 'owner.said' : m.kind === 'decision.answered').length;
   return `${moments.length ? `<div class="history-charts" aria-label="Activity charts">${metrics.map(([field, label]) => {
     const total = countFor(field, filtered);
     const max = Math.max(1, ...rows.map((r) => r[field]));
     return `<section class="chart-card"><div class="chart-card-heading"><span>${label}</span><strong>${total}</strong></div><div class="bar-chart" role="group" aria-label="${label} per ${hourly ? 'hour' : 'day'}">${rows.map((row) => `<a class="chart-bar ${hourly && hour != null && row.day === day && row.hour === hour ? 'selected' : ''}" href="${esc(historyHref(row.day, row.hour))}" style="--bar:${Math.max(3, row[field] / max * 100)}%" aria-label="${esc(`${dayLabel(row.day)}${row.hour != null ? ` ${hourClock(row.hour)}` : ''}: ${row[field]} ${label}`)}" title="${esc(`${rowLabel(row)} · ${row[field]} ${label}`)}"><span class="bar-fill ${row[field] ? '' : 'zero'}"></span></a>`).join('')}</div><div class="chart-axis"><span>${esc(axisStart)}</span><span>${esc(axisEnd)}</span></div></section>`;
-  }).join('')}</div><section class="timeline-panel" id="timeline-zoom" aria-label="Zoomable history"><div class="timeline-heading"><div><span class="eyebrow">${hour != null ? 'One hour' : day ? 'One day' : hourly ? (days.length === 1 ? dayLabel(days[0].day) : 'By hour') : esc(historyRangeLabel())}</span><h2>${day ? `${dayLabel(day, true)}${hour != null ? ` · ${hourClock(hour)}` : ''}` : 'Activity'}</h2></div><div class="timeline-zoom">${day ? link(historyHref(hour != null && !shortSpan ? day : null), '− Zoom out', 'subtle-button') : ''}${hour == null && zoomRow ? link(historyHref(zoomRow.day, hourly ? zoomRow.hour : undefined), '+ Zoom in', 'subtle-button') : ''}</div></div><div class="timeline-scale">${(hourly ? rows.filter((row) => row.moments) : days).map((row) => `<a href="${esc(historyHref(row.day, row.hour))}" class="timeline-day"><span>${esc(rowLabel(row))}</span><span class="timeline-tick" style="--activity:${Math.min(24, 4 + row.moments * 2)}px"></span><small>${row.moments}</small></a>`).join('')}</div><p class="timeline-hint">${hourly ? 'Click an hour to zoom in.' : 'Click a day to zoom in.'} Scroll up to go deeper, down to step back. ${esc(zoneLabel())} time.</p><ol class="timeline">${[...filtered].sort((a, b) => b.at - a.at || b.seq - a.seq).slice(0, historyLimit).map((moment) => {
-    const targetId = moment.kind === 'owner.said' ? (moment.ask || moment.subject) : moment.subject;
-    const bodyText = moment.text || subject(moment.subject)?.title || 'View item';
-    const showFor = moment.for_title && moment.for_title !== bodyText;
-    const forLink = showFor ? (moment.ask ? `for ${link(itemHref(moment.ask), esc(moment.for_title))}` : `for ${esc(moment.for_title)}`) : '';
-    const spendPart = moment.dollars > 0 ? money(moment.dollars) : '';
-    const meta = [forLink, spendPart].filter(Boolean).join(' · ');
-    const cls = moment.status === 'failed' ? 'failed' : moment.kind === 'merged' ? 'merged' : '';
-    const reasonLine = moment.reason ? `<small class="moment-reason">${esc(moment.reason)}</small>` : '';
-    return `<li class="timeline-moment ${cls}" data-key="moment-${moment.seq}"><time datetime="${new Date(moment.at * 1000).toISOString()}">${day ? clock(moment.at) : `${dayLabel(dayOf(moment.at))}<span>${clock(moment.at)}</span>`}</time><span class="timeline-dot"></span><div><span class="moment-kind">${esc(moment.label || labels[moment.kind] || moment.kind)}</span><div class="moment-text">${link(itemHref(targetId), inline(bodyText))}</div>${reasonLine}${errorFold(`m-${moment.seq}`, moment.raw_error)}${meta ? `<small class="moment-meta">${meta}</small>` : ''}</div></li>`;
-  }).join('') || '<li class="timeline-empty">No events in this window.</li>'}</ol>${filtered.length > historyLimit || older != null ? `<button class="subtle-button more-history" data-command="more-history">Show earlier events${filtered.length > historyLimit ? ` <span>${filtered.length - historyLimit}</span>` : ''}</button>` : ''}</section>` : '<div class="empty-state"><h2>No history yet.</h2><p>Asks, decisions, PRs, and finished work will appear here.</p></div>'}`;
+  }).join('')}</div><section class="timeline-panel" id="timeline-zoom" aria-label="Zoomable history"><div class="timeline-heading"><div><span class="eyebrow">${hour != null ? 'One hour' : day ? 'One day' : hourly ? (days.length === 1 ? dayLabel(days[0].day) : 'By hour') : esc(historyRangeLabel())}</span><h2>${day ? `${dayLabel(day, true)}${hour != null ? ` · ${hourClock(hour)}` : ''}` : 'Activity'}</h2></div><div class="timeline-zoom">${day ? link(historyHref(hour != null && !shortSpan ? day : null), '− Zoom out', 'subtle-button') : ''}${hour == null && zoomRow ? link(historyHref(zoomRow.day, hourly ? zoomRow.hour : undefined), '+ Zoom in', 'subtle-button') : ''}</div></div><div class="timeline-scale">${(hourly ? rows.filter((row) => row.moments) : days).map((row) => `<a href="${esc(historyHref(row.day, row.hour))}" class="timeline-day"><span>${esc(rowLabel(row))}</span><span class="timeline-tick" style="--activity:${Math.min(24, 4 + row.moments * 2)}px"></span><small>${row.moments}</small></a>`).join('')}</div><p class="timeline-hint">${hourly ? 'Click an hour to zoom in.' : 'Click a day to zoom in.'} Scroll up to go deeper, down to step back. ${esc(zoneLabel())} time.</p><ol class="timeline">${grouped.slice(0, historyLimit).map((group) => momentGroupHTML(group, day)).join('') || '<li class="timeline-empty">No events in this window.</li>'}</ol>${grouped.length > historyLimit || older != null ? `<button class="subtle-button more-history" data-command="more-history">Show earlier events${grouped.length > historyLimit ? ` <span>${grouped.length - historyLimit}</span>` : ''}</button>` : ''}</section>` : '<div class="empty-state"><h2>No history yet.</h2><p>Asks, decisions, PRs, and finished work will appear here.</p></div>'}`;
 }
 
 function subject(id) {
@@ -2343,7 +2423,11 @@ function guessKind(id) {
 
 function relatedItems(ids, label, allowMissing = false) {
   const items = (ids ?? []).map((id) => [id, subject(id) ?? (allowMissing ? { title: id, kind: guessKind(id) } : null)]).filter(([, s]) => s);
-  return items.length ? `<section class="related-items"><h3 class="eyebrow">${label}</h3>${items.map(([id, s]) => link(itemHref(id), `<span>${esc(plainLabel(s.title))}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row')).join('')}</section>` : '';
+  return items.length ? `<section class="related-items"><h3 class="eyebrow">${label}</h3>${items.map(([id, s]) => {
+    const raw = plainLabel(s.title);
+    const display = s.kind === 'Pull request' ? formatPrTitle(raw) : raw;
+    return link(itemHref(id), `<span>${esc(display)}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row', s.kind === 'Pull request' ? raw : '');
+  }).join('')}</section>` : '';
 }
 
 function itemHTML() {
@@ -2386,8 +2470,9 @@ function itemHTML() {
     const topStatus = closed
       ? `<span class="status-label ${data.status === 'merged' ? 'done' : 'stopped'}">${esc(data.status)}</span>`
       : checks(data, route.id);
+    if (closed && data.ask && !askOf(data.ask) && fetchedItems.get(data.ask) !== false) fetchItem(data.ask);
     const reviewSection = closed
-      ? relatedItems(data.ask ? [data.ask] : [], 'The original ask', true)
+      ? relatedItems(data.ask ? [data.ask] : [], 'The original ask')
       : `<section class="inline-review"><div class="section-heading"><h2>Review & questions</h2><span class="eyebrow">Inline</span></div>${actionReceipt(`review:${route.id}`)}${view.runs.filter((r) => reviewSubjects.has(r.about)).map((r) => `<div class="run-progress">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${thread(route.id)}</section>`;
     return `<article class="item-page change-page" data-key="item-${esc(route.id)}"><div class="item-page-top">${topStatus}${data.url ? link(data.url, 'View on GitHub ↗', 'subtle-button') : ''}</div>${data.lead ? `<div class="change-lead">${[['why', 'Why this exists'], ['what', 'What changes'], ['downstream', 'What happens next']].filter(([key]) => data.lead[key]).map(([key, label]) => `<section><span class="eyebrow">${label}</span><p>${inline(data.lead[key])}</p></section>`).join('')}</div>` : ''}<div class="pr-body">${markdown(data.body, `pr-${route.id}`)}</div>${data.files?.length ? `<details class="file-list"><summary>${data.files.length} changed ${data.files.length === 1 ? 'file' : 'files'}</summary><ul>${data.files.map((file) => `<li><code>${esc(file)}</code></li>`).join('')}</ul></details>` : ''}${data.head ? `<p class="head-label">Head <code>${esc(data.head.slice(0, 8))}</code></p>` : ''}${queued ? choices(queued) : ''}${reviewSection}</article>`;
   }
@@ -2403,7 +2488,7 @@ function itemHTML() {
     const isOpenRelated = (id) => Boolean(decisionOf(id)?.open || (changeOf(id) && !['merged', 'closed'].includes(changeOf(id).status)));
     const openRelated = allRelated.filter(isOpenRelated);
     const closedRelated = allRelated.filter((id) => !isOpenRelated(id));
-    const closedSection = closedRelated.length ? `<details class="ask-fold" data-key="past-related-${esc(route.id)}"><summary>Past decisions &amp; changes (${closedRelated.length})</summary><div class="ask-fold-body">${closedRelated.map((id) => { const s = subject(id) ?? { title: id, kind: guessKind(id) }; return link(itemHref(id), `<span>${esc(plainLabel(s.title))}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row'); }).join('')}</div></details>` : '';
+    const closedSection = closedRelated.length ? `<details class="ask-fold" data-key="past-related-${esc(route.id)}"><summary>Past decisions &amp; changes (${closedRelated.length})</summary><div class="ask-fold-body">${closedRelated.map((id) => { const s = subject(id) ?? { title: id, kind: guessKind(id) }; const raw = plainLabel(s.title); const display = s.kind === 'Pull request' ? formatPrTitle(raw) : raw; return link(itemHref(id), `<span>${esc(display)}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row', s.kind === 'Pull request' ? raw : ''); }).join('')}</div></details>` : '';
     const pagesSection = made.length ? `<section class="related-items"><h3 class="eyebrow">Pages</h3>${made.map((p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(pageLabel(p))}</span><span class="muted">Page ↗</span>`, 'related-row')).join('')}</section>` : '';
     const newestPosts = data.posts.slice().reverse();
     const leadPage = askLeadPage(route.id, data);
@@ -2428,9 +2513,10 @@ function itemHTML() {
   }
   if (item.kind === 'Task') {
     const st = data.status ?? (data.open ? 'working' : 'done');
-    const attempts = (data.attempts ?? []).map((a, i) => `<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · ${esc(a.role)}: ${esc(a.reason)}</p>${errorFold(`${route.id}-att-${i}`, a.raw_reason)}`).join('');
+    if (data.ask && !askOf(data.ask) && fetchedItems.get(data.ask) !== false) fetchItem(data.ask);
+    const attempts = (data.attempts ?? []).map((a, i) => attemptNoteHTML(a, `${route.id}-att-${i}`)).join('');
     const brief = data.brief ? `<details class="brief-disclosure" data-key="task-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(data.brief, `task-brief-${route.id}`)}</details>` : '';
-    return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${errorFold(route.id, data.raw_reason)}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map((id) => runOf(id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask', true)}${thread(route.id)}</article>`;
+    return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${errorFold(route.id, data.raw_reason)}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map((id) => runOf(id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask')}${thread(route.id)}</article>`;
   }
   const task = data.about && taskOf(data.about);
   const taskBrief = task?.brief || data.task_brief;
@@ -2573,7 +2659,7 @@ function renderCcPages() {
         reason: t.reason,
         raw_reason: t.raw_reason,
         href: itemHref(t.id),
-        attempts: t.attempts,
+        attempts: (t.attempts ?? []).map((a) => ({ ...a, reason: attemptOutcome(a) })),
       };
     });
     const text = tasksCountText(taskRows, 'this ask');
@@ -2625,7 +2711,7 @@ function renderContext() {
   const unlocks = queued?.unlocks ?? [];
   if (unlocks.length) {
     const kindLabel = { change: 'PR', task: 'Task', decision: 'Decision', ask: 'Ask' };
-    html += `<section class="context-section"><h2 class="eyebrow">What your call unlocks</h2>${unlocks.map((u) => `<a class="blocker-link" href="${esc(itemHref(u.id))}"><strong>${esc(u.title)}</strong><span>${esc(kindLabel[u.kind] ?? u.kind)}</span></a>`).join('')}${queued.since != null ? `<p class="muted">Waiting ${relative(queued.since)}</p>` : ''}</section>`;
+    html += `<section class="context-section"><h2 class="eyebrow">What your call unlocks</h2>${unlocks.map((u) => `<a class="blocker-link" href="${esc(itemHref(u.id))}"${u.kind === 'change' ? ` title="${esc(u.title)}"` : ''}><strong>${esc(u.kind === 'change' ? formatPrTitle(u.title) : u.title)}</strong><span>${esc(kindLabel[u.kind] ?? u.kind)}</span></a>`).join('')}${queued.since != null ? `<p class="muted">Waiting ${relative(queued.since)}</p>` : ''}</section>`;
   }
   if (runs.length) html += `<section class="context-section"><h2 class="eyebrow">On it</h2>${runs.map((r) => `<div class="context-run" data-key="context-${esc(r.id)}">${runChip(r)}${r.progress ? `<p>${esc(r.progress)}</p>` : ''}</div>`).join('')}</section>`;
   if (!ask && !selected && ['now', 'agents'].includes(route.page)) {
@@ -2643,7 +2729,7 @@ function renderContext() {
     }
     if (view.cost.dollars) html += `<section class="context-section"><h2 class="eyebrow">Spend by workstream · today</h2>${entries(view.cost.by.lane).filter(([, dollars]) => dollars).map(([id, dollars]) => `<div class="cost-row">${id === 'unknown' ? `<span>${esc(workstreamLabel(id))}</span>` : link(laneHref(id), esc(workstreamLabel(id)))}<strong>${money(dollars)}</strong></div>`).join('')}</section>`;
     const blocked = view.queue.filter((q) => q.blocks);
-    if (blocked.length) html += `<section class="context-section"><h2 class="eyebrow">Waiting on you</h2>${blocked.map((q) => `<a class="blocker-link" href="${esc(`#/queue/${encodeURIComponent(q.id)}`)}"><strong>${esc(q.title)}</strong><span>${esc(q.why)}${q.since != null ? ` · ${relative(q.since)}` : ''}</span></a>`).join('')}</section>`;
+    if (blocked.length) html += `<section class="context-section"><h2 class="eyebrow">Waiting on you</h2>${blocked.map((q) => `<a class="blocker-link" href="${esc(`#/queue/${encodeURIComponent(q.id)}`)}"${q.kind === 'change' ? ` title="${esc(q.title)}"` : ''}><strong>${esc(q.kind === 'change' ? formatPrTitle(q.title) : q.title)}</strong><span>${esc(q.why)}${q.since != null ? ` · ${relative(q.since)}` : ''}</span></a>`).join('')}</section>`;
   }
   if (route.page === 'history') html = `<section class="context-section"><h2 class="eyebrow">Summary</h2><div class="history-total">${moments.length}<span>${moments.length === 1 ? 'event' : 'events'}</span></div><p>${esc(zoneLabel())} time.</p></section>${historyDays().length ? `<section class="context-section"><h2 class="eyebrow">Jump to a day</h2>${historyDays().slice().reverse().map((d) => link(historyHref(d.day), `<span>${dayLabel(d.day)}</span><span>${d.moments}</span>`, 'context-row day-link')).join('')}</section>` : ''}`;
   patch('#context', html);
