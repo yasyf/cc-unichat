@@ -1923,6 +1923,7 @@ async def test_closed_run_api_serves_run_row_with_task_title_and_brief_on_demand
     try:
         assert (await get(f"/api/item/{old_run}", None))[0] == b"HTTP/1.1 403 Forbidden"
         assert (await get(f"/api/item/{old_run}", "wrong"))[0] == b"HTTP/1.1 403 Forbidden"
+        assert (await get(f"/api/item/{MAIN}", channel.token))[0] == b"HTTP/1.1 404 Not Found"
         assert (await get("/api/item/run-99999", channel.token))[0] == b"HTTP/1.1 404 Not Found"
 
         status, body = await get(f"/api/item/{old_run}", channel.token)
@@ -2300,6 +2301,7 @@ async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_ruli
         url = f"/api/item/{quote(PR, safe='')}"
         assert (await get(url, None))[0] == b"HTTP/1.1 403 Forbidden"
         assert (await get(url, "wrong"))[0] == b"HTTP/1.1 403 Forbidden"
+        assert (await get(f"/api/item/{MAIN}", channel.token))[0] == b"HTTP/1.1 404 Not Found"
         assert (await get("/api/item/o%2Fr%23999", channel.token))[0] == b"HTTP/1.1 404 Not Found"
 
         status, body = await get(url, channel.token)

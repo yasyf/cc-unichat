@@ -587,7 +587,7 @@ def test_withdrawn_decisions_stay_listed_with_closed_line_while_answered_and_ope
     by_id = {p["id"]: p for p in pages.listed(story.state, story.at)}
     assert set(by_id) == {"page-lane-a", "page-dec-3", "page-dec-4", "page-dec-5"}
     assert not by_id["page-dec-3"]["open"] and by_id["page-dec-3"]["answer"] is None
-    assert "Withdrawn." in by_id["page-dec-3"]["closed"]
+    assert by_id["page-dec-3"]["closed"] == "Closed: Withdrawn."
     assert story.state.defects == {}
 
 
