@@ -1162,18 +1162,27 @@ function sidebarPagesHTML() {
       : closedSummary(p.closed, p.closed_at ?? decisionRecord(decId).answeredAt);
     return link(`#/page/${encodeURIComponent(p.id)}`, `<span class="nav-answered-title">${esc(label)}</span>${sub ? `<small class="nav-answered-pick">${esc(sub)}</small>` : ''}`, `collection-link answered-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, sub ? `${label} — ${sub}` : label);
   };
-  const groupByProject = (list, keyPrefix, renderItem) => {
+  const groupByProject = (list, keyPrefix, renderItem, { foldHeadingPage = false } = {}) => {
     const groups = new Map();
     for (const p of list) {
       const name = pageGroupName(p);
       if (!groups.has(name)) groups.set(name, []);
       groups.get(name).push(p);
     }
-    return [...groups.entries()].map(([name, items]) => `<div class="nav-page-group" data-key="${keyPrefix}-${esc(name)}"><div class="nav-page-group-label">${esc(name)}</div>${items.map(renderItem).join('')}</div>`).join('');
+    return [...groups.entries()].map(([name, items]) => {
+      const headingPage = foldHeadingPage
+        ? items.find((p) => (p.id === `page-${p.lane}` || p.about === p.lane) && plainLabel(pageLabel(p)) === plainLabel(name))
+        : null;
+      const rows = headingPage ? items.filter((p) => p !== headingPage) : items;
+      const head = headingPage
+        ? link(`#/page/${encodeURIComponent(headingPage.id)}`, esc(name), `nav-page-group-label nav-page-group-link ${route.page === 'page' && route.id === headingPage.id ? 'selected' : ''}`, name)
+        : `<div class="nav-page-group-label">${esc(name)}</div>`;
+      return `<div class="nav-page-group" data-key="${keyPrefix}-${esc(name)}">${head}${rows.map(renderItem).join('')}</div>`;
+    }).join('');
   };
   const active = view.listed.filter((p) => p.open || (!p.answer && !p.closed)).sort((a, b) => Number(Boolean(b.open)) - Number(Boolean(a.open)));
   const answered = view.listed.filter((p) => !p.open && (p.answer || p.closed));
-  const grouped = groupByProject(active, 'pg', pageLink);
+  const grouped = groupByProject(active, 'pg', pageLink, { foldHeadingPage: true });
   const folded = answered.length ? `<details class="nav-answered" data-key="nav-answered"><summary>Answered <span>${answered.length}</span></summary>${groupByProject(answered, 'apg', answeredLink)}</details>` : '';
   return `<section><h2 class="nav-label">Pages</h2>${pageLink(view.pages.cost)}${grouped}${folded}</section>`;
 }
@@ -1799,6 +1808,7 @@ function mapDocument(type) {
     const projName = plainLabel(project.name);
     const laneCounts = [];
     const children = [];
+    let workstreamCount = 0;
     let singleNode = null;
     const singleSame = project.lanes.length === 1 && laneDisplayTitle(project.lanes[0], project.name) === projName;
     for (const entry of project.lanes) {
@@ -1818,14 +1828,19 @@ function mapDocument(type) {
       const askNodes = asks.map((ask) => workNode(ask, `${project.key}/${entry.id}`, soleSameAsk ? { sharesParentTitle: true } : {}));
       if (singleSame) {
         singleNode = node(`${project.key}/${entry.id}`, laneName, status, 'app', href, askNodes, { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') });
+      } else if (plainLabel(laneName) === projName) {
+        children.push(...askNodes);
       } else {
+        workstreamCount += 1;
         children.push(node(`${project.key}/${entry.id}`, laneName, status, 'service', href, askNodes, { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') }));
       }
     }
     if (singleNode) return singleNode;
     if (!children.length) return null;
     const projectCounts = sumCounts(laneCounts);
-    const laneCount = `${children.length} ${children.length === 1 ? 'workstream' : 'workstreams'}`;
+    const laneCount = workstreamCount
+      ? `${workstreamCount} ${workstreamCount === 1 ? 'workstream' : 'workstreams'}`
+      : `${children.length} ${children.length === 1 ? 'ask' : 'asks'}`;
     return node(`project/${project.key}`, project.name, laneCount, 'app', projectHref(project.key), children, { counts: projectCounts, countScope: countScopeText(`this project, ${laneCount}`, projectCounts) });
   }).filter(Boolean);
   return finish({ arch: 1, name: 'Now', title: `${nodes.length} projects`, nodes, edges });
