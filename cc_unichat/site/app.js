@@ -8,6 +8,7 @@ const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&
 const money = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n ?? 0);
 const itemHref = (id) => `#/item/${encodeURIComponent(id)}`;
 const laneHref = (id) => `#/lane/${encodeURIComponent(id)}`;
+const lanePageHref = (id) => (id && view?.pages?.[`page-${id}`] ? `#/page/${encodeURIComponent(`page-${id}`)}` : laneHref(id));
 const priorityHref = (id) => `#/priority/${encodeURIComponent(id)}`;
 const projectHref = (key) => `#/project/${encodeURIComponent(key ?? '')}`;
 const entries = (value) => Object.entries(value ?? {});
@@ -20,11 +21,14 @@ const dayLabel = (day, long = false) => new Date(`${day}T12:00:00Z`).toLocaleDat
 const ROLE_LABELS = { owner: 'Coordinator', builder: 'Builder', implement: 'Implementer', side: 'Side chat', rote: 'Worker', operator: 'Operator', judge: 'Triage' };
 const CEILING_LABELS = { incident: 'Incident', priority: 'Priority', other: 'Other', meta: 'System improvements' };
 const roleLabel = (role) => ROLE_LABELS[role] ?? (role ? role[0].toUpperCase() + role.slice(1) : 'Agent');
+const runRoleModel = (run) => `${run.label || roleLabel(run.role)}${run.model ? ` · ${run.model}` : ''}`;
+const runHeading = (run) => view.tasks[run.about]?.title || run.task_title || (run.role === 'owner' ? run.for_title : run.summary) || run.for_title || runRoleModel(run);
 const statusDot = (status) => status === 'working' ? 'live' : status === 'failed' ? 'failed' : (status === 'held' || status === 'waiting on you') ? 'waiting' : status === 'done' ? 'done' : '';
 const workstreamLabel = (id) => (!id || id === 'unknown') ? 'Routing' : (collectionName(id) || id);
 const paths = {
   queue: 'M4 5h12M4 10h12M4 15h8', now: 'M3 3h5v5H3zM12 3h5v5h-5zM3 12h5v5H3zM12 12h5v5h-5z',
   agents: 'M10 7v4M4 14v-3h12v3M7 3h6v4H7zM1 14h6v4H1zM13 14h6v4h-6z', history: 'M3 8a7 7 0 1 1 0 5M3 3v5h5M10 6v5l3 2',
+  menu: 'M3 5h14M3 10h14M3 15h14',
 };
 const icon = (name) => `<svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name] ?? paths.now}"/></svg>`;
 let view = null;
@@ -41,9 +45,13 @@ let mapHost = null;
 let mapKey = '';
 let mapData = new Map();
 let mapSelected = null;
+let mapObserver = null;
 const mapStates = new Map();
+const lastRunProgress = new Map();
+const lastTaskProgress = new Map();
 const drafts = new Map();
 const composers = new Set();
+const expandedWords = new Set();
 const receipts = new Map();
 const reviewed = new Set();
 const scrolls = new Map();
@@ -89,7 +97,7 @@ function humanizeProgress(rawText) {
   } else if (name === 'thinking') {
     return arg.trim() || 'Thinking';
   } else {
-    return TOOLS[name] ?? (/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(tool) ? 'Working' : text);
+    return TOOLS[name] ?? text;
   }
   const parts = raw.split('/').filter(Boolean);
   const tail = parts.at(-1) === '__init__.py' && parts.length > 1 ? parts.slice(-2).join('/') : (parts.at(-1) || '');
@@ -122,12 +130,39 @@ function humanizeRow(row) {
 
 function humanizeView(next) {
   if (!next) return next;
-  for (const r of next.runs ?? []) humanizeRow(r);
-  for (const t of Object.values(next.tasks ?? {})) humanizeRow(t);
+  const liveRuns = new Set();
+  for (const r of next.runs ?? []) {
+    humanizeRow(r);
+    if (r.live) {
+      liveRuns.add(r.id);
+      if (r.progress) lastRunProgress.set(r.id, r.progress);
+      else if (lastRunProgress.has(r.id)) r.progress = lastRunProgress.get(r.id);
+    }
+  }
+  for (const id of [...lastRunProgress.keys()]) if (!liveRuns.has(id)) lastRunProgress.delete(id);
+  const openTasks = new Set();
+  for (const t of Object.values(next.tasks ?? {})) {
+    humanizeRow(t);
+    if (t.open) {
+      openTasks.add(t.id);
+      if (t.progress) lastTaskProgress.set(t.id, t.progress);
+      else {
+        const fromRun = (t.runs ?? []).map((rid) => lastRunProgress.get(rid)).find(Boolean);
+        if (fromRun) { t.progress = fromRun; lastTaskProgress.set(t.id, fromRun); }
+        else if (lastTaskProgress.has(t.id)) t.progress = lastTaskProgress.get(t.id);
+      }
+    }
+  }
+  for (const id of [...lastTaskProgress.keys()]) if (!openTasks.has(id)) lastTaskProgress.delete(id);
   for (const a of Object.values(next.asks ?? {})) humanizeRow(a);
   for (const p of Object.values(next.pages ?? {})) {
     for (const slice of Object.values(p.rows ?? {})) {
-      for (const list of [slice.items, slice.tasks, slice.runs]) for (const item of list ?? []) humanizeRow(item);
+      for (const list of [slice.items, slice.tasks, slice.runs]) {
+        for (const item of list ?? []) {
+          humanizeRow(item);
+          if (item?.live && !item.progress && lastRunProgress.has(item.id)) item.progress = lastRunProgress.get(item.id);
+        }
+      }
     }
   }
   return next;
@@ -288,9 +323,15 @@ async function ccVisualRenderer(fig, kind, source) {
   const root = fig.getRootNode();
   const syncShadowStyles = () => {
     if (!(root instanceof ShadowRoot)) return;
+    if (!root.querySelector('style[data-ccu-visual]')) {
+      const style = document.createElement('style');
+      style.dataset.ccuVisual = '1';
+      style.textContent = '.cc-visual-failed{margin:0;padding:12px 14px;border:1px solid var(--cc-line,#e5e9e5);border-radius:8px;background:#fafbf9;color:var(--cc-muted,#747e79);font-size:12px}.cc-hosted-visual{overflow-x:auto;max-width:100%}.cc-hosted-visual .visual-code{max-width:100%}';
+      root.appendChild(style);
+    }
     for (const node of document.head.querySelectorAll('link[href*="highlight.js"], style')) {
       if (node.tagName === 'LINK' && !root.querySelector(`link[href="${node.getAttribute('href')}"]`)) root.appendChild(node.cloneNode(true));
-      else if (node.tagName === 'STYLE' && node.textContent?.includes('.visual-code') && ![...root.querySelectorAll('style')].some((s) => s.textContent?.includes('.visual-code'))) root.appendChild(node.cloneNode(true));
+      else if (node.tagName === 'STYLE' && node.textContent?.includes('.visual-code') && ![...root.querySelectorAll('style:not([data-ccu-visual])')].some((s) => s.textContent?.includes('.visual-code'))) root.appendChild(node.cloneNode(true));
     }
   };
   if (root instanceof ShadowRoot && !ccStyledRoots.has(root)) { ccStyledRoots.add(root); syncShadowStyles(); }
@@ -304,21 +345,19 @@ async function ccVisualRenderer(fig, kind, source) {
     next.pending = draw(body, kind, source).then(() => {
       next.done = true;
       syncShadowStyles();
+    }, (error) => {
+      console.error(error);
+      const notice = document.createElement('p');
+      notice.className = 'cc-visual-failed';
+      notice.textContent = 'Picture could not be drawn.';
+      body.replaceChildren(notice);
+      next.done = true;
+      syncShadowStyles();
     });
     entry = next;
     ccVisualCache.set(fig, entry);
   }
-  if (!entry.done) {
-    try {
-      await entry.pending;
-    } catch (error) {
-      if (ccVisualCache.get(fig) === entry) {
-        ccVisualCache.delete(fig);
-        console.error(error);
-      }
-      return;
-    }
-  }
+  if (!entry.done) await entry.pending;
   if (ccVisualCache.get(fig) !== entry) return;
   const cap = fig.querySelector('figcaption');
   for (const child of [...fig.childNodes]) if (child !== cap && child !== entry.body) child.remove();
@@ -549,16 +588,42 @@ function sidebarPagesHTML() {
   return `<section><h2 class="nav-label">Pages</h2>${pageLink(view.pages.cost)}${grouped}${folded}</section>`;
 }
 
+function initMobileSheet() {
+  const button = document.createElement('button');
+  button.id = 'mobile-menu-btn';
+  button.type = 'button';
+  button.className = 'mobile-menu-btn';
+  button.dataset.command = 'menu';
+  button.setAttribute('aria-label', 'Pages, projects, and new ask');
+  button.innerHTML = icon('menu');
+  $('.sidebar').appendChild(button);
+  const dialog = document.createElement('dialog');
+  dialog.id = 'mobile-sheet';
+  dialog.className = 'mobile-sheet';
+  dialog.setAttribute('aria-label', 'Workspace menu');
+  dialog.innerHTML = '<header><div><span class="eyebrow">Workspace</span><h2>Menu</h2></div><button type="button" data-command="close-dialog" class="icon-button" aria-label="Close menu">×</button></header><div class="mobile-sheet-body"><button type="button" class="new-ask" data-command="general">＋ <span>New ask</span></button><div id="mobile-collections" class="mobile-collections"></div><div class="mobile-sheet-footer"><button type="button" id="mobile-notifications" data-command="notifications">Notifications</button><p id="mobile-connection" class="connection" role="status"><span class="connection-dot"></span>Connecting</p></div></div>';
+  document.body.appendChild(dialog);
+}
+
+function setConnection(html) {
+  patch('#connection', html);
+  patch('#mobile-connection', html);
+}
+
 function renderChrome() {
   patch('#navigation', view.nav.map((nav) => link(nav.href, `${icon(nav.id)}<span>${esc(nav.label)}</span>${nav.id === 'queue' && view.queue.length ? `<span class="nav-count">${view.queue.length}</span>` : ''}`, `nav-link ${route.page === nav.id ? 'active' : ''}`)).join(''));
   for (const a of $('#navigation').querySelectorAll('a')) if (a.classList.contains('active')) a.setAttribute('aria-current', 'page');
-  patch('#collections', `${view.priorities.length ? `<section><h2 class="nav-label">Priorities</h2>${view.priorities.map((p) => link(priorityHref(p.id), `<span class="priority-symbol" aria-hidden="true">${p.rank === 0 ? '!' : '↗'}</span><span>${esc(p.name)}</span>`, `collection-link priority-link ${route.page === 'priority' && route.id === p.id ? 'selected' : ''}`, p.name)).join('')}</section>` : ''}${view.projects.length ? `<section><h2 class="nav-label">Projects</h2>${view.projects.map((p) => link(projectHref(p.key), `<span class="project-symbol" aria-hidden="true"></span><span>${esc(p.name)}</span>`, `collection-link ${route.page === 'project' && route.id === p.key ? 'selected' : ''}`, p.name)).join('')}</section>` : ''}${sidebarPagesHTML()}`);
+  const collectionsHTML = `${view.priorities.length ? `<section><h2 class="nav-label">Priorities</h2>${view.priorities.map((p) => link(priorityHref(p.id), `<span class="priority-symbol" aria-hidden="true">${p.rank === 0 ? '!' : '↗'}</span><span>${esc(p.name)}</span>`, `collection-link priority-link ${route.page === 'priority' && route.id === p.id ? 'selected' : ''}`, p.name)).join('')}</section>` : ''}${view.projects.length ? `<section><h2 class="nav-label">Projects</h2>${view.projects.map((p) => link(projectHref(p.key), `<span class="project-symbol" aria-hidden="true"></span><span>${esc(p.name)}</span>`, `collection-link ${route.page === 'project' && route.id === p.key ? 'selected' : ''}`, p.name)).join('')}</section>` : ''}${sidebarPagesHTML()}`;
+  patch('#collections', collectionsHTML);
+  patch('#mobile-collections', collectionsHTML);
   const band = view.band;
-  patch('#attention-band', `${band.decisions ? link('#/queue?show=decisions', `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link('#/queue?show=changes', `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((id) => link(itemHref(id), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(view.asks[id]?.words ?? '')}</span>`, 'band-incident')).join('')}`);
+  patch('#attention-band', `${band.decisions ? link('#/queue?show=decisions', `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link('#/queue?show=changes', `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((id) => link(itemHref(id), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(view.asks[id]?.title ?? '')}</span>`, 'band-incident')).join('')}`);
   $('#attention-band').hidden = !band.decisions && !band.changes && !band.incidents.length;
   if ($('#ask-dialog')?.open) patch('#general-composer', composer('', true));
   patch('#keys-content', `<dl class="shortcut-list">${entries(view.keys).map(([key, description]) => `<div><dt><kbd>${esc(key)}</kbd></dt><dd>${esc(description)}</dd></div>`).join('')}<div><dt><kbd>?</kbd></dt><dd>Show keyboard shortcuts</dd></div><div><dt><kbd>Esc</kbd></dt><dd>Close this sheet</dd></div></dl>`);
-  patch('#key-hints', isQueuePage() || route.page === 'item' ? '<span><kbd>j</kbd><kbd>k</kbd> move</span><span><kbd>1–9</kbd> choose</span><span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>' : '<span><kbd>g</kbd> then <kbd>q</kbd> queue</span><button data-command="keys"><kbd>?</kbd> all keys</button>');
+  const hasQueueItems = isQueuePage() && filteredQueue().length > 0;
+  const hasItemChoices = route.page === 'item' && Boolean(currentActionItem()?.options?.length && (!view.decisions[route.id] || view.decisions[route.id].open));
+  patch('#key-hints', hasQueueItems ? '<span><kbd>j</kbd><kbd>k</kbd> move</span><span><kbd>1–9</kbd> choose</span><span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>' : hasItemChoices ? '<span><kbd>1–9</kbd> choose</span><span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>' : isQueuePage() || route.page === 'item' ? '<span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>' : '<span><kbd>g</kbd> then <kbd>q</kbd> queue</span><button data-command="keys"><kbd>?</kbd> all keys</button>');
   renderReceipt();
 }
 
@@ -568,7 +633,7 @@ function isQueuePage() {
 
 function filters() {
   const show = route.params.get('show') ?? 'all';
-  return `<div class="queue-filters"><nav class="segmented" aria-label="Queue filter">${[['all', 'All'], ['changes', 'PRs'], ['decisions', 'Decisions']].map(([id, label]) => `<a href="${esc(queueHref({ show: id }))}" class="${id === show ? 'selected' : ''}"${id === show ? ' aria-current="page"' : ''}>${label}</a>`).join('')}</nav>${route.page === 'queue' ? `<div class="scope-filters"><label class="select-wrap"><span class="sr-only">Project</span><select data-filter="project"><option value="">All projects</option>${view.projects.map((p) => `<option value="${esc(p.key)}"${route.params.get('project') === String(p.key) ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>${view.priorities.length ? `<label class="select-wrap"><span class="sr-only">Priority</span><select data-filter="priority"><option value="">All priorities</option>${view.priorities.map((p) => `<option value="${esc(p.id)}"${route.params.get('priority') === p.id ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}</div>` : ''}</div>`;
+  return `<div class="queue-filters"><nav class="segmented" aria-label="Queue filter">${[['all', 'All'], ['changes', 'PRs'], ['decisions', 'Decisions']].map(([id, label]) => `<a href="${esc(queueHref({ show: id }))}" class="${id === show ? 'selected' : ''}"${id === show ? ' aria-current="page"' : ''}>${label}<span class="tab-count">${filteredQueue(id).length}</span></a>`).join('')}</nav>${route.page === 'queue' ? `<div class="scope-filters"><label class="select-wrap"><span class="sr-only">Project</span><select data-filter="project"><option value="">All projects</option>${view.projects.map((p) => `<option value="${esc(p.key)}"${route.params.get('project') === String(p.key) ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>${view.priorities.length ? `<label class="select-wrap"><span class="sr-only">Priority</span><select data-filter="priority"><option value="">All priorities</option>${view.priorities.map((p) => `<option value="${esc(p.id)}"${route.params.get('priority') === p.id ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}</div>` : ''}</div>`;
 }
 
 function checks(change, id) {
@@ -594,14 +659,14 @@ function actionReceipt(id) {
   return `<div class="item-receipt ${receipt?.error ? 'action-error' : ''}" data-key="receipt-${esc(id)}" role="status">${receipt ? receipt.error ? esc(receipt.error) : `✓ Sent${receipt.label ? ` · ${esc(receipt.label)}` : ''}` : ''}</div>`;
 }
 
-function choices(item, told = false) {
+function choices(item) {
   const decision = view.decisions[item.id];
   const block = decision?.doc?.blocks?.find((b) => b.kind === 'options');
   const options = item.options ?? decision?.options ?? [];
   const pending = receipts.has(item.id) && !receipts.get(item.id).error;
   const closed = decision && !decision.open;
   return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices ${item.kind === 'change' ? 'change-choices' : ''}">${options.map((label, i) => {
-    const detail = told ? null : block?.options.find((o) => o.label === label);
+    const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
     return `<button class="choice ${recommended ? 'recommended' : ''} ${closed && (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) ? 'chosen' : ''} ${item.kind === 'change' && i === 0 ? 'primary-choice' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}" data-head="${esc(view.changes[item.change]?.head ?? '')}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span><kbd>${i + 1}</kbd></span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}${item.kind === 'change' && i === 0 ? '<span class="choice-shortcut"><kbd>a</kbd> approve</span>' : ''}</button>`;
   }).join('')}</div>${actionReceipt(item.id)}${closed && decision.answer ? `<p class="answered">Answered: ${esc(decision.answer)} <button class="text-button" data-undo="${esc(item.id)}">Undo <kbd>u</kbd></button></p>` : ''}</section>`;
@@ -619,7 +684,7 @@ function thread(id) {
   return `<section class="item-thread" data-key="thread-${esc(id)}" aria-label="Questions about this item">${threads.length ? `<div class="thread-posts">${threads.map(([key, ask]) => `<article data-key="${esc(key)}"><div class="thread-question"><span class="avatar">Y</span><p>${inline(ask.words)}</p></div>${ask.posts.map((post) => `<div class="thread-reply" data-key="${esc(post.id)}">${docPage(post.doc, `thread-${post.id}`)}</div>`).join('')}${(ask.pages ?? []).map((p) => `<div class="thread-reply" data-key="page-${esc(p.id)}">${link(`#/page/${encodeURIComponent(p.id)}`, `${esc(p.title)} ↗`)}</div>`).join('')}${!ask.posts.length && !(ask.pages?.length) ? `<p class="thread-wait"><span class="status-dot ${statusDot(ask.status)}"></span>${esc(ask.progress || (ask.status === 'working' ? 'working on it' : ask.status))}</p>` : ''}</article>`).join('')}</div>` : ''}<details class="ask-details" data-key="composer-${esc(id)}" data-composer="${esc(id)}"${composers.has(id) ? ' open' : ''}><summary><span>Ask about this <span aria-hidden="true">↗</span></span><kbd>/</kbd></summary>${composer(id)}</details></section>`;
 }
 
-function focusCard(item, embedded = false, told = false) {
+function focusCard(item, embedded = false) {
   const decision = view.decisions[item.id];
   const change = item.change ? view.changes[item.change] : null;
   const runs = item.runs.map((id) => view.runs.find((r) => r.id === id)).filter(Boolean);
@@ -627,15 +692,20 @@ function focusCard(item, embedded = false, told = false) {
   const full = !embedded && route.page === 'item';
   const dropSelfLink = full || (route.page === 'page' && route.id === `page-${item.id}`);
   const doc = decision?.doc && dropSelfLink ? { ...decision.doc, blocks: decision.doc.blocks.filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${item.id}|`))) } : decision?.doc;
-  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}${item.kind === 'change' ? 'Pull request' : 'Decision'}</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${filteredQueue().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.change || item.id), esc(item.title))}</${heading}><div class="card-reason"${full && decision && !decision.open ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div>${told ? '' : `<div class="card-story" data-key="story-${esc(item.id)}">`}${told ? '' : change ? `${change.lead?.why ? `<section class="story-beat"><span class="eyebrow">Why this exists</span><p>${inline(change.lead.why)}</p></section>` : ''}${change.lead?.what ? `<section class="story-beat"><span class="eyebrow">What changes</span><p>${inline(change.lead.what)}</p></section>` : ''}${change.lead?.downstream ? `<section class="story-beat matters"><span class="eyebrow">What happens next</span><p>${inline(change.lead.downstream)}</p></section>` : ''}${riskPreview(change.body) ? `<section class="risk-preview"><span class="eyebrow">The tradeoff</span><div class="clamp-two">${markdown(riskPreview(change.body), `risk-${item.id}`)}</div></section>` : ''}${checks(change, item.change)}${change.refused ? `<p class="action-error">${esc(change.refused)}</p>` : ''}` : docPage(doc, `story-${item.id}`, { choices: false })}${told ? '' : '</div>'}${choices(item, told)}<div class="card-bottom">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id) : ''}</article>`;
+  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}${item.kind === 'change' ? 'Pull request' : 'Decision'}</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${filteredQueue().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.change || item.id), esc(item.title))}</${heading}><div class="card-reason"${full && decision && !decision.open ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div><div class="card-story" data-key="story-${esc(item.id)}">${change ? `${change.lead?.why ? `<section class="story-beat"><span class="eyebrow">Why this exists</span><p>${inline(change.lead.why)}</p></section>` : ''}${change.lead?.what ? `<section class="story-beat"><span class="eyebrow">What changes</span><p>${inline(change.lead.what)}</p></section>` : ''}${change.lead?.downstream ? `<section class="story-beat matters"><span class="eyebrow">What happens next</span><p>${inline(change.lead.downstream)}</p></section>` : ''}${riskPreview(change.body) ? `<section class="risk-preview"><span class="eyebrow">The tradeoff</span><div class="clamp-two">${markdown(riskPreview(change.body), `risk-${item.id}`)}</div></section>` : ''}${checks(change, item.change)}${change.refused ? `<p class="action-error">${esc(change.refused)}</p>` : ''}` : docPage(doc, `story-${item.id}`, { choices: false })}</div>${choices(item)}<div class="card-bottom">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id) : ''}</article>`;
 }
 
 function activeQueueAsks() {
   if (route.page !== 'queue') return [];
+  const show = route.params.get('show') ?? 'all';
+  if (show === 'decisions') return [];
   const project = route.params.get('project');
   const priority = route.params.get('priority');
+  const queuedAsks = new Set(view.queue.map((q) => q.ask).filter(Boolean));
   return entries(view.asks)
-    .filter(([, a]) => !a.about && a.status !== 'done'
+    .filter(([id, a]) => !a.about && a.status !== 'done'
+      && (!queuedAsks.has(id) || askLiveStep(id, a) || a.tasks.some((tid) => view.tasks[tid]?.status === 'working'))
+      && (show !== 'changes' || a.changes.some((cid) => view.changes[cid]))
       && (project == null || a.project === (projectFor(project)?.name ?? project))
       && (!priority || a.priorities.includes(priority) || a.lane === priority))
     .sort(([a], [b]) => Number(b.replace(/\D+/g, '')) - Number(a.replace(/\D+/g, '')));
@@ -645,15 +715,15 @@ function queueHTML() {
   const list = filteredQueue();
   const item = focused();
   const moving = activeQueueAsks();
-  if (!item) {
-    if (!view.queue.length && moving.length) {
-      return `<div class="queue-clear"><span><span class="empty-symbol">✓</span>Nothing waits on you.</span>${link('#/now', 'Open Now →')}</div><section class="workstream-card queue-moving" aria-label="In progress"><div class="workstream-head"><h2>In progress</h2><span class="muted">${moving.length}</span></div><div class="workstream-body">${moving.map(([id, ask]) => askSummaryHTML(id, ask, { showProject: true })).join('')}</div></section>`;
-    }
-    return `<div class="empty-state"><span class="empty-symbol">✓</span><h2>${view.queue.length ? 'Nothing in this view needs you.' : 'Nothing waits on you.'}</h2><p>${view.queue.length ? link('#/queue', 'See your full queue →') : link('#/now', 'See what’s moving →')}</p></div>`;
-  }
-  const working = moving.filter(([, a]) => a.status !== 'waiting on you');
-  const tail = working.length ? `<section class="workstream-card queue-moving" aria-label="In progress"><div class="workstream-head"><h2>In progress</h2><span class="muted">${working.length}</span></div><div class="workstream-body">${working.map(([id, ask]) => askSummaryHTML(id, ask, { showProject: true })).join('')}</div></section>` : '';
-  return `<div class="queue-layout">${focusCard(item)}${list.length > 1 ? `<aside class="queue-rail" aria-label="Ranked queue"><div class="rail-heading"><span class="eyebrow">In this queue</span><span>${list.length}</span></div><ol>${list.map((q, i) => `<li data-key="rail-${esc(q.id)}"><a href="${esc(focusHref(q.id))}" class="queue-row ${q.id === item.id ? 'selected' : ''}"${q.id === item.id ? ' aria-current="true"' : ''}><span class="row-number">${String(i + 1).padStart(2, '0')}</span><span class="row-content"><span class="row-meta">${q.rank === 0 ? '<span class="incident-dot"></span>' : ''}${esc(q.project ?? '')} · ${q.kind === 'change' ? 'PR' : 'Decision'}</span><span class="row-title">${esc(q.title)}</span><span class="row-why">${esc(q.answering ? 'Reply in progress' : q.why)}</span></span></a></li>`).join('')}</ol><div class="rail-step"><button data-step="-1" aria-label="Previous item"${focusIndex === 0 ? ' disabled' : ''}>↑ <kbd>k</kbd></button><button data-step="1" aria-label="Next item"${focusIndex === list.length - 1 ? ' disabled' : ''}>↓ <kbd>j</kbd></button></div></aside>` : ''}</div>${tail}`;
+  const top = item
+    ? `<div class="queue-layout">${focusCard(item)}${list.length > 1 ? `<aside class="queue-rail" aria-label="Ranked queue"><div class="rail-heading"><span class="eyebrow">In this queue</span><span>${list.length}</span></div><ol>${list.map((q, i) => `<li data-key="rail-${esc(q.id)}"><a href="${esc(focusHref(q.id))}" class="queue-row ${q.id === item.id ? 'selected' : ''}"${q.id === item.id ? ' aria-current="true"' : ''}><span class="row-number">${String(i + 1).padStart(2, '0')}</span><span class="row-content"><span class="row-meta">${q.rank === 0 ? '<span class="incident-dot"></span>' : ''}${esc(q.project ?? '')} · ${q.kind === 'change' ? 'PR' : 'Decision'}</span><span class="row-title">${esc(q.title)}</span><span class="row-why">${esc(q.answering ? 'Reply in progress' : q.why)}</span></span></a></li>`).join('')}</ol><div class="rail-step"><button data-step="-1" aria-label="Previous item"${focusIndex === 0 ? ' disabled' : ''}>↑ <kbd>k</kbd></button><button data-step="1" aria-label="Next item"${focusIndex === list.length - 1 ? ' disabled' : ''}>↓ <kbd>j</kbd></button></div></aside>` : ''}</div>`
+    : moving.length
+      ? `<div class="queue-clear"><span><span class="empty-symbol">✓</span>${view.queue.length ? 'Nothing in this view needs you.' : 'Nothing waits on you.'}</span>${view.queue.length ? link('#/queue', 'See your full queue →') : link('#/now', 'Open Now →')}</div>`
+      : `<div class="empty-state"><span class="empty-symbol">✓</span><h2>${view.queue.length ? 'Nothing in this view needs you.' : 'Nothing waits on you.'}</h2><p>${view.queue.length ? link('#/queue', 'See your full queue →') : link('#/now', 'See what’s moving →')}</p></div>`;
+  const tail = moving.length
+    ? `<section class="workstream-card queue-moving" aria-label="In progress"><div class="workstream-head"><h2>In progress</h2><span class="muted">${moving.length}</span></div><div class="workstream-body">${moving.map(([id, ask]) => askSummaryHTML(id, ask, { showProject: true })).join('')}</div></section>`
+    : '';
+  return `${top}${tail}`;
 }
 
 function scopeAsks() {
@@ -663,8 +733,49 @@ function scopeAsks() {
   return entries(view.asks);
 }
 
+function wordsDisclosure(id, ask) {
+  if (!ask?.words || ask.words.trim() === String(ask.title ?? '').trim()) return '';
+  const expanded = expandedWords.has(id);
+  const long = ask.words.length > 260 || ask.words.includes('\n');
+  return `<details class="words-disclosure" data-key="words-${esc(id)}"><summary>${ask.his ? 'Your words' : 'Brief'}</summary><div class="words-box"><p class="words-body${expanded ? '' : ' clamped'}">${inline(ask.words)}</p>${long ? `<button type="button" class="text-button words-toggle" data-words-toggle="${esc(id)}">${expanded ? 'Show less' : 'Show all'}</button>` : ''}</div></details>`;
+}
+
+function taskCounts(tasks) {
+  let done = 0;
+  let failed = 0;
+  let working = 0;
+  let stopped = 0;
+  for (const t of tasks) {
+    const st = t.status ?? (t.open ? 'working' : 'done');
+    if (st === 'done') done += 1;
+    else if (st === 'failed') failed += 1;
+    else if (st === 'working') working += 1;
+    else if (st === 'stopped') stopped += 1;
+  }
+  return { done, failed, working, total: tasks.length - stopped };
+}
+
+function progressRing(done, total) {
+  if (!total) return '';
+  const circ = 2 * Math.PI * 20;
+  const arc = (done / total) * circ;
+  return `<figure class="cc-ring progress-ring" role="img" aria-label="${esc(`${done} of ${total} tasks done`)}"><svg viewBox="0 0 52 52" aria-hidden="true"><circle cx="26" cy="26" r="20"/><circle class="done" cx="26" cy="26" r="20" stroke-dasharray="${arc.toFixed(1)} ${circ.toFixed(1)}"/></svg><figcaption><strong>${done}</strong><span>/${total}</span></figcaption></figure>`;
+}
+
+function askLiveStep(id, ask) {
+  if (ask.progress) return ask.progress;
+  const taskIds = new Set(ask.tasks);
+  const live = view.runs.filter((r) => r.live && r.progress && (r.ask === id || r.about === id || taskIds.has(r.about) || view.tasks[r.about]?.ask === id));
+  if (!live.length) return '';
+  live.sort((a, b) => (b.started ?? 0) - (a.started ?? 0) || Number(b.id.replace(/\D+/g, '')) - Number(a.id.replace(/\D+/g, '')));
+  return live[0].progress;
+}
+
 function askSummaryHTML(id, ask, { showProject = false } = {}) {
   const dot = statusDot(ask.status);
+  const allTasks = ask.tasks.map((tid) => view.tasks[tid]).filter(Boolean);
+  const counts = taskCounts(allTasks);
+  const liveStep = askLiveStep(id, ask);
   const tasks = ask.tasks.map((tid) => view.tasks[tid]).filter((t) => t && t.open);
   const changes = ask.changes.map((cid) => view.changes[cid]).filter(Boolean);
   const decisions = ask.decisions.map((did) => view.decisions[did]).filter((d) => d && !d.change && d.open);
@@ -678,7 +789,7 @@ function askSummaryHTML(id, ask, { showProject = false } = {}) {
     ...decisions.map((d) => subjectRow({ id: d.id, title: d.title, status: 'waiting on you' })),
     ...made.map((p) => `<div class="work-row" data-key="page-row-${esc(p.id)}"><a class="work-row-head" href="#/page/${encodeURIComponent(p.id)}"><span class="work-row-title"><span class="status-dot done"></span><span>${esc(p.title)}</span></span><span class="work-status done">Page ↗</span></a></div>`),
   ];
-  return `<article class="ask-card" data-key="ask-card-${esc(id)}"><a class="ask-card-head" href="${esc(itemHref(id))}"><span class="work-row-title"><span class="status-dot ${dot}"></span><strong>${inline(ask.words)}</strong></span><span class="work-status ${dot}">${esc(meta)}</span></a>${ask.progress ? `<p class="work-note live">${esc(ask.progress)}</p>` : ''}${parts.length ? `<div class="ask-units">${parts.join('')}</div>` : ''}</article>`;
+  return `<article class="ask-card" data-key="ask-card-${esc(id)}"><a class="ask-card-head" href="${esc(itemHref(id))}"><span class="work-row-title"><span class="status-dot ${liveStep ? 'live' : dot}"></span><strong>${inline(ask.title)}</strong></span><span class="ask-card-meta">${progressRing(counts.done, counts.total)}<span class="work-status ${dot}">${esc(meta)}</span></span></a>${liveStep ? `<p class="ask-live"><span class="status-dot live"></span><span>${esc(liveStep)}</span></p>` : ''}${wordsDisclosure(`card-${id}`, ask)}${parts.length ? `<div class="ask-units">${parts.join('')}</div>` : ''}</article>`;
 }
 
 function nowHTML() {
@@ -691,13 +802,20 @@ function nowHTML() {
   return `${cards || '<div class="empty-state"><h2>Nothing open right now.</h2></div>'}${shouldShowMap('now') ? `<div class="section-heading"><h2>Work map</h2><span class="muted">Scroll to zoom</span></div>${mapHTML('now')}` : ''}`;
 }
 
-function runRowHTML(run) {
+function runRowHTML(run, { showTarget = true } = {}) {
   const label = run.label || roleLabel(run.role);
   const status = run.status ?? (run.live ? 'working' : 'done');
   const dot = statusDot(status);
+  const task = run.about && view.tasks[run.about];
   const what = status === 'failed' || status === 'stopped' ? (run.reason || run.summary) : (run.progress || run.summary || (status === 'held' ? workstreamLabel(run.lane) : ''));
   const dup = what && what === run.for_title;
-  const target = dup ? '' : run.for_title ? (run.ask ? `for ${link(itemHref(run.ask), esc(run.for_title))}` : `for ${esc(run.for_title)}`) : (run.lane ? esc(workstreamLabel(run.lane)) : '');
+  const target = !showTarget
+    ? (task && task.title !== what ? link(itemHref(task.id), esc(task.title)) : '')
+    : dup
+      ? ''
+      : run.for_title
+        ? (run.ask ? `for ${link(itemHref(run.ask), esc(run.for_title))}` : run.lane ? `for ${link(lanePageHref(run.lane), esc(run.for_title))}` : `for ${esc(run.for_title)}`)
+        : (run.lane ? link(lanePageHref(run.lane), esc(workstreamLabel(run.lane))) : '');
   const facts = [run.count > 1 ? `${run.count} runs` : '', run.model, run.dollars > 0 ? money(run.dollars) : ''].filter(Boolean).join(' · ');
   const note = what ? `<p class="work-note ${dot}">${dup && run.ask ? link(itemHref(run.ask), esc(what)) : esc(what)}</p>` : '';
   return `<div class="run-row" data-key="run-row-${esc(run.id)}"><div class="run-row-head"><a class="work-row-title" href="${esc(itemHref(run.id))}"><span class="status-dot ${dot}"></span><strong>${esc(label)}</strong>${facts ? `<span class="run-meta">${esc(facts)}</span>` : ''}</a><span class="work-status ${dot}">${esc(status)}</span></div>${note}${run.held ? `<p class="work-note waiting">${esc(run.held)}</p>` : ''}${target ? `<p class="run-target">${target}</p>` : ''}</div>`;
@@ -724,15 +842,59 @@ function groupRuns(list) {
 }
 
 function agentsHTML() {
-  const live = view.runs.filter((r) => r.live);
-  const held = view.runs.filter((r) => r.status === 'held');
-  const recent = view.runs.filter((r) => !r.live && r.status !== 'held').slice().reverse();
-  const grouped = groupRuns(recent);
-  const sections = [];
-  sections.push(`<section class="workstream-card"><div class="workstream-head"><h2>Running</h2><span class="muted">${live.length}</span></div><div class="workstream-body">${live.length ? live.map(runRowHTML).join('') : '<p class="muted empty-inline">No agents running.</p>'}</div></section>`);
-  if (held.length) sections.push(`<section class="workstream-card held-card"><div class="workstream-head"><h2>Held</h2><span class="muted">${held.length}</span></div><div class="workstream-body">${held.map(runRowHTML).join('')}</div></section>`);
-  if (grouped.length) sections.push(`<section class="workstream-card"><div class="workstream-head"><h2>Recent</h2><span class="muted">${recent.length === 1 ? '1 run' : `${recent.length} runs`}</span></div><div class="workstream-body">${grouped.map(runRowHTML).join('')}</div></section>`);
-  return `${sections.join('')}${shouldShowMap('agents') ? `<div class="section-heading"><h2>Workstream map</h2><span class="muted">Scroll to zoom</span></div>${mapHTML('agents')}` : ''}`;
+  if (!view.runs.length) return '<div class="empty-state"><h2>No agents running.</h2><p>Workstreams and active runs will appear here.</p></div>';
+  const byLane = new Map();
+  for (const r of view.runs) {
+    const laneId = r.lane || 'unknown';
+    if (!byLane.has(laneId)) byLane.set(laneId, []);
+    byLane.get(laneId).push(r);
+  }
+  const latestStart = (runs) => Math.max(0, ...runs.map((r) => r.started ?? 0));
+  const laneCards = [...byLane.entries()].sort(([, a], [, b]) => {
+    const liveDiff = b.filter((r) => r.live).length - a.filter((r) => r.live).length;
+    if (liveDiff) return liveDiff;
+    const heldDiff = b.filter((r) => r.status === 'held').length - a.filter((r) => r.status === 'held').length;
+    if (heldDiff) return heldDiff;
+    return latestStart(b) - latestStart(a);
+  }).map(([laneId, laneRuns]) => {
+    const byAsk = new Map();
+    for (const r of laneRuns) {
+      const key = r.ask || '';
+      if (!byAsk.has(key)) byAsk.set(key, []);
+      byAsk.get(key).push(r);
+    }
+    const laneLive = laneRuns.filter((r) => r.live).length;
+    const laneHeld = laneRuns.filter((r) => r.status === 'held').length;
+    const laneDollars = laneRuns.reduce((sum, r) => sum + (r.dollars || 0), 0);
+    const laneDot = laneLive ? 'live' : laneHeld ? 'waiting' : 'done';
+    const laneSummary = [laneLive ? `${laneLive} running` : '', laneHeld ? `${laneHeld} held` : '', `${laneRuns.length} ${laneRuns.length === 1 ? 'run' : 'runs'}`, laneDollars > 0 ? money(laneDollars) : ''].filter(Boolean).join(' · ');
+    const laneTitle = workstreamLabel(laneId);
+    const laneHeading = laneId === 'unknown' ? `<span class="status-dot ${laneDot}"></span>${esc(laneTitle)}` : link(lanePageHref(laneId), `<span class="status-dot ${laneDot}"></span>${esc(laneTitle)}<span class="muted" aria-hidden="true">↗</span>`);
+    const askGroups = [...byAsk.entries()].sort(([ka, a], [kb, b]) => {
+      const liveDiff = b.filter((r) => r.live).length - a.filter((r) => r.live).length;
+      if (liveDiff) return liveDiff;
+      const heldDiff = b.filter((r) => r.status === 'held').length - a.filter((r) => r.status === 'held').length;
+      if (heldDiff) return heldDiff;
+      if (Boolean(ka) !== Boolean(kb)) return ka ? -1 : 1;
+      return latestStart(b) - latestStart(a);
+    }).map(([askId, askRuns]) => {
+      const live = askRuns.filter((r) => r.live).sort((a, b) => (b.started ?? 0) - (a.started ?? 0));
+      const held = askRuns.filter((r) => !r.live && r.status === 'held').sort((a, b) => (b.started ?? 0) - (a.started ?? 0));
+      const finished = askRuns.filter((r) => !r.live && r.status !== 'held').slice().reverse();
+      const groupedFinished = groupRuns(finished);
+      const failedCount = finished.filter((r) => r.status === 'failed').length;
+      const askDollars = askRuns.reduce((sum, r) => sum + (r.dollars || 0), 0);
+      const askTitle = askId ? (view.asks[askId]?.title || askRuns.find((r) => r.for_title)?.for_title || askId) : 'Coordinator';
+      const askHeading = askId ? link(itemHref(askId), esc(askTitle)) : `<span>${esc(askTitle)}</span>`;
+      const askMeta = [live.length ? `${live.length} running` : '', held.length ? `${held.length} held` : '', askDollars > 0 ? money(askDollars) : ''].filter(Boolean).join(' · ');
+      const foldSummary = `${finished.length} finished ${finished.length === 1 ? 'run' : 'runs'}${failedCount ? ` · ${failedCount} failed` : ''}`;
+      const activeHTML = [...live, ...held].map((r) => runRowHTML(r, { showTarget: false })).join('');
+      const foldHTML = groupedFinished.length ? `<details class="runs-fold" data-key="runs-fold-${esc(laneId)}-${esc(askId || 'lane')}"><summary>${esc(foldSummary)}</summary><div class="runs-fold-body">${groupedFinished.map((r) => runRowHTML(r, { showTarget: false })).join('')}</div></details>` : '';
+      return `<div class="agent-ask-group" data-key="agent-group-${esc(laneId)}-${esc(askId || 'lane')}"><div class="agent-ask-head"><h3>${askHeading}</h3>${askMeta ? `<span class="muted">${esc(askMeta)}</span>` : ''}</div>${activeHTML}${foldHTML}</div>`;
+    }).join('');
+    return `<section class="workstream-card ${laneHeld && !laneLive ? 'held-card' : ''}" data-key="agent-lane-${esc(laneId)}"><div class="workstream-head"><h2>${laneHeading}</h2><span class="muted">${esc(laneSummary)}</span></div><div class="workstream-body">${askGroups}</div></section>`;
+  }).join('');
+  return `${laneCards}${shouldShowMap('agents') ? `<div class="section-heading"><h2>Workstream map</h2><span class="muted">Scroll to zoom</span></div>${mapHTML('agents')}` : ''}`;
 }
 
 function scopeHTML() {
@@ -762,7 +924,8 @@ function mapDocument(type) {
     meta.set(id, { name, role, href, ...extra });
     return { id, name, role: role || name, kind, ...(extra.progress ? { about: extra.progress } : {}), ...(extra.badges ? { badges: extra.badges } : {}), ...(children.length ? { nodes: children } : {}) };
   };
-  const badgeTone = (status) => status === 'working' ? 'ok' : status === 'failed' ? 'fail' : 'pending';
+  const badgeTone = (status) => status === 'done' ? 'ok' : status === 'failed' ? 'fail' : status === 'working' ? 'info' : 'warn';
+  const sumCounts = (list) => list.reduce((acc, c) => ({ done: acc.done + c.done, failed: acc.failed + c.failed, working: acc.working + c.working, total: acc.total + c.total }), { done: 0, failed: 0, working: 0, total: 0 });
   const runNode = (run, path) => {
     const label = run.label || roleLabel(run.role);
     const status = run.status ?? (run.live ? 'working' : 'done');
@@ -771,9 +934,11 @@ function mapDocument(type) {
     return node(`${path}/${run.id}`, `${label}${run.model ? ` · ${run.model}` : ''}`, detail, 'worker', itemHref(run.id), [], { subject: run.id, progress: run.progress, badges: [{ text: badge, tone: badgeTone(status) }] });
   };
   const workNode = ([askId, ask], path) => {
-    const children = ask.tasks.filter((id) => view.tasks[id]).map((id) => {
-      const task = view.tasks[id];
-      return node(`${path}/${askId}/${id}`, task.title, task.progress || task.reason || task.status, 'worker', itemHref(id), task.runs.map((rid) => view.runs.find((r) => r.id === rid)).filter(Boolean).map((r) => runNode(r, `${path}/${askId}/${id}`)), { subject: id, progress: task.progress });
+    const resolvedTasks = ask.tasks.map((id) => view.tasks[id]).filter(Boolean);
+    const counts = taskCounts(resolvedTasks);
+    const liveStep = askLiveStep(askId, ask);
+    const children = resolvedTasks.map((task) => {
+      return node(`${path}/${askId}/${task.id}`, task.title, task.progress || task.reason || task.status, 'worker', itemHref(task.id), task.runs.map((rid) => view.runs.find((r) => r.id === rid)).filter(Boolean).map((r) => runNode(r, `${path}/${askId}/${task.id}`)), { subject: task.id, progress: task.progress });
     });
     for (const id of ask.changes) {
       const change = view.changes[id];
@@ -783,7 +948,8 @@ function mapDocument(type) {
       const decision = view.decisions[id];
       if (decision && !decision.change) children.push(node(`${path}/${askId}/decision/${id}`, decision.title, decision.open ? 'waiting on you' : decision.answer || 'done', 'doc', itemHref(id), [], { subject: id }));
     }
-    return node(`${path}/${askId}`, ask.title || ask.words, ask.reason ? `${ask.status} · ${ask.reason}` : ask.status, 'app', itemHref(askId), children, { subject: askId });
+    const role = liveStep ? `${ask.status} · ${liveStep}` : ask.reason ? `${ask.status} · ${ask.reason}` : ask.status;
+    return node(`${path}/${askId}`, ask.title, role, 'app', itemHref(askId), children, { subject: askId, counts, progress: liveStep });
   };
   let nodes;
   const edges = [];
@@ -818,6 +984,7 @@ function mapDocument(type) {
   }
   const mine = new Set(scopeAsks().map(([id]) => id));
   nodes = view.projects.map((project) => {
+    const laneCounts = [];
     const lanes = project.lanes.map((entry) => {
       const asks = entry.asks.filter((id) => mine.has(id) && view.asks[id]).map((id) => [id, view.asks[id]]);
       if (!asks.length) return null;
@@ -825,17 +992,106 @@ function mapDocument(type) {
       const live = view.runs.filter((r) => r.lane === entry.id && r.live);
       const held = view.runs.filter((r) => r.lane === entry.id && r.status === 'held');
       const status = [`${asks.length} ${asks.length === 1 ? 'ask' : 'asks'}`, live.length ? `${live.length} running` : '', held.length ? `${held.length} held` : ''].filter(Boolean).join(' · ');
-      return node(`${project.key}/${entry.id}`, lane?.name || project.name, status, 'service', laneHref(entry.id), asks.map((ask) => workNode(ask, `${project.key}/${entry.id}`)), { lane: entry.id, progress: live.map((r) => r.progress).filter(Boolean).join(' · ') });
+      const counts = sumCounts(asks.map(([, a]) => taskCounts(a.tasks.map((id) => view.tasks[id]).filter(Boolean))));
+      laneCounts.push(counts);
+      return node(`${project.key}/${entry.id}`, lane?.name || project.name, status, 'service', laneHref(entry.id), asks.map((ask) => workNode(ask, `${project.key}/${entry.id}`)), { lane: entry.id, counts, progress: live.map((r) => r.progress).filter(Boolean).join(' · ') });
     }).filter(Boolean);
     if (!lanes.length) return null;
-    return node(`project/${project.key}`, project.name, `${lanes.length} ${lanes.length === 1 ? 'workstream' : 'workstreams'}`, 'app', projectHref(project.key), lanes);
+    return node(`project/${project.key}`, project.name, `${lanes.length} ${lanes.length === 1 ? 'workstream' : 'workstreams'}`, 'app', projectHref(project.key), lanes, { counts: sumCounts(laneCounts) });
   }).filter(Boolean);
   return { doc: { arch: 1, name: 'Now', title: `${nodes.length} projects`, nodes, edges }, meta };
+}
+
+function drawMapRings(host) {
+  if (!host) return;
+  const ns = 'http://www.w3.org/2000/svg';
+  for (const svg of host.querySelectorAll('svg')) {
+    for (const old of svg.querySelectorAll('.map-progress-ring')) old.remove();
+    for (const block of svg.querySelectorAll('g.block[data-block]')) {
+      const info = mapData.get(block.dataset.block);
+      if (!info?.counts?.total) continue;
+      const paper = block.querySelector('rect.paper');
+      if (!paper) continue;
+      const x = Number(paper.getAttribute('x'));
+      const y = Number(paper.getAttribute('y'));
+      const w = Number(paper.getAttribute('width'));
+      let right = x + w - 8;
+      for (const badge of block.querySelectorAll('.bd rect.base, .bub')) {
+        const bx = Number(badge.getAttribute('x'));
+        if (!Number.isNaN(bx)) right = Math.min(right, bx - 6);
+      }
+      const { done, total } = info.counts;
+      const label = `${done}/${total}`;
+      const pillW = Math.max(48, 28 + label.length * 6.5);
+      const pillH = 22;
+      const px = right - pillW;
+      const py = y - pillH / 2;
+      const r = 6.5;
+      const circ = 2 * Math.PI * r;
+      const arc = (done / total) * circ;
+      const g = document.createElementNS(ns, 'g');
+      g.setAttribute('class', 'map-progress-ring');
+      g.setAttribute('aria-label', `${done} of ${total} tasks done`);
+      const rect = document.createElementNS(ns, 'rect');
+      rect.setAttribute('x', px.toFixed(1));
+      rect.setAttribute('y', py.toFixed(1));
+      rect.setAttribute('width', pillW.toFixed(1));
+      rect.setAttribute('height', String(pillH));
+      rect.setAttribute('rx', String(pillH / 2));
+      g.appendChild(rect);
+      const cx = px + 11;
+      const cy = py + pillH / 2;
+      const track = document.createElementNS(ns, 'circle');
+      track.setAttribute('class', 'ring-track');
+      track.setAttribute('cx', cx.toFixed(1));
+      track.setAttribute('cy', cy.toFixed(1));
+      track.setAttribute('r', String(r));
+      g.appendChild(track);
+      const prog = document.createElementNS(ns, 'circle');
+      prog.setAttribute('class', 'ring-done');
+      prog.setAttribute('cx', cx.toFixed(1));
+      prog.setAttribute('cy', cy.toFixed(1));
+      prog.setAttribute('r', String(r));
+      prog.setAttribute('stroke-dasharray', `${arc.toFixed(1)} ${circ.toFixed(1)}`);
+      prog.setAttribute('transform', `rotate(-90 ${cx.toFixed(1)} ${cy.toFixed(1)})`);
+      g.appendChild(prog);
+      const text = document.createElementNS(ns, 'text');
+      text.setAttribute('x', (px + 22).toFixed(1));
+      text.setAttribute('y', (py + 14.5).toFixed(1));
+      text.textContent = label;
+      g.appendChild(text);
+      block.appendChild(g);
+    }
+  }
+}
+
+function refreshMapRings(host) {
+  if (!host) return;
+  mapObserver?.disconnect();
+  drawMapRings(host);
+  mapObserver?.observe(host, { childList: true, subtree: true });
+}
+
+function watchMapRings(host) {
+  mapObserver?.disconnect();
+  let scheduled = false;
+  mapObserver = new MutationObserver(() => {
+    if (!scheduled) {
+      scheduled = true;
+      requestAnimationFrame(() => {
+        scheduled = false;
+        refreshMapRings(host);
+      });
+    }
+  });
+  refreshMapRings(host);
 }
 
 function renderMap() {
   const host = $('#architecture');
   if (!host) {
+    mapObserver?.disconnect();
+    mapObserver = null;
     if (mapHandle) mapHandle.destroy();
     mapHandle = null; mapHost = null; mapKey = ''; mapSelected = null;
     return;
@@ -843,6 +1099,8 @@ function renderMap() {
   const { doc, meta } = mapDocument(route.page === 'agents' ? 'agents' : 'now');
   mapData = meta;
   if (!doc.nodes.length) {
+    mapObserver?.disconnect();
+    mapObserver = null;
     mapHandle?.destroy();
     mapHandle = null; mapHost = null; mapKey = ''; mapSelected = null;
     patch(host, '<div class="empty-state"><h2>No work on the map yet.</h2></div>');
@@ -852,6 +1110,8 @@ function renderMap() {
   if (problems.length) throw new Error(problems.join('; '));
   const serialized = JSON.stringify(doc);
   if (mapHost !== host) {
+    mapObserver?.disconnect();
+    mapObserver = null;
     mapHandle?.destroy();
     mapHost = host;
     host._html = null;
@@ -865,7 +1125,13 @@ function renderMap() {
       const selected = event.target.closest('[data-part], [data-block]');
       if (selected) { mapSelected = selected.dataset.part || selected.dataset.block; renderContext(); }
     });
-  } else if (serialized !== mapKey) mapHandle.update(doc);
+    mapHandle.ready.then(() => { if (mapHost === host) watchMapRings(host); });
+  } else if (serialized !== mapKey) {
+    mapHandle.update(doc);
+    requestAnimationFrame(() => { if (mapHost === host) refreshMapRings(host); });
+  } else {
+    refreshMapRings(host);
+  }
   mapKey = serialized;
 }
 
@@ -930,16 +1196,20 @@ function historyHTML() {
 }
 
 function subject(id) {
-  if (view.asks[id]) return { kind: 'Ask', title: view.asks[id].words, data: view.asks[id] };
+  if (view.asks[id]) return { kind: 'Ask', title: view.asks[id].title, data: view.asks[id] };
   if (view.tasks[id]) return { kind: 'Task', title: view.tasks[id].title || view.tasks[id].brief, data: view.tasks[id] };
   if (view.changes[id]) return { kind: 'Pull request', title: view.changes[id].title, data: view.changes[id] };
   if (view.decisions[id]) return { kind: 'Decision', title: view.decisions[id].title, data: view.decisions[id] };
+  if (id.startsWith('dec-') && view.pages?.[`page-${id}`]) {
+    const page = view.pages[`page-${id}`];
+    return { kind: 'Decision', title: page.title, data: { page, ask: page.ask?.id } };
+  }
   const run = view.runs.find((run) => run.id === id) || fetchedRuns.get(id) || null;
-  if (run) return { kind: 'Run', title: run.task_title || `${run.label || roleLabel(run.role)}${run.model ? ` · ${run.model}` : ''}`, data: run };
+  if (run) return { kind: 'Run', title: runHeading(run), data: run };
   const fromPage = Object.values(view.pages ?? {}).find((p) => p.ask?.id === id)?.ask;
   if (fromPage) {
     const made = Object.values(view.pages ?? {}).filter((p) => p.ask?.id === id).map((p) => ({ id: p.id, title: p.title }));
-    return { kind: 'Ask', title: fromPage.words, data: { ...fromPage, status: fromPage.open ? 'working' : 'done', archived: !fromPage.open, posts: [], pages: made, tasks: [], changes: [], decisions: [], on: [] } };
+    return { kind: 'Ask', title: fromPage.title, data: { ...fromPage, status: fromPage.open ? 'working' : 'done', archived: !fromPage.open, posts: [], pages: made, tasks: [], changes: [], decisions: [], on: [] } };
   }
   return null;
 }
@@ -947,6 +1217,21 @@ function subject(id) {
 function relatedItems(ids, label) {
   const items = (ids ?? []).map((id) => [id, subject(id)]).filter(([, s]) => s);
   return items.length ? `<section class="related-items"><h3 class="eyebrow">${label}</h3>${items.map(([id, s]) => link(itemHref(id), `<span>${inline(s.title)}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row')).join('')}</section>` : '';
+}
+
+function runBelongsHTML(run) {
+  const rows = [];
+  const task = run.about && view.tasks[run.about];
+  if (task) rows.push(link(itemHref(task.id), `<span>${inline(task.title)}</span><span class="muted">Task ↗</span>`, 'related-row'));
+  if (run.ask) {
+    const askTitle = view.asks[run.ask]?.title || run.for_title || run.ask;
+    rows.push(link(itemHref(run.ask), `<span>${inline(askTitle)}</span><span class="muted">Ask ↗</span>`, 'related-row'));
+  }
+  if (run.lane) {
+    const href = view.priorities.some((p) => p.id === run.lane) ? priorityHref(run.lane) : lanePageHref(run.lane);
+    rows.push(link(href, `<span>${esc(workstreamLabel(run.lane))}</span><span class="muted">Workstream ↗</span>`, 'related-row'));
+  }
+  return rows.length ? `<section class="related-items"><h3 class="eyebrow">Belongs to</h3>${rows.join('')}</section>` : '';
 }
 
 function itemHTML() {
@@ -960,10 +1245,16 @@ function itemHTML() {
   }
   const data = item.data;
   if (item.kind === 'Decision') {
+    if (data.page) {
+      const page = data.page;
+      const askLine = page.ask ? `<p class="page-ask">${page.ask.title === page.title ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(page.ask.title))}`}</p>` : '';
+      return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${thread(route.id)}</div>`;
+    }
     const queue = view.queue.find((q) => q.id === route.id) ?? { ...data, id: route.id, kind: data.change ? 'change' : 'decision', options: data.options, rank: 2, why: data.open ? 'waiting on you' : 'done', runs: [], priorities: [] };
-    const told = view.pages?.[`page-${route.id}`]?.blocks?.some((b) => !(b.kind === 'cards' && b.items?.includes(route.id)));
-    const story = `<section class="decision-story"><cc-page id="cc-page-dec" headless data-key="cc-dec-${esc(route.id)}" data-preserve></cc-page></section>`;
-    return told ? `<div class="told">${data.open ? story + focusCard(queue, false, true) : focusCard(queue, false, true) + story}</div>` : focusCard(queue);
+    const decPage = view.pages?.[`page-${route.id}`];
+    const hasStory = Boolean(decPage && (decPage.summary || decPage.glance || decPage.blocks?.some((b) => !(b.kind === 'cards' && b.items?.includes(route.id)))));
+    const story = hasStory ? `<section class="decision-story"><cc-page id="cc-page-dec" headless data-key="cc-dec-${esc(route.id)}" data-preserve></cc-page></section>` : '';
+    return `${focusCard(queue)}${story}`;
   }
   if (item.kind === 'Pull request') {
     const queued = view.queue.find((q) => q.change === route.id);
@@ -975,10 +1266,10 @@ function itemHTML() {
     const tasks = data.tasks.map((id) => view.tasks[id]).filter(Boolean);
     const made = data.pages ?? [];
     const answered = Boolean(data.posts.length || made.length);
+    const liveStep = askLiveStep(route.id, data);
     const statusText = data.status === 'working' && !answered && !tasks.length && !data.changes.length ? 'working on it' : data.status;
     const pagesSection = made.length ? `<section class="related-items"><h3 class="eyebrow">Pages</h3>${made.map((p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(p.title)}</span><span class="muted">Page ↗</span>`, 'related-row')).join('')}</section>` : '';
-    const words = data.words && data.words !== data.title ? `<details class="brief-disclosure" data-key="ask-words-${esc(route.id)}"><summary>${data.his ? 'Your words' : 'Brief'}</summary>${markdown(data.words, `ask-words-${route.id}`)}</details>` : '';
-    return `<article class="item-page" data-key="item-${esc(route.id)}"><p class="item-status"><span class="status-dot ${statusDot(data.status)}"></span>${esc(statusText)}${data.reason ? ` · ${esc(data.reason)}` : ''}${data.progress ? ` · <span class="ask-progress">${esc(data.progress)}</span>` : ''}</p>${words}${data.posts.map((post) => `<section class="post" data-key="${esc(post.id)}">${docPage(post.doc, `post-${post.id}`)}<time class="post-time">${clock(post.at)} ${esc(zoneLabel())}</time></section>`).join('')}${pagesSection}${relatedItems(data.on, 'Waiting on')}${tasks.length ? `<section class="related-items"><cc-page id="cc-page-ask-tasks" data-key="cc-ask-tasks-${esc(route.id)}" data-preserve></cc-page></section>` : ''}${relatedItems([...data.changes, ...data.decisions].filter((id) => !view.decisions[id]?.change), 'Changes & decisions')}${data.archived ? '<p class="muted"><a href="#/history">See full timeline in History →</a></p>' : thread(route.id)}</article>`;
+    return `<article class="item-page" data-key="item-${esc(route.id)}"><p class="item-status"><span class="status-dot ${liveStep ? 'live' : statusDot(data.status)}"></span>${esc(liveStep ? `${data.status} · ${liveStep}` : statusText)}${data.reason ? ` · ${esc(data.reason)}` : ''}</p>${wordsDisclosure(route.id, data)}${data.posts.map((post) => `<section class="post" data-key="${esc(post.id)}">${docPage(post.doc, `post-${post.id}`)}<time class="post-time">${clock(post.at)} ${esc(zoneLabel())}</time></section>`).join('')}${pagesSection}${relatedItems(data.on, 'Waiting on')}${tasks.length ? `<section class="related-items"><cc-page id="cc-page-ask-tasks" data-key="cc-ask-tasks-${esc(route.id)}" data-preserve></cc-page></section>` : ''}${relatedItems([...data.changes, ...data.decisions].filter((id) => !view.decisions[id]?.change), 'Changes & decisions')}${data.archived ? '<p class="muted"><a href="#/history">See full timeline in History →</a></p>' : thread(route.id)}</article>`;
   }
   if (item.kind === 'Task') {
     const st = data.status ?? (data.open ? 'working' : 'done');
@@ -986,13 +1277,10 @@ function itemHTML() {
     const brief = data.brief ? `<details class="brief-disclosure" data-key="task-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(data.brief, `task-brief-${route.id}`)}</details>` : '';
     return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map((id) => view.runs.find((r) => r.id === id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask')}${thread(route.id)}</article>`;
   }
-  const brief = data.task_brief ? `<details class="brief-disclosure" data-key="run-brief-${esc(route.id)}"><summary>Task brief</summary>${markdown(data.task_brief, `run-brief-${route.id}`)}</details>` : '';
-  const lanePage = data.lane && view.pages?.[`page-${data.lane}`];
-  const links = [];
-  if (data.ask && !subject(data.ask)) links.push(link(itemHref(data.ask), `<span>${esc(data.for_title || data.ask)}</span><span class="muted">Ask ↗</span>`, 'related-row'));
-  if (lanePage) links.push(link(`#/page/${encodeURIComponent(lanePage.id)}`, `<span>${esc(lanePage.title)}</span><span class="muted">Lane page ↗</span>`, 'related-row'));
-  const extra = links.length ? `<section class="related-items"><h3 class="eyebrow">Context</h3>${links.join('')}</section>` : '';
-  return `<article class="item-page" data-key="item-${esc(route.id)}">${brief}<cc-page id="cc-page-run" data-key="cc-run-${esc(route.id)}" data-preserve></cc-page>${relatedItems(data.ask ? [data.ask] : data.about ? [data.about] : [], 'Working on')}${extra}${thread(route.id)}</article>`;
+  const task = data.about && view.tasks[data.about];
+  const taskBrief = task?.brief || data.task_brief;
+  const brief = taskBrief ? `<details class="brief-disclosure run-brief" data-key="run-brief-${esc(route.id)}"><summary>Brief</summary>${markdown(taskBrief, `run-brief-${route.id}`)}</details>` : '';
+  return `<article class="item-page" data-key="item-${esc(route.id)}">${brief}<cc-page id="cc-page-run" headless data-key="cc-run-${esc(route.id)}" data-preserve></cc-page>${runBelongsHTML(data)}${thread(route.id)}</article>`;
 }
 
 function pageDecisionId(page) {
@@ -1038,7 +1326,8 @@ function renderPage() {
   } else if (route.page === 'item') {
     const item = subject(route.id);
     const loadingRun = !item && route.id.startsWith('run-') && fetchedRuns.get(route.id) !== false;
-    title = item?.data?.doc?.title || item?.title || (loadingRun ? route.id : 'Item unavailable'); eyebrow = item?.kind ?? (loadingRun ? 'Run' : 'History'); subtitle = '';
+    title = item?.data?.doc?.title || item?.title || (loadingRun ? route.id : 'Item unavailable'); eyebrow = item?.kind ?? (loadingRun ? 'Run' : 'History');
+    subtitle = item?.kind === 'Run' && runRoleModel(item.data) !== title ? runRoleModel(item.data) : '';
     html = itemHTML();
   } else {
     title = 'Page not found'; eyebrow = 'Unichat'; subtitle = '';
@@ -1059,21 +1348,25 @@ function renderPage() {
 }
 
 function renderCcPages() {
-  const decided = route.page === 'item' && view.decisions?.[route.id] ? view.pages?.[`page-${route.id}`] : null;
-  const page = route.page === 'page' ? view.pages?.[route.id] : route.page === 'lane' ? view.pages?.[`page-${route.id}`] : decided;
+  const liveDecision = route.page === 'item' && Boolean(view.decisions?.[route.id]);
+  const archivedDecPage = route.page === 'item' && !liveDecision && route.id.startsWith('dec-') ? view.pages?.[`page-${route.id}`] : null;
+  const decided = liveDecision ? view.pages?.[`page-${route.id}`] : null;
+  const page = route.page === 'page' ? view.pages?.[route.id] : route.page === 'lane' ? view.pages?.[`page-${route.id}`] : (decided ?? archivedDecPage);
   if (page) {
     const blocks = (page.blocks ?? []).filter((b) => !(decided && b.kind === 'cards' && b.items?.includes(route.id)));
     const doc = { title: page.title, ...(page.summary ? { summary: page.summary } : {}), ...(page.glance ? { glance: page.glance } : {}), blocks };
     const rowsMap = { all: { runs: view.runs.map(toCcRunRow) }, ...(page.rows ?? {}) };
-    syncCcPage($(route.page === 'page' ? '#cc-page-view' : route.page === 'lane' ? '#cc-page-lane' : '#cc-page-dec'), doc, rowsMap);
+    syncCcPage($(route.page === 'page' || archivedDecPage ? '#cc-page-view' : route.page === 'lane' ? '#cc-page-lane' : '#cc-page-dec'), doc, rowsMap);
     return;
   }
   if (route.page !== 'item') return;
   const item = subject(route.id);
   if (!item) return;
   if (item.kind === 'Run') {
+    const row = toCcRunRow(item.data);
+    if (row.title === item.title) row.title = '';
     const doc = { title: item.title, blocks: [{ id: 'b0', kind: 'run', run: item.data.id }] };
-    syncCcPage($('#cc-page-run'), doc, { b0: { runs: [toCcRunRow(item.data)] } });
+    syncCcPage($('#cc-page-run'), doc, { b0: { runs: [row] } });
   } else if (item.kind === 'Ask') {
     const el = $('#cc-page-ask-tasks');
     if (!el) return;
@@ -1114,7 +1407,7 @@ function renderContext() {
   const lane = queued?.lane ?? data?.lane ?? selected?.lane;
   const runs = queued ? [] : view.runs.filter((r) => r.live && (r.about === subjectId || (askId && r.ask === askId) || (!subjectId && lane && r.lane === lane)));
   let html = '';
-  if (selected && !queued && route.page !== 'item') html += `<section class="context-section"><h2 class="eyebrow">In focus</h2><h3>${esc(selected.name)}</h3><p>${inline(selected.role)}</p>${selected.progress && selected.progress !== selected.role ? `<p class="context-progress">${inline(selected.progress)}</p>` : ''}${link(selected.href, 'Open full page ↗', 'context-link')}</section>`;
+  if (selected && !queued && route.page !== 'item') html += `<section class="context-section"><h2 class="eyebrow">In focus</h2><h3>${esc(selected.name)}</h3>${selected.counts?.total ? `<div class="context-ring">${progressRing(selected.counts.done, selected.counts.total)}</div>` : ''}<p>${inline(selected.role)}</p>${selected.progress && selected.progress !== selected.role ? `<p class="context-progress">${inline(selected.progress)}</p>` : ''}${link(selected.href, 'Open full page ↗', 'context-link')}</section>`;
   if (ask) html += `<section class="context-section"><h2 class="eyebrow">${ask.his ? 'Your words' : 'Brief'}</h2>${link(itemHref(askId), `<p class="original-ask">${ask.his ? `“${esc(ask.words)}”` : esc(ask.words)}</p>`)}<span class="context-status"><span class="status-dot ${statusDot(ask.status)}"></span>${esc(ask.status)}${ask.reason ? ` · ${esc(ask.reason)}` : ''}${ask.progress ? ` · ${esc(ask.progress)}` : ''}</span></section>`;
   const belongs = [];
   const seenBelongs = new Set();
@@ -1124,7 +1417,12 @@ function renderContext() {
     belongs.push(row);
   };
   if (ask?.project) addBelong(ask.project, link(projectHref(projectFor(ask.project)?.key ?? ask.project), `<span class="project-symbol"></span>${esc(ask.project)}`, 'context-row'));
-  if (lane) addBelong(collectionName(lane), link(view.priorities.some((p) => p.id === lane) ? priorityHref(lane) : laneHref(lane), `<span>${view.priorities.some((p) => p.id === lane) ? '↗' : '↳'}</span>${esc(collectionName(lane))}`, 'context-row'));
+  if (item?.kind === 'Run' && !ask && data.ask) addBelong(data.for_title || data.ask, link(itemHref(data.ask), `<span>↳</span><span>${esc(data.for_title || data.ask)}</span>`, 'context-row'));
+  if (lane) {
+    const laneName = workstreamLabel(lane);
+    const laneTarget = view.priorities.some((p) => p.id === lane) ? priorityHref(lane) : lanePageHref(lane);
+    addBelong(laneName, link(laneTarget, `<span>${view.priorities.some((p) => p.id === lane) ? '↗' : '↳'}</span><span>${esc(laneName)}</span>`, 'context-row'));
+  }
   for (const id of (ask?.priorities ?? []).filter((pid) => pid !== lane)) addBelong(collectionName(id), link(priorityHref(id), `<span class="priority-symbol">↗</span>${esc(collectionName(id))}`, 'context-row priority-link'));
   if (belongs.length) html += `<section class="context-section"><h2 class="eyebrow">Belongs to</h2>${belongs.join('')}</section>`;
   const unlocks = queued?.unlocks ?? [];
@@ -1160,7 +1458,11 @@ function renderVisuals() {
     const signature = host.dataset.visual + host.dataset.source;
     if (renderedVisuals.get(host) === signature) continue;
     renderedVisuals.set(host, signature);
-    draw(host, host.dataset.visual, host.dataset.source).catch((error) => { host.textContent = error.message; host.classList.add('action-error'); });
+    draw(host, host.dataset.visual, host.dataset.source).catch((error) => {
+      console.error(error);
+      host.textContent = 'Picture could not be drawn.';
+      host.classList.add('muted');
+    });
   }
 }
 
@@ -1233,13 +1535,14 @@ function currentActionItem() {
 }
 
 async function requestNotifications() {
-  const button = $('#notifications');
-  if (!('Notification' in window)) { button.textContent = 'Not supported'; return; }
+  const buttons = [$('#notifications'), $('#mobile-notifications')];
+  if (!('Notification' in window)) { for (const b of buttons) b.textContent = 'Not supported'; return; }
   try {
     const permission = await Notification.requestPermission();
-    button.textContent = permission === 'granted' ? 'Notifications on' : permission === 'denied' ? 'Blocked in browser' : 'Notifications';
-    button.title = permission === 'denied' ? 'Enable notifications in your browser’s site settings' : 'Browser notifications';
-  } catch (error) { button.textContent = error.message; }
+    const text = permission === 'granted' ? 'Notifications on' : permission === 'denied' ? 'Blocked in browser' : 'Notifications';
+    const title = permission === 'denied' ? 'Enable notifications in your browser’s site settings' : 'Browser notifications';
+    for (const b of buttons) { b.textContent = text; b.title = title; }
+  } catch (error) { for (const b of buttons) b.textContent = error.message; }
 }
 
 function notify(news) {
@@ -1269,10 +1572,11 @@ async function expandVisual(host) {
   $('#visual-expanded').replaceChildren();
   dialog.showModal();
   try { await draw($('#visual-expanded'), host.dataset.visual, host.dataset.source); }
-  catch (error) { $('#visual-expanded').textContent = error.message; }
+  catch (error) { console.error(error); $('#visual-expanded').innerHTML = '<p class="muted">Picture could not be drawn.</p>'; }
 }
 
 window.addEventListener('hashchange', () => {
+  $('#mobile-sheet').close();
   scrolls.set(lastHash, $('.workspace').scrollTop);
   route = readRoute();
   lastHash = location.hash;
@@ -1297,14 +1601,24 @@ document.addEventListener('click', (event) => {
   if (stop) { const why = prompt('Stop this task? Why?', 'You stopped this on the dashboard.'); if (why) act(`stop:${stop.dataset.stop}`, why, { label: 'Stopped' }); return; }
   const next = event.target.closest('[data-step]');
   if (next) { step(Number(next.dataset.step)); return; }
+  const wordsToggle = event.target.closest('[data-words-toggle]');
+  if (wordsToggle) {
+    const id = wordsToggle.dataset.wordsToggle;
+    expandedWords.has(id) ? expandedWords.delete(id) : expandedWords.add(id);
+    renderPage();
+    return;
+  }
   const visual = event.target.closest('.visual-host');
   if (visual) { expandVisual(visual); return; }
+  const sheetLink = event.target.closest('#mobile-sheet a');
+  if (sheetLink) { $('#mobile-sheet').close(); return; }
   const command = event.target.closest('[data-command]');
   if (!command) return;
   switch (command.dataset.command) {
+    case 'menu': $('#mobile-sheet').showModal(); break;
     case 'keys': $('#keys-dialog').showModal(); break;
     case 'close-dialog': command.closest('dialog').close(); break;
-    case 'general': openComposer(''); break;
+    case 'general': $('#mobile-sheet').close(); openComposer(''); break;
     case 'notifications': requestNotifications(); break;
     case 'expand-visual': expandVisual($('.visual-host', command.closest('figure'))); break;
     case 'more-history': historyLimit += 60; if (older != null && historyLimit > moments.length) earlier(); renderPage(); break;
@@ -1403,6 +1717,7 @@ document.addEventListener('wheel', (event) => {
   }
 }, { passive: false });
 
+initMobileSheet();
 for (const dialog of document.querySelectorAll('dialog')) dialog.addEventListener('click', (event) => {
   if (event.target !== dialog) return;
   const rect = dialog.getBoundingClientRect();
@@ -1431,8 +1746,8 @@ async function earlier() {
 }
 
 const stream = new EventSource('/stream');
-stream.addEventListener('open', () => { patch('#connection', '<span class="connection-dot connected"></span>Connected'); });
-stream.addEventListener('error', () => { patch('#connection', '<span class="connection-dot reconnecting"></span>Reconnecting'); });
+stream.addEventListener('open', () => { setConnection('<span class="connection-dot connected"></span>Connected'); });
+stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
 stream.addEventListener('message', (event) => {
   const message = JSON.parse(event.data);
   if ('history' in message && !message.since) [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];

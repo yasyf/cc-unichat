@@ -80,18 +80,10 @@ export function hosted(block) {
 
 export function diagram(visual, source, caption) {
   const cap = caption ? { caption } : {};
-  if (visual === 'mermaid' || visual === 'dot' || visual === 'chart') return { kind: 'diagram', format: visual, source, ...cap };
-  if (visual === 'arch' || visual === 'compare') {
-    let parsed;
+  if (visual === 'arch') {
     try {
-      parsed = JSON.parse(source);
-    } catch {
-      return { kind: 'code', source, ...cap };
-    }
-    if (visual === 'arch') return { kind: 'diagram', arch: parsed, ...cap };
-    const { options = [] } = parsed ?? {};
-    return { kind: 'compare', options: options.map(({ name, title, ...o }) => ({ ...o, title: title ?? name })), ...(caption ? { text: caption } : {}) };
+      return { kind: 'diagram', arch: JSON.parse(source), ...cap };
+    } catch {}
   }
-  const language = visual.startsWith('code:') ? visual.slice(5) : '';
-  return { kind: 'code', source, ...(language ? { language } : {}), ...cap };
+  return { kind: 'diagram', format: visual, source, ...cap };
 }

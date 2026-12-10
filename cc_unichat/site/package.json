@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "cc-ui": "github:yasyf/cc-ui#v0.4.0"
+    "cc-ui": "github:yasyf/cc-ui#v0.4.1"
   }
 }
