@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -24,6 +25,10 @@ def usable_title(text: str | None) -> bool:
     if "**" in s or "```" in s or s.startswith(("#", "- ", "* ", "{", "[", "~/", "/")):
         return False
     return BAD_TITLE.search(s) is None
+
+
+def title_rules() -> str:
+    return f"{BAD_TITLE.pattern}\n{inspect.getsource(usable_title)}"
 
 
 VISUALS = ("arch", "mermaid", "chart", "compare", "dot", "code")
