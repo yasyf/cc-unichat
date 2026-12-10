@@ -6,19 +6,22 @@ import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
-from .. import config, picture
-from ..changes import Change
+from .. import changes, config, picture
 from ..daemon import Daemon
+from ..effects import EXECUTORS
 from ..judge import QUESTIONS, Pick, Yes, answer, sonnet
 from ..log import Log
 from ..model import OWNER, Ask, Decision, Event, Lane, State, Subject
 from ..reduce import reduce
 from ..speak import prefix
 from ..web import Web
-from .grade import p
+from . import Scenario, play
+from .grade import grade, p
 
 KINDS = ("input", "cache_creation_input", "cache_read_input")
+REAL = ("judge", "title", "rewrite", "run.follow", "run.check", "run.stop", "host.release")
 POSTS = {
     "decision": "It asks the owner to choose, approve or act, as a card or as a question.",
     "change": "It is about a pull request: its state, its card, or what it changes.",
@@ -70,7 +73,7 @@ def fixture(case: Mapping[str, Any]) -> State:
             subjects.append(Ask(id=f"ask-{n}", wait=OWNER, words=words, source=f"sim/{n}", lane=lane["id"]))
     if "change" in case:
         fields = {"repo": "acme/app", "number": 1, "ask": "ask-0", "lane": "lane-main", "head": "h2", "active": 0.0}
-        subjects.append(Change(id="change-0", wait=OWNER, **fields | case["change"]))
+        subjects.append(changes.Change(id="change-0", wait=OWNER, **fields | case["change"]))
     if "card" in case:
         subjects.append(Decision(id="dec-0", wait=OWNER, ask="ask-1", lane="lane-main", doc=case["card"]))
     if "said" in case:
@@ -90,7 +93,8 @@ async def judged(case: Mapping[str, Any], voice: dict[str, Mapping[str, Any]]) -
 
 
 async def run(text: str, runs: int) -> tuple[list[str], str]:
-    doc, failures, notes = tomllib.loads(text), [], []
+    doc, notes = tomllib.loads(text), []
+    failures = [f"no runner for [[{table}]]" for table in sorted(doc.keys() - {"jev", "front", "pages", "posts"})]
     routes, escalations = [], []
     for case in doc.get("jev", []):
         about = "change-0" if "change" in case else "ask-0"
@@ -115,6 +119,7 @@ async def run(text: str, runs: int) -> tuple[list[str], str]:
             f"Jev alone p50 {p(0.5, jev):.1f} s" if jev else "",
             f"Sonnet alone on each route case p50 {p(0.5, escalations):.1f} s p90 {p(0.9, escalations):.1f} s",
         ]
+    failures += [f"{c['name']}: {f}" for c in doc.get("front", []) for _ in range(runs) for f in await fronted(c)]
     pages = criteria("11-pages")
     for case in doc.get("pages", []):
         with tempfile.TemporaryDirectory(prefix="ccu-page-") as scratch:
@@ -136,6 +141,19 @@ async def run(text: str, runs: int) -> tuple[list[str], str]:
                 failures.append(f"{case['row']}: {case['verdict']} post read as failing {failed}")
     notes += [f"{verdict} posts agree {sum(got)}/{len(got)}" for verdict, got in agreed.items() if got]
     return failures, ", ".join(filter(None, notes))
+
+
+async def fronted(case: Mapping[str, Any]) -> list[str]:
+    said = {"kind": "owner.said", "subject": "https://sim.slack/archives/C1/p1", "data": {"text": case["said"]}}
+    expect, turns = {"answer_s": case["answer_s"], "closed": ["ask-1"]}, [{"role": "owner", "real": True}]
+    front = Scenario(case["name"], [said], turns=turns, expect=expect)
+    repos = {at[0]: await changes.plugin(at[0], at[1])} if (at := config.target()) else {}
+    with tempfile.TemporaryDirectory(prefix="ccu-") as scratch, patch.dict("os.environ", XDG_STATE_HOME=scratch):
+        (home := Path(scratch) / "cc-unichat").mkdir()
+        with patch.dict(changes.REPOS, repos), patch("cc_unichat.run.HOME", home):
+            with patch("cc_unichat.picture.PICTURES", home / "pictures"):
+                trace = await play(front, home, {kind: EXECUTORS[kind] for kind in REAL})
+    return grade(front, trace) + ["page"] * bool(case.get("page") and "page" not in [e.kind for e in trace.events])
 
 
 async def prefix_tokens() -> int:

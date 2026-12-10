@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import os
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from cc_unichat.model import OWNER, Run
-from cc_unichat.sim import Scenario, play
+from cc_unichat import changes, config, picture, run
+from cc_unichat.effects import EXECUTORS, Outcome
+from cc_unichat.model import OWNER, Effect, Run, State
+from cc_unichat.sim import Scenario, live, play
 from cc_unichat.sim.grade import grade
 
 pytestmark = pytest.mark.anyio
@@ -61,3 +68,97 @@ async def test_curate_scenario_records_fresh_brief_and_runs_a_second_owner_turn(
     lane = trace.state["lane-curate"]
     assert lane.brief == "Phase one complete; ready for phase two." and lane.curated > 0.0
     assert len([r for r in trace.state.of(Run) if r.role == "owner" and r.about == "lane-curate"]) == 2
+
+
+async def dial(sock: Path, request: dict[str, Any]) -> dict[str, Any]:
+    reader, writer = await asyncio.open_unix_connection(sock)
+    writer.write(json.dumps(request).encode() + b"\n")
+    await writer.drain()
+    reply = json.loads(await reader.readline())
+    writer.close()
+    await writer.wait_closed()
+    return reply
+
+
+async def test_a_real_turn_says_through_the_daemon_socket(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def start(id: str, effect: Effect, state: State) -> Outcome:
+        doc = {"blocks": [{"kind": "text", "text": "Nothing is in flight."}]}
+        bad = {"kind": "say", "subject": "ask-1", "data": {"run": effect.data["run"], "doc": doc, "to": "nowhere"}}
+        assert "refused" in await dial(tmp_path / "ccu.sock", bad)
+        said = {"kind": "say", "subject": "ask-1", "data": {"run": effect.data["run"], "doc": doc, "done": True}}
+        assert "seq" in await dial(tmp_path / "ccu.sock", said)
+        return "run.ended", effect.data["run"], {"outcome": "ok"}
+
+    monkeypatch.setitem(EXECUTORS, "run.start", start)
+    events = [{"kind": "owner.said", "subject": "C1/1.0", "data": {"text": "status?"}}]
+    real = Scenario(
+        "real", events, [{"lane": "lane-main"}], [{"role": "owner", "real": True}], expect={"closed": ["ask-1"]}
+    )
+    trace = await play(real, tmp_path)
+    assert grade(real, trace) == []
+    assert not trace.state["ask-1"].open and [e.kind for e in trace.events].count("say") == 1
+
+
+async def test_a_live_table_with_no_runner_fails_by_name() -> None:
+    assert (await live.run('[[bogus]]\nname = "x"\n', 1))[0] == ["no runner for [[bogus]]"]
+
+
+async def test_fronted_patches_pictures_loads_target_repo_rules_and_checks_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def git(*argv: str) -> None:
+        subprocess.run(["git", "-C", str(tmp_path), *argv], check=True, capture_output=True)
+
+    (tmp_path / ".claude/unichat").mkdir(parents=True)
+    (tmp_path / ".claude/unichat/config.toml").write_text('plugin = "Target"\nrules = "target repo rules"\n')
+    plugin = "from cc_unichat.changes import Repo\n\nclass Target(Repo):\n    pass\n"
+    (tmp_path / ".claude/unichat/plugin.py").write_text(plugin)
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "plugin")
+    git("update-ref", "refs/remotes/origin/HEAD", "HEAD")
+
+    prod_home, prod_pictures, send_page = run.HOME, picture.PICTURES, False
+    seen: dict[str, Any] = {}
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        q = effect.data["question"]
+        data = {"question": q, "lane": "lane-main"} if q == "route" else {"question": q, "note": None}
+        return "judge.answered", effect.data["about"], data
+
+    async def fake_title(id: str, effect: Effect, state: State) -> Outcome:
+        return "titled", effect.data["about"], {"title": "Status", "text": effect.data["text"]}
+
+    async def fake_rewrite(id: str, effect: Effect, state: State) -> Outcome:
+        return "post.rewritten", effect.data["post"], {"doc": effect.data["doc"], "was": effect.data["doc"]}
+
+    async def fake_start(id: str, effect: Effect, state: State) -> Outcome:
+        seen["home"] = run.HOME
+        seen["xdg"] = Path(os.environ["XDG_STATE_HOME"]) / "cc-unichat"
+        seen["pictures"] = picture.PICTURES
+        seen["plugin"] = type(changes.REPOS["o/r"]).__name__
+        seen["rules"] = changes.REPOS["o/r"].rules()
+        if send_page:
+            page = {"title": "Drive", "blocks": [{"kind": "text", "text": "Nothing is running."}]}
+            req = {"kind": "page", "subject": "lane-main", "data": {"run": effect.data["run"], **page}}
+            assert "seq" in await dial(run.HOME / "ccu.sock", req)
+        doc = {"blocks": [{"kind": "text", "text": "Nothing is in flight."}]}
+        said = {"kind": "say", "subject": "ask-1", "data": {"run": effect.data["run"], "doc": doc, "done": True}}
+        assert "seq" in await dial(run.HOME / "ccu.sock", said)
+        return "run.ended", effect.data["run"], {"outcome": "ok"}
+
+    monkeypatch.setattr(config, "target", lambda: ("o/r", tmp_path, "deadbeef"))
+    fakes = {"judge": fake_judge, "title": fake_title, "rewrite": fake_rewrite, "run.start": fake_start}
+    for kind, fn in fakes.items():
+        monkeypatch.setitem(EXECUTORS, kind, fn)
+
+    assert await live.fronted({"name": "status", "said": "status?", "answer_s": 30}) == []
+    assert seen["home"] == seen["xdg"] and seen["home"] != prod_home
+    assert seen["pictures"] == seen["home"] / "pictures" and seen["pictures"] != prod_pictures
+    assert (seen["plugin"], seen["rules"]) == ("Target", "target repo rules")
+    assert "o/r" not in changes.REPOS and run.HOME == prod_home and picture.PICTURES == prod_pictures
+
+    toml = '[[front]]\nname = "drive"\nsaid = "how is the drive going"\npage = true\nanswer_s = 30\n'
+    assert await live.run(toml, 2) == (["drive: page", "drive: page"], "")
+    send_page = True
+    assert await live.run(toml, 1) == ([], "")
