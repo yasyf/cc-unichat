@@ -594,13 +594,114 @@ async function ccVisualRenderer(fig, kind, source) {
   if (entry.body.parentNode !== fig) fig.insertBefore(entry.body, cap);
 }
 
+const STEP_TOOLS = {
+  run_terminal_cmd: ['Ran', 'Ran command'],
+  run_terminal_command: ['Ran', 'Ran command'],
+  run_command: ['Ran', 'Ran command'],
+  terminal: ['Ran', 'Ran command'],
+  shell: ['Ran', 'Ran command'],
+  bash: ['Ran', 'Ran command'],
+  exec: ['Ran', 'Ran command'],
+  execute: ['Ran', 'Ran command'],
+  read_file: ['Read', 'Read file'],
+  read: ['Read', 'Read file'],
+  file_read: ['Read', 'Read file'],
+  code_read: ['Read', 'Read file'],
+  view: ['Read', 'Read file'],
+  read_lints: ['Checked', 'Checked lints'],
+  edit_file: ['Edited', 'Edited file'],
+  edit: ['Edited', 'Edited file'],
+  str_replace: ['Edited', 'Edited file'],
+  search_replace: ['Edited', 'Edited file'],
+  code_edit: ['Edited', 'Edited file'],
+  code_replace: ['Edited', 'Edited file'],
+  patch: ['Edited', 'Edited file'],
+  apply_patch: ['Edited', 'Edited file'],
+  multi_edit: ['Edited', 'Edited file'],
+  edit_notebook: ['Edited', 'Edited file'],
+  reapply: ['Edited', 'Edited file'],
+  write_file: ['Wrote', 'Wrote file'],
+  write: ['Wrote', 'Wrote file'],
+  create_file: ['Wrote', 'Wrote file'],
+  delete_file: ['Deleted', 'Deleted file'],
+  delete: ['Deleted', 'Deleted file'],
+  remove: ['Deleted', 'Deleted file'],
+  grep_search: ['Searched', 'Searched code'],
+  grep: ['Searched', 'Searched code'],
+  codebase_search: ['Searched', 'Searched code'],
+  search: ['Searched', 'Searched code'],
+  code_grep: ['Searched', 'Searched code'],
+  code_search: ['Searched', 'Searched code'],
+  text_search: ['Searched', 'Searched code'],
+  search_files: ['Searched', 'Searched files'],
+  file_search: ['Searched', 'Searched files'],
+  glob: ['Searched', 'Searched files'],
+  find: ['Searched', 'Searched files'],
+  find_files: ['Searched', 'Searched files'],
+  repo_find: ['Searched', 'Searched files'],
+  list_dir: ['Listed', 'Listed files'],
+  list_files: ['Listed', 'Listed files'],
+  ls: ['Listed', 'Listed files'],
+  web_search: ['Searched the web for', 'Searched the web'],
+  web_fetch: ['Fetched', 'Fetched page'],
+  web_read: ['Fetched', 'Fetched page'],
+  fetch: ['Fetched', 'Fetched page'],
+  fetch_rules: ['Fetched', 'Fetched rules'],
+  get_mcp_tools: ['Listed', 'Listed tools'],
+  agent: ['Delegated', 'Delegated task'],
+  task: ['Delegated', 'Delegated task'],
+  todo_write: ['Updated tasks', 'Updated tasks'],
+};
+
+function stepToolKey(tool) {
+  return String(tool ?? '')
+    .replace(/^mcp__[^_]+(?:_[^_]+)*__/, '')
+    .replace(/^ccx[_-]/i, '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[\s.-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase();
+}
+
+function stepArg(step) {
+  const raw = String(step.arg ?? '').trim();
+  if (raw && !/^[\[{]/.test(raw)) return raw;
+  const input = String(step.input ?? '').trimStart();
+  if (input.startsWith('{')) {
+    try {
+      const obj = JSON.parse(input);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        for (const k of ['path', 'file_path', 'command', 'pattern', 'query', 'url', 'prompt', 'title']) {
+          if (typeof obj[k] === 'string' && obj[k].trim()) return obj[k].trim();
+        }
+      }
+    } catch {}
+  }
+  return '';
+}
+
+function humanizeRunStep(step) {
+  if (!step || typeof step !== 'object' || !step.tool) return step;
+  const mapped = STEP_TOOLS[stepToolKey(step.tool)];
+  if (!mapped) return step;
+  const [verb, noun] = mapped;
+  const desc = step.description?.trim()
+    ? step.description
+    : (() => {
+      const arg = stepArg(step);
+      return arg ? `${verb} ${arg}` : noun;
+    })();
+  return { ...step, tool: verb, description: desc };
+}
+
 async function ccLoadSteps(runId, after) {
   const query = after != null ? `?after=${encodeURIComponent(after)}` : '';
   const res = await fetch(`/api/run/${encodeURIComponent(runId)}/steps${query}`, {
     headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content },
   });
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
-  return res.json();
+  const page = await res.json();
+  return { ...page, steps: (page.steps ?? []).map(humanizeRunStep) };
 }
 
 async function fetchItem(id) {
