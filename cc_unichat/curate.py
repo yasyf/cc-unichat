@@ -20,7 +20,7 @@ ASK = (
     " need is lost. Remove duplicate acknowledgements and posts that only restate a later post or an open card; fold"
     " superseded updates. What should happen to `posts.{id}`?"
 )
-PICKS = {"keep": "Keep it as it is.", "fold": "Fold it to its title, a tap away.", "remove": "Delete it."}
+PICKS = {"keep": "Keep it as it is.", "remove": "Delete it."}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -29,7 +29,12 @@ class Curation(Subject):
 
 
 def thread(post: Post) -> str:
-    return (permalink(post.to, True) or "") if post.to and post.to.startswith("https://") else post.where
+    return permalink(post.to if post.to and post.to.startswith("https://") else post.ref, True) or ""
+
+
+def covers(posts: list[Post]) -> dict[str, str]:
+    return {p.id: later[-1] for i, p in enumerate(posts[:-1])
+            if (later := [q.id for q in posts[i + 1 :] if q.about == p.about and q.id != f"{p.id}.thread"])}
 
 
 def shown(state: State, lane: str) -> list[Post]:
@@ -101,7 +106,7 @@ def wake(state: State, event: Event, cur: Curation) -> Result:
     heard = {
         k: seq(a.id) for a in state.of(Ask) if a.source.startswith("https://") and (k := permalink(a.source, True))
     }
-    unanswered = [k for p, k in zip(posts, keys) if seq(p.id) > heard.get(permalink(p.to or p.ref, True) or "", 0)]
+    unanswered = [k for p, k in zip(posts, keys) if seq(p.id) > heard.get(k, 0)]
     if not (threads := [k for k in dict.fromkeys(unanswered) if keys.count(k) > 1]):
         return state.put(replace(cur, wait=None)), []
     state = state.put(replace(cur, wait=Wait(deadline=event.at + LEASE)))
@@ -113,7 +118,10 @@ WAKE[Curation] = wake
 
 
 def picked(state: State, data: Mapping[str, Any], answers: Mapping[str, bool | str]) -> dict[str, Any]:
-    return {pick: [id for id, got in answers.items() if got == pick] for pick in ("fold", "remove")}
+    remove = [id for id, got in answers.items() if got == "remove"]
+    covered = covers([p for p in shown(state, state[data["about"]].lane) if thread(p) == data["thread"]])
+    fold = [id for id, got in answers.items() if got == "fold" and covered.get(id) not in (None, *remove)]
+    return {"fold": fold, "covers": {id: covered[id] for id in fold}, "remove": remove}
 
 
 @question("curate", picked)
@@ -130,7 +138,7 @@ def ask(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Question
             under = [a.words for a in asked if a.source != p.ref and permalink(a.source, True) == root]
             seen[p.id] |= {"owner_replies_under_it": under} if under else {}
     here = {r for p in posts for r in Doc.of(p.doc).refs} | {
-        p.about for p in state.of(Post) if not p.gone and key in (thread(p), permalink(p.ref, True))
+        p.about for p in state.of(Post) if not p.gone and thread(p) == key
     }
     cards = {
         d.id: f"{label(state, d.doc)}: {flat(d.doc)}"
@@ -138,8 +146,13 @@ def ask(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Question
         if d.lane == cur.lane
         and (d.id in here or ((a := owning(state, d.id)) is not None and permalink(a.source, True) == key))
     }
+    covered = covers(posts)
     return {"posts": seen, "owner_words": words, "open_cards": cards}, {
-        p.id: Pick(ASK.format(id=p.id), PICKS) for p in posts[:-1]
+        p.id: Pick(
+            ASK.format(id=p.id),
+            PICKS | ({"fold": f"Fold it as covered by `posts.{c}`."} if (c := covered.get(p.id)) else {}),
+        )
+        for p in posts[:-1]
     }
 
 
@@ -151,4 +164,4 @@ def judged(state: State, event: Event) -> Result:
         tuple(id for id in event.data[pick] if not refused(state.subjects, cur.lane, {pick: [id]}))
         for pick in ("fold", "remove")
     )
-    return tidy(state, event, fold, remove)
+    return tidy(state, event, fold, remove, event.data.get("covers"))
