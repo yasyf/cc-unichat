@@ -823,9 +823,8 @@ def cursor_tool(event: Mapping[str, Any]) -> tuple[str, Any]:
 
 def tool_step(name: str, a: Any) -> str | None:
     info = step_input(a) if isinstance(a, Mapping) else {}
-    if desc := info.get("description"):
-        return desc
-    return f"{name} {info['arg']}"[:200] if name in ACTION_TOOLS and "arg" in info else None
+    arg = info.get("arg")
+    return info.get("description") or (f"{name} {arg}"[:200] if name in ACTION_TOOLS and arg else None)
 
 
 def unwrap_shell(cmd: str) -> str:
@@ -849,7 +848,7 @@ def step_input(a: Mapping[str, Any]) -> dict[str, str]:
         text = only
     else:
         text = "\n".join(f"{k}: {v if isinstance(v, str) else json.dumps(v)}" for k, v in clean.items())
-    arg = str(pick).partition("\n")[0][:120]
+    arg = str(pick).strip().partition("\n")[0][:120]
     title = desc or (unwrap_shell(cmd).partition("\n")[0][:120] if isinstance(cmd, str) and cmd.strip() else arg)
     return {k: v for k, v in (("arg", arg), ("description", desc), ("title", title), ("input", text[:4000])) if v}
 
@@ -905,8 +904,10 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
             row = calls.setdefault(e["callId"], {"id": e["callId"], "tool": name, "title": name})
             info = step_input(a) if isinstance(a, Mapping) and a else {}
             if e["name"] == "mcp":
-                info.pop("arg", None)
-                info |= dict.fromkeys(("title", "description"), info.get("description") or name)
+                arg = info.pop("arg", "")
+                hit = isinstance(a, Mapping) and any(isinstance(a.get(k), str) and a[k].strip() for k in STEP_ARGS)
+                label = info.get("description") or (f"{name} {arg}" if hit else name)
+                info |= dict.fromkeys(("title", "description"), label)
             row |= {"tool": name} | info if a else {}
             row |= {"ok": "success" in r, "output": step_output(r)} if (r := e.get("result")) else {}
     note("".join(said))
