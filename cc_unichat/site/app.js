@@ -1090,9 +1090,21 @@ function wordsDisclosure(id, ask) {
   const title = String(ask.title ?? '').trim();
   if (ask.his) return ask.words && ask.words.trim() !== title ? wordsFold(id, 'Your words', ask.words) : '';
   const parts = [];
-  if (ask.your_words?.trim()) parts.push(wordsFold(`${id}:his`, 'Your words', ask.your_words));
-  if (ask.words && ask.words.trim() !== title) parts.push(wordsFold(id, 'Full brief', ask.words));
+  const his = ask.your_words?.trim() || '';
+  if (his) parts.push(wordsFold(`${id}:his`, 'Your words', ask.your_words));
+  if (ask.words && ask.words.trim() !== title && ask.words.trim() !== his) parts.push(wordsFold(id, 'Full brief', ask.words));
   return parts.join('');
+}
+
+function askLeadPage(askId, data) {
+  const lane = data.lane && view.lanes.find((l) => l.id === data.lane);
+  const candidateId = lane?.asks?.length === 1 && lane.asks[0] === askId && lane.page
+    ? lane.page
+    : data.pages?.length === 1 ? data.pages[0].id : null;
+  const page = candidateId && pageOf(candidateId);
+  if (!page) return null;
+  if (page.summary || page.glance?.status || (page.title && page.title !== data.title)) return page;
+  return null;
 }
 
 function taskCounts(tasks) {
@@ -1758,10 +1770,24 @@ function itemHTML() {
     const closedSection = closedRelated.length ? `<details class="ask-fold" data-key="past-related-${esc(route.id)}"><summary>Past decisions &amp; changes (${closedRelated.length})</summary><div class="ask-fold-body">${closedRelated.map((id) => { const s = subject(id) ?? { title: id, kind: guessKind(id) }; return link(itemHref(id), `<span>${inline(s.title)}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row'); }).join('')}</div></details>` : '';
     const pagesSection = made.length ? `<section class="related-items"><h3 class="eyebrow">Pages</h3>${made.map((p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(p.title)}</span><span class="muted">Page ↗</span>`, 'related-row')).join('')}</section>` : '';
     const newestPosts = data.posts.slice().reverse();
+    const leadPage = askLeadPage(route.id, data);
+    let leadHTML = '';
+    let foldedPosts = newestPosts;
+    if (leadPage) {
+      const leadSummary = leadPage.summary || leadPage.glance?.status || '';
+      const leadNext = leadPage.glance?.next && leadPage.glance.next !== leadSummary ? leadPage.glance.next : '';
+      leadHTML = `<section class="ask-lead" data-key="ask-lead-${esc(route.id)}">${leadPage.title && leadPage.title !== data.title ? `<p class="ask-lead-title">${esc(leadPage.title)}</p>` : ''}${leadSummary ? `<p class="ask-lead-summary">${inline(leadSummary)}</p>` : ''}${leadNext ? `<p class="ask-lead-next">${inline(leadNext)}</p>` : ''}${link(`#/page/${encodeURIComponent(leadPage.id)}`, 'Read full report ↗', 'ask-lead-link')}</section>`;
+    } else if (data.deliverable) {
+      leadHTML = `<section class="ask-lead" data-key="ask-lead-${esc(route.id)}"><p class="ask-deliverable">${inline(data.deliverable)}</p></section>`;
+    } else if (newestPosts.length) {
+      leadHTML = `<section class="ask-lead post" data-key="${esc(newestPosts[0].id)}">${docPage(newestPosts[0].doc, `post-${newestPosts[0].id}`)}<time class="post-time">${clock(newestPosts[0].at)} ${esc(zoneLabel())}</time></section>`;
+      foldedPosts = newestPosts.slice(1);
+    }
     const showAllPosts = expandedUpdates.has(route.id);
-    const shownPosts = showAllPosts ? newestPosts : newestPosts.slice(0, 3);
-    const updatesSection = data.posts.length ? `<details class="updates-disclosure" data-key="updates-${esc(route.id)}"><summary>Updates (${data.posts.length})</summary><div class="updates-body">${shownPosts.map((post) => `<section class="post" data-key="${esc(post.id)}">${docPage(post.doc, `post-${post.id}`)}<time class="post-time">${clock(post.at)} ${esc(zoneLabel())}</time></section>`).join('')}${data.posts.length > 3 ? `<button type="button" class="subtle-button updates-toggle" data-updates-toggle="${esc(route.id)}">${showAllPosts ? 'Show newest 3' : `Show all ${data.posts.length} updates`}</button>` : ''}</div></details>` : '';
-    return `<article class="item-page" data-key="item-${esc(route.id)}"><p class="item-status"><span class="status-dot ${liveStep ? 'live' : statusDot(data.status)}"></span>${esc(liveStep ? `${data.status} · ${liveStep}` : statusText)}${data.reason ? ` · ${esc(data.reason)}` : ''}</p>${errorFold(route.id, data.raw_reason)}${data.deliverable ? `<p class="ask-deliverable">${inline(data.deliverable)}</p>` : ''}${wordsDisclosure(route.id, data)}${relatedItems(data.on, 'Waiting on', archived)}${tasks.length ? `<section class="related-items"><cc-page id="cc-page-ask-tasks" data-key="cc-ask-tasks-${esc(route.id)}" data-preserve></cc-page></section>` : ''}${relatedItems(openRelated, 'Open decisions & changes', archived)}${pagesSection}${closedSection}${updatesSection}${archived ? '<p class="muted"><a href="#/history">See full timeline in History →</a></p>' : thread(route.id)}</article>`;
+    const shownPosts = showAllPosts ? foldedPosts : foldedPosts.slice(0, 3);
+    const updatesLabel = foldedPosts.length < newestPosts.length ? 'Earlier updates' : 'Updates';
+    const updatesSection = foldedPosts.length ? `<details class="updates-disclosure" data-key="updates-${esc(route.id)}"><summary>${updatesLabel} (${foldedPosts.length})</summary><div class="updates-body">${shownPosts.map((post) => `<section class="post" data-key="${esc(post.id)}">${docPage(post.doc, `post-${post.id}`)}<time class="post-time">${clock(post.at)} ${esc(zoneLabel())}</time></section>`).join('')}${foldedPosts.length > 3 ? `<button type="button" class="subtle-button updates-toggle" data-updates-toggle="${esc(route.id)}">${showAllPosts ? 'Show newest 3' : `Show all ${foldedPosts.length} updates`}</button>` : ''}</div></details>` : '';
+    return `<article class="item-page" data-key="item-${esc(route.id)}">${leadHTML}<p class="item-status"><span class="status-dot ${liveStep ? 'live' : statusDot(data.status)}"></span>${esc(liveStep ? `${data.status} · ${liveStep}` : statusText)}${data.reason ? ` · ${esc(data.reason)}` : ''}</p>${errorFold(route.id, data.raw_reason)}${wordsDisclosure(route.id, data)}${relatedItems(data.on, 'Waiting on', archived)}${tasks.length ? `<section class="related-items"><cc-page id="cc-page-ask-tasks" data-key="cc-ask-tasks-${esc(route.id)}" data-preserve></cc-page></section>` : ''}${relatedItems(openRelated, 'Open decisions & changes', archived)}${pagesSection}${closedSection}${updatesSection}${archived ? '<p class="muted"><a href="#/history">See full timeline in History →</a></p>' : thread(route.id)}</article>`;
   }
   if (item.kind === 'Task') {
     const st = data.status ?? (data.open ? 'working' : 'done');
@@ -1925,7 +1951,7 @@ function renderContext() {
   const runs = queued ? [] : view.runs.filter((r) => r.live && (r.about === subjectId || (askId && (r.ask === askId || ask?.on?.includes(r.id))) || (!subjectId && lane && r.lane === lane)));
   let html = '';
   if (selected && !queued && route.page !== 'item') html += `<section class="context-section"><h2 class="eyebrow">In focus</h2><h3>${esc(selected.name)}</h3>${selected.counts?.total ? `<div class="context-ring">${progressRing(selected.counts.done, selected.counts.total, selected.countScope || '')}</div>` : ''}<p>${inline(selected.role)}</p>${selected.progress && selected.progress !== selected.role ? `<p class="context-progress">${inline(selected.progress)}</p>` : ''}${link(selected.href, 'Open full page ↗', 'context-link')}</section>`;
-  if (ask) {
+  if (ask && item?.kind !== 'Ask') {
     const hisText = ask.his ? ask.words : ask.your_words;
     const label = hisText ? 'Your words' : 'Full brief';
     const text = hisText || ask.words;
