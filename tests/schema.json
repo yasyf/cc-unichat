@@ -1092,6 +1092,10 @@
       "default": true,
       "type": "float | None"
     },
+    "stepped": {
+      "default": true,
+      "type": "float | None"
+    },
     "stream": {
       "default": true,
       "type": "str | None"
