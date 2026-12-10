@@ -972,7 +972,8 @@ async def test_history_from_real_log_names_what_finished_for_which_ask_and_why(t
     assert list(turns.values()) == pytest.approx([0.31, 0.19])
     failed = next(m for m in hist if m["subject"] == "run-4")
     assert (failed["label"], failed["status"], failed["ask"]) == ("Implementer failed", "failed", "ask-1")
-    assert failed["text"] == "unstarted: KeyError: 'cursor_env'"
+    assert failed["text"] == "Add a slugify function to textkit"
+    assert failed["reason"] == "unstarted: KeyError: 'cursor_env'"
     decided = next(m for m in hist if m["kind"] == "decision.answered")
     assert (decided["label"], decided["text"], decided["ask"]) == ("You decided", "Roll back?: Yes", "ask-1")
     for task in daemon.running:
@@ -997,7 +998,10 @@ async def test_a_stopped_run_shows_once_in_history_with_its_reason_said_once(tmp
     daemon.submit("run.ended", late.id, {"outcome": "stopped", "result": "stopped: superseded"})
 
     ended = [m for m in channel.page()["history"] if m["subject"] in ("run-3", late.id)]
-    assert [(m["subject"], m["text"]) for m in ended] == [("run-3", "Reviewed head is merged"), (late.id, "superseded")]
+    assert [(m["subject"], m["text"], m["reason"]) for m in ended] == [
+        ("run-3", "Add a slugify function to textkit", "Reviewed head is merged"),
+        (late.id, "Add its tests", "superseded"),
+    ]
     first = (ended[0]["label"], ended[0]["status"], ended[0]["at"])
     assert first == ("Implementer stopped", "stopped", daemon.state["run-3"].finished)
     for task in daemon.running:
@@ -1944,7 +1948,12 @@ async def test_stopped_runs_are_neutral_history_dedupes_double_end_and_skips_coo
     assert not any(m["subject"] == "run-2" for m in hist)
     ends = [m for m in hist if m["subject"] == run_id]
     assert len(ends) == 1
-    assert (ends[0]["label"], ends[0]["status"], ends[0]["text"]) == ("Builder stopped", "stopped", "Already merged")
+    assert (ends[0]["label"], ends[0]["status"], ends[0]["text"], ends[0]["reason"]) == (
+        "Builder stopped",
+        "stopped",
+        "Measure GHA runner cost on main",
+        "Already merged",
+    )
     for task in daemon.running:
         task.cancel()
 
