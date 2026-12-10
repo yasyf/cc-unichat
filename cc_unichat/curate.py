@@ -1,20 +1,18 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
 from .doc import Doc
-from .hosts import PROFILES
+from .hosts import PROFILES, seq
 from .judge import Pick, Questions, question
 from .model import WEB, Ask, Decision, Effect, Event, Post, State, Subject, Wait
-from .reduce import AFTER, RULES, WAKE, Result, about, lane_of, on, owning, permalink, publish, tidy
+from .reduce import AFTER, RULES, WAKE, Result, label, lane_of, on, owning, permalink, publish, tidy
 from .speak import flat
 from .spend import clock
 
 AFTER_SECONDS, LEASE = float(PROFILES["curate"]["after"]), float(PROFILES["curate"]["lease"])
-SEQ = re.compile(r"-(\d+)")
 ASK = (
     "`posts` went to the owner, a busy reader, in one Slack thread, oldest first, beside their own words there,"
     " `owner_words`; `open_cards` are the open decision cards waiting on them in this thread. The goal: the thread"
@@ -28,7 +26,6 @@ PICKS = {"keep": "Keep it as it is.", "fold": "Fold it to its title, a tap away.
 @dataclass(frozen=True, kw_only=True)
 class Curation(Subject):
     lane: str
-    since: float = 0.0
 
 
 def thread(post: Post) -> str:
@@ -81,45 +78,32 @@ def curated(state: State, event: Event) -> Result:
     return state.put(now), []
 
 
-def seq_of(id: str) -> int:
-    return int(m[1]) if (m := SEQ.search(id)) else 0
-
-
-def answered(state: State, post: Post) -> bool:
-    key = permalink(post.to if post.to and post.to.startswith("https://") else post.ref, True)
-    at = seq_of(post.id)
-    return bool(key) and any(
-        a.source.startswith("https://") and permalink(a.source, True) == key and seq_of(a.id) > at
-        for a in state.of(Ask)
-    )
-
-
 def armed(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     lane: str | None = None
     if event.kind == "post.published" and not getattr(before.subjects.get(event.subject), "ref", ""):
         if isinstance(post := after.subjects.get(event.subject), Post) and (s := after.subjects.get(post.about)):
             lane = None if isinstance(s, Decision) else lane_of(after, post.about)
-    elif event.kind == "owner.said" and before is not after:
-        base, key = permalink(event.subject), permalink(event.subject, True)
-        if (ts := event.data.get("thread")) and (ch := event.data.get("channel")) and (base is None or key == base):
-            key = f"{ch}/{str(ts).replace('.', '')}"
-        if key and (event.data.get("thread") or (base is not None and key != base)):
-            found = about(after, key)
-            lanes = (ln for p in after.of(Post) if thread(p) == key and (ln := lane_of(after, p.about)))
-            lane = (lane_of(after, found.id) if found else None) or next(lanes, None)
+    elif (
+        event.kind == "owner.said"
+        and event.data.get("thread")
+        and isinstance(ask := after.subjects.get(f"ask-{event.seq}"), Ask)
+    ):
+        lane = ask.lane or lane_of(after, ask.about or "")
     if not lane or isinstance(cur := after.subjects.get(f"curate-{lane}"), Curation) and cur.open:
         return after, effects
-    since = cur.since if isinstance(cur, Curation) else 0.0
-    due = Curation(id=f"curate-{lane}", wait=Wait(deadline=event.at + AFTER_SECONDS), lane=lane, since=since)
+    due = Curation(id=f"curate-{lane}", wait=Wait(deadline=event.at + AFTER_SECONDS), lane=lane)
     return after.put(due), effects
 
 
 def wake(state: State, event: Event, cur: Curation) -> Result:
     posts = shown(state, cur.lane)
     keys = [thread(p) for p in posts]
-    unanswered = [thread(p) for p in posts if not answered(state, p)]
+    heard = {
+        k: seq(a.id) for a in state.of(Ask) if a.source.startswith("https://") and (k := permalink(a.source, True))
+    }
+    unanswered = [k for p, k in zip(posts, keys) if seq(p.id) > heard.get(permalink(p.to or p.ref, True) or "", 0)]
     if not (threads := [k for k in dict.fromkeys(unanswered) if keys.count(k) > 1]):
-        return state.put(replace(cur, wait=None, since=event.at)), []
+        return state.put(replace(cur, wait=None)), []
     state = state.put(replace(cur, wait=Wait(deadline=event.at + LEASE)))
     return state, [Effect("judge", {"question": "curate", "about": cur.id, "thread": key}) for key in threads]
 
@@ -145,16 +129,14 @@ def ask(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Question
         if (root := permalink(p.ref, True)) != key:
             under = [a.words for a in asked if a.source != p.ref and permalink(a.source, True) == root]
             seen[p.id] |= {"owner_replies_under_it": under} if under else {}
-    refs, live = {r for p in posts for r in Doc.of(p.doc).refs}, [p for p in state.of(Post) if not p.gone]
+    here = {r for p in posts for r in Doc.of(p.doc).refs} | {
+        p.about for p in state.of(Post) if not p.gone and key in (thread(p), permalink(p.ref, True))
+    }
     cards = {
-        d.id: flat(d.doc)
+        d.id: f"{label(state, d.doc)}: {flat(d.doc)}"
         for d in state.live(Decision)
         if d.lane == cur.lane
-        and (
-            d.id in refs
-            or (isinstance(a := state.subjects.get(d.ask), Ask) and permalink(a.source, True) == key)
-            or any(p.about == d.id and key in (thread(p), permalink(p.ref, True)) for p in live)
-        )
+        and (d.id in here or ((a := owning(state, d.id)) is not None and permalink(a.source, True) == key))
     }
     return {"posts": seen, "owner_words": words, "open_cards": cards}, {
         p.id: Pick(ASK.format(id=p.id), PICKS) for p in posts[:-1]
@@ -164,7 +146,7 @@ def ask(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Question
 @on("judge:curate")
 def judged(state: State, event: Event) -> Result:
     cur = state[event.subject]
-    state = state.put(replace(cur, wait=None, since=event.at))
+    state = state.put(replace(cur, wait=None))
     fold, remove = (
         tuple(id for id in event.data[pick] if not refused(state.subjects, cur.lane, {pick: [id]}))
         for pick in ("fold", "remove")

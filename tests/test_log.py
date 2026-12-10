@@ -562,7 +562,7 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             records=(("p/RL001", "ctx/p/RL001.md"), ("p/RL002", "ctx/p/RL002.md")),
             error="",
         ),
-        Curation(id="curate-lane-1", wait=Wait(deadline=50.0), lane="lane-1", since=10.0),
+        Curation(id="curate-lane-1", wait=Wait(deadline=50.0), lane="lane-1"),
         Follower(id="cci:ccu", wait=None, attempt=2, tries=1, up=4.0, cursor=99),
         Transport(id="transport", wait=None, attempt=1, tries=0, up=5.0, cursor=0, error="eof", lost=3.0),
         Heard(id="heard:f1", wait=None, kind="owner.said", at=6.0),
