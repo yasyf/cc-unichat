@@ -465,13 +465,12 @@ def ruling(scope: str, words: str, supersedes: str | None, source: str, ledger: 
 @click.argument("doc", type=json.loads)
 @click.option("--page", help="A page of yours to revise in place instead of making a new one.")
 def page(about: str, doc: Any, page: str | None) -> None:
-    """Make a page about a subject from cc-ui blocks such as story, compare, before_after, table, diagram, chart,
-    callout, cards and custom: DOC is {"title", "summary", "blocks"}.
+    """Draw a page from cc-ui blocks: DOC is {"title", "summary", "glance", "blocks"} with compare, before_after,
+    diagram, chart, risk, custom, and live blocks (tasks, cards, progress/steps, scope).
 
-    Its blocks bind to live subjects by id. Use a page when a design, plan or choice reads better as a one-pager with a
-    diagram. It takes every cc-ui block: a doc's blocks, story beats, compare, before_after, risk, callout, diagram,
-    chart, custom (a sandboxed exhibit of your own html, css and code),
-    {"kind": "cards"|"live"|"progress", "items": [ids]}, which draws those subjects live, and {"kind": "cost"}.
+    Blocks may fold with "fold": true. Live blocks (tasks, cards, live, progress, path, waits, stack, staging, approve)
+    bind by "scope": "lane:<id>"|"ask:<id>"|"all", "items": [ids], or "steps" (for progress/path); {"kind": "cost"}
+    tracks spend; custom takes sandboxed html, css and code.
     """
     asyncio.run(pages.install())
     try:
