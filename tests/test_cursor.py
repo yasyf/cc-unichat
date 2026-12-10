@@ -286,9 +286,7 @@ async def test_cursor_followup_and_steer_with_409_fallback(tmp_path: Path, monke
         needs=steer_needs,
     )
     steered_run = Run(id="run-2", wait=Wait(deadline=1.0), role="implement", about="task-2", lane="lane-a")
-    budget = spend.Budget(
-        id=spend.BUDGET, wait=None, ceilings={"0": 1.0, "1": 1.0, "2": 1.0}, meta=0.15, zone="UTC"
-    )
+    budget = spend.Budget(id=spend.BUDGET, wait=None, ceilings={"0": 1.0, "1": 1.0, "2": 1.0}, meta=0.15, zone="UTC")
     steered_state = state.put(budget, steered_task, steered_run)
     steered_eff = Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-2", "lane": "lane-a"})
     assert (await run.start("2.1", steered_eff, steered_state))[0] == "run.started"
@@ -583,8 +581,10 @@ async def test_implement_task_without_a_repo_is_refused_at_the_tool_and_any_repo
 @pytest.mark.anyio
 async def test_a_repo_whose_config_names_no_environment_runs_in_the_one_cursor_environment_holding_only_it() -> None:
     pages = {
-        "": {"items": [{"id": "both", "repos": [{"url": "https://github.com/o/r"}, {"url": "https://github.com/o/s"}]}],
-             "nextCursor": "p2"},
+        "": {
+            "items": [{"id": "both", "repos": [{"url": "https://github.com/o/r"}, {"url": "https://github.com/o/s"}]}],
+            "nextCursor": "p2",
+        },
         "p2": {"items": [{"id": "only", "repos": [{"url": "https://github.com/O/R"}]}, {"id": "other", "repos": []}]},
     }
 
@@ -648,7 +648,9 @@ async def test_cursor_run_stop_for_stopped_task_cancels_agent_with_lanes_reason(
     )
     assert data["dollars"] == pytest.approx(5.7886)
     assert data["tokens"] == {
-        f"{CURSOR}/input": 314_169, f"{CURSOR}/output": 94_251, f"{CURSOR}/cache_read": 8_325_621,
+        f"{CURSOR}/input": 314_169,
+        f"{CURSOR}/output": 94_251,
+        f"{CURSOR}/cache_read": 8_325_621,
         f"{CURSOR}/cache_write": 0,
     }
 
@@ -817,8 +819,15 @@ async def test_cursor_create_handles_409_conflict_and_rejects_4xx_without_lookup
 def unconfigured_state(repo_name: str, *, task_id: str = "task-1", run_id: str = "run-1") -> State:
     lane = Lane(id="lane-a", wait=Wait(deadline=1.0), channel="C1")
     ask = Ask(id="ask-1", wait=Wait(deadline=1.0), words="ship it", source="C1:1", lane="lane-a")
-    task = Task(id=task_id, wait=Wait(deadline=1.0), ask="ask-1", lane="lane-a", role="implement",
-                brief="fix ui", repo=repo_name)
+    task = Task(
+        id=task_id,
+        wait=Wait(deadline=1.0),
+        ask="ask-1",
+        lane="lane-a",
+        role="implement",
+        brief="fix ui",
+        repo=repo_name,
+    )
     current = Run(id=run_id, wait=Wait(deadline=1.0), role="implement", about=task_id)
     return State().put(lane, ask, task, current)
 
@@ -854,22 +863,26 @@ async def test_yasyf_repo_with_no_config_auto_creates_cursor_env_once_then_reuse
     monkeypatch.setattr(changes, "REPOS", {})
 
     k1, _, d1 = await run.start(
-        "8.0", Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}),
+        "8.0",
+        Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}),
         unconfigured_state("yasyf/cc-ui"),
     )
     assert k1 == "run.started" and d1["host"] == f"{CURSOR}:bc-1"
-    assert created_bodies == [{
-        "owner": "personal",
-        "name": "yasyf/cc-ui",
-        "repos": [{"url": "https://github.com/yasyf/cc-ui"}],
-        "repoFile": {"url": "https://github.com/yasyf/cc-ui"},
-    }]
+    assert created_bodies == [
+        {
+            "owner": "personal",
+            "name": "yasyf/cc-ui",
+            "repos": [{"url": "https://github.com/yasyf/cc-ui"}],
+            "repoFile": {"url": "https://github.com/yasyf/cc-ui"},
+        }
+    ]
     assert agent_envs == [{"type": "cloud", "id": "env-cc-ui"}]
     assert json.loads(Path(d1["stream"]).read_text().splitlines()[0])["env"] == {"type": "cloud", "id": "env-cc-ui"}
 
     seen.clear()
     k2, _, d2 = await run.start(
-        "8.1", Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-2"}),
+        "8.1",
+        Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-2"}),
         unconfigured_state("Yasyf/CC-UI", task_id="task-2", run_id="run-2"),
     )
     assert k2 == "run.started" and d2["host"] == f"{CURSOR}:bc-2"
@@ -879,7 +892,8 @@ async def test_yasyf_repo_with_no_config_auto_creates_cursor_env_once_then_reuse
     hosts.CURSOR_ENVS.clear()
     seen.clear()
     k3, _, d3 = await run.start(
-        "8.2", Effect("run.start", {"run": "run-3", "role": "implement", "about": "task-3"}),
+        "8.2",
+        Effect("run.start", {"run": "run-3", "role": "implement", "about": "task-3"}),
         unconfigured_state("yasyf/cc-ui", task_id="task-3", run_id="run-3"),
     )
     assert k3 == "run.started" and d3["host"] == f"{CURSOR}:bc-3"
@@ -909,14 +923,16 @@ async def test_existing_single_repo_env_reused_and_ambiguous_envs_refused(
     monkeypatch.setattr(changes, "REPOS", {})
 
     k1, _, d1 = await run.start(
-        "9.0", Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}),
+        "9.0",
+        Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}),
         unconfigured_state("yasyf/cc-present"),
     )
     assert k1 == "run.started" and d1["host"] == f"{CURSOR}:bc-p"
     assert not any(r.method == "POST" and r.url.path == "/v1/environments" for r in seen)
 
     k2, _, d2 = await run.start(
-        "9.1", Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-2"}),
+        "9.1",
+        Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-2"}),
         unconfigured_state("yasyf/dup", task_id="task-2", run_id="run-2"),
     )
     assert k2 == "run.ended" and d2["outcome"] == "unstarted"
@@ -960,10 +976,16 @@ async def test_concurrent_launches_for_same_yasyf_repo_create_env_only_once(
     monkeypatch.setattr(run, "cursor_client", lambda: CursorCloud("cur_test_key", transport=transport))
 
     r1, r2 = await asyncio.gather(
-        run.start("10.0", Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}),
-                  unconfigured_state("yasyf/cc-ui", task_id="task-1", run_id="run-1")),
-        run.start("10.1", Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-2"}),
-                  unconfigured_state("Yasyf/CC-UI", task_id="task-2", run_id="run-2")),
+        run.start(
+            "10.0",
+            Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}),
+            unconfigured_state("yasyf/cc-ui", task_id="task-1", run_id="run-1"),
+        ),
+        run.start(
+            "10.1",
+            Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-2"}),
+            unconfigured_state("Yasyf/CC-UI", task_id="task-2", run_id="run-2"),
+        ),
     )
     assert r1[0] == "run.started" and r2[0] == "run.started"
     assert list_calls == 1 and create_calls == 1
@@ -1035,7 +1057,8 @@ async def test_non_yasyf_repo_and_invalid_repo_fail_without_creating(
     monkeypatch.setattr(changes, "REPOS", {})
 
     k1, _, d1 = await run.start(
-        "11.0", Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}),
+        "11.0",
+        Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}),
         unconfigured_state("acme/new-service"),
     )
     assert k1 == "run.ended" and d1["outcome"] == "unstarted"
@@ -1045,7 +1068,8 @@ async def test_non_yasyf_repo_and_invalid_repo_fail_without_creating(
 
     seen.clear()
     k2, _, d2 = await run.start(
-        "11.1", Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-2"}),
+        "11.1",
+        Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-2"}),
         unconfigured_state("no-slash", task_id="task-2", run_id="run-2"),
     )
     assert k2 == "run.ended" and d2["outcome"] == "unstarted"
@@ -1150,14 +1174,16 @@ async def test_stale_cached_cursor_env_is_evicted_and_recreated_on_404(
     monkeypatch.setattr(changes, "REPOS", {})
 
     k1, _, d1 = await run.start(
-        "12.0", Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}),
+        "12.0",
+        Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}),
         unconfigured_state("yasyf/cc-ui"),
     )
     assert k1 == "run.started" and d1["host"] == f"{CURSOR}:bc-env-1"
 
     envs.clear()
     k2, _, d2 = await run.start(
-        "12.1", Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-2"}),
+        "12.1",
+        Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-2"}),
         unconfigured_state("yasyf/cc-ui", task_id="task-2", run_id="run-2"),
     )
     assert k2 == "run.started" and d2["host"] == f"{CURSOR}:bc-env-2"

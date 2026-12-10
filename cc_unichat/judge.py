@@ -423,7 +423,11 @@ async def judge(id: str, effect: Effect, state: State) -> Outcome | None:
 
 
 def raw(s: Subject | None) -> str | None:
-    return getattr(s, {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and s.outcome == "ok" else "_"), None)
+    return getattr(
+        s,
+        {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and s.outcome == "ok" else "_"),
+        None,
+    )
 
 
 def titling(before: State, after: State, event: Event, effects: list[Effect]) -> Result:

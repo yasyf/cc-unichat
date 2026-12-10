@@ -99,13 +99,23 @@ def change_row(state: State, c: Change, names: Mapping[str, str]) -> dict[str, A
     return row | {"project": project_name(state, ask, names) if isinstance(ask, Ask) else None}
 
 
-def ask_row(state: State, a: Ask, summary: pages.AskSummary | None, held: Mapping[str, set[str]],
-            names: Mapping[str, str], posts: Sequence[dict[str, Any]], ask_pages: Sequence[pages.Page],
-            tasks: Sequence[Task], changes: Sequence[Change], decs: Sequence[Decision]) -> dict[str, Any]:
+def ask_row(
+    state: State,
+    a: Ask,
+    summary: pages.AskSummary | None,
+    held: Mapping[str, set[str]],
+    names: Mapping[str, str],
+    posts: Sequence[dict[str, Any]],
+    ask_pages: Sequence[pages.Page],
+    tasks: Sequence[Task],
+    changes: Sequence[Change],
+    decs: Sequence[Decision],
+) -> dict[str, Any]:
     s = summary or pages.AskSummary("done", None, False, (), (), None)
     made = [{"id": p.id, "title": pages.page_title(state, p)} for p in ask_pages]
-    extra = {k: v for k, v in (("your_words", pages.owner_words(state, a)),
-                               ("deliverable", context.deliverable_of(a))) if v}
+    extra = {
+        k: v for k, v in (("your_words", pages.owner_words(state, a)), ("deliverable", context.deliverable_of(a))) if v
+    }
     row = {f: getattr(a, f) for f in ("id", "lane", "about", "words", "open")} | {"progress": s.progress, "pages": made}
     row |= {"has_work": s.has_work, "his": a.parent is None and a.source not in state.subjects} | extra
     row |= {"title": a.title or pages.short(a.words, 72, True), "status": s.status, "reason": s.reason}
@@ -141,8 +151,9 @@ def item_row(state: State, id: str, at: float) -> dict[str, Any] | None:
         ps = [{"id": p.id, "doc": p.doc, "at": p.at} for p in posts[id] if p.ref]
         pgs, cs = [p for p in state.of(pages.Page) if p.about == id], [c for c in state.of(Change) if c.ask == id]
         ds = [d for d in state.of(Decision) if d.ask == id and not pages.rejected(state, d, posts)]
-        return {"kind": "ask"} | ask_row(state, s, summary, holders(state), lane_names(state),
-                                         ps, pgs, [state[i] for i in kept], cs, ds)
+        return {"kind": "ask"} | ask_row(
+            state, s, summary, holders(state), lane_names(state), ps, pgs, [state[i] for i in kept], cs, ds
+        )
     if isinstance(s, Task):
         ask_tasks = [t.id for t in state.of(Task) if t.ask == s.ask] if s.ask else [s.id]
         _, absorbed = pages.units(state, ask_tasks)
@@ -227,9 +238,14 @@ def project(state: State, at: float) -> dict[str, Any]:
             lid = named or (ln.id if ln.context or ln.id == META else MAIN)
             by_proj[lane_project(state, lid, names)].setdefault(ln.id, [])
     projs = [
-        {"name": p, "key": p, "lanes": [
-            {"id": i, "asks": a} for i, a in sorted(d.items(), key=lambda x: (not x[1], -lane_at.get(x[0], 0.0), x[0]))
-        ]}
+        {
+            "name": p,
+            "key": p,
+            "lanes": [
+                {"id": i, "asks": a}
+                for i, a in sorted(d.items(), key=lambda x: (not x[1], -lane_at.get(x[0], 0.0), x[0]))
+            ],
+        }
         for p, d in sorted(
             by_proj.items(),
             key=lambda kv: (not any(kv[1].values()), -max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0]),
@@ -248,8 +264,18 @@ def project(state: State, at: float) -> dict[str, Any]:
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
     out["asks"] = {
-        a.id: ask_row(state, a, sums[a.id], held, names, posts_by[a.id], pages_by[a.id],
-                      tasks_by[a.id], chgs_by[a.id], decs_by[a.id])
+        a.id: ask_row(
+            state,
+            a,
+            sums[a.id],
+            held,
+            names,
+            posts_by[a.id],
+            pages_by[a.id],
+            tasks_by[a.id],
+            chgs_by[a.id],
+            decs_by[a.id],
+        )
         for a in asks
     }
     out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at) for t in tasks}
@@ -297,8 +323,14 @@ def project_name(state: State, ask: Ask, names: Mapping[str, str]) -> str:
     return lane_project(state, lid, names)
 
 
-def item(state: State, decision: Decision, held: Mapping[str, set[str]], busy: bool,
-         since: float | None, names: Mapping[str, str]) -> dict[str, Any]:
+def item(
+    state: State,
+    decision: Decision,
+    held: Mapping[str, set[str]],
+    busy: bool,
+    since: float | None,
+    names: Mapping[str, str],
+) -> dict[str, Any]:
     ask, change = owning(state, decision.id), state[decision.change] if isinstance(decision, Approval) else None
     kinds = (
         (Change, 0, "change", lambda s: s.title or s.id),
@@ -309,7 +341,8 @@ def item(state: State, decision: Decision, held: Mapping[str, set[str]], busy: b
     rows = sorted(
         (n, s.id, {"id": s.id, "kind": k, "title": f(s)})
         for i in blocking(held, decision.id) - ({change.id} if change else set())
-        for cls, n, k, f in kinds if isinstance(s := state.subjects.get(i), cls)
+        for cls, n, k, f in kinds
+        if isinstance(s := state.subjects.get(i), cls)
     )
     level = rank(state, ask) if ask else (state[decision.lane].rank if decision.lane in state.subjects else 2)
     unlocks, head = [r for _, _, r in rows], change.title if change else title(decision.doc) or decision.title
@@ -355,8 +388,11 @@ def news(before: State, after: State) -> list[dict[str, str]]:
     """What a push tells the owner with a browser notification: a new item waiting on them, or a reply to their ask."""
     d_new = [d for d in after.live(Decision) if not (d.id in before.subjects and before[d.id].open)]
     told = [
-        {"title": "Needs you", "body": after[d.change].title if isinstance(d, Approval) else title(d.doc) or d.title,
-         "href": href(after, d.id)}
+        {
+            "title": "Needs you",
+            "body": after[d.change].title if isinstance(d, Approval) else title(d.doc) or d.title,
+            "href": href(after, d.id),
+        }
         for d in d_new
     ]
     for p in after.of(Post):
@@ -419,8 +455,12 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             task = about.title or pages.short(about.brief, title=True) if isinstance(about, Task) else None
             done = (sub.title if isinstance(sub, Run) else None) or task or for_title or "Turn completed"
             paid = sub.dollars if isinstance(sub, Run) else data.get("dollars", 0.0)
-            said = {"label": f"{role} {'finished' if st == 'done' else st}", "status": st, "dollars": paid,
-                    "text": done if st == "done" else (pages.failure(outcome, res) or done)}
+            said = {
+                "label": f"{role} {'finished' if st == 'done' else st}",
+                "status": st,
+                "dollars": paid,
+                "text": done if st == "done" else (pages.failure(outcome, res) or done),
+            }
         case _:
             return None
     kind = "merged" if event.kind in ("github", "change.read") else event.kind

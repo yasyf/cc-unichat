@@ -11,7 +11,14 @@ from cc_unichat.sim.grade import dangling, stalled
 from tests.walk import enqueue_paths, walk
 
 EXPECTED = (
-    "owner.unanswered", "turn.failed", "post.lost", "change.idle", "cap.host:", "stopped.", "cci.unread", "box.failed",
+    "owner.unanswered",
+    "turn.failed",
+    "post.lost",
+    "change.idle",
+    "cap.host:",
+    "stopped.",
+    "cci.unread",
+    "box.failed",
     "host.lost:",
 )
 
@@ -74,4 +81,3 @@ def test_an_open_decision_always_has_a_waker_and_an_answered_one_never_comes_bac
         answered = {d.id for d in prior.of(Decision) if not d.open}
         assert not [p.id for p in state.of(Post) if p.id not in prior.subjects and p.about in answered], event
         prior = state
-

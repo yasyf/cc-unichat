@@ -1221,11 +1221,24 @@ def test_parent_lane_page_surfaces_child_decision_and_pr_controls_for_rule_13() 
         Ask(id="ask-1", wait=until("ask-2"), words="Ship the PR", source="web/1", lane="lane-a"),
         Ask(id="ask-2", wait=until("chg-9"), words="Open the PR", source="ask-2", lane="lane-b", parent="ask-1"),
         Change(
-            id="chg-9", wait=until("dec-10"), ask="ask-2", lane="lane-b", repo="o/r", number=9,
-            title="Cut over traffic", head="abc", active=1.0, ready=True, approval="dec-10",
+            id="chg-9",
+            wait=until("dec-10"),
+            ask="ask-2",
+            lane="lane-b",
+            repo="o/r",
+            number=9,
+            title="Cut over traffic",
+            head="abc",
+            active=1.0,
+            ready=True,
+            approval="dec-10",
         ),
         Approval(
-            id="dec-10", wait=OWNER, ask="ask-2", lane="lane-b", change="chg-9",
+            id="dec-10",
+            wait=OWNER,
+            ask="ask-2",
+            lane="lane-b",
+            change="chg-9",
             doc={"blocks": [{"kind": "options", "options": [{"label": "Approve"}, {"label": "Hold"}]}]},
         ),
     )
@@ -1270,12 +1283,15 @@ def test_ask_summaries_chain_does_linear_work_and_propagates_child_state() -> No
             items.append(Ask(id=aid, wait=until(child), words=f"Step {i}", source=source, lane="lane-a", parent=parent))
         items.extend(
             (
-                Task(
-                    id="task-900", wait=until("run-900"), ask=f"ask-{n}", lane="lane-a", role="builder", brief="Run"
-                ),
+                Task(id="task-900", wait=until("run-900"), ask=f"ask-{n}", lane="lane-a", role="builder", brief="Run"),
                 Run(
-                    id="run-900", wait=Wait(deadline=60.0), role="builder", about="task-900", lane="lane-a",
-                    started=10.0, progress="Testing leaf",
+                    id="run-900",
+                    wait=Wait(deadline=60.0),
+                    role="builder",
+                    about="task-900",
+                    lane="lane-a",
+                    started=10.0,
+                    progress="Testing leaf",
                 ),
             )
         )
@@ -1304,9 +1320,6 @@ def test_ask_summaries_chain_does_linear_work_and_propagates_child_state() -> No
     assert pages.ask_status(idle_chain["ask-1"], idle_sums) == ("unanswered", None)
     assert idle_sums["ask-1"].has_work is False
     assert pages.ask_status(idle_chain["ask-2"], idle_sums) == ("idle", None)
-
-
-
 
 
 def test_a_valid_page_rewrite_updates_title_head_and_text_keeps_bound_blocks_and_redraws() -> None:

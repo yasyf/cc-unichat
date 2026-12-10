@@ -46,9 +46,18 @@ def lanes() -> State:
         Change(id="o/r#7", wait=OWNER, repo="o/r", number=7, ask="ask-1", lane="lane-uploads", head="h2", active=0.0),
         Curation(id="curate-lane-uploads", wait=OWNER, lane="lane-uploads"),
         Decision(id="dec-7", wait=None, ask="ask-1", lane="lane-uploads", doc=CARD, answer="ship monday, tell QA"),
-        pages.Page(id="page-dec-7", wait=OWNER, about="ask-1", lane="lane-uploads", title="When?", at=0.0, blocks=(
-            {"kind": "custom", "html": "x" * 50_000}, {"kind": "text", "text": "Monday is safer."},
-        )),
+        pages.Page(
+            id="page-dec-7",
+            wait=OWNER,
+            about="ask-1",
+            lane="lane-uploads",
+            title="When?",
+            at=0.0,
+            blocks=(
+                {"kind": "custom", "html": "x" * 50_000},
+                {"kind": "text", "text": "Monday is safer."},
+            ),
+        ),
     )
 
 

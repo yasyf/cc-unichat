@@ -192,4 +192,3 @@ def test_loader_line_and_ask_progress_follow_live_task_runs_and_keep_step_across
 
     story("run.ended", "run-7", outcome="ok")
     assert note(story.state, story.state["ask-1"]) == "Bash: uv run pytest"
-

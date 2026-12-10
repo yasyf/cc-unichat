@@ -1587,9 +1587,7 @@ def test_unread_inbox_mail_at_run_end_carries_over_to_the_next_turn_exactly_once
 
     woke = story("lane.asked", "lane-a", text="wake up")
     wake_seq = story.state.seq
-    assert [(e.data["role"], e.data["events"]) for e in woke if e.kind == "run.start"] == [
-        ("owner", [note2, wake_seq])
-    ]
+    assert [(e.data["role"], e.data["events"]) for e in woke if e.kind == "run.start"] == [("owner", [note2, wake_seq])]
     run3 = story.state["lane-a"].run
     assert run3 is not None and story.state["lane-a"].held == ()
     story("cci.record", "cci:ccu", kind="claim", lane="operator", text="unread claim", seq=2, to=["lane-a"])

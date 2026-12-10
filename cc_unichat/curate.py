@@ -33,9 +33,11 @@ def thread(post: Post) -> str:
 
 
 def covers(posts: list[Post]) -> dict[str, str]:
-    return {p.id: later[-1] for i, p in enumerate(posts[:-1]) if (later := [
-        q.id for q in posts[i + 1 :] if not q.folded and q.about == p.about and q.id != f"{p.id}.thread"
-    ])}
+    return {
+        p.id: later[-1]
+        for i, p in enumerate(posts[:-1])
+        if (later := [q.id for q in posts[i + 1 :] if not q.folded and q.about == p.about and q.id != f"{p.id}.thread"])
+    }
 
 
 def shown(state: State, lane: str, *, folded: bool = False) -> list[Post]:

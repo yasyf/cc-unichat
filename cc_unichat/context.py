@@ -265,7 +265,8 @@ def configured(state: State, event: Event) -> Result:
     read_data = {"repo": repo_name, "base": base, "project": project, "lane": lane.id, "op": op.id}
     state, effects = state.put(op), [*made, Effect("context.read", read_data)]
     orphans = [
-        r for r in state.live(Record)
+        r
+        for r in state.live(Record)
         if r.kind == "deviation" and r.lane in (None, lane.id) and r.id.startswith(f"{project}/")
     ]
     if not orphans:
@@ -331,9 +332,18 @@ def resolve_one(state: State, subject: str, data: Mapping[str, Any], seq: int = 
             local_id = check(Path(raw_name or f"rec-{seq}").stem, "record id")
         rel_path = target_path(base, kind, local_id, title_of(meta, body, local_id), rec_lane)
     return {
-        "lane": lane, "repo": repo_name, "base": base, "id": f"{project}/{local_id}", "local": local_id,
-        "kind": kind, "path": rel_path, "title": title_of(meta, body, local_id), "rec_lane": rec_lane,
-        "existing": existing, "meta": meta, "text": text,
+        "lane": lane,
+        "repo": repo_name,
+        "base": base,
+        "id": f"{project}/{local_id}",
+        "local": local_id,
+        "kind": kind,
+        "path": rel_path,
+        "title": title_of(meta, body, local_id),
+        "rec_lane": rec_lane,
+        "existing": existing,
+        "meta": meta,
+        "text": text,
     }
 
 
@@ -382,19 +392,41 @@ def put(state: State, event: Event) -> Result:
         lid = None if p["kind"] in IDLESS_KINDS else p["local"]
         text = p["text"] if skip else stamp(p["text"], lid, p["rec_lane"], kind=p["kind"], updated=day)
         if not skip:
-            records.append(Record(
-                id=p["id"], wait=ex.wait if isinstance(ex, Record) else None, kind=p["kind"], path=rel_path,
-                title=p["title"], status="pending", cites=as_cites(p["meta"].get("cites")), lane=first["lane"].id,
-                commit=ex.commit if isinstance(ex, Record) else "", repo=p["repo"], run=event.data.get("run"),
-            ))
+            records.append(
+                Record(
+                    id=p["id"],
+                    wait=ex.wait if isinstance(ex, Record) else None,
+                    kind=p["kind"],
+                    path=rel_path,
+                    title=p["title"],
+                    status="pending",
+                    cites=as_cites(p["meta"].get("cites")),
+                    lane=first["lane"].id,
+                    commit=ex.commit if isinstance(ex, Record) else "",
+                    repo=p["repo"],
+                    run=event.data.get("run"),
+                )
+            )
         files.append({"id": p["id"], "path": rel_path, "text": text, "title": p["title"]})
     op = Pending(
-        id=f"ctx-op-{event.seq}", wait=None, op="context.write", repo=first["repo"], lane=first["lane"].id,
-        record=first["id"], path=first["path"], records=tuple((p["id"], p["path"]) for p in items),
+        id=f"ctx-op-{event.seq}",
+        wait=None,
+        op="context.write",
+        repo=first["repo"],
+        lane=first["lane"].id,
+        record=first["id"],
+        path=first["path"],
+        records=tuple((p["id"], p["path"]) for p in items),
     )
     payload: dict[str, Any] = {
-        "repo": first["repo"], "base": first["base"], "path": first["path"], "id": first["id"],
-        "title": first["title"], "lane": first["lane"].id, "op": op.id, "read": event.data.get("read", ""),
+        "repo": first["repo"],
+        "base": first["base"],
+        "path": first["path"],
+        "id": first["id"],
+        "title": first["title"],
+        "lane": first["lane"].id,
+        "op": op.id,
+        "read": event.data.get("read", ""),
         **({"files": files} if len(files) > 1 else {"text": files[0]["text"]}),
     }
     return state.put(*records, op), [Effect("context.write", payload)]
@@ -421,11 +453,19 @@ def check_failed(state: State, repo_name: str, data: Mapping[str, Any]) -> list[
             by_pr.setdefault(rec.pr, []).append(rec)
     detail = ", ".join(f"{k}: {v}" for k, v in sorted(red.items()))
     return [
-        (recs[0].id, {
-            "op": "context.check", "id": recs[0].id, "path": recs[0].path, "repo": repo_name, "lane": recs[0].lane,
-            "pr": pr, "error": f"PR #{pr} check failed ({detail})",
-            **({"ids": [r.id for r in recs], "paths": [r.path for r in recs]} if len(recs) > 1 else {}),
-        })
+        (
+            recs[0].id,
+            {
+                "op": "context.check",
+                "id": recs[0].id,
+                "path": recs[0].path,
+                "repo": repo_name,
+                "lane": recs[0].lane,
+                "pr": pr,
+                "error": f"PR #{pr} check failed ({detail})",
+                **({"ids": [r.id for r in recs], "paths": [r.path for r in recs]} if len(recs) > 1 else {}),
+            },
+        )
         for pr, recs in sorted(by_pr.items())
     ]
 
@@ -493,8 +533,10 @@ def indexed(state: State, event: Event) -> Result:
     base, proj = event.data.get("base"), event.data.get("project")
     removed_paths, upserted = set(event.data.get("removed") or ()), {item["id"] for item in event.data["records"]}
     drop_ids = [
-        id for rec in state.of(Record)
-        if rec.id not in upserted and rec.repo in ("", repo_name)
+        id
+        for rec in state.of(Record)
+        if rec.id not in upserted
+        and rec.repo in ("", repo_name)
         and (rec.path in removed_paths or bool(base and rec.commit and rec.path.startswith(f"{base.strip('/')}/")))
         for id in (rec.id, *([f"ruling-{rec.id}"] if f"ruling-{rec.id}" in state.subjects else []))
     ]
@@ -508,8 +550,16 @@ def indexed(state: State, event: Event) -> Result:
         if kind == "deviation" and status == "open" and qualifies(state, cites, item.get("criterion")):
             wait = until(lane.id) if lane is not None else None
         rec = Record(
-            id=record_id, wait=wait, kind=kind, path=item["path"], title=item["title"], status=status,
-            cites=cites, lane=lane.id if lane else item.get("lane"), commit=commit, repo=repo_name,
+            id=record_id,
+            wait=wait,
+            kind=kind,
+            path=item["path"],
+            title=item["title"],
+            status=status,
+            cites=cites,
+            lane=lane.id if lane else item.get("lane"),
+            commit=commit,
+            repo=repo_name,
             run=existing.run if isinstance(existing, Record) else None,
         )
         state = state.put(rec)
@@ -517,10 +567,17 @@ def indexed(state: State, event: Event) -> Result:
             sup = item.get("supersedes")
             if sup and not sup.startswith("ruling-"):
                 sup = f"ruling-{project}/{sup}" if "/" not in sup else f"ruling-{sup}"
-            state = state.put(Ruling(
-                id=f"ruling-{record_id}", wait=None, words=item.get("words") or rec.title, at=event.at, supersedes=sup,
-                scope=lane.id if lane is not None else project, source=item.get("source", ""),
-            ))
+            state = state.put(
+                Ruling(
+                    id=f"ruling-{record_id}",
+                    wait=None,
+                    words=item.get("words") or rec.title,
+                    at=event.at,
+                    supersedes=sup,
+                    scope=lane.id if lane is not None else project,
+                    source=item.get("source", ""),
+                )
+            )
         elif kind == "ruling" and f"ruling-{record_id}" in state.subjects:
             state = state.drop(f"ruling-{record_id}")
         if wait is not None and lane is not None and not (isinstance(existing, Record) and existing.open):
@@ -544,7 +601,8 @@ def deviations(before: State, after: State, event: Event, effects: list[Effect])
         for id in cited(d.doc):
             citing.setdefault(id, []).append(d.id)
     open_devs = [
-        r for r in after.of(Record)
+        r
+        for r in after.of(Record)
         if r.kind == "deviation" and (r.open or (r.status == "open" and (r.id in citing or qualifies(after, r.cites))))
     ]
     for rec in open_devs:
@@ -617,8 +675,14 @@ def record_entry(project: str, path: str, content: str) -> dict[str, Any] | None
         return None
     kind, title = PREFIXES.get(local_id[:2], kind), title_of(meta, body, local_id)
     entry: dict[str, Any] = {
-        "id": f"{project}/{local_id}", "project": project, "kind": kind, "path": path, "title": title,
-        "status": str(meta.get("status") or "open"), "cites": list(as_cites(meta.get("cites"))), "lane": lane,
+        "id": f"{project}/{local_id}",
+        "project": project,
+        "kind": kind,
+        "path": path,
+        "title": title,
+        "status": str(meta.get("status") or "open"),
+        "cites": list(as_cites(meta.get("cites"))),
+        "lane": lane,
     }
     if kind == "ruling":
         q = m[1].strip() if (m := QUOTE.search(body)) else title
@@ -700,8 +764,11 @@ async def pr_changes(home: str, number: int, commit: str) -> tuple[str, list[str
     raw = await gh("api", "--paginate", "--jq", jq, f"repos/{home}/pulls/{number}/files")
     files = [json.loads(line) for line in raw.splitlines() if line.strip()]
     present = [f["filename"] for f in files if f["status"] != "removed"]
-    removed = [f["filename"] if f["status"] == "removed" else f["previous_filename"] for f in files
-               if f["status"] == "removed" or (f["status"] == "renamed" and f.get("previous_filename"))]
+    removed = [
+        f["filename"] if f["status"] == "removed" else f["previous_filename"]
+        for f in files
+        if f["status"] == "removed" or (f["status"] == "renamed" and f.get("previous_filename"))
+    ]
     return (pr.get("mergeCommit") or {}).get("oid") or commit, present, removed
 
 
@@ -741,7 +808,7 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
         await git(dest, "clean", "-fdx")
 
         def in_scope(path: str) -> bool:
-            return path.startswith(prefix) and path.endswith(".md") and (base is not None or "/" in path[len(prefix):])
+            return path.startswith(prefix) and path.endswith(".md") and (base is not None or "/" in path[len(prefix) :])
 
         kept_removed, records = [p for p in dict.fromkeys(removed) if in_scope(p)], []
         for path in dict.fromkeys(present):

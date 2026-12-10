@@ -43,7 +43,8 @@ STRIKE = re.compile(r"(?<![~\w])~([^\s~](?:[^~\n]*?[^\s~])?)~(?![~\w])")
 LINK_ITEM = r"(?:\{[^{}|\s]+\|[^{}]+\}|\[[^\]\n]+\]\([^)\s]+\)|https?://[^\s<>()|]+)"
 FOOTER = re.compile(
     rf"^(?:(?:\*{{1,2}})?(?:sources?|links?|refs?)(?::(?:\*{{1,2}})?|(?:\*{{1,2}})?:)[ \t]*)?"
-    rf"{LINK_ITEM}(?:[ \t]*[·|•,;—–/-]?[ \t]+{LINK_ITEM})*[ \t]*$", re.IGNORECASE,
+    rf"{LINK_ITEM}(?:[ \t]*[·|•,;—–/-]?[ \t]+{LINK_ITEM})*[ \t]*$",
+    re.IGNORECASE,
 )
 
 Run = Callable[..., Awaitable[Mapping[str, Any]]]
@@ -356,8 +357,11 @@ def layout(doc: Doc, view: View) -> Drawn:
     view = replace(view, question=text)
     marks = [context("🙋 *Needs you:* " + " · ".join(link(view.links.get(t, ""), w) for t, w in view.needs))]
     body = [*head, *(marks if view.needs else [])]
-    shown = [b for b in doc.blocks if not (isinstance(b, Text) and (m := REF.fullmatch(b.text.strip()))
-             and m[1] in view.asked)]
+    shown = [
+        b
+        for b in doc.blocks
+        if not (isinstance(b, Text) and (m := REF.fullmatch(b.text.strip())) and m[1] in view.asked)
+    ]
     for i, b in enumerate(shown):
         body.extend(blocks(b, view, i == len(shown) - 1 and bool(body)))
     page = [button("Open page", f"{ACTION}:open:{wire(view.page[0])}") | {"url": view.page[1]}] if view.page else []

@@ -1043,8 +1043,16 @@ def test_task_title_is_brief_first_line_and_multi_ask_runs_keep_lane_title() -> 
     assert (coord["ask"], coord["for_title"]) == ("ask-1", "Rename textkit to something less generic")
     assert coord["summary"] == "Rename textkit to something less generic"
     multi = story.state.put(
-        Run(id="run-99", wait=None, role="owner", about="lane-main", lane="lane-main",
-            asks=frozenset({"ask-1", "ask-6"}), outcome="ok", finished=2.0)
+        Run(
+            id="run-99",
+            wait=None,
+            role="owner",
+            about="lane-main",
+            lane="lane-main",
+            asks=frozenset({"ask-1", "ask-6"}),
+            outcome="ok",
+            finished=2.0,
+        )
     )
     multi_coord = next(r for r in web.project(multi, 0.0)["runs"] if r["id"] == "run-99")
     assert (multi_coord["ask"], multi_coord["for_title"]) == (None, "Your asks")
@@ -1324,8 +1332,17 @@ def test_child_created_after_lane_turn_ends_drives_ask_status_even_when_wait_is_
 
     story, ask = ended_lane_ask()
     change = Change(
-        id="o/r#9", wait=Wait(deadline=100.0), repo="o/r", number=9, ask=ask, lane="lane-a",
-        head=H1, active=1.0, title="Ship fix", status="open", approval="o/r#9@app",
+        id="o/r#9",
+        wait=Wait(deadline=100.0),
+        repo="o/r",
+        number=9,
+        ask=ask,
+        lane="lane-a",
+        head=H1,
+        active=1.0,
+        title="Ship fix",
+        status="open",
+        approval="o/r#9@app",
     )
     approval = Approval(id="o/r#9@app", wait=OWNER, ask=ask, lane="lane-a", doc=QUESTION, change="o/r#9")
     story.state = story.state.put(change, approval)
@@ -1411,8 +1428,10 @@ def test_his_own_unanswered_message_reads_unanswered_not_waiting_on_him() -> Non
 
 
 def test_six_idle_lane_asks_read_idle_across_every_surface_while_live_timer_stays_in_progress() -> None:
-    defects = [Defect(id=f"defect-{i}.0", wait=None, signatures=(f"sig.{i}",), tasked=2, ask=f"ask-{i}.defect-{i}.0")
-               for i in range(1, 6)]
+    defects = [
+        Defect(id=f"defect-{i}.0", wait=None, signatures=(f"sig.{i}",), tasked=2, ask=f"ask-{i}.defect-{i}.0")
+        for i in range(1, 6)
+    ]
     six_asks = [
         *(Ask(id=d.ask, wait=OWNER, words=f"Fix {d.signatures[0]}", source=d.id, lane=META) for d in defects),
         Ask(id="ask-6", wait=OWNER, words="Check open gaps", source="ask-6", lane=META),
@@ -1423,7 +1442,10 @@ def test_six_idle_lane_asks_read_idle_across_every_surface_while_live_timer_stay
         Lane(id=META, wait=OWNER, channel="web/lane-meta"),
         Lane(id="lane-cost", wait=OWNER, channel="web/lane-cost"),
         pages.Page(id=f"page-{META}", wait=None, about=META, lane=META, title="System improvements", at=0.0),
-        *defects, *six_asks, timer_ask, timer,
+        *defects,
+        *six_asks,
+        timer_ask,
+        timer,
     )
     view, by = web.project(state, 0.0), pages.runs_by(state)
     sums = pages.ask_summaries(state, by)
@@ -1524,8 +1546,15 @@ def test_rendering_many_idle_or_unanswered_asks_scales_linearly(monkeypatch: pyt
                     Ask(id=d_ask, wait=OWNER, words=f"Fix sig.{i}", source=did, lane=META),
                     Ask(id=u_ask, wait=OWNER, words=f"Owner question {i}", source=f"web/u{i}", lane=MAIN),
                     Ask(id=h_ask, wait=OWNER, words=f"Heard question {i}", source=f"web/h{i}", lane=MAIN),
-                    Post(id=f"post-{i}", wait=None, about=h_ask, channel="web/lane-main",
-                         doc={"blocks": [{"kind": "text", "text": "Noted."}]}, at=1.0, ref=f"web/p{i}"),
+                    Post(
+                        id=f"post-{i}",
+                        wait=None,
+                        about=h_ask,
+                        channel="web/lane-main",
+                        doc={"blocks": [{"kind": "text", "text": "Noted."}]},
+                        at=1.0,
+                        ref=f"web/p{i}",
+                    ),
                 )
             )
         base = State().put(*subjects)
@@ -1567,7 +1596,10 @@ def test_open_record_with_owner_wait_does_not_wait_on_him_and_idle_child_ask_is_
     state = State().put(
         Lane(id="lane-a", wait=OWNER, channel="C1"),
         Lane(id="lane-b", wait=OWNER, channel="C2"),
-        rec_open, rec_done, parent, child,
+        rec_open,
+        rec_done,
+        parent,
+        child,
     )
     by = pages.runs_by(state)
     sums = pages.ask_summaries(state, by)
@@ -1786,8 +1818,13 @@ async def test_history_routes_reused_pr_number_titles_and_asks_separately(tmp_pa
     daemon.submit("change.reported", PR, {"run": "run-3", "head": H1})
     daemon.submit("change.read", PR, {"asked": H1, "head": H1, **(READ | {"title": "old PR", "node": "PR_old"})})
     old_merge = {
-        "guid": "g1", "event": "pull_request", "action": "closed",
-        "numbers": [7], "state": "merged", "head": H1, "title": "old PR",
+        "guid": "g1",
+        "event": "pull_request",
+        "action": "closed",
+        "numbers": [7],
+        "state": "merged",
+        "head": H1,
+        "title": "old PR",
     }
     daemon.submit("github", "o/r", old_merge)
 
@@ -1810,8 +1847,13 @@ async def test_history_routes_reused_pr_number_titles_and_asks_separately(tmp_pa
     )
     new = next(c for c in daemon.state.of(Change) if c.id != PR)
     new_merge = {
-        "guid": "g2", "event": "pull_request", "action": "closed",
-        "numbers": [7], "state": "merged", "head": H2, "title": "new PR",
+        "guid": "g2",
+        "event": "pull_request",
+        "action": "closed",
+        "numbers": [7],
+        "state": "merged",
+        "head": H2,
+        "title": "new PR",
     }
     daemon.submit("github", "o/r", new_merge)
 
@@ -1942,7 +1984,10 @@ async def test_closed_run_api_serves_run_row_with_task_title_and_brief_on_demand
         assert ask_status == b"HTTP/1.1 200 OK"
         ask_row = json.loads(ask_body)
         assert (ask_row["kind"], ask_row["id"], ask_row["open"], ask_row["words"]) == (
-            "ask", "ask-1", False, "Ship old fix",
+            "ask",
+            "ask-1",
+            False,
+            "Ship old fix",
         )
 
         page_status, page_body = await get(f"/api/item/{pages.COST}", channel.token)
@@ -1984,8 +2029,17 @@ def test_parent_with_only_child_decision_waits_on_owner_and_stays_out_of_in_prog
         Ask(id="ask-1", wait=until("ask-2"), words="Ship the PR", source="web/1", lane="lane-a"),
         Ask(id="ask-2", wait=until("chg-9"), words="Open the PR", source="ask-2", lane="lane-b", parent="ask-1"),
         Change(
-            id="chg-9", wait=until("dec-10"), ask="ask-2", lane="lane-b", repo="o/r", number=9,
-            title="Cut over traffic", head="abc", active=1.0, ready=True, approval="dec-10",
+            id="chg-9",
+            wait=until("dec-10"),
+            ask="ask-2",
+            lane="lane-b",
+            repo="o/r",
+            number=9,
+            title="Cut over traffic",
+            head="abc",
+            active=1.0,
+            ready=True,
+            approval="dec-10",
         ),
         Approval(id="dec-10", wait=OWNER, ask="ask-2", lane="lane-b", change="chg-9", doc=QUESTION),
     )
@@ -2006,8 +2060,13 @@ def test_parent_with_decision_and_child_running_work_stays_in_in_progress() -> N
         Ask(id="ask-2", wait=until("task-4"), words="Verify migration", source="ask-2", lane="lane-b", parent="ask-1"),
         Task(id="task-4", wait=until("run-4"), ask="ask-2", lane="lane-b", role="builder", brief="Run suite"),
         Run(
-            id="run-4", wait=Wait(deadline=60.0), role="builder", about="task-4", lane="lane-b",
-            started=10.0, progress="Running migration suite",
+            id="run-4",
+            wait=Wait(deadline=60.0),
+            role="builder",
+            about="task-4",
+            lane="lane-b",
+            started=10.0,
+            progress="Running migration suite",
         ),
     )
     view = web.project(state, 0.0)
@@ -2046,8 +2105,13 @@ def test_unanswered_owner_ask_with_idle_child_reads_unanswered() -> None:
 
     heard = state.put(
         Post(
-            id="post-5", wait=None, about="ask-2", channel="C2",
-            doc={"blocks": [{"kind": "text", "text": "Checking now."}]}, at=1.0, ref="C2/1.0",
+            id="post-5",
+            wait=None,
+            about="ask-2",
+            channel="C2",
+            doc={"blocks": [{"kind": "text", "text": "Checking now."}]},
+            at=1.0,
+            ref="C2/1.0",
         )
     )
     assert web.project(heard, 0.0)["asks"]["ask-1"]["status"] == "idle"
@@ -2059,8 +2123,14 @@ def test_idle_ask_on_shared_lane_hides_other_asks_turn_and_labels_follow_served_
         Ask(id="ask-1", wait=until("run-9"), words="Idle backlog item", source="ask-1", lane="lane-a"),
         Ask(id="ask-2", wait=until("run-9"), words="Fix webhook retry", source="web/2", lane="lane-a"),
         Run(
-            id="run-9", wait=Wait(deadline=60.0), role="owner", about="lane-a", lane="lane-a",
-            asks=frozenset({"ask-2"}), started=5.0, progress="Inspecting retry logs",
+            id="run-9",
+            wait=Wait(deadline=60.0),
+            role="owner",
+            about="lane-a",
+            lane="lane-a",
+            asks=frozenset({"ask-2"}),
+            started=5.0,
+            progress="Inspecting retry logs",
         ),
     )
     view = web.project(state, 0.0)
@@ -2124,12 +2194,15 @@ def test_rendering_a_deep_chain_of_asks_scales_linearly() -> None:
         subjects.extend(
             (
                 Decision(id="dec-900", wait=OWNER, ask=f"ask-{n}", lane="lane-b", doc=QUESTION, title="Roll back?"),
-                Task(
-                    id="task-900", wait=until("run-900"), ask=f"ask-{n}", lane="lane-b", role="builder", brief="Run"
-                ),
+                Task(id="task-900", wait=until("run-900"), ask=f"ask-{n}", lane="lane-b", role="builder", brief="Run"),
                 Run(
-                    id="run-900", wait=Wait(deadline=60.0), role="builder", about="task-900", lane="lane-b",
-                    started=10.0, progress="Leaf step",
+                    id="run-900",
+                    wait=Wait(deadline=60.0),
+                    role="builder",
+                    about="task-900",
+                    lane="lane-b",
+                    started=10.0,
+                    progress="Leaf step",
                 ),
             )
         )
@@ -2183,7 +2256,12 @@ def test_full_render_computes_ask_summaries_and_live_by_once(monkeypatch: pytest
                 Decision(id=did, wait=OWNER, ask=aid, lane=lid, doc=dec_doc, title=f"Dec {i}"),
                 pages.Page(id=f"page-{did}", wait=None, about=did, lane=lid, title=f"Dec {i}", at=float(i)),
                 pages.Page(
-                    id=f"page-tasks-{i}", wait=None, about=aid, lane=lid, title=f"Tasks {i}", at=float(i),
+                    id=f"page-tasks-{i}",
+                    wait=None,
+                    about=aid,
+                    lane=lid,
+                    title=f"Tasks {i}",
+                    at=float(i),
                     blocks=({"kind": "tasks", "items": [tid]},),
                 ),
             )
@@ -2266,24 +2344,47 @@ async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_ruli
 
     ruling = Ruling(id="ruling-64383", wait=None, words="Keep it under 10k.", scope="line-limit", at=5.0, source="a1bc")
     rec_ruling = Ruling(
-        id="ruling-lane-docs/RL006", wait=None, words="Apply same limit to parser.", scope="lane-docs", at=6.0,
+        id="ruling-lane-docs/RL006",
+        wait=None,
+        words="Apply same limit to parser.",
+        scope="lane-docs",
+        at=6.0,
     )
     rec = Record(
-        id="lane-docs/RL006", wait=None, kind="ruling", path="context/lane-docs/RL006.md", title="Line limit",
-        status="ruled", repo="o/docs", commit="abc123",
+        id="lane-docs/RL006",
+        wait=None,
+        kind="ruling",
+        path="context/lane-docs/RL006.md",
+        title="Line limit",
+        status="ruled",
+        repo="o/docs",
+        commit="abc123",
     )
     page = pages.Page(
-        id="page-dec-9", wait=None, about="ask-1", lane=MAIN, title="Budget choice", at=7.0,
+        id="page-dec-9",
+        wait=None,
+        about="ask-1",
+        lane=MAIN,
+        title="Budget choice",
+        at=7.0,
         blocks=({"kind": "text", "text": "{ruling-64383|The ceiling} and {lane-docs/RL006|RL006}"},),
     )
     cited_view = web.project(daemon.state.put(ruling, rec_ruling, rec, page), 10.0)
     assert cited_view["citations"]["ruling-64383"] == {
-        "id": "ruling-64383", "kind": "ruling", "words": "Keep it under 10k.",
-        "scope": "line-limit", "at": 5.0, "source": "a1bc",
+        "id": "ruling-64383",
+        "kind": "ruling",
+        "words": "Keep it under 10k.",
+        "scope": "line-limit",
+        "at": 5.0,
+        "source": "a1bc",
     }
     assert cited_view["citations"]["lane-docs/RL006"] == {
-        "id": "lane-docs/RL006", "kind": "ruling", "title": "Line limit", "words": "Apply same limit to parser.",
-        "status": "ruled", "path": "context/lane-docs/RL006.md",
+        "id": "lane-docs/RL006",
+        "kind": "ruling",
+        "title": "Line limit",
+        "words": "Apply same limit to parser.",
+        "status": "ruled",
+        "path": "context/lane-docs/RL006.md",
         "url": "https://github.com/o/docs/blob/abc123/context/lane-docs/RL006.md",
     }
 
@@ -2311,14 +2412,21 @@ async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_ruli
         assert status == b"HTTP/1.1 200 OK"
         row = json.loads(body)
         assert (row["kind"], row["id"], row["status"], row["url"], row["ask"]) == (
-            "change", PR, "merged", "https://github.com/o/r/pull/7", "ask-1",
+            "change",
+            PR,
+            "merged",
+            "https://github.com/o/r/pull/7",
+            "ask-1",
         )
         assert (row["lead"], row["body"]) == (lead, "Flushes before asserting.")
 
         daemon.submit("decide", "ask-1", {"doc": QUESTION})
         dec_id = f"dec-{daemon.state.seq}"
-        daemon.submit("say", "ask-1", {"doc": {"title": "Already settled", "blocks": [{"kind": "text", "text": "x"}]},
-                                       "withdraws": dec_id})
+        daemon.submit(
+            "say",
+            "ask-1",
+            {"doc": {"title": "Already settled", "blocks": [{"kind": "text", "text": "x"}]}, "withdraws": dec_id},
+        )
         dec_status, dec_body = await get(f"/api/item/{dec_id}", channel.token)
         assert dec_status == b"HTTP/1.1 200 OK"
         dec_row = json.loads(dec_body)
@@ -2330,7 +2438,11 @@ async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_ruli
         assert task_status == b"HTTP/1.1 200 OK"
         task_row = json.loads(task_body)
         assert (task_row["kind"], task_row["id"], task_row["open"], task_row["status"], task_row["ask"]) == (
-            "task", "task-3", False, "done", "ask-1",
+            "task",
+            "task-3",
+            False,
+            "done",
+            "ask-1",
         )
 
         daemon.ready = False

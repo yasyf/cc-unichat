@@ -20,9 +20,24 @@ from .run import ask_facts
 Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
-TOOLS = frozenset({"say", "decide", "page", "task", "task.stopped", "ruling", "change.reported",
-                   "lane.configured", "context.put", "lane.asked", "ask.deliverable", "curated", "problem",
-                   "tell"})
+TOOLS = frozenset(
+    {
+        "say",
+        "decide",
+        "page",
+        "task",
+        "task.stopped",
+        "ruling",
+        "change.reported",
+        "lane.configured",
+        "context.put",
+        "lane.asked",
+        "ask.deliverable",
+        "curated",
+        "problem",
+        "tell",
+    }
+)
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 
@@ -168,12 +183,23 @@ def short_comment(text: str) -> str:
 
 def short_change(change: Change) -> dict[str, Any]:
     prs = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs]
-    return asdict(change) | {"prs": prs, "comments": [short_comment(c) for c in change.comments], "heard": len(change.heard)}
+    return asdict(change) | {
+        "prs": prs,
+        "comments": [short_comment(c) for c in change.comments],
+        "heard": len(change.heard),
+    }
 
 
 class Daemon:
-    def __init__(self, log: Log, executors: Mapping[str, Executor], now: Callable[[], float] = time.time,
-                 replay: Callable[[Log], State] = Log.replay, *, defer: bool = False) -> None:
+    def __init__(
+        self,
+        log: Log,
+        executors: Mapping[str, Executor],
+        now: Callable[[], float] = time.time,
+        replay: Callable[[Log], State] = Log.replay,
+        *,
+        defer: bool = False,
+    ) -> None:
         self.log, self.executors, self.now, self._replay = log, executors, now, replay
         self.ready = not defer
         self.state = State() if defer else replay(log)
@@ -257,9 +283,13 @@ class Daemon:
         following = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
         state = self.submit("daemon.started", "daemon", {"following": following})
         if stale := {
-            id for id, e in pending
-            if e.kind == "run.stop" and isinstance(r := state.subjects.get(e.data["run"]), Run)
-            and r.open and r.lapses == 0 and not reduce.task_stopped(state, r)
+            id
+            for id, e in pending
+            if e.kind == "run.stop"
+            and isinstance(r := state.subjects.get(e.data["run"]), Run)
+            and r.open
+            and r.lapses == 0
+            and not reduce.task_stopped(state, r)
         }:
             self.log.drop(*stale)
             for task in [t for t in self.running if t.get_name() in stale]:
@@ -294,7 +324,7 @@ class Daemon:
             bare = spend.hosts if data.get("json") else lambda s, t: {"text": spend.live(s, t)}
             return {"unknown": subject} if subject else bare(self.state, self.now())
         if kind == "inbox":
-            if fresh := (run := self.state[subject]).inbox[run.read:]:
+            if fresh := (run := self.state[subject]).inbox[run.read :]:
                 self.submit("inbox.read", subject, {"read": len(run.inbox)})
             return {"items": [mail(e) for e in self.log.events(list(fresh))]}
         if kind == "spend":

@@ -366,8 +366,15 @@ def test_live_sim_grades_against_the_target_repos_criteria_and_refuses_without_t
     )
     state.write_text(f'[repos]\n"acme/app" = "{clone}"\n')
     fresh()
-    assert live.criteria("6-voice") == {"V1": {
-        "id": "V1", "text": "One line for status.", "step": "6-voice", "check": "sim-judge", "applies": ["status"]}}
+    assert live.criteria("6-voice") == {
+        "V1": {
+            "id": "V1",
+            "text": "One line for status.",
+            "step": "6-voice",
+            "check": "sim-judge",
+            "applies": ["status"],
+        }
+    }
     assert list(live.criteria("11-pages")) == ["P1"]
     assert config.listed("scenarios/live") == ["scenarios/live/voice.toml"]
     assert live.unready() == ["[[classes]] 'ci-only' merges without a tap but carries no owner's words and date"]

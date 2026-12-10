@@ -124,11 +124,17 @@ def answered_in_thread(state: State, ask: Ask) -> bool:
     get, src = state.subjects.get, permalink(ask.source, True) if ask.source.startswith((WEB, "https://")) else None
     seen = {p.id for p in told(state, ask)}
     return any(
-        not p.returned and not p.gone and (p.ref or p.open) and "task" not in p.doc
-        and (p.id in seen or (
-            not isinstance(x := get(p.about), Ask | Post | Run)
-            and owning(state, getattr(x, "about", "") or "") == ask
-        ))
+        not p.returned
+        and not p.gone
+        and (p.ref or p.open)
+        and "task" not in p.doc
+        and (
+            p.id in seen
+            or (
+                not isinstance(x := get(p.about), Ask | Post | Run)
+                and owning(state, getattr(x, "about", "") or "") == ask
+            )
+        )
         and (src is None or permalink(p.to or p.ref, True) == src)
         for p in state.of(Post)
     )
@@ -144,26 +150,46 @@ def place(state: State, about: str, to: str | None = None, apart: bool = False) 
     if to or apart or (ok and ask is not None and not answered_in_thread(state, ask)):
         return to or (None if apart else s)
     roots = sorted(
-        (p for p in state.of(Post) if not p.to and p.ref and not p.gone
-         and p.channel == channel and p.ref.startswith((WEB, "https://"))
-         and permalink(p.ref) in (None, permalink(p.ref, True))),
+        (
+            p
+            for p in state.of(Post)
+            if not p.to
+            and p.ref
+            and not p.gone
+            and p.channel == channel
+            and p.ref.startswith((WEB, "https://"))
+            and permalink(p.ref) in (None, permalink(p.ref, True))
+        ),
         key=post_key,
         reverse=True,
     )
     own = {t for t in (about, under) if t and not isinstance(get(t), Lane)} - ({ask.id} if ask else set())
     return next((p.ref for p in roots if p.about in own), None) or (
-        s if ok and permalink(s) in (None, permalink(s, True))
+        s
+        if ok and permalink(s) in (None, permalink(s, True))
         else next((p.ref for p in roots if ask and p.about == ask.id), None)
     )
 
 
 def addressed(
-    state: State, event: Event, id: str, about: str, doc: Mapping[str, Any], to: str | None = None, apart: bool = False,
-    **fields: Any
+    state: State,
+    event: Event,
+    id: str,
+    about: str,
+    doc: Mapping[str, Any],
+    to: str | None = None,
+    apart: bool = False,
+    **fields: Any,
 ) -> Post:
     channel = state[lane].channel if (lane := lane_of(state, about)) else model.dashboard(about)
     return Post(
-        id=id, wait=OWNER, about=about, channel=channel, doc=doc, at=event.at, to=place(state, about, to, apart),
+        id=id,
+        wait=OWNER,
+        about=about,
+        channel=channel,
+        doc=doc,
+        at=event.at,
+        to=place(state, about, to, apart),
         **fields,
     )
 
@@ -238,8 +264,13 @@ def deliver(state: State, lane: str, ev: Event, ask: str | None = None, wake: bo
 
 
 def child_of(s: Subject) -> str | None:
-    return (s.about if isinstance(s, Post) and (s.draft or s.done)
-            else s.parent if isinstance(s, Ask) else getattr(s, "ask", None))
+    return (
+        s.about
+        if isinstance(s, Post) and (s.draft or s.done)
+        else s.parent
+        if isinstance(s, Ask)
+        else getattr(s, "ask", None)
+    )
 
 
 def waiting(state: State, ask: Ask) -> set[str]:
@@ -289,8 +320,11 @@ def task_eta(needs: Mapping[str, Any]) -> float | None:
 
 def live_tasks(state: State, ask: Ask) -> list[Task]:
     ids = {ask.id} | {a.id for a in state.live(Ask) if a.parent == ask.id}
-    return [t for t in state.live(Task) if t.ask in ids and t.lane == ask.lane
-            and t.wait.deadline is None and t.role != "parent"]
+    return [
+        t
+        for t in state.live(Task)
+        if t.ask in ids and t.lane == ask.lane and t.wait.deadline is None and t.role != "parent"
+    ]
 
 
 def owner_ask(state: State, ask: Ask) -> bool:
@@ -298,9 +332,15 @@ def owner_ask(state: State, ask: Ask) -> bool:
 
 
 def updates_for(state: State, ask: Ask) -> list[Post]:
-    return [p for p in told(state, ask) if not (p.returned or p.draft or p.gone) and (p.ref or p.open)
-            and not p.id.endswith(".thread") and not isinstance(state.subjects.get(p.about), Decision)
-            and "task" not in p.doc]
+    return [
+        p
+        for p in told(state, ask)
+        if not (p.returned or p.draft or p.gone)
+        and (p.ref or p.open)
+        and not p.id.endswith(".thread")
+        and not isinstance(state.subjects.get(p.about), Decision)
+        and "task" not in p.doc
+    ]
 
 
 def told(state: State, ask: Ask) -> list[Post]:
@@ -334,7 +374,9 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     data = event.data
     up = state[state[ask.parent].lane] if ask.parent and ask.parent in state.subjects else None
     lane = state.subjects.get(lane_id) or Lane(
-        id=lane_id, wait=OWNER, channel=up.channel if up else model.dashboard(lane_id),
+        id=lane_id,
+        wait=OWNER,
+        channel=up.channel if up else model.dashboard(lane_id),
         rank=data.get("rank", up.rank if up else 2),
         **({"parent": up.id, "context": up.context, "indexed": up.indexed} if up else {}),
     )
@@ -406,7 +448,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             return deliver(state, run.lane, event, wake=False), []
         case "owner":
             state = state.put(replace(state[run.lane], run=None))
-            for s in (s for s in run.inbox[run.read:] if s in run.wakes or f"ask-{s}" not in state.subjects):
+            for s in (s for s in run.inbox[run.read :] if s in run.wakes or f"ask-{s}" not in state.subjects):
                 state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
             return settle(retried(state, event, run), run.lane, event)
         case _:
@@ -705,14 +747,22 @@ HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(s[e.subject], read=e.data["
 def asked(state: State, event: Event) -> Result:
     id, data = f"ask-{event.seq}", event.data
     words, brief = (state[data["from"]].words, data["text"]) if "from" in data else (data["text"], None)
-    ask = Ask(id=id, wait=OWNER, words=words, brief=brief, source=id, about=data.get("about"),
-              parent=data.get("parent"), deliverable=data.get("deliverable", ""))
+    ask = Ask(
+        id=id,
+        wait=OWNER,
+        words=words,
+        brief=brief,
+        source=id,
+        about=data.get("about"),
+        parent=data.get("parent"),
+        deliverable=data.get("deliverable", ""),
+    )
     return route(state.put(ask), event, ask, event.subject)
 
 
 HANDLERS["ask.deliverable"] = lambda s, e: (s.put(replace(s[e.subject], deliverable=e.data["deliverable"])), [])
-RULES["lane.asked"] = lambda s, _, d: None if isinstance(s.get(d.get("from", "")), Ask) or "from" not in d else (
-    f"{d['from']} is not an ask"
+RULES["lane.asked"] = lambda s, _, d: (
+    None if isinstance(s.get(d.get("from", "")), Ask) or "from" not in d else (f"{d['from']} is not an ask")
 )
 
 
@@ -817,7 +867,8 @@ HANDLERS |= dict.fromkeys(
     ("transport.heard", "reacted", "post.retracted", "person.said", "owner.reacted"), lambda s, e: (s, [])
 )
 HANDLERS["effect.failed"] = lambda s, e: (
-    s if e.data["kind"] == "host.release" else s.defect(f"effect.failed:{e.data['kind']}"), []
+    s if e.data["kind"] == "host.release" else s.defect(f"effect.failed:{e.data['kind']}"),
+    [],
 )
 
 
@@ -865,8 +916,18 @@ def sync_lanes(before: State, state: State) -> State:
     if before.subjects is state.subjects:
         return state
     lanes, decs, work, _, devs = lane_work(state)
-    waits = {ln.id: (until(ln.run) if ln.run else Wait(until=frozenset(work.get(ln.id, set()) | d), owner=True)
-                     if (d := decs.get(ln.id)) else until(*wk) if (wk := work.get(ln.id)) else None) for ln in lanes}
+    waits = {
+        ln.id: (
+            until(ln.run)
+            if ln.run
+            else Wait(until=frozenset(work.get(ln.id, set()) | d), owner=True)
+            if (d := decs.get(ln.id))
+            else until(*wk)
+            if (wk := work.get(ln.id))
+            else None
+        )
+        for ln in lanes
+    }
     moved: list[Subject] = [replace(ln, wait=waits[ln.id]) for ln in lanes if waits[ln.id] != ln.wait]
     moved += [replace(r, wait=None) for r in devs if waits.get(r.lane, True) is None and r.wait == until(r.lane)]
     return state.put(*moved) if moved else state

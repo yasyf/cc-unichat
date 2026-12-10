@@ -51,8 +51,10 @@ NOT_QUEUED = re.compile(
     r"auto[- ]merge is not (?:enabled|allowed)|not set to auto[- ]merge",
     re.IGNORECASE,
 )
-OWN = "{commits: [.commits[] | {sha, message: .commit.message}]," \
+OWN = (
+    "{commits: [.commits[] | {sha, message: .commit.message}],"
     " files: [.files[] | {filename, status, additions, deletions, patch}]}"
+)
 REPOS: dict[str, Repo] = {}
 PR_REPO = r"[A-Za-z0-9][A-Za-z0-9._-]*/(?:\.[A-Za-z0-9_-]|[A-Za-z0-9_-])[A-Za-z0-9._-]*"
 PR_URL = re.compile(rf"https://github\.com/({PR_REPO})/pull/([1-9]\d*)/?")
@@ -491,8 +493,15 @@ def resolve_change(
 
 
 def apply_report(
-    state: State, event: Event, change: Change, data: Mapping[str, Any], effects: list[Effect],
-    *, before: str, at_seq: int | None = None, may_move: bool = True,
+    state: State,
+    event: Event,
+    change: Change,
+    data: Mapping[str, Any],
+    effects: list[Effect],
+    *,
+    before: str,
+    at_seq: int | None = None,
+    may_move: bool = True,
 ) -> Result:
     seq = event.seq if at_seq is None else at_seq
     if may_move and data.get("head", change.head) != change.head:
@@ -544,8 +553,13 @@ def reported(state: State, event: Event) -> Result:
         name, _, number = event.subject.partition("#")
         kw = {"id": event.subject, "wait": None, "repo": name, "number": int(number), "ask": task.ask}
         change = Change(
-            **kw, lane=task.lane, head=data["head"], active=event.at, run=r,
-            port_of=data.get("port_of"), head_seq=event.seq,
+            **kw,
+            lane=task.lane,
+            head=data["head"],
+            active=event.at,
+            run=r,
+            port_of=data.get("port_of"),
+            head_seq=event.seq,
         )
         effects = [read(change)]
     elif not found.open:
@@ -648,8 +662,14 @@ def reopened(state: State, event: Event, old: Change, data: Mapping[str, Any]) -
         return state, []
     kw = {"id": f"{old.repo}#{old.number}.{event.seq}", "wait": None, "repo": old.repo, "number": old.number}
     change = Change(
-        **kw, ask=task.ask, lane=task.lane, head=rhead, active=event.at, run=r,
-        port_of=report.get("port_of"), head_seq=at_seq,
+        **kw,
+        ask=task.ask,
+        lane=task.lane,
+        head=rhead,
+        active=event.at,
+        run=r,
+        port_of=report.get("port_of"),
+        head_seq=at_seq,
     )
     change, effects = apply_read(state, event, change, data, head_seq=at_seq)
     if change.status == "open":
@@ -755,9 +775,11 @@ def say_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) 
 
 
 RULES["say"] = say_rule
-RULES["change.reported"] = lambda s, id, d: None if (
-    isinstance(s.get(id), Change) or isinstance(r := s.get(d.get("run")), Run) and isinstance(s.get(r.about), Task)
-) else f"{id} can only be reported by a task's run"
+RULES["change.reported"] = lambda s, id, d: (
+    None
+    if (isinstance(s.get(id), Change) or isinstance(r := s.get(d.get("run")), Run) and isinstance(s.get(r.about), Task))
+    else f"{id} can only be reported by a task's run"
+)
 
 
 @on("judge.answered")
@@ -875,7 +897,7 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
     home = pr["repository"]["nameWithOwner"]
     files = [f["path"] for f in pr["files"]["nodes"]]
     if pr["files"]["totalCount"] > len(files):
-        files = (await gh("api", "--paginate", f"repos/{home}/pulls/{change.number}/files", "--jq", ".[].filename"))
+        files = await gh("api", "--paginate", f"repos/{home}/pulls/{change.number}/files", "--jq", ".[].filename")
         files = files.split()
     out = {"asked": effect.data["head"], "head": pr["headRefOid"], "title": pr["title"], "body": pr["body"]}
     out |= {"state": pr["state"].lower(), "base": pr["baseRefName"], "branch": pr["headRefName"], "files": files}
