@@ -80,8 +80,10 @@ def lane_names(state: State) -> dict[str, str]:
 
 
 def run_title(state: State | None, r: Run) -> str | None:
-    if not (own := pages.heading(r.title, "")) or state is None:
-        return own or None
+    if not pages.run_titled(r) or not (own := pages.heading(r.title, "")):
+        return None
+    if state is None:
+        return own
     about = state.subjects.get(r.about)
     return None if isinstance(about, Ask) and pages.answered_card(state, about) is not None else own
 

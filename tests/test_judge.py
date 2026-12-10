@@ -17,7 +17,7 @@ from cc_unichat.curate import Curation
 from cc_unichat.daemon import Daemon
 from cc_unichat.judge import JEV_DOLLARS_PER_TOKEN, MODEL, QUESTIONS, Note, Pick, Yes, answer
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Post, Run, State, Task
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Task
 from cc_unichat.reduce import MAIN
 from tests.test_reduce import Story
 
@@ -482,6 +482,57 @@ def test_a_run_that_did_not_finish_ok_is_never_titled_from_its_reason(outcome: s
     assert (row["summary"], row["result"]) == ("Write regression test for parser edge case", result)
 
 
+def test_terse_run_shows_task_heading_without_titling_while_nine_word_result_keeps_own_title() -> None:
+    story = Story()
+    story("owner.said", "C1/1.0", text="Fix the flaky parser test on main", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("task", "ask-1", brief="Write regression test for parser edge case")
+    story("titled", "task-3", title="Add parser regression test", text="Write regression test for parser edge case")
+
+    terse_ended = story("run.ended", "run-3", outcome="ok", result="Handled.")
+    terse_ev = Event(story.state.seq, story.at, "run.ended", "run-3", {"outcome": "ok", "result": "Handled."})
+    assert [e for e in terse_ended if e.kind == "title"] == []
+    assert judge.raw(story.state["run-3"], story.state) is None
+
+    pre_titled = story.state.put(replace(story.state["run-3"], title="Handled", title_digest="old"))
+    story.state = pre_titled
+    assert [e for e in story("daemon.started", "daemon") if e.kind == "title" and e.data["about"] == "run-3"] == []
+    assert web.run_title(story.state, story.state["run-3"]) is None
+    terse_row = next(r for r in web.project(story.state, 0.0)["runs"] if r["id"] == "run-3")
+    assert terse_row["summary"] == "Add parser regression test"
+    assert (item := web.item_row(story.state, "run-3", 0.0)) and item["summary"] == "Add parser regression test"
+    assert [m["text"] for m in web.history([terse_ev], story.state) if m["subject"] == "run-3"] == [
+        "Add parser regression test"
+    ]
+
+    five_words = "Handled. No owner action needed."
+    owner_ended = story("run.ended", "run-2", outcome="ok", result=five_words)
+    assert [e for e in owner_ended if e.kind == "title"] == []
+    story.state = story.state.put(replace(story.state["run-2"], title="No action needed", title_digest="old"))
+    assert web.run_title(story.state, story.state["run-2"]) is None
+    owner_row = next(r for r in web.project(story.state, 0.0)["runs"] if r["id"] == "run-2")
+    assert owner_row["summary"] == "Fix the flaky parser test on main"
+
+    story("task", "ask-1", brief="Checkout repo on worker host")
+    long_run = f"run-{story.state.seq}"
+    nine_words = "Git checkout failed because the target directory already exists."
+    assert len(nine_words.split()) == 9
+    long_ended = story("run.ended", long_run, outcome="ok", result=nine_words)
+    long_ev = Event(story.state.seq, story.at, "run.ended", long_run, {"outcome": "ok", "result": nine_words})
+    assert Effect("title", {"about": long_run, "text": nine_words}) in long_ended
+    story("titled", long_run, title="Git checkout failed: directory already exists", text=nine_words)
+
+    assert web.run_title(story.state, story.state[long_run]) == "Git checkout failed: directory already exists"
+    long_row = next(r for r in web.project(story.state, 0.0)["runs"] if r["id"] == long_run)
+    assert long_row["summary"] == "Git checkout failed: directory already exists"
+    assert (item := web.item_row(story.state, long_run, 0.0)) and item["summary"] == (
+        "Git checkout failed: directory already exists"
+    )
+    assert [m["text"] for m in web.history([long_ev], story.state) if m["subject"] == long_run] == [
+        "Git checkout failed: directory already exists"
+    ]
+
+
 async def test_the_title_executor_reads_its_key_from_its_secret_command_never_the_env_and_rereads_it_once_rotated(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -782,7 +833,7 @@ async def test_placeholder_and_markdown_titles_are_rejected_and_bad_closed_subje
             about="task-bad",
             lane="lane-a",
             outcome="ok",
-            result="Handled.",
+            result="Updated local launcher scripts and verified clean startup.",
             title="Brief Title for Quick Identification",
         ),
     )
@@ -796,7 +847,13 @@ async def test_placeholder_and_markdown_titles_are_rejected_and_bad_closed_subje
         ("task-bad", "Fix local launcher"),
     ):
         story("titled", aid, title=clean, text=judge.raw(story.state[aid], story.state), digest=judge.TITLE_DIGEST)
-    story("titled", "run-bad", title="Brief Title for Quick Identification", text="Handled.", digest=judge.TITLE_DIGEST)
+    story(
+        "titled",
+        "run-bad",
+        title="Brief Title for Quick Identification",
+        text="Updated local launcher scripts and verified clean startup.",
+        digest=judge.TITLE_DIGEST,
+    )
     assert story.state["run-bad"].title is None
     assert story.state["run-bad"].title_digest == judge.TITLE_DIGEST
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
@@ -867,7 +924,7 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
             about="lane-a",
             lane="lane-a",
             outcome="ok",
-            result="Confirmed readback and closed.",
+            result="Operator confirmed readback on staging and closed the task.",
             title="Operator confirmed readback…; withdrew dec-73904 and closed ask-73899",
             title_digest="old",
         ),
@@ -899,7 +956,7 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
         "titled",
         "run-ids",
         title="Confirmed readback and closed",
-        text="Confirmed readback and closed.",
+        text="Operator confirmed readback on staging and closed the task.",
         digest=judge.TITLE_DIGEST,
     )
     story(
@@ -926,7 +983,7 @@ def test_daemon_started_retitles_stale_subjects_bounded_newest_first_and_advance
                     about="task-1",
                     lane="lane-a",
                     outcome="ok",
-                    result=f"Finished item {n}",
+                    result=f"Finished implementing and verifying work item {n} cleanly.",
                     title=title,
                     title_digest="old",
                 )

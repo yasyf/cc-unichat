@@ -2475,9 +2475,10 @@ def test_your_words_closed_decisions_rejected_duplicates_and_run_title() -> None
     second_dec = f"dec-{story.state.seq}"
     story("task", child, brief="Audit workflows\nCheck every repo.", role="builder")
     run_id = f"run-{story.state.seq}"
-    story("run.ended", run_id, outcome="ok", result="Done.")
-    end_ev = Event(story.state.seq, story.at, "run.ended", run_id, {"outcome": "ok", "result": "Done."})
-    story("titled", run_id, title="Workflow Audit", text="Done.")
+    audit_result = "Audited every workflow file across all repositories cleanly."
+    story("run.ended", run_id, outcome="ok", result=audit_result)
+    end_ev = Event(story.state.seq, story.at, "run.ended", run_id, {"outcome": "ok", "result": audit_result})
+    story("titled", run_id, title="Workflow Audit", text=audit_result)
 
     view = web.project(story.state, story.at)
     assert "your_words" not in view["asks"]["ask-1"]
@@ -2883,6 +2884,7 @@ def test_a_run_on_an_answer_only_ask_never_shows_its_own_title_over_the_safe_hea
             about="ask-ans",
             lane="lane-billing",
             outcome="ok",
+            result="Updated the billing webhook configuration and verified delivery.",
             dollars=0.5,
             finished=story.at,
             title="Shortened secret title",

@@ -34,6 +34,7 @@ KINDS = json.loads((SITE / "kinds.schema.json").read_text())
 STOP = frozenset("a an and for from in of on the to with".split())
 ROLES = {"owner": "Coordinator", "builder": "Builder", "implement": "Implementer", "side": "Side chat"}
 ROLES |= {"rote": "Worker", "operator": "Operator", "judge": "Triage"}
+RUN_TITLE_WORDS = 6
 AskSummary = namedtuple("AskSummary", "status reason has_work controls on progress")
 
 
@@ -72,6 +73,10 @@ def short(text: str, limit: int = 96, title: bool = False) -> str:
 def heading(title: str | None, fallback: str, limit: int = 96) -> str:
     clean = clean_title(title)
     return clean if usable_title(clean) else short(fallback, limit, True)
+
+
+def run_titled(run: Run) -> bool:
+    return run.outcome == "ok" and len((run.result or "").split()) >= RUN_TITLE_WORDS
 
 
 def card_title(state: State, card: Decision, limit: int = 96) -> str:
