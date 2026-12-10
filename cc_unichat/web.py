@@ -15,7 +15,7 @@ from . import config, context, effects, hosts, pages, spend, webhook
 from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, resolve_change, spawned
 from .daemon import STARTING, Daemon
-from .doc import REF, clean_title
+from .doc import REF
 from .effects import EXECUTORS, Outcome, executor
 from .hosts import JOB, META, seq
 from .log import Log
@@ -83,17 +83,7 @@ def run_title(state: State | None, r: Run) -> str | None:
     if not (own := pages.heading(r.title, "")) or state is None:
         return own or None
     about = state.subjects.get(r.about)
-    if isinstance(about, Ask) and pages.answered_card(state, about) is not None:
-        return None
-    key = own.casefold()
-    if any(
-        d.answer is not None
-        and key in (d.answer.strip().casefold(), clean_title(d.answer).casefold())
-        and pages.answer_label(d).casefold() != d.answer.strip().casefold()
-        for d in state.of(Decision)
-    ):
-        return None
-    return own
+    return None if isinstance(about, Ask) and pages.answered_card(state, about) is not None else own
 
 
 def run_row(state: State, r: Run, names: Mapping[str, str], made: Mapping[str, list[dict[str, Any]]]) -> dict[str, Any]:

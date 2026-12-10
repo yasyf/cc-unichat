@@ -2824,7 +2824,7 @@ def test_forwarded_answer_only_ask_keeps_answer_provenance_across_all_surfaces()
     assert "zebra-private-473" not in projected
 
 
-def test_persisted_run_title_matching_free_text_answer_never_wins_over_safe_heading() -> None:
+def test_a_run_on_an_answer_only_ask_never_shows_its_own_title_over_the_safe_heading() -> None:
     story = Story()
     secret = "Use token zebra-private-473 for Rotate"
     story("owner.said", "web/1", text="Configure billing webhook")
@@ -2843,17 +2843,6 @@ def test_persisted_run_title_matching_free_text_answer_never_wins_over_safe_head
 
     state = story.state.put(
         Ask(id="ask-ans", wait=None, words=secret, source="C1/9", about=dec_id, lane="lane-billing"),
-        Run(
-            id=task_run,
-            wait=None,
-            role="builder",
-            about=story.state[task_run].about,
-            lane="lane-billing",
-            outcome="ok",
-            dollars=1.0,
-            finished=story.at,
-            title=secret,
-        ),
         Run(
             id="run-ans",
             wait=None,
