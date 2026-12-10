@@ -794,18 +794,7 @@ CURSOR_TOOLS = {
     "list_dir": "Glob",
 }
 SHELL_WRAP = re.compile(r"^(?:/\S+/)?(?:z|ba)?sh\s+-[a-z]*c\s+")
-STEP_ARGS = (
-    "command",
-    "pattern",
-    "globPattern",
-    "query",
-    "path",
-    "file_path",
-    "url",
-    "targetDirectory",
-    "prompt",
-    "title",
-)
+STEP_ARGS = tuple("command pattern globPattern query path file_path url targetDirectory prompt title".split())
 STEP_SKIP = frozenset("parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior "
                       "hardTimeout fileOutputThresholdBytes closeStdin timeout description explanation".split())
 

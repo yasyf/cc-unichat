@@ -572,11 +572,8 @@ class Web:
         hist = hist[-PAGE:]
         has_older = extra or (full and bool(self.daemon.log.page(MOMENTS, after, cursor, 1)))
         more = (hist[0]["seq"] if extra else cursor) if hist and has_older else None
-        span = (
-            {"from": hist[0]["at"], "to": hist[-1]["at"], "complete": more is None}
-            if hist
-            else {"from": None, "to": None, "complete": True}
-        )
+        span = {"from": hist[0]["at"] if hist else None, "to": hist[-1]["at"] if hist else None,
+                "complete": more is None}
         return {"history": hist, "more": more, "since": 0 if more is not None else after, "range": span}
 
     def snapshot(self, after: int = 0) -> bytes:
