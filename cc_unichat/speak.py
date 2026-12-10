@@ -94,7 +94,10 @@ def say(state: State, event: Event) -> Result:
     operator = ("run", None) in data.items() and (lane := reduce.lane_of(state, event.subject))
     if operator:
         state = reduce.deliver(state, lane, event, ask.id if (ask := reduce.owning(state, event.subject)) else None)
-    state, more = (publish if any(type(b) is Change for b in Doc.of(post.doc).blocks) else released)(state, event, post)
+    d, ch = {k: post.doc[k] for k in post.doc if k != "thread"}, any(type(b) is Change for b in Doc.of(post.doc).blocks)
+    state, more = (publish if ch else released)(state, event, post)
+    more += [] if ch else [Effect("judge", {"question": "advice", "about": post.id})]
+    more += [] if ch or "task" in d else [Effect("rewrite", {"post": post.id, "doc": d})]
     if operator:
         state, woken = settle(state, lane, event)
         more = [*more, *woken]
@@ -106,11 +109,8 @@ core_published = HANDLERS["post.published"]
 
 @on("post.published")
 def replied_in_thread(state: State, event: Event) -> Result:
-    fresh, (state, effects) = not state[event.subject].ref, core_published(state, event)
+    state, effects = core_published(state, event)
     post = state[event.subject]
-    ok = fresh and not post.gone and "." not in post.id and "task" not in post.doc and post.about[:5] != "page-"
-    if ok and post.about != f"dec-{post.id[5:]}" and not any(isinstance(b, Change) for b in Doc.of(post.doc).blocks):
-        effects += [Effect("rewrite", {"post": post.id, "doc": {k: v for k, v in post.doc.items() if k != "thread"}})]
     if not (thread := post.doc.get("thread")) or f"{post.id}.thread" in state.subjects:
         return state, effects
     reply = Post(id=f"{post.id}.thread", wait=OWNER, about=post.about, channel=post.channel, doc=thread, at=event.at)
@@ -129,8 +129,7 @@ def rewritten(state: State, event: Event) -> Result:
         ok = set(n) == set(w) and n != w and not problems(d := Doc.of(n), state) and set(d.refs) == set(Doc.of(w).refs)
     except (DocError, TypeError):
         ok = False
-    state, more = publish(state, event, replace(post, doc={**post.doc, **n}, tries=0)) if ok else (state, [])
-    return state, [*more, Effect("judge", {"question": "advice", "about": post.id})]
+    return publish(state, event, replace(post, doc={**post.doc, **n}, tries=0)) if ok else (state, [])
 
 
 core_failed = HANDLERS["effect.failed"]
