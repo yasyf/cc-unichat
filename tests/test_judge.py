@@ -276,14 +276,20 @@ async def test_a_posts_advice_is_one_sonnet_note(monkeypatch: pytest.MonkeyPatch
     async def sonnet(context: Any, questions: Any, spent: list[dict[str, Any]]) -> Any:
         told.append(questions)
         spent = [{"model": "sonnet", "tokens": {"input": 9}, "dollars": 0.01}]
-        return {"note": [{"quote": "Fixed.", "note": "Say which retry limit you picked."}]}, spent
+        return {
+            "note": [
+                {"quote": "", "note": "Keep the picture; cut the opening paragraph."},
+                {"quote": "Fixed.", "note": "Say which retry limit you picked."},
+            ]
+        }, spent
 
     monkeypatch.setattr(judge, "sonnet", sonnet)
     got = await answer("advice", lanes(), CALLS["advice"])
-    assert (got["note"], list(told[0])) == ("“Fixed.”: Say which retry limit you picked.", ["note"])
+    want = "Keep the picture; cut the opening paragraph.\n“Fixed.”: Say which retry limit you picked."
+    assert (got["note"], list(told[0])) == (want, ["note"])
 
 
-async def test_a_raw_url_rides_the_advice_note_and_a_page_is_advised_without_its_html(
+async def test_a_raw_url_rides_the_advice_note_and_a_page_is_advised_with_every_block_and_its_card(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def sonnet(context: Any, questions: Any, spent: list[dict[str, Any]]) -> Any:
@@ -295,8 +301,16 @@ async def test_a_raw_url_rides_the_advice_note_and_a_page_is_advised_without_its
     got = await answer("advice", state, {"about": "post-9"})
     assert got["note"] == "a raw URL: https://ci.example/b/9\na bare number: #12"
     context, _ = QUESTIONS["advice"][0](lanes(), {"about": "page-dec-7"})
-    assert context["post"]["blocks"] == [{"kind": "custom"}, {"kind": "text", "text": "Monday is safer."}]
+    assert context["post"]["blocks"] == [
+        {"kind": "custom", "html": "x" * 50_000},
+        {"kind": "text", "text": "Monday is safer."},
+    ]
+    assert context["card"] == CARD
     assert (await answer("advice", lanes(), {"about": "page-dec-7"}))["note"] is None
+    visual = {"kind": "visual", "visual": "mermaid", "source": "graph LR\nA-->B", "caption": "Upload flow"}
+    with_pic = Post(id="post-10", wait=OWNER, about="ask-1", channel="C1", doc={"blocks": [visual]}, at=0.0)
+    pic_context, _ = QUESTIONS["advice"][0](lanes().put(with_pic), {"about": "post-10"})
+    assert pic_context["visuals"] == [visual]
 
 
 async def test_the_executor_answers_with_one_judge_answered_event(monkeypatch: pytest.MonkeyPatch) -> None:

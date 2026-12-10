@@ -184,14 +184,13 @@ def owner_lines(words: Mapping[str, str]) -> list[str]:
 
 
 ADVICE = Note(
-    "`post` has already gone to the owner. Is there anything in it its writer should reconsider, given `wrote`, what"
-    " the owner wrote that it answers, `owner`, their standing words, `open`, the other decisions already waiting on"
-    " them for the same ask, and `reports`, what the writer's own runs for that ask reported? Hold it to the owner's"
-    " goal: as easy as possible for them to understand, the same facts in far fewer words, each term defined where it"
-    " first appears, and a table or picture where one shows the point faster. Give each sentence of `post` to"
-    " reconsider exactly as written in `quote`, with a short note to the writer; give none if there is nothing."
+    "`post` has already gone to the owner, with any `visuals` or decision `card` with it. Weigh the whole post or page"
+    " against the owner's burden, given `wrote` (what it answers), `owner` (their standing words), `open` (other"
+    " decisions waiting on them) and `reports` (what runs reported): what they must read to act, what waits on them,"
+    " where a picture, `compare` or interactive applet would carry the point better than words, and what already works"
+    " and must stay so a rewrite does not drop it. Terms they used or that a picture shows need no definition. Give one"
+    " short note — empty `quote` for the whole piece, or one exact sentence — or none if nothing needs reconsidering."
 )
-SHOWN = set("kind title text happened matters caption source columns rows label detail cost recommended reason".split())
 
 
 def advised(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str, Any]:
@@ -200,7 +199,7 @@ def advised(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str
         [] if isinstance(about, Page | Task) else [about.doc, *([about.doc["thread"]] if "thread" in about.doc else [])]
     )
     found = [problem for doc in docs for problem in problems(Doc.of(doc), state)]
-    said = [f"“{c['quote']}”: {c['note']}" for c in answers.get("note", [])]
+    said = [f"“{q}”: {c['note']}" if (q := c["quote"].strip()) else c["note"] for c in answers.get("note", [])]
     return {"note": "\n".join([*found, *said]) or None}
 
 
@@ -208,21 +207,23 @@ def advised(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str
 def advice(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
     about = state[data["about"]]
     if isinstance(about, Page | Task):
-        ask = owning(state, about.ask if isinstance(about, Task) else about.about)
-        blocks = [
-            {k: v for k, v in b.items() if k in SHOWN}
-            | ({"options": [{k: o[k] for k in SHOWN & o.keys()} for o in b["options"]]} if "options" in b else {})
-            for b in ([] if isinstance(about, Task) else about.blocks)
-        ]
-        drawn = about.brief if isinstance(about, Task) else {"title": about.title, "blocks": blocks}
-        return {"post": drawn, "wrote": [ask.words] if ask else [], "owner": data.get("owner", [])}, {"note": ADVICE}
+        ids = () if isinstance(about, Task) else (about.id.removeprefix("page-"), about.about)
+        card = next((s for k in ids if isinstance(s := state.subjects.get(k), Decision)), None)
+        ask = owning(state, about.ask if isinstance(about, Task) else (card.ask if card and card.ask else about.about))
+        head = {} if isinstance(about, Task) else about.head or {}
+        drawn = about.brief if isinstance(about, Task) else {"title": about.title, **head, "blocks": list(about.blocks)}
+        told = {"post": drawn, "wrote": [ask.words] if ask else [], "owner": data.get("owner", [])}
+        return told | ({"card": card.doc} if card else {}), {"note": ADVICE}
     asked = [ask := owning(state, about.about), *unanswered(state, about)]
     wrote = [a.words for a in asked if a]
     tasks = {t.id: t.brief for t in state.of(Task) if ask and t.ask == ask.id}
     reports = {tasks[r.about]: r.result for r in state.of(Run) if r.about in tasks and r.result}
     opened = {d.id: flat(d.doc) for d in state.live(Decision) if ask and d.ask == ask.id and d.id != about.about}
+    docs = (about.doc, about.doc["thread"]) if "thread" in about.doc else (about.doc,)
+    visuals = [b for d in docs for b in d.get("blocks", ()) if b.get("kind") == "visual"]
     told = {"post": flat(about.doc), "wrote": wrote, "owner": data.get("owner", []), "open": opened}
-    return told | ({"reports": json.dumps(reports)[-8000:]} if reports else {}), {"note": ADVICE}
+    extra = ({"visuals": visuals} if visuals else {}) | ({"reports": json.dumps(reports)[-8000:]} if reports else {})
+    return told | extra, {"note": ADVICE}
 
 
 UNTITLED, TITLE = set[str](), config.settings()["title"]
