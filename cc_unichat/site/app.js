@@ -440,7 +440,7 @@ function isPrimaryDecision(id) {
 function pageCardTitle(page) {
   const decId = pageDecisionId(page);
   if (!decId) return null;
-  return view.decisions?.[decId]?.title
+  return decisionOf(decId)?.title
     || Object.values(page.rows ?? {}).flatMap((r) => r.decisions ?? []).find((d) => d.id === decId)?.title
     || null;
 }
@@ -456,6 +456,7 @@ function renderHostedCard(card) {
     return focusCard(synthetic, true);
   }
   if (card.blockKind === 'options' && card.options?.length) return optionComparison(card);
+  if (card.kind === 'decision' && id && fetchedItems.get(id) !== false) fetchItem(id);
   if (card.kind === 'decision' && card.options?.length) {
     const primary = isPrimaryDecision(id);
     const picks = card.picked?.length ? card.picked : card.answered ? [card.answered.label] : [];
@@ -494,8 +495,9 @@ const CC_PAGE_STYLE = `
   .cc-table-scroll thead{display:none}
   .cc-table-scroll tbody{display:grid;gap:10px}
   .cc-table-scroll tr{display:grid;gap:6px;padding:12px 14px;border:1px solid var(--cc-line,#e5e9e5);border-radius:10px;background:#fff}
-  .cc-table-scroll td{display:grid;gap:2px;padding:0;border:0;text-align:left;overflow-wrap:anywhere}
-  .cc-table-scroll td[data-label]::before{content:attr(data-label);font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--cc-muted,#747e79)}
+  .cc-table-scroll td{display:block;padding:0;border:0;text-align:left;overflow-wrap:anywhere}
+  .cc-table-scroll td[data-label]::before{content:attr(data-label);display:block;margin-bottom:2px;font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--cc-muted,#747e79)}
+  .cc-table-scroll td .cc-link{display:inline}
   .smap-hint,.smap-readout:not(:has(> :not(.smap-hint))){display:none!important}
 }
 `;
@@ -724,7 +726,10 @@ async function fetchItem(id) {
   } catch {
     fetchedItems.set(id, false);
   }
-  if ((route.page === 'item' || route.page === 'page') && (route.id === id || (route.page === 'item' && askOf(route.id)?.tasks?.includes(id)))) renderPage();
+  const needsRender =
+    ((route.page === 'item' || route.page === 'page') && (route.id === id || route.id === `page-${id}` || (route.page === 'item' && askOf(route.id)?.tasks?.includes(id))))
+    || Boolean($(`[data-key="card-${CSS.escape(id)}"]`));
+  if (needsRender) renderPage();
 }
 
 function citePopover() {
@@ -1889,7 +1894,7 @@ function subject(id) {
   const dec = decisionOf(id);
   if (dec) return { kind: 'Decision', title: dec.title, data: dec };
   const decPage = id.startsWith('dec-') ? pageOf(`page-${id}`) : null;
-  if (decPage) return { kind: 'Decision', title: pageCardTitle(decPage) || decPage.title, data: { page: decPage, ask: decPage.ask?.id } };
+  if (decPage) return { kind: 'Decision', title: decPage.title || pageCardTitle(decPage), data: { page: decPage, ask: decPage.ask?.id } };
   const run = runOf(id);
   if (run) return { kind: 'Run', title: runHeading(run), data: run };
   const page = pageOf(id);
@@ -1948,6 +1953,7 @@ function itemHTML() {
   }
   if (item.kind === 'Decision') {
     if (data.page) {
+      if (fetchedItems.get(route.id) !== false) fetchItem(route.id);
       const page = data.page;
       const askLine = page.ask ? `<p class="page-ask">${page.ask.title === page.title ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(page.ask.title))}`}</p>` : '';
       return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${thread(route.id)}</div>`;
@@ -2062,7 +2068,8 @@ function renderPage() {
     const page = pageOf(route.id);
     if (page) {
       const decId = pageDecisionId(page);
-      title = pageCardTitle(page) || page.title; eyebrow = decId ? 'Decision' : 'Page'; subtitle = '';
+      if (decId && !decisionOf(decId) && fetchedItems.get(decId) !== false) fetchItem(decId);
+      title = page.title || pageCardTitle(page); eyebrow = decId ? 'Decision' : 'Page'; subtitle = '';
       const askLine = page.ask ? `<p class="page-ask">${page.ask.title === title ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(page.ask.title))}`}</p>` : '';
       html = `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${decId ? thread(decId) : ''}</div>`;
     } else if (fetchedItems.get(route.id) !== false) {
@@ -2076,7 +2083,8 @@ function renderPage() {
   } else if (route.page === 'item') {
     const item = subject(route.id);
     const loading = !item && fetchedItems.get(route.id) !== false;
-    title = item?.data?.doc?.title || item?.title || (loading ? route.id : 'Item unavailable');
+    const itemPage = item?.kind === 'Decision' ? (item.data.page ?? pageOf(`page-${item.data.id || route.id}`)) : null;
+    title = itemPage?.title || item?.data?.doc?.title || item?.title || (loading ? route.id : 'Item unavailable');
     eyebrow = item?.kind ?? (loading ? guessKind(route.id) : 'History');
     subtitle = item?.kind === 'Run' && runRoleModel(item.data) !== title ? runRoleModel(item.data) : '';
     html = itemHTML();
