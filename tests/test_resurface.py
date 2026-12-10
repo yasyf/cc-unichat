@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from cc_unichat import slack
+from cc_unichat import daemon, slack
+from cc_unichat.changes import Approval
 from cc_unichat.doc import Doc, Status
-from cc_unichat.model import Effect
+from cc_unichat.model import OWNER, Effect, Post
 from cc_unichat.resurface import AGAIN
 from tests.test_reduce import ASKED, Story, routed
 
@@ -53,9 +54,21 @@ def test_resurfacing_folds_the_old_copy_with_a_cover_pointing_at_the_new_copy() 
     new_ref = "https://acme.slack.com/archives/C1/p1700000000000600"
     assert story("post.published", "post-6.dec-3", ref=new_ref) == [Effect("publish", {"post": "post-3"})]
     drawn = asyncio.run(slack.Slack(unused, Path()).draw(story.state["post-3"], story.state))
-    assert drawn.blocks[0]["elements"][0]["elements"] == [
-        {"type": "text", "text": "Folded: "},
-        {"type": "link", "url": new_ref, "text": "a later post covers it"},
+    assert drawn.blocks == [
+        {
+            "type": "rich_text",
+            "elements": [
+                {
+                    "type": "rich_text_section",
+                    "elements": [
+                        {"type": "text", "text": "Which?", "style": {"bold": True}},
+                        {"type": "text", "text": " — "},
+                        {"type": "text", "text": "Folded: "},
+                        {"type": "link", "url": new_ref, "text": "a later post covers it"},
+                    ],
+                }
+            ],
+        }
     ]
 
 
@@ -123,3 +136,69 @@ def test_a_card_introduced_by_a_root_post_lives_under_it_only_and_broadcasts_onl
     again = story.state[again_id]
     assert (again.to, again.broadcast) == (summary_ref, True)
     assert slack.target(again) == ["reply", "--url", summary_ref, "--broadcast"]
+
+
+def test_folded_cards_redraw_without_controls_resurface_when_all_folded_and_refuse_post_withdraw() -> None:
+    def flat_blocks(blocks: list[dict]) -> list[dict]:
+        return [item for b in blocks for item in (b, *b.get("child_blocks", ()))]
+
+    question = {
+        "title": "Ship today or wait for Friday?",
+        "blocks": [
+            {"kind": "text", "text": "Staging passed."},
+            {
+                "kind": "options",
+                "options": [
+                    {"label": "Ship today", "detail": "Live in ten minutes."},
+                    {"label": "Wait for Friday"},
+                ],
+                "recommended": "Ship today",
+                "reason": "Staging is green.",
+            },
+        ],
+    }
+    story = routed()
+    story("decide", "ask-1", doc=question)
+    story("run.ended", "run-2", outcome="ok")
+    story("post.published", "post-3", ref="https://acme.slack.com/archives/C1/p1700000000000100")
+
+    note = {"blocks": [{"kind": "text", "text": "Drop."}]}
+    bad_say = {"kind": "say", "subject": "ask-1", "data": {"doc": note, "withdraws": "post-3"}}
+    assert "dec-3" in (daemon.refusal(story.state, bad_say) or "")
+    assert story("say", "ask-1", doc=note, withdraws="post-3") == []
+    assert story.state["dec-3"].open and not story.state["post-3"].folded
+
+    approval = Approval(id="app-1", wait=OWNER, ask="ask-1", lane="lane-a", change="o/r#1", doc=ASKED)
+    app_card = Post(id="post-app", wait=None, about="app-1", channel="C1", doc=ASKED, at=1.0, ref="C1/9.0")
+    pr_state = story.state.put(approval, app_card)
+    bad_pr = {"kind": "say", "subject": "ask-1", "data": {"doc": note, "withdraws": "post-app"}}
+    assert "holding its change" in (daemon.refusal(pr_state, bad_pr) or "")
+
+    deadline = story.state["dec-3"].wait.deadline
+    story.at = deadline
+    story("deadline.fired", "dec-3", deadline=deadline)
+    channel = slack.Slack(unused, Path("/tmp"))
+
+    open_folded = asyncio.run(channel.draw(story.state["post-3"], story.state))
+    assert not any(b["type"] == "actions" or "accessory" in b for b in flat_blocks(open_folded.blocks))
+
+    next_due = story.state["dec-3"].wait.deadline
+    story.at = next_due
+    re_effects = story("deadline.fired", "dec-3", deadline=next_due)
+    assert re_effects == [Effect("publish", {"post": "post-3"}), Effect("publish", {"post": "post-8.dec-3"})]
+    assert not story.state["post-8.dec-3"].folded and story.state["post-3"].cover == "post-8.dec-3"
+    story("post.published", "post-8.dec-3", ref="https://acme.slack.com/archives/C1/p1700000000000300")
+
+    answered = story("decision.answered", "dec-3", answer="Wait for Friday")
+    assert {e.data["post"] for e in answered if e.kind == "publish"} == {"post-3", "post-8.dec-3"}
+    ans_folded = asyncio.run(channel.draw(story.state["post-3"], story.state))
+    assert not any(b["type"] == "actions" or "accessory" in b for b in flat_blocks(ans_folded.blocks))
+    ans_live = asyncio.run(channel.draw(story.state["post-8.dec-3"], story.state))
+    assert any(b["type"] == "actions" for b in ans_live.blocks)
+
+    story("decision.undone", "dec-3")
+    withdrawn = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "No longer needed"}]}, withdraws="dec-3")
+    assert {"post-3", "post-8.dec-3"} <= {e.data["post"] for e in withdrawn if e.kind == "publish"}
+    wd_folded = asyncio.run(channel.draw(story.state["post-3"], story.state))
+    assert not any(b["type"] == "actions" or "accessory" in b for b in flat_blocks(wd_folded.blocks))
+    assert "Withdrawn: No longer needed" in str(wd_folded.blocks)

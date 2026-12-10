@@ -18,7 +18,7 @@ from .effects import executor
 from .hosts import PROFILES
 from .model import OWNER, Decision, Effect, Event, Post, Run, State, Subject, Task, Wait
 from .reduce import HANDLERS, RULES, WAKE, Result, addressed, deliver, fold_posts, on, publish, redraw, settle, withdraw
-from .speak import unaddressed
+from .speak import card_post, unaddressed
 
 APPROVE, HOLD, PAST, QUEUE = "Merge", "Hold", "Merge past the queue", "Keep it in the queue"
 IDLE, VERDICT_LEASE, COMPARED, PORTED, TAIL = 3600.0, 120.0, 300, 20_000, 2048
@@ -742,7 +742,15 @@ HANDLERS["host.woke"] = HANDLERS["github.missed"] = lambda state, event: (state,
 core_judged = HANDLERS["judge.answered"]
 core_decided, core_undone = HANDLERS["decision.answered"], HANDLERS["decision.undone"]
 HOLD_CARD = "an approval card is withdrawn by holding its change: ccu change PR --hold WHY"
-RULES["say"] = lambda s, i, d: unaddressed(s, i, d) or HOLD_CARD * isinstance(s.get(d.get("withdraws")), Approval)
+
+
+def say_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
+    w = subjects.get(data.get("withdraws") or "")
+    target = subjects.get(w.about) if isinstance(w, Post) else w
+    return unaddressed(subjects, id, data) or (HOLD_CARD if isinstance(target, Approval) else card_post(subjects, data))
+
+
+RULES["say"] = say_rule
 RULES["change.reported"] = lambda s, id, d: None if (
     isinstance(s.get(id), Change) or isinstance(r := s.get(d.get("run")), Run) and isinstance(s.get(r.about), Task)
 ) else f"{id} can only be reported by a task's run"
