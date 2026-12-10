@@ -19,7 +19,7 @@ from .changes import Approval, Change
 from .doc import Doc, usable_title
 from .effects import Outcome, executor
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, until
-from .pages import Page, page_title
+from .pages import Page, answered_card, page_title
 from .reduce import AFTER, MAIN, Result, on, owning, unanswered
 from .speak import flat, problems
 
@@ -422,7 +422,9 @@ async def judge(id: str, effect: Effect, state: State) -> Outcome | None:
         return None
 
 
-def raw(s: Subject | None) -> str | None:
+def raw(s: Subject | None, state: State | None = None) -> str | None:
+    if isinstance(s, Ask) and state is not None and answered_card(state, s) is not None:
+        return None
     return getattr(
         s,
         {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and s.outcome == "ok" else "_"),
@@ -432,21 +434,25 @@ def raw(s: Subject | None) -> str | None:
 
 def titling(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     was = before.subjects
-    changed = [s for s in after.subjects.values() if s is not (p := was.get(s.id)) and raw(s) and raw(s) != raw(p)]
+    changed = [
+        s
+        for s in after.subjects.values()
+        if s is not (p := was.get(s.id)) and (text := raw(s, after)) and text != raw(p, before)
+    ]
     if event.kind == "daemon.started":
         changed += [
             s
             for s in (*after.of(Ask), *after.of(Task), *after.of(Run))
             if s.title
             and s.title_digest != TITLE_DIGEST
-            and raw(s)
+            and raw(s, after)
             and (
                 (s.open and isinstance(s, Ask | Task))
                 or not usable_title(s.title)
-                or (isinstance(s, Ask) and s.title.strip().lower() == (raw(s) or "").strip().lower())
+                or (isinstance(s, Ask) and s.title.strip().lower() == (raw(s, after) or "").strip().lower())
             )
         ]
-    return after, [*effects, *(Effect("title", {"about": s.id, "text": raw(s)}) for s in changed)]
+    return after, [*effects, *(Effect("title", {"about": s.id, "text": raw(s, after)}) for s in changed)]
 
 
 AFTER.append(titling)
@@ -483,7 +489,9 @@ on("title.off")(lambda state, event: (state, []))
 
 @on("titled")
 def titled(state: State, event: Event) -> Result:
-    if (s := state.subjects.get(event.subject)) and event.data.get("text") in (None, raw(s)):
+    if (s := state.subjects.get(event.subject)) and event.data.get("text") in (None, raw(s, state)):
+        if isinstance(s, Ask) and answered_card(state, s) is not None:
+            return (state.put(replace(s, title=None)), []) if s.title is not None else (state, [])
         got = event.data.get("title")
         if usable_title(got):
             return state.put(replace(s, title=got.strip(), title_digest=event.data.get("digest"))), []
