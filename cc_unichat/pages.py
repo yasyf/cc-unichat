@@ -317,11 +317,17 @@ def rewritten(state: State, event: Event) -> Result:
     if not isinstance(p := state.subjects.get(event.subject), Page):
         return core["post.rewritten"](state, event)
     n, w = event.data.get("doc"), event.data.get("was")
+    if p.doc != w or not (isinstance(n, Mapping) and set(n) == set(w) and isinstance(bs := n["blocks"], list | tuple)):
+        return state, []
+    kept = [b for b in p.blocks if b["kind"] in BOUND]
+    kinds = [k if isinstance(b, Mapping) and isinstance(k := b.get("kind"), str) and k in BOUND else None for b in bs]
+    if [k for k in kinds if k] != [b["kind"] for b in kept]:
+        return state, []
+    it = iter(kept)
     with contextlib.suppress(doc.DocError):
-        if p.doc == w and isinstance(n, Mapping) and set(n) == set(w) and n != w and check(n) is None:
-            if [b for b in n["blocks"] if b["kind"] in BOUND] == [b for b in p.blocks if b["kind"] in BOUND]:
-                h = {k: n[k] for k in ("summary", "glance") if n.get(k)} or None
-                return redraw(state.put(replace(p, title=n["title"], blocks=tuple(n["blocks"]), head=h)), event, p.id)
+        if (n := dict(n) | {"blocks": [next(it) if k else b for b, k in zip(bs, kinds)]}) != w and check(n) is None:
+            h = {k: n[k] for k in ("summary", "glance") if n.get(k)} or None
+            return redraw(state.put(replace(p, title=n["title"], blocks=tuple(n["blocks"]), head=h)), event, p.id)
     return state, []
 
 
