@@ -440,9 +440,14 @@ function isPrimaryDecision(id) {
 function pageCardTitle(page) {
   const decId = pageDecisionId(page);
   if (!decId) return null;
+  const full = page.rows ? page : pageOf(page.id);
   return decisionOf(decId)?.title
-    || Object.values(page.rows ?? {}).flatMap((r) => r.decisions ?? []).find((d) => d.id === decId)?.title
+    || Object.values(full?.rows ?? {}).flatMap((r) => r.decisions ?? []).find((d) => d.id === decId)?.title
     || null;
+}
+
+function pageLabel(page) {
+  return pageCardTitle(page) || page.title;
 }
 
 function renderHostedCard(card) {
@@ -729,7 +734,7 @@ async function fetchItem(id) {
   const needsRender =
     ((route.page === 'item' || route.page === 'page') && (route.id === id || route.id === `page-${id}` || (route.page === 'item' && askOf(route.id)?.tasks?.includes(id))))
     || Boolean($(`[data-key="card-${CSS.escape(id)}"]`));
-  if (needsRender) renderPage();
+  if (needsRender) render();
 }
 
 function citePopover() {
@@ -1082,13 +1087,17 @@ function pageGroupName(p) {
 }
 
 function sidebarPagesHTML() {
-  const pageLink = (p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(p.title)}</span>`, `collection-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, p.title);
+  const pageLink = (p) => {
+    const label = pageLabel(p);
+    return link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(label)}</span>`, `collection-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, label);
+  };
   const answeredLink = (p) => {
     const decId = p.id.startsWith('page-') ? p.id.slice(5) : p.about;
+    const label = pageLabel(p);
     const sub = p.answer
       ? answeredSummary(decId, p.answer, p.answered_at ?? p.closed_at).label
       : closedSummary(p.closed, p.closed_at ?? decisionRecord(decId).answeredAt);
-    return link(`#/page/${encodeURIComponent(p.id)}`, `<span class="nav-answered-title">${esc(p.title)}</span>${sub ? `<small class="nav-answered-pick">${esc(sub)}</small>` : ''}`, `collection-link answered-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, sub ? `${p.title} — ${sub}` : p.title);
+    return link(`#/page/${encodeURIComponent(p.id)}`, `<span class="nav-answered-title">${esc(label)}</span>${sub ? `<small class="nav-answered-pick">${esc(sub)}</small>` : ''}`, `collection-link answered-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, sub ? `${label} — ${sub}` : label);
   };
   const groupByProject = (list, keyPrefix, renderItem) => {
     const groups = new Map();
@@ -1206,7 +1215,7 @@ function composer(id, general = false) {
 function thread(id) {
   const targets = [id, decisionOf(id)?.change, changeOf(id)?.approval].filter(Boolean);
   const threads = entries(view.asks).filter(([, ask]) => targets.includes(ask.about));
-  return `<section class="item-thread" data-key="thread-${esc(id)}" aria-label="Questions about this item">${threads.length ? `<div class="thread-posts">${threads.map(([key, ask]) => `<article data-key="${esc(key)}"><div class="thread-question"><span class="avatar">Y</span><p>${inline(ask.words)}</p></div>${ask.posts.map((post) => `<div class="thread-reply" data-key="${esc(post.id)}">${docPage(post.doc, `thread-${post.id}`)}</div>`).join('')}${(ask.pages ?? []).map((p) => `<div class="thread-reply" data-key="page-${esc(p.id)}">${link(`#/page/${encodeURIComponent(p.id)}`, `${esc(p.title)} ↗`)}</div>`).join('')}${!ask.posts.length && !(ask.pages?.length) ? `<p class="thread-wait"><span class="status-dot ${statusDot(ask.status)}"></span>${esc(ask.progress || (ask.status === 'working' ? 'working on it' : ask.status))}</p>` : ''}</article>`).join('')}</div>` : ''}<details class="ask-details" data-key="composer-${esc(id)}" data-composer="${esc(id)}"${composers.has(id) ? ' open' : ''}><summary><span>Ask about this <span aria-hidden="true">↗</span></span><kbd>/</kbd></summary>${composer(id)}</details></section>`;
+  return `<section class="item-thread" data-key="thread-${esc(id)}" aria-label="Questions about this item">${threads.length ? `<div class="thread-posts">${threads.map(([key, ask]) => `<article data-key="${esc(key)}"><div class="thread-question"><span class="avatar">Y</span><p>${inline(ask.words)}</p></div>${ask.posts.map((post) => `<div class="thread-reply" data-key="${esc(post.id)}">${docPage(post.doc, `thread-${post.id}`)}</div>`).join('')}${(ask.pages ?? []).map((p) => `<div class="thread-reply" data-key="page-${esc(p.id)}">${link(`#/page/${encodeURIComponent(p.id)}`, `${esc(pageLabel(p))} ↗`)}</div>`).join('')}${!ask.posts.length && !(ask.pages?.length) ? `<p class="thread-wait"><span class="status-dot ${statusDot(ask.status)}"></span>${esc(ask.progress || (ask.status === 'working' ? 'working on it' : ask.status))}</p>` : ''}</article>`).join('')}</div>` : ''}<details class="ask-details" data-key="composer-${esc(id)}" data-composer="${esc(id)}"${composers.has(id) ? ' open' : ''}><summary><span>Ask about this <span aria-hidden="true">↗</span></span><kbd>/</kbd></summary>${composer(id)}</details></section>`;
 }
 
 function focusCard(item, embedded = false) {
@@ -1280,7 +1289,8 @@ function askLeadPage(askId, data) {
     : data.pages?.length === 1 ? data.pages[0].id : null;
   const page = candidateId && pageOf(candidateId);
   if (!page) return null;
-  if (page.summary || page.glance?.status || (page.title && page.title !== data.title)) return page;
+  const title = pageLabel(page);
+  if (page.summary || page.glance?.status || (title && title !== data.title)) return page;
   return null;
 }
 
@@ -1353,7 +1363,7 @@ function askSummaryHTML(id, ask, { showProject = false } = {}) {
     ...tasks.map((t) => subjectRow(t)),
     ...changes.map((c) => subjectRow({ id: c.id, title: c.title, status: c.approval ? 'waiting on you' : 'working', progress: c.ready ? 'Ready for your approval' : c.verdict || '' })),
     ...decisions.map((d) => subjectRow({ id: d.id, title: d.title, status: 'waiting on you' })),
-    ...made.map((p) => `<div class="work-row" data-key="page-row-${esc(p.id)}"><a class="work-row-head" href="#/page/${encodeURIComponent(p.id)}"><span class="work-row-title"><span class="status-dot done"></span><span>${esc(p.title)}</span></span><span class="work-status done">Page ↗</span></a></div>`),
+    ...made.map((p) => `<div class="work-row" data-key="page-row-${esc(p.id)}"><a class="work-row-head" href="#/page/${encodeURIComponent(p.id)}"><span class="work-row-title"><span class="status-dot done"></span><span>${esc(pageLabel(p))}</span></span><span class="work-status done">Page ↗</span></a></div>`),
   ];
   return `<article class="ask-card" data-key="ask-card-${esc(id)}"><a class="ask-card-head" href="${esc(itemHref(id))}"><span class="work-row-title"><span class="status-dot ${liveStep ? 'live' : dot}"></span><strong${expandedHeadings.has(id) ? ' class="expanded"' : ''} data-clamp-head="${esc(id)}" title="${esc(plainLabel(ask.title))}">${esc(plainLabel(ask.title))}</strong></span><span class="ask-card-meta">${progressRing(counts.done, counts.total, countScopeText('this ask', counts))}<span class="work-status ${dot}">${esc(meta)}</span></span></a>${liveStep ? `<p class="ask-live"><span class="status-dot live"></span><span>${esc(liveStep)}</span></p>` : ''}${wordsDisclosure(`card-${id}`, ask)}${parts.length ? `<div class="ask-units">${parts.join('')}</div>` : ''}</article>`;
 }
@@ -1894,11 +1904,11 @@ function subject(id) {
   const dec = decisionOf(id);
   if (dec) return { kind: 'Decision', title: dec.title, data: dec };
   const decPage = id.startsWith('dec-') ? pageOf(`page-${id}`) : null;
-  if (decPage) return { kind: 'Decision', title: decPage.title || pageCardTitle(decPage), data: { page: decPage, ask: decPage.ask?.id } };
+  if (decPage) return { kind: 'Decision', title: pageLabel(decPage), data: { page: decPage, ask: decPage.ask?.id } };
   const run = runOf(id);
   if (run) return { kind: 'Run', title: runHeading(run), data: run };
   const page = pageOf(id);
-  if (page) return { kind: 'Page', title: page.title, data: page };
+  if (page) return { kind: 'Page', title: pageLabel(page), data: page };
   const cited = view.citations?.[id];
   if (cited) return { kind: cited.kind === 'ruling' ? 'Ruling' : 'Record', title: cited.title || cited.scope || id, data: cited };
   return null;
@@ -1948,14 +1958,14 @@ function itemHTML() {
   }
   if (item.kind === 'Page') {
     const decId = pageDecisionId(data);
-    const askLine = data.ask ? `<p class="page-ask">${data.ask.title === data.title ? link(itemHref(data.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(data.ask.id), esc(data.ask.title))}`}</p>` : '';
+    const askLine = data.ask ? `<p class="page-ask">${data.ask.title === pageLabel(data) ? link(itemHref(data.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(data.ask.id), esc(data.ask.title))}`}</p>` : '';
     return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(data.id)}" data-preserve></cc-page>${decId ? thread(decId) : ''}</div>`;
   }
   if (item.kind === 'Decision') {
     if (data.page) {
       if (fetchedItems.get(route.id) !== false) fetchItem(route.id);
       const page = data.page;
-      const askLine = page.ask ? `<p class="page-ask">${page.ask.title === page.title ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(page.ask.title))}`}</p>` : '';
+      const askLine = page.ask ? `<p class="page-ask">${page.ask.title === pageLabel(page) ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(page.ask.title))}`}</p>` : '';
       return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${thread(route.id)}</div>`;
     }
     const decId = data.id || route.id;
@@ -1991,15 +2001,16 @@ function itemHTML() {
     const openRelated = allRelated.filter(isOpenRelated);
     const closedRelated = allRelated.filter((id) => !isOpenRelated(id));
     const closedSection = closedRelated.length ? `<details class="ask-fold" data-key="past-related-${esc(route.id)}"><summary>Past decisions &amp; changes (${closedRelated.length})</summary><div class="ask-fold-body">${closedRelated.map((id) => { const s = subject(id) ?? { title: id, kind: guessKind(id) }; return link(itemHref(id), `<span>${esc(plainLabel(s.title))}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row'); }).join('')}</div></details>` : '';
-    const pagesSection = made.length ? `<section class="related-items"><h3 class="eyebrow">Pages</h3>${made.map((p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(p.title)}</span><span class="muted">Page ↗</span>`, 'related-row')).join('')}</section>` : '';
+    const pagesSection = made.length ? `<section class="related-items"><h3 class="eyebrow">Pages</h3>${made.map((p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(pageLabel(p))}</span><span class="muted">Page ↗</span>`, 'related-row')).join('')}</section>` : '';
     const newestPosts = data.posts.slice().reverse();
     const leadPage = askLeadPage(route.id, data);
     let leadHTML = '';
     let foldedPosts = newestPosts;
     if (leadPage) {
+      const leadTitle = pageLabel(leadPage);
       const leadSummary = leadPage.summary || leadPage.glance?.status || '';
       const leadNext = leadPage.glance?.next && leadPage.glance.next !== leadSummary ? leadPage.glance.next : '';
-      leadHTML = `<section class="ask-lead" data-key="ask-lead-${esc(route.id)}">${leadPage.title && leadPage.title !== data.title ? `<p class="ask-lead-title">${esc(leadPage.title)}</p>` : ''}${leadSummary ? `<p class="ask-lead-summary">${inline(leadSummary)}</p>` : ''}${leadNext ? `<p class="ask-lead-next">${inline(leadNext)}</p>` : ''}${link(`#/page/${encodeURIComponent(leadPage.id)}`, 'Read full report ↗', 'ask-lead-link')}</section>`;
+      leadHTML = `<section class="ask-lead" data-key="ask-lead-${esc(route.id)}">${leadTitle && leadTitle !== data.title ? `<p class="ask-lead-title">${esc(leadTitle)}</p>` : ''}${leadSummary ? `<p class="ask-lead-summary">${inline(leadSummary)}</p>` : ''}${leadNext ? `<p class="ask-lead-next">${inline(leadNext)}</p>` : ''}${link(`#/page/${encodeURIComponent(leadPage.id)}`, 'Read full report ↗', 'ask-lead-link')}</section>`;
     } else if (data.deliverable) {
       leadHTML = `<section class="ask-lead" data-key="ask-lead-${esc(route.id)}"><p class="ask-deliverable">${inline(data.deliverable)}</p></section>`;
     } else if (newestPosts.length) {
@@ -2027,7 +2038,8 @@ function itemHTML() {
 function pageDecisionId(page) {
   if (!page?.id?.startsWith('page-')) return null;
   const id = page.id.slice(5);
-  return id in (view.decisions ?? {}) || Object.values(page.rows ?? {}).some((r) => r?.decisions?.some((d) => d.id === id)) ? id : null;
+  const full = page.rows ? page : pageOf(page.id);
+  return decisionOf(id) || Object.values(full?.rows ?? {}).some((r) => r?.decisions?.some((d) => d.id === id)) ? id : null;
 }
 
 function renderPage() {
@@ -2069,7 +2081,7 @@ function renderPage() {
     if (page) {
       const decId = pageDecisionId(page);
       if (decId && !decisionOf(decId) && fetchedItems.get(decId) !== false) fetchItem(decId);
-      title = page.title || pageCardTitle(page); eyebrow = decId ? 'Decision' : 'Page'; subtitle = '';
+      title = pageLabel(page); eyebrow = decId ? 'Decision' : 'Page'; subtitle = '';
       const askLine = page.ask ? `<p class="page-ask">${page.ask.title === title ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(page.ask.title))}`}</p>` : '';
       html = `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${decId ? thread(decId) : ''}</div>`;
     } else if (fetchedItems.get(route.id) !== false) {
@@ -2083,8 +2095,7 @@ function renderPage() {
   } else if (route.page === 'item') {
     const item = subject(route.id);
     const loading = !item && fetchedItems.get(route.id) !== false;
-    const itemPage = item?.kind === 'Decision' ? (item.data.page ?? pageOf(`page-${item.data.id || route.id}`)) : null;
-    title = itemPage?.title || item?.data?.doc?.title || item?.title || (loading ? route.id : 'Item unavailable');
+    title = item?.data?.doc?.title || item?.title || (loading ? route.id : 'Item unavailable');
     eyebrow = item?.kind ?? (loading ? guessKind(route.id) : 'History');
     subtitle = item?.kind === 'Run' && runRoleModel(item.data) !== title ? runRoleModel(item.data) : '';
     html = itemHTML();
@@ -2127,7 +2138,7 @@ function renderCcPages() {
     const listed = decId ? view.listed?.find((p) => p.id === page.id) : null;
     const settled = listed?.answer ? answeredLine(answeredSummary(decId, listed.answer, listed.answered_at, listed)) : listed?.closed ? closedSummary(listed.closed, listed.closed_at) : null;
     const glance = settled && page.glance ? { ...page.glance, status: settled } : page.glance;
-    const doc = { title: page.title, ...(page.summary ? { summary: page.summary } : {}), ...(glance ? { glance } : {}), blocks };
+    const doc = { title: pageLabel(page), ...(page.summary ? { summary: page.summary } : {}), ...(glance ? { glance } : {}), blocks };
     const rowsMap = { all: { runs: view.runs.map(toCcRunRow) }, ...(page.rows ?? {}) };
     syncCcPage($(route.page === 'page' || archivedDecPage || itemPage ? '#cc-page-view' : route.page === 'lane' ? '#cc-page-lane' : '#cc-page-dec'), doc, rowsMap);
     return;
