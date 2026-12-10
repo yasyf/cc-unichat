@@ -2258,7 +2258,11 @@ async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_ruli
     daemon.submit("task", "ask-1", {"brief": "fix flake", "role": "builder"})
     lead = {"why": "Tests flaked", "what": "Wait for flush"}
     daemon.submit("change.reported", PR, {"run": "run-3", "head": H1, "lead": lead})
-    daemon.submit("change.read", PR, {**READ, "head": H1, "body": "Flushes before asserting.", "state": "merged"})
+    daemon.submit(
+        "change.read",
+        PR,
+        {**READ, "asked": H1, "head": H1, "body": "Flushes before asserting.", "state": "merged"},
+    )
     assert PR not in web.project(daemon.state, 10.0)["changes"]
 
     ruling = Ruling(id="ruling-64383", wait=None, words="Keep it under 10k.", scope="line-limit", at=5.0, source="a1bc")
