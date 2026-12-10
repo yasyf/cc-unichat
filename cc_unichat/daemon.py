@@ -14,7 +14,7 @@ from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spen
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
-from .model import Ask, Effect, Event, Lane, Run, State, Task
+from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
 from .run import ask_facts
 
 Watcher = Callable[[State, State, Event], None]
@@ -281,7 +281,10 @@ class Daemon:
     def started(self) -> State:
         pending = self.log.pending()
         following = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
-        state = self.submit("daemon.started", "daemon", {"following": following})
+        missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
+        answered_at = self.log.last_at("decision.answered", missing)
+        data: dict[str, Any] = {"following": following} | ({"answered_at": answered_at} if answered_at else {})
+        state = self.submit("daemon.started", "daemon", data)
         if stale := {
             id
             for id, e in pending

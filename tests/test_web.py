@@ -2844,3 +2844,60 @@ def test_task_referenced_prior_day_runs_stay_in_view_runs_while_agents_filters_t
     story("run.ended", story.state["lane-storage"].run, outcome="ok", result="Noted.")
     quiet = web.project(story.state, day2 + 86_400.0)
     assert {r["id"] for r in quiet["runs"]} == {first_run, retry_run}
+
+
+@pytest.mark.anyio
+async def test_daemon_started_backfills_missing_decision_answered_at_once_from_the_log(tmp_path: Path) -> None:
+    path = tmp_path / "log.db"
+    now = [1_700_000_100.0]
+    daemon = Daemon(Log(path), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "web/1", {"text": "Choose deployment strategy"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    d1 = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    d2 = f"dec-{daemon.state.seq}"
+    now[0] = 1_700_000_110.0
+    daemon.submit("decision.answered", d1, {"answer": "Yes", "source": "web"})
+    now[0] = 1_700_000_120.0
+    daemon.submit("decision.undone", d1, {"source": "web"})
+    now[0] = 1_700_000_130.0
+    daemon.submit("decision.answered", d1, {"answer": "No", "source": "web"})
+    now[0] = 1_700_000_140.0
+    daemon.submit("decision.answered", d2, {"answer": "Yes", "source": "web"})
+
+    for did in (d1, d2):
+        row = json.loads(daemon.log.db.execute("select data from subjects where id = ?", (did,)).fetchone()[0])
+        row["answered_at"] = None
+        daemon.log.db.execute("update subjects set data = ? where id = ?", (json.dumps(row), did))
+    for task in daemon.running:
+        task.cancel()
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
+
+    restarted = Daemon(Log(path), {}, now=lambda: 1_700_000_150.0)
+    assert (restarted.state[d1].answered_at, restarted.state[d2].answered_at) == (None, None)
+    restarted.started()
+    assert (restarted.state[d1].answered_at, restarted.state[d2].answered_at) == (1_700_000_130.0, 1_700_000_140.0)
+    started_events = [e for e in restarted.log.events() if e.kind == "daemon.started"]
+    assert started_events[-1].data["answered_at"] == {d1: 1_700_000_130.0, d2: 1_700_000_140.0}
+    view = web.project(restarted.state, 1_700_000_150.0)
+    assert view["decisions"][d1]["answered_at"] == 1_700_000_130.0
+    assert {p["id"]: p for p in view["listed"]}[f"page-{d2}"]["answered_at"] == 1_700_000_140.0
+    for task in restarted.running:
+        task.cancel()
+    if restarted.timer:
+        restarted.timer.cancel()
+    restarted.log.db.close()
+
+    again = Daemon(Log(path), {}, now=lambda: 1_700_000_160.0)
+    again.started()
+    started_events = [e for e in again.log.events() if e.kind == "daemon.started"]
+    assert "answered_at" not in started_events[-1].data
+    assert (again.state[d1].answered_at, again.state[d2].answered_at) == (1_700_000_130.0, 1_700_000_140.0)
+    for task in again.running:
+        task.cancel()
+    if again.timer:
+        again.timer.cancel()
+    again.log.db.close()
