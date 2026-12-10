@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Mapping
@@ -493,11 +494,12 @@ async def test_the_title_executor_reads_its_key_from_its_secret_command_never_th
     await run.remember_secrets()
     assert asked == [] and "CEREBRAS_API_KEY" not in os.environ
 
+    expected_digest = hashlib.sha256(config.text("voice/titles.md").strip().encode()).hexdigest()[:16]
     effect = Effect("title", {"about": "ask-1", "text": "Fix flaky parser on main"})
     want = (
         "titled",
         "ask-1",
-        {"title": "Fix flaky parser test", "text": "Fix flaky parser on main", "digest": judge.title_digest()},
+        {"title": "Fix flaky parser test", "text": "Fix flaky parser on main", "digest": expected_digest},
     )
     assert await judge.title("1.0", effect, State()) == want
     assert await judge.title("2.0", effect, State()) == want
@@ -574,7 +576,7 @@ def test_daemon_started_retitles_open_asks_and_tasks_once_when_prompt_digest_cha
     story("say", "ask-8", doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
     story("post.published", "post-11", ref="web://post-11", drawn="h1")
 
-    fresh = judge.title_digest()
+    fresh = judge.TITLE_DIGEST
     effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
     assert effects == [Effect("title", {"about": "ask-1", "text": "Fix parser crash"})]
 
@@ -591,8 +593,7 @@ def test_daemon_started_retitles_open_asks_and_tasks_once_when_prompt_digest_cha
     assert (story.state["ask-1"].title_digest, story.state["task-14"].title_digest) == (fresh, fresh)
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
 
-    real_text = config.text
-    monkeypatch.setattr(config, "text", lambda p: "New title prompt" if p == "voice/titles.md" else real_text(p))
+    monkeypatch.setattr(judge, "TITLE_DIGEST", "new-digest")
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == [
         Effect("title", {"about": "ask-1", "text": "Fix parser crash"}),
         Effect("title", {"about": "task-14", "text": "Check edge cases"}),

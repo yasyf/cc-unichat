@@ -2026,6 +2026,7 @@ def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path
             [
                 "not json noise",
                 json.dumps({"type": "cursor.assistant", "text": "Checking "}),
+                json.dumps({"type": "text-delta", "text": "ignored"}),
                 json.dumps({"type": "cursor.assistant", "text": "the test suite."}),
                 json.dumps(
                     {
@@ -2062,8 +2063,33 @@ def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path
                         "type": "cursor.tool_call",
                         "callId": "c3",
                         "name": "Edit",
-                        "args": {"path": "b.py"},
+                        "args": {"path": "b.py", "old_string": "a\nb", "new_string": "c\nd"},
                         "result": {"success": {"content": "ok"}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "c4",
+                        "name": "grep_search",
+                        "args": {"pattern": "foo"},
+                        "result": {
+                            "success": {
+                                "workspaceResults": {
+                                    "/w": {"content": {"matches": [{"file": "x.py"}, {"file": "y.py"}]}},
+                                    "/w2": {"files": {"files": ["z.py"]}},
+                                }
+                            }
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "c5",
+                        "name": "file_search",
+                        "args": {"pattern": "*.py"},
+                        "result": {"success": {"pattern": "*.py", "path": "/w"}},
                     }
                 ),
             ]
@@ -2078,10 +2104,14 @@ def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path
     )
     assert first["steps"][1]["ok"] is True and len(first["steps"][1]["output"]) == 4000
     assert not first["steps"][1]["output"].startswith("{")
-    second = run.steps(cursor, after=2, size=2)
-    assert second["next"] is None and [s["id"] for s in second["steps"]] == ["c2", "c3"]
+    second = run.steps(cursor, after=2, size=4)
+    assert second["next"] is None and [s["id"] for s in second["steps"]] == ["c2", "c3", "c4", "c5"]
     assert (second["steps"][0]["ok"], second["steps"][0]["output"]) == (False, "nope")
-    assert (second["steps"][1]["ok"], second["steps"][1]["output"]) == (True, "ok")
+    assert (second["steps"][1]["ok"], second["steps"][1]["input"], second["steps"][1]["output"]) == (
+        True, "b.py\n- a\n- b\n+ c\n+ d", "ok",
+    )
+    assert (second["steps"][2]["ok"], second["steps"][2]["output"]) == (True, "z.py\nx.py\ny.py")
+    assert (second["steps"][3]["ok"], second["steps"][3]["output"]) == (True, "")
 
 
 async def test_resumed_owner_wake_omits_projection_and_strips_run_ended_noise(
@@ -4001,6 +4031,7 @@ def test_codex_stream_drives_summary_steps_inspect_and_ending(tmp_path: Path, mo
         ("item_2", "Bash", True),
         ("item_3", "Bash", False),
         ("item_4", "Bash", True),
+        ("note-3", "note", True),
     ]
     assert page["steps"][0]["arg"] == '/bin/zsh -lc "ccu show ask-8800 --json"'
     assert page["steps"][0]["output"] == '{"id": "ask-8800", "title": "Pick the sync engine\'s tools"}\n'

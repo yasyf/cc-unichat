@@ -238,6 +238,7 @@ def advice(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Quest
 
 
 UNTITLED, TITLE = set[str](), config.settings()["title"]
+TITLE_DIGEST = hashlib.sha256(config.text("voice/titles.md").strip().encode()).hexdigest()[:16]
 
 
 def labels(decision: Decision) -> list[str]:
@@ -425,16 +426,13 @@ def raw(s: Subject | None) -> str | None:
     return getattr(s, {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and s.outcome == "ok" else "_"), None)
 
 
-def title_digest() -> str:
-    return hashlib.sha256(config.text("voice/titles.md").strip().encode()).hexdigest()[:16]
-
-
 def titling(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     was = before.subjects
     changed = [s for s in after.subjects.values() if s is not (p := was.get(s.id)) and raw(s) and raw(s) != raw(p)]
     if event.kind == "daemon.started":
-        want = title_digest()
-        changed += [s for s in (*after.live(Ask), *after.live(Task)) if s.title and s.title_digest != want and raw(s)]
+        changed += [
+            s for s in (*after.live(Ask), *after.live(Task)) if s.title and s.title_digest != TITLE_DIGEST and raw(s)
+        ]
     return after, [*effects, *(Effect("title", {"about": s.id, "text": raw(s)}) for s in changed)]
 
 
