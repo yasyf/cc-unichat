@@ -11,7 +11,7 @@ import pytest
 
 from cc_unichat import intake, marks, pages, picture, prcard, reduce, slack
 from cc_unichat.doc import Doc
-from cc_unichat.effects import Refused
+from cc_unichat.effects import EXECUTORS, Refused
 from cc_unichat.model import Effect, Post, State
 from cc_unichat.slack import Drawn, Slack, SlackError, View, layout, rebind
 from tests.cases import CASES, DECISION, GOLDEN, MERGE, QUESTION, rendered
@@ -304,14 +304,8 @@ async def test_an_answer_to_his_slack_message_replies_in_its_thread(fake: Fake) 
     assert call[0] == "reply" and flag(call, "--url") == ROOT
 
 
-async def test_a_retract_of_a_message_already_gone_is_done(monkeypatch: pytest.MonkeyPatch) -> None:
-    post = Post(id="post-1", wait=None, about="ask-1", channel="C1", doc={}, at=0.0, ref=ROOT)
-    effect, state = Effect("retract", {"post": "post-1"}), State().put(post)
-    monkeypatch.setattr(slack, "cc_slack", Fake("slack: message_not_found"))
-    assert await slack.retracted("x", effect, state) == ("post.retracted", "post-1", {})
-    monkeypatch.setattr(slack, "cc_slack", Fake("slack: ratelimited"))
-    with pytest.raises(SlackError):
-        await slack.retracted("x", effect, state)
+def test_no_retract_executor_or_delete_transport_verb_exists() -> None:
+    assert "retract" not in EXECUTORS and "delete" not in slack.TRANSPORT_VERBS
 
 
 async def test_a_reaction_goes_to_the_message_it_marks(fake: Fake) -> None:
@@ -344,13 +338,13 @@ def test_a_reference_resolves_to_slack_for_open_and_answered_cards_and_to_words_
     deadline = story.state["dec-3"].wait.deadline
     story.at = deadline
     story("deadline.fired", "dec-3", deadline=deadline)
-    assert slack.links(doc, story.state) == {}
+    assert slack.links(doc, story.state) == {"post-3": ROOT}
     newer = f"{ROOT[:-1]}9"
     story("post.published", "post-5.dec-3", ref=newer, drawn="d2")
-    assert slack.links(doc, story.state) == {"dec-3": newer}
+    assert slack.links(doc, story.state) == {"dec-3": newer, "post-3": ROOT}
     assert f"[ship day]({newer})" in texts(layout(doc, View(links=slack.links(doc, story.state))).blocks)
     story("decision.answered", "dec-3", answer="Ship today")
-    assert slack.links(doc, story.state) == {"dec-3": newer}
+    assert slack.links(doc, story.state) == {"dec-3": newer, "post-3": ROOT}
     drawn = layout(doc, View(links=slack.links(doc, story.state)))
     assert f"[ship day]({newer})" in texts(drawn.blocks) and "the ask" in texts(drawn.blocks)
 
@@ -824,7 +818,7 @@ async def test_an_answered_card_draws_its_time_token_and_undo(tmp_path: Path) ->
     assert actions(rendered_card.blocks) == [("ccu:dec-3:undo", "Undo")]
 
 
-def test_a_withdrawn_card_draws_its_question_and_withdrawn_line_with_no_buttons() -> None:
+async def test_a_withdrawn_card_draws_its_question_and_withdrawn_line_with_no_buttons(tmp_path: Path) -> None:
     token = "<!date^1700003600^{date_short_pretty} {time}|Nov 14 23:13 UTC>"
     drawn = layout(Doc.of(QUESTION), View(DECISION, closed="No longer needed", closed_at=1_700_003_600.0))
     assert [b["type"] for b in drawn.blocks] == ["header", "context"]
@@ -847,3 +841,15 @@ def test_a_withdrawn_card_draws_its_question_and_withdrawn_line_with_no_buttons(
     assert pr_drawn.blocks[0]["text"]["text"] == prcard.card(ONE, "", None)["title"]
     assert pr_drawn.blocks[1] == slack.context(f"Withdrawn: the PR was held · {token}")
     assert buttons(pr_drawn.blocks) == []
+
+    story = asked()
+    story("post.published", "post-3", ref=ROOT)
+    story.at = 1_700_003_600.0
+    effects = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "No longer needed"}]}, withdraws="dec-3")
+    assert Effect("publish", {"post": "post-3"}) in effects and "retract" not in story.kinds(effects)
+    assert not story.state["post-3"].gone
+    rendered_card = await Slack(Fake(), tmp_path / "pics").draw(story.state["post-3"], story.state)
+    assert [b["type"] for b in rendered_card.blocks] == ["header", "context"]
+    assert rendered_card.blocks[0]["text"]["text"] == QUESTION["title"]
+    assert rendered_card.blocks[1] == slack.context(f"Withdrawn: No longer needed · {token}")
+    assert buttons(rendered_card.blocks) == []

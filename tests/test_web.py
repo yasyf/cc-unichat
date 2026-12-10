@@ -238,7 +238,7 @@ def test_a_general_message_from_the_web_is_routed_and_its_eyes_stay_off_slack() 
 
 
 @pytest.mark.anyio
-async def test_slack_never_sees_a_web_reaction_post_or_retraction() -> None:
+async def test_slack_never_sees_a_web_reaction_or_post() -> None:
     story = Story()
     story("owner.said", "web/m1", text="status?")
     story("judge.answered", "ask-1", question="route", lane="lane-a", channel=None)
@@ -247,7 +247,6 @@ async def test_slack_never_sees_a_web_reaction_post_or_retraction() -> None:
     react = Effect("react", {"ref": "web/m1", "emoji": "eyes"})
     assert await web.reacted("1.0", react, state) == ("reacted", "web/m1", {"emoji": "eyes"})
     assert (await web.published("2.0", Effect("publish", {"post": post}), state))[:2] == ("post.published", post)
-    assert await web.retracted("3.0", Effect("retract", {"post": post}), state) == ("post.retracted", post, {})
 
 
 @pytest.mark.anyio

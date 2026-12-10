@@ -1270,11 +1270,12 @@ def test_a_returned_unsent_draft_superseded_by_its_rewrite_is_removed_never_publ
     rewrite = f"post-{story.state.seq}"
     story("judge.answered", rewrite, question="post")
     effects = story("post.published", rewrite, ref="https://acme.slack.com/archives/C1/p1700000000000300")
-    assert story.state[draft].gone and story.state[draft].ref is None and not story.state[draft].folded
+    assert story.state[draft].folded and story.state[draft].cover == rewrite
+    assert not story.state[draft].gone and story.state[draft].ref is None
     assert [e for e in effects if e.data.get("post") == draft] == []
 
 
-def test_answered_requires_a_live_non_retracted_post_in_his_source_thread() -> None:
+def test_answered_requires_a_live_unfolded_post_in_his_source_thread() -> None:
     root_url = "https://acme.slack.com/archives/C1/p1700000000000100"
     reply_url = "https://acme.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100&cid=C1"
     other_url = "https://acme.slack.com/archives/C1/p1700000000000800"
@@ -1311,9 +1312,9 @@ def test_answered_requires_a_live_non_retracted_post_in_his_source_thread() -> N
     story("say", ask1, doc=said("Follow-up after answer."))
     assert story.state[f"post-{story.state.seq}"].to is None
 
-    story("curated", "store-v2", fold=[], remove=[ack1], keep=[])
-    assert story.state[ack1].gone is True
-    story("say", ask1, doc=said("Re-answering after retract."))
+    story("curated", "store-v2", fold=[ack1])
+    assert story.state[ack1].folded is True and not story.state[ack1].gone
+    story("say", ask1, doc=said("Re-answering after fold."))
     assert story.state[f"post-{story.state.seq}"].to == reply_url
 
     reply2 = "https://acme.slack.com/archives/C1/p1700000000000500?thread_ts=1700000000.000100&cid=C1"

@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from .hosts import PROFILES
 from .model import OWNER, Ask, Decision, Effect, Event, Post, State, Wait
-from .reduce import AFTER, WAKE, Result, owning, publish
+from .reduce import AFTER, WAKE, Result, fold_posts, owning, publish
 from .spend import clock
 from .web import blocking, holders, rank
 
@@ -31,7 +31,7 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
 def resurface(state: State, event: Event, decision: Decision) -> Result:
     state = state.put(due(state, event, decision))
     shown = [p for p in state.of(Post) if p.about == decision.id and p.ref and not p.draft]
-    if not (live := [p for p in shown if not p.gone]):
+    if not (live := [p for p in shown if not (p.gone or p.folded)]):
         return state, []
     last, first = max(live, key=lambda p: p.at), min(p.at for p in shown)
     asked = clock(state, first, "%a %-I:%M %p")
@@ -40,8 +40,9 @@ def resurface(state: State, event: Event, decision: Decision) -> Result:
     doc = {**decision.doc, "blocks": [*decision.doc["blocks"], {"kind": "status", "state": "waiting", "text": line}]}
     id = f"post-{event.seq}.{decision.id}"
     again = replace(last, id=id, wait=OWNER, doc=doc, at=event.at, ref=None, drawn=None, broadcast=True)
-    state, effects = publish(state.put(replace(last, wait=None, gone=True)), event, again)
-    return state, [Effect("retract", {"post": last.id}), *effects]
+    state, folded = fold_posts(state, event, [last], id)
+    state, more = publish(state, event, again)
+    return state, [*folded, *more]
 
 
 AFTER.append(armed)

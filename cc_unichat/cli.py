@@ -207,8 +207,8 @@ async def serve() -> None:
 @click.option("--apart", is_flag=True, help="Post it on its own in the lane's channel, not in a thread.")
 @click.option(
     "--withdraws",
-    help="A decision or post this one makes stale: a decision closes and its cards are"
-    " deleted; a post is deleted, or folded if it starts a thread, once this one is out.",
+    help="A decision or post this one makes stale: a decision closes and its cards"
+    " collapse to Withdrawn; a post is folded once this one is out.",
 )
 @click.option("--eta", type=Eta(), help="Expected landing time: future Unix seconds or a duration like 20m or 1.5h.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
@@ -230,13 +230,10 @@ def say(about: str, doc: Any, done: bool, **kw: Any) -> None:
 @main.command()
 @click.argument("lane")
 @click.option("--fold", multiple=True, help="A post a later one covers: it collapses to its title, a tap away.")
-@click.option(
-    "--remove", multiple=True, help="A post or answered card no longer needed: deleted, or folded atop a thread."
-)
 @click.option("--keep", multiple=True, help="A folded post the owner still needs: drawn in full again.")
-def curate(lane: str, fold: tuple[str, ...], remove: tuple[str, ...], keep: tuple[str, ...]) -> None:
-    """Fold, delete or unfold a lane's posts so its threads read cleanly; with none, run the lane's pass now."""
-    send("curated", lane, fold=list(fold), remove=list(remove), keep=list(keep))
+def curate(lane: str, fold: tuple[str, ...], keep: tuple[str, ...]) -> None:
+    """Fold or unfold a lane's posts so its threads read cleanly; with none, run the lane's pass now."""
+    send("curated", lane, fold=list(fold), keep=list(keep))
 
 
 @main.command()

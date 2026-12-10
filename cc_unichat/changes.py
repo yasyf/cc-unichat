@@ -17,7 +17,7 @@ from . import doc
 from .effects import executor
 from .hosts import PROFILES
 from .model import OWNER, Decision, Effect, Event, Post, Run, State, Subject, Task, Wait
-from .reduce import HANDLERS, RULES, WAKE, Result, addressed, deliver, on, publish, redraw, settle, withdraw
+from .reduce import HANDLERS, RULES, WAKE, Result, addressed, deliver, fold_posts, on, publish, redraw, settle, withdraw
 from .speak import unaddressed
 
 APPROVE, HOLD, PAST, QUEUE = "Merge", "Hold", "Merge past the queue", "Keep it in the queue"
@@ -420,8 +420,8 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
     bypass = state.subjects.get(change.bypass) if change.bypass else None
     if bypass is not None and bypass.open and (bypass.head != change.head or change.status != "open"):
         why = f"the PR {change.status}" if change.status != "open" else "the PR changed"
-        state, retracted = withdraw(state, event, bypass.id, why)
-        change, effects = replace(change, bypass=None), [*effects, *retracted]
+        state, closed_cards = withdraw(state, event, bypass.id, why)
+        change, effects = replace(change, bypass=None), [*effects, *closed_cards]
     approval = state.subjects.get(change.approval) if change.approval else None
     if closed := change.status != "open":
         if approval is not None and approval.open:
@@ -435,15 +435,18 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
         current = approval is not None and approval.open and approval.id == f"{change.id}@{change.head[:7]}"
         if asks(change) and not current:
             id, body = f"{change.id}@{change.head[:7]}", offer(change)
-            if change.approval and change.approval != id:
-                state, retracted = withdraw(state, event, change.approval, "the PR changed")
-                effects = [*effects, *retracted]
+            if change.approval and change.approval != id and state[change.approval].closed is None:
+                state, closed_cards = withdraw(state, event, change.approval, "the PR changed")
+                effects = [*effects, *closed_cards]
+            post_id = f"post-{id}.{event.seq}"
+            old = [p for p in state.of(Post) if p.about == id and not (p.gone or p.folded)]
+            state, folded = fold_posts(state, event, old, post_id)
             state = state.put(Approval(id=id, wait=OWNER, ask=change.ask, lane=change.lane, doc=body, change=change.id))
-            state, posted = publish(state, event, addressed(state, event, f"post-{id}.{event.seq}", id, body))
-            change, effects, updated = replace(change, approval=id), [*effects, *posted], id
+            state, posted = publish(state, event, addressed(state, event, post_id, id, body))
+            change, effects, updated = replace(change, approval=id), [*effects, *folded, *posted], id
         elif approval is not None and approval.open and not asks(change):
-            state, retracted = withdraw(state, event, approval.id, "the PR was held" if change.held else "withdrawn")
-            effects = [*effects, *retracted]
+            state, closed_cards = withdraw(state, event, approval.id, "the PR was held" if change.held else "withdrawn")
+            effects = [*effects, *closed_cards]
         elif current and approval.doc != (body := offer(change)):
             state, more = redraw(state.put(replace(approval, doc=body)), event, approval.id, body)
             effects, updated = [*effects, *more], approval.id
@@ -783,7 +786,7 @@ def tapped(state: State, event: Event) -> Result:
         return core_decided(state, event)
     change, answer = state[approval.change], event.data["answer"]
     if not approval.open or not change.open:
-        posts = [p for p in state.of(Post) if p.about == approval.id and p.ref and not p.gone]
+        posts = [p for p in state.of(Post) if p.about == approval.id and p.ref and not (p.gone or p.folded)]
         return state, [Effect("publish", {"post": p.id, "force": True}) for p in posts]
     if isinstance(approval, PastQueue):
         updated = replace(approval, wait=None, answer=answer, answered_at=event.at)

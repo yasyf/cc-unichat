@@ -44,7 +44,7 @@ class WebError(ValueError): ...
 
 
 core_said = HANDLERS["owner.said"]
-core_publish, core_retract, core_react = EXECUTORS["publish"], EXECUTORS["retract"], EXECUTORS["react"]
+core_publish, core_react = EXECUTORS["publish"], EXECUTORS["react"]
 
 
 @on("owner.said")
@@ -65,12 +65,6 @@ async def published(id: str, effect: Effect, state: State) -> Outcome:
     if (p := state[effect.data["post"]]).where.startswith(WEB):
         return "post.published", p.id, {"ref": p.where, "drawn": digest(p.doc)}
     return await core_publish(id, effect, state)
-
-
-@executor("retract")
-async def retracted(id: str, effect: Effect, state: State) -> Outcome:
-    p = state[effect.data["post"]]
-    return ("post.retracted", p.id, {}) if p.where.startswith(WEB) else await core_retract(id, effect, state)
 
 
 @executor("react")
