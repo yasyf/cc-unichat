@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Iterable
 from dataclasses import replace
 
@@ -59,24 +58,7 @@ AFTER.append(marked)
 HANDLERS["status.shown"] = HANDLERS["reacted"]
 
 
-BUSY: dict[str, asyncio.Event] = {}
-LATEST: dict[str, object] = {}
-
-
 @executor("status")
 async def status(id: str, effect: Effect, state: State) -> Outcome:
-    ref, text, token = effect.data["ref"], effect.data["text"], object()
-    LATEST[ref] = token
-    while done := BUSY.get(ref):
-        await done.wait()
-        if LATEST.get(ref) is not token:
-            return None
-    BUSY[ref] = done = asyncio.Event()
-    try:
-        await slack.cc_slack("status", "--url", ref, "--status", text)
-    finally:
-        BUSY.pop(ref, None)
-        if LATEST.get(ref) is token:
-            LATEST.pop(ref, None)
-        done.set()
-    return "status.shown", ref, {"text": text}
+    await slack.cc_slack("status", "--url", effect.data["ref"], "--status", effect.data["text"])
+    return "status.shown", effect.data["ref"], {"text": effect.data["text"]}
