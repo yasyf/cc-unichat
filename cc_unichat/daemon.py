@@ -204,6 +204,8 @@ class Daemon:
             self.drift = drift
             self.submit("host.woke", "host", {})
         self.drift = drift
+        if done is None and kind not in ("deadline.fired", "daemon.started", "host.woke"):
+            self.drain()
         before, at = self.state, self.now()
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
@@ -240,9 +242,12 @@ class Daemon:
         at = clock.upcoming(self.state)
         self.timer = None if at is None else asyncio.get_running_loop().call_later(max(0.0, at - self.now()), self.fire)
 
-    def fire(self) -> None:
+    def drain(self) -> None:
         for deadline, id in clock.due(self.state, self.now()):
             self.submit("deadline.fired", id, {"deadline": deadline})
+
+    def fire(self) -> None:
+        self.drain()
         self.arm()
 
     def resume(self) -> None:
