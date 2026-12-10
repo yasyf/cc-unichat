@@ -26,7 +26,7 @@ from .hosts import META, local, running, seq
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task
 from .picture import MODULES, SITE
 from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, undo_until, unheard
-from .spend import BUDGET, clock, lane_of, summary
+from .spend import BUDGET, answered_card, clock, lane_of, summary
 
 COST, DASHBOARD, OK = "cost", "http://127.0.0.1:41330/", ("ok", "handoff", "due", "forwarded", "answered")
 BOUND = set("cards live progress tasks waits approve stack staging path change cost metrics custom".split())
@@ -72,22 +72,6 @@ def short(text: str, limit: int = 96, title: bool = False) -> str:
 def heading(title: str | None, fallback: str, limit: int = 96) -> str:
     clean = clean_title(title)
     return clean if usable_title(clean) else short(fallback, limit, True)
-
-
-def answered_card(state: State, ask: Ask) -> Decision | None:
-    if ask.origin and isinstance(src := state.subjects.get(ask.origin), Ask) and (card := answered_card(state, src)):
-        return card
-    if not isinstance(card := state.subjects.get(ask.about or ""), Decision):
-        return None
-    if ask.lane is None or (card.answer is not None and ask.words.strip().casefold() == card.answer.strip().casefold()):
-        return card
-    if ask.open or any(
-        isinstance(s, Post | Task | Decision | Change | Page)
-        and ask.id in (getattr(s, "ask", None), getattr(s, "about", None))
-        for s in state.subjects.values()
-    ):
-        return None
-    return card
 
 
 def card_title(state: State, card: Decision, limit: int = 96) -> str:
