@@ -112,17 +112,18 @@ def ask(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Question
     cur = state[data["about"]]
     posts = [p for p in shown(state, cur.lane) if thread(p) == data["thread"]]
     asked = [a for a in state.of(Ask) if a.source.startswith("https://")]
+    words = {a.id: a.words for a in state.of(Ask) if permalink(a.source, True) == data["thread"]}
     seen = {p.id: {"at": clock(state, p.at, "%a %-I:%M %p"), "post": flat(p.doc)} for p in posts}
     for p in posts:
-        seen[p.id] |= {"answers": ask.words} if (ask := owning(state, p.about)) in asked else {}
-        under = [a.words for a in asked if a.source != p.ref and permalink(a.source, True) == permalink(p.ref, True)]
-        seen[p.id] |= {"owner_replies_under_it": under} if under else {}
-    context = {
-        "posts": seen,
-        "owner_words": [a.words for a in state.of(Ask) if permalink(a.source, True) == data["thread"]],
-        "open_cards": [label(state, d.doc) for d in state.live(Decision) if d.lane == cur.lane],
+        if (owner := owning(state, p.about)) in asked:
+            seen[p.id]["answers"] = owner.id if owner.id in words else owner.words
+        if (root := permalink(p.ref, True)) != data["thread"]:
+            under = [a.words for a in asked if a.source != p.ref and permalink(a.source, True) == root]
+            seen[p.id] |= {"owner_replies_under_it": under} if under else {}
+    cards = [label(state, d.doc) for d in state.live(Decision) if d.lane == cur.lane]
+    return {"posts": seen, "owner_words": words, "open_cards": cards}, {
+        p.id: Pick(ASK.format(id=p.id), PICKS) for p in posts[:-1]
     }
-    return context, {p.id: Pick(ASK.format(id=p.id), PICKS) for p in posts[:-1]}
 
 
 @on("judge:curate")
