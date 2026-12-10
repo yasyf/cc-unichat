@@ -2769,6 +2769,61 @@ def test_free_text_answers_never_surface_as_titles_lane_names_cost_labels_or_for
     assert secret[:20] not in projected_labels
 
 
+def test_forwarded_answer_only_ask_keeps_answer_provenance_across_all_surfaces() -> None:
+    story = Story()
+    secret = "Use token zebra-private-473 for Rotate"
+    story("owner.said", "https://acme.slack.com/archives/C1/p1800000000000100", text="Rotate credentials", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-parent", channel="C1")
+    card_doc = {
+        "title": "Choose credentials",
+        "blocks": [{"kind": "options", "options": [{"label": "Rotate"}, {"label": "Skip"}]}],
+    }
+    story("decide", "ask-1", doc=card_doc)
+    dec_id, post_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1800000000000500")
+    reply_link = "https://acme.slack.com/archives/C1/p1800000000000900"
+    story("owner.said", reply_link, text=secret, channel="C1", thread="1800000000.000500")
+    ans_ask = f"ask-{story.state.seq}"
+    story("judge.answered", ans_ask, question="route", answers=True, status=False, channel="C1")
+
+    story("lane.configured", "lane-child", channel="web/lane-child")
+    fwd_effects = story("lane.asked", "lane-child", **{"from": ans_ask, "text": "Configure credentials"})
+    fwd_ask = f"ask-{story.state.seq}"
+    assert "title" not in story.kinds(fwd_effects)
+    assert story.state[fwd_ask].origin == ans_ask
+    assert pages.answered_card(story.state, story.state[fwd_ask]) == story.state[dec_id]
+
+    story("lane.configured", "lane-grandchild", channel="web/lane-grandchild")
+    chain_effects = story("lane.asked", "lane-grandchild", **{"from": fwd_ask, "text": "Verify credentials"})
+    chain_ask = f"ask-{story.state.seq}"
+    assert "title" not in story.kinds(chain_effects)
+    assert story.state[chain_ask].origin == ans_ask
+    assert pages.ask_heading(story.state, story.state[fwd_ask]) == "Choose credentials"
+    assert pages.ask_heading(story.state, story.state[chain_ask]) == "Choose credentials"
+    assert pages.lane_name(story.state, "lane-child", one_ask=True) == "Choose credentials"
+
+    story("task", fwd_ask, brief="Run rotation script", role="builder")
+    run_id = f"run-{story.state.seq}"
+    story("run.ended", run_id, outcome="ok", result="Done.", dollars=1.5)
+    end_ev = Event(story.state.seq, story.at, "run.ended", run_id, {"outcome": "ok", "dollars": 1.5})
+
+    view = web.project(story.state, story.at)
+    hist = web.history([end_ev], story.state)
+    fwd_run = next(r for r in view["runs"] if r["id"] == run_id)
+    assert fwd_run["for_title"] == "Choose credentials"
+    assert view["pages"][pages.COST]["rows"]["b0"]["asks"][fwd_ask] == "Choose credentials"
+    projected = json.dumps(
+        {
+            "lanes": view["lanes"],
+            "asks": [{k: v for k, v in a.items() if k in ("title", "project")} for a in view["asks"].values()],
+            "runs": [{k: v for k, v in r.items() if k in ("for_title", "summary", "task_title")} for r in view["runs"]],
+            "cost_asks": view["pages"][pages.COST]["rows"]["b0"]["asks"],
+            "history": hist,
+        }
+    )
+    assert "zebra-private-473" not in projected
+
+
 @pytest.mark.anyio
 async def test_history_page_renders_each_candidate_once_and_dedupes_across_chunks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
