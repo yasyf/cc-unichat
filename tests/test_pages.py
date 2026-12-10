@@ -782,9 +782,9 @@ def test_options_block_with_reason_validates_and_missing_cc_ui_fails_cleanly(
         pages.check(page)
 
 
-def test_fixture_page_with_every_emitted_block_kind_validates_under_v041() -> None:
+def test_fixture_page_with_every_emitted_block_kind_validates_under_v042() -> None:
     installed_pkg = json.loads((pages.MODULES / "cc-ui/package.json").read_text())
-    assert installed_pkg["version"] == "0.4.1"
+    assert installed_pkg["version"] == "0.4.2"
     arch_doc = {
         "arch": 1,
         "name": "handover",
@@ -986,7 +986,6 @@ def test_listed_judges_decision_pages_by_their_id_even_when_redrawn_or_orphaned(
     assert pages.withdrawn(story.state, orphan) is True
     assert pages.withdrawn(story.state, story.state[f"page-{second}"]) is False
     assert {p["id"] for p in pages.listed(story.state)} == {"page-lane-a", f"page-{second}"}
-
 
 
 def test_listed_carries_open_and_answer_for_open_answered_and_lane_pages() -> None:
