@@ -1015,3 +1015,31 @@ async def test_startup_redraws_stale_answered_cards_without_undo_once_and_is_ide
     second = [e for e in story("daemon.started", "daemon") if e.kind == "publish"]
     assert second == []
     assert len(fake.sent("edit")) == edits_before + 2
+
+
+@pytest.mark.anyio
+async def test_stale_answer_edit_landing_after_expiry_triggers_redraw_without_undo(fake: Fake) -> None:
+    story = asked()
+    await run(story, published_effect(story))
+
+    story.at = 1_700_000_000.0
+    story("decision.answered", "dec-3", answer="Wait for Friday")
+    stale_effect = published_effect(story)
+    stale_state = story.state
+
+    story.at = 1_700_000_600.0
+    expired = story("deadline.fired", "undo-dec-3", deadline=1_700_000_600.0)
+    assert expired == [Effect("publish", {"post": "post-3"})]
+    assert await run(story, expired[0]) == []
+    assert actions(json.loads(flag(fake.sent("edit")[-1], "--blocks"))) == []
+
+    kind, subject, data = await slack.published("stale", stale_effect, stale_state)
+    assert data["drawn"].endswith(":undo")
+    assert actions(json.loads(flag(fake.sent("edit")[-1], "--blocks"))) == [("ccu:dec-3:undo", "Undo")]
+
+    repair = story(kind, subject, **data)
+    assert repair == [Effect("publish", {"post": "post-3"})]
+    assert await run(story, repair[0]) == []
+    final_blocks = json.loads(flag(fake.sent("edit")[-1], "--blocks"))
+    assert actions(final_blocks) == []
+    assert "✅ *Wait for Friday*" in texts(final_blocks)

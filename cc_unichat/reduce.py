@@ -797,13 +797,15 @@ def published(state: State, event: Event) -> Result:
     for _ in event.data.get("undrawn", ()):
         state = state.defect("picture.failed")
     about = state[post.about]
-    withdrawn = isinstance(about, Decision) and about.closed is not None
-    expired = isinstance(about, Decision) and about.answer is not None and undo_until(state, about.id) is None
+    is_dec = isinstance(about, Decision)
+    withdrawn = is_dec and about.closed is not None
+    no_undo = is_dec and undo_until(state, about.id) is None
+    stale = no_undo and (post.drawn or "").endswith(":undo")
     if not was.ref:
         for covered in [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]:
             state, more = publish(state, event, covered)
             effects += more
-    if post.gone or (not was.ref and (post.folded or withdrawn or expired)):
+    if post.gone or stale or (not was.ref and (post.folded or withdrawn or (no_undo and about.answer is not None))):
         updated = replace(post, gone=False, folded=post.folded if withdrawn else True) if post.gone else post
         state, more = publish(state, event, updated)
         return state, [*effects, *more]
