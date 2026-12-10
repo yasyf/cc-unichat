@@ -203,14 +203,13 @@ def project(state: State, at: float) -> dict[str, Any]:
     asked, live_changes = {a.id for a in asks}, list(state.live(Change))
     all_tasks = list(state.of(Task))
     tasks = [t for t in all_tasks if t.open or t.ask in asked]
-    lane_counts: dict[str, dict[str, int]] = defaultdict(lambda: {"done": 0, "failed": 0, "working": 0, "total": 0})
-    for t in all_tasks:
-        if t.lane and t.outcome != "stopped":
-            c = lane_counts[t.lane]
-            c["total"] += 1
-            c["working" if t.open else "done" if t.outcome in pages.OK else "failed"] += 1
-    kept_tasks, absorbed = pages.units(state, [t.id for t in tasks])
-    kept = set(kept_tasks)
+    kept_all, absorbed = pages.units(state, [t.id for t in all_tasks])
+    kept = set(kept_all)
+    by_lane = pages.grouped(
+        (state[i] for i in kept_all),
+        lambda t: t.lane or (a.lane if isinstance(a := state.subjects.get(t.ask), Ask) else None),
+    )
+    lane_counts = {lid: pages.task_counts(state, (t.id for t in ts)) for lid, ts in by_lane.items()}
     all_posts = pages.posts_by(state)
     decisions = [
         d for d in state.of(Decision) if (d.open or d.ask in asked) and not pages.rejected(state, d, all_posts)
@@ -251,9 +250,10 @@ def project(state: State, at: float) -> dict[str, Any]:
         row = {"id": ln.id, "name": names[ln.id], "rank": ln.rank, "run": ln.run, "at": at_ln}
         row |= {"kind": "priority" if ln.rank < 2 else "project", "asks": asks_by_lane[ln.id]}
         row |= {"title": page.title if page and page.blocks else names[ln.id], "summary": summary}
-        lanes.append(row | {"page": page.id if page else None, "tasks": dict(lane_counts[ln.id])})
+        counts = lane_counts.get(ln.id, {"done": 0, "failed": 0, "working": 0, "total": 0})
+        lanes.append(row | {"page": page.id if page else None, "tasks": dict(counts)})
         if ln.id not in active and (
-            lane_asks.get(ln.id) or lane_counts[ln.id]["total"] or ln.id in run_at or (page and (page.blocks or head))
+            lane_asks.get(ln.id) or counts["total"] or ln.id in run_at or (page and (page.blocks or head))
         ):
             named = next((a.project for a in lane_asks.get(ln.id, ()) if a.project and a.project != MAIN), None)
             lid = named or (ln.id if ln.context or ln.id == META else MAIN)
