@@ -213,9 +213,6 @@ def has_replies(state: State, post: Post) -> bool:
 
 def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
     state = state.put(replace(post, wait=None, returned=tuple(why)))
-    live = any(p.ref or p.open for p in state.of(Post) if p.about == post.about)
-    if isinstance(d := state.subjects.get(post.about), Decision) and d.open and not live:
-        state = state.put(replace(d, wait=None))
     ask, lane = owning(state, post.about), lane_of(state, post.about)
     if ask and (ask.open or post.done):
         return reopen(state, event, ask)

@@ -153,13 +153,11 @@ def failed(state: State, event: Event) -> Result:
 @on("judge:post")
 def checked(state: State, event: Event) -> Result:
     post = state.subjects.get(event.subject)
-    if isinstance(post, Post) and post.open and not post.ref:
-        if (why := [*event.data.get("breaks", ()), *event.data.get("contradicts", ())]) and not post.tries:
-            return returned(state, event, post, why)
-        if post.draft:
-            state, effects = released(state, event, post)
-            return advise(state, event), [*effects, Effect("judge", {"question": "advice", "about": post.id})]
-    return advise(state, event), []
+    effects: list[Effect] = []
+    if isinstance(post, Post) and post.open and post.draft:
+        state, effects = released(state, event, post)
+        effects = [*effects, Effect("judge", {"question": "advice", "about": post.id})]
+    return advise(state, event), effects
 
 
 on("judge:advice")(lambda state, event: (advise(state, event), []))
