@@ -1482,7 +1482,8 @@ function laneCardHTML(entry, projectName, { flat = false } = {}) {
       ? `${askIds.length} open ${askIds.length === 1 ? 'ask' : 'asks'}${liveRuns.length ? ` · ${liveRuns.length} running` : ''}`
       : liveRuns.length ? `${liveRuns.length} running` : 'Done';
   const asksHTML = askIds.length ? `<div class="workstream-body">${askIds.map((id) => askSummaryHTML(id, view.asks[id], { hideHead: Boolean(singleAsk) })).join('')}</div>` : '';
-  return `<article class="workstream-card lane-card" data-key="lane-card-${esc(entry.id)}"><div class="workstream-head"><h3>${link(href, `<span class="status-dot ${dot}"></span><span>${esc(title)}</span>`)}</h3><span class="lane-head-meta">${progressRing(counts.done, counts.total, counts.stopped > 0 ? `excl. ${counts.stopped} stopped` : '')}<span class="work-status ${dot}">${esc(badge)}</span></span></div>${headline ? `<p class="lane-glance lane-headline" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(headline)}">${esc(headline)}</p>` : ''}${summary ? `<p class="lane-glance">${inline(summary)}</p>` : ''}${asksHTML}</article>`;
+  const laneScope = countScopeText(lane?.tasks ? 'this lane, all asks' : `this lane, ${askIds.length} open ${askIds.length === 1 ? 'ask' : 'asks'}`, counts);
+  return `<article class="workstream-card lane-card" data-key="lane-card-${esc(entry.id)}"><div class="workstream-head"><h3>${link(href, `<span class="status-dot ${dot}"></span><span>${esc(title)}</span>`)}</h3><span class="lane-head-meta">${progressRing(counts.done, counts.total, laneScope)}<span class="work-status ${dot}">${esc(badge)}</span></span></div>${headline ? `<p class="lane-glance lane-headline" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(headline)}">${esc(headline)}</p>` : ''}${summary ? `<p class="lane-glance">${inline(summary)}</p>` : ''}${asksHTML}</article>`;
 }
 
 function projectLanesHTML(project) {
@@ -1865,46 +1866,70 @@ function drawMapRings(host) {
         if (!Number.isNaN(bx)) right = Math.min(right, bx - 6);
       }
       const { done, total } = info.counts;
+      const scope = info.countScope || '';
+      const ringLabel = scope ? `${done} of ${total} tasks done (${scope})` : `${done} of ${total} tasks done`;
+      const baseAria = block.dataset.baseAria ?? block.getAttribute('aria-label') ?? '';
+      block.dataset.baseAria = baseAria;
+      block.setAttribute('aria-label', baseAria ? `${baseAria.replace(/\.$/, '')}. ${ringLabel}` : ringLabel);
       const label = `${done}/${total}`;
-      const pillW = Math.max(48, 28 + label.length * 6.5);
+      const shortScope = scope.split(',')[0].trim();
+      const compactScope = shortScope.replace(/^this\s+/i, '');
       const pillH = 22;
-      const px = right - pillW;
       const py = y - pillH / 2;
       const r = 6.5;
       const circ = 2 * Math.PI * r;
       const arc = (done / total) * circ;
       const g = document.createElementNS(ns, 'g');
       g.setAttribute('class', 'map-progress-ring');
-      g.setAttribute('aria-label', `${done} of ${total} tasks done`);
+      g.setAttribute('aria-label', ringLabel);
+      if (scope) g.setAttribute('data-scope', scope);
+      const tip = document.createElementNS(ns, 'title');
+      tip.textContent = ringLabel;
+      g.appendChild(tip);
       const rect = document.createElementNS(ns, 'rect');
-      rect.setAttribute('x', px.toFixed(1));
       rect.setAttribute('y', py.toFixed(1));
-      rect.setAttribute('width', pillW.toFixed(1));
       rect.setAttribute('height', String(pillH));
       rect.setAttribute('rx', String(pillH / 2));
       g.appendChild(rect);
-      const cx = px + 11;
       const cy = py + pillH / 2;
       const track = document.createElementNS(ns, 'circle');
       track.setAttribute('class', 'ring-track');
-      track.setAttribute('cx', cx.toFixed(1));
       track.setAttribute('cy', cy.toFixed(1));
       track.setAttribute('r', String(r));
       g.appendChild(track);
       const prog = document.createElementNS(ns, 'circle');
       prog.setAttribute('class', 'ring-done');
-      prog.setAttribute('cx', cx.toFixed(1));
       prog.setAttribute('cy', cy.toFixed(1));
       prog.setAttribute('r', String(r));
       prog.setAttribute('stroke-dasharray', `${arc.toFixed(1)} ${circ.toFixed(1)}`);
-      prog.setAttribute('transform', `rotate(-90 ${cx.toFixed(1)} ${cy.toFixed(1)})`);
       g.appendChild(prog);
       const text = document.createElementNS(ns, 'text');
-      text.setAttribute('x', (px + 22).toFixed(1));
       text.setAttribute('y', (py + 14.5).toFixed(1));
-      text.textContent = label;
       g.appendChild(text);
       block.appendChild(g);
+      const maxPillW = Math.max(48, right - (x + 44));
+      const candidates = [shortScope, compactScope, ''].filter((v, idx, arr) => arr.indexOf(v) === idx);
+      let pillW = 48;
+      for (const tag of candidates) {
+        text.replaceChildren(document.createTextNode(label));
+        if (tag) {
+          const span = document.createElementNS(ns, 'tspan');
+          span.setAttribute('class', 'ring-scope');
+          span.textContent = ` · ${tag}`;
+          text.appendChild(span);
+        }
+        const width = Math.max(48, Math.ceil(28 + text.getComputedTextLength()));
+        pillW = width;
+        if (width <= maxPillW) break;
+      }
+      const px = right - pillW;
+      const cx = px + 11;
+      rect.setAttribute('x', px.toFixed(1));
+      rect.setAttribute('width', pillW.toFixed(1));
+      track.setAttribute('cx', cx.toFixed(1));
+      prog.setAttribute('cx', cx.toFixed(1));
+      prog.setAttribute('transform', `rotate(-90 ${cx.toFixed(1)} ${cy.toFixed(1)})`);
+      text.setAttribute('x', (px + 22).toFixed(1));
     }
   }
 }
