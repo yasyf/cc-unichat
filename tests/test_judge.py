@@ -898,6 +898,9 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
         "Add OpenDAL Support for SQL Cache",
         "Status Update: Missing Item and Remaining Inventory",
         "Why Recording Takes an Hour",
+        "All Pushes Originated from bx_brwr3bcb Clone",
+        "Final Tooling Options Baskets for SSQL\u2011v2",
+        "Replay Check of PR #123 for cc\u2011unichat",
     ):
         assert not usable_title(bad)
 
@@ -910,6 +913,7 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
         "Ported Unichat guidance and criteria after rebase",
         "Add OpenDAL support for SQL cache",
         "Fix Slack and Orca sync",
+        "Update cc-unichat, restart daemon, verify live",
     ):
         assert usable_title(good)
         assert clean_title(good) == good
