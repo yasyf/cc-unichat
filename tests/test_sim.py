@@ -184,3 +184,19 @@ async def test_a_missing_expected_id_fails_the_check_without_raising(tmp_path: P
         expect={"closed": ["ask-99"], "open": ["ask-98"]},
     )
     assert grade(scenario, await play(scenario, tmp_path)) == ["closed", "open"]
+
+
+async def test_a_scripted_turn_call_ccu_refuses_fails_the_trace_and_grade(tmp_path: Path) -> None:
+    doc = {"blocks": [{"kind": "options", "options": [{"label": "Ship"}, {"label": "Wait"}]}]}
+    scenario = Scenario(
+        name="untitled-decide",
+        events=[{"kind": "owner.said", "subject": "C1/1.0", "data": {"text": "ship it?", "channel": "C1"}}],
+        judge=[{"lane": "lane-a", "channel": "C1"}],
+        turns=[{"role": "owner", "calls": [{"kind": "decide", "subject": "ask-1", "data": {"doc": doc}}]}],
+    )
+    trace = await play(scenario, tmp_path)
+    assert grade(scenario, trace) == ["no defects"]
+    assert trace.state.defects == {"effect.failed:run.start": 1}
+    assert not [e for e in trace.events if e.kind == "decide"]
+    failed = [e for e in trace.events if e.kind == "effect.failed"]
+    assert len(failed) == 1 and "needs a title" in failed[0].data["error"]

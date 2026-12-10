@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from .. import cci, changes
+from .. import cci, changes, hosts
 from ..daemon import Daemon
-from ..effects import EXECUTORS, Executor, Outcome
+from ..effects import EXECUTORS, Executor, Outcome, Refused
 from ..intake import TRANSPORT, follow
 from ..log import Log
 from ..model import Effect, Event, State
@@ -82,16 +82,17 @@ def scripted(scenario: Scenario, daemon: Daemon) -> dict[str, Executor]:
         return "canvas.drawn", effect.data["lane"], {"digest": "sim"}
 
     async def run(id: str, effect: Effect, state: State) -> Outcome | None:
-        turn = next(turns[effect.data["role"]])
+        turn, rid = next(turns[effect.data["role"]]), effect.data["run"]
         await after(turn.get("after", 0.0))
         if turn.get("real"):
             return await EXECUTORS["run.start"](id, effect, state)
         if turn.get("live"):
-            return "run.started", effect.data["run"], {"host": "sim"}
+            return "run.started", rid, {"host": "sim"}
         for call in turn.get("calls", []):
-            daemon.submit(call["kind"], call["subject"], {"run": effect.data["run"], **call.get("data", {})})
-        ended = {"outcome": turn.get("outcome", "ok"), "dollars": turn.get("dollars", 0.0)}
-        return "run.ended", effect.data["run"], ended
+            req = {"kind": call["kind"], "subject": call["subject"], "data": {"run": rid, **call.get("data", {})}}
+            if why := daemon.answer(req, local=hosts.local(state[rid])).get("refused"):
+                raise Refused(why)
+        return "run.ended", rid, {"outcome": turn.get("outcome", "ok"), "dollars": turn.get("dollars", 0.0)}
 
     effects = [o["effect"] for o in scenario.outcomes]
     stubbed = {e: iter([s for s in scenario.outcomes if s["effect"] == e]) for e in effects}
@@ -123,9 +124,8 @@ def scripted(scenario: Scenario, daemon: Daemon) -> dict[str, Executor]:
 
 
 async def play(scenario: Scenario, home: Path, executors: Mapping[str, Executor] | None = None) -> Trace:
-    log = Log(home / "log.db")
     table: dict[str, Executor] = {}
-    daemon = Daemon(log, table)
+    daemon = Daemon(Log(home / "log.db"), table)
     table |= {**scripted(scenario, daemon), **(executors or {})}
     real = any(turn.get("real") for turn in scenario.turns)
     with patch.dict(changes.REPOS, {name: changes.Repo(name, cfg) for name, cfg in scenario.repos.items()}):
@@ -139,4 +139,4 @@ async def play(scenario: Scenario, home: Path, executors: Mapping[str, Executor]
                     await asyncio.gather(*pending)
     if daemon.timer:
         daemon.timer.cancel()
-    return Trace(daemon.state, log.events())
+    return Trace(daemon.state, daemon.log.events())
