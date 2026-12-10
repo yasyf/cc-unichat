@@ -90,10 +90,6 @@ def ask_of(state: State, id: str) -> str | None:
             found = [a for aid in asks if isinstance(a := state.subjects.get(aid), Ask)]
             real = [a for a in found if answered_card(state, a) is None] or found
             return real[0].id if len(real) == 1 else None
-        case Run(about=about) | Post(about=about):
-            return ask_of(state, about)
-        case Lane():
-            return None
         case _ if about := getattr(sub, "about", None):
             return ask_of(state, about)
     return found.id if (found := reduce.owning(state, id)) else None
