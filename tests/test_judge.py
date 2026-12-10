@@ -899,7 +899,7 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
         "Status Update: Missing Item and Remaining Inventory",
         "Why Recording Takes an Hour",
         "All Pushes Originated from bx_brwr3bcb Clone",
-        "Final Tooling Options Baskets for SSQL\u2011v2",
+        "Final Tooling Options Baskets for GRPC\u2011v2",
         "Replay Check of PR #123 for cc\u2011unichat",
     ):
         assert not usable_title(bad)
