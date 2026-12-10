@@ -909,16 +909,18 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
         assert not usable_title(bad)
 
     for bad, src in (
-        ("Port Private Guidance from alice to acme\u2011org", "Port private guidance from alice to acme-org"),
-        ("Make ccu and cc-ui Repos Public Safely", "Make ccu and cc-ui repos public safely"),
+        ("Port Private Guidance from alice to Acme\u2011Org", "port private guidance from alice to the Acme-Org org"),
+        ("Make ccu and cc-ui Repos Public Safely", "Make ccu and cc-ui repos public on GitHub safely"),
         (
             "Raft Handovers Proven Under 100 ms, No Data Loss",
-            "Built a spike for raft with handovers proven under 100 ms and no data loss.",
+            "Built a spike in Rust for raft with handovers proven under 100 ms and no data loss.",
         ),
     ):
         assert not usable_title(bad, src)
 
     for good, src in (
+        ("Move GitHub Actions to Namespace runners", "move github actions to namespace runners"),
+        ("Move GitHub Actions to Namespace runners", "Move github actions to namespace runners"),
         ("Fix multi-task queue", "Please fix the multi-task queue when two jobs race."),
         ("Check Dec 10 release", "Check the Dec 10 release notes before tagging."),
         ("Add pre-run check", "Add a pre-run check for missing keys."),
@@ -926,7 +928,7 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
         ("Reply in Slack", "Reply in Slack once tests finish."),
         ("Ported Unichat guidance and criteria after rebase", "Ported Unichat guidance and criteria after rebase."),
         ("Add OpenDAL support for SQL cache", "Add OpenDAL support for the SQL cache layer."),
-        ("Fix Slack and Orca sync", "Fix Slack and Orca sync when messages drop."),
+        ("Fix Slack and Orca sync", "fix the Slack and Orca sync"),
         ("Update cc-unichat, restart daemon, verify live", "Update cc-unichat, restart daemon, and verify live."),
     ):
         assert usable_title(good)
@@ -954,7 +956,7 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
             about="task-tc",
             lane="lane-a",
             outcome="ok",
-            result="Make ccu and cc-ui repos public safely across every branch.",
+            result="Make ccu and cc-ui repos public on GitHub safely across every branch.",
             title="Make ccu and cc-ui Repos Public Safely",
             title_digest="old",
         ),
@@ -978,12 +980,42 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
             title="Ported Unichat guidance and criteria after rebase",
             title_digest="old",
         ),
+        Task(
+            id="task-untitled",
+            wait=None,
+            brief="Repo acme/app, base branch dev. Fix flaky parser timeout.",
+            ask="ask-1",
+            lane="lane-a",
+            outcome="ok",
+        ),
+        Task(
+            id="task-refused",
+            wait=None,
+            brief="Repo acme/app, base branch dev. Retry flaky worker startup.",
+            ask="ask-1",
+            lane="lane-a",
+            outcome="ok",
+        ),
     )
+    assert judge.stale_title(story.state["task-untitled"], story.state)
+    assert judge.stale_title(story.state["task-refused"], story.state)
+    story(
+        "titled",
+        "task-refused",
+        title=None,
+        text="Repo acme/app, base branch dev. Retry flaky worker startup.",
+        digest=judge.TITLE_DIGEST,
+    )
+    assert story.state["task-refused"].title is None
+    assert story.state["task-refused"].title_digest == judge.TITLE_DIGEST
+    assert not judge.stale_title(story.state["task-refused"], story.state)
     assert web.run_title(story.state, story.state["run-tc"]) is None
     effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
-    assert {e.data["about"] for e in effects} == {"run-ids", "run-tc", "task-tc"}
+    assert {e.data["about"] for e in effects} == {"run-ids", "run-tc", "task-tc", "task-untitled"}
     assert [
-        e for e in story("daemon.started", "daemon", titling=["run-ids", "run-tc", "task-tc"]) if e.kind == "title"
+        e
+        for e in story("daemon.started", "daemon", titling=["run-ids", "run-tc", "task-tc", "task-untitled"])
+        if e.kind == "title"
     ] == []
     story(
         "titled",
@@ -996,7 +1028,7 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
         "titled",
         "run-tc",
         title="Make ccu and cc-ui repos public safely",
-        text="Make ccu and cc-ui repos public safely across every branch.",
+        text="Make ccu and cc-ui repos public on GitHub safely across every branch.",
         digest=judge.TITLE_DIGEST,
     )
     story(
@@ -1004,6 +1036,13 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
         "task-tc",
         title="Ported Unichat guidance and criteria after rebase",
         text="Port unichat guidance after rebase",
+        digest=judge.TITLE_DIGEST,
+    )
+    story(
+        "titled",
+        "task-untitled",
+        title="Fix flaky parser timeout",
+        text="Repo acme/app, base branch dev. Fix flaky parser timeout.",
         digest=judge.TITLE_DIGEST,
     )
     assert web.run_title(story.state, story.state["run-tc"]) == "Make ccu and cc-ui repos public safely"

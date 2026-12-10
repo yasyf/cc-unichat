@@ -447,13 +447,18 @@ def title_order(s: Subject) -> tuple[int, str]:
 def stale_title(s: Subject, state: State) -> bool:
     return bool(
         isinstance(s, Ask | Task | Run)
-        and s.title
-        and s.title_digest != TITLE_DIGEST
         and (text := raw(s, state))
+        and s.title_digest != TITLE_DIGEST
         and (
-            (s.open and isinstance(s, Ask | Task))
-            or not usable_title(s.title, text)
-            or (isinstance(s, Ask) and s.title.strip().lower() == text.strip().lower())
+            (s.title is None and s.title_digest is None)
+            or (
+                s.title
+                and (
+                    (s.open and isinstance(s, Ask | Task))
+                    or not usable_title(s.title, text)
+                    or (isinstance(s, Ask) and s.title.strip().lower() == text.strip().lower())
+                )
+            )
         )
     )
 
