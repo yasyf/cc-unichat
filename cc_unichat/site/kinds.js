@@ -25,7 +25,7 @@ const RENDERERS = {
     ? `<ul class="rows">${prs.map((pr) => `<li data-key="${kit.esc(pr.id)}">${h.dot(pr.status)}${h.open(pr.id, pr.title)}${pr.waiting ? h.approve(pr) : '<small>Needs nothing from you</small>'}</li>`).join('')}</ul>`
     : h.empty('Nothing here waits on your Approve now.')),
   waits: (kit, h) => h.draw(({ decisions = [], prs = [] }) => {
-    const asks = decisions.filter((d) => !d.answered && !d.closed).map((d) => `<li data-key="${kit.esc(d.id)}">${h.dot('waiting')}${h.open(d.id, d.title)}<span class="picks">${(d.options ?? []).map((o) => `<button class="kit-btn${o.label === d.recommended ? ' primary' : ''}" data-kit-answer="${kit.esc(d.card)}" data-label="${kit.esc(o.label)}">${kit.esc(o.label)}</button>`).join('')}</span></li>`);
+    const asks = decisions.filter((d) => d.open !== false && !d.answered && !d.closed).map((d) => `<li data-key="${kit.esc(d.id)}">${h.dot('waiting')}${h.open(d.id, d.title)}<span class="picks">${(d.options ?? []).map((o) => `<button class="kit-btn${o.label === d.recommended ? ' primary' : ''}" data-kit-answer="${kit.esc(d.card)}" data-label="${kit.esc(o.label)}">${kit.esc(o.label)}</button>`).join('')}</span></li>`);
     const merges = prs.filter((pr) => pr.waiting).map((pr) => `<li data-key="${kit.esc(pr.id)}">${h.dot('waiting')}${h.open(pr.id, pr.title)}${h.approve(pr)}</li>`);
     return asks.length || merges.length ? `<ul class="rows">${[...asks, ...merges].join('')}</ul>` : h.empty('✓ Nothing here waits on you now.');
   }),
@@ -84,7 +84,7 @@ const RENDERERS = {
   metrics: (kit, h) => h.draw(({ items = [], decisions = [], prs = [] }) => {
     if (!items.length) return h.empty('No metrics in this scope yet.');
     const tiles = [
-      ['decisions waiting', decisions.filter((d) => !d.answered && !d.closed).length],
+      ['decisions waiting', decisions.filter((d) => d.open !== false && !d.answered && !d.closed).length],
       ['PRs awaiting approval', prs.filter((pr) => pr.waiting).length],
       ['ready to land', prs.filter((pr) => pr.ready).length],
       [`of ${items.length} done`, items.filter((i) => i.status === 'done').length],

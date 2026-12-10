@@ -2320,6 +2320,14 @@ async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_ruli
         assert (dec_row["kind"], dec_row["id"], dec_row["open"]) == ("decision", dec_id, False)
         assert "Already settled" in dec_row["closed"]
 
+        daemon.submit("run.ended", "run-3", {"outcome": "ok", "result": "Flake fixed."})
+        task_status, task_body = await get("/api/item/task-2", channel.token)
+        assert task_status == b"HTTP/1.1 200 OK"
+        task_row = json.loads(task_body)
+        assert (task_row["kind"], task_row["id"], task_row["open"], task_row["status"], task_row["ask"]) == (
+            "task", "task-2", False, "done", "ask-1",
+        )
+
         daemon.ready = False
         assert (await get(url, channel.token))[0] == b"HTTP/1.1 503 Service Unavailable"
     finally:
