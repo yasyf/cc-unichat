@@ -609,7 +609,7 @@ def test_daemon_started_retitles_open_asks_and_tasks_once_when_prompt_digest_cha
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
 
 
-def test_daemon_started_retitles_at_most_once_on_pending_off_or_failure_and_tracks_validator(
+def test_daemon_started_retries_failed_and_off_titles_after_fresh_and_skips_inflight(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     body = config.text("voice/titles.md").strip()
@@ -626,7 +626,7 @@ def test_daemon_started_retitles_at_most_once_on_pending_off_or_failure_and_trac
             words="Check pending call",
             source="web/1",
             lane="lane-a",
-            title="Old pending title",
+            title="Ask: Check pending call",
             title_digest="old",
         ),
         Ask(
@@ -652,10 +652,41 @@ def test_daemon_started_retitles_at_most_once_on_pending_off_or_failure_and_trac
 
     first = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
     assert {e.data["about"] for e in first} == {"ask-pending", "ask-off", "task-fail"}
-    assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
+    assert [
+        e
+        for e in story("daemon.started", "daemon", titling=["ask-pending", "ask-off", "task-fail"])
+        if e.kind == "title"
+    ] == []
 
-    story("title.off", "ask-off")
-    story("effect.failed", "9.0", kind="title", error="timeout")
+    assert [e for e in story("title.off", "ask-off") if e.kind == "title"] == []
+    assert [e for e in story("effect.failed", "9.0", kind="title", error="timeout") if e.kind == "title"] == []
+
+    story.state = story.state.put(
+        Ask(
+            id="ask-fresh",
+            wait=None,
+            words="Check never tried",
+            source="web/3",
+            lane="lane-a",
+            title="Brief Title Summarizing the Request",
+            title_digest="old",
+        )
+    )
+    retried = [e.data["about"] for e in story("daemon.started", "daemon", titling=["ask-pending"]) if e.kind == "title"]
+    assert retried == ["ask-fresh", "task-fail", "ask-off"]
+    assert story.state["ask-fresh"].title_digest == judge.TITLE_DIGEST
+
+    story("titled", "ask-fresh", title="Check never tried", text="Check never tried", digest=judge.TITLE_DIGEST)
+    story("titled", "ask-off", title="Check title off", text="Check title off", digest=judge.TITLE_DIGEST)
+    story("titled", "ask-pending", title="Check pending call", text="Check pending call", digest=judge.TITLE_DIGEST)
+    story(
+        "titled",
+        "task-fail",
+        title="Brief Title Summarizing the Request",
+        text="Check failure handling",
+        digest=judge.TITLE_DIGEST,
+    )
+    assert story.state["task-fail"].title is None
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
 
 
@@ -863,6 +894,21 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
     )
     effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
     assert {e.data["about"] for e in effects} == {"run-ids", "task-tc"}
+    assert [e for e in story("daemon.started", "daemon", titling=["run-ids", "task-tc"]) if e.kind == "title"] == []
+    story(
+        "titled",
+        "run-ids",
+        title="Confirmed readback and closed",
+        text="Confirmed readback and closed.",
+        digest=judge.TITLE_DIGEST,
+    )
+    story(
+        "titled",
+        "task-tc",
+        title="Ported Unichat guidance and criteria after rebase",
+        text="Port unichat guidance after rebase",
+        digest=judge.TITLE_DIGEST,
+    )
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
 
 
@@ -940,20 +986,32 @@ def test_daemon_started_retitles_stale_subjects_bounded_newest_first_and_advance
         emitted.append(more[0])
     assert emitted == [sid(n) for n in range(12, 7, -1)]
 
-    assert retitled(story("effect.failed", "10.0", kind="title", error="rate limited")) == [sid(7)]
-    assert retitled(story("title.off", sid(15))) == [sid(6)]
+    assert retitled(story("effect.failed", "10.0", kind="title", error="rate limited")) == []
+    assert retitled(story("title.off", sid(15))) == []
+    assert retitled(story("effect.failed", "11.0", kind="title", error="timeout")) == []
 
     rest: list[str] = []
-    for n in range(14, 9, -1):
+    for n in range(12, 7, -1):
         more = retitled(story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST))
         assert len(more) == 1
         rest.append(more[0])
-    assert rest == [sid(n) for n in range(5, 0, -1)]
+    assert rest == [sid(n) for n in range(7, 2, -1)]
+    assert all(story.state[sid(n)].title_digest == judge.TITLE_DIGEST for n in range(3, 21))
+    assert all(story.state[sid(n)].title_digest == "old" for n in range(1, 3))
+
+    resumed = retitled(story("daemon.started", "daemon", titling=[sid(n) for n in range(7, 2, -1)]))
+    assert resumed == [sid(2), sid(1), sid(15)]
     assert all(story.state[sid(n)].title_digest == judge.TITLE_DIGEST for n in range(1, 21))
 
-    assert retitled(story("titled", sid(9), title="Retitled item 9", digest=judge.TITLE_DIGEST)) == []
-    assert retitled(story("title.off", sid(8))) == []
-    assert retitled(story("effect.failed", "11.0", kind="title", error="timeout")) == []
+    for n in (7, 6, 5, 4, 3, 2, 1, 15):
+        assert retitled(story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST)) == []
+
+    assert retitled(story("daemon.started", "daemon")) == [sid(14), sid(13)]
+    assert retitled(story("titled", sid(14), title="Retitled item 14", digest=judge.TITLE_DIGEST)) == []
+    assert (
+        retitled(story("titled", sid(13), title="Brief Title Summarizing the Request", digest=judge.TITLE_DIGEST)) == []
+    )
+    assert story.state[sid(13)].title is None
     assert retitled(story("daemon.started", "daemon")) == []
 
 
