@@ -2369,3 +2369,39 @@ def test_your_words_closed_decisions_rejected_duplicates_and_run_title() -> None
     run_row = next(r for r in view["runs"] if r["id"] == run_id)
     end = [m for m in web.history([end_ev], story.state) if m["subject"] == run_id]
     assert end and end[0]["text"] == run_row["summary"] == "Workflow Audit"
+
+
+def test_answering_records_answered_at_and_undo_clears_it() -> None:
+    story = board()
+    story.at = 1_700_000_123.0
+    story("decision.answered", "dec-9", answer="Yes", source="web")
+    story.at = 1_700_000_456.0
+    story("decision.answered", APPROVAL, answer="Merge", head=H1, source="web")
+    story.at = 1_700_000_789.0
+    story("say", "ask-10", doc={"blocks": [{"kind": "text", "text": "No longer needed."}]}, withdraws="dec-12")
+
+    assert (story.state["dec-9"].answered_at, story.state["dec-9"].closed_at) == (1_700_000_123.0, None)
+    assert (story.state[APPROVAL].answered_at, story.state[APPROVAL].closed_at) == (1_700_000_456.0, None)
+    assert (story.state["dec-12"].answered_at, story.state["dec-12"].closed_at) == (None, 1_700_000_789.0)
+
+    view = web.project(story.state, story.at)
+    d9, d12, app = view["decisions"]["dec-9"], view["decisions"]["dec-12"], view["decisions"][APPROVAL]
+    assert (d9["answered_at"], d9["closed_at"]) == (1_700_000_123.0, None)
+    assert (app["answered_at"], app["closed_at"]) == (1_700_000_456.0, None)
+    assert (d12["answered_at"], d12["closed_at"]) == (None, 1_700_000_789.0)
+    dec9_row = view["pages"]["page-dec-9"]["rows"]["b0"]["decisions"][0]
+    dec12_row = view["pages"]["page-dec-12"]["rows"]["b0"]["decisions"][0]
+    assert (dec9_row["answered_at"], dec9_row["closed_at"]) == (1_700_000_123.0, None)
+    assert (dec12_row["answered_at"], dec12_row["closed_at"]) == (None, 1_700_000_789.0)
+    listed = {p["id"]: p for p in view["listed"]}
+    assert (listed["page-dec-9"]["answered_at"], listed["page-dec-9"]["closed_at"]) == (1_700_000_123.0, None)
+    assert (listed["page-dec-12"]["answered_at"], listed["page-dec-12"]["closed_at"]) == (None, 1_700_000_789.0)
+
+    story("decision.undone", "dec-9", source="web")
+    story("decision.undone", APPROVAL, source="web")
+    assert story.state["dec-9"].answered_at is None
+    assert story.state[APPROVAL].answered_at is None
+    after = web.project(story.state, story.at)
+    assert after["decisions"]["dec-9"]["answered_at"] is None
+    assert after["decisions"][APPROVAL]["answered_at"] is None
+    assert {p["id"]: p for p in after["listed"]}["page-dec-9"]["answered_at"] is None

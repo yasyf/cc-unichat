@@ -110,6 +110,7 @@ class Decision(Subject):
     lane: str
     doc: Mapping[str, Any]
     answer: str | None = None
+    answered_at: float | None = None
     picked: tuple[str, ...] = ()
     closed: str | None = None
     closed_at: float | None = None
