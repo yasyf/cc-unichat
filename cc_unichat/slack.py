@@ -112,7 +112,8 @@ class Slack:
     async def draw(self, post: Post, state: State) -> Drawn:
         doc, about = Doc.of(post.doc), state[post.about]
         dec = about if isinstance(about, Decision) else None
-        decision, answer, closed = (dec.id, dec.answer, dec.closed) if dec else (None, None, None)
+        answer = pages.answer_label(dec) if dec and dec.answer is not None else None
+        decision, closed = (dec.id, dec.closed) if dec else (None, None)
         rendered = {b.change: asdict(state[b.change]) for b in doc.blocks if isinstance(b, Change)}
         cards = {
             id: await self.card(prcard.card(c, wire(decision) if decision else "", doc.options))

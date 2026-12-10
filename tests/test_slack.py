@@ -1123,3 +1123,37 @@ async def test_status_blocks_drop_when_folded_or_ask_closes_and_closing_republis
     assert Effect("publish", {"post": q_post}) in answered_effects
     q_drawn = await Slack(fake, tmp_path / "pics").draw(story.state[q_post], story.state)
     assert "Waiting on pick" not in texts(q_drawn.blocks)
+
+
+@pytest.mark.anyio
+async def test_a_typed_answer_folds_to_picked_option_or_answered_and_never_raw_text(tmp_path: Path, fake: Fake) -> None:
+    doc = {
+        "title": "How should we handle CI minutes?",
+        "blocks": [{"kind": "options", "options": [{"label": "Lift the $0 limit"}, {"label": "Public repo"}]}],
+    }
+    token = "<!date^1700000000^{date_short_pretty} {time}|Nov 14 22:13 UTC>"
+    story = routed()
+    story("decide", "ask-1", doc=doc)
+    dec_id, post_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    await run(story, published_effect(story))
+
+    typed = "Make it public after the audit"
+    story.at = 1_700_000_000.0
+    story("decision.answered", dec_id, answer=typed)
+    channel = Slack(fake, tmp_path / "pics")
+    no_pick = await channel.draw(story.state[post_id], story.state)
+    assert no_pick.blocks[1] == slack.context(f"✅ *answered* · {token}")
+    assert typed not in texts(no_pick.blocks)
+    assert story("judge.answered", dec_id, question="picks", answer=typed, picked=[]) == []
+
+    picked_effects = story("judge.answered", dec_id, question="picks", answer=typed, picked=["Public repo"])
+    assert Effect("publish", {"post": post_id}) in picked_effects
+    picked_drawn = await channel.draw(story.state[post_id], story.state)
+    assert picked_drawn.blocks[1] == slack.context(f"✅ *Public repo* · {token}")
+    assert typed not in texts(picked_drawn.blocks)
+
+    story("decide", "ask-1", doc=doc)
+    tapped_dec, tapped_post = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story("decision.answered", tapped_dec, answer="Public repo")
+    tapped_drawn = await channel.draw(story.state[tapped_post], story.state)
+    assert tapped_drawn.blocks[1] == slack.context(f"✅ *Public repo* · {token}")
