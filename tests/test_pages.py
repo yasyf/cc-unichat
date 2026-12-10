@@ -132,7 +132,12 @@ def test_a_page_an_agent_makes_is_bound_to_live_subjects_and_a_revision_redraws_
     [linked] = [p for p in story.state.of(Post) if p.about == "page-5"]
     view = pages.view(story.state, "page-5", 0.0)
     assert view["rows"][view["blocks"][0]["id"]]["items"][0]["kind"] == "decision"
-    assert view["rows"][view["blocks"][1]["id"]] == {"cost": summary(story.state, 0.0)}
+    assert view["rows"][view["blocks"][1]["id"]] == {
+        "cost": summary(story.state, 0.0),
+        "lanes": {},
+        "asks": {},
+        "roles": {},
+    }
     story("post.published", linked.id, ref="https://acme.slack.com/archives/C1/p1")
     revised = {"title": "The claims rollout, day two", "blocks": BOARD["blocks"]}
     effects = story("page", "ask-1", page="page-5", **revised)
