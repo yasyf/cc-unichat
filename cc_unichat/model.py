@@ -40,6 +40,7 @@ class Subject:
     id: str
     wait: Wait | None
     title: str | None = None
+    title_digest: str | None = None
 
     def __post_init__(self) -> None:
         if self.wait is not None and not self.wait:

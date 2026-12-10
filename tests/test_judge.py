@@ -494,7 +494,11 @@ async def test_the_title_executor_reads_its_key_from_its_secret_command_never_th
     assert asked == [] and "CEREBRAS_API_KEY" not in os.environ
 
     effect = Effect("title", {"about": "ask-1", "text": "Fix flaky parser on main"})
-    want = ("titled", "ask-1", {"title": "Fix flaky parser test", "text": "Fix flaky parser on main"})
+    want = (
+        "titled",
+        "ask-1",
+        {"title": "Fix flaky parser test", "text": "Fix flaky parser on main", "digest": judge.title_digest()},
+    )
     assert await judge.title("1.0", effect, State()) == want
     assert await judge.title("2.0", effect, State()) == want
     url = "https://api.cerebras.ai/v1/chat/completions"
@@ -550,6 +554,49 @@ def test_stale_title_reply_is_ignored_while_matching_and_legacy_titled_events_ap
 
     story("titled", "ask-1", title="Legacy replay title")
     assert story.state["ask-1"].title == "Legacy replay title"
+    assert story.state["ask-1"].title_digest is None
+
+
+def test_daemon_started_retitles_open_asks_and_tasks_once_when_prompt_digest_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Fix parser crash")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel=None)
+    story("task", "ask-1", brief="Add regression test for parser", role="builder")
+    story("titled", "ask-1", title="Old ask title", text="Fix parser crash")
+    story("titled", "task-3", title="Old task title", text="Add regression test for parser", digest="stale")
+    story("run.ended", "run-3", outcome="ok", result="Fixed it.")
+    story("titled", "run-3", title="Old run title", text="Fixed it.")
+    story("owner.said", "web/2", text="Already done ask")
+    story("judge.answered", "ask-8", question="route", lane="lane-a", channel=None)
+    story("titled", "ask-8", title="Closed ask title", text="Already done ask")
+    story("say", "ask-8", doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
+    story("post.published", "post-11", ref="web://post-11", drawn="h1")
+
+    fresh = judge.title_digest()
+    effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
+    assert effects == [Effect("title", {"about": "ask-1", "text": "Fix parser crash"})]
+
+    story("task", "ask-1", brief="Check edge cases", role="builder")
+    story("titled", "task-14", title="Old edge title", text="Check edge cases", digest="stale")
+    effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
+    assert effects == [
+        Effect("title", {"about": "ask-1", "text": "Fix parser crash"}),
+        Effect("title", {"about": "task-14", "text": "Check edge cases"}),
+    ]
+
+    story("titled", "ask-1", title="Fix parser crash", text="Fix parser crash", digest=fresh)
+    story("titled", "task-14", title="Check edge cases", text="Check edge cases", digest=fresh)
+    assert (story.state["ask-1"].title_digest, story.state["task-14"].title_digest) == (fresh, fresh)
+    assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
+
+    real_text = config.text
+    monkeypatch.setattr(config, "text", lambda p: "New title prompt" if p == "voice/titles.md" else real_text(p))
+    assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == [
+        Effect("title", {"about": "ask-1", "text": "Fix parser crash"}),
+        Effect("title", {"about": "task-14", "text": "Check edge cases"}),
+    ]
 
 
 def test_advice_on_a_task_draft_reads_it_against_every_line_of_the_owners_words() -> None:
