@@ -149,6 +149,7 @@ class Run(Subject):
     tokens: Mapping[str, int] = field(default_factory=dict)
     dollars: float = 0.0
     progress: str | None = None
+    stepped: float | None = None
     outcome: str | None = None
     stream: str | None = None
     pid: int | None = None

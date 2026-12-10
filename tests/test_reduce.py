@@ -331,10 +331,16 @@ def test_an_ask_carries_its_project_and_priorities_and_its_tasks_take_the_lane_r
 
 def test_run_output_records_what_the_run_is_doing() -> None:
     story = routed()
+    story.at = 100.0
     story("run.alive", "run-2", progress="reading the diff")
+    story.at = 160.0
     story("run.alive", "run-2")
+    story("run.alive", "run-2", progress="reading the diff")
     story("run.alive", "run-2", offset=5, progress=None, dollars=0.1, tokens={}, context=10)
-    assert story.state["run-2"].progress == "reading the diff"
+    assert (story.state["run-2"].progress, story.state["run-2"].stepped) == ("reading the diff", 100.0)
+    story.at = 220.0
+    story("run.alive", "run-2", progress="running the tests")
+    assert (story.state["run-2"].progress, story.state["run-2"].stepped) == ("running the tests", 220.0)
 
 
 def test_a_resumed_session_counts_only_its_own_turn() -> None:

@@ -73,7 +73,7 @@ def task_row(state: State, t: Task) -> dict[str, Any]:
     row: dict[str, Any] = {"task": t.id, "role": t.role, "title": t.title or t.brief[:160], "status": st}
     if r is not None:
         row |= {"run": r.id} | ({"host": r.host} if r.host else {}) | ({"progress": r.progress} if r.progress else {})
-        row |= {"started": spend.clock(state, r.started)} if r.started is not None else {}
+        row |= {k: spend.clock(state, v) for k, v in (("started", r.started), ("stepped", r.stepped)) if v is not None}
     return row | ({"lands": spend.clock(state, eta)} if (eta := reduce.task_eta(t.needs)) is not None else {})
 
 
