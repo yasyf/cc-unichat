@@ -59,6 +59,9 @@ const receipts = new Map();
 const reviewed = new Set();
 const scrolls = new Map();
 const fetchedRuns = new Map();
+const fetchedChanges = new Map();
+const isChangeId = (id) => /^[\w.-]+\/[\w.-]+#\d+/.test(id);
+const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
 const renderedVisuals = new WeakMap();
 const hostedCardData = new WeakMap();
 const ccVisualCache = new WeakMap();
@@ -211,7 +214,11 @@ function link(href, words, cls = '', title = '') {
 function inline(text) {
   const tokens = [];
   const marked = String(text ?? '').replace(/`([^`\n]+)`|\{([^{}|]+)\|([^{}]+)\}|!?\[([^\]]+)\]\(([^\s)]+)\)/g, (all, code, target, words, label, href) => {
-    const html = code != null ? `<code>${esc(code)}</code>` : link(target ?? href, esc(words ?? label));
+    const html = code != null
+      ? `<code>${esc(code)}</code>`
+      : target && view?.citations?.[target]
+        ? `<button type="button" class="cite-link" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(words)}</button>`
+        : link(target ?? href, esc(words ?? label));
     tokens.push(html);
     return `\u0000${tokens.length - 1}\u0000`;
   });
@@ -512,6 +519,120 @@ async function fetchRun(id) {
   if (route.page === 'item' && route.id === id) renderPage();
 }
 
+async function fetchChange(id) {
+  if (fetchedChanges.has(id)) return;
+  fetchedChanges.set(id, null);
+  try {
+    const res = await fetch(`/api/change/${encodeURIComponent(id)}`, {
+      headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content },
+    });
+    fetchedChanges.set(id, res.ok ? await res.json() : false);
+  } catch {
+    fetchedChanges.set(id, false);
+  }
+  if (route.page === 'item' && route.id === id) renderPage();
+}
+
+function citePopover() {
+  let pop = $('#cite-popover');
+  if (!pop) {
+    pop = document.createElement('div');
+    pop.id = 'cite-popover';
+    pop.className = 'cite-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.hidden = true;
+    pop.addEventListener('pointerenter', () => clearTimeout(citeState.timer));
+    pop.addEventListener('pointerleave', () => scheduleHideCitation());
+    document.body.appendChild(pop);
+  }
+  return pop;
+}
+
+function citationHTML(cite) {
+  const head = cite.kind === 'ruling'
+    ? (cite.scope ? `Your ruling · ${cite.scope}` : 'Your ruling')
+    : [cite.kind, cite.status].filter(Boolean).join(' · ');
+  const when = cite.at ? new Date(cite.at * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : '';
+  const where = cite.source || cite.path || '';
+  const meta = [when, where].filter(Boolean).join(' · ');
+  const gh = cite.url ? link(cite.url, 'View on GitHub ↗', 'cite-ext') : '';
+  return `<div class="cite-head"><span>${esc(head)}</span>${gh}</div><blockquote class="cite-words">${esc(cite.words || cite.title || cite.id)}</blockquote>${meta ? `<p class="cite-meta">${esc(meta)}</p>` : ''}`;
+}
+
+function showCitation(trigger, id, pin = false) {
+  const cite = view?.citations?.[id];
+  if (!cite || !trigger) return;
+  clearTimeout(citeState.timer);
+  const pop = citePopover();
+  pop.innerHTML = citationHTML(cite);
+  pop.hidden = false;
+  const r = trigger.getBoundingClientRect();
+  const pw = Math.min(360, window.innerWidth - 24);
+  pop.style.width = `${pw}px`;
+  const ph = pop.offsetHeight || 120;
+  const left = Math.max(12, Math.min(r.left, window.innerWidth - pw - 12));
+  const below = r.bottom + 8 + ph <= window.innerHeight - 12;
+  const top = below ? r.bottom + 8 : Math.max(12, r.top - ph - 8);
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+  citeState.trigger = trigger;
+  citeState.id = id;
+  citeState.pinned = pin || citeState.pinned;
+}
+
+function hideCitation(force = false) {
+  clearTimeout(citeState.timer);
+  if (!force && citeState.pinned) return;
+  const pop = $('#cite-popover');
+  if (pop) pop.hidden = true;
+  citeState.trigger = null;
+  citeState.id = null;
+  citeState.pinned = false;
+}
+
+function scheduleHideCitation() {
+  if (citeState.pinned) return;
+  clearTimeout(citeState.timer);
+  citeState.timer = setTimeout(() => hideCitation(false), 180);
+}
+
+function toggleCitation(trigger, id) {
+  if (citeState.pinned && citeState.trigger === trigger && citeState.id === id) hideCitation(true);
+  else {
+    citeState.pinned = false;
+    showCitation(trigger, id, true);
+  }
+}
+
+function citedItemId(routeStr) {
+  if (!routeStr?.startsWith('#/item/')) return null;
+  try {
+    const id = decodeURIComponent(routeStr.slice(7));
+    return view?.citations?.[id] ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+function decorateCitations(el) {
+  const root = el?.shadowRoot;
+  if (!root) return;
+  if (!root.querySelector('style[data-ccu-cite]')) {
+    const style = document.createElement('style');
+    style.dataset.ccuCite = '1';
+    style.textContent = '.cc-cite-link{text-decoration:underline dotted var(--accent,#2f6feb)!important;text-underline-offset:3px;cursor:help;}';
+    root.appendChild(style);
+  }
+  for (const btn of root.querySelectorAll('button.cc-link[data-cc-open^="#/item/"]')) {
+    const id = citedItemId(btn.dataset.ccOpen);
+    if (id) {
+      btn.classList.add('cc-cite-link');
+      btn.dataset.citeId = id;
+      btn.setAttribute('aria-haspopup', 'dialog');
+    }
+  }
+}
+
 function wireCcPage(el) {
   if (el._wired) return;
   el._wired = true;
@@ -526,7 +647,32 @@ function wireCcPage(el) {
   };
   el.visualRenderer = ccVisualRenderer;
   el.loadSteps = ccLoadSteps;
+  const root = el.shadowRoot;
+  if (root) {
+    root.addEventListener('pointerover', (e) => {
+      const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
+      if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
+    });
+    root.addEventListener('pointerout', (e) => {
+      if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
+    });
+    root.addEventListener('focusin', (e) => {
+      const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
+      if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
+    });
+    root.addEventListener('focusout', (e) => {
+      if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
+    });
+    root.addEventListener('click', (e) => {
+      const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      toggleCitation(btn, btn.dataset.citeId);
+    }, true);
+  }
   el.addEventListener('cc-open', (e) => {
+    if (citedItemId(e.detail?.route)) return;
     const href = safeHref(e.detail?.route);
     if (!href) return;
     if (href.startsWith('#/')) {
@@ -594,6 +740,7 @@ function syncCcPage(el, given, rowsMap) {
   }
   el.updateRows(rowsMap);
   if (el.shadowRoot) labelTables(el.shadowRoot);
+  decorateCitations(el);
   for (const host of el.querySelectorAll(':scope > .cc-card-host')) {
     const card = hostedCardData.get(host);
     if (card) patch(host, renderHostedCard(optionReason(el, card)));
@@ -1426,7 +1573,8 @@ function historyHTML() {
 function subject(id) {
   if (view.asks[id]) return { kind: 'Ask', title: view.asks[id].title, data: view.asks[id] };
   if (view.tasks[id]) return { kind: 'Task', title: view.tasks[id].title || view.tasks[id].brief, data: view.tasks[id] };
-  if (view.changes[id]) return { kind: 'Pull request', title: view.changes[id].title, data: view.changes[id] };
+  const change = view.changes[id] || fetchedChanges.get(id) || null;
+  if (change) return { kind: 'Pull request', title: change.title || id, data: change };
   if (view.decisions[id]) return { kind: 'Decision', title: view.decisions[id].title, data: view.decisions[id] };
   if (id.startsWith('dec-') && view.pages?.[`page-${id}`]) {
     const page = view.pages[`page-${id}`];
@@ -1434,6 +1582,8 @@ function subject(id) {
   }
   const run = view.runs.find((run) => run.id === id) || fetchedRuns.get(id) || null;
   if (run) return { kind: 'Run', title: runHeading(run), data: run };
+  const cited = view.citations?.[id];
+  if (cited) return { kind: cited.kind === 'ruling' ? 'Ruling' : 'Record', title: cited.title || cited.scope || id, data: cited };
   const fromPage = Object.values(view.pages ?? {}).find((p) => p.ask?.id === id)?.ask;
   if (fromPage) {
     const made = Object.values(view.pages ?? {}).filter((p) => p.ask?.id === id).map((p) => ({ id: p.id, title: p.title }));
@@ -1469,9 +1619,16 @@ function itemHTML() {
       fetchRun(route.id);
       return '<div class="empty-state"><h2>Loading run…</h2></div>';
     }
+    if (isChangeId(route.id) && fetchedChanges.get(route.id) !== false) {
+      fetchChange(route.id);
+      return '<div class="empty-state"><h2>Loading pull request…</h2></div>';
+    }
     return '<div class="empty-state"><h2>This item is no longer in the live view.</h2><p><a href="#/history">Find it in History →</a></p></div>';
   }
   const data = item.data;
+  if (item.kind === 'Ruling' || item.kind === 'Record') {
+    return `<article class="item-page cite-card" data-key="item-${esc(route.id)}">${citationHTML(data)}</article>`;
+  }
   if (item.kind === 'Decision') {
     if (data.page) {
       const page = data.page;
@@ -1485,10 +1642,17 @@ function itemHTML() {
     return `${focusCard(queue)}${story}`;
   }
   if (item.kind === 'Pull request') {
-    const queued = view.queue.find((q) => q.change === route.id);
-    const questions = entries(view.asks).filter(([, ask]) => [route.id, data.approval].includes(ask.about));
+    const closed = ['merged', 'closed'].includes(data.status);
+    const queued = closed ? null : view.queue.find((q) => q.change === route.id);
+    const questions = closed ? [] : entries(view.asks).filter(([, ask]) => [route.id, data.approval].includes(ask.about));
     const reviewSubjects = new Set([route.id, ...questions.flatMap(([id, ask]) => [id, ...ask.tasks])]);
-    return `<article class="item-page change-page" data-key="item-${esc(route.id)}"><div class="item-page-top">${checks(data, route.id)}${data.url ? link(data.url, 'View on GitHub ↗', 'subtle-button') : ''}</div>${data.lead ? `<div class="change-lead">${[['why', 'Why this exists'], ['what', 'What changes'], ['downstream', 'What happens next']].filter(([key]) => data.lead[key]).map(([key, label]) => `<section><span class="eyebrow">${label}</span><p>${inline(data.lead[key])}</p></section>`).join('')}</div>` : ''}<div class="pr-body">${markdown(data.body, `pr-${route.id}`)}</div>${data.files?.length ? `<details class="file-list"><summary>${data.files.length} changed ${data.files.length === 1 ? 'file' : 'files'}</summary><ul>${data.files.map((file) => `<li><code>${esc(file)}</code></li>`).join('')}</ul></details>` : ''}${data.head ? `<p class="head-label">Head <code>${esc(data.head.slice(0, 8))}</code></p>` : ''}${queued ? choices(queued) : ''}<section class="inline-review"><div class="section-heading"><h2>Review & questions</h2><span class="eyebrow">Inline</span></div>${actionReceipt(`review:${route.id}`)}${view.runs.filter((r) => reviewSubjects.has(r.about)).map((r) => `<div class="run-progress">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${thread(route.id)}</section></article>`;
+    const topStatus = closed
+      ? `<span class="status-label ${data.status === 'merged' ? 'done' : 'stopped'}">${esc(data.status)}</span>`
+      : checks(data, route.id);
+    const reviewSection = closed
+      ? relatedItems(data.ask ? [data.ask] : [], 'The original ask')
+      : `<section class="inline-review"><div class="section-heading"><h2>Review & questions</h2><span class="eyebrow">Inline</span></div>${actionReceipt(`review:${route.id}`)}${view.runs.filter((r) => reviewSubjects.has(r.about)).map((r) => `<div class="run-progress">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${thread(route.id)}</section>`;
+    return `<article class="item-page change-page" data-key="item-${esc(route.id)}"><div class="item-page-top">${topStatus}${data.url ? link(data.url, 'View on GitHub ↗', 'subtle-button') : ''}</div>${data.lead ? `<div class="change-lead">${[['why', 'Why this exists'], ['what', 'What changes'], ['downstream', 'What happens next']].filter(([key]) => data.lead[key]).map(([key, label]) => `<section><span class="eyebrow">${label}</span><p>${inline(data.lead[key])}</p></section>`).join('')}</div>` : ''}<div class="pr-body">${markdown(data.body, `pr-${route.id}`)}</div>${data.files?.length ? `<details class="file-list"><summary>${data.files.length} changed ${data.files.length === 1 ? 'file' : 'files'}</summary><ul>${data.files.map((file) => `<li><code>${esc(file)}</code></li>`).join('')}</ul></details>` : ''}${data.head ? `<p class="head-label">Head <code>${esc(data.head.slice(0, 8))}</code></p>` : ''}${queued ? choices(queued) : ''}${reviewSection}</article>`;
   }
   if (item.kind === 'Ask') {
     const tasks = data.tasks.map((id) => view.tasks[id]).filter(Boolean);
@@ -1569,7 +1733,9 @@ function renderPage() {
   } else if (route.page === 'item') {
     const item = subject(route.id);
     const loadingRun = !item && route.id.startsWith('run-') && fetchedRuns.get(route.id) !== false;
-    title = item?.data?.doc?.title || item?.title || (loadingRun ? route.id : 'Item unavailable'); eyebrow = item?.kind ?? (loadingRun ? 'Run' : 'History');
+    const loadingChange = !item && isChangeId(route.id) && fetchedChanges.get(route.id) !== false;
+    title = item?.data?.doc?.title || item?.title || (loadingRun || loadingChange ? route.id : 'Item unavailable');
+    eyebrow = item?.kind ?? (loadingRun ? 'Run' : loadingChange ? 'Pull request' : 'History');
     subtitle = item?.kind === 'Run' && runRoleModel(item.data) !== title ? runRoleModel(item.data) : '';
     html = itemHTML();
   } else {
@@ -1847,6 +2013,7 @@ async function expandVisual(host) {
 }
 
 window.addEventListener('hashchange', () => {
+  hideCitation(true);
   $('#mobile-sheet').close();
   scrolls.set(lastHash, $('.workspace').scrollTop);
   route = readRoute();
@@ -1862,7 +2029,32 @@ window.addEventListener('hashchange', () => {
   reviewOpenItem();
 });
 
+document.addEventListener('pointerover', (event) => {
+  const cite = event.target?.closest?.('.cite-link[data-cite-id]');
+  if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
+});
+
+document.addEventListener('pointerout', (event) => {
+  if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
+});
+
+document.addEventListener('focusin', (event) => {
+  const cite = event.target?.closest?.('.cite-link[data-cite-id]');
+  if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
+});
+
+document.addEventListener('focusout', (event) => {
+  if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && citeState.id) hideCitation(true);
+});
+
 document.addEventListener('click', (event) => {
+  const cite = event.target.closest('.cite-link[data-cite-id]');
+  if (cite) { event.preventDefault(); toggleCitation(cite, cite.dataset.citeId); return; }
+  if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
   if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main').focus(); return; }
   const answer = event.target.closest('[data-answer]');
   if (answer) { act(`answer:${answer.dataset.answer}`, answer.dataset.value, { receiptId: answer.dataset.answer, label: answer.dataset.value, answer: true, head: answer.dataset.head }); return; }

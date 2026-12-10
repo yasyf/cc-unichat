@@ -5,6 +5,7 @@ import json
 import subprocess
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from click.testing import CliRunner
@@ -26,6 +27,7 @@ from cc_unichat.model import (
     Lane,
     Post,
     Record,
+    Ruling,
     Run,
     State,
     Subject,
@@ -2233,6 +2235,77 @@ def test_finished_lane_stays_on_now_with_page_summary_and_task_counts() -> None:
         "page-ssql-v2",
     )
     assert lane["tasks"] == {"done": 1, "failed": 0, "working": 0, "total": 1}
+
+
+@pytest.mark.anyio
+async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_rulings(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Fix the flake"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", "ask-1", {"brief": "fix flake", "role": "builder"})
+    lead = {"why": "Tests flaked", "what": "Wait for flush"}
+    daemon.submit("change.reported", PR, {"run": "run-3", "head": H1, "lead": lead})
+    daemon.submit("change.read", PR, {**READ, "head": H1, "body": "Flushes before asserting.", "state": "merged"})
+    assert PR not in web.project(daemon.state, 10.0)["changes"]
+
+    ruling = Ruling(id="ruling-64383", wait=None, words="Keep it under 10k.", scope="line-limit", at=5.0, source="a1bc")
+    rec_ruling = Ruling(
+        id="ruling-ssql-v2/RL006", wait=None, words="Apply same limit to ssql.", scope="ssql-v2", at=6.0,
+    )
+    rec = Record(
+        id="ssql-v2/RL006", wait=None, kind="ruling", path="context/ssql-v2/RL006.md", title="Line limit",
+        status="ruled", repo="o/docs", commit="abc123",
+    )
+    page = pages.Page(
+        id="page-dec-9", wait=None, about="ask-1", lane=MAIN, title="Budget choice", at=7.0,
+        blocks=({"kind": "text", "text": "{ruling-64383|The ceiling} and {ssql-v2/RL006|RL006}"},),
+    )
+    cited_view = web.project(daemon.state.put(ruling, rec_ruling, rec, page), 10.0)
+    assert cited_view["citations"]["ruling-64383"] == {
+        "id": "ruling-64383", "kind": "ruling", "words": "Keep it under 10k.",
+        "scope": "line-limit", "at": 5.0, "source": "a1bc",
+    }
+    assert cited_view["citations"]["ssql-v2/RL006"] == {
+        "id": "ssql-v2/RL006", "kind": "ruling", "title": "Line limit", "words": "Apply same limit to ssql.",
+        "status": "ruled", "path": "context/ssql-v2/RL006.md",
+        "url": "https://github.com/o/docs/blob/abc123/context/ssql-v2/RL006.md",
+    }
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def get(path: str, token: str | None) -> tuple[bytes, bytes]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        hdr = "" if token is None else f"X-Ccu-Token: {token}\r\n"
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
+        raw = await reader.read()
+        writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        return head.split(b"\r\n")[0], body
+
+    try:
+        url = f"/api/change/{quote(PR, safe='')}"
+        assert (await get(url, None))[0] == b"HTTP/1.1 403 Forbidden"
+        assert (await get(url, "wrong"))[0] == b"HTTP/1.1 403 Forbidden"
+        assert (await get("/api/change/ask-1", channel.token))[0] == b"HTTP/1.1 404 Not Found"
+        assert (await get("/api/change/o%2Fr%23999", channel.token))[0] == b"HTTP/1.1 404 Not Found"
+
+        status, body = await get(url, channel.token)
+        assert status == b"HTTP/1.1 200 OK"
+        row = json.loads(body)
+        assert (row["id"], row["status"], row["url"], row["ask"]) == (
+            PR, "merged", "https://github.com/o/r/pull/7", "ask-1",
+        )
+        assert (row["lead"], row["body"]) == (lead, "Flushes before asserting.")
+
+        daemon.ready = False
+        assert (await get(url, channel.token))[0] == b"HTTP/1.1 503 Service Unavailable"
+    finally:
+        server.close()
+        for task in daemon.running:
+            task.cancel()
+
 
 
 
