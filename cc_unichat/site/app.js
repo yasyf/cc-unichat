@@ -138,9 +138,9 @@ function humanizeProgress(rawText) {
 
 function describeFailure(raw) {
   if (!raw) return { text: raw, raw: '' };
-  const match = String(raw).match(/^(unstarted|lost|failed|stopped|None):\s*([\s\S]*)$/);
+  const match = String(raw).match(/^(unstarted|lost|failed|stopped|None)(?::\s*([\s\S]*)|\s*)$/);
   if (!match) return { text: raw, raw: '' };
-  const [, outcome, body] = match;
+  const [, outcome, body = ''] = match;
   const full = body.trim();
   let text = full;
   const keyErr = text.match(/^KeyError:\s*['"]([^'"]+)['"]$/);
@@ -163,10 +163,10 @@ function describeFailure(raw) {
   }
   if (full.includes('\n')) {
     const line = full.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).findLast((l) => /\b(?:fail(?:ed|ure)?|error|exited)\b/i.test(l));
-    return { text: line ? line[0].toUpperCase() + line.slice(1) : (remote ? 'Failed on a remote machine' : 'Failed with an error'), raw: full };
+    return { text: line || (remote ? 'Failed on a remote machine' : 'Failed with an error'), raw: full };
   }
   if (rawErr) return { text: remote ? 'Failed on a remote machine' : 'Failed with an error', raw: text };
-  return { text: text ? text[0].toUpperCase() + text.slice(1) : 'Failed', raw: '' };
+  return { text: text ? text[0].toUpperCase() + text.slice(1) : '', raw: '' };
 }
 
 function humanizeFailure(raw) {

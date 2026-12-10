@@ -3565,8 +3565,13 @@ def test_site_failure_reasons_name_the_failing_line_and_drop_bare_status() -> No
             "  { status: 'failed', reason: 'failed' },",
             "  { status: 'failed', reason: 'failed: ' },",
             "  { status: 'stopped', reason: 'stopped' },",
+            "  { status: 'stopped', reason: 'stopped: ' },",
+            "  { status: 'failed', reason: 'lost' },",
+            "  { status: 'failed', reason: 'unstarted' },",
+            "  { status: 'failed', reason: 'lost connection to box' },",
             "  { status: 'failed', reason: '   ' },",
             "  { status: 'failed', reason: run65397 },",
+            "  { status: 'failed', reason: lower },",
             "]);",
             "console.log(JSON.stringify({",
             "  run65397: describeFailure(run65397),",
@@ -3574,6 +3579,11 @@ def test_site_failure_reasons_name_the_failing_line_and_drop_bare_status() -> No
             "  plain: describeFailure(plain),",
             "  remote: describeFailure(remote),",
             "  single: describeFailure(single),",
+            "  bareLost: describeFailure('lost'),",
+            "  bareUnstarted: describeFailure('unstarted'),",
+            "  bareFailed: describeFailure('failed'),",
+            "  bareStopped: describeFailure('stopped'),",
+            "  lostPrefix: describeFailure('lost connection to box'),",
             "  moments,",
             "}));",
         ]
@@ -3585,12 +3595,29 @@ def test_site_failure_reasons_name_the_failing_line_and_drop_bare_status() -> No
         "raw": "Testing archive\n...api error ValidationException\nMac release failed",
     }
     assert got["lower"] == {
-        "text": "Build error: exit status 1",
+        "text": "build error: exit status 1",
         "raw": "step 1\nbuild error: exit status 1\ndone",
     }
     assert got["plain"] == {"text": "Failed with an error", "raw": "Downloading archive\nExtracting files"}
     assert got["remote"] == {"text": "Failed on a remote machine", "raw": "ssh connect\nbanner timeout"}
     assert got["single"] == {"text": "Bad ref", "raw": ""}
-    assert [m["reason"] for m in got["moments"]] == ["", "", "", "", "Mac release failed"]
+    assert got["bareLost"] == {"text": "Stopped responding", "raw": ""}
+    assert got["bareUnstarted"] == {"text": "Couldn't start", "raw": ""}
+    assert got["bareFailed"] == {"text": "", "raw": ""}
+    assert got["bareStopped"] == {"text": "", "raw": ""}
+    assert got["lostPrefix"] == {"text": "lost connection to box", "raw": ""}
+    assert [m["reason"] for m in got["moments"]] == [
+        "",
+        "",
+        "",
+        "",
+        "Stopped responding",
+        "Couldn't start",
+        "lost connection to box",
+        "",
+        "Mac release failed",
+        "build error: exit status 1",
+    ]
     assert "raw_error" not in got["moments"][0]
-    assert got["moments"][4]["raw_error"] == "Testing archive\n...api error ValidationException\nMac release failed"
+    assert got["moments"][8]["raw_error"] == "Testing archive\n...api error ValidationException\nMac release failed"
+    assert got["moments"][9]["raw_error"] == "step 1\nbuild error: exit status 1\ndone"
