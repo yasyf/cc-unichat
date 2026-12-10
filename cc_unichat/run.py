@@ -797,7 +797,8 @@ def step_input(a: Mapping[str, Any]) -> dict[str, str]:
     elif isinstance(body := a.get("content") or a.get("streamContent"), str):
         text = f"{path}\n\n{body}" if path else body
     elif isinstance(old := a.get("old_string"), str) and isinstance(new := a.get("new_string"), str):
-        text = "\n".join(filter(None, [path, f"- {old}", f"+ {new}"]))
+        lines = [*(f"- {line}" for line in old.splitlines()), *(f"+ {line}" for line in new.splitlines())]
+        text = "\n".join(filter(None, [path, *lines]))
     elif len(clean) == 1 and isinstance(only := next(iter(clean.values())), str):
         text = only
     else:
@@ -816,7 +817,15 @@ def step_output(raw: Any) -> str:
             return (out if isinstance(out, str) else joined)[:4000]
         if k := next((k for k in ("content", "diffString", "output", "message", "text") if k in raw), None):
             return step_output(raw[k])
-        return ("\n".join(map(str, raw["files"])) if isinstance(raw.get("files"), list) else json.dumps(raw))[:4000]
+        if isinstance(wr := raw.get("workspaceResults"), Mapping):
+            found = [
+                *(f for v in wr.values() for f in (v.get("files") or {}).get("files", ())),
+                *(m["file"] for v in wr.values() for m in (v.get("content") or {}).get("matches", ())),
+            ]
+            return "\n".join(found)[:4000]
+        if isinstance(fs := raw.get("files"), list) or "pattern" in raw:
+            return "\n".join(map(str, fs or ()))[:4000]
+        return json.dumps(raw)[:4000]
     if isinstance(raw, list):
         return "\n".join(p for x in raw if (p := step_output(x)))[:4000]
     return "" if raw is None else str(raw)[:4000]
@@ -830,22 +839,21 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
         if body := text.strip():
             head = body.splitlines()[0][:120]
             extra = {"output": body[:4000]} if "\n" in body or len(body) > 120 else {}
-            calls[id := f"note-{len(calls)}"] = {"id": id, "tool": "note", "description": head, "ok": True} | extra
+            calls[id] = {"id": (id := f"note-{len(calls)}"), "tool": "note", "description": head, "ok": True} | extra
 
     for e in (tr.translate(parse_json(line)) for line in stream.read_bytes().splitlines()):
         if e.get("type") == "cursor.assistant":
             said.append(e.get("text") or "")
-            continue
-        note("".join(said))
-        said.clear()
         for b in c if isinstance(c := (e.get("message") or {}).get("content"), list) else ():
-            if b.get("type") == "text" and e.get("type") == "assistant":
+            if b["type"] == "text" and e.get("type") == "assistant":
                 note(b.get("text") or "")
-            elif b.get("type") == "tool_use":
-                calls[b["id"]] = {"id": b["id"], "tool": b["name"]} | step_input(b.get("input") or {})
-            elif b.get("type") == "tool_result" and b.get("tool_use_id") in calls:
+            elif b["type"] == "tool_use":
+                calls[b["id"]] = {"id": b["id"], "tool": b["name"]} | step_input(b["input"])
+            elif b["type"] == "tool_result" and b["tool_use_id"] in calls:
                 calls[b["tool_use_id"]] |= {"ok": not b.get("is_error"), "output": step_output(b.get("content", ""))}
         if e.get("type") == "cursor.tool_call":
+            note("".join(said))
+            said.clear()
             row = calls.setdefault(e["callId"], {"id": e["callId"], "tool": e["name"]})
             row |= step_input(a) if isinstance(a := e.get("args"), Mapping) and a else {}
             row |= {"ok": "success" in r, "output": step_output(r)} if (r := e.get("result")) else {}
