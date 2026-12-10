@@ -3670,6 +3670,10 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
                 for name in (
                     "safeHref",
                     "link",
+                    "decodeSlack",
+                    "shortUrl",
+                    "slackLink",
+                    "plainSlack",
                     "inline",
                     "formatWhen",
                     "formatTimeRange",
@@ -3678,6 +3682,8 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
                     "historyRangeLabel",
                     "momentDisplay",
                     "foldHistoryMoments",
+                    "prRef",
+                    "momentTitleHTML",
                     "momentGroupHTML",
                     "subject",
                     "guessKind",
@@ -3739,10 +3745,46 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "const prCcUi = 'cc-ui: 🐛 v0.4.4 …';",
             "const prSiteCcUi = 'site: 🔖 cc-ui v0.4.4, whose run block says First 50 calls';",
             "const prMulti = 'web, site: 🐛 stream gzipped per-key view deltas';",
+            "const prScoped = 'fix(orca): isolate cursor-local launches per repo and branch';",
+            "const prCapFix = 'Fix: a ccx vcs gh read takes a pushed app token until 5 minutes before it expires';",
+            "const prRemote = 'cc-remote: ⬆️ hosts pin captain-hook 12.122.6, …';",
+            "const prVersion = 'chore: v0.4.4 release';",
+            "const prCcu = 'feat: ccu shows live runs';",
+            "const prFlag = 'fix: --at accepts unix seconds';",
+            "const prBox = 'fix: mac-box reconnects on wake';",
+            "const prCi = 'CI: run weekly macOS job';",
             "const mergedHtml = momentGroupHTML(",
             "  foldHistoryMoments([{ seq: 30, at: endAt, kind: 'merged', subject: 'o/r#9', text: pr1 }])[0],",
             "  null,",
             ");",
+            "view.links['chg-5'] = 'https://github.com/o/e/pull/5';",
+            "const weekly = 'Weekly macOS legs on demand + monthly';",
+            "const fivePrs = foldHistoryMoments([",
+            "  { seq: 55, at: endAt, kind: 'merged', subject: 'o/a#1', text: weekly },",
+            "  { seq: 54, at: startAt + 6000, kind: 'merged', subject: 'o/b#2', text: weekly },",
+            "  { seq: 53, at: startAt + 4500, kind: 'merged', subject: 'o/c#3', text: weekly },",
+            "  { seq: 52, at: startAt + 2000, kind: 'merged', subject: 'o/d#4', text: weekly },",
+            "  { seq: 51, at: startAt, kind: 'merged', subject: 'chg-5', text: weekly },",
+            "]);",
+            "const fivePrsHtml = fivePrs.map((g) => momentGroupHTML(g, null)).join('');",
+            "const samePrThree = foldHistoryMoments([",
+            "  { seq: 63, at: endAt, kind: 'change.reported', subject: 'o/r#110', text: 'fix: retry flaky test' },",
+            "  { seq: 62, at: startAt + 3600, kind: 'change.reported', subject: 'o/r#110', text: 'fix: retry flaky test' },",
+            "  { seq: 61, at: startAt, kind: 'change.reported', subject: 'o/r#110', text: 'fix: retry flaky test' },",
+            "]);",
+            "const samePrThreeHtml = samePrThree.map((g) => momentGroupHTML(g, null)).join('');",
+            "const slackAsk = 'Check <https://example.com/docs|the docs> and ' +",
+            "  '<https://acme.slack.com/archives/C01234567/p1765277700123456?thread_ts=1&amp;cid=C01234567> ' +",
+            "  'with <@U12345> in <#C9876|ops> &amp;amp; <script>alert(1)</script>';",
+            "const slackAskHtml = momentGroupHTML(",
+            "  foldHistoryMoments([",
+            "    { seq: 70, at: endAt, kind: 'owner.said', subject: 'C01234567/1.0', ask: 'ask-70', text: slackAsk },",
+            "  ])[0],",
+            "  null,",
+            ");",
+            "const slackAskInline = inline(slackAsk);",
+            "const slackAskPlain = plainSlack(slackAsk);",
+            "const slackEntitiesOnce = inline('a &amp; b &amp;amp; &lt;b&gt;hi&lt;/b&gt;');",
             "historyRange = {",
             "  from: Date.parse('2026-12-09T07:06:00-08:00') / 1000,",
             "  to: Date.parse('2026-12-10T04:11:00-08:00') / 1000,",
@@ -3788,8 +3830,17 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "    ccUi: formatPrTitle(prCcUi),",
             "    siteCcUi: formatPrTitle(prSiteCcUi),",
             "    multi: formatPrTitle(prMulti),",
+            "    scoped: formatPrTitle(prScoped),",
+            "    capFix: formatPrTitle(prCapFix),",
+            "    remote: formatPrTitle(prRemote),",
+            "    version: formatPrTitle(prVersion),",
+            "    ccu: formatPrTitle(prCcu),",
+            "    flag: formatPrTitle(prFlag),",
+            "    box: formatPrTitle(prBox),",
+            "    ci: formatPrTitle(prCi),",
             "  },",
-            "  mergedHtml,",
+            "  mergedHtml, fivePrsHtml, samePrThreeHtml,",
+            "  slackAskHtml, slackAskInline, slackAskPlain, slackEntitiesOnce,",
             "  ranges: { crossDay, sameDayToday, sameDayPrior },",
             "  fetchedUrls, renders, beforeAskFetch, afterAskFetch,",
             "}));",
@@ -3818,26 +3869,81 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
     escaped_q = "Pay for cc-unichat&#39;s CI past the free minutes, or run it elsewhere?"
     assert got["foldedCount"] == 1 and got["foldedItems"] == 7
     assert got["foldedHtml"].count(escaped_q) == 1
+    assert f'<div class="moment-text"><a href="#/item/dec-7">{escaped_q}</a></div>' in got["foldedHtml"]
     assert "<summary>asked 7 times · 12:34 AM – 2:44 AM</summary>" in got["foldedHtml"]
     for i in range(1, 8):
         assert f'href="#/item/dec-{i}"' in got["foldedHtml"]
     assert got["twoDiffCount"] == 2 and "moment-fold" not in got["twoDiffHtml"]
     assert "Ship v2 now?" in got["twoDiffHtml"] and "Rotate deploy key?" in got["twoDiffHtml"]
+    assert '<div class="moment-text"><a href="#/item/ask-3">status?</a></div>' in got["threeAsksHtml"]
     assert "<summary>3 times · 12:34 AM – 2:44 AM</summary>" in got["threeAsksHtml"]
 
     assert got["prs"] == {
         "pr1": "A box release counts as a defect only after three tries in a row fail",
         "pr2": "Destroy ends once Boat accepts the delete, not when its data is erased",
         "plain": "Show failed job reasons",
-        "ccUi": "cc-ui: 🐛 v0.4.4 …",
+        "ccUi": "cc-ui: v0.4.4 …",
         "siteCcUi": "cc-ui v0.4.4, whose run block says First 50 calls",
         "multi": "Stream gzipped per-key view deltas",
+        "scoped": "Isolate cursor-local launches per repo and branch",
+        "capFix": "A ccx vcs gh read takes a pushed app token until 5 minutes before it expires",
+        "remote": "cc-remote: hosts pin captain-hook 12.122.6, …",
+        "version": "v0.4.4 release",
+        "ccu": "ccu shows live runs",
+        "flag": "--at accepts unix seconds",
+        "box": "mac-box reconnects on wake",
+        "ci": "Run weekly macOS job",
     }
     assert (
         '<a href="#/item/o%2Fr%239" '
         'title="reduce: 🐛 a box release counts as a defect only after three tries in a row fail">'
         "A box release counts as a defect only after three tries in a row fail</a>"
     ) in got["mergedHtml"]
+
+    assert (
+        '<div class="moment-text">'
+        '<a href="#/item/o%2Fa%231" title="Weekly macOS legs on demand + monthly">'
+        "Weekly macOS legs on demand + monthly</a></div>"
+    ) in got["fivePrsHtml"]
+    assert "<summary>5 PRs · 12:34 AM – 2:44 AM</summary>" in got["fivePrsHtml"]
+    for href, label in (
+        ("#/item/o%2Fa%231", "o/a#1"),
+        ("#/item/o%2Fb%232", "o/b#2"),
+        ("#/item/o%2Fc%233", "o/c#3"),
+        ("#/item/o%2Fd%234", "o/d#4"),
+        ("#/item/chg-5", "o/e#5"),
+    ):
+        assert (
+            f'<a href="{href}" class="moment-fold-link" title="Weekly macOS legs on demand + monthly">{label}</a>'
+        ) in got["fivePrsHtml"]
+    assert '<span class="moment-fold-meta">2:44 AM</span>' in got["fivePrsHtml"]
+
+    assert (
+        '<div class="moment-text">'
+        '<a href="#/item/o%2Fr%23110" title="fix: retry flaky test">Retry flaky test</a></div>'
+    ) in got["samePrThreeHtml"]
+    assert "<summary>3 times · 12:34 AM – 2:44 AM</summary>" in got["samePrThreeHtml"]
+    assert ">o/r#110</a>" not in got["samePrThreeHtml"]
+    assert (
+        '<a href="#/item/o%2Fr%23110" class="moment-fold-link" title="fix: retry flaky test">2:44 AM</a>'
+    ) in got["samePrThreeHtml"]
+
+    expected_slack = (
+        'Check <a href="https://example.com/docs" target="_blank" rel="noopener noreferrer">the docs</a> and '
+        '<a href="https://acme.slack.com/archives/C01234567/p1765277700123456?thread_ts=1&amp;cid=C01234567" '
+        'target="_blank" rel="noopener noreferrer">acme.slack.com/archives/C01234567/p176527…</a> '
+        "with @U12345 in #ops &amp;amp; &lt;script&gt;alert(1)&lt;/script&gt;"
+    )
+    assert got["slackAskInline"] == expected_slack
+    assert (
+        '<span class="moment-kind"><a href="#/item/ask-70">You asked</a></span>'
+        f'<div class="moment-text">{expected_slack}</div>'
+    ) in got["slackAskHtml"]
+    assert got["slackAskPlain"] == (
+        "Check the docs and acme.slack.com/archives/C01234567/p176527… "
+        "with @U12345 in #ops &amp; <script>alert(1)</script>"
+    )
+    assert got["slackEntitiesOnce"] == "a &amp; b &amp;amp; &lt;b&gt;hi&lt;/b&gt;"
 
     assert got["ranges"] == {
         "crossDay": "Dec 9, 7:06 AM – Dec 10, 4:11 AM",
