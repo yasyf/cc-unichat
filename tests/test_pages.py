@@ -4,6 +4,7 @@ import asyncio
 import json
 import shutil
 import subprocess
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -13,12 +14,13 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import cli, pages, run, slack, web
+from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
 from cc_unichat.daemon import TOOLS, refusal
 from cc_unichat.doc import DocError
 from cc_unichat.hosts import META
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Run, State, Subject, Task, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 from cc_unichat.reduce import MAIN, PUBLISH_LEASE, PUBLISH_TRIES, reduce
 from cc_unichat.spend import BUDGET, DEFAULT, summary
 from tests.cases import QUESTION
@@ -550,14 +552,14 @@ def test_timer_task_and_its_ask_show_looks_again_time_in_the_budgets_zone_not_wo
     story("post.published", "post-4", ref="web/post-4")
 
     assert pages.task_info(story.state, story.state["task-3"], ()) == ("looks again at 6:56 PM", None, None, [])
-    assert pages.ask_status(story.state, story.state["ask-1"], pages.runs_by(story.state)) == ("working", None)
+    by = pages.runs_by(story.state)
+    assert pages.ask_status(story.state["ask-1"], pages.ask_summaries(story.state, by)) == ("working", None)
 
     story("run.ended", "run-2", outcome="ok")
-    assert pages.ask_status(story.state, story.state["ask-1"], pages.runs_by(story.state)) == (
-        "looks again at 6:56 PM",
-        None,
-    )
-    assert pages.shown(story.state, "task-3", pages.runs_by(story.state))["status"] == "looks again at 6:56 PM"
+    by = pages.runs_by(story.state)
+    sums = pages.ask_summaries(story.state, by)
+    assert pages.ask_status(story.state["ask-1"], sums) == ("looks again at 6:56 PM", None)
+    assert pages.shown(story.state, "task-3", by, sums)["status"] == "looks again at 6:56 PM"
     view = web.project(story.state, 0.0)
     assert view["tasks"]["task-3"]["status"] == "looks again at 6:56 PM"
     assert view["asks"]["ask-1"]["status"] == "looks again at 6:56 PM"
@@ -1023,9 +1025,10 @@ def test_looks_again_includes_the_day_only_when_the_deadline_is_not_today(monkey
     on_earlier = web.project(story.state, earlier)
     assert on_earlier["tasks"]["task-3"]["status"] == "looks again Dec 14 at 8:54 PM"
     assert on_earlier["asks"]["ask-1"]["status"] == "looks again Dec 14 at 8:54 PM"
-    assert pages.shown(story.state, "task-3", pages.runs_by(story.state), at=earlier)["status"] == (
-        "looks again Dec 14 at 8:54 PM"
-    )
+    by = pages.runs_by(story.state)
+    assert pages.shown(story.state, "task-3", by, pages.ask_summaries(story.state, by, earlier), at=earlier)[
+        "status"
+    ] == ("looks again Dec 14 at 8:54 PM")
 
 
 def test_lane_page_appends_derived_blocks_skipping_bound_kinds_and_resolves_step_items() -> None:
@@ -1087,7 +1090,7 @@ def test_decisions_keep_their_doc_title_and_answered_decisions_bind_as_cards() -
     proj = web.project(story.state, 0.0)
     assert proj["decisions"][dec_id]["title"] == doc["title"]
     assert proj["queue"][0]["title"] == doc["title"]
-    assert pages.shown(story.state, dec_id, {})["title"] == doc["title"]
+    assert pages.shown(story.state, dec_id, {}, {})["title"] == doc["title"]
     assert web.news(before, story.state)[0]["body"] == doc["title"]
 
     story("decision.answered", dec_id, answer="Lower to $2,000")
@@ -1145,6 +1148,131 @@ def test_a_page_event_queues_one_rewrite_with_the_sent_doc_and_other_page_paths_
     effects = story("page", "lane-a", page=f"page-{dec_id}", run="run-2", **sent)
     assert [e for e in effects if e.kind == "rewrite"] == [Effect("rewrite", {"post": f"page-{dec_id}", "doc": sent})]
     assert "page" not in effects[-1].data["doc"] and "run" not in effects[-1].data["doc"]
+
+
+def test_parent_lane_page_surfaces_child_decision_and_pr_controls_for_rule_13() -> None:
+    dec_doc = {
+        "title": "Cut over traffic now?",
+        "blocks": [{"kind": "options", "options": [{"label": "Cut over"}, {"label": "Hold"}]}],
+    }
+    state = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Lane(id="lane-b", wait=OWNER, channel="C2"),
+        pages.Page(id="page-lane-a", wait=None, about="lane-a", lane="lane-a", title="Rollout", at=0.0),
+        Ask(id="ask-1", wait=until("ask-2"), words="Ship the rollout", source="web/1", lane="lane-a"),
+        Ask(id="ask-2", wait=until("dec-9"), words="Confirm cutover", source="ask-2", lane="lane-b", parent="ask-1"),
+        Decision(id="dec-9", wait=OWNER, ask="ask-2", lane="lane-b", doc=dec_doc, title="Cut over traffic now?"),
+    )
+    sums = pages.ask_summaries(state, pages.runs_by(state))
+    assert pages.ask_status(state["ask-1"], sums) == ("waiting on you", None)
+    assert sums["ask-1"].has_work is False
+    assert sums["ask-1"].controls == ("dec-9",)
+
+    blocks = pages.derived(state, state["lane-a"])
+    assert blocks[0] == {"kind": "waits", "title": "Waiting on you", "items": ["dec-9"]}
+    view = pages.view(state, "page-lane-a", 0.0)
+    waits = next(b for b in view["blocks"] if b["kind"] == "waits")
+    cards = view["rows"][waits["id"]]["decisions"]
+    assert [c["id"] for c in cards] == ["dec-9"]
+    assert [o["label"] for o in cards[0]["options"]] == ["Cut over", "Hold"]
+    scoped = pages.rows(state, {"kind": "waits", "scope": "lane:lane-a"}, 0.0)["decisions"]
+    assert [c["id"] for c in scoped] == ["dec-9"]
+    assert "Waiting on you" in slack.canvas(state, "lane-a", 0.0)
+    assert "Cut over traffic now?" in slack.canvas(state, "lane-a", 0.0)
+
+    pr_state = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Lane(id="lane-b", wait=OWNER, channel="C2"),
+        pages.Page(id="page-lane-a", wait=None, about="lane-a", lane="lane-a", title="Rollout", at=0.0),
+        Ask(id="ask-1", wait=until("ask-2"), words="Ship the PR", source="web/1", lane="lane-a"),
+        Ask(id="ask-2", wait=until("chg-9"), words="Open the PR", source="ask-2", lane="lane-b", parent="ask-1"),
+        Change(
+            id="chg-9", wait=until("dec-10"), ask="ask-2", lane="lane-b", repo="o/r", number=9,
+            title="Cut over traffic", head="abc", active=1.0, ready=True, approval="dec-10",
+        ),
+        Approval(
+            id="dec-10", wait=OWNER, ask="ask-2", lane="lane-b", change="chg-9",
+            doc={"blocks": [{"kind": "options", "options": [{"label": "Approve"}, {"label": "Hold"}]}]},
+        ),
+    )
+    pr_sums = pages.ask_summaries(pr_state, pages.runs_by(pr_state))
+    assert pages.ask_status(pr_state["ask-1"], pr_sums) == ("waiting on you", None)
+    assert pr_sums["ask-1"].has_work is False
+    assert pr_sums["ask-1"].controls == ("chg-9",)
+    pr_view = pages.view(pr_state, "page-lane-a", 0.0)
+    pr_waits = next(b for b in pr_view["blocks"] if b["kind"] == "waits")
+    prs = pr_view["rows"][pr_waits["id"]]["prs"]
+    assert [(p["id"], p["card"], p["waiting"]) for p in prs] == [("chg-9", "dec-10", True)]
+
+
+def test_ask_summaries_chain_does_linear_work_and_propagates_child_state() -> None:
+    class CountedSubjects(Mapping[str, Subject]):
+        def __init__(self, data: Mapping[str, Subject]) -> None:
+            self._data = data
+            self.steps = 0
+
+        def __getitem__(self, key: str) -> Subject:
+            self.steps += 1
+            return self._data[key]
+
+        def __contains__(self, key: object) -> bool:
+            return key in self._data
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def __iter__(self) -> Iterator[str]:
+            for key in self._data:
+                self.steps += 1
+                yield key
+
+    def chain(n: int) -> tuple[int, int]:
+        items: list[Subject] = [Lane(id="lane-a", wait=OWNER, channel="C1")]
+        for i in range(1, n + 1):
+            aid = f"ask-{i}"
+            parent = None if i == 1 else f"ask-{i - 1}"
+            source = "web/1" if i == 1 else aid
+            child = f"ask-{i + 1}" if i < n else "task-900"
+            items.append(Ask(id=aid, wait=until(child), words=f"Step {i}", source=source, lane="lane-a", parent=parent))
+        items.extend(
+            (
+                Task(
+                    id="task-900", wait=until("run-900"), ask=f"ask-{n}", lane="lane-a", role="builder", brief="Run"
+                ),
+                Run(
+                    id="run-900", wait=Wait(deadline=60.0), role="builder", about="task-900", lane="lane-a",
+                    started=10.0, progress="Testing leaf",
+                ),
+            )
+        )
+        base = State().put(*items)
+        counted = CountedSubjects(base.subjects)
+        state = State(subjects=counted, seq=base.seq, defects=base.defects)
+        by = pages.runs_by(state)
+        counted.steps = 0
+        sums = pages.ask_summaries(state, by)
+        assert len(sums) == n
+        assert sums["ask-1"].status == "working"
+        assert sums["ask-1"].has_work is True
+        assert sums["ask-1"].progress == "Testing leaf"
+        return n, counted.steps
+
+    n2, steps2 = chain(2)
+    n200, steps200 = chain(200)
+    assert steps200 / n200 <= steps2 / n2 + 2
+
+    idle_chain = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("ask-2"), words="Owner ask", source="web/1", lane="lane-a"),
+        Ask(id="ask-2", wait=OWNER, words="Idle child", source="ask-2", lane="lane-a", parent="ask-1"),
+    )
+    idle_sums = pages.ask_summaries(idle_chain, pages.runs_by(idle_chain))
+    assert pages.ask_status(idle_chain["ask-1"], idle_sums) == ("unanswered", None)
+    assert idle_sums["ask-1"].has_work is False
+    assert pages.ask_status(idle_chain["ask-2"], idle_sums) == ("idle", None)
+
+
+
 
 
 def test_a_valid_page_rewrite_updates_title_head_and_text_keeps_bound_blocks_and_redraws() -> None:

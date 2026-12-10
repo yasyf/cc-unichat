@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, pages, picture, run, slack, spend, web
+from cc_unichat import cli, pages, picture, reduce, run, slack, spend, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.clock import deadlines
 from cc_unichat.daemon import Daemon
@@ -15,7 +17,22 @@ from cc_unichat.effects import Outcome
 from cc_unichat.hosts import META
 from cc_unichat.log import Log
 from cc_unichat.meta import Defect
-from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Post, Record, Run, State, Subject, Task, Wait, until
+from cc_unichat.model import (
+    OWNER,
+    Ask,
+    Decision,
+    Effect,
+    Event,
+    Lane,
+    Post,
+    Record,
+    Run,
+    State,
+    Subject,
+    Task,
+    Wait,
+    until,
+)
 from cc_unichat.reduce import MAIN, PUBLISH_TRIES
 from cc_unichat.spend import BUDGET, Raise
 from tests.test_changes import APPROVAL, H1, H2, PR, READ, built
@@ -1014,13 +1031,23 @@ def test_task_title_is_brief_first_line_and_multi_ask_runs_keep_lane_title() -> 
     story("judge.answered", "ask-6", question="route", lane="lane-main", channel=None)
 
     view = web.project(story.state, 0.0)
+    by = pages.runs_by(story.state)
     assert view["tasks"]["task-3"]["title"] == "Rename the package to textwright"
-    assert pages.shown(story.state, "task-3", pages.runs_by(story.state))["title"] == "Rename the package to textwright"
+    assert pages.shown(story.state, "task-3", by, pages.ask_summaries(story.state, by))["title"] == (
+        "Rename the package to textwright"
+    )
     assert view["decisions"]["dec-4"]["title"] == "Pick a package name"
     assert view["queue"][0]["why"] == "holds up “Rename textkit to something less generic”"
     coord = next(r for r in view["runs"] if r["id"] == "run-2")
-    assert (coord["ask"], coord["for_title"]) == (None, "Your asks")
-    assert coord["summary"] == "Your asks"
+    assert (coord["ask"], coord["for_title"]) == ("ask-1", "Rename textkit to something less generic")
+    assert coord["summary"] == "Rename textkit to something less generic"
+    multi = story.state.put(
+        Run(id="run-99", wait=None, role="owner", about="lane-main", lane="lane-main",
+            asks=frozenset({"ask-1", "ask-6"}), outcome="ok", finished=2.0)
+    )
+    multi_coord = next(r for r in web.project(multi, 0.0)["runs"] if r["id"] == "run-99")
+    assert (multi_coord["ask"], multi_coord["for_title"]) == (None, "Your asks")
+    assert multi_coord["summary"] == "Your asks"
     site = (web.SITE / "app.js").read_text()
     assert "seenBelongs" in site and "groupRuns" in site
 
@@ -1126,6 +1153,31 @@ def test_cost_projection_has_no_cache_tile_and_one_row_per_model() -> None:
     assert r".replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>')" in site
 
 
+def active_queue_asks(views: dict[str, dict]) -> dict[str, list[str]]:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        body = site.split(f"function {name}", 1)[1].split("\n}\n", 1)[0]
+        return f"function {name}{body}\n}}"
+
+    script = "\n".join(
+        [
+            "const entries = (value) => Object.entries(value ?? {});",
+            "const route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "let view;",
+            *(fn(name) for name in ("projectFor", "activeQueueAsks")),
+            "const cases = JSON.parse(await Bun.stdin.text());",
+            "const out = Object.fromEntries(Object.entries(cases).map(([k, v]) => {",
+            "  view = v;",
+            "  return [k, activeQueueAsks().map(([id]) => id)];",
+            "}));",
+            "console.log(JSON.stringify(out));",
+        ]
+    )
+    proc = subprocess.run(["bun", "-e", script], input=json.dumps(views), text=True, capture_output=True, check=True)
+    return json.loads(proc.stdout)
+
+
 def test_the_queue_in_progress_panel_excludes_done_asks() -> None:
     story = Story()
     story("owner.said", "web/1", text="Add slugify to textkit")
@@ -1140,14 +1192,89 @@ def test_the_queue_in_progress_panel_excludes_done_asks() -> None:
 
     view = web.project(story.state, 0.0)
     assert first not in view["asks"]
-    assert pages.ask_status(story.state, story.state[first], pages.runs_by(story.state)) == ("done", None)
+    assert pages.ask_status(story.state[first], {}) == ("done", None)
     assert view["asks"][second]["status"] == "working"
     site = (web.SITE / "app.js").read_text()
-    assert "!a.about && !['done', 'idle', 'unanswered', 'waiting on you'].includes(a.status)" in site
+    assert "!a.about && a.has_work" in site
+    assert not any(name in site for name in ("runServesAsk", "askHasWork", "askLiveStep", "queuedAsks"))
+
+    dec_only = Story()
+    dec_only("owner.said", "web/1", text="Ship the rollout?")
+    dec_ask = f"ask-{dec_only.state.seq}"
+    dec_only("judge.answered", dec_ask, question="route", lane=MAIN, channel=None)
+    dec_turn = dec_only.state[MAIN].run
+    dec_only("decide", dec_ask, doc=QUESTION)
+    dec_plus_turn_view = web.project(dec_only.state, 0.0)
+    dec_only("run.ended", dec_turn, outcome="ok")
+    dec_only_view = web.project(dec_only.state, 0.0)
+
+    dec_task = Story()
+    dec_task("owner.said", "web/1", text="Migrate schema and confirm cutover")
+    mixed_ask = f"ask-{dec_task.state.seq}"
+    dec_task("judge.answered", mixed_ask, question="route", lane=MAIN, channel=None)
+    mixed_turn = dec_task.state[MAIN].run
+    dec_task("decide", mixed_ask, doc=QUESTION)
+    dec_task("task", mixed_ask, brief="Backfill table")
+    worker = f"run-{dec_task.state.seq}"
+    dec_task("run.ended", mixed_turn, outcome="ok")
+    dec_plus_task_view = web.project(dec_task.state, 0.0)
+    dec_task("run.ended", worker, outcome="ok")
+    dec_task("run.ended", dec_task.state[MAIN].run, outcome="ok")
+    mixed_ended_view = web.project(dec_task.state, 0.0)
+
+    timer_story = Story()
+    timer_story("owner.said", "web/1", text="Watch the release")
+    timer_ask = f"ask-{timer_story.state.seq}"
+    timer_story("judge.answered", timer_ask, question="route", lane=MAIN, channel=None)
+    timer_turn = timer_story.state[MAIN].run
+    timer_story("task", timer_ask, brief="Check back", at=60.0)
+    timer_task = f"task-{timer_story.state.seq}"
+    timer_story("run.ended", timer_turn, outcome="ok")
+    timer_only_view = web.project(timer_story.state, 0.0)
+    timer_story("decide", timer_ask, doc=QUESTION)
+    dec_plus_timer_view = web.project(timer_story.state, 0.0)
+    timer_story("deadline.fired", timer_task, deadline=60.0)
+    timer_story("run.ended", timer_story.state[MAIN].run, outcome="ok")
+    dec_timer_ended_view = web.project(timer_story.state, 0.0)
+
+    multi = Story()
+    multi("owner.said", "web/1", text="Approve deploy?")
+    quiet_dec_ask = f"ask-{multi.state.seq}"
+    multi("judge.answered", quiet_dec_ask, question="route", lane="lane-a", channel=None)
+    t1 = multi.state["lane-a"].run
+    multi("decide", quiet_dec_ask, doc=QUESTION)
+    multi("run.ended", t1, outcome="ok")
+    multi("lane.asked", "lane-a", text="Investigate unrelated alert")
+    active_ask = f"ask-{multi.state.seq}"
+    multi_view = web.project(multi.state, 0.0)
+
+    assert active_queue_asks(
+        {
+            "turn_no_progress": view,
+            "decision_only": dec_only_view,
+            "decision_plus_turn": dec_plus_turn_view,
+            "decision_plus_task": dec_plus_task_view,
+            "mixed_ended": mixed_ended_view,
+            "timer_only": timer_only_view,
+            "decision_plus_timer": dec_plus_timer_view,
+            "decision_timer_ended": dec_timer_ended_view,
+            "multi_lane": multi_view,
+        }
+    ) == {
+        "turn_no_progress": [second],
+        "decision_only": [],
+        "decision_plus_turn": [dec_ask],
+        "decision_plus_task": [mixed_ask],
+        "mixed_ended": [],
+        "timer_only": [timer_ask],
+        "decision_plus_timer": [timer_ask],
+        "decision_timer_ended": [],
+        "multi_lane": [active_ask],
+    }
 
 
 def statuses(story: Story, ask: str) -> tuple[tuple[str, str | None], str]:
-    shown = pages.ask_status(story.state, story.state[ask], pages.runs_by(story.state))
+    shown = pages.ask_status(story.state[ask], pages.ask_summaries(story.state, pages.runs_by(story.state)))
     return shown, web.project(story.state, 0.0)["asks"][ask]["status"]
 
 
@@ -1216,8 +1343,17 @@ def test_empty_turn_is_idle_not_done_or_waiting_on_him() -> None:
     assert pages.derived(story.state, story.state["lane-a"]) == [{"kind": "status", "state": "waiting", "text": "Idle"}]
     assert [r["status"] for r in run.projection(story.state, "lane-a")["open"] if r["id"] == ask] == ["idle"]
     story("lane.asked", "lane-a", text="Follow-up work")
+    follow_up = f"ask-{story.state.seq}"
     assert story.state["lane-a"].run is not None
-    assert [r["status"] for r in run.projection(story.state, "lane-a")["open"] if r["id"] == ask] == ["idle"]
+    assert statuses(story, ask) == (("idle", None), "idle")
+    assert statuses(story, follow_up) == (("working", None), "working")
+    assert {r["id"]: r["status"] for r in run.projection(story.state, "lane-a")["open"]} == {
+        ask: "idle",
+        follow_up: "working",
+    }
+    derived_rows = pages.rows(story.state, pages.derived(story.state, story.state["lane-a"])[0], 0.0)["items"]
+    assert {i["id"]: i["status"] for i in derived_rows} == {ask: "idle", follow_up: "working"}
+    assert active_queue_asks({"follow_up": web.project(story.state, 0.0)}) == {"follow_up": [follow_up]}
 
 
 def test_failed_task_leaves_ask_idle_or_unanswered_never_done_or_waiting_on_him() -> None:
@@ -1283,8 +1419,9 @@ def test_six_idle_lane_asks_read_idle_across_every_surface_while_live_timer_stay
         *defects, *six_asks, timer_ask, timer,
     )
     view, by = web.project(state, 0.0), pages.runs_by(state)
+    sums = pages.ask_summaries(state, by)
     six_ids = [a.id for a in six_asks]
-    assert [pages.ask_status(state, state[id], by) for id in six_ids] == [("idle", None)] * 6
+    assert [pages.ask_status(state[id], sums) for id in six_ids] == [("idle", None)] * 6
     assert [view["asks"][id]["status"] for id in six_ids] == ["idle"] * 6
     assert view["queue"] == []
     assert view["asks"]["ask-7"]["status"] == pages.due_at(state, timer)
@@ -1300,7 +1437,111 @@ def test_six_idle_lane_asks_read_idle_across_every_surface_while_live_timer_stay
         woken_run,
         *(Ask(id=a.id, wait=until("run-99"), words=a.words, source=a.source, lane=META) for a in six_asks),
     )
+    woken_view = web.project(woken, 0.0)
+    assert [woken_view["asks"][id]["status"] for id in six_ids] == ["idle"] * 6
+    assert [woken_view["asks"][id]["on"] for id in six_ids] == [[]] * 6
     assert [(r["id"], r["status"]) for r in run.projection(woken, META)["open"]] == [(id, "idle") for id in six_ids]
+    woken_rows = pages.rows(woken, pages.derived(woken, woken[META])[0], 0.0)["items"]
+    assert [(i["id"], i["status"]) for i in woken_rows] == [(id, "idle") for id in six_ids]
+
+    assigned_run = Run(
+        id="run-99", wait=Wait(deadline=60.0), role="owner", about=META, lane=META, asks=frozenset({six_ids[0]})
+    )
+    assigned = woken.put(assigned_run)
+    assigned_view = web.project(assigned, 0.0)
+    expected = [(six_ids[0], "working"), *((id, "idle") for id in six_ids[1:])]
+    assert [(id, assigned_view["asks"][id]["status"]) for id in six_ids] == expected
+    assert [assigned_view["asks"][id]["on"] for id in six_ids] == [["run-99"], [], [], [], [], []]
+    assert [(r["id"], r["status"]) for r in run.projection(assigned, META)["open"]] == expected
+    assigned_rows = pages.rows(assigned, pages.derived(assigned, assigned[META])[0], 0.0)["items"]
+    assert [(i["id"], i["status"]) for i in assigned_rows] == expected
+    assert active_queue_asks({"idle": view, "woken": woken_view, "assigned": assigned_view}) == {
+        "idle": ["ask-7"],
+        "woken": ["ask-7"],
+        "assigned": [six_ids[0], "ask-7"],
+    }
+
+
+def test_rendering_many_idle_or_unanswered_asks_scales_linearly(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"waiting": 0, "told": 0}
+    real_waiting, real_told = reduce.waiting, reduce.told
+
+    def counted_waiting(state: State, ask: Ask) -> set[str]:
+        calls["waiting"] += 1
+        return real_waiting(state, ask)
+
+    def counted_told(state: State, ask: Ask) -> list[Post]:
+        calls["told"] += 1
+        return real_told(state, ask)
+
+    monkeypatch.setattr(reduce, "waiting", counted_waiting)
+    monkeypatch.setattr(reduce, "told", counted_told)
+
+    class CountedSubjects(Mapping[str, Subject]):
+        def __init__(self, data: Mapping[str, Subject]) -> None:
+            self._data = data
+            self.steps = 0
+
+        def __getitem__(self, key: str) -> Subject:
+            return self._data[key]
+
+        def __contains__(self, key: object) -> bool:
+            return key in self._data
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def __iter__(self) -> Iterator[str]:
+            for key in self._data:
+                self.steps += 1
+                yield key
+
+    def measure(n: int) -> tuple[int, int, int, int]:
+        subjects: list[Subject] = [
+            Lane(id=MAIN, wait=OWNER, channel="web/lane-main"),
+            Lane(id=META, wait=OWNER, channel="web/lane-meta"),
+            pages.Page(id=f"page-{MAIN}", wait=None, about=MAIN, lane=MAIN, title="Your asks", at=0.0),
+            pages.Page(id=f"page-{META}", wait=None, about=META, lane=META, title="System improvements", at=0.0),
+        ]
+        for i in range(1, n + 1):
+            did = f"defect-{i}.0"
+            d_ask, u_ask, h_ask = f"ask-{3 * i - 2}", f"ask-{3 * i - 1}", f"ask-{3 * i}"
+            subjects.extend(
+                (
+                    Defect(id=did, wait=None, signatures=(f"sig.{i}",), tasked=2, ask=d_ask),
+                    Ask(id=d_ask, wait=OWNER, words=f"Fix sig.{i}", source=did, lane=META),
+                    Ask(id=u_ask, wait=OWNER, words=f"Owner question {i}", source=f"web/u{i}", lane=MAIN),
+                    Ask(id=h_ask, wait=OWNER, words=f"Heard question {i}", source=f"web/h{i}", lane=MAIN),
+                    Post(id=f"post-{i}", wait=None, about=h_ask, channel="web/lane-main",
+                         doc={"blocks": [{"kind": "text", "text": "Noted."}]}, at=1.0, ref=f"web/p{i}"),
+                )
+            )
+        base = State().put(*subjects)
+        counted = CountedSubjects(base.subjects)
+        state = State(subjects=counted, seq=base.seq, defects=base.defects)
+        calls.update(waiting=0, told=0)
+        view = web.project(state, 0.0)
+        assert calls == {"waiting": 0, "told": 0}
+        assert view["asks"]["ask-1"]["status"] == "idle"
+        assert view["asks"]["ask-2"]["status"] == "unanswered"
+        assert view["asks"]["ask-3"]["status"] == "idle"
+        web_steps = counted.steps
+        counted.steps = 0
+        proj = run.projection(state, META)
+        assert len(proj["open"]) == n and all(r["status"] == "idle" for r in proj["open"])
+        assert calls == {"waiting": 0, "told": 0}
+        proj_steps = counted.steps
+        counted.steps = 0
+        rows = pages.rows(state, pages.derived(state, state[META])[0], 0.0)["items"]
+        assert len(rows) == n and all(r["status"] == "idle" for r in rows)
+        assert calls == {"waiting": 0, "told": 0}
+        return len(state.subjects), web_steps, proj_steps, counted.steps
+
+    n2, web_2, proj_2, rows_2 = measure(2)
+    n200, web_200, proj_200, rows_200 = measure(200)
+    assert web_200 / n200 <= web_2 / n2 + 1
+    assert proj_200 / n200 <= proj_2 / n2 + 1
+    assert rows_200 / n200 <= rows_2 / n2 + 1
 
 
 def test_open_record_with_owner_wait_does_not_wait_on_him_and_idle_child_ask_is_not_working() -> None:
@@ -1314,10 +1555,11 @@ def test_open_record_with_owner_wait_does_not_wait_on_him_and_idle_child_ask_is_
         rec_open, rec_done, parent, child,
     )
     by = pages.runs_by(state)
-    assert pages.shown(state, "proj/D1", by)["status"] == "working"
-    assert pages.shown(state, "proj/D2", by)["status"] == "done"
-    assert pages.ask_status(state, child, by) == ("idle", None)
-    assert pages.ask_status(state, parent, by) == ("idle", None)
+    sums = pages.ask_summaries(state, by)
+    assert pages.shown(state, "proj/D1", by, sums)["status"] == "working"
+    assert pages.shown(state, "proj/D2", by, sums)["status"] == "done"
+    assert pages.ask_status(child, sums) == ("idle", None)
+    assert pages.ask_status(parent, sums) == ("idle", None)
 
 
 def test_an_ask_summary_shows_only_open_tasks_while_keeping_done_tasks_for_full_view() -> None:
@@ -1687,6 +1929,215 @@ async def test_closed_run_api_serves_run_row_with_task_title_and_brief_on_demand
         server.close()
         for task in daemon.running:
             task.cancel()
+
+
+def test_parent_with_only_child_decision_waits_on_owner_and_stays_out_of_in_progress() -> None:
+    state = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Lane(id="lane-b", wait=OWNER, channel="C2"),
+        pages.Page(id="page-lane-a", wait=None, about="lane-a", lane="lane-a", title="Rollout", at=0.0),
+        Ask(id="ask-1", wait=until("ask-2"), words="Ship the rollout", source="web/1", lane="lane-a"),
+        Ask(id="ask-2", wait=until("dec-9"), words="Confirm cutover", source="ask-2", lane="lane-b", parent="ask-1"),
+        Decision(id="dec-9", wait=OWNER, ask="ask-2", lane="lane-b", doc=QUESTION, title="Roll back?"),
+    )
+    sums = pages.ask_summaries(state, pages.runs_by(state))
+    view = web.project(state, 0.0)
+    assert pages.ask_status(state["ask-1"], sums) == ("waiting on you", None)
+    assert view["asks"]["ask-1"]["status"] == "waiting on you"
+    assert view["asks"]["ask-1"]["has_work"] is False
+    assert view["asks"]["ask-1"]["decisions"] == ["dec-9"]
+    assert view["asks"]["ask-1"]["on"] == ["ask-2", "dec-9"]
+    assert active_queue_asks({"parent_dec": view}) == {"parent_dec": []}
+    assert [(r["id"], r["status"]) for r in run.projection(state, "lane-a")["open"]] == [("ask-1", "waiting on you")]
+    waits = next(b for b in view["pages"]["page-lane-a"]["blocks"] if b["kind"] == "waits")
+    assert [d["id"] for d in view["pages"]["page-lane-a"]["rows"][waits["id"]]["decisions"]] == ["dec-9"]
+
+    pr_state = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Lane(id="lane-b", wait=OWNER, channel="C2"),
+        Ask(id="ask-1", wait=until("ask-2"), words="Ship the PR", source="web/1", lane="lane-a"),
+        Ask(id="ask-2", wait=until("chg-9"), words="Open the PR", source="ask-2", lane="lane-b", parent="ask-1"),
+        Change(
+            id="chg-9", wait=until("dec-10"), ask="ask-2", lane="lane-b", repo="o/r", number=9,
+            title="Cut over traffic", head="abc", active=1.0, ready=True, approval="dec-10",
+        ),
+        Approval(id="dec-10", wait=OWNER, ask="ask-2", lane="lane-b", change="chg-9", doc=QUESTION),
+    )
+    pr_view = web.project(pr_state, 0.0)
+    assert pr_view["asks"]["ask-1"]["status"] == "waiting on you"
+    assert pr_view["asks"]["ask-1"]["has_work"] is False
+    assert pr_view["asks"]["ask-1"]["changes"] == ["chg-9"]
+    assert pr_view["asks"]["ask-1"]["on"] == ["ask-2", "chg-9"]
+    assert active_queue_asks({"parent_pr": pr_view}) == {"parent_pr": []}
+
+
+def test_parent_with_decision_and_child_running_work_stays_in_in_progress() -> None:
+    state = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Lane(id="lane-b", wait=OWNER, channel="C2"),
+        Ask(id="ask-1", wait=until("dec-3", "ask-2"), words="Ship v2", source="web/1", lane="lane-a"),
+        Decision(id="dec-3", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION, title="Roll back?"),
+        Ask(id="ask-2", wait=until("task-4"), words="Verify migration", source="ask-2", lane="lane-b", parent="ask-1"),
+        Task(id="task-4", wait=until("run-4"), ask="ask-2", lane="lane-b", role="builder", brief="Run suite"),
+        Run(
+            id="run-4", wait=Wait(deadline=60.0), role="builder", about="task-4", lane="lane-b",
+            started=10.0, progress="Running migration suite",
+        ),
+    )
+    view = web.project(state, 0.0)
+    assert view["asks"]["ask-1"]["status"] == "waiting on you"
+    assert view["asks"]["ask-1"]["has_work"] is True
+    assert view["asks"]["ask-1"]["progress"] == "Running migration suite"
+    assert active_queue_asks({"mixed": view}) == {"mixed": ["ask-2", "ask-1"]}
+
+    ended = state.put(
+        Task(id="task-4", wait=None, ask="ask-2", lane="lane-b", role="builder", brief="Run suite", outcome="ok"),
+        Run(id="run-4", wait=None, role="builder", about="task-4", lane="lane-b", outcome="ok", finished=20.0),
+        Ask(id="ask-2", wait=OWNER, words="Verify migration", source="ask-2", lane="lane-b", parent="ask-1"),
+    )
+    ended_view = web.project(ended, 0.0)
+    assert ended_view["asks"]["ask-1"]["status"] == "waiting on you"
+    assert ended_view["asks"]["ask-1"]["has_work"] is False
+    assert active_queue_asks({"ended": ended_view}) == {"ended": []}
+
+
+def test_unanswered_owner_ask_with_idle_child_reads_unanswered() -> None:
+    state = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Lane(id="lane-b", wait=OWNER, channel="C2"),
+        Ask(id="ask-1", wait=until("ask-2"), words="Did the deploy land?", source="web/1", lane="lane-a"),
+        Ask(id="ask-2", wait=OWNER, words="Check deploy", source="ask-2", lane="lane-b", parent="ask-1"),
+    )
+    sums = pages.ask_summaries(state, pages.runs_by(state))
+    view = web.project(state, 0.0)
+    assert pages.ask_status(state["ask-1"], sums) == ("unanswered", None)
+    assert pages.ask_status(state["ask-2"], sums) == ("idle", None)
+    assert view["asks"]["ask-1"]["status"] == "unanswered"
+    assert view["asks"]["ask-1"]["has_work"] is False
+    assert view["asks"]["ask-1"]["on"] == []
+    assert active_queue_asks({"unanswered": view}) == {"unanswered": []}
+    assert [(r["id"], r["status"]) for r in run.projection(state, "lane-a")["open"]] == [("ask-1", "unanswered")]
+
+    heard = state.put(
+        Post(
+            id="post-5", wait=None, about="ask-2", channel="C2",
+            doc={"blocks": [{"kind": "text", "text": "Checking now."}]}, at=1.0, ref="C2/1.0",
+        )
+    )
+    assert web.project(heard, 0.0)["asks"]["ask-1"]["status"] == "idle"
+
+
+def test_idle_ask_on_shared_lane_hides_other_asks_turn_and_labels_follow_served_asks() -> None:
+    state = State().put(
+        Lane(id="lane-a", wait=until("run-9"), channel="C1", run="run-9"),
+        Ask(id="ask-1", wait=until("run-9"), words="Idle backlog item", source="ask-1", lane="lane-a"),
+        Ask(id="ask-2", wait=until("run-9"), words="Fix webhook retry", source="web/2", lane="lane-a"),
+        Run(
+            id="run-9", wait=Wait(deadline=60.0), role="owner", about="lane-a", lane="lane-a",
+            asks=frozenset({"ask-2"}), started=5.0, progress="Inspecting retry logs",
+        ),
+    )
+    view = web.project(state, 0.0)
+    assert view["asks"]["ask-1"]["status"] == "idle"
+    assert view["asks"]["ask-1"]["has_work"] is False
+    assert view["asks"]["ask-1"]["on"] == []
+    assert view["asks"]["ask-2"]["status"] == "working"
+    assert view["asks"]["ask-2"]["has_work"] is True
+    assert view["asks"]["ask-2"]["on"] == ["run-9"]
+    assert view["asks"]["ask-2"]["progress"] == "Inspecting retry logs"
+    turn = next(r for r in view["runs"] if r["id"] == "run-9")
+    assert (turn["ask"], turn["for_title"]) == ("ask-2", "Fix webhook retry")
+
+    lane_only = State().put(
+        Lane(id="lane-a", wait=until("run-9"), channel="C1", run="run-9"),
+        Ask(id="ask-1", wait=until("run-9"), words="Idle backlog item", source="ask-1", lane="lane-a"),
+        Run(id="run-9", wait=Wait(deadline=60.0), role="owner", about="lane-a", lane="lane-a", started=5.0),
+    )
+    lane_view = web.project(lane_only, 0.0)
+    assert lane_view["asks"]["ask-1"]["status"] == "idle"
+    assert lane_view["asks"]["ask-1"]["on"] == []
+    lane_turn = next(r for r in lane_view["runs"] if r["id"] == "run-9")
+    assert (lane_turn["ask"], lane_turn["for_title"]) == (None, "Idle backlog item")
+
+
+def test_rendering_a_deep_chain_of_asks_scales_linearly() -> None:
+    class CountedSubjects(Mapping[str, Subject]):
+        def __init__(self, data: Mapping[str, Subject]) -> None:
+            self._data = data
+            self.steps = 0
+
+        def __getitem__(self, key: str) -> Subject:
+            self.steps += 1
+            return self._data[key]
+
+        def __contains__(self, key: object) -> bool:
+            return key in self._data
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def __iter__(self) -> Iterator[str]:
+            for key in self._data:
+                self.steps += 1
+                yield key
+
+    def measure(n: int) -> tuple[int, int, int, int, int]:
+        subjects: list[Subject] = [
+            Lane(id="lane-a", wait=OWNER, channel="C1"),
+            Lane(id="lane-b", wait=OWNER, channel="C2"),
+            pages.Page(id="page-lane-a", wait=None, about="lane-a", lane="lane-a", title="Chain", at=0.0),
+        ]
+        for i in range(1, n + 1):
+            aid = f"ask-{i}"
+            parent = None if i == 1 else f"ask-{i - 1}"
+            source = "web/1" if i == 1 else aid
+            lane = "lane-a" if i == 1 else "lane-b"
+            child = f"ask-{i + 1}" if i < n else "dec-900"
+            wait = until(child, "task-900") if i == n else until(child)
+            subjects.append(Ask(id=aid, wait=wait, words=f"Chain step {i}", source=source, lane=lane, parent=parent))
+        subjects.extend(
+            (
+                Decision(id="dec-900", wait=OWNER, ask=f"ask-{n}", lane="lane-b", doc=QUESTION, title="Roll back?"),
+                Task(
+                    id="task-900", wait=until("run-900"), ask=f"ask-{n}", lane="lane-b", role="builder", brief="Run"
+                ),
+                Run(
+                    id="run-900", wait=Wait(deadline=60.0), role="builder", about="task-900", lane="lane-b",
+                    started=10.0, progress="Leaf step",
+                ),
+            )
+        )
+        base = State().put(*subjects)
+        counted = CountedSubjects(base.subjects)
+        state = State(subjects=counted, seq=base.seq, defects=base.defects)
+        by = pages.runs_by(state)
+        counted.steps = 0
+        sums = pages.ask_summaries(state, by)
+        assert sums["ask-1"].status == "waiting on you" and sums["ask-1"].has_work is True
+        assert sums["ask-1"].progress == "Leaf step"
+        sum_steps = counted.steps
+        counted.steps = 0
+        view = web.project(state, 0.0)
+        assert view["asks"]["ask-1"]["status"] == "waiting on you" and view["asks"]["ask-1"]["has_work"] is True
+        assert view["asks"]["ask-1"]["decisions"] == ["dec-900"]
+        web_steps = counted.steps
+        counted.steps = 0
+        proj = run.projection(state, "lane-a")
+        assert [(r["id"], r["status"]) for r in proj["open"]] == [("ask-1", "waiting on you")]
+        proj_steps = counted.steps
+        counted.steps = 0
+        live = next(b for b in pages.derived(state, state["lane-b"]) if b["kind"] == "live")
+        rows = pages.rows(state, live, 0.0)["items"]
+        assert len(rows) == n - 1
+        return n, sum_steps, web_steps, proj_steps, counted.steps
+
+    n3, sum_3, web_3, proj_3, rows_3 = measure(3)
+    n200, sum_200, web_200, proj_200, rows_200 = measure(200)
+    assert sum_200 / n200 <= sum_3 / n3 + 2
+    assert web_200 / n200 <= web_3 / n3 + 2
+    assert proj_200 / n200 <= proj_3 / n3 + 2
+    assert rows_200 / n200 <= rows_3 / n3 + 2
+
 
 
 

@@ -6,11 +6,11 @@ import json
 import secrets
 import ssl
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from . import config, context, effects, hosts, marks, pages, spend, webhook
+from . import config, context, effects, hosts, pages, spend, webhook
 from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, resolve_change, spawned
 from .daemon import STARTING, Daemon
@@ -78,20 +78,18 @@ async def reacted(id: str, effect: Effect, state: State) -> Outcome:
     return ("reacted", ref, {"emoji": emoji}) if ref.startswith(WEB) else await core_react(id, effect, state)
 
 
-def lane_index(state: State) -> tuple[dict[str, list[Ask]], dict[str, str]]:
-    names = {id: pages.lane_name(state, id) for id in (MAIN, META, *(ln.id for ln in state.of(Lane)))}
-    return pages.grouped(state.of(Ask), lambda a: a.lane), names
+def lane_names(state: State) -> dict[str, str]:
+    return {id: pages.lane_name(state, id) for id in (MAIN, META, *(ln.id for ln in state.of(Lane)))}
 
 
-def run_row(state: State, r: Run, lane_asks: Mapping[str, Sequence[Ask]],
-            lane_names: Mapping[str, str], made_by: Mapping[str, list[dict[str, Any]]]) -> dict[str, Any]:
+def run_row(state: State, r: Run, names: Mapping[str, str], made: Mapping[str, list[dict[str, Any]]]) -> dict[str, Any]:
     st, h, why_r = pages.run_status(state, r)
-    aid, ftitle = about_title(state, r.id, lane_asks, lane_names)
+    aid, ftitle = about_title(state, r.id, names)
     a, extra = state.subjects.get(r.about), {}
     if isinstance(a, Task):
         extra = {"task_title": a.title or pages.short(a.brief, title=True), "task_brief": a.brief}
     row = {f: getattr(r, f) for f in "id role about host attach outcome dollars result started finished".split()}
-    row |= {"produced": made_by.get(r.id, []), "model": spend.model_of(r), "lane": r.lane or spend.lane_of(state, r.id)}
+    row |= {"produced": made.get(r.id, []), "model": spend.model_of(r), "lane": r.lane or spend.lane_of(state, r.id)}
     row |= {"label": pages.role_name(r.role), "progress": r.progress if r.open else None, "has_steps": bool(r.stream)}
     row |= {"summary": r.title or extra.get("task_title") or ftitle, "tokens": dict(r.tokens), "live": st == "working"}
     return row | extra | {"held": h, "status": st, "reason": why_r, "ask": aid, "for_title": ftitle}
@@ -112,11 +110,11 @@ def project(state: State, at: float) -> dict[str, Any]:
                 posts_by[p.about].append({"id": p.id, "doc": p.doc, "at": p.at})
         since_by[p.about] = min(p.at, since_by.get(p.about, p.at))
     targets = {t for doc in docs for t, _ in REF.findall(json.dumps(doc))}
-    lane_asks, lane_names = lane_index(state)
+    names = lane_names(state)
     by_proj: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     active, asks_by_lane, busy_decs = {}, defaultdict(list), set()
     for a in asks:
-        by_proj[project_name(a, lane_names)][a.lane or ""].append(a.id)
+        by_proj[project_name(a, names)][a.lane or ""].append(a.id)
         if a.lane:
             active[a.lane] = min(s := seq(a.id), active.get(a.lane, s))
         for lid in {lid for lid in (a.lane, *a.priorities) if lid}:
@@ -124,10 +122,10 @@ def project(state: State, at: float) -> dict[str, Any]:
         if a.about and a.wait and a.wait.until:
             busy_decs.add(a.about)
     queue = sorted(
-        (item(state, d, held, d.id in busy_decs, since_by.get(d.id), lane_names) for d in decisions if d.open),
+        (item(state, d, held, d.id in busy_decs, since_by.get(d.id), names) for d in decisions if d.open),
         key=lambda i: (i["answering"], i["rank"], -i["blocks"], i["since"] or 0.0, i["id"]),
     )
-    lanes = [{"id": ln.id, "name": lane_names[ln.id], "rank": ln.rank, "run": ln.run,
+    lanes = [{"id": ln.id, "name": names[ln.id], "rank": ln.rank, "run": ln.run,
               "kind": "priority" if ln.rank < 2 else "project", "asks": asks_by_lane[ln.id]} for ln in state.of(Lane)]
     ps = sorted(by_proj.items())
     projs = [{"name": p, "key": p, "lanes": [{"id": i, "asks": a} for i, a in d.items()]} for p, d in ps]
@@ -135,27 +133,26 @@ def project(state: State, at: float) -> dict[str, Any]:
     staff = [r for r in state.of(Run) if r.role != "judge"]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
     shown |= {r.id for r in staff[-20:]} | {r.id for r in staff if r.about in active and seq(r.id) >= active[r.about]}
-    runs = [run_row(state, r, lane_asks, lane_names, made_by) for r in staff if r.open or {r.id, r.about} & shown]
+    runs = [run_row(state, r, names, made_by) for r in staff if r.open or {r.id, r.about} & shown]
     decs, chgs = sum(i["kind"] == "decision" for i in queue), sum(i["kind"] == "change" for i in queue)
     out: dict[str, Any] = {"nav": [{"id": id, "label": label, "href": f"#/{id}"} for id, label in NAV], "keys": KEYS}
     out["band"] = {"decisions": decs, "changes": chgs, "incidents": [a.id for a in asks if rank(state, a) == 0]}
     out |= {"queue": queue, "projects": projs, "priorities": [x for x in lanes if x["rank"] < 2], "lanes": lanes}
-    pages_by, kids = pages.grouped(state.of(pages.Page), lambda p: p.about), pages.live_by(state)
+    pages_by, sums = pages.grouped(state.of(pages.Page), lambda p: p.about), pages.ask_summaries(state, runs_by, at)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
     out |= {"asks": {}, "runs": runs, "changes": {}, "decisions": {}}
     for a in asks:
-        st, why_a = pages.ask_status(state, a, runs_by, kids, at=at)
-        made = [{"id": p.id, "title": pages.page_title(state, p)} for p in pages_by[a.id]]
-        row = {f: getattr(a, f) for f in ("id", "lane", "about", "words")}
-        row |= {"progress": marks.progress(state, a, tasks_by[a.id])[0]}
-        row |= {"his": a.parent is None and a.source not in state.subjects}
+        s, made = sums[a.id], [{"id": p.id, "title": pages.page_title(state, p)} for p in pages_by[a.id]]
+        row = {f: getattr(a, f) for f in ("id", "lane", "about", "words")} | {"progress": s.progress, "pages": made}
+        row |= {"has_work": s.has_work, "his": a.parent is None and a.source not in state.subjects}
         row |= {"deliverable": goal} if (goal := context.deliverable_of(a)) else {}
-        row |= {"title": a.title or pages.short(a.words, 72, True), "status": st, "blocks": len(blocking(held, a.id))}
-        row |= {"project": project_name(a, lane_names), "priorities": list(a.priorities), "rank": rank(state, a)}
-        row |= {"reason": why_a, "posts": posts_by[a.id], "on": sorted(a.wait.until) if a.wait else [], "pages": made}
-        t_ids, c_ids = [t.id for t in tasks_by[a.id]], [c.id for c in chgs_by[a.id]]
-        out["asks"][a.id] = row | {"tasks": t_ids, "changes": c_ids, "decisions": [d.id for d in decs_by[a.id]]}
+        row |= {"title": a.title or pages.short(a.words, 72, True), "status": s.status, "reason": s.reason}
+        row |= {"blocks": len(blocking(held, a.id)), "project": project_name(a, names), "rank": rank(state, a)}
+        row |= {"priorities": list(a.priorities), "posts": posts_by[a.id], "on": list(s.on)}
+        cs = dict.fromkeys([*(c.id for c in chgs_by[a.id]), *(c for c in s.controls if isinstance(state[c], Change))])
+        ds = dict.fromkeys([*(d.id for d in decs_by[a.id]), *(c for c in s.controls if isinstance(state[c], Decision))])
+        out["asks"][a.id] = row | {"tasks": [t.id for t in tasks_by[a.id]], "changes": list(cs), "decisions": list(ds)}
     out["tasks"] = {
         t.id: {f: getattr(t, f) for f in ("id", "brief", "ask", "lane", "rank", "open", "outcome", "role")}
         | {"title": t.title or pages.short(t.brief, title=True), "runs": [r.id for r in runs_by[t.id]]}
@@ -169,7 +166,7 @@ def project(state: State, at: float) -> dict[str, Any]:
         row = {f: getattr(c, f) for f in fs} | {"files": list(c.files), "lead": dict(c.lead), "checks": dict(c.checks)}
         row |= {"reviewed": list(c.reviewed), "stored": list(c.stored)}
         row |= {"tap": c.tap["answer"] if c.tap else None, "approval": app}
-        out["changes"][c.id] = row | {"project": project_name(ask, lane_names) if isinstance(ask, Ask) else None}
+        out["changes"][c.id] = row | {"project": project_name(ask, names) if isinstance(ask, Ask) else None}
     for d in decisions:
         ch = d.change if isinstance(d, Approval) else None
         row = {f: getattr(d, f) for f in ("id", "answer", "picked", "open", "ask", "lane")}
@@ -275,12 +272,11 @@ def news(before: State, after: State) -> list[dict[str, str]]:
     return told
 
 
-def about_title(state: State | None, id: str | None, lane_asks: Mapping[str, Sequence[Ask]],
-                names: Mapping[str, str]) -> tuple[str | None, str | None]:
+def about_title(state: State | None, id: str | None, names: Mapping[str, str]) -> tuple[str | None, str | None]:
     if not (state and id):
         return None, None
     if isinstance(sub := state.subjects.get(id), Run) and isinstance(lane := state.subjects.get(sub.about), Lane):
-        if len(asks := lane_asks.get(lane.id, ())) == 1:
+        if len(asks := [a for aid in sub.asks if isinstance(a := state.subjects.get(aid), Ask)]) == 1:
             return asks[0].id, asks[0].title or pages.short(asks[0].words, 72, True)
         return None, names[lane.id]
     if isinstance(ask := state.subjects.get(spend.ask_of(state, id) or ""), Ask):
@@ -288,10 +284,9 @@ def about_title(state: State | None, id: str | None, lane_asks: Mapping[str, Seq
     return None, names.get(lane) if (lane := spend.lane_of(state, id)) else None
 
 
-def moment(event: Event, state: State | None, lane_asks: Mapping[str, Sequence[Ask]],
-           names: Mapping[str, str]) -> dict[str, Any] | None:
+def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[str, Any] | None:
     data, subject = event.data, event.subject
-    ask_id, for_title = about_title(state, subject, lane_asks, names)
+    ask_id, for_title = about_title(state, subject, names)
     sub = state.subjects.get(subject) if state else None
     match event.kind:
         case "owner.said":
@@ -311,7 +306,7 @@ def moment(event: Event, state: State | None, lane_asks: Mapping[str, Sequence[A
                     else None
                 )
                 cid = matched.id if matched else f"{event.subject}#{nums[0]}"
-                subject, (ask_id, for_title) = cid, about_title(state, cid, lane_asks, names)
+                subject, (ask_id, for_title) = cid, about_title(state, cid, names)
                 sub = matched or (state.subjects.get(subject) if state else None)
             text = data.get("title") or (sub.title if isinstance(sub, Change) and sub.title else subject)
             said = {"label": "PR merged", "text": text}
@@ -320,7 +315,7 @@ def moment(event: Event, state: State | None, lane_asks: Mapping[str, Sequence[A
                 repo_name, _, num = event.subject.partition("#")
                 sub = resolve_change(state, repo_name, int(num), run=data.get("run"), head=data.get("head"))
                 subject = sub.id if sub is not None else event.subject
-                ask_id, for_title = about_title(state, sub.id if sub is not None else data.get("run"), lane_asks, names)
+                ask_id, for_title = about_title(state, sub.id if sub is not None else data.get("run"), names)
             said = {"label": "PR opened", "text": sub.title if isinstance(sub, Change) and sub.title else subject}
         case "run.ended" if not (isinstance(sub, Run) and sub.role == "owner"):
             role, outcome = pages.role_name(sub.role) if isinstance(sub, Run) else "Agent", data["outcome"]
@@ -341,9 +336,8 @@ def moment(event: Event, state: State | None, lane_asks: Mapping[str, Sequence[A
 
 def history(events: Iterable[Event], state: State | None = None) -> list[dict[str, Any]]:
     """The timeline the history screen draws, read from the event log."""
-    lane_asks, names = lane_index(state) if state else ({}, {})
-    seen, out = set(), []
-    for m in (m for e in events if (m := moment(e, state, lane_asks, names))):
+    names, seen, out = lane_names(state) if state else {}, set(), []
+    for m in (m for e in events if (m := moment(e, state, names))):
         if m["kind"] not in ("merged", "run.ended") or m["subject"] not in seen:
             out.append(m)
             seen.update((m["subject"],) if m["kind"] in ("merged", "run.ended") else ())
@@ -398,7 +392,7 @@ class Web:
                 woke.set()
         if not self.streams or (shown := digest(view := project(after, self.daemon.now()))) == self.shown:
             return
-        self.shown, m = shown, moment(event, after, *lane_index(after))
+        self.shown, m = shown, moment(event, after, lane_names(after))
         was = before.subjects.get(m["subject"]) if m and m["kind"] in ("merged", "run.ended") else None
         told, said = news(before, after), [m] if m and not (isinstance(was, Change | Run) and not was.open) else []
         for woke, p in self.streams.items():
@@ -463,7 +457,7 @@ class Web:
                 p = Path(r.stream) if step and isinstance(r, Run) and r.stream else None
                 got = steps(p, int(target.partition("after=")[2].split("&")[0] or 0)) if p and p.is_file() else None
                 if not step:
-                    got = run_row(s, r, *lane_index(s), pages.produced(s)) if isinstance(r, Run) else None
+                    got = run_row(s, r, lane_names(s), pages.produced(s)) if isinstance(r, Run) else None
                 out = {"error": FORBIDDEN} if not signed else got
                 body = json.dumps(out, default=sorted).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections import defaultdict
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -241,6 +242,33 @@ def waiting(state: State, ask: Ask) -> set[str]:
     return {s.id for s in state.subjects.values() if s.open and child_of(s) == ask.id}
 
 
+def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
+    raw, heard, asks, kids, seen = defaultdict(list), set(), [], {}, set()
+    for s in state.subjects.values():
+        if s.open and isinstance(s, Run):
+            for aid in s.asks if s.role == "owner" else (s.about,) if s.role == "side" else ():
+                raw[aid].append(s)
+        elif s.open and (p := child_of(s)) is not None:
+            raw[p].append(s)
+        if s.open and isinstance(s, Ask):
+            asks.append(s.id)
+            raw[s.id] += [t for i in s.wait.until if (t := state.subjects.get(i)) and t.open and not isinstance(t, Run)]
+        if isinstance(s, Post) and not s.returned:
+            cur = getattr(state.subjects.get(s.about), "ask", None) or s.about
+            while cur and cur not in heard:
+                heard.add(cur)
+                cur = a.parent if isinstance(a := state.subjects.get(cur), Ask) else None
+    for stack in ([(r, False)] for r in asks):
+        while stack:
+            aid, done = stack.pop()
+            if done:
+                kids[aid] = list({s.id: s for s in raw[aid]}.values())
+            elif aid not in seen:
+                seen.add(aid)
+                stack += [(aid, True), *((s.id, False) for s in raw[aid] if isinstance(s, Ask) and s.id not in seen)]
+    return kids, heard
+
+
 def task_stopped(state: State, run: Run) -> bool:
     return isinstance(about := state.subjects.get(run.about), Task) and not about.open
 
@@ -262,7 +290,7 @@ def live_tasks(state: State, ask: Ask) -> list[Task]:
 
 
 def owner_ask(state: State, ask: Ask) -> bool:
-    return ask.parent is None and ask.source not in state.subjects.keys() - {ask.id}
+    return ask.parent is None and (ask.source == ask.id or ask.source not in state.subjects)
 
 
 def updates_for(state: State, ask: Ask) -> list[Post]:
@@ -333,18 +361,19 @@ def schedule(state: State, event: Event) -> Result:
     return state, effects
 
 
-def unheard(state: State, ask: Ask) -> bool:
-    return (owner_ask(state, ask) and ask.source != ask.id and ask.open and not waiting(state, ask)
-            and all(p.returned for p in told(state, ask)))
+def unheard(state: State, ask: Ask, heard: Collection[str]) -> bool:
+    return owner_ask(state, ask) and ask.source != ask.id and ask.open and ask.id not in heard
 
 
 def retried(state: State, event: Event, run: Run) -> State:
     """A turn that fails, or leaves an owner's message unheard, runs once more with it; the next miss is tallied."""
     turns = [r for r in state.of(Run) if r.role == "owner" and r.lane == run.lane and r.finished is not None]
     turns = sorted(turns, key=lambda r: r.finished)[::-1]
-    busy = bool(state[run.lane].pending)
+    busy, (kids, heard), active = bool(state[run.lane].pending), live_by(state), {}
+    for aid, own in kids.items():
+        active[aid] = state[aid].wait.deadline is not None or any(not isinstance(s, Ask) or active[s.id] for s in own)
     for id in run.asks or {None}:
-        lost = isinstance(ask := state.subjects.get(id), Ask) and unheard(state, ask)
+        lost = isinstance(ask := state.subjects.get(id), Ask) and unheard(state, ask, heard) and not active[ask.id]
         if run.outcome == "ok" and not lost:
             continue
         missed = [(id in r.asks if id else not r.asks) and (lost or r.outcome != "ok") for r in turns]

@@ -1078,7 +1078,7 @@ def test_lane_wait_owner_only_on_open_decisions_and_deviations_never_become_owne
     story("run.ended", story.state["lane-a"].run, outcome="ok")
     assert story.state["lane-a"].wait is None
     assert story.state["p/DV-lane-a-01"].wait is None
-    assert pages.shown(story.state, "p/DV-lane-a-01", {})["status"] == "working"
+    assert pages.shown(story.state, "p/DV-lane-a-01", {}, {})["status"] == "working"
 
 
 def test_posts_for_a_reply_ask_answer_in_his_thread_then_start_and_follow_their_own_thread() -> None:
