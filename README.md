@@ -3,7 +3,7 @@
 **One event log and one model behind every agent, Slack card and dashboard page.**
 `ccu` is a daemon that hears one owner in Slack and on the web, hands the work to agents, and draws everything they see from a single SQLite log.
 
-[![CI](https://img.shields.io/github/actions/workflow/status/yasyf/cc-unichat/ci.yml?branch=main&label=ci)](https://github.com/yasyf/cc-unichat/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/yasyf/cc-unichat/test.yml?branch=main&label=ci)](https://github.com/yasyf/cc-unichat/actions/workflows/test.yml)
 
 ## Hosts
 
