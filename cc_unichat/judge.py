@@ -427,7 +427,7 @@ AFTER.append(titling)
 @executor("title")
 async def title(id: str, effect: Effect, state: State) -> Outcome:
     name, about, text = TITLE["key_env"], effect.data["about"], effect.data["text"]
-    if not (key := config.secret(name)):
+    if not (key := await config.secret(name)):
         if name not in UNTITLED:
             UNTITLED.add(name)
             print(f"no titles: [secrets] {name} gives no key; restart the daemon once it does", file=sys.stderr)
@@ -439,7 +439,7 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
     try:
         said = await spawnllm.call(prompt, backend=small(key))
     except BackendCallError:
-        said = await spawnllm.call(prompt, backend=small(config.secret(name, fresh=True) or key))
+        said = await spawnllm.call(prompt, backend=small(await config.secret(name, fresh=True) or key))
     return "titled", about, {"title": said.replace("\0", "").strip(), "text": text}
 
 

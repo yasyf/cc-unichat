@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -11,7 +10,7 @@ import httpx
 import pytest
 import spawnllm
 
-from cc_unichat import config, judge, pages, run, web
+from cc_unichat import changes, config, judge, pages, run, web
 from cc_unichat.changes import Change
 from cc_unichat.curate import Curation
 from cc_unichat.judge import JEV_DOLLARS_PER_TOKEN, MODEL, QUESTIONS, Note, Pick, Yes, answer
@@ -439,9 +438,9 @@ async def test_the_title_executor_reads_its_key_from_its_secret_command_never_th
 ) -> None:
     keys, asked, seen = ["csk-first"], [], []
 
-    def keychain(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        asked.append(argv)
-        return subprocess.CompletedProcess(argv, 0, f"{keys[-1]}\n", "")
+    async def keychain(*argv: str, **_: object) -> tuple[int, str]:
+        asked.append(list(argv))
+        return 0, f"{keys[-1]}\n"
 
     def handle(request: httpx.Request) -> httpx.Response:
         seen.append((str(request.url), request.headers.get("authorization"), json.loads(request.content)))
@@ -452,10 +451,10 @@ async def test_the_title_executor_reads_its_key_from_its_secret_command_never_th
     real = judge.OpenAiEndpointBackend
     mocked = httpx.MockTransport(handle)
     monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=mocked, **kw))
-    monkeypatch.setattr(config.subprocess, "run", keychain)
+    monkeypatch.setattr(changes, "spawned", keychain)
     monkeypatch.setitem(config.settings(), "secrets", {"CEREBRAS_API_KEY": ["keychain", "read", "cerebras"]})
     monkeypatch.delenv("CEREBRAS_API_KEY", raising=False)
-    run.remember_secrets()
+    await run.remember_secrets()
     assert asked == [] and "CEREBRAS_API_KEY" not in os.environ
 
     effect = Effect("title", {"about": "ask-1", "text": "Fix flaky parser on main"})
@@ -466,13 +465,13 @@ async def test_the_title_executor_reads_its_key_from_its_secret_command_never_th
     assert [(at, key) for at, key, _ in seen] == [(url, "Bearer csk-first")] * 2
     assert seen[0][2]["model"] == "gpt-oss-120b" and seen[0][2]["reasoning_effort"] == "low"
     assert asked == [["keychain", "read", "cerebras"]]
-    assert "CEREBRAS_API_KEY" not in os.environ and "CEREBRAS_API_KEY" not in run.environment("run-1", "owner")
+    assert "CEREBRAS_API_KEY" not in os.environ and "CEREBRAS_API_KEY" not in await run.environment("run-1", "owner")
 
     keys.append("csk-second")
     assert await judge.title("3.0", effect, State()) == want
     assert [key for _, key, _ in seen[2:]] == ["Bearer csk-first", "Bearer csk-second"] and len(asked) == 2
     monkeypatch.setenv("CEREBRAS_API_KEY", "csk-second")
-    assert "CEREBRAS_API_KEY" not in run.environment("run-1", "owner") and capsys.readouterr().err == ""
+    assert "CEREBRAS_API_KEY" not in await run.environment("run-1", "owner") and capsys.readouterr().err == ""
 
     titled_ask = Ask(id="ask-1", wait=OWNER, words="uploads time out", source="C1/1.0", title="Upload timeouts")
     task_state = lanes().put(titled_ask)

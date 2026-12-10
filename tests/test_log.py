@@ -608,7 +608,7 @@ def mutate_schema(db: sqlite3.Connection, kind: str, field: str, typ: str) -> in
 def run_cli_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     (tmp_path / "config.toml").write_text('[owner]\nuser = "U1"\n')
     monkeypatch.setattr(cli, "HOME", tmp_path)
-    monkeypatch.setattr(cli, "remember_secrets", lambda: None)
+    monkeypatch.setattr(cli, "remember_secrets", lambda: asyncio.sleep(0, result=[]))
     monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
     return CliRunner().invoke(cli.main, ["daemon"])
 
