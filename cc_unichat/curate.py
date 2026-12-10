@@ -46,9 +46,8 @@ def shown(state: State, lane: str, *, folded: bool = False) -> list[Post]:
 
 def refused(subjects: Mapping[str, Subject], lane: str, data: Mapping[str, Any]) -> str | None:
     for id in (*data.get("fold", ()), *data.get("keep", ())):
-        if isinstance(subjects.get(id), Decision):
+        if isinstance(post := subjects.get(id), Decision):
             return f"{id} is a decision; its card keeps its card form"
-        post = subjects.get(id)
         if not isinstance(post, Post) or post.gone or not post.ref:
             return f"{id} is no post the owner can see"
         if isinstance(card := subjects.get(post.about), Decision):
