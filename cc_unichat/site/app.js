@@ -66,6 +66,7 @@ let mapSelected = null;
 let mapObserver = null;
 let mapResizeObserver = null;
 let mapFocusedBlock = null;
+let mapFitTimer = null;
 const mapStates = new Map();
 const lastRunProgress = new Map();
 const lastTaskProgress = new Map();
@@ -1643,7 +1644,7 @@ function shouldShowMap(type) {
 }
 
 function mapHTML(type) {
-  return `<section class="map-panel ${type === 'agents' ? 'agents-map' : ''}" aria-label="${type === 'agents' ? 'Agent topology' : 'Work canvas'}"><div class="map-toolbar"><span><span class="map-live-dot"></span>${type === 'agents' ? 'Workstreams → coordinators & builders' : 'Projects → workstreams → work'}</span><span>Scroll to zoom · drag to pan</span></div><div id="architecture" class="architecture" data-key="architecture-${route.page}-${esc(route.id)}" data-preserve></div><div class="map-footnote"><span>Click a node to see its context.</span><span>Zoom out to go up a level.</span></div></section>`;
+  return `<section class="map-panel ${type === 'agents' ? 'agents-map' : ''}" aria-label="${type === 'agents' ? 'Agent topology' : 'Work canvas'}"><div class="map-toolbar"><span><span class="map-live-dot"></span>${type === 'agents' ? 'Workstreams → coordinators & builders' : 'Projects → workstreams → work'}</span><span>Scroll to zoom · drag to pan</span></div><div id="architecture" class="architecture" data-key="architecture-${route.page}-${esc(route.id)}" data-preserve></div><div id="map-fold" class="map-fold" data-key="map-fold-${route.page}-${esc(route.id)}" data-preserve hidden></div><div class="map-footnote"><span>Click a node to see its context.</span><span>Zoom out to go up a level.</span></div></section>`;
 }
 
 function mapDocument(type) {
@@ -1678,23 +1679,87 @@ function mapDocument(type) {
     const badge = `${status}${run.dollars > 0 ? ` · ${money(run.dollars)}` : ''}`;
     return node(`${path}/${run.id}`, `${label}${run.model ? ` · ${run.model}` : ''}`, detail, 'worker', itemHref(run.id), [], { subject: run.id, progress: run.progress, badges: [{ text: badge, tone: badgeTone(status) }] });
   };
-  const workNode = ([askId, ask], path) => {
+  const workNode = ([askId, ask], path, extra = {}) => {
     const resolvedTasks = ask.tasks.map((id) => view.tasks[id]).filter(Boolean);
     const counts = taskCounts(resolvedTasks);
     const liveStep = ask.progress;
-    const children = resolvedTasks.map((task) => {
-      return node(`${path}/${askId}/${task.id}`, task.title, task.progress || task.reason || task.status, 'worker', itemHref(task.id), task.runs.map((rid) => view.runs.find((r) => r.id === rid)).filter(Boolean).map((r) => runNode(r, `${path}/${askId}/${task.id}`)), { subject: task.id, progress: task.progress });
-    });
-    for (const id of ask.changes) {
-      const change = view.changes[id];
-      if (change) children.push(node(`${path}/${askId}/change/${id}`, change.title, change.ready ? 'Ready for approval' : change.verdict || 'working', 'artifact', itemHref(id), [], { subject: id }));
+    const doneTasks = [];
+    const stoppedTasks = [];
+    const activeTasks = [];
+    for (const task of resolvedTasks) {
+      const st = task.state ?? task.status ?? (task.open ? 'working' : 'done');
+      if (st === 'done') doneTasks.push(task);
+      else if (st === 'stopped') stoppedTasks.push(task);
+      else activeTasks.push(task);
     }
-    for (const id of ask.decisions) {
-      const decision = view.decisions[id];
-      if (decision && !decision.change) children.push(node(`${path}/${askId}/decision/${id}`, decision.title, decision.open ? 'waiting on you' : decision.answer ? answeredSummary(id, decision.answer, decision.answered_at ?? decision.closed_at, decision).label : closedSummary(decision.closed, decision.closed_at) || 'done', 'doc', itemHref(id), [], { subject: id }));
+    const taskRank = (t) => {
+      const st = t.state ?? t.status ?? (t.open ? 'working' : 'done');
+      return st === 'failed' ? 0 : st === 'working' ? 1 : 2;
+    };
+    activeTasks.sort((a, b) => taskRank(a) - taskRank(b));
+    const activeEntries = [
+      ...ask.changes.map((id) => view.changes[id]).filter(Boolean).map((change) => ({
+        id: change.id,
+        path: `${path}/${askId}/change/${change.id}`,
+        title: change.title,
+        detail: change.ready ? 'Ready for approval' : change.verdict || 'working',
+        kind: 'artifact',
+        dot: change.approval ? 'waiting' : 'live',
+      })),
+      ...ask.decisions.map((id) => view.decisions[id]).filter((d) => d && !d.change && d.open).map((decision) => ({
+        id: decision.id,
+        path: `${path}/${askId}/decision/${decision.id}`,
+        title: decision.title,
+        detail: 'waiting on you',
+        kind: 'doc',
+        dot: 'waiting',
+      })),
+      ...activeTasks.map((task) => {
+        const st = task.state ?? task.status ?? (task.open ? 'working' : 'done');
+        return {
+          id: task.id,
+          path: `${path}/${askId}/${task.id}`,
+          title: task.title,
+          detail: task.progress || task.reason || st,
+          kind: 'worker',
+          dot: statusDot(st),
+          progress: task.progress,
+        };
+      }),
+    ];
+    const children = [];
+    const maxActive = 5;
+    const shownActive = activeEntries.length > maxActive ? activeEntries.slice(0, maxActive - 1) : activeEntries;
+    const extraActive = activeEntries.length > maxActive ? activeEntries.slice(maxActive - 1) : [];
+    for (const entry of shownActive) {
+      children.push(node(entry.path, entry.title, entry.detail, entry.kind, itemHref(entry.id), [], { subject: entry.id, progress: entry.progress }));
+    }
+    if (extraActive.length) {
+      children.push(node(`${path}/${askId}/more`, `+${extraActive.length} more`, 'open item list', 'doc', itemHref(askId), [], {
+        fold: {
+          title: `${extraActive.length} more open ${extraActive.length === 1 ? 'item' : 'items'}`,
+          items: extraActive.map((e) => ({ title: plainLabel(e.title), href: itemHref(e.id), dot: e.dot, meta: e.detail })),
+        },
+      }));
+    }
+    if (doneTasks.length) {
+      children.push(node(`${path}/${askId}/done`, `${doneTasks.length} done`, 'open task list', 'doc', itemHref(askId), [], {
+        fold: {
+          title: `${doneTasks.length} completed ${doneTasks.length === 1 ? 'task' : 'tasks'}`,
+          items: doneTasks.map((t) => ({ title: plainLabel(t.title), href: itemHref(t.id), dot: 'done', meta: t.reason || '' })),
+        },
+      }));
+    }
+    if (stoppedTasks.length) {
+      children.push(node(`${path}/${askId}/stopped`, `${stoppedTasks.length} stopped`, 'open task list', 'doc', itemHref(askId), [], {
+        fold: {
+          title: `${stoppedTasks.length} stopped ${stoppedTasks.length === 1 ? 'task' : 'tasks'}`,
+          items: stoppedTasks.map((t) => ({ title: plainLabel(t.title), href: itemHref(t.id), dot: '', meta: t.reason || 'stopped' })),
+        },
+      }));
     }
     const role = liveStep ? `${ask.status} · ${liveStep}` : ask.reason ? `${ask.status} · ${ask.reason}` : ask.status;
-    return node(`${path}/${askId}`, ask.title, role, 'app', itemHref(askId), children, { subject: askId, counts, countScope: countScopeText('this ask', counts), progress: liveStep });
+    return node(`${path}/${askId}`, ask.title, role, 'app', itemHref(askId), children, { subject: askId, counts, countScope: countScopeText('this ask', counts), progress: liveStep, ...extra });
   };
   let nodes;
   const edges = [];
@@ -1749,7 +1814,8 @@ function mapDocument(type) {
       laneCounts.push(counts);
       const scope = lane?.tasks ? 'this lane, all asks' : `this lane, ${asks.length} open ${asks.length === 1 ? 'ask' : 'asks'}`;
       const laneName = lane?.title || lane?.name || project.name;
-      const askNodes = asks.map((ask) => workNode(ask, `${project.key}/${entry.id}`));
+      const soleSameAsk = asks.length === 1 && plainLabel(asks[0][1].title) === plainLabel(laneName);
+      const askNodes = asks.map((ask) => workNode(ask, `${project.key}/${entry.id}`, soleSameAsk ? { sharesParentTitle: true } : {}));
       if (singleSame) {
         singleNode = node(`${project.key}/${entry.id}`, laneName, status, 'app', href, askNodes, { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') });
       } else {
@@ -1828,10 +1894,34 @@ function drawMapRings(host) {
   }
 }
 
+function dedupeMapCrumbs(host) {
+  const nav = host?.querySelector('.smap-crumbs');
+  if (!nav) return;
+  for (const el of nav.querySelectorAll('button, b')) {
+    if (!el.title) el.title = el.textContent;
+  }
+  const current = readMapState(mapStateKey());
+  if (!current) return;
+  const removeCrumb = (btn) => {
+    if (!btn) return;
+    const next = btn.nextSibling;
+    if (next?.nodeType === Node.TEXT_NODE && next.textContent.includes('›')) next.remove();
+    btn.remove();
+  };
+  if (current.block && mapData.get(current.block)?.sharesParentTitle) {
+    removeCrumb(nav.querySelector('button[data-c="all"]'));
+  }
+  if (current.focus && mapData.get(current.focus)?.sharesParentTitle) {
+    const chain = mapData.get(current.focus)?.chain;
+    if (chain?.length > 1) removeCrumb(nav.querySelector(`button[data-up="${chain.length - 1}"]`));
+  }
+}
+
 function refreshMapRings(host) {
   if (!host) return;
   mapObserver?.disconnect();
   drawMapRings(host);
+  dedupeMapCrumbs(host);
   mapObserver?.observe(host, { childList: true, subtree: true });
 }
 
@@ -1896,14 +1986,46 @@ function mapCrumbState(chain, index) {
   return { focus: chain[index - 1] };
 }
 
+function clearMapFit() {
+  if (mapFitTimer != null) {
+    clearTimeout(mapFitTimer);
+    mapFitTimer = null;
+  }
+}
+
 function fitFocusedMap(host) {
   const fit = host?.querySelector('.smap:is(.focused, .leveled) button[data-z="fit"]');
   if (fit) fit.click();
 }
 
+function scheduleMapFit(host) {
+  clearMapFit();
+  requestAnimationFrame(() => {
+    if (mapHost === host && mapFocusedBlock) fitFocusedMap(host);
+  });
+  mapFitTimer = setTimeout(() => {
+    mapFitTimer = null;
+    if (mapHost === host && mapFocusedBlock) fitFocusedMap(host);
+  }, 120);
+}
+
+function renderMapFold() {
+  const host = $('#map-fold');
+  if (!host) return;
+  const selected = mapSelected && mapData.get(mapSelected);
+  if (!selected?.fold) {
+    host.hidden = true;
+    patch(host, '');
+    return;
+  }
+  host.hidden = false;
+  patch(host, `<div class="map-fold-head"><div><strong>${esc(selected.name)}</strong><span class="muted">${esc(selected.fold.title)}</span></div><button type="button" class="icon-button" data-map-fold-close aria-label="Close list">×</button></div><div class="map-fold-list">${selected.fold.items.map((item) => `<a class="map-fold-row" href="${esc(item.href)}"><span class="map-fold-main"><span class="status-dot ${esc(item.dot)}"></span><span class="map-fold-title">${esc(item.title)}</span></span>${item.meta ? `<span class="map-fold-meta">${esc(item.meta)}</span>` : ''}</a>`).join('')}</div>`);
+}
+
 function renderMap() {
   const host = $('#architecture');
   if (!host) {
+    clearMapFit();
     mapObserver?.disconnect();
     mapObserver = null;
     mapResizeObserver?.disconnect();
@@ -1916,6 +2038,7 @@ function renderMap() {
   const { doc, meta } = mapDocument(route.page === 'agents' ? 'agents' : 'now');
   mapData = meta;
   if (!doc.nodes.length) {
+    clearMapFit();
     mapObserver?.disconnect();
     mapObserver = null;
     mapResizeObserver?.disconnect();
@@ -1923,6 +2046,7 @@ function renderMap() {
     mapFocusedBlock = null;
     mapHandle?.destroy();
     mapHandle = null; mapHost = null; mapKey = ''; mapSelected = null;
+    renderMapFold();
     patch(host, '<div class="empty-state"><h2>No work on the map yet.</h2></div>');
     return;
   }
@@ -1930,6 +2054,7 @@ function renderMap() {
   if (problems.length) throw new Error(problems.join('; '));
   const serialized = JSON.stringify(doc);
   if (mapHost !== host) {
+    clearMapFit();
     mapObserver?.disconnect();
     mapObserver = null;
     mapResizeObserver?.disconnect();
@@ -1955,12 +2080,16 @@ function renderMap() {
       const focusedBlock = state.focus || state.block ? `${state.focus ?? ''}|${state.block ?? ''}` : null;
       if (focusedBlock && focusedBlock !== mapFocusedBlock) {
         mapFocusedBlock = focusedBlock;
-        requestAnimationFrame(() => { if (mapHost === host) fitFocusedMap(host); });
+        scheduleMapFit(host);
       } else if (!focusedBlock) {
         mapFocusedBlock = null;
+        clearMapFit();
       }
+      refreshMapRings(host);
       renderContext();
     } });
+    host.addEventListener('pointerdown', clearMapFit);
+    host.addEventListener('wheel', clearMapFit, { passive: true });
     host.addEventListener('click', (event) => {
       const up = event.target.closest('.smap-crumbs button[data-up]');
       if (!up) return;
@@ -1981,14 +2110,15 @@ function renderMap() {
       mapHandle?.show(mapCrumbState(chain, chain.length - 1));
     });
     mapResizeObserver = new ResizeObserver(() => {
-      if (mapHost === host && mapFocusedBlock) requestAnimationFrame(() => { if (mapHost === host && mapFocusedBlock) fitFocusedMap(host); });
+      if (mapHost === host && mapFocusedBlock) scheduleMapFit(host);
     });
     mapResizeObserver.observe(host);
     mapHandle.ready.then(() => {
       if (mapHost !== host) return;
       watchMapRings(host);
-      if (mapFocusedBlock) requestAnimationFrame(() => { if (mapHost === host && mapFocusedBlock) fitFocusedMap(host); });
+      if (mapFocusedBlock) scheduleMapFit(host);
     });
+    renderMapFold();
   } else if (serialized !== mapKey) {
     const key = mapStateKey();
     const current = readMapState(key);
@@ -1996,8 +2126,10 @@ function renderMap() {
     if (current?.focus && current.focus !== normalized?.focus) mapHandle.show(normalized ?? {});
     mapHandle.update(doc);
     requestAnimationFrame(() => { if (mapHost === host) refreshMapRings(host); });
+    renderMapFold();
   } else {
     refreshMapRings(host);
+    renderMapFold();
   }
   mapKey = serialized;
 }
@@ -2449,6 +2581,7 @@ function renderContext() {
   if (route.page === 'history') html = `<section class="context-section"><h2 class="eyebrow">Summary</h2><div class="history-total">${moments.length}<span>${moments.length === 1 ? 'event' : 'events'}</span></div><p>${esc(zoneLabel())} time.</p></section>${historyDays().length ? `<section class="context-section"><h2 class="eyebrow">Jump to a day</h2>${historyDays().slice().reverse().map((d) => link(historyHref(d.day), `<span>${dayLabel(d.day)}</span><span>${d.moments}</span>`, 'context-row day-link')).join('')}</section>` : ''}`;
   patch('#context', html);
   $('#context').hidden = !html;
+  renderMapFold();
 }
 
 function renderVisuals() {
@@ -2672,6 +2805,18 @@ document.addEventListener('click', (event) => {
   }
   const visual = event.target.closest('.visual-host');
   if (visual) { expandVisual(visual); return; }
+  const foldClose = event.target.closest('[data-map-fold-close]');
+  if (foldClose) {
+    const cur = readMapState(mapStateKey());
+    const next = { ...(cur?.focus ? { focus: cur.focus } : {}), ...(cur?.block ? { block: cur.block } : {}) };
+    mapHandle?.show(next);
+    writeMapState(mapStateKey(), next);
+    const selected = next.block || next.focus;
+    mapSelected = selected && mapData.has(selected) ? selected : null;
+    refreshMapRings(mapHost);
+    renderContext();
+    return;
+  }
   const sheetLink = event.target.closest('#mobile-sheet a');
   if (sheetLink) { $('#mobile-sheet').close(); return; }
   const command = event.target.closest('[data-command]');
