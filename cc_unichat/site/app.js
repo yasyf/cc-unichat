@@ -17,6 +17,7 @@ const zoneLabel = () => zone() ?? 'local';
 const clock = (at) => new Date(at * 1000).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: zone() });
 const dayOf = (at) => new Intl.DateTimeFormat('en-CA', { timeZone: zone(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(at * 1000));
 const hourOf = (at) => new Intl.DateTimeFormat('en-GB', { timeZone: zone(), hour: '2-digit', hourCycle: 'h23' }).format(new Date(at * 1000));
+const hourClock = (hour) => { const n = Number(hour); return `${n % 12 || 12}:00 ${n < 12 ? 'AM' : 'PM'}`; };
 const dayLabel = (day, long = false) => new Date(`${day}T12:00:00Z`).toLocaleDateString('en-US', { month: long ? 'long' : 'short', day: 'numeric', ...(long ? { weekday: 'long' } : {}), timeZone: 'UTC' });
 const ROLE_LABELS = { owner: 'Coordinator', builder: 'Builder', implement: 'Implementer', side: 'Side chat', rote: 'Worker', operator: 'Operator', judge: 'Triage' };
 const CEILING_LABELS = { incident: 'Incident', priority: 'Priority', other: 'Other', meta: 'System improvements' };
@@ -1201,6 +1202,47 @@ function historyDays() {
   return series;
 }
 
+function historyShortSpan() {
+  if (!moments.length) return false;
+  let minAt = Infinity;
+  let maxAt = -Infinity;
+  for (const m of moments) {
+    if (m.at < minAt) minAt = m.at;
+    if (m.at > maxAt) maxAt = m.at;
+  }
+  return maxAt - minAt < 2 * 86400;
+}
+
+function historyHours(day) {
+  if (day) {
+    return Array.from({ length: 24 }, (_, i) => {
+      const key = String(i).padStart(2, '0');
+      const events = moments.filter((m) => dayOf(m.at) === day && hourOf(m.at) === key);
+      return { day, hour: key, merged: events.filter((m) => m.kind === 'merged').length, asks: events.filter((m) => m.kind === 'owner.said').length, decisions: events.filter((m) => m.kind === 'decision.answered').length, moments: events.length };
+    });
+  }
+  if (!moments.length) return [];
+  const buckets = new Map();
+  let minBucket = Infinity;
+  let maxBucket = -Infinity;
+  for (const moment of moments) {
+    const slot = Math.floor(moment.at / 3600) * 3600;
+    if (slot < minBucket) minBucket = slot;
+    if (slot > maxBucket) maxBucket = slot;
+    if (!buckets.has(slot)) buckets.set(slot, { day: dayOf(slot), hour: hourOf(slot), merged: 0, asks: 0, decisions: 0, moments: 0 });
+    const row = buckets.get(slot);
+    row.moments++;
+    row.merged += Number(moment.kind === 'merged');
+    row.asks += Number(moment.kind === 'owner.said');
+    row.decisions += Number(moment.kind === 'decision.answered');
+  }
+  const series = [];
+  for (let slot = minBucket; slot <= maxBucket; slot += 3600) {
+    series.push(buckets.get(slot) ?? { day: dayOf(slot), hour: hourOf(slot), merged: 0, asks: 0, decisions: 0, moments: 0 });
+  }
+  return series;
+}
+
 function historyHref(day, hour) {
   const params = new URLSearchParams();
   if (day) params.set('day', day);
@@ -1212,21 +1254,23 @@ function historyHTML() {
   const days = historyDays();
   const day = route.params.get('day');
   const hour = route.params.get('hour');
+  const shortSpan = historyShortSpan();
+  const hourly = Boolean(day) || shortSpan;
   const filtered = moments.filter((m) => (!day || dayOf(m.at) === day) && (hour == null || hourOf(m.at) === hour));
-  const rows = day ? Array.from({ length: 24 }, (_, i) => {
-    const key = String(i).padStart(2, '0');
-    const events = moments.filter((m) => dayOf(m.at) === day && hourOf(m.at) === key);
-    return { day, hour: key, merged: events.filter((m) => m.kind === 'merged').length, asks: events.filter((m) => m.kind === 'owner.said').length, decisions: events.filter((m) => m.kind === 'decision.answered').length, moments: events.length };
-  }) : days;
+  const rows = hourly ? historyHours(day) : days;
+  const multiDay = hourly && rows.length > 1 && rows[0].day !== rows.at(-1).day;
+  const rowLabel = (row) => row.hour != null ? (multiDay ? `${dayLabel(row.day)} ${hourClock(row.hour)}` : hourClock(row.hour)) : dayLabel(row.day);
+  const axisStart = rows.length ? rowLabel(rows[0]) : '';
+  const axisEnd = rows.length ? rowLabel(rows.at(-1)) : '';
   const metrics = [['merged', 'PRs merged'], ['asks', 'Asks'], ['decisions', 'Decisions']];
-  const zoomHour = rows.find((row) => row.moments)?.hour ?? '12';
+  const zoomRow = rows.find((row) => row.moments) ?? rows.at(-1);
   const labels = { 'owner.said': 'You asked', 'decision.answered': 'You decided', decide: 'Decision opened', merged: 'PR merged', 'change.reported': 'PR opened', 'run.ended': 'Agent finished' };
   const countFor = (field, list) => list.filter((m) => field === 'merged' ? m.kind === 'merged' : field === 'asks' ? m.kind === 'owner.said' : m.kind === 'decision.answered').length;
   return `${moments.length ? `<div class="history-charts" aria-label="Activity charts">${metrics.map(([field, label]) => {
     const total = countFor(field, filtered);
     const max = Math.max(1, ...rows.map((r) => r[field]));
-    return `<section class="chart-card"><div class="chart-card-heading"><span>${label}</span><strong>${total}</strong></div><div class="bar-chart" role="group" aria-label="${label} per ${day ? 'hour' : 'day'}">${rows.map((row) => `<a class="chart-bar ${hour === row.hour ? 'selected' : ''}" href="${esc(historyHref(row.day, row.hour))}" style="--bar:${Math.max(3, row[field] / max * 100)}%" aria-label="${esc(`${dayLabel(row.day)}${row.hour != null ? ` ${row.hour}:00` : ''}: ${row[field]} ${label}`)}" title="${esc(`${row.hour != null ? `${row.hour}:00` : dayLabel(row.day)} · ${row[field]} ${label}`)}"><span class="bar-fill ${row[field] ? '' : 'zero'}"></span></a>`).join('')}</div><div class="chart-axis"><span>${day ? '00:00' : days.length ? dayLabel(days[0].day) : ''}</span><span>${day ? '23:00' : days.length ? dayLabel(days.at(-1).day) : ''}</span></div></section>`;
-  }).join('')}</div><section class="timeline-panel" id="timeline-zoom" aria-label="Zoomable history"><div class="timeline-heading"><div><span class="eyebrow">${hour != null ? 'One hour' : day ? 'One day' : 'All days'}</span><h2>${day ? `${dayLabel(day, true)}${hour != null ? ` · ${hour}:00` : ''}` : 'Activity'}</h2></div><div class="timeline-zoom">${day ? link(historyHref(hour != null ? day : null), '− Zoom out', 'subtle-button') : ''}${hour == null && days.length ? link(historyHref(day || days.at(-1).day, day ? zoomHour : undefined), '+ Zoom in', 'subtle-button') : ''}</div></div><div class="timeline-scale">${(day ? rows.filter((row) => row.moments) : days).map((row) => `<a href="${esc(historyHref(row.day, row.hour))}" class="timeline-day"><span>${day ? `${row.hour}:00` : dayLabel(row.day)}</span><span class="timeline-tick" style="--activity:${Math.min(24, 4 + row.moments * 2)}px"></span><small>${row.moments}</small></a>`).join('')}</div><p class="timeline-hint">Click a day to zoom in. Scroll up to go deeper, down to step back. ${esc(zoneLabel())} time.</p><ol class="timeline">${[...filtered].sort((a, b) => b.at - a.at || b.seq - a.seq).slice(0, historyLimit).map((moment) => {
+    return `<section class="chart-card"><div class="chart-card-heading"><span>${label}</span><strong>${total}</strong></div><div class="bar-chart" role="group" aria-label="${label} per ${hourly ? 'hour' : 'day'}">${rows.map((row) => `<a class="chart-bar ${hourly && hour != null && row.day === day && row.hour === hour ? 'selected' : ''}" href="${esc(historyHref(row.day, row.hour))}" style="--bar:${Math.max(3, row[field] / max * 100)}%" aria-label="${esc(`${dayLabel(row.day)}${row.hour != null ? ` ${hourClock(row.hour)}` : ''}: ${row[field]} ${label}`)}" title="${esc(`${rowLabel(row)} · ${row[field]} ${label}`)}"><span class="bar-fill ${row[field] ? '' : 'zero'}"></span></a>`).join('')}</div><div class="chart-axis"><span>${esc(axisStart)}</span><span>${esc(axisEnd)}</span></div></section>`;
+  }).join('')}</div><section class="timeline-panel" id="timeline-zoom" aria-label="Zoomable history"><div class="timeline-heading"><div><span class="eyebrow">${hour != null ? 'One hour' : day ? 'One day' : hourly ? (days.length === 1 ? dayLabel(days[0].day) : 'By hour') : 'All days'}</span><h2>${day ? `${dayLabel(day, true)}${hour != null ? ` · ${hourClock(hour)}` : ''}` : 'Activity'}</h2></div><div class="timeline-zoom">${day ? link(historyHref(hour != null && !shortSpan ? day : null), '− Zoom out', 'subtle-button') : ''}${hour == null && zoomRow ? link(historyHref(zoomRow.day, hourly ? zoomRow.hour : undefined), '+ Zoom in', 'subtle-button') : ''}</div></div><div class="timeline-scale">${(hourly ? rows.filter((row) => row.moments) : days).map((row) => `<a href="${esc(historyHref(row.day, row.hour))}" class="timeline-day"><span>${esc(rowLabel(row))}</span><span class="timeline-tick" style="--activity:${Math.min(24, 4 + row.moments * 2)}px"></span><small>${row.moments}</small></a>`).join('')}</div><p class="timeline-hint">${hourly ? 'Click an hour to zoom in.' : 'Click a day to zoom in.'} Scroll up to go deeper, down to step back. ${esc(zoneLabel())} time.</p><ol class="timeline">${[...filtered].sort((a, b) => b.at - a.at || b.seq - a.seq).slice(0, historyLimit).map((moment) => {
     const targetId = moment.kind === 'owner.said' ? (moment.ask || moment.subject) : moment.subject;
     const bodyText = moment.text || subject(moment.subject)?.title || 'View item';
     const showFor = moment.for_title && moment.for_title !== bodyText;
@@ -1390,7 +1434,7 @@ function renderPage() {
   $('.workspace').classList.toggle('priority-page', route.page === 'priority');
   $('.workspace').classList.toggle('canvas-page', hasMap);
   patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1">${esc(title || 'Workstream')}</h1>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>${route.page === 'item' ? '<a class="subtle-button" href="#/queue">← Queue</a>' : route.page === 'agents' && shouldShowMap('agents') ? `<button class="subtle-button" data-command="motion" aria-pressed="${document.documentElement.classList.contains('motion-paused')}">${document.documentElement.classList.contains('motion-paused') ? 'Resume motion' : 'Pause motion'}</button>` : ''}`);
-  patch('#page-tools', route.page === 'queue' ? filters() : route.page === 'history' && moments.length ? `<nav class="history-breadcrumb" aria-label="History zoom">${link('#/history', 'All days')}${route.params.get('day') ? `<span>/</span>${link(historyHref(route.params.get('day')), esc(dayLabel(route.params.get('day'))))}` : ''}${route.params.get('hour') ? `<span>/</span><span>${esc(route.params.get('hour'))}:00</span>` : ''}</nav>` : '');
+  patch('#page-tools', route.page === 'queue' ? filters() : route.page === 'history' && moments.length ? `<nav class="history-breadcrumb" aria-label="History zoom">${link('#/history', 'All days')}${route.params.get('day') ? `<span>/</span>${link(historyHref(route.params.get('day')), esc(dayLabel(route.params.get('day'))))}` : ''}${route.params.get('hour') ? `<span>/</span><span>${esc(hourClock(route.params.get('hour')))}</span>` : ''}</nav>` : '');
   patch('#screen', html);
   renderDocs($('#screen'));
   renderCcPages();
@@ -1765,14 +1809,15 @@ document.addEventListener('wheel', (event) => {
   if (route.page !== 'history' || !event.target.closest('.timeline-scale, .bar-chart') || Math.abs(event.deltaY) < 8) return;
   const day = route.params.get('day');
   const hour = route.params.get('hour');
+  const shortSpan = historyShortSpan();
   const anchor = event.target.closest('a');
   if (event.deltaY < 0 && hour == null) {
     event.preventDefault();
-    const moment = day && moments.find((m) => dayOf(m.at) === day);
-    location.hash = anchor?.hash || historyHref(day || historyDays().at(-1)?.day, moment ? hourOf(moment.at) : undefined);
+    const moment = day ? moments.find((m) => dayOf(m.at) === day) : (shortSpan ? moments[0] : null);
+    location.hash = anchor?.hash || historyHref(day || (moment ? dayOf(moment.at) : historyDays().at(-1)?.day), moment ? hourOf(moment.at) : undefined);
   } else if (event.deltaY > 0 && day) {
     event.preventDefault();
-    location.hash = historyHref(hour != null ? day : null);
+    location.hash = historyHref(hour != null && !shortSpan ? day : null);
   }
 }, { passive: false });
 
