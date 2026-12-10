@@ -106,10 +106,8 @@ class Slack:
 
     async def draw(self, post: Post, state: State) -> Drawn:
         doc, about = Doc.of(post.doc), state[post.about]
-        is_dec = isinstance(about, Decision)
-        decision, answer = (about.id, about.answer) if is_dec else (None, None)
-        answered_at = about.answered_at if is_dec else None
-        closed, closed_at = (about.closed, about.closed_at) if is_dec else (None, None)
+        dec = about if isinstance(about, Decision) else None
+        decision, answer, closed = (dec.id, dec.answer, dec.closed) if dec else (None, None, None)
         rendered = {b.change: asdict(state[b.change]) for b in doc.blocks if isinstance(b, Change)}
         cards = {
             id: await self.card(prcard.card(c, wire(decision) if decision else "", doc.options))
@@ -136,12 +134,9 @@ class Slack:
         }
         pgs = ((id, pages.url(id)) for id in (post.about, *doc.refs) if isinstance(state.subjects.get(id), pages.Page))
         page = next(pgs, None)
-        view = replace(
-            View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page),
-            answered_at=answered_at,
-            closed=closed,
-            closed_at=closed_at,
-        )
+        view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page)
+        if dec is not None:
+            view = replace(view, answered_at=dec.answered_at, closed=closed, closed_at=dec.closed_at)
         drawn = replace(layout(doc, view), undrawn=tuple(undrawn))
         cover = resolved(post.cover, state) if post.cover else ""
         return folded(drawn, cover or None) if post.folded else drawn
