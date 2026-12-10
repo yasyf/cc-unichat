@@ -158,9 +158,54 @@ def test_a_folded_post_keeps_tables_images_and_links_what_covers_it_and_never_cu
     assert drawn.blocks[0]["subtitle"]["text"] == f"Folded: <{story.state[second].ref}|the newer post>"
 
     story.state = story.state.put(replace(story.state[second], gone=True))
-    story("page", "lane-a", title="Lane plan", blocks=[{"kind": "text", "text": "all set"}])
+    story("page", "lane-a", page="page-lane-a", title="Lane plan", blocks=[{"kind": "text", "text": "all set"}])
     on_page = asyncio.run(Slack(unused, Path()).draw(story.state[first], story.state))
     assert on_page.blocks[0]["subtitle"]["text"] == f"Folded: <{pages.url('page-lane-a')}|Lane plan>"
+
+
+def test_cover_ignores_roots_own_thread_reply_and_redraws_folded_post_when_cover_goes() -> None:
+    story = threaded()
+    story("page", "lane-a", page="page-lane-a", title="Lane plan", blocks=[{"kind": "text", "text": "all set"}])
+    root = root_post(story, "kickoff", 800)
+    thread_reply = Post(
+        id=f"{root}.thread",
+        wait=None,
+        about="lane-a",
+        channel="C1",
+        doc={"blocks": [{"kind": "text", "text": "detail"}]},
+        at=1.0,
+        to=story.state[root].ref,
+        ref="https://acme.slack.com/archives/C1/p1700000000000801?thread_ts=1700000000.000800&cid=C1",
+    )
+    story.state = story.state.put(thread_reply)
+    story("curated", "lane-a", fold=[root])
+    slack = Slack(unused, Path())
+    assert asyncio.run(slack.draw(story.state[root], story.state.drop("page-lane-a"))).blocks[0]["subtitle"][
+        "text"
+    ] == "Folded: a later post covers it"
+    assert asyncio.run(slack.draw(story.state[root], story.state)).blocks[0]["subtitle"]["text"] == (
+        f"Folded: <{pages.url('page-lane-a')}|Lane plan>"
+    )
+    newer_root = root_post(story, "next step", 900)
+    assert asyncio.run(slack.draw(story.state[root], story.state)).blocks[0]["subtitle"]["text"] == (
+        f"Folded: <{story.state[newer_root].ref}|the newer post>"
+    )
+
+    effects = story("curated", "lane-a", remove=[newer_root])
+    assert effects == [Effect("retract", {"post": newer_root}), Effect("publish", {"post": root})]
+    assert asyncio.run(slack.draw(story.state[root], story.state)).blocks[0]["subtitle"]["text"] == (
+        f"Folded: <{pages.url('page-lane-a')}|Lane plan>"
+    )
+
+    first, second = said(story, "v1"), said(story, "v2")
+    story("curated", "lane-a", fold=[first])
+    third = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "v3"}]}, withdraws=second)[0].data["post"]
+    ref = f"{THREAD[:-3]}950?thread_ts=1700000000.000100&cid=C1"
+    effects = story("post.published", third, ref=ref)
+    assert Effect("retract", {"post": second}) in effects and Effect("publish", {"post": first}) in effects
+    assert asyncio.run(slack.draw(story.state[first], story.state)).blocks[0]["subtitle"]["text"] == (
+        f"Folded: <{ref}|the newer post>"
+    )
 
 
 def test_a_post_that_waits_on_him_leads_with_its_open_card_until_he_answers_it() -> None:
