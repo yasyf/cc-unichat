@@ -35,6 +35,24 @@ def test_help_lists_the_tools() -> None:
     assert {"say", "decide", "task", "ask", "stop", "ruling", "show", "daemon"} <= set(result.output.split())
 
 
+def test_owner_usage_say_line_names_block_kinds_and_when_to_use_a_visual() -> None:
+    say_line = next(line for line in cli.usage().splitlines() if line.startswith("ccu say "))
+    assert not say_line.endswith("...")
+    for token in (
+        "text",
+        "table",
+        "status",
+        "visual",
+        "arch",
+        "mermaid",
+        "chart",
+        "compare",
+        "flow",
+        "before and after",
+    ):
+        assert token in say_line
+
+
 def test_cli_decide_replace_sends_replaces_in_event_data(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[tuple[str, str, dict[str, Any]]] = []
     monkeypatch.setattr(cli, "rpc", lambda kind, subject, **data: sent.append((kind, subject, data)) or {"seq": 9})

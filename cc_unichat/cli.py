@@ -213,16 +213,16 @@ async def serve() -> None:
 @click.option("--eta", type=Eta(), help="Expected landing time: future Unix seconds or a duration like 20m or 1.5h.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def say(about: str, doc: Any, done: bool, **kw: Any) -> None:
-    """Post DOC about a subject: {"title": ..., "blocks": [...]}.
+    """Post DOC ({"title", "blocks"} of text, table, status, visual): use a visual (arch, mermaid, chart, compare) for
+    a flow, a structure, numbers that compare or change, or a before and after.
 
-    ABOUT is an ask, decision, post or task: its id, or the Slack link of the message that opened it.
-
-    Each block is {"kind": ..., ...}: text {"text"}, status {"state": working|waiting|blocked|failed|done, "text"},
-    table {"columns", "rows"}, visual {"visual": arch|mermaid|chart|compare|dot|code:<language>, "source",
-    "caption"}. In text, refer to a URL, a decision or a post as {target|words}, and to a lane's dashboard page as
+    ABOUT is an ask, decision, post or task: its id, or the Slack link of the message that opened it. Each block is
+    {"kind": ..., ...}: text {"text"}, status {"state": working|waiting|blocked|failed|done, "text"}, table
+    {"columns", "rows"}, visual {"visual": arch|mermaid|chart|compare|dot|code:<language>, "source", "caption"}. In
+    text, refer to a URL, a decision or a post as {target|words}, and to a lane's dashboard page as
     {page-<lane>|words}. A doc that breaks this shape comes back unsent, naming what to fix; a slip in its text, such
-    as a raw URL or a bare number, goes out as written and draws a note to the lane. A "thread" doc beside
-    "blocks" is posted as its reply once it is out: detail the owner can read there.
+    as a raw URL or a bare number, goes out as written and draws a note to the lane. A "thread" doc beside "blocks"
+    is posted as its reply once it is out: detail the owner can read there.
     """
     send("say", about, doc=doc, done=done, **{k: v for k, v in kw.items() if v is not None and v is not False})
 
