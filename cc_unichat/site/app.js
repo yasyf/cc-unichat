@@ -935,7 +935,7 @@ function askSummaryHTML(id, ask, { showProject = false } = {}) {
     ...decisions.map((d) => subjectRow({ id: d.id, title: d.title, status: 'waiting on you' })),
     ...made.map((p) => `<div class="work-row" data-key="page-row-${esc(p.id)}"><a class="work-row-head" href="#/page/${encodeURIComponent(p.id)}"><span class="work-row-title"><span class="status-dot done"></span><span>${esc(p.title)}</span></span><span class="work-status done">Page ↗</span></a></div>`),
   ];
-  return `<article class="ask-card" data-key="ask-card-${esc(id)}"><a class="ask-card-head" href="${esc(itemHref(id))}"><span class="work-row-title"><span class="status-dot ${liveStep ? 'live' : dot}"></span><strong>${inline(ask.title)}</strong></span><span class="ask-card-meta">${progressRing(counts.done, counts.total, countScopeText('this ask', counts))}<span class="work-status ${dot}">${esc(meta)}</span></span></a>${liveStep ? `<p class="ask-live"><span class="status-dot live"></span><span>${esc(liveStep)}</span></p>` : ''}${wordsDisclosure(`card-${id}`, ask)}${parts.length ? `<div class="ask-units">${parts.join('')}</div>` : ''}</article>`;
+  return `<article class="ask-card" data-key="ask-card-${esc(id)}"><a class="ask-card-head" href="${esc(itemHref(id))}"><span class="work-row-title"><span class="status-dot ${liveStep ? 'live' : dot}"></span><strong${expandedHeadings.has(id) ? ' class="expanded"' : ''} data-clamp-head="${esc(id)}" title="${esc(ask.title)}">${inline(ask.title)}</strong></span><span class="ask-card-meta">${progressRing(counts.done, counts.total, countScopeText('this ask', counts))}<span class="work-status ${dot}">${esc(meta)}</span></span></a>${liveStep ? `<p class="ask-live"><span class="status-dot live"></span><span>${esc(liveStep)}</span></p>` : ''}${wordsDisclosure(`card-${id}`, ask)}${parts.length ? `<div class="ask-units">${parts.join('')}</div>` : ''}</article>`;
 }
 
 function nowHTML() {
@@ -1038,8 +1038,7 @@ function agentsHTML() {
       const foldSummary = `${finished.length} finished ${finished.length === 1 ? 'run' : 'runs'}${failedCount ? ` · ${failedCount} failed` : ''}`;
       const activeHTML = [...live, ...held].map((r) => runRowHTML(r, { showTarget: false })).join('');
       const foldHTML = groupedFinished.length ? `<details class="runs-fold" data-key="runs-fold-${esc(laneId)}-${esc(askId || 'lane')}"><summary>${esc(foldSummary)}</summary><div class="runs-fold-body">${groupedFinished.map((r) => runRowHTML(r, { showTarget: false })).join('')}</div></details>` : '';
-      const headKey = `${laneId}:${askId || 'lane'}`;
-      return `<div class="agent-ask-group" data-key="agent-group-${esc(laneId)}-${esc(askId || 'lane')}"><div class="agent-ask-head"><h3 class="${expandedHeadings.has(headKey) ? 'expanded' : ''}" data-clamp-head="${esc(headKey)}" title="${esc(askTitle)}">${askHeading}</h3>${askMeta ? `<span class="muted">${esc(askMeta)}</span>` : ''}</div>${activeHTML}${foldHTML}</div>`;
+      return `<div class="agent-ask-group" data-key="agent-group-${esc(laneId)}-${esc(askId || 'lane')}"><div class="agent-ask-head"><h3>${askHeading}</h3>${askMeta ? `<span class="muted">${esc(askMeta)}</span>` : ''}</div>${activeHTML}${foldHTML}</div>`;
     }).join('');
     return `<section class="workstream-card ${laneHeld && !laneLive ? 'held-card' : ''}" data-key="agent-lane-${esc(laneId)}"><div class="workstream-head"><h2>${laneHeading}</h2><span class="muted">${esc(laneSummary)}</span></div><div class="workstream-body">${askGroups}</div></section>`;
   }).join('');
