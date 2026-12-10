@@ -562,13 +562,23 @@ async def test_a_judge_timeout_or_error_drops_silently_with_no_effect_failed_or_
     async def noop(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
         if effect.kind == "publish":
             return "post.published", effect.data["post"], {"ref": f"C1/{id}"}
+        if effect.kind == "rewrite":
+            return "post.rewritten", effect.data["post"], {"doc": effect.data["doc"], "was": effect.data["doc"]}
         if effect.kind == "title":
             return "titled", effect.data["about"], {"title": "t"}
         if effect.kind == "canvas":
             return "canvas.drawn", effect.data["lane"], {"digest": "d"}
         return "reacted", "C1/1.0", {"emoji": "eyes"}
 
-    table = {"judge": judge.judge, "react": noop, "publish": noop, "title": noop, "canvas": noop, "run.start": noop}
+    table = {
+        "judge": judge.judge,
+        "react": noop,
+        "publish": noop,
+        "rewrite": noop,
+        "title": noop,
+        "canvas": noop,
+        "run.start": noop,
+    }
     daemon = Daemon(Log(tmp_path / "log.db"), table, lambda: 0.0)
     daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
     while pending := [t for t in daemon.running if not t.done()]:

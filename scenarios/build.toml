@@ -24,5 +24,5 @@ calls = [{ kind = "say", subject = "ask-1", data = { doc = { blocks = [{ kind = 
 [expect]
 reaction_s = 2
 dollars = 2
-model_calls = 5
+model_calls = 6
 closed = ["ask-1", "task-6"]
