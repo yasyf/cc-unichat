@@ -17,7 +17,7 @@ from .changes import Approval, Change
 from .doc import Doc
 from .effects import Outcome, executor
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, until
-from .pages import Page
+from .pages import Page, page_title
 from .reduce import AFTER, MAIN, Result, on, owning, unanswered
 from .speak import flat, problems
 
@@ -154,23 +154,26 @@ def route(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
     lanes = {lane.id: lane for lane in state.of(Lane)}
     asks = {id: [a.words for a in state.live(Ask) if id in (a.lane, a.project) and a.id != message.id] for id in lanes}
     kinds = {id: "priority" if lane.rank < 2 else "project" for id, lane in lanes.items()}
-    context = {"message": message.words, "lanes": {id: {"kind": kinds[id], "asks": asks[id]} for id in lanes}}
+    pg = {id: page_title(state, p) for id in lanes if isinstance(p := state.subjects.get(f"page-{id}"), Page)}
+    rows = {k: {"kind": kinds[k], "channel": lanes[k].channel, "page": pg.get(k, ""), "asks": asks[k]} for k in lanes}
+    context = {"message": message.words, "channel": data.get("channel"), "lanes": rows}
     projects = {MAIN: "No other project fits, or the message is about the work as a whole."} | {
-        id: f"The project whose open asks are `lanes.{id}.asks`."
+        id: f"The project in `lanes.{id}` (`channel`, `page` title and `asks`)."
         for id, lane in lanes.items()
         if lane.rank >= 2 and id != MAIN
     }
     questions: Questions = {"opens": OPENS}
     if len(projects) > 1:
         questions["project"] = Pick(
-            "Which project in `lanes` does `message` belong to: the one whose asks it continues, answers, corrects or"
-            " adds to? A follow-up sent soon after one of those asks belongs where that ask is.",
+            "Which project in `lanes` does `message` (in `channel`) belong to: the one whose `channel`, `page` or"
+            " `asks` it continues, answers, corrects, asks status of or adds to? A message in a project's own"
+            " `channel` belongs there unless it clearly names another.",
             projects,
         )
     for id in (id for id, lane in lanes.items() if lane.rank < 2):
         questions[f"priority.{id}"] = Yes(
-            f"Does `message` belong to the priority `lanes.{id}`: does it continue, answer, correct or add to one of"
-            f" `lanes.{id}.asks`?",
+            f"Does `message` (in `channel`) belong to the priority `lanes.{id}`: does it continue, answer, correct,"
+            f" ask status of or add to `lanes.{id}` (`channel`, `page` or `asks`)?",
             no="It is about other work, even work in the same project.",
         )
     return context, questions
