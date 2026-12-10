@@ -1893,6 +1893,42 @@ async def test_history_routes_reused_pr_number_titles_and_asks_separately(tmp_pa
         task.cancel()
 
 
+@pytest.mark.anyio
+async def test_history_rereport_of_known_pr_with_unmatched_head_keeps_title(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    pr_title = "run: 🐛 a builder cut off mid-work"
+    h3, h4 = "3" * 40, "4" * 40
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix cutoff", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", "ask-1", {"brief": "first attempt"})
+    daemon.submit("change.reported", PR, {"run": "run-3", "head": H1})
+    daemon.submit("change.read", PR, {"asked": H1, "head": H1, **(READ | {"title": pr_title, "node": "PR_1"})})
+    daemon.submit("task", "ask-1", {"brief": "second attempt"})
+    second_run = next(r.id for r in daemon.state.of(Run) if r.role == "builder" and r.id != "run-3")
+    daemon.submit("change.reported", PR, {"run": second_run, "head": H2})
+    daemon.submit("change.reported", PR, {"run": "run-3", "head": h3})
+    daemon.submit("change.read", PR, {"asked": h3, "head": h3, **(READ | {"title": pr_title, "node": "PR_1"})})
+    merged = {
+        "guid": "g1",
+        "event": "pull_request",
+        "action": "closed",
+        "numbers": [7],
+        "state": "merged",
+        "head": h3,
+        "title": pr_title,
+    }
+    daemon.submit("github", "o/r", merged)
+    daemon.submit("change.reported", PR, {"run": second_run, "head": h4})
+
+    assert web.resolve_change(daemon.state, "o/r", 7, run=second_run, head=H2) is None
+    assert web.resolve_change(daemon.state, "o/r", 7, run=second_run, head=h4) is None
+    opened = [m for m in channel.page()["history"] if m["kind"] == "change.reported"]
+    assert [(m["ask"], m["text"]) for m in opened] == [("ask-1", pr_title)] * 4
+    for task in daemon.running:
+        task.cancel()
+
+
 def test_ask_his_distinguishes_owner_messages_from_lane_child_and_defect_briefs() -> None:
     from cc_unichat.meta import Defect
     from cc_unichat.model import OWNER
@@ -3561,7 +3597,13 @@ def test_site_failure_reasons_name_the_failing_line_and_drop_bare_status() -> No
             "const lower = 'failed: step 1\\nbuild error: exit status 1\\ndone';",
             "const plain = 'failed: Downloading archive\\nExtracting files';",
             "const remote = 'failed: ssh connect\\nbanner timeout';",
-            "const single = 'failed: bad ref';",
+            "const single = 'failed: ref not found';",
+            "const badRef = 'failed: bad ref';",
+            "const pyErr = 'failed: ValueError: bad ref';",
+            "const dl = 'failed: Downloading cpython-3.14.7-linux-x86_64-gnu (download) (34.6MiB)';",
+            "const archive = 'failed: Testing archive of cd81809d…';",
+            "const pool = 'failed: cc-remote pool exited 1';",
+            "const superseded = 'stopped: Superseded by later work';",
             "const moments = humanizeMoments([",
             "  { status: 'failed', reason: 'failed' },",
             "  { status: 'failed', reason: 'failed: ' },",
@@ -3580,6 +3622,12 @@ def test_site_failure_reasons_name_the_failing_line_and_drop_bare_status() -> No
             "  plain: describeFailure(plain),",
             "  remote: describeFailure(remote),",
             "  single: describeFailure(single),",
+            "  badRef: describeFailure(badRef),",
+            "  pyErr: describeFailure(pyErr),",
+            "  dl: describeFailure(dl),",
+            "  archive: describeFailure(archive),",
+            "  pool: describeFailure(pool),",
+            "  superseded: describeFailure(superseded),",
             "  bareLost: describeFailure('lost'),",
             "  bareUnstarted: describeFailure('unstarted'),",
             "  bareFailed: describeFailure('failed'),",
@@ -3601,7 +3649,13 @@ def test_site_failure_reasons_name_the_failing_line_and_drop_bare_status() -> No
     }
     assert got["plain"] == {"text": "Failed with an error", "raw": "Downloading archive\nExtracting files"}
     assert got["remote"] == {"text": "Failed on a remote machine", "raw": "ssh connect\nbanner timeout"}
-    assert got["single"] == {"text": "Bad ref", "raw": ""}
+    assert got["single"] == {"text": "Ref not found", "raw": ""}
+    assert got["badRef"] == {"text": "", "raw": "bad ref"}
+    assert got["pyErr"] == {"text": "Bad ref", "raw": ""}
+    assert got["dl"] == {"text": "", "raw": "Downloading cpython-3.14.7-linux-x86_64-gnu (download) (34.6MiB)"}
+    assert got["archive"] == {"text": "", "raw": "Testing archive of cd81809d…"}
+    assert got["pool"] == {"text": "Failed on a remote machine", "raw": "cc-remote pool exited 1"}
+    assert got["superseded"] == {"text": "Superseded by later work", "raw": ""}
     assert got["bareLost"] == {"text": "Stopped responding", "raw": ""}
     assert got["bareUnstarted"] == {"text": "Couldn't start", "raw": ""}
     assert got["bareFailed"] == {"text": "", "raw": ""}
@@ -3733,10 +3787,12 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "  id: 'task-63748', title: 'Run release check', open: false, status: 'done', ask: null, runs: [],",
             "  attempts: [",
             "    { id: 'run-1', role: 'Builder', status: 'failed', reason: 'failed' },",
-            "    { id: 'run-2', role: 'Builder', status: 'failed', reason: 'failed: bad ref' },",
+            "    { id: 'run-2', role: 'Builder', status: 'failed', reason: 'failed: ref not found' },",
             "    { id: 'run-3', role: 'Worker', status: 'failed', reason: 'lost' },",
             "    { id: 'run-4', role: 'Builder', status: 'failed', reason: 'unstarted' },",
             "    { id: 'run-5', role: 'Builder', status: 'failed', reason: 'unstarted: no box' },",
+            "    { id: 'run-6', role: 'Builder', status: 'failed',",
+            "      reason: 'failed: Downloading cpython-3.14.7-linux-x86_64-gnu (download) (34.6MiB)' },",
             "  ],",
             "};",
             "humanizeRow(bareTask);",
@@ -3745,6 +3801,16 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "location.hash = '#/item/task-63748';",
             "const taskPageHtml = itemHTML();",
             "const rowHtml = subjectRow(bareTask);",
+            "const failedTask = {",
+            "  id: 'task-65400', title: 'Check archive', open: false, status: 'failed', ask: null, runs: [],",
+            "  reason: 'failed: Testing archive of cd81809d…', attempts: [],",
+            "};",
+            "humanizeRow(failedTask);",
+            "view.tasks['task-65400'] = failedTask;",
+            "route = { page: 'item', id: 'task-65400', params: new URLSearchParams() };",
+            "location.hash = '#/item/task-65400';",
+            "const failedTaskPageHtml = itemHTML();",
+            "const failedTaskRowHtml = subjectRow(failedTask);",
             "const askListAttempts = bareTask.attempts.map((a) => attemptOutcome(a));",
             "const pageRows = { rows: { b0: { tasks: [{ id: 'task-63748',",
             "  attempts: [{ id: 'run-1', role: 'Builder', status: 'failed', reason: 'failed' }] }] } } };",
@@ -4029,12 +4095,16 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "  ccUnichatLow: headingCase('cc-unichat has five open PRs…'),",
             "  ccRemote: headingCase('cc-remote ship 194 marked ready'),",
             "};",
-            "view.repos = ['yasyf/cc-ui', 'yasyf/captain-hook'];",
+            "view.repos = ['acme/watchman', 'yasyf/dailies', 'yasyf/cc-ui', 'yasyf/captain-hook', 'yasyf/yasyf.com'];",
             "moments = [];",
             "headingNameSet = null;",
             "const headingFromRepos = {",
+            "  watchman: headingCase('watchman PR merged'),",
+            "  dailies: headingCase('dailies PR merged'),",
+            "  ccUiStart: headingCase('Cc-ui v0.4.0 task started'),",
             "  ccUi: headingCase('Cc-ui v0.4.0 task started, cc-slack S7 pending on #541'),",
             "  captainHook: headingCase('Captain-hook 12.122.6 deployed to remote boxes'),",
+            "  yasyfCom: headingCase('Yasyf.com deploy ready'),",
             "  followUp: headingCase('Follow-up fix merged'),",
             "};",
             "view.repos = [];",
@@ -4058,7 +4128,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "const laneBelongsHtml = patched['#context'];",
             "const prKeepLowerApi = formatPrTitle('fix: api returns 500');",
             "console.log(JSON.stringify({",
-            "  taskPageHtml, rowHtml, askListAttempts,",
+            "  taskPageHtml, rowHtml, failedTaskPageHtml, failedTaskRowHtml, askListAttempts,",
             "  pageAttempt: pageRows.rows.b0.tasks[0].attempts[0].reason,",
             "  foldedCount: folded.length, foldedItems: folded[0].items.length, foldedHtml,",
             "  twoDiffCount: twoDiff.length, twoDiffHtml,",
@@ -4097,20 +4167,40 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
     proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True)
     got = json.loads(proc.stdout)
 
-    bare = '<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · Builder</p>'
-    with_reason = (
-        '<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · Builder: Bad ref</p>'
+    bare = (
+        '<p class="attempt-note"><span class="status-dot failed"></span>'
+        '<span><a href="#/item/run-1">Earlier attempt failed</a> · Builder</span></p>'
     )
-    assert bare in got["taskPageHtml"] and "Earlier attempt failed · Builder:</p>" not in got["taskPageHtml"]
+    with_reason = (
+        '<p class="attempt-note"><span class="status-dot failed"></span>'
+        '<span><a href="#/item/run-2">Earlier attempt failed</a> · Builder: Ref not found</span></p>'
+    )
+    dl_raw = "Downloading cpython-3.14.7-linux-x86_64-gnu (download) (34.6MiB)"
+    progress_attempt = (
+        '<p class="attempt-note"><span class="status-dot failed"></span>'
+        '<span><a href="#/item/run-6">Earlier attempt failed</a> · Builder</span></p>'
+        f'<details class="error-fold" data-key="err-task-63748-att-5">'
+        f'<summary>Details</summary><pre class="error-raw">{dl_raw}</pre></details>'
+    )
+    assert bare in got["taskPageHtml"] and "Builder:</span>" not in got["taskPageHtml"]
     assert with_reason in got["taskPageHtml"]
-    assert bare in got["rowHtml"] and "Earlier attempt failed · Builder:</p>" not in got["rowHtml"]
+    assert progress_attempt in got["taskPageHtml"]
+    assert bare in got["rowHtml"] and "Builder:</span>" not in got["rowHtml"]
     assert with_reason in got["rowHtml"]
+    assert progress_attempt in got["rowHtml"]
+    failed_fold = (
+        '<details class="error-fold" data-key="err-task-65400">'
+        '<summary>Details</summary><pre class="error-raw">Testing archive of cd81809d…</pre></details>'
+    )
+    assert "work-note failed" not in got["failedTaskPageHtml"] and failed_fold in got["failedTaskPageHtml"]
+    assert "work-note failed" not in got["failedTaskRowHtml"] and failed_fold in got["failedTaskRowHtml"]
     assert got["askListAttempts"] == [
         "Failed",
-        "Failed: Bad ref",
+        "Failed: Ref not found",
         "Stopped responding",
         "Couldn't start",
         "Couldn't start: no box",
+        "Failed",
     ]
     assert got["pageAttempt"] == "Failed"
 
@@ -4239,8 +4329,8 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
         "ccUi": "cc-ui v0.4.0 task started",
         "captainHook": "captain-hook fixes…",
         "fusekitPr": "fusekit#14 merged",
-        "fusekitCap": "fusekit checks pass",
-        "fusekitLow": "fusekit checks pass",
+        "fusekitCap": "Fusekit checks pass",
+        "fusekitLow": "Fusekit checks pass",
         "laneMeta": "lane-meta to handle…",
         "laneMetaCap": "lane-meta to handle…",
         "nbHyphenCap": "captain-hook fixes…",
@@ -4303,8 +4393,12 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
         "ccRemote": "cc-remote ship 194 marked ready",
     }
     assert got["headingFromRepos"] == {
+        "watchman": "Watchman PR merged",
+        "dailies": "Dailies PR merged",
+        "ccUiStart": "cc-ui v0.4.0 task started",
         "ccUi": "cc-ui v0.4.0 task started, cc-slack S7 pending on #541",
         "captainHook": "captain-hook 12.122.6 deployed to remote boxes",
+        "yasyfCom": "yasyf.com deploy ready",
         "followUp": "Follow-up fix merged",
     }
     assert got["laneMapTitle"] == "Reduce GHA usage by 90%…"
@@ -4324,3 +4418,163 @@ def test_project_repos_includes_closed_and_merged_changes() -> None:
     view = web.project(story.state, 0.0)
     assert list(view["changes"]) == [PR]
     assert view["repos"] == ["o/r", "yasyf/captain-hook", "yasyf/cc-ui"]
+
+
+def test_site_finished_test_work_leaves_now_and_history() -> None:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        body = site.split(prefix, 1)[1].split("\n}\n", 1)[0]
+        return f"{prefix}{body}\n}}"
+
+    helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
+    lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
+    humanizers = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
+    script = "\n".join(
+        [
+            "let view = {",
+            "  zone: 'America/Los_Angeles',",
+            "  cost: { day: '2026-12-10' },",
+            "  links: {}, tasks: {}, changes: {}, decisions: {}, runs: [], pages: {},",
+            "  citations: {}, queue: [], priorities: [],",
+            "  lanes: [",
+            "    { id: 'lane-live', name: 'Live checks', title: 'Live checks',",
+            "      asks: ['ask-closed', 'ask-words-closed', 'ask-open', 'ask-sched'] },",
+            "    { id: 'lane-closed-test', name: 'Test: how a run claims a host',",
+            "      title: 'Test: how a run claims a host', asks: [] },",
+            "    { id: 'lane-ops-real', name: 'Build cache', title: 'Build cache', asks: [] },",
+            "    { id: 'lane-ops-test', name: 'Test – host claim', title: 'Test – host claim', asks: [] },",
+            "  ],",
+            "  projects: [",
+            "    { key: 'General', name: 'General', lanes: [",
+            "      { id: 'lane-live', asks: ['ask-closed', 'ask-words-closed', 'ask-open', 'ask-sched'] },",
+            "      { id: 'lane-closed-test', asks: [] },",
+            "    ] },",
+            "    { key: 'Ops', name: 'Ops', lanes: [",
+            "      { id: 'lane-ops-real', asks: [] },",
+            "      { id: 'lane-ops-test', asks: [] },",
+            "    ] },",
+            "  ],",
+            "  asks: {",
+            "    'ask-closed': {",
+            "      id: 'ask-closed', title: 'Test: how a run claims a host', project: 'General',",
+            "      lane: 'lane-live', priorities: [], status: 'done', open: false,",
+            "      tasks: [], posts: [], changes: [], decisions: [], on: [],",
+            "    },",
+            "    'ask-words-closed': {",
+            "      id: 'ask-words-closed', title: 'Host claim check', words: 'Test - claim a host',",
+            "      project: 'General', lane: 'lane-live', priorities: [], status: 'done', open: false,",
+            "      tasks: [], posts: [], changes: [], decisions: [], on: [],",
+            "    },",
+            "    'ask-open': {",
+            "      id: 'ask-open', title: 'Test: live step check', project: 'General',",
+            "      lane: 'lane-live', priorities: [], status: 'working', open: true,",
+            "      tasks: [], posts: [], changes: [], decisions: [], on: [],",
+            "    },",
+            "    'ask-sched': {",
+            "      id: 'ask-sched', title: 'Test schedules would have cut runner usage', project: 'General',",
+            "      lane: 'lane-live', priorities: [], status: 'done', open: false,",
+            "      tasks: [], posts: [], changes: [], decisions: [], on: [],",
+            "    },",
+            "  },",
+            "};",
+            "let moments = [];",
+            "const route = { page: 'now', id: '', params: new URLSearchParams() };",
+            "const location = { hash: '#/now' };",
+            "const lastRunProgress = new Map();",
+            "const lastTaskProgress = new Map();",
+            "const expandedHeadings = new Set();",
+            "const wordsDisclosure = () => '';",
+            "const pageLabel = (p) => p.title;",
+            "const answeredSummary = () => ({ label: '' });",
+            "const answeredLine = () => '';",
+            "const markdown = () => '';",
+            helpers,
+            lookups,
+            humanizers,
+            *(
+                fn(name)
+                for name in (
+                    "safeHref",
+                    "link",
+                    "token",
+                    "decodeSlack",
+                    "shortUrl",
+                    "slackLink",
+                    "plainSlack",
+                    "inline",
+                    "formatWhen",
+                    "formatTimeRange",
+                    "closedSummary",
+                    "subjectRow",
+                    "collectionName",
+                    "projectFor",
+                    "scopeAsks",
+                    "taskCounts",
+                    "countScopeText",
+                    "progressRing",
+                    "askSummaryHTML",
+                    "laneDisplayTitle",
+                    "laneCardHTML",
+                    "projectLanesHTML",
+                    "nowHTML",
+                    "shouldShowMap",
+                    "mapHTML",
+                    "mapDocument",
+                    "humanizeMoments",
+                    "isFinishedTestMoment",
+                    "mergeMoments",
+                )
+            ),
+            "headingNameSet = null;",
+            "const nowHtml = nowHTML();",
+            "const mapDoc = mapDocument('now').doc;",
+            "const walkNames = (list) => list.flatMap((n) => [n.name, ...walkNames(n.nodes ?? [])]);",
+            "const mapNames = walkNames(mapDoc.nodes);",
+            "const opsNode = mapDoc.nodes.find((n) => n.name === 'Ops');",
+            "const rawMoments = [",
+            "  { seq: 1, at: 100, kind: 'run.ended', subject: 'run-1', ask: 'ask-closed',",
+            "    for_title: 'Test: how a run claims a host', text: 'Finished run' },",
+            "  { seq: 2, at: 200, kind: 'run.ended', subject: 'run-2', ask: 'ask-open',",
+            "    for_title: 'Test: live step check', text: 'Live run' },",
+            "  { seq: 3, at: 300, kind: 'run.ended', subject: 'run-3', ask: 'ask-ord',",
+            "    for_title: 'Ship v2', text: 'Ordinary work' },",
+            "  { seq: 4, at: 400, kind: 'decide', label: 'Decision opened', subject: 'dec-4',",
+            "    ask: 'ask-gone', text: 'Test: confirm probe' },",
+            "  { seq: 5, at: 500, kind: 'decision.answered', label: 'You decided', subject: 'dec-5',",
+            "    ask: 'ask-gone', text: 'Test – confirm probe: Yes' },",
+            "  { seq: 6, at: 600, kind: 'decide', label: 'Decision opened', subject: 'dec-6',",
+            "    ask: 'ask-open', text: 'Test: live decision' },",
+            "  { seq: 7, at: 700, kind: 'run.ended', subject: 'run-7', ask: 'ask-sched',",
+            "    for_title: 'Test schedules would have cut runner usage', text: 'Cut usage' },",
+            "];",
+            "const loaded = humanizeMoments(rawMoments);",
+            "view.asks['ask-open'].open = false;",
+            "headingNameSet = null;",
+            "const afterClose = mergeMoments(loaded, []);",
+            "console.log(JSON.stringify({",
+            "  nowHtml,",
+            "  mapNames,",
+            "  opsRole: opsNode?.role ?? null,",
+            "  loadedSeqs: loaded.map((m) => m.seq),",
+            "  afterCloseSeqs: afterClose.map((m) => m.seq),",
+            "}));",
+        ]
+    )
+    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True)
+    got = json.loads(proc.stdout)
+    assert "Test: how a run claims a host" not in got["nowHtml"]
+    assert "Host claim check" not in got["nowHtml"]
+    assert "Test: live step check" in got["nowHtml"]
+    assert "Test schedules would have cut runner usage" in got["nowHtml"]
+    assert "Test – host claim" not in got["nowHtml"]
+    assert "1 workstream" in got["nowHtml"] and "2 workstreams" not in got["nowHtml"]
+    assert "Test: how a run claims a host" not in got["mapNames"]
+    assert "Host claim check" not in got["mapNames"]
+    assert "Test: live step check" in got["mapNames"]
+    assert "Test schedules would have cut runner usage" in got["mapNames"]
+    assert "Test – host claim" not in got["mapNames"]
+    assert got["opsRole"] == "1 workstream"
+    assert got["loadedSeqs"] == [2, 3, 6, 7]
+    assert got["afterCloseSeqs"] == [3, 7]
