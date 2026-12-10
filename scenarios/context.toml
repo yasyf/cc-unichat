@@ -76,7 +76,7 @@ role = "owner"
 dollars = 0.15
 calls = [
   { kind = "context.put", subject = "lane-fresh", data = { name = "deviation.md", text = "---\nid: DV-lane-fresh-01\nkind: deviation\nstatus: open\ncites: [CH01:AC1]\nlane: lane-fresh\ncriterion: \"AC1: zero-copy lexing\"\n---\n# Buffered slice fallback\n" } },
-  { kind = "decide", subject = "store-v2/DV-lane-fresh-01", data = { doc = { title = "Permit buffered fallback in fresh lane (departs from CH01:AC1)?", blocks = [{ kind = "story", happened = "The fresh lane hit a zero-copy constraint under CH01:AC1 with no prior ask open.", matters = "This deviation still needs an owner pick before the lane proceeds." }, { kind = "options", options = [{ label = "Allow fallback", detail = "Use buffered slice fallback." }, { label = "Keep strict", detail = "Fail on split buffer." }], recommended = "Allow fallback" }] } } },
+  { kind = "decide", subject = "store-v2/DV-lane-fresh-01", data = { doc = { title = "Permit buffered fallback in fresh lane (departs from CH01:AC1)?", blocks = [{ kind = "story", happened = "The fresh lane hit a zero-copy constraint under CH01:AC1 with no prior ask open.", matters = "This deviation still needs an owner pick before the lane proceeds." }, { kind = "options", options = [{ label = "Allow fallback", detail = "Use buffered slice fallback." }, { label = "Keep strict", detail = "Fail on split buffer." }], recommended = "Allow fallback", reason = "Handles split buffers safely without failing the parse." }] } } },
 ]
 
 [[turns]]
@@ -84,7 +84,7 @@ role = "owner"
 dollars = 0.15
 calls = [
   { kind = "context.put", subject = "lane-store", data = { name = "deviation.md", text = "---\nid: DV-lane-store-01\nkind: deviation\nstatus: open\ncites: [CH01:AC1]\nlane: lane-store\ncriterion: \"AC1: zero-copy lexing\"\n---\n# Copy tokens on buffer refill\n" } },
-  { kind = "decide", subject = "lane-store", data = { doc = { title = "Allow token copies in the lexer (departs from CH01:AC1)?", about = "store-v2/DV-lane-store-01", blocks = [{ kind = "story", happened = "The lexer chunk plan hit a borrow-checker conflict under CH01:AC1 zero-copy lexing after the ask closed.", matters = "Accepting token copies simplifies the lexer but departs from acceptance row CH01:AC1." }, { kind = "options", options = [{ label = "Allow copies", detail = "Copy string slices when tokens span buffer refills." }, { label = "Keep zero-copy", detail = "Require full-input buffering before lexing." }], recommended = "Allow copies" }] } } },
+  { kind = "decide", subject = "lane-store", data = { doc = { title = "Allow token copies in the lexer (departs from CH01:AC1)?", about = "store-v2/DV-lane-store-01", blocks = [{ kind = "story", happened = "The lexer chunk plan hit a borrow-checker conflict under CH01:AC1 zero-copy lexing after the ask closed.", matters = "Accepting token copies simplifies the lexer but departs from acceptance row CH01:AC1." }, { kind = "options", options = [{ label = "Allow copies", detail = "Copy string slices when tokens span buffer refills." }, { label = "Keep zero-copy", detail = "Require full-input buffering before lexing." }], recommended = "Allow copies", reason = "Avoids buffering the entire input before lexing." }] } } },
 ]
 
 [[turns]]
