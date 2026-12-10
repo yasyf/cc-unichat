@@ -2879,6 +2879,45 @@ def test_persisted_run_title_matching_free_text_answer_never_wins_over_safe_head
     assert "zebra-private-473" not in json.dumps({"runs": view["runs"], "hist": hist})
 
 
+def test_history_does_not_borrow_later_picks_for_earlier_answers() -> None:
+    story = Story()
+    story("owner.said", "https://acme.slack.com/archives/C1/p1800000000000100", text="Rotate creds", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-creds", channel="C1")
+    card_doc = {
+        "title": "Choose credentials",
+        "blocks": [{"kind": "options", "options": [{"label": "Rotate"}, {"label": "Skip"}]}],
+    }
+    story("decide", "ask-1", doc=card_doc)
+    dec_id, post_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1800000000000500")
+
+    reply_link = "https://acme.slack.com/archives/C1/p1800000000000900"
+    story("owner.said", reply_link, text="Rotate with retention=30", channel="C1", thread="1800000000.000500")
+    ans_ask = f"ask-{story.state.seq}"
+    story("judge.answered", ans_ask, question="route", answers=True, status=False, channel="C1")
+    story("decision.undone", dec_id, source="web")
+    story("decision.answered", dec_id, answer="Skip for now", source="web")
+    story("judge.answered", dec_id, question="picks", answer="Skip for now", picked=["Skip"])
+
+    events = [
+        Event(
+            10,
+            1.0,
+            "owner.said",
+            reply_link,
+            {"text": "Rotate with retention=30", "channel": "C1", "thread": "1800000000.000500"},
+        ),
+        Event(11, 2.0, "decision.answered", dec_id, {"answer": "Rotate with retention=30"}),
+        Event(12, 3.0, "decision.answered", dec_id, {"answer": "Skip for now"}),
+    ]
+    hist = web.history(events, story.state)
+    assert [m["text"] for m in hist] == [
+        "Choose credentials: answered",
+        "Choose credentials: answered",
+        "Choose credentials: Skip",
+    ]
+
+
 @pytest.mark.anyio
 async def test_history_page_renders_each_candidate_once_and_dedupes_across_chunks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

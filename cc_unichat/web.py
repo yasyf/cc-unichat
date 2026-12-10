@@ -466,20 +466,14 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             found = next((a for a in state.of(Ask) if a.source == event.subject), None) if state else None
             if found is not None and state and (card := pages.answered_card(state, found)) is not None:
                 head = pages.ask_heading(state, found, 72)
-                opts = options(card)
-                ans = found.words if found.words in opts else (", ".join(card.picked) if card.picked else "answered")
+                ans = pages.answer_label(card, found.words)
                 said, ask_id, for_title = {"label": "You decided", "text": f"{head}: {ans}"}, card.ask, None
             else:
                 said, ask_id, for_title = {"label": "You asked", "text": data["text"]}, found and found.id, None
         case "decision.answered":
             head = state[sub.change].title if isinstance(sub, Approval) else ""
             head = head or (title(sub.doc) if isinstance(sub, Decision) else "")
-            opts = options(sub) if isinstance(sub, Decision) else []
-            ans = (
-                data["answer"]
-                if data["answer"] in opts
-                else (", ".join(sub.picked) if isinstance(sub, Decision) and sub.picked else "answered")
-            )
+            ans = pages.answer_label(sub, data["answer"]) if isinstance(sub, Decision) else "answered"
             said = {"label": "You decided", "text": f"{head}: {ans}" if head else ans}
         case "decide":
             said = {"label": "Decision opened", "text": title(data["doc"])}
