@@ -13,4 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every run enables the captain-hook plugin, and a run on this Mac loads only the `cc-notes` hook pack plus, in a role that loads the `ccu` plugin, ccu's own pack (`CAPT_HOOK_PACKS`, from `[session]` `packs`), so a coordinator's `ccu steer`, `ask`, `decide` or `task` shows the owner's closest recorded answers first, without the target repo's guards or capt-hook's builtin nudges.
 - Local runs set `HOOKS_CCN_REPOS` to every configured `[repos]` clone, `os.pathsep`-separated, and `HOOKS_CCN_LEDGER_NOTE=off`, so cc-notes' relay hook finds the owner's answers from a run outside any repo, and a run spends no call on cc-notes' SessionStart ledger note.
 
+### Fixed
+- A box release that fails is retried every 2 minutes as before, but counts as a defect (`host.unreleased`) only after three tries in a row fail, so a release that a retry finishes, such as one hit by a TLS timeout to the tailnet API, no longer files a repair task.
+
 [Unreleased]: https://github.com/yasyf/cc-unichat/commits/main

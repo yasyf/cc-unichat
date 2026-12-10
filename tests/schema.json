@@ -964,6 +964,10 @@
       "default": true,
       "type": "str | None"
     },
+    "tries": {
+      "default": true,
+      "type": "int"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"

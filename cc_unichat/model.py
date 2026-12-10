@@ -170,6 +170,7 @@ class Run(Subject):
 @dataclass(frozen=True, kw_only=True)
 class Release(Subject):
     stream: str
+    tries: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -1675,6 +1675,7 @@ def test_a_failed_host_release_is_retried_on_its_deadline_until_it_is_released()
     story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1")
     release = Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
     assert release in story("run.ended", "run-3", outcome="ok")
+    defects = dict(story.state.defects)
     story("effect.failed", "5.2", kind="host.release", error="RuntimeError('no route to host')")
     held = story.state["release-run-3"]
     assert held.open
@@ -1682,9 +1683,23 @@ def test_a_failed_host_release_is_retried_on_its_deadline_until_it_is_released()
     assert story("deadline.fired", "release-run-3", deadline=story.at) == [release]
     story("host.released", "release-run-3", host="m-1", workspace="w-1")
     assert "release-run-3" not in story.state.subjects
-    defects = dict(story.state.defects)
     assert story("host.released", "release-run-3", host="m-1", workspace="w-1") == []
     assert dict(story.state.defects) == defects
+
+
+def test_only_a_release_that_keeps_failing_is_a_defect() -> None:
+    story = routed()
+    story("task", "ask-1", brief="build it")
+    story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1")
+    story("run.ended", "run-3", outcome="ok")
+    for n in range(reduce.RELEASE_TRIES):
+        assert story.state.defects.get("host.unreleased", 0) == 0
+        story("effect.failed", f"5.{n}", kind="host.release", error="RuntimeError('TLS handshake timeout')")
+        story.at = story.state["release-run-3"].wait.deadline
+        story("deadline.fired", "release-run-3", deadline=story.at)
+    assert story.state.defects["host.unreleased"] == 1
+    assert "effect.failed:host.release" not in story.state.defects
+    assert story.state["release-run-3"].open
 
 
 async def test_a_release_whose_destroy_fails_counts_only_once_the_workspace_is_gone(
