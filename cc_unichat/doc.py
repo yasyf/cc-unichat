@@ -14,7 +14,7 @@ BAD_TITLE = re.compile(
     r"(?i)^(?:brief\s+title|short\s+heading|summary\s+of\s+the\s+request|title\s+for\s+quick)\b"
     r"|^(?:ask|task|run):\s*"
     r"|\b(?:reply\s+with\s+the\s+heading\b|oops,\s*i\s+need\s+only\b|need\s+to\s+answer\b\?)"
-    r"|\b(?:dec|ask|run|task)-\d+\b"
+    r"|\b(?:dec|ask|run|task)-\d+\b|\.$|\w{3}\.\s"
 )
 BAD_ID = re.compile(
     r"\b(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{7,}\b"

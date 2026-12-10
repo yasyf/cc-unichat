@@ -905,6 +905,8 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
         "Fast\u2011forward PR #5 to commit 3a2948c",
         "The defect say:KeyError happened 2 times",
         "Defect effect.failed:title still open",
+        "No new action. The archive instruction supersedes this earlier report.",
+        "Open PRs in cc-unichat show failing checks.",
     ):
         assert not usable_title(bad)
 
@@ -930,6 +932,8 @@ def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retit
         ("Add OpenDAL support for SQL cache", "Add OpenDAL support for the SQL cache layer."),
         ("Fix Slack and Orca sync", "fix the Slack and Orca sync"),
         ("Update cc-unichat, restart daemon, verify live", "Update cc-unichat, restart daemon, and verify live."),
+        ("Compare Redis vs. Postgres for the cache", "Compare Redis vs. Postgres for the cache."),
+        ("Fix U.S. date parsing", "Fix U.S. date parsing."),
     ):
         assert usable_title(good)
         assert usable_title(good, src)
