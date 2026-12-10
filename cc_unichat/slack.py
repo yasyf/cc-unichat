@@ -18,7 +18,7 @@ from .model import Ask, Decision, Effect, Event, Lane, Post, State, Task
 from .reduce import AFTER, Result, lane_of, on, publish
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
-PICTURES, TRANSPORT_VERBS = HOME / "pictures", {"send", "reply", "edit", "delete", "react", "status", "channel-create"}
+TRANSPORT_VERBS = {"send", "reply", "edit", "delete", "react", "status", "channel-create"}
 TRANSPORT_VERBS |= {"hear", "canvas"}
 MARKS = {"working": "🚧", "waiting": "⏳", "blocked": "⛔", "failed": "❌", "done": "✅"}
 LANDED = {"MERGED": "🟣 Merged", "CLOSED": "⚪ Closed without merging", "OPEN": "Open"}
@@ -152,7 +152,8 @@ async def cc_slack(*args: str, stdin: str | None = None) -> Mapping[str, Any]:
 
 @executor("publish")
 async def published(id: str, effect: Effect, state: State) -> Outcome:
-    return await Slack(cc_slack, PICTURES).publish(state[effect.data["post"]], state, effect.data.get("force", False))
+    post, force = state[effect.data["post"]], effect.data.get("force", False)
+    return await Slack(cc_slack, picture.PICTURES).publish(post, state, force)
 
 
 @executor("channel.create")

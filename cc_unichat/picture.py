@@ -21,7 +21,7 @@ from . import config
 from .changes import tail
 from .effects import HOME
 
-SITE, MODULES = Path(__file__).parent / "site", HOME / "ui" / "node_modules"
+SITE, MODULES, PICTURES = Path(__file__).parent / "site", HOME / "ui" / "node_modules", HOME / "pictures"
 WINDOW, SCALE, CHROME_SECONDS = 1200, 2, 60
 EMPTY = {
     "chart": "the chart drew nothing: chart takes a Vega-Lite spec (with data, mark and encoding)",

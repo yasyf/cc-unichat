@@ -476,7 +476,7 @@ class Web:
                         return await self.box(writer, live[0], body)
                     else:
                         data = {**(body.get("data") or {}), "run": live[0].id}
-                        ans = self.daemon.answer({**body, "data": data}, local=False)
+                        ans = await self.daemon.respond({**body, "data": data}, local=False)
                         reply = response(403 if "refused" in ans else 200, json.dumps(ans, default=sorted).encode())
                 else:
                     same = headers.get("origin", "").partition("://")[2] == headers.get("host")
