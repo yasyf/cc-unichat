@@ -180,7 +180,11 @@ def test_a_failed_lane_turn_is_tried_once_more_with_its_asks_and_a_second_failur
 def test_a_final_answer_publishes_at_once_then_closes_the_ask_and_marks_the_message() -> None:
     story = routed()
     effects = story("say", "ask-1", doc=SAID, done=True)
-    assert effects == [Effect("publish", {"post": "post-3"})]
+    assert effects == [
+        Effect("publish", {"post": "post-3"}),
+        Effect("judge", {"question": "advice", "about": "post-3"}),
+        Effect("rewrite", {"post": "post-3", "doc": SAID}),
+    ]
     assert story.state["post-3"].channel == "C1"
     assert story.state["ask-1"].wait == until("post-3")
     assert story("run.ended", "run-2", outcome="ok") == []
@@ -189,7 +193,6 @@ def test_a_final_answer_publishes_at_once_then_closes_the_ask_and_marks_the_mess
     assert effects == [
         Effect("react", {"ref": "C1/1.0", "emoji": "white_check_mark"}),
         Effect("react", {"ref": "C1/1.0", "emoji": "eyes", "remove": True}),
-        Effect("rewrite", {"post": "post-3", "doc": SAID}),
     ]
     assert not story.state["ask-1"].open
     assert story.state["post-3"].ref == "C1/2.0"
