@@ -15,12 +15,24 @@ BAD_TITLE = re.compile(
     r"|^(?:ask|task|run):\s*"
     r"|\b(?:reply\s+with\s+the\s+heading\b|oops,\s*i\s+need\s+only\b|need\s+to\s+answer\b\?)"
 )
+CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+DOUBLED = re.compile(r"(.{4,}?)(?:\s*\1)+")
 LABEL_CHARS = 30
 TITLE_CHARS = 150
 
 
+def clean_title(text: str | None) -> str:
+    if not text:
+        return ""
+    s = CTRL.sub("", text).strip()
+    if "\n" not in s and len(s) <= 240 and (m := DOUBLED.fullmatch(s)):
+        return m.group(1).strip()
+    return s
+
+
 def usable_title(text: str | None) -> bool:
-    if not text or not (s := text.strip()) or "\n" in s or len(s) > 120:
+    s = clean_title(text)
+    if not s or "\n" in s or len(s) > 120:
         return False
     if "**" in s or "```" in s or s.startswith(("#", "- ", "* ", "{", "[", "~/", "/")):
         return False
@@ -28,7 +40,15 @@ def usable_title(text: str | None) -> bool:
 
 
 def title_rules() -> str:
-    return f"{BAD_TITLE.pattern}\n{inspect.getsource(usable_title)}"
+    return "\n".join(
+        (
+            BAD_TITLE.pattern,
+            CTRL.pattern,
+            DOUBLED.pattern,
+            inspect.getsource(clean_title),
+            inspect.getsource(usable_title),
+        )
+    )
 
 
 VISUALS = ("arch", "mermaid", "chart", "compare", "dot", "code")

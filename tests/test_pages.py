@@ -1632,3 +1632,28 @@ def test_short_keeps_trailing_stars_and_usable_title_rejects_need_to_answer_ques
     assert pages.short("**Bold heading**") == "Bold heading"
     assert not usable_title("Need to answer?")
     assert not usable_title("Reply with the heading")
+
+
+def test_heading_and_cost_labels_strip_control_chars_and_collapse_doubled_titles() -> None:
+    doubled = "Status Update: Missing Item and Remaining InventoryStatus Update: Missing Item and Remaining Inventory"
+    ctrl = "Why Recording Takes an Hour\x03"
+    assert pages.heading(doubled, "fallback") == "Status Update: Missing Item and Remaining Inventory"
+    assert pages.heading(ctrl, "fallback") == "Why Recording Takes an Hour"
+    assert pages.heading("OpenDAL Integration Replaces Object Store\x00", "fallback") == (
+        "OpenDAL Integration Replaces Object Store"
+    )
+    assert not usable_title("\x00\x03   ")
+    assert pages.short("Hello\x03 world") == "Hello world"
+
+    state = State().put(
+        Lane(id=MAIN, wait=OWNER, channel="web/lane-main"),
+        Ask(id="ask-1", wait=None, words="status?", source="web/1", lane=MAIN, title=doubled),
+        Ask(id="ask-2", wait=None, words="why?", source="web/2", lane=MAIN, title=ctrl),
+        Run(id="run-1", wait=None, role="builder", about="ask-1", lane=MAIN, outcome="ok", dollars=1.5, finished=10.0),
+        Run(id="run-2", wait=None, role="builder", about="ask-2", lane=MAIN, outcome="ok", dollars=1.0, finished=10.0),
+    )
+    asks = pages.view(state, pages.COST, 10.0)["rows"]["b0"]["asks"]
+    assert asks == {
+        "ask-1": "Status Update: Missing Item and Remaining Inventory",
+        "ask-2": "Why Recording Takes an Hour",
+    }
