@@ -487,7 +487,7 @@ def alive(state: State, event: Event) -> Result:
     if not (run := state[event.subject]).open or task_stopped(state, run):
         return state, []
     data, lease = event.data, Wait(deadline=event.at + RUN_LEASE)
-    run = replace(run, wait=lease, progress=data.get("progress", run.progress), pid=data.get("pid", run.pid))
+    run = replace(run, wait=lease, progress=data.get("progress") or run.progress, pid=data.get("pid", run.pid))
     run = replace(run, lapses=0, context=data.get("context", run.context))
     effects = [follow(run, event.data["offset"])] if "offset" in event.data else []
     hours = getattr(state.subjects.get("budget"), "long_run_hours", None)
