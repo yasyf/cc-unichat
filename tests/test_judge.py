@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -605,6 +606,88 @@ def test_daemon_started_retitles_open_asks_and_tasks_once_when_prompt_digest_cha
         Effect("title", {"about": "ask-1", "text": "Fix parser crash"}),
         Effect("title", {"about": "task-14", "text": "Check edge cases"}),
     ]
+
+
+async def test_placeholder_and_markdown_titles_are_rejected_and_bad_closed_subjects_retitle_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Actually recreate it")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel=None)
+    story("titled", "ask-1", title="Brief Title Summarizing the Request", text="Actually recreate it", digest="old")
+    assert story.state["ask-1"].title is None
+    story("titled", "ask-1", title="**Bold Heading**\n\nLong handoff body", text="Actually recreate it")
+    assert story.state["ask-1"].title is None
+    story("titled", "ask-1", title="Ask: Actually recreate it", text="Actually recreate it")
+    assert story.state["ask-1"].title is None
+    story("titled", "ask-1", title="Recreate the cluster", text="Actually recreate it", digest="old")
+    assert story.state["ask-1"].title == "Recreate the cluster"
+    story("titled", "ask-1", title="Brief Title Summarizing the Request", text="Actually recreate it")
+    assert story.state["ask-1"].title == "Recreate the cluster"
+
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
+    story("post.published", "post-4", ref="web://post-4", drawn="h1")
+    story.state = story.state.put(
+        replace(story.state["ask-1"], title="Brief Title Summarizing the Request", title_digest=None),
+        Ask(
+            id="ask-raw",
+            wait=None,
+            words="And ok fix it",
+            source="web/2",
+            lane="lane-a",
+            title="And ok fix it",
+        ),
+        Ask(
+            id="ask-md",
+            wait=None,
+            words="Inspect the ledger design",
+            source="web/3",
+            lane="lane-a",
+            title="**Understanding the Ledger**",
+        ),
+        Task(
+            id="task-bad",
+            wait=None,
+            brief="Fix local launcher",
+            ask="ask-1",
+            lane="lane-a",
+            outcome="ok",
+            title="Task: And ok fix it – fix launcher",
+        ),
+        Run(
+            id="run-bad",
+            wait=None,
+            role="builder",
+            about="task-bad",
+            lane="lane-a",
+            outcome="ok",
+            result="Handled.",
+            title="Brief Title for Quick Identification",
+        ),
+    )
+
+    effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
+    assert {e.data["about"] for e in effects} == {"ask-1", "ask-raw", "ask-md", "task-bad", "run-bad"}
+    for aid, clean in (
+        ("ask-1", "Recreate the cluster"),
+        ("ask-raw", "Apply the agreed fix"),
+        ("ask-md", "Inspect the ledger design"),
+        ("task-bad", "Fix local launcher"),
+    ):
+        story("titled", aid, title=clean, text=judge.raw(story.state[aid]), digest=judge.TITLE_DIGEST)
+    story("titled", "run-bad", title="Brief Title for Quick Identification", text="Handled.", digest=judge.TITLE_DIGEST)
+    assert story.state["run-bad"].title is None
+    assert story.state["run-bad"].title_digest == judge.TITLE_DIGEST
+    assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
+
+    monkeypatch.setattr(config, "secret", lambda name, fresh=False: _async("csk-key"))
+    monkeypatch.setattr(judge.spawnllm, "call", lambda prompt, backend: _async("Brief Title Summarizing the Request"))
+    kind, subject, data = await judge.title("1.0", Effect("title", {"about": "ask-1", "text": "Hi"}), story.state)
+    assert (kind, subject, data["title"]) == ("titled", "ask-1", None)
+
+
+async def _async(value: str) -> str:
+    return value
 
 
 def test_advice_on_a_task_draft_reads_it_against_every_line_of_the_owners_words() -> None:
