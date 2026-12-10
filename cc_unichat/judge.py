@@ -18,7 +18,7 @@ from . import config, context, hosts, spend
 from .changes import Approval, Change
 from .doc import Doc, clean_title, title_rules, usable_title
 from .effects import Outcome, executor
-from .model import Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, until
+from .model import OWNER, Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, dashboard, until
 from .pages import Page, answered_card, page_title, run_titled
 from .reduce import AFTER, MAIN, Result, on, owning, unanswered
 from .speak import flat, problems
@@ -155,7 +155,7 @@ def route(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
         question = doc.title or (f"Merge “{state[card.change].title}”?" if isinstance(card, Approval) else "")
         labels = [o.label for o in doc.options.options] if doc.options else []
         return {"message": message.words, "card": {"question": question, "options": labels}}, {"answers": ANSWERS}
-    lanes = {lane.id: lane for lane in state.of(Lane)}
+    lanes = {MAIN: Lane(id=MAIN, wait=OWNER, channel=dashboard(MAIN))} | {lane.id: lane for lane in state.of(Lane)}
     live = [a for a in state.live(Ask) if a.id != message.id]
     asks = {id: [a.title or a.words for a in live if id in (a.lane, a.project)][-ROUTE_ASKS:] for id in lanes}
     kinds = {id: "priority" if lane.rank < 2 else "project" for id, lane in lanes.items()}

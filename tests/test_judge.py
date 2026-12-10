@@ -147,6 +147,20 @@ def test_the_route_context_sends_the_message_and_each_lane_with_its_open_asks() 
     assert list(questions["project"].options) == ["lane-main", "lane-uploads"]
 
 
+def test_a_fresh_install_offers_lane_main_as_a_row_beside_its_only_lane() -> None:
+    state = State().put(
+        Lane(id="lane-meta", wait=OWNER, channel="web/lane-meta"),
+        Ask(id="ask-2", wait=OWNER, words="finish phase one", source="C1/2.0"),
+    )
+    context, questions = QUESTIONS["route"][0](state, CALLS["route"])
+    assert context["lanes"] == {
+        "lane-main": {"kind": "project", "channel": "web/lane-main", "page": "", "asks": []},
+        "lane-meta": {"kind": "project", "channel": "web/lane-meta", "page": "", "asks": []},
+    }
+    assert list(questions) == ["opens", "project"]
+    assert list(questions["project"].options) == ["lane-main", "lane-meta"]
+
+
 def test_a_routed_message_works_in_its_first_priority_and_is_listed_in_its_project() -> None:
     read = QUESTIONS["route"][1]
     answers = {"project": "lane-uploads", "priority.lane-launch": True}
