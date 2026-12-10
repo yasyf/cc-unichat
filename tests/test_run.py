@@ -4540,3 +4540,69 @@ def test_steps_titles_prefer_tool_description_normalize_cursor_tools_and_unwrap_
     assert run.summary(summary_event) == "List files"
     long_cmd = "/bin/zsh -lc '" + "x" * 130 + "'"
     assert run.step_input({"command": long_cmd})["title"] == "x" * 120
+
+
+def test_summary_falls_back_to_tool_and_arg_when_description_is_missing() -> None:
+    def tool(name: str, inp: dict[str, Any]) -> dict[str, Any]:
+        return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": inp}]}}
+
+    assert run.summary(tool("Read", {"file_path": "cc_unichat/run.py"})) == "Read cc_unichat/run.py"
+    assert run.summary(tool("Grep", {"pattern": "ALIVE", "path": "cc_unichat"})) == "Grep ALIVE"
+    assert run.summary(tool("Glob", {"pattern": "**/*.py"})) == "Glob **/*.py"
+    assert run.summary(tool("Edit", {"file_path": "cc_unichat/marks.py", "old_string": "a", "new_string": "b"})) == (
+        "Edit cc_unichat/marks.py"
+    )
+    assert run.summary(tool("Bash", {"command": "git status"})) == "Bash git status"
+    assert run.summary(tool("Bash", {"command": "echo hi", "description": "Print hi"})) == "Print hi"
+    assert run.summary(tool("ToolSearch", {"query": "select:Read"})) is None
+
+
+async def test_appended_emits_alive_on_step_change_with_step_floor_and_keeps_alive_window_when_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 30.0)
+    monkeypatch.setattr(run, "STEP", 0.08)
+
+    def line(name: str, inp: dict[str, Any]) -> bytes:
+        msg = {
+            "type": "assistant",
+            "message": {"id": name, "content": [{"type": "tool_use", "name": name, "input": inp}]},
+        }
+        return (json.dumps(msg) + "\n").encode()
+
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, line("Read", {"file_path": "a.py"}))
+    ev = asyncio.Event()
+
+    async def wake() -> None:
+        await ev.wait()
+        ev.clear()
+
+    loop = asyncio.get_running_loop()
+    living = Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="lane-a", stream=str(path))
+    started = loop.time()
+    with path.open("rb") as fh:
+        task = asyncio.create_task(run.appended(fh, living, 0, wake))
+        await asyncio.sleep(0.02)
+        assert not task.done()
+        with path.open("ab") as out:
+            out.write(line("Edit", {"file_path": "b.py"}))
+        ev.set()
+        kind, _, data = await asyncio.wait_for(task, 1.0)
+    elapsed = loop.time() - started
+    assert kind == "run.alive" and data["progress"] == "Edit b.py"
+    assert 0.06 <= elapsed < 1.0
+
+    with path.open("ab") as out:
+        out.write(line("Edit", {"file_path": "b.py"}))
+    same = replace(living, progress="Edit b.py")
+    with path.open("rb") as fh:
+        task2 = asyncio.create_task(run.appended(fh, same, data["offset"], wake))
+        await asyncio.sleep(0.14)
+        assert not task2.done()
+        t_change = loop.time()
+        with path.open("ab") as out:
+            out.write(line("Grep", {"pattern": "ALIVE"}))
+        ev.set()
+        kind2, _, data2 = await asyncio.wait_for(task2, 0.5)
+    assert kind2 == "run.alive" and data2["progress"] == "Grep ALIVE"
+    assert loop.time() - t_change < 0.25
