@@ -1262,6 +1262,12 @@ async def test_stopping_a_live_cursor_run_emits_one_stopped_ended_event(
     assert ended.data["outcome"] == "stopped"
     assert ended.data["result"] == "stopped: superseded"
     assert ended.data["dollars"] == pytest.approx(0.0345)
+    assert ended.data["tokens"] == {
+        "gemini-4-neon/input": 2000,
+        "gemini-4-neon/output": 1000,
+        "gemini-4-neon/cache_read": 0,
+        "gemini-4-neon/cache_write": 0,
+    }
     assert archived == ["/v1/agents/bc-stop/archive"]
     assert daemon.log.pending() == []
     daemon.log.db.close()

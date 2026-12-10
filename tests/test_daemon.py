@@ -648,3 +648,73 @@ async def test_a_frame_redelivered_into_the_inbox_during_replay_is_dropped_by_th
     if daemon.timer:
         daemon.timer.cancel()
     daemon.log.db.close()
+
+
+async def test_execute_reclassifies_lost_on_stopped_task_and_drops_second_run_ended(tmp_path: Path) -> None:
+    fakes = Fakes()
+    follow_ready, release_follow, release_stop = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started_worker: list[str] = []
+
+    async def start_run(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "ready"}
+        started_worker.append(effect.data["run"])
+        return "run.started", effect.data["run"], {"host": "local", "stream": "/s/1.jsonl", "pid": 42}
+
+    async def follow_run(id: str, effect: Effect, state: State) -> Outcome:
+        follow_ready.set()
+        await release_follow.wait()
+        return (
+            "run.ended",
+            effect.data["run"],
+            {
+                "outcome": "lost",
+                "result": "lost: exited",
+                "tokens": {"opus/input": 1200, "opus/output": 300},
+                "dollars": 0.042,
+            },
+        )
+
+    async def stop_run(id: str, effect: Effect, state: State) -> Outcome:
+        await release_stop.wait()
+        return (
+            "run.ended",
+            effect.data["run"],
+            {
+                "outcome": "stopped",
+                "result": "stopped: superseded",
+                "tokens": {"opus/input": 1, "opus/output": 1},
+                "dollars": 0.001,
+            },
+        )
+
+    daemon = fakes.daemon(tmp_path, **{"run.start": start_run, "run.follow": follow_run, "run.stop": stop_run})
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "work", "role": "operator"})
+    await follow_ready.wait()
+    [run_id] = started_worker
+    task_id = daemon.state[run_id].about
+    follow_id = next(i for i, e in daemon.log.pending() if e.kind == "run.follow" and e.data["run"] == run_id)
+    follow_task = next(t for t in daemon.running if t.get_name() == follow_id)
+
+    daemon.submit("task.stopped", task_id, {"why": "superseded"})
+    release_follow.set()
+    await follow_task
+
+    [first] = [e for e in daemon.log.events() if e.kind == "run.ended" and e.subject == run_id]
+    assert first.data["outcome"] == "stopped"
+    assert first.data["result"] == "stopped: superseded"
+    assert first.data["tokens"] == {"opus/input": 1200, "opus/output": 300}
+    assert first.data["dollars"] == pytest.approx(0.042)
+
+    release_stop.set()
+    await settle(daemon)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+    assert len([e for e in daemon.log.events() if e.kind == "run.ended" and e.subject == run_id]) == 1
+    assert daemon.state[run_id].tokens == {"opus/input": 1200, "opus/output": 300}
+    assert daemon.state[run_id].dollars == pytest.approx(0.042)
+    assert daemon.log.pending() == []
+    daemon.log.db.close()

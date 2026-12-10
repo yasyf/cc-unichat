@@ -157,8 +157,6 @@ class Daemon:
         self.state = State() if defer else replay(log)
         self.timer: asyncio.TimerHandle | None = None
         self.running: set[asyncio.Task[None]] = set()
-        self.active: set[str] = set()
-        self.dropped: set[str] = set()
         self.watchers: list[Watcher] = []
         self.drift = now() - time.monotonic()
 
@@ -188,29 +186,10 @@ class Daemon:
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
-        stopping = {e.data["run"] for _, e in outbox if e.kind == "run.stop"}
-        closed = isinstance(old := before.subjects.get(subject), Run) and old.open and not self.state[subject].open
-        if stopping or closed:
-            self.drop({
-                i for i, e in self.log.pending()
-                if (e.kind in ("run.follow", "run.check") and e.data["run"] in stopping)
-                or (closed and e.kind in ("run.follow", "run.check", "run.stop") and e.data["run"] == subject)
-            })
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
         return self.state
-
-    def drop(self, ids: set[str]) -> None:
-        if not ids:
-            return
-        self.log.drop(*ids)
-        for task in [t for t in self.running if (i := t.get_name()) in ids]:
-            self.running.discard(task)
-            if i in self.active:
-                task.cancel()
-            else:
-                self.dropped.add(i)
 
     def spawn(self, id: str, effect: Effect) -> None:
         if any(task.get_name() == id for task in self.running):
@@ -220,23 +199,18 @@ class Daemon:
         task.add_done_callback(self.running.discard)
 
     async def execute(self, id: str, effect: Effect) -> None:
-        if id in self.dropped:
-            self.dropped.discard(id)
-            return
-        self.active.add(id)
         try:
             outcome = await self.executors[effect.kind](id, effect, self.state)
-        except asyncio.CancelledError:
-            return
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
-        finally:
-            self.active.discard(id)
         if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
             self.log.drop(id)
             return
-        self.submit(*outcome, done=id)
+        kind, subject, data = outcome
+        if kind == "run.ended":
+            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+        self.submit(kind, subject, data, done=id)
 
     def arm(self) -> None:
         if self.timer:
@@ -260,11 +234,15 @@ class Daemon:
         pending = self.log.pending()
         following = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
         state = self.submit("daemon.started", "daemon", {"following": following})
-        self.drop({
+        if stale := {
             id for id, e in pending
             if e.kind == "run.stop" and isinstance(r := state.subjects.get(e.data["run"]), Run)
             and r.open and r.lapses == 0 and not reduce.task_stopped(state, r)
-        })
+        }:
+            self.log.drop(*stale)
+            for task in [t for t in self.running if t.get_name() in stale]:
+                self.running.discard(task)
+                task.cancel()
         return state
 
     async def listen(self, socket: Path) -> asyncio.Server:

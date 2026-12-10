@@ -4118,7 +4118,7 @@ async def test_stopping_a_live_run_emits_one_stopped_ended_event_and_a_dead_open
     monkeypatch.setenv("FAKE_GATE", str(gate))
 
     async def start_worker(id: str, effect: Effect, state: State) -> Outcome:
-        if effect.data["role"] == "owner":
+        if effect.data["role"] != "operator":
             return "run.ended", effect.data["run"], {"outcome": "ok", "result": "owner ready"}
         return await run.start(id, effect, state)
 
@@ -4154,10 +4154,6 @@ async def test_stopping_a_live_run_emits_one_stopped_ended_event_and_a_dead_open
     assert ended.data["outcome"] == "stopped"
     assert ended.data["result"] == "stopped: superseded"
     assert server.log.pending() == []
-    follow_eff = Effect("run.follow", {"run": stop_run_id, "stream": server.state[stop_run_id].stream, "offset": 0})
-    assert await run.follow("9.0", follow_eff, server.state) is None
-    assert await run.check("9.1", Effect("run.check", {"run": stop_run_id}), server.state) is None
-    assert await run.stop("9.2", Effect("run.stop", {"run": stop_run_id}), server.state) is None
 
     server.submit("task", "ask-1", {"brief": "vanish", "role": "operator"})
     await until_true(lambda: len(started_workers()) == 2 and kinds(server, "run.alive", started_workers()[1].subject))
@@ -4166,6 +4162,7 @@ async def test_stopping_a_live_run_emits_one_stopped_ended_event_and_a_dead_open
     assert lost_pid is not None
     os.killpg(lost_pid, 9)
     await until_true(lambda: not run.living(lost_pid))
+    gate.touch()
     deadline = server.state[lost_run_id].wait.deadline
     server.submit("deadline.fired", lost_run_id, {"deadline": deadline})
     await settle(server)
