@@ -104,6 +104,18 @@ def card_title(state: State, card: Decision, limit: int = 96) -> str:
     return short(text, limit, True) if text else ""
 
 
+def answer_label(card: Decision, answer: str | None = None) -> str:
+    if (raw := card.answer if answer is None else answer) is None:
+        return "answered"
+    key = raw.strip().casefold()
+    opts = [o["label"] for b in card.doc.get("blocks", ()) if b.get("kind") == "options" for o in b.get("options", ())]
+    if matched := next((o for o in opts if o.casefold() == key), None):
+        return matched
+    if card.picked and (answer is None or (card.answer is not None and key == card.answer.strip().casefold())):
+        return ", ".join(card.picked)
+    return "answered"
+
+
 def ask_heading(state: State, ask: Ask, limit: int = 96) -> str:
     if (card := answered_card(state, ask)) is not None:
         if head := card_title(state, card, limit):
@@ -451,7 +463,7 @@ def shown(state: State, id: str, by: Mapping[str, Sequence[Run]], summaries: Map
             return base | {"title": heading(s.title, s.brief), "brief": s.brief, "status": st} | extra
         case Decision():
             title = state[s.change].title if isinstance(s, Approval) else s.doc.get("title") or s.title or id
-            ans = {"answer": s.answer} if s.answer else {}
+            ans = {"answer": answer_label(s)} if s.answer else {}
             live = s.open and not rejected(state, s, posts)
             times = {"answered_at": s.answered_at, "closed_at": s.closed_at}
             return base | {"open": live, "title": title, "status": "waiting on you" if live else "done"} | ans | times
@@ -513,7 +525,7 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
             choices = {"card": s.id, "options": opts.get("options", []), "recommended": opts.get("recommended")}
             extra = {k: v for k, v in (("reason", opts.get("reason")), ("happened", story.get("happened")),
                                        ("matters", story.get("matters")), ("picked", list(s.picked))) if v}
-            tail = {"answered": {"label": s.answer}} if s.answer else {}
+            tail = {"answered": {"label": item["answer"]}} if s.answer else {}
             tail |= {"closed": c} if not s.answer and (c := closed_line(state, s, at, posts)) else {}
             out["decisions"].append(item | choices | extra | tail)
     order = {"working": 0, "held": 0, "failed": 1, "done": 2, "stopped": 3}
@@ -582,7 +594,7 @@ def deliverable_items(state: State, lane_id: str) -> list[dict[str, Any]]:
         cs = sorted((c for c in of(Change) if c.ask == a.id), key=lambda c: c.id)
         ks = sorted((k for k in of(Ask) if k.parent == a.id), key=lambda k: seq(k.id))
         done = [*(f"{t.id}: {label(t)}" for t in ts if not t.open and t.outcome in OK),
-                *(f"{d.id}: {d.doc.get('title') or d.title or d.id} -> {d.answer}" for d in ds if d.answer),
+                *(f"{d.id}: {d.doc.get('title') or d.title or d.id} -> {answer_label(d)}" for d in ds if d.answer),
                 *(f"{c.id}: {c.title or c.id} (merged)" for c in cs if c.status == "merged"),
                 *(f"{k.id}: {goal_of(k)}" for k in ks if not k.open)]
         left = [*(f"{d.id} (decision): {d.doc.get('title') or d.title or d.id}" for d in ds if d.open),
@@ -693,6 +705,7 @@ def listed(state: State, at: float = 0.0, posts: Mapping[str, Sequence[Post]] | 
         row = {"id": p.id, "title": page_title(state, p), "about": p.about, "lane": p.lane, "at": p.at}
         d = s if isinstance(s, Decision) else None
         cl = closed_line(state, d, at, posts) if d else None
-        meta = {"open": bool(s and s.open)} | {f: getattr(d, f, None) for f in ("answer", "answered_at", "closed_at")}
+        meta = {"open": bool(s and s.open)} | {f: getattr(d, f, None) for f in ("answered_at", "closed_at")}
+        meta["answer"] = answer_label(d) if d and d.answer else None
         out.append(row | ({"closed": cl} if cl else {}) | meta)
     return out

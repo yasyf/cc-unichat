@@ -287,3 +287,43 @@ def test_deliverables_block_draws_only_on_the_lanes_own_page() -> None:
         {"id": "b0", "kind": "cards", "items": [dec]},
         {"id": "b1", "kind": "text", "text": "Friday."},
     ]
+
+
+def test_free_text_answers_show_picked_option_or_answered_in_deliverables_pages_and_canvas() -> None:
+    secret = "Use token zebra-private-473 for Rotate"
+    card_doc = {
+        "title": "Choose credentials",
+        "blocks": [{"kind": "options", "options": [{"label": "Rotate"}, {"label": "Skip"}]}],
+    }
+    story = Story()
+    story("budget.configured", BUDGET, **(DEFAULT | {"judged_tasks": False, "judged_pages": False}))
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="Rotate service creds", deliverable="Rotated credentials")
+    ask_id = f"ask-{story.state.seq}"
+    story("page", "lane-a", page="page-lane-a", title="Credentials", blocks=[{"kind": "cards", "scope": "lane:lane-a"}])
+    story("decide", ask_id, doc=card_doc)
+    dec_id = f"dec-{story.state.seq}"
+    story("decision.answered", dec_id, answer=secret)
+
+    items = pages.deliverable_items(story.state, "lane-a")
+    assert items[0]["done"] == [f"{dec_id}: Choose credentials -> answered"]
+    lane_view = pages.view(story.state, "page-lane-a", 0.0)
+    canvas_md = slack.canvas(story.state, "lane-a", 0.0)
+    proj = web.project(story.state, 0.0)
+    assert "zebra-private-473" not in json.dumps(lane_view)
+    assert "zebra-private-473" not in canvas_md
+    assert "zebra-private-473" not in json.dumps(proj["decisions"][dec_id])
+    assert "zebra-private-473" not in json.dumps(proj["listed"])
+    assert f"{dec_id}: Choose credentials -> answered" in canvas_md
+
+    story("judge.answered", dec_id, question="picks", answer=secret, picked=["Rotate"])
+    assert pages.deliverable_items(story.state, "lane-a")[0]["done"] == [f"{dec_id}: Choose credentials -> Rotate"]
+    picked_view = pages.view(story.state, "page-lane-a", 0.0)
+    picked_canvas = slack.canvas(story.state, "lane-a", 0.0)
+    assert "zebra-private-473" not in json.dumps(picked_view)
+    assert "zebra-private-473" not in picked_canvas
+    assert f"{dec_id}: Choose credentials -> Rotate" in picked_canvas
+    assert any(d["answered"] == {"label": "Rotate"} for r in picked_view["rows"].values() for d in r["decisions"])
+
+    drawn = slack.layout(slack.Doc.of(card_doc), slack.View(dec_id, answer=secret))
+    assert secret in json.dumps(drawn.blocks)
