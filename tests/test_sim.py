@@ -162,3 +162,25 @@ async def test_fronted_patches_pictures_loads_target_repo_rules_and_checks_page(
     assert await live.run(toml, 2) == (["drive: page", "drive: page"], "")
     send_page = True
     assert await live.run(toml, 1) == ([], "")
+
+
+async def test_a_missing_expected_id_fails_the_check_without_raising(tmp_path: Path) -> None:
+    scenario = Scenario(
+        name="missing",
+        events=[{"kind": "owner.said", "subject": "C1/1.0", "data": {"text": "hi", "channel": "C1"}}],
+        judge=[{"lane": "lane-a", "channel": "C1"}],
+        turns=[
+            {
+                "role": "owner",
+                "calls": [
+                    {
+                        "kind": "say",
+                        "subject": "ask-1",
+                        "data": {"doc": {"blocks": [{"kind": "text", "text": "done"}]}, "done": True},
+                    }
+                ],
+            }
+        ],
+        expect={"closed": ["ask-99"], "open": ["ask-98"]},
+    )
+    assert grade(scenario, await play(scenario, tmp_path)) == ["closed", "open"]

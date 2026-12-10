@@ -98,8 +98,8 @@ def grade(scenario: Scenario, *traces: Trace) -> list[str]:
         "say_s": p90("say_s", says),
         "dollars": each(lambda t: sum(run.dollars for run in t.state.of(Run)) <= expect.get("dollars", float("inf"))),
         "model_calls": each(lambda t: model_calls(t) <= expect.get("model_calls", float("inf"))),
-        "closed": each(lambda t: all(not t.state[id].open for id in expect.get("closed", []))),
-        "open": each(lambda t: all(t.state[id].open for id in expect.get("open", []))),
+        "closed": each(lambda t: {*expect.get("closed", [])} <= {k for k, x in t.state.subjects.items() if not x.open}),
+        "open": each(lambda t: {*expect.get("open", [])} <= {k for k, x in t.state.subjects.items() if x.open}),
         "absent": each(lambda t: all(id not in t.state.subjects for id in expect.get("absent", []))),
         "caused": each(lambda t: all(caused(t, kind, cause) for kind, cause in expect.get("caused", {}).items())),
     }
