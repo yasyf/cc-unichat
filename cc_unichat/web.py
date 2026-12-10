@@ -5,6 +5,7 @@ import hashlib
 import json
 import secrets
 import ssl
+import zlib
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -521,13 +522,44 @@ def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=sorted).encode()).hexdigest()
 
 
+MAPS = frozenset(("pages", "tasks", "asks", "decisions", "changes", "citations", "links"))
+
+
+def keyed(key: str, value: Any) -> dict[str, Any] | None:
+    return value if key in MAPS else {r["id"]: r for r in value} if key == "runs" else None
+
+
+def fingerprints(view: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        k: {sk: digest(sv) for sk, sv in items.items()} if (items := keyed(k, v)) is not None else digest(v)
+        for k, v in view.items()
+    }
+
+
+def diff_view(prev: Mapping[str, Any], curr: Mapping[str, Any], view: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, d in curr.items():
+        if prev.get(k) == d:
+            continue
+        if (items := keyed(k, view[k])) is not None:
+            old = prev.get(k, {})
+            out[k] = {sk: items[sk] for sk, sd in d.items() if old.get(sk) != sd} | {
+                sk: None for sk in old if sk not in d
+            }
+        else:
+            out[k] = view[k]
+    return out
+
+
 class Web:
     """The web channel: serves the dashboard from the daemon's own loop and pushes each change over one SSE stream."""
 
     def __init__(self, daemon: Daemon, owner: str | None = None) -> None:
-        self.daemon, self.owner, self.shown = daemon, owner, ""
+        self.daemon, self.owner = daemon, owner
+        self.shown: dict[str, Any] = {}
         self.token = webhook.secret(daemon.log.path.parent, "web-token").decode()
         self.streams: dict[asyncio.Event, dict[str, Any]] = {}
+        self.digests: dict[asyncio.Event, list[dict[str, Any]]] = {}
         self.followers: dict[asyncio.Event, str] = {}
         self.awake = asyncio.Event()  # set by the first event once the daemon is ready
         daemon.watchers.append(self.changed)
@@ -563,14 +595,17 @@ class Web:
         for woke, task in self.followers.items():
             if event.subject == task or (isinstance(moved, Run) and moved.about == task):
                 woke.set()
-        if not self.streams or (shown := digest(view := project(after, self.daemon.now()))) == self.shown:
+        if not self.streams or (shown := fingerprints(view := project(after, self.daemon.now()))) == self.shown:
             return
         self.shown, m = shown, moment(event, after, lane_names(after))
         was = before.subjects.get(m["subject"]) if m and m["kind"] in ("merged", "run.ended") else None
         told, said = news(before, after), [m] if m and not (isinstance(was, Change | Run) and not was.open) else []
         for woke, p in self.streams.items():
-            p |= {"seq": after.seq, "view": view, "news": [*p.get("news", []), *told][-PAGE:]}
+            sent = self.digests[woke]
+            delta = diff_view(sent[0], shown, view)
+            p |= {"seq": after.seq, "view": delta, "news": [*p.get("news", []), *told][-PAGE:]}
             p["moments"] = [*p.get("moments", []), *said][-PAGE:]
+            sent[1] = shown
             woke.set()
 
     def page(self, after: int = 0, before: int | None = None) -> dict[str, Any]:
@@ -601,7 +636,7 @@ class Web:
         return {"history": hist, "more": more, "since": 0 if more is not None else after, "range": span}
 
     def snapshot(self, after: int = 0) -> bytes:
-        self.shown = digest(view := project(self.daemon.state, self.daemon.now()))
+        self.shown = fingerprints(view := project(self.daemon.state, self.daemon.now()))
         payload = json.dumps({"view": view, **self.page(after)}, default=sorted)
         return f"id: {self.daemon.state.seq}\ndata: {payload}\n\n".encode()
 
@@ -741,20 +776,29 @@ class Web:
         return 200, response(200, json.dumps({"seq": state.seq}).encode())
 
     async def stream(self, writer: asyncio.StreamWriter, after: int) -> None:
-        woke, pending = asyncio.Event(), {}
-        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n")
-        writer.write(self.snapshot(after))
-        self.streams[woke] = pending
+        woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
+        raw = self.snapshot(after)
+        digests = [self.shown, self.shown]
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+            b"Content-Encoding: gzip\r\nCache-Control: no-store\r\n\r\n"
+            + gz.compress(raw)
+            + gz.flush(zlib.Z_SYNC_FLUSH)
+        )
+        self.streams[woke], self.digests[woke] = pending, digests
         try:
             await writer.drain()
             while True:
                 await woke.wait()
                 woke.clear()
-                writer.write(f"id: {pending['seq']}\ndata: {json.dumps(pending, default=sorted)}\n\n".encode())
+                raw = f"id: {pending['seq']}\ndata: {json.dumps(pending, default=sorted)}\n\n".encode()
                 pending.clear()
+                digests[0] = digests[1]
+                writer.write(gz.compress(raw) + gz.flush(zlib.Z_SYNC_FLUSH))
                 await writer.drain()
         finally:
             self.streams.pop(woke)
+            self.digests.pop(woke)
 
 
 def pressed(decision: Decision, key: str, head: str | None) -> Outcome:
