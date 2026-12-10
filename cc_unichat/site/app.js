@@ -52,6 +52,7 @@ const lastTaskProgress = new Map();
 const drafts = new Map();
 const composers = new Set();
 const expandedWords = new Set();
+const expandedUpdates = new Set();
 const receipts = new Map();
 const reviewed = new Set();
 const scrolls = new Map();
@@ -1286,8 +1287,17 @@ function itemHTML() {
     const answered = Boolean(data.posts.length || made.length);
     const liveStep = data.progress;
     const statusText = data.status === 'working' && !answered && !tasks.length && !data.changes.length ? 'working on it' : data.status;
+    const allRelated = [...data.changes, ...data.decisions].filter((id) => !view.decisions[id]?.change && subject(id));
+    const isOpenRelated = (id) => Boolean(view.decisions[id]?.open || (view.changes[id] && !['merged', 'closed'].includes(view.changes[id].status)));
+    const openRelated = allRelated.filter(isOpenRelated);
+    const closedRelated = allRelated.filter((id) => !isOpenRelated(id));
+    const closedSection = closedRelated.length ? `<details class="ask-fold" data-key="past-related-${esc(route.id)}"><summary>Past decisions &amp; changes (${closedRelated.length})</summary><div class="ask-fold-body">${closedRelated.map((id) => { const s = subject(id); return link(itemHref(id), `<span>${inline(s.title)}</span><span class="muted">${esc(s.kind)} ↗</span>`, 'related-row'); }).join('')}</div></details>` : '';
     const pagesSection = made.length ? `<section class="related-items"><h3 class="eyebrow">Pages</h3>${made.map((p) => link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(p.title)}</span><span class="muted">Page ↗</span>`, 'related-row')).join('')}</section>` : '';
-    return `<article class="item-page" data-key="item-${esc(route.id)}"><p class="item-status"><span class="status-dot ${liveStep ? 'live' : statusDot(data.status)}"></span>${esc(liveStep ? `${data.status} · ${liveStep}` : statusText)}${data.reason ? ` · ${esc(data.reason)}` : ''}</p>${wordsDisclosure(route.id, data)}${data.posts.map((post) => `<section class="post" data-key="${esc(post.id)}">${docPage(post.doc, `post-${post.id}`)}<time class="post-time">${clock(post.at)} ${esc(zoneLabel())}</time></section>`).join('')}${pagesSection}${relatedItems(data.on, 'Waiting on')}${tasks.length ? `<section class="related-items"><cc-page id="cc-page-ask-tasks" data-key="cc-ask-tasks-${esc(route.id)}" data-preserve></cc-page></section>` : ''}${relatedItems([...data.changes, ...data.decisions].filter((id) => !view.decisions[id]?.change), 'Changes & decisions')}${data.archived ? '<p class="muted"><a href="#/history">See full timeline in History →</a></p>' : thread(route.id)}</article>`;
+    const newestPosts = data.posts.slice().reverse();
+    const showAllPosts = expandedUpdates.has(route.id);
+    const shownPosts = showAllPosts ? newestPosts : newestPosts.slice(0, 3);
+    const updatesSection = data.posts.length ? `<details class="updates-disclosure" data-key="updates-${esc(route.id)}"><summary>Updates (${data.posts.length})</summary><div class="updates-body">${shownPosts.map((post) => `<section class="post" data-key="${esc(post.id)}">${docPage(post.doc, `post-${post.id}`)}<time class="post-time">${clock(post.at)} ${esc(zoneLabel())}</time></section>`).join('')}${data.posts.length > 3 ? `<button type="button" class="subtle-button updates-toggle" data-updates-toggle="${esc(route.id)}">${showAllPosts ? 'Show newest 3' : `Show all ${data.posts.length} updates`}</button>` : ''}</div></details>` : '';
+    return `<article class="item-page" data-key="item-${esc(route.id)}"><p class="item-status"><span class="status-dot ${liveStep ? 'live' : statusDot(data.status)}"></span>${esc(liveStep ? `${data.status} · ${liveStep}` : statusText)}${data.reason ? ` · ${esc(data.reason)}` : ''}</p>${data.deliverable ? `<p class="ask-deliverable">${inline(data.deliverable)}</p>` : ''}${wordsDisclosure(route.id, data)}${relatedItems(data.on, 'Waiting on')}${tasks.length ? `<section class="related-items"><cc-page id="cc-page-ask-tasks" data-key="cc-ask-tasks-${esc(route.id)}" data-preserve></cc-page></section>` : ''}${relatedItems(openRelated, 'Open decisions & changes')}${pagesSection}${closedSection}${updatesSection}${data.archived ? '<p class="muted"><a href="#/history">See full timeline in History →</a></p>' : thread(route.id)}</article>`;
   }
   if (item.kind === 'Task') {
     const st = data.status ?? (data.open ? 'working' : 'done');
@@ -1623,6 +1633,13 @@ document.addEventListener('click', (event) => {
   if (wordsToggle) {
     const id = wordsToggle.dataset.wordsToggle;
     expandedWords.has(id) ? expandedWords.delete(id) : expandedWords.add(id);
+    renderPage();
+    return;
+  }
+  const updatesToggle = event.target.closest('[data-updates-toggle]');
+  if (updatesToggle) {
+    const id = updatesToggle.dataset.updatesToggle;
+    expandedUpdates.has(id) ? expandedUpdates.delete(id) : expandedUpdates.add(id);
     renderPage();
     return;
   }
