@@ -919,3 +919,42 @@ async def test_say_populates_picture_cache_so_publish_draws_only_once(
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def test_a_failed_title_keeps_its_outbox_row_and_retries_on_restart(tmp_path: Path) -> None:
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path, title=fakes.broken)
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+    failed = [(e.subject, e.data) for e in daemon.log.events() if e.kind == "effect.failed"]
+    assert failed == [("1.2", {"kind": "title", "error": "RuntimeError('no route to host')"})]
+    assert daemon.log.pending() == [("1.2", Effect("title", {"about": "ask-1", "text": "ship it"}))]
+    assert daemon.state.defects == {"effect.failed:title": 1}
+    assert daemon.state["ask-1"].title is None
+    daemon.log.db.close()
+
+    restarted_fakes = Fakes()
+
+    async def titled(id: str, effect: Effect, state: State) -> Outcome:
+        restarted_fakes.calls.append((id, effect.kind))
+        return "titled", effect.data["about"], {"title": "Ship release"}
+
+    restarted = restarted_fakes.daemon(tmp_path, title=titled)
+    restarted.started()
+    assert restarted.log.pending() == [("1.2", Effect("title", {"about": "ask-1", "text": "ship it"}))]
+    restarted.resume()
+    await settle(restarted)
+    if restarted.timer:
+        restarted.timer.cancel()
+
+    [started] = [e for e in restarted.log.events() if e.kind == "daemon.started"]
+    assert started.data["titling"] == ["ask-1"]
+    assert restarted_fakes.calls == [("1.2", "title")]
+    titled_events = [(e.subject, e.data) for e in restarted.log.events() if e.kind == "titled"]
+    assert titled_events == [("ask-1", {"title": "Ship release"})]
+    assert restarted.state["ask-1"].title == "Ship release"
+    assert restarted.log.pending() == []
+    restarted.log.db.close()
