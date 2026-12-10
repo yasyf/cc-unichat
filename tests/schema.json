@@ -782,6 +782,10 @@
       "default": false,
       "type": "str"
     },
+    "cover": {
+      "default": true,
+      "type": "str | None"
+    },
     "covers": {
       "default": true,
       "type": "frozenset[str] | None"
@@ -804,7 +808,7 @@
     },
     "folded": {
       "default": true,
-      "type": "bool | str"
+      "type": "bool"
     },
     "gone": {
       "default": true,

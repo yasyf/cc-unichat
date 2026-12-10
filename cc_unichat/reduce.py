@@ -195,8 +195,8 @@ def tidy(
             effects += [Effect("retract", {"post": post.id})] if post.ref else []
         else:
             cover = (covers or {}).get(post.id)
-            live = cover if cover and isinstance(c := state.subjects.get(cover), Post) and not c.gone else True
-            state, more = publish(state, event, replace(post, folded=live))
+            live = cover if cover and isinstance(c := state.subjects.get(cover), Post) and not c.gone else None
+            state, more = publish(state, event, replace(post, folded=True, cover=live))
             effects += more
     return state, effects
 
