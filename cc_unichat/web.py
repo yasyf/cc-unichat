@@ -15,7 +15,7 @@ from . import config, context, effects, hosts, pages, spend, webhook
 from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, resolve_change, spawned
 from .daemon import STARTING, Daemon
-from .doc import REF
+from .doc import REF, usable_title
 from .effects import EXECUTORS, Outcome, executor
 from .hosts import JOB, META, seq
 from .log import Log
@@ -83,11 +83,12 @@ def run_row(state: State, r: Run, names: Mapping[str, str], made: Mapping[str, l
     aid, ftitle = about_title(state, r.id, names)
     a, extra = state.subjects.get(r.about), {}
     if isinstance(a, Task):
-        extra = {"task_title": a.title or pages.short(a.brief, title=True), "task_brief": a.brief}
+        extra = {"task_title": pages.heading(a.title, a.brief), "task_brief": a.brief}
     row = {f: getattr(r, f) for f in "id role about host attach outcome dollars result started finished".split()}
     row |= {"produced": made.get(r.id, []), "model": spend.model_of(r), "lane": r.lane or spend.lane_of(state, r.id)}
     row |= {"label": pages.role_name(r.role), "progress": r.progress if r.open else None, "has_steps": bool(r.stream)}
-    row |= {"summary": r.title or extra.get("task_title") or ftitle, "tokens": dict(r.tokens), "live": st == "working"}
+    own = r.title.strip() if usable_title(r.title) else None
+    row |= {"summary": own or extra.get("task_title") or ftitle, "tokens": dict(r.tokens), "live": st == "working"}
     return row | extra | {"held": h, "status": st, "reason": why_r, "ask": aid, "for_title": ftitle}
 
 
@@ -109,7 +110,7 @@ def ask_row(state: State, a: Ask, summary: pages.AskSummary | None, held: Mappin
                                ("deliverable", context.deliverable_of(a))) if v}
     row = {f: getattr(a, f) for f in ("id", "lane", "about", "words", "open")} | {"progress": s.progress, "pages": made}
     row |= {"has_work": s.has_work, "his": a.parent is None and a.source not in state.subjects} | extra
-    row |= {"title": a.title or pages.short(a.words, 72, True), "status": s.status, "reason": s.reason}
+    row |= {"title": pages.heading(a.title, a.words, 72), "status": s.status, "reason": s.reason}
     row |= {"blocks": len(blocking(held, a.id)), "project": project_name(state, a, names), "rank": rank(state, a)}
     row |= {"priorities": list(a.priorities), "posts": list(posts), "on": list(s.on)}
     cs = dict.fromkeys([*(c.id for c in changes), *(c for c in s.controls if isinstance(state[c], Change))])
@@ -119,7 +120,7 @@ def ask_row(state: State, a: Ask, summary: pages.AskSummary | None, held: Mappin
 
 def task_row(state: State, t: Task, runs: Sequence[Run], prior: Sequence[dict[str, Any]], at: float) -> dict[str, Any]:
     row = {f: getattr(t, f) for f in ("id", "brief", "ask", "lane", "rank", "open", "outcome", "role")}
-    row |= {"title": t.title or pages.short(t.brief, title=True), "runs": [r.id for r in runs]}
+    row |= {"title": pages.heading(t.title, t.brief), "runs": [r.id for r in runs]}
     return row | dict(zip(("status", "reason", "progress", "attempts"), pages.task_info(state, t, runs, prior, at)))
 
 
@@ -324,9 +325,9 @@ def item(state: State, decision: Decision, held: Mapping[str, set[str]], busy: b
     ask, change = owning(state, decision.id), state[decision.change] if isinstance(decision, Approval) else None
     kinds = (
         (Change, 0, "change", lambda s: s.title or s.id),
-        (Task, 1, "task", lambda s: s.title or pages.short(s.brief, 60, True)),
+        (Task, 1, "task", lambda s: pages.heading(s.title, s.brief, 60)),
         (Decision, 2, "decision", lambda s: title(s.doc) or s.title or s.id),
-        (Ask, 3, "ask", lambda s: s.title or pages.short(s.words, 60, True)),
+        (Ask, 3, "ask", lambda s: pages.heading(s.title, s.words, 60)),
     )
     rows = sorted(
         (n, s.id, {"id": s.id, "kind": k, "title": f(s)})
@@ -393,10 +394,10 @@ def about_title(state: State | None, id: str | None, names: Mapping[str, str]) -
         return None, None
     if isinstance(sub := state.subjects.get(id), Run) and isinstance(lane := state.subjects.get(sub.about), Lane):
         if len(asks := [a for aid in sub.asks if isinstance(a := state.subjects.get(aid), Ask)]) == 1:
-            return asks[0].id, asks[0].title or pages.short(asks[0].words, 72, True)
+            return asks[0].id, pages.heading(asks[0].title, asks[0].words, 72)
         return None, names[lane.id]
     if isinstance(ask := state.subjects.get(spend.ask_of(state, id) or ""), Ask):
-        return ask.id, ask.title or pages.short(ask.words, 72, True)
+        return ask.id, pages.heading(ask.title, ask.words, 72)
     return None, names.get(lane) if (lane := spend.lane_of(state, id)) else None
 
 
@@ -438,8 +439,9 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             st = "done" if outcome in pages.OK else "stopped" if outcome == "stopped" else "failed"
             res = data.get("result") or (sub.result if isinstance(sub, Run) else None)
             about = state.subjects.get(sub.about) if state and isinstance(sub, Run) else None
-            task = about.title or pages.short(about.brief, title=True) if isinstance(about, Task) else None
-            done = (sub.title if isinstance(sub, Run) else None) or task or for_title or "Turn completed"
+            task = pages.heading(about.title, about.brief) if isinstance(about, Task) else None
+            own = sub.title.strip() if isinstance(sub, Run) and usable_title(sub.title) else None
+            done = own or task or for_title or "Turn completed"
             paid = sub.dollars if isinstance(sub, Run) else data.get("dollars", 0.0)
             said = {"label": f"{role} {'finished' if st == 'done' else st}", "status": st, "dollars": paid,
                     "text": done if st == "done" else (pages.failure(outcome, res) or done)}

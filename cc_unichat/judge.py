@@ -16,7 +16,7 @@ from spawnllm.backends.openai_endpoint import OpenAiEndpointBackend
 
 from . import config, context, hosts, spend
 from .changes import Approval, Change
-from .doc import Doc
+from .doc import Doc, usable_title
 from .effects import Outcome, executor
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, until
 from .pages import Page, page_title
@@ -431,7 +431,16 @@ def titling(before: State, after: State, event: Event, effects: list[Effect]) ->
     changed = [s for s in after.subjects.values() if s is not (p := was.get(s.id)) and raw(s) and raw(s) != raw(p)]
     if event.kind == "daemon.started":
         changed += [
-            s for s in (*after.live(Ask), *after.live(Task)) if s.title and s.title_digest != TITLE_DIGEST and raw(s)
+            s
+            for s in (*after.of(Ask), *after.of(Task), *after.of(Run))
+            if s.title
+            and s.title_digest != TITLE_DIGEST
+            and raw(s)
+            and (
+                (s.open and isinstance(s, Ask | Task))
+                or not usable_title(s.title)
+                or (isinstance(s, Ask) and s.title.strip().lower() == (raw(s) or "").strip().lower())
+            )
         ]
     return after, [*effects, *(Effect("title", {"about": s.id, "text": raw(s)}) for s in changed)]
 
@@ -449,7 +458,7 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
         return "title.off", about, {}
     sub, ask = state.subjects.get(about), state.subjects.get(spend.ask_of(state, about) or "")
     meta = [f"Kind: {type(sub).__name__.lower()}"] if sub else []
-    meta += [f"Ask: {ask.title}"] if isinstance(ask, Ask) and ask.id != about and ask.title else []
+    meta += [f"Ask: {ask.title}"] if isinstance(ask, Ask) and ask.id != about and usable_title(ask.title) else []
     body = config.text("voice/titles.md").strip()
     prompt = "\n".join([body, "", *meta, f"Record:\n{text}"])
     try:
@@ -457,7 +466,8 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
     except BackendCallError:
         said = await spawnllm.call(prompt, backend=small(await config.secret(name, fresh=True) or key))
     digest = hashlib.sha256(body.encode()).hexdigest()[:16]
-    return "titled", about, {"title": said.replace("\0", "").strip(), "text": text, "digest": digest}
+    cleaned = said.replace("\0", "").strip()
+    return "titled", about, {"title": cleaned if usable_title(cleaned) else None, "text": text, "digest": digest}
 
 
 def small(key: str) -> OpenAiEndpointBackend:
@@ -470,7 +480,13 @@ on("title.off")(lambda state, event: (state, []))
 @on("titled")
 def titled(state: State, event: Event) -> Result:
     if (s := state.subjects.get(event.subject)) and event.data.get("text") in (None, raw(s)):
-        return state.put(replace(s, title=event.data["title"], title_digest=event.data.get("digest"))), []
+        got = event.data.get("title")
+        if usable_title(got):
+            return state.put(replace(s, title=got.strip(), title_digest=event.data.get("digest"))), []
+        keep = s.title if usable_title(s.title) else None
+        digest = event.data.get("digest") or s.title_digest
+        if keep != s.title or digest != s.title_digest:
+            return state.put(replace(s, title=keep, title_digest=digest)), []
     return state, []
 
 

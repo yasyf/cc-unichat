@@ -20,7 +20,7 @@ from jsonschema.exceptions import best_match
 
 from . import context, doc, prcard
 from .changes import APPROVE, HOLD, Approval, Change
-from .doc import REF
+from .doc import REF, usable_title
 from .effects import HOME
 from .hosts import META, local, running, seq
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task
@@ -59,7 +59,7 @@ def role_name(name: str) -> str:
 def short(text: str, limit: int = 96, title: bool = False) -> str:
     if not (first := next((line.strip() for line in REF.sub(r"\2", text).splitlines() if line.strip()), "")):
         return ""
-    raw = re.sub(r"^[#*\-\s]+", "", " ".join(first.split()))
+    raw = re.sub(r"^[#*\-\s]+", "", " ".join(re.sub(r"\*\*([^*]+)\*\*", r"\1", first).split())).rstrip("*")
     head = re.split(r"(?<![.\s][A-Za-z])[.!?]\s+", raw, maxsplit=1)[0].rstrip(".")
     if len(head) > limit and " (" in head[:limit] and head[:limit].count("(") > head[:limit].count(")"):
         head = head[: head[:limit].rfind(" (")].rstrip(" ,;:-—") or head
@@ -68,11 +68,15 @@ def short(text: str, limit: int = 96, title: bool = False) -> str:
     return head[:1].upper() + head[1:] if title and head else head
 
 
+def heading(title: str | None, fallback: str, limit: int = 96) -> str:
+    return title.strip() if usable_title(title) else short(fallback, limit, True)
+
+
 def lane_name(state: State, lane_id: str, one_ask: bool = False) -> str:
     if one_ask:
         asks = [a for a in state.of(Ask) if a.lane == lane_id]
         if len(live := [a for a in asks if a.open] or asks) == 1:
-            return live[0].title or short(live[0].words, 72, True)
+            return heading(live[0].title, live[0].words, 72)
     if lane_id in (MAIN, META):
         return "Your asks" if lane_id == MAIN else "System improvements"
     asks = [a for a in state.of(Ask) if a.lane == lane_id or lane_id in a.priorities]
@@ -80,11 +84,11 @@ def lane_name(state: State, lane_id: str, one_ask: bool = False) -> str:
     if named and isinstance(lane := state.subjects.get(lane_id), Lane) and lane.rank >= 2:
         return named
     if isinstance(origin := state.subjects.get(lane_id.removeprefix("lane-")), Ask):
-        return origin.title or short(origin.words, 60, True)
+        return heading(origin.title, origin.words, 60)
     if not asks and isinstance(lane := state.subjects.get(lane_id), Lane) and lane.context:
         return context.project_of(lane.context)
     fallback = short(lane_id.removeprefix("lane-").replace("-", " "), 60, True)
-    return (asks[0].title or short(asks[0].words, 60, True)) if asks else fallback
+    return heading(asks[0].title, asks[0].words, 60) if asks else fallback
 
 
 def failure(outcome: str | None, result: str | None = None) -> str:
@@ -121,7 +125,8 @@ def produced(state: State) -> dict[str, list[dict[str, Any]]]:
     for x in (x for x in [*state.of(Record), *state.of(Change)] if x.run):
         u = f"https://github.com/{x.repo}/blob/{x.commit}/{x.path}" if isinstance(x, Record) and x.commit else None
         r = {"kind": "pr", "url": x.url} if isinstance(x, Change) else {"kind": x.kind, "path": x.path}
-        out[x.run].append(r | {"title": x.title or x.id, "href": f"#/item/{x.id}"} | ({"url": u} if u else {}))
+        head = short(x.title, 96) if x.title else x.id
+        out[x.run].append(r | {"title": head, "href": f"#/item/{x.id}"} | ({"url": u} if u else {}))
     return out
 
 
@@ -392,11 +397,12 @@ def shown(state: State, id: str, by: Mapping[str, Sequence[Run]], summaries: Map
     match s:
         case Ask():
             st, reason = ask_status(s, summaries)
-            return base | {"title": s.title or s.words, "status": st} | ({"reason": reason} if reason else {})
+            extra = {"reason": reason} if reason else {}
+            return base | {"title": heading(s.title, s.words, 72), "status": st} | extra
         case Task():
             st, reason, progress, prior = task_info(state, s, by.get(id, ()), attempts, at)
             extra = {k: v for k, v in (("reason", reason), ("progress", progress), ("attempts", prior)) if v}
-            return base | {"title": s.title or short(s.brief, title=True), "brief": s.brief, "status": st} | extra
+            return base | {"title": heading(s.title, s.brief), "brief": s.brief, "status": st} | extra
         case Decision():
             title = state[s.change].title if isinstance(s, Approval) else s.doc.get("title") or s.title or id
             ans = {"answer": s.answer} if s.answer else {}
@@ -430,7 +436,7 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
             if id != "unknown"
         }
         asks = {
-            id: a.title or short(a.words, 72, True)
+            id: heading(a.title, a.words, 72)
             for id in cost["by"]["ask"]
             if isinstance(a := state.subjects.get(id), Ask)
         }
