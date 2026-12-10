@@ -47,7 +47,7 @@ def usable_title(text: str | None, source: str | None = None) -> bool:
         for part in re.split(r"(?:[.!?]+[\"'”’)\]]*(?:\s|$)|\n+)", source)
         for w in re.findall(word, part)[1:]
     ):
-        lo = {w for w in (src := re.findall(word, source)) if w.islower()} - {w.lower() for w in src if not w.islower()}
+        lo = set(filter(str.islower, src := re.findall(word, source))) - {w.lower() for w in src if not w.islower()}
         if sum(w[0].isupper() and not w.isupper() and w.lower() in lo for w in re.findall(word, s)[1:]) >= 2:
             return False
     kept = " ".join(t for t in s.split() if not any(c.isdigit() or c in "_-\u2011/." for c in t))
