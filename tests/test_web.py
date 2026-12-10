@@ -2490,3 +2490,55 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
         daemon.timer.cancel()
     for task in daemon.running:
         task.cancel()
+
+
+@pytest.mark.anyio
+async def test_late_undo_before_timer_callback_fires_deadline_first_and_keeps_answer(tmp_path: Path) -> None:
+    now = [1_700_000_000.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    daemon.submit("post.published", "post-3", {"ref": "C1/3.0", "drawn": "d3"})
+    daemon.submit("decision.answered", "dec-3", {"answer": "Yes", "source": "slack"})
+    daemon.submit("post.published", "post-3", {"ref": "C1/3.0", "drawn": "d3-ans"})
+    while rid := daemon.state["lane-a"].run:
+        daemon.submit("inbox.read", rid, {"read": len(daemon.state[rid].inbox)})
+        daemon.submit("run.ended", rid, {"outcome": "ok"})
+    seq_before = daemon.state.seq
+
+    now[0] = 1_700_000_601.0
+    daemon.drift = now[0] - time.monotonic()
+    daemon.submit("decision.undone", "dec-3", {"source": "slack"})
+
+    tail = [(e.kind, e.subject) for e in daemon.log.events(after=seq_before)]
+    assert tail == [("deadline.fired", "undo-dec-3"), ("decision.undone", "dec-3")]
+    assert not daemon.state["dec-3"].open and daemon.state["dec-3"].answer == "Yes"
+    assert daemon.state.defects == {}
+    assert Log(tmp_path / "log.db").replay(rebuild=True) == daemon.state
+    daemon.submit("post.published", "post-3", {"ref": "C1/3.0", "drawn": "d3-plain"})
+
+    now[0] = 1_700_001_000.0
+    daemon.drift = now[0] - time.monotonic()
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    second_dec = f"dec-{daemon.state.seq}"
+    second_post = f"post-{second_dec.removeprefix('dec-')}"
+    daemon.submit("post.published", second_post, {"ref": "C1/4.0", "drawn": "d4"})
+    daemon.submit("decision.answered", second_dec, {"answer": "No", "source": "web"})
+    daemon.submit("post.published", second_post, {"ref": "C1/4.0", "drawn": "d4-ans"})
+    while rid := daemon.state["lane-a"].run:
+        daemon.submit("inbox.read", rid, {"read": len(daemon.state[rid].inbox)})
+        daemon.submit("run.ended", rid, {"outcome": "ok"})
+
+    now[0] = 1_700_001_601.0
+    daemon.drift = now[0] - time.monotonic()
+    status, reply = await web.Web(daemon).act({"action": f"undo:{second_dec}"}, allowed=True)
+    assert status == 409
+    assert json.loads(reply.partition(b"\r\n\r\n")[2]) == {"error": reduce.UNDO_PASSED}
+    assert not daemon.state[second_dec].open and daemon.state[second_dec].answer == "No"
+    assert daemon.state.defects == {}
+
+    if daemon.timer:
+        daemon.timer.cancel()
+    for task in daemon.running:
+        task.cancel()

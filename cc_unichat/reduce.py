@@ -66,7 +66,8 @@ def reduce(state: State, event: Event) -> Result:
             if isinstance(lane := new.subjects.get(lid), Lane):
                 new = new.put(replace(lane, ledger=(*lane.ledger, line)))
     except Exception as error:
-        new, effects = state.defect(f"{event.kind}:{type(error).__name__}"), []
+        missed = event.kind == "decision.undone" and isinstance(error, PermissionError)
+        new, effects = (state if missed else state.defect(f"{event.kind}:{type(error).__name__}")), []
     for after in AFTER:
         new, effects = after(state, new, event, effects)
     new = sync_lanes(state, new)

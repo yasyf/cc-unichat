@@ -634,6 +634,7 @@ class Web:
             outcome = self.heard(body["action"], body.get("value", ""), body.get("head"))
         except WebError as error:
             return 400, response(400, json.dumps({"error": str(error)}).encode())
+        self.daemon.drain()
         if (rule := RULES.get(outcome[0])) and (why := rule(self.daemon.state.subjects, outcome[1], outcome[2])):
             return 409, response(409, json.dumps({"error": why}).encode())
         state = self.daemon.submit(*outcome)
