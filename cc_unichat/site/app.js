@@ -1295,8 +1295,18 @@ function wordsDisclosure(id, ask) {
   if (ask.his) return ask.words && ask.words.trim() !== title ? wordsFold(id, 'Your words', ask.words) : '';
   const parts = [];
   const his = ask.your_words?.trim() || '';
-  if (his) parts.push(wordsFold(`${id}:his`, 'Your words', ask.your_words));
-  if (ask.words && ask.words.trim() !== title && ask.words.trim() !== his) parts.push(wordsFold(id, 'Full brief', ask.words));
+  if (his) parts.push(wordsFold(`${id}:his`, 'Your words', his));
+  let brief = (ask.words ?? '').trim();
+  if (his && brief) {
+    const lineEnd = brief.indexOf('\n');
+    const idx = brief.indexOf(his);
+    const before = idx > 0 ? brief[idx - 1] : '';
+    const after = brief[idx + his.length] ?? '';
+    if (idx !== -1 && (lineEnd === -1 || idx < lineEnd || idx < 120) && !/\w/.test(before) && !/\w/.test(after)) {
+      brief = brief.slice(idx + his.length).replace(/^[.,;:!?]*["'”’)\]]*[.,;:!?]*(?:[ \t]*[—–-][ \t]+)?\s*/, '').trim();
+    }
+  }
+  if (brief && brief !== title && brief !== his) parts.push(wordsFold(id, 'Full brief', brief));
   return parts.join('');
 }
 
