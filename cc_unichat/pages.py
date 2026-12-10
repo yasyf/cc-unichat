@@ -59,7 +59,7 @@ def role_name(name: str) -> str:
 def short(text: str, limit: int = 96, title: bool = False) -> str:
     if not (first := next((line.strip() for line in REF.sub(r"\2", text).splitlines() if line.strip()), "")):
         return ""
-    raw = re.sub(r"^[#*\-\s]+", "", " ".join(re.sub(r"\*\*([^*]+)\*\*", r"\1", first).split())).rstrip("*")
+    raw = re.sub(r"^[#*\-\s]+", "", " ".join(re.sub(r"\*\*([^*]+)\*\*", r"\1", first).split()))
     head = re.split(r"(?<![.\s][A-Za-z])[.!?]\s+", raw, maxsplit=1)[0].rstrip(".")
     if len(head) > limit and " (" in head[:limit] and head[:limit].count("(") > head[:limit].count(")"):
         head = head[: head[:limit].rfind(" (")].rstrip(" ,;:-—") or head

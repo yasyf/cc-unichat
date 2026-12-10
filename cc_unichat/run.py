@@ -840,7 +840,7 @@ def step_input(a: Mapping[str, Any]) -> dict[str, str]:
     else:
         text = "\n".join(f"{k}: {v if isinstance(v, str) else json.dumps(v)}" for k, v in clean.items())
     arg = str(pick).partition("\n")[0][:120]
-    title = desc or (unwrap_shell(arg) if isinstance(cmd, str) else arg)
+    title = desc or (unwrap_shell(cmd).partition("\n")[0][:120] if isinstance(cmd, str) and cmd.strip() else arg)
     return {k: v for k, v in (("arg", arg), ("description", desc), ("title", title), ("input", text[:4000])) if v}
 
 
