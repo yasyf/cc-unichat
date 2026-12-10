@@ -20,7 +20,7 @@ from tests.test_reduce import Story, routed
 
 ROOT = "https://acme.slack.com/archives/C1/p1700000000000000"
 OTHER = json.dumps({"id": DECISION, "label": "Other", "q": QUESTION["title"], "o": ["Ship today", "Wait for Friday"]})
-BARE_URL = re.compile(r"(?<![<|])https?://")
+BARE_URL = re.compile(r"(?<![<|(])https?://")
 
 
 class Fake:
@@ -211,7 +211,7 @@ async def test_a_post_that_names_an_open_decision_carries_its_card_in_the_thread
     await run(story, effects[0])
     root = story.state[effects[0].data["post"]]
     sent = fake.sent("send")[-1]
-    assert f"<{story.state['post-3'].ref}|ship day>" in flag(sent, "--blocks")
+    assert f"[ship day]({story.state['post-3'].ref})" in flag(sent, "--blocks")
     assert not BARE_URL.search(flag(sent, "--blocks"))
     card = story.state[f"{root.id}.dec-3"]
     assert (card.about, card.to) == ("dec-3", root.ref)
@@ -336,11 +336,11 @@ def test_a_reference_resolves_to_slack_for_open_and_answered_cards_and_to_words_
     doc = Doc.of({"blocks": [{"kind": "text", "text": "{dec-3|ship day} {post-3|the card} {ask-1|the ask}"}]})
     assert slack.links(doc, story.state) == {}
     before = texts(layout(doc, View(links=slack.links(doc, story.state))).blocks)
-    assert "ship day" in before and "<" not in before
+    assert "ship day" in before and "https://" not in before
     story("post.published", "post-3", ref=ROOT, drawn="d")
     assert slack.links(doc, story.state) == {"dec-3": ROOT, "post-3": ROOT}
     opened = texts(layout(doc, View(links=slack.links(doc, story.state))).blocks)
-    assert f"<{ROOT}|ship day>" in opened and f"<{ROOT}|the card>" in opened and "the ask" in opened
+    assert f"[ship day]({ROOT})" in opened and f"[the card]({ROOT})" in opened and "the ask" in opened
     deadline = story.state["dec-3"].wait.deadline
     story.at = deadline
     story("deadline.fired", "dec-3", deadline=deadline)
@@ -348,11 +348,11 @@ def test_a_reference_resolves_to_slack_for_open_and_answered_cards_and_to_words_
     newer = f"{ROOT[:-1]}9"
     story("post.published", "post-5.dec-3", ref=newer, drawn="d2")
     assert slack.links(doc, story.state) == {"dec-3": newer}
-    assert f"<{newer}|ship day>" in texts(layout(doc, View(links=slack.links(doc, story.state))).blocks)
+    assert f"[ship day]({newer})" in texts(layout(doc, View(links=slack.links(doc, story.state))).blocks)
     story("decision.answered", "dec-3", answer="Ship today")
     assert slack.links(doc, story.state) == {"dec-3": newer}
     drawn = layout(doc, View(links=slack.links(doc, story.state)))
-    assert f"<{newer}|ship day>" in texts(drawn.blocks) and "the ask" in texts(drawn.blocks)
+    assert f"[ship day]({newer})" in texts(drawn.blocks) and "the ask" in texts(drawn.blocks)
 
 
 def test_a_tap_is_recorded_against_its_decision_with_no_card_or_session_alive() -> None:
@@ -642,7 +642,7 @@ async def test_missing_cc_ui_fails_picture_draw_and_slack_omits_the_image(
     )
     drawn = await Slack(Fake(), tmp_path / "pics").draw(post, story.state)
     assert drawn.text == "Flow"
-    assert [b["type"] for b in drawn.blocks] == ["header", "section"]
+    assert [b["type"] for b in drawn.blocks] == ["header", "markdown"]
     assert drawn.undrawn == ("cc-ui is not installed yet",)
 
 
@@ -702,33 +702,39 @@ async def test_slack_publish_reports_undrawn_pictures_and_omits_key_when_drawn(
     assert len(fake.sent("edit")) == 1
 
 
-async def test_fyi_and_needs_you_draw_rich_lists_source_footers_and_open_page_button(tmp_path: Path) -> None:
+async def test_fyi_and_needs_you_draw_markdown_blocks_and_open_page_button(tmp_path: Path) -> None:
     story = asked()
     story("post.published", "post-3", ref=ROOT)
     story("page", "lane-a", title="Release plan", blocks=[{"kind": "text", "text": "Current numbers."}])
 
-    fyi_doc = {
-        "blocks": [
-            {
-                "kind": "text",
-                "text": "Measured both options:\n- fast path\n  - steady p99\n```\n- not a bullet\n```\n"
-                "Sources: {page-lane-a|Release plan} · {https://example.com/bench|Benchmarks}",
-            }
-        ]
-    }
-    fyi_id = story("say", "ask-1", doc=fyi_doc)[0].data["post"]
+    fyi_text = (
+        "## Summary\n"
+        "Measured *fast* and **steady** paths (~old~, _note_ & <raw>):\n"
+        "- {page-lane-a|Release plan}\n"
+        "  - [Benchmarks](https://example.com/bench)\n"
+        "```\n*not bold* & a < b\n```"
+    )
+    fyi_id = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": fyi_text}]})[0].data["post"]
     channel = Slack(Fake(), tmp_path / "pics")
     fyi = await channel.draw(story.state[fyi_id], story.state)
-    assert [b["type"] for b in fyi.blocks] == ["section", "rich_text", "section", "context", "actions"]
-    lists = fyi.blocks[1]["elements"]
-    assert [(item["style"], item.get("indent", 0)) for item in lists] == [("bullet", 0), ("bullet", 1)]
-    assert fyi.blocks[3]["elements"][0]["text"] == (
-        f"Sources: <{pages.url('page-lane-a')}|Release plan> · <https://example.com/bench|Benchmarks>"
+    assert [b["type"] for b in fyi.blocks] == ["markdown", "actions"]
+    assert fyi.blocks[0]["text"] == (
+        "## Summary\n"
+        "Measured **fast** and **steady** paths (~~old~~, _note_ & <raw>):\n"
+        f"- [Release plan]({pages.url('page-lane-a')})\n"
+        "  - [Benchmarks](https://example.com/bench)\n"
+        "```\n*not bold* & a < b\n```"
     )
     (open_btn,) = buttons(fyi.blocks)
     assert open_btn["text"]["text"] == "Open page"
     assert open_btn["url"] == pages.url("page-lane-a") and open_btn["action_id"] == "ccu:open:page-lane-a"
     assert "value" not in open_btn and intake.heard(open_btn["action_id"], "") is None
+
+    steps = "\n".join(f"**Step {i}**\n- item {i}" for i in range(26))
+    steps_id = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": steps}]})[0].data["post"]
+    steps_drawn = await channel.draw(story.state[steps_id], story.state)
+    assert [b["type"] for b in steps_drawn.blocks] == ["markdown"]
+    assert steps_drawn.blocks[0]["text"] == steps
 
     plain_doc = {"blocks": [{"kind": "text", "text": "Can you decide later?"}]}
     plain_id = story("say", "ask-1", doc=plain_doc)[0].data["post"]
@@ -745,7 +751,7 @@ async def test_fyi_and_needs_you_draw_rich_lists_source_footers_and_open_page_bu
     waiting_id = story("say", "ask-1", doc=trailing_doc)[0].data["post"]
     waiting = await channel.draw(story.state[waiting_id], story.state)
     assert waiting.text == "Needs you: Ready for your call."
-    assert [b["type"] for b in waiting.blocks] == ["context", "section", "context", "actions", "actions"]
+    assert [b["type"] for b in waiting.blocks] == ["context", "markdown", "markdown", "actions", "actions"]
     assert waiting.blocks[0]["elements"][0]["text"].startswith("🙋 *Needs you:* ")
     labels = [b["text"]["text"] for b in buttons(waiting.blocks)]
     assert labels == ["Open page", "Ship today", "Wait for Friday", "Other"]
