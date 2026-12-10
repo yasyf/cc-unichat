@@ -42,6 +42,9 @@ class Fakes:
     async def publish(self, id: str, effect: Effect, state: State) -> Outcome:
         return "post.published", effect.data["post"], {"ref": f"C1/{id}"}
 
+    async def rewrite(self, id: str, effect: Effect, state: State) -> Outcome:
+        return "post.rewritten", effect.data["post"], {"doc": effect.data["doc"], "was": effect.data["doc"]}
+
     async def title(self, id: str, effect: Effect, state: State) -> Outcome:
         self.calls.append((id, effect.kind))
         return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
@@ -55,6 +58,7 @@ class Fakes:
             "judge": self.judge,
             "run.start": self.react,
             "publish": self.publish,
+            "rewrite": self.rewrite,
             "title": self.title,
             "canvas": self.canvas,
         }

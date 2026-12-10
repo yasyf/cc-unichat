@@ -165,7 +165,11 @@ def fakes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 async def judge(id: str, effect: Effect, state: State) -> Outcome:
-    answers = {"route": {"lane": "lane-a", "channel": "C1"}, "post": {"waits": False, "breaks": []}}
+    answers = {
+        "route": {"lane": "lane-a", "channel": "C1"},
+        "post": {"waits": False, "breaks": []},
+        "advice": {"note": None},
+    }
     question = effect.data["question"]
     return "judge.answered", effect.data["about"], {"question": question, **answers[question]}
 
@@ -178,12 +182,23 @@ async def publish(id: str, effect: Effect, state: State) -> Outcome:
     return "post.published", effect.data["post"], {"ref": "C1/2.0"}
 
 
+async def rewrite(id: str, effect: Effect, state: State) -> Outcome:
+    return "post.rewritten", effect.data["post"], {"doc": effect.data["doc"], "was": effect.data["doc"]}
+
+
 async def title(id: str, effect: Effect, state: State) -> Outcome:
     return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
 
 
 def daemon(home: Path) -> Daemon:
-    executors = {**EXECUTORS, "judge": judge, "react": react, "publish": publish, "title": title}
+    executors = {
+        **EXECUTORS,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "rewrite": rewrite,
+        "title": title,
+    }
     return Daemon(Log(home / "log.db"), executors)
 
 
