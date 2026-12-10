@@ -208,24 +208,43 @@ function formatPrTitle(raw) {
   return word && !KEEP_LOWER.has(word) && /[aeiouy]/.test(word) ? rest[0].toUpperCase() + rest.slice(1) : rest;
 }
 
+const HEADING_ACRONYMS = new Set(['pr', 'ci', 'gha', 'api', 'cli', 'ui', 'url', 'sql', 'json', 'pdf']);
+const HEADING_TOOLS = ['ccx', 'gh', 'jj'];
+
 let headingNameSet = null;
 
 function headingNames() {
   if (headingNameSet) return headingNameSet;
-  const names = new Set(KEEP_LOWER);
+  const names = new Set();
   const add = (value) => {
     const clean = String(value ?? '').replace(/\u2011/g, '-').trim();
-    if (clean && !/\s/.test(clean) && clean === clean.toLowerCase()) names.add(clean);
+    if (clean && !/\s/.test(clean) && clean === clean.toLowerCase() && !HEADING_ACRONYMS.has(clean)) names.add(clean);
   };
+  const addRepo = (value) => {
+    const text = String(value ?? '').split('#')[0];
+    const slash = text.lastIndexOf('/');
+    add(slash !== -1 ? text.slice(slash + 1) : text);
+  };
+  for (const word of KEEP_LOWER) add(word);
+  for (const word of HEADING_TOOLS) add(word);
+  for (const m of moments) {
+    const match = String(m?.subject ?? '').match(/^[\w.-]+\/([\w.-]+)#\d+/);
+    if (match) add(match[1]);
+  }
   for (const [id, c] of Object.entries(view?.changes ?? {})) {
-    const repo = c?.repo || id.split('#')[0];
-    const slash = repo.lastIndexOf('/');
-    if (slash !== -1) add(repo.slice(slash + 1));
+    if (c?.repo) addRepo(c.repo);
+    else {
+      const repo = id.split('#')[0];
+      const slash = repo.lastIndexOf('/');
+      if (slash !== -1) add(repo.slice(slash + 1));
+    }
   }
   for (const l of view?.lanes ?? []) add(l?.id);
   for (const p of view?.priorities ?? []) add(p?.id);
   for (const p of view?.projects ?? []) {
-    add(p?.key);
+    addRepo(p?.key);
+    if (p?.repo) addRepo(p.repo);
+    for (const r of p?.repos ?? []) addRepo(r);
     for (const l of p?.lanes ?? []) add(l?.id);
   }
   headingNameSet = names;
@@ -238,8 +257,9 @@ function headingCase(text) {
   if (!match) return s;
   const [, word, tail, rest] = match;
   const norm = word.replace(/\u2011/g, '-').toLowerCase();
+  if (HEADING_ACRONYMS.has(norm)) return `${norm.toUpperCase()}${tail}${rest}`;
   if (word !== word.toUpperCase() && headingNames().has(norm)) return `${norm}${tail}${rest}`;
-  if (/^\p{Ll}/u.test(word) && !/[\d._#/]/.test(word)) return `${word[0].toUpperCase()}${word.slice(1)}${tail}${rest}`;
+  if (/^\p{Ll}[\p{Ll}'’]*$/u.test(word)) return `${word[0].toUpperCase()}${word.slice(1)}${tail}${rest}`;
   return s;
 }
 
@@ -640,7 +660,9 @@ function pageCardTitle(page) {
 }
 
 function pageLabel(page) {
-  return pageCardTitle(page) || page.title;
+  const cardTitle = pageCardTitle(page);
+  if (cardTitle) return cardTitle;
+  return page.title && view?.lanes?.some((l) => l.id === page.about) ? headingCase(page.title) : page.title;
 }
 
 function renderHostedCard(card) {
@@ -1258,7 +1280,9 @@ function patch(selector, html) {
 }
 
 function collectionName(id) {
-  return view.lanes.find((l) => l.id === id)?.name ?? view.priorities.find((l) => l.id === id)?.name ?? '';
+  const found = (view?.lanes ?? []).find((l) => l.id === id) ?? (view?.priorities ?? []).find((l) => l.id === id);
+  const raw = found?.title || found?.name || '';
+  return raw ? headingCase(raw) : '';
 }
 
 function projectFor(value) {
@@ -1301,7 +1325,9 @@ function pageGroupName(p) {
   if (!p.lane) return 'Other';
   const proj = view.projects.find((pr) => pr.lanes.some((l) => l.id === p.lane));
   if (proj) return proj.name;
-  return view.lanes.find((l) => l.id === p.lane)?.name ?? p.lane;
+  const lane = view.lanes.find((l) => l.id === p.lane);
+  const name = lane?.title || lane?.name;
+  return name ? headingCase(name) : p.lane;
 }
 
 function sidebarPagesHTML() {
@@ -1376,7 +1402,7 @@ function setConnection(html) {
 function renderChrome() {
   patch('#navigation', view.nav.map((nav) => link(nav.href, `${icon(nav.id)}<span>${esc(nav.label)}</span>${nav.id === 'queue' && view.queue.length ? `<span class="nav-count">${view.queue.length}</span>` : ''}`, `nav-link ${route.page === nav.id ? 'active' : ''}`)).join(''));
   for (const a of $('#navigation').querySelectorAll('a')) if (a.classList.contains('active')) a.setAttribute('aria-current', 'page');
-  const collectionsHTML = `${view.priorities.length ? `<section><h2 class="nav-label">Priorities</h2>${view.priorities.map((p) => link(priorityHref(p.id), `<span class="priority-symbol" aria-hidden="true">${p.rank === 0 ? '!' : '↗'}</span><span>${esc(p.name)}</span>`, `collection-link priority-link ${route.page === 'priority' && route.id === p.id ? 'selected' : ''}`, p.name)).join('')}</section>` : ''}${view.projects.length ? `<section><h2 class="nav-label">Projects</h2>${view.projects.map((p) => link(projectHref(p.key), `<span class="project-symbol" aria-hidden="true"></span><span>${esc(p.name)}</span>`, `collection-link ${route.page === 'project' && route.id === p.key ? 'selected' : ''}`, p.name)).join('')}</section>` : ''}${sidebarPagesHTML()}`;
+  const collectionsHTML = `${view.priorities.length ? `<section><h2 class="nav-label">Priorities</h2>${view.priorities.map((p) => { const name = headingCase(p.name); return link(priorityHref(p.id), `<span class="priority-symbol" aria-hidden="true">${p.rank === 0 ? '!' : '↗'}</span><span>${esc(name)}</span>`, `collection-link priority-link ${route.page === 'priority' && route.id === p.id ? 'selected' : ''}`, name); }).join('')}</section>` : ''}${view.projects.length ? `<section><h2 class="nav-label">Projects</h2>${view.projects.map((p) => link(projectHref(p.key), `<span class="project-symbol" aria-hidden="true"></span><span>${esc(p.name)}</span>`, `collection-link ${route.page === 'project' && route.id === p.key ? 'selected' : ''}`, p.name)).join('')}</section>` : ''}${sidebarPagesHTML()}`;
   patch('#collections', collectionsHTML);
   patch('#mobile-collections', collectionsHTML);
   const band = view.band;
@@ -1396,7 +1422,7 @@ function isQueuePage() {
 
 function filters() {
   const show = route.params.get('show') ?? 'all';
-  return `<div class="queue-filters"><nav class="segmented" aria-label="Queue filter">${[['all', 'All'], ['changes', 'PRs'], ['decisions', 'Decisions']].map(([id, label]) => `<a href="${esc(queueHref({ show: id }))}" class="${id === show ? 'selected' : ''}"${id === show ? ' aria-current="page"' : ''}>${label}<span class="tab-count">${filteredQueue(id).length}</span></a>`).join('')}</nav>${route.page === 'queue' ? `<div class="scope-filters"><label class="select-wrap"><span class="sr-only">Project</span><select data-filter="project"><option value="">All projects</option>${view.projects.map((p) => `<option value="${esc(p.key)}"${route.params.get('project') === String(p.key) ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>${view.priorities.length ? `<label class="select-wrap"><span class="sr-only">Priority</span><select data-filter="priority"><option value="">All priorities</option>${view.priorities.map((p) => `<option value="${esc(p.id)}"${route.params.get('priority') === p.id ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>` : ''}</div>` : ''}</div>`;
+  return `<div class="queue-filters"><nav class="segmented" aria-label="Queue filter">${[['all', 'All'], ['changes', 'PRs'], ['decisions', 'Decisions']].map(([id, label]) => `<a href="${esc(queueHref({ show: id }))}" class="${id === show ? 'selected' : ''}"${id === show ? ' aria-current="page"' : ''}>${label}<span class="tab-count">${filteredQueue(id).length}</span></a>`).join('')}</nav>${route.page === 'queue' ? `<div class="scope-filters"><label class="select-wrap"><span class="sr-only">Project</span><select data-filter="project"><option value="">All projects</option>${view.projects.map((p) => `<option value="${esc(p.key)}"${route.params.get('project') === String(p.key) ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>${view.priorities.length ? `<label class="select-wrap"><span class="sr-only">Priority</span><select data-filter="priority"><option value="">All priorities</option>${view.priorities.map((p) => `<option value="${esc(p.id)}"${route.params.get('priority') === p.id ? ' selected' : ''}>${esc(headingCase(p.name))}</option>`).join('')}</select></label>` : ''}</div>` : ''}</div>`;
 }
 
 function checks(change, id) {
@@ -1962,7 +1988,7 @@ function mapDocument(type) {
       const nHeld = runs.filter((r) => r.status === 'held').length;
       const laneDollars = lane.dollars ?? view.cost.by.lane[lane.id];
       const laneSummary = [...(nLive ? [`${nLive} running`] : []), ...(nHeld ? [`${nHeld} held`] : []), laneDollars ? `${money(laneDollars)} today` : ''].filter(Boolean).join(' · ');
-      return node(lane.id, lane.name, laneSummary, 'service', lane.kind === 'priority' ? priorityHref(lane.id) : laneHref(lane.id), children, { lane: lane.id });
+      return node(lane.id, headingCase(lane.title || lane.name), laneSummary, 'service', lane.kind === 'priority' ? priorityHref(lane.id) : laneHref(lane.id), children, { lane: lane.id });
     });
     const mapTitle = [liveTotal ? `${liveTotal} running` : '', heldTotal ? `${heldTotal} held` : ''].filter(Boolean).join(', ') || 'Agents';
     return finish({ arch: 1, name: 'Agents', title: mapTitle, nodes, edges });
@@ -1994,15 +2020,16 @@ function mapDocument(type) {
       laneCounts.push(counts);
       const scope = lane?.tasks ? 'this lane, all asks' : `this lane, ${asks.length} open ${asks.length === 1 ? 'ask' : 'asks'}`;
       const laneName = lane?.title || lane?.name || project.name;
+      const laneHeading = headingCase(laneName);
       const soleSameAsk = asks.length === 1 && plainLabel(asks[0][1].title) === plainLabel(laneName);
       const askNodes = asks.map((ask) => workNode(ask, `${project.key}/${entry.id}`, soleSameAsk ? { sharesParentTitle: true } : {}));
       if (singleSame) {
-        singleNode = node(`${project.key}/${entry.id}`, laneName, status, 'app', href, askNodes, { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') });
+        singleNode = node(`${project.key}/${entry.id}`, laneHeading, status, 'app', href, askNodes, { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') });
       } else if (plainLabel(laneName) === projName) {
         children.push(...askNodes);
       } else {
         workstreamCount += 1;
-        children.push(node(`${project.key}/${entry.id}`, laneName, status, 'service', href, askNodes, { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') }));
+        children.push(node(`${project.key}/${entry.id}`, laneHeading, status, 'service', href, askNodes, { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') }));
       }
     }
     if (singleNode) return singleNode;
@@ -2753,6 +2780,9 @@ function headingPageRows(rows) {
     if (slice.asks && typeof slice.asks === 'object' && !Array.isArray(slice.asks)) {
       next.asks = Object.fromEntries(Object.entries(slice.asks).map(([k, v]) => [k, typeof v === 'string' ? headingCase(v) : v]));
     }
+    if (slice.lanes && typeof slice.lanes === 'object' && !Array.isArray(slice.lanes)) {
+      next.lanes = Object.fromEntries(Object.entries(slice.lanes).map(([k, v]) => [k, typeof v === 'string' ? headingCase(v) : v]));
+    }
     out[key] = next;
   }
   return out;
@@ -3262,6 +3292,7 @@ function mergeMoments(base, incoming) {
 async function earlier() {
   const page = await (await fetch(`/history?before=${older}`)).json();
   [moments, older] = [mergeMoments(humanizeMoments(page.history), moments), page.more];
+  headingNameSet = null;
   if (page.range) {
     historyRange = {
       from: page.range.from ?? historyRange?.from ?? null,
