@@ -33,13 +33,14 @@ def thread(post: Post) -> str:
 
 
 def covers(posts: list[Post]) -> dict[str, str]:
-    return {p.id: later[-1] for i, p in enumerate(posts[:-1])
-            if (later := [q.id for q in posts[i + 1 :] if q.about == p.about and q.id != f"{p.id}.thread"])}
+    return {p.id: later[-1] for i, p in enumerate(posts[:-1]) if (later := [
+        q.id for q in posts[i + 1 :] if not q.folded and q.about == p.about and q.id != f"{p.id}.thread"
+    ])}
 
 
-def shown(state: State, lane: str) -> list[Post]:
-    posts = [p for p in state.of(Post) if p.ref and not (p.gone or p.folded or p.where.startswith(WEB))]
-    kept = (p for p in posts if lane_of(state, p.about) == lane)
+def shown(state: State, lane: str, *, folded: bool = False) -> list[Post]:
+    posts = (p for p in state.of(Post) if p.ref and not (p.gone or p.where.startswith(WEB)))
+    kept = (p for p in posts if (folded or not p.folded) and lane_of(state, p.about) == lane)
     return sorted((p for p in kept if not isinstance(state.subjects.get(p.about), Decision)), key=lambda p: p.at)
 
 
@@ -77,7 +78,9 @@ def curated(state: State, event: Event) -> Result:
         state, more = publish(state, event, replace(state[id], folded=False, cover=None))
         effects += more
     if fold or remove or effects:
-        state, more = tidy(state, event, fold, remove)
+        live = [replace(p, folded=p.folded or p.id in fold)
+                for p in shown(state, event.subject, folded=True) if p.id not in remove] if fold else []
+        state, more = tidy(state, event, fold, remove, covers(live) or None)
         return state, [*effects, *more]
     now = Curation(id=f"curate-{event.subject}", wait=Wait(deadline=event.at), lane=event.subject)
     return state.put(now), []

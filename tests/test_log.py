@@ -1031,12 +1031,12 @@ def test_old_post_rows_without_cover_load_with_cover_none_and_persist_cover_ids(
     state, _ = events.append(
         state, 5.0, "post.published", first, {"ref": f"{thread[:-3]}101?thread_ts=1700000000.000100&cid=C1"}
     )
-    state, out = events.append(state, 6.0, "say", "ask-2", {"doc": {"blocks": [{"kind": "text", "text": "v2"}]}})
+    state, _ = events.append(state, 6.0, "curated", "lane-a", {"fold": [first]})
+    state, out = events.append(state, 7.0, "say", "ask-2", {"doc": {"blocks": [{"kind": "text", "text": "v2"}]}})
     second = next(e.data["post"] for _, e in out if e.kind == "publish")
     state, _ = events.append(
-        state, 7.0, "post.published", second, {"ref": f"{thread[:-3]}102?thread_ts=1700000000.000100&cid=C1"}
+        state, 8.0, "post.published", second, {"ref": f"{thread[:-3]}102?thread_ts=1700000000.000100&cid=C1"}
     )
-    state, _ = events.append(state, 8.0, "curated", "lane-a", {"fold": [first]})
     assert state[first].folded is True and state[first].cover is None and state[second].folded is False
 
     saved = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
