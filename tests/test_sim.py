@@ -297,3 +297,8 @@ praised = "speed"
         live.WHOLE,
     )
     assert live.fixture({"said": "hi"})["ask-0"].wait == OWNER
+
+
+def test_a_live_case_lane_keeps_its_own_channel() -> None:
+    state = live.fixture({"lanes": [{"id": "lane-main"}, {"id": "lane-meta", "channel": "web/lane-meta"}]})
+    assert (state["lane-main"].channel, state["lane-meta"].channel) == ("C1", "web/lane-meta")

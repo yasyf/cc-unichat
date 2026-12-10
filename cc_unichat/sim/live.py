@@ -69,7 +69,7 @@ def unready() -> list[str]:
 def fixture(case: Mapping[str, Any]) -> State:
     subjects: list[Subject] = []
     for lane in case.get("lanes", []):
-        subjects.append(Lane(id=lane["id"], wait=OWNER, channel="C1", rank=lane.get("rank", 2)))
+        subjects.append(Lane(id=lane["id"], wait=OWNER, channel=lane.get("channel", "C1"), rank=lane.get("rank", 2)))
         for words in lane.get("asks", []):
             n = len(subjects)
             subjects.append(Ask(id=f"ask-{n}", wait=OWNER, words=words, source=f"sim/{n}", lane=lane["id"]))
