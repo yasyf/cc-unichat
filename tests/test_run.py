@@ -2031,11 +2031,20 @@ def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path
                 json.dumps(
                     {
                         "type": "cursor.tool_call",
+                        "callId": "c0",
+                        "name": "ToolSearch",
+                        "args": {"query": "select:TaskCreate"},
+                        "result": {"success": {"content": "ok"}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
                         "callId": "c1",
                         "name": "Shell",
                         "args": {
                             "command": "pytest",
-                            "description": "Run tests",
+                            "explanation": "Run tests",
                             "parsingResult": {"ast": [1, 2, 3]},
                             "simpleCommands": ["pytest"],
                         },

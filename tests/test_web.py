@@ -1921,26 +1921,36 @@ async def test_closed_run_api_serves_run_row_with_task_title_and_brief_on_demand
         return head.split(b"\r\n")[0], body
 
     try:
-        assert (await get(f"/api/run/{old_run}", None))[0] == b"HTTP/1.1 403 Forbidden"
-        assert (await get(f"/api/run/{old_run}", "wrong"))[0] == b"HTTP/1.1 403 Forbidden"
-        assert (await get("/api/run/ask-1", channel.token))[0] == b"HTTP/1.1 404 Not Found"
-        assert (await get("/api/run/run-99999", channel.token))[0] == b"HTTP/1.1 404 Not Found"
+        assert (await get(f"/api/item/{old_run}", None))[0] == b"HTTP/1.1 403 Forbidden"
+        assert (await get(f"/api/item/{old_run}", "wrong"))[0] == b"HTTP/1.1 403 Forbidden"
+        assert (await get("/api/item/run-99999", channel.token))[0] == b"HTTP/1.1 404 Not Found"
 
-        status, body = await get(f"/api/run/{old_run}", channel.token)
+        status, body = await get(f"/api/item/{old_run}", channel.token)
         assert status == b"HTTP/1.1 200 OK"
         row = json.loads(body)
-        assert (row["id"], row["status"], row["outcome"]) == (old_run, "done", "ok")
+        assert (row["kind"], row["id"], row["status"], row["outcome"]) == ("run", old_run, "done", "ok")
         assert (row["result"], row["for_title"]) == ("Fixed the timeout.", "Ship old fix")
         assert (row["task_title"], row["task_brief"]) == ("Fix parser timeout", brief)
         assert (row["ask"], row["lane"], row["has_steps"]) == ("ask-1", MAIN, True)
 
-        owner_status, owner_body = await get(f"/api/run/{owner_run}", channel.token)
+        owner_status, owner_body = await get(f"/api/item/{owner_run}", channel.token)
         assert owner_status == b"HTTP/1.1 200 OK"
         owner_row = json.loads(owner_body)
-        assert "task_title" not in owner_row and "task_brief" not in owner_row
+        assert owner_row["kind"] == "run" and "task_title" not in owner_row and "task_brief" not in owner_row
+
+        ask_status, ask_body = await get("/api/item/ask-1", channel.token)
+        assert ask_status == b"HTTP/1.1 200 OK"
+        ask_row = json.loads(ask_body)
+        assert (ask_row["kind"], ask_row["id"], ask_row["open"], ask_row["words"]) == (
+            "ask", "ask-1", False, "Ship old fix",
+        )
+
+        page_status, page_body = await get(f"/api/item/{pages.COST}", channel.token)
+        assert page_status == b"HTTP/1.1 200 OK"
+        assert json.loads(page_body)["kind"] == "page"
 
         daemon.ready = False
-        assert (await get(f"/api/run/{old_run}", channel.token))[0] == b"HTTP/1.1 503 Service Unavailable"
+        assert (await get(f"/api/item/{old_run}", channel.token))[0] == b"HTTP/1.1 503 Service Unavailable"
     finally:
         server.close()
         for task in daemon.running:
@@ -2285,19 +2295,28 @@ async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_ruli
         return head.split(b"\r\n")[0], body
 
     try:
-        url = f"/api/change/{quote(PR, safe='')}"
+        url = f"/api/item/{quote(PR, safe='')}"
         assert (await get(url, None))[0] == b"HTTP/1.1 403 Forbidden"
         assert (await get(url, "wrong"))[0] == b"HTTP/1.1 403 Forbidden"
-        assert (await get("/api/change/ask-1", channel.token))[0] == b"HTTP/1.1 404 Not Found"
-        assert (await get("/api/change/o%2Fr%23999", channel.token))[0] == b"HTTP/1.1 404 Not Found"
+        assert (await get("/api/item/o%2Fr%23999", channel.token))[0] == b"HTTP/1.1 404 Not Found"
 
         status, body = await get(url, channel.token)
         assert status == b"HTTP/1.1 200 OK"
         row = json.loads(body)
-        assert (row["id"], row["status"], row["url"], row["ask"]) == (
-            PR, "merged", "https://github.com/o/r/pull/7", "ask-1",
+        assert (row["kind"], row["id"], row["status"], row["url"], row["ask"]) == (
+            "change", PR, "merged", "https://github.com/o/r/pull/7", "ask-1",
         )
         assert (row["lead"], row["body"]) == (lead, "Flushes before asserting.")
+
+        daemon.submit("decide", "ask-1", {"doc": QUESTION})
+        dec_id = f"dec-{daemon.state.seq}"
+        daemon.submit("say", "ask-1", {"doc": {"title": "Already settled", "blocks": [{"kind": "text", "text": "x"}]},
+                                       "withdraws": dec_id})
+        dec_status, dec_body = await get(f"/api/item/{dec_id}", channel.token)
+        assert dec_status == b"HTTP/1.1 200 OK"
+        dec_row = json.loads(dec_body)
+        assert (dec_row["kind"], dec_row["id"], dec_row["open"]) == ("decision", dec_id, False)
+        assert "Already settled" in dec_row["closed"]
 
         daemon.ready = False
         assert (await get(url, channel.token))[0] == b"HTTP/1.1 503 Service Unavailable"
@@ -2305,6 +2324,35 @@ async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_ruli
         server.close()
         for task in daemon.running:
             task.cancel()
+
+
+def test_your_words_closed_decisions_rejected_duplicates_and_run_title() -> None:
+    story = Story()
+    story.at = 1_700_000_000.0
+    story("owner.said", "https://acme.slack.com/archives/C1/p1", text="Cut CI cost by 90%", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel="C1")
+    story("lane.configured", "lane-ci", channel="C1")
+    story("lane.asked", "lane-ci", text='Owner\'s words: "Cut CI cost by 90%"', parent="ask-1")
+    child = f"ask-{story.state.seq}"
+    story("decide", child, doc=QUESTION)
+    first_dec, first_post = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story("judge.answered", first_post, question="post", breaks=["wrong thread"])
+    assert not story.state[first_dec].open and pages.rejected(story.state, story.state[first_dec])
+    story("decide", child, doc=QUESTION)
+    second_dec = f"dec-{story.state.seq}"
+    story("task", child, brief="Audit workflows\nCheck every repo.", role="builder")
+    run_id = f"run-{story.state.seq}"
+    story("run.ended", run_id, outcome="ok", result="Done.")
+    end_ev = Event(story.state.seq, story.at, "run.ended", run_id, {"outcome": "ok", "result": "Done."})
+    story("titled", run_id, title="Workflow Audit", text="Done.")
+
+    view = web.project(story.state, story.at)
+    assert "your_words" not in view["asks"]["ask-1"]
+    assert view["asks"][child]["your_words"] == "Cut CI cost by 90%"
+    assert first_dec not in view["decisions"] and second_dec in view["decisions"]
+    run_row = next(r for r in view["runs"] if r["id"] == run_id)
+    end = [m for m in web.history([end_ev], story.state) if m["subject"] == run_id]
+    assert end and end[0]["text"] == run_row["summary"] == "Workflow Audit"
 
 
 

@@ -12,6 +12,14 @@
       "default": false,
       "type": "str"
     },
+    "closed": {
+      "default": true,
+      "type": "str | None"
+    },
+    "closed_at": {
+      "default": true,
+      "type": "float | None"
+    },
     "doc": {
       "default": false,
       "type": "Mapping[str, Any]"
@@ -474,6 +482,14 @@
       "default": false,
       "type": "str | None"
     },
+    "closed": {
+      "default": true,
+      "type": "str | None"
+    },
+    "closed_at": {
+      "default": true,
+      "type": "float | None"
+    },
     "doc": {
       "default": false,
       "type": "Mapping[str, Any]"
@@ -738,6 +754,14 @@
       "default": false,
       "type": "str"
     },
+    "closed": {
+      "default": true,
+      "type": "str | None"
+    },
+    "closed_at": {
+      "default": true,
+      "type": "float | None"
+    },
     "doc": {
       "default": false,
       "type": "Mapping[str, Any]"
@@ -923,6 +947,14 @@
     "ask": {
       "default": false,
       "type": "str | None"
+    },
+    "closed": {
+      "default": true,
+      "type": "str | None"
+    },
+    "closed_at": {
+      "default": true,
+      "type": "float | None"
     },
     "day": {
       "default": false,

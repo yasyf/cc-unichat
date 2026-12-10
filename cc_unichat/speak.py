@@ -88,7 +88,9 @@ def say(state: State, event: Event) -> Result:
     post = addressed(state, event, id, event.subject, data["doc"], to, apart, done=bool(data.get("done")), lands=lands)
     post, effects = replace(post, supersedes=supersedes), []
     if withdrawn and not supersedes:
-        state, retracted = withdraw(state, event, withdrawn)
+        fallback = next((t for b in data["doc"]["blocks"] if (t := (b.get("text") or "").strip())), "withdrawn")
+        why = (data["doc"].get("title") or "").strip() or fallback
+        state, retracted = withdraw(state, event, withdrawn, why.splitlines()[0][:120])
         state, woken = settle(state, state[withdrawn].lane, event)
         effects = [*retracted, *woken]
     operator = ("run", None) in data.items() and (lane := reduce.lane_of(state, event.subject))
@@ -151,11 +153,13 @@ def failed(state: State, event: Event) -> Result:
 @on("judge:post")
 def checked(state: State, event: Event) -> Result:
     post = state.subjects.get(event.subject)
-    effects: list[Effect] = []
-    if isinstance(post, Post) and post.open and post.draft:
-        state, effects = released(state, event, post)
-        effects = [*effects, Effect("judge", {"question": "advice", "about": post.id})]
-    return advise(state, event), effects
+    if isinstance(post, Post) and post.open and not post.ref:
+        if (why := [*event.data.get("breaks", ()), *event.data.get("contradicts", ())]) and not post.tries:
+            return returned(state, event, post, why)
+        if post.draft:
+            state, effects = released(state, event, post)
+            return advise(state, event), [*effects, Effect("judge", {"question": "advice", "about": post.id})]
+    return advise(state, event), []
 
 
 on("judge:advice")(lambda state, event: (advise(state, event), []))

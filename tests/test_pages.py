@@ -574,7 +574,7 @@ def test_timer_task_and_its_ask_show_looks_again_time_in_the_budgets_zone_not_wo
     assert view["asks"]["ask-1"]["status"] == "looks again at 6:56 PM"
 
 
-def test_a_withdrawn_decision_leaves_listed_while_answered_and_open_decisions_remain() -> None:
+def test_withdrawn_decisions_stay_listed_with_closed_line_while_answered_and_open_remain() -> None:
     story = routed()
     story("decide", "ask-1", doc=QUESTION)
     story("decide", "ask-1", doc=QUESTION)
@@ -584,7 +584,10 @@ def test_a_withdrawn_decision_leaves_listed_while_answered_and_open_decisions_re
     assert not story.state["dec-3"].open and story.state["dec-3"].answer is None
     assert not story.state["dec-4"].open and story.state["dec-4"].answer == "Wait for Friday"
     assert story.state["dec-5"].open
-    assert {p["id"] for p in pages.listed(story.state)} == {"page-lane-a", "page-dec-4", "page-dec-5"}
+    by_id = {p["id"]: p for p in pages.listed(story.state, story.at)}
+    assert set(by_id) == {"page-lane-a", "page-dec-3", "page-dec-4", "page-dec-5"}
+    assert not by_id["page-dec-3"]["open"] and by_id["page-dec-3"]["answer"] is None
+    assert "Withdrawn." in by_id["page-dec-3"]["closed"]
     assert story.state.defects == {}
 
 
@@ -975,6 +978,10 @@ def test_listed_judges_decision_pages_by_their_id_even_when_redrawn_or_orphaned(
     first = f"dec-{story.state.seq}"
     story("decide", "ask-1", doc=QUESTION)
     second = f"dec-{story.state.seq}"
+    story("decide", "ask-1", doc=QUESTION)
+    rejected_post = f"post-{story.state.seq}"
+    rejected_dec = f"dec-{story.state.seq}"
+    story("effect.failed", "9.0", kind="publish", error="SlackRefused('bad')", refused={"post": rejected_post})
 
     story("page", "lane-a", page=f"page-{first}", title="Story", blocks=[{"kind": "text", "text": "Details."}])
     assert story.state[f"page-{first}"].about == "lane-a"
@@ -991,10 +998,11 @@ def test_listed_judges_decision_pages_by_their_id_even_when_redrawn_or_orphaned(
     )
     story.state = story.state.put(orphan)
 
-    assert pages.withdrawn(story.state, story.state[f"page-{first}"]) is True
+    assert pages.withdrawn(story.state, story.state[f"page-{first}"]) is False
+    assert pages.withdrawn(story.state, story.state[f"page-{rejected_dec}"]) is True
     assert pages.withdrawn(story.state, orphan) is True
     assert pages.withdrawn(story.state, story.state[f"page-{second}"]) is False
-    assert {p["id"] for p in pages.listed(story.state)} == {"page-lane-a", f"page-{second}"}
+    assert {p["id"] for p in pages.listed(story.state, story.at)} == {"page-lane-a", f"page-{first}", f"page-{second}"}
 
 
 def test_listed_carries_open_and_answer_for_open_answered_and_lane_pages() -> None:

@@ -781,24 +781,22 @@ def summary(event: Mapping[str, Any]) -> str | None:
 
 
 STEP_ARGS = ("command", "pattern", "query", "path", "file_path", "url", "targetDirectory", "prompt", "title")
-STEP_SKIP = frozenset(
-    "parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior "
-    "hardTimeout fileOutputThresholdBytes closeStdin timeout description".split()
-)
+STEP_SKIP = frozenset("parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior "
+                      "hardTimeout fileOutputThresholdBytes closeStdin timeout description explanation".split())
 
 
 def step_input(a: Mapping[str, Any]) -> dict[str, str]:
     clean = {k: v for k, v in a.items() if k not in STEP_SKIP and v not in (None, "", [], {})}
     pick = next((a[k] for k in STEP_ARGS if isinstance(a.get(k), str) and a[k].strip()), next(iter(clean.values()), ""))
-    desc = str(d).strip().splitlines()[0][:120] if isinstance(d := a.get("description"), str) and d.strip() else ""
-    path = a.get("file_path") or a.get("path") or ""
+    d, path = a.get("description") or a.get("explanation"), a.get("file_path") or a.get("path") or ""
+    desc = str(d).strip().splitlines()[0][:120] if isinstance(d, str) and d.strip() else ""
     if isinstance(cmd := a.get("command"), str):
         text = cmd
     elif isinstance(body := a.get("content") or a.get("streamContent"), str):
         text = f"{path}\n\n{body}" if path else body
     elif isinstance(old := a.get("old_string"), str) and isinstance(new := a.get("new_string"), str):
-        lines = [*(f"- {line}" for line in old.splitlines()), *(f"+ {line}" for line in new.splitlines())]
-        text = "\n".join(filter(None, [path, *lines]))
+        diff = [*(f"- {x}" for x in old.splitlines()), *(f"+ {x}" for x in new.splitlines())]
+        text = "\n".join(filter(None, [path, *diff]))
     elif len(clean) == 1 and isinstance(only := next(iter(clean.values())), str):
         text = only
     else:
@@ -808,27 +806,24 @@ def step_input(a: Mapping[str, Any]) -> dict[str, str]:
 
 
 def step_output(raw: Any) -> str:
-    if isinstance(raw, Mapping):
-        if k := next((k for k in ("success", "failure", "error") if k in raw), None):
-            return step_output(raw[k])
-        if any(k in raw for k in ("interleavedOutput", "stdout", "stderr")):
-            out = raw.get("interleavedOutput")
-            joined = "\n".join(s for k in ("stdout", "stderr") if isinstance(s := raw.get(k), str) and s)
-            return (out if isinstance(out, str) else joined)[:4000]
-        if k := next((k for k in ("content", "diffString", "output", "message", "text") if k in raw), None):
-            return step_output(raw[k])
-        if isinstance(wr := raw.get("workspaceResults"), Mapping):
-            found = [
-                *(f for v in wr.values() for f in (v.get("files") or {}).get("files", ())),
-                *(m["file"] for v in wr.values() for m in (v.get("content") or {}).get("matches", ())),
-            ]
-            return "\n".join(found)[:4000]
-        if isinstance(fs := raw.get("files"), list) or "pattern" in raw:
-            return "\n".join(map(str, fs or ()))[:4000]
-        return json.dumps(raw)[:4000]
     if isinstance(raw, list):
         return "\n".join(p for x in raw if (p := step_output(x)))[:4000]
-    return "" if raw is None else str(raw)[:4000]
+    if not isinstance(raw, Mapping):
+        return "" if raw is None else str(raw)[:4000]
+    if k := next((k for k in ("success", "failure", "error") if k in raw), None):
+        return step_output(raw[k])
+    if any(k in raw for k in ("interleavedOutput", "stdout", "stderr")):
+        joined = "\n".join(s for k in ("stdout", "stderr") if isinstance(s := raw.get(k), str) and s)
+        return (out if isinstance(out := raw.get("interleavedOutput"), str) else joined)[:4000]
+    if k := next((k for k in ("content", "diffString", "output", "message", "text") if k in raw), None):
+        return step_output(raw[k])
+    if isinstance(wr := raw.get("workspaceResults"), Mapping):
+        found = [*(f for v in wr.values() for f in (v.get("files") or {}).get("files", ())),
+                 *(m["file"] for v in wr.values() for m in (v.get("content") or {}).get("matches", ()))]
+        return "\n".join(found)[:4000]
+    if isinstance(fs := raw.get("files"), list) or "pattern" in raw:
+        return "\n".join(map(str, fs or ()))[:4000]
+    return json.dumps(raw)[:4000]
 
 
 def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
@@ -847,11 +842,11 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
         for b in c if isinstance(c := (e.get("message") or {}).get("content"), list) else ():
             if b["type"] == "text" and e.get("type") == "assistant":
                 note(b.get("text") or "")
-            elif b["type"] == "tool_use":
+            elif b["type"] == "tool_use" and b["name"] != "ToolSearch":
                 calls[b["id"]] = {"id": b["id"], "tool": b["name"]} | step_input(b["input"])
             elif b["type"] == "tool_result" and b["tool_use_id"] in calls:
                 calls[b["tool_use_id"]] |= {"ok": not b.get("is_error"), "output": step_output(b.get("content", ""))}
-        if e.get("type") == "cursor.tool_call":
+        if e.get("type") == "cursor.tool_call" and e["name"] != "ToolSearch":
             note("".join(said))
             said.clear()
             row = calls.setdefault(e["callId"], {"id": e["callId"], "tool": e["name"]})
