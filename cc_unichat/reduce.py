@@ -550,6 +550,8 @@ def fired(state: State, event: Event) -> Result:
             return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
         case model.Undo():
             return sync_posts(state.put(replace(subject, wait=None)), event, live_cards(state, subject.decision))
+        case Task() if not state[subject.ask].open:
+            return state.put(replace(subject, wait=None, outcome="due")), []
         case Task():
             state = deliver(state.put(replace(subject, wait=None, outcome="due")), subject.lane, event, subject.ask)
             return settle(state, subject.lane, event)

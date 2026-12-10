@@ -246,6 +246,22 @@ def test_a_check_back_time_wakes_the_lane_when_it_comes() -> None:
     assert story.state["task-3"].outcome == "due"
 
 
+def test_a_check_back_on_a_closed_ask_settles_without_waking_its_lane() -> None:
+    story = routed()
+    story("task", "ask-1", brief="look again", at=900.0)
+    story("say", "ask-1", doc=SAID, done=True)
+    story("post.published", "post-4", ref="C1/4.0")
+    story("run.ended", "run-2", outcome="ok")
+    assert not story.state["ask-1"].open
+
+    effects = story("deadline.fired", "task-3", deadline=900.0)
+    task = story.state["task-3"]
+    assert not task.open and task.wait is None and task.outcome == "due"
+    assert effects == []
+    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+    assert [r.id for r in story.state.of(Run) if r.lane == "lane-a"] == ["run-2"]
+
+
 def test_a_run_whose_lease_lapses_is_lost_and_output_moves_the_lease() -> None:
     story = routed()
     story.at = 100.0
