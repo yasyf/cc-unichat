@@ -3273,6 +3273,7 @@ async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(tmp_path
             "lanes",
             "decisions",
             "changes",
+            "repos",
             "cost",
             "listed",
             "zone",
@@ -4028,6 +4029,16 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "  ccUnichatLow: headingCase('cc-unichat has five open PRs…'),",
             "  ccRemote: headingCase('cc-remote ship 194 marked ready'),",
             "};",
+            "view.repos = ['yasyf/cc-ui', 'yasyf/captain-hook'];",
+            "moments = [];",
+            "headingNameSet = null;",
+            "const headingFromRepos = {",
+            "  ccUi: headingCase('Cc-ui v0.4.0 task started, cc-slack S7 pending on #541'),",
+            "  captainHook: headingCase('Captain-hook 12.122.6 deployed to remote boxes'),",
+            "  followUp: headingCase('Follow-up fix merged'),",
+            "};",
+            "view.repos = [];",
+            "headingNameSet = null;",
             "view.lanes = [{",
             "  id: 'lane-gha', name: 'reduce GHA usage by 90%…', title: 'reduce GHA usage by 90%…', asks: ['ask-gha'],",
             "}];",
@@ -4079,7 +4090,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "  headingCases, headingTaskRow, headingDecRow,",
             "  headingRunMoment, headingCcuMoment, headingDecMoment, headingOwnerMoment,",
             "  headingTaskH1, headingRunH1, headingCcRunRow, headingAskH1, headingDecH1,",
-            "  headingBare, headingFromMoments, laneMapTitle, laneScopeTitle, laneBelongsHtml,",
+            "  headingBare, headingFromMoments, headingFromRepos, laneMapTitle, laneScopeTitle, laneBelongsHtml,",
             "}));",
         ]
     )
@@ -4291,7 +4302,25 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
         "ccUnichatLow": "cc-unichat has five open PRs…",
         "ccRemote": "cc-remote ship 194 marked ready",
     }
+    assert got["headingFromRepos"] == {
+        "ccUi": "cc-ui v0.4.0 task started, cc-slack S7 pending on #541",
+        "captainHook": "captain-hook 12.122.6 deployed to remote boxes",
+        "followUp": "Follow-up fix merged",
+    }
     assert got["laneMapTitle"] == "Reduce GHA usage by 90%…"
     assert got["laneScopeTitle"] == "Reduce GHA usage by 90%…"
     assert "<span>Reduce GHA usage by 90%…</span>" in got["laneBelongsHtml"]
     assert ">reduce GHA usage by 90%…<" not in got["laneBelongsHtml"]
+
+
+def test_project_repos_includes_closed_and_merged_changes() -> None:
+    story = built(verdict="green")
+    story("change.reported", "yasyf/cc-ui#1", run="run-3", head=H1)
+    story("change.read", "yasyf/cc-ui#1", asked=H1, head=H1, **(READ | {"state": "merged"}))
+    story("change.reported", "yasyf/captain-hook#2", run="run-3", head=H1)
+    story("change.read", "yasyf/captain-hook#2", asked=H1, head=H1, **(READ | {"state": "closed"}))
+    story("change.reported", "yasyf/captain-hook#3", run="run-3", head=H1)
+    story("change.read", "yasyf/captain-hook#3", asked=H1, head=H1, **(READ | {"state": "merged"}))
+    view = web.project(story.state, 0.0)
+    assert list(view["changes"]) == [PR]
+    assert view["repos"] == ["o/r", "yasyf/captain-hook", "yasyf/cc-ui"]

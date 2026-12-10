@@ -321,6 +321,7 @@ def project(state: State, at: float) -> dict[str, Any]:
     }
     out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at) for t in tasks}
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
+    out["repos"] = sorted({c.repo for c in state.of(Change)})
     out["decisions"] = {d.id: decision_row(state, d, at, all_posts) for d in decisions}
     out |= {"cost": cost, "listed": pages.listed(state, at, all_posts)}
     out["zone"] = zone
