@@ -334,6 +334,10 @@ def test_a_rewritten_outcome_replaces_the_doc_keeps_its_thread_and_edits_the_sam
             {"title": "Short", "blocks": [{"kind": "text", "text": "Needs {dec-3|pick}, see https://bad.example/1"}]},
             id="problems-raw-url",
         ),
+        pytest.param(
+            {"title": "Status", "blocks": [{"kind": "text", "text": "{dec-3|the open decision}"}]},
+            id="added-ref-only-block",
+        ),
     ],
 )
 def test_an_invalid_rewrite_keeps_the_original_and_emits_nothing(bad: Any) -> None:
@@ -346,6 +350,38 @@ def test_an_invalid_rewrite_keeps_the_original_and_emits_nothing(bad: Any) -> No
     effects = story("post.rewritten", post_id, doc=bad, was=orig)
     assert effects == []
     assert story.state[post_id].doc == orig
+
+
+def test_a_rewrite_must_keep_a_ref_only_decision_line_on_its_own_block() -> None:
+    story = routed()
+    story("decide", "ask-1", doc=ASKED)
+    orig = {
+        "title": "Status",
+        "blocks": [
+            {"kind": "text", "text": "The migration is ready and waiting on you."},
+            {"kind": "text", "text": "{dec-3|the open decision}"},
+        ],
+    }
+    story("say", "ask-1", doc=orig)
+    post_id = f"post-{story.state.seq}"
+    story("post.published", post_id, ref="C1/9.0")
+
+    folded = {
+        "title": "Status",
+        "blocks": [{"kind": "text", "text": "Migration ready; waiting on {dec-3|the open decision}."}],
+    }
+    assert story("post.rewritten", post_id, doc=folded, was=orig) == []
+    assert story.state[post_id].doc == orig
+
+    kept = {
+        "title": "Status",
+        "blocks": [
+            {"kind": "text", "text": "Migration ready."},
+            {"kind": "text", "text": "{dec-3|the open decision}"},
+        ],
+    }
+    assert story("post.rewritten", post_id, doc=kept, was=orig) == [Effect("publish", {"post": post_id})]
+    assert story.state[post_id].doc == kept
 
 
 def test_a_withdrawn_superseded_or_edited_post_is_left_alone_on_rewrite() -> None:
