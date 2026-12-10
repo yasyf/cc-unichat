@@ -615,24 +615,24 @@ def spent(raw: bool) -> None:
 
 @main.command()
 @click.argument("paths", nargs=-1, type=click.Path(exists=True, path_type=Path))
-@click.option("--live", is_flag=True, help="Call Jev and real models; also run live/ and each layer's scenarios/live/.")
+@click.option("--live", is_flag=True, help="Call Jev and real models; run live/, and layer scenarios/live/ by default.")
 @click.option("--runs", default=1, show_default=True, help="Play each scenario this many times; p90 latency.")
 @click.option("--serve", type=int, help="Play one scenario, then serve its dashboard on this loopback port.")
 def sim(paths: tuple[Path, ...], live: bool, runs: int, serve: int | None) -> None:
     """Replay scenario timelines and grade speed, cost and stalls."""
-    paths = paths or (Path(__file__).parents[1] / "scenarios",)
+    roots = paths or (Path(__file__).parents[1] / "scenarios",)
     if serve is not None:
         with tempfile.TemporaryDirectory() as home:
-            asyncio.run(shown(Scenario.load(paths[0]), Path(home), serve))
+            asyncio.run(shown(Scenario.load(roots[0]), Path(home), serve))
     failed = False
     if live and (why := unready()):
         raise click.UsageError("ccu sim --live cannot grade:\n- " + "\n- ".join(why))
     if live:
         click.echo(f"voice prefix  {asyncio.run(prefix_tokens())} tokens")
-    lived = {Path(p): config.raw(p) or "" for p in config.listed("scenarios/live")} if live else {}
-    found = (([root] if root.is_file() else [*root.glob("*.toml"), *root.glob("live/*.toml")]) for root in paths)
+    lived = {Path(p): config.raw(p) or "" for p in config.listed("scenarios/live")} if live and not paths else {}
+    found = (([root] if root.is_file() else [*root.glob("*.toml"), *root.glob("live/*.toml")]) for root in roots)
     if not (played := sorted({*(f for fs in found for f in fs if live or f.parent.name != "live"), *lived})):
-        raise click.UsageError(f"no scenarios under {', '.join(map(str, paths))}")
+        raise click.UsageError(f"no scenarios under {', '.join(map(str, roots))}")
     for path in played:
         if path.parent.name == "live":
             failures, notes = asyncio.run(run(lived.get(path) or path.read_text(), runs))
