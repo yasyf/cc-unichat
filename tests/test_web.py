@@ -1635,9 +1635,9 @@ def test_an_ask_summary_shows_only_open_tasks_while_keeping_done_tasks_for_full_
     story = Story()
     story("owner.said", "web/1", text="Add README examples")
     story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
-    story("task", "ask-1", brief="Check whether the README examples pull request (#4) has merged", at=60.0)
-    done_task = f"task-{story.state.seq}"
-    story("deadline.fired", done_task, deadline=60.0)
+    story("task", "ask-1", brief="Add README examples", role="builder")
+    done_task, done_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.ended", done_run, outcome="ok", result="Done.")
     story("task", "ask-1", brief="Check whether the README examples pull request (#4) has merged", at=120.0)
     open_task = f"task-{story.state.seq}"
 

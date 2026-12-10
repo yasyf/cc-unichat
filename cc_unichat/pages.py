@@ -173,8 +173,8 @@ def produced(state: State) -> dict[str, list[dict[str, Any]]]:
 
 def units(state: State, ids: Sequence[str]) -> tuple[list[str], dict[str, list[dict[str, Any]]]]:
     tasks = sorted((state[i] for i in ids if isinstance(state.subjects.get(i), Task)), key=lambda t: seq(t.id))
-    absorbed, skip, runs = {}, set(), None
-    for group in grouped(tasks, lambda t: t.ask).values():
+    absorbed, skip, runs = {}, {t.id for t in tasks if not t.open and t.outcome == "due"}, None
+    for group in grouped((t for t in tasks if t.id not in skip), lambda t: t.ask).values():
         if not any(not t.open and t.outcome not in (*OK, "stopped") for t in group):
             continue
         bags = {t.id: set(re.findall(r"[a-z0-9]{3,}", short(t.brief).lower())) - STOP for t in group}

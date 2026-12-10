@@ -591,6 +591,50 @@ def test_timer_task_and_its_ask_show_looks_again_time_in_the_budgets_zone_not_wo
     assert view["asks"]["ask-1"]["status"] == "looks again at 6:56 PM"
 
 
+def test_fired_check_back_leaves_work_rows_lane_rows_and_counts_while_open_check_back_stays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(DEFAULT, "zone", "America/Los_Angeles")
+    later = datetime(2026, 12, 3, 18, 56, tzinfo=ZoneInfo("America/Los_Angeles")).timestamp()
+    story = Story()
+    story("owner.said", "web/1", text="Ship the rollout")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
+    story("task", "ask-1", brief="Build rollout artifact", role="builder")
+    real_task, real_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.ended", real_run, outcome="ok", result="Done.")
+    story("task", "ask-1", brief="Check back on deploy", at=60.0)
+    fired_task = f"task-{story.state.seq}"
+    story("deadline.fired", fired_task, deadline=60.0)
+    story("task", "ask-1", brief="Check back again at 6:56 PM", at=later)
+    open_task = f"task-{story.state.seq}"
+
+    assert not story.state[fired_task].open and story.state[fired_task].outcome == "due"
+    assert pages.units(story.state, [real_task, fired_task, open_task]) == ([real_task, open_task], {})
+
+    view = web.project(story.state, 0.0)
+    assert view["asks"]["ask-1"]["tasks"] == [real_task, open_task]
+    lane = next(ln for ln in view["lanes"] if ln["id"] == MAIN)
+    assert lane["tasks"] == {"done": 1, "failed": 0, "working": 1, "stopped": 0, "total": 2}
+    page = view["pages"][f"page-{MAIN}"]
+    tasks_block = next(b for b in page["blocks"] if b["kind"] == "tasks")
+    lane_rows = page["rows"][tasks_block["id"]]["tasks"]
+    assert [r["id"] for r in lane_rows] == [open_task, real_task]
+    assert lane_rows[0]["state"] == "looks again at 6:56 PM"
+
+    ask_item = web.item_row(story.state, "ask-1", 0.0)
+    assert ask_item is not None and ask_item["tasks"] == [real_task, open_task]
+    by = pages.runs_by(story.state)
+    ask_rows = pages.rows(
+        story.state, {"kind": "tasks", "scope": "ask:ask-1"}, 0.0, by, pages.ask_summaries(story.state, by), {}
+    )["tasks"]
+    assert [r["id"] for r in ask_rows] == [open_task, real_task]
+    assert ask_rows[0]["state"] == "looks again at 6:56 PM"
+
+    failed = Task(id="task-10", wait=None, brief="Check back on deploy", ask="ask-1", lane=MAIN, outcome="unstarted")
+    fired = Task(id="task-11", wait=None, brief="Check back on deploy", ask="ask-1", lane=MAIN, outcome="due")
+    assert pages.units(story.state.put(failed, fired), [failed.id, fired.id]) == ([failed.id], {})
+
+
 def test_withdrawn_decisions_stay_listed_with_closed_line_while_answered_and_open_remain() -> None:
     story = routed()
     story("decide", "ask-1", doc=QUESTION)
