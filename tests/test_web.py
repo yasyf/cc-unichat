@@ -2597,10 +2597,40 @@ def test_now_lane_task_counts_match_the_lane_pages_unit_counts() -> None:
     page = view["pages"][f"page-{MAIN}"]
     tasks_block = next(b for b in page["blocks"] if b["kind"] == "tasks")
     rows = page["rows"][tasks_block["id"]]["tasks"]
+    stopped = sum(1 for r in rows if r["state"] == "stopped")
     non_stopped = [r for r in rows if r["state"] != "stopped"]
     done = sum(1 for r in non_stopped if r["state"] == "done")
-    assert lane["tasks"] == {"done": 2, "failed": 0, "working": 0, "stopped": 1, "total": 2}
-    assert (lane["tasks"]["done"], lane["tasks"]["total"]) == (done, len(non_stopped))
+    assert lane["tasks"] == {"done": 2, "failed": 0, "working": 0, "stopped": 0, "total": 2}
+    assert (lane["tasks"]["done"], lane["tasks"]["stopped"], lane["tasks"]["total"]) == (
+        done,
+        stopped,
+        len(non_stopped),
+    )
+
+    story("owner.said", "web/2", text="Audit cache layers")
+    ask2 = f"ask-{story.state.seq}"
+    story("judge.answered", ask2, question="route", lane="lane-stopped", channel=None)
+    story("task", ask2, brief="Inspect redis cache", role="builder")
+    stopped_task, stopped_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("task.stopped", stopped_task, why="No longer needed")
+    story("run.ended", stopped_run, outcome="stopped", result="stopped: No longer needed")
+    story("task", ask2, brief="Inspect sqlite cache", role="builder")
+    story("run.ended", f"run-{story.state.seq}", outcome="ok", result="Done.")
+
+    view2 = web.project(story.state, 10.0)
+    lane2 = next(ln for ln in view2["lanes"] if ln["id"] == "lane-stopped")
+    page2 = view2["pages"]["page-lane-stopped"]
+    tasks_block2 = next(b for b in page2["blocks"] if b["kind"] == "tasks")
+    rows2 = page2["rows"][tasks_block2["id"]]["tasks"]
+    stopped2 = sum(1 for r in rows2 if r["state"] == "stopped")
+    non_stopped2 = [r for r in rows2 if r["state"] != "stopped"]
+    done2 = sum(1 for r in non_stopped2 if r["state"] == "done")
+    assert lane2["tasks"] == {"done": 1, "failed": 0, "working": 0, "stopped": 1, "total": 1}
+    assert (lane2["tasks"]["done"], lane2["tasks"]["stopped"], lane2["tasks"]["total"]) == (
+        done2,
+        stopped2,
+        len(non_stopped2),
+    )
 
 
 @pytest.mark.anyio
