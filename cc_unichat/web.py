@@ -123,10 +123,11 @@ def ask_row(state: State, a: Ask, summary: pages.AskSummary | None, held: Mappin
 
 def decision_row(state: State, d: Decision, at: float) -> dict[str, Any]:
     ch = d.change if isinstance(d, Approval) else None
-    row = {f: getattr(d, f) for f in ("id", "answer", "picked", "open", "ask", "lane")}
+    live = d.open and not pages.rejected(state, d)
+    row = {f: getattr(d, f) for f in ("id", "answer", "picked", "ask", "lane")} | {"open": live}
     row |= {"doc": d.doc, "title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
     closed = {"closed": c} if (c := pages.closed_line(state, d, at)) else {}
-    return row | closed | {"status": "waiting on you" if d.open else "done", "options": options(d)}
+    return row | closed | {"status": "waiting on you" if live else "done", "options": options(d)}
 
 
 def item_row(state: State, id: str, at: float) -> dict[str, Any] | None:
@@ -213,8 +214,8 @@ def project(state: State, at: float) -> dict[str, Any]:
             lane_asks.get(ln.id) or lane_counts[ln.id]["total"] or ln.id in run_at or (page and (page.blocks or head))
         ):
             named = next((a.project for a in lane_asks.get(ln.id, ()) if a.project and a.project != MAIN), None)
-            default = names[ln.id] if ln.context or ln.id == META else names[MAIN]
-            by_proj[names.get(named, named) if named else default].setdefault(ln.id, [])
+            lid = named or (ln.id if ln.context or ln.id == META else MAIN)
+            by_proj[lane_project(state, lid, names)].setdefault(ln.id, [])
     projs = [
         {"name": p, "key": p, "lanes": [
             {"id": i, "asks": a} for i, a in sorted(d.items(), key=lambda x: (not x[1], -lane_at.get(x[0], 0.0), x[0]))
@@ -279,10 +280,16 @@ def rank(state: State, ask: Ask | None) -> int:
     return min((lane.rank for lane in lanes if isinstance(lane, Lane)), default=2)
 
 
+def lane_project(state: State, lid: str, names: Mapping[str, str]) -> str:
+    if isinstance(ln := state.subjects.get(lid), Lane) and ln.context:
+        return context.project_of(ln.context)
+    return names.get(lid, lid)
+
+
 def project_name(state: State, ask: Ask, names: Mapping[str, str]) -> str:
     homed = ask.lane == META or isinstance(ln := state.subjects.get(ask.lane or ""), Lane) and bool(ln.context)
     lid = ask.project if ask.project and ask.project != MAIN else ask.lane if homed else MAIN
-    return names.get(lid, lid)
+    return lane_project(state, lid, names)
 
 
 def item(state: State, decision: Decision, held: Mapping[str, set[str]], busy: bool,

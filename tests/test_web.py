@@ -2223,7 +2223,7 @@ def test_finished_lane_stays_on_now_with_page_summary_and_task_counts() -> None:
     story("lane.configured", "lane-empty", channel="C2")
     story("lane.asked", "ssql-v2", text="Research SandSQL v2 tooling")
     story("task", "ask-3", brief="Audit parser choices", role="research")
-    story("run.ended", "run-4", outcome="ok", result="Done.")
+    story("run.ended", "run-4", outcome="ok", result="Done.", dollars=1.5)
     story("say", "ask-3", doc={"blocks": [{"kind": "text", "text": "Complete."}]}, done=True)
     story("post.published", "post-6", ref="https://acme.slack.com/archives/C1/p6", drawn="h1")
     story(
@@ -2236,8 +2236,10 @@ def test_finished_lane_stays_on_now_with_page_summary_and_task_counts() -> None:
     )
     view = web.project(story.state, 50.0)
     assert view["asks"] == {}
+    assert pages.lane_name(story.state, "ssql-v2") == "Research SandSQL v2 tooling"
     assert [p["name"] for p in view["projects"]] == ["ssql-v2"]
     assert view["projects"][0]["lanes"] == [{"id": "ssql-v2", "asks": []}]
+    assert view["pages"][pages.COST]["rows"]["b0"]["lanes"]["ssql-v2"] == "ssql-v2"
     lane = next(ln for ln in view["lanes"] if ln["id"] == "ssql-v2")
     assert (lane["title"], lane["summary"], lane["page"]) == (
         "SandSQL v2 tooling research is complete",
@@ -2336,8 +2338,8 @@ def test_your_words_closed_decisions_rejected_duplicates_and_run_title() -> None
     child = f"ask-{story.state.seq}"
     story("decide", child, doc=QUESTION)
     first_dec, first_post = f"dec-{story.state.seq}", f"post-{story.state.seq}"
-    story("judge.answered", first_post, question="post", breaks=["wrong thread"])
-    assert not story.state[first_dec].open and pages.rejected(story.state, story.state[first_dec])
+    story("effect.failed", "9.0", kind="publish", error="SlackRefused('bad')", refused={"post": first_post})
+    assert story.state[first_dec].open and pages.rejected(story.state, story.state[first_dec])
     story("decide", child, doc=QUESTION)
     second_dec = f"dec-{story.state.seq}"
     story("task", child, brief="Audit workflows\nCheck every repo.", role="builder")
@@ -2350,6 +2352,10 @@ def test_your_words_closed_decisions_rejected_duplicates_and_run_title() -> None
     assert "your_words" not in view["asks"]["ask-1"]
     assert view["asks"][child]["your_words"] == "Cut CI cost by 90%"
     assert first_dec not in view["decisions"] and second_dec in view["decisions"]
+    assert first_dec not in {i["id"] for i in view["queue"]}
+    assert first_dec not in view["asks"][child]["decisions"]
+    assert f"page-{first_dec}" not in {p["id"] for p in view["listed"]}
+    assert f"page-{second_dec}" in {p["id"] for p in view["listed"]}
     run_row = next(r for r in view["runs"] if r["id"] == run_id)
     end = [m for m in web.history([end_ev], story.state) if m["subject"] == run_id]
     assert end and end[0]["text"] == run_row["summary"] == "Workflow Audit"

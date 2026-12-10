@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from cc_unichat import pages
 from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import refusal
 from cc_unichat.hosts import CAPS, META
@@ -558,6 +559,33 @@ def test_replacing_a_decision_keeps_its_id_updates_its_doc_and_redraws_in_place(
     assert story("decide", "lane-a", doc=updated, replaces="dec-6") == [Effect("publish", {"post": "post-6"})]
     assert story.state["dec-6"].doc["title"] == "Corrected?" and story.state["page-dec-6"].title == "Corrected?"
     assert story.state.defects == {}
+
+
+def test_replacing_a_refused_decision_card_republishes_it_and_lets_his_tap_answer() -> None:
+    story = routed()
+    story("decide", "ask-1", doc=ASKED)
+    story("effect.failed", "3.0", kind="publish", error="SlackRefused('invalid_blocks')", refused={"post": "post-3"})
+    assert story.state["dec-3"].open and not story.state["post-3"].open
+    assert pages.rejected(story.state, story.state["dec-3"])
+
+    updated = {
+        "title": "Fixed card?",
+        "blocks": [
+            {"kind": "text", "text": "Shortened to fit Slack."},
+            {"kind": "options", "options": [{"label": "a"}, {"label": "b"}]},
+        ],
+    }
+    effects = story("decide", "ask-1", doc=updated, replaces="dec-3")
+    assert effects == [Effect("publish", {"post": "post-3"})]
+    assert story.state["dec-3"].open and story.state["post-3"].open
+    assert not pages.rejected(story.state, story.state["dec-3"])
+
+    story("post.published", "post-3", ref="C1/9.0", drawn="new")
+    assert not pages.rejected(story.state, story.state["dec-3"])
+    story("decision.answered", "dec-3", answer="a")
+    assert not story.state["dec-3"].open and story.state["dec-3"].answer == "a"
+    assert story.state["dec-3"].closed is None
+    assert story.state.defects == {"effect.failed:publish": 1}
 
 
 def test_replacing_an_answered_closed_non_decision_or_foreign_decision_is_refused() -> None:

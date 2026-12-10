@@ -81,7 +81,7 @@ def lane_name(state: State, lane_id: str, one_ask: bool = False) -> str:
         return named
     if isinstance(origin := state.subjects.get(lane_id.removeprefix("lane-")), Ask):
         return origin.title or short(origin.words, 60, True)
-    if isinstance(lane := state.subjects.get(lane_id), Lane) and lane.context:
+    if not asks and isinstance(lane := state.subjects.get(lane_id), Lane) and lane.context:
         return context.project_of(lane.context)
     fallback = short(lane_id.removeprefix("lane-").replace("-", " "), 60, True)
     return (asks[0].title or short(asks[0].words, 60, True)) if asks else fallback
@@ -160,6 +160,7 @@ def ask_summaries(state: State, by: Mapping[str, Sequence[Run]], at: float = 0.0
     kids, heard = live_by(state)
     out, meta = {}, {}
     for aid, own in kids.items():
+        own = [s for s in own if not (isinstance(s, Decision) and rejected(state, s))]
         ask, sub = state[aid], [(out[s.id], meta[s.id]) for s in own if isinstance(s, Ask)]
         open_c = {s.id: (s.change if isinstance(s, Approval) else s.id,) for s in own if isinstance(s, Decision)}
         open_c |= {s.id: tuple(s.id if c == s.approval else c for c in (s.approval, s.bypass) if c and state[c].open)
@@ -375,7 +376,8 @@ def shown(state: State, id: str, by: Mapping[str, Sequence[Run]], summaries: Map
         case Decision():
             title = state[s.change].title if isinstance(s, Approval) else s.doc.get("title") or s.title or id
             ans = {"answer": s.answer} if s.answer else {}
-            return base | {"title": title, "status": "waiting on you" if s.open else "done"} | ans
+            live = s.open and not rejected(state, s)
+            return base | {"open": live, "title": title, "status": "waiting on you" if live else "done"} | ans
         case Change():
             wait_you = bool(s.approval and state[s.approval].open)
             st = "done" if s.status in ("merged", "closed") else "waiting on you" if wait_you else "working"
@@ -394,7 +396,13 @@ def rows(state: State, block: Mapping[str, Any], at: float, by: Mapping[str, Seq
     """What a cc-ui block draws live: its `items`, or every task, decision and PR under its `scope`, as they stand."""
     if block["kind"] == "cost":
         cost = summary(state, at)
-        lanes = {id: lane_name(state, id) for id in cost["by"]["lane"] if id != "unknown"}
+        lanes = {
+            id: context.project_of(ln.context)
+            if isinstance(ln := state.subjects.get(id), Lane) and ln.context
+            else lane_name(state, id)
+            for id in cost["by"]["lane"]
+            if id != "unknown"
+        }
         asks = {
             id: a.title or short(a.words, 72, True)
             for id in cost["by"]["ask"]
@@ -447,7 +455,10 @@ def page_title(state: State, page: Page) -> str:
 def derived(state: State, about: Lane, summaries: Mapping[str, AskSummary]) -> list[dict[str, Any]]:
     lid, asks = about.id, {a.id: a for a in state.of(Ask) if a.lane == about.id}
     tasks, live = [t.id for t in state.of(Task) if t.ask in asks], [id for id, a in asks.items() if a.open]
-    wait = [s.id for s in [*state.live(Decision), *state.live(Change)] if type(s) is not Approval and s.lane == lid]
+    wait = [
+        s.id for s in [*state.live(Decision), *state.live(Change)]
+        if type(s) is not Approval and s.lane == lid and not (isinstance(s, Decision) and rejected(state, s))
+    ]
     wait = list(dict.fromkeys([*wait, *(c for id in live for c in summaries[id].controls)]))
     live_asks = [] if len(live) == 1 else live
     if about.context:
@@ -547,10 +558,10 @@ def owner_words(state: State, ask: Ask) -> str | None:
 
 
 def rejected(state: State, d: Decision) -> bool:
-    if d.open or d.answer is not None:
+    if d.answer is not None:
         return False
     ps = [p for p in state.of(Post) if p.about == d.id]
-    return bool(ps) and not any(p.ref for p in ps) and any(p.returned for p in ps)
+    return bool(ps) and not any(p.ref or p.open for p in ps) and any(p.returned for p in ps)
 
 
 def closed_line(state: State, dec: Decision, at: float = 0.0) -> str | None:
