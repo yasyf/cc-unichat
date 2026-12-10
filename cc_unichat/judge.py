@@ -428,8 +428,8 @@ async def judge(id: str, effect: Effect, state: State) -> Outcome | None:
         return None
 
 
-def raw(s: Subject | None, state: State | None = None) -> str | None:
-    if isinstance(s, Ask) and state is not None and answered_card(state, s) is not None:
+def raw(s: Subject | None, state: State) -> str | None:
+    if isinstance(s, Ask) and answered_card(state, s) is not None:
         return None
     return getattr(
         s,
