@@ -4092,3 +4092,70 @@ def test_returned_matches_suffixed_change_ids_and_routes_unsuffixed_to_live_repl
     closed_new = state.put(replace(live, wait=None, status="merged"))
     got_suffixed_closed = run.returned(closed_new, Event(12, 0.0, "run.ended", "run-1", {"outcome": "ok"}))
     assert [c["id"] for c in got_suffixed_closed["changes"]] == ["o/r#221.42"]
+
+
+async def test_stopping_a_live_run_emits_one_stopped_ended_event_and_a_dead_open_run_still_ends_lost(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pin_claude_owner(monkeypatch)
+    gate = fakes / "gate"
+    monkeypatch.setenv("FAKE_SPLIT", "2")
+    monkeypatch.setenv("FAKE_GATE", str(gate))
+
+    async def start_worker(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "owner ready"}
+        return await run.start(id, effect, state)
+
+    executors = {
+        **EXECUTORS,
+        "run.start": start_worker,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "title": title,
+    }
+    server = Daemon(Log(run.HOME / "log.db"), executors)
+    server.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    await settle(server)
+
+    def started_workers() -> list[Event]:
+        return [
+            e for e in server.log.events() if e.kind == "run.started" and server.state[e.subject].role == "operator"
+        ]
+
+    server.submit("task", "ask-1", {"brief": "work", "role": "operator"})
+    await until_true(lambda: started_workers() and kinds(server, "run.alive", started_workers()[0].subject))
+    stop_run_id = started_workers()[0].subject
+    stop_task_id = server.state[stop_run_id].about
+    await until_true(
+        lambda: any(e.kind == "run.follow" and e.data["run"] == stop_run_id for _, e in server.log.pending())
+    )
+
+    server.submit("task.stopped", stop_task_id, {"why": "superseded"})
+    await settle(server)
+
+    [ended] = kinds(server, "run.ended", stop_run_id)
+    assert ended.data["outcome"] == "stopped"
+    assert ended.data["result"] == "stopped: superseded"
+    assert server.log.pending() == []
+    follow_eff = Effect("run.follow", {"run": stop_run_id, "stream": server.state[stop_run_id].stream, "offset": 0})
+    assert await run.follow("9.0", follow_eff, server.state) is None
+    assert await run.check("9.1", Effect("run.check", {"run": stop_run_id}), server.state) is None
+    assert await run.stop("9.2", Effect("run.stop", {"run": stop_run_id}), server.state) is None
+
+    server.submit("task", "ask-1", {"brief": "vanish", "role": "operator"})
+    await until_true(lambda: len(started_workers()) == 2 and kinds(server, "run.alive", started_workers()[1].subject))
+    lost_run_id = started_workers()[1].subject
+    lost_pid = server.state[lost_run_id].pid
+    assert lost_pid is not None
+    os.killpg(lost_pid, 9)
+    await until_true(lambda: not run.living(lost_pid))
+    deadline = server.state[lost_run_id].wait.deadline
+    server.submit("deadline.fired", lost_run_id, {"deadline": deadline})
+    await settle(server)
+
+    [lost] = kinds(server, "run.ended", lost_run_id)
+    assert lost.data["outcome"] == "lost"
+    assert server.log.pending() == []
+    server.log.db.close()
