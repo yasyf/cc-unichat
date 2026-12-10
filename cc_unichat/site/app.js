@@ -701,10 +701,8 @@ function activeQueueAsks() {
   if (show === 'decisions') return [];
   const project = route.params.get('project');
   const priority = route.params.get('priority');
-  const queuedAsks = new Set(view.queue.map((q) => q.ask).filter(Boolean));
   return entries(view.asks)
-    .filter(([id, a]) => !a.about && a.status !== 'done'
-      && (!queuedAsks.has(id) || askLiveStep(id, a) || a.tasks.some((tid) => view.tasks[tid]?.status === 'working'))
+    .filter(([, a]) => !a.about && !['done', 'idle', 'unanswered', 'waiting on you'].includes(a.status)
       && (show !== 'changes' || a.changes.some((cid) => view.changes[cid]))
       && (project == null || a.project === (projectFor(project)?.name ?? project))
       && (!priority || a.priorities.includes(priority) || a.lane === priority))

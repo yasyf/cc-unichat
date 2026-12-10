@@ -25,13 +25,13 @@ from .effects import HOME
 from .hosts import META, local, running, seq
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task
 from .picture import MODULES, SITE
-from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, on, publish, redraw
+from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, child_of, on, publish, redraw, unheard
 from .spend import BUDGET, clock, lane_of, summary
 
 COST, DASHBOARD, OK = "cost", "http://127.0.0.1:41330/", ("ok", "handoff", "due", "forwarded", "answered")
 BOUND = set("cards live progress tasks waits approve stack staging path change cost metrics custom".split())
 KINDS = json.loads((SITE / "kinds.schema.json").read_text())
-STOP = frozenset({"a", "an", "and", "for", "from", "in", "of", "on", "the", "to", "with"})
+STOP, IDLE = frozenset("a an and for from in of on the to with".split()), ("idle", "unanswered")
 ROLES = {"owner": "Coordinator", "builder": "Builder", "implement": "Implementer", "side": "Side chat"}
 ROLES |= {"rote": "Worker", "operator": "Operator", "judge": "Triage"}
 
@@ -114,6 +114,10 @@ def runs_by(state: State) -> dict[str, list[Run]]:
     return grouped((r for r in state.of(Run) if r.role != "judge"), lambda r: r.about)
 
 
+def live_by(state: State) -> dict[str, list[Subject]]:
+    return grouped((s for s in state.subjects.values() if s.open), child_of)
+
+
 def produced(state: State) -> dict[str, list[dict[str, Any]]]:
     """What each run made, keyed by run id: its context records and the pull requests it reported."""
     out: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -155,15 +159,20 @@ def due_at(state: State, task: Task, at: float = 0.0) -> str | None:
     return f"looks again {clock(state, due, 'at %-I:%M %p' if same else '%b %-d at %-I:%M %p')}"
 
 
-def ask_status(state: State, ask: Ask, by: Mapping[str, Sequence[Run]], at: float = 0.0) -> tuple[str, str | None]:
+def ask_status(state: State, ask: Ask, by: Mapping[str, Sequence[Run]],
+               kids: Mapping[str, Sequence[Subject]] | None = None,
+               skip: str | None = None, at: float = 0.0) -> tuple[str, str | None]:
     if not ask.open:
         return "done", None
-    live = [state[id] for id in (ask.wait.until if ask.wait else ()) if id in state.subjects]
-    if (ask.wait and ask.wait.owner) or any(
-        isinstance(s, Decision) or (isinstance(s, Change) and s.approval and state[s.approval].open) for s in live
-    ):
+    kids = live_by(state) if kids is None else kids
+    own = (*(state[i] for i in ask.wait.until if i != skip and i in state.subjects), *kids.get(ask.id, ()))
+    live = [s for s in {s.id: s for s in own if s.open}.values()
+            if not (isinstance(s, Ask) and ask_status(state, s, by, kids, skip, at)[0] in IDLE)]
+    if any(isinstance(s, Decision) or (isinstance(s, Change) and s.approval and state[s.approval].open) for s in live):
         return "waiting on you", None
-    if live and all(isinstance(s, Task) and due_at(state, s, at) for s in live):
+    if not live:
+        return ("working" if ask.wait.deadline is not None else "unanswered" if unheard(state, ask) else "idle"), None
+    if all(isinstance(s, Task) and due_at(state, s, at) for s in live):
         return due_at(state, min(live, key=lambda t: t.wait.deadline), at), None
     helds = [run_status(state, r)[1] for s in live for r in ([s] if isinstance(s, Run) else by.get(s.id, ())) if r.open]
     return ("held", helds[-1]) if helds and all(helds) else ("working", None)
@@ -340,13 +349,13 @@ BEFORE.append(
 )
 
 
-def shown(state: State, id: str, by: Mapping[str, Sequence[Run]],
-          attempts: Sequence[dict[str, Any]] = (), at: float = 0.0) -> dict[str, Any]:
+def shown(state: State, id: str, by: Mapping[str, Sequence[Run]], attempts: Sequence[dict[str, Any]] = (),
+          kids: Mapping[str, Sequence[Subject]] | None = None, at: float = 0.0) -> dict[str, Any]:
     s, waits = state[id], sorted(state[id].wait.until) if state[id].wait else []
     base: dict[str, Any] = {"id": id, "kind": type(s).__name__.lower(), "open": s.open, "waits": waits}
     match s:
         case Ask():
-            st, reason = ask_status(state, s, by, at)
+            st, reason = ask_status(state, s, by, kids, at=at)
             return base | {"title": s.title or s.words, "status": st} | ({"reason": reason} if reason else {})
         case Task():
             st, reason, progress, prior = task_info(state, s, by.get(id, ()), attempts, at)
@@ -364,8 +373,7 @@ def shown(state: State, id: str, by: Mapping[str, Sequence[Run]],
             st, _, reason = run_status(state, s)
             return base | {"title": role_name(s.role), "status": st} | ({"reason": reason} if reason else {})
         case Record():
-            done = s.status in ("done", "ruled", "superseded", "closed")
-            st = "done" if done else "waiting on you" if s.wait and s.wait.owner else "working"
+            st = "done" if s.status in ("done", "ruled", "superseded", "closed") else "working"
             return base | {"title": s.title or id, "status": st, "record_kind": s.kind, "path": s.path}
     return base | {"title": getattr(s, "title", None) or id, "status": "working" if s.open else "done"}
 
@@ -381,8 +389,8 @@ def rows(state: State, block: Mapping[str, Any], at: float) -> dict[str, Any]:
     picked = list(dict.fromkeys([*block.get("items", ()), *block.get("questions", ()), *block.get("prs", ()), *steps]))
     named = picked or ([block["change"]] if block.get("change") else None)
     ids = named or [s.id for s in work if s.ask in asks or kind in ("lane", "priority") and s.lane == of]
-    (kept, absorbed), by, made = units(state, [i for i in ids if i in state.subjects]), runs_by(state), produced(state)
-    items = [shown(state, i, by, absorbed.get(i, ()), at) for i in kept]
+    (kept, absorbed), by, kids = units(state, [i for i in ids if i in state.subjects]), runs_by(state), live_by(state)
+    items, made = [shown(state, i, by, absorbed.get(i, ()), kids, at) for i in kept], produced(state)
     out: dict[str, list[dict[str, Any]]] = {"items": items, "decisions": [], "prs": [], "tasks": []}
     for item, s in ((i, state[i["id"]]) for i in items):
         runs = by.get(s.id, ())
@@ -431,7 +439,7 @@ def derived(state: State, about: Lane, at: float = 0.0) -> list[dict[str, Any]]:
     waits = [{"kind": "waits", "title": "Waiting on you", "items": wait}] if wait else []
     raw = [*waits, *({"kind": k, "items": xs} for k, xs in pairs if xs)]
     if not raw and len(live) == 1:
-        st, reason = ask_status(state, state[live[0]], runs_by(state), at)
+        st, reason = ask_status(state, state[live[0]], runs_by(state), at=at)
         kind = {"working": "working", "held": "blocked", "done": "done"}.get(st, "waiting")
         txt = reason or ("Working on it" if st == "working" else st.capitalize())
         raw = [{"kind": "status", "state": kind, "text": txt}]
