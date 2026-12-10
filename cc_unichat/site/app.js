@@ -63,6 +63,8 @@ let mapKey = '';
 let mapData = new Map();
 let mapSelected = null;
 let mapObserver = null;
+let mapResizeObserver = null;
+let mapFocusedBlock = null;
 const mapStates = new Map();
 const lastRunProgress = new Map();
 const lastTaskProgress = new Map();
@@ -1576,11 +1578,19 @@ function watchMapRings(host) {
   refreshMapRings(host);
 }
 
+function fitFocusedMap(host) {
+  const fit = host?.querySelector('.smap.focused button[data-z="fit"]');
+  if (fit) fit.click();
+}
+
 function renderMap() {
   const host = $('#architecture');
   if (!host) {
     mapObserver?.disconnect();
     mapObserver = null;
+    mapResizeObserver?.disconnect();
+    mapResizeObserver = null;
+    mapFocusedBlock = null;
     if (mapHandle) mapHandle.destroy();
     mapHandle = null; mapHost = null; mapKey = ''; mapSelected = null;
     return;
@@ -1590,6 +1600,9 @@ function renderMap() {
   if (!doc.nodes.length) {
     mapObserver?.disconnect();
     mapObserver = null;
+    mapResizeObserver?.disconnect();
+    mapResizeObserver = null;
+    mapFocusedBlock = null;
     mapHandle?.destroy();
     mapHandle = null; mapHost = null; mapKey = ''; mapSelected = null;
     patch(host, '<div class="empty-state"><h2>No work on the map yet.</h2></div>');
@@ -1601,20 +1614,40 @@ function renderMap() {
   if (mapHost !== host) {
     mapObserver?.disconnect();
     mapObserver = null;
+    mapResizeObserver?.disconnect();
+    mapResizeObserver = null;
+    mapFocusedBlock = null;
     mapHandle?.destroy();
     mapHost = host;
     host._html = null;
-    mapHandle = mount(host, doc, { key: false, fill: true, state: mapStates.get(`${route.page}/${route.id}`), onState: (state) => {
+    const saved = mapStates.get(`${route.page}/${route.id}`);
+    mapFocusedBlock = saved?.block ? `${saved.focus ?? ''}|${saved.block}` : null;
+    mapHandle = mount(host, doc, { key: false, fill: true, state: saved, onState: (state) => {
       mapStates.set(`${route.page}/${route.id}`, state);
       const selected = state.part || state.block || state.focus;
       mapSelected = selected && mapData.has(selected) ? selected : null;
+      const focusedBlock = state.block ? `${state.focus ?? ''}|${state.block}` : null;
+      if (focusedBlock && focusedBlock !== mapFocusedBlock) {
+        mapFocusedBlock = focusedBlock;
+        requestAnimationFrame(() => { if (mapHost === host) fitFocusedMap(host); });
+      } else if (!focusedBlock) {
+        mapFocusedBlock = null;
+      }
       renderContext();
     } });
     host.addEventListener('click', (event) => {
       const selected = event.target.closest('[data-part], [data-block]');
       if (selected) { mapSelected = selected.dataset.part || selected.dataset.block; renderContext(); }
     });
-    mapHandle.ready.then(() => { if (mapHost === host) watchMapRings(host); });
+    mapResizeObserver = new ResizeObserver(() => {
+      if (mapHost === host && mapFocusedBlock) requestAnimationFrame(() => { if (mapHost === host && mapFocusedBlock) fitFocusedMap(host); });
+    });
+    mapResizeObserver.observe(host);
+    mapHandle.ready.then(() => {
+      if (mapHost !== host) return;
+      watchMapRings(host);
+      if (mapFocusedBlock) requestAnimationFrame(() => { if (mapHost === host && mapFocusedBlock) fitFocusedMap(host); });
+    });
   } else if (serialized !== mapKey) {
     mapHandle.update(doc);
     requestAnimationFrame(() => { if (mapHost === host) refreshMapRings(host); });
