@@ -426,7 +426,7 @@ dialog h2 { font-size: 22px; font-weight: 530; letter-spacing: -.5px; margin-top
 .visual-dialog { width: min(1240px, calc(100vw - 40px)); }
 .visual-dialog header { align-items: center; font-size: 12px; color: var(--muted); }
 #visual-expanded { padding-top: 24px; overflow: auto; }
-#visual-expanded svg { max-width: none; height: auto; display: block; }
+#visual-expanded svg { max-width: 100%; height: auto; display: block; }
 noscript { display: block; padding: 30px; text-align: center; }
 @media (min-width: 1800px) {
   .workspace { padding: 0 64px; }
@@ -550,6 +550,7 @@ noscript { display: block; padding: 30px; text-align: center; }
   .related-row { gap: 12px; font-size: 11px; }
   .related-row .muted { font-size: 9px; }
   dialog { padding: 22px; }
+  #visual-expanded svg { max-width: none; }
 }
 @media (pointer: coarse) {
   #key-hints, .ask-details kbd, .choice kbd, .choice-shortcut, .rail-step kbd, .composer-bottom > span, .answered kbd, .quiet-receipt kbd { display: none; }
