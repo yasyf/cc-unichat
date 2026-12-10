@@ -259,11 +259,8 @@ def picks(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
     card = state[data["about"]]
     ask = "`answer` is the owner's own words answering `card`. Does it pick `options.{}`, alone or with others?"
     no = "It names a different option, or an answer of their own that no option names."
-    blocks = [b for b in card.doc.get("blocks", ()) if b.get("options")]
-    rec = next(({"recommended": b["recommended"]} for b in blocks if b.get("recommended")), {})
-    opts = [named(o, ("label", "detail")) if o.get("detail") else o["label"] for b in blocks for o in b["options"]]
-    options = dict(enumerate(opts))
-    return {"card": card.doc.get("title", ""), "answer": card.answer, "options": options} | rec, {
+    options = dict(enumerate(labels(card)))
+    return {"card": card.doc, "answer": card.answer, "options": options}, {
         str(n): Yes(ask.format(n), "It picks that option, alone or combined with another.", no) for n in options
     }
 
