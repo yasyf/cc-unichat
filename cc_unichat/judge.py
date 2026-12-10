@@ -19,7 +19,7 @@ from .changes import Approval, Change
 from .doc import Doc, clean_title, title_rules, usable_title
 from .effects import Outcome, executor
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, until
-from .pages import Page, answered_card, page_title
+from .pages import Page, answered_card, page_title, run_titled
 from .reduce import AFTER, MAIN, Result, on, owning, unanswered
 from .speak import flat, problems
 
@@ -434,7 +434,7 @@ def raw(s: Subject | None, state: State) -> str | None:
         return None
     return getattr(
         s,
-        {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and s.outcome == "ok" else "_"),
+        {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and run_titled(s) else "_"),
         None,
     )
 
@@ -532,7 +532,7 @@ on("title.off")(lambda state, event: (state, []))
 @on("titled")
 def titled(state: State, event: Event) -> Result:
     if (s := state.subjects.get(event.subject)) and event.data.get("text") in (None, raw(s, state)):
-        if isinstance(s, Ask) and answered_card(state, s) is not None:
+        if isinstance(s, Ask) and answered_card(state, s) is not None or isinstance(s, Run) and not run_titled(s):
             return (state.put(replace(s, title=None)), []) if s.title is not None else (state, [])
         got = clean_title(event.data.get("title"))
         if usable_title(got):
