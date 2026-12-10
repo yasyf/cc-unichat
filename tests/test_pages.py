@@ -775,9 +775,9 @@ def test_options_block_with_reason_validates_and_missing_cc_ui_fails_cleanly(
         pages.check(page)
 
 
-def test_fixture_page_with_every_emitted_block_kind_validates_under_v041() -> None:
+def test_fixture_page_with_every_emitted_block_kind_validates_under_v042() -> None:
     installed_pkg = json.loads((pages.MODULES / "cc-ui/package.json").read_text())
-    assert installed_pkg["version"] == "0.4.1"
+    assert installed_pkg["version"] == "0.4.2"
     arch_doc = {
         "arch": 1,
         "name": "handover",
@@ -981,7 +981,6 @@ def test_listed_judges_decision_pages_by_their_id_even_when_redrawn_or_orphaned(
     assert {p["id"] for p in pages.listed(story.state)} == {"page-lane-a", f"page-{second}"}
 
 
-
 def test_listed_carries_open_and_answer_for_open_answered_and_lane_pages() -> None:
     story = routed()
     story("decide", "ask-1", doc=QUESTION)
@@ -1114,9 +1113,3 @@ def test_stopped_task_is_neutral_and_never_counted_as_an_earlier_attempt_failure
         [],
     )
     assert pages.run_status(story.state, story.state[first_run]) == ("stopped", None, "Superseded by fresh check-back")
-
-
-
-
-
-
