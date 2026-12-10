@@ -128,7 +128,7 @@ class Post(Subject):
     broadcast: bool = False
     returned: tuple[str, ...] = ()
     needs: bool = False
-    folded: bool = False
+    folded: bool | str = False
     supersedes: str | None = None
     lands: float | None = None
 
