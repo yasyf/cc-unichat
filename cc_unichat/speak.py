@@ -6,7 +6,7 @@ from dataclasses import replace
 from typing import Any
 
 from . import config, reduce
-from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError
+from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Text
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Subject, Task, until
 from .reduce import HANDLERS, RULES, Result, addressed, advise, on, permalink, publish, returned, settle, withdraw
 
@@ -126,7 +126,9 @@ def rewritten(state: State, event: Event) -> Result:
     if not isinstance(post, Post) or post.gone or post.folded or not post.ref or sup or cur != w:
         return state, []
     try:
-        ok = set(n) == set(w) and n != w and not problems(d := Doc.of(n), state) and set(d.refs) == set(Doc.of(w).refs)
+        d, o = Doc.of(n), Doc.of(w)
+        a, b = ([s for k in x.blocks if isinstance(k, Text) and REF.fullmatch(s := k.text.strip())] for x in (d, o))
+        ok = set(n) == set(w) and n != w and not problems(d, state) and set(d.refs) == set(o.refs) and a == b
     except (DocError, TypeError):
         ok = False
     return publish(state, event, replace(post, doc={**post.doc, **n}, tries=0)) if ok else (state, [])
