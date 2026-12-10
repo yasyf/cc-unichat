@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,7 @@ import pytest
 
 from cc_unichat import pages
 from cc_unichat.changes import Approval, Change
-from cc_unichat.daemon import refusal
+from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Run, State, Task, Wait, until
@@ -40,6 +41,12 @@ def routed() -> Story:
     story("owner.said", "C1/1.0", text="ship it", channel="C1")
     story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
     return story
+
+
+async def settle(daemon: Daemon) -> None:
+    while daemon.running:
+        done, _ = await asyncio.wait(daemon.running)
+        await asyncio.gather(*done)
 
 
 def test_a_message_is_acked_and_routed_with_no_model_call() -> None:

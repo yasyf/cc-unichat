@@ -21,7 +21,7 @@ from cc_unichat.model import Ask, Effect, Lane, Release, Run, State, Task, Wait
 from cc_unichat.reduce import RUN_LEASE
 from cc_unichat.run import warm
 
-from .test_reduce import routed
+from .test_reduce import routed, settle
 
 
 class SSEStream(httpx.AsyncByteStream):
@@ -488,11 +488,9 @@ async def test_daemon_supervises_implement_run_into_web_projection_and_archives_
     }
     daemon = Daemon(Log(home / "log.db"), executors)
     daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
-    while daemon.running:
-        await asyncio.gather(*list(daemon.running))
+    await settle(daemon)
     daemon.submit("task", "ask-1", {"brief": "fix it", "role": "implement", "repo": "o/r"})
-    while daemon.running:
-        await asyncio.gather(*list(daemon.running))
+    await settle(daemon)
 
     runs = [r for r in daemon.state.of(Run) if r.role == "implement"]
     assert len(runs) == 1
