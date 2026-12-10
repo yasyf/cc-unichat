@@ -452,7 +452,7 @@ def stale_title(s: Subject, state: State) -> bool:
         and (text := raw(s, state))
         and (
             (s.open and isinstance(s, Ask | Task))
-            or not usable_title(s.title)
+            or not usable_title(s.title, text)
             or (isinstance(s, Ask) and s.title.strip().lower() == text.strip().lower())
         )
     )
@@ -463,8 +463,8 @@ def unfinished(s: Subject, state: State) -> bool:
         isinstance(s, Ask | Task | Run)
         and s.title
         and s.title_digest == TITLE_DIGEST
-        and not usable_title(s.title)
-        and raw(s, state)
+        and (text := raw(s, state))
+        and not usable_title(s.title, text)
     )
 
 
@@ -510,7 +510,9 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
         return "title.off", about, {}
     sub, ask = state.subjects.get(about), state.subjects.get(spend.ask_of(state, about) or "")
     meta = [f"Kind: {type(sub).__name__.lower()}"] if sub else []
-    meta += [f"Ask: {ask.title}"] if isinstance(ask, Ask) and ask.id != about and usable_title(ask.title) else []
+    meta += (
+        [f"Ask: {ask.title}"] if isinstance(ask, Ask) and ask.id != about and usable_title(ask.title, ask.words) else []
+    )
     body = config.text("voice/titles.md").strip()
     prompt = "\n".join([body, "", *meta, f"Record:\n{text}"])
     try:
@@ -519,7 +521,7 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
         said = await spawnllm.call(prompt, backend=small(await config.secret(name, fresh=True) or key))
     digest = title_digest(body)
     cleaned = clean_title(said)
-    return "titled", about, {"title": cleaned if usable_title(cleaned) else None, "text": text, "digest": digest}
+    return "titled", about, {"title": cleaned if usable_title(cleaned, text) else None, "text": text, "digest": digest}
 
 
 def small(key: str) -> OpenAiEndpointBackend:
@@ -531,13 +533,13 @@ on("title.off")(lambda state, event: (state, []))
 
 @on("titled")
 def titled(state: State, event: Event) -> Result:
-    if (s := state.subjects.get(event.subject)) and event.data.get("text") in (None, raw(s, state)):
+    if (s := state.subjects.get(event.subject)) and event.data.get("text") in (None, src := raw(s, state)):
         if isinstance(s, Ask) and answered_card(state, s) is not None or isinstance(s, Run) and not run_titled(s):
             return (state.put(replace(s, title=None)), []) if s.title is not None else (state, [])
         got = clean_title(event.data.get("title"))
-        if usable_title(got):
+        if usable_title(got, src):
             return state.put(replace(s, title=got, title_digest=event.data.get("digest") or s.title_digest)), []
-        keep = clean_title(s.title) if usable_title(s.title) else None
+        keep = clean_title(s.title) if usable_title(s.title, src) else None
         digest = event.data.get("digest") or s.title_digest
         if keep != s.title or digest != s.title_digest:
             return state.put(replace(s, title=keep, title_digest=digest)), []
