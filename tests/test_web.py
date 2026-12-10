@@ -2765,3 +2765,40 @@ def test_free_text_answers_never_surface_as_titles_lane_names_cost_labels_or_for
     )
     assert "sk_live_secret" not in projected_labels
     assert secret[:20] not in projected_labels
+
+
+@pytest.mark.anyio
+async def test_history_page_renders_each_candidate_once_and_dedupes_across_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(web, "PAGE", 3)
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    daemon.submit("owner.said", "web/1", {"text": "Ship the fix"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", "ask-1", {"brief": "Run migration", "role": "builder"})
+    worker = f"run-{daemon.state.seq}"
+    daemon.submit("run.ended", worker, {"outcome": "ok", "result": "Migrated."})
+    first_end = daemon.state.seq
+    for i in range(6):
+        turn = next(r.id for r in daemon.state.live(Run) if r.role == "owner")
+        daemon.submit("run.ended", turn, {"outcome": "ok", "result": f"turn {i}"})
+        daemon.submit("lane.asked", MAIN, {"text": f"follow up {i}"})
+    daemon.submit("run.ended", worker, {"outcome": "lost", "result": "process exited"})
+
+    calls = 0
+    real_moment = web.moment
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_moment(*args, **kwargs)
+
+    monkeypatch.setattr(web, "moment", counted)
+    page = channel.page()
+    total_candidates = len(daemon.log.page(web.MOMENTS, 0, daemon.state.seq + 1, 100))
+    assert calls == total_candidates
+    worker_ends = [m for m in page["history"] if m["subject"] == worker]
+    assert len(worker_ends) == 1 and worker_ends[0]["seq"] == first_end
+    for task in daemon.running:
+        task.cancel()

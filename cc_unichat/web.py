@@ -584,22 +584,34 @@ class Web:
             woke.set()
 
     def page(self, after: int = 0, before: int | None = None) -> dict[str, Any]:
-        state, cursor, chunks = self.daemon.state, before or self.daemon.state.seq + 1, []
-        hist: list[dict[str, Any]] = []
-        while len(hist) < PAGE:
+        state, cursor = self.daemon.state, before or self.daemon.state.seq + 1
+        names, count, full = lane_names(state), 0, False
+        rows: list[dict[str, Any] | None] = []
+        seen: dict[str, int] = {}
+        while count < PAGE:
             chunk = self.daemon.log.page(MOMENTS, after, cursor, PAGE)
             if not chunk:
+                full = False
                 break
-            chunks.append(chunk)
-            cursor = chunk[0].seq
-            hist = history([e for c in reversed(chunks) for e in c], state)
-            if len(chunk) < PAGE:
+            cursor, full = chunk[0].seq, len(chunk) == PAGE
+            for e in reversed(chunk):
+                if (m := moment(e, state, names)) is None:
+                    continue
+                if m["kind"] in ("merged", "run.ended"):
+                    if (prev := seen.get(m["subject"])) is not None:
+                        rows[prev] = None
+                    else:
+                        count += 1
+                    seen[m["subject"]] = len(rows)
+                else:
+                    count += 1
+                rows.append(m)
+            if not full:
                 break
+        hist = [m for m in reversed(rows) if m is not None]
         extra = len(hist) > PAGE
         hist = hist[-PAGE:]
-        has_older = extra or (
-            bool(chunks) and len(chunks[-1]) == PAGE and bool(self.daemon.log.page(MOMENTS, after, cursor, 1))
-        )
+        has_older = extra or (full and bool(self.daemon.log.page(MOMENTS, after, cursor, 1)))
         more = (hist[0]["seq"] if extra else cursor) if hist and has_older else None
         span = (
             {"from": hist[0]["at"], "to": hist[-1]["at"], "complete": more is None}
