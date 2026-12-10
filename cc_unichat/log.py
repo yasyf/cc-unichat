@@ -27,15 +27,7 @@ SCALARS = (str, int, float, bool, type(None))
 
 Outbox = list[tuple[str, Effect]]
 Sent = dict[str, tuple[str, dict[str, Any]]]
-
-
-def migrate_folded(value: Any) -> bool | str:
-    if type(value) is not bool:
-        raise TypeError(f"expected bool, got {type(value).__name__}")
-    return value
-
-
-MIGRATE: dict[tuple[str, str], Callable[[Any], Any]] = {("Post", "folded"): migrate_folded}
+MIGRATE: dict[tuple[str, str], Callable[[Any], Any]] = {}
 
 
 class StateError(RuntimeError): ...

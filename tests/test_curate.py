@@ -48,7 +48,8 @@ def test_a_threads_posts_are_curated_once_the_burst_settles_and_the_newest_alway
     assert answers == {"fold": [second], "covers": {second: third}, "remove": [first]}
     effects = story("judge.answered", "curate-lane-a", question="curate", **answers)
     assert effects == [Effect("publish", {"post": second}), Effect("retract", {"post": first})]
-    assert story.state[second].folded == third and story.state[first].gone and not story.state["curate-lane-a"].open
+    assert story.state[second].folded is True and story.state[second].cover == third
+    assert story.state[first].gone and not story.state["curate-lane-a"].open
     story.at += 1
     said(story, "one more")
     later = story.state["curate-lane-a"]
@@ -56,7 +57,7 @@ def test_a_threads_posts_are_curated_once_the_burst_settles_and_the_newest_alway
     effects = story("deadline.fired", "curate-lane-a", deadline=later.wait.deadline)
     assert curate.ask(story.state, effects[0].data)[1].keys() == {third}
     assert story("curated", "lane-a", keep=[second]) == [Effect("publish", {"post": second})]
-    assert story.state[second].folded is False
+    assert story.state[second].folded is False and story.state[second].cover is None
 
 
 def test_a_republished_old_post_arms_no_pass_and_a_pass_with_nothing_to_weigh_closes_without_asking() -> None:
@@ -81,7 +82,8 @@ def test_a_removed_root_with_replies_is_folded_so_the_replies_keep_their_parent(
     story("post.published", reply_id, ref=f"{story.state[root].ref[:-3]}901?thread_ts=1700000000.000900&cid=C1")
     effects = story("curated", "lane-a", remove=[alone, root])
     assert effects == [Effect("retract", {"post": alone}), Effect("publish", {"post": root})]
-    assert story.state[alone].gone and story.state[root].folded is True and not story.state[root].gone
+    assert story.state[alone].gone and story.state[root].folded is True and story.state[root].cover is None
+    assert not story.state[root].gone
 
     story("curated", "lane-a", remove=[reply_id])
     assert story.state[reply_id].gone and not reduce.has_replies(story.state, story.state[root])
@@ -194,7 +196,7 @@ def test_a_folded_post_keeps_tables_images_and_links_what_covers_it_and_never_cu
     story = threaded()
     first, second = said(story, "old numbers"), said(story, "new numbers")
     story("judge.answered", "curate-lane-a", question="curate", fold=[first], covers={first: second}, remove=[])
-    assert story.state[first].folded == second
+    assert story.state[first].folded is True and story.state[first].cover == second
     drawn = asyncio.run(Slack(unused, Path()).draw(story.state[first], story.state))
     assert [b["type"] for b in drawn.blocks] == ["rich_text", "container"]
     assert drawn.blocks[0]["elements"][0]["elements"] == [
@@ -238,7 +240,7 @@ def test_fold_as_covered_is_offered_only_for_a_later_live_post_with_the_same_abo
     answers = curate.picked(story.state, data, {p1: "fold", p2: "keep", p3: "keep"})
     assert answers == {"fold": [p1], "covers": {p1: p3}, "remove": []}
     story("judge.answered", "curate-lane-a", question="curate", **answers)
-    assert story.state[p1].folded == p3
+    assert story.state[p1].folded is True and story.state[p1].cover == p3
     drawn = asyncio.run(Slack(unused, Path()).draw(story.state[p1], story.state))
     assert [b["type"] for b in drawn.blocks] == ["rich_text", "container"]
     assert drawn.blocks[0]["elements"][0]["elements"] == [
@@ -268,7 +270,7 @@ def test_bare_fold_and_removed_root_with_replies_say_only_folded() -> None:
     story("page", "lane-a", page="page-lane-a", title="Lane plan", blocks=[{"kind": "text", "text": "all set"}])
     first, _second = said(story, "old numbers"), said(story, "new numbers")
     story("curated", "lane-a", fold=[first])
-    assert story.state[first].folded is True
+    assert story.state[first].folded is True and story.state[first].cover is None
     slack = Slack(unused, Path())
     bare = asyncio.run(slack.draw(story.state[first], story.state))
     assert bare.blocks[0]["elements"][0]["elements"] == [{"type": "text", "text": "Folded"}]
@@ -278,7 +280,7 @@ def test_bare_fold_and_removed_root_with_replies_say_only_folded() -> None:
     reply_ref = f"{story.state[root].ref[:-3]}801?thread_ts=1700000000.000800&cid=C1"
     story("post.published", reply.data["post"], ref=reply_ref)
     story("curated", "lane-a", remove=[root])
-    assert story.state[root].folded is True and not story.state[root].gone
+    assert story.state[root].folded is True and story.state[root].cover is None and not story.state[root].gone
     removed = asyncio.run(slack.draw(story.state[root], story.state))
     assert removed.blocks[0]["elements"][0]["elements"] == [{"type": "text", "text": "Folded"}]
 
@@ -326,7 +328,7 @@ def test_withdrawing_the_stored_cover_redraws_the_folded_post_as_plain_folded() 
     story("page", "lane-a", page="page-lane-a", title="Lane plan", blocks=[{"kind": "text", "text": "all set"}])
     first, second = said(story, "v1"), said(story, "v2")
     story("judge.answered", "curate-lane-a", question="curate", fold=[first], covers={first: second}, remove=[])
-    assert story.state[first].folded == second
+    assert story.state[first].folded is True and story.state[first].cover == second
     slack = Slack(unused, Path())
     assert asyncio.run(slack.draw(story.state[first], story.state)).blocks[0]["elements"][0]["elements"] == [
         {"type": "text", "text": "Folded: "},
@@ -335,7 +337,7 @@ def test_withdrawing_the_stored_cover_redraws_the_folded_post_as_plain_folded() 
 
     effects = story("curated", "lane-a", remove=[second])
     assert effects == [Effect("retract", {"post": second}), Effect("publish", {"post": first})]
-    assert story.state[first].folded is True
+    assert story.state[first].folded is True and story.state[first].cover is None
     assert asyncio.run(slack.draw(story.state[first], story.state)).blocks[0]["elements"][0]["elements"] == [
         {"type": "text", "text": "Folded"}
     ]
@@ -346,7 +348,7 @@ def test_withdrawing_the_stored_cover_redraws_the_folded_post_as_plain_folded() 
     ref = f"{THREAD[:-3]}950?thread_ts=1700000000.000100&cid=C1"
     effects = story("post.published", fifth, ref=ref)
     assert Effect("retract", {"post": fourth}) in effects and Effect("publish", {"post": third}) in effects
-    assert story.state[third].folded is True
+    assert story.state[third].folded is True and story.state[third].cover is None
     assert asyncio.run(slack.draw(story.state[third], story.state)).blocks[0]["elements"][0]["elements"] == [
         {"type": "text", "text": "Folded"}
     ]

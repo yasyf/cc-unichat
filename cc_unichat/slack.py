@@ -131,7 +131,7 @@ class Slack:
         page = next(pgs, None)
         view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page)
         drawn = replace(layout(doc, view), undrawn=tuple(undrawn))
-        cover = resolved(post.folded, state) if isinstance(post.folded, str) else ""
+        cover = resolved(post.cover, state) if post.cover else ""
         return folded(drawn, cover or None) if post.folded else drawn
 
     async def card(self, card: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
@@ -254,8 +254,8 @@ def uncovered(before: State, after: State, event: Event, effects: list[Effect]) 
     if not (gone := {p.id for p in after.of(Post) if p.gone and isinstance(b := was.get(p.id), Post) and not b.gone}):
         return after, effects
     already = {e.data["post"] for e in effects if e.kind == "publish"}
-    for post in [p for p in after.of(Post) if isinstance(p.folded, str) and p.folded in gone and not p.gone]:
-        after = after.put(post := replace(post, folded=True))
+    for post in [p for p in after.of(Post) if p.folded and p.cover in gone and not p.gone]:
+        after = after.put(post := replace(post, cover=None))
         if post.ref and post.id not in already:
             after, more = publish(after, event, post)
             effects = [*effects, *more]
