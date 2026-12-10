@@ -1610,6 +1610,22 @@ function mapDocument(type) {
     meta.set(id, { name, role, href, ...extra });
     return { id, name, role: role || name, kind, ...(extra.progress ? { about: extra.progress } : {}), ...(extra.badges ? { badges: extra.badges } : {}), ...(children.length ? { nodes: children } : {}) };
   };
+  const indexNodes = (list, chain = []) => {
+    for (const item of list) {
+      const next = [...chain, item.id];
+      const info = meta.get(item.id);
+      if (info) {
+        info.parent = chain.at(-1) ?? null;
+        info.chain = next;
+        info.hasChildren = Boolean(item.nodes?.length);
+      }
+      if (item.nodes?.length) indexNodes(item.nodes, next);
+    }
+  };
+  const finish = (doc) => {
+    indexNodes(doc.nodes);
+    return { doc, meta };
+  };
   const badgeTone = (status) => status === 'done' ? 'ok' : status === 'failed' ? 'fail' : status === 'working' ? 'info' : 'warn';
   const sumCounts = (list) => list.reduce((acc, c) => ({ done: acc.done + c.done, failed: acc.failed + c.failed, working: acc.working + c.working, stopped: acc.stopped + (c.stopped || 0), total: acc.total + c.total }), { done: 0, failed: 0, working: 0, stopped: 0, total: 0 });
   const runNode = (run, path) => {
@@ -1662,13 +1678,13 @@ function mapDocument(type) {
       return node(lane.id, lane.name, laneSummary, 'service', lane.kind === 'priority' ? priorityHref(lane.id) : laneHref(lane.id), children, { lane: lane.id });
     });
     const mapTitle = [liveTotal ? `${liveTotal} running` : '', heldTotal ? `${heldTotal} held` : ''].filter(Boolean).join(', ') || 'Agents';
-    return { doc: { arch: 1, name: 'Agents', title: mapTitle, nodes, edges }, meta };
+    return finish({ arch: 1, name: 'Agents', title: mapTitle, nodes, edges });
   }
   if (['project', 'lane', 'priority'].includes(route.page)) {
     const asks = scopeAsks();
     nodes = asks.map((ask) => workNode(ask, `${route.page}/${route.id}`));
     const scopeTitle = route.page === 'project' ? (projectFor(route.id)?.name ?? route.id) : collectionName(route.id);
-    return { doc: { arch: 1, name: scopeTitle || 'Work', title: `${asks.length} open asks`, nodes, edges }, meta };
+    return finish({ arch: 1, name: scopeTitle || 'Work', title: `${asks.length} open asks`, nodes, edges });
   }
   const mine = new Set(scopeAsks().map(([id]) => id));
   nodes = view.projects.map((project) => {
@@ -1705,7 +1721,7 @@ function mapDocument(type) {
     const nLanes = children.length;
     return node(`project/${project.key}`, project.name, `${nLanes} ${nLanes === 1 ? 'workstream' : 'workstreams'}`, 'app', projectHref(project.key), children, { counts: projectCounts, countScope: countScopeText(`this project, ${project.lanes.length} ${project.lanes.length === 1 ? 'workstream' : 'workstreams'}`, projectCounts) });
   }).filter(Boolean);
-  return { doc: { arch: 1, name: 'Now', title: `${nodes.length} projects`, nodes, edges }, meta };
+  return finish({ arch: 1, name: 'Now', title: `${nodes.length} projects`, nodes, edges });
 }
 
 function drawMapRings(host) {
@@ -1793,8 +1809,54 @@ function watchMapRings(host) {
   refreshMapRings(host);
 }
 
+function mapStateKey() {
+  return `${route.page}/${route.id}`;
+}
+
+function readMapState(key) {
+  if (mapStates.has(key)) return mapStates.get(key);
+  const raw = sessionStorage.getItem(`ccu:map:${key}`);
+  if (!raw) return undefined;
+  const parsed = JSON.parse(raw);
+  mapStates.set(key, parsed);
+  return parsed;
+}
+
+function writeMapState(key, state) {
+  const clean = Object.fromEntries(Object.entries(state ?? {}).filter(([, value]) => value != null && value !== ''));
+  if (Object.keys(clean).length) {
+    mapStates.set(key, clean);
+    sessionStorage.setItem(`ccu:map:${key}`, JSON.stringify(clean));
+  } else {
+    mapStates.delete(key);
+    sessionStorage.removeItem(`ccu:map:${key}`);
+  }
+}
+
+function normalizeMapState(state) {
+  if (!state) return undefined;
+  const focus = state.focus && mapData.get(state.focus)?.hasChildren ? state.focus : undefined;
+  if (state.focus && !focus) return undefined;
+  const block = state.block && mapData.get(state.block)?.parent === (focus ?? null) ? state.block : undefined;
+  const part = block && state.part && mapData.get(state.part)?.parent === block ? state.part : undefined;
+  if (part && mapData.get(part)?.hasChildren) return { focus: part };
+  const next = {
+    ...(state.story ? { story: state.story } : {}),
+    ...(focus ? { focus } : {}),
+    ...(block ? { block } : {}),
+    ...(part ? { part } : {}),
+  };
+  return Object.keys(next).length ? next : undefined;
+}
+
+function mapCrumbState(chain, index) {
+  if (index <= 0) return {};
+  if (index % 2 === 1) return { ...(index > 1 ? { focus: chain[index - 2] } : {}), block: chain[index - 1] };
+  return { focus: chain[index - 1] };
+}
+
 function fitFocusedMap(host) {
-  const fit = host?.querySelector('.smap.focused button[data-z="fit"]');
+  const fit = host?.querySelector('.smap:is(.focused, .leveled) button[data-z="fit"]');
   if (fit) fit.click();
 }
 
@@ -1835,13 +1897,21 @@ function renderMap() {
     mapHandle?.destroy();
     mapHost = host;
     host._html = null;
-    const saved = mapStates.get(`${route.page}/${route.id}`);
-    mapFocusedBlock = saved?.block ? `${saved.focus ?? ''}|${saved.block}` : null;
+    const key = mapStateKey();
+    const saved = normalizeMapState(readMapState(key));
+    writeMapState(key, saved);
+    const initialSelected = saved?.part || saved?.block || saved?.focus;
+    mapSelected = initialSelected && mapData.has(initialSelected) ? initialSelected : null;
+    mapFocusedBlock = saved?.focus || saved?.block ? `${saved.focus ?? ''}|${saved.block ?? ''}` : null;
     mapHandle = mount(host, doc, { key: false, fill: true, state: saved, onState: (state) => {
-      mapStates.set(`${route.page}/${route.id}`, state);
+      if (state.part && mapData.get(state.part)?.hasChildren) {
+        mapHandle?.show({ focus: state.part });
+        return;
+      }
+      writeMapState(mapStateKey(), state);
       const selected = state.part || state.block || state.focus;
       mapSelected = selected && mapData.has(selected) ? selected : null;
-      const focusedBlock = state.block ? `${state.focus ?? ''}|${state.block}` : null;
+      const focusedBlock = state.focus || state.block ? `${state.focus ?? ''}|${state.block ?? ''}` : null;
       if (focusedBlock && focusedBlock !== mapFocusedBlock) {
         mapFocusedBlock = focusedBlock;
         requestAnimationFrame(() => { if (mapHost === host) fitFocusedMap(host); });
@@ -1851,8 +1921,23 @@ function renderMap() {
       renderContext();
     } });
     host.addEventListener('click', (event) => {
-      const selected = event.target.closest('[data-part], [data-block]');
-      if (selected) { mapSelected = selected.dataset.part || selected.dataset.block; renderContext(); }
+      const up = event.target.closest('.smap-crumbs button[data-up]');
+      if (!up) return;
+      const current = readMapState(mapStateKey());
+      const chain = current?.focus ? mapData.get(current.focus)?.chain : null;
+      if (!chain) return;
+      event.preventDefault();
+      event.stopPropagation();
+      mapHandle?.show(mapCrumbState(chain, Number(up.dataset.up)));
+    }, true);
+    host.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      const current = readMapState(mapStateKey());
+      const chain = current?.focus ? mapData.get(current.focus)?.chain : null;
+      if (!chain || current.block) return;
+      event.preventDefault();
+      event.stopPropagation();
+      mapHandle?.show(mapCrumbState(chain, chain.length - 1));
     });
     mapResizeObserver = new ResizeObserver(() => {
       if (mapHost === host && mapFocusedBlock) requestAnimationFrame(() => { if (mapHost === host && mapFocusedBlock) fitFocusedMap(host); });
@@ -1864,6 +1949,10 @@ function renderMap() {
       if (mapFocusedBlock) requestAnimationFrame(() => { if (mapHost === host && mapFocusedBlock) fitFocusedMap(host); });
     });
   } else if (serialized !== mapKey) {
+    const key = mapStateKey();
+    const current = readMapState(key);
+    const normalized = normalizeMapState(current);
+    if (current?.focus && current.focus !== normalized?.focus) mapHandle.show(normalized ?? {});
     mapHandle.update(doc);
     requestAnimationFrame(() => { if (mapHost === host) refreshMapRings(host); });
   } else {
