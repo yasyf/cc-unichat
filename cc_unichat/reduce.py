@@ -947,10 +947,20 @@ def lane_work(state: State) -> tuple[list[Lane], dict[str, set[str]], dict[str, 
 
 
 def closed_child(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
-    for old in (a for a in before.live(Ask) if a.parent and (cur := state.subjects.get(a.id)) and not cur.open):
-        if isinstance(parent := state.subjects.get(old.parent), Ask) and parent.lane and parent.lane in state.subjects:
-            state, more = settle(deliver(state, parent.lane, event, parent.id), parent.lane, event)
+    already = {e.data["post"] for e in effects if e.kind == "publish"}
+    for old in (a for a in before.live(Ask) if (cur := state.subjects.get(a.id)) and not cur.open):
+        if old.parent and isinstance(p := state.subjects.get(old.parent), Ask) and p.lane and p.lane in state.subjects:
+            state, more = settle(deliver(state, p.lane, event, p.id), p.lane, event)
             effects = [*effects, *more]
+        for post in state.of(Post):
+            if not post.ref or post.draft or post.gone or post.id in already:
+                continue
+            sub = state.subjects.get(post.about)
+            under = None if sub is None or isinstance(sub, Ask | Post | Run) else getattr(sub, "about", None)
+            owner = owning(state, post.about) or (owning(state, under) if under else None)
+            if owner and owner.id == old.id and any(b.get("kind") == "status" for b in post.doc.get("blocks", ())):
+                state, more = publish(state, event, post)
+                effects, _ = [*effects, *more], already.add(post.id)
     if parents := [t for t in state.live(Task) if t.role == "parent"]:
         direct = lane_work(state)[3]
         for t in parents:

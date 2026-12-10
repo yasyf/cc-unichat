@@ -1043,3 +1043,83 @@ async def test_stale_answer_edit_landing_after_expiry_triggers_redraw_without_un
     final_blocks = json.loads(flag(fake.sent("edit")[-1], "--blocks"))
     assert actions(final_blocks) == []
     assert "✅ *Wait for Friday*" in texts(final_blocks)
+
+
+@pytest.mark.anyio
+async def test_status_blocks_drop_when_folded_or_ask_closes_and_closing_republishes_them(
+    fake: Fake, tmp_path: Path
+) -> None:
+    def flat(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [item for b in blocks for item in (b, *b.get("child_blocks", ()))]
+
+    story = routed()
+    story(
+        "say",
+        "ask-1",
+        doc={
+            "title": "Build progress",
+            "blocks": [
+                {"kind": "text", "text": "Started the run."},
+                {"kind": "status", "state": "working", "text": "Running CI"},
+            ],
+        },
+    )
+    status_post = published_effect(story).data["post"]
+    await run(story, published_effect(story))
+    assert "Running CI" in texts(json.loads(flag(fake.sent("send")[-1], "--blocks")))
+
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Plain note."}]})
+    plain_post = published_effect(story).data["post"]
+    await run(story, published_effect(story))
+
+    story("curated", "lane-a", fold=[status_post])
+    folded_drawn = await Slack(fake, tmp_path / "pics").draw(story.state[status_post], story.state)
+    assert "Running CI" not in texts(flat(folded_drawn.blocks))
+
+    story("curated", "lane-a", keep=[status_post])
+    open_drawn = await Slack(fake, tmp_path / "pics").draw(story.state[status_post], story.state)
+    assert "Running CI" in texts(open_drawn.blocks)
+
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "All done."}]}, done=True)
+    close_effects = await run(story, published_effect(story))
+    assert not story.state["ask-1"].open
+    assert [e for e in close_effects if e.kind == "publish"] == [Effect("publish", {"post": status_post})]
+    assert plain_post not in {e.data["post"] for e in close_effects if e.kind == "publish"}
+
+    edits_before = len(fake.sent("edit"))
+    assert await run(story, Effect("publish", {"post": status_post})) == []
+    assert len(fake.sent("edit")) == edits_before + 1
+    redrawn = json.loads(flag(fake.sent("edit")[-1], "--blocks"))
+    assert "Running CI" not in texts(redrawn)
+    assert "Started the run." in texts(redrawn)
+
+    story("owner.said", "C1/9.0", text="Quiet check", channel="C1")
+    ask_q = f"ask-{story.state.seq}"
+    story("judge.answered", ask_q, question="route", lane="lane-a", channel="C1")
+    story(
+        "say",
+        ask_q,
+        doc={
+            "blocks": [
+                {"kind": "text", "text": "Checking status."},
+                {"kind": "status", "state": "waiting", "text": "Waiting on pick"},
+            ]
+        },
+    )
+    q_post = published_effect(story).data["post"]
+    await run(story, published_effect(story))
+    story(
+        "decide",
+        ask_q,
+        doc={
+            "title": "Keep?",
+            "blocks": [{"kind": "options", "options": [{"label": "Done", "quiet": True}, {"label": "More"}]}],
+        },
+    )
+    dec_q = f"dec-{story.state.seq}"
+    await run(story, published_effect(story))
+    answered_effects = story("decision.answered", dec_q, answer="Done")
+    assert not story.state[ask_q].open
+    assert Effect("publish", {"post": q_post}) in answered_effects
+    q_drawn = await Slack(fake, tmp_path / "pics").draw(story.state[q_post], story.state)
+    assert "Waiting on pick" not in texts(q_drawn.blocks)
