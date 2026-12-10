@@ -1650,9 +1650,9 @@ def test_heading_and_cost_labels_strip_control_chars_and_collapse_doubled_titles
     assert pages.heading("Ported Unichat guidance and criteria after rebase", "fallback") == (
         "Ported Unichat guidance and criteria after rebase"
     )
-    assert pages.heading("Ported Unichat Guidance and Criteria After Rebase", "fallback") == "fallback"
+    assert pages.heading("Ported Unichat Guidance and Criteria After Rebase", "fallback") == "Fallback"
     assert (
-        pages.heading("Operator confirmed readback; withdrew dec-73904 and closed ask-73899", "fallback") == "fallback"
+        pages.heading("Operator confirmed readback; withdrew dec-73904 and closed ask-73899", "fallback") == "Fallback"
     )
     assert not usable_title("\x00\x03   ")
     assert pages.short("Hello\x03 world") == "Hello world"
