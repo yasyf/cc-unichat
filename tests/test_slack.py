@@ -799,3 +799,51 @@ async def test_blank_picture_draw_fails_with_reason_and_is_not_posted(
         await picture.draw("dot", "digraph {}", tmp_path / "pics")
     with pytest.raises(picture.PictureError, match="the mermaid drew nothing"):
         await picture.draw("mermaid", "graph TD", tmp_path / "pics")
+
+
+async def test_an_answered_card_draws_its_time_token_and_undo(tmp_path: Path) -> None:
+    token = "<!date^1700000000^{date_short_pretty} {time}|Nov 14 22:13 UTC>"
+    drawn = layout(Doc.of(QUESTION), View(DECISION, answer="Wait for Friday", answered_at=1_700_000_000.0))
+    assert [b["type"] for b in drawn.blocks] == ["header", "context", "actions"]
+    assert drawn.blocks[0]["text"]["text"] == QUESTION["title"]
+    assert drawn.blocks[1] == slack.context(f"✅ *Wait for Friday* · {token}")
+    assert actions(drawn.blocks) == [(f"ccu:{DECISION}:undo", "Undo")]
+
+    pr_raw = {"blocks": [{"kind": "change", "change": "change-1"}, MERGE]}
+    pr_view = View(DECISION, answer="Merge", changes={"change-1": ONE}, answered_at=1_700_000_000.0)
+    pr_drawn = layout(Doc.of(pr_raw), pr_view)
+    assert f"· Approved · {token}" in texts(pr_drawn.blocks)
+    assert actions(pr_drawn.blocks) == [(f"ccu:{DECISION}:undo", "Undo")]
+
+    story = asked()
+    story("post.published", "post-3", ref=ROOT)
+    story.at = 1_700_000_000.0
+    story("decision.answered", "dec-3", answer="Wait for Friday")
+    rendered_card = await Slack(Fake(), tmp_path / "pics").draw(story.state["post-3"], story.state)
+    assert rendered_card.blocks[1] == slack.context(f"✅ *Wait for Friday* · {token}")
+    assert actions(rendered_card.blocks) == [("ccu:dec-3:undo", "Undo")]
+
+
+def test_a_withdrawn_card_draws_its_question_and_withdrawn_line_with_no_buttons() -> None:
+    token = "<!date^1700003600^{date_short_pretty} {time}|Nov 14 23:13 UTC>"
+    drawn = layout(Doc.of(QUESTION), View(DECISION, closed="No longer needed", closed_at=1_700_003_600.0))
+    assert [b["type"] for b in drawn.blocks] == ["header", "context"]
+    assert drawn.blocks[0]["text"]["text"] == QUESTION["title"]
+    assert drawn.blocks[1] == slack.context(f"Withdrawn: No longer needed · {token}")
+    assert buttons(drawn.blocks) == []
+
+    pr_raw = {
+        "blocks": [
+            {"kind": "change", "change": "change-1"},
+            MERGE,
+            {"kind": "status", "state": "waiting", "text": "Still waiting on you"},
+        ]
+    }
+    pr_drawn = layout(
+        Doc.of(pr_raw),
+        View(DECISION, changes={"change-1": ONE}, closed="the PR was held", closed_at=1_700_003_600.0),
+    )
+    assert [b["type"] for b in pr_drawn.blocks] == ["header", "context"]
+    assert pr_drawn.blocks[0]["text"]["text"] == prcard.card(ONE, "", None)["title"]
+    assert pr_drawn.blocks[1] == slack.context(f"Withdrawn: the PR was held · {token}")
+    assert buttons(pr_drawn.blocks) == []

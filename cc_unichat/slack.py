@@ -7,6 +7,7 @@ import tempfile
 import tomllib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -67,6 +68,9 @@ class View:
     asked: frozenset[str] = frozenset()
     waiting: Mapping[str, tuple[str, Options]] = field(default_factory=dict)
     page: tuple[str, str] | None = None
+    answered_at: float | None = None
+    closed: str | None = None
+    closed_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -102,12 +106,15 @@ class Slack:
 
     async def draw(self, post: Post, state: State) -> Drawn:
         doc, about = Doc.of(post.doc), state[post.about]
-        decision, answer = (about.id, about.answer) if isinstance(about, Decision) else (None, None)
+        is_dec = isinstance(about, Decision)
+        decision, answer = (about.id, about.answer) if is_dec else (None, None)
+        answered_at = about.answered_at if is_dec else None
+        closed, closed_at = (about.closed, about.closed_at) if is_dec else (None, None)
         rendered = {b.change: asdict(state[b.change]) for b in doc.blocks if isinstance(b, Change)}
         cards = {
             id: await self.card(prcard.card(c, wire(decision) if decision else "", doc.options))
             for id, c in rendered.items()
-            if answer is None and not all(pr["state"] in ("MERGED", "CLOSED") for pr in c["prs"])
+            if answer is None and closed is None and not all(pr["state"] in ("MERGED", "CLOSED") for pr in c["prs"])
         }
         pictures: dict[Visual, Path] = {}
         undrawn: list[str] = []
@@ -129,7 +136,12 @@ class Slack:
         }
         pgs = ((id, pages.url(id)) for id in (post.about, *doc.refs) if isinstance(state.subjects.get(id), pages.Page))
         page = next(pgs, None)
-        view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page)
+        view = replace(
+            View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page),
+            answered_at=answered_at,
+            closed=closed,
+            closed_at=closed_at,
+        )
         drawn = replace(layout(doc, view), undrawn=tuple(undrawn))
         cover = resolved(post.cover, state) if post.cover else ""
         return folded(drawn, cover or None) if post.folded else drawn
@@ -316,27 +328,42 @@ def resolved(target: str, state: State) -> str:
     return ""
 
 
+def when(at: float | None) -> str:
+    if at is None:
+        return ""
+    fallback = datetime.fromtimestamp(at, UTC).strftime("%b %-d %H:%M UTC")
+    return f" · <!date^{int(at)}^{{date_short_pretty}} {{time}}|{fallback}>"
+
+
 def layout(doc: Doc, view: View) -> Drawn:
     if change := next((b for b in doc.blocks if isinstance(b, Change)), None):
         c, card = view.changes[change.change], view.cards.get(change.change)
         title = doc.title or prcard.card(c, "", None)["title"]
-        marks = [d for b in doc.blocks if isinstance(b, Status) and view.answer is None for d in blocks(b, view)]
+        open_card = view.answer is None and view.closed is None
+        marks = [d for b in doc.blocks if isinstance(b, Status) and open_card for d in blocks(b, view)]
         if card is not None:
             body = rebind(card, view.decision, c["head"], doc.options.reason if doc.options else "", view.links)
         else:
-            done = escape(TAPPED.get(view.answer, view.answer)) if view.answer else ""
-            rows = [(pr, done if pr["state"] == "OPEN" and done else LANDED[pr["state"]]) for pr in c["prs"]]
-            lines = [f"{link(pr['url'], prcard.plain_title(pr['title']))} · {lbl}" for pr, lbl in rows]
             is_landed = all(pr["state"] in ("MERGED", "CLOSED") for pr in c["prs"])
-            again = [undo(view.decision)] if view.answer and view.decision and not is_landed else []
-            head_t = {"type": "plain_text", "text": prcard.card(c, "", None)["title"], "emoji": True}
-            body = [{"type": "header", "text": head_t}, *sections("\n".join(lines)), *again]
+            head_t = {"type": "plain_text", "text": title, "emoji": True}
+            if view.closed is not None and not is_landed:
+                line = f"Withdrawn: {escape(view.closed)}{when(view.closed_at)}"
+                body = [{"type": "header", "text": head_t}, context(line)]
+            else:
+                done = f"{escape(TAPPED.get(view.answer, view.answer))}{when(view.answered_at)}" if view.answer else ""
+                rows = [(pr, done if pr["state"] == "OPEN" and done else LANDED[pr["state"]]) for pr in c["prs"]]
+                lines = [f"{link(pr['url'], prcard.plain_title(pr['title']))} · {lbl}" for pr, lbl in rows]
+                again = [undo(view.decision)] if view.answer and view.decision and not is_landed else []
+                body = [{"type": "header", "text": head_t}, *sections("\n".join(lines)), *again]
         return Drawn(title, [*body, *marks])
     raw = MARKDOWN_LINK.sub(r"\1", REF.sub(r"\2", next(t for t in doc.texts if t.strip()))) if not doc.title else ""
     text = doc.title or next(ln for ln in HEADING.sub(r"\1", BOLD.sub(r"\1\2", raw)).splitlines() if ln.strip())
     head = [{"type": "header", "text": {"type": "plain_text", "text": doc.title, "emoji": True}}] if doc.title else []
+    if doc.options and view.decision and view.closed is not None:
+        return Drawn(text, [*head, context(f"Withdrawn: {escape(view.closed)}{when(view.closed_at)}")])
     if doc.options and view.decision and view.answer is not None:
-        answered = [*head, context(f"✅ *{escape(TAPPED.get(view.answer, view.answer))}*"), undo(view.decision)]
+        label = escape(TAPPED.get(view.answer, view.answer))
+        answered = [*head, context(f"✅ *{label}*{when(view.answered_at)}"), undo(view.decision)]
         return Drawn(text, answered)
     view = replace(view, question=text)
     marks = [context("🙋 *Needs you:* " + " · ".join(link(view.links.get(t, ""), w) for t, w in view.needs))]
