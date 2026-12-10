@@ -23,7 +23,7 @@ const ROLE_LABELS = { owner: 'Coordinator', builder: 'Builder', implement: 'Impl
 const CEILING_LABELS = { incident: 'Incident', priority: 'Priority', other: 'Other', meta: 'System improvements' };
 const roleLabel = (role) => ROLE_LABELS[role] ?? (role ? role[0].toUpperCase() + role.slice(1) : 'Agent');
 const runRoleModel = (run) => `${run.label || roleLabel(run.role)}${run.model ? ` · ${run.model}` : ''}`;
-const runHeading = (run) => run.summary || view.tasks[run.about]?.title || run.task_title || run.for_title || runRoleModel(run);
+const runHeading = (run) => run.summary || taskOf(run.about)?.title || run.task_title || run.for_title || runRoleModel(run);
 const statusDot = (status) => status === 'working' ? 'live' : status === 'failed' ? 'failed' : (status === 'held' || status === 'waiting on you') ? 'waiting' : status === 'done' ? 'done' : '';
 const workstreamLabel = (id) => (!id || id === 'unknown') ? 'Routing' : (collectionName(id) || id);
 const paths = {
@@ -61,6 +61,7 @@ const scrolls = new Map();
 const fetchedItems = new Map();
 const fetchedOf = (id, kind) => { const got = fetchedItems.get(id); return got && got.kind === kind ? got : null; };
 const askOf = (id) => view.asks[id] ?? fetchedOf(id, 'ask');
+const taskOf = (id) => view.tasks[id] ?? fetchedOf(id, 'task');
 const changeOf = (id) => view.changes[id] ?? fetchedOf(id, 'change');
 const decisionOf = (id) => view.decisions[id] ?? fetchedOf(id, 'decision');
 const runOf = (id) => view.runs.find((r) => r.id === id) ?? fetchedOf(id, 'run');
@@ -547,14 +548,15 @@ async function fetchItem(id) {
       fetchedItems.set(id, false);
     } else {
       const row = await res.json();
-      if (row.kind === 'run' || row.kind === 'ask') humanizeRow(row);
+      if (row.kind === 'run' || row.kind === 'ask' || row.kind === 'task') humanizeRow(row);
       else if (row.kind === 'page') humanizePageRows(row);
       fetchedItems.set(id, row);
+      if (row.kind === 'ask') for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
     }
   } catch {
     fetchedItems.set(id, false);
   }
-  if ((route.page === 'item' || route.page === 'page') && route.id === id) renderPage();
+  if ((route.page === 'item' || route.page === 'page') && (route.id === id || (route.page === 'item' && askOf(route.id)?.tasks?.includes(id)))) renderPage();
 }
 
 function citePopover() {
@@ -1651,7 +1653,8 @@ function historyHTML() {
 function subject(id) {
   const ask = askOf(id);
   if (ask) return { kind: 'Ask', title: ask.title, data: ask };
-  if (view.tasks[id]) return { kind: 'Task', title: view.tasks[id].title || view.tasks[id].brief, data: view.tasks[id] };
+  const task = taskOf(id);
+  if (task) return { kind: 'Task', title: task.title || task.brief, data: task };
   const change = changeOf(id);
   if (change) return { kind: 'Pull request', title: change.title || id, data: change };
   const dec = decisionOf(id);
@@ -1669,6 +1672,7 @@ function subject(id) {
 
 function guessKind(id) {
   if (id.startsWith('ask-')) return 'Ask';
+  if (id.startsWith('task-')) return 'Task';
   if (id.startsWith('dec-')) return 'Decision';
   if (id.startsWith('run-')) return 'Run';
   if (id.startsWith('page-')) return 'Page';
@@ -1682,7 +1686,7 @@ function relatedItems(ids, label, allowMissing = false) {
 
 function runBelongsHTML(run) {
   const rows = [];
-  const task = run.about && view.tasks[run.about];
+  const task = run.about && taskOf(run.about);
   if (task) rows.push(link(itemHref(task.id), `<span>${inline(task.title)}</span><span class="muted">Task ↗</span>`, 'related-row'));
   if (run.ask) {
     const askTitle = askOf(run.ask)?.title || run.for_title || run.ask;
@@ -1739,7 +1743,8 @@ function itemHTML() {
     return `<article class="item-page change-page" data-key="item-${esc(route.id)}"><div class="item-page-top">${topStatus}${data.url ? link(data.url, 'View on GitHub ↗', 'subtle-button') : ''}</div>${data.lead ? `<div class="change-lead">${[['why', 'Why this exists'], ['what', 'What changes'], ['downstream', 'What happens next']].filter(([key]) => data.lead[key]).map(([key, label]) => `<section><span class="eyebrow">${label}</span><p>${inline(data.lead[key])}</p></section>`).join('')}</div>` : ''}<div class="pr-body">${markdown(data.body, `pr-${route.id}`)}</div>${data.files?.length ? `<details class="file-list"><summary>${data.files.length} changed ${data.files.length === 1 ? 'file' : 'files'}</summary><ul>${data.files.map((file) => `<li><code>${esc(file)}</code></li>`).join('')}</ul></details>` : ''}${data.head ? `<p class="head-label">Head <code>${esc(data.head.slice(0, 8))}</code></p>` : ''}${queued ? choices(queued) : ''}${reviewSection}</article>`;
   }
   if (item.kind === 'Ask') {
-    const tasks = data.tasks.map((id) => view.tasks[id]).filter(Boolean);
+    const tasks = data.tasks.map((id) => taskOf(id)).filter(Boolean);
+    for (const tid of data.tasks) if (!taskOf(tid) && fetchedItems.get(tid) !== false) fetchItem(tid);
     const made = data.pages ?? [];
     const answered = Boolean(data.posts.length || made.length);
     const liveStep = data.progress;
@@ -1761,9 +1766,9 @@ function itemHTML() {
     const st = data.status ?? (data.open ? 'working' : 'done');
     const attempts = (data.attempts ?? []).map((a, i) => `<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · ${esc(a.role)}: ${esc(a.reason)}</p>${errorFold(`${route.id}-att-${i}`, a.raw_reason)}`).join('');
     const brief = data.brief ? `<details class="brief-disclosure" data-key="task-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(data.brief, `task-brief-${route.id}`)}</details>` : '';
-    return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${errorFold(route.id, data.raw_reason)}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map((id) => view.runs.find((r) => r.id === id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask', true)}${thread(route.id)}</article>`;
+    return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${errorFold(route.id, data.raw_reason)}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map((id) => runOf(id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask', true)}${thread(route.id)}</article>`;
   }
-  const task = data.about && view.tasks[data.about];
+  const task = data.about && taskOf(data.about);
   const taskBrief = task?.brief || data.task_brief;
   const brief = taskBrief ? `<details class="brief-disclosure run-brief" data-key="run-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(taskBrief, `run-brief-${route.id}`)}</details>` : '';
   return `<article class="item-page" data-key="item-${esc(route.id)}">${brief}<cc-page id="cc-page-run" headless data-key="cc-run-${esc(route.id)}" data-preserve></cc-page>${runBelongsHTML(data)}${thread(route.id)}</article>`;
@@ -1879,15 +1884,15 @@ function renderCcPages() {
   } else if (item.kind === 'Ask') {
     const el = $('#cc-page-ask-tasks');
     if (!el) return;
-    const taskRows = item.data.tasks.map((id) => view.tasks[id]).filter(Boolean).map((t) => {
-      const runs = (t.runs ?? []).map((rid) => view.runs.find((r) => r.id === rid)).filter(Boolean);
+    const taskRows = item.data.tasks.map((id) => taskOf(id)).filter(Boolean).map((t) => {
+      const runs = (t.runs ?? []).map((rid) => runOf(rid)).filter(Boolean);
       const starts = runs.map((r) => r.started).filter((x) => x != null);
       const ends = runs.map((r) => r.finished).filter((x) => x != null);
       const record = runs.flatMap((r) => r.produced ?? [])[0];
       return {
         id: t.id,
         title: t.title,
-        role: runs[0]?.label || roleLabel(runs[0]?.role || 'builder'),
+        role: runs[0]?.label || roleLabel(runs[0]?.role || t.role || 'builder'),
         state: t.status ?? (t.open ? 'working' : 'done'),
         started: starts.length ? Math.min(...starts) : undefined,
         finished: !t.open && ends.length ? Math.max(...ends) : undefined,
