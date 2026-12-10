@@ -60,6 +60,15 @@ def title_rules() -> str:
 VISUALS = ("arch", "mermaid", "chart", "compare", "dot", "code")
 Mark = Literal["working", "waiting", "blocked", "failed", "done"]
 STATES = get_args(Mark)
+BLOCK_FIELDS: dict[str, tuple[tuple[str, ...], str]] = {
+    "text": (("text",), "non-empty text"),
+    "story": (("happened", "matters"), "happened and matters"),
+    "options": (("options",), "options (at least two)"),
+    "table": (("columns", "rows"), "non-empty columns and rows"),
+    "visual": (("visual", "source", "caption"), "visual, source and caption (one line on what the picture shows)"),
+    "status": (("state", "text"), f"state ({', '.join(STATES)}) and text"),
+    "change": (("change",), "change"),
+}
 
 
 class DocError(Refused, ValueError):
@@ -205,6 +214,11 @@ def block(raw: Mapping[str, Any]) -> Block:
             return Status(state, text)
         case {"kind": "change", "change": str(change)}:
             return Change(change)
+        case {"kind": str(kind)} if kind in BLOCK_FIELDS:
+            fields, needs = BLOCK_FIELDS[kind]
+            lacks = [f for f in fields if raw.get(f) is None]
+            why = f"lacks {', '.join(lacks)}" if lacks else f"got {raw!r}"
+            raise DocError(f"{'an' if kind[0] in 'aeiou' else 'a'} {kind} block needs {needs}; this one {why}")
     raise DocError(f"not a doc block: {raw!r}")
 
 

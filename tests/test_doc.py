@@ -59,6 +59,36 @@ def test_a_doc_that_cannot_draw_is_refused_at_the_boundary(raw: dict) -> None:
         Doc.of(raw)
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        pytest.param(
+            {"blocks": [{"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  a --> b"}]},
+            "visual.*lacks caption",
+            id="visual-missing-caption",
+        ),
+        pytest.param(
+            {"blocks": [{"kind": "table", "columns": ["Item"]}]},
+            "table.*lacks rows",
+            id="table-missing-rows",
+        ),
+        pytest.param(
+            {"blocks": [{"kind": "visual", "visual": "mermaid", "source": "a --> b", "caption": 123}]},
+            "visual.*caption",
+            id="visual-wrong-caption-type",
+        ),
+        pytest.param(
+            {"blocks": [{"kind": "poem", "text": "hi"}]},
+            "not a doc block",
+            id="unknown-kind",
+        ),
+    ],
+)
+def test_a_known_block_missing_a_field_names_the_field(raw: dict, expected: str) -> None:
+    with pytest.raises(DocError, match=expected):
+        Doc.of(raw)
+
+
 def test_an_option_with_an_unknown_key_is_refused_by_the_cli_naming_the_allowed_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
