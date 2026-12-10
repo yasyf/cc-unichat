@@ -426,7 +426,7 @@ dialog h2 { font-size: 22px; font-weight: 530; letter-spacing: -.5px; margin-top
 .visual-dialog { width: min(1240px, calc(100vw - 40px)); }
 .visual-dialog header { align-items: center; font-size: 12px; color: var(--muted); }
 #visual-expanded { padding-top: 24px; overflow: auto; }
-#visual-expanded svg { max-width: 100%; height: auto; }
+#visual-expanded svg { max-width: none; height: auto; display: block; }
 noscript { display: block; padding: 30px; text-align: center; }
 @media (min-width: 1800px) {
   .workspace { padding: 0 64px; }
@@ -534,7 +534,15 @@ noscript { display: block; padding: 30px; text-align: center; }
   .more-history { margin-left: 80px; }
   .map-toolbar { font-size: 9px; padding: 13px; }
   .map-footnote { flex-wrap: wrap; padding: 10px 13px; }
-  .architecture { height: 57dvh; min-height: 350px; }
+  .architecture { height: auto; min-height: 0; }
+  .architecture .smap-hint, .architecture .smap-readout:not(:has(> :not(.smap-hint))) { display: none; }
+  .table-scroll { overflow-x: visible; border: 0; border-radius: 0; }
+  .table-scroll table, .table-scroll tbody { display: block; width: 100%; }
+  .table-scroll thead { display: none; }
+  .table-scroll tbody { display: grid; gap: 10px; }
+  .table-scroll tr { display: grid; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: #fff; }
+  .table-scroll td { display: grid; gap: 2px; padding: 0; border: 0; text-align: left; overflow-wrap: anywhere; }
+  .table-scroll td[data-label]::before { content: attr(data-label); font-size: 10px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
   .item-page { padding: 23px; }
   .item-page .item-thread { margin-right: -23px; margin-left: -23px; margin-bottom: -23px; }
   .progress-lead { font-size: 17px; }
@@ -678,6 +686,8 @@ noscript { display: block; padding: 30px; text-align: center; }
 @media (max-width: 720px) {
   .workstream-card { padding: 16px; }
   .workstream-head, .agent-ask-head { flex-wrap: wrap; gap: 4px 10px; }
+  .agent-ask-head h3 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .agent-ask-head h3.expanded { display: block; -webkit-line-clamp: unset; overflow: visible; }
   .work-row-head, .run-row-head, .ask-card-head { gap: 5px 10px; }
   .work-row-title { flex-basis: 100%; }
   .ask-card-meta, .work-row-head > .work-status, .run-row-head > .work-status { padding-left: 14px; }
