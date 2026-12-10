@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -9,10 +10,10 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import spawnllm
-from spawnllm import BackendCallError
+from spawnllm import BackendCallError, ClaudeCliBackend, ClaudeConfig, GeminiCliBackend, RunSpec
 from spawnllm.backends.openai_endpoint import OpenAiEndpointBackend
 
-from . import config, context, spend
+from . import config, context, hosts, spend
 from .changes import Approval, Change
 from .doc import Doc
 from .effects import Outcome, executor
@@ -353,9 +354,6 @@ async def jev(context: dict[str, Any], questions: Questions) -> tuple[Answers, l
 async def sonnet(
     context: dict[str, Any], questions: Questions, spent: list[dict[str, Any]], *, cwd: str | None = None
 ) -> tuple[Answers, list[dict[str, Any]]]:
-    from spawnllm import ClaudeConfig, RunSpec, run
-    from spawnllm.backends.claude import ClaudeCliBackend
-
     fields = {"quote": {"type": "string"}, "note": {"type": "string"}}
     item = {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
     QUOTED = {"type": "array", "items": item}
@@ -377,7 +375,7 @@ async def sonnet(
         **({"agent": True, "cwd": cwd} if cwd else {}),
     )
     backend = ClaudeCliBackend()
-    response = await run(spec, backend=backend)
+    response = await spawnllm.run(spec, backend=backend)
     if response.error is not None:
         raise response.error.ex
     dollars, usage = backend.accounting(response.output.raw)
@@ -460,3 +458,28 @@ def titled(state: State, event: Event) -> Result:
 
 
 on("judge.held")(lambda state, event: (state, [Effect("judge", dict(event.data))]))
+
+
+@executor("rewrite")
+async def rewrite(id: str, effect: Effect, state: State) -> Outcome | None:
+    post_id, doc, c = effect.data["post"], effect.data["doc"], config.settings()["rewrite"]
+    p = Run(id=f"run-{id}", wait=until(spend.BUDGET), role="judge", about=post_id, lane=spend.lane_of(state, post_id))
+    if spend.stopped(state.put(p), p, time.time()):
+        return None
+    with tempfile.TemporaryDirectory() as d:
+        (g := Path(d) / ".gemini").mkdir()
+        mc = {"model": c["model"], "generateContentConfig": {"thinkingConfig": {"thinkingLevel": c["thinking_level"]}}}
+        cfg = {"modelConfigs": {"customAliases": {c["alias"]: {"extends": "chat-base-3", "modelConfig": mc}}}}
+        (g / "settings.json").write_text(json.dumps(cfg | {"tools": {"core": []}}))
+        (Path(d) / "system.md").write_text(config.text("voice/rewrite.md"))
+        env = {"GEMINI_SYSTEM_MD": f"{d}/system.md", "GEMINI_CLI_TRUST_WORKSPACE": "true"}
+        spec = RunSpec(json.dumps(doc, ensure_ascii=False), c["alias"], cwd=d, env=env, timeout=90, max_attempts=1)
+        res = await spawnllm.run(spec, backend=GeminiCliBackend())
+    if res.error is not None:
+        raise res.error.ex
+    t, r = json.loads(res.output.raw)["stats"]["models"][c["model"]]["tokens"], config.settings()["prices"]["gemini"]
+    u, k, o = t["prompt"] - t["cached"], t["cached"], t["candidates"] + t["thoughts"]
+    usd = (u * r["input_tokens"] + k * r["cache_read_input_tokens"] + o * r["output_tokens"]) / 1e6
+    call = {"model": c["model"], "tokens": {"input": u, "cache_read": k, "output": o}, "dollars": usd}
+    raw = res.result.raw.strip().strip("`").removeprefix("json")
+    return "post.rewritten", post_id, {"doc": hosts.parse_json(raw), "was": doc, "spent": [call]}

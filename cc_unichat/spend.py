@@ -136,7 +136,7 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
             tokens.subtract(earlier.tokens)
         cur = state.subjects.get(was.id) if was.open else None
         return (state.put(replace(cur, dollars=dollars, tokens=dict(tokens))) if cur else state), effects
-    if event.kind != "judge.answered":
+    if event.kind not in ("judge.answered", "post.rewritten"):
         return state, effects
     lane = lane_of(state, event.subject)
     for n, call in enumerate(event.data.get("spent", [])):

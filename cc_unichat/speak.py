@@ -6,7 +6,7 @@ from dataclasses import replace
 from typing import Any
 
 from . import config, reduce
-from .doc import MARKDOWN_LINK, REF, Change, Doc
+from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Subject, Task, until
 from .reduce import HANDLERS, RULES, Result, addressed, advise, on, permalink, publish, returned, settle, withdraw
 
@@ -94,11 +94,7 @@ def say(state: State, event: Event) -> Result:
     operator = ("run", None) in data.items() and (lane := reduce.lane_of(state, event.subject))
     if operator:
         state = reduce.deliver(state, lane, event, ask.id if (ask := reduce.owning(state, event.subject)) else None)
-    if any(isinstance(block, Change) for block in Doc.of(post.doc).blocks):
-        state, more = publish(state, event, post)
-    else:
-        state, more = released(state, event, post)
-        more = [*more, Effect("judge", {"question": "advice", "about": post.id})]
+    state, more = (publish if any(type(b) is Change for b in Doc.of(post.doc).blocks) else released)(state, event, post)
     if operator:
         state, woken = settle(state, lane, event)
         more = [*more, *woken]
@@ -110,13 +106,31 @@ core_published = HANDLERS["post.published"]
 
 @on("post.published")
 def replied_in_thread(state: State, event: Event) -> Result:
-    state, effects = core_published(state, event)
+    fresh, (state, effects) = not state[event.subject].ref, core_published(state, event)
     post = state[event.subject]
+    ok = fresh and not post.gone and "." not in post.id and "task" not in post.doc and post.about[:5] != "page-"
+    if ok and post.about != f"dec-{post.id[5:]}" and not any(isinstance(b, Change) for b in Doc.of(post.doc).blocks):
+        effects += [Effect("rewrite", {"post": post.id, "doc": {k: v for k, v in post.doc.items() if k != "thread"}})]
     if not (thread := post.doc.get("thread")) or f"{post.id}.thread" in state.subjects:
         return state, effects
     reply = Post(id=f"{post.id}.thread", wait=OWNER, about=post.about, channel=post.channel, doc=thread, at=event.at)
     state, more = publish(state, event, replace(reply, to=event.data["ref"]))
     return state, [*effects, *more]
+
+
+@on("post.rewritten")
+def rewritten(state: State, event: Event) -> Result:
+    post, n, w = state.subjects.get(event.subject), event.data.get("doc"), event.data.get("was")
+    cur = {k: v for k, v in post.doc.items() if k != "thread"} if isinstance(post, Post) else None
+    sup = any(p.supersedes == event.subject and not p.gone for p in state.of(Post))
+    if not isinstance(post, Post) or post.gone or post.folded or not post.ref or sup or cur != w:
+        return state, []
+    try:
+        ok = set(n) == set(w) and n != w and not problems(d := Doc.of(n), state) and set(d.refs) == set(Doc.of(w).refs)
+    except (DocError, TypeError):
+        ok = False
+    state, more = publish(state, event, replace(post, doc={**post.doc, **n}, tries=0)) if ok else (state, [])
+    return state, [*more, Effect("judge", {"question": "advice", "about": post.id})]
 
 
 core_failed = HANDLERS["effect.failed"]
