@@ -883,7 +883,7 @@ function tasksBlockScope(block, page) {
   const tasks = block.items?.length ? raw.filter((t) => block.items.includes(t.id)) : raw;
   if (!tasks.length) return '';
   const scope = block.scope || '';
-  if (scope.startsWith('lane:') || (!scope && (page.id?.startsWith('page-lane-') || page.about?.startsWith('lane-') || route.page === 'lane'))) {
+  if (scope.startsWith('lane:') || (!scope && (view.lanes.some((l) => l.id === page.about) || route.page === 'lane'))) {
     return tasksCountText(tasks, 'this lane, all asks');
   }
   if (scope.startsWith('ask:') || (!scope && (page.about?.startsWith('ask-') || page.ask))) {
