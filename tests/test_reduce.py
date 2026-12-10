@@ -546,12 +546,11 @@ def test_replacing_a_decision_keeps_its_id_updates_its_doc_and_redraws_in_place(
     assert [d.id for d in story.state.of(Decision)] == ["dec-3"]
     assert [p.id for p in story.state.of(Post)] == ["post-3"]
     assert [p.id for p in story.state.of(Page) if p.about.startswith("dec-")] == ["page-dec-3"]
-    whole = {"kind": "text", "text": "{page-dec-3|The whole story, with each option drawn out}"}
     assert story.state["dec-3"].doc["title"] == "Corrected?"
     assert story.state["post-3"].doc["title"] == "Corrected?" and story.state["post-3"].ref == "C1/2.0"
     assert story.state["page-dec-3"].title == "Corrected?"
-    assert story.state["dec-3"].doc["blocks"].count(whole) == 1
-    assert story.state["post-3"].doc["blocks"].count(whole) == 1
+    assert story.state["dec-3"].doc["blocks"] == updated["blocks"]
+    assert story.state["post-3"].doc["blocks"] == updated["blocks"]
 
     story("decide", "lane-a", doc=ASKED)
     story("post.published", "post-6", ref="C1/6.0")

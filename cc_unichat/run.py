@@ -971,7 +971,8 @@ class Host:
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         pid = run.pid or read_pid(stream.with_suffix(".pid"))
         if await ours(pid, stream):
-            return "run.alive", run.id, {"progress": info[4], **({"pid": pid} if pid != run.pid else {})}
+            out: dict[str, Any] = {"pid": pid} if pid != run.pid else {}
+            return "run.alive", run.id, out | ({"progress": info[4]} if info[4] else {})
         return ended_from(run, inspect_stream(stream)) or await self.missing(run, stream, info, id, pid, state)
 
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
@@ -1025,11 +1026,12 @@ class BoxHost(Host):
         if task := ATTACHING.get(run.id):
             return await asyncio.shield(task)
         head, skip, result, _, progress, _, size, _ = info
+        step = {"progress": progress} if progress else {}
 
         async def reattach() -> Outcome:
             gate = stream.parent / f"{stream.stem}.attach.pid"
             if (ap := read_pid(gate)) and await ours(ap, stream):
-                return "run.alive", run.id, {"pid": ap, "progress": progress}
+                return "run.alive", run.id, {"pid": ap} | step
             box_host, workspace = head["host"], head.get("workspace")
             if not (workspace and any(w.get("name") == workspace for w in await box_workspaces())):
                 return ended_from(run, inspect_stream(stream)) or closed(
@@ -1037,7 +1039,7 @@ class BoxHost(Host):
                 )
             gate.unlink(missing_ok=True)
             argv = attach_argv(head, size - skip)
-            return "run.alive", run.id, {"pid": detach(argv, stream, b"", gate), "progress": progress}
+            return "run.alive", run.id, {"pid": detach(argv, stream, b"", gate)} | step
 
         task = ATTACHING[run.id] = asyncio.create_task(reattach())
         task.add_done_callback(lambda _: ATTACHING.pop(run.id, None))
@@ -1068,7 +1070,8 @@ class CursorHost(Host):
                         due = None if not saw else max(0.0, since + ALIVE - loop.time())
                         eid, kind, data = await asyncio.wait_for(anext(it), due)
                     except TimeoutError:
-                        return "run.alive", run.id, {"offset": stream.stat().st_size, "progress": progress}
+                        out = {"offset": stream.stat().st_size} | ({"progress": progress} if progress else {})
+                        return "run.alive", run.id, out
                     except StopAsyncIteration:
                         break
                     entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
@@ -1165,7 +1168,7 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
                 raise TimeoutError
             await asyncio.wait_for(wake(), due)
         except TimeoutError:
-            return "run.alive", run.id, {"offset": offset, "progress": progress, **spent(paid)}
+            return "run.alive", run.id, {"offset": offset, **spent(paid)} | ({"progress": progress} if progress else {})
 
 
 @executor("host.release")

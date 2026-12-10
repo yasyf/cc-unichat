@@ -223,7 +223,8 @@ async def test_a_local_run_streams_its_tool_calls_progress_and_cost(
     [said] = kinds(server, "say", "ask-1")
     assert said.data["run"] == id
     alive = kinds(server, "run.alive", id)
-    assert [e.data["progress"] for e in alive if e.data["progress"]][:1] == ["Print hi"]
+    assert all(e.data["progress"] for e in alive if "progress" in e.data)
+    assert [e.data["progress"] for e in alive if "progress" in e.data][:1] == ["Print hi"]
     assert len(alive) < len(MAC.read_text().splitlines())
     [ended] = kinds(server, "run.ended", id)
     assert ended.data["outcome"] == "ok"
@@ -3905,6 +3906,39 @@ async def test_codex_appended_streams_progress_then_result_across_offset(
     assert d2["session"] == "01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2"
     assert d2["result"].startswith("Recorded the corrected constraints")
     assert d2["context"] == 46176
+
+
+@pytest.mark.anyio
+async def test_follow_omits_progress_when_alive_window_saw_no_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 0.05)
+    step = (
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "m1",
+                    "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "web.py", "description": "Read: web.py"}}],
+                },
+            }
+        )
+        + "\n"
+    ).encode()
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, step)
+    living = Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="lane-a", stream=str(path))
+    k1, _, d1 = await run.follow(
+        "1.0", Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": 0}), State().put(living)
+    )
+    assert k1 == "run.alive" and d1["progress"] == "Read: web.py"
+
+    with path.open("ab") as out:
+        out.write(b'{"type":"user","message":{"role":"user","content":[]}}\n')
+    k2, _, d2 = await run.follow(
+        "1.1", Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": d1["offset"]}), State().put(living)
+    )
+    assert k2 == "run.alive" and "progress" not in d2
+
 
 
 def test_codex_inbox_hook_emits_additional_context(

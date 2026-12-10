@@ -24,7 +24,6 @@ from cc_unichat.spend import BUDGET, DEFAULT, summary
 from tests.cases import QUESTION
 from tests.test_reduce import Story, routed
 
-LINK = {"kind": "text", "text": "{page-dec-4|The whole story, with each option drawn out}"}
 BOARD = {"title": "The claims rollout", "blocks": [{"kind": "cards", "items": ["dec-4"]}, {"kind": "cost"}]}
 
 
@@ -35,9 +34,9 @@ def asked() -> object:
     return story
 
 
-def test_a_decision_gets_a_page_and_its_slack_card_links_it() -> None:
+def test_a_decision_gets_a_page_without_appending_an_automatic_story_link() -> None:
     story = asked()
-    assert story.state["dec-4"].doc["blocks"][-1] == LINK
+    assert story.state["dec-4"].doc["blocks"] == QUESTION["blocks"]
     page = story.state["page-dec-4"]
     assert (page.about, page.lane, page.title) == ("dec-4", "lane-a", QUESTION["title"])
     assert slack.resolved("page-dec-4", story.state) == pages.url("page-dec-4")
@@ -52,7 +51,7 @@ def test_replacing_a_decision_reuses_its_page_and_updates_its_title() -> None:
     assert [p.id for p in story.state.of(pages.Page) if p.about == "dec-4"] == ["page-dec-4"]
     assert "page-dec-6" not in story.state.subjects
     assert story.state["page-dec-4"].title == "Ship the corrected batch Friday?"
-    assert story.state["dec-4"].doc["blocks"].count(LINK) == 1
+    assert story.state["dec-4"].doc["blocks"] == revised["blocks"]
     assert pages.view(story.state, "page-dec-4", 0.0)["title"] == "Ship the corrected batch Friday?"
 
 
@@ -394,6 +393,7 @@ def test_a_page_about_an_ask_carries_that_ask_even_after_it_closes() -> None:
         "title": "Ship it",
         "words": "ship it",
         "open": True,
+        "his": True,
     }
     story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
     post = f"post-{story.state.seq}"
@@ -979,3 +979,144 @@ def test_listed_judges_decision_pages_by_their_id_even_when_redrawn_or_orphaned(
     assert pages.withdrawn(story.state, orphan) is True
     assert pages.withdrawn(story.state, story.state[f"page-{second}"]) is False
     assert {p["id"] for p in pages.listed(story.state)} == {"page-lane-a", f"page-{second}"}
+
+
+
+def test_listed_carries_open_and_answer_for_open_answered_and_lane_pages() -> None:
+    story = routed()
+    story("decide", "ask-1", doc=QUESTION)
+    open_dec = f"dec-{story.state.seq}"
+    story("decide", "ask-1", doc=QUESTION)
+    done_dec = f"dec-{story.state.seq}"
+    story("page", "lane-a", page=f"page-{done_dec}", title="Story", blocks=[{"kind": "text", "text": "Why."}])
+    story("decision.answered", done_dec, answer="Wait for Friday")
+
+    by_id = {p["id"]: (p["open"], p["answer"]) for p in pages.listed(story.state)}
+    assert by_id == {
+        "page-lane-a": (True, None),
+        f"page-{open_dec}": (True, None),
+        f"page-{done_dec}": (False, "Wait for Friday"),
+    }
+
+
+def test_looks_again_includes_the_day_only_when_the_deadline_is_not_today(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(DEFAULT, "zone", "America/Los_Angeles")
+    tz = ZoneInfo("America/Los_Angeles")
+    due = datetime(2026, 12, 14, 20, 54, tzinfo=tz).timestamp()
+    same_day = datetime(2026, 12, 14, 10, 0, tzinfo=tz).timestamp()
+    earlier = datetime(2026, 12, 9, 10, 0, tzinfo=tz).timestamp()
+    story = Story()
+    story("owner.said", "web/1", text="Check billing next Monday")
+    story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
+    story("task", "ask-1", brief="Check back Mon Dec 14", at=due)
+    story("run.ended", "run-2", outcome="ok")
+
+    on_same = web.project(story.state, same_day)
+    assert on_same["tasks"]["task-3"]["status"] == "looks again at 8:54 PM"
+    assert on_same["asks"]["ask-1"]["status"] == "looks again at 8:54 PM"
+
+    on_earlier = web.project(story.state, earlier)
+    assert on_earlier["tasks"]["task-3"]["status"] == "looks again Dec 14 at 8:54 PM"
+    assert on_earlier["asks"]["ask-1"]["status"] == "looks again Dec 14 at 8:54 PM"
+    assert pages.shown(story.state, "task-3", pages.runs_by(story.state), at=earlier)["status"] == (
+        "looks again Dec 14 at 8:54 PM"
+    )
+
+
+def test_lane_page_appends_derived_blocks_skipping_bound_kinds_and_resolves_step_items() -> None:
+    from cc_unichat.model import Record
+
+    story = routed()
+    story("task", "ask-1", brief="Build parser")
+    t1 = f"task-{story.state.seq}"
+    story("run.ended", f"run-{story.state.seq}", outcome="ok")
+    story("task", "ask-1", brief="Write tests")
+    t2 = f"task-{story.state.seq}"
+    story("decide", "ask-1", doc=QUESTION)
+    story("page", "lane-a", page="page-lane-a", title="Plan", blocks=[{"kind": "text", "text": "The story."}])
+
+    view = pages.view(story.state, "page-lane-a", 0.0)
+    assert [b["kind"] for b in view["blocks"]] == ["text", "waits", "tasks"]
+
+    story(
+        "page",
+        "lane-a",
+        page="page-lane-a",
+        title="Plan",
+        blocks=[{"kind": "text", "text": "The story."}, {"kind": "tasks", "items": [t1]}],
+    )
+    bound = pages.view(story.state, "page-lane-a", 0.0)
+    assert [b["kind"] for b in bound["blocks"]] == ["text", "tasks", "waits"]
+
+    state = story.state.put(Record(id="p/CH01", wait=None, kind="chunk", title="Chunk 1", status="done", path="c1.md"))
+    prog = {
+        "kind": "progress",
+        "steps": [
+            {"label": "Done", "items": [t1, "p/CH01"]},
+            {"label": "Next", "items": [t2, t1]},
+        ],
+    }
+    resolved = pages.rows(state, prog, 0.0)["items"]
+    assert [(i["id"], i["status"]) for i in resolved] == [(t1, "done"), ("p/CH01", "done"), (t2, "working")]
+
+
+def test_decisions_keep_their_doc_title_and_answered_decisions_bind_as_cards() -> None:
+    story = routed()
+    doc = {
+        "title": "Keep $3,500 a day as the spend limit for all work?",
+        "blocks": [
+            {"kind": "story", "happened": "Spend hit $3,200 yesterday.", "matters": "Sets the daily cap."},
+            {
+                "kind": "options",
+                "options": [{"label": "Keep $3,500"}, {"label": "Lower to $2,000"}],
+                "recommended": "Keep $3,500",
+                "reason": "Fits peak days",
+            },
+        ],
+    }
+    before = story.state
+    story("decide", "ask-1", doc=doc)
+    dec_id = f"dec-{story.state.seq}"
+    story("titled", dec_id, title="Daily Spend Cap: $3,500 for All Work")
+
+    proj = web.project(story.state, 0.0)
+    assert proj["decisions"][dec_id]["title"] == doc["title"]
+    assert proj["queue"][0]["title"] == doc["title"]
+    assert pages.shown(story.state, dec_id, {})["title"] == doc["title"]
+    assert web.news(before, story.state)[0]["body"] == doc["title"]
+
+    story("decision.answered", dec_id, answer="Lower to $2,000")
+    scoped = pages.rows(story.state, {"kind": "cards", "scope": "lane:lane-a"}, 0.0)["decisions"]
+    assert len(scoped) == 1
+    card = scoped[0]
+    assert card["id"] == dec_id and card["title"] == doc["title"]
+    assert [o["label"] for o in card["options"]] == ["Keep $3,500", "Lower to $2,000"]
+    assert (card["recommended"], card["reason"]) == ("Keep $3,500", "Fits peak days")
+    assert (card["happened"], card["matters"]) == ("Spend hit $3,200 yesterday.", "Sets the daily cap.")
+    assert card["answered"] == {"label": "Lower to $2,000"}
+
+
+def test_stopped_task_is_neutral_and_never_counted_as_an_earlier_attempt_failure() -> None:
+    story = routed()
+    story("task", "ask-1", brief="Check GHA runner cost on main", role="builder")
+    first_task, first_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("task.stopped", first_task, why="Superseded by fresh check-back")
+    story("run.ended", first_run, outcome="stopped", result="stopped: Superseded by fresh check-back")
+    story("task", "ask-1", brief="Check GHA runner cost on main again", role="builder")
+    second_task = f"task-{story.state.seq}"
+
+    kept, absorbed = pages.units(story.state, [first_task, second_task])
+    assert kept == [first_task, second_task] and absorbed == {}
+    assert pages.task_info(story.state, story.state[first_task], pages.runs_by(story.state)[first_task]) == (
+        "stopped",
+        "Superseded by fresh check-back",
+        None,
+        [],
+    )
+    assert pages.run_status(story.state, story.state[first_run]) == ("stopped", None, "Superseded by fresh check-back")
+
+
+
+
+
+

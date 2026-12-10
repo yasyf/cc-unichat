@@ -92,7 +92,7 @@ def test_replaying_a_log_with_an_unknown_option_key_records_no_doc_error_and_dra
 
     drawn = layout(Doc.of(state["dec-3"].doc), View("dec-3"))
     assert drawn.text == "Which ellipsis?"
-    assert [b["type"] for b in drawn.blocks] == ["header", "section", "actions", "section"]
+    assert [b["type"] for b in drawn.blocks] == ["header", "section", "actions"]
     assert drawn.blocks[1]["text"]["text"] == "*Use three dots*\nASCII ... instead of …."
     assert drawn.blocks[1]["accessory"]["text"]["text"] == "Use three dots"
     assert [e["text"]["text"] for e in drawn.blocks[2]["elements"]] == ["Keep single …", "Other"]

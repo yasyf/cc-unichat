@@ -164,3 +164,32 @@ def test_his_reply_keeps_its_eyes_while_the_drive_waits_on_a_check_back() -> Non
     effects = story("run.ended", run, outcome="ok")
     removed = Effect("react", {"ref": frame["link"], "emoji": "eyes", "remove": True})
     assert removed not in effects
+
+
+def test_loader_line_and_ask_progress_follow_live_task_runs_and_keep_step_across_silent_alive() -> None:
+    from cc_unichat import web
+
+    story = slack()
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("task", "ask-1", brief="Fix upload retry")
+    story("run.ended", "run-2", outcome="ok")
+    assert note(story.state, story.state["ask-1"]) == ""
+
+    effects = story("run.alive", "run-3", progress="Bash: uv run pytest")
+    assert Effect("status", {"ref": LINK, "text": "Bash: uv run pytest"}) in effects
+    assert web.project(story.state, 0.0)["asks"]["ask-1"]["progress"] == "Bash: uv run pytest"
+
+    silent = story("run.alive", "run-3", offset=100)
+    assert not [e for e in silent if e.kind == "status"]
+    assert story.state["run-3"].progress == "Bash: uv run pytest"
+    assert note(story.state, story.state["ask-1"]) == "Bash: uv run pytest"
+    assert web.project(story.state, 0.0)["asks"]["ask-1"]["progress"] == "Bash: uv run pytest"
+
+    story("task", "ask-1", brief="Verify retry logs")
+    newer = story("run.alive", "run-7", progress="Read: upload.py")
+    assert Effect("status", {"ref": LINK, "text": "Read: upload.py"}) in newer
+    assert web.project(story.state, 0.0)["asks"]["ask-1"]["progress"] == "Read: upload.py"
+
+    story("run.ended", "run-7", outcome="ok")
+    assert note(story.state, story.state["ask-1"]) == "Bash: uv run pytest"
+
