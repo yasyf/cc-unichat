@@ -16,7 +16,7 @@ from spawnllm.backends.openai_endpoint import OpenAiEndpointBackend
 
 from . import config, context, hosts, spend
 from .changes import Approval, Change
-from .doc import Doc, title_rules, usable_title
+from .doc import Doc, clean_title, title_rules, usable_title
 from .effects import Outcome, executor
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, until
 from .pages import Page, answered_card, page_title
@@ -485,7 +485,7 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
     except BackendCallError:
         said = await spawnllm.call(prompt, backend=small(await config.secret(name, fresh=True) or key))
     digest = title_digest(body)
-    cleaned = said.replace("\0", "").strip()
+    cleaned = clean_title(said)
     return "titled", about, {"title": cleaned if usable_title(cleaned) else None, "text": text, "digest": digest}
 
 
@@ -501,10 +501,10 @@ def titled(state: State, event: Event) -> Result:
     if (s := state.subjects.get(event.subject)) and event.data.get("text") in (None, raw(s, state)):
         if isinstance(s, Ask) and answered_card(state, s) is not None:
             return (state.put(replace(s, title=None)), []) if s.title is not None else (state, [])
-        got = event.data.get("title")
+        got = clean_title(event.data.get("title"))
         if usable_title(got):
-            return state.put(replace(s, title=got.strip(), title_digest=event.data.get("digest"))), []
-        keep = s.title if usable_title(s.title) else None
+            return state.put(replace(s, title=got, title_digest=event.data.get("digest"))), []
+        keep = clean_title(s.title) if usable_title(s.title) else None
         digest = event.data.get("digest") or s.title_digest
         if keep != s.title or digest != s.title_digest:
             return state.put(replace(s, title=keep, title_digest=digest)), []
