@@ -462,8 +462,8 @@ on("judge.held")(lambda state, event: (state, [Effect("judge", dict(event.data))
 
 @executor("rewrite")
 async def rewrite(id: str, effect: Effect, state: State) -> Outcome | None:
-    post_id, doc, c = effect.data["post"], effect.data["doc"], config.settings()["rewrite"]
-    p = Run(id=f"run-{id}", wait=until(spend.BUDGET), role="judge", about=post_id, lane=spend.lane_of(state, post_id))
+    pid, doc, c, r = effect.data["post"], effect.data["doc"], (s := config.settings())["rewrite"], s["prices"]["gemini"]
+    p = Run(id=f"run-{id}", wait=until(spend.BUDGET), role="judge", about=pid, lane=spend.lane_of(state, pid))
     if spend.stopped(state.put(p), p, time.time()):
         return None
     with tempfile.TemporaryDirectory() as d:
@@ -477,9 +477,7 @@ async def rewrite(id: str, effect: Effect, state: State) -> Outcome | None:
         res = await spawnllm.run(spec, backend=GeminiCliBackend())
     if res.error is not None:
         raise res.error.ex
-    t, r = json.loads(res.output.raw)["stats"]["models"][c["model"]]["tokens"], config.settings()["prices"]["gemini"]
-    u, k, o = t["prompt"] - t["cached"], t["cached"], t["candidates"] + t["thoughts"]
-    usd = (u * r["input_tokens"] + k * r["cache_read_input_tokens"] + o * r["output_tokens"]) / 1e6
-    call = {"model": c["model"], "tokens": {"input": u, "cache_read": k, "output": o}, "dollars": usd}
-    raw = res.result.raw.strip().strip("`").removeprefix("json")
-    return "post.rewritten", post_id, {"doc": hosts.parse_json(raw), "was": doc, "spent": [call]}
+    t, raw = json.loads(res.output.raw)["stats"]["models"][c["model"]]["tokens"], res.result.raw.strip().strip("`")
+    k = {"input": t["prompt"] - t["cached"], "cache_read_input": t["cached"], "output": t["candidates"] + t["thoughts"]}
+    call = {"model": c["model"], "tokens": k, "dollars": sum(n * r[f"{m}_tokens"] for m, n in k.items()) / 1e6}
+    return "post.rewritten", pid, {"doc": hosts.parse_json(raw.removeprefix("json")), "was": doc, "spent": [call]}
