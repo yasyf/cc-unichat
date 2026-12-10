@@ -2728,3 +2728,7 @@ def test_task_referenced_prior_day_runs_stay_in_view_runs_while_agents_filters_t
     assert (by_id[retry_run]["dollars"], by_id[retry_run]["finished"]) == (2.0, day2)
     assert view["cost"]["by"]["lane"]["lane-storage"] == 2.0
     assert "agentRuns" in (web.SITE / "app.js").read_text()
+
+    story("run.ended", story.state["lane-storage"].run, outcome="ok", result="Noted.")
+    quiet = web.project(story.state, day2 + 86_400.0)
+    assert {r["id"] for r in quiet["runs"]} == {first_run, retry_run}
