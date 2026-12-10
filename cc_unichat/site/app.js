@@ -1342,12 +1342,6 @@ function tasksBlockScope(block, page) {
   return tasksCountText(tasks);
 }
 
-function shownSpend(runs) {
-  const dollars = runs.reduce((sum, r) => sum + (r.dollars || 0), 0);
-  if (dollars <= 0) return '';
-  return `${money(dollars)} across the ${runs.length === 1 ? '1 run' : `${runs.length} runs`} shown`;
-}
-
 function progressRing(done, total, scope = '') {
   if (!total) return '';
   const circ = 2 * Math.PI * 20;
@@ -1452,20 +1446,25 @@ const agentRuns = () => view.runs.filter((r) => r.live || r.status === 'held' ||
 
 function agentsHTML() {
   const runs = agentRuns();
-  if (!runs.length) return '<div class="empty-state"><h2>No agents running.</h2><p>Workstreams and active runs will appear here.</p></div>';
   const byLane = new Map();
   for (const r of runs) {
     const laneId = r.lane || 'unknown';
     if (!byLane.has(laneId)) byLane.set(laneId, []);
     byLane.get(laneId).push(r);
   }
+  for (const [laneId, dollars] of entries(view.cost.by.lane)) {
+    if (dollars > 0 && !byLane.has(laneId)) byLane.set(laneId, []);
+  }
+  if (!byLane.size) return '<div class="empty-state"><h2>No agents running.</h2><p>Workstreams and active runs will appear here.</p></div>';
   const latestStart = (runs) => Math.max(0, ...runs.map((r) => r.started ?? 0));
-  const laneCards = [...byLane.entries()].sort(([, a], [, b]) => {
+  const laneCards = [...byLane.entries()].sort(([la, a], [lb, b]) => {
     const liveDiff = b.filter((r) => r.live).length - a.filter((r) => r.live).length;
     if (liveDiff) return liveDiff;
     const heldDiff = b.filter((r) => r.status === 'held').length - a.filter((r) => r.status === 'held').length;
     if (heldDiff) return heldDiff;
-    return latestStart(b) - latestStart(a);
+    const startDiff = latestStart(b) - latestStart(a);
+    if (startDiff) return startDiff;
+    return (view.cost.by.lane[lb] || 0) - (view.cost.by.lane[la] || 0);
   }).map(([laneId, laneRuns]) => {
     const byAsk = new Map();
     for (const r of laneRuns) {
@@ -1473,15 +1472,26 @@ function agentsHTML() {
       if (!byAsk.has(key)) byAsk.set(key, []);
       byAsk.get(key).push(r);
     }
+    for (const [askId, dollars] of entries(view.cost.by.ask)) {
+      if (askId !== 'unknown' && dollars > 0 && view.asks[askId]?.lane === laneId && !byAsk.has(askId)) {
+        byAsk.set(askId, []);
+      }
+    }
     const lane = view.lanes.find((l) => l.id === laneId);
     const laneLive = laneRuns.filter((r) => r.live).length;
     const laneHeld = laneRuns.filter((r) => r.status === 'held').length;
-    const laneDollars = lane?.dollars ?? view.cost.by.lane[laneId];
-    const laneSpend = laneDollars > 0 ? `${money(laneDollars)} today` : shownSpend(laneRuns);
+    const laneDollars = (lane?.dollars ?? view.cost.by.lane[laneId]) || 0;
+    const laneSpend = laneDollars > 0 ? `${money(laneDollars)} today` : '';
     const laneDot = laneLive ? 'live' : laneHeld ? 'waiting' : 'done';
     const laneSummary = [laneLive ? `${laneLive} running` : '', laneHeld ? `${laneHeld} held` : '', laneSpend || `${laneRuns.length} ${laneRuns.length === 1 ? 'run' : 'runs'} shown`].filter(Boolean).join(' · ');
     const laneTitle = workstreamLabel(laneId);
     const laneHeading = laneId === 'unknown' ? `<span class="status-dot ${laneDot}"></span>${esc(laneTitle)}` : link(lanePageHref(laneId), `<span class="status-dot ${laneDot}"></span>${esc(laneTitle)}<span class="muted" aria-hidden="true">↗</span>`);
+    let namedAskSum = 0;
+    for (const askId of byAsk.keys()) {
+      if (askId) namedAskSum += view.cost.by.ask?.[askId] || 0;
+    }
+    const overheadDollars = Math.max(0, laneDollars - namedAskSum);
+    if (!byAsk.has('') && overheadDollars >= 0.005) byAsk.set('', []);
     const askGroups = [...byAsk.entries()].sort(([ka, a], [kb, b]) => {
       const liveDiff = b.filter((r) => r.live).length - a.filter((r) => r.live).length;
       if (liveDiff) return liveDiff;
@@ -1495,8 +1505,11 @@ function agentsHTML() {
       const finished = askRuns.filter((r) => !r.live && r.status !== 'held').slice().reverse();
       const groupedFinished = groupRuns(finished);
       const failedCount = finished.filter((r) => r.status === 'failed').length;
-      const askSpend = shownSpend(askRuns);
-      const askTitle = askId ? (view.asks[askId]?.title || askRuns.find((r) => r.for_title)?.for_title || askId) : 'Coordinator';
+      const askDollars = askId ? (view.cost.by.ask?.[askId] || 0) : overheadDollars;
+      const askSpend = askDollars >= 0.005 ? money(askDollars) : '';
+      const askTitle = askId
+        ? (view.asks[askId]?.title || askRuns.find((r) => r.for_title)?.for_title || askId)
+        : (askRuns.length ? 'Routing & overhead' : 'Checks and rewrites');
       const askHeading = askId ? link(itemHref(askId), esc(askTitle)) : `<span>${esc(askTitle)}</span>`;
       const askMeta = [live.length ? `${live.length} running` : '', held.length ? `${held.length} held` : '', askSpend].filter(Boolean).join(' · ');
       const foldSummary = `${finished.length} finished ${finished.length === 1 ? 'run' : 'runs'}${failedCount ? ` · ${failedCount} failed` : ''}`;
