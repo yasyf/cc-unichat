@@ -30,7 +30,7 @@ JEV_DOLLARS_PER_TOKEN = 0.042 / 1_000_000
 YES, NO, PICKED = 0.7, 0.3, 0.6
 JEV_SECONDS, SONNET_SECONDS, NOTE_SECONDS = 4.0, 15, 90
 ALERT = ("source", "title", "text", "service", "count")
-DEFECT_CLUSTERS = 6
+DEFECT_CLUSTERS, ROUTE_ASKS = 6, 5
 AREA, WORD = re.compile(r"[a-z0-9]+(?:[._:/-][a-z0-9]+)+"), re.compile(r"[a-z][a-z0-9]{2,}")
 STOP = frozenset("the and for with that this from not are was were has have had but its can all into when".split())
 SONNET_RULES = (
@@ -159,10 +159,15 @@ def route(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
         labels = [o.label for o in doc.options.options] if doc.options else []
         return {"message": message.words, "card": {"question": question, "options": labels}}, {"answers": ANSWERS}
     lanes = {lane.id: lane for lane in state.of(Lane)}
-    asks = {id: [a.words for a in state.live(Ask) if id in (a.lane, a.project) and a.id != message.id] for id in lanes}
+    live = [a for a in state.live(Ask) if a.id != message.id]
+    asks = {id: [a.title or a.words for a in live if id in (a.lane, a.project)][-ROUTE_ASKS:] for id in lanes}
     kinds = {id: "priority" if lane.rank < 2 else "project" for id, lane in lanes.items()}
     pg = {id: page_title(state, p) for id in lanes if isinstance(p := state.subjects.get(f"page-{id}"), Page)}
-    rows = {k: {"kind": kinds[k], "channel": lanes[k].channel, "page": pg.get(k, ""), "asks": asks[k]} for k in lanes}
+    rows = {
+        k: {"kind": kinds[k], "channel": lane.channel, "page": pg.get(k, ""), "asks": asks[k]}
+        | ({"title": lane.title} if lane.title else {})
+        for k, lane in lanes.items()
+    }
     context = {"message": message.words, "channel": data.get("channel"), "lanes": rows}
     projects = {MAIN: "No other project fits, or the message is about the work as a whole."} | {
         id: f"The project in `lanes.{id}` (`channel`, `page` title and `asks`)."

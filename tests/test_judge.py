@@ -162,6 +162,29 @@ def test_an_ask_worked_in_a_priority_is_listed_under_its_project_too() -> None:
     assert context["lanes"]["lane-launch"]["asks"] == ["EU invoices"]
 
 
+def test_route_sends_lane_title_and_newest_ask_titles_capped() -> None:
+    extra = [
+        Ask(
+            id=f"ask-{10 + i}",
+            wait=OWNER,
+            words="x" * 2000,
+            title=f"Task {i}",
+            source=f"C1/{10 + i}.0",
+            lane="lane-uploads",
+        )
+        for i in range(6)
+    ]
+    state = lanes().put(Lane(id="lane-uploads", wait=OWNER, channel="C1", title="Uploads"), *extra)
+    context, _ = QUESTIONS["route"][0](state, CALLS["route"])
+    assert context["lanes"]["lane-uploads"] == {
+        "kind": "project",
+        "channel": "C1",
+        "page": "",
+        "title": "Uploads",
+        "asks": [f"Task {i}" for i in range(1, 6)],
+    }
+
+
 def test_the_advice_context_renders_links_as_their_words_and_keeps_bare_ids() -> None:
     linked = Post(
         id="post-linked",
