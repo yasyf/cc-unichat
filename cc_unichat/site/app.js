@@ -208,7 +208,10 @@ function formatPrTitle(raw) {
   return word && !KEEP_LOWER.has(word) && /[aeiouy]/.test(word) ? rest[0].toUpperCase() + rest.slice(1) : rest;
 }
 
+let headingNameSet = null;
+
 function headingNames() {
+  if (headingNameSet) return headingNameSet;
   const names = new Set(KEEP_LOWER);
   const add = (value) => {
     const clean = String(value ?? '').replace(/\u2011/g, '-').trim();
@@ -225,6 +228,7 @@ function headingNames() {
     add(p?.key);
     for (const l of p?.lanes ?? []) add(l?.id);
   }
+  headingNameSet = names;
   return names;
 }
 
@@ -3283,6 +3287,7 @@ stream.addEventListener('message', (event) => {
     if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
   }
   view = applyView('history' in message ? null : view, message.view);
+  headingNameSet = null;
   for (const [id, receipt] of receipts) {
     if (!receipt.pending && !receipt.error && id in view.decisions && receipt.before !== JSON.stringify(view.decisions[id])) receipts.delete(id);
   }

@@ -3889,6 +3889,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "  { key: 'cc-ui', name: 'cc-ui', lanes: [] },",
             "  { key: 'Database', name: 'Database', lanes: [] },",
             "];",
+            "headingNameSet = null;",
             "const headingCases = {",
             "  noNew: headingCase('no new updates, fusekit#14 merged and captain-hook#744 awaiting review'),",
             "  posted: headingCase('posted 5:15 pm status update, all 13 spikes still running'),",
@@ -4083,14 +4084,13 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
     assert '<span class="moment-fold-meta">2:44 AM</span>' in got["fivePrsHtml"]
 
     assert (
-        '<div class="moment-text">'
-        '<a href="#/item/o%2Fr%23110" title="fix: retry flaky test">Retry flaky test</a></div>'
+        '<div class="moment-text"><a href="#/item/o%2Fr%23110" title="fix: retry flaky test">Retry flaky test</a></div>'
     ) in got["samePrThreeHtml"]
     assert "<summary>3 times · 12:34 AM – 2:44 AM</summary>" in got["samePrThreeHtml"]
     assert ">o/r#110</a>" not in got["samePrThreeHtml"]
-    assert (
-        '<a href="#/item/o%2Fr%23110" class="moment-fold-link" title="fix: retry flaky test">2:44 AM</a>'
-    ) in got["samePrThreeHtml"]
+    assert ('<a href="#/item/o%2Fr%23110" class="moment-fold-link" title="fix: retry flaky test">2:44 AM</a>') in got[
+        "samePrThreeHtml"
+    ]
 
     expected_slack = (
         'Check <a href="https://example.com/docs" target="_blank" rel="noopener noreferrer">the docs</a> and '
@@ -4125,18 +4125,16 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
     ) in got["afterAskFetch"]
     assert ">ask-15557<" not in got["afterAskFetch"]
     assert (
-        '<h1 tabindex="-1" title="ci: weekly macOS legs on demand + monthly">'
-        "Weekly macOS legs on demand + monthly</h1>"
+        '<h1 tabindex="-1" title="ci: weekly macOS legs on demand + monthly">Weekly macOS legs on demand + monthly</h1>'
     ) in got["prItemHeading"]
     assert got["prItemDocTitle"] == "Weekly macOS legs on demand + monthly · Unichat"
     assert (
         '<a href="https://github.com/yasyf/daemonkit/pull/76" class="subtle-button" '
         'target="_blank" rel="noopener noreferrer">View on GitHub ↗</a>'
     ) in got["prItemScreen"]
-    assert (
-        '<h1 tabindex="-1" title="https://github.com/yasyf/cc-unichat/pull/243">'
-        "yasyf/cc-unichat#243</h1>"
-    ) in got["urlPrItemHeading"]
+    assert ('<h1 tabindex="-1" title="https://github.com/yasyf/cc-unichat/pull/243">yasyf/cc-unichat#243</h1>') in got[
+        "urlPrItemHeading"
+    ]
 
     assert got["headingCases"] == {
         "noNew": "No new updates, fusekit#14 merged and captain-hook#744 awaiting review",
