@@ -781,16 +781,18 @@ def published(state: State, event: Event) -> Result:
         state = state.defect("picture.failed")
     about = state[post.about]
     withdrawn = isinstance(about, Decision) and about.closed is not None
-    if post.gone:
-        return publish(state, event, replace(post, gone=False, folded=post.folded if withdrawn else True))
-    if not was.ref and (post.folded or withdrawn):
-        return publish(state, event, post)
-    if post.folded:
-        return state, effects
     if not was.ref:
         for covered in [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]:
             state, more = publish(state, event, covered)
             effects += more
+    if post.gone:
+        state, more = publish(state, event, replace(post, gone=False, folded=post.folded if withdrawn else True))
+        return state, [*effects, *more]
+    if not was.ref and (post.folded or withdrawn):
+        state, more = publish(state, event, post)
+        return state, [*effects, *more]
+    if post.folded:
+        return state, effects
     if (old := state.subjects.get(post.supersedes or "")) and not (old.gone or old.folded):
         state, more = tidy(state, event, (old.id,), {old.id: post.id})
         effects += more

@@ -202,3 +202,27 @@ def test_folded_cards_redraw_without_controls_resurface_when_all_folded_and_refu
     wd_folded = asyncio.run(channel.draw(story.state["post-3"], story.state))
     assert not any(b["type"] == "actions" or "accessory" in b for b in flat_blocks(wd_folded.blocks))
     assert "Withdrawn: No longer needed" in str(wd_folded.blocks)
+
+
+def test_cover_link_resolves_when_decision_closes_before_new_copy_publishes() -> None:
+    story = asked(routed())
+    deadline = story.state["dec-3"].wait.deadline
+    story.at = deadline
+    story("deadline.fired", "dec-3", deadline=deadline)
+    assert story.state["post-3"].folded is True and story.state["post-3"].cover == "post-6.dec-3"
+    assert story.state["post-6.dec-3"].ref is None
+
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "No longer needed"}]}, withdraws="dec-3")
+    assert story.state["dec-3"].closed == "No longer needed"
+
+    new_ref = "https://acme.slack.com/archives/C1/p1700000000000700"
+    effects = story("post.published", "post-6.dec-3", ref=new_ref)
+    assert effects == [Effect("publish", {"post": "post-3"}), Effect("publish", {"post": "post-6.dec-3"})]
+
+    drawn = asyncio.run(slack.Slack(unused, Path()).draw(story.state["post-3"], story.state))
+    assert drawn.blocks[0]["elements"][0]["elements"] == [
+        {"type": "text", "text": "Folded: "},
+        {"type": "link", "url": new_ref, "text": "a later post covers it"},
+    ]
+    assert "Withdrawn: No longer needed" in str(drawn.blocks[1])
+    assert story("post.published", "post-6.dec-3", ref=new_ref, drawn="d2") == []
