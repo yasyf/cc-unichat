@@ -1113,10 +1113,8 @@ def host_driver(head: Mapping[str, Any]) -> Host:
 
 
 @executor("run.follow")
-async def follow(id: str, effect: Effect, state: State) -> Outcome | None:
-    if not (run := state[effect.data["run"]]).open:
-        return None
-    info = inspect_stream(path := Path(effect.data["stream"]))
+async def follow(id: str, effect: Effect, state: State) -> Outcome:
+    run, info = state[effect.data["run"]], inspect_stream(path := Path(effect.data["stream"]))
     return ended_from(run, info) or await host_driver(info[0]).follow(run, path, info, effect.data["offset"], state)
 
 
@@ -1216,13 +1214,9 @@ def inspect_stream(stream: Path) -> Spool:
 
 
 @executor("run.stop")
-async def stop(id: str, effect: Effect, state: State) -> Outcome | None:
-    if not (run := state[effect.data["run"]]).open:
-        return None
-    if isinstance(task := state.subjects.get(run.about), Task) and task.outcome == "stopped":
-        extra = {"outcome": "stopped", "result": f"stopped: {task.why}"}
-    else:
-        extra = {"result": "stopped: no heartbeat through its checks"}
+async def stop(id: str, effect: Effect, state: State) -> Outcome:
+    run = state[effect.data["run"]]
+    extra = reduce.stopped_outcome(state, run) or {"result": "stopped: no heartbeat through its checks"}
     if not run.stream:
         return "run.ended", run.id, {"outcome": "lost", **extra}
     stream, (head, _, found, *_) = (p := Path(run.stream)), inspect_stream(p)
@@ -1247,9 +1241,8 @@ def closed(stream: Path, run: str, result: dict[str, Any] | None, *, why: str | 
 
 
 @executor("run.check")
-async def check(id: str, effect: Effect, state: State) -> Outcome | None:
-    if not (run := state[effect.data["run"]]).open:
-        return None
+async def check(id: str, effect: Effect, state: State) -> Outcome:
+    run: Run = state[effect.data["run"]]
     if not run.stream:
         return "run.ended", run.id, {"outcome": "lost", "result": "lost: run has no stream"}
     info = inspect_stream(stream := Path(run.stream))

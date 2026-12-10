@@ -244,6 +244,12 @@ def task_stopped(state: State, run: Run) -> bool:
     return isinstance(about := state.subjects.get(run.about), Task) and not about.open
 
 
+def stopped_outcome(state: State, run: Run) -> dict[str, str]:
+    if isinstance(task := state.subjects.get(run.about), Task) and not task.open and task.outcome == "stopped":
+        return {"outcome": "stopped", "result": f"stopped: {task.why}"}
+    return {}
+
+
 def task_eta(needs: Mapping[str, Any]) -> float | None:
     return float(eta) if isinstance(eta := needs.get("eta"), int | float) and not isinstance(eta, bool) else None
 
