@@ -22,7 +22,15 @@ from .changes import tail
 from .effects import HOME
 
 SITE, MODULES = Path(__file__).parent / "site", HOME / "ui" / "node_modules"
-WINDOW, SCALE, CHROME_SECONDS = 1200, 2, 60
+WINDOW, SCALE, CHROME_SECONDS, PAD = 1200, 2, 60, 8
+EMPTY = {
+    "chart": "the chart drew nothing: chart takes a Vega-Lite spec (with data, mark and encoding)",
+    "compare": "the compare drew nothing: pass at least one option",
+    "mermaid": "the mermaid diagram drew nothing",
+    "dot": "the dot graph drew nothing: add at least one node or edge",
+    "arch": "the arch diagram drew nothing",
+    "code": "the code visual drew nothing: source is empty",
+}
 CHROME_APPS = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                "/Applications/Chromium.app/Contents/MacOS/Chromium")
 CHROME_NAMES = ("google-chrome", "chromium", "chromium-browser", "chrome")
@@ -50,7 +58,19 @@ try {
   await document.fonts.ready;
   document.documentElement.dataset.grammars = (await LOCAL).join(" ");
   const box = host.getBoundingClientRect();
-  document.documentElement.dataset.drawn = `${Math.ceil(box.width)}x${Math.ceil(box.height)}`;
+  const pad = getComputedStyle(host);
+  const iw = box.width - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight);
+  const ih = box.height - parseFloat(pad.paddingTop) - parseFloat(pad.paddingBottom);
+  const shape = ":is(path,rect,circle,ellipse,line,polyline,polygon):not(.background):not([aria-hidden=true])";
+  const nodes = [...host.querySelectorAll(`canvas,img,svg text,svg ${shape}`)];
+  const hasMark = (el) => {
+    if (el.closest("defs") || el.matches("g.graph > polygon")) return false;
+    const r = el.getBoundingClientRect();
+    const visible = r.width > 0 || r.height > 0;
+    return el.tagName.toLowerCase() === "text" ? el.textContent.trim().length > 0 && visible : visible;
+  };
+  const ok = (host.innerText.trim().length > 0 || nodes.some(hasMark)) && iw > 0 && ih > 0;
+  document.documentElement.dataset.drawn = ok ? `${Math.ceil(box.width)}x${Math.ceil(box.height)}` : "empty";
 } catch (error) {
   document.documentElement.dataset.drawn = String(error?.message ?? error);
 } finally {
@@ -146,7 +166,7 @@ class DevTools(asyncio.Protocol):
 
 
 def named(kind: str, source: str, grammars: dict[str, str]) -> str:
-    drawn = f"{kind}\n{source}\n{(SITE / 'visuals.js').read_text()}\n{json.dumps(grammars, sort_keys=True)}"
+    drawn = f"{kind}\n{source}\n{PAGE}\n{(SITE / 'visuals.js').read_text()}\n{json.dumps(grammars, sort_keys=True)}"
     return hashlib.sha256(drawn.encode()).hexdigest()[:16]
 
 
@@ -170,9 +190,15 @@ async def draw(kind: str, source: str, folder: Path) -> Path:
             print(f"the {kind} drew without the grammars that failed: {html.unescape(failed[1])}", file=sys.stderr)
         if not (drawn := DRAWN.search(dom)):
             raise PictureError(f"Chrome gave no verdict on the {kind}")
-        if not (size := SIZE.fullmatch(said := html.unescape(drawn[1]))):
+        why = EMPTY.get(kind.split(":")[0], f"the {kind} drew nothing")
+        if (said := html.unescape(drawn[1])) == "empty":
+            raise PictureError(why)
+        if not (size := SIZE.fullmatch(said)):
             raise PictureError(said)
-        return int(size[1]), int(size[2])
+        w, h = int(size[1]), int(size[2])
+        if w <= PAD * 2 or h <= PAD * 2:
+            raise PictureError(why)
+        return w, h
 
     with tempfile.TemporaryDirectory(prefix="ccu-visual-") as scratch:
         (root := Path(scratch) / "site").mkdir()
