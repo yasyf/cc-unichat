@@ -859,7 +859,7 @@ function taskCounts(tasks) {
   let working = 0;
   let stopped = 0;
   for (const t of tasks) {
-    const st = t.status ?? (t.open ? 'working' : 'done');
+    const st = t.state ?? t.status ?? (t.open ? 'working' : 'done');
     if (st === 'done') done += 1;
     else if (st === 'failed') failed += 1;
     else if (st === 'working') working += 1;
@@ -872,20 +872,24 @@ function countScopeText(scope, counts) {
   return counts.stopped > 0 ? `${scope}, excl. ${counts.stopped} stopped` : scope;
 }
 
+function tasksCountText(tasks, scope = '') {
+  if (!tasks.length) return '';
+  const counts = taskCounts(tasks);
+  return `${counts.done}/${counts.total} ${countScopeText(scope || 'tasks', counts)}`;
+}
+
 function tasksBlockScope(block, page) {
   const raw = page.rows?.[block.id]?.tasks ?? [];
   const tasks = block.items?.length ? raw.filter((t) => block.items.includes(t.id)) : raw;
   if (!tasks.length) return '';
-  const stopped = tasks.filter((t) => t.state === 'stopped').length;
-  const detail = stopped ? `all ${tasks.length} tasks (includes ${stopped} stopped)` : `${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'}`;
   const scope = block.scope || '';
   if (scope.startsWith('lane:') || (!scope && (page.id?.startsWith('page-lane-') || page.about?.startsWith('lane-') || route.page === 'lane'))) {
-    return `This lane · all asks, ${detail}`;
+    return tasksCountText(tasks, 'this lane, all asks');
   }
   if (scope.startsWith('ask:') || (!scope && (page.about?.startsWith('ask-') || page.ask))) {
-    return `This ask · ${detail}`;
+    return tasksCountText(tasks, 'this ask');
   }
-  return detail;
+  return tasksCountText(tasks);
 }
 
 function runPeriod(runs) {
@@ -1596,10 +1600,7 @@ function renderCcPages() {
         attempts: t.attempts,
       };
     });
-    const stopped = taskRows.filter((t) => t.state === 'stopped').length;
-    const text = taskRows.length
-      ? `This ask · ${stopped ? `all ${taskRows.length} tasks (includes ${stopped} stopped)` : `${taskRows.length} ${taskRows.length === 1 ? 'task' : 'tasks'}`}`
-      : '';
+    const text = tasksCountText(taskRows, 'this ask');
     const doc = { title: 'Work', blocks: [{ id: 'b0', kind: 'tasks', scope: `ask:${route.id}`, ...(text ? { text } : {}) }] };
     syncCcPage(el, doc, { b0: { tasks: taskRows } });
   }
