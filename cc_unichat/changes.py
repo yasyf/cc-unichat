@@ -847,7 +847,7 @@ def untapped(state: State, event: Event) -> Result:
         return core_undone(state, event)
     change = state[approval.change]
     current = approval.head == change.head if isinstance(approval, PastQueue) else approval.id == change.approval
-    if approval.open or approval.answer is None or not current or not change.open:
+    if approval.open or approval.answer is None or approval.closed is not None or not current or not change.open:
         return state, []
     if isinstance(approval, PastQueue):
         updated = replace(approval, wait=OWNER, answer=None, answered_at=None)

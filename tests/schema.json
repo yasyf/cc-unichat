@@ -1386,5 +1386,27 @@
       "default": false,
       "type": "Wait | None"
     }
+  },
+  "Undo": {
+    "decision": {
+      "default": false,
+      "type": "str"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
   }
 }

@@ -9,10 +9,10 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import intake, marks, pages, picture, prcard, reduce, slack
+from cc_unichat import clock, intake, marks, pages, picture, prcard, reduce, slack
 from cc_unichat.doc import Doc
 from cc_unichat.effects import EXECUTORS, Refused
-from cc_unichat.model import Effect, Post, State
+from cc_unichat.model import Effect, Event, Post, State, Undo
 from cc_unichat.slack import Drawn, Slack, SlackError, View, layout, rebind
 from tests.cases import CASES, DECISION, GOLDEN, MERGE, QUESTION, rendered
 from tests.changes import ONE
@@ -914,3 +914,103 @@ async def test_a_card_answered_then_withdrawn_keeps_his_answer_with_no_undo(tmp_
     assert rendered_card.blocks[1] == slack.context(f"✅ *Approved* · {ans_token}")
     assert rendered_card.blocks[2] == slack.context(f"Withdrawn: the PR changed · {wd_token}")
     assert buttons(rendered_card.blocks) == []
+
+
+@pytest.mark.anyio
+async def test_undo_window_reopens_inside_window_drops_undo_in_place_at_deadline_and_refuses_late_undo(
+    fake: Fake,
+) -> None:
+    story = asked()
+    await run(story, published_effect(story))
+
+    story.at = 1_700_000_000.0
+    story("decision.answered", "dec-3", answer="Wait for Friday")
+    assert not story.state["dec-3"].open
+    assert isinstance(undo := story.state["undo-dec-3"], Undo) and undo.open
+    assert undo.wait.deadline == 1_700_000_600.0
+    assert (1_700_000_600.0, "undo-dec-3") in clock.deadlines(story.state)
+    assert "undo-dec-3" not in story.state["lane-a"].wait.until and not story.state["lane-a"].wait.owner
+    await run(story, published_effect(story))
+    assert actions(json.loads(flag(fake.sent("edit")[-1], "--blocks"))) == [("ccu:dec-3:undo", "Undo")]
+
+    story.at = 1_700_000_300.0
+    story("decision.undone", "dec-3")
+    assert story.state["dec-3"].open and "undo-dec-3" not in story.state.subjects
+    await run(story, published_effect(story))
+    assert ("ccu:dec-3:0", "Ship today") in actions(json.loads(flag(fake.sent("edit")[-1], "--blocks")))
+
+    story.at = 1_700_001_000.0
+    story("decision.answered", "dec-3", answer="Wait for Friday")
+    await run(story, published_effect(story))
+    assert actions(json.loads(flag(fake.sent("edit")[-1], "--blocks"))) == [("ccu:dec-3:undo", "Undo")]
+
+    sends_before, edits_before = len(fake.sent("send")), len(fake.sent("edit"))
+    posts_before = [p.id for p in story.state.of(Post)]
+    story.at = 1_700_001_600.0
+    expired = story("deadline.fired", "undo-dec-3", deadline=1_700_001_600.0)
+    assert expired == [Effect("publish", {"post": "post-3"})]
+    assert [p.id for p in story.state.of(Post)] == posts_before
+    assert not story.state["post-3"].gone and not story.state["undo-dec-3"].open
+    assert reduce.undo_until(story.state, "dec-3") is None
+
+    await run(story, published_effect(story))
+    assert len(fake.sent("send")) == sends_before
+    assert len(fake.sent("edit")) == edits_before + 1
+    assert fake.sent("delete") == []
+    edited_blocks = json.loads(flag(fake.sent("edit")[-1], "--blocks"))
+    assert actions(edited_blocks) == []
+    assert "✅ *Wait for Friday*" in texts(edited_blocks)
+
+    pr_drawn = layout(Doc.of(MERGE), View(DECISION, answer="Merge", changes={"change-1": ONE}, undo=False))
+    assert actions(pr_drawn.blocks) == []
+
+    assert reduce.RULES["decision.undone"](story.state.subjects, "dec-3", {}) == reduce.UNDO_PASSED
+    late = Event(story.state.seq + 1, 1_700_001_601.0, "decision.undone", "dec-3", {})
+    with pytest.raises(PermissionError, match=re.escape(reduce.UNDO_PASSED)):
+        reduce.applied(story.state, late)
+
+
+@pytest.mark.anyio
+async def test_startup_redraws_stale_answered_cards_without_undo_once_and_is_idempotent(fake: Fake) -> None:
+    story = asked()
+    await run(story, published_effect(story))
+    story("decide", "ask-1", doc=QUESTION)
+    recent_dec, recent_post = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    await run(story, published_effect(story))
+    story("decide", "ask-1", doc=QUESTION)
+    legacy_dec, legacy_post = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    await run(story, published_effect(story))
+
+    story.at = 1_700_000_000.0
+    story("decision.answered", "dec-3", answer="Wait for Friday")
+    await run(story, published_effect(story))
+    story.at = 1_700_009_820.0
+    story("decision.answered", recent_dec, answer="Ship today")
+    await run(story, published_effect(story))
+    story.at = 1_700_000_100.0
+    story("decision.answered", legacy_dec, answer="Ship today")
+    await run(story, published_effect(story))
+
+    legacy = replace(story.state[legacy_dec], answered_at=None)
+    story.state = story.state.put(legacy).drop("undo-dec-3", f"undo-{recent_dec}", f"undo-{legacy_dec}")
+    sends_before, edits_before = len(fake.sent("send")), len(fake.sent("edit"))
+
+    story.at = 1_700_010_000.0
+    first = [e for e in story("daemon.started", "daemon") if e.kind == "publish"]
+    assert {e.data["post"] for e in first} == {"post-3", legacy_post}
+    assert not story.state["undo-dec-3"].open and not story.state[f"undo-{legacy_dec}"].open
+    assert story.state[f"undo-{recent_dec}"].open
+    assert story.state[f"undo-{recent_dec}"].wait.deadline == 1_700_009_820.0 + reduce.UNDO_WINDOW
+
+    for effect in first:
+        await run(story, effect)
+    assert len(fake.sent("send")) == sends_before
+    assert len(fake.sent("edit")) == edits_before + 2
+    assert fake.sent("delete") == []
+    for call in fake.sent("edit")[-2:]:
+        assert actions(json.loads(flag(call, "--blocks"))) == []
+
+    story.at = 1_700_010_060.0
+    second = [e for e in story("daemon.started", "daemon") if e.kind == "publish"]
+    assert second == []
+    assert len(fake.sent("edit")) == edits_before + 2
