@@ -74,7 +74,7 @@ def curated(state: State, event: Event) -> Result:
     fold, remove = (drawn(state.subjects, event.data.get(pick, ())) for pick in ("fold", "remove"))
     effects: list[Effect] = []
     for id in event.data.get("keep", ()):
-        state, more = publish(state, event, replace(state[id], folded=False))
+        state, more = publish(state, event, replace(state[id], folded=False, cover=None))
         effects += more
     if fold or remove or effects:
         state, more = tidy(state, event, fold, remove)
