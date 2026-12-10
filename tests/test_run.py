@@ -2012,9 +2012,12 @@ async def test_stopping_a_run_whose_stream_already_holds_its_result_keeps_that_c
 def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path) -> None:
     claude = Path(__file__).parent / "fixtures/claude-2.1.326.jsonl"
     page = run.steps(claude)
-    assert page["next"] is None and len(page["steps"]) == 1
-    [step] = page["steps"]
-    assert (step["tool"], step["arg"], step["ok"], step["output"]) == ("Bash", "echo hi", True, "hi")
+    assert page["next"] is None and len(page["steps"]) == 2
+    step, note = page["steps"]
+    assert (step["tool"], step["arg"], step["description"], step["input"], step["ok"], step["output"]) == (
+        "Bash", "echo hi", "Print hi", "echo hi", True, "hi",
+    )
+    assert (note["tool"], note["description"], note["ok"]) == ("note", "done", True) and "output" not in note
 
     big = "x" * 5000
     cursor = tmp_path / "cursor.jsonl"
@@ -2022,17 +2025,36 @@ def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path
         "\n".join(
             [
                 "not json noise",
+                json.dumps({"type": "cursor.assistant", "text": "Checking "}),
+                json.dumps({"type": "cursor.assistant", "text": "the test suite."}),
                 json.dumps(
-                    {"type": "cursor.tool_call", "callId": "c1", "name": "Shell", "args": {"command": "pytest"}}
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "c1",
+                        "name": "Shell",
+                        "args": {
+                            "command": "pytest",
+                            "description": "Run tests",
+                            "parsingResult": {"ast": [1, 2, 3]},
+                            "simpleCommands": ["pytest"],
+                        },
+                    }
                 ),
-                json.dumps({"type": "cursor.tool_call", "callId": "c1", "name": "Shell", "result": {"success": big}}),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "c1",
+                        "name": "Shell",
+                        "result": {"success": {"stdout": big, "stderr": "", "exitCode": 0}},
+                    }
+                ),
                 json.dumps(
                     {
                         "type": "cursor.tool_call",
                         "callId": "c2",
                         "name": "Read",
                         "args": {"path": "a.py"},
-                        "result": {"error": "nope"},
+                        "result": {"error": {"message": "nope"}},
                     }
                 ),
                 json.dumps(
@@ -2041,7 +2063,7 @@ def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path
                         "callId": "c3",
                         "name": "Edit",
                         "args": {"path": "b.py"},
-                        "result": {"success": "ok"},
+                        "result": {"success": {"content": "ok"}},
                     }
                 ),
             ]
@@ -2049,12 +2071,17 @@ def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path
         + "\n"
     )
     first = run.steps(cursor, after=0, size=2)
-    assert first["next"] == 2 and [s["id"] for s in first["steps"]] == ["c1", "c2"]
-    assert first["steps"][0]["arg"] == "pytest" and first["steps"][0]["ok"] is True
-    assert len(first["steps"][0]["output"]) == 4000
-    assert first["steps"][1]["ok"] is False
+    assert first["next"] == 2 and [s["id"] for s in first["steps"]] == ["note-0", "c1"]
+    assert first["steps"][0]["description"] == "Checking the test suite."
+    assert (first["steps"][1]["arg"], first["steps"][1]["description"], first["steps"][1]["input"]) == (
+        "pytest", "Run tests", "pytest",
+    )
+    assert first["steps"][1]["ok"] is True and len(first["steps"][1]["output"]) == 4000
+    assert not first["steps"][1]["output"].startswith("{")
     second = run.steps(cursor, after=2, size=2)
-    assert second["next"] is None and [s["id"] for s in second["steps"]] == ["c3"]
+    assert second["next"] is None and [s["id"] for s in second["steps"]] == ["c2", "c3"]
+    assert (second["steps"][0]["ok"], second["steps"][0]["output"]) == (False, "nope")
+    assert (second["steps"][1]["ok"], second["steps"][1]["output"]) == (True, "ok")
 
 
 async def test_resumed_owner_wake_omits_projection_and_strips_run_ended_noise(
