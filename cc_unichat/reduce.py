@@ -702,7 +702,7 @@ def decided(state: State, event: Event) -> Result:
     picked = [o for o in options if o["label"] == answer]
     asks = [Effect("judge", {"question": "picks", "about": decision.id})] if options and not undo and not picked else []
     quiet = any(o.get("quiet") for o in picked)
-    state = deliver(state, decision.lane, event, decision.ask, wake=not quiet)
+    state = deliver(state, decision.lane, event, decision.ask, wake=not quiet, live=True)
     if quiet and isinstance(ask := state.subjects.get(decision.ask or ""), Ask) and not waiting(state, ask):
         state = state.put(replace(ask, wait=None)) if ask.open else state
     state, effects = settle(state, decision.lane, event)

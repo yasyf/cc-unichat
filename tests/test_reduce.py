@@ -789,6 +789,19 @@ def test_lane_card_with_opened_ask_can_be_replaced_through_its_lane_or_ask() -> 
     assert story.state.defects == {}
 
 
+def test_a_tap_during_a_live_turn_reaches_that_turn_and_an_unread_one_wakes_the_next() -> None:
+    story = routed()
+    story("run.started", "run-2", stream="/s/2.jsonl", pid=7)
+    story("decide", "ask-1", doc=ASKED)
+    story("post.published", "post-4", ref="C1/4.0")
+    tapped = story("decision.answered", "dec-4", answer="a")
+    assert "run.start" not in story.kinds(tapped)
+    run, lane = story.state["run-2"], story.state["lane-a"]
+    assert (run.inbox, 6 in run.wakes, lane.pending) == ((6,), True, ())
+    ended = story("run.ended", "run-2", outcome="ok")
+    assert "run.start" in story.kinds(ended)
+
+
 def test_quiet_option_tap_redraws_without_waking_and_normal_tap_still_wakes() -> None:
     quiet_doc = {
         "title": "Start now?",
