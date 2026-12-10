@@ -1147,6 +1147,10 @@ def test_daemon_started_retitles_stale_subjects_bounded_newest_first_and_advance
     assert retitled(story("effect.failed", "10.0", kind="title", error="rate limited")) == []
     assert retitled(story("title.off", sid(15))) == []
     assert retitled(story("effect.failed", "11.0", kind="title", error="timeout")) == []
+    defects = [s.id for s in story.state.subjects.values() if s.id not in seeded and judge.stale_title(s, story.state)]
+    assert len(defects) == 2 and all(".defect-" in d and story.state[d].title is None for d in defects)
+    for d in defects:
+        assert retitled(story("titled", d, title="Retry the title backend", digest=judge.TITLE_DIGEST)) == []
 
     rest: list[str] = []
     for n in range(12, 7, -1):
