@@ -4553,9 +4553,62 @@ def test_summary_falls_back_to_tool_and_arg_when_description_is_missing() -> Non
     assert run.summary(tool("Edit", {"file_path": "cc_unichat/marks.py", "old_string": "a", "new_string": "b"})) == (
         "Edit cc_unichat/marks.py"
     )
-    assert run.summary(tool("Bash", {"command": "git status"})) == "Bash git status"
+    assert run.summary(tool("Bash", {"command": "git status"})) is None
     assert run.summary(tool("Bash", {"command": "echo hi", "description": "Print hi"})) == "Print hi"
     assert run.summary(tool("ToolSearch", {"query": "select:Read"})) is None
+
+
+async def test_bash_tool_use_without_description_keeps_previous_progress_and_with_description_sets_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 0.08)
+    monkeypatch.setattr(run, "STEP", 0.02)
+
+    def line(id: str, name: str, inp: dict[str, Any]) -> bytes:
+        msg = {
+            "type": "assistant",
+            "message": {"id": id, "content": [{"type": "tool_use", "name": name, "input": inp}]},
+        }
+        return (json.dumps(msg) + "\n").encode()
+
+    raw_bash = line("m2", "Bash", {"command": 'ccu tell --operator "done" && ccu stop'})
+    described_bash = line("m3", "Bash", {"command": "git status", "description": "Check working tree"})
+    body = line("m1", "Read", {"file_path": "a.py"}) + raw_bash
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, body)
+    assert run.inspect_stream(path)[4] == "Read a.py"
+
+    ev = asyncio.Event()
+
+    async def wake() -> None:
+        await ev.wait()
+        ev.clear()
+
+    living = Run(
+        id="run-1",
+        wait=Wait(deadline=1.0),
+        role="owner",
+        about="lane-a",
+        stream=str(path),
+        progress="Read a.py",
+    )
+    offset = path.stat().st_size - len(raw_bash)
+    with path.open("rb") as fh:
+        kind, _, data = await asyncio.wait_for(run.appended(fh, living, offset, wake), 1.0)
+    assert kind == "run.alive" and "progress" not in data
+
+    story = Story()
+    story.state = story.state.put(living)
+    story(kind, "run-1", **data)
+    assert story.state["run-1"].progress == "Read a.py"
+
+    with path.open("ab") as out:
+        out.write(described_bash)
+    assert run.inspect_stream(path)[4] == "Check working tree"
+    with path.open("rb") as fh:
+        kind2, _, data2 = await asyncio.wait_for(run.appended(fh, story.state["run-1"], data["offset"], wake), 1.0)
+    assert kind2 == "run.alive" and data2["progress"] == "Check working tree"
+    story(kind2, "run-1", **data2)
+    assert story.state["run-1"].progress == "Check working tree"
 
 
 async def test_appended_emits_alive_on_step_change_with_step_floor_and_keeps_alive_window_when_unchanged(

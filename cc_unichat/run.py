@@ -783,8 +783,10 @@ def summary(event: Mapping[str, Any]) -> str | None:
                     return block["text"].strip().splitlines()[0][:200]
                 if block["type"] == "tool_use" and block.get("name") != "ToolSearch":
                     info = step_input(block["input"])
-                    if said := info.get("description") or info.get("title") or info.get("arg"):
-                        return (said if "description" in info else f"{block['name']} {said}")[:200]
+                    if "description" in info:
+                        return info["description"][:200]
+                    if block.get("name") != "Bash" and (said := info.get("title") or info.get("arg")):
+                        return f"{block['name']} {said}"[:200]
         case "cursor.assistant" if text := (event.get("text") or "").strip():
             return text.splitlines()[0][:200]
         case "cursor.thinking" if text := (event.get("text") or "").strip():
