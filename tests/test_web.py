@@ -3627,7 +3627,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
     site = (web.SITE / "app.js").read_text()
 
     def fn(name: str, async_fn: bool = False) -> str:
-        prefix = f"{'async ' if async_fn else ''}function {name}"
+        prefix = f"{'async ' if async_fn else ''}function {name}("
         body = site.split(prefix, 1)[1].split("\n}\n", 1)[0]
         return f"{prefix}{body}\n}}"
 
@@ -3635,8 +3635,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
     lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
     humanizers = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
     history_labels = (
-        "const HISTORY_LABELS"
-        + site.split("const HISTORY_LABELS", 1)[1].split("\n\nfunction momentDisplay", 1)[0]
+        "const HISTORY_LABELS" + site.split("const HISTORY_LABELS", 1)[1].split("\n\nfunction momentDisplay", 1)[0]
     )
     script = "\n".join(
         [
@@ -3709,7 +3708,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "humanizePageRows(pageRows);",
             "route = { page: 'history', id: '', params: new URLSearchParams() };",
             "location.hash = '#/history';",
-            "const q = \"Pay for cc-unichat's CI past the free minutes, or run it elsewhere?\";",
+            'const q = "Pay for cc-unichat\'s CI past the free minutes, or run it elsewhere?";',
             "const startAt = Date.parse('2026-12-10T00:34:00-08:00') / 1000;",
             "const endAt = Date.parse('2026-12-10T02:44:00-08:00') / 1000;",
             "const seven = [",
@@ -3801,8 +3800,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
 
     bare = '<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · Builder</p>'
     with_reason = (
-        '<p class="attempt-note"><span class="status-dot failed"></span>'
-        "Earlier attempt failed · Builder: Bad ref</p>"
+        '<p class="attempt-note"><span class="status-dot failed"></span>Earlier attempt failed · Builder: Bad ref</p>'
     )
     assert bare in got["taskPageHtml"] and "Earlier attempt failed · Builder:</p>" not in got["taskPageHtml"]
     assert with_reason in got["taskPageHtml"]
