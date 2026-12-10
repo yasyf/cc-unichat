@@ -2314,16 +2314,19 @@ def test_finished_lane_stays_on_now_with_page_summary_and_task_counts() -> None:
     )
     view = web.project(story.state, 50.0)
     assert view["asks"] == {}
-    assert pages.lane_name(story.state, "lane-docs") == "Research parser tooling"
+    assert pages.lane_name(story.state, "lane-docs") == "lane-docs"
     assert [p["name"] for p in view["projects"]] == ["lane-docs"]
     assert view["projects"][0]["lanes"] == [{"id": "lane-docs", "asks": []}]
     assert view["pages"][pages.COST]["rows"]["b0"]["lanes"]["lane-docs"] == "lane-docs"
     lane = next(ln for ln in view["lanes"] if ln["id"] == "lane-docs")
-    assert (lane["title"], lane["summary"], lane["page"]) == (
+    assert (lane["name"], lane["title"], lane["headline"], lane["summary"], lane["page"]) == (
+        "lane-docs",
+        "lane-docs",
         "Parser tooling research is complete",
         "All 33 tooling decisions are recorded.",
         "page-lane-docs",
     )
+    assert lane["dollars"] == 1.5
     assert lane["tasks"] == {"done": 1, "failed": 0, "working": 0, "total": 1}
 
 
@@ -2611,6 +2614,43 @@ async def test_history_page_fills_rendered_moments_past_skipped_owner_turns_and_
     }
     for task in daemon.running:
         task.cancel()
+
+
+def test_agents_runs_and_lane_names_match_rail_across_finished_and_active_lanes() -> None:
+    story = Story()
+    story("lane.configured", "lane-research", context="o/docs:context/research", channel="C1")
+    story("lane.asked", "lane-research", text="Evaluate parser backends")
+    story("task", "ask-2", brief="Benchmark parser", role="research")
+    story("run.ended", "run-3", outcome="ok", result="Done.", dollars=12.5)
+    story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "Finished."}]}, done=True)
+    story("post.published", "post-5", ref="web/p5")
+    story(
+        "page",
+        "ask-2",
+        page="page-lane-research",
+        title="Parser research is complete",
+        blocks=[{"kind": "text", "text": "Done."}],
+    )
+    for i in range(25):
+        story("owner.said", f"web/m-{i}", text=f"Improve latency {i}")
+        ask = f"ask-{story.state.seq}"
+        story("judge.answered", ask, question="route", lane=META, channel=None)
+        story("task", ask, brief=f"Fix {i}", role="builder")
+        story("run.ended", f"run-{story.state.seq}", outcome="ok", result="Fixed.", dollars=2.0)
+
+    view = web.project(story.state, story.t)
+    run_lanes = {r["lane"] for r in view["runs"]}
+    assert "lane-research" in run_lanes
+    assert META in run_lanes
+    meta_lane = next(ln for ln in view["lanes"] if ln["id"] == META)
+    res_lane = next(ln for ln in view["lanes"] if ln["id"] == "lane-research")
+    assert meta_lane["dollars"] == view["cost"]["by"]["lane"][META] == 50.0
+    assert res_lane["dollars"] == view["cost"]["by"]["lane"]["lane-research"] == 12.5
+    assert (
+        res_lane["name"],
+        res_lane["title"],
+        view["pages"][pages.COST]["rows"]["b0"]["lanes"]["lane-research"],
+    ) == ("research", "research", "research")
     listed = {p["id"]: p for p in view["listed"]}
     assert (listed["page-dec-9"]["answered_at"], listed["page-dec-9"]["closed_at"]) == (1_700_000_123.0, None)
     assert (listed["page-dec-12"]["answered_at"], listed["page-dec-12"]["closed_at"]) == (None, 1_700_000_789.0)

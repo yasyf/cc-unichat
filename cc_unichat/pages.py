@@ -81,12 +81,13 @@ def lane_name(state: State, lane_id: str, one_ask: bool = False) -> str:
         return "Your asks" if lane_id == MAIN else "System improvements"
     asks = [a for a in state.of(Ask) if a.lane == lane_id or lane_id in a.priorities]
     named = next((a.project for a in asks if a.project and not a.project.startswith("lane-")), None)
-    if named and isinstance(lane := state.subjects.get(lane_id), Lane) and lane.rank >= 2:
+    lane = state.subjects.get(lane_id)
+    if named and isinstance(lane, Lane) and lane.rank >= 2:
         return named
+    if isinstance(lane, Lane) and lane.context:
+        return context.project_of(lane.context)
     if isinstance(origin := state.subjects.get(lane_id.removeprefix("lane-")), Ask):
         return heading(origin.title, origin.words, 60)
-    if not asks and isinstance(lane := state.subjects.get(lane_id), Lane) and lane.context:
-        return context.project_of(lane.context)
     fallback = short(lane_id.removeprefix("lane-").replace("-", " "), 60, True)
     return heading(asks[0].title, asks[0].words, 60) if asks else fallback
 
@@ -468,13 +469,7 @@ def rows(
     """What a cc-ui block draws live: its `items`, or every task, decision and PR under its `scope`, as they stand."""
     if block["kind"] == "cost":
         cost = summary(state, at)
-        lanes = {
-            id: context.project_of(ln.context)
-            if isinstance(ln := state.subjects.get(id), Lane) and ln.context
-            else lane_name(state, id)
-            for id in cost["by"]["lane"]
-            if id != "unknown"
-        }
+        lanes = {id: lane_name(state, id) for id in cost["by"]["lane"] if id != "unknown"}
         asks = {
             id: heading(a.title, a.words, 72)
             for id in cost["by"]["ask"]
