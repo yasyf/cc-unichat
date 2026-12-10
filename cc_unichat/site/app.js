@@ -1424,10 +1424,13 @@ function groupRuns(list) {
   return [...groups.values()];
 }
 
+const agentRuns = () => view.runs.filter((r) => r.live || r.status === 'held' || (r.finished != null && dayOf(r.finished) === view.cost.day));
+
 function agentsHTML() {
-  if (!view.runs.length) return '<div class="empty-state"><h2>No agents running.</h2><p>Workstreams and active runs will appear here.</p></div>';
+  const runs = agentRuns();
+  if (!runs.length) return '<div class="empty-state"><h2>No agents running.</h2><p>Workstreams and active runs will appear here.</p></div>';
   const byLane = new Map();
-  for (const r of view.runs) {
+  for (const r of runs) {
     const laneId = r.lane || 'unknown';
     if (!byLane.has(laneId)) byLane.set(laneId, []);
     byLane.get(laneId).push(r);
@@ -1543,10 +1546,11 @@ function mapDocument(type) {
   let nodes;
   const edges = [];
   if (type === 'agents') {
-    const liveTotal = view.runs.filter((r) => r.live).length;
-    const heldTotal = view.runs.filter((r) => r.status === 'held').length;
-    nodes = view.lanes.filter((l) => view.runs.some((r) => r.lane === l.id) || l.asks.length || view.cost.by.lane[l.id]).map((lane) => {
-      const runs = view.runs.filter((r) => r.lane === lane.id);
+    const shownRuns = agentRuns();
+    const liveTotal = shownRuns.filter((r) => r.live).length;
+    const heldTotal = shownRuns.filter((r) => r.status === 'held').length;
+    nodes = view.lanes.filter((l) => shownRuns.some((r) => r.lane === l.id) || l.asks.length || view.cost.by.lane[l.id]).map((lane) => {
+      const runs = shownRuns.filter((r) => r.lane === lane.id);
       const children = ['owner', 'builder', ...new Set(runs.map((r) => r.role).filter((role) => !['owner', 'builder'].includes(role)))].map((role) => {
         const group = runs.filter((r) => r.role === role);
         if (!group.length) return null;
