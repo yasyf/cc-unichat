@@ -37,6 +37,8 @@ class Fakes:
 
     async def judge(self, id: str, effect: Effect, state: State) -> Outcome:
         self.calls.append((id, effect.kind))
+        if effect.data["question"] == "advice":
+            return "judge.answered", effect.data["about"], {"question": "advice", "note": None}
         return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a"}
 
     async def broken(self, id: str, effect: Effect, state: State) -> Outcome:
