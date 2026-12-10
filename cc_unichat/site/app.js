@@ -413,6 +413,16 @@ function closedSummary(text, closedAt = null) {
   return `${text} · ${formatWhen(closedAt)}`;
 }
 
+function withdrawnDetail(text, closedAt = null) {
+  if (!text) return closedAt != null ? formatWhen(closedAt) : '';
+  const match = text.match(/^Closed(?:\s+((?:[A-Z][a-z]{2}\s+\d{1,2}\s+)?\d{1,2}:\d{2}\s*[AP]M))?:\s*(.*)$/i);
+  if (!match) return closedSummary(text, closedAt);
+  const time = match[1]?.trim() || (closedAt != null ? formatWhen(closedAt) : '');
+  const rawReason = match[2]?.trim() || '';
+  const reason = /^withdrawn$/i.test(rawReason) ? '' : rawReason;
+  return [reason, time].filter(Boolean).join(' · ');
+}
+
 function answeredSummary(id, answer, answeredAt = null, record = null) {
   const rec = decisionRecord(id);
   const picked = record?.picked?.length ? record.picked : rec.picked;
@@ -1157,9 +1167,13 @@ function sidebarPagesHTML() {
   const answeredLink = (p) => {
     const decId = p.id.startsWith('page-') ? p.id.slice(5) : p.about;
     const label = pageLabel(p);
-    const sub = p.answer
-      ? answeredSummary(decId, p.answer, p.answered_at ?? p.closed_at).label
-      : closedSummary(p.closed, p.closed_at ?? decisionRecord(decId).answeredAt);
+    const sub = answeredSummary(decId, p.answer, p.answered_at ?? p.closed_at).label;
+    return link(`#/page/${encodeURIComponent(p.id)}`, `<span class="nav-answered-title">${esc(label)}</span>${sub ? `<small class="nav-answered-pick">${esc(sub)}</small>` : ''}`, `collection-link answered-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, sub ? `${label} — ${sub}` : label);
+  };
+  const withdrawnLink = (p) => {
+    const decId = p.id.startsWith('page-') ? p.id.slice(5) : p.about;
+    const label = pageLabel(p);
+    const sub = withdrawnDetail(p.closed, p.closed_at ?? decisionRecord(decId).answeredAt);
     return link(`#/page/${encodeURIComponent(p.id)}`, `<span class="nav-answered-title">${esc(label)}</span>${sub ? `<small class="nav-answered-pick">${esc(sub)}</small>` : ''}`, `collection-link answered-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, sub ? `${label} — ${sub}` : label);
   };
   const groupByProject = (list, keyPrefix, renderItem, { foldHeadingPage = false } = {}) => {
@@ -1182,8 +1196,13 @@ function sidebarPagesHTML() {
   };
   const active = view.listed.filter((p) => p.open || (!p.answer && !p.closed)).sort((a, b) => Number(Boolean(b.open)) - Number(Boolean(a.open)));
   const answered = view.listed.filter((p) => !p.open && (p.answer || p.closed));
+  const replied = answered.filter((p) => p.answer);
+  const withdrawn = answered.filter((p) => !p.answer && p.closed);
   const grouped = groupByProject(active, 'pg', pageLink, { foldHeadingPage: true });
-  const folded = answered.length ? `<details class="nav-answered" data-key="nav-answered"><summary>Answered <span>${answered.length}</span></summary>${groupByProject(answered, 'apg', answeredLink)}</details>` : '';
+  const withdrawnHTML = withdrawn.length
+    ? `<details class="nav-withdrawn" data-key="nav-withdrawn"><summary>${withdrawn.length} withdrawn</summary>${withdrawn.map(withdrawnLink).join('')}</details>`
+    : '';
+  const folded = answered.length ? `<details class="nav-answered" data-key="nav-answered"><summary>Answered <span>${answered.length}</span></summary>${groupByProject(replied, 'apg', answeredLink)}${withdrawnHTML}</details>` : '';
   return `<section><h2 class="nav-label">Pages</h2>${pageLink(view.pages.cost)}${grouped}${folded}</section>`;
 }
 
