@@ -389,8 +389,12 @@ def pack(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def folded(drawn: Drawn, cover: str | None = None) -> Drawn:
-    kept = [item for b in drawn.blocks if b["type"] != "header"
-            for item in (sections(mrkdwn(b["text"], {})) if b["type"] == "markdown" else [b])]
+    kept = [
+        {k: v for k, v in item.items() if k != "accessory"}
+        for b in drawn.blocks
+        if b["type"] not in ("header", "actions")
+        for item in (sections(mrkdwn(b["text"], {})) if b["type"] == "markdown" else [b])
+    ]
     kept = pack(kept) if len(kept) > 10 else kept
     link_el = {"type": "link", "url": cover, "text": "a later post covers it"}
     head = [{"type": "text", "text": "Folded: "}, link_el] if cover else [{"type": "text", "text": "Folded"}]

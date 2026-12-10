@@ -170,7 +170,9 @@ def addressed(
 
 def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None = None) -> Result:
     effects: list[Effect] = []
-    for drawn in [p for p in state.of(Post) if p.about == about and not p.draft and not (p.gone or p.folded)]:
+    for drawn in [
+        p for p in state.of(Post) if p.about == about and not p.draft and not p.gone and (p.ref or not p.folded)
+    ]:
         if doc is not None:
             tail = [b for b in drawn.doc["blocks"] if b.get("kind") == "status"]
             drawn = replace(drawn, doc={**doc, "blocks": [*doc["blocks"], *tail]})
@@ -195,7 +197,7 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
     decision = isinstance(s := state[id], Decision)
     extra = {"closed": why, "closed_at": event.at} if decision else {}
     state, effects = state.put(replace(s, wait=None, **extra)), []
-    posts = [p for p in state.of(Post) if p.about == id and not (p.gone or p.folded)]
+    posts = [p for p in state.of(Post) if p.about == id and not p.gone]
     if not decision:
         return fold_posts(state, event, posts)
     for post in posts:
