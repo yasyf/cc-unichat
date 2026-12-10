@@ -34,29 +34,3 @@ The next feature, say a virus scan or a preview, would need its own call too. Wi
 
 *A test for next time:* before adding a new way to tell a service about an upload, ask which of the feed, a webhook or a poll already does it, and if none does, write down why.
 </example>
-
-A decision card in the same spirit: the question as its title, one line on what changed, a picture of the difference, one table holding everything the options differ on, and the recommendation with its reason. The buttons carry only the labels, since the table already says what each costs.
-
-<example label="decision card">
-```json
-{"title": "Where should run logs live once a run ends?", "blocks": [
-  {"kind": "text", "text": "Two hosts replaced this week took their run logs with them."},
-  {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  run --> host[(host disk)]\n  run -. once it ends .-> bucket[(bucket)]\n  host -. replaced .-> gone[log lost]", "caption": "Today a log dies with its host; a bucket copy outlives it"},
-  {"kind": "table", "columns": ["Option", "Outlives its host", "Opens in", "Cost a month", "New code"], "rows": [["The bucket", "yes", "2 s", "~$4", "~60 lines"], ["Each host's disk", "no", "1 s", "none", "none"], ["Hosted log service", "yes", "1 s", "~$90, one more vendor", "~20 lines"]]},
-  {"kind": "options", "options": [{"label": "The bucket"}, {"label": "Each host's disk"}, {"label": "Hosted log service"}], "recommended": "The bucket", "reason": "Every log outlives its host for $4 a month, with nothing new to run."}
-]}
-```
-</example>
-
-The page behind that card. The card with its buttons draws at its top, so the page tells only what the card has no room for:
-
-<example label="decision page">
-```json
-{"title": "Where should run logs live once a run ends?", "summary": "Keep them in the bucket: every log outlives its host for about $4 a month, with nothing new to run.", "blocks": [
-  {"kind": "text", "text": "*The bucket* already holds each finished run's results, so a run's log would be copied beside them and open from the run page the same way."},
-  {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  ends[run ends] --> copy[log copied beside its results] --> bucket[(bucket)]\n  page[run page] -- opens in 2 s --> bucket", "caption": "With the bucket, each finished log sits beside its results and opens from the run page"},
-  {"kind": "text", "text": "*Why the bucket over the log service:* both keep every log, but the service costs $90 a month and one more vendor for search across runs, which nothing needs yet. *What would change it:* if you want that search, the service wins."},
-  {"kind": "text", "text": "{https://github.com/acme/app/blob/main/notes/run-logs.md|How the costs were measured}"}
-]}
-```
-</example>

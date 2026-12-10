@@ -71,3 +71,133 @@ Under the card: how it works today and what the pick changes, in two sentences; 
 Reason: the page exists so the owner can pick with confidence; evidence that would not move the pick stays in the source, and their words appear only where they settle something.
 </example>
 </examples>
+
+# Visual posts, decision cards and decision pages
+
+A short drive post that says what changed since the owner last looked, carries its picture into Slack, and links the lane page for the rest:
+
+<example label="drive post with chart">
+```json
+{"title": "Uploads p99 fell below 2 s after the EU retry fix; nothing needs you", "blocks": [
+  {"kind": "text", "text": "EU p99 dropped from 2.6 s to 1.5 s after {https://github.com/acme/app/pull/108|the retry fix} landed at 2:10 PM. Every region now meets your 2 s bound; remaining rollout steps live on {page-lane-uploads|the uploads plan}."},
+  {"kind": "visual", "visual": "chart", "source": "{\"mark\": {\"type\": \"line\", \"point\": true}, \"data\": {\"values\": [{\"hour\": \"11 AM\", \"p99_s\": 2.6}, {\"hour\": \"1 PM\", \"p99_s\": 2.5}, {\"hour\": \"3 PM\", \"p99_s\": 1.6}, {\"hour\": \"5 PM\", \"p99_s\": 1.5}]}, \"encoding\": {\"x\": {\"field\": \"hour\", \"type\": \"nominal\", \"sort\": null}, \"y\": {\"field\": \"p99_s\", \"type\": \"quantitative\", \"title\": \"EU p99 (s)\"}}}", "caption": "EU upload p99 across the deploy at 2:10 PM"}
+]}
+```
+</example>
+
+A decision card: the question as its title, one line on what changed, a picture of the difference, one table holding everything the options differ on, and the recommendation with its reason. The buttons carry only the labels, since the table already says what each costs:
+
+<example label="decision card">
+```json
+{"title": "Where should run logs live once a run ends?", "blocks": [
+  {"kind": "text", "text": "Two hosts replaced this week took their run logs with them."},
+  {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  run --> host[(host disk)]\n  run -. once it ends .-> bucket[(bucket)]\n  host -. replaced .-> gone[log lost]", "caption": "Today a log dies with its host; a bucket copy outlives it"},
+  {"kind": "table", "columns": ["Option", "Outlives its host", "Opens in", "Cost a month", "New code"], "rows": [["The bucket", "yes", "2 s", "~$4", "~60 lines"], ["Each host's disk", "no", "1 s", "none", "none"], ["Hosted log service", "yes", "1 s", "~$90, one more vendor", "~20 lines"]]},
+  {"kind": "options", "options": [{"label": "The bucket"}, {"label": "Each host's disk"}, {"label": "Hosted log service"}], "recommended": "The bucket", "reason": "Every log outlives its host for $4 a month, with nothing new to run."}
+]}
+```
+</example>
+
+The decision page behind that card. The card with its buttons draws at the top; below it, `glance`, an interactive `arch` diagram of today against the pick, `compare` with the recommendation first, `risk` for what could overturn it, the owner's binding words as a one-line quote, and supporting measurements tucked into a fold:
+
+<example label="decision page">
+```json
+{
+  "title": "Where should run logs live once a run ends?",
+  "summary": "Copy each finished log to the bucket beside its results: every log outlives its host for about $4 a month, with nothing new to run.",
+  "glance": {
+    "tone": "warn",
+    "status": "Waiting on your pick; two hosts replaced this week took their logs with them.",
+    "next": "Pick an option above; the bucket copy is ~60 lines and needs no new service."
+  },
+  "blocks": [
+    {
+      "kind": "diagram",
+      "title": "Today against the bucket copy",
+      "arch": {
+        "arch": 1,
+        "name": "Run logs",
+        "title": "Today a log dies with its host; copying on finish puts it beside results in the bucket",
+        "nodes": [
+          {"id": "worker", "kind": "worker", "name": "Run worker", "role": "Writes the log during a run"},
+          {"id": "disk", "kind": "store", "name": "Host disk", "role": "Holds the live log file", "medium": "disk"},
+          {"id": "bucket", "kind": "store", "name": "Results bucket", "role": "Holds finished outputs", "medium": "bucket"},
+          {"id": "page", "kind": "app", "name": "Run page", "role": "Opens a finished run's log"}
+        ],
+        "edges": [
+          {"from": "worker", "to": "disk", "label": "streams live log"},
+          {"from": "worker", "to": "bucket", "kind": "copy", "label": "copies log on finish"},
+          {"from": "page", "to": "bucket", "label": "reads log in 2 s"}
+        ],
+        "stories": [
+          {"id": "today", "label": "Today: host replaced", "tone": "fail", "steps": [
+            {"from": "worker", "to": "disk", "say": "Writes log only to host disk"},
+            {"from": "disk", "to": "disk", "say": "Host replaced; log is gone", "mark": "risk"}
+          ]},
+          {"id": "bucket-copy", "label": "With the bucket", "tone": "ok", "steps": [
+            {"from": "worker", "to": "disk", "say": "Streams live log as today"},
+            {"from": "worker", "to": "bucket", "say": "Copies finished log beside results"},
+            {"from": "page", "to": "bucket", "say": "Opens log from bucket in 2 s"}
+          ]}
+        ]
+      }
+    },
+    {
+      "kind": "compare",
+      "title": "The three options side by side",
+      "options": [
+        {
+          "title": "The bucket",
+          "recommended": true,
+          "consequence": "Every log outlives its host for ~$4/month, with nothing new to run.",
+          "points": [
+            "+ Uses the bucket that already holds finished run outputs",
+            "+ About 60 lines of upload and read glue; zero new services or credentials",
+            "- Opening a finished log takes ~2 s instead of 1 s"
+          ]
+        },
+        {
+          "title": "Each host's disk",
+          "consequence": "Nothing to build, but host replacements keep wiping logs.",
+          "points": [
+            "+ Opens in ~1 s; zero code or monthly spend",
+            "- Any spot preemption or host swap loses the run's log"
+          ]
+        },
+        {
+          "title": "Hosted log service",
+          "consequence": "Adds cross-run search for ~$90/month and a new vendor.",
+          "points": [
+            "+ Outlives hosts, opens in ~1 s, supports full-text search across runs",
+            "- ~$90/month, another vendor contract and credentials to rotate"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "risk",
+      "tone": "warn",
+      "title": "What would change this",
+      "text": "The bucket does not index log text across runs. If you want search across every run's logs, or if a run crashes before its exit hook can copy the file, the hosted log service wins instead."
+    },
+    {
+      "kind": "text",
+      "title": "Your words that bind this",
+      "text": "> \"Keep the surface area small; reuse what we already run unless a new vendor pays for itself.\" Your brief."
+    },
+    {
+      "kind": "table",
+      "fold": true,
+      "title": "How the costs and timings were measured",
+      "text": "Full benchmark notes in {https://github.com/acme/app/blob/main/notes/run-logs.md|the run-logs cost note}.",
+      "columns": ["Measure", "Value", "Source"],
+      "rows": [
+        ["Average finished log", "1.8 MB uncompressed (240 KB gzipped)", "Last 30 days of finished runs"],
+        ["Bucket storage + reads", "~$4/month at current volume", "Standard object-store pricing on ~420 GB/month"],
+        ["Run-page open time", "1.9 s p95 vs 0.9 s from host disk", "50-run replay on staging"]
+      ]
+    }
+  ]
+}
+```
+</example>
