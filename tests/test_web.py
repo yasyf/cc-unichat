@@ -2328,7 +2328,9 @@ def test_finished_lane_stays_on_now_with_page_summary_and_task_counts() -> None:
         "page-lane-docs",
     )
     assert lane["dollars"] == 1.5
-    assert lane["tasks"] == {"done": 1, "failed": 0, "working": 0, "total": 1}
+    assert lane["tasks"] == {"done": 1, "failed": 0, "working": 0, "stopped": 0, "total": 1}
+    empty_lane = next(ln for ln in view["lanes"] if ln["id"] == "lane-empty")
+    assert empty_lane["tasks"] == {"done": 0, "failed": 0, "working": 0, "stopped": 0, "total": 0}
 
 
 @pytest.mark.anyio
@@ -2597,7 +2599,7 @@ def test_now_lane_task_counts_match_the_lane_pages_unit_counts() -> None:
     rows = page["rows"][tasks_block["id"]]["tasks"]
     non_stopped = [r for r in rows if r["state"] != "stopped"]
     done = sum(1 for r in non_stopped if r["state"] == "done")
-    assert lane["tasks"] == {"done": 2, "failed": 0, "working": 0, "total": 2}
+    assert lane["tasks"] == {"done": 2, "failed": 0, "working": 0, "stopped": 1, "total": 2}
     assert (lane["tasks"]["done"], lane["tasks"]["total"]) == (done, len(non_stopped))
 
 
