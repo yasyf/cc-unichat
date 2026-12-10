@@ -7,7 +7,7 @@ from cc_unichat.changes import Approval, Change, PastQueue, checking
 from cc_unichat.intake import TRANSPORT, Follower
 from cc_unichat.meta import Defect
 from cc_unichat.model import Ask, Decision, Effect, Event, Lane, Post, Record, Release, Run, State, Task
-from cc_unichat.reduce import reduce
+from cc_unichat.reduce import RULES, reduce
 from cc_unichat.spend import KEEP, Raise
 
 SAID = {"blocks": [{"kind": "text", "text": "on it"}]}
@@ -273,7 +273,7 @@ def changes(state: State, change: Change, random: Random) -> Iterator[tuple[str,
 
 def closed(state: State) -> Iterator[tuple[str, str, dict]]:
     for decision in state.of(Decision):
-        if not decision.open:
+        if not decision.open and RULES["decision.undone"](state.subjects, decision.id, {}) is None:
             yield "decision.undone", decision.id, {}
 
 
