@@ -2824,6 +2824,61 @@ def test_forwarded_answer_only_ask_keeps_answer_provenance_across_all_surfaces()
     assert "zebra-private-473" not in projected
 
 
+def test_persisted_run_title_matching_free_text_answer_never_wins_over_safe_heading() -> None:
+    story = Story()
+    secret = "Use token zebra-private-473 for Rotate"
+    story("owner.said", "web/1", text="Configure billing webhook")
+    story("judge.answered", "ask-1", question="route", lane="lane-billing", channel=None)
+    card_doc = {
+        "title": "Choose credentials",
+        "blocks": [{"kind": "options", "options": [{"label": "Rotate"}, {"label": "Skip"}]}],
+    }
+    story("decide", "ask-1", doc=card_doc)
+    dec_id = f"dec-{story.state.seq}"
+    story("decision.answered", dec_id, answer=secret)
+    story("task", "ask-1", brief="Rotate webhook secret", role="builder")
+    task_run = f"run-{story.state.seq}"
+    story("run.ended", task_run, outcome="ok", result="Done.", dollars=1.0)
+    task_end = Event(story.state.seq, story.at, "run.ended", task_run, {"outcome": "ok", "dollars": 1.0})
+
+    state = story.state.put(
+        Ask(id="ask-ans", wait=None, words=secret, source="C1/9", about=dec_id, lane="lane-billing"),
+        Run(
+            id=task_run,
+            wait=None,
+            role="builder",
+            about=story.state[task_run].about,
+            lane="lane-billing",
+            outcome="ok",
+            dollars=1.0,
+            finished=story.at,
+            title=secret,
+        ),
+        Run(
+            id="run-ans",
+            wait=None,
+            role="builder",
+            about="ask-ans",
+            lane="lane-billing",
+            outcome="ok",
+            dollars=0.5,
+            finished=story.at,
+            title="Shortened secret title",
+        ),
+    )
+    ans_end = Event(story.state.seq + 1, story.at, "run.ended", "run-ans", {"outcome": "ok", "dollars": 0.5})
+
+    view = web.project(state, story.at)
+    by_id = {r["id"]: r for r in view["runs"]}
+    assert by_id[task_run]["summary"] == "Rotate webhook secret"
+    assert by_id["run-ans"]["summary"] == "Choose credentials"
+
+    hist = {m["subject"]: m for m in web.history([task_end, ans_end], state)}
+    assert hist[task_run]["text"] == "Rotate webhook secret"
+    assert hist["run-ans"]["text"] == "Choose credentials"
+    assert "zebra-private-473" not in json.dumps({"runs": view["runs"], "hist": hist})
+
+
 @pytest.mark.anyio
 async def test_history_page_renders_each_candidate_once_and_dedupes_across_chunks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

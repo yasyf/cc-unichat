@@ -15,7 +15,7 @@ from . import config, context, effects, hosts, pages, spend, webhook
 from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, resolve_change, spawned
 from .daemon import STARTING, Daemon
-from .doc import REF, clean_title, usable_title
+from .doc import REF, clean_title
 from .effects import EXECUTORS, Outcome, executor
 from .hosts import JOB, META, seq
 from .log import Log
@@ -79,6 +79,23 @@ def lane_names(state: State) -> dict[str, str]:
     return {id: pages.lane_name(state, id) for id in (MAIN, META, *(ln.id for ln in state.of(Lane)))}
 
 
+def run_title(state: State | None, r: Run) -> str | None:
+    if not (own := pages.heading(r.title, "")) or state is None:
+        return own or None
+    about = state.subjects.get(r.about)
+    if isinstance(about, Ask) and pages.answered_card(state, about) is not None:
+        return None
+    key = own.casefold()
+    if any(
+        d.answer is not None
+        and key in (d.answer.strip().casefold(), clean_title(d.answer).casefold())
+        and pages.answer_label(d).casefold() != d.answer.strip().casefold()
+        for d in state.of(Decision)
+    ):
+        return None
+    return own
+
+
 def run_row(state: State, r: Run, names: Mapping[str, str], made: Mapping[str, list[dict[str, Any]]]) -> dict[str, Any]:
     st, h, why_r = pages.run_status(state, r)
     aid, ftitle = about_title(state, r.id, names)
@@ -88,7 +105,7 @@ def run_row(state: State, r: Run, names: Mapping[str, str], made: Mapping[str, l
     row = {f: getattr(r, f) for f in "id role about host attach outcome dollars result started finished".split()}
     row |= {"produced": made.get(r.id, []), "model": spend.model_of(r), "lane": r.lane or spend.lane_of(state, r.id)}
     row |= {"label": pages.role_name(r.role), "progress": r.progress if r.open else None, "has_steps": bool(r.stream)}
-    own = clean_title(r.title) if usable_title(r.title) else None
+    own = run_title(state, r)
     row |= {"summary": own or extra.get("task_title") or ftitle, "tokens": dict(r.tokens), "live": st == "working"}
     return row | extra | {"held": h, "status": st, "reason": why_r, "ask": aid, "for_title": ftitle}
 
@@ -491,7 +508,7 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             res = data.get("result") or (sub.result if isinstance(sub, Run) else None)
             about = state.subjects.get(sub.about) if state and isinstance(sub, Run) else None
             task = pages.heading(about.title, about.brief) if isinstance(about, Task) else None
-            own = clean_title(sub.title) if isinstance(sub, Run) and usable_title(sub.title) else None
+            own = run_title(state, sub) if isinstance(sub, Run) else None
             done = own or task or for_title or "Turn completed"
             paid = sub.dollars if isinstance(sub, Run) else data.get("dollars", 0.0)
             said = {
