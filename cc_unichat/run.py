@@ -772,28 +772,84 @@ def summary(event: Mapping[str, Any]) -> str | None:
         case "cursor.thinking" if text := (event.get("text") or "").strip():
             return f"thinking: {text.splitlines()[0].strip('* ')}"[:200]
         case "cursor.tool_call":
-            d = next(iter(a.values()), "") if isinstance(a := event.get("args"), Mapping) and a else (a or "")
-            return f"{event.get('name', 'tool')}: {str(d).splitlines()[0] if str(d) else ''}"[:200]
+            info = step_input(a) if isinstance(a := event.get("args"), Mapping) else {}
+            d = info.get("description") or info.get("arg") or ("" if isinstance(a, Mapping) else str(a or ""))
+            return f"{event.get('name', 'tool')}: {d.splitlines()[0] if d else ''}"[:200]
         case "job.out" if text := (event.get("text") or "").strip():
             return text[:200]
     return None
 
 
+STEP_ARGS = ("command", "pattern", "query", "path", "file_path", "url", "targetDirectory", "prompt", "title")
+STEP_SKIP = frozenset(
+    "parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior "
+    "hardTimeout fileOutputThresholdBytes closeStdin timeout description".split()
+)
+
+
+def step_input(a: Mapping[str, Any]) -> dict[str, str]:
+    clean = {k: v for k, v in a.items() if k not in STEP_SKIP and v not in (None, "", [], {})}
+    pick = next((a[k] for k in STEP_ARGS if isinstance(a.get(k), str) and a[k].strip()), next(iter(clean.values()), ""))
+    desc = str(d).strip().splitlines()[0][:120] if isinstance(d := a.get("description"), str) and d.strip() else ""
+    path = a.get("file_path") or a.get("path") or ""
+    if isinstance(cmd := a.get("command"), str):
+        text = cmd
+    elif isinstance(body := a.get("content") or a.get("streamContent"), str):
+        text = f"{path}\n\n{body}" if path else body
+    elif isinstance(old := a.get("old_string"), str) and isinstance(new := a.get("new_string"), str):
+        text = "\n".join(filter(None, [path, f"- {old}", f"+ {new}"]))
+    elif len(clean) == 1 and isinstance(only := next(iter(clean.values())), str):
+        text = only
+    else:
+        text = "\n".join(f"{k}: {v if isinstance(v, str) else json.dumps(v)}" for k, v in clean.items())
+    arg = str(pick).partition("\n")[0][:120]
+    return {k: v for k, v in (("arg", arg), ("description", desc), ("input", text[:4000])) if v}
+
+
+def step_output(raw: Any) -> str:
+    if isinstance(raw, Mapping):
+        if k := next((k for k in ("success", "failure", "error") if k in raw), None):
+            return step_output(raw[k])
+        if any(k in raw for k in ("interleavedOutput", "stdout", "stderr")):
+            out = raw.get("interleavedOutput")
+            joined = "\n".join(s for k in ("stdout", "stderr") if isinstance(s := raw.get(k), str) and s)
+            return (out if isinstance(out, str) else joined)[:4000]
+        if k := next((k for k in ("content", "diffString", "output", "message", "text") if k in raw), None):
+            return step_output(raw[k])
+        return ("\n".join(map(str, raw["files"])) if isinstance(raw.get("files"), list) else json.dumps(raw))[:4000]
+    if isinstance(raw, list):
+        return "\n".join(p for x in raw if (p := step_output(x)))[:4000]
+    return "" if raw is None else str(raw)[:4000]
+
+
 def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
     calls: dict[str, dict[str, Any]] = {}
-    tr = codex.Translator()
+    tr, said = codex.Translator(), []
+
+    def note(text: str) -> None:
+        if body := text.strip():
+            head = body.splitlines()[0][:120]
+            extra = {"output": body[:4000]} if "\n" in body or len(body) > 120 else {}
+            calls[id := f"note-{len(calls)}"] = {"id": id, "tool": "note", "description": head, "ok": True} | extra
+
     for e in (tr.translate(parse_json(line)) for line in stream.read_bytes().splitlines()):
+        if e.get("type") == "cursor.assistant":
+            said.append(e.get("text") or "")
+            continue
+        note("".join(said))
+        said.clear()
         for b in c if isinstance(c := (e.get("message") or {}).get("content"), list) else ():
-            if b["type"] == "tool_use":
-                arg = str(next(iter(b["input"].values()), "")).partition("\n")[0][:120] if b["input"] else ""
-                calls[b["id"]] = {"id": b["id"], "tool": b["name"], "arg": arg, "input": json.dumps(b["input"])[:4000]}
-            elif b["type"] == "tool_result" and b["tool_use_id"] in calls:
-                calls[b["tool_use_id"]] |= {"ok": not b.get("is_error"), "output": str(b.get("content", ""))[:4000]}
+            if b.get("type") == "text" and e.get("type") == "assistant":
+                note(b.get("text") or "")
+            elif b.get("type") == "tool_use":
+                calls[b["id"]] = {"id": b["id"], "tool": b["name"]} | step_input(b.get("input") or {})
+            elif b.get("type") == "tool_result" and b.get("tool_use_id") in calls:
+                calls[b["tool_use_id"]] |= {"ok": not b.get("is_error"), "output": step_output(b.get("content", ""))}
         if e.get("type") == "cursor.tool_call":
             row = calls.setdefault(e["callId"], {"id": e["callId"], "tool": e["name"]})
-            if isinstance(a := e.get("args"), Mapping) and a:
-                row |= {"arg": str(next(iter(a.values()))).partition("\n")[0][:120], "input": json.dumps(a)[:4000]}
-            row |= {"ok": "success" in r, "output": json.dumps(r)[:4000]} if (r := e.get("result")) else {}
+            row |= step_input(a) if isinstance(a := e.get("args"), Mapping) and a else {}
+            row |= {"ok": "success" in r, "output": step_output(r)} if (r := e.get("result")) else {}
+    note("".join(said))
     rows = list(calls.values())
     return {"steps": rows[after : after + size], "next": after + size if len(rows) > after + size else None}
 
