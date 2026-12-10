@@ -2095,7 +2095,11 @@ function renderCcPages() {
         const text = tasksBlockScope(b, page);
         return text ? { ...b, text } : b;
       });
-    const doc = { title: page.title, ...(page.summary ? { summary: page.summary } : {}), ...(page.glance ? { glance: page.glance } : {}), blocks };
+    const decId = pageDecisionId(page);
+    const listed = decId ? view.listed?.find((p) => p.id === page.id) : null;
+    const settled = listed?.answer ? answeredLine(answeredSummary(decId, listed.answer, listed.answered_at, listed)) : listed?.closed ? closedSummary(listed.closed, listed.closed_at) : null;
+    const glance = settled && page.glance ? { ...page.glance, status: settled } : page.glance;
+    const doc = { title: page.title, ...(page.summary ? { summary: page.summary } : {}), ...(glance ? { glance } : {}), blocks };
     const rowsMap = { all: { runs: view.runs.map(toCcRunRow) }, ...(page.rows ?? {}) };
     syncCcPage($(route.page === 'page' || archivedDecPage || itemPage ? '#cc-page-view' : route.page === 'lane' ? '#cc-page-lane' : '#cc-page-dec'), doc, rowsMap);
     return;
