@@ -530,22 +530,33 @@ def started(state: State, event: Event) -> Result:
 @on("daemon.started")
 def daemon_started(state: State, event: Event) -> Result:
     live = [r for r in state.live(Run) if r.held is None and not task_stopped(state, r)]
-    refreshed = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
-    filled = [replace(state[id], answered_at=at) for id, at in event.data.get("answered_at", {}).items()]
+    filled = event.data.get("answered_at", {})
+    updates: list[Subject] = [
+        *(replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live),
+        *(replace(state[id], answered_at=at) for id, at in filled.items()),
+    ]
     seen, has_seen = set(event.data.get("following", ())), "following" in event.data
-    checks = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None]
-    follows = [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen]
-    state, effects = state.put(*refreshed, *filled), [*checks, *follows]
-    for d in [d for d in state.of(Decision) if not d.open and d.answer is not None and d.closed is None]:
-        if f"undo-{d.id}" in state.subjects:
-            continue
+    effects = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None] + [
+        follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen
+    ]
+    stale = [
+        d for d in state.of(Decision)
+        if not d.open and d.answer is not None and d.closed is None and f"undo-{d.id}" not in state.subjects
+    ]
+    cards: dict[str, list[Post]] = defaultdict(list)
+    for p in state.of(Post) if stale else ():
+        if p.ref and not (p.draft or p.gone or p.folded):
+            cards[p.about].append(p)
+    for d in stale:
         landed = (ch := getattr(d, "change", None)) is not None and not state[ch].open
-        deadline = d.answered_at + UNDO_WINDOW if not landed and d.answered_at is not None else None
+        answered = filled.get(d.id, d.answered_at)
+        deadline = answered + UNDO_WINDOW if not landed and answered is not None else None
         wait = Wait(deadline=deadline) if deadline is not None and deadline > event.at else None
-        cards = [] if wait or landed else live_cards(state, d.id)
-        state, more = sync_posts(state.put(model.Undo(id=f"undo-{d.id}", wait=wait, decision=d.id)), event, cards)
-        effects += more
-    return state, effects
+        updates.append(model.Undo(id=f"undo-{d.id}", wait=wait, decision=d.id))
+        for p in () if wait or landed else cards[d.id]:
+            updates.append(replace(p, wait=Wait(deadline=event.at + PUBLISH_LEASE)))
+            effects.append(Effect("publish", {"post": p.id}))
+    return (state.put(*updates) if updates else state), effects
 
 
 @on("run.alive")
