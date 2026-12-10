@@ -409,9 +409,11 @@ RULES["page"] = lambda s, _, d: (
 )
 
 
-def dropped_option(state: State, page: Page, was: Mapping[str, Any], new: Mapping[str, Any]) -> bool:
+def bad_decision_rewrite(state: State, page: Page, was: Mapping[str, Any], new: Mapping[str, Any]) -> bool:
     if not page.id.startswith("page-dec-"):
         return False
+    if sum(b["kind"] == "table" for b in new["blocks"]) > sum(b["kind"] == "table" for b in was["blocks"]):
+        return True
     dec, (old, cur) = state[page.id.removeprefix("page-")], (json.dumps(d, ensure_ascii=False) for d in (was, new))
     ls = [o["label"] for b in dec.doc["blocks"] if b["kind"] == "options" for o in b["options"]]
     return any(re.search(p := rf"(?<!\w){re.escape(x)}(?!\w)", old, re.I) and not re.search(p, cur, re.I) for x in ls)
@@ -433,7 +435,7 @@ def rewritten(state: State, event: Event) -> Result:
         if (
             (n := dict(n) | {"blocks": [next(it) if k else b for b, k in zip(bs, kinds)]}) != w
             and check(n) is None
-            and not dropped_option(state, p, w, n)
+            and not bad_decision_rewrite(state, p, w, n)
         ):
             h = {k: n[k] for k in ("summary", "glance") if n.get(k)} or None
             return redraw(state.put(replace(p, title=n["title"], blocks=tuple(n["blocks"]), head=h)), event, p.id)
