@@ -272,15 +272,10 @@ def project(state: State, at: float) -> dict[str, Any]:
         )
     ]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
-    today_staff = {r.id for r in spend.spent(state, at, zone) if r.role != "judge"}
-    referenced = {r.id for t in tasks for r in runs_by[t.id]}
-    if today_staff:
-        runs = [run_row(state, r, names, made_by) for r in staff if r.open or r.id in today_staff or r.id in referenced]
-    else:
-        shown = asked | {t.id for t in tasks} | {c.id for c in live_changes}
-        shown |= {r.id for r in staff[-20:]}
-        shown |= {r.id for r in staff if r.about in active and seq(r.id) >= active[r.about]}
-        runs = [run_row(state, r, names, made_by) for r in staff if r.open or {r.id, r.about} & shown]
+    keep = {r.id for r in spend.spent(state, at, zone) if r.role != "judge"} | {
+        r.id for t in tasks for r in runs_by[t.id]
+    }
+    runs = [run_row(state, r, names, made_by) for r in staff if r.open or r.id in keep]
     decs, chgs = sum(i["kind"] == "decision" for i in queue), sum(i["kind"] == "change" for i in queue)
     out: dict[str, Any] = {"nav": [{"id": id, "label": label, "href": f"#/{id}"} for id, label in NAV], "keys": KEYS}
     out["band"] = {"decisions": decs, "changes": chgs, "incidents": [a.id for a in asks if rank(state, a) == 0]}
