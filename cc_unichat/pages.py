@@ -79,15 +79,11 @@ def answered_card(state: State, ask: Ask) -> Decision | None:
         return card
     if not isinstance(card := state.subjects.get(ask.about or ""), Decision):
         return None
-    if ask.lane is None:
+    if ask.lane is None or (card.answer is not None and ask.words.strip().casefold() == card.answer.strip().casefold()):
         return card
-    if card.answer is not None and ask.words.strip().casefold() == card.answer.strip().casefold():
-        return card
-    if ask.open:
-        return None
-    owned = (Post, Task, Decision, Change, Page)
-    if any(
-        isinstance(s, owned) and (getattr(s, "ask", None) == ask.id or getattr(s, "about", None) == ask.id)
+    if ask.open or any(
+        isinstance(s, Post | Task | Decision | Change | Page)
+        and ask.id in (getattr(s, "ask", None), getattr(s, "about", None))
         for s in state.subjects.values()
     ):
         return None
@@ -99,8 +95,7 @@ def card_title(state: State, card: Decision, limit: int = 96) -> str:
         return heading(ch.title, ch.title, limit)
     if head := card.doc.get("title") or card.title:
         return heading(head, head, limit)
-    blocks = card.doc.get("blocks", ())
-    text = next((t for b in blocks if (t := b.get("text") or b.get("happened") or "").strip()), "")
+    text = next((t for b in card.doc.get("blocks", ()) if (t := b.get("text") or b.get("happened") or "").strip()), "")
     return short(text, limit, True) if text else ""
 
 
