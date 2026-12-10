@@ -181,25 +181,8 @@ def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None
     return state, effects
 
 
-def fold_posts(state: State, event: Event, posts: Collection[Post], cover: str | None = None) -> Result:
+def sync_posts(state: State, event: Event, posts: Collection[Post]) -> Result:
     effects: list[Effect] = []
-    for post in posts:
-        updated = replace(post, folded=True, cover=cover)
-        if post.ref:
-            state, more = publish(state, event, updated)
-            effects += more
-        else:
-            state = state.put(replace(updated, wait=None))
-    return state, effects
-
-
-def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Result:
-    decision = isinstance(s := state[id], Decision)
-    extra = {"closed": why, "closed_at": event.at} if decision else {}
-    state, effects = state.put(replace(s, wait=None, **extra)), []
-    posts = [p for p in state.of(Post) if p.about == id and not p.gone]
-    if not decision:
-        return fold_posts(state, event, posts)
     for post in posts:
         if post.ref:
             state, more = publish(state, event, post)
@@ -209,12 +192,23 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
     return state, effects
 
 
+def fold_posts(state: State, event: Event, posts: Collection[Post], cover: str | None = None) -> Result:
+    return sync_posts(state, event, [replace(p, folded=True, cover=cover) for p in posts])
+
+
+def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Result:
+    decision = isinstance(s := state[id], Decision)
+    extra = {"closed": why, "closed_at": event.at} if decision else {}
+    state = state.put(replace(s, wait=None, **extra))
+    posts = [p for p in state.of(Post) if p.about == id and not p.gone]
+    return sync_posts(state, event, posts) if decision else fold_posts(state, event, posts)
+
+
 def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str, str] | None = None) -> Result:
     effects: list[Effect] = []
     for post in (state[id] for id in fold):
-        cover = (covers or {}).get(post.id)
-        c = state.subjects.get(cover) if cover else None
-        live = cover if isinstance(c, Post) and not (c.gone or c.folded) else None
+        c = state.subjects.get((covers or {}).get(post.id) or "")
+        live = c.id if isinstance(c, Post) and not (c.gone or c.folded) else None
         state, more = fold_posts(state, event, [post], live)
         effects += more
     return state, effects
