@@ -729,7 +729,8 @@ BEFORE.append(legacy_card)
 
 @on("post.published")
 def published(state: State, event: Event) -> Result:
-    post = replace(state[event.subject], wait=None, ref=event.data["ref"], drawn=event.data.get("drawn"))
+    was = state[event.subject]
+    post = replace(was, wait=None, ref=event.data["ref"], drawn=event.data.get("drawn"))
     state, effects = state.put(post), []
     for _ in event.data.get("undrawn", ()):
         state = state.defect("picture.failed")
@@ -740,6 +741,11 @@ def published(state: State, event: Event) -> Result:
     if post.done and isinstance(ask := state[post.about], Ask) and ask.open:
         state = state.put(replace(ask, wait=None))
     if isinstance(state[post.about], Decision):
+        parent_id, sep, dec_id = post.id.partition(".")
+        parent = state.subjects.get(parent_id) if not was.ref and sep and dec_id == post.about else None
+        if isinstance(parent, Post) and parent.ref and not parent.gone:
+            state, more = publish(state, event, parent)
+            effects += more
         return state, effects
     thread = post.to if post.to and post.to.startswith("https://") else post.ref
     key = permalink(thread, thread=True)
@@ -748,6 +754,10 @@ def published(state: State, event: Event) -> Result:
             continue
         if any(permalink(p.ref or p.to, True) == key for p in state.of(Post) if p.about == id and not p.gone):
             continue
+        roots = [p for p in state.of(Post) if p.about == id and not p.gone and p.to is None]
+        for old in (p for p in roots if not has_replies(state, p)):
+            state = state.put(replace(old, wait=None, gone=True))
+            effects += [Effect("retract", {"post": old.id})] if old.ref else []
         card = Post(id=f"{post.id}.{id}", wait=OWNER, about=id, channel=post.channel, doc=decision.doc, at=event.at)
         state, more = publish(state, event, replace(card, to=thread))
         effects += more
