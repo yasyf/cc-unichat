@@ -2220,9 +2220,9 @@ def test_full_render_computes_ask_summaries_and_live_by_once(monkeypatch: pytest
 
 def test_finished_lane_stays_on_now_with_page_summary_and_task_counts() -> None:
     story = Story()
-    story("lane.configured", "ssql-v2", context="o/docs:context/ssql-v2", channel="C1")
+    story("lane.configured", "lane-docs", context="o/docs:context/lane-docs", channel="C1")
     story("lane.configured", "lane-empty", channel="C2")
-    story("lane.asked", "ssql-v2", text="Research SandSQL v2 tooling")
+    story("lane.asked", "lane-docs", text="Research parser tooling")
     story("task", "ask-3", brief="Audit parser choices", role="research")
     story("run.ended", "run-4", outcome="ok", result="Done.", dollars=1.5)
     story("say", "ask-3", doc={"blocks": [{"kind": "text", "text": "Complete."}]}, done=True)
@@ -2230,22 +2230,22 @@ def test_finished_lane_stays_on_now_with_page_summary_and_task_counts() -> None:
     story(
         "page",
         "ask-3",
-        page="page-ssql-v2",
-        title="SandSQL v2 tooling research is complete",
+        page="page-lane-docs",
+        title="Parser tooling research is complete",
         summary="All 33 tooling decisions are recorded.",
         blocks=[{"kind": "text", "text": "Nothing remains open."}],
     )
     view = web.project(story.state, 50.0)
     assert view["asks"] == {}
-    assert pages.lane_name(story.state, "ssql-v2") == "Research SandSQL v2 tooling"
-    assert [p["name"] for p in view["projects"]] == ["ssql-v2"]
-    assert view["projects"][0]["lanes"] == [{"id": "ssql-v2", "asks": []}]
-    assert view["pages"][pages.COST]["rows"]["b0"]["lanes"]["ssql-v2"] == "ssql-v2"
-    lane = next(ln for ln in view["lanes"] if ln["id"] == "ssql-v2")
+    assert pages.lane_name(story.state, "lane-docs") == "Research parser tooling"
+    assert [p["name"] for p in view["projects"]] == ["lane-docs"]
+    assert view["projects"][0]["lanes"] == [{"id": "lane-docs", "asks": []}]
+    assert view["pages"][pages.COST]["rows"]["b0"]["lanes"]["lane-docs"] == "lane-docs"
+    lane = next(ln for ln in view["lanes"] if ln["id"] == "lane-docs")
     assert (lane["title"], lane["summary"], lane["page"]) == (
-        "SandSQL v2 tooling research is complete",
+        "Parser tooling research is complete",
         "All 33 tooling decisions are recorded.",
-        "page-ssql-v2",
+        "page-lane-docs",
     )
     assert lane["tasks"] == {"done": 1, "failed": 0, "working": 0, "total": 1}
 
@@ -2263,25 +2263,25 @@ async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_ruli
 
     ruling = Ruling(id="ruling-64383", wait=None, words="Keep it under 10k.", scope="line-limit", at=5.0, source="a1bc")
     rec_ruling = Ruling(
-        id="ruling-ssql-v2/RL006", wait=None, words="Apply same limit to ssql.", scope="ssql-v2", at=6.0,
+        id="ruling-lane-docs/RL006", wait=None, words="Apply same limit to parser.", scope="lane-docs", at=6.0,
     )
     rec = Record(
-        id="ssql-v2/RL006", wait=None, kind="ruling", path="context/ssql-v2/RL006.md", title="Line limit",
+        id="lane-docs/RL006", wait=None, kind="ruling", path="context/lane-docs/RL006.md", title="Line limit",
         status="ruled", repo="o/docs", commit="abc123",
     )
     page = pages.Page(
         id="page-dec-9", wait=None, about="ask-1", lane=MAIN, title="Budget choice", at=7.0,
-        blocks=({"kind": "text", "text": "{ruling-64383|The ceiling} and {ssql-v2/RL006|RL006}"},),
+        blocks=({"kind": "text", "text": "{ruling-64383|The ceiling} and {lane-docs/RL006|RL006}"},),
     )
     cited_view = web.project(daemon.state.put(ruling, rec_ruling, rec, page), 10.0)
     assert cited_view["citations"]["ruling-64383"] == {
         "id": "ruling-64383", "kind": "ruling", "words": "Keep it under 10k.",
         "scope": "line-limit", "at": 5.0, "source": "a1bc",
     }
-    assert cited_view["citations"]["ssql-v2/RL006"] == {
-        "id": "ssql-v2/RL006", "kind": "ruling", "title": "Line limit", "words": "Apply same limit to ssql.",
-        "status": "ruled", "path": "context/ssql-v2/RL006.md",
-        "url": "https://github.com/o/docs/blob/abc123/context/ssql-v2/RL006.md",
+    assert cited_view["citations"]["lane-docs/RL006"] == {
+        "id": "lane-docs/RL006", "kind": "ruling", "title": "Line limit", "words": "Apply same limit to parser.",
+        "status": "ruled", "path": "context/lane-docs/RL006.md",
+        "url": "https://github.com/o/docs/blob/abc123/context/lane-docs/RL006.md",
     }
 
     channel = web.Web(daemon)
