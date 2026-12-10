@@ -97,13 +97,28 @@ def test_each_context_is_small_by_construction_and_holds_only_named_fields(name:
 
 
 def test_the_route_context_sends_the_message_and_each_lane_with_its_open_asks() -> None:
-    context, questions = QUESTIONS["route"][0](lanes(), CALLS["route"])
+    page = pages.Page(
+        id="page-lane-uploads",
+        wait=OWNER,
+        about="lane-uploads",
+        lane="lane-uploads",
+        title="Uploads plan",
+        at=0.0,
+        blocks=({"kind": "text", "text": "In flight."},),
+    )
+    context, questions = QUESTIONS["route"][0](lanes().put(page), CALLS["route"])
     assert context == {
         "message": "also retry once",
+        "channel": "C1",
         "lanes": {
-            "lane-main": {"kind": "project", "asks": []},
-            "lane-uploads": {"kind": "project", "asks": ["uploads time out on big files"]},
-            "lane-launch": {"kind": "priority", "asks": []},
+            "lane-main": {"kind": "project", "channel": "C1", "page": "", "asks": []},
+            "lane-uploads": {
+                "kind": "project",
+                "channel": "C1",
+                "page": "Uploads plan",
+                "asks": ["uploads time out on big files"],
+            },
+            "lane-launch": {"kind": "priority", "channel": "C1", "page": "", "asks": []},
         },
     }
     assert list(questions) == ["opens", "project", "priority.lane-launch"]
