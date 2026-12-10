@@ -14,8 +14,11 @@ import spawnllm
 from cc_unichat import changes, config, judge, pages, run, web
 from cc_unichat.changes import Change
 from cc_unichat.curate import Curation
+from cc_unichat.daemon import Daemon
 from cc_unichat.judge import JEV_DOLLARS_PER_TOKEN, MODEL, QUESTIONS, Note, Pick, Yes, answer
+from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Post, Run, State, Task
+from cc_unichat.reduce import MAIN
 from tests.test_reduce import Story
 
 pytestmark = pytest.mark.anyio
@@ -654,6 +657,45 @@ def test_daemon_started_retitles_at_most_once_on_pending_off_or_failure_and_trac
     story("title.off", "ask-off")
     story("effect.failed", "9.0", kind="title", error="timeout")
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
+
+
+async def test_daemon_started_reuses_pending_title_effect_without_duplicating_outbox(tmp_path: Path) -> None:
+    path = tmp_path / "log.db"
+    daemon = Daemon(Log(path), {})
+    link1 = "https://acme.slack.com/archives/C1/p1800000000000100"
+    link2 = "https://acme.slack.com/archives/C1/p1800000000000200"
+    daemon.submit("owner.said", link1, {"text": "Check latency", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": "C1"})
+    daemon.submit("titled", "ask-1", {"title": "Old title", "text": "Check latency", "digest": "old"})
+    daemon.submit("owner.said", link2, {"text": "Audit metrics", "channel": "C1"})
+    ask2 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask2, {"question": "route", "lane": MAIN, "channel": "C1"})
+    daemon.submit("titled", ask2, {"title": "Old metrics title", "text": "Audit metrics", "digest": "old"})
+    daemon.log.drop(*(id for id, e in daemon.log.pending() if e.kind == "title"))
+
+    daemon.submit("owner.edited", link1, {"text": "Check tail latency"})
+    assert [e for _, e in daemon.log.pending() if e.kind == "title"] == [
+        Effect("title", {"about": "ask-1", "text": "Check tail latency"})
+    ]
+    for task in daemon.running:
+        task.cancel()
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
+
+    restarted = Daemon(Log(path), {})
+    restarted.started()
+    assert [e for _, e in restarted.log.pending() if e.kind == "title"] == [
+        Effect("title", {"about": "ask-1", "text": "Check tail latency"}),
+        Effect("title", {"about": ask2, "text": "Audit metrics"}),
+    ]
+    assert restarted.state["ask-1"].title_digest == judge.TITLE_DIGEST
+    assert restarted.state[ask2].title_digest == judge.TITLE_DIGEST
+    for task in restarted.running:
+        task.cancel()
+    if restarted.timer:
+        restarted.timer.cancel()
+    restarted.log.db.close()
 
 
 async def test_placeholder_and_markdown_titles_are_rejected_and_bad_closed_subjects_retitle_once(
