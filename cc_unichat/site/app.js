@@ -360,10 +360,12 @@ const CC_PAGE_STYLE = `
 .cc-visual-failed{margin:0;padding:12px 14px;border:1px solid var(--cc-line,#e5e9e5);border-radius:8px;background:#fafbf9;color:var(--cc-muted,#747e79);font-size:12px}
 .cc-hosted-visual{display:grid;gap:8px;max-width:100%;min-width:0}
 .cc-visual-frame{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%;border:1px solid var(--cc-line,#e5e9e5);border-radius:10px;background:#fcfdfb;padding:10px}
+.cc-visual-frame svg.cc-diagram-svg{display:block;width:var(--cc-diagram-w,auto);max-width:100%;height:auto}
 .cc-hosted-visual .visual-code{max-width:100%}
 .cc-visual-bar{display:flex;justify-content:flex-end}
 .cc-visual-open{font-size:12px;color:var(--cc-accent,#266b5c);text-decoration:underline;text-decoration-color:#c3d9ca;text-underline-offset:3px}
 @media (max-width:720px){
+  .cc-visual-frame svg.cc-diagram-svg{width:100%;min-width:var(--cc-diagram-min,0px);max-width:var(--cc-diagram-max,none)}
   .cc-table-scroll{overflow-x:visible;border:0;border-radius:0}
   .cc-table-scroll table,.cc-table-scroll tbody{display:block;width:100%}
   .cc-table-scroll thead{display:none}
@@ -401,19 +403,23 @@ function labelTables(root) {
 }
 
 function sizeDiagramSvg(frame, kind) {
+  if (!['mermaid', 'dot', 'chart'].includes(kind)) return;
   const svg = frame.querySelector('svg');
   if (!svg) return;
   const vbW = svg.viewBox?.baseVal?.width || Number(svg.getAttribute('width')) || 0;
   if (!vbW) return;
   const baseFont = kind === 'mermaid' ? 13 : kind === 'dot' ? 12 : 11;
-  const minW = Math.min(Math.ceil(vbW), Math.ceil(vbW * 11 / baseFont));
-  const maxW = Math.max(minW, Math.min(Math.ceil(vbW), 960));
-  svg.style.width = '100%';
-  svg.style.minWidth = `${minW}px`;
-  svg.style.maxWidth = `${maxW}px`;
+  const natW = Math.ceil(vbW);
+  const minW = Math.min(natW, Math.ceil(vbW * 11 / baseFont));
+  svg.classList.add('cc-diagram-svg');
+  svg.removeAttribute('width');
   if (svg.viewBox?.baseVal?.height) svg.removeAttribute('height');
-  svg.style.height = 'auto';
-  svg.style.display = 'block';
+  svg.style.removeProperty('width');
+  svg.style.removeProperty('max-width');
+  svg.style.removeProperty('min-width');
+  svg.style.setProperty('--cc-diagram-w', `${Math.min(natW, 960)}px`);
+  svg.style.setProperty('--cc-diagram-min', `${minW}px`);
+  svg.style.setProperty('--cc-diagram-max', `${Math.max(minW, natW)}px`);
 }
 
 async function ccVisualRenderer(fig, kind, source) {
@@ -1783,11 +1789,14 @@ async function openFullVisual(kind, source, caption) {
   dialog.showModal();
   try {
     await draw(host, kind, source);
-    const svg = host.querySelector('svg');
+    const svg = ['mermaid', 'dot', 'chart'].includes(kind) ? host.querySelector('svg') : null;
     if (svg) {
       const vbW = svg.viewBox?.baseVal?.width || Number(svg.getAttribute('width')) || 0;
-      svg.style.maxWidth = 'none';
-      if (vbW) svg.style.width = `${Math.ceil(vbW)}px`;
+      svg.style.removeProperty('max-width');
+      if (vbW) {
+        svg.removeAttribute('width');
+        svg.style.width = `${Math.ceil(vbW)}px`;
+      }
       if (svg.viewBox?.baseVal?.height) svg.removeAttribute('height');
       svg.style.height = 'auto';
     }
