@@ -1699,10 +1699,16 @@ def test_short_keeps_trailing_stars_and_usable_title_rejects_need_to_answer_ques
 def test_heading_and_cost_labels_strip_control_chars_and_collapse_doubled_titles() -> None:
     doubled = "Status Update: Missing Item and Remaining InventoryStatus Update: Missing Item and Remaining Inventory"
     ctrl = "Why Recording Takes an Hour\x03"
-    assert pages.heading(doubled, "fallback") == "Status Update: Missing Item and Remaining Inventory"
-    assert pages.heading(ctrl, "fallback") == "Why Recording Takes an Hour"
+    assert pages.heading(doubled, "fallback") == "Status update: missing item and remaining inventory"
+    assert pages.heading(ctrl, "fallback") == "Why recording takes an hour"
     assert pages.heading("OpenDAL Integration Replaces Object Store\x00", "fallback") == (
-        "OpenDAL Integration Replaces Object Store"
+        "OpenDAL integration replaces object store"
+    )
+    assert pages.heading("Ported Unichat Guidance and Criteria After Rebase", "fallback") == (
+        "Ported unichat guidance and criteria after rebase"
+    )
+    assert (
+        pages.heading("Operator confirmed readback; withdrew dec-73904 and closed ask-73899", "fallback") == "fallback"
     )
     assert not usable_title("\x00\x03   ")
     assert pages.short("Hello\x03 world") == "Hello world"
@@ -1716,6 +1722,6 @@ def test_heading_and_cost_labels_strip_control_chars_and_collapse_doubled_titles
     )
     asks = pages.view(state, pages.COST, 10.0)["rows"]["b0"]["asks"]
     assert asks == {
-        "ask-1": "Status Update: Missing Item and Remaining Inventory",
-        "ask-2": "Why Recording Takes an Hour",
+        "ask-1": "Status update: missing item and remaining inventory",
+        "ask-2": "Why recording takes an hour",
     }

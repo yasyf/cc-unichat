@@ -778,16 +778,87 @@ async def test_placeholder_and_markdown_titles_are_rejected_and_bad_closed_subje
     doubled = "Status Update: Missing Item and Remaining InventoryStatus Update: Missing Item and Remaining Inventory"
     monkeypatch.setattr(judge.spawnllm, "call", lambda prompt, backend: _async(doubled))
     _, _, data = await judge.title("2.0", Effect("title", {"about": "ask-1", "text": "Hi"}), story.state)
-    assert data["title"] == "Status Update: Missing Item and Remaining Inventory"
+    assert data["title"] == "Status update: missing item and remaining inventory"
 
     monkeypatch.setattr(judge.spawnllm, "call", lambda prompt, backend: _async("Why Recording Takes an Hour\x03"))
     _, _, data = await judge.title("3.0", Effect("title", {"about": "ask-1", "text": "Hi"}), story.state)
-    assert data["title"] == "Why Recording Takes an Hour"
+    assert data["title"] == "Why recording takes an hour"
 
     story("titled", "ask-1", title=doubled, text=judge.raw(story.state["ask-1"], story.state))
-    assert story.state["ask-1"].title == "Status Update: Missing Item and Remaining Inventory"
+    assert story.state["ask-1"].title == "Status update: missing item and remaining inventory"
     story("titled", "ask-1", title="Why Recording Takes an Hour\x03", text=judge.raw(story.state["ask-1"], story.state))
-    assert story.state["ask-1"].title == "Why Recording Takes an Hour"
+    assert story.state["ask-1"].title == "Why recording takes an hour"
+
+
+def test_title_validator_refuses_subject_ids_and_semicolons_normalizes_title_case_and_retitles_once() -> None:
+    from cc_unichat.doc import clean_title, usable_title
+
+    for bad in (
+        "Operator confirmed readback…; withdrew dec-73904 and closed ask-73899",
+        "Operator confirmed readback; closed it",
+        "Withdrew dec-73904",
+        "Closed ask-73899",
+        "Retried run-42",
+        "Stopped task-9",
+    ):
+        assert not usable_title(bad)
+
+    for good in (
+        "Fix multi-task queue",
+        "Check Dec 10 release",
+        "Add pre-run check",
+        "Fix CI on PR #5",
+        "Reply in Slack",
+    ):
+        assert usable_title(good)
+        assert clean_title(good) == good
+
+    assert clean_title("Ported Unichat Guidance and Criteria After Rebase") == (
+        "Ported unichat guidance and criteria after rebase"
+    )
+    assert clean_title("Add OpenDAL Support for SQL Cache") == "Add OpenDAL support for SQL cache"
+    assert clean_title("Ported Unichat guidance and criteria after rebase") == (
+        "Ported Unichat guidance and criteria after rebase"
+    )
+
+    story = Story()
+    story.state = story.state.put(
+        Lane(id="lane-a", wait=OWNER, channel="web/lane-a"),
+        Run(
+            id="run-ids",
+            wait=None,
+            role="owner",
+            about="lane-a",
+            lane="lane-a",
+            outcome="ok",
+            result="Confirmed readback and closed.",
+            title="Operator confirmed readback…; withdrew dec-73904 and closed ask-73899",
+            title_digest="old",
+        ),
+        Task(
+            id="task-tc",
+            wait=None,
+            brief="Port unichat guidance after rebase",
+            ask="ask-1",
+            lane="lane-a",
+            outcome="ok",
+            title="Ported Unichat Guidance and Criteria After Rebase",
+            title_digest="old",
+        ),
+        Task(
+            id="task-ok",
+            wait=None,
+            brief="Keep clean title",
+            ask="ask-1",
+            lane="lane-a",
+            outcome="ok",
+            title="Keep clean sentence case title",
+            title_digest="old",
+        ),
+    )
+    effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
+    assert {e.data["about"] for e in effects} == {"run-ids", "task-tc"}
+    assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
 
 
 async def _async(value: str) -> str:
