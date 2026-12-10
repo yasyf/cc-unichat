@@ -29,6 +29,7 @@ YES, NO, PICKED = 0.7, 0.3, 0.6
 JEV_SECONDS, SONNET_SECONDS, NOTE_SECONDS = 4.0, 15, 90
 ALERT = ("source", "title", "text", "service", "count")
 ROUTE_ASKS = 5
+RETITLE_INFLIGHT = 8
 SONNET_RULES = (
     "You answer small typed questions about the JSON `state` you are given, for a system that runs software work "
     "for one owner. Each question names the fields of `state` it asks about by backticked path. A question with "
@@ -438,6 +439,26 @@ def raw(s: Subject | None, state: State) -> str | None:
     )
 
 
+def title_order(s: Subject) -> tuple[int, str]:
+    parts = s.id.split("-")
+    part = parts[1].split(".", 1)[0] if len(parts) > 1 else ""
+    return (int(part) if part.isdigit() else -1, s.id)
+
+
+def stale_title(s: Subject, state: State) -> bool:
+    return bool(
+        isinstance(s, Ask | Task | Run)
+        and s.title
+        and s.title_digest != TITLE_DIGEST
+        and (text := raw(s, state))
+        and (
+            (s.open and isinstance(s, Ask | Task))
+            or not usable_title(s.title)
+            or (isinstance(s, Ask) and s.title.strip().lower() == text.strip().lower())
+        )
+    )
+
+
 def titling(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     was = before.subjects
     changed = [
@@ -447,21 +468,21 @@ def titling(before: State, after: State, event: Event, effects: list[Effect]) ->
     ]
     if event.kind == "daemon.started":
         seen = set(event.data.get("titling", ()))
-        stale = [
-            s
-            for s in (*after.of(Ask), *after.of(Task), *after.of(Run))
-            if s.title
-            and s.title_digest != TITLE_DIGEST
-            and raw(s, after)
-            and (
-                (s.open and isinstance(s, Ask | Task))
-                or not usable_title(s.title)
-                or (isinstance(s, Ask) and s.title.strip().lower() == (raw(s, after) or "").strip().lower())
-            )
-        ]
-        if stale:
-            after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in stale))
-            changed += [s for s in stale if s.id not in seen]
+        stale = sorted((s for s in after.subjects.values() if stale_title(s, after)), key=title_order, reverse=True)
+        if already := [s for s in stale if s.id in seen]:
+            after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in already))
+        inflight = sum(1 for id in seen if (s := after.subjects.get(id)) and s.title_digest == TITLE_DIGEST)
+        if batch := [s for s in stale if s.id not in seen][: max(0, RETITLE_INFLIGHT - inflight)]:
+            after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in batch))
+            changed += batch
+    elif (event.kind == "effect.failed" and event.data.get("kind") == "title") or (
+        event.kind in ("titled", "title.off")
+        and (prev := was.get(event.subject)) is not None
+        and prev.title_digest == TITLE_DIGEST
+    ):
+        if more := max((s for s in after.subjects.values() if stale_title(s, after)), key=title_order, default=None):
+            after = after.put(replace(more, title_digest=TITLE_DIGEST))
+            changed.append(more)
     return after, [*effects, *(Effect("title", {"about": s.id, "text": raw(s, after)}) for s in changed)]
 
 
@@ -504,7 +525,7 @@ def titled(state: State, event: Event) -> Result:
             return (state.put(replace(s, title=None)), []) if s.title is not None else (state, [])
         got = clean_title(event.data.get("title"))
         if usable_title(got):
-            return state.put(replace(s, title=got, title_digest=event.data.get("digest"))), []
+            return state.put(replace(s, title=got, title_digest=event.data.get("digest") or s.title_digest)), []
         keep = clean_title(s.title) if usable_title(s.title) else None
         digest = event.data.get("digest") or s.title_digest
         if keep != s.title or digest != s.title_digest:
