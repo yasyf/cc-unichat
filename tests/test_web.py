@@ -2469,6 +2469,36 @@ def test_now_lane_task_counts_match_the_lane_pages_unit_counts() -> None:
     done = sum(1 for r in non_stopped if r["state"] == "done")
     assert lane["tasks"] == {"done": 2, "failed": 0, "working": 0, "total": 2}
     assert (lane["tasks"]["done"], lane["tasks"]["total"]) == (done, len(non_stopped))
+
+
+@pytest.mark.anyio
+async def test_history_page_fills_rendered_moments_past_skipped_owner_turns_and_reports_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(web, "PAGE", 3)
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    channel = web.Web(daemon)
+    daemon.submit("owner.said", "web/1", {"text": "Ship the fix"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    dec_id = f"dec-{daemon.state.seq}"
+    daemon.submit("decision.answered", dec_id, {"answer": "Yes", "source": "web"})
+    for i in range(6):
+        turn = next(r.id for r in daemon.state.live(Run) if r.role == "owner")
+        daemon.submit("run.ended", turn, {"outcome": "ok", "result": f"turn {i}"})
+        daemon.submit("lane.asked", MAIN, {"text": f"follow up {i}"})
+
+    page1 = channel.page()
+    kinds = [m["kind"] for m in page1["history"]]
+    assert len(page1["history"]) == 3
+    assert "decision.answered" in kinds
+    assert page1["range"] == {
+        "from": page1["history"][0]["at"],
+        "to": page1["history"][-1]["at"],
+        "complete": page1["more"] is None,
+    }
+    for task in daemon.running:
+        task.cancel()
     listed = {p["id"]: p for p in view["listed"]}
     assert (listed["page-dec-9"]["answered_at"], listed["page-dec-9"]["closed_at"]) == (1_700_000_123.0, None)
     assert (listed["page-dec-12"]["answered_at"], listed["page-dec-12"]["closed_at"]) == (None, 1_700_000_789.0)

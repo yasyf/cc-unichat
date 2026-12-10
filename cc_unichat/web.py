@@ -33,7 +33,8 @@ KEYS |= {"k": "Previous item", "o": "Open its full view", "/": "Ask about it"}
 KEYS |= {"g": "Go to a screen: q queue, n now, a agents, h history"}
 MOMENTS = (
     "kind in ('owner.said', 'decision.answered', 'decide', 'run.ended') or "
-    "kind in ('github', 'change.read') and json_extract(data, '$.state') = 'merged' or "
+    "kind in ('github', 'change.read') and json_extract(data, '$.state') = 'merged'"
+    " and json_extract(data, '$.report') is null or "
     "kind = 'change.reported' and json_extract(data, '$.head') is not null"
 )
 STALE = "Not recorded: this card changed since it was drawn. Read it again, then answer."
@@ -519,9 +520,29 @@ class Web:
             woke.set()
 
     def page(self, after: int = 0, before: int | None = None) -> dict[str, Any]:
-        events = self.daemon.log.page(MOMENTS, after, before or self.daemon.state.seq + 1, PAGE)
-        hist, full = history(events, self.daemon.state), len(events) == PAGE
-        return {"history": hist, "more": events[0].seq if full else None, "since": 0 if full else after}
+        state, cursor, chunks = self.daemon.state, before or self.daemon.state.seq + 1, []
+        hist: list[dict[str, Any]] = []
+        while len(hist) < PAGE:
+            chunk = self.daemon.log.page(MOMENTS, after, cursor, PAGE)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            cursor = chunk[0].seq
+            hist = history([e for c in reversed(chunks) for e in c], state)
+            if len(chunk) < PAGE:
+                break
+        extra = len(hist) > PAGE
+        hist = hist[-PAGE:]
+        has_older = extra or (
+            bool(chunks) and len(chunks[-1]) == PAGE and bool(self.daemon.log.page(MOMENTS, after, cursor, 1))
+        )
+        more = (hist[0]["seq"] if extra else cursor) if hist and has_older else None
+        span = (
+            {"from": hist[0]["at"], "to": hist[-1]["at"], "complete": more is None}
+            if hist
+            else {"from": None, "to": None, "complete": True}
+        )
+        return {"history": hist, "more": more, "since": 0 if more is not None else after, "range": span}
 
     def snapshot(self, after: int = 0) -> bytes:
         self.shown = digest(view := project(self.daemon.state, self.daemon.now()))
