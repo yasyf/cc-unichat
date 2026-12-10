@@ -1697,16 +1697,17 @@ def test_short_keeps_trailing_stars_and_usable_title_rejects_need_to_answer_ques
 
 
 def test_heading_and_cost_labels_strip_control_chars_and_collapse_doubled_titles() -> None:
-    doubled = "Status Update: Missing Item and Remaining InventoryStatus Update: Missing Item and Remaining Inventory"
-    ctrl = "Why Recording Takes an Hour\x03"
+    doubled = "Status update: missing item and remaining inventoryStatus update: missing item and remaining inventory"
+    ctrl = "Why recording takes an hour\x03"
     assert pages.heading(doubled, "fallback") == "Status update: missing item and remaining inventory"
     assert pages.heading(ctrl, "fallback") == "Why recording takes an hour"
-    assert pages.heading("OpenDAL Integration Replaces Object Store\x00", "fallback") == (
+    assert pages.heading("OpenDAL integration replaces object store\x00", "fallback") == (
         "OpenDAL integration replaces object store"
     )
-    assert pages.heading("Ported Unichat Guidance and Criteria After Rebase", "fallback") == (
-        "Ported unichat guidance and criteria after rebase"
+    assert pages.heading("Ported Unichat guidance and criteria after rebase", "fallback") == (
+        "Ported Unichat guidance and criteria after rebase"
     )
+    assert pages.heading("Ported Unichat Guidance and Criteria After Rebase", "fallback") == "fallback"
     assert (
         pages.heading("Operator confirmed readback; withdrew dec-73904 and closed ask-73899", "fallback") == "fallback"
     )

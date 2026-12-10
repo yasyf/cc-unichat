@@ -456,7 +456,6 @@ def titling(before: State, after: State, event: Event, effects: list[Effect]) ->
             and (
                 (s.open and isinstance(s, Ask | Task))
                 or not usable_title(s.title)
-                or s.title != clean_title(s.title)
                 or (isinstance(s, Ask) and s.title.strip().lower() == (raw(s, after) or "").strip().lower())
             )
         ]
