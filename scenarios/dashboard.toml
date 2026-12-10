@@ -16,11 +16,11 @@ data = { text = "the blue-green storage handoff for the database is the priority
 [[events]]
 kind = "owner.said"
 subject = "web/7c1d"
-data = { text = "Why can't this wait until Friday?", about = "dec-45" }
+data = { text = "Why can't this wait until Friday?", about = "dec-44" }
 
 [[events]]
 kind = "run.alive"
-subject = "run-46"
+subject = "run-45"
 data = { progress = "Replayed 41,200 of 58,000 writes; no conflicts so far" }
 
 [[judge]]
@@ -70,8 +70,8 @@ calls = [
 role = "owner"
 dollars = 0.32
 calls = [
-  { kind = "decide", subject = "ask-40", data = { doc = { title = "Hand off writes before or after the reader flips?", blocks = [{ kind = "story", happened = "The new database cluster is caught up and serving reads in shadow.", matters = "The order decides whether a write can land on the old cluster after readers move." }, { kind = "visual", visual = "chart", source = "{\"data\": {\"values\": [{\"hour\": 1, \"lag\": 900}, {\"hour\": 2, \"lag\": 400}, {\"hour\": 3, \"lag\": 120}, {\"hour\": 4, \"lag\": 40}]}, \"mark\": \"line\", \"encoding\": {\"x\": {\"field\": \"hour\", \"type\": \"quantitative\"}, \"y\": {\"field\": \"lag\", \"type\": \"quantitative\", \"title\": \"replica lag (ms)\"}}}", caption = "Shadow replica lag fell from 900 ms to 40 ms over four hours" }, { kind = "options", options = [{ label = "Writes first", detail = "Writers move, then readers; reads lag by up to a second." }, { label = "Readers first", detail = "Readers move, then writers; a write may land twice." }], recommended = "Writes first" }] } } },
-  { kind = "task", subject = "ask-40", data = { brief = "Replay yesterday's writes against the new cluster" } },
+  { kind = "decide", subject = "ask-39", data = { doc = { title = "Hand off writes before or after the reader flips?", blocks = [{ kind = "story", happened = "The new database cluster is caught up and serving reads in shadow.", matters = "The order decides whether a write can land on the old cluster after readers move." }, { kind = "visual", visual = "chart", source = "{\"data\": {\"values\": [{\"hour\": 1, \"lag\": 900}, {\"hour\": 2, \"lag\": 400}, {\"hour\": 3, \"lag\": 120}, {\"hour\": 4, \"lag\": 40}]}, \"mark\": \"line\", \"encoding\": {\"x\": {\"field\": \"hour\", \"type\": \"quantitative\"}, \"y\": {\"field\": \"lag\", \"type\": \"quantitative\", \"title\": \"replica lag (ms)\"}}}", caption = "Shadow replica lag fell from 900 ms to 40 ms over four hours" }, { kind = "options", options = [{ label = "Writes first", detail = "Writers move, then readers; reads lag by up to a second." }, { label = "Readers first", detail = "Readers move, then writers; a write may land twice." }], recommended = "Writes first" }] } } },
+  { kind = "task", subject = "ask-39", data = { brief = "Replay yesterday's writes against the new cluster" } },
 ]
 
 [[outcomes]]

@@ -746,7 +746,7 @@ def test_deviation_in_fresh_or_ask_closed_lane_creates_answerable_decision_card(
     assert isinstance(dec, Decision)
     assert (dec.ask, dec.lane, dec.open, dec.doc["about"]) == (None, "lane-fresh", True, "store-v2/DV-lane-fresh-01")
     assert state["store-v2/DV-lane-fresh-01"].wait == until("dec-3")
-    assert [e.kind for _, e in out] == ["publish", "judge", "title"]
+    assert [e.kind for _, e in out] == ["publish", "judge"]
     state, _ = log.append(state, 4.0, "run.ended", "run-2", {"outcome": "ok"})
 
     state, _ = log.append(
