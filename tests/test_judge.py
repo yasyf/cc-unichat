@@ -507,7 +507,7 @@ async def test_the_title_executor_reads_its_key_from_its_secret_command_never_th
     want = (
         "titled",
         "ask-1",
-        {"title": "Fix flaky parser test", "text": "Fix flaky parser on main", "digest": "0462260dbaa42527"},
+        {"title": "Fix flaky parser test", "text": "Fix flaky parser on main", "digest": judge.TITLE_DIGEST},
     )
     assert await judge.title("1.0", effect, State()) == want
     assert await judge.title("2.0", effect, State()) == want
@@ -591,10 +591,7 @@ def test_daemon_started_retitles_open_asks_and_tasks_once_when_prompt_digest_cha
     story("task", "ask-1", brief="Check edge cases", role="builder")
     story("titled", "task-14", title="Old edge title", text="Check edge cases", digest="stale")
     effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
-    assert effects == [
-        Effect("title", {"about": "ask-1", "text": "Fix parser crash"}),
-        Effect("title", {"about": "task-14", "text": "Check edge cases"}),
-    ]
+    assert effects == [Effect("title", {"about": "task-14", "text": "Check edge cases"})]
 
     story("titled", "ask-1", title="Fix parser crash", text="Fix parser crash", digest=fresh)
     story("titled", "task-14", title="Check edge cases", text="Check edge cases", digest=fresh)
@@ -606,6 +603,57 @@ def test_daemon_started_retitles_open_asks_and_tasks_once_when_prompt_digest_cha
         Effect("title", {"about": "ask-1", "text": "Fix parser crash"}),
         Effect("title", {"about": "task-14", "text": "Check edge cases"}),
     ]
+    assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
+
+
+def test_daemon_started_retitles_at_most_once_on_pending_off_or_failure_and_tracks_validator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = config.text("voice/titles.md").strip()
+    before_digest = judge.title_digest(body)
+    monkeypatch.setattr(judge, "title_rules", lambda: "v2-rules")
+    assert judge.title_digest(body) != before_digest
+
+    story = Story()
+    story.state = story.state.put(
+        Lane(id="lane-a", wait=OWNER, channel="web/lane-a"),
+        Ask(
+            id="ask-pending",
+            wait=OWNER,
+            words="Check pending call",
+            source="web/1",
+            lane="lane-a",
+            title="Old pending title",
+            title_digest="old",
+        ),
+        Ask(
+            id="ask-off",
+            wait=None,
+            words="Check title off",
+            source="web/2",
+            lane="lane-a",
+            title="Brief Title Summarizing the Request",
+            title_digest="old",
+        ),
+        Task(
+            id="task-fail",
+            wait=None,
+            brief="Check failure handling",
+            ask="ask-pending",
+            lane="lane-a",
+            outcome="ok",
+            title="Task: Check failure handling",
+            title_digest="old",
+        ),
+    )
+
+    first = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
+    assert {e.data["about"] for e in first} == {"ask-pending", "ask-off", "task-fail"}
+    assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
+
+    story("title.off", "ask-off")
+    story("effect.failed", "9.0", kind="title", error="timeout")
+    assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
 
 
 async def test_placeholder_and_markdown_titles_are_rejected_and_bad_closed_subjects_retitle_once(
