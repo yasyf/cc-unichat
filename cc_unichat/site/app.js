@@ -911,13 +911,10 @@ function tasksBlockScope(block, page) {
   return tasksCountText(tasks);
 }
 
-function runPeriod(runs) {
-  const priced = runs.filter((r) => (r.dollars || 0) > 0);
-  const times = (priced.length ? priced : runs).map((r) => r.started ?? r.finished).filter((t) => t != null);
-  if (!times.length) return '';
-  const first = Math.min(...times);
-  const day = dayOf(first);
-  return day === view.cost?.day ? `since ${clock(first)}` : `since ${dayLabel(day)}`;
+function shownSpend(runs) {
+  const dollars = runs.reduce((sum, r) => sum + (r.dollars || 0), 0);
+  if (dollars <= 0) return '';
+  return `${money(dollars)} across the ${runs.length === 1 ? '1 run' : `${runs.length} runs`} shown`;
 }
 
 function progressRing(done, total, scope = '') {
@@ -1030,10 +1027,9 @@ function agentsHTML() {
     }
     const laneLive = laneRuns.filter((r) => r.live).length;
     const laneHeld = laneRuns.filter((r) => r.status === 'held').length;
-    const laneDollars = laneRuns.reduce((sum, r) => sum + (r.dollars || 0), 0);
-    const lanePeriod = laneDollars > 0 ? runPeriod(laneRuns) : '';
+    const laneSpend = shownSpend(laneRuns);
     const laneDot = laneLive ? 'live' : laneHeld ? 'waiting' : 'done';
-    const laneSummary = [laneLive ? `${laneLive} running` : '', laneHeld ? `${laneHeld} held` : '', `${laneRuns.length} shown ${laneRuns.length === 1 ? 'run' : 'runs'}`, laneDollars > 0 ? `${money(laneDollars)}${lanePeriod ? ` ${lanePeriod}` : ''}` : ''].filter(Boolean).join(' · ');
+    const laneSummary = [laneLive ? `${laneLive} running` : '', laneHeld ? `${laneHeld} held` : '', laneSpend || `${laneRuns.length} ${laneRuns.length === 1 ? 'run' : 'runs'} shown`].filter(Boolean).join(' · ');
     const laneTitle = workstreamLabel(laneId);
     const laneHeading = laneId === 'unknown' ? `<span class="status-dot ${laneDot}"></span>${esc(laneTitle)}` : link(lanePageHref(laneId), `<span class="status-dot ${laneDot}"></span>${esc(laneTitle)}<span class="muted" aria-hidden="true">↗</span>`);
     const askGroups = [...byAsk.entries()].sort(([ka, a], [kb, b]) => {
@@ -1049,11 +1045,10 @@ function agentsHTML() {
       const finished = askRuns.filter((r) => !r.live && r.status !== 'held').slice().reverse();
       const groupedFinished = groupRuns(finished);
       const failedCount = finished.filter((r) => r.status === 'failed').length;
-      const askDollars = askRuns.reduce((sum, r) => sum + (r.dollars || 0), 0);
-      const askPeriod = askDollars > 0 ? runPeriod(askRuns) : '';
+      const askSpend = shownSpend(askRuns);
       const askTitle = askId ? (view.asks[askId]?.title || askRuns.find((r) => r.for_title)?.for_title || askId) : 'Coordinator';
       const askHeading = askId ? link(itemHref(askId), esc(askTitle)) : `<span>${esc(askTitle)}</span>`;
-      const askMeta = [live.length ? `${live.length} running` : '', held.length ? `${held.length} held` : '', askDollars > 0 ? `${money(askDollars)}${askPeriod ? ` ${askPeriod}` : ''}` : ''].filter(Boolean).join(' · ');
+      const askMeta = [live.length ? `${live.length} running` : '', held.length ? `${held.length} held` : '', askSpend].filter(Boolean).join(' · ');
       const foldSummary = `${finished.length} finished ${finished.length === 1 ? 'run' : 'runs'}${failedCount ? ` · ${failedCount} failed` : ''}`;
       const activeHTML = [...live, ...held].map((r) => runRowHTML(r, { showTarget: false })).join('');
       const foldHTML = groupedFinished.length ? `<details class="runs-fold" data-key="runs-fold-${esc(laneId)}-${esc(askId || 'lane')}"><summary>${esc(foldSummary)}</summary><div class="runs-fold-body">${groupedFinished.map((r) => runRowHTML(r, { showTarget: false })).join('')}</div></details>` : '';
