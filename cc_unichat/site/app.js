@@ -290,9 +290,9 @@ function applyView(current, patch) {
 function humanizeMoments(list) {
   return (list ?? []).map((m) => {
     const clean = m.for_title ? { ...m, for_title: plainLabel(m.for_title) } : m;
-    if (clean.status !== 'failed' && clean.status !== 'stopped') return clean;
-    const d = describeFailure(clean.text);
-    return { ...clean, text: d.text, ...(d.raw ? { raw_error: d.raw } : {}) };
+    if ((clean.status !== 'failed' && clean.status !== 'stopped') || !clean.reason) return clean;
+    const d = describeFailure(clean.reason);
+    return { ...clean, reason: d.text, ...(d.raw ? { raw_error: d.raw } : {}) };
   });
 }
 
@@ -2300,7 +2300,8 @@ function historyHTML() {
     const spendPart = moment.dollars > 0 ? money(moment.dollars) : '';
     const meta = [forLink, spendPart].filter(Boolean).join(' · ');
     const cls = moment.status === 'failed' ? 'failed' : moment.kind === 'merged' ? 'merged' : '';
-    return `<li class="timeline-moment ${cls}" data-key="moment-${moment.seq}"><time datetime="${new Date(moment.at * 1000).toISOString()}">${day ? clock(moment.at) : `${dayLabel(dayOf(moment.at))}<span>${clock(moment.at)}</span>`}</time><span class="timeline-dot"></span><div><span class="moment-kind">${esc(moment.label || labels[moment.kind] || moment.kind)}</span><div class="moment-text">${link(itemHref(targetId), inline(bodyText))}</div>${errorFold(`m-${moment.seq}`, moment.raw_error)}${meta ? `<small class="moment-meta">${meta}</small>` : ''}</div></li>`;
+    const reasonLine = moment.reason ? `<small class="moment-reason">${esc(moment.reason)}</small>` : '';
+    return `<li class="timeline-moment ${cls}" data-key="moment-${moment.seq}"><time datetime="${new Date(moment.at * 1000).toISOString()}">${day ? clock(moment.at) : `${dayLabel(dayOf(moment.at))}<span>${clock(moment.at)}</span>`}</time><span class="timeline-dot"></span><div><span class="moment-kind">${esc(moment.label || labels[moment.kind] || moment.kind)}</span><div class="moment-text">${link(itemHref(targetId), inline(bodyText))}</div>${reasonLine}${errorFold(`m-${moment.seq}`, moment.raw_error)}${meta ? `<small class="moment-meta">${meta}</small>` : ''}</div></li>`;
   }).join('') || '<li class="timeline-empty">No events in this window.</li>'}</ol>${filtered.length > historyLimit || older != null ? `<button class="subtle-button more-history" data-command="more-history">Show earlier events${filtered.length > historyLimit ? ` <span>${filtered.length - historyLimit}</span>` : ''}</button>` : ''}</section>` : '<div class="empty-state"><h2>No history yet.</h2><p>Asks, decisions, PRs, and finished work will appear here.</p></div>'}`;
 }
 

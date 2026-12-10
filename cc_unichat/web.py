@@ -495,12 +495,13 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             own = run_title(state, sub) if isinstance(sub, Run) else None
             done = own or task or for_title or "Turn completed"
             paid = sub.dollars if isinstance(sub, Run) else data.get("dollars", 0.0)
+            reason = None if st == "done" else pages.failure(outcome, res)
             said = {
                 "label": f"{role} {'finished' if st == 'done' else st}",
                 "status": st,
                 "dollars": paid,
-                "text": done if st == "done" else (pages.failure(outcome, res) or done),
-            }
+                "text": done,
+            } | ({"reason": reason} if reason else {})
         case _:
             return None
     kind = "merged" if event.kind in ("github", "change.read") else event.kind
