@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import cli, codex, context, effects, intake, reduce, run, spend
+from cc_unichat import cli, codex, config, context, effects, intake, reduce, run, spend
 from cc_unichat.changes import REPOS, Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -2035,7 +2035,10 @@ async def test_curated_brief_fresh_restart_and_context_meter(tmp_path: Path, mon
     assert warm(state, "lane-a", 110.0, since=80.0) == "s-1"
     wake = {"run": "run-1", "role": "owner", "about": "lane-a", "events": []}
     resumed = json.loads(run.prompt(state, wake, resumed=True))
-    assert resumed.pop("now") and resumed == {"events": [], "session": {"context": 84213}}
+    posting = config.text("voice/turn.md").strip()
+    assert resumed.pop("now") and resumed == {"events": [], "posting": posting, "session": {"context": 84213}}
+    assert "posting" not in json.loads(run.prompt(state, wake | {"role": "builder"}, resumed=True))
+    assert json.loads(run.prompt(state, wake | {"role": "side"}, resumed=True))["posting"] == posting
     restarted = json.loads(run.prompt(state, wake, resumed=False))
     assert restarted["projection"]["brief"] == "Goal: ship" and "brief" not in restarted["projection"]["subject"]
     bare = state.put(Lane(id="lane-b", wait=until("run-9"), channel="C1"))

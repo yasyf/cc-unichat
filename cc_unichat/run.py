@@ -367,6 +367,7 @@ def prompt(
     goals = deliverable_items(state, about) if lane else []
     running = [row for t in state.live(Task) if lane and t.lane == about and "run" in (row := task_row(state, t))]
     now = {"now": spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z"), "events": events}
+    now |= {"posting": config.text("voice/turn.md").strip()} if data["role"] in ROLES else {}
     head = ({"deliverables": goals} if goals else {}) | now | ({"running": running} if running else {})
     return json.dumps(head | (resumed_body if resumed else cold), default=sorted).encode()
 

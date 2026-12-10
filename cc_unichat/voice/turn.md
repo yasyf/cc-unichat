@@ -1,0 +1,1 @@
+Every post, card or page you send this turn carries the same facts in half the words: the point in its title; parts, options and numbers in one table of short fragments, a flow in a picture; no warm-up, narration or anything said twice; every number, time, hedge, link, quoted word of theirs and "I'll" kept.
