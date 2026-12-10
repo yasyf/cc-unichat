@@ -686,19 +686,37 @@ function stepArg(step) {
   return '';
 }
 
-const stepLabel = (step) => step?.description?.trim() || step?.title?.trim() || '';
+function stepDescription(step) {
+  const direct = String(step.description ?? '').trim();
+  if (direct) return direct;
+  const input = String(step.input ?? '').trimStart();
+  if (input.startsWith('{')) {
+    try {
+      const obj = JSON.parse(input);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        const sub = typeof obj.description === 'string' ? obj.description.trim() : typeof obj.explanation === 'string' ? obj.explanation.trim() : '';
+        if (sub) return sub;
+      }
+    } catch {}
+  }
+  return '';
+}
 
 function humanizeRunStep(step) {
   if (!step || typeof step !== 'object') return step;
-  const label = stepLabel(step);
-  const mapped = step.tool && STEP_TOOLS[stepToolKey(step.tool)];
-  if (!mapped) return label ? { ...step, description: label } : step;
-  const [verb, noun] = mapped;
-  const desc = label || (() => {
-    const arg = stepArg(step);
-    return arg ? `${verb} ${arg}` : noun;
-  })();
-  return { ...step, tool: verb, description: desc };
+  const desc = stepDescription(step);
+  const tool = String(step.tool ?? '').trim();
+  const title = String(step.title ?? '').trim();
+  const rawArg = stepArg(step);
+  const arg = (title && title.toLowerCase() !== tool.toLowerCase() && !/^[\[{]/.test(title) ? title : '') || rawArg;
+  const mapped = tool && STEP_TOOLS[stepToolKey(tool)];
+  if (mapped) {
+    const [verb, noun] = mapped;
+    return { ...step, tool: verb, description: desc || (arg ? `${verb} ${arg}` : noun) };
+  }
+  if (desc) return { ...step, description: desc };
+  if (tool && arg) return { ...step, description: `${tool}: ${arg}` };
+  return step;
 }
 
 async function ccLoadSteps(runId, after) {
