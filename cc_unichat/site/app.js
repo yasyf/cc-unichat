@@ -1322,12 +1322,20 @@ function tasksCountText(tasks, scope = '') {
 function tasksBlockScope(block, page) {
   const raw = page.rows?.[block.id]?.tasks ?? [];
   const tasks = block.items?.length ? raw.filter((t) => block.items.includes(t.id)) : raw;
-  if (!tasks.length) return '';
   const scope = block.scope || '';
-  if (scope.startsWith('lane:') || (!scope && (view.lanes.some((l) => l.id === page.about) || route.page === 'lane'))) {
-    const n = page.rows[block.id].asks;
-    return tasksCountText(tasks, `this lane, across ${n} ${n === 1 ? 'ask' : 'asks'}`);
+  const laneId = scope.startsWith('lane:')
+    ? scope.slice(5)
+    : !scope
+      ? (view.lanes.find((l) => l.id === page.about)?.id ?? (route.page === 'lane' ? route.id : null))
+      : null;
+  if (laneId) {
+    const lane = view.lanes.find((l) => l.id === laneId);
+    const n = page.rows?.[block.id]?.asks;
+    const label = n ? `this lane, across ${n} ${n === 1 ? 'ask' : 'asks'}` : 'this lane';
+    if (lane?.tasks?.total) return `${lane.tasks.done}/${lane.tasks.total} ${countScopeText(label, lane.tasks)}`;
+    return tasks.length ? tasksCountText(tasks, label) : '';
   }
+  if (!tasks.length) return '';
   if (scope.startsWith('ask:') || (!scope && (page.about?.startsWith('ask-') || page.ask))) {
     return tasksCountText(tasks, 'this ask');
   }
@@ -1372,8 +1380,7 @@ function laneCardHTML(entry, projectName) {
   const lane = view.lanes.find((l) => l.id === entry.id);
   const askIds = entry.asks.filter((id) => view.asks[id]);
   const liveRuns = view.runs.filter((r) => r.lane === entry.id && r.live);
-  const openTasks = askIds.flatMap((id) => view.asks[id].tasks.map((tid) => view.tasks[tid]).filter(Boolean));
-  const counts = !askIds.length && lane?.tasks?.total ? lane.tasks : taskCounts(openTasks);
+  const counts = lane?.tasks ?? taskCounts(askIds.flatMap((id) => view.asks[id].tasks.map((tid) => view.tasks[tid]).filter(Boolean)));
   const title = lane?.title || lane?.name || projectName || entry.id;
   const rawHeadline = plainLabel(lane?.headline);
   const headline = rawHeadline && rawHeadline !== plainLabel(lane?.name || title) ? rawHeadline : '';
@@ -1384,7 +1391,7 @@ function laneCardHTML(entry, projectName) {
     ? `${askIds.length} open ${askIds.length === 1 ? 'ask' : 'asks'}${liveRuns.length ? ` · ${liveRuns.length} running` : ''}`
     : liveRuns.length ? `${liveRuns.length} running` : 'Done';
   const asksHTML = askIds.length ? `<div class="workstream-body">${askIds.map((id) => askSummaryHTML(id, view.asks[id])).join('')}</div>` : '';
-  return `<article class="workstream-card lane-card" data-key="lane-card-${esc(entry.id)}"><div class="workstream-head"><h3>${link(href, `<span class="status-dot ${dot}"></span><span>${esc(title)}</span>`)}</h3><span class="lane-head-meta">${progressRing(counts.done, counts.total)}<span class="work-status ${dot}">${esc(badge)}</span></span></div>${headline ? `<p class="lane-glance lane-headline" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(headline)}">${esc(headline)}</p>` : ''}${summary ? `<p class="lane-glance">${inline(summary)}</p>` : ''}${asksHTML}</article>`;
+  return `<article class="workstream-card lane-card" data-key="lane-card-${esc(entry.id)}"><div class="workstream-head"><h3>${link(href, `<span class="status-dot ${dot}"></span><span>${esc(title)}</span>`)}</h3><span class="lane-head-meta">${progressRing(counts.done, counts.total, counts.stopped > 0 ? `excl. ${counts.stopped} stopped` : '')}<span class="work-status ${dot}">${esc(badge)}</span></span></div>${headline ? `<p class="lane-glance lane-headline" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(headline)}">${esc(headline)}</p>` : ''}${summary ? `<p class="lane-glance">${inline(summary)}</p>` : ''}${asksHTML}</article>`;
 }
 
 function nowHTML() {
@@ -1601,15 +1608,13 @@ function mapDocument(type) {
       const lane = view.lanes.find((l) => l.id === entry.id);
       const live = view.runs.filter((r) => r.lane === entry.id && r.live);
       const held = view.runs.filter((r) => r.lane === entry.id && r.status === 'held');
-      const counts = !asks.length && lane?.tasks?.total
-        ? lane.tasks
-        : sumCounts(asks.map(([, a]) => taskCounts(a.tasks.map((id) => view.tasks[id]).filter(Boolean))));
+      const counts = lane?.tasks ?? sumCounts(asks.map(([, a]) => taskCounts(a.tasks.map((id) => view.tasks[id]).filter(Boolean))));
       const status = asks.length
         ? [`${asks.length} ${asks.length === 1 ? 'ask' : 'asks'}`, live.length ? `${live.length} running` : '', held.length ? `${held.length} held` : ''].filter(Boolean).join(' · ')
         : lane?.summary || (live.length ? `${live.length} running` : counts.total ? `${counts.done}/${counts.total} done` : 'Done');
       const href = lane?.page ? `#/page/${encodeURIComponent(lane.page)}` : laneHref(entry.id);
       laneCounts.push(counts);
-      const scope = asks.length ? `this lane, ${asks.length} open ${asks.length === 1 ? 'ask' : 'asks'}` : 'this lane, all asks';
+      const scope = lane?.tasks ? 'this lane, all asks' : `this lane, ${asks.length} open ${asks.length === 1 ? 'ask' : 'asks'}`;
       return node(`${project.key}/${entry.id}`, lane?.title || lane?.name || project.name, status, 'service', href, asks.map((ask) => workNode(ask, `${project.key}/${entry.id}`)), { lane: entry.id, counts, countScope: countScopeText(scope, counts), progress: live.map((r) => r.progress).filter(Boolean).join(' · ') });
     }).filter(Boolean);
     if (!lanes.length) return null;
