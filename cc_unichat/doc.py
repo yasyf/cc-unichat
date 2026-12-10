@@ -33,11 +33,9 @@ def clean_title(text: str | None) -> str:
 
 def usable_title(text: str | None) -> bool:
     s = clean_title(text)
-    if not s or "\n" in s or len(s) > 120:
+    if not s or "\n" in s or len(s) > 120 or BAD_TITLE.search(s):
         return False
     if "**" in s or "```" in s or ";" in s or s.startswith(("#", "- ", "* ", "{", "[", "~/", "/")):
-        return False
-    if BAD_TITLE.search(s) is not None:
         return False
     words = re.findall(r"[^\W\d_]+(?:['’][^\W\d_]+)*", s)
     small = frozenset("a an and as at by for from in into nor of off on onto or per the to up via vs with".split())
