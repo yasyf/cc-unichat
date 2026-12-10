@@ -65,26 +65,37 @@ def test_raw_urls_bare_numbers_wordless_or_unknown_references_and_trailing_links
 
 def test_a_post_with_a_raw_url_goes_out_like_any_other() -> None:
     story = routed()
-    assert story("say", "ask-1", doc=said("see https://ci.example/b/9")) == [Effect("publish", {"post": "post-3"})]
+    doc = said("see https://ci.example/b/9")
+    assert story("say", "ask-1", doc=doc) == [
+        Effect("publish", {"post": "post-3"}),
+        Effect("judge", {"question": "advice", "about": "post-3"}),
+        Effect("rewrite", {"post": "post-3", "doc": doc}),
+    ]
 
 
-def test_a_post_publishes_at_once_and_queues_rewrite_only_after_publish() -> None:
+def test_a_post_publishes_at_once_and_queues_advice_and_rewrite() -> None:
     story = routed()
     doc = said("The fix is live.")
-    assert story("say", "ask-1", doc=doc) == [Effect("publish", {"post": "post-3"})]
-    assert not story.state["post-3"].draft
-    assert story("post.published", "post-3", ref="C1/3.0") == [Effect("rewrite", {"post": "post-3", "doc": doc})]
-    assert story("post.published", "post-3", ref="C1/3.0") == []
-    assert story("post.rewritten", "post-3", doc=doc, was=doc) == [
+    assert story("say", "ask-1", doc=doc) == [
+        Effect("publish", {"post": "post-3"}),
         Effect("judge", {"question": "advice", "about": "post-3"}),
+        Effect("rewrite", {"post": "post-3", "doc": doc}),
     ]
+    assert not story.state["post-3"].draft
+    assert story("post.published", "post-3", ref="C1/3.0") == []
+    assert story("post.rewritten", "post-3", doc=doc, was=doc) == []
 
 
 def test_a_post_goes_out_unjudged_and_its_advice_reaches_the_running_turn_once_without_waking_it() -> None:
     story = routed()
     story("budget.configured", BUDGET, **DEFAULT)
-    effects = story("say", "ask-1", doc=said("13 changes wait on your Approve."))
-    assert effects == [Effect("publish", {"post": "post-4"})]
+    doc = said("13 changes wait on your Approve.")
+    effects = story("say", "ask-1", doc=doc)
+    assert effects == [
+        Effect("publish", {"post": "post-4"}),
+        Effect("judge", {"question": "advice", "about": "post-4"}),
+        Effect("rewrite", {"post": "post-4", "doc": doc}),
+    ]
     assert not story.state["post-4"].draft and story.state["post-4"].returned == ()
     pending = story.state["lane-a"].pending
     assert story("judge.answered", "post-4", question="advice", note="Link the Approve card.") == []
@@ -96,15 +107,13 @@ def test_a_post_goes_out_unjudged_and_its_advice_reaches_the_running_turn_once_w
 
 def test_a_posts_thread_detail_is_posted_as_its_reply_once_it_is_out() -> None:
     story = routed()
-    story("say", "ask-1", doc={**said("Five picks changed."), "thread": said("Why each changed.")})
+    said_effects = story("say", "ask-1", doc={**said("Five picks changed."), "thread": said("Why each changed.")})
+    assert Effect("rewrite", {"post": "post-3", "doc": said("Five picks changed.")}) in said_effects
     story("judge.answered", "post-3", question="post")
     effects = story("post.published", "post-3", ref="C1/9.0")
     reply = story.state["post-3.thread"]
     assert (reply.to, reply.doc) == ("C1/9.0", said("Why each changed."))
-    assert effects == [
-        Effect("rewrite", {"post": "post-3", "doc": said("Five picks changed.")}),
-        Effect("publish", {"post": reply.id}),
-    ]
+    assert effects == [Effect("publish", {"post": reply.id})]
     assert story("post.published", "post-3", ref="C1/9.0") == []
     assert story("post.published", reply.id, ref="C1/9.1") == []
 
@@ -276,18 +285,16 @@ def test_a_rewritten_outcome_replaces_the_doc_keeps_its_thread_and_edits_the_sam
     story("decide", "ask-1", doc=ASKED)
     orig = {"title": "Long status title", "blocks": [{"kind": "text", "text": "Waiting on {dec-3|the open decision}."}]}
     thread = said("Extra background.")
-    story("say", "ask-1", doc={**orig, "thread": thread})
+    said_effects = story("say", "ask-1", doc={**orig, "thread": thread})
     post_id = f"post-{story.state.seq}"
+    assert Effect("judge", {"question": "advice", "about": post_id}) in said_effects
+    assert Effect("rewrite", {"post": post_id, "doc": orig}) in said_effects
     pub = story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000000900")
-    assert Effect("rewrite", {"post": post_id, "doc": orig}) in pub
-    assert Effect("publish", {"post": f"{post_id}.thread"}) in pub
+    assert pub == [Effect("publish", {"post": f"{post_id}.dec-3"}), Effect("publish", {"post": f"{post_id}.thread"})]
 
     shorter = {"title": "Short title", "blocks": [{"kind": "text", "text": "Needs {dec-3|your pick}."}]}
     effects = story("post.rewritten", post_id, doc=shorter, was=orig)
-    assert effects == [
-        Effect("publish", {"post": post_id}),
-        Effect("judge", {"question": "advice", "about": post_id}),
-    ]
+    assert effects == [Effect("publish", {"post": post_id})]
     post = story.state[post_id]
     assert post.ref == "https://acme.slack.com/archives/C1/p1700000000000900" and post.tries == 0
     assert post.doc == {**shorter, "thread": thread}
@@ -325,7 +332,7 @@ def test_a_rewritten_outcome_replaces_the_doc_keeps_its_thread_and_edits_the_sam
         ),
     ],
 )
-def test_an_invalid_rewrite_keeps_the_original_and_still_queues_advice(bad: Any) -> None:
+def test_an_invalid_rewrite_keeps_the_original_and_emits_nothing(bad: Any) -> None:
     story = routed()
     story("decide", "ask-1", doc=ASKED)
     orig = {"title": "Status", "blocks": [{"kind": "text", "text": "Waiting on {dec-3|the open decision}."}]}
@@ -333,12 +340,18 @@ def test_an_invalid_rewrite_keeps_the_original_and_still_queues_advice(bad: Any)
     post_id = f"post-{story.state.seq}"
     story("post.published", post_id, ref="C1/9.0")
     effects = story("post.rewritten", post_id, doc=bad, was=orig)
-    assert effects == [Effect("judge", {"question": "advice", "about": post_id})]
+    assert effects == []
     assert story.state[post_id].doc == orig
 
 
 def test_a_withdrawn_superseded_or_edited_post_is_left_alone_on_rewrite() -> None:
     orig, shorter = said("Long original post."), said("Short.")
+
+    unpublished = routed()
+    unpublished("say", "ask-1", doc=orig)
+    p0 = f"post-{unpublished.state.seq}"
+    assert unpublished("post.rewritten", p0, doc=shorter, was=orig) == []
+    assert unpublished.state[p0].doc == orig
 
     withdrawn = routed()
     withdrawn("say", "ask-1", doc=orig)
@@ -367,22 +380,28 @@ def test_a_withdrawn_superseded_or_edited_post_is_left_alone_on_rewrite() -> Non
 
 def test_change_decide_page_and_task_posts_get_no_rewrite() -> None:
     story = routed()
-    story("say", "ask-1", doc={"blocks": [{"kind": "change", "change": "o/r#1"}]})
+    change_eff = story("say", "ask-1", doc={"blocks": [{"kind": "change", "change": "o/r#1"}]})
     change_post = f"post-{story.state.seq}"
-    assert [e for e in story("post.published", change_post, ref="C1/1.0") if e.kind == "rewrite"] == []
+    assert "rewrite" not in story.kinds(change_eff)
+    assert "rewrite" not in story.kinds(story("post.published", change_post, ref="C1/1.0"))
 
-    story("decide", "ask-1", doc=ASKED)
+    dec_eff = story("decide", "ask-1", doc=ASKED)
     dec_post = f"post-{story.state.seq}"
-    assert [e for e in story("post.published", dec_post, ref="C1/2.0") if e.kind == "rewrite"] == []
+    assert "rewrite" not in story.kinds(dec_eff)
+    assert "rewrite" not in story.kinds(story("post.published", dec_post, ref="C1/2.0"))
 
-    story("page", "ask-1", title="Plan", blocks=[{"kind": "text", "text": "Details."}])
+    page_eff = story("page", "ask-1", title="Plan", blocks=[{"kind": "text", "text": "Details."}])
     page_post = f"post-{story.state.seq}"
-    assert [e for e in story("post.published", page_post, ref="C1/3.0") if e.kind == "rewrite"] == []
+    assert "rewrite" not in story.kinds(page_eff)
+    assert "rewrite" not in story.kinds(story("post.published", page_post, ref="C1/3.0"))
 
-    task_doc = {"task": {"id": "t1"}, "blocks": [{"kind": "text", "text": "t"}]}
-    task_post = Post(id="post-99", wait=None, about="ask-1", channel="C1", doc=task_doc, at=0.0)
-    story.state = story.state.put(task_post)
-    assert [e for e in story("post.published", "post-99", ref="C1/4.0") if e.kind == "rewrite"] == []
+    task_doc = {
+        "task": {"id": "task-99", "ask": "ask-1", "lane": "lane-a", "brief": "t"},
+        "blocks": [{"kind": "text", "text": "t"}],
+    }
+    task_eff = story("say", "ask-1", doc=task_doc)
+    assert "rewrite" not in story.kinds(task_eff)
+    assert Effect("judge", {"question": "advice", "about": f"post-{story.state.seq}"}) in task_eff
 
 
 async def test_rewrite_executor_calls_gemini_medium_records_spend_respects_ceiling_and_survives_errors(
@@ -392,9 +411,10 @@ async def test_rewrite_executor_calls_gemini_medium_records_spend_respects_ceili
     story.at = bounds(time.time(), "UTC")[0] + 1.0
     story("budget.configured", BUDGET, **DEFAULT)
     orig = said("The integration test moved to the merge queue and cut daily minutes by 79%.")
-    story("say", "ask-1", doc=orig)
+    said_effects = story("say", "ask-1", doc=orig)
     post_id = f"post-{story.state.seq}"
-    [eff] = story("post.published", post_id, ref="C1/5.0")
+    [eff] = [e for e in said_effects if e.kind == "rewrite"]
+    assert story("post.published", post_id, ref="C1/5.0") == []
 
     seen: dict[str, Any] = {}
     rewritten = said("Integration tests moved to the merge queue; daily minutes dropped 79%.")
@@ -456,16 +476,13 @@ async def test_rewrite_executor_calls_gemini_medium_records_spend_respects_ceili
     assert data["spent"] == [
         {
             "model": "gemini-4-neon",
-            "tokens": {"input": 1000, "cache_read": 200, "output": 400},
+            "tokens": {"input": 1000, "cache_read_input": 200, "output": 400},
             "dollars": pytest.approx(want_dollars),
         }
     ]
 
     effects = story(kind, subject, **data)
-    assert effects == [
-        Effect("publish", {"post": post_id}),
-        Effect("judge", {"question": "advice", "about": post_id}),
-    ]
+    assert effects == [Effect("publish", {"post": post_id})]
     assert story.state[post_id].doc == rewritten
     [rw_run] = [r for r in story.state.of(Run) if r.model == "gemini-4-neon"]
     assert rw_run.role == "judge" and rw_run.lane == "lane-a" and rw_run.dollars == pytest.approx(want_dollars)

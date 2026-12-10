@@ -215,7 +215,7 @@ async def test_a_post_that_names_an_open_decision_carries_its_card_in_the_thread
     assert not BARE_URL.search(flag(sent, "--blocks"))
     card = story.state[f"{root.id}.dec-3"]
     assert (card.about, card.to) == ("dec-3", root.ref)
-    await run(story, published_effect(story))
+    await run(story, story.effects[-1])
     assert slack.resolved("dec-3", story.state) == story.state[f"{root.id}.dec-3"].ref
     reply = fake.sent("reply")[-1]
     assert flag(reply, "--url") == root.ref
@@ -368,7 +368,7 @@ async def test_a_post_in_a_cards_own_thread_does_not_draw_the_card_under_itself(
     card = story.state["post-3"].ref
     doc = {"blocks": [{"kind": "text", "text": "Ask me about {dec-3|this} here."}]}
     effects = checked(story, story("say", "ask-1", doc=doc, to=card))
-    assert await run(story, effects[0]) == [Effect("rewrite", {"post": effects[0].data["post"], "doc": doc})]
+    assert await run(story, effects[0]) == []
     assert [p.id for p in story.state.of(Post) if p.about == "dec-3"] == ["post-3"]
 
 

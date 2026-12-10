@@ -29,11 +29,7 @@ def test_the_reaction_on_his_message_follows_its_ask_from_eyes_to_construction_t
     assert [e for e in story("decision.answered", "dec-6", answer="a") if e.kind == "react"] == []
     story("say", "ask-1", doc=SAID, done=True)
     story("judge.answered", "post-9", question="post")
-    assert story("post.published", "post-9", ref="C1/2.0") == [
-        react("white_check_mark"),
-        react("eyes", remove=True),
-        Effect("rewrite", {"post": "post-9", "doc": SAID}),
-    ]
+    assert story("post.published", "post-9", ref="C1/2.0") == [react("white_check_mark"), react("eyes", remove=True)]
 
 
 def slack() -> Story:
@@ -49,10 +45,7 @@ def test_a_loader_line_shows_in_his_thread_while_his_lane_composes_and_clears_wi
     effects = story("say", "ask-1", doc=SAID, done=True)
     assert Effect("status", {"ref": LINK, "text": ""}) in effects
     assert Effect("publish", {"post": "post-3"}) in effects
-    assert Effect("rewrite", {"post": "post-3", "doc": SAID}) in story("post.published", "post-3", ref="C1/2.0")
-    assert Effect("judge", {"question": "advice", "about": "post-3"}) in story(
-        "post.rewritten", "post-3", doc=SAID, was=SAID
-    )
+    assert Effect("judge", {"question": "advice", "about": "post-3"}) in effects
 
 
 def test_a_loader_line_follows_the_lane_owners_progress_and_clears_when_its_run_ends_without_an_answer() -> None:

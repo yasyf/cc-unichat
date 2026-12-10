@@ -333,14 +333,12 @@ def test_the_budget_holds_ceilings_from_config_as_state() -> None:
 def test_a_judge_question_over_its_ceiling_waits_on_the_budget_and_raising_it_asks_the_question() -> None:
     story = capped()
     said = story("say", "ask-2", doc=SAID)
-    assert Effect("publish", {"post": "post-5"}) in said and story.state["post-5"].wait.deadline is not None
-    story("post.published", "post-5", ref="C1/5.0")
-    rewritten = story("post.rewritten", "post-5", doc=SAID, was=SAID)
-    assert "judge" not in story.kinds(rewritten)
-    held = story.state["run-7.judge0"]
+    assert Effect("publish", {"post": "post-5"}) in said and "judge" not in story.kinds(said)
+    held = story.state["run-5.judge0"]
     assert held.held == {"question": "advice", "about": "post-5"} and held.wait == until(BUDGET)
+    assert story.state["post-5"].wait.deadline is not None
     raised = next(story.state.of(Raise))
-    story.at = 8.0
+    story.at = 7.0
     effects = story("decision.answered", raised.id, answer=raised.label)
     assert Effect("judge", {"question": "advice", "about": "post-5"}) in effects
     assert held.id not in story.state.subjects
@@ -423,7 +421,7 @@ async def test_a_pending_advice_call_is_held_when_a_ceiling_was_reached_since_it
     story.at = time.time()
     story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
     lane(story, 1)
-    post = next(e for e in story("say", "ask-2", doc=SAID) if e.kind == "publish").data["post"]
+    post = next(e for e in story("say", "ask-2", doc=SAID) if e.kind == "judge").data["about"]
     asked = Effect("judge", {"question": "advice", "about": post})
     story("run.ended", "run-3", outcome="ok", dollars=1.0)
     outcome = await judge.judge("6.0", asked, story.state)
@@ -439,9 +437,7 @@ def test_hosted_rank_caps_count_only_remote_and_cursor_runs() -> None:
     story = Story()
     story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
     lane(story, 1)
-    story("say", "ask-2", doc=SAID)
-    story("post.published", "post-4", ref="C1/4.0")
-    assert "judge" in story.kinds(story("post.rewritten", "post-4", doc=SAID, was=SAID))
+    assert "judge" in story.kinds(story("say", "ask-2", doc=SAID))
     for i in range(CAPS[2] + 1):
         effs = story("task", "ask-2", brief=f"local {i}", role="research")
         assert "run.start" in story.kinds(effs)
