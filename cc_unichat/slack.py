@@ -15,7 +15,7 @@ from . import changes, intake, pages, picture, prcard
 from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
 from .model import Ask, Decision, Effect, Event, Lane, Post, State, Task
-from .reduce import AFTER, Result, lane_of, on, publish
+from .reduce import AFTER, Result, lane_of, on, permalink, publish
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
 PICTURES, TRANSPORT_VERBS = HOME / "pictures", {"send", "reply", "edit", "delete", "react", "status", "channel-create"}
@@ -122,7 +122,7 @@ class Slack:
         }
         view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting)
         drawn = replace(layout(doc, view), undrawn=tuple(undrawn))
-        return folded(drawn) if post.folded else drawn
+        return folded(drawn, covered(post, state)) if post.folded else drawn
 
     async def card(self, card: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
         with tempfile.NamedTemporaryFile("w", suffix=".json") as file:
@@ -324,10 +324,64 @@ def layout(doc: Doc, view: View) -> Drawn:
     return Drawn(f"Needs you: {text}" if view.needs else text, [*body, *asks])
 
 
-def folded(drawn: Drawn) -> Drawn:
-    kept = [b for b in drawn.blocks if b["type"] in ("section", "context", "rich_text", "divider")][:10]
+def covered(post: Post, state: State) -> tuple[str, str] | None:
+    posts = [(p, p.ref) for p in state.of(Post) if p.ref and not p.gone]
+    if newer := [ref for p, ref in posts if p.supersedes == post.id]:
+        return newer[-1], "the newer post"
+    index = {p.id: i for i, (p, _) in enumerate(posts)}
+    after, lane = index.get(post.id, -1), lane_of(state, post.about)
+    live = [(p, r) for p, r in posts if not p.folded and not isinstance(state.subjects.get(p.about), Decision)]
+    key = permalink(post.to if post.to and post.to.startswith("https://") else post.ref, True)
+    in_thread = [(p, r) for p, r in live if p.to and p.to.startswith("https://") and permalink(p.to, True) == key]
+    if post.to and post.to.startswith("https://"):
+        later = [r for p, r in in_thread if index[p.id] > after]
+    elif post.to is None:
+        roots = [
+            r
+            for p, r in live
+            if p.to is None and p.channel == post.channel and lane_of(state, p.about) == lane and index[p.id] > after
+        ]
+        later = [r for _, r in in_thread] or roots
+    else:
+        later = []
+    if later:
+        return later[-1], "the newer post"
+    refs = (post.about, *Doc.of(post.doc).refs, *([f"page-{lane}"] if lane else ()))
+    found = (
+        (pages.url(pg.id), pg.title or "the page")
+        for r in refs
+        if isinstance(pg := state.subjects.get(r), pages.Page)
+    )
+    return next(found, None)
+
+
+def pack(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    packed: list[dict[str, Any]] = []
+    for item in items:
+        prev = packed[-1] if packed else None
+        if prev and prev["type"] == item["type"] == "section" and "accessory" not in prev and "accessory" not in item:
+            if len(joined := f"{prev['text']['text']}\n\n{item['text']['text']}") <= SECTION_CHARS:
+                packed[-1] = prev | {"text": prev["text"] | {"text": joined}}
+                continue
+        if prev and prev["type"] == item["type"] == "rich_text":
+            packed[-1] = prev | {"elements": [*prev["elements"], *item["elements"]]}
+            continue
+        packed.append(item)
+    return packed
+
+
+def folded(drawn: Drawn, cover: tuple[str, str] | None = None) -> Drawn:
+    kept = [b for b in drawn.blocks if b["type"] != "header"]
+    kept = pack(kept) if len(kept) > 10 else kept
+    plain = {"type": "plain_text", "text": "Folded: a later post covers it"}
+    subs = (f"Folded: {link(cover[0], lbl)}" for lbl in (cover[1], "covered here")) if cover else ()
+    sub = next((s for s in subs if len(s) <= 150), "")
+    under = {"type": "mrkdwn", "text": sub, "verbatim": True} if sub else plain
+    if not kept or len(kept) > 10 or (cover and not sub and len(kept) >= 10):
+        tail = f"Folded: {link(*cover)}" if cover else plain["text"]
+        return replace(drawn, blocks=[context(f"*{escape(drawn.text[:150])}* — {tail}")])
+    kept = [*kept, context(f"Covered by {link(*cover)}")] if cover and not sub else kept
     title = {"type": "plain_text", "text": drawn.text[:150], "emoji": True}
-    under = {"type": "plain_text", "text": "Folded: a later post covers it"}
     fold = {"type": "container", "title": title, "subtitle": under, "is_collapsible": True, "default_collapsed": True}
     return replace(drawn, blocks=[fold | {"child_blocks": kept}])
 

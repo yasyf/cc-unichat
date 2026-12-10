@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 from cc_unichat import changes, curate, meta, pages, reduce, spend
 from cc_unichat.curate import AFTER_SECONDS, LEASE, Curation
 from cc_unichat.daemon import refusal
-from cc_unichat.doc import Doc
+from cc_unichat.doc import Doc, Visual
 from cc_unichat.model import Ask, Effect, Event, Post, Run, Wait
-from cc_unichat.slack import Slack, View, folded, layout
+from cc_unichat.slack import Drawn, Slack, View, folded, layout
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import ASKED, Story
 
@@ -116,6 +117,45 @@ def test_a_folded_post_draws_as_one_collapsed_container_titled_by_its_first_line
     shown = (fold["type"], fold["title"]["text"], fold["is_collapsible"], fold["default_collapsed"])
     assert shown == ("container", "Picks re-checked", True, True)
     assert [b["type"] for b in fold["child_blocks"]] == ["section"]
+
+
+def test_a_folded_post_keeps_tables_images_and_links_what_covers_it_and_never_cuts_in_half() -> None:
+    visual = Visual("mermaid", "flowchart LR\n  A --> B", "flow")
+    doc = Doc.of(
+        {
+            "title": "Against our own code",
+            "blocks": [
+                {"kind": "text", "text": "Against our own code:"},
+                {"kind": "table", "columns": ["Kind", "Rate"], "rows": [["fast", "10ms"]]},
+                {"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  A --> B", "caption": "flow"},
+            ],
+        }
+    )
+    cover = ("https://acme.slack.com/archives/C1/p1700000000000999", "the newer post")
+    (fold,) = folded(layout(doc, View(pictures={visual: Path("/p/flow.png")})), cover).blocks
+    assert [b["type"] for b in fold["child_blocks"]] == ["section", "table", "image"]
+    assert fold["subtitle"] == {"type": "mrkdwn", "text": f"Folded: <{cover[0]}|{cover[1]}>", "verbatim": True}
+
+    many = [{"type": "section", "text": {"type": "mrkdwn", "text": f"line {i}", "verbatim": True}} for i in range(12)]
+    (packed,) = folded(Drawn("Twelve parts", many), cover).blocks
+    body = packed["child_blocks"][0]["text"]["text"]
+    assert packed["type"] == "container" and len(packed["child_blocks"]) == 1 and "line 0" in body and "line 11" in body
+
+    images = [{"type": "image", "image_url": f"/p/{i}.png", "alt_text": f"p{i}"} for i in range(11)]
+    (collapsed,) = folded(Drawn("Eleven charts", images), cover).blocks
+    assert collapsed["type"] == "context"
+    assert f"*Eleven charts* — Folded: <{cover[0]}|{cover[1]}>" == collapsed["elements"][0]["text"]
+
+    story = threaded()
+    first, second = said(story, "old numbers"), said(story, "new numbers")
+    story("curated", "lane-a", fold=[first])
+    drawn = asyncio.run(Slack(unused, Path()).draw(story.state[first], story.state))
+    assert drawn.blocks[0]["subtitle"]["text"] == f"Folded: <{story.state[second].ref}|the newer post>"
+
+    story.state = story.state.put(replace(story.state[second], gone=True))
+    story("page", "lane-a", title="Lane plan", blocks=[{"kind": "text", "text": "all set"}])
+    on_page = asyncio.run(Slack(unused, Path()).draw(story.state[first], story.state))
+    assert on_page.blocks[0]["subtitle"]["text"] == f"Folded: <{pages.url('page-lane-a')}|Lane plan>"
 
 
 def test_a_post_that_waits_on_him_leads_with_its_open_card_until_he_answers_it() -> None:
