@@ -712,18 +712,22 @@ async def test_fyi_and_needs_you_draw_markdown_blocks_and_open_page_button(tmp_p
         "Measured *fast* and **steady** paths (~old~, _note_ & <raw>):\n"
         "- {page-lane-a|Release plan}\n"
         "  - [Benchmarks](https://example.com/bench)\n"
-        "```\n*not bold* & a < b\n```"
+        "```\n*not bold* & a < b\n```\n"
+        "Sources: {page-lane-a|Release plan} · {https://example.com/bench|Benchmarks}"
     )
     fyi_id = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": fyi_text}]})[0].data["post"]
     channel = Slack(Fake(), tmp_path / "pics")
     fyi = await channel.draw(story.state[fyi_id], story.state)
-    assert [b["type"] for b in fyi.blocks] == ["markdown", "actions"]
+    assert [b["type"] for b in fyi.blocks] == ["markdown", "context", "actions"]
     assert fyi.blocks[0]["text"] == (
         "## Summary\n"
         "Measured **fast** and **steady** paths (~~old~~, _note_ & <raw>):\n"
         f"- [Release plan]({pages.url('page-lane-a')})\n"
         "  - [Benchmarks](https://example.com/bench)\n"
         "```\n*not bold* & a < b\n```"
+    )
+    assert fyi.blocks[1] == slack.context(
+        f"Sources: <{pages.url('page-lane-a')}|Release plan> · <https://example.com/bench|Benchmarks>"
     )
     (open_btn,) = buttons(fyi.blocks)
     assert open_btn["text"]["text"] == "Open page"
@@ -741,6 +745,11 @@ async def test_fyi_and_needs_you_draw_markdown_blocks_and_open_page_button(tmp_p
     plain = await channel.draw(story.state[plain_id], story.state)
     assert buttons(plain.blocks) == []
 
+    lone_link = layout(Doc.of({"blocks": [{"kind": "text", "text": "https://example.com/only"}]}), View())
+    assert [b["type"] for b in lone_link.blocks] == ["markdown"]
+    in_fence = layout(Doc.of({"blocks": [{"kind": "text", "text": "Example:\n```\nhttps://example.com/in"}]}), View())
+    assert [b["type"] for b in in_fence.blocks] == ["markdown"]
+
     trailing_doc = {
         "blocks": [
             {"kind": "text", "text": "Ready for your call."},
@@ -751,8 +760,11 @@ async def test_fyi_and_needs_you_draw_markdown_blocks_and_open_page_button(tmp_p
     waiting_id = story("say", "ask-1", doc=trailing_doc)[0].data["post"]
     waiting = await channel.draw(story.state[waiting_id], story.state)
     assert waiting.text == "Needs you: Ready for your call."
-    assert [b["type"] for b in waiting.blocks] == ["context", "markdown", "markdown", "actions", "actions"]
+    assert [b["type"] for b in waiting.blocks] == ["context", "markdown", "context", "actions", "actions"]
     assert waiting.blocks[0]["elements"][0]["text"].startswith("🙋 *Needs you:* ")
+    assert waiting.blocks[2] == slack.context(
+        f"<{pages.url('page-lane-a')}|Release plan> · <https://example.com/bench|Benchmarks>"
+    )
     labels = [b["text"]["text"] for b in buttons(waiting.blocks)]
     assert labels == ["Open page", "Ship today", "Wait for Friday", "Other"]
 
