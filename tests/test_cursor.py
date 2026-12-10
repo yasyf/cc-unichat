@@ -343,7 +343,7 @@ async def test_cursor_stream_timeout_resumes_with_last_event_id_and_410_falls_ba
     k1, _, d1 = await run.follow(
         "3.1", Effect("run.follow", {"run": "run-1", "stream": started["stream"], "offset": 0}), state.put(live)
     )
-    assert k1 == "run.alive" and d1["progress"] == "Read: hosts.py"
+    assert k1 == "run.alive" and d1["progress"] == "Read hosts.py"
 
     k2, _, d2 = await run.follow(
         "3.2",
@@ -1344,10 +1344,10 @@ async def test_cursor_follow_emits_alive_on_step_change_with_step_floor_and_keep
         ),
         1.0,
     )
-    assert k1 == "run.alive" and d1["progress"] == "Read: hosts.py"
+    assert k1 == "run.alive" and d1["progress"] == "Read hosts.py"
     assert 0.04 <= loop.time() - t0 < 1.0
 
-    same = replace(live, progress="Read: hosts.py")
+    same = replace(live, progress="Read hosts.py")
     task2 = asyncio.create_task(
         run.follow(
             "1.2",

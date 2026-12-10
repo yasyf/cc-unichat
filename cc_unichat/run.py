@@ -781,23 +781,13 @@ def summary(event: Mapping[str, Any]) -> str | None:
             for block in event["message"]["content"]:
                 if block["type"] == "text" and block["text"].strip():
                     return block["text"].strip().splitlines()[0][:200]
-                if block["type"] == "tool_use" and block.get("name") != "ToolSearch":
-                    info = step_input(block["input"])
-                    if "description" in info:
-                        return info["description"][:200]
-                    if block.get("name") != "Bash" and (said := info.get("title") or info.get("arg")):
-                        return f"{block['name']} {said}"[:200]
+                if block["type"] == "tool_use" and (picked := tool_step(block.get("name") or "", block["input"])):
+                    return picked[0]
         case "cursor.assistant" if text := (event.get("text") or "").strip():
             return text.splitlines()[0][:200]
-        case "cursor.thinking" if text := (event.get("text") or "").strip():
-            return f"thinking: {text.splitlines()[0].strip('* ')}"[:200]
         case "cursor.tool_call":
             name, a = cursor_tool(event)
-            info = step_input(a) if isinstance(a, Mapping) else {}
-            if desc := info.get("description"):
-                return desc[:200]
-            d = info.get("arg") or ("" if isinstance(a, Mapping) else str(a or ""))
-            return f"{name}: {d.splitlines()[0] if d else ''}"[:200]
+            return picked[0] if (picked := tool_step(name, a)) else None
         case "job.out" if text := (event.get("text") or "").strip():
             return text[:200]
     return None
@@ -807,14 +797,31 @@ CURSOR_TOOLS = {
     "run_terminal_cmd": "Shell",
     "read_file": "Read",
     "edit_file": "Edit",
+    "str_replace": "Edit",
     "write_file": "Write",
     "delete_file": "Delete",
     "grep_search": "Grep",
+    "codebase_search": "Grep",
     "file_search": "Glob",
-    "list_dir": "Glob",
+    "web_fetch": "WebFetch",
+    "web_search": "WebSearch",
+}
+ACTION_TOOLS = {
+    "Read": ("file_path", "path"),
+    "Edit": ("file_path", "path"),
+    "Write": ("file_path", "path"),
+    "MultiEdit": ("file_path", "path"),
+    "NotebookEdit": ("notebook_path", "file_path", "path"),
+    "Delete": ("file_path", "path"),
+    "Grep": ("pattern", "query"),
+    "Glob": ("globPattern", "pattern", "query"),
+    "WebFetch": ("url",),
+    "WebSearch": ("query", "searchTerm"),
 }
 SHELL_WRAP = re.compile(r"^(?:/\S+/)?(?:z|ba)?sh\s+-[a-z]*c\s+")
-STEP_ARGS = tuple("command pattern globPattern query path file_path url targetDirectory prompt title".split())
+STEP_ARGS = tuple(
+    "command pattern globPattern query searchTerm path file_path notebook_path url targetDirectory prompt title".split()
+)
 STEP_SKIP = frozenset(
     "parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior "
     "hardTimeout fileOutputThresholdBytes closeStdin timeout description explanation".split()
@@ -827,6 +834,18 @@ def cursor_tool(event: Mapping[str, Any]) -> tuple[str, Any]:
         inner = args.get("toolName") or args.get("name") or name
         return str(inner), args["args"] if isinstance(args.get("args"), Mapping) else args
     return CURSOR_TOOLS.get(name, name), args
+
+
+def tool_step(name: str, a: Any) -> tuple[str, dict[str, str]] | None:
+    if not isinstance(a, Mapping):
+        return None
+    info = step_input(a)
+    if desc := info.get("description"):
+        return desc[:200], info
+    if keys := ACTION_TOOLS.get(name):
+        if arg := next((v.strip().splitlines()[0] for k in keys if isinstance(v := a.get(k), str) and v.strip()), ""):
+            return f"{name} {arg}"[:200], info | {"arg": arg[:120], "title": arg[:120]}
+    return None
 
 
 def unwrap_shell(cmd: str) -> str:
@@ -879,7 +898,8 @@ def step_output(raw: Any) -> str:
 
 
 def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
-    calls: dict[str, dict[str, Any]] = {}
+    calls: dict[str, tuple[str, dict[str, Any]]] = {}
+    pending: dict[str, dict[str, Any]] = {}
     tr, said = codex.Translator(), []
 
     def note(text: str) -> None:
@@ -887,7 +907,7 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
             head = body.splitlines()[0][:120]
             extra = {"output": body[:4000]} if "\n" in body or len(body) > 120 else {}
             row = {"id": (id := f"note-{len(calls)}"), "tool": "note", "description": head, "title": head, "ok": True}
-            calls[id] = row | extra
+            calls[id] = head, row | extra
 
     for e in (tr.translate(parse_json(line)) for line in stream.read_bytes().splitlines()):
         if e.get("type") == "cursor.assistant":
@@ -895,19 +915,31 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
         for b in c if isinstance(c := (e.get("message") or {}).get("content"), list) else ():
             if b["type"] == "text" and e.get("type") == "assistant":
                 note(b.get("text") or "")
-            elif b["type"] == "tool_use" and b["name"] != "ToolSearch":
-                calls[b["id"]] = {"id": b["id"], "tool": b["name"], "title": b["name"]} | step_input(b["input"])
+            elif b["type"] == "tool_use" and (picked := tool_step(b["name"], b["input"])):
+                label, info = picked
+                calls[b["id"]] = label, {"id": b["id"], "tool": b["name"], "title": b["name"]} | info
             elif b["type"] == "tool_result" and b["tool_use_id"] in calls:
-                calls[b["tool_use_id"]] |= {"ok": not b.get("is_error"), "output": step_output(b.get("content", ""))}
-        if e.get("type") == "cursor.tool_call" and e["name"] != "ToolSearch":
+                calls[b["tool_use_id"]][1] |= {"ok": not b.get("is_error"), "output": step_output(b.get("content", ""))}
+        if e.get("type") == "cursor.tool_call":
             note("".join(said))
             said.clear()
-            name, a = cursor_tool(e)
-            row = calls.setdefault(e["callId"], {"id": e["callId"], "tool": name, "title": name})
-            row |= step_input(a) if isinstance(a, Mapping) and a else {}
-            row |= {"ok": "success" in r, "output": step_output(r)} if (r := e.get("result")) else {}
+            cid, name, a = e["callId"], *cursor_tool(e)
+            res = {"ok": "success" in r, "output": step_output(r)} if (r := e.get("result")) else {}
+            if picked := tool_step(name, a):
+                label, info = picked
+                base = calls[cid][1] if cid in calls else pending.pop(cid, {"id": cid})
+                calls[cid] = label, base | {"tool": name, "title": name} | info | res
+            elif cid in calls:
+                calls[cid][1] |= res
+            elif res:
+                pending[cid] = pending.get(cid, {"id": cid}) | res
     note("".join(said))
-    rows = list(calls.values())
+    rows: list[dict[str, Any]] = []
+    last: str | None = None
+    for label, row in calls.values():
+        if label != last:
+            rows.append(row)
+            last = label
     return {"steps": rows[after : after + size], "next": after + size if len(rows) > after + size else None}
 
 
@@ -1197,8 +1229,8 @@ class CursorHost(Host):
                             raise TimeoutError
                         eid, kind, data = await asyncio.wait_for(anext(it), due)
                     except TimeoutError:
-                        out = {"offset": stream.stat().st_size} | ({"progress": progress} if progress else {})
-                        return "run.alive", run.id, out
+                        step = {"progress": progress} if progress and progress != run.progress else {}
+                        return "run.alive", run.id, {"offset": stream.stat().st_size} | step
                     except StopAsyncIteration:
                         break
                     entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
@@ -1296,7 +1328,8 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
                 raise TimeoutError
             await asyncio.wait_for(wake(), due)
         except TimeoutError:
-            return "run.alive", run.id, {"offset": offset, **spent(paid)} | ({"progress": progress} if progress else {})
+            step = {"progress": progress} if progress and progress != run.progress else {}
+            return "run.alive", run.id, {"offset": offset, **spent(paid)} | step
 
 
 @executor("host.release")
