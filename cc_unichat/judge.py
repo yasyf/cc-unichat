@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 import json
-import re
 import sys
 import tempfile
 import time
-from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from math import log, sqrt
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -30,9 +27,7 @@ JEV_DOLLARS_PER_TOKEN = 0.042 / 1_000_000
 YES, NO, PICKED = 0.7, 0.3, 0.6
 JEV_SECONDS, SONNET_SECONDS, NOTE_SECONDS = 4.0, 15, 90
 ALERT = ("source", "title", "text", "service", "count")
-DEFECT_CLUSTERS, ROUTE_ASKS = 6, 5
-AREA, WORD = re.compile(r"[a-z0-9]+(?:[._:/-][a-z0-9]+)+"), re.compile(r"[a-z][a-z0-9]{2,}")
-STOP = frozenset("the and for with that this from not are was were has have had but its can all into when".split())
+ROUTE_ASKS = 5
 SONNET_RULES = (
     "You answer small typed questions about the JSON `state` you are given, for a system that runs software work "
     "for one owner. Each question names the fields of `state` it asks about by backticked path. A question with "
@@ -301,25 +296,9 @@ def checkback_note(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any
     return {"brief": task.brief, "ask": ask.title or ask.words, "tracked": tracked}, {"redundant": CHECKBACK}
 
 
-def nearby_clusters(signature: str, clusters: Mapping[str, str]) -> dict[str, str]:
-    def terms(t: str) -> tuple[set[str], set[str]]:
-        b = t.removeprefix("reported:").lower()
-        return {m for m in AREA.findall(b) if m.islower()}, set(WORD.findall(b)) - STOP
-
-    areas, words = terms(signature)
-    parsed = {cid: terms(text) for cid, text in clusters.items()}
-    df, n = Counter(tok for ca, cw in parsed.values() for tok in ca | cw), len(clusters) + 2
-    scored = [
-        (sum((2 if t in areas else 1) * (log(n / (df[t] + 1)) + 1) for t in hit) / sqrt(len(ca) + len(cw) + 4), cid)
-        for cid, (ca, cw) in parsed.items()
-        if (hit := (areas & ca) | (words & cw))
-    ]
-    return {cid: clusters[cid] for _, cid in sorted(scored, reverse=True)[:DEFECT_CLUSTERS]}
-
-
 @question("defect", lambda state, data, answers: {"cluster": answers.get("cluster", "new")})
 def defect(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
-    clusters = nearby_clusters(data["defect"], data["clusters"])
+    clusters = data["clusters"]
     options = {"new": "None of them: a different fault, even in the same code.", **dict.fromkeys(clusters)}
     ask = "Which known defect in `clusters` is `defect` another case of: the same fault, whatever its words?"
     return {"defect": data["defect"], "clusters": clusters}, {"cluster": Pick(ask, options)} if clusters else {}

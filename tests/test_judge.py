@@ -293,26 +293,6 @@ def decided(answers: Mapping[str, Any], tokens: int = 1000) -> Any:
     return decide
 
 
-def test_defect_context_keeps_only_same_area_clusters_capped_and_drops_unrelated_ones() -> None:
-    clusters = {
-        "c-match": "reported: cci post --drive ccu requires --kind",
-        "c-unrelated": "effect.failed:canvas",
-        **{f"c-peer-{i}": f"reported: cci post variant {i} fails" for i in range(10)},
-    }
-    build, read = QUESTIONS["defect"]
-    context, questions = build(
-        lanes(), {"about": "defect-9", "defect": "reported: cci post --drive ccu fails", "clusters": clusters}
-    )
-    assert len(context["clusters"]) == judge.DEFECT_CLUSTERS
-    assert "c-match" in context["clusters"] and "c-unrelated" not in context["clusters"]
-    assert set(questions["cluster"].options) == {"new", *context["clusters"]}
-    empty_ctx, empty_q = build(
-        lanes(), {"about": "defect-10", "defect": "reported: postgres vacuum stalled", "clusters": clusters}
-    )
-    assert empty_ctx["clusters"] == {} and empty_q == {}
-    assert read(lanes(), {"about": "defect-10", "defect": "", "clusters": clusters}, {}) == {"cluster": "new"}
-
-
 async def test_a_sure_jev_answer_is_used_and_costed_with_no_escalation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(spawnllm, "decide", decided({"relevant": spawnllm.BinaryAnswer(0.9, 0.8)}))
     got = await answer("relevant", lanes(), CALLS["relevant"])
