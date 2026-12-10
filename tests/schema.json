@@ -1104,6 +1104,10 @@
       "default": false,
       "type": "Wait | None"
     },
+    "wakes": {
+      "default": true,
+      "type": "frozenset[int]"
+    },
     "warned": {
       "default": true,
       "type": "bool"

@@ -163,6 +163,7 @@ class Run(Subject):
     context: int = 0
     inbox: tuple[int, ...] = ()
     read: int = 0
+    wakes: frozenset[int] = frozenset()
     warned: bool = False
 
 

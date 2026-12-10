@@ -478,6 +478,70 @@ async def test_his_words_and_a_side_runs_note_reach_the_live_runs_inbox_once(tmp
         daemon.timer.cancel()
 
 
+async def test_cci_records_and_closed_changes_format_cleanly_in_the_live_inbox(tmp_path: Path) -> None:
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path, **{"change.read": fakes.react, "change.grade": fakes.react})
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    inbox = {"kind": "inbox", "subject": daemon.state["lane-a"].run, "data": {}}
+
+    daemon.submit(
+        "cci.record",
+        "cci:ccu",
+        {"kind": "claim", "lane": "operator", "text": "claiming recreate", "seq": 1, "to": ["lane-a"]},
+    )
+    daemon.submit("task", "ask-1", {"brief": "build", "role": "builder"})
+    builder = next(r.id for r in daemon.state.live(Run) if r.role == "builder")
+    daemon.submit("change.reported", "yasyf/cc-unichat#195", {"run": builder, "head": "1" * 40})
+    daemon.submit(
+        "change.read",
+        "yasyf/cc-unichat#195",
+        {
+            "asked": "1" * 40,
+            "head": "1" * 40,
+            "state": "merged",
+            "title": "fix",
+            "body": "",
+            "base": "main",
+            "branch": "fix",
+            "files": [],
+            "comments": [],
+            "checks": {},
+        },
+    )
+    daemon.submit("change.reported", "yasyf/cc-unichat#196", {"run": builder, "head": "2" * 40})
+    daemon.submit("change.read", "yasyf/cc-unichat#196", {"asked": "2" * 40, "head": "2" * 40, "gone": True})
+    daemon.submit("change.reported", "yasyf/cc-unichat#197", {"run": builder, "head": "3" * 40})
+    daemon.submit(
+        "github",
+        "yasyf/cc-unichat",
+        {
+            "guid": "g1",
+            "event": "pull_request",
+            "action": "closed",
+            "state": "merged",
+            "numbers": [197],
+            "head": "3" * 40,
+            "title": "fix 2",
+            "body": "",
+            "base": "main",
+            "branch": "fix2",
+        },
+    )
+    assert daemon.answer(inbox) == {
+        "items": [
+            {"kind": "cci.record", "text": "operator: claiming recreate"},
+            {"kind": "change", "text": "yasyf/cc-unichat#195 merged"},
+            {"kind": "change", "text": "yasyf/cc-unichat#196 closed"},
+            {"kind": "change", "text": "yasyf/cc-unichat#197 merged"},
+        ]
+    }
+    assert daemon.answer(inbox) == {"items": []}
+    await settle(daemon)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
 async def test_a_tool_call_its_handler_cannot_apply_is_refused_with_no_event_or_defect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

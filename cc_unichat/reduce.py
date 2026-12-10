@@ -99,9 +99,7 @@ def advise(state: State, event: Event) -> State:
     lane_id = getattr(sub, "lane", None) or (lane_of(state, sub.about) if hasattr(sub, "about") else None)
     if not event.data.get("note") or not lane_id or lane_id not in state.subjects:
         return state
-    if (live := state.subjects.get(state[lane_id].run or "")) and live.open:
-        return state.put(replace(live, inbox=(*live.inbox, event.seq)))
-    return deliver(state, lane_id, event, wake=False)
+    return deliver(state, lane_id, event, wake=False, live=True)
 
 
 def owning(state: State, id: str) -> Ask | None:
@@ -218,13 +216,15 @@ def reopen(state: State, event: Event, ask: Ask) -> Result:
     return settle(deliver(state.put(replace(ask, front=None, wait=OWNER)), ask.lane, event, ask.id), ask.lane, event)
 
 
-def deliver(state: State, lane: str, event: Event, ask: str | None = None, wake: bool = True) -> State:
+def deliver(state: State, lane: str, ev: Event, ask: str | None = None, wake: bool = True, live: bool = False) -> State:
     about = state[lane]
+    if live and (run := state.subjects.get(about.run or "")) and run.open:
+        inbox = run.inbox if ev.seq in run.inbox else (*run.inbox, ev.seq)
+        wakes, asks = run.wakes | ({ev.seq} if wake else set()), run.asks | ({ask} if ask else set())
+        return state.put(replace(run, inbox=inbox, wakes=wakes, asks=asks))
     if not wake:
-        if event.seq in about.held or event.seq in about.pending:
-            return state
-        return state.put(replace(about, held=(*about.held, event.seq)))
-    return state.put(replace(about, pending=(*about.pending, event.seq), asks=about.asks | ({ask} if ask else set())))
+        return state if ev.seq in about.held + about.pending else state.put(replace(about, held=(*about.held, ev.seq)))
+    return state.put(replace(about, pending=(*about.pending, ev.seq), asks=about.asks | ({ask} if ask else set())))
 
 
 def sending(state: State, ask: Ask) -> set[str]:
@@ -304,8 +304,7 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     ask = replace(ask, project=data.get("project"), priorities=tuple(data.get("priorities", ())))
     if lane.run and ask.source != ask.id and ask.source not in state.subjects:
         run, effect = start(event, "side", ask.id, lane_id, events=[seq(ask.id)], fork=lane.run)
-        live = state[lane.run]
-        told = replace(live, inbox=(*live.inbox, seq(ask.id)))
+        told = replace(live := state[lane.run], inbox=(*live.inbox, seq(ask.id)))
         return state.put(lane, run, told, replace(ask, lane=lane_id, front=run.id, wait=until(run.id))), [effect]
     state = state.put(lane, replace(ask, lane=lane_id, front=None, wait=OWNER))
     own = lane.run is not None and data.get("run") == lane.run
@@ -367,7 +366,10 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             state = state.put(replace(ask, front=None, wait=until(*done))) if ask.open else state
             return deliver(state, run.lane, event, wake=False), []
         case "owner":
-            return settle(retried(state.put(replace(state[run.lane], run=None)), event, run), run.lane, event)
+            state = state.put(replace(state[run.lane], run=None))
+            for s in (s for s in run.inbox[run.read:] if s in run.wakes or f"ask-{s}" not in state.subjects):
+                state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
+            return settle(retried(state, event, run), run.lane, event)
         case _:
             task, effects, kept = state[run.about], [], False
             if task.open:
@@ -641,9 +643,7 @@ def tell(state: State, event: Event) -> Result:
     if event.data.get("operator") or "to" in event.data:
         told = {"about": event.subject, "lane": lane.id, "text": event.data["text"]}
         return state, [Effect("operator.tell", told | ({"to": event.data["to"]} if "to" in event.data else {}))]
-    if live := state.subjects.get(lane.run or ""):
-        return state.put(replace(live, inbox=(*live.inbox, event.seq))), []
-    return deliver(state, lane.id, event, wake=False), []
+    return deliver(state, lane.id, event, wake=False, live=True), []
 
 
 def tell_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
