@@ -3629,7 +3629,7 @@ def test_codex_command_builds_fresh_and_resumed_argv_with_skills_instructions_an
     [pre] = hooks["hooks"]["PreToolUse"]
     assert pre == {
         "matcher": "Bash",
-        "hooks": [{"type": "command", "command": "CAPT_HOOK_PROVIDER=codex capt-hook run PreToolUse", "timeout": 10}],
+        "hooks": [{"type": "command", "command": "CAPT_HOOK_PROVIDER=codex hook run PreToolUse", "timeout": 10}],
     }
     assert env["CAPT_HOOK_PACKS"].split(os.pathsep) == ["cc-notes@cc-notes", str(run.PLUGIN)]
 
