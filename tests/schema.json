@@ -4,6 +4,10 @@
       "default": true,
       "type": "str | None"
     },
+    "answered_at": {
+      "default": true,
+      "type": "float | None"
+    },
     "ask": {
       "default": false,
       "type": "str | None"
@@ -478,6 +482,10 @@
       "default": true,
       "type": "str | None"
     },
+    "answered_at": {
+      "default": true,
+      "type": "float | None"
+    },
     "ask": {
       "default": false,
       "type": "str | None"
@@ -746,6 +754,10 @@
       "default": true,
       "type": "str | None"
     },
+    "answered_at": {
+      "default": true,
+      "type": "float | None"
+    },
     "ask": {
       "default": false,
       "type": "str | None"
@@ -943,6 +955,10 @@
     "answer": {
       "default": true,
       "type": "str | None"
+    },
+    "answered_at": {
+      "default": true,
+      "type": "float | None"
     },
     "ask": {
       "default": false,

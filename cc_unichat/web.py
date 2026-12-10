@@ -132,8 +132,8 @@ def decision_row(
 ) -> dict[str, Any]:
     ch = d.change if isinstance(d, Approval) else None
     live = d.open and not pages.rejected(state, d, posts)
-    row = {f: getattr(d, f) for f in ("id", "answer", "picked", "ask", "lane")} | {"open": live}
-    row |= {"doc": d.doc, "title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
+    row = {f: getattr(d, f) for f in ("id", "answer", "answered_at", "closed_at", "picked", "ask", "lane")}
+    row |= {"open": live, "doc": d.doc, "title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
     closed = {"closed": c} if (c := pages.closed_line(state, d, at, posts)) else {}
     return row | closed | {"status": "waiting on you" if live else "done", "options": options(d)}
 

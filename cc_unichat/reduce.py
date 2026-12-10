@@ -605,8 +605,9 @@ def decided(state: State, event: Event) -> Result:
     decision, undo = state[event.subject], event.kind == "decision.undone"
     if (decision.open or decision.answer is None) if undo else not decision.open:
         return state, []
-    wait, answer = (OWNER, None) if undo else (None, event.data["answer"])
-    state, drawn = redraw(state.put(replace(decision, wait=wait, answer=answer, picked=())), event, decision.id)
+    wait, answer, at = (OWNER, None, None) if undo else (None, event.data["answer"], event.at)
+    updated = replace(decision, wait=wait, answer=answer, answered_at=at, picked=())
+    state, drawn = redraw(state.put(updated), event, decision.id)
     options = [o for b in decision.doc.get("blocks", ()) for o in b.get("options", ())]
     picked = [o for o in options if o["label"] == answer]
     asks = [Effect("judge", {"question": "picks", "about": decision.id})] if options and not undo and not picked else []

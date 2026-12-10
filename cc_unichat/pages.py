@@ -380,7 +380,8 @@ def shown(state: State, id: str, by: Mapping[str, Sequence[Run]], summaries: Map
             title = state[s.change].title if isinstance(s, Approval) else s.doc.get("title") or s.title or id
             ans = {"answer": s.answer} if s.answer else {}
             live = s.open and not rejected(state, s, posts)
-            return base | {"open": live, "title": title, "status": "waiting on you" if live else "done"} | ans
+            times = {"answered_at": s.answered_at, "closed_at": s.closed_at}
+            return base | {"open": live, "title": title, "status": "waiting on you" if live else "done"} | ans | times
         case Change():
             wait_you = bool(s.approval and state[s.approval].open)
             st = "done" if s.status in ("merged", "closed") else "waiting on you" if wait_you else "working"
@@ -619,7 +620,8 @@ def listed(state: State, at: float = 0.0, posts: Mapping[str, Sequence[Post]] | 
     for p in sorted((p for p in state.of(Page) if not withdrawn(state, p, posts)), key=lambda p: -p.at):
         s = state.subjects.get(p.id.removeprefix("page-") if p.id.startswith("page-dec-") else p.about)
         row = {"id": p.id, "title": page_title(state, p), "about": p.about, "lane": p.lane, "at": p.at}
-        cl = closed_line(state, s, at, posts) if isinstance(s, Decision) else None
-        out.append(row | ({"closed": cl} if cl else {}) | {"open": bool(s and s.open),
-                   "answer": s.answer if isinstance(s, Decision) else None})
+        d = s if isinstance(s, Decision) else None
+        cl = closed_line(state, d, at, posts) if d else None
+        meta = {"open": bool(s and s.open)} | {f: getattr(d, f, None) for f in ("answer", "answered_at", "closed_at")}
+        out.append(row | ({"closed": cl} if cl else {}) | meta)
     return out
