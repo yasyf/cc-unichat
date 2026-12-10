@@ -46,6 +46,10 @@ class Page(Subject):
     post: str | None = None
     head: Mapping[str, Any] | None = None
 
+    @property
+    def doc(self) -> dict[str, Any]:
+        return {"title": self.title} | (self.head or {}) | {"blocks": list(self.blocks)}
+
 
 def role_name(name: str) -> str:
     return ROLES.get(name, name.capitalize())
@@ -271,10 +275,11 @@ def made(state: State, event: Event) -> Result:
     page = Page(id=id, wait=None, about=about, lane=lane_of(state, about), title=data["title"], at=event.at, head=head)
     state = state.put(replace(page, blocks=tuple(data["blocks"]), post=old.post if isinstance(old, Page) else None))
     state, effects = publish(state, event, link(state, event, page)) if old is None else redraw(state, event, id)
-    return state, [*effects, Effect("judge", {"question": "advice", "about": id})]
+    rw = Effect("rewrite", {"post": id, "doc": state[id].doc})
+    return state, [*effects, Effect("judge", {"question": "advice", "about": id}), rw]
 
 
-core = {k: HANDLERS[k] for k in ("decide", "judge:route", "lane.configured")}
+core = {k: HANDLERS[k] for k in ("decide", "judge:route", "lane.configured", "post.rewritten")}
 RULES["page"] = lambda s, _, d: (
     f"{id} is not a page: --page names a page of yours or a new page-... id"
     if (id := d.get("page")) and not (isinstance(o := s.get(id), Page) or o is None and id.startswith("page-"))
@@ -282,6 +287,19 @@ RULES["page"] = lambda s, _, d: (
     if id and id.startswith("page-dec-") and id not in s
     else None
 )
+
+
+@on("post.rewritten")
+def rewritten(state: State, event: Event) -> Result:
+    if not isinstance(p := state.subjects.get(event.subject), Page):
+        return core["post.rewritten"](state, event)
+    n, w = event.data.get("doc"), event.data.get("was")
+    with contextlib.suppress(doc.DocError):
+        if p.doc == w and isinstance(n, Mapping) and set(n) == set(w) and n != w and check(n) is None:
+            if [b for b in n["blocks"] if b["kind"] in BOUND] == [b for b in p.blocks if b["kind"] in BOUND]:
+                h = {k: n[k] for k in ("summary", "glance") if n.get(k)} or None
+                return redraw(state.put(replace(p, title=n["title"], blocks=tuple(n["blocks"]), head=h)), event, p.id)
+    return state, []
 
 
 @on("lane.configured")
