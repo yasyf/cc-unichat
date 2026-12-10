@@ -486,11 +486,11 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             text = data.get("title") or (sub.title if isinstance(sub, Change) and sub.title else subject)
             said = {"label": "PR merged", "text": text}
         case "change.reported" if "head" in data:
-            if state and PR_ID.fullmatch(event.subject):
-                repo_name, _, num = event.subject.partition("#")
-                sub = resolve_change(state, repo_name, int(num), run=data.get("run"), head=data.get("head"))
-                subject = sub.id if sub is not None else event.subject
-                ask_id, for_title = about_title(state, sub.id if sub is not None else data.get("run"), names)
+            if state and PR_ID.fullmatch(event.subject) and (p := event.subject.partition("#")):
+                rf = about_title(state, r := data.get("run"), names)
+                same = isinstance(sub, Change) and (event.seq <= sub.head_seq or rf[0] in (None, sub.ask))
+                sub = resolve_change(state, p[0], int(p[2]), run=r, head=data.get("head")) or (sub if same else None)
+                subject, (ask_id, for_title) = (sub.id, about_title(state, sub.id, names)) if sub else (subject, rf)
             said = {"label": "PR opened", "text": sub.title if isinstance(sub, Change) and sub.title else subject}
         case "run.ended" if not (isinstance(sub, Run) and sub.role == "owner"):
             run_sub = sub if isinstance(sub, Run) else None
