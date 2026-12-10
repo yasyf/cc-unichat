@@ -239,6 +239,7 @@ function headingNames() {
       if (slash !== -1) add(repo.slice(slash + 1));
     }
   }
+  for (const r of view?.repos ?? []) addRepo(r);
   for (const l of view?.lanes ?? []) add(l?.id);
   for (const p of view?.priorities ?? []) add(p?.id);
   for (const p of view?.projects ?? []) {
