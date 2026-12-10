@@ -3292,10 +3292,40 @@ def test_cursor_summary_keeps_actions_while_steps_keeps_calls_names_mcp_and_dedu
                 "providerIdentifier": "cursor-github",
                 "serverIdentifier": "cursor-github",
                 "toolName": "get_pull_request",
-                "args": {"base": "2fed723", "head": "13579ab"},
+                "args": {"owner": "o", "base": "2fed723", "head": "13579ab"},
             },
             callId="m1",
             result={"success": {"text": "pr details"}},
+        ),
+        call(
+            "mcp",
+            {
+                "serverIdentifier": "cursor-github",
+                "toolName": "get_file_contents",
+                "args": {"owner": "o", "repo": "r", "path": "docs/notes/a.md"},
+            },
+            callId="f1",
+            result={"success": {"text": "alpha"}},
+        ),
+        call(
+            "mcp",
+            {
+                "serverIdentifier": "cursor-github",
+                "toolName": "get_file_contents",
+                "args": {"owner": "o", "repo": "r", "path": "docs/notes/b.md"},
+            },
+            callId="f2",
+            result={"success": {"text": "beta"}},
+        ),
+        call(
+            "mcp",
+            {
+                "serverIdentifier": "cursor-github",
+                "toolName": "get_file_contents",
+                "args": {"owner": "o", "repo": "r", "path": "docs/notes/b.md"},
+            },
+            callId="f3",
+            result={"success": {"text": "beta"}},
         ),
         call("run_terminal_cmd", {"command": "git status"}, callId="s1", result={"success": {"stdout": "clean"}}),
         call("list_dir", {"targetDirectory": "/repo"}, callId="l1", result={"success": {"files": ["a.py"]}}),
@@ -3333,6 +3363,8 @@ def test_cursor_summary_keeps_actions_while_steps_keeps_calls_names_mcp_and_dedu
     assert [(r["id"], r["tool"], r["title"]) for r in rows] == [
         ("g1", "get_mcp_tools", "cursor-github"),
         ("m1", "cursor-github: get_pull_request", "cursor-github: get_pull_request"),
+        ("f1", "cursor-github: get_file_contents", "cursor-github: get_file_contents docs/notes/a.md"),
+        ("f2", "cursor-github: get_file_contents", "cursor-github: get_file_contents docs/notes/b.md"),
         ("s1", "Shell", "git status"),
         ("l1", "list_dir", "/repo"),
         ("r1", "Read", "a.py"),
@@ -3344,6 +3376,9 @@ def test_cursor_summary_keeps_actions_while_steps_keeps_calls_names_mcp_and_dedu
     by_id = {r["id"]: r for r in rows}
     assert by_id["m1"]["description"] == "cursor-github: get_pull_request"
     assert "arg" not in by_id["m1"] and by_id["m1"]["output"] == "pr details"
+    assert by_id["f1"]["description"] == "cursor-github: get_file_contents docs/notes/a.md"
+    assert by_id["f2"]["description"] == "cursor-github: get_file_contents docs/notes/b.md"
+    assert "arg" not in by_id["f1"] and "arg" not in by_id["f2"] and "f3" not in by_id
     assert by_id["s1"]["ok"] is True and by_id["s1"]["output"] == "clean"
     assert by_id["s2"]["ok"] is True and by_id["s2"]["output"] == "diff --git"
     assert by_id["l1"]["output"] == "a.py"
