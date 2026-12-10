@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
-from collections import defaultdict, namedtuple
+from collections import Counter, defaultdict, namedtuple
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -134,9 +134,7 @@ def lane_name(state: State, lane_id: str, one_ask: bool = False) -> str:
 
 def failure(outcome: str | None, result: str | None = None) -> str:
     text = short((result or "").removeprefix(f"{outcome}: "), 120)
-    if outcome == "stopped":
-        return text
-    return f"{outcome}: {text}" if text else (outcome or "failed")
+    return text if outcome == "stopped" else f"{outcome}: {text}" if text else outcome or "failed"
 
 
 def run_status(state: State, run: Run) -> tuple[str, str | None, str | None]:
@@ -261,21 +259,11 @@ def superseded(state: State, task: Task) -> bool:
     return isinstance(ask := state.subjects.get(task.ask), Ask) and not ask.open
 
 
-def task_state(state: State, task: Task) -> str:
-    if task.open:
-        return "working"
-    if task.outcome in OK:
-        return "done"
-    return "stopped" if task.outcome == "stopped" or superseded(state, task) else "failed"
-
-
 def task_counts(state: State, kept: Iterable[str]) -> dict[str, int]:
-    counts = {"done": 0, "failed": 0, "working": 0, "total": 0}
-    for id in kept:
-        if isinstance(t := state.subjects.get(id), Task) and (st := task_state(state, t)) != "stopped":
-            counts["total"] += 1
-            counts[st] += 1
-    return counts
+    tasks = (t for i in kept if isinstance(t := state.subjects.get(i), Task))
+    c = Counter("working" if t.open else task_info(state, t, ())[0] for t in tasks)
+    counts = {k: c[k] for k in ("done", "failed", "working")}
+    return counts | {"total": sum(counts.values())}
 
 
 def task_info(
@@ -292,7 +280,7 @@ def task_info(
     if not task.open:
         if superseded(state, task):
             return "stopped", "Superseded by later work", None, attempts
-        said = task_state(state, task)
+        said = "done" if task.outcome in OK else "stopped" if task.outcome == "stopped" else "failed"
         reason = task.why if said == "stopped" else runs[-1].result if runs else None
         return said, None if said == "done" else failure(task.outcome, reason), None, attempts
     if due := due_at(state, task, at):
