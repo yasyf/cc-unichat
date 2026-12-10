@@ -83,10 +83,13 @@ def test_curation_cannot_delete_posts_and_only_offers_keep_or_fold() -> None:
     story("post.published", reply_id, ref=f"{story.state[root].ref[:-3]}901?thread_ts=1700000000.000900&cid=C1")
     assert curate.PICKS == {"keep": "Keep it as it is.", "fold": "Fold it."}
     assert not any("--remove" in opt.opts for opt in cli.curate.params)
-    assert "never deletes" in (curate.refused(story.state.subjects, "lane-a", {"remove": [alone]}) or "")
-    assert story("curated", "lane-a", remove=[alone]) == []
-    assert story.state.defects == {"curated:PermissionError": 1}
-    assert not story.state[alone].gone and not story.state[alone].folded
+    assert curate.refused(story.state.subjects, "lane-a", {"remove": [alone]}) is None
+    assert story("curated", "lane-a", fold=[alone], remove=[root]) == [Effect("publish", {"post": alone})]
+    assert story.state.defects == {}
+    assert story.state[alone].folded is True and not story.state[alone].gone
+    assert not story.state[root].gone and not story.state[root].folded
+    assert story("curated", "lane-a", keep=[alone], remove=[root]) == [Effect("publish", {"post": alone})]
+    assert not story.state[alone].folded and not story.state[root].gone
 
     effects = story("curated", "lane-a", fold=[alone, root])
     assert effects == [Effect("publish", {"post": alone}), Effect("publish", {"post": root})]
@@ -569,7 +572,8 @@ def test_curation_never_touches_unpublished_posts_or_open_answered_or_withdrawn_
     stuck = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "never drew"}]})[0].data["post"]
     assert story.state[stuck].ref is None
     assert curate.refused(story.state.subjects, "lane-a", {"fold": [stuck]}) == f"{stuck} is no post the owner can see"
-    assert "never deletes" in (curate.refused(story.state.subjects, "lane-a", {"remove": [stuck]}) or "")
+    assert curate.refused(story.state.subjects, "lane-a", {"remove": [stuck]}) is None
+    assert story("curated", "lane-a", remove=[stuck]) == [] and not story.state[stuck].gone
     story("post.published", card.id, ref=f"{THREAD[:-3]}150?thread_ts=1700000000.000100&cid=C1")
     for target in (card.id, card.about):
         assert "keeps its card form" in (curate.refused(story.state.subjects, "lane-a", {"fold": [target]}) or "")
