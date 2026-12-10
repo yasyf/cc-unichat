@@ -39,7 +39,7 @@ def answer(state: State, event: Event, ask: Ask, card: Decision, words: str) -> 
     if state[card.id].open:
         state, more = route(state, placed(event, state.subjects.get(card.ask)), state[ask.id], card.lane)
         return state, [*effects, *more]
-    return state.put(replace(state[ask.id], wait=None, lane=card.lane)), effects
+    return state.put(replace(state[ask.id], wait=None, lane=card.lane, title=None)), effects
 
 
 @on("owner.said")
