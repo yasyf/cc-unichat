@@ -78,7 +78,7 @@ def task_row(state: State, t: Task) -> dict[str, Any]:
 
 
 def ask_facts(state: State, ask: object) -> dict[str, Any]:
-    if not (isinstance(ask, Ask) and reduce.owner_ask(state, ask)):
+    if not (isinstance(ask, Ask) and ask.source not in state.subjects.keys() - {ask.id}):
         return {}
     live = sorted(reduce.live_tasks(state, ask), key=lambda t: seq(t.id))
     last: dict[str, Any] | None = None

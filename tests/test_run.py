@@ -2910,7 +2910,7 @@ def test_a_cursor_run_that_is_thinking_shows_its_thought_heading_as_its_step() -
     assert run.summary({"type": "cursor.thinking", "text": "  "}) is None
 
 
-def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_told_and_caps() -> None:
+def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_told_and_caps(tmp_path: Path) -> None:
     lane = Lane(id="lane-a", wait=until("run-owner"), channel="C1", run="run-owner", rank=2)
     child = Lane(id="lane-child", wait=until("task-2"), channel="C1", parent="lane-a", rank=2)
     ask = Ask(
@@ -2995,6 +2995,28 @@ def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_tol
     assert shown["running"][0]["started"].endswith("PST") and shown["running"][0]["lands"].endswith("PST")
     assert shown["last_told"]["post"] == "post-5"
     assert shown["last_told"]["lands"].endswith("PST")
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.state = on_state
+    try:
+        asked = daemon.answer({"kind": "show", "subject": "ask-1", "data": {"json": True}})
+        child_asked = daemon.answer({"kind": "show", "subject": "ask-child", "data": {"json": True}})
+    finally:
+        daemon.log.db.close()
+    assert asked["words"] == "run spikes"
+    assert (asked["running"], asked["last_told"]) == (shown["running"], shown["last_told"])
+    assert child_asked["running"] == [
+        {
+            "task": "task-2",
+            "role": "implement",
+            "title": "Spike B",
+            "status": "running",
+            "run": "run-2",
+            "host": "cursor:bc-1",
+            "started": "Tue 4:10 PM PST",
+        }
+    ]
+    assert child_asked["last_told"] is None
 
 
 async def test_a_remote_host_gets_its_keys_again_before_its_github_app_token_expires(
