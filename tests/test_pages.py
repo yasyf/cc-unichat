@@ -678,10 +678,7 @@ def test_a_page_draws_at_once_and_its_advice_reaches_the_running_turn_once() -> 
     dec = next(d.id for d in story.state.of(Decision))
     first = {"title": "Which day?", "blocks": [{"kind": "text", "text": "Friday is safer."}]}
     effects = story("page", "lane-a", page=f"page-{dec}", **first)
-    assert effects[-2:] == [
-        Effect("judge", {"question": "advice", "about": f"page-{dec}"}),
-        Effect("rewrite", {"post": f"page-{dec}", "doc": first}),
-    ]
+    assert effects == [Effect("judge", {"question": "advice", "about": f"page-{dec}"})]
     assert pages.view(story.state, f"page-{dec}", 0.0)["blocks"] == [
         {"id": "b0", "kind": "cards", "items": [dec]},
         {"id": "b1", "kind": "text", "text": "Friday is safer."},
@@ -1178,8 +1175,12 @@ def test_a_page_event_queues_one_rewrite_with_the_sent_doc_and_other_page_paths_
         "glance": glance,
         "blocks": [{"kind": "text", "text": "Long body."}, {"kind": "cards", "items": [dec_id]}],
     }
-    effects = story("page", "lane-a", page=f"page-{dec_id}", run="run-2", **sent)
-    assert [e for e in effects if e.kind == "rewrite"] == [Effect("rewrite", {"post": f"page-{dec_id}", "doc": sent})]
+    dec_page_eff = story("page", "lane-a", page=f"page-{dec_id}", run="run-2", **sent)
+    assert "rewrite" not in story.kinds(dec_page_eff)
+    assert Effect("judge", {"question": "advice", "about": f"page-{dec_id}"}) in dec_page_eff
+
+    effects = story("page", "lane-a", page="page-lane-a", run="run-2", **sent)
+    assert [e for e in effects if e.kind == "rewrite"] == [Effect("rewrite", {"post": "page-lane-a", "doc": sent})]
     assert "page" not in effects[-1].data["doc"] and "run" not in effects[-1].data["doc"]
 
 
@@ -1440,158 +1441,6 @@ def test_a_page_rewrite_that_edits_bound_blocks_restores_the_pages_own_blocks(
     page = story.state[page_id]
     assert (page.title, page.head) == ("Short", {"summary": "Short."})
     assert list(page.blocks) == [new_blocks[0], *orig_blocks[1:]]
-    assert story.state.defects == {}
-
-
-def test_a_decision_page_rewrite_keeps_every_option_label_the_draft_names() -> None:
-    story = routed()
-    decision = {
-        "title": "How should we keep CI running?",
-        "blocks": [
-            {"kind": "story", "happened": "Monthly CI quota is exhausted.", "matters": "PR checks are paused."},
-            {
-                "kind": "options",
-                "options": [
-                    {"label": "Pay ($50)", "detail": "Buy capacity now.", "cost": "$50 today"},
-                    {"label": "$0 wait", "detail": "Wait for monthly reset.", "cost": "No CI for three weeks"},
-                    {"label": "Drop it", "detail": "Pause the lane.", "cost": "Work stops"},
-                ],
-                "recommended": "Pay ($50)",
-                "reason": "Keeps PR checks moving.",
-            },
-        ],
-    }
-    story("decide", "ask-1", doc=decision)
-    dec_id = f"dec-{story.state.seq}"
-    page_id = f"page-{dec_id}"
-    orig = {
-        "title": "CI capacity options in detail",
-        "blocks": [
-            {
-                "kind": "text",
-                "text": "Pay ($50) keeps CI green right away. $0 wait means no CI for three weeks.",
-            }
-        ],
-    }
-    story("page", "ask-1", page=page_id, **orig)
-
-    dropped_leading = {
-        "title": "CI capacity options",
-        "blocks": [{"kind": "text", "text": "Pay ($50) keeps CI green; $0 waiting pauses CI for three weeks."}],
-    }
-    assert story("post.rewritten", page_id, doc=dropped_leading, was=orig) == []
-    assert story.state[page_id].doc == orig
-
-    dropped_trailing = {
-        "title": "CI capacity options",
-        "blocks": [{"kind": "text", "text": "Paying now keeps CI green; $0 wait pauses CI for three weeks."}],
-    }
-    assert story("post.rewritten", page_id, doc=dropped_trailing, was=orig) == []
-    assert story.state[page_id].doc == orig
-
-    kept = {
-        "title": "CI capacity options",
-        "blocks": [{"kind": "text", "text": "pay ($50) keeps CI green; $0 WAIT pauses CI for three weeks."}],
-    }
-    assert story("post.rewritten", page_id, doc=kept, was=orig) == []
-    assert story.state[page_id].doc == kept
-    view = pages.view(story.state, page_id, 0.0)
-    assert view["title"] == "CI capacity options"
-    assert view["blocks"] == [{"id": "b0", "kind": "cards", "items": [dec_id]}, {"id": "b1", **kept["blocks"][0]}]
-    assert story.state.defects == {}
-
-
-def test_a_decision_page_rewrite_that_adds_a_table_does_not_land() -> None:
-    story = routed()
-    decision = {
-        "title": "How should we keep CI running?",
-        "blocks": [
-            {"kind": "story", "happened": "Monthly CI quota is exhausted.", "matters": "PR checks are paused."},
-            {
-                "kind": "options",
-                "options": [
-                    {"label": "Pay ($50)", "detail": "Buy capacity now.", "cost": "$50 today"},
-                    {"label": "$0 wait", "detail": "Wait for monthly reset.", "cost": "No CI for three weeks"},
-                ],
-                "recommended": "Pay ($50)",
-                "reason": "Keeps PR checks moving.",
-            },
-        ],
-    }
-    story("decide", "ask-1", doc=decision)
-    dec_id = f"dec-{story.state.seq}"
-    page_id = f"page-{dec_id}"
-    orig = {
-        "title": "CI capacity options in detail",
-        "blocks": [
-            {
-                "kind": "text",
-                "text": "Pay ($50) keeps CI green right away. $0 wait means no CI for three weeks.",
-            }
-        ],
-    }
-    story("page", "ask-1", page=page_id, **orig)
-
-    tabled = {
-        "title": "CI capacity options",
-        "blocks": [
-            {
-                "kind": "table",
-                "columns": ["Option", "Cost"],
-                "rows": [["Pay ($50)", "$50 today"], ["$0 wait", "No CI for three weeks"]],
-            }
-        ],
-    }
-    assert story("post.rewritten", page_id, doc=tabled, was=orig) == []
-    assert story.state[page_id].doc == orig
-
-    with_table = {
-        "title": "CI capacity breakdown",
-        "blocks": [
-            {"kind": "text", "text": "Pay ($50) keeps CI green right away. $0 wait pauses CI for three weeks."},
-            {"kind": "table", "columns": ["Metric", "Value"], "rows": [["Quota left", "0 minutes"]]},
-        ],
-    }
-    story("page", "ask-1", page=page_id, **with_table)
-
-    same_count = {
-        "title": "CI capacity",
-        "blocks": [
-            {"kind": "text", "text": "Pay ($50) keeps CI green; $0 wait pauses CI for three weeks."},
-            {"kind": "table", "columns": ["Metric", "Value"], "rows": [["Quota", "0 min"]]},
-        ],
-    }
-    assert story("post.rewritten", page_id, doc=same_count, was=with_table) == []
-    assert story.state[page_id].doc == same_count
-    view = pages.view(story.state, page_id, 0.0)
-    assert view["title"] == "CI capacity"
-    assert view["blocks"] == [
-        {"id": "b0", "kind": "cards", "items": [dec_id]},
-        {"id": "b1", **same_count["blocks"][0]},
-        {"id": "b2", **same_count["blocks"][1]},
-    ]
-
-    two_tables = {
-        "title": "CI capacity",
-        "blocks": [
-            *same_count["blocks"],
-            {"kind": "table", "columns": ["Option", "Cost"], "rows": [["Pay ($50)", "$50"], ["$0 wait", "3 weeks"]]},
-        ],
-    }
-    assert story("post.rewritten", page_id, doc=two_tables, was=same_count) == []
-    assert story.state[page_id].doc == same_count
-
-    plain = {"title": "Rollout notes", "blocks": [{"kind": "text", "text": "Service A takes 2 minutes."}]}
-    story("page", "ask-1", **plain)
-    other_id = f"page-{story.state.seq}"
-    [linked] = [p for p in story.state.of(Post) if p.about == other_id]
-    story("post.published", linked.id, ref="https://acme.slack.com/archives/C1/p1")
-    other_tabled = {
-        "title": "Rollout",
-        "blocks": [{"kind": "table", "columns": ["Service", "Time"], "rows": [["A", "2 min"]]}],
-    }
-    assert story("post.rewritten", other_id, doc=other_tabled, was=plain) == [Effect("publish", {"post": linked.id})]
-    assert story.state[other_id].doc == other_tabled
     assert story.state.defects == {}
 
 
