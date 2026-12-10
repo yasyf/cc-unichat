@@ -391,3 +391,19 @@ async def test_a_grammar_that_fails_to_load_is_logged_and_the_picture_still_draw
     out = await picture.draw("code:sand", "table orders", tmp_path / "pictures")
     assert out.is_file() and len(drawn) == 1 and png_box(out) == drawn_box(drawn[0])
     assert "the code:sand drew without the grammars that failed: sand.js" in capsys.readouterr().err
+
+
+async def test_an_empty_visual_fails_with_picture_error_while_a_valid_chart_draws(
+    tmp_path: Path, layers: tuple[Path, Path], drawn: list[str]
+) -> None:
+    pics = tmp_path / "pictures"
+    chartjs = '{"type":"bar","data":{"labels":["a","b"],"datasets":[{"data":[1,2]}]}}'
+    with pytest.raises(picture.PictureError, match="Vega-Lite"):
+        await picture.draw("chart", chartjs, pics)
+    with pytest.raises(picture.PictureError, match="drew nothing"):
+        await picture.draw("compare", '{"options":[]}', pics)
+    with pytest.raises(picture.PictureError, match="node or edge"):
+        await picture.draw("dot", "digraph {}", pics)
+    vega = '{"data":{"values":[{"x":"a","y":2}]},"mark":"bar","encoding":{"x":{"field":"x"},"y":{"field":"y"}}}'
+    out = await picture.draw("chart", vega, pics)
+    assert out.is_file() and len(drawn) == 1 and png_box(out) == drawn_box(drawn[0])
