@@ -5,7 +5,97 @@
       "type": "section",
       "text": {
         "type": "mrkdwn",
-        "text": "*Where it stands*\nThe *queue* fix is up as <https://github.com/acme/queue/pull/412|the claims PR>. Your pick waits on the release question; <https://acme.slack.com/archives/C1/p1700000000000100|yesterday's pick> chose Friday.\n• the plan: <https://example.com/plan#7|step 7>\n• the run log: <https://ci.example.com/runs/88|ci.example.com>\n• `claims` - one row per claim, *`hosts` and <https://example.com/map|the map>* included\n```\nif a &lt; b &amp;&amp; b &gt; c: claim()\n```",
+        "text": "*Where it stands*\nThe *queue* fix is up as <https://github.com/acme/queue/pull/412|the claims PR>. Your pick waits on the release question; <https://acme.slack.com/archives/C1/p1700000000000100|yesterday's pick> chose Friday.",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "rich_text",
+      "elements": [
+        {
+          "type": "rich_text_list",
+          "style": "bullet",
+          "elements": [
+            {
+              "type": "rich_text_section",
+              "elements": [
+                {
+                  "type": "text",
+                  "text": "the plan: "
+                },
+                {
+                  "type": "link",
+                  "url": "https://example.com/plan#7",
+                  "text": "step 7"
+                }
+              ]
+            },
+            {
+              "type": "rich_text_section",
+              "elements": [
+                {
+                  "type": "text",
+                  "text": "the run log: "
+                },
+                {
+                  "type": "link",
+                  "url": "https://ci.example.com/runs/88",
+                  "text": "ci.example.com"
+                }
+              ]
+            },
+            {
+              "type": "rich_text_section",
+              "elements": [
+                {
+                  "type": "text",
+                  "text": "claims",
+                  "style": {
+                    "code": true
+                  }
+                },
+                {
+                  "type": "text",
+                  "text": " - one row per claim, "
+                },
+                {
+                  "type": "text",
+                  "text": "hosts",
+                  "style": {
+                    "bold": true,
+                    "code": true
+                  }
+                },
+                {
+                  "type": "text",
+                  "text": " and ",
+                  "style": {
+                    "bold": true
+                  }
+                },
+                {
+                  "type": "link",
+                  "url": "https://example.com/map",
+                  "text": "the map",
+                  "style": {
+                    "bold": true
+                  }
+                },
+                {
+                  "type": "text",
+                  "text": " included"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "```\nif a &lt; b &amp;&amp; b &gt; c: claim()\n```",
         "verbatim": true
       }
     }
