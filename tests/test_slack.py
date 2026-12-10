@@ -783,12 +783,7 @@ async def test_blank_picture_draw_fails_with_reason_and_is_not_posted(
     assert not any(b["type"] == "image" for b in drawn.blocks)
     assert len(drawn.undrawn) == 1 and "Vega-Lite" in drawn.undrawn[0]
 
-    async def pad_only(url: str, profile: Path, **kw: Any) -> tuple[str, bytes]:
-        dom = '<html data-drawn="16x16"></html>'
-        if clip := kw.get("clip"):
-            clip(dom)
-        return dom, b""
-
-    monkeypatch.setattr(picture, "capture", pad_only)
     with pytest.raises(picture.PictureError, match="node or edge"):
         await picture.draw("dot", "digraph {}", tmp_path / "pics")
+    with pytest.raises(picture.PictureError, match="the mermaid drew nothing"):
+        await picture.draw("mermaid", "graph TD", tmp_path / "pics")

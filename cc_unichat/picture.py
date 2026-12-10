@@ -22,13 +22,11 @@ from .changes import tail
 from .effects import HOME
 
 SITE, MODULES = Path(__file__).parent / "site", HOME / "ui" / "node_modules"
-WINDOW, SCALE, CHROME_SECONDS, PAD = 1200, 2, 60, 8
+WINDOW, SCALE, CHROME_SECONDS = 1200, 2, 60
 EMPTY = {
     "chart": "the chart drew nothing: chart takes a Vega-Lite spec (with data, mark and encoding)",
     "compare": "the compare drew nothing: pass at least one option",
-    "mermaid": "the mermaid diagram drew nothing",
     "dot": "the dot graph drew nothing: add at least one node or edge",
-    "arch": "the arch diagram drew nothing",
     "code": "the code visual drew nothing: source is empty",
 }
 CHROME_APPS = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -57,19 +55,14 @@ try {
   await draw(host, shown.kind, shown.source);
   await document.fonts.ready;
   document.documentElement.dataset.grammars = (await LOCAL).join(" ");
-  const box = host.getBoundingClientRect();
-  const pad = getComputedStyle(host);
-  const iw = box.width - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight);
-  const ih = box.height - parseFloat(pad.paddingTop) - parseFloat(pad.paddingBottom);
+  const box = host.getBoundingClientRect(), pad = getComputedStyle(host);
   const shape = ":is(path,rect,circle,ellipse,line,polyline,polygon):not(.background):not([aria-hidden=true])";
-  const nodes = [...host.querySelectorAll(`canvas,img,svg text,svg ${shape}`)];
-  const hasMark = (el) => {
-    if (el.closest("defs") || el.matches("g.graph > polygon")) return false;
-    const r = el.getBoundingClientRect();
-    const visible = r.width > 0 || r.height > 0;
-    return el.tagName.toLowerCase() === "text" ? el.textContent.trim().length > 0 && visible : visible;
-  };
-  const ok = (host.innerText.trim().length > 0 || nodes.some(hasMark)) && iw > 0 && ih > 0;
+  const hasMark = (el) => !el.closest("defs") && !el.matches("g.graph > polygon")
+    && ((r) => r.width > 0 || r.height > 0)(el.getBoundingClientRect())
+    && (el.tagName.toLowerCase() !== "text" || el.textContent.trim().length > 0);
+  const ok = box.width > parseFloat(pad.paddingLeft) + parseFloat(pad.paddingRight)
+    && box.height > parseFloat(pad.paddingTop) + parseFloat(pad.paddingBottom)
+    && (host.innerText.trim() || [...host.querySelectorAll(`canvas,img,svg text,svg ${shape}`)].some(hasMark));
   document.documentElement.dataset.drawn = ok ? `${Math.ceil(box.width)}x${Math.ceil(box.height)}` : "empty";
 } catch (error) {
   document.documentElement.dataset.drawn = String(error?.message ?? error);
@@ -195,10 +188,7 @@ async def draw(kind: str, source: str, folder: Path) -> Path:
             raise PictureError(why)
         if not (size := SIZE.fullmatch(said)):
             raise PictureError(said)
-        w, h = int(size[1]), int(size[2])
-        if w <= PAD * 2 or h <= PAD * 2:
-            raise PictureError(why)
-        return w, h
+        return int(size[1]), int(size[2])
 
     with tempfile.TemporaryDirectory(prefix="ccu-visual-") as scratch:
         (root := Path(scratch) / "site").mkdir()

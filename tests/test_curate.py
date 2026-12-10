@@ -73,10 +73,17 @@ def test_a_republished_old_post_arms_no_pass_and_a_pass_with_nothing_to_weigh_cl
 def test_a_removed_root_with_replies_is_folded_so_the_replies_keep_their_parent() -> None:
     story = threaded()
     alone, root = (root_post(story, text, n) for text, n in (("paused", 800), ("kickoff", 900)))
-    story("say", "lane-a", doc={"blocks": [{"kind": "text", "text": "step 1"}]}, to=story.state[root].ref)
+    reply = story("say", "lane-a", doc={"blocks": [{"kind": "text", "text": "step 1"}]}, to=story.state[root].ref)[0]
+    reply_id = reply.data["post"]
+    story("post.published", reply_id, ref=f"{story.state[root].ref[:-3]}901?thread_ts=1700000000.000900&cid=C1")
     effects = story("curated", "lane-a", remove=[alone, root])
     assert effects == [Effect("retract", {"post": alone}), Effect("publish", {"post": root})]
     assert story.state[alone].gone and story.state[root].folded and not story.state[root].gone
+
+    story("curated", "lane-a", remove=[reply_id])
+    assert story.state[reply_id].gone and not reduce.has_replies(story.state, story.state[root])
+    effects = story("curated", "lane-a", remove=[root])
+    assert effects == [Effect("retract", {"post": root})] and story.state[root].gone
 
 
 def root_post(story: Story, text: str, n: int) -> str:

@@ -201,7 +201,7 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], remove: tuple[str, .
 def has_replies(state: State, post: Post) -> bool:
     if post.ref is None or post.to and post.to.startswith("https://"):
         return False
-    under = (s.to if isinstance(s, Post) else s.source for s in (*state.of(Post), *state.of(Ask)) if s.id != post.id)
+    under = (*(p.to for p in state.of(Post) if p.id != post.id and not p.gone), *(a.source for a in state.of(Ask)))
     return permalink(post.ref, True) in {permalink(ref, True) for ref in under}
 
 
@@ -760,10 +760,10 @@ def published(state: State, event: Event) -> Result:
     for id in dict.fromkeys(Doc.of(post.doc).refs):
         if not (isinstance(decision := state.subjects.get(id), Decision) and decision.open):
             continue
-        if any(permalink(p.ref or p.to, True) == key for p in state.of(Post) if p.about == id and not p.gone):
+        live = [p for p in state.of(Post) if p.about == id and not p.gone]
+        if any(permalink(p.ref or p.to, True) == key for p in live):
             continue
-        roots = [p for p in state.of(Post) if p.about == id and not p.gone and p.to is None]
-        for old in (p for p in roots if not has_replies(state, p)):
+        for old in (p for p in live if p.to is None and not has_replies(state, p)):
             state = state.put(replace(old, wait=None, gone=True))
             effects += [Effect("retract", {"post": old.id})] if old.ref else []
         card = Post(id=f"{post.id}.{id}", wait=OWNER, about=id, channel=post.channel, doc=decision.doc, at=event.at)
