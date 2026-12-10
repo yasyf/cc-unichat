@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from collections.abc import Mapping
@@ -494,12 +493,11 @@ async def test_the_title_executor_reads_its_key_from_its_secret_command_never_th
     await run.remember_secrets()
     assert asked == [] and "CEREBRAS_API_KEY" not in os.environ
 
-    expected_digest = hashlib.sha256(config.text("voice/titles.md").strip().encode()).hexdigest()[:16]
     effect = Effect("title", {"about": "ask-1", "text": "Fix flaky parser on main"})
     want = (
         "titled",
         "ask-1",
-        {"title": "Fix flaky parser test", "text": "Fix flaky parser on main", "digest": expected_digest},
+        {"title": "Fix flaky parser test", "text": "Fix flaky parser on main", "digest": "0462260dbaa42527"},
     )
     assert await judge.title("1.0", effect, State()) == want
     assert await judge.title("2.0", effect, State()) == want
