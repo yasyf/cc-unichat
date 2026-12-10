@@ -2350,8 +2350,10 @@ def test_a_warm_wake_gets_one_short_line_per_changed_subject_and_reads_the_rest_
     delta = run.projection_diff(before, after)
     assert "returns" not in delta and delta["caps"] == "changed"
     assert delta["brief"] == "changed"
-    assert delta["open"][0] == {"id": "ask-1", "kind": "ask", "words": "keep me"}
-    assert delta["open"][1] == {"id": "ask-2", "kind": "ask", "title": "Edited title", "words": "edit me"}
+    assert delta["open"][0] == {"id": "ask-1", "kind": "ask", "status": "waiting on you", "words": "keep me"}
+    assert delta["open"][1] == {
+        "id": "ask-2", "kind": "ask", "status": "working", "title": "Edited title", "words": "edit me",
+    }
     assert delta["open"][2] == {"id": "dec-2", "kind": "decision", "title": "Which?"}
     assert [row["id"] for row in delta["open"]] == ["ask-1", "ask-2", "dec-2", "dec-1"]
     assert delta["open"][-1] == {"id": "dec-1", "removed": True}
@@ -2616,7 +2618,9 @@ def test_cold_projection_keeps_everything_coordinator_needs_for_next_step() -> N
     assert [row["task"] for row in by_id["ask-1"]["running"]] == ["task-1"]
     assert by_id["ask-1"]["last_told"]["post"] == "post-1"
     assert by_id["ask-1"]["last_told"]["summary"] == "patching token now"
-    assert by_id["ask-2"] == {"id": "ask-2", "kind": "ask", "words": "check CI", "running": [], "last_told": None}
+    assert by_id["ask-2"] == {
+        "id": "ask-2", "kind": "ask", "status": "waiting on you", "words": "check CI", "running": [], "last_told": None,
+    }
     assert by_id["o/r#7"] == {
         "id": "o/r#7",
         "kind": "change",

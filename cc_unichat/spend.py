@@ -289,7 +289,7 @@ def live(state: State, at: float) -> str:
     for ln in sorted(state.live(Lane), key=lambda x: x.id):
         asks = [a for a in state.live(Ask) if a.lane == ln.id]
         kids = [ref(s.id) for s in (*state.live(Decision), *state.live(Change), *state.live(Task)) if s.lane == ln.id]
-        owner = any(a.wait.owner for a in asks) or any(d.lane == ln.id for d in state.live(Decision))
+        owner = any(d.lane == ln.id for d in state.live(Decision))
         on = [*filter(None, [ln.run]), *sorted(ln.wait.until), *(ref(i) for a in asks for i in sorted(a.wait.until))]
         on = list(dict.fromkeys([*on, *kids, *(("owner",) if owner else ())]))
         if on:

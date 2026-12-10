@@ -140,12 +140,12 @@ def project(state: State, at: float) -> dict[str, Any]:
     out: dict[str, Any] = {"nav": [{"id": id, "label": label, "href": f"#/{id}"} for id, label in NAV], "keys": KEYS}
     out["band"] = {"decisions": decs, "changes": chgs, "incidents": [a.id for a in asks if rank(state, a) == 0]}
     out |= {"queue": queue, "projects": projs, "priorities": [x for x in lanes if x["rank"] < 2], "lanes": lanes}
-    pages_by = pages.grouped(state.of(pages.Page), lambda p: p.about)
+    pages_by, kids = pages.grouped(state.of(pages.Page), lambda p: p.about), pages.live_by(state)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
     out |= {"asks": {}, "runs": runs, "changes": {}, "decisions": {}}
     for a in asks:
-        st, why_a = pages.ask_status(state, a, runs_by, at)
+        st, why_a = pages.ask_status(state, a, runs_by, kids, at=at)
         made = [{"id": p.id, "title": pages.page_title(state, p)} for p in pages_by[a.id]]
         row = {f: getattr(a, f) for f in ("id", "lane", "about", "words")}
         row |= {"progress": marks.progress(state, a, tasks_by[a.id])[0]}

@@ -232,17 +232,13 @@ def deliver(state: State, lane: str, ev: Event, ask: str | None = None, wake: bo
     return state.put(replace(about, pending=(*about.pending, ev.seq), asks=about.asks | ({ask} if ask else set())))
 
 
-def sending(state: State, ask: Ask) -> set[str]:
-    return {p.id for p in state.live(Post) if p.about == ask.id and (p.draft or p.done)}
-
-
-def child_asks(state: State, ask_id: str) -> set[str]:
-    return {a.id for a in state.live(Ask) if a.parent == ask_id}
+def child_of(s: Subject) -> str | None:
+    return (s.about if isinstance(s, Post) and (s.draft or s.done)
+            else s.parent if isinstance(s, Ask) else getattr(s, "ask", None))
 
 
 def waiting(state: State, ask: Ask) -> set[str]:
-    own = {s.id for s in state.subjects.values() if s.open and getattr(s, "ask", None) == ask.id}
-    return own | child_asks(state, ask.id) | sending(state, ask)
+    return {s.id for s in state.subjects.values() if s.open and child_of(s) == ask.id}
 
 
 def task_stopped(state: State, run: Run) -> bool:
@@ -260,7 +256,7 @@ def task_eta(needs: Mapping[str, Any]) -> float | None:
 
 
 def live_tasks(state: State, ask: Ask) -> list[Task]:
-    ids = {ask.id} | child_asks(state, ask.id)
+    ids = {ask.id} | {a.id for a in state.live(Ask) if a.parent == ask.id}
     return [t for t in state.live(Task) if t.ask in ids and t.lane == ask.lane
             and t.wait.deadline is None and t.role != "parent"]
 
@@ -338,9 +334,8 @@ def schedule(state: State, event: Event) -> Result:
 
 
 def unheard(state: State, ask: Ask) -> bool:
-    return owner_ask(state, ask) and ask.source != ask.id and ask.open and not waiting(state, ask) and all(
-        p.returned for p in told(state, ask)
-    )
+    return (owner_ask(state, ask) and ask.source != ask.id and ask.open and not waiting(state, ask)
+            and all(p.returned for p in told(state, ask)))
 
 
 def retried(state: State, event: Event, run: Run) -> State:
@@ -371,7 +366,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
     match run.role:
         case "side":
             ask = state[run.about]
-            done = {p for p in sending(state, ask) if state[p].done}
+            done = {p.id for p in state.live(Post) if p.about == ask.id and p.done}
             if ask.open and not done:
                 return reopen(state, event, ask)
             state = state.put(replace(ask, front=None, wait=until(*done))) if ask.open else state

@@ -31,7 +31,7 @@ from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task
-from .pages import deliverable_items, slotless
+from .pages import ask_status, deliverable_items, live_by, runs_by, slotless
 from .speak import ROLES, flat, prefix, system, told
 
 WARM, ALIVE, EXIT, PRICES = 240.0, 30.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
@@ -92,11 +92,13 @@ def short_row(item: Mapping[str, Any]) -> dict[str, Any]:
     return {k: item[k] for k in ROW_FIELDS if item.get(k) is not None}
 
 
-def open_row(state: State, s: Subject, show_run: bool) -> dict[str, Any]:
+def open_row(state: State, s: Subject, show_run: bool, by: Mapping[str, Sequence[Run]] | None = None,
+             kids: Mapping[str, Sequence[Subject]] | None = None) -> dict[str, Any]:
     raw: dict[str, Any] = {"id": s.id, "kind": type(s).__name__.lower(), "title": s.title or None}
     match s:
         case Ask():
-            raw |= {"words": s.words}
+            skip = state[s.lane].run if show_run and s.lane else None
+            raw |= {"words": s.words, "status": ask_status(state, s, by or {}, kids, skip)[0]}
         case Approval():
             raw |= {"title": s.title or state[s.change].title or None}
         case Decision():
@@ -170,8 +172,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
     scopes = ruling_scopes(state, subject, seen, lane)
     applying = [r for r in state.of(Ruling) if r.scope in scopes or r.scope not in state.subjects]
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
-    is_lane = isinstance(subject, Lane)
-    rows = [open_row(state, s, is_lane) for s in work if s.id not in seen and not isinstance(s, Task | Run)]
+    is_lane, by, kids = isinstance(subject, Lane), runs_by(state), live_by(state)
+    rows = [open_row(state, s, is_lane, by, kids) for s in work if s.id not in seen and not isinstance(s, Task | Run)]
     told = [
         {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
         | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
