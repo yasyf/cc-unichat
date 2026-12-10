@@ -36,19 +36,9 @@ TOKEN = re.compile(
 )
 HEADING = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t#]*$", re.MULTILINE)
 BULLET = re.compile(r"^([ \t]*)[-*+][ \t]+", re.MULTILINE)
-BULLET_LINE = re.compile(r"^([ \t]*)[-*+•][ \t]+(\S.*)$")
 BOLD, MASK = re.compile(r"\*\*(.+?)\*\*|__(.+?)__"), re.compile(r"\x00(\d+)\x00")
-INLINE = re.compile(
-    r"`(?P<code>[^`\n]+)`|\*\*(?P<bold>.+?)\*\*|__(?P<bold2>.+?)__|(?<![*\w])\*(?P<sbold>\S(?:[^*\n]*?\S)?)\*(?![*\w])"
-    r"|\{(?P<target>[^{}|\s]+)\|(?P<words>[^{}]+)\}"
-    r"|\[(?P<label>[^\]\n]+)\]\((?P<href>[^)\s]+)\)|(?P<url>https?://[^\s<>()|]+)"
-)
-LINK_ITEM = r"(?:\{[^{}|\s]+\|[^{}]+\}|\[[^\]\n]+\]\([^)\s]+\)|https?://[^\s<>()|]+)"
-FOOTER = re.compile(
-    rf"^(?:(?:\*{{1,2}})?(?:sources?|links?|refs?)(?:\*{{1,2}})?:[ \t]*)?"
-    rf"{LINK_ITEM}(?:[ \t]*[·|•,;—–/-]?[ \t]+{LINK_ITEM})*[ \t]*$",
-    re.IGNORECASE,
-)
+SBOLD = re.compile(r"(?<![*\w])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?![*\w])")
+STRIKE = re.compile(r"(?<![~\w])~([^\s~](?:[^~\n]*?[^\s~])?)~(?![~\w])")
 
 Run = Callable[..., Awaitable[Mapping[str, Any]]]
 
@@ -330,15 +320,9 @@ def layout(doc: Doc, view: View) -> Drawn:
         return Drawn(text, answered)
     view = replace(view, question=text)
     marks = [context("🙋 *Needs you:* " + " · ".join(link(view.links.get(t, ""), w) for t, w in view.needs))]
-    body = [*head, *(marks if view.needs else [])]
-    shown = [
-        b
-        for b in doc.blocks
-        if not (isinstance(b, Text) and (m := REF.fullmatch(b.text.strip())) and m[1] in view.asked)
-    ]
-    for i, b in enumerate(shown):
-        body.extend(blocks(b, view, trailing=i == len(shown) - 1 and bool(body)))
-    open_page = [{"type": "actions", "elements": [link_button("Open page", *view.page)]}] if view.page else []
+    body = [*head, *(marks if view.needs else []), *(d for b in doc.blocks for d in blocks(b, view))]
+    page = [button("Open page", f"{ACTION}:open:{wire(view.page[0])}") | {"url": view.page[1]}] if view.page else []
+    open_page = [{"type": "actions", "elements": page}] if page else []
     asks = [
         {"type": "actions", "elements": [*tapped(options, id), other(options, id, replace(view, question=q))]}
         for id, (q, options) in view.waiting.items()
@@ -408,14 +392,12 @@ def folded(drawn: Drawn, cover: tuple[str, str] | None = None) -> Drawn:
     return replace(drawn, blocks=[fold | {"child_blocks": kept}])
 
 
-def blocks(
-    block: Text | Story | Options | Table | Visual | Status | Change, view: View, trailing: bool = False
-) -> list[dict[str, Any]]:
+def blocks(block: Text | Story | Options | Table | Visual | Status | Change, view: View) -> list[dict[str, Any]]:
     match block:
         case Text(text=text) if (card := REF.fullmatch(text.strip())) and card[1] in view.asked:
             return []
         case Text(text=text):
-            return text_blocks(text, view.links, trailing)
+            return [{"type": "markdown", "text": markdown(text, view.links)}]
         case Story(happened=happened, matters=matters, rulings=rulings):
             story = f"{mrkdwn(happened, view.links)} {mrkdwn(matters, view.links)}"
             words = [context("\n".join(f"Your standing words: “{escape(r)}”" for r in rulings))] if rulings else []
@@ -513,6 +495,18 @@ def resolved_token(m: re.Match[str], links: Mapping[str, str]) -> tuple[str, str
     return url, m["words"] or m["label"] or lbl
 
 
+def markdown(text: str, links: Mapping[str, str]) -> str:
+    kept: list[str] = []
+
+    def tok(m: re.Match[str]) -> str:
+        url, words = resolved_token(m, links) if not (m["fence"] or m["code"]) else ("", "")
+        kept.append(m[0] if m["fence"] or m["code"] else f"[{words}]({url})" if url else words)
+        return f"\x00{len(kept) - 1}\x00"
+
+    prose = STRIKE.sub(r"~~\1~~", SBOLD.sub(r"**\1**", TOKEN.sub(tok, text)))
+    return MASK.sub(lambda m: kept[int(m[1])], prose)
+
+
 def mrkdwn(text: str, links: Mapping[str, str]) -> str:
     kept: list[str] = []
 
@@ -546,70 +540,9 @@ def context(text: str) -> dict[str, Any]:
     return {"type": "context", "elements": [{"type": "mrkdwn", "text": text, "verbatim": True}]}
 
 
-def button(text: str, action: str, value: str, primary: bool = False) -> dict[str, Any]:
+def button(text: str, action: str, value: str | None = None, primary: bool = False) -> dict[str, Any]:
     drawn = {"type": "button", "text": {"type": "plain_text", "text": text, "emoji": True}, "action_id": action}
-    return drawn | {"value": value} | ({"style": "primary"} if primary else {})
-
-
-def link_button(text: str, target: str, url: str) -> dict[str, Any]:
-    lbl = {"type": "plain_text", "text": text, "emoji": True}
-    return {"type": "button", "text": lbl, "action_id": f"{ACTION}:open:{wire(target)}", "url": url}
-
-
-def rich_inline(text: str, links: Mapping[str, str], style: dict[str, bool] | None = None) -> list[dict[str, Any]]:
-    els: list[dict[str, Any]] = []
-    at, extra = 0, {"style": dict(style)} if style else {}
-    for m in INLINE.finditer(text):
-        els += [{"type": "text", "text": text[at : m.start()]} | extra] if m.start() > at else []
-        if code := m["code"]:
-            els.append({"type": "text", "text": code, "style": (style or {}) | {"code": True}})
-        elif bold := m["bold"] or m["bold2"] or m["sbold"]:
-            els.extend(rich_inline(bold, links, (style or {}) | {"bold": True}))
-        else:
-            url, words = resolved_token(m, links)
-            item = {"type": "link", "url": url, "text": words} if url else {"type": "text", "text": words}
-            els.append(item | extra)
-        at = m.end()
-    return [*els, *([{"type": "text", "text": text[at:]} | extra] if at < len(text) else [])]
-
-
-def rich_list(items: list[tuple[int, str]], links: Mapping[str, str]) -> dict[str, Any]:
-    groups: list[dict[str, Any]] = []
-    for indent, text in items:
-        row = {"type": "rich_text_section", "elements": rich_inline(text, links)}
-        if groups and groups[-1].get("indent", 0) == indent:
-            groups[-1]["elements"].append(row)
-        else:
-            extra = {"indent": indent} if indent else {}
-            groups.append({"type": "rich_text_list", "style": "bullet", "elements": [row]} | extra)
-    return {"type": "rich_text", "elements": groups}
-
-
-def text_blocks(text: str, links: Mapping[str, str], trailing: bool = False) -> list[dict[str, Any]]:
-    lines = text.splitlines()
-    while lines and not lines[-1].strip():
-        lines.pop()
-    fenced, in_fence = [], False
-    for line in lines:
-        flip = line.lstrip().startswith("```") and line.count("```") % 2 == 1
-        in_fence = not in_fence if flip else in_fence
-        fenced.append(in_fence or flip)
-    is_foot = bool(lines) and not fenced[-1] and bool(FOOTER.fullmatch(lines[-1].strip()))
-    footer = lines.pop().strip() if is_foot and (any(ln.strip() for ln in lines[:-1]) or trailing) else None
-    out: list[dict[str, Any]] = []
-    prose, bullets = [], []
-    for line, inside in zip(lines, fenced):
-        if not inside and (m := BULLET_LINE.match(line)):
-            out += sections(mrkdwn("\n".join(prose).strip("\n"), links)) if any(p.strip() for p in prose) else []
-            prose.clear()
-            bullets.append((len(m[1].expandtabs(2)) // 2, m[2]))
-        else:
-            out += [rich_list(bullets, links)] if bullets else []
-            bullets.clear()
-            prose.append(line)
-    out += [rich_list(bullets, links)] if bullets else []
-    out += sections(mrkdwn("\n".join(prose).strip("\n"), links)) if any(p.strip() for p in prose) else []
-    return [*out, *([context(mrkdwn(footer, links))] if footer is not None else [])]
+    return drawn | ({"value": value} if value is not None else {}) | ({"style": "primary"} if primary else {})
 
 
 def undo(decision: str) -> dict[str, Any]:

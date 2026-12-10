@@ -2,12 +2,8 @@
   "text": "How a claim flows.",
   "blocks": [
     {
-      "type": "section",
-      "text": {
-        "type": "mrkdwn",
-        "text": "How a claim flows.",
-        "verbatim": true
-      }
+      "type": "markdown",
+      "text": "How a claim flows."
     },
     {
       "type": "image",
