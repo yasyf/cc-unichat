@@ -775,22 +775,28 @@ async def test_placeholder_and_markdown_titles_are_rejected_and_bad_closed_subje
     kind, subject, data = await judge.title("1.0", Effect("title", {"about": "ask-1", "text": "Hi"}), story.state)
     assert (kind, subject, data["title"]) == ("titled", "ask-1", None)
 
-    doubled = "Status Update: Missing Item and Remaining InventoryStatus Update: Missing Item and Remaining Inventory"
+    doubled = "Status update: missing item and remaining inventoryStatus update: missing item and remaining inventory"
     monkeypatch.setattr(judge.spawnllm, "call", lambda prompt, backend: _async(doubled))
     _, _, data = await judge.title("2.0", Effect("title", {"about": "ask-1", "text": "Hi"}), story.state)
     assert data["title"] == "Status update: missing item and remaining inventory"
 
-    monkeypatch.setattr(judge.spawnllm, "call", lambda prompt, backend: _async("Why Recording Takes an Hour\x03"))
+    monkeypatch.setattr(judge.spawnllm, "call", lambda prompt, backend: _async("Why recording takes an hour\x03"))
     _, _, data = await judge.title("3.0", Effect("title", {"about": "ask-1", "text": "Hi"}), story.state)
     assert data["title"] == "Why recording takes an hour"
 
+    monkeypatch.setattr(
+        judge.spawnllm, "call", lambda prompt, backend: _async("Ported Unichat Guidance and Criteria After Rebase")
+    )
+    _, _, data = await judge.title("4.0", Effect("title", {"about": "ask-1", "text": "Hi"}), story.state)
+    assert data["title"] is None
+
     story("titled", "ask-1", title=doubled, text=judge.raw(story.state["ask-1"], story.state))
     assert story.state["ask-1"].title == "Status update: missing item and remaining inventory"
-    story("titled", "ask-1", title="Why Recording Takes an Hour\x03", text=judge.raw(story.state["ask-1"], story.state))
+    story("titled", "ask-1", title="Why recording takes an hour\x03", text=judge.raw(story.state["ask-1"], story.state))
     assert story.state["ask-1"].title == "Why recording takes an hour"
 
 
-def test_title_validator_refuses_subject_ids_and_semicolons_normalizes_title_case_and_retitles_once() -> None:
+def test_title_validator_refuses_subject_ids_semicolons_and_title_case_and_retitles_once() -> None:
     from cc_unichat.doc import clean_title, usable_title
 
     for bad in (
@@ -800,6 +806,10 @@ def test_title_validator_refuses_subject_ids_and_semicolons_normalizes_title_cas
         "Closed ask-73899",
         "Retried run-42",
         "Stopped task-9",
+        "Ported Unichat Guidance and Criteria After Rebase",
+        "Add OpenDAL Support for SQL Cache",
+        "Status Update: Missing Item and Remaining Inventory",
+        "Why Recording Takes an Hour",
     ):
         assert not usable_title(bad)
 
@@ -809,17 +819,12 @@ def test_title_validator_refuses_subject_ids_and_semicolons_normalizes_title_cas
         "Add pre-run check",
         "Fix CI on PR #5",
         "Reply in Slack",
+        "Ported Unichat guidance and criteria after rebase",
+        "Add OpenDAL support for SQL cache",
+        "Fix Slack and Orca sync",
     ):
         assert usable_title(good)
         assert clean_title(good) == good
-
-    assert clean_title("Ported Unichat Guidance and Criteria After Rebase") == (
-        "Ported unichat guidance and criteria after rebase"
-    )
-    assert clean_title("Add OpenDAL Support for SQL Cache") == "Add OpenDAL support for SQL cache"
-    assert clean_title("Ported Unichat guidance and criteria after rebase") == (
-        "Ported Unichat guidance and criteria after rebase"
-    )
 
     story = Story()
     story.state = story.state.put(
@@ -852,7 +857,7 @@ def test_title_validator_refuses_subject_ids_and_semicolons_normalizes_title_cas
             ask="ask-1",
             lane="lane-a",
             outcome="ok",
-            title="Keep clean sentence case title",
+            title="Ported Unichat guidance and criteria after rebase",
             title_digest="old",
         ),
     )
