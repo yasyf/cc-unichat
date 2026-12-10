@@ -2511,6 +2511,18 @@ def test_answering_records_answered_at_and_undo_clears_it() -> None:
     dec12_row = view["pages"]["page-dec-12"]["rows"]["b0"]["decisions"][0]
     assert (dec9_row["answered_at"], dec9_row["closed_at"]) == (1_700_000_123.0, None)
     assert (dec12_row["answered_at"], dec12_row["closed_at"]) == (None, 1_700_000_789.0)
+    listed = {p["id"]: p for p in view["listed"]}
+    assert (listed["page-dec-9"]["answered_at"], listed["page-dec-9"]["closed_at"]) == (1_700_000_123.0, None)
+    assert (listed["page-dec-12"]["answered_at"], listed["page-dec-12"]["closed_at"]) == (None, 1_700_000_789.0)
+
+    story("decision.undone", "dec-9", source="web")
+    story("decision.undone", APPROVAL, source="web")
+    assert story.state["dec-9"].answered_at is None
+    assert story.state[APPROVAL].answered_at is None
+    after = web.project(story.state, story.at)
+    assert after["decisions"]["dec-9"]["answered_at"] is None
+    assert after["decisions"][APPROVAL]["answered_at"] is None
+    assert {p["id"]: p for p in after["listed"]}["page-dec-9"]["answered_at"] is None
 
 
 @pytest.mark.anyio
@@ -2638,7 +2650,7 @@ def test_agents_runs_and_lane_names_match_rail_across_finished_and_active_lanes(
         story("task", ask, brief=f"Fix {i}", role="builder")
         story("run.ended", f"run-{story.state.seq}", outcome="ok", result="Fixed.", dollars=2.0)
 
-    view = web.project(story.state, story.t)
+    view = web.project(story.state, story.at)
     run_lanes = {r["lane"] for r in view["runs"]}
     assert "lane-research" in run_lanes
     assert META in run_lanes
@@ -2651,15 +2663,3 @@ def test_agents_runs_and_lane_names_match_rail_across_finished_and_active_lanes(
         res_lane["title"],
         view["pages"][pages.COST]["rows"]["b0"]["lanes"]["lane-research"],
     ) == ("research", "research", "research")
-    listed = {p["id"]: p for p in view["listed"]}
-    assert (listed["page-dec-9"]["answered_at"], listed["page-dec-9"]["closed_at"]) == (1_700_000_123.0, None)
-    assert (listed["page-dec-12"]["answered_at"], listed["page-dec-12"]["closed_at"]) == (None, 1_700_000_789.0)
-
-    story("decision.undone", "dec-9", source="web")
-    story("decision.undone", APPROVAL, source="web")
-    assert story.state["dec-9"].answered_at is None
-    assert story.state[APPROVAL].answered_at is None
-    after = web.project(story.state, story.at)
-    assert after["decisions"]["dec-9"]["answered_at"] is None
-    assert after["decisions"][APPROVAL]["answered_at"] is None
-    assert {p["id"]: p for p in after["listed"]}["page-dec-9"]["answered_at"] is None
