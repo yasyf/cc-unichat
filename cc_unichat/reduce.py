@@ -751,7 +751,9 @@ HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(s[e.subject], read=e.data["
 @on("lane.asked")
 def asked(state: State, event: Event) -> Result:
     id, data = f"ask-{event.seq}", event.data
-    words, brief = (state[data["from"]].words, data["text"]) if "from" in data else (data["text"], None)
+    src = state[data["from"]] if "from" in data else None
+    words, brief = (src.words, data["text"]) if src else (data["text"], None)
+    origin = (src.origin or src.id) if src else None
     ask = Ask(
         id=id,
         wait=OWNER,
@@ -761,6 +763,7 @@ def asked(state: State, event: Event) -> Result:
         about=data.get("about"),
         parent=data.get("parent"),
         deliverable=data.get("deliverable", ""),
+        origin=origin,
     )
     return route(state.put(ask), event, ask, event.subject)
 

@@ -90,6 +90,10 @@
       "default": true,
       "type": "int"
     },
+    "origin": {
+      "default": true,
+      "type": "str | None"
+    },
     "parent": {
       "default": true,
       "type": "str | None"
