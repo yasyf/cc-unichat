@@ -724,6 +724,23 @@ async def test_placeholder_and_markdown_titles_are_rejected_and_bad_closed_subje
     kind, subject, data = await judge.title("1.0", Effect("title", {"about": "ask-1", "text": "Hi"}), story.state)
     assert (kind, subject, data["title"]) == ("titled", "ask-1", None)
 
+    doubled = (
+        "Status Update: Missing Item and Remaining Inventory"
+        "Status Update: Missing Item and Remaining Inventory"
+    )
+    monkeypatch.setattr(judge.spawnllm, "call", lambda prompt, backend: _async(doubled))
+    _, _, data = await judge.title("2.0", Effect("title", {"about": "ask-1", "text": "Hi"}), story.state)
+    assert data["title"] == "Status Update: Missing Item and Remaining Inventory"
+
+    monkeypatch.setattr(judge.spawnllm, "call", lambda prompt, backend: _async("Why Recording Takes an Hour\x03"))
+    _, _, data = await judge.title("3.0", Effect("title", {"about": "ask-1", "text": "Hi"}), story.state)
+    assert data["title"] == "Why Recording Takes an Hour"
+
+    story("titled", "ask-1", title=doubled, text=judge.raw(story.state["ask-1"]))
+    assert story.state["ask-1"].title == "Status Update: Missing Item and Remaining Inventory"
+    story("titled", "ask-1", title="Why Recording Takes an Hour\x03", text=judge.raw(story.state["ask-1"]))
+    assert story.state["ask-1"].title == "Why Recording Takes an Hour"
+
 
 async def _async(value: str) -> str:
     return value

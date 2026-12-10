@@ -20,7 +20,7 @@ from jsonschema.exceptions import best_match
 
 from . import context, doc, prcard
 from .changes import APPROVE, HOLD, Approval, Change
-from .doc import REF, usable_title
+from .doc import CTRL, REF, clean_title, usable_title
 from .effects import HOME
 from .hosts import META, local, running, seq
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task
@@ -57,7 +57,8 @@ def role_name(name: str) -> str:
 
 
 def short(text: str, limit: int = 96, title: bool = False) -> str:
-    if not (first := next((line.strip() for line in REF.sub(r"\2", text).splitlines() if line.strip()), "")):
+    body = CTRL.sub("", REF.sub(r"\2", text))
+    if not (first := next((line.strip() for line in body.splitlines() if line.strip()), "")):
         return ""
     raw = re.sub(r"^[#*\-\s]+", "", " ".join(re.sub(r"\*\*([^*]+)\*\*", r"\1", first).split()))
     head = re.split(r"(?<![.\s][A-Za-z])[.!?]\s+", raw, maxsplit=1)[0].rstrip(".")
@@ -69,7 +70,8 @@ def short(text: str, limit: int = 96, title: bool = False) -> str:
 
 
 def heading(title: str | None, fallback: str, limit: int = 96) -> str:
-    return title.strip() if usable_title(title) else short(fallback, limit, True)
+    clean = clean_title(title)
+    return clean if usable_title(clean) else short(fallback, limit, True)
 
 
 def answered_card(state: State, ask: Ask) -> Decision | None:
@@ -562,7 +564,7 @@ def derived(state: State, about: Lane, summaries: Mapping[str, AskSummary],
 
 def deliverable_items(state: State, lane_id: str) -> list[dict[str, Any]]:
     def label(t: Task) -> str:
-        head = t.advances or t.title or short(t.brief, 72, True)
+        head = t.advances or heading(t.title, t.brief, 72)
         return f"{head} (pick: {t.pick})" if t.pick else head
 
     def goal_of(k: Ask) -> str:
