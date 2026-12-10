@@ -333,7 +333,8 @@ def test_undo_reopens_the_decision_redraws_every_post_about_it_and_tells_the_lan
     assert story.kinds(effects) == ["publish", "publish"]
     assert (story.state["dec-3"].wait.owner, story.state["dec-3"].answer) == (True, None)
     assert story.state["post-4"].to == "U2"
-    assert story.state["lane-a"].pending == (8,)
+    lane = story.state["lane-a"]
+    assert (lane.pending, story.state[lane.run].inbox) == ((), (8,))
     assert story("decision.undone", "dec-3") == []
 
 
