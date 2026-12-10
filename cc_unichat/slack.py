@@ -39,6 +39,11 @@ BULLET = re.compile(r"^([ \t]*)[-*+][ \t]+", re.MULTILINE)
 BOLD, MASK = re.compile(r"\*\*(.+?)\*\*|__(.+?)__"), re.compile(r"\x00(\d+)\x00")
 SBOLD = re.compile(r"(?<![*\w])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?![*\w])")
 STRIKE = re.compile(r"(?<![~\w])~([^\s~](?:[^~\n]*?[^\s~])?)~(?![~\w])")
+LINK_ITEM = r"(?:\{[^{}|\s]+\|[^{}]+\}|\[[^\]\n]+\]\([^)\s]+\)|https?://[^\s<>()|]+)"
+FOOTER = re.compile(
+    rf"^(?:(?:\*{{1,2}})?(?:sources?|links?|refs?)(?::(?:\*{{1,2}})?|(?:\*{{1,2}})?:)[ \t]*)?"
+    rf"{LINK_ITEM}(?:[ \t]*[·|•,;—–/-]?[ \t]+{LINK_ITEM})*[ \t]*$", re.IGNORECASE,
+)
 
 Run = Callable[..., Awaitable[Mapping[str, Any]]]
 
@@ -126,7 +131,8 @@ class Slack:
         page = next(pgs, None)
         view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page)
         drawn = replace(layout(doc, view), undrawn=tuple(undrawn))
-        return folded(drawn, covered(post, state)) if post.folded else drawn
+        cover = got[0] if (got := covered(post, state)) else None
+        return folded(drawn, cover) if post.folded else drawn
 
     async def card(self, card: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
         with tempfile.NamedTemporaryFile("w", suffix=".json") as file:
@@ -332,7 +338,11 @@ def layout(doc: Doc, view: View) -> Drawn:
         return Drawn(text, answered)
     view = replace(view, question=text)
     marks = [context("🙋 *Needs you:* " + " · ".join(link(view.links.get(t, ""), w) for t, w in view.needs))]
-    body = [*head, *(marks if view.needs else []), *(d for b in doc.blocks for d in blocks(b, view))]
+    body = [*head, *(marks if view.needs else [])]
+    shown = [b for b in doc.blocks if not (isinstance(b, Text) and (m := REF.fullmatch(b.text.strip()))
+             and m[1] in view.asked)]
+    for i, b in enumerate(shown):
+        body.extend(blocks(b, view, i == len(shown) - 1 and bool(body)))
     page = [button("Open page", f"{ACTION}:open:{wire(view.page[0])}") | {"url": view.page[1]}] if view.page else []
     open_page = [{"type": "actions", "elements": page}] if page else []
     asks = [
@@ -378,32 +388,29 @@ def pack(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     return packed
 
 
-def folded(drawn: Drawn, cover: tuple[str, str] | None = None) -> Drawn:
+def folded(drawn: Drawn, cover: str | None = None) -> Drawn:
     kept = [
         item
-        for b in drawn.blocks
-        if b["type"] != "header"
+        for b in drawn.blocks if b["type"] != "header"
         for item in (sections(mrkdwn(b["text"], {})) if b["type"] == "markdown" else [b])
     ]
     kept = pack(kept) if len(kept) > 10 else kept
-    plain = {"type": "plain_text", "text": "Folded: a later post covers it"}
-    subs = (f"Folded: {link(cover[0], lbl)}" for lbl in (cover[1], "covered here")) if cover else ()
-    sub = next((s for s in subs if len(s) <= 150), "")
-    under = {"type": "mrkdwn", "text": sub, "verbatim": True} if sub else plain
+    link_el = {"type": "link", "url": cover, "text": "a later post covers it"}
+    head = [{"type": "text", "text": "Folded: "}, link_el] if cover else [{"type": "text", "text": "Folded"}]
     if not kept or len(kept) > 10:
-        tail = f"Folded: {link(*cover)}" if cover else plain["text"]
-        return replace(drawn, blocks=[context(f"*{escape(drawn.text[:150])}* — {tail}")])
+        lead = [{"type": "text", "text": drawn.text[:150], "style": {"bold": True}}, {"type": "text", "text": " — "}]
+        return replace(drawn, blocks=[rt([*lead, *head])])
     title = {"type": "plain_text", "text": drawn.text[:150], "emoji": True}
-    fold = {"type": "container", "title": title, "subtitle": under, "is_collapsible": True, "default_collapsed": True}
-    return replace(drawn, blocks=[fold | {"child_blocks": kept}])
+    fold = {"type": "container", "title": title, "is_collapsible": True, "default_collapsed": True}
+    return replace(drawn, blocks=[rt(head), fold | {"child_blocks": kept}])
 
 
-def blocks(block: Text | Story | Options | Table | Visual | Status | Change, view: View) -> list[dict[str, Any]]:
+def blocks(
+    block: Text | Story | Options | Table | Visual | Status | Change, view: View, trailing: bool = False
+) -> list[dict[str, Any]]:
     match block:
-        case Text(text=text) if (card := REF.fullmatch(text.strip())) and card[1] in view.asked:
-            return []
         case Text(text=text):
-            return [{"type": "markdown", "text": markdown(text, view.links)}]
+            return text_blocks(text, view.links, trailing)
         case Story(happened=happened, matters=matters, rulings=rulings):
             story = f"{mrkdwn(happened, view.links)} {mrkdwn(matters, view.links)}"
             words = [context("\n".join(f"Your standing words: “{escape(r)}”" for r in rulings))] if rulings else []
@@ -557,16 +564,27 @@ def undo(decision: str) -> dict[str, Any]:
     return {"type": "actions", "elements": [button("Undo", f"{ACTION}:{wired}:undo", tagged(decision, wired, "Undo"))]}
 
 
-def table(table: Table, links: Mapping[str, str]) -> dict[str, Any]:
-    def rt(els: list[dict[str, Any]]) -> dict[str, Any]:
-        return {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": els}]}
+def text_blocks(text: str, links: Mapping[str, str], trailing: bool = False) -> list[dict[str, Any]]:
+    lines = text.rstrip().splitlines()
+    foot = bool(lines) and "\n".join(lines[:-1]).count("```") % 2 == 0 and bool(FOOTER.fullmatch(lines[-1].strip()))
+    if not (foot and (any(ln.strip() for ln in lines[:-1]) or trailing)):
+        return [{"type": "markdown", "text": markdown(text, links)}]
+    footer, body = lines.pop().strip(), "\n".join(lines).rstrip()
+    md = [{"type": "markdown", "text": markdown(body, links)}] if body.strip() else []
+    return [*md, context(mrkdwn(footer, links))]
 
+
+def rt(els: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": els}]}
+
+
+def table(table: Table, links: Mapping[str, str]) -> dict[str, Any]:
     head = [rt([{"type": "text", "text": c.strip() or "—", "style": {"bold": True}}]) for c in table.columns]
-    rows = [[cell(text, links, rt) for text in row] for row in table.rows]
+    rows = [[cell(text, links) for text in row] for row in table.rows]
     return {"type": "table", "column_settings": [{"is_wrapped": True}] * len(table.columns), "rows": [head, *rows]}
 
 
-def cell(text: str, links: Mapping[str, str], rt: Callable[[list[dict[str, Any]]], dict[str, Any]]) -> dict[str, Any]:
+def cell(text: str, links: Mapping[str, str]) -> dict[str, Any]:
     if not text.strip():
         return {"type": "raw_text", "text": "—"}
     if not (found := [m for m in TOKEN.finditer(text) if not (m["fence"] or m["code"])]):

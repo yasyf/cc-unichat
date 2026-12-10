@@ -118,9 +118,13 @@ def test_a_post_that_withdraws_an_earlier_one_removes_it_only_once_it_is_out() -
 
 def test_a_folded_post_draws_as_one_collapsed_container_titled_by_its_first_line() -> None:
     doc = Doc.of({"title": "Picks re-checked", "blocks": [{"kind": "text", "text": "8 change"}]})
-    (fold,) = folded(layout(doc, View())).blocks
+    lead, fold = folded(layout(doc, View())).blocks
+    assert lead == {
+        "type": "rich_text",
+        "elements": [{"type": "rich_text_section", "elements": [{"type": "text", "text": "Folded"}]}],
+    }
     shown = (fold["type"], fold["title"]["text"], fold["is_collapsible"], fold["default_collapsed"])
-    assert shown == ("container", "Picks re-checked", True, True)
+    assert shown == ("container", "Picks re-checked", True, True) and "subtitle" not in fold
     assert [b["type"] for b in fold["child_blocks"]] == ["section"]
 
 
@@ -136,36 +140,67 @@ def test_a_folded_post_keeps_tables_images_and_links_what_covers_it_and_never_cu
             ],
         }
     )
-    cover = ("https://acme.slack.com/archives/C1/p1700000000000999", "the newer post")
-    (fold,) = folded(layout(doc, View(pictures={visual: Path("/p/flow.png")})), cover).blocks
-    assert [b["type"] for b in fold["child_blocks"]] == ["section", "table", "image"]
-    assert fold["subtitle"] == {"type": "mrkdwn", "text": f"Folded: <{cover[0]}|{cover[1]}>", "verbatim": True}
+    cover = "https://acme.slack.com/archives/C1/p1700000000000999"
+    lead, fold = folded(layout(doc, View(pictures={visual: Path("/p/flow.png")})), cover).blocks
+    assert lead == {
+        "type": "rich_text",
+        "elements": [
+            {
+                "type": "rich_text_section",
+                "elements": [
+                    {"type": "text", "text": "Folded: "},
+                    {"type": "link", "url": cover, "text": "a later post covers it"},
+                ],
+            }
+        ],
+    }
+    assert "subtitle" not in fold and [b["type"] for b in fold["child_blocks"]] == ["section", "table", "image"]
 
     many = [{"type": "section", "text": {"type": "mrkdwn", "text": f"line {i}", "verbatim": True}} for i in range(12)]
-    (packed,) = folded(Drawn("Twelve parts", many), cover).blocks
+    packed_lead, packed = folded(Drawn("Twelve parts", many), cover).blocks
     body = packed["child_blocks"][0]["text"]["text"]
-    assert packed["type"] == "container" and len(packed["child_blocks"]) == 1 and "line 0" in body and "line 11" in body
+    assert packed_lead == lead and packed["type"] == "container" and len(packed["child_blocks"]) == 1
+    assert "line 0" in body and "line 11" in body
 
     areas = "\n".join(f"**Area {i}**\n- item {i}" for i in range(6))
-    (list_fold,) = folded(layout(Doc.of({"blocks": [{"kind": "text", "text": areas}]}), View()), cover).blocks
-    assert list_fold["type"] == "container" and [b["type"] for b in list_fold["child_blocks"]] == ["section"]
+    list_lead, list_fold = folded(layout(Doc.of({"blocks": [{"kind": "text", "text": areas}]}), View()), cover).blocks
+    assert list_lead == lead and list_fold["type"] == "container"
+    assert [b["type"] for b in list_fold["child_blocks"]] == ["section"]
     assert all(f"*Area {i}*\n• item {i}" in list_fold["child_blocks"][0]["text"]["text"] for i in range(6))
 
     images = [{"type": "image", "image_url": f"/p/{i}.png", "alt_text": f"p{i}"} for i in range(11)]
     (collapsed,) = folded(Drawn("Eleven charts", images), cover).blocks
-    assert collapsed["type"] == "context"
-    assert f"*Eleven charts* — Folded: <{cover[0]}|{cover[1]}>" == collapsed["elements"][0]["text"]
+    assert collapsed == {
+        "type": "rich_text",
+        "elements": [
+            {
+                "type": "rich_text_section",
+                "elements": [
+                    {"type": "text", "text": "Eleven charts", "style": {"bold": True}},
+                    {"type": "text", "text": " — "},
+                    {"type": "text", "text": "Folded: "},
+                    {"type": "link", "url": cover, "text": "a later post covers it"},
+                ],
+            }
+        ],
+    }
 
     story = threaded()
     first, second = said(story, "old numbers"), said(story, "new numbers")
     story("curated", "lane-a", fold=[first])
     drawn = asyncio.run(Slack(unused, Path()).draw(story.state[first], story.state))
-    assert drawn.blocks[0]["subtitle"]["text"] == f"Folded: <{story.state[second].ref}|the newer post>"
+    assert drawn.blocks[0]["elements"][0]["elements"] == [
+        {"type": "text", "text": "Folded: "},
+        {"type": "link", "url": story.state[second].ref, "text": "a later post covers it"},
+    ]
 
     story.state = story.state.put(replace(story.state[second], gone=True))
     story("page", "lane-a", page="page-lane-a", title="Lane plan", blocks=[{"kind": "text", "text": "all set"}])
     on_page = asyncio.run(Slack(unused, Path()).draw(story.state[first], story.state))
-    assert on_page.blocks[0]["subtitle"]["text"] == f"Folded: <{pages.url('page-lane-a')}|Lane plan>"
+    assert on_page.blocks[0]["elements"][0]["elements"] == [
+        {"type": "text", "text": "Folded: "},
+        {"type": "link", "url": pages.url("page-lane-a"), "text": "a later post covers it"},
+    ]
 
 
 def test_cover_ignores_roots_own_thread_reply_and_redraws_folded_post_when_cover_goes() -> None:
@@ -185,22 +220,25 @@ def test_cover_ignores_roots_own_thread_reply_and_redraws_folded_post_when_cover
     story.state = story.state.put(thread_reply)
     story("curated", "lane-a", fold=[root])
     slack = Slack(unused, Path())
-    assert asyncio.run(slack.draw(story.state[root], story.state.drop("page-lane-a"))).blocks[0]["subtitle"][
-        "text"
-    ] == "Folded: a later post covers it"
-    assert asyncio.run(slack.draw(story.state[root], story.state)).blocks[0]["subtitle"]["text"] == (
-        f"Folded: <{pages.url('page-lane-a')}|Lane plan>"
-    )
+    assert asyncio.run(slack.draw(story.state[root], story.state.drop("page-lane-a"))).blocks[0]["elements"][0][
+        "elements"
+    ] == [{"type": "text", "text": "Folded"}]
+    assert asyncio.run(slack.draw(story.state[root], story.state)).blocks[0]["elements"][0]["elements"] == [
+        {"type": "text", "text": "Folded: "},
+        {"type": "link", "url": pages.url("page-lane-a"), "text": "a later post covers it"},
+    ]
     newer_root = root_post(story, "next step", 900)
-    assert asyncio.run(slack.draw(story.state[root], story.state)).blocks[0]["subtitle"]["text"] == (
-        f"Folded: <{story.state[newer_root].ref}|the newer post>"
-    )
+    assert asyncio.run(slack.draw(story.state[root], story.state)).blocks[0]["elements"][0]["elements"] == [
+        {"type": "text", "text": "Folded: "},
+        {"type": "link", "url": story.state[newer_root].ref, "text": "a later post covers it"},
+    ]
 
     effects = story("curated", "lane-a", remove=[newer_root])
     assert effects == [Effect("retract", {"post": newer_root}), Effect("publish", {"post": root})]
-    assert asyncio.run(slack.draw(story.state[root], story.state)).blocks[0]["subtitle"]["text"] == (
-        f"Folded: <{pages.url('page-lane-a')}|Lane plan>"
-    )
+    assert asyncio.run(slack.draw(story.state[root], story.state)).blocks[0]["elements"][0]["elements"] == [
+        {"type": "text", "text": "Folded: "},
+        {"type": "link", "url": pages.url("page-lane-a"), "text": "a later post covers it"},
+    ]
 
     first, second = said(story, "v1"), said(story, "v2")
     story("curated", "lane-a", fold=[first])
@@ -208,9 +246,10 @@ def test_cover_ignores_roots_own_thread_reply_and_redraws_folded_post_when_cover
     ref = f"{THREAD[:-3]}950?thread_ts=1700000000.000100&cid=C1"
     effects = story("post.published", third, ref=ref)
     assert Effect("retract", {"post": second}) in effects and Effect("publish", {"post": first}) in effects
-    assert asyncio.run(slack.draw(story.state[first], story.state)).blocks[0]["subtitle"]["text"] == (
-        f"Folded: <{ref}|the newer post>"
-    )
+    assert asyncio.run(slack.draw(story.state[first], story.state)).blocks[0]["elements"][0]["elements"] == [
+        {"type": "text", "text": "Folded: "},
+        {"type": "link", "url": ref, "text": "a later post covers it"},
+    ]
 
 
 def test_a_post_that_waits_on_him_leads_with_its_open_card_until_he_answers_it() -> None:
