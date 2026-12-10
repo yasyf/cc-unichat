@@ -29,13 +29,42 @@ const RENDERERS = {
     const merges = prs.filter((pr) => pr.waiting).map((pr) => `<li data-key="${kit.esc(pr.id)}">${h.dot('waiting')}${h.open(pr.id, pr.title)}${h.approve(pr)}</li>`);
     return asks.length || merges.length ? `<ul class="rows">${[...asks, ...merges].join('')}</ul>` : h.empty('✓ Nothing here waits on you now.');
   }),
-  cost: (kit, h) => h.draw(({ cost }) => {
+  cost: (kit, h) => h.draw(({ cost, lanes = {}, asks = {}, roles = {} }) => {
     if (!cost) return h.empty('No spend data yet.');
     const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
-    const facts = [['Spent today', h.money(cost.dollars)], ['Upkeep share', pct(cost.meta_share)], ['Per merged PR', cost.per_merged_change == null ? '—' : h.money(cost.per_merged_change)], ['Per answered ask', cost.per_answered_ask == null ? '—' : h.money(cost.per_answered_ask)]];
-    const group = (title, map) => `<section><b>${title}</b>${Object.entries(map ?? {}).filter(([, v]) => v > 0).sort(([, a], [, b]) => b - a).map(([k, v]) => `<div class="pair"><span>${kit.esc(k)}</span><strong>${h.money(v)}</strong></div>`).join('') || '<p class="empty">None yet.</p>'}</section>`;
-    const ceilings = Object.entries(cost.ceilings ?? {}).map(([rank, [used, cap]]) => `<div class="pair"><span>${kit.esc(rank)}</span><strong>${h.money(used)} of ${h.money(cap)}</strong></div>`).join('');
-    return `<dl class="tiles">${facts.map(([k, v]) => `<div class="tile"><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl><div class="groups">${group('By workstream', cost.by?.lane)}${group('By role', cost.by?.role)}${group('By model', cost.by?.model)}${ceilings ? `<section><b>Ceilings today</b>${ceilings}</section>` : ''}</div>`;
+    const total = cost.dollars ?? 0;
+    const product = cost.by?.class?.product ?? 0;
+    const upkeep = cost.by?.class?.meta ?? 0;
+    const facts = [
+      ['Product', h.money(product), total ? `${pct(product / total)} of today` : ''],
+      ['Upkeep', h.money(upkeep), total ? `${pct(cost.meta_share)} of today` : ''],
+      ['Spent today', h.money(total), ''],
+      ['Per merged PR', cost.per_merged_change == null ? '—' : h.money(cost.per_merged_change), ''],
+      ['Per answered ask', cost.per_answered_ask == null ? '—' : h.money(cost.per_answered_ask), ''],
+    ];
+    const capNames = { incident: 'Incident', priority: 'Priority', other: 'Regular work', meta: 'Upkeep' };
+    const ceilings = Object.entries(cost.ceilings ?? {}).map(([rank, [used, cap]]) => {
+      const ratio = cap > 0 ? Math.min(1, used / cap) : used > 0 ? 1 : 0;
+      const tone = ratio >= 1 ? 'bad' : ratio >= 0.8 ? 'warn' : '';
+      return `<div class="cap-row"><div class="pair"><span>${kit.esc(capNames[rank] || rank)}</span><strong>${h.money(used)} of ${h.money(cap)}</strong></div><div class="meter"><span class="${tone}" style="width:${Math.round(ratio * 100)}%"></span></div></div>`;
+    }).join('');
+    const askRows = Object.entries(cost.by?.ask ?? {}).filter(([, v]) => v > 0).sort(([, a], [, b]) => b - a);
+    const renderAsk = ([id, v]) => `<li class="pair"><span>${asks[id] ? h.open(id, asks[id]) : kit.esc(id === 'unknown' ? 'Routing & overhead' : id)}</span><strong>${h.money(v)}</strong></li>`;
+    const topAsks = askRows.slice(0, 5);
+    const restAsks = askRows.slice(5);
+    const restSum = restAsks.reduce((s, [, v]) => s + v, 0);
+    const asksBlock = askRows.length
+      ? `<section class="cost-section"><b>Top asks</b><ul class="cost-list">${topAsks.map(renderAsk).join('')}</ul>${restAsks.length ? `<details class="fold"><summary>${restAsks.length} more ${restAsks.length === 1 ? 'ask' : 'asks'} · ${h.money(restSum)}</summary><ul class="cost-list">${restAsks.map(renderAsk).join('')}</ul></details>` : ''}</section>`
+      : '';
+    const group = (title, map, names, fallback) => {
+      const entries = Object.entries(map ?? {}).filter(([, v]) => v > 0).sort(([, a], [, b]) => b - a);
+      const body = entries.map(([k, v]) => `<div class="pair"><span>${kit.esc(names[k] || (k === 'unknown' ? fallback : k))}</span><strong>${h.money(v)}</strong></div>`).join('');
+      return `<section><b>${title}</b>${body || '<p class="empty">None yet.</p>'}</section>`;
+    };
+    const breakdown = total > 0
+      ? `<details class="fold"><summary>Breakdown by workstream, role, and model</summary><div class="groups">${group('By workstream', cost.by?.lane, lanes, 'Unassigned')}${group('By role', cost.by?.role, roles, 'Other')}${group('By model', cost.by?.model, {}, 'Unassigned')}</div></details>`
+      : '';
+    return `<dl class="tiles">${facts.map(([k, v, sub]) => `<div class="tile"><dt>${k}</dt><dd>${v}</dd>${sub ? `<small>${sub}</small>` : ''}</div>`).join('')}</dl>${ceilings ? `<section class="cost-section"><b>Ceilings today</b><div class="caps">${ceilings}</div></section>` : ''}${asksBlock}${breakdown}`;
   }),
   metrics: (kit, h) => h.draw(({ items = [], decisions = [], prs = [] }) => {
     if (!items.length) return h.empty('No metrics in this scope yet.');
@@ -55,7 +84,12 @@ const CSS = `#app{display:grid;gap:8px}
 .rows li small{color:var(--muted);margin-left:auto}.rows .picks{display:flex;gap:6px;margin-left:auto}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin:0}
 .tile{display:grid;gap:2px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
-.tile dt{color:var(--muted);font-size:12px}.tile dd{margin:0;font-weight:600;font-size:16px}
+.tile dt{color:var(--muted);font-size:12px}.tile dd{margin:0;font-weight:600;font-size:16px}.tile small{color:var(--muted);font-size:11px}
+.cost-section{display:grid;gap:6px;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:#fff}
+.caps{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}.cap-row{display:grid;gap:4px}
+.meter{height:5px;border-radius:999px;background:var(--line);overflow:hidden}.meter span{display:block;height:100%;background:var(--accent);border-radius:999px}.meter span.warn{background:var(--warn)}.meter span.bad{background:var(--bad)}
+.cost-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.fold{padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}.fold summary{cursor:pointer;color:var(--muted);font-size:13px}.fold[open] summary{margin-bottom:8px}
 .groups{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}
 .pair{display:flex;justify-content:space-between;gap:8px}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--accent)}.dot.bad{background:var(--bad)}.dot.good{background:var(--good)}.dot.warn{background:var(--warn)}

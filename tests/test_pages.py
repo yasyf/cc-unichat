@@ -186,9 +186,18 @@ def test_ccu_page_checks_the_page_before_it_reaches_the_daemon(tmp_path: Path, m
 
 def test_the_cost_page_and_the_dashboard_draw_the_same_numbers_as_ccu_spend() -> None:
     story = asked()
+    story("titled", "ask-1", title="Ship the fix", text="ship it")
+    story("run.ended", "run-2", outcome="ok", dollars=1.25, model="claude-opus-5-5")
     cost_view = pages.view(story.state, pages.COST, 0.0)
     assert cost_view["blocks"] == [{"id": "b0", "kind": "cost"}]
-    assert cost_view["rows"] == {"b0": {"cost": summary(story.state, 0.0)}}
+    assert cost_view["rows"] == {
+        "b0": {
+            "cost": summary(story.state, 0.0),
+            "lanes": {"lane-a": "Ship the fix"},
+            "asks": {"ask-1": "Ship the fix"},
+            "roles": {"owner": "Coordinator"},
+        }
+    }
     assert {p["id"] for p in pages.listed(story.state)} == {"page-dec-4", "page-lane-a"}
     view = web.project(story.state, 0.0)
     assert view["cost"] == summary(story.state, 0.0)
