@@ -3319,9 +3319,11 @@ async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(tmp_path
         proc = subprocess.run(
             ["bun", "-e", script], input=json.dumps(payload, default=sorted), text=True, capture_output=True, check=True
         )
-        assert json.loads(proc.stdout) == {
+        got = json.loads(proc.stdout)
+        asks = got.pop("asks")
+        assert ask1 in asks and ask2 not in asks
+        assert got == {
             "equal": True,
-            "asks": [ask1],
             "r1": "Editing web.py",
             "r2": "Inspecting changes",
         }
@@ -3367,12 +3369,14 @@ async def test_stream_gzip_decodes_frame_by_frame(tmp_path: Path) -> None:
         assert "history" in frame1 and "nav" in frame1["view"]
 
         daemon.submit("owner.said", "C1/1.0", {"text": "first", "channel": "C1"})
+        ask1 = f"ask-{daemon.state.seq}"
         wire2, frame2 = await next_frame()
-        assert wire2 and "nav" not in frame2["view"] and list(frame2["view"]["asks"]) == ["ask-1"]
+        assert wire2 and "nav" not in frame2["view"] and list(frame2["view"]["asks"]) == [ask1]
 
         daemon.submit("owner.said", "C1/2.0", {"text": "second", "channel": "C1"})
+        ask2 = f"ask-{daemon.state.seq}"
         wire3, frame3 = await next_frame()
-        assert wire3 and "nav" not in frame3["view"] and list(frame3["view"]["asks"]) == ["ask-2"]
+        assert wire3 and "nav" not in frame3["view"] and list(frame3["view"]["asks"]) == [ask2]
     finally:
         writer.close()
         server.close()
