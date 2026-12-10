@@ -134,11 +134,16 @@ def main() -> None:
 
 
 @main.command()
-def daemon() -> None:
+@click.option("--check", is_flag=True, hidden=True)
+def daemon(check: bool) -> None:
     """Run the daemon: the only writer of the event log."""
     HOME.mkdir(parents=True, exist_ok=True)
     if found := config.problems():
         raise click.ClickException("ccu's config cannot work as it stands:\n- " + "\n- ".join(found))
+    if check:
+        asyncio.run(changes.load(HOME / "config.toml"))
+        caps = [int(n) for r in changes.REPOS.values() for n in dict(r.config.get("caps") or {}).values()]
+        return click.echo(f"ccu would follow {sorted(cci.drives())} with repo caps {caps}")
     click.echo(config.described(), err=True)
     remember_secrets()
     click.echo(f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')} daemon starting", err=True)

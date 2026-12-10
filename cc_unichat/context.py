@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import signal
+import sys
 import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
@@ -11,9 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from . import config, model
-from .changes import RED, REPOS, gh, repo, spawned
+from .changes import CONFIG, PLUGIN, RED, REPOS, gh, repo, spawned
 from .doc import REF
-from .effects import HOME, Outcome, Refused, executor
+from .effects import EXECUTORS, HOME, Outcome, Refused, executor
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, Wait, until
 from .reduce import AFTER, HANDLERS, RULES, Result, addressed, deliver, on, publish, settle
 
@@ -571,11 +574,23 @@ async def fetch(clone: Path, *refs: str) -> None:
 
 @executor("config.fetch")
 async def refetch(id: str, effect: Effect, state: State) -> Outcome:
-    _, clone, _ = config.target()
-    if (await git(clone, "rev-parse", "--abbrev-ref", "origin/HEAD")).strip() == f"origin/{effect.data['base']}":
-        await fetch(clone, effect.data["base"])
-        config.found.cache_clear(), config.repo_file.cache_clear()
-    return None
+    name, clone, head = config.target()
+    if (await git(clone, "rev-parse", "--abbrev-ref", "origin/HEAD")).strip() != f"origin/{effect.data['base']}":
+        return None
+    await fetch(clone, effect.data["base"])
+    config.found.cache_clear(), config.repo_file.cache_clear()
+    if not (diff := await git(clone, "diff", "--name-only", head, (new := config.target()[2]), "--", CONFIG, PLUGIN)):
+        return None
+    code, said = await spawned(sys.executable, "-m", "cc_unichat", "daemon", "--check")
+    if not code:
+        asyncio.get_running_loop().call_soon(os.kill, os.getpid(), signal.SIGTERM)
+        return None
+    error = next((line[2:] for line in said.splitlines() if line.startswith("- ")), said.splitlines()[-1])
+    commit = (await git(clone, "log", "-1", "--format=%h", new, "--", CONFIG, PLUGIN)).strip()
+    files = " and ".join(diff.split())
+    text = f"ccu kept the config it loaded: {files} at {commit} fails startup, as a restart would: {error}"
+    told = {"about": name, "lane": "ccu", "text": text}
+    return await EXECUTORS["operator.tell"](f"config-refused-{commit}", Effect("operator.tell", told), state)
 
 
 HANDLERS["config.merged"] = lambda state, event: (state, [Effect("config.fetch", {"base": event.data["base"]})])
