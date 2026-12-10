@@ -1332,22 +1332,25 @@ function historyHours(day) {
   }
   if (!moments.length) return [];
   const buckets = new Map();
-  let minBucket = Infinity;
-  let maxBucket = -Infinity;
+  let minIdx = Infinity;
+  let maxIdx = -Infinity;
   for (const moment of moments) {
-    const slot = Math.floor(moment.at / 3600) * 3600;
-    if (slot < minBucket) minBucket = slot;
-    if (slot > maxBucket) maxBucket = slot;
-    if (!buckets.has(slot)) buckets.set(slot, { day: dayOf(slot), hour: hourOf(slot), merged: 0, asks: 0, decisions: 0, moments: 0 });
-    const row = buckets.get(slot);
+    const d = dayOf(moment.at);
+    const h = hourOf(moment.at);
+    const idx = Date.UTC(Number(d.slice(0, 4)), Number(d.slice(5, 7)) - 1, Number(d.slice(8, 10)), Number(h)) / 3600000;
+    if (idx < minIdx) minIdx = idx;
+    if (idx > maxIdx) maxIdx = idx;
+    if (!buckets.has(idx)) buckets.set(idx, { day: d, hour: h, merged: 0, asks: 0, decisions: 0, moments: 0 });
+    const row = buckets.get(idx);
     row.moments++;
     row.merged += Number(moment.kind === 'merged');
     row.asks += Number(moment.kind === 'owner.said');
     row.decisions += Number(moment.kind === 'decision.answered');
   }
   const series = [];
-  for (let slot = minBucket; slot <= maxBucket; slot += 3600) {
-    series.push(buckets.get(slot) ?? { day: dayOf(slot), hour: hourOf(slot), merged: 0, asks: 0, decisions: 0, moments: 0 });
+  for (let idx = minIdx; idx <= maxIdx; idx += 1) {
+    const stamp = new Date(idx * 3600000).toISOString();
+    series.push(buckets.get(idx) ?? { day: stamp.slice(0, 10), hour: stamp.slice(11, 13), merged: 0, asks: 0, decisions: 0, moments: 0 });
   }
   return series;
 }
