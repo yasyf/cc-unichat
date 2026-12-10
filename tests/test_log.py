@@ -567,7 +567,8 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
         Transport(id="transport", wait=None, attempt=1, tries=0, up=5.0, cursor=0, error="eof", lost=3.0),
         Heard(id="heard:f1", wait=None, kind="owner.said", at=6.0),
     ]
-    concrete = {name for name, cls in log.kinds().items() if cls is not Subject}
+    kinds = log.kinds().items()
+    concrete = {name for name, cls in kinds if cls is not Subject and cls.__module__.startswith("cc_unichat.")}
     assert {type(s).__name__ for s in samples} == concrete
 
     target = State(MappingProxyType({s.id: s for s in samples}), 42, MappingProxyType({"x:Err": 3}))
