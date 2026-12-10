@@ -154,6 +154,11 @@ url = "https://api.cerebras.ai/v1"
 model = "gpt-oss-120b"
 key_env = "CEREBRAS_API_KEY"
 
+[rewrite]
+alias = "neon-medium"
+model = "gemini-4-neon"
+thinking_level = "MEDIUM"
+
 [site]
 grammars = []
 

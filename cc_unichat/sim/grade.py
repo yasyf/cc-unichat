@@ -73,7 +73,7 @@ def latency(*traces: Trace) -> str:
 
 def model_calls(trace: Trace) -> int:
     judged = (e.kind == "judge.answered" and e.data["question"] != "post" for e in trace.events)
-    return sum(judged) + sum(e.kind == "run.ended" for e in trace.events)
+    return sum(judged) + sum(e.kind in ("run.ended", "post.rewritten") for e in trace.events)
 
 
 def caused(trace: Trace, kind: str, cause: str | list[str]) -> bool:
