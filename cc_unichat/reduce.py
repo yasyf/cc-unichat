@@ -518,10 +518,15 @@ def started(state: State, event: Event) -> Result:
 def daemon_started(state: State, event: Event) -> Result:
     live = [r for r in state.live(Run) if r.held is None and not task_stopped(state, r)]
     refreshed = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
+    filled = [
+        replace(d, answered_at=at)
+        for id, at in event.data.get("answered_at", {}).items()
+        if isinstance(d := state.subjects.get(id), Decision) and d.answer is not None and d.answered_at is None
+    ]
     seen, has_seen = set(event.data.get("following", ())), "following" in event.data
     checks = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None]
     follows = [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen]
-    return state.put(*refreshed), [*checks, *follows]
+    return state.put(*refreshed, *filled), [*checks, *follows]
 
 
 @on("run.alive")
