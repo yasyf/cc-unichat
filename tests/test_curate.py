@@ -40,7 +40,8 @@ def test_a_threads_posts_are_curated_once_the_burst_settles_and_the_newest_alway
     assert story.state["curate-lane-a"].wait.deadline == AFTER_SECONDS + LEASE
     context, questions = curate.ask(story.state, effects[0].data)
     assert list(context["posts"]) == [first, second, third] and list(questions) == [first, second]
-    assert context["owner_words"] == ["ship it"] and context["posts"][first]["answers"] == "ship it"
+    assert context["owner_words"] == {"ask-2": "ship it"} and context["posts"][first]["answers"] == "ask-2"
+    assert "owner_replies_under_it" not in context["posts"][first]
     effects = story("judge.answered", "curate-lane-a", question="curate", fold=[second], remove=[first])
     assert effects == [Effect("publish", {"post": second}), Effect("retract", {"post": first})]
     assert story.state[second].folded and story.state[first].gone and not story.state["curate-lane-a"].open
