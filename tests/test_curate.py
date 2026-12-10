@@ -268,7 +268,7 @@ def test_fold_as_covered_is_offered_only_for_a_later_live_post_with_the_same_abo
 def test_bare_fold_and_removed_root_with_replies_say_only_folded() -> None:
     story = threaded()
     story("page", "lane-a", page="page-lane-a", title="Lane plan", blocks=[{"kind": "text", "text": "all set"}])
-    first, _second = said(story, "old numbers"), said(story, "new numbers")
+    first = said(story, "old numbers")
     story("curated", "lane-a", fold=[first])
     assert story.state[first].folded is True and story.state[first].cover is None
     slack = Slack(unused, Path())
@@ -283,6 +283,25 @@ def test_bare_fold_and_removed_root_with_replies_say_only_folded() -> None:
     assert story.state[root].folded is True and story.state[root].cover is None and not story.state[root].gone
     removed = asyncio.run(slack.draw(story.state[root], story.state))
     assert removed.blocks[0]["elements"][0]["elements"] == [{"type": "text", "text": "Folded"}]
+
+
+def test_cli_fold_links_a_later_live_post_with_the_same_about_and_leaves_uncovered_folds_bare() -> None:
+    story = threaded()
+    older = said(story, "old numbers")
+    story.at += 1
+    newer = said(story, "new numbers")
+    story("curated", "lane-a", fold=[older])
+    assert story.state[older].folded is True and story.state[older].cover == newer
+
+    story.state = story.state.put(replace(story.state[older], cover=None))
+    story("curated", "lane-a", fold=[older])
+    assert story.state[older].folded is True and story.state[older].cover == newer
+
+    story("curated", "lane-a", fold=[newer])
+    assert story.state[newer].folded is True and story.state[newer].cover is None
+
+    story("curated", "lane-a", fold=[older])
+    assert story.state[older].folded is True and story.state[older].cover is None
 
 
 def test_top_level_posts_in_one_dm_are_keyed_apart() -> None:
