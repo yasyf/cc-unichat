@@ -816,9 +816,8 @@ STEP_SKIP = frozenset(
 def cursor_tool(event: Mapping[str, Any]) -> tuple[str, Any]:
     name, args = str(event.get("name") or "tool"), event.get("args")
     if name == "mcp" and isinstance(args, Mapping):
-        return f"{args['serverIdentifier']}: {args['toolName']}", args["args"] if isinstance(
-            args.get("args"), Mapping
-        ) else args
+        inner = args.get("args")
+        return f"{args['serverIdentifier']}: {args['toolName']}", inner if isinstance(inner, Mapping) else args
     return CURSOR_TOOLS.get(name, name), args
 
 
