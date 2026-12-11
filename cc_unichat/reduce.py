@@ -11,15 +11,8 @@ from .doc import Change, Doc
 from .hosts import JOB, capped, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
-JUDGE_LEASE = 20.0
-RUN_LEASE = 600.0
-CHECK_LEASE = 60.0
-HEARTBEAT_LIMIT = 3
-PUBLISH_LEASE = 30.0
-PUBLISH_TRIES = 3
-RELEASE_LEASE = 120.0
-RELEASE_TRIES = 3
-UNDO_WINDOW = 600.0
+JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
+PUBLISH_LEASE, PUBLISH_TRIES, RELEASE_LEASE, RELEASE_TRIES, UNDO_WINDOW = 30.0, 3, 120.0, 3, 600.0
 UNDO_PASSED = "the ten minutes to undo this answer have passed; reply in the thread to change it"
 MAIN = "lane-main"
 CCI_LANE = re.compile(r"[\w.:/-]+(?:@[\w.-]+)?")
@@ -95,7 +88,8 @@ def release(state: State, event: Event, id: str, stream: str, tries: int = 0) ->
 
 
 def publish(state: State, event: Event, post: Post) -> Result:
-    post = replace(post, wait=Wait(deadline=event.at + PUBLISH_LEASE))
+    fresh = {"tries": min(post.tries, 1), "returned": ()} if not post.open else {}
+    post = replace(post, wait=Wait(deadline=event.at + PUBLISH_LEASE), **fresh)
     return state.put(post), [Effect("publish", {"post": post.id})]
 
 
@@ -214,7 +208,7 @@ def sync_posts(state: State, event: Event, posts: Collection[Post]) -> Result:
 
 
 def fold_posts(state: State, event: Event, posts: Collection[Post], cover: str | None = None) -> Result:
-    return sync_posts(state, event, [replace(p, folded=True, cover=cover) for p in posts])
+    return sync_posts(state, event, [replace(p, folded=True, cover=cover, kept=False) for p in posts])
 
 
 def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Result:
@@ -226,11 +220,11 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
 
 
 def post_place(post: Post) -> str:
+    if (m := PERMALINK.search(post.ref or "")) and m[3] and f"{m[3]}{m[4]}" != m[2]:
+        return f"{m[1]}/{m[3]}{m[4]}"
     if post.to and not re.fullmatch(r"[UW][A-Z0-9]+", post.to):
         return permalink(post.to, True) or post.to
-    if m := PERMALINK.search(post.ref or ""):
-        return f"{m[1]}/{m[3]}{m[4]}" if m[3] and f"{m[3]}{m[4]}" != m[2] else f"root:{m[1]}"
-    return f"root:{post.channel}"
+    return f"root:{m[1]}" if m else f"root:{post.channel}"
 
 
 def valid_cover(state: State, post: Post, cover: str | None) -> str | None:
@@ -265,11 +259,11 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str,
 
 
 def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
-    state = state.put(replace(post, wait=None, returned=tuple(why)))
+    state = state.put(replace(post, wait=None, returned=tuple(why) if not post.ref else post.returned))
     ask, lane = owning(state, post.about), lane_of(state, post.about)
-    if ask and (ask.open or post.done):
+    if ask and ask.lane in state.subjects and (ask.open or (post.done and not post.ref)):
         return reopen(state, event, ask)
-    return settle(deliver(state, lane, event), lane, event) if lane else (state, [])
+    return settle(deliver(state, lane, event), lane, event) if lane and lane in state.subjects else (state, [])
 
 
 def reopen(state: State, event: Event, ask: Ask) -> Result:
@@ -288,13 +282,9 @@ def deliver(state: State, lane: str, ev: Event, ask: str | None = None, wake: bo
 
 
 def child_of(s: Subject) -> str | None:
-    return (
-        s.about
-        if isinstance(s, Post) and (s.draft or s.done)
-        else s.parent
-        if isinstance(s, Ask)
-        else getattr(s, "ask", None)
-    )
+    if isinstance(s, Post):
+        return s.about if s.draft or s.done else None
+    return s.parent if isinstance(s, Ask) else getattr(s, "ask", None)
 
 
 def waiting(state: State, ask: Ask) -> set[str]:
@@ -421,7 +411,6 @@ def schedule(state: State, event: Event) -> Result:
     for task in queued(state):
         hosts, cap = running(state, task)
         if capped(task.role) and len(hosts) >= cap:
-            state = state.defect(f"cap.host:{task.rank}") if task.wait.owner else state
             state = state.put(replace(task, wait=until(*hosts)))
             continue
         own = task.id == f"task-{event.seq}"
@@ -548,9 +537,9 @@ def fired(state: State, event: Event) -> Result:
             return publish(state, event, replace(subject, draft=False, tries=subject.tries + 1))
         case Post():
             state, about = state.put(replace(subject, wait=None)).defect("post.lost"), state[subject.about]
-            if not subject.done or not isinstance(about, Ask) or not about.open:
+            if subject.folded or subject.gone or (subject.ref and not about.open):
                 return state, []
-            return reopen(state, event, about)
+            return returned(state, event, subject, [f"it could not be delivered after {subject.tries} tries"])
         case model.Release():
             state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
             return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
@@ -797,21 +786,11 @@ HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(s[e.subject], read=e.data["
 
 @on("lane.asked")
 def asked(state: State, event: Event) -> Result:
-    id, data = f"ask-{event.seq}", event.data
-    src = state[data["from"]] if "from" in data else None
-    words, brief = (src.words, data["text"]) if src else (data["text"], None)
-    origin = (src.origin or src.id) if src else None
-    ask = Ask(
-        id=id,
-        wait=OWNER,
-        words=words,
-        brief=brief,
-        source=id,
-        about=data.get("about"),
-        parent=data.get("parent"),
-        deliverable=data.get("deliverable", ""),
-        origin=origin,
-    )
+    id, d = f"ask-{event.seq}", event.data
+    src = state[d["from"]] if "from" in d else None
+    words, brief, origin = (src.words, d["text"], src.origin or src.id) if src else (d["text"], None, None)
+    extra = {k: d.get(k) for k in ("about", "parent")} | {"deliverable": d.get("deliverable", ""), "origin": origin}
+    ask = Ask(id=id, wait=OWNER, words=words, brief=brief, source=id, **extra)
     return route(state.put(ask), event, ask, event.subject)
 
 
@@ -924,10 +903,16 @@ HANDLERS["host.released"] = lambda s, e: (s.drop(e.subject), [])
 HANDLERS |= dict.fromkeys(
     ("transport.heard", "reacted", "post.retracted", "person.said", "owner.reacted"), lambda s, e: (s, [])
 )
-HANDLERS["effect.failed"] = lambda s, e: (
-    s if e.data["kind"] == "host.release" else s.defect(f"effect.failed:{e.data['kind']}"),
-    [],
-)
+
+
+@on("effect.failed")
+def effect_failed(state: State, event: Event) -> Result:
+    kind, refused = event.data["kind"], event.data.get("refused")
+    state = state if kind == "host.release" else state.defect(f"effect.failed:{kind}")
+    lid = event.data.get("lane") or (refused.get("lane") if isinstance(refused, Mapping) else None)
+    lanes = () if kind != "canvas" else state.of(Lane) if lid is None else [state.subjects.get(lid)]
+    stuck = [replace(ln, canvassing=False, canvas=None) for ln in lanes if isinstance(ln, Lane) and ln.canvassing]
+    return (state.put(*stuck) if stuck else state), []
 
 
 def lane_work(state: State) -> tuple[list[Lane], dict[str, set[str]], dict[str, set[str]], set[str], list[Any]]:
