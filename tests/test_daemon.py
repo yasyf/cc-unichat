@@ -15,6 +15,7 @@ from cc_unichat.daemon import STARTING, Daemon
 from cc_unichat.effects import Outcome, Refused
 from cc_unichat.log import Log
 from cc_unichat.model import Ask, Effect, Post, Run, State
+from cc_unichat.pages import NO_PAGE
 from cc_unichat.reduce import JUDGE_LEASE
 from cc_unichat.slack import Slack
 from cc_unichat.speak import NOWHERE
@@ -299,13 +300,9 @@ async def test_rule_breaking_tool_requests_are_refused_at_request_time_with_no_e
     report_bad = {"kind": "change.reported", "subject": "o/r#9", "data": {"run": owner_run, "head": head}}
     assert daemon.answer(report_bad) == {"refused": "o/r#9 can only be reported by a task's run"}
     page_bad_subject = {"kind": "page", "subject": "ask-1", "data": {"run": owner_run, "page": "ask-1", **words}}
-    assert daemon.answer(page_bad_subject) == {
-        "refused": "ask-1 is not a page: --page names a page of yours or a new page-... id"
-    }
+    assert daemon.answer(page_bad_subject) == {"refused": f"ask-1 {NO_PAGE}"}
     page_bad_name = {"kind": "page", "subject": "ask-1", "data": {"run": owner_run, "page": "budget", **words}}
-    assert daemon.answer(page_bad_name) == {
-        "refused": "budget is not a page: --page names a page of yours or a new page-... id"
-    }
+    assert daemon.answer(page_bad_name) == {"refused": f"budget {NO_PAGE}"}
     task_on_lane = {"kind": "task", "subject": "lane-a", "data": {"run": owner_run, "brief": "fix it"}}
     assert daemon.answer(task_on_lane) == {
         "refused": "lane-a is not an ask: open one with ccu ask lane-a WORDS and queue under the id it returns"

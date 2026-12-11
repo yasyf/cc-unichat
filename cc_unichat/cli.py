@@ -7,8 +7,10 @@ import math
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -138,11 +140,34 @@ async def check_startup() -> None:
     await remember_secrets(fresh=True)
 
 
+def freeze(live: Path, into: Path) -> Path | None:
+    if not (live / "uv-receipt.toml").is_file():
+        return None
+    rec = "lib/*/site-packages/*.dist-info/RECORD"
+    if not (at := into / str(max(r.stat().st_mtime_ns for r in live.glob(rec)))).is_dir():
+        tmp = into / f".{at.name}.{os.getpid()}"
+        shutil.copytree(live, tmp, symlinks=True, ignore=shutil.ignore_patterns("uv-receipt.toml"), dirs_exist_ok=True)
+        rows = ((r.parent.parent, s.rsplit(",", 2)[0]) for r in tmp.glob(rec) for s in r.read_text().splitlines())
+        if gone := [f for base, f in rows if not (base / f).exists()]:
+            shutil.rmtree(tmp)
+            raise click.ClickException(f"{live} is still being installed ({gone[0]} is missing); start again after it")
+        tmp.rename(at)
+    if (current := into / "current").is_file() and (retired := into / current.read_text()).is_dir():
+        os.utime(retired)
+    os.utime(at)
+    current.write_text(at.name)
+    for old in [p for p in into.iterdir() if p.is_dir() and p != at and p.stat().st_mtime < time.time() - 2 * 86400]:
+        shutil.rmtree(old, ignore_errors=True)
+    return at
+
+
 @main.command()
 @click.option("--check", is_flag=True, hidden=True)
 def daemon(check: bool) -> None:
     """Run the daemon: the only writer of the event log."""
     HOME.mkdir(parents=True, exist_ok=True)
+    if not check and (at := freeze(Path(sys.prefix), HOME / "installs")):
+        os.execv(at / "bin" / "python", [str(at / "bin" / "python"), "-P", "-m", "cc_unichat", "daemon"])
     if found := config.problems():
         raise click.ClickException("ccu's config cannot work as it stands:\n- " + "\n- ".join(found))
     if check:
@@ -180,9 +205,7 @@ async def serve() -> None:
             pre.cancel()
             await asyncio.gather(pre, return_exceptions=True)
             running.finish(state)
-            rc = {
-                n: dict(r.config["caps"]) for n, r in changes.REPOS.items() if isinstance(r.config.get("caps"), Mapping)
-            }
+            rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
             cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
             running.started()
             running.submit("budget.configured", spend.BUDGET, cfg)
@@ -367,18 +390,15 @@ def task(ask: str, brief: str, **kw: Any) -> None:
 @click.argument("lane")
 @click.argument("words")
 @click.option("--parent", metavar="ASK", help="Spawn or reuse a child lane under this ask.")
-@click.option("--from", "source", metavar="ASK", help="The ask holding the message this hands on: it shows them.")
+@click.option("--from", "from", metavar="ASK", help="The ask holding the message this hands on: it shows them.")
 @click.option("--deliverable", help="What done means, in the owner's words.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def ask(
-    lane: str, words: str, parent: str | None, source: str | None, deliverable: str | None, ledger: str | None
-) -> None:
+def ask(lane: str, words: str, **kw: Any) -> None:
     """Open an ask on a lane, yours for work no open ask covers, and print its id; --parent spawns a child lane.
 
     With --from, WORDS is the brief.
     """
-    pairs = (("parent", parent), ("from", source), ("deliverable", deliverable), ("ledger", ledger))
-    send("lane.asked", lane, text=words, **{k: v for k, v in pairs if v is not None})
+    send("lane.asked", lane, text=words, **{k: v for k, v in kw.items() if v is not None})
 
 
 @main.command()
@@ -465,16 +485,15 @@ def steer(lane: str, text: str) -> None:
 @click.option("--supersedes", help="The ruling this one replaces.")
 @click.option("--source", required=True, help="Where and when the owner said it: their ask's id, or the chat and time.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def ruling(scope: str, words: str, supersedes: str | None, source: str, ledger: str | None) -> None:
+def ruling(scope: str, words: str, **kw: Any) -> None:
     """Record a standing word of the owner's, verbatim."""
-    extra = {"ledger": ledger} if ledger is not None else {}
-    send("ruling", scope, words=words, supersedes=supersedes, source=source, **extra)
+    send("ruling", scope, words=words, **{k: v for k, v in kw.items() if k != "ledger" or v is not None})
 
 
 @main.command()
 @click.argument("about")
 @click.argument("doc", type=json.loads)
-@click.option("--page", help="A page of yours to revise in place instead of making a new one.")
+@click.option("--page", help="A page that exists to revise in place, or page-<lane> for a lane's page.")
 def page(about: str, doc: Any, page: str | None) -> None:
     """Draw a page from cc-ui blocks: DOC is {"title", "summary", "glance", "blocks"} with compare, before_after,
     diagram, chart, risk, custom, and live blocks (tasks, cards, progress/steps, scope).
@@ -494,21 +513,19 @@ def page(about: str, doc: Any, page: str | None) -> None:
 @main.command()
 @click.argument("lane")
 @click.option("--model", help="The advisor of this lane's Claude owner, such as fable or opus; a GPT owner has none.")
-@click.option("--context", "ctx", help="Project context directory as owner/repo:path.")
+@click.option("--context", help="Project context directory as owner/repo:path.")
 @click.option("--brief", help="Curated brief for this lane's next restart.")
 @click.option(
     "--fresh", is_flag=True, help="Start the next wake in a new session from the brief and the whole projection."
 )
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def lane(lane: str, model: str | None, ctx: str | None, brief: str | None, fresh: bool, ledger: str | None) -> None:
+def lane(lane: str, **kw: Any) -> None:
     """Configure a lane's model, context directory, curated brief, or ledger."""
-    if model is None and ctx is None and brief is None and ledger is None and not fresh:
+    if not (data := {k: v for k, v in kw.items() if v is not None and v is not False}):
         raise click.UsageError("pass --model, --context, --brief, --ledger, or --fresh")
-    if ctx is not None and not (context.split_context(ctx)[0] and context.valid_rel(context.split_context(ctx)[1])):
+    if (ctx := kw["context"]) is not None and not ((s := context.split_context(ctx))[0] and context.valid_rel(s[1])):
         raise click.BadParameter("expected owner/repo:path", param_hint="--context")
-    pairs = (("model", model), ("context", ctx), ("brief", brief), ("ledger", ledger))
-    data = {k: v for k, v in pairs if v is not None}
-    send("lane.configured", lane, **data, **({"fresh": True} if fresh else {}))
+    send("lane.configured", lane, **data)
 
 
 @main.group(name="context")

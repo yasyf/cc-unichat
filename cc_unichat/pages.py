@@ -253,12 +253,6 @@ def ask_status(ask: Ask, summaries: Mapping[str, AskSummary]) -> tuple[str, str 
     return (summaries[ask.id].status, summaries[ask.id].reason) if ask.open else ("done", None)
 
 
-def superseded(state: State, task: Task) -> bool:
-    if task.open or task.outcome in (*OK, "stopped"):
-        return False
-    return isinstance(ask := state.subjects.get(task.ask), Ask) and not ask.open
-
-
 def task_counts(state: State, kept: Iterable[str]) -> dict[str, int]:
     tasks = (t for i in kept if isinstance(t := state.subjects.get(i), Task))
     c = Counter("working" if t.open else task_info(state, t, ())[0] for t in tasks)
@@ -278,7 +272,7 @@ def task_info(
         ]
     progress = next((r.progress for r in reversed(runs) if r.progress), None) if task.open else None
     if not task.open:
-        if superseded(state, task):
+        if task.outcome not in fine and isinstance(ask := state.subjects.get(task.ask), Ask) and not ask.open:
             return "stopped", "Superseded by later work", None, attempts
         said = "done" if task.outcome in OK else "stopped" if task.outcome == "stopped" else "failed"
         reason = task.why if said == "stopped" else runs[-1].result if runs else None
@@ -316,9 +310,8 @@ async def install() -> None:
         await anyio.run_process(["bun", "install", "--frozen-lockfile"], cwd=root, stdout=subprocess.DEVNULL)
         if installed():
             return
-        if MODULES.exists():
-            with contextlib.suppress(FileNotFoundError):
-                MODULES.rename(root / "old")
+        with contextlib.suppress(FileNotFoundError):
+            MODULES.rename(root / "old")
         try:
             (root / "node_modules").rename(MODULES)
         except OSError:
@@ -389,11 +382,14 @@ def made(state: State, event: Event) -> Result:
 
 
 core = {k: HANDLERS[k] for k in ("decide", "judge:route", "lane.configured", "post.rewritten")}
+NO_PAGE = (
+    "names no page: --page revises a page that exists or draws page-<lane> for a lane; leave it off to draw a new"
+    " page, and ccu decide draws a decision's page"
+)
 RULES["page"] = lambda s, _, d: (
-    f"{id} is not a page: --page names a page of yours or a new page-... id"
-    if (id := d.get("page")) and not (isinstance(o := s.get(id), Page) or o is None and id.startswith("page-"))
-    else f"{id} names no decision: a decision's page is drawn by ccu decide, and ccu decide --replace redraws it"
-    if id and id.startswith("page-dec-") and id not in s
+    f"{id} {NO_PAGE}"
+    if (id := d.get("page"))
+    and not (isinstance(s.get(id), Page) or id[:5] == "page-" and isinstance(s.get(id[5:]), Lane))
     else None
 )
 

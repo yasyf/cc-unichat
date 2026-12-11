@@ -23,7 +23,7 @@ Jev is TypeSafe's small classifier (`spawnllm.decide_sync`): fast and nearly fre
 **2. Only three rules are code.** They have no exceptions, so a model's judgment adds nothing:
 - A change that is not tooling merges only on the owner's approval at a compatible head.
 - Nothing reaches Slack except through `ccu say`, `ccu decide` and `ccu page`.
-- A spend ceiling stops new runs and asks the owner with a Raise card. That stop is the owner's call, not a defect, and so is a full host cap: the task waits for a free slot.
+- A spend ceiling stops new runs and asks the owner with a Raise card. That stop is the owner's call, not a defect, and so is a full host cap or full local sessions: the work waits for a free slot.
 
 Every other rule is prose an agent reads and judges. A fourth coded rule needs all of: a failure that was observed, a rule with zero exceptions, a written reason a model cannot make the call, and the owner's yes.
 

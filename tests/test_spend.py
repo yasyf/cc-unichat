@@ -242,7 +242,7 @@ def test_a_product_task_queued_behind_a_meta_task_of_the_same_rank_goes_first() 
     assert [t.id for t in queued(State().put(meta, product, urgent))] == ["task-9", "task-5", "task-3"]
 
 
-def test_at_most_twelve_local_sessions_run_and_the_next_starts_when_one_ends() -> None:
+def test_at_most_twelve_local_sessions_run_and_the_next_waits_without_a_defect_until_one_ends() -> None:
     story = Story()
     lane(story, 0)
     for n in range(LOCAL):
@@ -252,7 +252,7 @@ def test_at_most_twelve_local_sessions_run_and_the_next_starts_when_one_ends() -
     assert len([r for r in story.state.live(Run) if r.held is None]) == LOCAL
     effects = story("run.ended", "run-3", outcome="ok")
     assert last in [e.data["run"] for e in effects if e.kind == "run.start"]
-    assert "stopped.local" in story.state.defects and not list(story.state.of(Raise))
+    assert story.state.defects == {} and not list(story.state.of(Raise))
 
 
 def test_an_owner_message_starts_its_run_past_the_local_cap_while_a_task_wake_still_waits() -> None:
