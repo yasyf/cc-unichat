@@ -516,15 +516,22 @@ def page(about: str, doc: Any, page: str | None) -> None:
 @click.argument("lane")
 @click.option("--model", help="The advisor of this lane's Claude owner, such as fable or opus; a GPT owner has none.")
 @click.option("--context", help="Project context directory as owner/repo:path.")
+@click.option(
+    "--context-puts",
+    type=click.Choice(["hold", "release"]),
+    help="hold queues this lane's future puts without PRs (does not retract open PRs); release publishes once.",
+)
 @click.option("--brief", help="Curated brief for this lane's next restart.")
 @click.option(
     "--fresh", is_flag=True, help="Start the next wake in a new session from the brief and the whole projection."
 )
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def lane(lane: str, **kw: Any) -> None:
-    """Configure a lane's model, context directory, curated brief, or ledger."""
-    if not (data := {k: v for k, v in kw.items() if v is not None and v is not False}):
-        raise click.UsageError("pass --model, --context, --brief, --ledger, or --fresh")
+    """Configure a lane's model, context directory, context-put quiet window, curated brief, or ledger."""
+    puts, data = kw.pop("context_puts"), {k: v for k, v in kw.items() if v is not None and v is not False}
+    data |= {"context_held": puts == "hold"} if puts is not None else {}
+    if not data:
+        raise click.UsageError("pass --model, --context, --context-puts, --brief, --ledger, or --fresh")
     if (ctx := kw["context"]) is not None and not ((s := context.split_context(ctx))[0] and context.valid_rel(s[1])):
         raise click.BadParameter("expected owner/repo:path", param_hint="--context")
     send("lane.configured", lane, **data)
@@ -548,7 +555,8 @@ def wait_context(op: str, accepted: Mapping[str, Any] | None, wait: float) -> No
             raise click.ClickException(str(err) if op in str(err) else f"{op}: {err}") from None
         raise click.ClickException(f"{tag}, waiting interrupted ({err}); {tail}") from None
     if got.get("pending"):
-        raise click.ClickException(f"{tag}{' and' if accepted else ''} is still running; {tail}")
+        st = "is queued" if got.get("status") == "queued" else "is still running"
+        raise click.ClickException(f"{tag}{' and' if accepted else ''} {st}; {tail}")
     click.echo(json.dumps((dict(accepted) | {"pr": got.get("pr")}) if accepted else got, default=sorted))
 
 
@@ -572,7 +580,7 @@ def context_put(files: tuple[IO[str], ...], name: str, lane_id: str, read: str, 
             raise
         why = f"context.put interrupted before daemon confirmed acceptance ({err}); acceptance is unknown"
         raise click.ClickException(f"{why} — check ccu log --kind context.put before submitting again") from None
-    if not (op := accepted.get("op")):
+    if not (op := accepted.get("op")) or accepted.get("status") == "queued":
         return click.echo(json.dumps(accepted, default=sorted))
     click.echo(f"accepted {op} (seq {accepted['seq']}, {accepted['id']}); check with ccu context wait {op}", err=True)
     wait_context(op, accepted, wait)

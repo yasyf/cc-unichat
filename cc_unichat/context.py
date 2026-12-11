@@ -19,21 +19,20 @@ from . import config, model
 from .changes import CONFIG, PLUGIN, RED, REPOS, gh, repo, spawned
 from .doc import REF
 from .effects import EXECUTORS, HOME, Outcome, Refused, executor, wait
-from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, Wait, until
+from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, until
 from .reduce import AFTER, HANDLERS, RULES, Result, addressed, deliver, on, publish, settle
 
-MODELS, FOLDERS = ("fable", "opus", "sonnet"), {"research": "research", "edge": "edges"}
+FOLDERS, IDLESS_KINDS = {"research": "research", "edge": "edges"}, frozenset({"notes", "requirements"})
 NUMBERED = {"ruling": ("RL", "rulings", 3), "question": ("QN", "questions", 2), "chunk": ("CH", "plans", 2)}
 NUMBERED |= {"constraint": ("CN", "constraints", 3), "observation": ("OB", "observations", 3)}
 PREFIXES = {"RL": "ruling", "QN": "question", "CH": "chunk", "RS": "research", "EC": "edge", "DV": "deviation"}
 PREFIXES |= {"CN": "constraint", "OB": "observation"}
 ROOT_IDLESS = frozenset({"PRIMER.md", "RULES.md", "brief.md", "architecture.md", "terms.md"})
-IDLESS_KINDS = frozenset({"notes", "requirements"})
 FRONT = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 HEADING, QUOTE = re.compile(r"^#\s+(.+)$", re.MULTILINE), re.compile(r"^>\s*(.+)$", re.MULTILINE)
 DIGITS, DV_ID, HEX = re.compile(r"(\d+)"), re.compile(r"DV-(.+)-(\d+)"), re.compile(r"[0-9a-fA-F]{4,40}")
 SLUG, PART = re.compile(r"[^a-z0-9]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-CONFIG_BACKOFF, CONFIG_TIMEOUT, config_wait = (2.0, 4.0, 8.0, 16.0), 60.0, wait
+MODELS, CONFIG_BACKOFF, CONFIG_TIMEOUT, config_wait = ("fable", "opus", "sonnet"), (2.0, 4.0, 8.0, 16.0), 60.0, wait
 CONFIG_LOCK: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 TRANSIENT_FETCH = re.compile(
     r"(?i)timed?\s*out|could not resolve|temporar(?:y failure|ily unavailable)|failed to connect|recv (?:failure|error)"
@@ -52,6 +51,8 @@ class Pending(Subject):
     path: str | None = None
     records: tuple[tuple[str, str], ...] = ()
     error: str = ""
+    queued: Mapping[str, Any] | None = None
+    effect: str | None = None
 
 
 def valid_rel(path: str) -> bool:
@@ -77,23 +78,20 @@ def as_cites(value: Any) -> tuple[str, ...]:
     return tuple(str(v) for v in value if v) if isinstance(value, list) else (s,) if s else ()
 
 
-def unquote(v: str) -> str:
-    return s[1:-1] if len(s := v.strip()) >= 2 and s[0] == s[-1] and s[0] in ("'", '"') else s
-
-
 def parse(text: str) -> tuple[dict[str, Any], str]:
     if not (m := FRONT.match(text)):
         return {}, text
     meta, cur = {}, None
+    unq = lambda v: s[1:-1] if len(s := v.strip()) >= 2 and s[0] == s[-1] and s[0] in ("'", '"') else s  # noqa: E731
     for line in (r.strip() for r in m[1].splitlines() if r.strip()):
         if cur and line.startswith("- "):
-            meta.setdefault(cur, []).append(unquote(line[2:]))
+            meta.setdefault(cur, []).append(unq(line[2:]))
         elif ":" not in line:
             cur = None
         else:
             name, val = (p := line.partition(":"))[0].strip(), p[2].strip()
             arr = val[:1] == "[" and val[-1:] == "]"
-            items = [unquote(x) for x in val[1:-1].split(",") if x.strip()] if arr else unquote(val)
+            items = [unq(x) for x in val[1:-1].split(",") if x.strip()] if arr else unq(val)
             meta[name], cur = ([], name) if not val else (items, None)
     return {k: ("" if v == [] and k != "cites" else v) for k, v in meta.items()}, text[m.end() :]
 
@@ -113,8 +111,7 @@ def stamp(text: str, local_id: str | None, lane: str | None = None, *, kind: str
             out, seen = [*out, line], seen | ({name} if name else set())
     if local_id and "id" not in seen:
         out.insert(0, f"id: {local_id}")
-    out += [f"{k}: {v}" for k, v in defaults if k not in seen]
-    return "---\n" + "\n".join(out) + "\n---\n" + body
+    return "---\n" + "\n".join(out + [f"{k}: {v}" for k, v in defaults if k not in seen]) + "\n---\n" + body
 
 
 def title_of(meta: Mapping[str, Any], body: str, fallback: str) -> str:
@@ -184,39 +181,37 @@ def wake_lanes(state: State, event: Event, lanes: Iterable[str]) -> Result:
 
 
 def affected_lanes(state: State, repo_name: str, lane_id: str | None) -> list[str]:
-    if lane_id and lane_id in state.subjects:
-        return [lane_id]
-    return [ln.id for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name]
+    lanes = [ln.id for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name]
+    return [lane_id] if lane_id and lane_id in state.subjects else lanes
 
 
 def index_rows(state: State, ctx: str) -> list[str]:
-    prefix, rows = f"{project_of(ctx)}/", []
-    for r in sorted((r for r in state.of(Record) if r.commit and r.id.startswith(prefix)), key=lambda r: r.id):
-        line = f"{r.id} [{r.kind} {r.status}] {r.title}" + (f" cites:{','.join(r.cites)}" if r.cites else "")
-        rows.append(line if len(line) <= 120 else f"{line[:119]}…")
-    return rows
+    pfx = f"{project_of(ctx)}/"
+    recs = sorted((r for r in state.of(Record) if r.commit and r.id.startswith(pfx)), key=lambda r: r.id)
+    out = [f"{r.id} [{r.kind} {r.status}] {r.title}" + (f" cites:{','.join(r.cites)}" if r.cites else "") for r in recs]
+    return [s if len(s) <= 120 else f"{s[:119]}…" for s in out]
 
 
 async def owner_words(ctx: str) -> dict[str, str]:
     repo_name, base = split_context(ctx)
     if (target := REPOS.get(repo_name)) is None or (clone := target.clone) is None:
         return {}
-    listing = ("ls-tree", "--name-only", "origin/HEAD", f"{base}/constraints/")
-    code, listed = await spawned("git", "-C", str(clone), *listing)
+    g = ("git", "-C", str(clone))
+    code, listed = await spawned(*g, "ls-tree", "--name-only", "origin/HEAD", f"{base}/constraints/")
     paths = [f"{base}/RULES.md", f"{base}/brief.md", *(listed.split() if code == 0 else [])]
-    shown = await asyncio.gather(*(spawned("git", "-C", str(clone), "show", f"origin/HEAD:{path}") for path in paths))
-    return {path.removeprefix(f"{base}/"): text.strip() for path, (code, text) in zip(paths, shown) if code == 0}
+    shown = await asyncio.gather(*(spawned(*g, "show", f"origin/HEAD:{p}") for p in paths))
+    return {p.removeprefix(f"{base}/"): text.strip() for p, (c, text) in zip(paths, shown) if c == 0}
 
 
 async def notes_for(ctx: str, lane: str) -> dict[str, str]:
     repo_name, base = split_context(ctx)
     if (target := REPOS.get(repo_name)) is None or (clone := target.clone) is None:
         return {}
-    path, git = f"{base}/lanes/{lane}/notes.md", ("git", "-C", str(clone))
-    (_, commit), (code, text) = await asyncio.gather(
-        spawned(*git, "rev-parse", "origin/HEAD"), spawned(*git, "show", f"origin/HEAD:{path}")
+    g, path = ("git", "-C", str(clone)), f"{base}/lanes/{lane}/notes.md"
+    (_, sha), (code, text) = await asyncio.gather(
+        spawned(*g, "rev-parse", "origin/HEAD"), spawned(*g, "show", f"origin/HEAD:{path}")
     )
-    return {"read": commit.strip(), "text": text} if code == 0 else {}
+    return {"read": sha.strip(), "text": text} if code == 0 else {}
 
 
 async def rules_for(ctx: str) -> str:
@@ -230,57 +225,61 @@ def deliverable_of(ask: Ask) -> str:
     return ask.deliverable or next(configured, "")
 
 
+def queued_ops(state: State, lane: str | None = None) -> list[Pending]:
+    ops = (p for p in state.of(Pending) if p.queued is not None and (lane is None or p.lane == lane))
+    return sorted(ops, key=lambda p: int(p.id.removeprefix("ctx-op-")))
+
+
 @on("lane.configured")
 def configured(state: State, event: Event) -> Result:
-    data, existing, new_ctx = event.data, state.subjects.get(event.subject), event.data.get("context")
+    d, existing, new_ctx = event.data, state.subjects.get(event.subject), event.data.get("context")
     fresh = Lane(id=event.subject, wait=OWNER, channel=model.dashboard(event.subject))
     old = existing if isinstance(existing, Lane) else fresh
-    same_ctx = old is existing and (new_ctx is None or old.context == new_ctx)
-    lane = replace(
-        old,
-        model=data.get("model") or old.model,
-        context=new_ctx or old.context,
-        indexed=old.indexed if same_ctx else None,
-        channel=data.get("channel") or old.channel,
-        brief=data.get("brief", old.brief),
-        briefed=len(old.ledger) if "brief" in data else old.briefed,
-        curated=event.at if data.get("fresh") else old.curated,
-    )
-    state = state.put(lane)
+    same = old is existing and (new_ctx is None or old.context == new_ctx)
+    upd = {"model": d.get("model") or old.model, "context": new_ctx or old.context}
+    upd |= {"indexed": old.indexed if same else None, "channel": d.get("channel") or old.channel}
+    upd |= {"brief": d.get("brief", old.brief), "briefed": len(old.ledger) if "brief" in d else old.briefed}
+    upd |= {"curated": event.at if d.get("fresh") else old.curated}
+    state = state.put(lane := replace(old, **upd, context_held=d.get("context_held", old.context_held)))
     made = [Effect("channel.create", {"lane": lane.id})] if lane.context and lane.channel.startswith(model.WEB) else []
-    for d in (d for d in state.live(Decision) if d.lane == lane.id and old is existing and old.channel != lane.channel):
-        state, more = publish(state, event, addressed(state, event, f"post-{event.seq}.{d.id}", d.id, d.doc))
+    moved = old is existing and old.channel != lane.channel
+    for dec in (x for x in state.live(Decision) if moved and x.lane == lane.id):
+        state, more = publish(state, event, addressed(state, event, f"post-{event.seq}.{dec.id}", dec.id, dec.doc))
         made += more
-    if not lane.context or same_ctx:
+    for p in () if lane.context_held else queued_ops(state, lane.id):
+        state = update_pending(state, (r for r, _ in p.records), match="queued", status="pending")
+        state = state.put(replace(p, queued=None, effect=f"{event.seq}.{len(made)}"))
+        made.append(Effect("context.write", dict(p.queued)))
+    if not lane.context or same:
         return state, made
     repo_name, base = split_context(lane.context)
-    project = Path(base).name
-    op = Pending(id=f"ctx-op-{event.seq}", wait=None, op="context.read", repo=repo_name, lane=lane.id)
-    read_data = {"repo": repo_name, "base": base, "project": project, "lane": lane.id, "op": op.id}
-    state, effects = state.put(op), [*made, Effect("context.read", read_data)]
-    orphans = [
-        r
-        for r in state.live(Record)
-        if r.kind == "deviation" and r.lane in (None, lane.id) and r.id.startswith(f"{project}/")
-    ]
-    if not orphans:
+    project, op_id = Path(base).name, f"ctx-op-{event.seq}"
+    op = Pending(id=op_id, wait=None, op="context.read", repo=repo_name, lane=lane.id)
+    rd = {"repo": repo_name, "base": base, "project": project, "lane": lane.id, "op": op_id}
+    state, effects = state.put(op), [*made, Effect("context.read", rd)]
+    devs = (r for r in state.live(Record) if r.kind == "deviation" and r.lane in (None, lane.id))
+    if not (orphans := [r for r in devs if r.id.startswith(f"{project}/")]):
         return state, effects
     state = state.put(*(replace(r, lane=lane.id, wait=until(lane.id)) for r in orphans))
     state, more = settle(deliver(state, lane.id, event), lane.id, event)
     return state, [*effects, *more]
 
 
-RULES["lane.configured"] = lambda _s, _subject, data: (
+RULES["lane.configured"] = lambda s, subject, data: (
     f"unknown model {m}: expected one of {', '.join(MODELS)}"
     if (m := data.get("model")) is not None and m not in MODELS
     else "context must be owner/repo:path"
     if (c := data.get("context")) is not None and not (split_context(c)[0] and valid_rel(split_context(c)[1]))
+    else "context_held must be a boolean"
+    if (h := data.get("context_held")) is not None and not isinstance(h, bool)
+    else f"{subject} has no bound context"
+    if h is not None and not (data.get("context") or (isinstance(ln := s.get(subject), Lane) and ln.context))
     else None
 )
 
 
-def update_pending(state: State, ids: Iterable[str], **kw: Any) -> State:
-    recs = [replace(r, **kw) for i in ids if isinstance(r := state.subjects.get(i), Record) and r.status == "pending"]
+def update_pending(state: State, ids: Iterable[str], *, match: str = "pending", **kw: Any) -> State:
+    recs = [replace(r, **kw) for i in ids if isinstance(r := state.subjects.get(i), Record) and r.status == match]
     return state.put(*recs) if recs else state
 
 
@@ -350,8 +349,9 @@ def resolve_put(state: State, subject: str, data: Mapping[str, Any], seq: int = 
 
 def op_base(seq: int, op: str, p: Any, ev: Event | None = None) -> dict[str, Any]:
     if isinstance(p, Pending) and p.record:
-        recs = [{"id": i, "path": pt} for i, pt in p.records]
-        return {"seq": seq, "op": op, "id": p.record, "path": p.path} | ({"records": recs} if len(recs) > 1 else {})
+        recs, st = [{"id": i, "path": pt} for i, pt in p.records], "queued" if p.queued is not None else "pending"
+        out = {"seq": seq, "op": op, "id": p.record, "path": p.path, "status": st}
+        return out | ({"records": recs} if len(recs) > 1 else {})
     if ev is None or ev.kind not in ("context.written", "context.failed"):
         return {"seq": seq, "op": op}
     d = ev.data
@@ -360,11 +360,13 @@ def op_base(seq: int, op: str, p: Any, ev: Event | None = None) -> dict[str, Any
     return {"seq": seq, "op": op} | info | ({"records": recs} if recs else {})
 
 
-def settled(op: str, ev: Event) -> dict[str, Any] | None:
+def settled(op: str, ev: Event, state: State | None = None) -> dict[str, Any] | None:
     k, d = ev.kind, ev.data
     if k == "context.written" and d.get("op") == op:
         return {"pr": d.get("pr")}
-    ef = k == "effect.failed" and d.get("kind") == "context.write" and ev.subject.startswith(f"{op[7:]}.")
+    p = pending_for(state, ev) if state is not None and k == "effect.failed" else None
+    mine = p.id == op if p is not None else ev.subject.startswith(f"{op[7:]}.")
+    ef = k == "effect.failed" and d.get("kind") == "context.write" and mine
     if ef or (k == "context.failed" and d.get("op_id") == op):
         return {"failed": str(d.get("error") or "context.write failed")}
     return None
@@ -384,36 +386,34 @@ RULES["context.put"] = put_rule
 @on("context.put")
 def put(state: State, event: Event) -> Result:
     if (seq := event.data.get("cci")) is not None:
-        stream = state["cci:context"]
-        if seq <= stream.cursor:
+        if seq <= (stream := state["cci:context"]).cursor:
             return state, []
         state = state.put(replace(stream, cursor=seq))
     items = resolve_put(state, event.subject, event.data, event.seq)
     day, first, files, records = datetime.fromtimestamp(event.at, UTC).date().isoformat(), items[0], [], []
+    held, st = first["lane"].context_held, "queued" if first["lane"].context_held else "pending"
     for p in items:
-        ex, rel_path = p["existing"], p["path"]
+        old, rel_path = p["existing"] if isinstance(p["existing"], Record) else None, p["path"]
         skip = rel_path.rpartition("/")[0] == p["base"] and Path(rel_path).name in ROOT_IDLESS
         lid = None if p["kind"] in IDLESS_KINDS else p["local"]
         text = p["text"] if skip else stamp(p["text"], lid, p["rec_lane"], kind=p["kind"], updated=day)
         if not skip:
-            old = ex if isinstance(ex, Record) else None
             rec = {"id": p["id"], "wait": old.wait if old else None, "kind": p["kind"], "path": rel_path}
-            rec |= {"title": p["title"], "status": "pending", "cites": as_cites(p["meta"].get("cites"))}
+            rec |= {"title": p["title"], "status": st, "cites": as_cites(p["meta"].get("cites"))}
             rec |= {"lane": first["lane"].id, "commit": old.commit if old else "", "repo": p["repo"]}
             records.append(Record(**rec, run=event.data.get("run")))
         files.append({"id": p["id"], "path": rel_path, "text": text, "title": p["title"]})
     om = {"repo": first["repo"], "lane": first["lane"].id, "record": first["id"], "path": first["path"]}
-    recs = tuple((p["id"], p["path"]) for p in items)
-    op = Pending(id=f"ctx-op-{event.seq}", wait=None, op="context.write", records=recs, **om)
-    body = {"files": files} if len(files) > 1 else {"text": files[0]["text"]}
-    payload = {k: first[k] for k in ("repo", "base", "path", "id", "title")} | {"lane": first["lane"].id, "op": op.id}
-    return state.put(*records, op), [Effect("context.write", payload | {"read": event.data.get("read", "")} | body)]
+    recs, op_id = tuple((p["id"], p["path"]) for p in items), f"ctx-op-{event.seq}"
+    extra = {"read": event.data.get("read", ""), **({"files": files} if len(files) > 1 else {"text": files[0]["text"]})}
+    payload = {k: first[k] for k in ("repo", "base", "path", "id", "title")} | {"lane": first["lane"].id, "op": op_id}
+    op = Pending(id=op_id, wait=None, op="context.write", records=recs, queued=payload | extra if held else None, **om)
+    return state.put(*records, op), ([] if held else [Effect("context.write", payload | extra)])
 
 
 @on("context.written")
 def written(state: State, event: Event) -> Result:
-    if (op_id := event.data.get("op")) and op_id in state.subjects:
-        state = state.drop(op_id)
+    state = state.drop(op_id) if (op_id := event.data.get("op")) and op_id in state.subjects else state
     if raw := event.data.get("pr"):
         pr = int(str(raw).rstrip("/").rpartition("/")[2])
         state = update_pending(state, event.data.get("ids") or (event.subject,), pr=pr)
@@ -431,8 +431,7 @@ def check_failed(state: State, repo_name: str, data: Mapping[str, Any]) -> list[
             by_pr.setdefault(rec.pr, []).append(rec)
     detail, out = ", ".join(f"{k}: {v}" for k, v in sorted(red.items())), []
     for pr, recs in sorted(by_pr.items()):
-        r0 = recs[0]
-        extra = {"ids": [r.id for r in recs], "paths": [r.path for r in recs]} if len(recs) > 1 else {}
+        r0, extra = recs[0], {"ids": [r.id for r in recs], "paths": [r.path for r in recs]} if len(recs) > 1 else {}
         info = {"op": "context.check", "id": r0.id, "path": r0.path, "repo": repo_name, "lane": r0.lane, "pr": pr}
         out.append((r0.id, info | {"error": f"PR #{pr} check failed ({detail})"} | extra))
     return out
@@ -440,36 +439,38 @@ def check_failed(state: State, repo_name: str, data: Mapping[str, Any]) -> list[
 
 @on("context.merged")
 def merged(state: State, event: Event) -> Result:
-    number, commit = event.data.get("number"), event.data["commit"]
-    op = Pending(id=f"ctx-op-{event.seq}", wait=None, op="context.read", repo=event.subject)
-    prev = sorted(
-        {ln.indexed for ln in state.of(Lane) if ln.indexed and split_context(ln.context or "")[0] == event.subject}
-    )
+    s, number, commit = event.subject, event.data.get("number"), event.data["commit"]
+    op = Pending(id=f"ctx-op-{event.seq}", wait=None, op="context.read", repo=s)
+    prev = sorted({ln.indexed for ln in state.of(Lane) if ln.indexed and split_context(ln.context or "")[0] == s})
     extra = ({"number": number} if number is not None else {}) | ({"since": prev} if prev else {})
-    return state.put(op), [Effect("context.read", {"repo": event.subject, "commit": commit, "op": op.id} | extra)]
+    return state.put(op), [Effect("context.read", {"repo": s, "commit": commit, "op": op.id} | extra)]
 
 
 @on("context.failed")
 def ctx_failed(state: State, event: Event) -> Result:
-    data = event.data
-    if (op_id := data.get("op_id")) and op_id in state.subjects:
-        state = state.drop(op_id)
-    state = update_pending(state, data.get("ids") or ([data["id"]] if data.get("id") else ()), status="failed")
-    return wake_lanes(state, event, affected_lanes(state, data["repo"], data.get("lane")))
+    d = event.data
+    state = state.drop(op_id) if (op_id := d.get("op_id")) and op_id in state.subjects else state
+    state = update_pending(state, d.get("ids") or ([d["id"]] if d.get("id") else ()), status="failed")
+    return wake_lanes(state, event, affected_lanes(state, d["repo"], d.get("lane")))
 
 
 prev_failed = HANDLERS["effect.failed"]
 
 
+def pending_for(state: State, event: Event) -> Pending | None:
+    oid = r["op"] if isinstance(r := event.data.get("refused"), Mapping) and isinstance(r.get("op"), str) else ""
+    by_eff = next((p for p in state.of(Pending) if p.effect == event.subject), None)
+    op = state.subjects.get(oid) if oid else by_eff or state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
+    return op if isinstance(op, Pending) else None
+
+
 @on("effect.failed")
 def effect_failed(state: State, event: Event) -> Result:
     state, effects = prev_failed(state, event)
-    op = state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
-    if not isinstance(op, Pending) or event.data.get("kind") != op.op:
+    if (op := pending_for(state, event)) is None or event.data.get("kind") != op.op:
         return state, effects
     state = state.put(replace(op, error=str(event.data.get("error") or "")))
-    ids = [r for r, _ in op.records] or ([op.record] if op.record else ())
-    state = update_pending(state, ids, status="failed")
+    state = update_pending(state, [r for r, _ in op.records] or ([op.record] if op.record else ()), status="failed")
     state, more = wake_lanes(state, event, affected_lanes(state, op.repo, op.lane))
     return state, [*effects, *more]
 
@@ -477,27 +478,21 @@ def effect_failed(state: State, event: Event) -> Result:
 @on("context.indexed")
 def indexed(state: State, event: Event) -> Result:
     repo_name, commit, wake = event.subject, event.data["commit"], set()
-    if (op_id := event.data.get("op")) and op_id in state.subjects:
-        state = state.drop(op_id)
+    state = state.drop(op_id) if (op_id := event.data.get("op")) and op_id in state.subjects else state
     base, proj = event.data.get("base"), event.data.get("project")
     removed_paths, upserted = set(event.data.get("removed") or ()), {item["id"] for item in event.data["records"]}
-    drop_ids = [
-        id
-        for rec in state.of(Record)
-        if rec.id not in upserted
-        and rec.repo in ("", repo_name)
-        and (rec.path in removed_paths or bool(base and rec.commit and rec.path.startswith(f"{base.strip('/')}/")))
-        for id in (rec.id, *([f"ruling-{rec.id}"] if f"ruling-{rec.id}" in state.subjects else []))
-    ]
+    pfx = f"{base.strip('/')}/" if base else ""
+    gone = (r for r in state.of(Record) if r.id not in upserted and r.repo in ("", repo_name))
+    gone = (r for r in gone if r.path in removed_paths or (pfx and r.commit and r.path.startswith(pfx)))
+    drop_ids = [i for r in gone for i in (r.id, *([f"ruling-{r.id}"] if f"ruling-{r.id}" in state.subjects else []))]
     state = state.drop(*drop_ids) if drop_ids else state
     for item in event.data["records"]:
         project, record_id = item["project"], item["id"]
         kind = PREFIXES.get(record_id.partition("/")[2][:2], item["kind"])
         status, cites = item["status"], tuple(item.get("cites") or ())
         lane, existing = bound_lane(state, repo_name, project, item.get("lane")), state.subjects.get(record_id)
-        wait: Wait | None = None
-        if kind == "deviation" and status == "open" and qualifies(state, cites, item.get("criterion")):
-            wait = until(lane.id) if lane is not None else None
+        ok_d = kind == "deviation" and status == "open" and qualifies(state, cites, item.get("criterion"))
+        wait = until(lane.id) if ok_d and lane is not None else None
         rf = {"id": record_id, "wait": wait, "kind": kind, "path": item["path"], "title": item["title"]}
         rf |= {"status": status, "cites": cites, "lane": lane.id if lane else item.get("lane")}
         rf |= {"commit": commit, "repo": repo_name, "run": existing.run if isinstance(existing, Record) else None}
@@ -531,13 +526,11 @@ def deviations(before: State, after: State, event: Event, effects: list[Effect])
     for d in after.live(Decision):
         for id in cited(d.doc):
             citing.setdefault(id, []).append(d.id)
-    for rec in after.of(Record):
-        ok = rec.open or (rec.status == "open" and (rec.id in citing or qualifies(after, rec.cites)))
-        if rec.kind != "deviation" or not ok:
-            continue
-        lane_open = bool(rec.lane and rec.lane in after.subjects and after[rec.lane].open)
-        want = until(*citing[rec.id]) if rec.id in citing else until(rec.lane) if lane_open else None
-        after = after.put(replace(rec, wait=want)) if rec.wait != want else after
+    for r in after.of(Record):
+        if r.kind == "deviation" and (r.open or (r.status == "open" and (r.id in citing or qualifies(after, r.cites)))):
+            lane_open = bool(r.lane and r.lane in after.subjects and after[r.lane].open)
+            want = until(*citing[r.id]) if r.id in citing else until(r.lane) if lane_open else None
+            after = after.put(replace(r, wait=want)) if r.wait != want else after
     return after, effects
 
 
@@ -621,21 +614,18 @@ def diff_paths(out: str) -> tuple[list[str], list[str]]:
 def record_entry(project: str, path: str, content: str) -> dict[str, Any] | None:
     meta, body = parse(content)
     kind, lane = str(meta.get("kind") or "").strip(), str(meta["lane"]).strip() if meta.get("lane") else None
-    local_id = str(meta.get("id") or "").strip() or (
-        f"notes-{lane}" if kind == "notes" and lane else "requirements" if kind == "requirements" else ""
-    )
-    if not local_id:
+    auto = f"notes-{lane}" if kind == "notes" and lane else "requirements" if kind == "requirements" else ""
+    if not (local_id := str(meta.get("id") or "").strip() or auto):
         return None
     kind, title = PREFIXES.get(local_id[:2], kind), title_of(meta, body, local_id)
     entry = {"id": f"{project}/{local_id}", "project": project, "kind": kind, "path": path, "title": title}
     entry |= {"status": str(meta.get("status") or "open"), "cites": list(as_cites(meta.get("cites"))), "lane": lane}
     if kind == "ruling":
         q = m[1].strip() if (m := QUOTE.search(body)) else title
-        entry["words"] = str(meta["words"]).strip() if meta.get("words") else q
-        entry["source"] = str(meta.get("source") or "")
+        words = str(meta["words"]).strip() if meta.get("words") else q
+        entry |= {"words": words, "source": str(meta.get("source") or "")}
         entry |= {"supersedes": str(s)} if (s := meta.get("supersedes")) else {}
-    entry |= {"criterion": str(c)} if kind == "deviation" and (c := meta.get("criterion")) else {}
-    return entry
+    return entry | ({"criterion": str(c)} if kind == "deviation" and (c := meta.get("criterion")) else {})
 
 
 @executor("context.write")
@@ -657,8 +647,7 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                 await git(target.clone, "worktree", "remove", "--force", lines[0].removeprefix("worktree "))
         await spawned("git", "-C", str(target.clone), "branch", "-D", branch)
         with tempfile.TemporaryDirectory(prefix="ccu-ctx-") as tmp:
-            wt = Path(tmp) / "wt"
-            await git(target.clone, "worktree", "add", "-b", branch, str(wt), head)
+            await git(target.clone, "worktree", "add", "-b", branch, str(wt := Path(tmp) / "wt"), head)
             try:
                 g, root, read = ("git", "-C", str(wt)), wt.resolve(), str(data.get("read") or "").strip()
                 targets = [(safe_dest(wt, data["base"], f["path"]), f) for f in files]
@@ -705,8 +694,8 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                 await spawned("git", "-C", str(target.clone), "worktree", "remove", "--force", str(wt))
                 await spawned("git", "-C", str(target.clone), "branch", "-D", branch)
     except Exception as error:
-        err = {"op": "context.write", "id": record_id, "repo": repo_name, "path": rel_path}
-        err |= {"lane": data["lane"], "error": repr(error)} | multi | ({"op_id": data["op"]} if data.get("op") else {})
+        err = {"op": "context.write", "id": record_id, "repo": repo_name, "path": rel_path, "lane": data["lane"]}
+        err |= {"error": repr(error)} | multi | ({"op_id": data["op"]} if data.get("op") else {})
         return "context.failed", record_id, err
 
 
@@ -715,25 +704,22 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
     data = effect.data
     repo_name, base, commit, number = data["repo"], data.get("base"), data.get("commit", ""), data.get("number")
     try:
-        target = repo(repo_name)
-        if target.clone is None or (base is None and not target.context()):
+        if (target := repo(repo_name)).clone is None or (base is None and not target.context()):
             raise RuntimeError(f"{repo_name} has no clone or context root")
-        sha = await fetch(target.clone)
+        sha, g = await fetch(target.clone), ("git", "-C", str(target.clone))
         if base is not None:
             out = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", base)
             present, removed, prefix = [ln for ln in out.splitlines() if ln], [], f"{base.strip('/')}/"
         else:
-            # Main's head against the oldest indexed commit, so a read that failed is caught up by the next one.
-            g, s = ("git", "-C", str(target.clone)), data.get("since") or []
+            s = data.get("since") or []
             code, fork = await spawned(*g, "merge-base", "--octopus", *([s] if isinstance(s, str) else s), sha)
             if s and code == 0:
                 present, removed = diff_paths(await git(target.clone, "diff", "--name-status", "-M", fork.strip(), sha))
             else:
                 listed = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", target.context())
                 present = listed.splitlines()
-                removed = [
-                    r.path for r in state.of(Record) if r.repo == repo_name and r.commit and r.path not in present
-                ]
+                in_repo = (r for r in state.of(Record) if r.repo == repo_name and r.commit)
+                removed = [r.path for r in in_repo if r.path not in present]
             key = (repo_name, "pending", number)
             present += [r.path for r in state.of(Record) if number is not None and (r.repo, r.status, r.pr) == key]
             prefix = f"{target.context().strip('/')}/"
@@ -743,16 +729,11 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
         await git(dest, "fetch", "--no-tags", str(target.clone), sha)
         await git(dest, "checkout", "--detach", "--force", "FETCH_HEAD")
         await git(dest, "clean", "-fdx")
-
-        def in_scope(path: str) -> bool:
-            return path.startswith(prefix) and path.endswith(".md") and (base is not None or "/" in path[len(prefix) :])
-
-        kept_removed, records = [p for p in dict.fromkeys(removed) if in_scope(p)], []
-        for path in dict.fromkeys(present):
-            if not in_scope(path):
-                continue
+        ok = lambda p: p.startswith(prefix) and p.endswith(".md") and (base is not None or "/" in p[len(prefix) :])  # noqa: E731
+        kept_removed, records = [p for p in dict.fromkeys(removed) if ok(p)], []
+        for path in (p for p in dict.fromkeys(present) if ok(p)):
             project = data["project"] if base is not None else path.removeprefix(prefix).split("/", 1)[0]
-            show_code, content = await spawned("git", "-C", str(target.clone), "show", f"{sha}:{path}")
+            show_code, content = await spawned(*g, "show", f"{sha}:{path}")
             if show_code != 0:
                 kept_removed.append(path)
             elif entry := record_entry(project, path, content):

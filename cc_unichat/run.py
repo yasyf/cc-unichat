@@ -176,9 +176,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
         {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
         | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
         | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
+        | ({"slots_all_busy": n} if (n := len(slotless(state, t))) else {})
         for t in tasks
     ]
-    told = [t | ({"slots_all_busy": n} if (n := len(slotless(state, s))) else {}) for t, s in zip(told, tasks)]
     slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"caps": lane_caps(state, subject)} if is_lane else {})
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
@@ -190,6 +190,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
     bound = state[lane] if lane and isinstance(state.subjects.get(lane), Lane) else None
     out |= {"ledger": list(recent)} if bound and (recent := bound.ledger[bound.briefed :]) else {}
     out |= {"brief": bound.brief} if bound and bound.brief else {}
+    if bound and (q := context.queued_ops(state, bound.id)):
+        out["queued_context"] = [{"id": p.id, "record": p.record, "path": p.path, "read": p.queued["read"]} for p in q]
     return out | ({"context": context.index_rows(state, bound.context)} if bound and bound.context else {})
 
 
@@ -325,10 +327,8 @@ def returned(state: State, event: Event) -> dict[str, Any]:
     pid = f"post-{event.seq}" if event.kind == "say" else reduce.post_id(event) or event.subject
     if isinstance(p := state.subjects.get(pid), Post) and (p.returned or event.kind == "deadline.fired" and not p.open):
         return {"returned": list(p.returned) or [f"it could not be updated after {p.tries} tries"], "doc": p.doc}
-    if event.kind == "effect.failed":
-        op = state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
-        if isinstance(op, context.Pending):
-            return {"context": asdict(op)}
+    if event.kind == "effect.failed" and (op := context.pending_for(state, event)) is not None:
+        return {"context": asdict(op)}
     if event.kind == "run.alive" and isinstance(r := state.subjects.get(event.subject), Run) and r.warned:
         hours = round((event.at - r.started) / 3600, 1) if r.started is not None else 0.0
         return {"long_running": {"task": r.about, "hours": hours, "host": r.host}}
