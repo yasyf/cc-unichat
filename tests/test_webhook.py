@@ -407,6 +407,7 @@ async def test_hung_config_fetch_hits_timeout_cleans_temp_ref_and_recovers_on_re
 
     async def fast_wait(seconds: float) -> None:
         waited.append(seconds)
+        monkeypatch.setattr(context, "CONFIG_TIMEOUT", 60.0)  # only the hung attempt is short; a real fetch may be slow
 
     monkeypatch.setattr(context, "git", hang_once)
     monkeypatch.setattr(context, "config_wait", fast_wait)
