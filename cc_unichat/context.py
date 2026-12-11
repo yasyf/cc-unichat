@@ -270,16 +270,17 @@ RULES["lane.configured"] = lambda _s, _subject, data: (
 
 
 def owns(r: Record, op: str | None = None, pr: int | None = None) -> bool:
-    return r.pr == pr if pr is not None else (r.op == op if r.op else r.pr is None) if op else True
+    return r.pr == pr if pr is not None else (r.op == op if r.op else r.pr is None) if op else r.pr is None
 
 
 def release_pending(state: State, ids: Iterable[str], status: str, **kw: Any) -> tuple[State, bool]:
-    op, pr, claimed = kw.get("op"), kw.get("pr"), kw.get("claimed") or {}
+    op, pr, claimed, rn = kw.get("op"), kw.get("pr"), kw.get("claimed") or {}, kw.get("repo")
     drop_pr, head, recs = kw.get("drop_pr", False), kw.get("head"), []
     for i in ids:
         if not (isinstance(r := state.subjects.get(i), Record) and r.status == "pending"):
             continue
-        if not (r.pr == cl["pr"] if (cl := claimed.get(i)) is not None else owns(r, op, pr)):
+        want_r = cl.get("repo") if (cl := claimed.get(i)) is not None else rn
+        if (want_r and r.repo not in ("", want_r)) or not (r.pr == cl["pr"] if cl is not None else owns(r, op, pr)):
             continue
         c = head if head and cl is not None and (cl["state"] == "MERGED" or not r.commit) else r.commit
         s, ln, p = (r.prior[0], r.prior[1], None) if r.prior else (status, r.lane, None if drop_pr else r.pr)
@@ -421,8 +422,8 @@ def written(state: State, event: Event) -> Result:
         for i in ids:
             if not (isinstance(r := state.subjects.get(i), Record) and r.status == "pending"):
                 continue
-            if (cl := claimed.get(i)) is not None and r.pr == cl["pr"]:
-                ext: dict[str, Any] = {"lane": lane or r.lane, "op": op_id}
+            if (cl := claimed.get(i)) is not None and r.pr == cl["pr"] and r.repo in ("", cl.get("repo", r.repo)):
+                ext = {"lane": lane or r.lane, "op": op_id}
                 if cl["state"] == "MERGED":
                     ext |= {"prior": r.prior or ("open", r.lane), "commit": head or r.commit}
                 recs.append(replace(r, pr=pr, **ext))
@@ -465,16 +466,17 @@ def merged(state: State, event: Event) -> Result:
 
 @on("context.failed")
 def ctx_failed(state: State, event: Event) -> Result:
-    data = event.data
-    if (op_id := data.get("op_id")) and op_id in state.subjects:
+    d = event.data
+    if (op_id := d.get("op_id")) and op_id in state.subjects:
         state = state.drop(op_id)
-    ids, pr = data.get("ids") or ([data["id"]] if data.get("id") else ()), data.get("pr")
-    state, changed = release_pending(state, ids, "failed", op=op_id, pr=pr, drop_pr=data.get("op") == "context.closed")
-    for cid, cpr in (data.get("closed") or {}).items():
-        state, _ = release_pending(state, (cid,), "failed", pr=cpr, drop_pr=True)
+    ids, pr, drop = d.get("ids") or ([d["id"]] if d.get("id") else ()), d.get("pr"), d.get("op") == "context.closed"
+    state, changed = release_pending(state, ids, "failed", op=op_id, pr=pr, repo=d["repo"], drop_pr=drop)
+    for cid, c in (d.get("closed") or {}).items():
+        cr, cpr = c if isinstance(c, (list, tuple)) else (d["repo"], c)
+        state, _ = release_pending(state, (cid,), "failed", pr=cpr, repo=cr, drop_pr=True)
     if pr is not None and not changed:
         return state, []
-    return wake_lanes(state, event, affected_lanes(state, data["repo"], data.get("lane")))
+    return wake_lanes(state, event, affected_lanes(state, d["repo"], d.get("lane")))
 
 
 prev_failed = HANDLERS["effect.failed"]
@@ -657,8 +659,8 @@ def record_entry(project: str, path: str, content: str) -> dict[str, Any] | None
     entry |= {"status": str(meta.get("status") or "open"), "cites": list(as_cites(meta.get("cites"))), "lane": lane}
     if kind == "ruling":
         q = m[1].strip() if (m := QUOTE.search(body)) else title
-        entry["words"] = str(meta["words"]).strip() if meta.get("words") else q
-        entry["source"] = str(meta.get("source") or "")
+        words = str(meta["words"]).strip() if meta.get("words") else q
+        entry |= {"words": words, "source": str(meta.get("source") or "")}
         if meta.get("supersedes"):
             entry["supersedes"] = str(meta["supersedes"])
     if kind == "deviation" and meta.get("criterion"):
@@ -694,7 +696,7 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                 ppr = p.get("pr") if isinstance(p, Mapping) else None
                 st = got.get((p["repo"], ppr), "UNKNOWN") if ppr is not None else "UNKNOWN"
                 if st in ("MERGED", "CLOSED"):
-                    claimed[f["id"]] = {"pr": ppr, "state": st}
+                    claimed[f["id"]] = {"repo": p["repo"], "pr": ppr, "state": st}
                 elif blocked is None:
                     why = "PR unknown" if ppr is None else f"PR #{ppr} {'is open' if st == 'OPEN' else 'state unknown'}"
                     blocked = f"{f['id']} already has a pending put ({why})"
@@ -760,7 +762,7 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                 await spawned("git", "-C", str(target.clone), "worktree", "remove", "--force", str(wt))
                 await spawned("git", "-C", str(target.clone), "branch", "-D", branch)
     except Exception as error:
-        closed = {cid: c["pr"] for cid, c in claimed.items() if c["state"] == "CLOSED"}
+        closed = {cid: [c["repo"], c["pr"]] for cid, c in claimed.items() if c["state"] == "CLOSED"}
         err = {"op": "context.write", "id": record_id, "repo": repo_name, "path": rel_path}
         err |= {"lane": data["lane"], "error": repr(error)} | multi | ({"op_id": data["op"]} if data.get("op") else {})
         return "context.failed", record_id, err | ({"closed": closed} if closed else {})
