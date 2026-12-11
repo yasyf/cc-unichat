@@ -16,7 +16,7 @@ from . import changes, intake, pages, picture, prcard
 from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
 from .model import Ask, Decision, Effect, Event, Lane, Post, State, Task
-from .reduce import AFTER, Result, lane_of, on, owning, publish, undo_until, valid_cover
+from .reduce import AFTER, Result, active_card, lane_of, on, owning, publish, undo_until, valid_cover
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
 TRANSPORT_VERBS = {"send", "reply", "edit", "react", "status", "channel-create"}
@@ -314,13 +314,8 @@ def links(doc: Doc, state: State) -> dict[str, str]:
 
 def resolved(target: str, state: State) -> str:
     match state.subjects.get(target):
-        case Decision():
-            posts = (
-                p.ref
-                for p in reversed(list(state.of(Post)))
-                if p.about == target and p.ref and not (p.gone or p.folded)
-            )
-            return next(posts, "")
+        case Decision() as dec:
+            return card.ref if (card := active_card(state.subjects, dec)) else ""
         case Post(ref=str(ref), gone=False):
             return ref
         case pages.Page(id=id):

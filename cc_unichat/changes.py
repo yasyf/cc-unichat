@@ -454,7 +454,7 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
             state, closed_cards = withdraw(state, event, approval.id, "the PR was held" if change.held else "withdrawn")
             effects = [*effects, *closed_cards]
         elif current and approval.doc != (body := offer(change)):
-            state, more = redraw(state.put(replace(approval, doc=body)), event, approval.id, body)
+            state, more = reduce.replace_card(state, event, approval, body)
             effects, updated = [*effects, *more], approval.id
         if ok and change.verdict == "green" and change.fresh and change.queued != change.head:
             effects = [*effects, Effect("enqueue", {"change": change.id, "head": change.head})]
@@ -533,7 +533,8 @@ def apply_report(
             pq = PastQueue(
                 id=id, wait=OWNER, ask=change.ask, lane=change.lane, doc=card, change=change.id, head=change.head
             )
-            state, posted = publish(state.put(pq), event, addressed(state, event, f"post-{id}.{event.seq}", id, card))
+            state = state.put(pq)
+            state, posted = publish(state, event, addressed(state, event, f"post-{id}.{event.seq}", id, card))
             change, effects = replace(change, bypass=id), [*effects, *posted]
     return advance(state, event, change, effects)
 
