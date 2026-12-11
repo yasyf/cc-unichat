@@ -925,10 +925,18 @@ HANDLERS["host.released"] = lambda s, e: (s.drop(e.subject), [])
 HANDLERS |= dict.fromkeys(
     ("transport.heard", "reacted", "post.retracted", "person.said", "owner.reacted"), lambda s, e: (s, [])
 )
-HANDLERS["effect.failed"] = lambda s, e: (
-    s if e.data["kind"] == "host.release" else s.defect(f"effect.failed:{e.data['kind']}"),
-    [],
-)
+
+
+@on("effect.failed")
+def effect_failed(state: State, event: Event) -> Result:
+    kind, refused = event.data["kind"], event.data.get("refused")
+    state = state if kind == "host.release" else state.defect(f"effect.failed:{kind}")
+    if kind != "canvas":
+        return state, []
+    lid = event.data.get("lane") or (refused.get("lane") if isinstance(refused, Mapping) else None)
+    lanes = state.of(Lane) if lid is None else (s for s in (state.subjects.get(lid),) if isinstance(s, Lane))
+    stuck = [replace(ln, canvassing=False, canvas=None) for ln in lanes if ln.canvassing]
+    return (state.put(*stuck) if stuck else state), []
 
 
 def lane_work(state: State) -> tuple[list[Lane], dict[str, set[str]], dict[str, set[str]], set[str], list[Any]]:
