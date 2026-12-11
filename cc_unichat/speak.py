@@ -128,7 +128,7 @@ def replied_in_thread(state: State, event: Event) -> Result:
 def rewritten(state: State, event: Event) -> Result:
     post, n, w = state.subjects.get(event.subject), event.data.get("doc"), event.data.get("was")
     cur = {k: v for k, v in post.doc.items() if k != "thread"} if isinstance(post, Post) else None
-    sup = any(p.supersedes == event.subject and not p.gone for p in state.of(Post))
+    sup = any(p.supersedes == event.subject and not (p.gone or reduce.under(p, post)) for p in state.of(Post))
     if not isinstance(post, Post) or post.gone or post.folded or not post.ref or sup or cur != w:
         return state, []
     try:

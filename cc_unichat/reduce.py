@@ -252,7 +252,7 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str,
     effects: list[Effect] = []
     for post in (state[id] for id in fold):
         c = state.subjects.get((covers or {}).get(post.id) or "")
-        live = c.id if isinstance(c, Post) and not (c.gone or c.folded) else None
+        live = c.id if isinstance(c, Post) and not (c.gone or c.folded or under(c, post)) else None
         state, more = fold_posts(state, event, [post], live)
         effects += more
     return state, effects
@@ -830,6 +830,17 @@ def permalink(ref: str | None, thread: bool = False) -> str | None:
     return f"{found[1]}/{found[3]}{found[4]}" if thread and found[3] else f"{found[1]}/{found[2]}"
 
 
+def thread_of(post: Post) -> str:
+    ref, to = permalink(post.ref), post.to if post.to and post.to.startswith("https://") else post.ref
+    return (a if ref and (a := permalink(post.ref, True)) != ref else permalink(to, True)) or ""
+
+
+def under(post: Subject | None, root: Subject | None) -> bool:
+    if not (isinstance(post, Post) and isinstance(root, Post)):
+        return False
+    return post.id == f"{root.id}.thread" or bool(r := permalink(root.ref)) and thread_of(root) == r == thread_of(post)
+
+
 def about(state: State, root: str) -> Subject | None:
     if ask := next((a for a in state.of(Ask) if permalink(a.source) == root), None):
         return ask
@@ -887,7 +898,7 @@ def published(state: State, event: Event) -> Result:
         return state, [*effects, *more]
     if post.folded:
         return state, effects
-    if (old := state.subjects.get(post.supersedes or "")) and not (old.gone or old.folded):
+    if (old := state.subjects.get(post.supersedes or "")) and not (old.gone or old.folded or under(post, old)):
         state, more = tidy(state, event, (old.id,), {old.id: post.id})
         effects += more
     if post.done and isinstance(about, Ask) and about.open:

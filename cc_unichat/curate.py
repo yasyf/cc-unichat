@@ -8,7 +8,7 @@ from .doc import Doc
 from .hosts import PROFILES, seq
 from .judge import Pick, Questions, question
 from .model import WEB, Ask, Decision, Effect, Event, Post, State, Subject, Wait
-from .reduce import AFTER, RULES, WAKE, Result, label, lane_of, on, owning, permalink, publish, tidy
+from .reduce import AFTER, RULES, WAKE, Result, label, lane_of, on, owning, permalink, publish, thread_of, tidy, under
 from .speak import flat
 from .spend import clock
 
@@ -21,6 +21,7 @@ ASK = (
     " an open card, so nothing is deleted. What should happen to `posts.{id}`?"
 )
 PICKS = {"keep": "Keep it as it is.", "fold": "Fold it."}
+thread = thread_of
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -28,15 +29,15 @@ class Curation(Subject):
     lane: str
 
 
-def thread(post: Post) -> str:
-    return permalink(post.to if post.to and post.to.startswith("https://") else post.ref, True) or ""
+def candidates(posts: list[Post]) -> list[Post]:
+    return [p for p in posts[:-1] if not under(p, p)]
 
 
 def covers(posts: list[Post]) -> dict[str, str]:
     return {
         p.id: later[-1]
         for i, p in enumerate(posts[:-1])
-        if (later := [q.id for q in posts[i + 1 :] if not q.folded and q.about == p.about and q.id != f"{p.id}.thread"])
+        if (later := [q.id for q in posts[i + 1 :] if not (q.folded or under(q, p)) and q.about == p.about])
     }
 
 
@@ -74,8 +75,7 @@ def curated(state: State, event: Event) -> Result:
         live = [replace(p, folded=p.folded or p.id in fold) for p in posts]
         state, more = tidy(state, event, fold, covers(live) or None)
         return state, [*effects, *more]
-    now = Curation(id=f"curate-{event.subject}", wait=Wait(deadline=event.at), lane=event.subject)
-    return state.put(now), []
+    return state.put(Curation(id=f"curate-{event.subject}", wait=Wait(deadline=event.at), lane=event.subject)), []
 
 
 def armed(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
@@ -98,12 +98,11 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
 
 def wake(state: State, event: Event, cur: Curation) -> Result:
     posts = shown(state, cur.lane)
-    keys = [thread(p) for p in posts]
     heard = {
         k: seq(a.id) for a in state.of(Ask) if a.source.startswith("https://") and (k := permalink(a.source, True))
     }
-    unanswered = [k for p, k in zip(posts, keys) if seq(p.id) > heard.get(k, 0)]
-    if not (threads := [k for k in dict.fromkeys(unanswered) if keys.count(k) > 1]):
+    unanswered = [k for p in posts if seq(p.id) > heard.get(k := thread(p), 0)]
+    if not (threads := [k for k in dict.fromkeys(unanswered) if candidates([p for p in posts if thread(p) == k])]):
         return state.put(replace(cur, wait=None)), []
     state = state.put(replace(cur, wait=Wait(deadline=event.at + LEASE)))
     return state, [Effect("judge", {"question": "curate", "about": cur.id, "thread": key}) for key in threads]
@@ -114,8 +113,8 @@ WAKE[Curation] = wake
 
 
 def picked(state: State, data: Mapping[str, Any], answers: Mapping[str, bool | str]) -> dict[str, Any]:
-    fold = [id for id, got in answers.items() if got == "fold"]
     posts = [p for p in shown(state, state[data["about"]].lane) if thread(p) == data["thread"]]
+    fold = [p.id for p in candidates(posts) if answers.get(p.id) == "fold"]
     covered = covers([replace(p, folded=p.folded or p.id in fold) for p in posts])
     return {"fold": fold, "covers": {id: covered[id] for id in fold if id in covered}}
 
@@ -148,13 +147,13 @@ def ask(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Question
             ASK.format(id=p.id),
             PICKS | ({"fold": f"Fold it as covered by `posts.{c}`."} if (c := covered.get(p.id)) else {}),
         )
-        for p in posts[:-1]
+        for p in candidates(posts)
     }
 
 
 @on("judge:curate")
 def judged(state: State, event: Event) -> Result:
     cur = state[event.subject]
-    state = state.put(replace(cur, wait=None))
-    fold = tuple(id for id in event.data.get("fold", ()) if not refused(state.subjects, cur.lane, {"fold": [id]}))
-    return tidy(state, event, fold, event.data.get("covers"))
+    ok = [id for id in event.data.get("fold", ()) if not refused(state.subjects, cur.lane, {"fold": [id]})]
+    fold = tuple(id for id in ok if not under(state[id], state[id]))
+    return tidy(state.put(replace(cur, wait=None)), event, fold, event.data.get("covers"))

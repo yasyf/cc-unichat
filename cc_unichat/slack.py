@@ -16,7 +16,7 @@ from . import changes, intake, pages, picture, prcard
 from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
 from .model import Ask, Decision, Effect, Event, Lane, Post, State, Task
-from .reduce import AFTER, Result, lane_of, on, owning, publish, undo_until
+from .reduce import AFTER, Result, lane_of, on, owning, publish, under, undo_until
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
 TRANSPORT_VERBS = {"send", "reply", "edit", "react", "status", "channel-create"}
@@ -262,7 +262,8 @@ def uncovered(before: State, after: State, event: Event, effects: list[Effect]) 
         return after, effects
     already = {e.data["post"] for e in effects if e.kind == "publish"}
     for post in [p for p in after.of(Post) if p.folded and p.cover in hid and not p.gone]:
-        after = after.put(post := replace(post, cover=after[post.cover].cover))
+        cov = after[post.cover].cover
+        after = after.put(post := replace(post, cover=None if under(after.subjects.get(cov or ""), post) else cov))
         if post.ref and post.id not in already and (post.cover is None or after[post.cover].ref):
             after, more = publish(after, event, post)
             effects = [*effects, *more]

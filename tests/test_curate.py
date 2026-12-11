@@ -94,9 +94,10 @@ def test_curation_cannot_delete_posts_and_only_offers_keep_or_fold() -> None:
     effects = story("curated", "lane-a", fold=[alone, root])
     assert effects == [Effect("publish", {"post": alone}), Effect("publish", {"post": root})]
     assert story.state[alone].folded is True and story.state[alone].cover == reply_id and not story.state[alone].gone
-    assert story.state[root].folded is True and story.state[root].cover == reply_id and not story.state[root].gone
+    assert story.state[root].folded is True and story.state[root].cover is None and not story.state[root].gone
     story("curated", "lane-a", fold=[reply_id])
-    assert story.state[root].cover is None and not story.state[root].gone and not story.state[reply_id].gone
+    assert story.state[alone].cover is None and story.state[root].cover is None
+    assert not story.state[root].gone and not story.state[reply_id].gone
 
 
 def root_post(story: Story, text: str, n: int) -> str:
@@ -271,7 +272,7 @@ def test_fold_as_covered_is_offered_only_for_a_later_live_post_with_the_same_abo
     )
     story.state = story.state.put(thread_reply)
     _, root_qs = curate.ask(story.state, {"about": "curate-lane-a", "thread": "C1/1700000000000800"})
-    assert list(root_qs) == [root] and root_qs[root].options == {"keep": "Keep it as it is.", "fold": "Fold it."}
+    assert root_qs == {} and curate.covers([story.state[root], thread_reply]) == {}
 
 
 def test_bare_fold_and_folded_root_with_replies_say_only_folded() -> None:
@@ -343,12 +344,21 @@ def test_top_level_posts_in_one_dm_are_keyed_apart() -> None:
     story("post.published", reply, ref=reply_ref)
     assert curate.thread(story.state[reply]) == "D1/1700000000000010"
     story.at = story.state["curate-lane-dm"].wait.deadline
+    assert story("deadline.fired", "curate-lane-dm", deadline=story.at) == []
+
+    story.at += 1
+    reply2 = story("say", "lane-dm", doc={"blocks": [{"kind": "text", "text": "later follow-up"}]}, to=ref1)[0].data[
+        "post"
+    ]
+    reply2_ref = "https://acme.slack.com/archives/D1/p1700000000000050?thread_ts=1700000000.000010&cid=D1"
+    story("post.published", reply2, ref=reply2_ref)
+    story.at = story.state["curate-lane-dm"].wait.deadline
     effects = story("deadline.fired", "curate-lane-dm", deadline=story.at)
     assert effects == [
         Effect("judge", {"question": "curate", "about": "curate-lane-dm", "thread": "D1/1700000000000010"})
     ]
     context, questions = curate.ask(story.state, effects[0].data)
-    assert list(context["posts"]) == [p1, reply] and list(questions) == [p1]
+    assert list(context["posts"]) == [p1, reply, reply2] and list(questions) == [reply]
 
 
 def test_folding_the_stored_cover_updates_or_clears_the_folded_posts_link() -> None:
@@ -592,3 +602,98 @@ def test_curation_never_touches_unpublished_posts_or_open_answered_or_withdrawn_
     story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "No longer needed."}]}, withdraws=second_card.about)
     assert "keeps its card form" in (curate.refused(story.state.subjects, "lane-a", {"fold": [second_card.id]}) or "")
     assert second_card.id not in [p.id for p in curate.shown(story.state, "lane-a", folded=True)]
+
+
+def test_unfolded_reply_under_root_never_folds_that_root_including_indirect_supersession() -> None:
+    story = threaded()
+    root = root_post(story, "root summary", 800)
+    root_ref = story.state[root].ref
+    key = "C1/1700000000000800"
+
+    # A single unfolded reply under the root does not trigger automatic curation or cover the root.
+    story.at += 1
+    r1 = story("say", "lane-a", doc={"blocks": [{"kind": "text", "text": "reply 1"}]}, to=root_ref)[0].data["post"]
+    r1_ref = f"{root_ref[:-3]}801?thread_ts=1700000000.000800&cid=C1"
+    story("post.published", r1, ref=r1_ref)
+    story.at = story.state["curate-lane-a"].wait.deadline
+    assert story("deadline.fired", "curate-lane-a", deadline=story.at) == []
+    assert curate.covers([story.state[root], story.state[r1]]) == {}
+    assert curate.ask(story.state, {"about": "curate-lane-a", "thread": key})[1] == {}
+
+    # A second reply (addressed to the first reply, with actual Slack thread_ts=root) weighs only r1 against r2.
+    story.at += 1
+    r2 = story("say", "lane-a", doc={"blocks": [{"kind": "text", "text": "reply 2"}]}, to=f"{root_ref[:-3]}801")[
+        0
+    ].data["post"]
+    r2_ref = f"{root_ref[:-3]}802?thread_ts=1700000000.000800&cid=C1"
+    story("post.published", r2, ref=r2_ref)
+    assert curate.thread(story.state[r2]) == key
+    story.at = story.state["curate-lane-a"].wait.deadline
+    effects = story("deadline.fired", "curate-lane-a", deadline=story.at)
+    assert effects == [Effect("judge", {"question": "curate", "about": "curate-lane-a", "thread": key})]
+    context, questions = curate.ask(story.state, effects[0].data)
+    assert list(context["posts"]) == [root, r1, r2] and list(questions) == [r1]
+    assert questions[r1].options["fold"] == f"Fold it as covered by `posts.{r2}`."
+
+    # Even if an in-flight judge answer names the root, picked() and judged() refuse to fold the root.
+    assert curate.picked(story.state, effects[0].data, {root: "fold", r1: "fold"}) == {
+        "fold": [r1],
+        "covers": {r1: r2},
+    }
+    judged = story("judge.answered", "curate-lane-a", question="curate", fold=[root, r1], covers={root: r2, r1: r2})
+    assert judged == [Effect("publish", {"post": r1})]
+    assert not story.state[root].folded and story.state[r1].folded is True and story.state[r1].cover == r2
+
+    # Direct or indirect --withdraws delivered as a reply under the root never folds the root.
+    story.at += 1
+    w1 = story(
+        "say", "lane-a", doc={"blocks": [{"kind": "text", "text": "reply superseding"}]}, to=r2_ref, withdraws=root
+    )[0].data["post"]
+    w1_ref = f"{root_ref[:-3]}803?thread_ts=1700000000.000800&cid=C1"
+    effects = story("post.published", w1, ref=w1_ref)
+    assert Effect("publish", {"post": root}) not in effects and not story.state[root].folded
+
+    # Indirect supersession via slack.uncovered never points a folded root at its own reply as cover.
+    story.at += 1
+    mid = story(
+        "say", "lane-a", doc={"blocks": [{"kind": "text", "text": "channel replacement"}]}, apart=True, withdraws=root
+    )[0].data["post"]
+    mid_ref = "https://acme.slack.com/archives/C1/p1700000000000850"
+    story("post.published", mid, ref=mid_ref)
+    assert story.state[root].folded is True and story.state[root].cover == mid
+
+    story.at += 1
+    indirect = story(
+        "say", "lane-a", doc={"blocks": [{"kind": "text", "text": "reply withdrawing mid"}]}, to=root_ref, withdraws=mid
+    )[0].data["post"]
+    indirect_ref = f"{root_ref[:-3]}804?thread_ts=1700000000.000800&cid=C1"
+    story("post.published", indirect, ref=indirect_ref)
+    assert story.state[mid].folded is True and story.state[mid].cover == indirect
+    assert story.state[root].folded is True and story.state[root].cover is None
+
+    # A reply delivered via post.to without thread_ts in ref still counts as under the root.
+    story.at += 1
+    root2 = root_post(story, "second root", 900)
+    r_no_ts = story(
+        "say", "lane-a", doc={"blocks": [{"kind": "text", "text": "no ts"}]}, to=story.state[root2].ref, withdraws=root2
+    )[0].data["post"]
+    story("post.published", r_no_ts, ref="https://acme.slack.com/archives/C1/p1700000000000901")
+    assert not story.state[root2].folded and curate.thread(story.state[r_no_ts]) == "C1/1700000000000900"
+
+    # Auto-placed --withdraws on an ask root (place() threads it under the root) never folds the root.
+    story.at += 1
+    story("lane.asked", "lane-a", text="track release")
+    ask_id = f"ask-{story.state.seq}"
+    ask_root = story("say", ask_id, doc={"blocks": [{"kind": "text", "text": "initial status"}]})[0].data["post"]
+    ask_root_ref = "https://acme.slack.com/archives/C1/p1700000000000950"
+    story("post.published", ask_root, ref=ask_root_ref)
+    auto_reply = story(
+        "say", ask_id, doc={"blocks": [{"kind": "text", "text": "follow-up status"}]}, withdraws=ask_root
+    )[0].data["post"]
+    assert story.state[auto_reply].to == ask_root_ref
+    story(
+        "post.published",
+        auto_reply,
+        ref="https://acme.slack.com/archives/C1/p1700000000000951?thread_ts=1700000000.000950&cid=C1",
+    )
+    assert not story.state[ask_root].folded
