@@ -1050,6 +1050,10 @@
       "default": true,
       "type": "int | None"
     },
+    "prior": {
+      "default": true,
+      "type": "tuple[str, str | None] | None"
+    },
     "repo": {
       "default": true,
       "type": "str"

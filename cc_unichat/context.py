@@ -31,7 +31,7 @@ ROOT_IDLESS = frozenset({"PRIMER.md", "RULES.md", "brief.md", "architecture.md",
 IDLESS_KINDS = frozenset({"notes", "requirements"})
 FRONT = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 HEADING, QUOTE = re.compile(r"^#\s+(.+)$", re.MULTILINE), re.compile(r"^>\s*(.+)$", re.MULTILINE)
-DIGITS, DV_ID = re.compile(r"(\d+)"), re.compile(r"DV-(.+)-(\d+)")
+DIGITS, DV_ID, HEX = re.compile(r"(\d+)"), re.compile(r"DV-(.+)-(\d+)"), re.compile(r"[0-9a-fA-F]{7,40}")
 SLUG, PART = re.compile(r"[^a-z0-9]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -287,7 +287,13 @@ RULES["lane.configured"] = lambda _s, _subject, data: (
 
 
 def update_pending(state: State, ids: Iterable[str], **kw: Any) -> State:
-    recs = [replace(r, **kw) for i in ids if isinstance(r := state.subjects.get(i), Record) and r.status == "pending"]
+    recs = [
+        replace(r, status=r.prior[0], lane=r.prior[1], pr=None, prior=None)
+        if kw.get("status") and r.prior
+        else replace(r, **kw)
+        for i in ids
+        if isinstance(r := state.subjects.get(i), Record) and r.status == "pending"
+    ]
     return state.put(*recs) if recs else state
 
 
@@ -298,7 +304,7 @@ def next_id(state: State, project: str, prefix: str, width: int) -> str:
 
 
 def resolve_one(state: State, subject: str, data: Mapping[str, Any], seq: int = 0) -> dict[str, Any]:
-    text, raw_name = data.get("text", ""), data.get("name")
+    text, raw_name, read = data.get("text", ""), data.get("name"), str(data.get("read") or "").strip()
     meta, body = parse(text)
     if (lane := resolve_lane(state, subject, data, meta)) is None or not lane.context:
         raise ValueError("no lane with a bound context: bind one with ccu lane <lane> --context <repo>:<path>")
@@ -316,13 +322,21 @@ def resolve_one(state: State, subject: str, data: Mapping[str, Any], seq: int = 
     derived = fixed.get(kind) or (f"RS-{rec_lane}" if kind == "research" and not raw_id else raw_id)
     existing = state.subjects.get(f"{project}/{derived}") if derived else None
     if isinstance(existing, Record):
-        local_id, rel_path, kind = derived, existing.path, existing.kind or kind
+        if existing.status == "pending":
+            raise ValueError(f"{existing.id} already has a pending put")
+        if existing.commit and not read:
+            raise ValueError(f"{existing.id} already exists at {existing.path}; pass --read <commit> to update it")
+        local_id, kind = derived, existing.kind or kind
+        title = title_of(meta, body, local_id)
+        rel_path = existing.path if existing.commit else target_path(base, kind, local_id, title, rec_lane)
         if not (valid_rel(rel_path) and rel_path.startswith(f"{base}/")):
             raise ValueError(f"{rel_path} escapes {base}")
     else:
         if kind in NUMBERED or (kind == "deviation" and not raw_id):
             if lane.indexed is None:
                 raise PermissionError(f"{lane.id} has not finished indexing {lane.context}")
+            if raw_id and kind in NUMBERED:
+                raise ValueError(f"{project}/{raw_id} does not exist; omit id: to create a new {kind}")
             prefix, width = (NUMBERED[kind][0], NUMBERED[kind][2]) if kind in NUMBERED else (f"DV-{rec_lane}-", 2)
             local_id = next_id(state, project, prefix, width)
         elif derived:
@@ -331,28 +345,23 @@ def resolve_one(state: State, subject: str, data: Mapping[str, Any], seq: int = 
             if isinstance(raw_name, str) and ("/" in raw_name or "\\" in raw_name):
                 raise ValueError(f"invalid record name: {raw_name!r}")
             local_id = check(Path(raw_name or f"rec-{seq}").stem, "record id")
-        rel_path = target_path(base, kind, local_id, title_of(meta, body, local_id), rec_lane)
-    return {
-        "lane": lane,
-        "repo": repo_name,
-        "base": base,
-        "id": f"{project}/{local_id}",
-        "local": local_id,
-        "kind": kind,
-        "path": rel_path,
-        "title": title_of(meta, body, local_id),
-        "rec_lane": rec_lane,
-        "existing": existing,
-        "meta": meta,
-        "text": text,
-    }
+        title = title_of(meta, body, local_id)
+        rel_path = target_path(base, kind, local_id, title, rec_lane)
+    if not isinstance(existing, Record) and any(
+        s.op == "context.write" and not s.error and s.repo == repo_name and any(p == rel_path for _, p in s.records)
+        for s in state.of(Pending)
+    ):
+        raise ValueError(f"{rel_path} already has a pending put")
+    head = {"lane": lane, "repo": repo_name, "base": base, "id": f"{project}/{local_id}", "local": local_id}
+    mid = {"kind": kind, "path": rel_path, "title": title, "rec_lane": rec_lane}
+    return head | mid | {"existing": existing, "meta": meta, "text": text}
 
 
 def resolve_put(state: State, subject: str, data: Mapping[str, Any], seq: int = 0) -> list[dict[str, Any]]:
     raw_files = data.get("files")
     if raw_files is not None and (not isinstance(raw_files, list) or not raw_files):
         raise ValueError("context.put files must be a non-empty list")
-    shared = {k: data[k] for k in ("run", "lane") if data.get(k)}
+    shared = {k: data[k] for k in ("run", "lane", "read") if data.get(k)}
     items = [shared | item for item in raw_files] if raw_files is not None else [dict(data)]
     work, out, paths = state, [], set()
     for i, item in enumerate(items):
@@ -392,44 +401,23 @@ def put(state: State, event: Event) -> Result:
         skip = rel_path.rpartition("/")[0] == p["base"] and Path(rel_path).name in ROOT_IDLESS
         lid = None if p["kind"] in IDLESS_KINDS else p["local"]
         text = p["text"] if skip else stamp(p["text"], lid, p["rec_lane"], kind=p["kind"], updated=day)
+        committed = isinstance(ex, Record) and bool(ex.commit)
         if not skip:
-            records.append(
-                Record(
-                    id=p["id"],
-                    wait=ex.wait if isinstance(ex, Record) else None,
-                    kind=p["kind"],
-                    path=rel_path,
-                    title=p["title"],
-                    status="pending",
-                    cites=as_cites(p["meta"].get("cites")),
-                    lane=first["lane"].id,
-                    commit=ex.commit if isinstance(ex, Record) else "",
-                    repo=p["repo"],
-                    run=event.data.get("run"),
-                )
-            )
-        files.append({"id": p["id"], "path": rel_path, "text": text, "title": p["title"]})
-    op = Pending(
-        id=f"ctx-op-{event.seq}",
-        wait=None,
-        op="context.write",
-        repo=first["repo"],
-        lane=first["lane"].id,
-        record=first["id"],
-        path=first["path"],
-        records=tuple((p["id"], p["path"]) for p in items),
-    )
-    payload: dict[str, Any] = {
-        "repo": first["repo"],
-        "base": first["base"],
-        "path": first["path"],
-        "id": first["id"],
-        "title": first["title"],
-        "lane": first["lane"].id,
-        "op": op.id,
-        "read": event.data.get("read", ""),
-        **({"files": files} if len(files) > 1 else {"text": files[0]["text"]}),
-    }
+            if committed:
+                rec = replace(ex, status="pending", lane=first["lane"].id, pr=None, prior=(ex.status, ex.lane))
+            else:
+                cites = as_cites(p["meta"].get("cites"))
+                rec = Record(id=p["id"], wait=None, kind=p["kind"], path=rel_path, title=p["title"], status="pending")
+                rec = replace(rec, cites=cites, lane=first["lane"].id, repo=p["repo"], run=event.data.get("run"))
+            records.append(rec)
+        extra = {"update": True} if committed else {}
+        files.append({"id": p["id"], "path": rel_path, "text": text, "title": p["title"]} | extra)
+    op = Pending(id=f"ctx-op-{event.seq}", wait=None, op="context.write", repo=first["repo"], lane=first["lane"].id)
+    op = replace(op, record=first["id"], path=first["path"], records=tuple((p["id"], p["path"]) for p in items))
+    single = {"text": files[0]["text"]} | ({"update": True} if files[0].get("update") else {})
+    head = {"repo": first["repo"], "base": first["base"], "path": first["path"], "id": first["id"]}
+    tail = {"title": first["title"], "lane": first["lane"].id, "op": op.id, "read": event.data.get("read", "")}
+    payload: dict[str, Any] = head | tail | ({"files": files} if len(files) > 1 else single)
     return state.put(*records, op), [Effect("context.write", payload)]
 
 
@@ -437,9 +425,11 @@ def put(state: State, event: Event) -> Result:
 def written(state: State, event: Event) -> Result:
     if (op_id := event.data.get("op")) and op_id in state.subjects:
         state = state.drop(op_id)
+    ids = event.data.get("ids") or (event.subject,)
     if raw := event.data.get("pr"):
-        pr = int(str(raw).rstrip("/").rpartition("/")[2])
-        state = update_pending(state, event.data.get("ids") or (event.subject,), pr=pr)
+        state = update_pending(state, ids, pr=int(str(raw).rstrip("/").rpartition("/")[2]))
+    elif event.data.get("unchanged"):
+        state = update_pending(state, ids, status="open")
     return state, []
 
 
@@ -706,7 +696,10 @@ def record_entry(project: str, path: str, content: str) -> dict[str, Any] | None
 @executor("context.write")
 async def write(id: str, effect: Effect, state: State) -> Outcome:
     data, repo_name, rel_path, record_id = effect.data, effect.data["repo"], effect.data["path"], effect.data["id"]
-    files = data.get("files") or [{"id": record_id, "path": rel_path, "text": data["text"], "title": data["title"]}]
+    files = data.get("files") or [
+        {"id": record_id, "path": rel_path, "text": data["text"], "title": data["title"]}
+        | ({"update": True} if data.get("update") else {})
+    ]
     ids, paths = [f["id"] for f in files], [f["path"] for f in files]
     multi = {"ids": ids, "paths": paths} if len(files) > 1 else {}
     try:
@@ -725,19 +718,31 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
             wt = Path(tmp) / "wt"
             await git(target.clone, "worktree", "add", "-b", branch, str(wt), head)
             try:
+                g = ("git", "-C", str(wt))
                 targets, read = [(safe_dest(wt, data["base"], f["path"]), f) for f in files], data.get("read", "")
-                for _, f in targets:
-                    was = await spawned("git", "-C", str(wt), "rev-parse", f"{read}:{f['path']}")
-                    now = await spawned("git", "-C", str(wt), "rev-parse", f"HEAD:{f['path']}")
-                    if now[0] == 0 and (not read or was[0] != 0 or now[1] != was[1]):
+                if read and (
+                    not HEX.fullmatch(read) or (await spawned(*g, "rev-parse", "--verify", f"{read}^{{commit}}"))[0]
+                ):
+                    raise RuntimeError(f"unknown --read commit {read!r}")
+                for dest, f in targets:
+                    lid = f["id"].partition("/")[2]
+                    for p in dest.parent.glob(f"{lid}*.md") if PREFIXES.get(lid[:2]) in NUMBERED else ():
+                        if p != dest and (p.stem == lid or p.stem.startswith(f"{lid}-")):
+                            raise RuntimeError(f"{f['id']} already exists on main at {p.relative_to(wt).as_posix()}")
+                    was = await spawned(*g, "rev-parse", f"{read}:{f['path']}") if read else (1, "")
+                    now = await spawned(*g, "rev-parse", f"HEAD:{f['path']}")
+                    stale = (now[0] == 0 and (not read or was[0] != 0 or now[1] != was[1])) or (
+                        read and was[0] == 0 and now[0] != 0
+                    )
+                    if stale or (f.get("update") and was[0] != 0):
                         raise RuntimeError(f"{f['path']} changed on main since {read or 'no --read'}")
                 for dest, f in targets:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_text(f["text"])
                 await git(wt, "add", *paths)
                 out = {"repo": repo_name, "path": rel_path} | multi | ({"op": data["op"]} if data.get("op") else {})
-                if (await spawned("git", "-C", str(wt), "diff", "--cached", "--quiet"))[0] == 0:
-                    return "context.written", record_id, out
+                if (await spawned(*g, "diff", "--cached", "--quiet"))[0] == 0:
+                    return "context.written", record_id, out | {"unchanged": True}
                 await git(wt, "commit", "-m", headline)
                 await git(wt, "push", "-u", "--force", "origin", branch)
                 lines = "\n".join(f"- `{f['id']}` (`{f['path']}`)" for f in files)
