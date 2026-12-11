@@ -22,7 +22,8 @@ SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell".split()
+    "lane.asked ask.deliverable curated problem tell "
+    "cleanup.verify cleanup.handed_off cleanup.claimed cleanup.acquired".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
@@ -49,6 +50,34 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
         if not ok:
             return f"{subject} is outside this run's lane"
+    if kind in ("cleanup.verify", "cleanup.handed_off", "cleanup.claimed", "cleanup.acquired"):
+        if not isinstance(target := subjects.get(subject), Run):
+            return f"{subject} is not a run"
+        if not ((local and not data.get("run")) or (lane and lane == target.lane)):
+            return f"{subject} is outside this run's lane"
+        if kind == "cleanup.acquired":
+            if not target.lane:
+                return f"{subject} has no lane"
+            return None if isinstance(r := data.get("resource"), str) and r.strip() else "resource must be non-empty"
+        if target.cleanup not in ("owned", "handed_off"):
+            return f"{subject} has no open cloud cleanup obligation"
+        if kind == "cleanup.handed_off":
+            excl = target.about if not target.open else None
+            return (
+                None
+                if reduce.valid_cleanup_owner(subjects, target.lane, data.get("owner"), exclude=excl)
+                else "handoff must name an open task in the same lane or the lane itself"
+            )
+        if kind == "cleanup.claimed":
+            return None if isinstance(c := data.get("claim"), str) and c.strip() else "claim must be non-empty"
+        if "proof" in data:
+            return "free text is a claim, never verification; use ccu cleanup claim or an automated verifier"
+        if target.open:
+            return f"{target.id} is still open; stop its task first"
+        task = subjects.get(target.about)
+        rname = task.repo if isinstance(task, Task) else None
+        automated = bool(rname) and type(changes.repo(rname)).verify_teardown is not changes.Repo.verify_teardown
+        return None if automated else f"{target.id} has no automated teardown verifier; record a claim or hand off"
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
     if kind == "lane.asked":

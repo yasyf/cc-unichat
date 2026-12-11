@@ -225,6 +225,10 @@ class Repo:
             if not NOT_QUEUED.search(str(error)):
                 raise
 
+    async def verify_teardown(self, run: Any) -> str | None:
+        """Verify cloud teardown for RUN; return provider proof, or None when incomplete or unsupported."""
+        return None
+
 
 def repo(name: str) -> Repo:
     return REPOS.get(name) or Repo(name, {})

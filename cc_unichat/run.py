@@ -27,7 +27,7 @@ from typing import Any, BinaryIO
 import httpx
 
 from . import codex, config, context, effects, hosts, reduce, spend
-from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawned
+from .changes import CHANGE_ID, REPOS, Approval, Change, Repo, identities, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
@@ -187,6 +187,23 @@ def projection(state: State, about: str) -> dict[str, Any]:
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
+    handoffs = [
+        r
+        for r in state.of(Run)
+        if r.cleanup == "handed_off"
+        and ((is_lane and r.lane == lane) or (isinstance(subject, Task) and r.cleanup_owner == subject.id))
+    ]
+    if handoffs:
+        out["cleanup"] = [
+            {
+                "id": r.id,
+                "task": r.about,
+                "owner": r.cleanup_owner,
+                "evidence": list(r.cleanup_evidence),
+                "why": r.cleanup_why,
+            }
+            for r in sorted(handoffs, key=lambda r: seq(r.id))
+        ]
     bound = state[lane] if lane and isinstance(state.subjects.get(lane), Lane) else None
     out |= {"ledger": list(recent)} if bound and (recent := bound.ledger[bound.briefed :]) else {}
     out |= {"brief": bound.brief} if bound and bound.brief else {}
@@ -197,7 +214,7 @@ def normalized(proj: Mapping[str, Any]) -> dict[str, Any]:
     raw: dict[str, Any] = json.loads(json.dumps(proj, default=sorted))
     out: dict[str, Any] = {}
     for key, value in raw.items():
-        if key == "returns":
+        if key in ("returns", "cleanup"):
             continue
         if key == "subject" and isinstance(value, dict):
             out[key] = {k: v for k, v in value.items() if k not in LANE_QUIET}
@@ -582,6 +599,31 @@ def header(stream: Path) -> tuple[dict[str, Any], int]:
     return parse_json(line) if line.endswith(b"\n") else {}, len(line)
 
 
+ACQUIRE = re.compile(
+    r"\bi-[0-9a-f]{8,17}\b|"
+    r"\baws\s+(?:ec2\s+run-instances|rds\s+create-db-\S+|ecs\s+run-task|eks\s+create-\S+|"
+    r"autoscaling\s+create-\S+|lightsail\s+create-\S+|cloudformation\s+(?:create-stack|deploy))\b|"
+    r"\b(?:terraform|tofu)\s+apply\b|\bpulumi\s+up\b|"
+    r"\bgcloud\s+compute\s+instances\s+create\b|\baz\s+vm\s+create\b|\b(?:run_instances|create_instances)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def find_evidence(text: str) -> list[str]:
+    return list(dict.fromkeys(" ".join(m.group(0).split())[:80] for m in ACQUIRE.finditer(text)))[:20]
+
+
+def stream_evidence(stream: Path | None) -> list[str]:
+    if not (stream and stream.is_file()):
+        return []
+    found: list[str] = []
+    for line in stream.read_bytes().splitlines():
+        if parse_json(line).get("type") in ("ccu.start", "ccu.exit"):
+            continue
+        found += find_evidence(line.decode("utf-8", "replace"))
+    return list(dict.fromkeys(found))[:20]
+
+
 async def abort_workspace(head: Mapping[str, Any], stream: Path, state: State) -> dict[str, Any]:
     ws, box_host = head.get("workspace"), head.get("host")
     if not ws:
@@ -616,7 +658,8 @@ async def start_job(
                 stream.write_text(json.dumps(head) + "\n")
             env = (await inherited_env()) | {"CCU_RUN": data["run"]}
             pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
-            return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
+            ev = {"evidence": found} if (found := find_evidence(cmd)) else {}
+            return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"} | ev
         if not head:
             await refresh_remote_config(claim := remote("pool", "claim", step))
             c = json.loads(await output(*claim))
@@ -634,7 +677,8 @@ async def start_job(
             data["run"],
             {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}", **leftover},
         )
-    extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
+    ev = {"evidence": found} if (found := find_evidence(cmd)) else {}
+    extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} | ev
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
 
 
@@ -642,7 +686,15 @@ async def start_job(
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
     gate, head = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}
-    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, state[data["run"]], time.time()):
+    run_obj = state[data["run"]]
+    if (
+        (not run_obj.open or reduce.task_stopped(state, run_obj))
+        and not gate.exists()
+        and not head.get("workspace")
+        and not head.get("agent_id")
+    ):
+        return "run.ended", data["run"], {"outcome": "stopped", "result": "stopped before launch", "launched": False}
+    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, run_obj, time.time()):
         return "run.held", data["run"], dict(data)
     stream.parent.mkdir(parents=True, exist_ok=True)
     if data["role"] == JOB:
@@ -940,10 +992,11 @@ def silent(stream: Path) -> str | None:
 def ending(
     result: Mapping[str, Any] | None, code: int | None, offset: int, why: str | None = None, stream: Path | None = None
 ) -> dict[str, Any]:
+    ev = {"evidence": found} if (found := stream_evidence(stream)) else {}
     if result is None:
         if code is not None and stream and (never := silent(stream)):
-            return {"outcome": "unstarted", "offset": offset, "result": f"unstarted: {never}"}
-        return {"outcome": "lost", "offset": offset} | ({"result": why} if why else {})
+            return {"outcome": "unstarted", "offset": offset, "result": f"unstarted: {never}"} | ev
+        return {"outcome": "lost", "offset": offset} | ({"result": why} if why else {}) | ev
     usage = result.get("modelUsage", {})
     fields = {"input": "inputTokens", "output": "outputTokens", "cache_read": "cacheReadInputTokens"}
     fields |= {"cache_write": "cacheCreationInputTokens"}
@@ -955,7 +1008,7 @@ def ending(
     last = codex.token_usage(HOME / "codex", sid, kind="last") if (sid := result.get("session_id")) else {}
     out |= {"context": last["input_tokens"]} if last else {}
     text = result.get("result") or (why if code is None else None)
-    return out | {"session": result.get("session_id"), "result": text, "offset": offset}
+    return out | {"session": result.get("session_id"), "result": text, "offset": offset} | ev
 
 
 def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | None:
@@ -996,7 +1049,7 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
     exit_line = json.dumps({"type": "ccu.exit", "code": code, "why": why}) if why else EXIT + f"{json.dumps(code)}}}"
     with path.open("a") as out:
         out.write(json.dumps(rec) + "\n" + exit_line + "\n")
-    return "run.ended", run.id, ending(rec, code, path.stat().st_size, why)
+    return "run.ended", run.id, ending(rec, code, path.stat().st_size, why, path)
 
 
 STEP_PROBE_TIMEOUT = 30.0
@@ -1380,11 +1433,35 @@ async def ours(pid: int | None, stream: Path) -> bool:
     return not code and any(str(g) in shown for g in gates)
 
 
+@executor("cleanup.verify")
+async def verify_cleanup(id: str, effect: Effect, state: State) -> Outcome:
+    run_obj = state.subjects.get(effect.data["run"])
+    if not isinstance(run_obj, Run):
+        return "cleanup.unverified", effect.data["run"], {"why": "unknown run"}
+    task = state.subjects.get(run_obj.about)
+    if (
+        not (isinstance(task, Task) and task.repo)
+        or type(plug := repo(task.repo)).verify_teardown is Repo.verify_teardown
+    ):
+        return "cleanup.unverified", run_obj.id, {"why": "no automated teardown verifier"}
+    try:
+        proof = await plug.verify_teardown(run_obj)
+    except Exception as error:
+        return (
+            "cleanup.unverified",
+            run_obj.id,
+            {"why": f"teardown verification failed: {type(error).__name__}: {error}"},
+        )
+    if isinstance(proof, str) and proof.strip():
+        return "cleanup.verified", run_obj.id, {"proof": proof.strip()}
+    return "cleanup.unverified", run_obj.id, {"why": "provider reported incomplete or unverified teardown"}
+
+
 def closed(stream: Path, run: str, result: dict[str, Any] | None, *, why: str | None = None) -> Outcome:
     line = json.dumps({"type": "ccu.exit", "code": None, "why": why}) if why else EXIT + "null}"
     with stream.open("a") as out:
         out.write(line + "\n")
-    return "run.ended", run, ending(result, None, stream.stat().st_size, why)
+    return "run.ended", run, ending(result, None, stream.stat().st_size, why, stream)
 
 
 @executor("run.check")

@@ -172,6 +172,10 @@ class Run(Subject):
     read: int = 0
     wakes: frozenset[int] = frozenset()
     warned: bool = False
+    cleanup: str = ""
+    cleanup_owner: str | None = None
+    cleanup_why: str | None = None
+    cleanup_evidence: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)

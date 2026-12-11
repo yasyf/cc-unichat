@@ -565,8 +565,9 @@ def test_late_run_events_after_task_stopped_keep_stopped_outcome_and_release_hos
 
     ended = story("run.ended", "run-3", outcome="unstarted")
     assert story.state["task-3"].outcome == "stopped" and story.state["task-3"].why == "owner undid dec-6"
-    assert story.state["lane-a"].run is None
-    assert [e for e in ended if e.kind == "run.start"] == []
+    assert story.state["run-3"].cleanup == "handed_off" and story.state["run-3"].cleanup_owner == "lane-a"
+    assert [e for e in ended if e.kind == "run.start" and e.data["role"] != "owner"] == []
+    assert story.state["lane-a"].run is not None
     assert Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"}) in ended
 
     story("task", "ask-1", brief="early stop")
