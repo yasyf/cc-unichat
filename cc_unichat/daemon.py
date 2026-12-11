@@ -88,11 +88,11 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
                 not isinstance(ref, str) or not hosts.VALID_REF.fullmatch(ref)
             ):
                 return f"invalid --ref {ref!r}"
-            return None
-        if role not in hosts.PROFILES["role"]:
-            return f"unknown role {role}: expected one of {', '.join(hosts.PROFILES['role'])}"
-        if role == "implement" and not data.get("repo"):
-            return "--role implement needs --repo"
+        else:
+            if role not in hosts.PROFILES["role"]:
+                return f"unknown role {role}: expected one of {', '.join(hosts.PROFILES['role'])}"
+            if role == "implement" and not data.get("repo"):
+                return "--role implement needs --repo"
     if kind == "decide" and isinstance(data.get("doc"), dict):
         try:
             doc.check_options(doc.Doc.of(data["doc"]) and data["doc"], reasons=True)

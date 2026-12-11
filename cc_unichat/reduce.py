@@ -6,7 +6,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, replace
 from typing import Any
 
-from . import model, prcard
+from . import model, prcard, waits
 from .doc import Change, Doc
 from .hosts import JOB, capped, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
@@ -252,6 +252,8 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
     decision = isinstance(s := state[id], Decision)
     updated = replace(s, wait=None, closed=why, closed_at=event.at) if decision else replace(s, wait=None)
     state = put_decision(state, event, updated) if decision else state.put(updated)
+    if decision:
+        state, _ = waits.sync(state)
     posts = [p for p in state.of(Post) if p.about == id and not p.gone]
     return sync_posts(state, event, posts) if decision else fold_posts(state, event, posts)
 
@@ -406,6 +408,7 @@ def unanswered(state: State, post: Post) -> list[Ask]:
 
 def settle(state: State, lane_id: str, event: Event) -> Result:
     """Wake the lane if it has news, then wait each ask on what is open under it, or on the owner once nothing is."""
+    state, _ = waits.sync(state)
     asks, effects, lane = [a for a in state.live(Ask) if a.lane == lane_id and a.front is None], [], state[lane_id]
     if lane.run is None and lane.pending:
         run_id = f"run-{event.seq}.{lane_id}" if f"run-{event.seq}" in state.subjects else f"run-{event.seq}"
@@ -499,19 +502,29 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
         case _:
             task, effects, kept = state[run.about], [], False
             if task.open:
-                tried = [r.outcome for r in state.of(Run) if r.about == task.id].count(outcome)
-                lost = outcome == "lost"
-                kept = lost and host(run) == "remote"
-                state = state.defect(f"host.lost:{host(run)}") if lost else state
-                if tried == 1 and (outcome == "unstarted" or lost):
-                    state = state.put(replace(task, wait=OWNER))
+                if task.needs.get("yielded_run") == run.id:
+                    clean = {k: v for k, v in task.needs.items() if k != "yielded_run"}
+                    state, blocked = waits.sync(state.put(replace(task, wait=OWNER, needs=clean)))
+                    if blocked:
+                        state = deliver(state, task.lane, event, task.ask)
+                    state, effects = settle(state, task.lane, event)
                 else:
-                    state = state.put(replace(task, wait=None, outcome=outcome))
-                    batch = task.needs.get("batch") and outcome == "ok"
-                    rest = batch and any(t.ask == task.ask for t in state.live(Task))
-                    if not ((caller := state.subjects.get(task.needs.get("follow"))) and caller.open):
-                        state = deliver(state, task.lane, event, task.ask, wake=not rest)
-                        state, effects = settle(state, task.lane, event)
+                    tried = [r.outcome for r in state.of(Run) if r.about == task.id].count(outcome)
+                    lost = outcome == "lost"
+                    kept = lost and host(run) == "remote"
+                    state = state.defect(f"host.lost:{host(run)}") if lost else state
+                    if tried == 1 and (outcome == "unstarted" or lost):
+                        state = state.put(replace(task, wait=OWNER))
+                    else:
+                        state, _ = waits.sync(state.put(replace(task, wait=None, outcome=outcome)))
+                        batch = task.needs.get("batch") and outcome == "ok"
+                        rest = batch and any(t.ask == task.ask for t in state.live(Task))
+                        yield_for = state.subjects.get(task.needs.get("for") or "")
+                        quiet_yield = isinstance(yield_for, Task) and yield_for.open and outcome == "ok"
+                        if not ((caller := state.subjects.get(task.needs.get("follow"))) and caller.open):
+                            if not quiet_yield:
+                                state = deliver(state, task.lane, event, task.ask, wake=not rest)
+                            state, effects = settle(state, task.lane, event)
             state, more = schedule(state, event)
             if run.stream is None or not holds(run) or kept:
                 return state, [*effects, *more]
@@ -713,6 +726,8 @@ def decided(state: State, event: Event) -> Result:
     wait, answer, at = (OWNER, None, None) if undo else (None, event.data["answer"], event.at)
     updated = replace(decision, wait=wait, answer=answer, answered_at=at, picked=())
     state, drawn = redraw(put_decision(state, event, updated), event, decision.id)
+    state, _ = waits.sync(state)
+    state, woken = (state, []) if undo else schedule(state, event)
     options = [o for b in decision.doc.get("blocks", ()) for o in b.get("options", ())]
     picked = [o for o in options if o["label"] == answer]
     asks = [Effect("judge", {"question": "picks", "about": decision.id})] if options and not undo and not picked else []
@@ -721,7 +736,7 @@ def decided(state: State, event: Event) -> Result:
     if quiet and isinstance(ask := state.subjects.get(decision.ask or ""), Ask) and not waiting(state, ask):
         state = state.put(replace(ask, wait=None)) if ask.open else state
     state, effects = settle(state, decision.lane, event)
-    return state, [*drawn, *effects, *asks]
+    return state, [*drawn, *woken, *effects, *asks]
 
 
 @on("judge:picks")
@@ -734,13 +749,21 @@ def picks(state: State, event: Event) -> Result:
     return redraw(updated, event, decision.id) if picked != decision.picked else (updated, [])
 
 
+RULES["task"] = waits.task_rule
+
+
 @on("task")
 def task(state: State, event: Event) -> Result:
     ask, data = state[event.subject], event.data
-    fields = dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=data.get("needs", {}), group=data.get("group"))
+    needs, id, caller = dict(data.get("needs") or {}), f"task-{event.seq}", None
+    if needs.get("yield") or needs.get("for"):
+        caller = waits.yield_target(state.subjects, data.get("run")) if needs.get("yield") else state[needs["for"]]
+        needs = {k: v for k, v in needs.items() if k != "yield"} | {"for": caller.id}
+    if "after" in needs:
+        needs["after"] = list(waits.normalize_deps(needs["after"]))
+    fields = dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=needs, group=data.get("group"))
     fields |= dict(rank=state[ask.lane].rank, role=data.get("role", "builder"), repo=data.get("repo"))
     fields |= dict(effort=data.get("effort")) | {k: data[k] for k in ("advances", "pick") if k in data}
-    id = f"task-{event.seq}"
     if fields["role"] == "parent":
         pa, n = ask.parent, fields["needs"]
         up, fyi, done = state[pa].lane if pa else state[ask.lane].parent, bool(n.get("fyi")), bool(n.get("done"))
@@ -750,7 +773,13 @@ def task(state: State, event: Event) -> Result:
     if "at" in data:
         asked = Effect("judge", {"question": "checkback_note", "about": id})
         return state.put(Task(id=id, wait=Wait(deadline=data["at"]), **fields)), [asked]
-    state, effects = schedule(state.put(Task(id=id, wait=OWNER, **fields)), event)
+    state = state.put(Task(id=id, wait=OWNER, **fields))
+    if caller is not None:
+        live = (r.id for r in state.live(Run) if r.about == caller.id and r.role != "judge")
+        rid = data.get("run") or next(live, None)
+        state = state.put(waits.with_deps(caller, (id,), **({"yielded_run": rid} if rid is not None else {})))
+    state, _ = waits.sync(state)
+    state, effects = schedule(state, event)
     judged = state[ask.lane].context and fields["role"] != JOB
     return state, [*effects, *([Effect("judge", {"question": "advice", "about": id})] if judged else [])]
 
@@ -763,7 +792,7 @@ def stop_task(state: State, event: Event) -> Result:
     lease = Wait(deadline=event.at + CHECK_LEASE)
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"
-    state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
+    state, _ = waits.sync(state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped))
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
     if parent_task or (state[task.lane].run is None and left):
         state = deliver(state, task.lane, event, task.ask)

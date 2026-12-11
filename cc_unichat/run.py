@@ -26,7 +26,7 @@ from typing import Any, BinaryIO
 
 import httpx
 
-from . import codex, config, context, effects, hosts, reduce, spend
+from . import codex, config, context, effects, hosts, reduce, spend, waits
 from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
@@ -68,7 +68,7 @@ def warm(state: State, about: str, now: float, *, cursor: bool = False, since: f
 
 def task_row(state: State, t: Task) -> dict[str, Any]:
     r = next((r for r in reversed(list(state.live(Run))) if r.about == t.id and r.role != "judge"), None)
-    st = ("held" if r.held is not None else "running") if r else "queued"
+    st = ("held" if r.held is not None else "running") if r else ("waiting" if waits.blockers(state, t) else "queued")
     row: dict[str, Any] = {"task": t.id, "role": t.role, "title": t.title or t.brief[:160], "status": st}
     if r is not None:
         row |= {"run": r.id} | ({"host": r.host} if r.host else {}) | ({"progress": r.progress} if r.progress else {})
@@ -176,6 +176,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
         {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
         | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
         | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
+        | ({"waiting_on": list(b)} if t.open and (b := waits.blockers(state, t)) else {})
         for t in tasks
     ]
     told = [t | ({"slots_all_busy": n} if (n := len(slotless(state, s))) else {}) for t, s in zip(told, tasks)]
@@ -183,7 +184,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"caps": lane_caps(state, subject)} if is_lane else {})
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
-    out |= ({"earlier_runs": earlier} if tries else {}) | {"rulings": [asdict(r) for r in applying]}
+    ev = waits.evidence(state, subject) if isinstance(subject, Task) else []
+    out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
+    out |= {"rulings": [asdict(r) for r in applying]}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
