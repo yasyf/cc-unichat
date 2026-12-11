@@ -2240,9 +2240,9 @@ async def test_every_runs_rules_carry_the_owners_brief_and_constraints_verbatim(
     )
 
 
-async def test_a_research_run_that_files_nothing_has_its_result_filed_into_the_lane_context(tmp_path: Path) -> None:
+def test_a_research_run_that_files_nothing_puts_nothing_into_the_lane_context(tmp_path: Path) -> None:
     log = Log(tmp_path / "log.db")
-    brief = "Rethink the verification picks\nGoal: one strategy"
+    brief = "Rethink the verification picks\nGoal: one strategy, no context put"
     state, _ = replay(
         log,
         State(),
@@ -2253,13 +2253,7 @@ async def test_a_research_run_that_files_nothing_has_its_result_filed_into_the_l
             (4.0, "task", "ask-2", {"brief": brief, "role": "research"}),
         ],
     )
-    ended = {"outcome": "ok", "result": "Lean beats Verus for agents."}
-    state, out = log.append(state, 5.0, "run.ended", "run-4", ended)
-    filed = [effect for _, effect in out if effect.kind == "context.file"]
-    text = "---\nid: RS-task-4\n---\n\n# Rethink the verification picks\n\nLean beats Verus for agents.\n"
-    assert filed == [Effect("context.file", {"lane": "lane-store", "text": text, "run": "run-4"})]
-    kind, subject, data = await context.file_result("5.0", filed[0], state)
-    state, _ = log.append(state, 6.0, kind, subject, data)
-    assert state["store-v2/RS-task-4"].path == "context/store-v2/research/RS-task-4.md"
-    state, again = log.append(state, 7.0, "run.ended", "run-4", {"outcome": "ok", "result": "again"})
-    assert [effect for _, effect in again if effect.kind == "context.file"] == []
+    state, out = log.append(state, 5.0, "run.ended", "run-4", {"outcome": "ok", "result": "Lean beats Verus."})
+    assert state["run-4"].result == "Lean beats Verus."
+    assert not [e for _, e in out if e.kind.startswith("context.")]
+    assert not list(state.of(Record))

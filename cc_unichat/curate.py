@@ -34,6 +34,14 @@ def shown(state: State, lane: str, *, folded: bool = False) -> list[Post]:
     return sorted((p for p in kept if not isinstance(state.subjects.get(p.about), Decision)), key=post_key)
 
 
+def picks(state: State, posts: list[Post]) -> Questions:
+    return {
+        p.id: Pick(ASK.format(id=p.id), {"keep": KEEP} | {q.id: f"Fold it as replaced by `posts.{q.id}`." for q in ls})
+        for i, p in enumerate(posts[:-1])
+        if not p.kept and (ls := [q for q in posts[i + 1 :] if reduce.valid_cover(state, p, q.id)])
+    }
+
+
 def known_cover(state: State, post: Post, explicit: Mapping[str, str] | None = None) -> str | None:
     if explicit and post.id in explicit:
         return reduce.valid_cover(state, post, explicit[post.id])
@@ -64,9 +72,9 @@ RULES["curated"] = refused
 def curated(state: State, event: Event) -> Result:
     fold, keep, effects = tuple(event.data.get("fold", ())), tuple(event.data.get("keep", ())), []
     for id in keep:
-        if (post := state[id]).folded or post.cover is not None:
-            state, more = publish(state, event, replace(post, folded=False, cover=None))
-            effects += more
+        kept = replace(post := state[id], folded=False, cover=None, kept=True)
+        state, more = publish(state, event, kept) if post.folded or post.cover is not None else (state.put(kept), [])
+        effects += more
     if fold or keep:
         covers = {id: c for id in fold if (c := known_cover(state, state[id], event.data.get("covers")))}
         state, more = reduce.tidy(state, event, fold, covers or None)
@@ -90,10 +98,9 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
 
 def wake(state: State, event: Event, cur: Curation) -> Result:
     posts = shown(state, cur.lane)
-    keys = [post_place(p) for p in posts]
-    heard = {k: seq(a.id) for a in state.of(Ask) if a.source[0:8] == "https://" and (k := permalink(a.source, True))}
-    unanswered = [k for p, k in zip(posts, keys) if seq(p.id) > heard.get(k, 0)]
-    if not (places := [k for k in dict.fromkeys(unanswered) if keys.count(k) > 1]):
+    heard = {k: seq(a.id) for a in state.of(Ask) if a.source[:8] == "https://" and (k := permalink(a.source, True))}
+    unanswered = dict.fromkeys(k for p in posts if seq(p.id) > heard.get(k := post_place(p), 0))
+    if not (places := [k for k in unanswered if picks(state, [p for p in posts if post_place(p) == k])]):
         return state.put(replace(cur, wait=None)), []
     state = state.put(replace(cur, wait=Wait(deadline=event.at + LEASE)))
     return state, [Effect("judge", {"question": "curate", "about": cur.id, "thread": key}) for key in places]
@@ -105,7 +112,7 @@ WAKE[Curation] = wake
 
 def picked(state: State, data: Mapping[str, Any], answers: Mapping[str, bool | str]) -> dict[str, Any]:
     posts = {p.id: p for p in shown(state, state[data["about"]].lane) if post_place(p) == data["thread"]}
-    raw = {id: g for id, g in answers.items() if id in posts and isinstance(g, str) and g in posts}
+    raw = {i: g for i, g in answers.items() if i in posts and not posts[i].kept and isinstance(g, str) and g in posts}
     covers = {}
     for id in (i for i in posts if i in raw):
         if c := reduce.valid_cover(state, posts[id], reduce.follow_cover(state, id, raw[id], raw)):
@@ -135,16 +142,11 @@ def ask(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Question
         if d.lane == cur.lane
         and (d.id in here or (tkey and (a := owning(state, d.id)) is not None and permalink(a.source, True) == tkey))
     }
-    qs = {}
-    for i, p in enumerate(posts[:-1]):
-        if later := [q for q in posts[i + 1 :] if reduce.valid_cover(state, p, q.id)]:
-            opts = {"keep": KEEP} | {q.id: f"Fold it as replaced by `posts.{q.id}`." for q in later}
-            qs[p.id] = Pick(ASK.format(id=p.id), opts)
-    return {"posts": seen, "owner_words": words, "open_cards": cards}, qs
+    return {"posts": seen, "owner_words": words, "open_cards": cards}, picks(state, posts)
 
 
 @on("judge:curate")
 def judged(state: State, event: Event) -> Result:
-    cur = state[event.subject]
-    fold = tuple(id for id in event.data.get("fold", ()) if not refused(state.subjects, cur.lane, {"fold": [id]}))
+    cur, s = state[event.subject], state.subjects
+    fold = tuple(i for i in event.data.get("fold", ()) if not (refused(s, cur.lane, {"fold": [i]}) or state[i].kept))
     return reduce.tidy(state.put(replace(cur, wait=None)), event, fold, event.data.get("covers"))

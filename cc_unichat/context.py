@@ -507,25 +507,6 @@ def effect_failed(state: State, event: Event) -> Result:
     return state, [*effects, *more]
 
 
-prev_ended = HANDLERS["run.ended"]
-
-
-@on("run.ended")
-def filed(state: State, event: Event) -> Result:
-    was_open, (state, effects) = state[event.subject].open, prev_ended(state, event)
-    run, lane = state[event.subject], state.subjects.get(state[event.subject].lane or "")
-    done = run.role == "research" and run.outcome == "ok" and run.result and lane and lane.context
-    if not was_open or not done or any(r.run == run.id for r in state.of(Record)):
-        return state, effects
-    text = f"---\nid: RS-{run.about}\n---\n\n# {state[run.about].brief.splitlines()[0]}\n\n{run.result}\n"
-    return state, [*effects, Effect("context.file", {"lane": lane.id, "text": text, "run": run.id})]
-
-
-@executor("context.file")
-async def file_result(id: str, effect: Effect, state: State) -> Outcome:
-    return "context.put", effect.data["lane"], {"text": effect.data["text"], "run": effect.data["run"]}
-
-
 @on("context.indexed")
 def indexed(state: State, event: Event) -> Result:
     repo_name, commit, wake = event.subject, event.data["commit"], set()
