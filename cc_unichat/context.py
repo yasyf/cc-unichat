@@ -31,7 +31,7 @@ ROOT_IDLESS = frozenset({"PRIMER.md", "RULES.md", "brief.md", "architecture.md",
 IDLESS_KINDS = frozenset({"notes", "requirements"})
 FRONT = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 HEADING, QUOTE = re.compile(r"^#\s+(.+)$", re.MULTILINE), re.compile(r"^>\s*(.+)$", re.MULTILINE)
-DIGITS, DV_ID = re.compile(r"(\d+)"), re.compile(r"DV-(.+)-(\d+)")
+DIGITS, DV_ID, HEX = re.compile(r"(\d+)"), re.compile(r"DV-(.+)-(\d+)"), re.compile(r"[0-9a-fA-F]{7,40}")
 SLUG, PART = re.compile(r"[^a-z0-9]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 CONFIG_BACKOFF, CONFIG_TIMEOUT, config_wait = (2.0, 4.0, 8.0, 16.0), 60.0, wait
 CONFIG_LOCK: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
@@ -371,6 +371,28 @@ def resolve_put(state: State, subject: str, data: Mapping[str, Any], seq: int = 
         out.append(p)
         work = work.put(Record(id=p["id"], wait=None, kind=p["kind"], path=p["path"], title="", status="pending"))
     return out
+
+
+def op_base(seq: int, op: str, p: Any, ev: Event | None = None) -> dict[str, Any]:
+    if isinstance(p, Pending) and p.record:
+        id_, path, pairs = p.record, p.path, p.records if len(p.records) > 1 else ()
+    elif ev is not None and ev.kind in ("context.written", "context.failed"):
+        d = ev.data
+        id_, path, pairs = d.get("id") or ev.subject, d.get("path"), list(zip(d.get("ids") or (), d.get("paths") or ()))
+    else:
+        return {"seq": seq, "op": op}
+    recs = {"records": [{"id": i, "path": pt} for i, pt in pairs]} if pairs else {}
+    return {"seq": seq, "op": op, "id": id_} | ({"path": path} if path else {}) | recs
+
+
+def settled(op: str, ev: Event) -> dict[str, Any] | None:
+    k, d = ev.kind, ev.data
+    if k == "context.written" and d.get("op") == op:
+        return {"pr": d.get("pr")}
+    ef = k == "effect.failed" and d.get("kind") == "context.write" and ev.subject.startswith(f"{op[7:]}.")
+    if ef or (k == "context.failed" and d.get("op_id") == op):
+        return {"failed": str(d.get("error") or "context.write failed")}
+    return None
 
 
 def put_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
@@ -717,12 +739,17 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
             wt = Path(tmp) / "wt"
             await git(target.clone, "worktree", "add", "-b", branch, str(wt), head)
             try:
-                targets, read = [(safe_dest(wt, data["base"], f["path"]), f) for f in files], data.get("read", "")
+                g, read = ("git", "-C", str(wt)), str(data.get("read") or "").strip()
+                targets = [(safe_dest(wt, data["base"], f["path"]), f) for f in files]
+                if read and (not HEX.fullmatch(read) or (await spawned(*g, "cat-file", "-e", f"{read}^{{commit}}"))[0]):
+                    raise RuntimeError(f"invalid --read commit {read!r}: pass the commit SHA you read on main")
                 for _, f in targets:
-                    was = await spawned("git", "-C", str(wt), "rev-parse", f"{read}:{f['path']}")
-                    now = await spawned("git", "-C", str(wt), "rev-parse", f"HEAD:{f['path']}")
-                    if now[0] == 0 and (not read or was[0] != 0 or now[1] != was[1]):
-                        raise RuntimeError(f"{f['path']} changed on main since {read or 'no --read'}")
+                    was = await spawned(*g, "rev-parse", f"{read}:{f['path']}")
+                    now = await spawned(*g, "rev-parse", f"HEAD:{f['path']}")
+                    gone = bool(read and was[0] == 0 and now[0] != 0)
+                    if gone or (now[0] == 0 and (not read or was[0] != 0 or now[1] != was[1])):
+                        tail = f"changed on main since {read}: re-read at main" if read else "is on main"
+                        raise RuntimeError(f"{f['path']} {tail}: pass --read <commit you read>")
                 for dest, f in targets:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_text(f["text"])
@@ -742,6 +769,8 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                     if "already exists" not in str(error).lower():
                         raise
                     url = (await gh("pr", "view", branch, "-R", repo_name, "--json", "url", "--jq", ".url")).strip()
+                if not url:
+                    raise RuntimeError(f"pushed {branch} but gh returned no PR URL")
                 try:
                     await gh("pr", "merge", url, "--rebase", "--auto")
                 except RuntimeError as error:
