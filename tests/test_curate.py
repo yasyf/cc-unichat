@@ -409,7 +409,7 @@ def test_losing_a_cover_forwards_to_a_valid_replacement_or_unfolds_instead_of_st
     assert unfolded_state[r1].folded is False and unfolded_state[r1].cover is None
     assert Effect("publish", {"post": r1}) in effects
     drawn = asyncio.run(slack.draw(unfolded_state[r1], unfolded_state))
-    assert drawn.blocks == [{"type": "markdown", "text": "milestone 1"}]
+    assert drawn.blocks == [{"type": "markdown", "text": "ℹ️ milestone 1"}]
 
 
 def test_a_post_that_waits_on_him_leads_with_its_open_card_until_he_answers_it() -> None:
@@ -770,7 +770,7 @@ def test_repeated_curation_never_redraws_tombstones_and_failed_or_removed_covers
     assert not story.state[pending].open and story.state[pending].ref is None
     assert story.state[r2].folded is False and story.state[r2].cover is None
     roots, _ = reader_view(story)
-    assert dict(roots)[r2].blocks == [{"type": "markdown", "text": "Phase 1 final"}]
+    assert dict(roots)[r2].blocks == [{"type": "markdown", "text": "ℹ️ Phase 1 final"}]
 
 
 def test_cross_place_withdraw_and_cli_curate_by_enforce_same_place_delivered_replacement() -> None:
