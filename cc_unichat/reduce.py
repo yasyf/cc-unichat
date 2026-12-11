@@ -95,7 +95,8 @@ def release(state: State, event: Event, id: str, stream: str, tries: int = 0) ->
 
 
 def publish(state: State, event: Event, post: Post) -> Result:
-    post = replace(post, wait=Wait(deadline=event.at + PUBLISH_LEASE))
+    fresh = ({"tries": 1} if post.tries >= PUBLISH_TRIES else {}) | {"returned": ()} if not post.open else {}
+    post = replace(post, wait=Wait(deadline=event.at + PUBLISH_LEASE), **fresh)
     return state.put(post), [Effect("publish", {"post": post.id})]
 
 
@@ -259,11 +260,11 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str,
 
 
 def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
-    state = state.put(replace(post, wait=None, returned=tuple(why)))
+    state = state.put(replace(post, wait=None, returned=tuple(why) if not post.ref else post.returned))
     ask, lane = owning(state, post.about), lane_of(state, post.about)
-    if ask and (ask.open or post.done):
+    if ask and ask.lane in state.subjects and (ask.open or (post.done and not post.ref)):
         return reopen(state, event, ask)
-    return settle(deliver(state, lane, event), lane, event) if lane else (state, [])
+    return settle(deliver(state, lane, event), lane, event) if lane and lane in state.subjects else (state, [])
 
 
 def reopen(state: State, event: Event, ask: Ask) -> Result:
@@ -542,9 +543,9 @@ def fired(state: State, event: Event) -> Result:
             return publish(state, event, replace(subject, draft=False, tries=subject.tries + 1))
         case Post():
             state, about = state.put(replace(subject, wait=None)).defect("post.lost"), state[subject.about]
-            if not subject.done or not isinstance(about, Ask) or not about.open:
+            if subject.folded or subject.gone or (subject.ref and not about.open):
                 return state, []
-            return reopen(state, event, about)
+            return returned(state, event, subject, [f"it could not be delivered after {subject.tries} tries"])
         case model.Release():
             state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
             return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
