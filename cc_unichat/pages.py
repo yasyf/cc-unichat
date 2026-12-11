@@ -848,20 +848,12 @@ def idle_entries(state: State, at: float = 0.0) -> list[tuple[Ask, str, list[str
 
 
 def idle_text(ask: Ask, goal: str, rem: Sequence[str], waits: Sequence[str], *, one_line: bool = False) -> str:
-    body = [
-        *([f"deliverable: {short(goal, 120)}"] if goal else []),
-        f"remaining: {', '.join(rem)}",
-        f"waits: {'; '.join(waits)}",
-    ]
+    tail = [f"remaining: {', '.join(rem)}", f"waits: {'; '.join(waits)}"]
+    body = [f"deliverable: {short(goal, 120)}", *tail] if goal else tail
     if one_line:
         return f"  {ask.id}  {ask.lane}  {' | '.join(body)}"
-    return "\n".join(
-        [f"Idle ask {ask.id} ({ask.lane}): no active or queued work.", *(p[0].upper() + p[1:] for p in body)]
-    )
-
-
-def idle_lines(state: State, at: float = 0.0) -> list[str]:
-    return [idle_text(a, g, r, w, one_line=True) for a, g, r, w in idle_entries(state, at)]
+    head = f"Idle ask {ask.id} ({ask.lane}): no active or queued work."
+    return "\n".join([head, *(p[0].upper() + p[1:] for p in body)])
 
 
 def watch_idle(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
