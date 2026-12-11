@@ -21,22 +21,8 @@ Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
-    {
-        "say",
-        "decide",
-        "page",
-        "task",
-        "task.stopped",
-        "ruling",
-        "change.reported",
-        "lane.configured",
-        "context.put",
-        "lane.asked",
-        "ask.deliverable",
-        "curated",
-        "problem",
-        "tell",
-    }
+    "say decide page task task.stopped ruling change.reported lane.configured context.put lane.asked".split()
+    + "ask.deliverable curated problem tell".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
@@ -382,7 +368,19 @@ class Daemon:
                 return {"refused": why}
             if isinstance(raw := data.get("doc"), Mapping) and (bad := await draw_visuals(raw)):
                 return {"refused": "\n".join(bad)}
-        return self.answer(request, local=local)
+        reply = self.answer(request, local=local)
+        if request["kind"] == "context.put" and (op := f"ctx-op-{reply.get('seq')}") in self.state.subjects:
+            done: asyncio.Future[Event] = asyncio.get_running_loop().create_future()
+
+            def watch(before: State, after: State, event: Event) -> None:
+                if not done.done() and (not isinstance(p := after.subjects.get(op), context.Pending) or p.error):
+                    done.set_result(event)
+
+            self.watchers.append(watch)
+            ev = await done
+            self.watchers.remove(watch)
+            reply |= {"pr": ev.data.get("pr")} if ev.kind == "context.written" else {"failed": str(ev.data["error"])}
+        return reply
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         reply = await self.respond(json.loads(await reader.readline()))

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -107,6 +108,17 @@ def test_cli_context_put_forwards_read_commit(tmp_path: Path, monkeypatch: pytes
     assert sent == [("context.put", "lane-a", {"read": "abc1234", "name": "notes.md", "text": "# Notes\n"})]
     piped = CliRunner().invoke(main, ["context", "put", "-", "--lane", "lane-a", "--read", "abc1234"], input="# New\n")
     assert piped.exit_code == 0 and sent[-1][2] == {"read": "abc1234", "name": "notes.md", "text": "# New\n"}
+    assert CliRunner().invoke(main, ["context", "put", str(note)]).exit_code == 0 and sent[-1][2]["read"] == ""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    who = ("-c", "user.name=t", "-c", "user.email=t@example.com")
+    subprocess.run(["git", "-C", str(tmp_path), *who, "commit", "-q", "--allow-empty", "-m", "read"], check=True)
+    head = subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
+    assert (
+        CliRunner().invoke(main, ["context", "put", str(note)]).exit_code == 0 and sent[-1][2]["read"] == head.strip()
+    )
+    assert (
+        CliRunner().invoke(main, ["context", "put", "-"], input="# New\n").exit_code == 0 and sent[-1][2]["read"] == ""
+    )
 
 
 def test_cli_ask_batch_and_show_list_send_expected_events(monkeypatch: pytest.MonkeyPatch) -> None:

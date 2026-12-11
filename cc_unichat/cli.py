@@ -84,7 +84,7 @@ class Eta(click.ParamType):
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     request = {"kind": kind, "subject": subject, "data": {"run": os.environ.get("CCU_RUN"), **data}}
     if url := os.environ.get("CCU_URL"):
-        r = httpx.post(f"{url.rstrip('/')}/ccu", json=request, timeout=30.0)
+        r = httpx.post(f"{url.rstrip('/')}/ccu", json=request, timeout=600.0 if kind == "context.put" else 30.0)
         line = (r if r.status_code == 403 else r.raise_for_status()).text.strip()
     else:
         with socket.socket(socket.AF_UNIX) as client:
@@ -92,9 +92,10 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
             client.sendall(json.dumps(request).encode() + b"\n")
             line = client.makefile().readline().strip()
     if not line:
-        raise click.ClickException("daemon dropped the request")
-    if "refused" in (reply := json.loads(line)):
-        raise click.ClickException(str(reply["refused"]))
+        took = "; a put it took still writes, so find it in ccu log --kind context.written before putting again"
+        raise click.ClickException(f"daemon dropped the request{took if kind == 'context.put' else ''}")
+    if why := (reply := json.loads(line)).get("refused") or reply.get("failed"):
+        raise click.ClickException(str(why))
     return reply
 
 
@@ -520,11 +521,15 @@ def ctx_group() -> None:
 @click.argument("files", nargs=-1, required=True, type=click.File())
 @click.option("--name", default="notes.md", help="The record's file name when its text comes on stdin as -.")
 @click.option("--lane", "lane_id", default="", help="The lane whose context directory receives the record.")
-@click.option("--read", default="", help="The commit you read these files at; a file main changed since is refused.")
+@click.option("--read", default="", help="The commit you read these files at, by default their checkout's HEAD.")
 @click.option("--by", default="", help="The run that produced these records.")
 def context_put(files: tuple[IO[str], ...], name: str, lane_id: str, read: str, by: str) -> None:
-    """Submit context record markdown files, or one on stdin as -, for the daemon to number, commit and merge."""
+    """Submit context record markdown files, or one on stdin as -, and print the PR merging them or why none can."""
     items = [{"name": name if f.name == "<stdin>" else Path(f.name).name, "text": f.read()} for f in files]
+    h = ("git", "-C", str(Path(files[0].name).resolve().parent), "rev-parse", "HEAD")
+    read = read or (
+        "" if files[0].name == "<stdin>" else subprocess.run(h, capture_output=True, text=True).stdout.strip()
+    )
     extra = (items[0] if len(items) == 1 else {"files": items}) | ({"run": by} if by else {})
     send("context.put", lane_id, read=read, **extra)
 

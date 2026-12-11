@@ -730,7 +730,8 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                     was = await spawned("git", "-C", str(wt), "rev-parse", f"{read}:{f['path']}")
                     now = await spawned("git", "-C", str(wt), "rev-parse", f"HEAD:{f['path']}")
                     if now[0] == 0 and (not read or was[0] != 0 or now[1] != was[1]):
-                        raise RuntimeError(f"{f['path']} changed on main since {read or 'no --read'}")
+                        why = f"changed on main since {read}" if read else "is on main: pass --read <commit you read>"
+                        raise RuntimeError(f"{f['path']} {why}")
                 for dest, f in targets:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_text(f["text"])
