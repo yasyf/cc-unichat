@@ -152,9 +152,7 @@ def test_context_put_assigns_monotonic_ids_without_collisions_and_preserves_name
         ],
     }
     state, _ = log.append(state, 6.5, "context.indexed", "o/docs", indexed_ch01)
-    assert "--read" in (
-        RULES["context.put"](state.subjects, "lane-store", {"name": "c.md", "text": updated_chunk}) or ""
-    )
+    assert RULES["context.put"](state.subjects, "lane-store", {"name": "c.md", "text": updated_chunk}) is None
     state, out6 = log.append(
         state, 7.0, "context.put", "lane-store", {"name": "c.md", "text": updated_chunk, "read": "c1"}
     )
@@ -2290,7 +2288,7 @@ async def test_a_research_run_that_files_nothing_has_its_result_filed_into_the_l
 
 
 @pytest.mark.anyio
-async def test_concurrent_and_stale_stamped_puts_cannot_clobber_records_while_deliberate_updates_work(
+async def test_stamped_pending_guards_block_clobbers_while_unlocking_merged_records_and_fixed_id_updates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     origin, clone = init_docs_repo(tmp_path)
@@ -2307,13 +2305,21 @@ async def test_concurrent_and_stale_stamped_puts_cannot_clobber_records_while_de
     monkeypatch.setattr(context, "HOME", tmp_path)
     monkeypatch.setattr(run, "HOME", tmp_path)
     prs, base_gh = merge_gh(origin, default_ref, 40)
+    hold_prs: set[str] = {"/41", "/43", "/44"}
 
     async def fake_gh(*argv: str) -> str:
-        if argv[:2] == ("pr", "merge") and argv[2].endswith("/42"):
+        if argv[:2] == ("pr", "merge") and any(argv[2].endswith(s) for s in hold_prs):
             return ""
         return await base_gh(*argv)
 
     monkeypatch.setattr(context, "gh", fake_gh)
+
+    def land_pr(num: int) -> str:
+        branch, _ = prs[num]
+        sha = git(origin, "rev-parse", f"refs/heads/{branch}")
+        git(origin, "update-ref", default_ref, sha)
+        prs[num] = (branch, sha)
+        return sha
 
     log = Log(tmp_path / "log.db")
     day_ts = 1796601600.0
@@ -2334,11 +2340,44 @@ async def test_concurrent_and_stale_stamped_puts_cannot_clobber_records_while_de
         {"commit": sha0, "base": "context/store-v2", "project": "store-v2", "lane": "lane-b", "records": []},
     )
 
-    # An explicit numbered id that is not indexed is refused rather than silently renumbered.
+    # Unknown stamped numbered id distinguishes index lag (wait) from actual creation.
     unknown_ob = {"name": "stale.md", "text": "---\nid: OB099\nkind: observation\n---\n# Ghost\n"}
-    assert "does not exist" in (RULES["context.put"](state.subjects, "lane-b", unknown_ob) or "")
+    err = RULES["context.put"](state.subjects, "lane-b", unknown_ob) or ""
+    assert "not indexed" in err and "wait" in err and "omit id: only to create" in err
 
-    # Author A creates OB001; while its write/PR is still pending, Author B cannot overwrite OB001.
+    # Fixed-id records (notes, requirements, master-plan, research, edge, ROOT_IDLESS) support successive updates
+    # while pending without new workflow gates.
+    for fixed_put in (
+        {"name": "notes.md", "text": "---\nkind: notes\n---\n# Notes\n"},
+        {"name": "requirements.md", "text": "# Requirements\n"},
+        {"name": "master.md", "text": "---\nkind: master-plan\n---\n# Master\n"},
+        {"name": "rs.md", "text": "---\nkind: research\n---\n# Research\n"},
+        {"name": "ec.md", "text": "---\nid: EC-lexer-01\nkind: edge\n---\n# Edge\n"},
+        {"name": "brief.md", "text": "# Brief\n"},
+    ):
+        state, _ = log.append(state, day_ts + 1.7, "context.put", "lane-a", fixed_put)
+        assert RULES["context.put"](state.subjects, "lane-a", fixed_put) is None
+
+    # Duplicate-in-batch messages stay accurate (never report "already has a pending put").
+    for dup_batch in (
+        {
+            "files": [
+                {"name": "a.md", "text": "---\nkind: master-plan\n---\n# A\n"},
+                {"name": "b.md", "text": "---\nkind: master-plan\n---\n# B\n"},
+            ]
+        },
+        {"files": [{"name": "brief.md", "text": "# A\n"}, {"name": "brief.md", "text": "# B\n"}]},
+        {
+            "files": [
+                {"name": "n1.md", "text": "---\nkind: notes\n---\n# N1\n"},
+                {"name": "n2.md", "text": "---\nkind: notes\n---\n# N2\n"},
+            ]
+        },
+    ):
+        msg = RULES["context.put"](state.subjects, "lane-a", dup_batch) or ""
+        assert "duplicate target path" in msg and "pending put" not in msg
+
+    # Author A creates OB001; while its write is in flight, Author B cannot clobber even with current --read sha0.
     ob1_a = {"name": "a.md", "text": "---\nkind: observation\ncites: [RQ001]\n---\n# Runtime cache\n"}
     state, put_a = log.append(state, day_ts + 2, "context.put", "lane-a", ob1_a)
     ob1_path = put_a[0][1].data["path"]
@@ -2346,95 +2385,172 @@ async def test_concurrent_and_stale_stamped_puts_cannot_clobber_records_while_de
         "store-v2/OB001",
         "context/store-v2/observations/OB001-runtime-cache.md",
     )
-
     ob1_b = {"name": "b.md", "text": "---\nid: OB001\nkind: observation\n---\n# Engine query plan\n"}
     assert "pending put" in (RULES["context.put"](state.subjects, "lane-b", ob1_b) or "")
     assert "pending put" in (RULES["context.put"](state.subjects, "lane-b", ob1_b | {"read": sha0}) or "")
 
-    # Still refused after context.written opens the PR while awaiting merge and index.
-    wk, ws, wd = await context.write(put_a[0][0], put_a[0][1], state)
-    assert wk == "context.written"
-    state, _ = log.append(state, day_ts + 3, wk, ws, wd)
-    assert state["store-v2/OB001"].pr == 41 and state["store-v2/OB001"].status == "pending"
-    assert "pending put" in (RULES["context.put"](state.subjects, "lane-b", ob1_b | {"read": sha0}) or "")
+    # Same pending guard applies to caller-stamped deviation IDs.
+    dv_a = {"name": "dv.md", "text": "---\nid: DV-lane-a-01\nkind: deviation\n---\n# Dev A\n"}
+    state, _ = log.append(state, day_ts + 2.1, "context.put", "lane-a", dv_a)
+    assert "pending put" in (RULES["context.put"](state.subjects, "lane-b", dv_a) or "")
 
-    # Merge and index Author A's OB001 at sha1.
-    _, sha1 = prs[41]
-    state, merge_out = log.append(state, day_ts + 4, "context.merged", "o/docs", {"commit": sha1, "number": 41})
-    rk, rsub, rdata = await context.read(merge_out[0][0], merge_out[0][1], state)
-    state, _ = log.append(state, day_ts + 5, rk, rsub, rdata)
+    # After context.written opens PR #41 (still unmerged on main!), Author B with --read sha0 is STILL blocked
+    # in context.write without opening a PR or clobbering OB001's pending PR #41.
+    wk, ws, wd = await context.write(put_a[0][0], put_a[0][1], state)
+    assert wk == "context.written" and wd["pr"].endswith("/41")
+    state, _ = log.append(state, day_ts + 3, wk, ws, wd)
+    pending_41 = state["store-v2/OB001"]
+    assert pending_41.pr == 41 and pending_41.status == "pending" and pending_41.commit == ""
+    assert "pending put" in (RULES["context.put"](state.subjects, "lane-b", ob1_b) or "")
+
+    state, probe_open = log.append(state, day_ts + 3.2, "context.put", "lane-b", ob1_b | {"read": sha0})
+    pk, ps, pd = await context.write(probe_open[0][0], probe_open[0][1], state)
+    assert pk == "context.failed" and "already has a pending put" in pd["error"] and 42 not in prs
+    state, woke_p = log.append(state, day_ts + 3.3, pk, ps, pd)
+    assert [e.data["lane"] for _, e in woke_p if e.kind == "run.start"] == ["lane-b"]
+    state, _ = log.append(state, day_ts + 3.4, "run.ended", woke_p[0][1].data["run"], {"outcome": "ok"})
+    assert state["store-v2/OB001"] == pending_41
+
+    # Now PR #41 merges onto main at sha1, BEFORE index refreshes (OB001 still shows status=pending, commit="").
+    sha1 = land_pr(41)
+    # A stale parallel creator (read=sha0, before PR #41 merged) is still blocked without clobbering OB001.
+    state, stale_probe = log.append(state, day_ts + 3.5, "context.put", "lane-b", ob1_b | {"read": sha0})
+    sk, ss, sd = await context.write(stale_probe[0][0], stale_probe[0][1], state)
+    assert sk == "context.failed" and f"changed on main since {sha0}" in sd["error"]
+    state, woke_s = log.append(state, day_ts + 3.6, sk, ss, sd)
+    state, _ = log.append(state, day_ts + 3.7, "run.ended", woke_s[0][1].data["run"], {"outcome": "ok"})
+    assert state["store-v2/OB001"] == pending_41
+
+    # A deliberate edit reading current main (read=sha1) unlocks the already-merged-but-still-pending record!
+    ob1_c = {
+        "name": "c.md",
+        "text": "---\nid: OB001\nkind: observation\ncites: [RQ001]\n---\n# Runtime cache (merged edit)\n",
+        "read": sha1,
+    }
+    state, claim_out = log.append(state, day_ts + 4, "context.put", "lane-a", ob1_c)
+    ck, cs, cd = await context.write(claim_out[0][0], claim_out[0][1], state)
+    assert ck == "context.written" and cd["pr"].endswith("/42") and cd["claimed"] == ["store-v2/OB001"]
+    state, _ = log.append(state, day_ts + 4.1, ck, cs, cd)
+    _, sha2 = prs[42]
+    assert (state["store-v2/OB001"].pr, state["store-v2/OB001"].commit) == (42, sha1)
+
+    # Index PR #42 at sha2; duplicate-in-batch with two stamped OB001 files gives accurate duplicate message.
+    state, m2 = log.append(state, day_ts + 5, "context.merged", "o/docs", {"commit": sha2, "number": 42})
+    rk, rsub, rdata = await context.read(m2[0][0], m2[0][1], state)
+    state, _ = log.append(state, day_ts + 5.1, rk, rsub, rdata)
     committed = state["store-v2/OB001"]
     assert (committed.title, committed.status, committed.commit, committed.lane) == (
-        "Runtime cache",
+        "Runtime cache (merged edit)",
         "open",
-        sha1,
+        sha2,
         "lane-a",
     )
+    dup_stamped = {"files": [ob1_b, ob1_b], "read": sha2}
+    dup_msg = RULES["context.put"](state.subjects, "lane-a", dup_stamped) or ""
+    assert "duplicate target path" in dup_msg and "pending put" not in dup_msg
 
-    # Missing --read (solo or in a batch) is refused upfront without mutating state.
-    assert "--read" in (RULES["context.put"](state.subjects, "lane-b", ob1_b) or "")
-    batch_no_read = {"files": [ob1_b, {"name": "new.md", "text": "---\nkind: observation\n---\n# New\n"}]}
-    assert "--read" in (RULES["context.put"](state.subjects, "lane-b", batch_no_read) or "")
-    assert state["store-v2/OB001"] == committed
-
-    # Symbolic --read (e.g. HEAD) and stale --read (sha0, before OB001 existed) fail in context.write
-    # and restore the committed Record intact rather than leaving it corrupted or failed.
-    for bad_read, want_err in (("HEAD", "unknown --read commit"), (sha0, f"changed on main since {sha0}")):
-        state, stale_out = log.append(state, day_ts + 6, "context.put", "lane-b", ob1_b | {"read": bad_read})
-        assert state["store-v2/OB001"].status == "pending" and state["store-v2/OB001"].title == "Runtime cache"
-        # A concurrent put during this in-flight write is also refused.
-        assert "pending put" in (RULES["context.put"](state.subjects, "lane-a", ob1_b | {"read": sha1}) or "")
-        fk, fs, fd = await context.write(stale_out[0][0], stale_out[0][1], state)
+    # Missing, symbolic (HEAD), and stale --read fail in context.write and restore committed Record intact.
+    for bad_read, want_err in (
+        ("", "no --read"),
+        ("HEAD", "unknown --read commit"),
+        (sha0, f"changed on main since {sha0}"),
+    ):
+        state, bad_out = log.append(state, day_ts + 6, "context.put", "lane-b", ob1_b | {"read": bad_read})
+        assert state["store-v2/OB001"].status == "pending" and state["store-v2/OB001"].title == committed.title
+        fk, fs, fd = await context.write(bad_out[0][0], bad_out[0][1], state)
         assert fk == "context.failed" and want_err in fd["error"]
-        state, woke = log.append(state, day_ts + 7, fk, fs, fd)
+        state, woke = log.append(state, day_ts + 6.5, fk, fs, fd)
         assert [e.data["lane"] for _, e in woke if e.kind == "run.start"] == ["lane-b"]
-        state, _ = log.append(state, day_ts + 7.5, "run.ended", woke[0][1].data["run"], {"outcome": "ok"})
+        state, _ = log.append(state, day_ts + 6.6, "run.ended", woke[0][1].data["run"], {"outcome": "ok"})
         assert state["store-v2/OB001"] == committed
 
-    # Byte-identical single-file update settles via unchanged=True instead of staying pending.
-    identical = git(origin, "show", f"{sha1}:{ob1_path}") + "\n"
+    # Byte-identical update settles via unchanged=True.
+    identical = git(origin, "show", f"{sha2}:{ob1_path}") + "\n"
     state, noop_out = log.append(
-        state, day_ts + 8, "context.put", "lane-a", {"name": "ob1.md", "text": identical, "read": sha1}
+        state, day_ts + 7, "context.put", "lane-a", {"name": "ob1.md", "text": identical, "read": sha2}
     )
     nk, ns, nd = await context.write(noop_out[0][0], noop_out[0][1], state)
     assert nk == "context.written" and nd.get("unchanged") is True and "pr" not in nd
-    state, _ = log.append(state, day_ts + 9, nk, ns, nd)
+    state, _ = log.append(state, day_ts + 7.1, nk, ns, nd)
     assert state["store-v2/OB001"] == committed
 
-    # A deliberate update with current --read preserves id and stored path even when unrelated files moved main.
-    git(clone, "reset", "--hard", sha1)
+    # Deliberate edit with current --read preserves id & path even after unrelated files move main;
+    # while its update PR #43 is STILL OPEN, another put with --read sha2 (or sha_unrelated) is REFUSED!
+    git(clone, "reset", "--hard", sha2)
     (clone / "context/store-v2/other.md").write_text("# Unrelated\n")
     git(clone, "add", ".")
     git(clone, "commit", "-qm", "unrelated")
     git(clone, "push", "-q", "origin", "HEAD")
+    sha_unrelated = git(clone, "rev-parse", "HEAD")
+
     ob1_edit = {
         "name": "ob1.md",
         "text": "---\nid: OB001\nkind: observation\nstatus: closed\ncites: [RQ001]\n---\n# Runtime cache (revised)\n",
-        "read": sha1,
+        "read": sha2,
     }
-    state, edit_out = log.append(state, day_ts + 10, "context.put", "lane-a", ob1_edit)
+    state, edit_out = log.append(state, day_ts + 8, "context.put", "lane-a", ob1_edit)
     assert edit_out[0][1].data["path"] == ob1_path
     ek, es, ed = await context.write(edit_out[0][0], edit_out[0][1], state)
-    assert ek == "context.written" and ed["pr"].endswith("/42")
-    state, _ = log.append(state, day_ts + 11, ek, es, ed)
+    assert ek == "context.written" and ed["pr"].endswith("/43")
+    state, _ = log.append(state, day_ts + 8.1, ek, es, ed)
+    pending_43 = state["store-v2/OB001"]
 
-    # A red check on an update PR wakes the putting lane and restores the committed Record on main.
-    red = Recorder(state)
-    cci.take(red, record("check", "failure", {"check": "check", "repo": "o/docs"}, prs=("o/docs#42",)))
-    state, red_woke = log.append(state, day_ts + 11.5, *red.submitted[0])
-    assert [e.data["lane"] for _, e in red_woke if e.kind == "run.start"] == ["lane-a"]
-    state, _ = log.append(state, day_ts + 11.6, "run.ended", red_woke[0][1].data["run"], {"outcome": "ok"})
+    state, race_out = log.append(state, day_ts + 8.2, "context.put", "lane-b", ob1_b | {"read": sha_unrelated})
+    rk_fail, rs_fail, rd_fail = await context.write(race_out[0][0], race_out[0][1], state)
+    assert rk_fail == "context.failed" and "already has a pending put" in rd_fail["error"] and 44 not in prs
+    state, woke_r = log.append(state, day_ts + 8.3, rk_fail, rs_fail, rd_fail)
+    state, _ = log.append(state, day_ts + 8.4, "run.ended", woke_r[0][1].data["run"], {"outcome": "ok"})
+    assert state["store-v2/OB001"] == pending_43
+
+    # Closing PR #43 unmerged (via webhook or cci) restores committed OB001 rather than leaving it pending forever.
+    closed_body = json.dumps(
+        PULL
+        | {
+            "action": "closed",
+            "repository": {"full_name": "o/docs"},
+            "pull_request": PULL["pull_request"] | {"number": 43, "state": "closed", "merged": False},
+        }
+    ).encode()
+    rec_hook, rec_cci = Recorder(state), Recorder(state)
+    assert webhook.take(rec_hook, KEY, headers(closed_body, event="pull_request"), closed_body) == 200
+    cci.take(
+        rec_cci,
+        record("pull_request", "closed", {"repo": "o/docs", "base": "main", "branch": "b"}, prs=("o/docs#43",)),
+    )
+    assert len(rec_hook.submitted) == 1 and rec_hook.submitted == rec_cci.submitted
+    state, closed_woke = log.append(state, day_ts + 9, *rec_hook.submitted[0])
+    assert [e.data["lane"] for _, e in closed_woke if e.kind == "run.start"] == ["lane-a"]
+    state, _ = log.append(state, day_ts + 9.1, "run.ended", closed_woke[0][1].data["run"], {"outcome": "ok"})
     assert state["store-v2/OB001"] == committed
 
-    # Retrying the deliberate update merges and indexes cleanly.
-    state, edit2_out = log.append(state, day_ts + 12, "context.put", "lane-a", ob1_edit)
+    # Retrying opens PR #44; a late close/check event for superseded PR #43 must NOT undo PR #44 or wake lane-a!
+    state, edit2_out = log.append(state, day_ts + 10, "context.put", "lane-a", ob1_edit)
     ek2, es2, ed2 = await context.write(edit2_out[0][0], edit2_out[0][1], state)
-    assert ek2 == "context.written" and ed2["pr"].endswith("/43")
-    state, _ = log.append(state, day_ts + 13, ek2, es2, ed2)
-    _, sha2 = prs[43]
-    state, m2 = log.append(state, day_ts + 14, "context.merged", "o/docs", {"commit": sha2, "number": 43})
-    rk2, rsub2, rdata2 = await context.read(m2[0][0], m2[0][1], state)
-    state, _ = log.append(state, day_ts + 15, rk2, rsub2, rdata2)
+    assert ek2 == "context.written" and ed2["pr"].endswith("/44")
+    state, _ = log.append(state, day_ts + 10.1, ek2, es2, ed2)
+    pending_44 = state["store-v2/OB001"]
+    assert pending_44.pr == 44 and pending_44.status == "pending"
+
+    late_state, late_woke = log.append(state, day_ts + 10.2, *rec_hook.submitted[0])
+    assert late_state["store-v2/OB001"] == pending_44 and late_woke == []
+    state = late_state
+    late_check = {
+        "op": "context.check",
+        "id": "store-v2/OB001",
+        "path": ob1_path,
+        "repo": "o/docs",
+        "lane": "lane-a",
+        "pr": 43,
+        "error": "PR #43 check failed (check: failure)",
+    }
+    state, late_check_woke = log.append(state, day_ts + 10.3, "context.failed", "store-v2/OB001", late_check)
+    assert state["store-v2/OB001"] == pending_44 and late_check_woke == []
+
+    # Merge PR #44 at sha3 and index it.
+    sha3 = land_pr(44)
+    state, m3 = log.append(state, day_ts + 11, "context.merged", "o/docs", {"commit": sha3, "number": 44})
+    rk3, rsub3, rdata3 = await context.read(m3[0][0], m3[0][1], state)
+    state, _ = log.append(state, day_ts + 11.1, rk3, rsub3, rdata3)
     assert (state["store-v2/OB001"].title, state["store-v2/OB001"].status, state["store-v2/OB001"].path) == (
         "Runtime cache (revised)",
         "closed",
@@ -2444,7 +2560,248 @@ async def test_concurrent_and_stale_stamped_puts_cannot_clobber_records_while_de
 
 
 @pytest.mark.anyio
-async def test_context_write_blocks_unindexed_numbered_id_clash_deleted_base_and_concurrent_root_put(
+async def test_closed_unmerged_new_pr_releases_record_and_superseded_fixed_id_ops_cannot_undo_newer_put(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    (clone / "context/store-v2").mkdir(parents=True)
+    (clone / "context/store-v2/PRIMER.md").write_text("# Primer\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "init")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    default_ref = git(origin, "symbolic-ref", "HEAD")
+    sha0 = git(clone, "rev-parse", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    state, _ = replay(
+        log,
+        State(),
+        [
+            (1.0, "lane.configured", "lane-a", {"model": "fable", "context": "o/docs:context/store-v2"}),
+            (
+                1.5,
+                "context.indexed",
+                "o/docs",
+                {"commit": sha0, "base": "context/store-v2", "project": "store-v2", "lane": "lane-a", "records": []},
+            ),
+        ],
+    )
+
+    # Uncommitted new OB001 whose PR closes unmerged is released to failed with pr=None (not stuck pending).
+    state, p1 = log.append(
+        state, 2.0, "context.put", "lane-a", {"name": "o.md", "text": "---\nkind: observation\n---\n# Unmerged\n"}
+    )
+    state, _ = log.append(
+        state,
+        2.5,
+        "context.written",
+        "store-v2/OB001",
+        {
+            "repo": "o/docs",
+            "path": p1[0][1].data["path"],
+            "op": p1[0][1].data["op"],
+            "pr": "https://github.com/o/docs/pull/60",
+        },
+    )
+    rec = Recorder(state)
+    cci.take(
+        rec, record("pull_request", "closed", {"repo": "o/docs", "base": "main", "branch": "b"}, prs=("o/docs#60",))
+    )
+    state, woke = log.append(state, 3.0, *rec.submitted[0])
+    assert (state["store-v2/OB001"].status, state["store-v2/OB001"].pr) == ("failed", None)
+    assert [e.data["lane"] for _, e in woke if e.kind == "run.start"] == ["lane-a"]
+    state, _ = log.append(state, 3.1, "run.ended", woke[0][1].data["run"], {"outcome": "ok"})
+
+    # Fixed-id notes successive puts: late written/failed/closed for Put 1 do not clobber Put 2.
+    notes1 = {"name": "notes.md", "text": "---\nkind: notes\n---\n# Notes v1\n"}
+    notes2 = {"name": "notes.md", "text": "---\nkind: notes\n---\n# Notes v2\n"}
+    state, n1 = log.append(state, 4.0, "context.put", "lane-a", notes1)
+    state, n2 = log.append(state, 4.5, "context.put", "lane-a", notes2)
+    op1, op2 = n1[0][1].data["op"], n2[0][1].data["op"]
+    state, _ = log.append(
+        state,
+        5.0,
+        "context.written",
+        "store-v2/notes-lane-a",
+        {"repo": "o/docs", "path": n2[0][1].data["path"], "op": op2, "pr": "https://github.com/o/docs/pull/62"},
+    )
+    # Late context.written, context.failed, and effect.failed from Put 1 (op1) are ignored.
+    state, _ = log.append(
+        state,
+        5.1,
+        "context.written",
+        "store-v2/notes-lane-a",
+        {"repo": "o/docs", "path": n1[0][1].data["path"], "op": op1, "pr": "https://github.com/o/docs/pull/61"},
+    )
+    assert state["store-v2/notes-lane-a"].pr == 62 and state["store-v2/notes-lane-a"].status == "pending"
+    state, _ = log.append(
+        state,
+        5.2,
+        "context.failed",
+        "store-v2/notes-lane-a",
+        {
+            "op": "context.write",
+            "id": "store-v2/notes-lane-a",
+            "repo": "o/docs",
+            "lane": "lane-a",
+            "op_id": op1,
+            "error": "late",
+        },
+    )
+    assert state["store-v2/notes-lane-a"].pr == 62 and state["store-v2/notes-lane-a"].status == "pending"
+    state, _ = log.append(state, 5.3, "effect.failed", n1[0][0], {"kind": "context.write", "error": "late crash"})
+    assert state["store-v2/notes-lane-a"].pr == 62 and state["store-v2/notes-lane-a"].status == "pending"
+
+    # context.read catches up already-merged uncommitted pending records even if lane.indexed is past their commit,
+    # while leaving still-unmerged pending records intact (not dropped as removed).
+    (clone / "context/store-v2/observations").mkdir(parents=True)
+    merged_path = "context/store-v2/observations/OB002-already-merged.md"
+    (clone / merged_path).write_text("---\nid: OB002\nkind: observation\n---\n# Already merged\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "merge OB002")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha1 = git(clone, "rev-parse", "HEAD")
+    (clone / "context/store-v2/other.md").write_text("# Later\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "later")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha2 = git(clone, "rev-parse", "HEAD")
+    git(origin, "update-ref", default_ref, sha2)
+
+    state = state.put(
+        Record(
+            id="store-v2/OB002",
+            wait=None,
+            kind="observation",
+            path=merged_path,
+            title="Stale",
+            status="pending",
+            repo="o/docs",
+            pr=70,
+        ),
+        Record(
+            id="store-v2/OB003",
+            wait=None,
+            kind="observation",
+            path="context/store-v2/observations/OB003-in-flight.md",
+            title="In flight",
+            status="pending",
+            repo="o/docs",
+            pr=71,
+        ),
+        state["lane-a"].__class__(**{**state["lane-a"].__dict__, "indexed": sha1}),
+    )
+    state, m_out = log.append(state, 6.0, "context.merged", "o/docs", {"commit": sha2, "number": 72})
+    ik, isub, idata = await context.read(m_out[0][0], m_out[0][1], state)
+    assert ik == "context.indexed"
+    state, _ = log.append(state, 6.1, ik, isub, idata)
+    assert (state["store-v2/OB002"].status, state["store-v2/OB002"].commit, state["store-v2/OB002"].title) == (
+        "open",
+        sha2,
+        "Already merged",
+    )
+    assert (state["store-v2/OB003"].status, state["store-v2/OB003"].pr) == ("pending", 71)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("first_to_land", ["retry", "original"])
+async def test_retry_after_red_check_and_retitle_cannot_land_two_files_under_either_pr_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_to_land: str
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    (clone / "context/store-v2").mkdir(parents=True)
+    (clone / "context/store-v2/PRIMER.md").write_text("# Primer\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "init")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    default_ref = git(origin, "symbolic-ref", "HEAD")
+    sha0 = git(clone, "rev-parse", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context", "required": ["check"]}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    pr_branches: dict[int, str] = {}
+    counter = 50
+
+    async def fake_gh(*argv: str) -> str:
+        nonlocal counter
+        if argv[:2] == ("pr", "create"):
+            counter += 1
+            pr_branches[counter] = argv[argv.index("--head") + 1]
+            return f"https://github.com/o/docs/pull/{counter}\n"
+        return ""
+
+    monkeypatch.setattr(context, "gh", fake_gh)
+
+    log = Log(tmp_path / "log.db")
+    state, _ = replay(
+        log,
+        State(),
+        [
+            (1.0, "lane.configured", "lane-a", {"model": "fable", "context": "o/docs:context/store-v2"}),
+            (
+                1.5,
+                "context.indexed",
+                "o/docs",
+                {"commit": sha0, "base": "context/store-v2", "project": "store-v2", "lane": "lane-a", "records": []},
+            ),
+        ],
+    )
+
+    # First attempt opens PR #51 with auto-merge enabled; required check turns red leaving PR #51 open.
+    state, out1 = log.append(
+        state, 2.0, "context.put", "lane-a", {"name": "a.md", "text": "---\nkind: observation\n---\n# First try\n"}
+    )
+    w1k, w1s, w1d = await context.write(out1[0][0], out1[0][1], state)
+    assert w1k == "context.written" and w1d["pr"].endswith("/51")
+    state, _ = log.append(state, 2.5, w1k, w1s, w1d)
+    red = Recorder(state)
+    cci.take(red, record("check", "failure", {"check": "check", "repo": "o/docs"}, prs=("o/docs#51",)))
+    state, woke = log.append(state, 3.0, *red.submitted[0])
+    state, _ = log.append(state, 3.1, "run.ended", woke[0][1].data["run"], {"outcome": "ok"})
+    assert (state["store-v2/OB001"].status, state["store-v2/OB001"].pr) == ("failed", 51)
+
+    # Retry with a different title preserves PR #51's original target path and opens PR #52 targeting the same path.
+    state, out2 = log.append(
+        state,
+        4.0,
+        "context.put",
+        "lane-a",
+        {"name": "b.md", "text": "---\nid: OB001\nkind: observation\n---\n# Renamed retry\n"},
+    )
+    assert out2[0][1].data["path"] == "context/store-v2/observations/OB001-first-try.md"
+    w2k, w2s, w2d = await context.write(out2[0][0], out2[0][1], state)
+    assert w2k == "context.written" and w2d["pr"].endswith("/52")
+    state, _ = log.append(state, 4.5, w2k, w2s, w2d)
+
+    # Test BOTH PR outcomes: whichever PR lands on main first, rebasing the other PR onto main MUST conflict!
+    first_pr, second_pr = (52, 51) if first_to_land == "retry" else (51, 52)
+    first_sha = git(origin, "rev-parse", f"refs/heads/{pr_branches[first_pr]}")
+    git(origin, "update-ref", default_ref, first_sha)
+
+    wt = tmp_path / f"rebase-{first_to_land}"
+    git(clone, "fetch", "-q", "origin")
+    git(clone, "worktree", "add", "--detach", str(wt), f"origin/{pr_branches[second_pr]}")
+    rebase = subprocess.run(["git", "-C", str(wt), "rebase", first_sha], capture_output=True, text=True)
+    assert rebase.returncode != 0, "second PR must conflict instead of landing a duplicate OB001 file"
+    subprocess.run(["git", "-C", str(wt), "rebase", "--abort"], capture_output=True)
+    git(clone, "worktree", "remove", "--force", str(wt))
+
+    listed = git(
+        origin, "ls-tree", "-r", "--name-only", default_ref, "--", "context/store-v2/observations"
+    ).splitlines()
+    assert listed == ["context/store-v2/observations/OB001-first-try.md"]
+
+
+@pytest.mark.anyio
+async def test_context_write_handles_symlinked_worktree_root_unindexed_clash_and_deleted_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     origin, clone = init_docs_repo(tmp_path)
@@ -2452,7 +2809,6 @@ async def test_context_write_blocks_unindexed_numbered_id_clash_deleted_base_and
     obs.mkdir(parents=True)
     (obs / "OB001-existing-author.md").write_text("---\nid: OB001\nkind: observation\n---\n# Existing author\n")
     (obs / "OB0020-longer-id.md").write_text("---\nid: OB0020\nkind: observation\n---\n# Longer id\n")
-    (clone / "context/store-v2/brief.md").write_text("# Brief v1\n")
     git(clone, "add", ".")
     git(clone, "commit", "-qm", "seed")
     git(clone, "push", "-qu", "origin", "HEAD")
@@ -2469,7 +2825,29 @@ async def test_context_write_blocks_unindexed_numbered_id_clash_deleted_base_and
 
     monkeypatch.setattr(context, "gh", fake_gh)
 
-    # Unindexed OB001 already exists on main under a different slug -> refused (no duplicate id).
+    # Simulate macOS /var -> /private/var by returning a symlinked root from TemporaryDirectory.
+    real_base, link_base = tmp_path / "private_var", tmp_path / "var_link"
+    real_base.mkdir()
+    link_base.symlink_to(real_base)
+    seq_n = 0
+
+    class SymlinkTempDir:
+        def __init__(self, prefix: str = "") -> None:
+            nonlocal seq_n
+            seq_n += 1
+            self.real = real_base / f"{prefix}{seq_n}"
+            self.real.mkdir()
+            self.link = link_base / f"{prefix}{seq_n}"
+
+        def __enter__(self) -> str:
+            return str(self.link)
+
+        def __exit__(self, *_: Any) -> None:
+            return None
+
+    monkeypatch.setattr(context.tempfile, "TemporaryDirectory", SymlinkTempDir)
+
+    # Unindexed OB001 clash under a symlinked worktree root returns the exact main path (never ValueError).
     clash_eff = Effect(
         "context.write",
         {
@@ -2486,11 +2864,12 @@ async def test_context_write_blocks_unindexed_numbered_id_clash_deleted_base_and
     ck, _, cd = await context.write("1.0", clash_eff, State())
     assert (
         ck == "context.failed"
+        and "ValueError" not in cd["error"]
         and "already exists on main at context/store-v2/observations/OB001-existing-author.md" in cd["error"]
     )
     assert gh_calls == []
 
-    # OB002 must not falsely collide with OB0020-longer-id.md.
+    # OB002 must not falsely collide with OB0020-longer-id.md, and succeeds under the symlinked worktree root.
     ok_eff = Effect(
         "context.write",
         {
@@ -2512,7 +2891,6 @@ async def test_context_write_blocks_unindexed_numbered_id_clash_deleted_base_and
     (obs / "OB001-existing-author.md").unlink()
     git(clone, "commit", "-qam", "delete OB001")
     git(clone, "push", "-q", "origin", "HEAD")
-    sha2 = git(clone, "rev-parse", "HEAD")
     del_eff = Effect(
         "context.write",
         {
@@ -2524,63 +2902,7 @@ async def test_context_write_blocks_unindexed_numbered_id_clash_deleted_base_and
             "title": "Resurrected",
             "lane": "lane-a",
             "read": sha1,
-            "update": True,
         },
     )
     dk, _, dd = await context.write("3.0", del_eff, State())
     assert dk == "context.failed" and f"changed on main since {sha1}" in dd["error"] and gh_calls == []
-
-    # Even with post-delete --read sha2, an update to a deleted record is refused.
-    del_eff2 = Effect("context.write", dict(del_eff.data) | {"read": sha2})
-    dk2, _, dd2 = await context.write("4.0", del_eff2, State())
-    assert dk2 == "context.failed" and f"changed on main since {sha2}" in dd2["error"] and gh_calls == []
-
-    # Concurrent in-flight puts to a ROOT_IDLESS file are refused while Pending is active,
-    # and allowed again after effect.failed records op.error.
-    log = Log(tmp_path / "log.db")
-    state, _ = replay(
-        log,
-        State(),
-        [
-            (1.0, "lane.configured", "lane-a", {"model": "fable", "context": "o/docs:context/store-v2"}),
-            (
-                1.5,
-                "context.indexed",
-                "o/docs",
-                {"commit": sha2, "base": "context/store-v2", "project": "store-v2", "records": []},
-            ),
-        ],
-    )
-    brief_put = {"name": "brief.md", "text": "# Brief v2\n", "read": sha2}
-    state, b_out = log.append(state, 2.0, "context.put", "lane-a", brief_put)
-    assert "pending put" in (RULES["context.put"](state.subjects, "lane-a", brief_put) or "")
-    state, _ = log.append(state, 3.0, "effect.failed", b_out[0][0], {"kind": "context.write", "error": "boom"})
-    assert RULES["context.put"](state.subjects, "lane-a", brief_put) is None
-
-    # Failed uncommitted record retry recomputes slug when title changes.
-    state, f_out = log.append(
-        state, 4.0, "context.put", "lane-a", {"name": "n.md", "text": "---\nkind: observation\n---\n# First try\n"}
-    )
-    assert f_out[0][1].data["path"] == "context/store-v2/observations/OB001-first-try.md"
-    state, _ = log.append(
-        state,
-        5.0,
-        "context.failed",
-        "store-v2/OB001",
-        {
-            "op": "context.write",
-            "id": "store-v2/OB001",
-            "repo": "o/docs",
-            "lane": "lane-a",
-            "op_id": f_out[0][1].data["op"],
-            "error": "boom",
-        },
-    )
-    state, retry_out = log.append(
-        state,
-        6.0,
-        "context.put",
-        "lane-a",
-        {"name": "n.md", "text": "---\nid: OB001\nkind: observation\n---\n# Renamed retry\n"},
-    )
-    assert retry_out[0][1].data["path"] == "context/store-v2/observations/OB001-renamed-retry.md"

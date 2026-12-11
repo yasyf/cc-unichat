@@ -206,6 +206,7 @@ class Record(Subject):
     pr: int | None = None
     run: str | None = None
     prior: tuple[str, str | None] | None = None
+    op: str | None = None
 
 
 @dataclass(frozen=True)
