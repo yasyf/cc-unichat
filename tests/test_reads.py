@@ -555,6 +555,27 @@ async def test_cli_and_daemon_accept_reused_number_and_keep_old_record_addressab
         assert ready.exit_code == 0, ready.output
         assert daemon.state[new.id].ready is True
 
+        seq_ready = daemon.state.seq
+        stale_closed_run = daemon.answer(
+            {"kind": "change.reported", "subject": PR, "data": {"run": op_run, "head": H2, "ready": True}}
+        )
+        stale_closed_head = daemon.answer(
+            {"kind": "change.reported", "subject": PR, "data": {"run": owner_run, "head": H1, "ready": True}}
+        )
+        assert "refused" in stale_closed_run and "refused" in stale_closed_head and daemon.state.seq == seq_ready
+
+        # Unauthorized hold takeover via bare reused PR number is refused at request time too.
+        assert "seq" in daemon.answer(
+            {"kind": "change.reported", "subject": new.id, "data": {"run": op_run_2, "ready": False, "why": "op2 hold"}}
+        )
+        takeover_via_bare = daemon.answer(
+            {"kind": "change.reported", "subject": PR, "data": {"run": owner_run, "ready": False, "why": "hijack"}}
+        )
+        assert "refused" in takeover_via_bare and op_run_2 in takeover_via_bare["refused"]
+        assert "seq" in daemon.answer(
+            {"kind": "change.reported", "subject": new.id, "data": {"run": op_run_2, "head": H2, "ready": True}}
+        )
+
         shown_old = daemon.answer({"kind": "show", "subject": PR, "data": {}})
         shown_new = daemon.answer({"kind": "show", "subject": new.id, "data": {}})
         assert shown_old["title"] == "old PR" and shown_old["status"] == "merged"
