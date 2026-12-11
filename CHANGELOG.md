@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A run whose step exits having written nothing past its head never started: it ends `unstarted` with its follower's last stderr line as the result, releases its box and retries once on a fresh one, instead of ending `lost`, tallying `host.lost`, keeping the box and attaching to a step that never existed. A lost builder's retry now reruns `cc-remote step --id` with its own step id, which follows the step if it started and starts it if it never did, so the retry no longer guesses from the prior stream's offset and drops the `ambiguous` outcome.
+- A `--hold` binds while the run that set it is live; once that run has ended, its lane's coordinator or the operator lifts it with `--ready`, so a builder that holds its PR for a job and ends its turn no longer strands a green change that only it could release.
 - A box release that fails is retried every 2 minutes as before, but counts as a defect (`host.unreleased`) only after three tries in a row fail, so a release that a retry finishes, such as one hit by a TLS timeout to the tailnet API, no longer files a repair task.
 
 [Unreleased]: https://github.com/yasyf/cc-unichat/commits/main
