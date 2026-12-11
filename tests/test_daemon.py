@@ -319,7 +319,7 @@ async def test_rule_breaking_tool_requests_are_refused_at_request_time_with_no_e
     assert daemon.state[approval].open
 
     posted = daemon.answer({"kind": "say", "subject": "ask-1", "data": {"run": owner_run, "doc": doc}})
-    assert posted == {"seq": before + 1}
+    assert posted == {"seq": before + 1, "post": f"post-{before + 1}"}
     await settle(daemon)
     post = daemon.state[f"post-{before + 1}"]
     assert isinstance(post, Post) and post.ref is not None and post.returned == ()
@@ -611,7 +611,7 @@ async def test_a_tool_names_its_subject_in_any_form_its_run_holds(tmp_path: Path
     daemon.state = daemon.state.put(replace(daemon.state["ask-1"], id="ask-70.defect-3.0", source="ask-70.defect-3.0"))
     run, defects = next(r.id for r in daemon.state.of(Run) if r.role == "owner"), dict(daemon.state.defects)
     said = daemon.answer({"kind": "say", "subject": about, "data": {"run": run, "doc": REPLY}})
-    assert said == {"seq": daemon.state.seq} and daemon.log.events()[-1].subject == named
+    assert said == {"seq": daemon.state.seq, "post": f"post-{daemon.state.seq}"} and daemon.log.events()[-1].subject == named
     assert daemon.state[f"post-{daemon.state.seq}"].about == named and dict(daemon.state.defects) == defects
 
 
@@ -844,7 +844,7 @@ async def test_say_with_a_valid_visual_is_accepted_and_drawn_once(
             writer.close()
             await writer.wait_closed()
         await settle(daemon)
-        assert reply == {"seq": before + 1}
+        assert reply == {"seq": before + 1, "post": f"post-{before + 1}"}
         assert drawn == [("mermaid", "flowchart LR\n  A --> B", picture.PICTURES)]
         post = daemon.state[f"post-{before + 1}"]
         assert isinstance(post, Post) and post.doc == doc and post.ref is not None
@@ -908,7 +908,7 @@ async def test_say_populates_picture_cache_so_publish_draws_only_once(
             writer.close()
             await writer.wait_closed()
         await settle(daemon)
-        assert reply == {"seq": before + 1}
+        assert reply == {"seq": before + 1, "post": f"post-{before + 1}"}
         assert len(captured) == 1
         assert len(sent_blocks) == 1
         images = [b for b in sent_blocks[0] if b["type"] == "image"]
@@ -1102,3 +1102,50 @@ async def test_exhausted_title_retries_keep_outbox_for_restart_and_permanent_err
     failed = [e.data for e in perm.log.events() if e.kind == "effect.failed"]
     assert len(failed) == 1 and failed[0]["kind"] == "title" and "HTTP 400:" in failed[0]["error"]
     perm.log.db.close()
+
+
+async def test_say_returns_existing_post_id_on_in_place_correction_and_refuses_gone_to_refs(tmp_path: Path) -> None:
+    daemon = Fakes().daemon(tmp_path)
+    daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+    daemon.submit("lane.asked", "lane-a", {"text": "Ship fix"})
+    ask = f"ask-{daemon.state.seq}"
+    await settle(daemon)
+
+    first = daemon.answer({"kind": "say", "subject": ask, "data": {"doc": REPLY}})
+    pid = first["post"]
+    assert pid == f"post-{first['seq']}"
+    root_ref = "https://acme.slack.com/archives/C1/p1700000000000100"
+    daemon.submit("post.published", pid, {"ref": root_ref, "drawn": "d1"})
+
+    # In-place correction returns the corrected existing post ID, NOT post-<event seq>.
+    corrected = daemon.answer(
+        {"kind": "say", "subject": ask, "data": {"doc": {"blocks": [{"kind": "text", "text": "v2"}]}, "withdraws": pid}}
+    )
+    assert corrected["post"] == pid and corrected["post"] != f"post-{corrected['seq']}"
+    assert f"post-{corrected['seq']}" not in daemon.state.subjects
+
+    # Cross-destination --withdraws creates a new post and returns that new post ID.
+    other = "https://acme.slack.com/archives/C1/p1700000000000900"
+    moved = daemon.answer(
+        {
+            "kind": "say",
+            "subject": ask,
+            "data": {"doc": {"blocks": [{"kind": "text", "text": "elsewhere"}]}, "withdraws": pid, "to": other},
+        }
+    )
+    moved_id = moved["post"]
+    assert moved_id == f"post-{moved['seq']}" and moved_id != pid
+    gone_reply = "https://acme.slack.com/archives/C1/p1700000000000901?thread_ts=1700000000.000900&cid=C1"
+    daemon.submit("post.published", moved_id, {"ref": gone_reply, "drawn": "d2"})
+
+    # Mark moved_id gone; --to must refuse the gone post ID, its gone permalink, and a thread under a gone root.
+    daemon.state = daemon.state.put(replace(daemon.state[moved_id], gone=True, wait=None))
+    assert "refused" in daemon.answer({"kind": "say", "subject": ask, "data": {"doc": REPLY, "to": moved_id}})
+    assert "refused" in daemon.answer({"kind": "say", "subject": ask, "data": {"doc": REPLY, "to": gone_reply}})
+    daemon.state = daemon.state.put(replace(daemon.state[pid], gone=True, wait=None))
+    under_gone = "https://acme.slack.com/archives/C1/p1700000000000105?thread_ts=1700000000.000100&cid=C1"
+    assert "refused" in daemon.answer({"kind": "say", "subject": ask, "data": {"doc": REPLY, "to": under_gone}})
+    await settle(daemon)
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()

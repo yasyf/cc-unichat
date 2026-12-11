@@ -926,6 +926,10 @@
       "default": true,
       "type": "str | None"
     },
+    "retiring": {
+      "default": true,
+      "type": "bool"
+    },
     "returned": {
       "default": true,
       "type": "tuple[str, ...]"

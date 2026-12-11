@@ -120,12 +120,13 @@ def answered_in_thread(state: State, ask: Ask) -> bool:
     get, src = state.subjects.get, permalink(ask.source, True) if ask.source.startswith((WEB, "https://")) else None
     seen = {p.id for p in told(state, ask)}
     for p in state.of(Post):
-        if p.returned or p.gone or not (p.ref or p.open) or "task" in p.doc:
+        if p.returned or p.gone or p.retiring or not (p.ref or p.open) or "task" in p.doc:
             continue
-        under = (
-            not isinstance(x := get(p.about), Ask | Post | Run) and owning(state, getattr(x, "about", "") or "") == ask
+        x = get(p.about)
+        mine = p.id in seen or (
+            not isinstance(x, Ask | Post | Run) and owning(state, getattr(x, "about", "") or "") == ask
         )
-        if (p.id in seen or under) and (src is None or permalink(p.to or p.ref, True) == src):
+        if mine and (src is None or permalink(p.ref or p.to, True) == src):
             return True
     return False
 
@@ -139,15 +140,17 @@ def place(state: State, about: str, to: str | None = None, apart: bool = False) 
     ok = s.startswith((WEB, "https://")) if web else s.startswith("https://") and f"/archives/{channel}/" in s
     if to or apart or (ok and ask is not None and not answered_in_thread(state, ask)):
         return to or (None if apart else s)
-
-    def ok_root(p: Post) -> bool:
-        return not p.to and bool(p.ref) and not p.gone and p.channel == channel and p.ref.startswith((WEB, "https://"))
-
-    found = [p for p in state.of(Post) if ok_root(p) and permalink(p.ref) in (None, permalink(p.ref, True))]
-    roots = sorted(found, key=post_key, reverse=True)
+    if not web and not isinstance(sub, Decision) and not isinstance(get(under or ""), Decision):
+        return None
+    roots = [
+        p
+        for p in state.of(Post)
+        if p.channel == channel and not (p.to or p.gone) and (p.ref or "").startswith((WEB, "https://"))
+    ]
+    roots = sorted((p for p in roots if permalink(p.ref) in (None, permalink(p.ref, True))), key=post_key, reverse=True)
     own = {t for t in (about, under) if t and not isinstance(get(t), Lane)} - ({ask.id} if ask else set())
-    if ref := next((p.ref for p in roots if p.about in own), None):
-        return ref
+    if found := next((p.ref for p in roots if p.about in own), None):
+        return found
     if ok and permalink(s) in (None, permalink(s, True)):
         return s
     return next((p.ref for p in roots if ask and p.about == ask.id), None)
@@ -164,13 +167,17 @@ def addressed(
     **fields: Any,
 ) -> Post:
     ch = state[lane].channel if (lane := lane_of(state, about)) else model.dashboard(about)
-    kw = dict(id=id, wait=OWNER, about=about, channel=ch, doc=doc, at=event.at, to=place(state, about, to, apart))
-    return Post(**kw, **fields)
+    dst = place(state, about, to, apart)
+    return Post(id=id, wait=OWNER, about=about, channel=ch, doc=doc, at=event.at, to=dst, **fields)
 
 
 def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None = None) -> Result:
     effects: list[Effect] = []
-    posts = [p for p in state.of(Post) if p.about == about and not p.draft and not p.gone and (p.ref or not p.folded)]
+    posts = [
+        p
+        for p in state.of(Post)
+        if p.about == about and not (p.draft or p.gone or p.retiring) and (p.ref or not p.folded)
+    ]
     for drawn in posts:
         if doc is not None:
             drawn = replace(
@@ -207,21 +214,83 @@ def sync_posts(state: State, event: Event, posts: Collection[Post]) -> Result:
     return state, effects
 
 
-def has_replies(state: State, post: Post) -> bool:
-    if not post.ref or (post.to and post.to.startswith("https://")):
+def thread_capable(post: Post) -> bool:
+    if not post.ref or post.where.startswith(WEB):
         return False
+    m = PERMALINK.search(post.ref)
+    return not (post.to and post.to.startswith("https://") and m and m[3] and f"{m[3]}{m[4]}" != m[2])
+
+
+def has_replies(state: State, post: Post) -> bool:
+    if not post.ref:
+        return False
+    live = [p for p in state.of(Post) if p.id != post.id and not p.gone and (p.ref or p.open)]
+    if post.to and post.to.startswith("https://"):
+        return bool((k := permalink(post.ref)) and any(permalink(p.to) == k for p in live))
+    if post.where.startswith(WEB):
+        return any(p.to == post.ref for p in live) or any(not a.deleted and a.source == post.ref for a in state.of(Ask))
     if permalink(post.ref) not in (None, root := permalink(post.ref, True)):
         return False
-    ps = (r for p in state.of(Post) if p.id != post.id and not p.gone and (p.ref or p.open) for r in (p.to, p.ref) if r)
     asks = (a.source for a in state.of(Ask) if not a.deleted and a.source.startswith("https://"))
-    return root in {permalink(ref, True) for ref in (*ps, *asks)}
+    return root in {permalink(r, True) for r in (*(x for p in live for x in (p.to, p.ref) if x), *asks)}
+
+
+def ref_reused(state: State, post: Post) -> bool:
+    if not (k := (permalink(post.ref) or post.ref) if post.ref else None):
+        return False
+    return any(p.id != post.id and not p.gone and p.ref and (permalink(p.ref) or p.ref) == k for p in state.of(Post))
+
+
+def is_live_cover(state: State, post: Post) -> bool:
+    return any(p.id != post.id and not p.gone and p.folded and p.cover == post.id for p in state.of(Post))
+
+
+def detail_parent(state: State, post: Post) -> Post | None:
+    base, sep, tail = post.id.partition(".thread")
+    return p if sep and (not tail or tail.startswith(".")) and isinstance(p := state.subjects.get(base), Post) else None
+
+
+def cover_for(state: State, post: Post, explicit: Mapping[str, str] | None = None) -> str | None:
+    if explicit and post.id in explicit:
+        return valid_cover(state, post, explicit[post.id])
+    sup = sorted((p for p in state.of(Post) if p.supersedes == post.id and not p.gone), key=post_key, reverse=True)
+    for c in (*(p.id for p in sup), post.cover):
+        if found := valid_cover(state, post, follow_cover(state, post.id, c)):
+            return found
+    return None
+
+
+def can_retract(state: State, post: Post) -> bool:
+    bad = post.gone or post.broadcast or isinstance(state.subjects.get(post.about), Decision) or thread_capable(post)
+    if bad or has_replies(state, post) or ref_reused(state, post) or is_live_cover(state, post):
+        return False
+    par = detail_parent(state, post)
+    return (par is not None and not par.gone and not par.doc.get("thread")) or cover_for(state, post) is not None
+
+
+def retract_failed(state: State, event: Event, post: Post) -> Result:
+    live = replace(post, wait=None, gone=False, retiring=False)
+    if cover := cover_for(state, live):
+        return (
+            (state.put(live), [])
+            if live.folded and live.cover == cover
+            else fold_posts(state, event, [replace(live, tries=1)], cover)
+        )
+    if live.folded or live.cover is not None:
+        return publish(state, event, replace(live, folded=False, cover=None, tries=1))
+    return state.put(live), []
 
 
 def retract(state: State, event: Event, post: Post) -> Result:
-    if not post.ref or post.where.startswith(WEB):
-        return state.put(replace(post, wait=None, gone=True, folded=False, cover=None)), []
-    gone = replace(post, wait=Wait(deadline=event.at + PUBLISH_LEASE), gone=True, folded=False, cover=None)
-    return state.put(gone), [Effect("retract", {"post": post.id})]
+    gone = replace(post, wait=None, gone=True, retiring=False, folded=False, cover=None)
+    if not post.ref:
+        return (state.put(replace(post, retiring=True)), []) if post.open else (state.put(gone), [])
+    if not can_retract(state, post):
+        return retract_failed(state, event, post)
+    if post.where.startswith(WEB):
+        return state.put(gone), []
+    eff = Effect("retract", {"post": post.id, "ref": post.ref})
+    return state.put(replace(post, wait=Wait(deadline=event.at + PUBLISH_LEASE), retiring=True)), [eff]
 
 
 def fold_posts(state: State, event: Event, posts: Collection[Post], cover: str | None = None) -> Result:
@@ -236,12 +305,41 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
     return sync_posts(state, event, posts) if decision else fold_posts(state, event, posts)
 
 
+def post_place(post: Post) -> str:
+    if post.to and not re.fullmatch(r"[UW][A-Z0-9]+", post.to):
+        return permalink(post.to, True) or post.to
+    if m := PERMALINK.search(post.ref or ""):
+        return f"{m[1]}/{m[3]}{m[4]}" if m[3] and f"{m[3]}{m[4]}" != m[2] else f"root:{m[1]}"
+    return f"dm:{post.to}" if post.to else f"root:{post.channel}"
+
+
+def valid_cover(state: State, post: Post, cover: str | None) -> str | None:
+    c, get = state.subjects.get(cover or ""), state.subjects.get
+    ok = isinstance(c, Post) and c.id != post.id and not c.id.startswith(f"{post.id}.thread") and bool(c.ref)
+    ok = ok and isinstance(get(c.about), Decision) == isinstance(get(post.about), Decision)
+    ok = ok and not (c.gone or c.retiring or c.folded or c.draft or c.returned)
+    return c.id if ok and post_place(c) == post_place(post) and post_key(c) > post_key(post) else None
+
+
+def follow_cover(state: State, id: str, cur: str | None, links: Mapping[str, str] | None = None) -> str | None:
+    seen, get = {id}, state.subjects.get
+    while cur and cur not in seen:
+        if (cur not in links) if links is not None else not (isinstance(t := get(cur), Post) and t.folded):
+            return cur
+        seen.add(cur)
+        cur = links[cur] if links is not None else t.cover
+    return None if cur in seen else cur
+
+
 def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str, str] | None = None) -> Result:
-    effects: list[Effect] = []
-    for post in (state[id] for id in fold):
-        c = state.subjects.get((covers or {}).get(post.id) or "")
-        live = c.id if isinstance(c, Post) and not (c.gone or c.folded) else None
-        state, more = fold_posts(state, event, [post], live)
+    effects, plan, cmap, ids = [], {}, covers or {}, list(dict.fromkeys(fold))
+    for id in sorted(ids, key=lambda i: post_key(state[i]), reverse=True):
+        post = state[id]
+        if not post.gone and not (post.folded and valid_cover(state, post, post.cover)):
+            if live := valid_cover(state, post, follow_cover(state, id, cmap.get(id), plan)):
+                plan[id] = live
+    for id in (i for i in ids if i in plan):
+        state, more = fold_posts(state, event, [state[id]], plan[id])
         effects += more
     return state, effects
 
@@ -517,10 +615,15 @@ def fired(state: State, event: Event) -> Result:
             return state.put(lapsed), [Effect(act, {"run": subject.id})]
         case Post() if "task" in subject.doc:
             return schedule(state.put(replace(subject, wait=None), Task(wait=OWNER, **subject.doc["task"])), event)
-        case Post(gone=True) if subject.tries < PUBLISH_TRIES:
-            return retract(state, event, replace(subject, tries=subject.tries + 1))
+        case Post(retiring=True, gone=False) if not subject.ref:
+            return state.put(replace(subject, wait=None)), []
+        case Post(retiring=True, gone=False):
+            if can_retract(state, subject) and subject.tries < PUBLISH_TRIES:
+                return retract(state, event, replace(subject, tries=subject.tries + 1))
+            state, more = retract_failed(state, event, subject)
+            return (state.defect("post.lost") if subject.tries >= PUBLISH_TRIES else state), more
         case Post(gone=True):
-            return state.put(replace(subject, wait=None)).defect("post.lost"), []
+            return state.put(replace(subject, wait=None, retiring=False)), []
         case Post() if subject.draft or subject.tries < PUBLISH_TRIES:
             return publish(state, event, replace(subject, draft=False, tries=subject.tries + 1))
         case Post():
@@ -842,6 +945,10 @@ BEFORE.append(legacy_card)
 @on("post.published")
 def published(state: State, event: Event) -> Result:
     was = state[event.subject]
+    if was.gone and was.ref:
+        return state, []
+    if was.retiring and was.ref:
+        return state.put(replace(was, drawn=event.data.get("drawn"))), []
     post = replace(was, wait=None, ref=event.data["ref"], drawn=event.data.get("drawn"))
     state, effects = state.put(post), []
     for _ in event.data.get("undrawn", ()):
@@ -853,11 +960,10 @@ def published(state: State, event: Event) -> Result:
         state, effects = sync_posts(
             state, event, [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]
         )
-    if post.gone and not is_dec:
-        if not has_replies(state, post):
+    if (post.retiring or post.gone) and not is_dec:
+        if can_retract(state, post):
             return (r := retract(state, event, replace(post, tries=1)))[0], [*effects, *r[1]]
-        kept = replace(post, gone=False, folded=False, cover=None)
-        return ((r := publish(state, event, kept))[0], [*effects, *r[1]]) if post.folded else (state.put(kept), effects)
+        return (r := retract_failed(state, event, post))[0], [*effects, *r[1]]
     if post.gone or stale or (not was.ref and (post.folded or withdrawn or (no_undo and about.answer is not None))):
         updated = replace(post, gone=False, folded=post.folded if withdrawn else True) if post.gone else post
         return (r := publish(state, event, updated))[0], [*effects, *r[1]]
@@ -865,11 +971,16 @@ def published(state: State, event: Event) -> Result:
         return state, effects
     old = state.subjects.get(post.supersedes or "")
     if isinstance(old, Post) and not old.gone and not isinstance(state.subjects.get(old.about), Decision):
-        if not has_replies(state, old):
-            state, more = retract(state, event, replace(old, tries=1))
-            effects += more
-        elif old.folded:
-            state, more = publish(state, event, replace(old, folded=False, cover=None))
+        if not old.ref:
+            if not old.open:
+                state = state.put(replace(old, wait=None, gone=True, retiring=False, folded=False, cover=None))
+            elif post_place(old) == post_place(post):
+                state = state.put(replace(old, retiring=True))
+        elif valid_cover(state, old, post.id):
+            if can_retract(state, old):
+                state, more = retract(state, event, replace(old, tries=1))
+            else:
+                state, more = fold_posts(state, event, [old], post.id)
             effects += more
     if post.done and isinstance(about, Ask) and about.open:
         state = state.put(replace(about, wait=None))
@@ -897,7 +1008,13 @@ def published(state: State, event: Event) -> Result:
 @on("post.retracted")
 def retracted(state: State, event: Event) -> Result:
     p = state.subjects.get(event.subject)
-    return (state.put(replace(p, wait=None)), []) if isinstance(p, Post) and p.gone and p.open else (state, [])
+    if not isinstance(p, Post):
+        return state, []
+    if p.gone:
+        return (state.put(replace(p, wait=None, retiring=False)), []) if p.open or p.retiring else (state, [])
+    if not p.retiring or (event.data.get("ref") and event.data["ref"] != p.ref):
+        return state, []
+    return state.put(replace(p, wait=None, gone=True, retiring=False, folded=False, cover=None)), []
 
 
 HANDLERS["host.released"] = lambda s, e: (s.drop(e.subject), [])

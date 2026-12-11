@@ -60,16 +60,27 @@ def problems(doc: Doc, state: State) -> list[str]:
     return found
 
 
+def live_ref(subjects: Mapping[str, Subject], ref: str | None) -> bool:
+    if not ref or not (k := permalink(ref)):
+        return True
+    ps = [p for p in subjects.values() if isinstance(p, Post) and p.ref]
+    gone = {permalink(p.ref) for p in ps if p.gone} - {permalink(p.ref) for p in ps if not p.gone}
+    return k not in gone and permalink(ref, True) not in gone
+
+
 def thread(subjects: Mapping[str, Subject], to: str | None) -> str | None:
     match subjects.get(to):
+        case Post(gone=True):
+            return None
         case Post(ref=ref, to=address):
-            return ref or address or ""
+            return found if live_ref(subjects, found := ref or address or "") else None
         case Decision(ask=ask):
             ps = [p for p in subjects.values() if isinstance(p, Post) and p.about == to and p.ref]
             return next((p.ref for p in ps if not (p.gone or p.folded)), None) or thread(subjects, ask)
         case Ask(source=source):
-            return source if permalink(source) or source.startswith(WEB) else ""
-    return to if ADDRESS.match(to or "") else None
+            ok = permalink(source) or source.startswith(WEB)
+            return (source if live_ref(subjects, source) else None) if ok else ""
+    return to if ADDRESS.match(to or "") and live_ref(subjects, to) else None
 
 
 unaddressed = RULES["say"] = lambda s, _, d: (
@@ -86,31 +97,35 @@ def dest_of(ch: str, to: str | None, ref: str | None = None) -> tuple[str, ...]:
     return ("thread", root or ref) if ref and permalink(ref) not in (None, root) else ("root", ch)
 
 
+def needs_source(state: State, subject: str, drop_id: str) -> tuple[str | None, str, Ask | None, str]:
+    lane = reduce.lane_of(state, subject)
+    ch = state[lane].channel if lane and lane in state.subjects else dashboard(subject)
+    ask = reduce.owning(state, subject)
+    src = ask.source if ask else ""
+    in_ch = bool(ask and src.startswith("https://") and f"/archives/{ch}/" in src)
+    return lane, ch, ask, src if in_ch and not reduce.answered_in_thread(state.drop(drop_id), ask) else ""
+
+
 def in_place(state: State, event: Event, old: Post, to: str | None, apart: bool) -> bool:
     bad = not old.ref or old.gone or "task" in old.doc or "task" in event.data["doc"]
     owner = state.subjects.get(old.about)
-    if (
-        bad
-        or isinstance(owner, Decision)
-        or type(owner).__name__ == "Page"
-        or any("message_not_found" in w for w in old.returned)
-    ):
+    uned = any(t in w for w in old.returned for t in ("message_not_found", "cant_update_message"))
+    if bad or isinstance(owner, Decision) or type(owner).__name__ == "Page" or uned:
         return False
-    lane = reduce.lane_of(state, event.subject)
-    ch = state[lane].channel if lane and lane in state.subjects else dashboard(event.subject)
-    if reduce.lane_of(state, old.about) != lane or old.channel != ch:
+    lane, ch, ask, src = needs_source(state, event.subject, old.id)
+    old_ask, sub = reduce.owning(state, old.about), event.subject
+    cross = sub != old.id and old_ask is not None and (ask != old_ask or (old.done and sub != old.about))
+    if reduce.lane_of(state, old.about) != lane or old.channel != ch or cross:
         return False
     od = dest_of(old.channel, old.to, old.ref)
     if apart or to:
         return od == (("root", ch) if apart else dest_of(ch, to))
-    without, ask = state.drop(old.id), reduce.owning(state, event.subject)
     if od[0] == "dm":
         return False
-    src = ask.source if ask else ""
-    if ask and src.startswith("https://") and f"/archives/{ch}/" in src and not reduce.answered_in_thread(without, ask):
-        return permalink(old.ref, True) == permalink(src, True)
-    same = old.about == event.subject or (ask is not None and reduce.owning(state, old.about) == ask)
-    return od[0] != "thread" or same or od == dest_of(ch, reduce.place(without, event.subject))
+    if src:
+        return reduce.post_place(old) == permalink(src, True)
+    same = old.about == sub or (ask is not None and old_ask == ask)
+    return od[0] != "thread" or same or od == dest_of(ch, reduce.place(state.drop(old.id), sub))
 
 
 @on("say")
@@ -124,8 +139,16 @@ def say(state: State, event: Event) -> Result:
         about = old.about if event.subject == old.id else event.subject
         done = (old.done if about == old.about else False) or bool(data.get("done"))
         kw = dict(about=about, doc=data["doc"], wait=OWNER, tries=0, draft=False, returned=(), folded=False)
-        post = replace(old, **kw, cover=None, supersedes=None, done=done, lands=old.lands if lands is None else lands)
+        kw |= dict(retiring=False, cover=None, supersedes=None, done=done, lands=old.lands if lands is None else lands)
+        post = replace(old, **kw)
     else:
+        if isinstance(old, Post) and not to and not apart:
+            src = needs_source(state, event.subject, old.id)[3]
+            is_dm = bool(old.to and re.fullmatch(r"[UW][A-Z0-9]+", old.to))
+            if not is_dm and (not src or reduce.post_place(old) == permalink(src, True)):
+                cand = old.to or (old.ref if not reduce.post_place(old).startswith("root:") else None)
+                to, apart = (cand if live_ref(state.subjects, cand) else None), False
+                apart = not to
         kw = dict(done=bool(data.get("done")), lands=lands, supersedes=supersedes)
         post = addressed(state, event, id, event.subject, data["doc"], to, apart, **kw)
         if withdrawn and not supersedes:
@@ -155,16 +178,39 @@ core_published = HANDLERS["post.published"]
 def replied_in_thread(state: State, event: Event) -> Result:
     state, effects = core_published(state, event)
     post = state[event.subject]
-    if post.folded or post.gone or not (thread := post.doc.get("thread")):
+    if post.folded or post.gone or post.retiring:
         return state, effects
-    if isinstance(ex := state.subjects.get(f"{post.id}.thread"), Post):
-        if ex.ref and not ex.gone and ex.doc != thread:
-            state, more = publish(state, event, replace(ex, doc=thread, folded=False, cover=None, tries=0))
-            return state, [*effects, *more]
+    if (par := reduce.detail_parent(state, post)) is not None and not par.gone and not par.folded:
+        if not (want := par.doc.get("thread")):
+            if post.ref and reduce.can_retract(state, post):
+                state, more = reduce.retract(state, event, replace(post, tries=1))
+                return state, [*effects, *more]
+            return state, effects
+        if post.doc != want:
+            upd = replace(post, doc=want, folded=False, cover=None, retiring=False, tries=0)
+            return (r := publish(state, event, upd))[0], [*effects, *r[1]]
         return state, effects
-    reply = Post(id=f"{post.id}.thread", wait=OWNER, about=post.about, channel=post.channel, doc=thread, at=event.at)
-    state, more = publish(state, event, replace(reply, to=event.data["ref"]))
-    return state, [*effects, *more]
+    pre = f"{post.id}.thread"
+    existing = sorted(
+        (p for p in state.of(Post) if not p.gone and (p.id == pre or p.id.startswith(f"{pre}."))), key=reduce.post_key
+    )
+    if not (thread_doc := post.doc.get("thread")):
+        for ex in existing:
+            if ex.ref and reduce.can_retract(state, ex):
+                state, more = reduce.retract(state, event, replace(ex, tries=1))
+                effects += more
+            elif not ex.ref and ex.open:
+                state = state.put(replace(ex, retiring=True))
+        return state, effects
+    if existing:
+        ex = existing[-1]
+        if ex.ref and (ex.doc != thread_doc or ex.folded or ex.retiring):
+            upd = replace(ex, about=post.about, doc=thread_doc, folded=False, cover=None, retiring=False, tries=0)
+            return (r := publish(state, event, upd))[0], [*effects, *r[1]]
+        return state, effects
+    tid = pre if pre not in state.subjects else f"{pre}.{event.seq}"
+    reply = Post(id=tid, wait=OWNER, about=post.about, channel=post.channel, doc=thread_doc, at=event.at)
+    return (r := publish(state, event, replace(reply, to=event.data["ref"])))[0], [*effects, *r[1]]
 
 
 @on("post.rewritten")
@@ -172,7 +218,7 @@ def rewritten(state: State, event: Event) -> Result:
     post, n, w = state.subjects.get(event.subject), event.data.get("doc"), event.data.get("was")
     cur = {k: v for k, v in post.doc.items() if k != "thread"} if isinstance(post, Post) else None
     sup = any(p.supersedes == event.subject and not p.gone for p in state.of(Post))
-    if not isinstance(post, Post) or post.gone or post.folded or not post.ref or sup or cur != w:
+    if not isinstance(post, Post) or post.gone or post.retiring or post.folded or not post.ref or sup or cur != w:
         return state, []
     try:
         d, o = Doc.of(n), Doc.of(w)
@@ -188,17 +234,19 @@ core_failed = HANDLERS["effect.failed"]
 
 @on("effect.failed")
 def failed(state: State, event: Event) -> Result:
+    refused, kind = event.data.get("refused"), event.data["kind"]
+    p = state.subjects.get(refused.get("post") or "") if isinstance(refused, Mapping) else None
+    if kind == "publish" and isinstance(p, Post) and (p.gone or p.retiring):
+        if not p.ref and p.retiring:
+            return state.put(replace(p, wait=None, gone=True, retiring=False, folded=False, cover=None)), []
+        return state, []
     state, effects = core_failed(state, event)
-    refused = event.data.get("refused")
-    if event.data["kind"] == "retract" and refused is not None:
-        if isinstance(p := state.subjects.get(refused["post"]), Post) and p.gone and p.open:
-            return state.put(replace(p, wait=None)), effects
-        return state, effects
-    if event.data["kind"] != "publish" or refused is None or not state[refused["post"]].open:
+    if kind == "retract" and isinstance(p, Post) and p.retiring and not p.gone:
+        return (r := reduce.retract_failed(state, event, p))[0], [*effects, *r[1]]
+    if kind != "publish" or refused is None or not state[refused["post"]].open:
         return state, effects
     why = f"it could not be delivered, and sending it again would fail the same way: {event.data['error']}"
-    state, more = returned(state, event, state[refused["post"]], [why])
-    return state, [*effects, *more]
+    return (r := returned(state, event, state[refused["post"]], [why]))[0], [*effects, *r[1]]
 
 
 @on("judge:post")

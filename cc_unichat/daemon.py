@@ -371,6 +371,9 @@ class Daemon:
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
+        if kind == "say":
+            pid = f"post-{state.seq}"
+            return {"seq": state.seq, "post": pid if pid in state.subjects else data["withdraws"]}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:

@@ -202,7 +202,7 @@ def test_an_operator_post_about_a_drive_ask_reaches_the_drive_as_its_next_turn()
     assert starts == [[operator]]
 
 
-def test_every_answer_to_a_relayed_ask_lands_in_the_thread_of_its_first_answer() -> None:
+def test_substantive_updates_on_a_relayed_ask_stay_visible_at_channel_root() -> None:
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
     story("lane.configured", "store-v2", channel="C0LANE001")
@@ -214,7 +214,7 @@ def test_every_answer_to_a_relayed_ask_lands_in_the_thread_of_its_first_answer()
         ref = f"https://acme.slack.com/archives/C0LANE001/p{story.state.seq}"
         story("post.published", post, ref=ref)
     first, second = [p for p in story.state.of(Post) if p.about == ask]
-    assert second.to == first.ref
+    assert first.to is None and second.to is None
 
 
 def test_a_task_brief_starts_at_once_and_its_advice_follows() -> None:
@@ -586,40 +586,65 @@ def test_in_place_correction_preserves_permalink_replies_and_canonical_identity_
 
     root_ref = "https://acme.slack.com/archives/C1/p1700000000000100"
     thread_ref = "https://acme.slack.com/archives/C1/p1700000000000101?thread_ts=1700000000.000100&cid=C1"
-    story("say", ask1, doc={**said("Release v1."), "thread": said("Notes v1.")})
+    story("say", ask1, doc={**said("Release v1."), "thread": said("Notes v1.")}, done=True)
     root = f"post-{story.state.seq}"
     pub = story("post.published", root, ref=root_ref, drawn="d1")
-    assert pub == [Effect("publish", {"post": f"{root}.thread"})]
+    assert pub == [Effect("publish", {"post": f"{root}.thread"})] and not story.state[ask1].open
     story("post.published", f"{root}.thread", ref=thread_ref, drawn="t1")
 
     # Plain/thread-bearing root corrected in place: same canonical id, same permalink, updated .thread reply.
     eff1 = story("say", ask1, doc={**said("Release v2."), "thread": said("Notes v2.")}, withdraws=root)
     assert Effect("publish", {"post": root}) in eff1 and "retract" not in story.kinds(eff1)
     assert story.state[root].ref == root_ref and story.state[root].doc["blocks"][0]["text"] == "Release v2."
+    assert story.state[root].about == ask1 and story.state[root].done is True
     assert len([p for p in story.state.of(Post) if p.id != f"{root}.thread"]) == 1
     pub2 = story("post.published", root, ref=root_ref, drawn="d2")
     assert pub2 == [Effect("publish", {"post": f"{root}.thread"})]
     assert story.state[f"{root}.thread"].ref == thread_ref and story.state[f"{root}.thread"].doc == said("Notes v2.")
     story("post.published", f"{root}.thread", ref=thread_ref, drawn="t2")
 
-    # Owner replies under the root, then coordinator corrects the root in place to answer and close that reply ask.
+    # Dropping "thread" detail in an in-place edit retracts the stale non-root .thread reply without touching the root.
+    story("say", ask1, doc=said("Release v3 (self-contained)."), withdraws=root)
+    pub3 = story("post.published", root, ref=root_ref, drawn="d3")
+    assert Effect("retract", {"post": f"{root}.thread", "ref": thread_ref}) in pub3
+    assert story.state[f"{root}.thread"].retiring is True and story.state[f"{root}.thread"].gone is False
+    story("post.retracted", f"{root}.thread", ref=thread_ref)
+    assert story.state[f"{root}.thread"].gone is True and not story.state[root].gone
+
+    # Re-adding "thread" detail after prior retraction creates a fresh thread reply and converges in-flight updates.
+    story("say", ask1, doc={**said("Release v4."), "thread": said("Notes v4a.")}, withdraws=root)
+    pub4 = story("post.published", root, ref=root_ref, drawn="d4")
+    new_tid = next(e.data["post"] for e in pub4 if e.kind == "publish")
+    assert new_tid.startswith(f"{root}.thread.") and story.state[new_tid].ref is None
+    # Parent corrected again while new_tid is still in flight -> once new_tid lands it updates to Notes v4b.
+    story("say", ask1, doc={**said("Release v4b."), "thread": said("Notes v4b.")}, withdraws=root)
+    story("post.published", root, ref=root_ref, drawn="d4b")
+    new_tref = "https://acme.slack.com/archives/C1/p1700000000000109?thread_ts=1700000000.000100&cid=C1"
+    converged = story("post.published", new_tid, ref=new_tref, drawn="t4a")
+    assert converged == [Effect("publish", {"post": new_tid})] and story.state[new_tid].doc == said("Notes v4b.")
+    story("post.published", new_tid, ref=new_tref, drawn="t4b")
+
+    # Owner replies under the root (ask2); withdrawing ask1's done root from ask2 preserves ask1's done-answer ownership
+    # and answers ask2 in the thread instead of stealing root.about or clearing ask1's done flag.
     owner_reply = "https://acme.slack.com/archives/C1/p1700000000000150?thread_ts=1700000000.000100&cid=C1"
     story("owner.said", owner_reply, text="fix the number in the root post", channel="C1", thread="1700000000.000100")
     ask2 = f"ask-{story.state.seq}"
-    story("curated", "lane-a", fold=[root])
-    assert story.state[root].folded is True
+    eff2 = story("say", ask2, doc=said("Fixed in root."), withdraws=root, done=True)
+    reply_post = next(e.data["post"] for e in eff2 if e.kind == "publish")
+    assert reply_post != root and story.state[reply_post].to == owner_reply
+    assert story.state[root].about == ask1 and story.state[root].done is True and not story.state[root].gone
+    story(
+        "post.published",
+        reply_post,
+        ref="https://acme.slack.com/archives/C1/p1700000000000151?thread_ts=1700000000.000100&cid=C1",
+        drawn="r2",
+    )
+    assert not story.state[ask2].open and not story.state[root].folded and not story.state[root].gone
 
-    eff2 = story("say", ask2, doc=said("Release v3 (fixed)."), withdraws=root, done=True)
-    assert Effect("publish", {"post": root}) in eff2
-    assert story.state[root].ref == root_ref and not story.state[root].folded and story.state[root].cover is None
-    assert story.state[root].about == ask2 and story.state[root].done is True
-    story("post.published", root, ref=root_ref, drawn="d3")
-    assert not story.state[ask2].open
-
-    # Repeat edit on already-closed ask does not reopen it and preserves canonical identity.
-    story("say", ask2, doc=said("Release v4."), withdraws=root)
-    assert not story.state[ask2].open and story.state[root].ref == root_ref
-    assert len([p for p in story.state.of(Post) if p.id != f"{root}.thread"]) == 1
+    # Explicitly correcting root by its own post ID preserves ask1 and done=True without reopening ask1.
+    eff3 = story("say", root, doc={**said("Release v5."), "thread": said("Notes v4b.")}, withdraws=root)
+    assert Effect("publish", {"post": root}) in eff3
+    assert story.state[root].about == ask1 and story.state[root].done is True and not story.state[ask1].open
 
 
 def test_incompatible_destinations_never_reuse_address_and_safely_retire_or_preserve_roots() -> None:
@@ -628,8 +653,10 @@ def test_incompatible_destinations_never_reuse_address_and_safely_retire_or_pres
     story("lane.configured", "lane-a", channel="C1")
     story("lane.asked", "lane-a", text="status updates")
     ask1 = f"ask-{story.state.seq}"
+    story("lane.asked", "lane-a", text="second updates")
+    ask2 = f"ask-{story.state.seq}"
 
-    # 1. Plain root superseded with --to another thread -> new reply, plain old root retracted (no folded stub).
+    # 1. Channel root superseded with --to another thread -> new reply, root is NEVER deleted or folded across places.
     plain_ref = "https://acme.slack.com/archives/C1/p1700000000000200"
     other_thread = "https://acme.slack.com/archives/C1/p1700000000000900"
     story("say", ask1, doc=said("Plain root."))
@@ -640,34 +667,27 @@ def test_incompatible_destinations_never_reuse_address_and_safely_retire_or_pres
     moved_id = moved[0].data["post"]
     assert moved_id != plain and not story.state[plain].gone and not story.state[plain].folded
     pub = story("post.published", moved_id, ref=f"{other_thread[:-3]}901?thread_ts=1700000000.000900&cid=C1")
-    assert Effect("retract", {"post": plain}) in pub and Effect("publish", {"post": plain}) not in pub
-    assert story.state[plain].gone is True and not story.state[plain].folded
-    story("post.retracted", plain)
-    assert not story.state[plain].open
+    assert "retract" not in story.kinds(pub) and not story.state[plain].gone and not story.state[plain].folded
 
-    # 2. Thread-bearing root (with owner reply) superseded with --to another thread -> NOT deleted, NOT folded;
-    # if it had been folded earlier, useful root content is restored.
-    live_ref = "https://acme.slack.com/archives/C1/p1700000000000300"
-    story("say", ask1, doc=said("Thread-bearing root."), apart=True)
-    live_root = f"post-{story.state.seq}"
-    story("post.published", live_root, ref=live_ref, drawn="l1")
-    story(
-        "owner.said",
-        "https://acme.slack.com/archives/C1/p1700000000000305?thread_ts=1700000000.000300&cid=C1",
-        text="keep this thread",
-        channel="C1",
-        thread="1700000000.000300",
-    )
-    story("curated", "lane-a", fold=[live_root])
-    assert story.state[live_root].folded is True
+    # 2. Same-place replacement of a channel root (from a different ask) folds non-destructively, NEVER deletes.
+    same_root = story("say", ask2, doc=said("Replacement root."), withdraws=plain, apart=True)[0].data["post"]
+    assert same_root != plain
+    pub_same = story("post.published", same_root, ref="https://acme.slack.com/archives/C1/p1700000000000250")
+    assert "retract" not in story.kinds(pub_same) and Effect("publish", {"post": plain}) in pub_same
+    assert not story.state[plain].gone and story.state[plain].folded is True and story.state[plain].cover == same_root
 
-    moved2 = story("say", ask1, doc=said("Elsewhere."), withdraws=live_root, to=other_thread)[0].data["post"]
-    assert moved2 != live_root
-    pub2 = story("post.published", moved2, ref=f"{other_thread[:-3]}902?thread_ts=1700000000.000900&cid=C1")
-    assert "retract" not in story.kinds(pub2) and Effect("publish", {"post": live_root}) in pub2
-    assert not story.state[live_root].gone and not story.state[live_root].folded
+    # 3. Provable Slack thread reply superseded in the SAME thread (different ask) retires safely (gone only after confirm).
+    r1_ref = f"{other_thread[:-3]}901?thread_ts=1700000000.000900&cid=C1"
+    r2_ref = f"{other_thread[:-3]}902?thread_ts=1700000000.000900&cid=C1"
+    same_reply = story("say", ask2, doc=said("Better reply."), withdraws=moved_id, to=other_thread)[0].data["post"]
+    pub_rep = story("post.published", same_reply, ref=r2_ref)
+    assert Effect("retract", {"post": moved_id, "ref": r1_ref}) in pub_rep
+    assert story.state[moved_id].retiring is True and story.state[moved_id].gone is False
+    assert story.state[moved_id].ref == r1_ref
+    story("post.retracted", moved_id, ref=r1_ref)
+    assert story.state[moved_id].gone is True and not story.state[moved_id].retiring and not story.state[moved_id].open
 
-    # 3. DM address only reused for same DM user, never for another user or channel.
+    # 4. DM address only reused for same DM user; cross-user DM never deletes a thread-capable DM root.
     dm = story("say", ask1, doc=said("DM v1."), to="U1")[0].data["post"]
     dm_ref = "https://acme.slack.com/archives/D1/p1700000000000400"
     story("post.published", dm, ref=dm_ref, drawn="dm1")
@@ -676,9 +696,9 @@ def test_incompatible_destinations_never_reuse_address_and_safely_retire_or_pres
     diff_dm = story("say", ask1, doc=said("For U2."), to="U2", withdraws=dm)[0].data["post"]
     assert diff_dm != dm
     pub_dm = story("post.published", diff_dm, ref="https://acme.slack.com/archives/D2/p1700000000000401")
-    assert Effect("retract", {"post": dm}) in pub_dm and story.state[dm].gone is True
+    assert "retract" not in story.kinds(pub_dm) and not story.state[dm].gone and not story.state[dm].folded
 
-    # 4. Unanswered Slack ask in thread T2 never reuses a post from thread T1.
+    # 5. Unanswered Slack ask in thread T2 never reuses a post from thread T1.
     t1 = "https://acme.slack.com/archives/C1/p1700000000000500"
     t2 = "https://acme.slack.com/archives/C1/p1700000000000600"
     story("owner.said", t1, text="first topic", channel="C1")
@@ -725,23 +745,41 @@ def test_delivery_failure_and_inflight_race_on_correction_and_supersession() -> 
     fresh = story("say", ask, doc=said("Fresh replacement."), withdraws=root)[0].data["post"]
     assert fresh != root and story.state[fresh].supersedes == root
     assert not story.state[root].gone
-    # If the new replacement fails delivery, the old post is NOT retired.
+    # If the new replacement fails delivery, the old post is NOT retired or folded.
     story("effect.failed", "e4", kind="publish", error="SlackRefused('invalid_blocks')", refused={"post": fresh})
     assert not story.state[root].gone and not story.state[root].folded
 
-    # In-flight race: old has no ref yet; replacement publishes first, then late old publish retracts cleanly.
+    # In-flight race for a channel root: old has no ref yet; winner publishes first, late root folds (NEVER deleted).
     inflight = story("say", ask, doc=said("In flight."), apart=True)[0].data["post"]
     assert story.state[inflight].ref is None and story.state[inflight].open
     winner = story("say", ask, doc=said("Winner."), withdraws=inflight, apart=True)[0].data["post"]
     assert winner != inflight and story.state[winner].supersedes == inflight
     pub_win = story("post.published", winner, ref="https://acme.slack.com/archives/C1/p1700000000000750")
-    assert (
-        story.state[inflight].gone is True and not story.state[inflight].open and "retract" not in story.kinds(pub_win)
-    )
+    assert story.state[inflight].retiring is True and not story.state[inflight].gone and "retract" not in story.kinds(pub_win)
     late = story("post.published", inflight, ref="https://acme.slack.com/archives/C1/p1700000000000751")
-    assert late == [Effect("retract", {"post": inflight})] and story.state[inflight].gone is True
-    story("post.retracted", inflight)
-    assert not story.state[inflight].open
+    assert late == [Effect("publish", {"post": inflight})] and "retract" not in story.kinds(late)
+    assert not story.state[inflight].gone and story.state[inflight].folded is True and story.state[inflight].cover == winner
+
+    # In-flight race for a thread reply: winner publishes first, late reply retracts cleanly; obsolete edit failure
+    # on a retiring/gone post is NEVER treated as a failed send inviting repost.
+    in_r = story("say", ask, doc=said("Reply in flight."), to=root_ref)[0].data["post"]
+    win_r = story("say", ask, doc=said("Reply winner."), withdraws=in_r, to=root_ref)[0].data["post"]
+    story("post.published", win_r, ref="https://acme.slack.com/archives/C1/p1700000000000760?thread_ts=1700000000.000700&cid=C1")
+    in_r_ref = "https://acme.slack.com/archives/C1/p1700000000000761?thread_ts=1700000000.000700&cid=C1"
+    late_r = story("post.published", in_r, ref=in_r_ref)
+    assert late_r == [Effect("retract", {"post": in_r, "ref": in_r_ref})]
+    assert story.state[in_r].retiring is True and not story.state[in_r].gone
+    # Obsolete edit fails with message_not_found while in_r is retiring -> no returned(), no lane wake, retiring intact.
+    pending_before = story.state["lane-a"].pending
+    obs = story("effect.failed", "e5", kind="publish", error="SlackRefused('message_not_found')", refused={"post": in_r})
+    assert obs == [] and story.state[in_r].returned == () and story.state[in_r].retiring is True
+    assert story.state["lane-a"].pending == pending_before
+    # Late publish echo on an already-gone post is also a no-op, and obsolete edit failure on gone post does not wake.
+    story("post.retracted", in_r, ref=in_r_ref)
+    assert story.state[in_r].gone is True and not story.state[in_r].open
+    assert story("post.published", in_r, ref=in_r_ref, drawn="old") == []
+    assert story("effect.failed", "e6", kind="publish", error="SlackRefused('message_not_found')", refused={"post": in_r}) == []
+    assert story.state[in_r].returned == () and story.state["lane-a"].pending == pending_before
 
 
 def test_explicit_withdraw_refusals_protect_other_lanes_and_unknown_targets() -> None:

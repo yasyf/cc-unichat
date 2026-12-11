@@ -207,8 +207,8 @@ async def serve() -> None:
 @click.option("--apart", is_flag=True, help="Post it on its own in the lane's channel, not in a thread.")
 @click.option(
     "--withdraws",
-    help="A decision or post this one makes stale: a decision closes and its cards"
-    " collapse to Withdrawn; a post updates in place when compatible, else is retired once this one is out.",
+    help="A decision or post this one makes stale: a decision closes and its cards collapse to Withdrawn;"
+    " a compatible post updates in place, else a same-place replacement folds a root or retires a thread reply.",
 )
 @click.option("--eta", type=Eta(), help="Expected landing time: future Unix seconds or a duration like 20m or 1.5h.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
@@ -230,11 +230,15 @@ def say(about: str, doc: Any, done: bool, **kw: Any) -> None:
 @main.command()
 @click.argument("lane")
 @click.option("--fold", multiple=True, help="A post a later one covers: it collapses to its title, a tap away.")
+@click.option("--by", "cover", help="The later post in the same place that replaces every --fold post.")
 @click.option("--keep", multiple=True, help="A folded post the owner still needs: drawn in full again.")
-@click.option("--prune", multiple=True, help="An already-folded reply-free stub to remove from Slack.")
-def curate(lane: str, fold: tuple[str, ...], keep: tuple[str, ...], prune: tuple[str, ...]) -> None:
+@click.option("--prune", multiple=True, help="A folded, covered thread reply (never a root) to remove from Slack.")
+def curate(lane: str, fold: tuple[str, ...], cover: str | None, keep: tuple[str, ...], prune: tuple[str, ...]) -> None:
     """Fold, unfold or prune a lane's posts so its threads read cleanly; with none, run the lane's pass now."""
-    send("curated", lane, fold=list(fold), keep=list(keep), **({"prune": list(prune)} if prune else {}))
+    if cover and not fold:
+        raise click.UsageError("--by needs --fold")
+    extra = ({"covers": dict.fromkeys(fold, cover)} if cover else {}) | ({"prune": list(prune)} if prune else {})
+    send("curated", lane, fold=list(fold), keep=list(keep), **extra)
 
 
 @main.command()

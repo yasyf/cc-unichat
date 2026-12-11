@@ -128,6 +128,7 @@ class Post(Subject):
     drawn: str | None = None
     tries: int = 1
     gone: bool = False
+    retiring: bool = False
     done: bool = False
     draft: bool = False
     broadcast: bool = False

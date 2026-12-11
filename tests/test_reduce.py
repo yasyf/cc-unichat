@@ -1193,7 +1193,7 @@ def test_posts_for_a_reply_ask_answer_in_his_thread_then_start_and_follow_their_
 
     story("say", drive_ask, doc=said("Three spikes done."))
     status_next = f"post-{story.state.seq}"
-    assert story.state[status_next].to == drive_root
+    assert story.state[status_next].to is None
 
     story("decide", drive_ask, doc=ASKED)
     dec_post = f"post-{story.state.seq}"
@@ -1203,7 +1203,7 @@ def test_posts_for_a_reply_ask_answer_in_his_thread_then_start_and_follow_their_
     page_id = f"page-{story.state.seq}"
     story("judge.answered", page_id, question="page", waits=False, breaks=[], contradicts=[])
     [page_post] = [p for p in story.state.of(Post) if p.about == page_id]
-    assert page_post.to == drive_root
+    assert page_post.to is None
 
     story("say", drive_ask, doc=said("Linking back."), to=root_post)
     back_post = f"post-{story.state.seq}"
@@ -1349,9 +1349,12 @@ def test_answered_requires_a_live_non_retracted_post_in_his_source_thread() -> N
     story("say", ask1, doc=said("Follow-up after answer."))
     assert story.state[f"post-{story.state.seq}"].to is None
 
-    story("curated", "store-v2", fold=[ack1])
-    assert story.state[ack1].folded is True and not story.state[ack1].gone
-    story("say", ask1, doc=said("Follow-up after fold."))
+    # Explicit same-ask correction updates ack1 in place at reply_url, preserving permalink and thread placement.
+    corr = story("say", ask1, doc=said("Revised reply here."), withdraws=ack1)
+    assert Effect("publish", {"post": ack1}) in corr and story.state[ack1].to == reply_url
+    story("post.published", ack1, ref=ack_url)
+    assert not story.state[ack1].folded and not story.state[ack1].gone
+    story("say", ask1, doc=said("Follow-up after in-place edit."))
     assert story.state[f"post-{story.state.seq}"].to is None
 
     story.state = story.state.put(replace(story.state[ack1], gone=True))
@@ -1408,8 +1411,8 @@ def test_step_three_picks_latest_matching_root_by_seq_regardless_of_dict_order()
     story("judge.answered", p2, question="post")
     story("post.published", p2, ref=root2)
 
-    story("say", ask, doc=said("Follow latest root."))
-    assert story.state[f"post-{story.state.seq}"].to == root2
+    story("say", ask, doc=said("Next drive update stays at root."))
+    assert story.state[f"post-{story.state.seq}"].to is None
     story("say", ask, doc=said("Force apart."), apart=True)
     assert story.state[f"post-{story.state.seq}"].to is None
     story("say", ask, doc=said("Force explicit."), to=root1)
@@ -1427,7 +1430,7 @@ def test_step_three_picks_latest_matching_root_by_seq_regardless_of_dict_order()
     forward = story.state
     reversed_state = State(subjects=dict(reversed(list(forward.subjects.items()))), seq=forward.seq)
     for st in (forward, reversed_state):
-        assert place(st, ask) == root2
+        assert place(st, ask) is None
         assert place(st, dec_id) == dec_root2
 
 
@@ -1653,10 +1656,12 @@ def test_a_published_post_with_undrawn_pictures_tallies_one_picture_failed_defec
     assert story.state.defects == {"picture.failed": 2}
 
 
-def test_a_folded_thread_root_still_hosts_its_thread_and_folded_ack_keeps_ask_answered() -> None:
+def test_drive_updates_post_at_root_instead_of_under_a_folded_root_and_ack_stays_in_thread() -> None:
     root_url = "https://acme.slack.com/archives/C1/p1700000000000100"
+    root2_url = "https://acme.slack.com/archives/C1/p1700000000000150"
     reply_url = "https://acme.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100&cid=C1"
     ack_url = "https://acme.slack.com/archives/C1/p1700000000000300?thread_ts=1700000000.000100&cid=C1"
+    ack2_url = "https://acme.slack.com/archives/C1/p1700000000000301?thread_ts=1700000000.000100&cid=C1"
 
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
@@ -1665,27 +1670,37 @@ def test_a_folded_thread_root_still_hosts_its_thread_and_folded_ack_keeps_ask_an
     ask1 = f"ask-{story.state.seq}"
     story("say", ask1, doc=said("Release started."))
     root = f"post-{story.state.seq}"
-    story("judge.answered", root, question="post")
     story("post.published", root, ref=root_url)
 
-    story("curated", "lane-a", fold=[root])
-    assert story.state[root].folded is True and not story.state[root].gone
-    assert place(story.state, ask1) == root_url
-    story("say", ask1, doc=said("Still in the folded root's thread."))
-    assert story.state[f"post-{story.state.seq}"].to == root_url
+    # Without a replacement, root cannot be bare-folded; same-ask withdraws edits root in place, while a separate-ask
+    # root replacement folds it non-destructively and later updates still go to root.
+    assert story("curated", "lane-a", fold=[root]) == []
+    assert not story.state[root].folded
+    assert Effect("publish", {"post": root}) in story("say", ask1, doc=said("Release v2."), withdraws=root)
+    story("post.published", root, ref=root_url)
+    story("lane.asked", "lane-a", text="next release step")
+    ask_other = f"ask-{story.state.seq}"
+    story("say", ask_other, doc=said("Release v3."), withdraws=root)
+    root2 = f"post-{story.state.seq}"
+    assert story.state[root2].to is None
+    story("post.published", root2, ref=root2_url)
+    assert story.state[root].folded is True and story.state[root].cover == root2 and not story.state[root].gone
+    assert place(story.state, ask1) is None
+    story("say", ask1, doc=said("Next milestone visible at root."))
+    assert story.state[f"post-{story.state.seq}"].to is None
 
     story("owner.said", reply_url, text="check logs", channel="C1", thread="1700000000.000100")
     ask2 = f"ask-{story.state.seq}"
     story("say", ask2, doc=said("Logs look clean."))
     ack = f"post-{story.state.seq}"
     assert story.state[ack].to == reply_url
-    story("judge.answered", ack, question="post")
     story("post.published", ack, ref=ack_url)
 
-    story("curated", "lane-a", fold=[ack])
-    assert story.state[ack].folded is True and not story.state[ack].gone
+    assert Effect("publish", {"post": ack}) in story("say", ask2, doc=said("Logs verified clean."), withdraws=ack)
+    assert story.state[ack].to == reply_url
+    story("post.published", ack, ref=ack_url)
     assert place(story.state, ask2) is None
-    story("say", ask2, doc=said("Next note after folded ack."))
+    story("say", ask2, doc=said("Next note after edited ack."))
     assert story.state[f"post-{story.state.seq}"].to is None
 
 
@@ -1729,21 +1744,29 @@ def test_synthetic_message_history_corrections_withdraws_and_prune_stay_consiste
         {"text": "include rollback note", "channel": "C1", "thread": "1700000000.000200"},
     )
     reply_ask = f"ask-{state.seq}"
-    step("say", reply_ask, {"doc": said("Rollout root v2 with rollback."), "withdraws": thread_root, "done": True})
+    step("say", thread_root, {"doc": said("Rollout root v2 with rollback."), "withdraws": thread_root})
     step("post.published", thread_root, {"ref": thread_ref, "drawn": "t2"})
+    step("say", reply_ask, {"doc": said("Updated the root with rollback."), "done": True})
+    reply_ans = f"post-{state.seq}"
+    step("post.published", reply_ans, {"ref": f"{thread_ref[:-3]}202?thread_ts=1700000000.000200&cid=C1", "drawn": "r1"})
     step("say", ask1, {"doc": said("Side note elsewhere."), "withdraws": thread_root, "to": plain_ref})
     side_post = f"post-{state.seq}"
     step("post.published", side_post, {"ref": f"{plain_ref[:-3]}105?thread_ts=1700000000.000100&cid=C1", "drawn": "s1"})
 
-    # Already-folded stub pruned safely; repeat prune is a no-op; open decision withdrawn cleanly.
-    stub_ref = "https://acme.slack.com/archives/C1/p1700000000000300"
-    step("say", ask1, {"doc": said("Old stub."), "apart": True})
+    # Covered folded Slack thread reply pruned safely; repeat prune is a no-op; open decision withdrawn cleanly.
+    stub_ref = f"{plain_ref[:-3]}106?thread_ts=1700000000.000100&cid=C1"
+    cover_ref = f"{plain_ref[:-3]}107?thread_ts=1700000000.000100&cid=C1"
+    step("say", ask1, {"doc": said("Old reply stub."), "to": plain_ref})
     stub = f"post-{state.seq}"
     step("post.published", stub, {"ref": stub_ref, "drawn": "u1"})
-    step("curated", "lane-a", {"fold": [stub]})
-    step("post.published", stub, {"ref": stub_ref, "drawn": "u2"})
+    step("say", ask1, {"doc": said("Live replacement reply."), "to": plain_ref})
+    cover_post = f"post-{state.seq}"
+    step("post.published", cover_post, {"ref": cover_ref, "drawn": "u2"})
+    step("curated", "lane-a", {"fold": [stub], "covers": {stub: cover_post}})
+    step("post.published", stub, {"ref": stub_ref, "drawn": "u3"})
     step("curated", "lane-a", {"prune": [stub]})
-    step("post.retracted", stub, {})
+    assert state[stub].retiring is True and not state[stub].gone and state[stub].ref == stub_ref
+    step("post.retracted", stub, {"ref": stub_ref})
     assert step("curated", "lane-a", {"prune": [stub]}) == []
 
     step("decide", ask1, {"doc": ASKED})
