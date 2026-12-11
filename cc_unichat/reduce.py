@@ -170,14 +170,13 @@ def place(state: State, about: str, to: str | None = None, apart: bool = False) 
         return to or (None if apart else s)
     if not web and not isinstance(sub, Decision) and not isinstance(get(under or ""), Decision):
         return None
-    ok_p = (p for p in state.of(Post) if p.channel == ch and not (p.to or p.gone))
+    ok_p = (p for p in state.of(Post) if p.channel == ch and not (p.to or p.gone or p.folded))
     roots = sorted((p for p in ok_p if (p.ref or "").startswith((WEB, "https://")) and is_root(p)), key=post_key)[::-1]
     own = {t for t in (about, under) if t and not isinstance(get(t), Lane)} - ({ask.id} if ask else set())
     if found := next((p.ref for p in roots if p.about in own), None):
         return found
-    if ok and permalink(s) in (None, permalink(s, True)):
-        return s
-    return next((p.ref for p in roots if ask and p.about == ask.id), None)
+    fb = s if ok and permalink(s) in (None, permalink(s, True)) else None
+    return fb or next((p.ref for p in roots if ask and p.about == ask.id), None)
 
 
 def addressed(
