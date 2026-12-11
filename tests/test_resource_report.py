@@ -333,6 +333,59 @@ async def test_distinguishes_incomplete_config_missing_region_access_denied_unqu
         assert "truncated_inventory" in reasons["plat-sandbox"]
         assert "missing_resource_types:ebs_volume" in reasons["plat-sandbox"]
         assert all(s["status"] == "partial_inventory" for s in r_part["cloud_coverage"]["scopes"])
+
+        # 6. Partial inventory that DOES find a box still reports the box AND keeps the scope in unknown_scopes
+        partial_hit = resources.report(
+            state,
+            "lane-a",
+            provider=lambda a, r: ScopeInventory(
+                status="ok",
+                items=({"id": "i-part-1", "kind": "ec2_instance", "tags": {"ccu:lane": "lane-a"}},)
+                if a == "plat-sandbox"
+                else (),
+                complete=False,
+                tag_filtered=a == "plat-sandbox",
+            ),
+            cfg=two_scopes | {"lane_tag_keys": ["ccu:lane"]},
+        )
+        assert "i-part-1" in partial_hit["unresolved"]
+        assert partial_hit["cloud_coverage"]["status"] == "incomplete"
+        assert any(
+            u["account"] == "plat-sandbox" and u["status"] == "partial_inventory"
+            for u in partial_hit["cloud_coverage"]["unknown_scopes"]
+        )
+        assert partial_hit["unknown_coverage"]["external_cloud_launches"] == "unknown"
+    finally:
+        await _close(d)
+
+
+async def test_unknown_cloud_scopes_require_named_owner_on_stop_report(tmp_path: Path) -> None:
+    cfg = {
+        "complete": True,
+        "scopes": [
+            {"account": "plat-dev", "regions": ["us-east-1"]},
+            {"account": "plat-sandbox", "regions": ["us-east-1"]},
+        ],
+    }
+
+    def denied_sandbox(account: str, region: str) -> ScopeInventory:
+        if account == "plat-sandbox":
+            raise PermissionError("access denied")
+        return ScopeInventory(status="ok", items=(), complete=True)
+
+    d = Daemon(
+        Log(tmp_path / "ownreq.db"), _noop_executors(), now=lambda: 100.0, inventory=denied_sandbox, resources_cfg=cfg
+    )
+    try:
+        _setup_stopped_lane(d, "lane-a")
+        rep_no_owner = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt"}})
+        assert rep_no_owner["cleanup"]["status"] == "owner_required"
+        assert rep_no_owner["confirmed_absence"]["external_cloud_resources"] is False
+        rep_with_owner = d.answer(
+            {"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "operator"}}
+        )
+        assert rep_with_owner["cleanup"]["status"] == "handed_off"
+        assert rep_with_owner["cleanup"]["owner"] == "operator"
     finally:
         await _close(d)
 
@@ -342,7 +395,7 @@ async def test_ownership_attribution_distinguishes_unknown_ambiguous_other_lane_
 ) -> None:
     d = Daemon(Log(tmp_path / "own.db"), _noop_executors(), now=lambda: 100.0)
     try:
-        task_a, _ = _setup_stopped_lane(d, "lane-a")
+        task_a, run_a = _setup_stopped_lane(d, "lane-a")
         d.submit("lane.configured", "lane-b", {"model": "opus"})
         d.submit("lane.asked", "lane-b", {"text": "other lane"})
         ask_b = next(a.id for a in d.state.live(resources.model.Ask) if a.lane == "lane-b")
@@ -354,18 +407,20 @@ async def test_ownership_attribution_distinguishes_unknown_ambiguous_other_lane_
         cfg = {
             "complete": True,
             "scopes": [{"account": "plat-sandbox", "regions": ["us-east-1"]}],
-            "task_tag_keys": ["ccu:task"],
+            "task_tag_keys": ["ccu:task", "ccu:run"],
             "lane_tag_keys": ["ccu:lane"],
             "lane_rules": [
-                {"lane": "lane-a", "tag_key": "drive-spike"},
-                {"lane": "lane-b", "name_prefix": "shared-"},
+                {"lane": "lane-a", "tag_key": "drive-spike", "tag_values": ["x", "y"], "accounts": ["plat-sandbox"]},
+                {"lane": "lane-b", "name_prefix": "shared-", "regions": ["us-east-1"], "kinds": ["ec2_instance"]},
                 {"lane": "lane-a"},  # invalid: no predicates -> must NEVER wildcard-match!
             ],
         }
         items = (
             {"id": "i-task-a", "kind": "ec2_instance", "tags": {"ccu:task": task_a}},
+            {"id": "i-run-a", "kind": "ec2_instance", "tags": {"ccu:run": run_a}},
             {"id": "i-other-b", "kind": "ec2_instance", "tags": {"ccu:task": task_b}},
             {"id": "i-untagged", "kind": "ec2_instance", "tags": {}},
+            {"id": "i-unmatched-val", "kind": "ec2_instance", "tags": {"drive-spike": "other-val"}},
             {"id": "i-unrec-task", "kind": "ec2_instance", "tags": {"ccu:task": "task-999999"}},
             {"id": "i-conflict", "kind": "ec2_instance", "name": "shared-1", "tags": {"drive-spike": "x"}},
             {
@@ -382,10 +437,12 @@ async def test_ownership_attribution_distinguishes_unknown_ambiguous_other_lane_
         )
         by_id = {r["id"]: r for r in rep["resources"]}
         assert by_id["i-task-a"]["attribution"] == "lane_matched" and by_id["i-task-a"]["has_task_tag"] is True
+        assert by_id["i-run-a"]["attribution"] == "lane_matched" and by_id["i-run-a"]["has_task_tag"] is True
         assert by_id["i-other-b"]["attribution"] == "other_lane"
         assert by_id["i-other-b"]["ownership"]["cleanup_owner"] == "lane-b"
         assert "i-other-b" not in rep["unresolved"]
         assert by_id["i-untagged"]["attribution"] == "unknown"
+        assert by_id["i-unmatched-val"]["attribution"] == "unknown"
         assert by_id["i-unrec-task"]["attribution"] == "unknown"
         assert by_id["i-conflict"]["attribution"] == "ambiguous"
         assert by_id["i-conflict"]["candidate_lanes"] == ["lane-a", "lane-b"]
@@ -393,9 +450,9 @@ async def test_ownership_attribution_distinguishes_unknown_ambiguous_other_lane_
         assert "invalid_lane_rule" in rep["cloud_coverage"]["config_gaps"]
 
         own = rep["cloud_coverage"]["ownership"]
-        assert own["lane_matched"] == ["i-task-a"]
+        assert set(own["lane_matched"]) == {"i-task-a", "i-run-a"}
         assert own["other_lane"] == ["i-other-b"]
-        assert set(own["unknown_ownership"]) == {"i-untagged", "i-unrec-task"}
+        assert set(own["unknown_ownership"]) == {"i-untagged", "i-unmatched-val", "i-unrec-task"}
         assert set(own["ambiguous"]) == {"i-conflict", "i-unrec-plus-rule"}
         assert rep["confirmed_absence"]["external_cloud_resources"] is False
         assert rep["unknown_coverage"]["external_cloud_launches"] == "unknown"
@@ -405,7 +462,7 @@ async def test_ownership_attribution_distinguishes_unknown_ambiguous_other_lane_
             d.state,
             "lane-a",
             owner="lane-a",
-            provider=lambda a, r: ScopeInventory(status="ok", items=(items[2],), complete=True),
+            provider=lambda a, r: ScopeInventory(status="ok", items=(items[3],), complete=True),
             cfg={"complete": True, "scopes": [{"account": "plat-sandbox", "regions": ["us-east-1"]}]},
         )
         assert rep_bad_owner["cloud_coverage"]["ownership"]["cleanup_owner"] is None
@@ -415,7 +472,7 @@ async def test_ownership_attribution_distinguishes_unknown_ambiguous_other_lane_
         rep_other = resources.report(
             d.state,
             "lane-a",
-            provider=lambda a, r: ScopeInventory(status="ok", items=(items[1],), complete=True),
+            provider=lambda a, r: ScopeInventory(status="ok", items=(items[2],), complete=True),
             cfg={
                 "complete": True,
                 "scopes": [{"account": "plat-sandbox", "regions": ["us-east-1"]}],

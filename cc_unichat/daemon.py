@@ -388,14 +388,14 @@ class Daemon:
             reduce.surviving_owner(state, lane_id, ln.cleanup_owner),
         )
         c_open = isinstance(cl, Cleanup) and cl.open
-        ext_unres = info["cloud_coverage"]["ownership"]["unresolved"]
+        cloud_gap = bool(info["cloud_coverage"]["ownership"]["unresolved"] or info["cloud_coverage"]["unknown_scopes"])
         c_status = (
             "supervised"
             if c_open
             else "handed_off"
-            if eff_owner and (info["retained"] or ext_unres or (isinstance(cl, Cleanup) and cl.resources))
+            if eff_owner and (info["retained"] or cloud_gap or (isinstance(cl, Cleanup) and cl.resources))
             else "owner_required"
-            if ext_unres
+            if cloud_gap
             else "verified_recorded"
         )
         cur_id, tasks = (

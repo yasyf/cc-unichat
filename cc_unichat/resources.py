@@ -33,25 +33,25 @@ GAP_NOTE = (
     "Reported separately from inventory so pending prelaunch ownership decisions stay open; "
     "no new credential or tagging architecture is imposed."
 )
+EXTERNAL_REASON = (
+    "External AWS/cloud launches outside ccu's harness are not comprehensively recorded; "
+    "stopping workers never infers or verifies external resource deletion."
+)
 
 
 def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = ()) -> dict[str, Any]:
     """Summarize harness-tracked resources, confirmed absences, and unknown cloud coverage for `lane_id`."""
-    lane = state.subjects.get(lane_id)
+    lane, lor = state.subjects.get(lane_id), reduce.lane_of_run
     owner = reduce.surviving_owner(state, lane_id, lane.cleanup_owner) if isinstance(lane, Lane) else None
-    runs = sorted(
-        (r for r in state.of(Run) if r.role != "judge" and reduce.lane_of_run(state, r) == lane_id),
-        key=lambda r: seq(r.id),
-    )
+    runs = sorted((r for r in state.of(Run) if r.role != "judge" and lor(state, r) == lane_id), key=lambda r: seq(r.id))
     rel_by_run = {rel.id.removeprefix("release-"): rel for rel in state.live(model.Release)}
     live_all = [r for r in state.live(Run) if r.role != "judge"]
-    by_ws, by_cur = defaultdict(list), defaultdict(list)
+    by_ws, by_cur, resources, unresolved, retained = defaultdict(list), defaultdict(list), [], [], []
     for r in runs:
         if (hk := host(r)) in ("remote", "box") and (r.workspace or r.host):
             by_ws[r.workspace or r.host or r.id].append(r)
         elif hk == "cursor" and (r.host or "").startswith("cursor:"):
             by_cur[r.host.removeprefix("cursor:")].append(r)
-    resources, unresolved, retained = [], [], []
 
     def add_group(kind: str, res_id: str, group: list[Run], live_other: list[Run], extra: dict[str, Any]) -> None:
         live_here, open_rel, latest = (
@@ -59,37 +59,32 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
             [r for r in group if r.id in rel_by_run],
             group[-1],
         )
-        rec_rel = (latest.released is True) or (latest.released is None and f"release-{latest.id}" in released_ids)
-        st, absent, unres, ret = (
-            ("stopping", False, True, False)
-            if live_here
-            else ("releasing", False, True, False)
-            if open_rel
-            else ("shared_elsewhere", False, False, False)
-            if live_other
-            else ("released_recorded", True, False, False)
-            if rec_rel
-            else ("retained", False, True, True)
-            if latest.released is False or (latest.outcome == "lost" and host(latest) == "remote")
-            else ("unstarted", False, False, False)
-            if latest.outcome == "unstarted"
-            else ("released_unconfirmed", False, False, False)
-            if latest.released is None and latest.outcome == "ok"
-            else ("stopped_unverified", False, True, True)
+        rec_rel = latest.released is True or (latest.released is None and f"release-{latest.id}" in released_ids)
+        cases = (
+            (bool(live_here), ("stopping", False, True, False)),
+            (bool(open_rel), ("releasing", False, True, False)),
+            (bool(live_other), ("shared_elsewhere", False, False, False)),
+            (rec_rel, ("released_recorded", True, False, False)),
+            (
+                latest.released is False or (latest.outcome == "lost" and host(latest) == "remote"),
+                ("retained", False, True, True),
+            ),
+            (latest.outcome == "unstarted", ("unstarted", False, False, False)),
+            (latest.released is None and latest.outcome == "ok", ("released_unconfirmed", False, False, False)),
         )
-        own_lane = reduce.lane_of_run(state, live_other[0]) if live_other and not live_here else lane_id
+        st, absent, unres, ret = next((v for cond, v in cases if cond), ("stopped_unverified", False, True, True))
+        own_lane = lor(state, live_other[0]) if live_other and not live_here else lane_id
         c_owner = own_lane if live_other and not live_here else (owner or ("daemon" if unres else None))
         own = {"lane": own_lane, "cleanup_owner": c_owner, "held_by": [*live_here, *(r.id for r in live_other)]}
         row = {"id": res_id, "kind": kind, "host": latest.host, **extra, "runs": [r.id for r in group]}
         resources.append(row | {"recorded_state": st, "verified_absent": absent, "ownership": own})
-        unresolved.extend([res_id] if unres else ())
-        retained.extend([res_id] if ret else ())
+        unresolved.extend([res_id] if unres else ()), retained.extend([res_id] if ret else ())
 
     for ws, group in sorted(by_ws.items()):
-        others = [r for r in live_all if (r.workspace or r.host) == ws and reduce.lane_of_run(state, r) != lane_id]
+        others = [r for r in live_all if (r.workspace or r.host) == ws and lor(state, r) != lane_id]
         add_group("workspace", ws, group, others, {"workspace": group[-1].workspace})
     for aid, group in sorted(by_cur.items()):
-        others = [r for r in live_all if r.host == f"cursor:{aid}" and reduce.lane_of_run(state, r) != lane_id]
+        others = [r for r in live_all if r.host == f"cursor:{aid}" and lor(state, r) != lane_id]
         add_group("cursor", aid, group, others, {"agent_id": aid})
     for r in runs:
         if r.open and r.stream is None and r.held is None:
@@ -102,8 +97,7 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
             st, unres = (
                 ("stopping", True) if r.open else ("stop_unconfirmed", True) if unconf else ("local_stopped", False)
             )
-            unresolved.extend([r.id] if unres else ())
-            retained.extend([r.id] if unconf else ())
+            unresolved.extend([r.id] if unres else ()), retained.extend([r.id] if unconf else ())
             c_own = owner or ("daemon" if unres else None)
             own = {"lane": lane_id, "cleanup_owner": c_own, "held_by": [r.id] if r.open else []}
             row = {"id": r.id, "kind": "local", "host": "local", "pid": r.pid, "runs": [r.id]}
@@ -111,39 +105,33 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
     rel_ids = [
         rel.id
         for rid, rel in rel_by_run.items()
-        if isinstance(r := state.subjects.get(rid), Run) and reduce.lane_of_run(state, r) == lane_id
+        if isinstance(r := state.subjects.get(rid), Run) and lor(state, r) == lane_id
     ]
-    confirmed = {
-        "queued_work": not any(t.lane == lane_id and t.wait.deadline is None for t in state.live(Task)),
-        "checkbacks": not any(t.lane == lane_id and t.wait.deadline is not None for t in state.live(Task)),
-        "open_cards": not any(d.lane == lane_id for d in state.live(Decision)),
-        "active_lane_runs": not any(r.open for r in runs),
-        "harness_resources_released": not any(
-            x["kind"] in ("workspace", "cursor", "pending_launch")
-            and not x["verified_absent"]
-            and x["recorded_state"] not in ("shared_elsewhere", "unstarted")
-            for x in resources
-        ),
-        "external_cloud_resources": False,
-    }
-    unknown = {
-        "external_cloud_launches": "unknown",
-        "reason": (
-            "External AWS/cloud launches outside ccu's harness are not comprehensively recorded; "
-            "stopping workers never infers or verifies external resource deletion."
-        ),
-        "untracked_execution_runs": [
-            r.id for r in runs if (r.open or r.stream) and r.role not in ("owner", "side", "judge")
-        ],
-    }
-    return {
-        "resources": resources,
-        "unresolved": sorted(dict.fromkeys(unresolved)),
-        "retained": sorted(dict.fromkeys(retained)),
-        "active": sorted([*(r.id for r in runs if r.open), *rel_ids]),
-        "confirmed_absence": confirmed,
-        "unknown_coverage": unknown,
-    }
+    live_tasks = [t for t in state.live(Task) if t.lane == lane_id]
+    released = not any(
+        x["kind"] in ("workspace", "cursor", "pending_launch")
+        and not x["verified_absent"]
+        and x["recorded_state"] not in ("shared_elsewhere", "unstarted")
+        for x in resources
+    )
+    confirmed = dict(
+        queued_work=not any(t.wait.deadline is None for t in live_tasks),
+        checkbacks=not any(t.wait.deadline is not None for t in live_tasks),
+        open_cards=not any(d.lane == lane_id for d in state.live(Decision)),
+        active_lane_runs=not any(r.open for r in runs),
+        harness_resources_released=released,
+        external_cloud_resources=False,
+    )
+    untracked = [r.id for r in runs if (r.open or r.stream) and r.role not in ("owner", "side", "judge")]
+    unk = dict(external_cloud_launches="unknown", reason=EXTERNAL_REASON, untracked_execution_runs=untracked)
+    return dict(
+        resources=resources,
+        unresolved=sorted(dict.fromkeys(unresolved)),
+        retained=sorted(dict.fromkeys(retained)),
+        active=sorted([*(r.id for r in runs if r.open), *rel_ids]),
+        confirmed_absence=confirmed,
+        unknown_coverage=unk,
+    )
 
 
 def _query(provider: Inventory | None, account: str, region: str) -> ScopeInventory:
@@ -158,6 +146,7 @@ def _query(provider: Inventory | None, account: str, region: str) -> ScopeInvent
     if isinstance(raw, ScopeInventory):
         return raw
     if isinstance(raw, Mapping):
+        err = str(raw["error"]) if raw.get("error") is not None else None
         return ScopeInventory(
             status=str(raw.get("status", "ok")),
             items=tuple(raw.get("items") or ()),
@@ -165,7 +154,7 @@ def _query(provider: Inventory | None, account: str, region: str) -> ScopeInvent
             tag_filtered=bool(raw.get("tag_filtered", False)),
             truncated=bool(raw.get("truncated", False)),
             missing_types=tuple(str(x) for x in (raw.get("missing_types") or ())),
-            error=str(raw["error"]) if raw.get("error") is not None else None,
+            error=err,
         )
     return ScopeInventory(status="query_error", complete=False, error=f"invalid response: {type(raw).__name__}")
 
@@ -173,11 +162,9 @@ def _query(provider: Inventory | None, account: str, region: str) -> ScopeInvent
 def _match_rule(
     rule: Mapping[str, Any], acct: str, reg: str, kind: str, name: str, tags: Mapping[str, str]
 ) -> str | None:
-    if any(
-        (flt := rule.get(k)) and val not in ((flt,) if isinstance(flt, str) else flt)
-        for k, val in (("accounts", acct), ("regions", reg), ("kinds", kind))
-    ):
-        return None
+    for k, val in (("accounts", acct), ("regions", reg), ("kinds", kind)):
+        if (flt := rule.get(k)) and val not in ((flt,) if isinstance(flt, str) else flt):
+            return None
     raw_vals, vpref = rule.get("tag_values"), rule.get("tag_value_prefix")
     vals = (raw_vals,) if isinstance(raw_vals, str) else tuple(raw_vals or ())
 
@@ -190,9 +177,8 @@ def _match_rule(
             return None
         parts.append(f"{tk}={val}")
     if pref := rule.get("tag_key_prefix"):
-        if (
-            hit := next((f"{k}={v}" for k, v in sorted(tags.items()) if k.startswith(str(pref)) and ok_val(v)), None)
-        ) is None:
+        hit = next((f"{k}={v}" for k, v in sorted(tags.items()) if k.startswith(str(pref)) and ok_val(v)), None)
+        if hit is None:
             return None
         parts.append(hit)
     if npref := rule.get("name_prefix"):
@@ -223,8 +209,7 @@ def _classify(
             if rl:
                 lanes.add(rl), via.append("task_tag"), evidence.append(f"task_tag:{k}={val}")
             else:
-                bad_task = True
-                evidence.append(f"unrecognized_task_tag:{k}={val}")
+                bad_task, _ = True, evidence.append(f"unrecognized_task_tag:{k}={val}")
     for k in lane_keys:
         if val := tags.get(k):
             lanes.add(val), via.append("lane_tag"), evidence.append(f"lane_tag:{k}={val}")
@@ -241,28 +226,11 @@ def _classify(
     else:
         attr, own_lane, own_st, c_own = "unknown", None, "unknown", owner
     extra = {k: item[k] for k in ("name", "instance_type") if item.get(k)}
-    own = {
-        "lane": own_lane,
-        "status": own_st,
-        "cleanup_owner": c_own,
-        "needs_owner": attr != "other_lane" and not c_own,
-    }
-    return {
-        "id": rid,
-        "kind": kind,
-        "account": acct,
-        "region": reg,
-        **extra,
-        "tags": tags,
-        "recorded_state": str(item.get("state") or "present"),
-        "verified_absent": False,
-        "attribution": attr,
-        "matched_via": list(dict.fromkeys(via)),
-        "evidence": evidence,
-        "candidate_lanes": sorted(lanes),
-        "has_task_tag": has_task,
-        "ownership": own,
-    }
+    own = dict(lane=own_lane, status=own_st, cleanup_owner=c_own, needs_owner=attr != "other_lane" and not c_own)
+    head = {"id": rid, "kind": kind, "account": acct, "region": reg, **extra, "tags": tags}
+    tail = {"recorded_state": str(item.get("state") or "present"), "verified_absent": False, "attribution": attr}
+    meta = {"matched_via": list(dict.fromkeys(via)), "evidence": evidence, "candidate_lanes": sorted(lanes)}
+    return head | tail | meta | {"has_task_tag": has_task, "ownership": own}
 
 
 def cloud_coverage(
@@ -282,10 +250,11 @@ def cloud_coverage(
     rules, gaps = [], []
     for r in raw.get("lane_rules") or ():
         ok = isinstance(r, Mapping) and isinstance(r.get("lane"), str) and r["lane"].strip()
-        if ok and any(r.get(k) for k in ("tag_key", "tag_key_prefix", "name_prefix")):
+        (
             rules.append(r)
-        else:
-            gaps.append("invalid_lane_rule")
+            if ok and any(r.get(k) for k in ("tag_key", "tag_key_prefix", "name_prefix"))
+            else gaps.append("invalid_lane_rule")
+        )
     raw_scopes = list(raw.get("scopes") or ())
     if not raw_scopes:
         gaps.append("no_scopes_configured")
@@ -302,15 +271,13 @@ def cloud_coverage(
     for entry in raw_scopes:
         acct = str(entry.get("account") or "").strip() if isinstance(entry, Mapping) else ""
         if not acct:
-            gaps.append("missing_account")
-            add_gap(None, None, "incomplete_config", "missing_account")
+            gaps.append("missing_account"), add_gap(None, None, "incomplete_config", "missing_account")
             continue
         raw_regs = entry.get("regions") if isinstance(entry, Mapping) else None
         regs = list(raw_regs) if isinstance(raw_regs, list | tuple) else []
         valid_regs = [r.strip() for r in regs if isinstance(r, str) and r.strip()]
         if not valid_regs or len(valid_regs) != len(regs):
-            gaps.append(f"missing_region:{acct}")
-            add_gap(acct, None, "incomplete_config", "missing_region")
+            gaps.append(f"missing_region:{acct}"), add_gap(acct, None, "incomplete_config", "missing_region")
         for reg in valid_regs:
             if (acct, reg) in seen:
                 continue
@@ -328,12 +295,12 @@ def cloud_coverage(
             counts = {k: sum(r["attribution"] == k for r in rows) for k in ATTRS}
             unres = [r["id"] for r in rows if r["attribution"] != "other_lane"]
             done = snap.complete and not snap.tag_filtered and not snap.truncated and not snap.missing_types
-            parts = [
+            why = [
                 *(["tag_filtered_inventory"] if snap.tag_filtered else ()),
                 *(["truncated_inventory"] if snap.truncated else ()),
                 *([f"missing_resource_types:{','.join(snap.missing_types)}"] if snap.missing_types else ()),
             ]
-            reason = None if done else (",".join(parts) or snap.error or "incomplete_inventory")
+            reason = None if done else (",".join(why) or snap.error or "incomplete_inventory")
             if not done:
                 unknown_scopes.append({"account": acct, "region": reg, "status": "partial_inventory", "reason": reason})
             st = (
@@ -352,45 +319,46 @@ def cloud_coverage(
     ext_unres = sorted(dict.fromkeys([*by["lane_matched"], *by["ambiguous"], *by["unknown"]]))
     cfg_state = "complete" if raw_scopes and raw.get("complete") is True and not gaps else "incomplete"
     clean = cfg_state == "complete" and queried_ok > 0 and not unknown_scopes and not ext_unres and not active_runs
+    full = cfg_state == "complete" and not unknown_scopes and not active_runs
     overall = (
         "confirmed_empty"
         if clean
         else "unknown"
         if queried_ok == 0
         else "resources_found"
-        if ext_unres and cfg_state == "complete" and not unknown_scopes and not active_runs
+        if ext_unres and full
         else "incomplete"
     )
-    own = {
-        "cleanup_owner": owner,
-        "owner_assigned": owner is not None,
-        "unresolved": ext_unres,
-        "lane_matched": by["lane_matched"],
-        "ambiguous": by["ambiguous"],
-        "unknown_ownership": by["unknown"],
-        "other_lane": by["other_lane"],
-        "unassigned": [r["id"] for r in ext if r["ownership"]["needs_owner"]],
-    }
-    coverage = {
-        "status": overall,
-        "launch_scope_config": cfg_state,
-        "config_gaps": list(dict.fromkeys(gaps)),
-        "scopes": scope_rows,
-        "unknown_scopes": unknown_scopes,
-        "ownership": own,
-        "limitations": list(LIMITATIONS),
-    }
-    path_gaps = {
-        "prelaunch_ownership_decision": "pending",
-        "untracked_execution_runs": list(untracked_runs),
-        "active_runs_still_stopping": sorted(active_runs),
-        "resources_without_task_tag": [
-            r["id"] for r in ext if r["attribution"] != "other_lane" and not r["has_task_tag"]
-        ],
-        "unattributed_resources": sorted(dict.fromkeys([*by["ambiguous"], *by["unknown"]])),
-        "incomplete_launch_scope_config": cfg_state != "complete",
-        "note": GAP_NOTE,
-    }
+    unassigned = [r["id"] for r in ext if r["ownership"]["needs_owner"]]
+    own = dict(
+        cleanup_owner=owner,
+        owner_assigned=owner is not None,
+        unresolved=ext_unres,
+        lane_matched=by["lane_matched"],
+        ambiguous=by["ambiguous"],
+        unknown_ownership=by["unknown"],
+        other_lane=by["other_lane"],
+        unassigned=unassigned,
+    )
+    coverage = dict(
+        status=overall,
+        launch_scope_config=cfg_state,
+        config_gaps=list(dict.fromkeys(gaps)),
+        scopes=scope_rows,
+        unknown_scopes=unknown_scopes,
+        ownership=own,
+        limitations=list(LIMITATIONS),
+    )
+    no_task = [r["id"] for r in ext if r["attribution"] != "other_lane" and not r["has_task_tag"]]
+    path_gaps = dict(
+        prelaunch_ownership_decision="pending",
+        untracked_execution_runs=list(untracked_runs),
+        active_runs_still_stopping=sorted(active_runs),
+        resources_without_task_tag=no_task,
+        unattributed_resources=sorted(dict.fromkeys([*by["ambiguous"], *by["unknown"]])),
+        incomplete_launch_scope_config=cfg_state != "complete",
+        note=GAP_NOTE,
+    )
     return ext, coverage, path_gaps, clean
 
 
@@ -404,41 +372,30 @@ def report(
     cfg: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the combined harness and configured multi-account/region cloud resource report for `lane_id`."""
-    base = lane_resources(state, lane_id, released_ids)
-    lane = state.subjects.get(lane_id)
+    base, lane = lane_resources(state, lane_id, released_ids), state.subjects.get(lane_id)
     raw_owner = owner if owner is not None else (lane.cleanup_owner if isinstance(lane, Lane) else None)
     eff_owner = reduce.surviving_owner(state, lane_id, raw_owner)
-    active_runs = [r.id for r in state.live(Run) if r.role != "judge" and reduce.lane_of_run(state, r) == lane_id]
+    active = [r.id for r in state.live(Run) if r.role != "judge" and reduce.lane_of_run(state, r) == lane_id]
+    untracked = base["unknown_coverage"]["untracked_execution_runs"]
     ext, coverage, path_gaps, clean = cloud_coverage(
-        state,
-        lane_id,
-        owner=eff_owner,
-        active_runs=active_runs,
-        untracked_runs=base["unknown_coverage"]["untracked_execution_runs"],
-        provider=provider,
-        cfg=cfg,
+        state, lane_id, owner=eff_owner, active_runs=active, untracked_runs=untracked, provider=provider, cfg=cfg
     )
     own = coverage["ownership"]
-    ext_state = (
-        "confirmed_empty"
-        if clean
-        else "resources_found"
-        if coverage["status"] == "resources_found" and not own["ambiguous"] and not own["unknown_ownership"]
-        else "unknown"
+    found_clear = coverage["status"] == "resources_found" and not own["ambiguous"] and not own["unknown_ownership"]
+    ext_state = "confirmed_empty" if clean else "resources_found" if found_clear else "unknown"
+    unk_ext = dict(
+        external_cloud_launches=ext_state,
+        launch_scope_config=coverage["launch_scope_config"],
+        unknown_scopes=coverage["unknown_scopes"],
+        ambiguous_resources=own["ambiguous"],
+        unknown_ownership_resources=own["unknown_ownership"],
+        unassigned_unresolved=own["unassigned"],
     )
-    unknown = base["unknown_coverage"] | {
-        "external_cloud_launches": ext_state,
-        "launch_scope_config": coverage["launch_scope_config"],
-        "unknown_scopes": coverage["unknown_scopes"],
-        "ambiguous_resources": own["ambiguous"],
-        "unknown_ownership_resources": own["unknown_ownership"],
-        "unassigned_unresolved": own["unassigned"],
-    }
-    return base | {
-        "resources": [*base["resources"], *ext],
-        "unresolved": sorted(dict.fromkeys([*base["unresolved"], *own["unresolved"]])),
-        "confirmed_absence": base["confirmed_absence"] | {"external_cloud_resources": clean},
-        "unknown_coverage": unknown,
-        "cloud_coverage": coverage,
-        "launch_path_gaps": path_gaps,
-    }
+    return base | dict(
+        resources=[*base["resources"], *ext],
+        unresolved=sorted(dict.fromkeys([*base["unresolved"], *own["unresolved"]])),
+        confirmed_absence=base["confirmed_absence"] | {"external_cloud_resources": clean},
+        unknown_coverage=base["unknown_coverage"] | unk_ext,
+        cloud_coverage=coverage,
+        launch_path_gaps=path_gaps,
+    )
