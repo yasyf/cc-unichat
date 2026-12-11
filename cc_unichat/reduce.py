@@ -757,16 +757,23 @@ def task(state: State, event: Event) -> Result:
 
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
-    if not (task := state[event.subject]).open:
-        return state, []
+    task, why = state[event.subject], event.data.get("why") or ""
+    norm, prev = " ".join(why.split()), " ".join((task.why or "").split())
+    tell = event.kind != "judge.answered" and task.role != "parent" and bool(norm) and norm != prev
+    ask_id = task.ask if isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open else None
+    if not task.open:  # a late Stop still reaches the coordinator: its reason may ask for more than this task
+        if not tell:
+            return state, []
+        state = deliver(state.put(replace(task, why=why)), task.lane, event, ask_id, live=True)
+        return settle(state, task.lane, event)
     runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     lease = Wait(deadline=event.at + CHECK_LEASE)
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"
-    state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
-    left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
-    if parent_task or (state[task.lane].run is None and left):
-        state = deliver(state, task.lane, event, task.ask)
+    state = state.put(replace(task, wait=None, outcome=out, why=why), *stopped)
+    left = ask_id is not None and not waiting(state, ask)
+    if tell or parent_task or (state[task.lane].run is None and left):
+        state = deliver(state, task.lane, event, task.ask if parent_task else ask_id, live=tell)
     state, effects = settle(state, task.lane, event)
     return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 

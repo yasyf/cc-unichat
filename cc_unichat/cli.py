@@ -412,7 +412,8 @@ def deliverable(ask: str, text: str) -> None:
 @click.argument("task")
 @click.argument("why")
 def stop(task: str, why: str) -> None:
-    """Stop a task your lane queued. The owner reads WHY on the dashboard, so address them as "you"."""
+    """Stop a task; its run ends without reading WHY, so queue any requested follow-up with `ccu task` (none for
+    explanations) — the owner reads WHY on the dashboard, so address them as "you"."""
     send("task.stopped", task, why=why)
 
 

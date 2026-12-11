@@ -15,7 +15,7 @@ from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
-from .run import ask_facts
+from .run import ask_facts, stop_context
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
@@ -125,11 +125,19 @@ async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
     return found
 
 
-def mail(ev: Event) -> dict[str, str]:
+def mail(ev: Event, state: State | None = None) -> dict[str, str]:
     d, body = ev.data, str(ev.data["text"] if ev.data.get("text") is not None else ev.data.get("note", ""))
     if ev.kind in ("change.read", "github"):
         pr = ev.subject if ev.kind == "change.read" else f"{ev.subject}#{d['numbers'][0]}"
         return {"kind": "change", "text": f"{pr} {'closed' if d.get('gone') else d['state']}"}
+    if ev.kind == "task.stopped":
+        why = json.dumps(d.get("why", ""))
+        if state is not None and isinstance(task := state.subjects.get(ev.subject), Task) and task.role != "parent":
+            ctx = stop_context(state, task)
+            seen = ", ".join(f"{t['id']} ({t['role']}: {t['title']})" for t in ctx.get("open_tasks", ()))
+            extra = f" Already open: {seen}." if seen else ""
+            return {"kind": ev.kind, "text": f"{ev.subject} ({task.ask}): {why} — {ctx['instruction']}{extra}"}
+        return {"kind": ev.kind, "text": f"{ev.subject}: {why}"}
     return {"kind": ev.kind, "text": f"{d['lane']}: {body}" if ev.kind == "cci.record" and d.get("lane") else body}
 
 
@@ -316,7 +324,7 @@ class Daemon:
         if kind == "inbox":
             if fresh := (run := self.state[subject]).inbox[run.read :]:
                 self.submit("inbox.read", subject, {"read": len(run.inbox)})
-            return {"items": [mail(e) for e in self.log.events(list(fresh))]}
+            return {"items": [mail(e, self.state) for e in self.log.events(list(fresh))]}
         if kind == "spend":
             return spend.summary(self.state, self.now())
         if kind == "log":  # read-only, so a remote run reads the log its brief names as this Mac does
@@ -352,6 +360,9 @@ class Daemon:
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
+        if kind == "task.stopped" and isinstance(t := state.subjects.get(subject), Task) and t.role != "parent":
+            ctx = stop_context(state, t)
+            return {"seq": state.seq, **{k: ctx[k] for k in ("ask", "instruction", "open_tasks") if k in ctx}}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
