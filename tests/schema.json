@@ -918,6 +918,10 @@
       "default": false,
       "type": "str"
     },
+    "kept": {
+      "default": true,
+      "type": "bool"
+    },
     "lands": {
       "default": true,
       "type": "float | None"

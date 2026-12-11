@@ -22,7 +22,7 @@ from spawnllm.backends.openai_endpoint import OpenAiEndpointBackend
 from . import config, context, hosts, spend
 from .changes import Approval, Change
 from .doc import Doc, clean_title, title_rules, usable_title
-from .effects import Outcome, executor
+from .effects import Outcome, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, dashboard, until
 from .pages import Page, answered_card, page_title, run_titled
 from .reduce import AFTER, MAIN, Result, on, owning, unanswered
@@ -33,7 +33,7 @@ YES, NO, PICKED = 0.7, 0.3, 0.6
 JEV_SECONDS, SONNET_SECONDS, NOTE_SECONDS = 4.0, 15, 90
 ALERT = ("source", "title", "text", "service", "count")
 ROUTE_ASKS, RETITLE_INFLIGHT = 5, 8
-UNTITLED, TITLE = set[str](), config.settings()["title"]
+UNTITLED, TITLE, title_wait = set[str](), config.settings()["title"], wait
 TITLE_BACKOFF, TITLE_MAX_WAIT, TITLE_TIMEOUT, TITLE_LIMIT = (2.0, 4.0, 8.0, 16.0), 60.0, 30, 2
 TITLE_GATE: WeakKeyDictionary[asyncio.AbstractEventLoop, list[Any]] = WeakKeyDictionary()
 SONNET_RULES = (
@@ -466,16 +466,6 @@ def retry_after(raw: str | None) -> float | None:
             return max(0.0, dt.timestamp() - time.time()) if (dt := parsedate_to_datetime(val)).tzinfo else None
         except (TypeError, ValueError):
             return None
-
-
-async def title_wait(seconds: float) -> None:
-    if seconds > 0:
-        done = (loop := asyncio.get_running_loop()).create_future()
-        h = loop.call_later(seconds, lambda: done.done() or done.set_result(None))
-        try:
-            await done
-        finally:
-            h.cancel()
 
 
 async def call_title(name: str, key: str, prompt: str) -> str:
