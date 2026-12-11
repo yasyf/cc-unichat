@@ -1458,6 +1458,33 @@ def test_an_operator_hold_without_a_run_is_lifted_only_by_an_operator_ready() ->
     assert (change.ready, change.why, change.marked, change.queued) == (True, "", H1, H1)
 
 
+def test_a_finished_builders_hold_passes_to_its_lanes_coordinator_while_a_live_one_binds() -> None:
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    read(story, H1, FREE, checks={"Socket": "success"})
+    grade(story, H1, kind="no approval", verdict="green", pr=FREE)
+    lane = story.state["lane-a"].run
+    story("change.reported", FREE, run="run-4", ready=False, why="waiting on the exact-head suite")
+    assert enqueues(story("change.reported", FREE, run=lane, head=H1, ready=True)) == []
+    assert story.state[FREE].holder == "run-4" and not changes.landable(story.state, story.state[FREE])
+    story("run.ended", "run-4", outcome="ok")
+    assert enqueues(story("change.reported", FREE, run=lane, head=H1, ready=True)) == [{"change": FREE, "head": H1}]
+    assert (story.state[FREE].ready, story.state[FREE].why, story.state[FREE].marked) == (True, "", H1)
+
+
+def test_a_finished_coordinators_hold_is_lifted_by_the_operator_but_not_by_a_builder() -> None:
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    read(story, H1, FREE, checks={"Socket": "success"})
+    grade(story, H1, kind="no approval", verdict="green", pr=FREE)
+    lane = story.state["lane-a"].run
+    story("change.reported", FREE, run=lane, ready=False, why="late finding")
+    story("run.ended", lane, outcome="ok")
+    assert enqueues(story("change.reported", FREE, run="run-4", head=H1, ready=True)) == []
+    assert story.state[FREE].holder == lane
+    assert enqueues(story("change.reported", FREE, run=None, head=H1, ready=True)) == [{"change": FREE, "head": H1}]
+
+
 @pytest.mark.anyio
 async def test_a_red_check_run_already_recorded_unrun_at_this_head_skips_rereading(
     monkeypatch: pytest.MonkeyPatch,
