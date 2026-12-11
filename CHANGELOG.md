@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Local runs set `HOOKS_CCN_REPOS` to every configured `[repos]` clone, `os.pathsep`-separated, and `HOOKS_CCN_LEDGER_NOTE=off`, so cc-notes' relay hook finds the owner's answers from a run outside any repo, and a run spends no call on cc-notes' SessionStart ledger note.
 
 ### Fixed
-- A `--hold` binds while the run that set it is live; once that run has ended, its lane's coordinator or the operator lifts it with `--ready`, so a builder that holds its PR for a job and ends its turn no longer strands a green change that only it could release.
+- A `--hold` binds while the run that set it is live; once that run has ended, its lane's coordinator or the operator lifts it with `--head SHA --ready` at the current tracked head, and stale, missing-head, or unauthorized `--ready` reports are refused instead of mutating or clearing the hold.
 - A box release that fails is retried every 2 minutes as before, but counts as a defect (`host.unreleased`) only after three tries in a row fail, so a release that a retry finishes, such as one hit by a TLS timeout to the tailnet API, no longer files a repair task.
 
 [Unreleased]: https://github.com/yasyf/cc-unichat/commits/main

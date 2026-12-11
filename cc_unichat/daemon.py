@@ -124,8 +124,10 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             return f"invalid --port-of {port_of!r}: {changes.PR_HINT}"
     if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)):
         return why
-    if kind == "change.reported" and subject not in subjects and not data.get("head"):
-        return f"{subject} is not known yet: its first report names its commit, ccu change {subject} --head SHA"
+    if kind == "change.reported":
+        if subject not in subjects and not data.get("head"):
+            return f"{subject} is not known yet: its first report names its commit, ccu change {subject} --head SHA"
+        return changes.report_refusal(state, subject, data)
     return None
 
 
