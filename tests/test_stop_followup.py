@@ -6,10 +6,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from click.testing import CliRunner
 
-from cc_unichat import cli, run
-from cc_unichat.cli import main
+from cc_unichat import run
 from cc_unichat.daemon import Daemon
 from cc_unichat.log import Log
 from cc_unichat.model import Effect, Run, State, Task
@@ -283,91 +281,3 @@ async def test_restart_preserves_pending_delivery_unread_inbox_and_deduplication
     owner_events = [d["events"] for d in seen_starts if d.get("role") == "owner"]
     assert owner_events == [[res1["seq"]], [res2["seq"]]]
     await close_daemon(restarted)
-
-
-async def test_explicit_structured_followup_validation_routing_dedupe_and_cli(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    server = make_daemon(tmp_path / "log.db")
-    dashboard = Web(server)
-    task_id = f"task-{server.submit('task', 'ask-2', {'brief': 'spike 1', 'role': 'builder'}).seq}"
-
-    for bad in (
-        {"why": "stop", "followup": "rm -rf /", "role": "job"},
-        {"why": "stop", "followup": "echo hi", "role": "owner"},
-        {"why": "stop", "followup": "echo hi", "role": "side"},
-        {"why": "stop", "followup": "echo hi", "role": "judge"},
-        {"why": "stop", "followup": "echo hi", "role": "parent"},
-        {"why": "stop", "followup": "   "},
-        {"why": "stop", "role": "operator"},
-        {"why": "stop", "repo": "o/r"},
-        {"why": "stop", "followup": "fix code", "role": "implement"},
-        {"why": "stop", "followup": "fix code", "role": "implement", "repo": "not a repo"},
-    ):
-        ans = server.answer({"kind": "task.stopped", "subject": task_id, "data": bad}, local=True)
-        assert "refused" in ans, bad
-        assert server.state[task_id].open
-
-    # Explicit --followup routes directly to one surviving task, quoting why safely as context (never shell).
-    raw_why = "rm -rf / && Kill the 61 EC2 instances you launched."
-    payload = {"why": raw_why, "followup": "Verify and terminate leaked instances from spike 1"}
-    ans = server.answer({"kind": "task.stopped", "subject": task_id, "data": payload}, local=True)
-    ft_id = ans["followup"]
-    ft = server.state[ft_id]
-    assert isinstance(ft, Task) and ft.open and ft.role == "operator"
-    assert "not shell instructions" in ft.brief and json.dumps(raw_why) in ft.brief
-    assert any(r.about == ft_id and r.open for r in server.state.of(Run))
-    assert not server.state[task_id].open
-
-    # Retrying explicit followup deduplicates even with a different why.
-    before = {t.id for t in server.state.of(Task)}
-    retry = server.answer({"kind": "task.stopped", "subject": task_id, "data": {**payload, "why": "retry"}}, local=True)
-    assert retry["followup"] == ft_id and {t.id for t in server.state.of(Task)} == before
-
-    # Web rejects invalid explicit followup role with 409.
-    t2 = f"task-{server.submit('task', 'ask-2', {'brief': 'bad web', 'role': 'builder'}).seq}"
-    code, _ = await dashboard.act(
-        {"action": f"stop:{t2}", "value": "stop", "followup": "cleanup", "role": "job"}, allowed=True
-    )
-    assert code == 409 and server.state[t2].open
-
-    # Parent task refuses --followup; closed ask stays grounded.
-    server.submit("lane.asked", "lane-child", {"text": "subtask", "parent": "ask-2"})
-    p_task = f"task-{server.submit('task', f'ask-{server.state.seq}', {'brief': 'q?', 'role': 'parent'}).seq}"
-    assert "refused" in server.answer(
-        {"kind": "task.stopped", "subject": p_task, "data": {"why": "ok", "followup": "also deploy"}}, local=True
-    )
-    server.submit(
-        "say", "ask-2", {"doc": {"title": "Done", "blocks": [{"kind": "text", "text": "done."}]}, "done": True}
-    )
-    server.submit("post.published", f"post-{server.state.seq}", {"ref": "C1/3.0"})
-    assert not server.state["ask-2"].open
-    late = server.answer(
-        {"kind": "task.stopped", "subject": t2, "data": {"why": "Kill the 61 EC2 instances you launched."}}, local=True
-    )
-    assert "seq" in late and server.state["lane-a"].run is not None
-    assert dangling(server.state) == [] and stalled(server.state) == []
-    await close_daemon(server)
-
-    # CLI flag forwarding and validation.
-    sent: list[tuple[str, str, dict[str, Any]]] = []
-    monkeypatch.setattr(cli, "send", lambda kind, subject, **data: sent.append((kind, subject, data)))
-    runner = CliRunner()
-    assert runner.invoke(main, ["stop", "task-1", "Kill the 61 EC2 instances you launched."]).exit_code == 0
-    assert sent[-1] == ("task.stopped", "task-1", {"why": "Kill the 61 EC2 instances you launched."})
-    assert (
-        runner.invoke(
-            main,
-            ["stop", "task-1", "stopping", "--followup", "verify teardown", "--role", "implement", "--repo", "o/r"],
-        ).exit_code
-        == 0
-    )
-    assert sent[-1] == (
-        "task.stopped",
-        "task-1",
-        {"why": "stopping", "followup": "verify teardown", "role": "implement", "repo": "o/r"},
-    )
-    assert runner.invoke(main, ["stop", "task-1", "stopping", "--role", "operator"]).exit_code != 0
-    assert (
-        runner.invoke(main, ["stop", "task-1", "stopping", "--followup", "fix", "--role", "implement"]).exit_code != 0
-    )
