@@ -1099,3 +1099,160 @@ async def test_exhausted_title_retries_keep_outbox_for_restart_and_permanent_err
     failed = [e.data for e in perm.log.events() if e.kind == "effect.failed"]
     assert len(failed) == 1 and failed[0]["kind"] == "title" and "HTTP 400:" in failed[0]["error"]
     perm.log.db.close()
+
+
+async def test_a_non_slack_canvas_exception_clears_canvassing_and_recovers_on_next_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat import slack
+
+    fakes = Fakes()
+    fail = {"on": False}
+    calls: list[str] = []
+
+    async def spawned(*argv: str, stdin: str | None = None) -> tuple[int, str]:
+        channel = argv[argv.index("--channel") + 1]
+        calls.append(channel)
+        if fail["on"] and channel == "C1":
+            raise OSError("broken pipe")
+        return 0, "{}"
+
+    monkeypatch.setattr(slack.changes, "spawned", spawned)
+
+    async def judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] != "route":
+            return "judge.answered", effect.data["about"], {"question": effect.data["question"], "note": None}
+        lane = "lane-b" if effect.data.get("channel") == "C2" else "lane-a"
+        return (
+            "judge.answered",
+            effect.data["about"],
+            {"question": "route", "lane": lane, "channel": effect.data.get("channel")},
+        )
+
+    daemon = fakes.daemon(tmp_path, judge=judge, canvas=slack.canvas_draw)
+    try:
+        daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+        await settle(daemon)
+        daemon.submit("owner.said", "C2/1.0", {"text": "other", "channel": "C2"})
+        await settle(daemon)
+        ask_a = next(a.id for a in daemon.state.of(Ask) if a.lane == "lane-a")
+        ask_b = next(a.id for a in daemon.state.of(Ask) if a.lane == "lane-b")
+        daemon.submit("say", ask_a, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
+        daemon.submit("say", ask_b, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
+        await settle(daemon)
+        daemon.submit("run.ended", daemon.state["lane-a"].run, {"outcome": "ok"})
+        daemon.submit("run.ended", daemon.state["lane-b"].run, {"outcome": "ok"})
+        await settle(daemon)
+        assert daemon.state["lane-a"].run is None and daemon.state["lane-b"].run is None
+        # Keep lane-b synthetically in-flight to verify lane-a's failure never clobbers lane-b.
+        daemon.state = daemon.state.put(replace(daemon.state["lane-b"], canvassing=True, canvas="keep-b"))
+
+        calls.clear()
+        fail["on"] = True
+        runs_before = {r.id for r in daemon.state.of(Run)}
+        daemon.submit("task", ask_a, {"brief": "check logs", "at": 9999.0})
+        await settle(daemon)
+
+        assert calls == ["C1"]
+        assert (daemon.state["lane-a"].canvassing, daemon.state["lane-a"].canvas) == (False, None)
+        assert (daemon.state["lane-b"].canvassing, daemon.state["lane-b"].canvas) == (True, "keep-b")
+        assert daemon.state.defects == {"effect.failed:canvas": 1}
+        failed = [e.data for e in daemon.log.events() if e.kind == "effect.failed"]
+        assert failed == [{"kind": "canvas", "error": "OSError('broken pipe')", "lane": "lane-a"}]
+        assert {r.id for r in daemon.state.of(Run)} == runs_before
+
+        # Next update on lane-a triggers a fresh canvas draw that succeeds.
+        fail["on"] = False
+        daemon.submit("task", ask_a, {"brief": "retry canvas", "at": 9999.0})
+        await settle(daemon)
+
+        assert calls == ["C1", "C1"]
+        assert not daemon.state["lane-a"].canvassing and daemon.state["lane-a"].canvas is not None
+        assert (daemon.state["lane-b"].canvassing, daemon.state["lane-b"].canvas) == (True, "keep-b")
+        assert daemon.state.defects == {"effect.failed:canvas": 1}
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+async def test_a_non_refusal_publish_failure_in_daemon_wakes_only_the_originating_lane_and_retries_cleanly(
+    tmp_path: Path,
+) -> None:
+    from cc_unichat.slack import SlackError
+
+    fakes = Fakes()
+    failing = {"on": True}
+    sent: list[str] = []
+
+    async def judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] != "route":
+            return "judge.answered", effect.data["about"], {"question": effect.data["question"], "note": None}
+        lane = "lane-b" if effect.data.get("channel") == "C2" else "lane-a"
+        return (
+            "judge.answered",
+            effect.data["about"],
+            {"question": "route", "lane": lane, "channel": effect.data.get("channel")},
+        )
+
+    async def publish(id: str, effect: Effect, state: State) -> Outcome:
+        pid = effect.data["post"]
+        sent.append(pid)
+        if failing["on"] and state[pid].about == "ask-1":
+            raise SlackError("rate_limited")
+        return "post.published", pid, {"ref": f"https://acme.slack.com/archives/C1/p{len(sent)}", "drawn": "ok"}
+
+    daemon = fakes.daemon(tmp_path, judge=judge, publish=publish)
+    try:
+        daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+        await settle(daemon)
+        daemon.submit("owner.said", "C2/1.0", {"text": "other", "channel": "C2"})
+        await settle(daemon)
+        ask_b = next(a.id for a in daemon.state.of(Ask) if a.lane == "lane-b")
+        run_b = daemon.state["lane-b"].run
+        daemon.submit("say", ask_b, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
+        await settle(daemon)
+        daemon.submit("run.ended", run_b, {"outcome": "ok"})
+        await settle(daemon)
+        assert daemon.state["lane-b"].run is None
+
+        run_a = daemon.state["lane-a"].run
+        daemon.submit("say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "Progress."}]}})
+        post_id = next(p.id for p in daemon.state.of(Post) if p.about == "ask-1")
+        daemon.submit("run.ended", run_a, {"outcome": "ok"})
+        await settle(daemon)
+        assert daemon.state["lane-a"].run is None
+
+        for _ in range(reduce.PUBLISH_TRIES - 1):
+            fakes.now = daemon.state[post_id].wait.deadline
+            daemon.fire()
+            await settle(daemon)
+            assert daemon.state["lane-a"].run is None and daemon.state["lane-b"].run is None
+
+        fakes.now = daemon.state[post_id].wait.deadline
+        daemon.fire()
+        await settle(daemon)
+
+        lost = daemon.state[post_id]
+        assert (
+            not lost.open
+            and lost.ref is None
+            and lost.returned == (f"it could not be delivered after {reduce.PUBLISH_TRIES} tries",)
+        )
+        assert daemon.state["lane-a"].run is not None and daemon.state["lane-b"].run is None
+        assert daemon.state["lane-b"].pending == () and daemon.state.defects.get("post.lost") == 1
+        assert sent.count(post_id) == reduce.PUBLISH_TRIES
+
+        failing["on"] = False
+        daemon.submit("say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "Progress retry."}]}})
+        retry_id = max((p.id for p in daemon.state.of(Post) if p.about == "ask-1"), key=lambda i: int(i.split("-")[1]))
+        await settle(daemon)
+        assert (
+            not daemon.state[retry_id].open
+            and daemon.state[retry_id].ref is not None
+            and daemon.state[retry_id].returned == ()
+        )
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
