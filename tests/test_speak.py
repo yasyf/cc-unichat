@@ -20,7 +20,7 @@ from cc_unichat.speak import ROLES, prefix, problems, system
 from cc_unichat.spend import BUDGET, DEFAULT, bounds
 from tests.test_reduce import ASKED, Story, routed
 
-PREFIX_SHA256 = "17e6add3c092b218ff7fe8c23390f2828fdb6037997c88e92aeef2f505cb3923"
+PREFIX_SHA256 = "e455ff94d6599344c03907e2bf4f9d1cfda498cbc562fc276b1c32e2ae44d843"
 
 
 def said(text: str) -> dict:
