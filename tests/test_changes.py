@@ -464,7 +464,9 @@ def test_a_change_not_ready_has_its_card_withdrawn_says_why_and_never_enqueues()
     assert not story.state[APPROVAL].open and story.state[APPROVAL].closed == "withdrawn" and not story.state[CARD].gone
     assert story.state[PR].refused == "Waits for cutover; it deletes old-tree code still in use."
     assert enqueues(story("decision.answered", APPROVAL, answer="Merge", head=H1)) == []
-    effects = story("change.reported", PR, ready=True)
+    assert story("change.reported", PR, ready=True) == []
+    assert not story.state[PR].ready and not story.state[APPROVAL].open
+    effects = story("change.reported", PR, head=H1, ready=True)
     assert story.state[APPROVAL].open
     new_card = f"post-{APPROVAL}.{story.state.seq}"
     assert effects == [Effect("publish", {"post": CARD}), Effect("publish", {"post": new_card})]
@@ -1287,6 +1289,10 @@ async def test_an_approved_change_that_conflicts_is_held_wakes_its_lane_and_land
     assert story.kinds(effects) == ["run.start"]
     change = story.state[PR]
     assert (change.ready, change.refused, change.queued, change.approved) == (False, why, None, H1)
+    assert story("change.reported", PR, head=H2, ready=True) == []
+    assert (story.state[PR].head, story.state[PR].ready, story.state[PR].why) == (H1, False, why)
+    story("change.reported", PR, head=H2)
+    assert (story.state[PR].head, story.state[PR].ready, story.state[PR].why) == (H2, False, why)
     story("change.reported", PR, head=H2, ready=True)
     verdict(story, True)
     read(story, H2)
