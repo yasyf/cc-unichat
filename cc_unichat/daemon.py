@@ -22,7 +22,7 @@ SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell".split()
+    "lane.asked ask.deliverable curated problem tell cleanup.verify cleanup.handed_off".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
@@ -49,6 +49,26 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
         if not ok:
             return f"{subject} is outside this run's lane"
+    if kind in ("cleanup.verify", "cleanup.handed_off"):
+        if not isinstance(target := subjects.get(subject), Run) or target.cleanup not in ("owned", "handed_off"):
+            return f"{subject} has no open cloud cleanup obligation"
+        if not ((local and not data.get("run")) or (lane and lane == target.lane)):
+            return f"{subject} is outside this run's lane"
+        if kind == "cleanup.handed_off":
+            return None if isinstance(o := data.get("owner"), str) and o.strip() else "handoff must name an owner"
+        if target.open:
+            return f"{target.id} is still open; stop its task first"
+        task = subjects.get(target.about)
+        rname = task.repo if isinstance(task, Task) else None
+        automated = bool(rname) and type(changes.repo(rname)).verify_teardown is not changes.Repo.verify_teardown
+        if automated:
+            return f"{target.id} verifies teardown via {rname}; omit --proof" if "proof" in data else None
+        p = data.get("proof")
+        return (
+            None
+            if isinstance(p, str) and p.strip()
+            else f"{target.id} has no automated verifier; pass --proof or hand off"
+        )
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
     if kind == "lane.asked":

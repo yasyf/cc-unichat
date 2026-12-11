@@ -1156,6 +1156,22 @@
       "default": true,
       "type": "list[str] | None"
     },
+    "attribution": {
+      "default": true,
+      "type": "str"
+    },
+    "cleanup": {
+      "default": true,
+      "type": "str"
+    },
+    "cleanup_owner": {
+      "default": true,
+      "type": "str | None"
+    },
+    "cleanup_why": {
+      "default": true,
+      "type": "str | None"
+    },
     "context": {
       "default": true,
       "type": "int"

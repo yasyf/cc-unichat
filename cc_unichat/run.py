@@ -27,7 +27,7 @@ from typing import Any, BinaryIO
 import httpx
 
 from . import codex, config, context, effects, hosts, reduce, spend
-from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawned
+from .changes import CHANGE_ID, REPOS, Approval, Change, Repo, identities, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
@@ -187,6 +187,11 @@ def projection(state: State, about: str) -> dict[str, Any]:
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
+    if is_lane and (handoffs := [r for r in state.of(Run) if r.lane == lane and r.cleanup == "handed_off"]):
+        out["cleanup"] = [
+            {"id": r.id, "task": r.about, "owner": r.cleanup_owner, "attribution": r.attribution, "why": r.cleanup_why}
+            for r in sorted(handoffs, key=lambda r: seq(r.id))
+        ]
     bound = state[lane] if lane and isinstance(state.subjects.get(lane), Lane) else None
     out |= {"ledger": list(recent)} if bound and (recent := bound.ledger[bound.briefed :]) else {}
     out |= {"brief": bound.brief} if bound and bound.brief else {}
@@ -197,7 +202,7 @@ def normalized(proj: Mapping[str, Any]) -> dict[str, Any]:
     raw: dict[str, Any] = json.loads(json.dumps(proj, default=sorted))
     out: dict[str, Any] = {}
     for key, value in raw.items():
-        if key == "returns":
+        if key in ("returns", "cleanup"):
             continue
         if key == "subject" and isinstance(value, dict):
             out[key] = {k: v for k, v in value.items() if k not in LANE_QUIET}
@@ -582,6 +587,20 @@ def header(stream: Path) -> tuple[dict[str, Any], int]:
     return parse_json(line) if line.endswith(b"\n") else {}, len(line)
 
 
+async def abort_workspace(head: Mapping[str, Any], stream: Path, state: State) -> dict[str, Any]:
+    ws, box_host = head.get("workspace"), head.get("host")
+    if not ws:
+        return {}
+    bws, bhost = reduce.held_hosts(state)
+    if ws in bws or (box_host and box_host in bhost):
+        return {"stream": str(stream), "host": box_host, "workspace": ws}
+    try:
+        await output(*remote("destroy", ws))
+        return {}
+    except Exception:
+        return {"stream": str(stream), "host": box_host, "workspace": ws}
+
+
 async def start_job(
     id: str, data: Mapping[str, Any], state: State, stream: Path, gate: Path, head: dict[str, Any]
 ) -> Outcome:
@@ -603,7 +622,8 @@ async def start_job(
                 stream.write_text(json.dumps(head) + "\n")
             env = (await inherited_env()) | {"CCU_RUN": data["run"]}
             pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
-            return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
+            started = {"stream": str(stream), "pid": pid, "host": "local", "attribution": "local:unattributed"}
+            return "run.started", data["run"], started
         if not head:
             await refresh_remote_config(claim := remote("pool", "claim", step))
             c = json.loads(await output(*claim))
@@ -615,10 +635,17 @@ async def start_job(
         argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
         pid = detach(argv, stream, b"", gate)
     except Exception as error:
-        if "workspace" in head:
-            await output(*remote("destroy", head["workspace"]))
-        return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
-    extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
+        leftover = await abort_workspace(head, stream, state) if "workspace" in head else {}
+        return (
+            "run.ended",
+            data["run"],
+            {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}", **leftover},
+        )
+    extra = {
+        "workspace": head["workspace"],
+        "attach": remote("attach", head["workspace"]),
+        "attribution": "box:unattributed",
+    }
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
 
 
@@ -626,7 +653,15 @@ async def start_job(
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
     gate, head = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}
-    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, state[data["run"]], time.time()):
+    run_obj = state[data["run"]]
+    if (
+        (not run_obj.open or reduce.task_stopped(state, run_obj))
+        and not gate.exists()
+        and not head.get("workspace")
+        and not head.get("agent_id")
+    ):
+        return "run.ended", data["run"], {"outcome": "stopped", "result": "stopped before launch", "launched": False}
+    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, run_obj, time.time()):
         return "run.held", data["run"], dict(data)
     stream.parent.mkdir(parents=True, exist_ok=True)
     if data["role"] == JOB:
@@ -678,7 +713,14 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:{aid}", "agent_id": aid}
                 head |= {"run_id": rid, "url": url, "model": profile["model"]} | ({"env": env} if env else {})
                 stream.write_text(json.dumps(head) + "\n")
-            started = {"stream": str(stream), "pid": None, "host": head["host"], "model": head["model"], "read": read}
+            started = {
+                "stream": str(stream),
+                "pid": None,
+                "host": head["host"],
+                "model": head["model"],
+                "read": read,
+                "attribution": "cursor:unattributed",
+            }
             return "run.started", data["run"], started
         sprite, step = profile["host"] == "remote", "ccu-" + id.replace(".", "-")
         owner = data["role"] == "owner"
@@ -740,16 +782,22 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         prior_ws = {
             r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace
         }
+        leftover: dict[str, Any] = {}
         if "workspace" in head and head["workspace"] not in prior_ws:
-            await output(*remote("destroy", head["workspace"]))
+            leftover = await abort_workspace(head, stream, state)
         if not gate.exists() and (made := HOME / "checkouts" / id).exists():
             shutil.rmtree(made)
             for target in (r for r in REPOS.values() if r.clone):
                 await output("git", "-C", str(target.clone), "worktree", "prune")
         outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
-        return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
+        return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}", **leftover}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
-    return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
+    attr = {"attribution": "box:unattributed" if sprite else "local:unattributed"} if run_obj.cleanup else {}
+    return (
+        "run.started",
+        data["run"],
+        {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | attr | extra,
+    )
 
 
 def summary(event: Mapping[str, Any]) -> str | None:
@@ -1283,14 +1331,51 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
             return "run.alive", run.id, {"offset": offset, **spent(paid)} | step
 
 
+async def verify_run_teardown(run: Run, state: State) -> str | None:
+    task = state.subjects.get(run.about)
+    if not (isinstance(task, Task) and task.repo):
+        return None
+    plug = repo(task.repo)
+    if type(plug).verify_teardown is Repo.verify_teardown:
+        return None
+    proof = await plug.verify_teardown(run)
+    return proof.strip() if isinstance(proof, str) and proof.strip() else None
+
+
 @executor("host.release")
 async def release(id: str, effect: Effect, state: State) -> Outcome:
     stream, head, rid = (p := Path(effect.data["stream"])), header(p)[0], effect.data["release"]
-    if not head and isinstance(r := state.subjects.get(rid.removeprefix("release-")), Run) and r.workspace:
-        head = {"host": r.host, "workspace": r.workspace, "step": ""} if hosts.host(r) in ("remote", BOX) else {}
+    run_obj = state.subjects.get(rid.removeprefix("release-"))
+    if not head and isinstance(run_obj, Run) and run_obj.workspace:
+        head = (
+            {"host": run_obj.host, "workspace": run_obj.workspace, "step": ""}
+            if hosts.host(run_obj) in ("remote", BOX)
+            else {}
+        )
     if (done := await host_driver(head).release(stream, head, state)) is not None:
+        if isinstance(run_obj, Run) and run_obj.cleanup == "handed_off":
+            with suppress(Exception):
+                if proof := await verify_run_teardown(run_obj, state):
+                    done = {**done, "verified": proof}
         return "host.released", rid, done
     return "host.release.skipped", rid, {"host": head.get("host"), "workspace": head.get("workspace")}
+
+
+@executor("cleanup.verify")
+async def verify_cleanup(id: str, effect: Effect, state: State) -> Outcome:
+    run_obj = state.subjects.get(effect.data["run"])
+    if not isinstance(run_obj, Run):
+        return "cleanup.unverified", effect.data["run"], {"why": "unknown run"}
+    try:
+        if proof := await verify_run_teardown(run_obj, state):
+            return "cleanup.verified", run_obj.id, {"proof": proof}
+    except Exception as error:
+        return (
+            "cleanup.unverified",
+            run_obj.id,
+            {"why": f"teardown verification failed: {type(error).__name__}: {error}"},
+        )
+    return "cleanup.unverified", run_obj.id, {"why": "provider reported incomplete or unverified teardown"}
 
 
 def read_pid(path: Path) -> int | None:

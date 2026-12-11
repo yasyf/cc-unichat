@@ -591,7 +591,9 @@ class Web:
                 return "owner.said", f"{WEB}review/{id}@{head}", {"text": text, "about": id}
             case "stop", Task(id=id):
                 opts = {
-                    k: extra[k] for k in ("followup", "role", "repo") if extra and k in extra and extra[k] is not None
+                    k: extra[k]
+                    for k in ("followup", "role", "repo", "handoff")
+                    if extra and k in extra and extra[k] is not None
                 }
                 return "task.stopped", id, {"why": value, "source": "web", **opts}
             case "ask", _:

@@ -66,7 +66,18 @@ def reduce(state: State, event: Event) -> Result:
 
 def start(ev: Event, role: str, about: str, lane: str | None, name: str | None = None, **kw: Any) -> tuple[Run, Effect]:
     asks, host, lease = kw.pop("asks", frozenset()), kw.pop("host", None), Wait(deadline=ev.at + RUN_LEASE)
-    run = Run(id=name or f"run-{ev.seq}", wait=lease, role=role, about=about, lane=lane, host=host, asks=asks)
+    cleanup = "owned" if role not in ("owner", "side", "judge") and lane else ""
+    run = Run(
+        id=name or f"run-{ev.seq}",
+        wait=lease,
+        role=role,
+        about=about,
+        lane=lane,
+        host=host,
+        asks=asks,
+        cleanup=cleanup,
+        cleanup_owner=lane if cleanup else None,
+    )
     return run, Effect("run.start", {"run": run.id, "role": role, "about": about, "lane": lane, **kw})
 
 
@@ -503,9 +514,20 @@ def stranded(state: State, skipped: Collection[str] = (), done: Collection[str] 
 
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data = event.data
-    run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
+    meta = {k: data[k] for k in ("host", "workspace", "stream") if k in data and getattr(run, k) is None}
+    run = replace(
+        run, **meta, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0)
+    )
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
+    if run.cleanup == "owned":
+        if data.get("launched") is False and run.stream is None and run.host is None:
+            run = replace(run, cleanup="verified", cleanup_why="not launched")
+        else:
+            owner = run.cleanup_owner or run.lane
+            attr = run.attribution or f"{host(run)}:unattributed"
+            why = run.cleanup_why or f"incomplete attribution ({attr}); verify external cloud teardown or hand off"
+            run = replace(run, cleanup="handed_off", cleanup_owner=owner, cleanup_why=why)
     state = state.put(replace(run, finished=event.at, context=data.get("context", run.context)))
     match run.role:
         case "side":
@@ -619,10 +641,22 @@ def follow(run: Run, offset: int) -> Effect:
 def started(state: State, event: Event) -> Result:
     run, data = state[event.subject], event.data
     if not run.open:
+        if run.cleanup == "verified" and run.cleanup_why == "not launched":
+            attr = data.get("attribution") or run.attribution or f"{host(run)}:unattributed"
+            why = f"late launch with incomplete attribution ({attr}); verify external cloud teardown or hand off"
+            state = state.put(
+                replace(
+                    run,
+                    attribution=attr,
+                    cleanup="handed_off",
+                    cleanup_owner=run.cleanup_owner or run.lane,
+                    cleanup_why=why,
+                )
+            )
         late = run.stream is None and data.get("host") is not None and holds(run)
         return release(state, event, run.id, data["stream"]) if late else (state, [])
     fresh = run.stream is None and data.get("stream") is not None
-    kept = {key: data[key] for key in ("host", "workspace", "attach", "model", "stream") if key in data}
+    kept = {key: data[key] for key in ("host", "workspace", "attach", "model", "stream", "attribution") if key in data}
     stopped = task_stopped(state, run)
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE))
     run = replace(run, **kept, pid=data.get("pid"), wait=lease, read=max(run.read, data.get("read", 0)))
@@ -799,6 +833,11 @@ def stop_followup(state: State, task: Task, data: Mapping[str, Any]) -> Task | N
 def stop_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
     if not isinstance(target := subjects.get(id), Task):
         return f"{id} is not a task"
+    if "handoff" in data:
+        if target.role == "parent":
+            return "cannot attach --handoff to a parent question"
+        if not (isinstance(h := data["handoff"], str) and h.strip()):
+            return "--handoff must name a responsible owner"
     if ("role" in data or "repo" in data) and "followup" not in data:
         return "--role and --repo require --followup"
     if "followup" not in data:
@@ -825,10 +864,11 @@ def stop_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any])
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
     task, data = state[event.subject], event.data
-    raw = data.get("followup")
+    raw, raw_h = data.get("followup"), data.get("handoff")
     brief = raw.strip() if isinstance(raw, str) and raw.strip() else ""
+    handoff = raw_h.strip() if isinstance(raw_h, str) and raw_h.strip() else ""
     create = bool(brief) and stop_followup(state, task, data) is None
-    if not task.open and not create:
+    if not task.open and not create and not handoff:
         return state, []
     runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"] if task.open else []
     effects, parent_task = [], False
@@ -837,12 +877,20 @@ def stop_task(state: State, event: Event) -> Result:
         stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
         out = "answered" if (parent_task := task.role == "parent") else "stopped"
         state = state.put(replace(task, wait=None, outcome=out, why=data["why"]), *stopped)
+    owned = [r for r in state.of(Run) if r.about == task.id and r.cleanup in ("owned", "handed_off")]
+    if handoff and owned:
+        state = state.put(*(replace(r, cleanup_owner=handoff, cleanup_why=data["why"]) for r in owned))
     if create:
         role = data.get("role") or "operator"
         repo = data.get("repo") or (task.repo if role == "implement" else None)
-        needs = {"from_stop": task.id, "stop_why": data["why"]}
+        needs: dict[str, Any] = {"from_stop": task.id, "stop_why": data["why"]}
+        if owned:
+            needs["cleanup_runs"] = [r.id for r in owned]
         ft = Task(id=f"task-{event.seq}", wait=OWNER, ask=task.ask, lane=task.lane, brief=brief, needs=needs)
-        state, more = schedule(state.put(replace(ft, rank=task.rank, role=role, repo=repo)), event)
+        state = state.put(replace(ft, rank=task.rank, role=role, repo=repo))
+        if owned and not handoff:
+            state = state.put(*(replace(r, cleanup_owner=ft.id) for r in owned))
+        state, more = schedule(state, event)
         effects += more
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
     if parent_task or (state[task.lane].run is None and left):
@@ -1008,7 +1056,51 @@ def published(state: State, event: Event) -> Result:
     return state, effects
 
 
-HANDLERS |= dict.fromkeys(("host.released", "host.release.skipped"), lambda s, e: (s.drop(e.subject), []))
+@on("host.released")
+def host_released(state: State, event: Event) -> Result:
+    state = state.drop(event.subject)
+    if (proof := event.data.get("verified")) and isinstance(
+        r := state.subjects.get(event.subject.removeprefix("release-")), Run
+    ):
+        state = state.put(replace(r, cleanup="verified", cleanup_why=str(proof)))
+    return state, []
+
+
+@on("cleanup.handed_off")
+def cleanup_handed_off(state: State, event: Event) -> Result:
+    if not isinstance(r := state.subjects.get(event.subject), Run) or r.cleanup not in ("owned", "handed_off"):
+        return state, []
+    owner = event.data["owner"].strip()
+    why = event.data.get("why") or r.cleanup_why
+    return state.put(
+        replace(r, cleanup_owner=owner, cleanup="handed_off" if not r.open else r.cleanup, cleanup_why=why)
+    ), []
+
+
+@on("cleanup.verify")
+def cleanup_verify(state: State, event: Event) -> Result:
+    if not isinstance(r := state.subjects.get(event.subject), Run) or r.open or r.cleanup != "handed_off":
+        return state, []
+    if isinstance(proof := event.data.get("proof"), str) and proof.strip():
+        return state.put(replace(r, cleanup="verified", cleanup_why=proof.strip())), []
+    return state, [Effect("cleanup.verify", {"run": r.id})]
+
+
+@on("cleanup.verified")
+def cleanup_verified(state: State, event: Event) -> Result:
+    if not isinstance(r := state.subjects.get(event.subject), Run) or r.cleanup != "handed_off":
+        return state, []
+    return state.put(replace(r, cleanup="verified", cleanup_why=event.data["proof"])), []
+
+
+@on("cleanup.unverified")
+def cleanup_unverified(state: State, event: Event) -> Result:
+    if not isinstance(r := state.subjects.get(event.subject), Run) or r.cleanup != "handed_off":
+        return state, []
+    return state.put(replace(r, cleanup_why=event.data["why"])), []
+
+
+HANDLERS["host.release.skipped"] = lambda s, e: (s.drop(e.subject), [])
 HANDLERS |= dict.fromkeys(
     ("transport.heard", "reacted", "post.retracted", "person.said", "owner.reacted"), lambda s, e: (s, [])
 )

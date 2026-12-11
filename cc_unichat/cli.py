@@ -101,7 +101,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 
 def usage(*verbs: str) -> str:
     named = verbs or (
-        *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
+        *"say curate decide task job stop cleanup lane ask deliverable ask-parent forward-to-parent".split(),
         *"reply show log ruling page check spend problem tell".split(),
         "context put",
     )
@@ -414,6 +414,7 @@ def deliverable(ask: str, text: str) -> None:
 @click.option("--followup", help="Actionable follow-up work assigned to a surviving role (never the stopped run).")
 @click.option("--role", type=click.Choice(TASK_ROLES), help="Surviving role for --followup (defaults to operator).")
 @click.option("--repo", help="Repository for --followup when --role implement is used.")
+@click.option("--handoff", metavar="OWNER", help="Named owner taking over cloud cleanup responsibility for TASK.")
 def stop(task: str, why: str, **kw: Any) -> None:
     """Stop a task your lane queued. The owner reads WHY on the dashboard, so address them as "you"."""
     if (kw["role"] or kw["repo"]) and not kw["followup"]:
@@ -421,6 +422,23 @@ def stop(task: str, why: str, **kw: Any) -> None:
     if kw["role"] == "implement" and not kw["repo"]:
         raise click.UsageError("--role implement needs --repo")
     send("task.stopped", task, why=why, **{k: v for k, v in kw.items() if v})
+
+
+@main.command()
+@click.argument("action", type=click.Choice(["verify", "handoff"]), metavar="verify|handoff")
+@click.argument("run")
+@click.argument("owner", required=False)
+@click.option("--proof", help="Explicit verification evidence when no automated repo provider exists.")
+@click.option("--why", default="", help="Reason for handoff.")
+def cleanup(action: str, run: str, owner: str | None, proof: str | None, why: str) -> None:
+    """Verify cloud teardown for a run (verify) or transfer cleanup ownership (handoff)."""
+    if action == "verify":
+        if owner:
+            raise click.UsageError("verify takes RUN (no OWNER)")
+        return send("cleanup.verify", run, **({"proof": proof} if proof is not None else {}))
+    if not owner:
+        raise click.UsageError("handoff takes RUN OWNER")
+    return send("cleanup.handed_off", run, owner=owner, **({"why": why} if why else {}))
 
 
 @main.command()

@@ -59,7 +59,7 @@ async def test_stop_followup_creates_actionable_work_dedupes_retries_and_survive
     ft = server.state[ft_id]
     assert isinstance(ft, Task) and ft.open and ft.role == "operator"
     assert ft.brief == "Verify and tear down dev instances for spike 1"
-    assert ft.needs == {"from_stop": task_id, "stop_why": "stopping spike 1"}
+    assert ft.needs["from_stop"] == task_id and ft.needs["stop_why"] == "stopping spike 1"
     assert any(r.about == ft_id and r.open for r in server.state.of(Run))
     assert not server.state[task_id].open
 
