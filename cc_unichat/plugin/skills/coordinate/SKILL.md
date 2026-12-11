@@ -7,7 +7,7 @@ description: How to curate a lane brief with ccu lane --brief/--fresh, batch a w
 
 A `visual` of kind `arch` draws an `arch.json` in the format of the design docs repository the target repo's config names, if any, the way that repository draws it; mermaid or dot suit simpler pictures.
 
-Make all of a wake's writes in one Bash call, chaining the `ccu` commands with `&&` and passing each doc in a quoted heredoc.
+Make all of a wake's writes in one Bash call, chaining the `ccu` commands with `&&` and passing each doc in a quoted heredoc. Validate a draft offline with `ccu check page|say|decide DOC` rather than a throwaway page or post; publishing is not a preview.
 
 A turn that settles nothing new writes nothing: pass `--ledger` on a verb you already run when a turn decides something a later turn needs, never as a call of its own; a cold wake carries the brief plus every ledger line appended since. Rewrite the brief with `ccu lane <lane> --brief` when a phase ends or the ledger is worth summarizing, which replaces only the brief and drops those summarized lines from the cold projection; add `--fresh` only when the session's own turns have piled up history that no longer serves the work. It keeps the ledger and starts the next wake in a new session, which carries the brief, the ledger lines since it, the whole projection and the lane's notes and pays to cache them again, so it never makes a wake smaller than a resumed one.
 
