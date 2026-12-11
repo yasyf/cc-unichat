@@ -92,6 +92,7 @@ def result(fixture: Path) -> dict:
 def fake_agent(name: str, stream_var: str) -> str:
     return f"""#!/bin/sh
 {{ printf '%s' "$*" | tr '\\n' ' '; echo; }} >> "$FAKE_LOG/{name}"
+for arg; do [ "${{prev:-}}" != --append-system-prompt-file ] || cp "$arg" "$FAKE_LOG/system.$$"; prev=$arg; done
 cat > "$FAKE_LOG/stdin.$$"
 pwd -P > "$FAKE_LOG/cwd"
 git log -1 --format=%s > "$FAKE_LOG/head" 2> /dev/null
@@ -442,7 +443,10 @@ async def test_a_daemon_restart_reattaches_to_its_running_session(fakes: Path, m
     [ended] = kinds(second, "run.ended", id)
     assert ended.data["outcome"] == "ok" and ended.data["dollars"] == result(MAC)["total_cost_usd"]
     assert len(kinds(second, "run.started", id)) == 1
-    assert (fakes / "claude").read_text().splitlines()[1].endswith(f"--resume {second.state[id].session}")
+    assert (
+        f"--resume {second.state[id].session} --append-system-prompt-file "
+        in (fakes / "claude").read_text().splitlines()[1]
+    )
 
 
 async def test_a_replayed_start_launches_once_and_recovers_the_launched_pid(fakes: Path) -> None:
@@ -836,7 +840,10 @@ async def test_a_builder_cut_off_mid_work_resumes_its_session_on_the_same_box(
     assert len(steps) == 2 and steps[0] != steps[1]
     assert calls.count("destroy w-1 --config c.yaml") == 1 and calls[-1] == "destroy w-1 --config c.yaml"
     [cold, resumed] = (fakes / "claude").read_text().splitlines()
-    assert "--resume" not in cold and resumed.endswith("--resume 37b41fd0-30c3-4480-8913-fb6cef305d18")
+    assert (
+        "--resume" not in cold
+        and "--resume 37b41fd0-30c3-4480-8913-fb6cef305d18 --append-system-prompt-file " in resumed
+    )
 
 
 @pytest.mark.usefixtures("quiet_meta")
@@ -1072,6 +1079,28 @@ cat "$FAKE_STREAM"
     assert len([c for c in calls5 if c.startswith("pool claim")]) == 2
     assert all("--resume" not in line for line in (fakes / "claude").read_text().splitlines())
     assert calls5.count("destroy w-1 --config c.yaml") == 1
+
+
+async def test_a_builder_whose_rules_pass_linuxs_one_argument_limit_starts_and_reads_them_whole(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    words = "The owner's words: don't stop.\n" * 5000
+    assert len(words.encode()) > 128 * 1024
+    monkeypatch.setitem(REPOS, "o/big", Repo("o/big", {"rules": words}))
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    pin_claude_owner(monkeypatch)
+    server = daemon(run.HOME)
+    server.submit("owner.said", "C1/1.0", {"text": "fix the flaky test", "channel": "C1"})
+    await settle(server)
+    seq = server.submit("task", "ask-1", {"brief": "fix the flaky test", "role": "builder"}).seq
+    await settle(server)
+    assert server.state[f"task-{seq}"].outcome == "ok"
+    assert all(len(c) < 16 * 1024 for c in (fakes / "cc-remote").read_text().splitlines())
+    systems = [p.read_text() for p in fakes.glob("system.*")]
+    assert run.command("builder", None, False)[1].decode() in systems
+    assert len(systems) == 2 and all(system.endswith(words.strip()) for system in systems)
+    briefs = [json.loads(p.read_text())["projection"]["subject"] for p in fakes.glob("stdin.*")]
+    assert [b["brief"] for b in briefs if b["id"] == f"task-{seq}"] == ["fix the flaky test"]
 
 
 async def test_a_builder_runs_on_a_claimed_sprite_with_its_whole_brief_and_releases_it(
