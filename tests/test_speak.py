@@ -296,7 +296,7 @@ def test_a_rewritten_outcome_keeps_an_authored_title_and_thread_while_editing_th
     assert Effect("rewrite", {"post": post_id, "doc": orig}) in said_effects
     story.at = 101.0
     pub = story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000000900")
-    assert pub == [Effect("publish", {"post": f"{post_id}.dec-3"}), Effect("publish", {"post": f"{post_id}.thread"})]
+    assert pub == [Effect("publish", {"post": f"{post_id}.thread"})]
 
     story.at = 122.0
     re_titled = {"title": "Short title", "blocks": [{"kind": "text", "text": "Needs {dec-3|your pick}."}]}
