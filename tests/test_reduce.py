@@ -1513,6 +1513,41 @@ def test_ledger_appends_from_action_verbs_and_survives_brief_and_fresh() -> None
     assert story.state["lane-a"].ledger == (*expected, "after brief")
 
 
+def test_superseding_stale_brief_preserves_history_and_avoids_duplicate_ledger() -> None:
+    story = Story()
+    story("lane.configured", "lane-a", channel="C1", ledger="L1: before brief")
+    story.at = 10.0
+    story("lane.configured", "lane-a", brief="Stale brief: run serially")
+    story.at = 15.0
+    story("lane.configured", "lane-a", ledger="L2: unsummarized")
+    assert story.state["lane-a"].briefed == 1
+
+    # Clearing stale brief keeps prior ledger history and unsummarized lines visible, and forces fresh.
+    story.at = 20.0
+    story("lane.configured", "lane-a", brief="", fresh=True, ledger="Operator: withdrew serial brief; use DAG")
+    cleared = story.state["lane-a"]
+    assert cleared.brief == "" and cleared.curated == 20.0 and cleared.briefed == 1
+    assert cleared.ledger == ("L1: before brief", "L2: unsummarized", "Operator: withdrew serial brief; use DAG")
+    assert cleared.ledger[cleared.briefed :] == ("L2: unsummarized", "Operator: withdrew serial brief; use DAG")
+
+    # Replacing brief with a provenance ledger line preserves ledger history while showing only the new brief once.
+    story.at = 30.0
+    story("lane.configured", "lane-a", brief="Phase 2: DAG dispatch", fresh=True, ledger="Operator: set Phase 2 brief")
+    replaced = story.state["lane-a"]
+    assert replaced.brief == "Phase 2: DAG dispatch" and replaced.curated == 30.0
+    assert replaced.ledger == (
+        "L1: before brief",
+        "L2: unsummarized",
+        "Operator: withdrew serial brief; use DAG",
+        "Operator: set Phase 2 brief",
+    )
+    assert replaced.briefed == 4 and replaced.ledger[replaced.briefed :] == ()
+
+    story.at = 40.0
+    story("lane.configured", "lane-a", ledger="L3: after Phase 2")
+    assert story.state["lane-a"].ledger[story.state["lane-a"].briefed :] == ("L3: after Phase 2",)
+
+
 def test_a_cci_record_reaches_a_live_coordinator_inbox_not_pending_and_wakes_an_idle_lane() -> None:
     story = routed()
     assert story.state["lane-a"].run == "run-2"

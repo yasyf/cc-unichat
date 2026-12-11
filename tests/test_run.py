@@ -4122,6 +4122,100 @@ def test_cold_projection_carries_only_ledger_lines_since_last_brief_while_show_k
     assert shown["brief"] == "Summarized phase 1"
 
 
+@pytest.mark.anyio
+async def test_superseding_stale_brief_forces_fresh_wake_and_shows_correction_once_without_destroying_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "SENT", {})
+    seen: list[tuple[list[str], bytes]] = []
+    monkeypatch.setattr(run, "detach", lambda argv, _s, body, *_a, **_kw: (seen.append((argv, body)), 77)[1])
+    now = 100.0
+    monkeypatch.setattr(run.time, "time", lambda: now)
+
+    log, state = Log(tmp_path / "log.db"), State()
+    try:
+        for at, kind, subject, data in (
+            (10.0, "budget.configured", BUDGET, DEFAULT),
+            (11.0, "lane.configured", "lane-a", {"channel": "C1", "ledger": "L1: old"}),
+            (12.0, "lane.configured", "lane-a", {"brief": "Stale brief: run serially"}),
+            (13.0, "lane.configured", "lane-a", {"ledger": "L2: unsummarized"}),
+            (14.0, "lane.asked", "lane-a", {"text": "Ship feature"}),
+            (15.0, "run.started", "run-5", {"host": "local", "stream": "/unused"}),
+            (16.0, "task", "ask-5", {"brief": "Build PR", "role": "research"}),
+            (20.0, "run.ended", "run-5", {"outcome": "ok", "session": "s-stale"}),
+        ):
+            state, _ = log.append(state, at, kind, subject, data)
+        run.SENT["lane-a"] = ("run-5", run.projection(state, "lane-a"))
+        assert run.warm(state, "lane-a", now) == "s-stale"
+
+        # Path A: supersede stale brief by clearing it and recording the correction in ledger.
+        state, _ = log.append(
+            state,
+            30.0,
+            "lane.configured",
+            "lane-a",
+            {"brief": "", "fresh": True, "ledger": "Operator: withdrew serial brief; use DAG"},
+        )
+        state, outbox = log.append(state, 31.0, "run.ended", "run-7", {"outcome": "ok", "result": "done"})
+        [turn1] = [e for _, e in outbox if e.kind == "run.start" and e.data["role"] == "owner"]
+        assert (await run.start("10.0", turn1, state))[0] == "run.started"
+        argv1, body1 = seen[-1]
+        payload1 = json.loads(
+            body1.decode().split("\n\n")[-1] if body1.startswith(b"#") else body1[body1.index(b'{"') :]
+        )
+        assert "--resume" not in argv1 and "s-stale" not in argv1 and "session" not in payload1
+        assert "Stale brief: run serially" not in json.dumps(payload1)
+        assert "brief" not in payload1["projection"]
+        assert payload1["projection"]["ledger"] == ["L2: unsummarized", "Operator: withdrew serial brief; use DAG"]
+
+        task_proj = run.projection(state, "task-7")
+        assert "brief" not in task_proj and task_proj["ledger"] == [
+            "L2: unsummarized",
+            "Operator: withdrew serial brief; use DAG",
+        ]
+
+        # Path B: replace brief with a new curated brief + provenance ledger line; prompt sees new brief once.
+        state, _ = log.append(state, 32.0, "run.started", turn1.data["run"], {"host": "local", "stream": "/unused"})
+        state, _ = log.append(state, 35.0, "run.ended", turn1.data["run"], {"outcome": "ok", "session": "s-mid"})
+        state, _ = log.append(
+            state,
+            40.0,
+            "lane.configured",
+            "lane-a",
+            {"brief": "Phase 2: DAG dispatch", "fresh": True, "ledger": "Operator: wrote Phase 2 brief"},
+        )
+        state, outbox2 = log.append(
+            state,
+            41.0,
+            "cci.record",
+            "cci:ccu",
+            {"kind": "note", "lane": "operator", "text": "Proceed with Phase 2", "seq": 1, "to": ["lane-a@ccu"]},
+        )
+        [turn2] = [e for _, e in outbox2 if e.kind == "run.start" and e.data["role"] == "owner"]
+        assert (await run.start("11.0", turn2, state))[0] == "run.started"
+        argv2, body2 = seen[-1]
+        payload2 = json.loads(body2[body2.index(b'{"') :])
+        assert "--resume" not in argv2 and "s-mid" not in argv2 and "session" not in payload2
+        assert payload2["projection"]["brief"] == "Phase 2: DAG dispatch"
+        assert "ledger" not in payload2["projection"]
+        assert "Stale brief: run serially" not in json.dumps(payload2)
+
+        # Full ledger + prior brief event history survive in state, show, and full replay.
+        assert state["lane-a"].ledger == (
+            "L1: old",
+            "L2: unsummarized",
+            "Operator: withdrew serial brief; use DAG",
+            "Operator: wrote Phase 2 brief",
+        )
+        historical_briefs = [e.data["brief"] for e in log.events() if e.kind == "lane.configured" and "brief" in e.data]
+        assert historical_briefs == ["Stale brief: run serially", "", "Phase 2: DAG dispatch"]
+        rebuilt = log.replay(rebuild=True)
+        assert rebuilt["lane-a"].brief == "Phase 2: DAG dispatch" and rebuilt["lane-a"].ledger == state["lane-a"].ledger
+    finally:
+        log.db.close()
+
+
 def test_task_return_prompt_names_run_and_task_ids_and_owner_prompt_points_to_ccu_show(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
