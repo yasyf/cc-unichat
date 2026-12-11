@@ -74,12 +74,13 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             return f"{subject} is outside this run's lane"
         if kind == "resource.handed_off":
             return None if isinstance(o := data.get("owner"), str) and o.strip() else "handoff must name an owner"
+        if res.id.startswith("release-") and isinstance(own := subjects.get(res.run or ""), Run) and own.open:
+            return f"{res.id} belongs to live run {own.id}; stop its task first"
         if supported_resource(res):
             msg = f"{res.id} ({res.provider}) verifies teardown via provider; omit --proof"
             return msg if "proof" in data else None
-        if not (isinstance(p := data.get("proof"), str) and p.strip()):
-            return f"{res.id} cannot close without proof: {unsupported_notice(res)}"
-        return None
+        p, notice = data.get("proof"), unsupported_notice(res)
+        return None if isinstance(p, str) and p.strip() else f"{res.id} cannot close without proof: {notice}"
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
     if kind == "lane.asked":
@@ -201,12 +202,8 @@ def short_comment(text: str) -> str:
 
 
 def short_change(change: Change) -> dict[str, Any]:
-    prs = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs]
-    return asdict(change) | {
-        "prs": prs,
-        "comments": [short_comment(c) for c in change.comments],
-        "heard": len(change.heard),
-    }
+    prs, comments = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs], [short_comment(c) for c in change.comments]
+    return asdict(change) | {"prs": prs, "comments": comments, "heard": len(change.heard)}
 
 
 class Daemon:
@@ -259,8 +256,7 @@ class Daemon:
     def spawn(self, id: str, effect: Effect) -> None:
         if any(task.get_name() == id for task in self.running):
             return
-        task = asyncio.create_task(self.execute(id, effect), name=id)
-        self.running.add(task)
+        self.running.add(task := asyncio.create_task(self.execute(id, effect), name=id))
         task.add_done_callback(self.running.discard)
 
     async def execute(self, id: str, effect: Effect) -> None:
@@ -270,7 +266,8 @@ class Daemon:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
-        if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
+        closed_run = outcome and outcome[0] == "run.ended" and not self.state[outcome[1]].open
+        if outcome is None or (closed_run and not outcome[2].get("stream")):
             self.log.drop(id)
             return
         kind, subject, data = outcome
@@ -289,8 +286,7 @@ class Daemon:
             self.submit("deadline.fired", id, {"deadline": deadline})
 
     def fire(self) -> None:
-        self.drain()
-        self.arm()
+        self.drain(), self.arm()
 
     def resume(self) -> None:
         for row_id, kind, subject, data in self.log.queued():
@@ -307,15 +303,9 @@ class Daemon:
         answered_at = self.log.last_at("decision.answered", missing)
         extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
-        if stale := {
-            id
-            for id, e in pending
-            if e.kind == "run.stop"
-            and isinstance(r := state.subjects.get(e.data["run"]), Run)
-            and r.open
-            and r.lapses == 0
-            and not reduce.task_stopped(state, r)
-        }:
+        stops = [(i, state.subjects.get(e.data["run"])) for i, e in pending if e.kind == "run.stop"]
+        live_ok = [(i, r) for i, r in stops if isinstance(r, Run) and r.open and r.lapses == 0]
+        if stale := {i for i, r in live_ok if not reduce.task_stopped(state, r)}:
             self.log.drop(*stale)
             for task in [t for t in self.running if t.get_name() in stale]:
                 self.running.discard(task)
@@ -334,10 +324,11 @@ class Daemon:
             return {"refused": STARTING}
         kind, subject, data = request["kind"], request["subject"], request.get("data") or {}
         if kind == "show" and data.get("list"):
-            ties, subjects = ("lane", "ask", "about"), self.state.subjects.values()
-            under = [s for s in subjects if subject in (getattr(s, f, None) for f in ties)]
-            under = under if subject else [s for s in subjects if isinstance(s, Lane)]
-            return {s.id: f"{type(s).__name__} {'open' if s.open else 'closed'}" for s in under}
+            ties, subs = ("lane", "ask", "about"), self.state.subjects.values()
+            found_l = (
+                [s for s in subs if subject in (getattr(s, f, None) for f in ties)] if subject else self.state.of(Lane)
+            )
+            return {s.id: f"{type(s).__name__} {'open' if s.open else 'closed'}" for s in found_l}
         if kind == "show":
             if (found := self.state.subjects.get(subject)) is not None:
                 if isinstance(found, Task):

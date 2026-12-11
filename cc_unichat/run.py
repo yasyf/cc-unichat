@@ -1244,9 +1244,8 @@ def host_driver(head: Mapping[str, Any]) -> Host:
 @executor("run.follow")
 async def follow(id: str, effect: Effect, state: State) -> Outcome:
     run, info = state[effect.data["run"]], inspect_stream(path := Path(effect.data["stream"]))
-    return ended_from(run, info, path) or await host_driver(info[0]).follow(
-        run, path, info, effect.data["offset"], state
-    )
+    drv = host_driver(info[0])
+    return ended_from(run, info, path) or await drv.follow(run, path, info, effect.data["offset"], state)
 
 
 @contextmanager
@@ -1268,11 +1267,8 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
 
 
 def _paid(events: Sequence[Mapping[str, Any]]) -> dict[Any, tuple[float, dict[str, int]]]:
-    return {
-        e["message"].get("id"): cost(e["message"])
-        for e in events
-        if e.get("type") == "assistant" and e["message"].get("usage")
-    }
+    msgs = (e["message"] for e in events if e.get("type") == "assistant" and e["message"].get("usage"))
+    return {m.get("id"): cost(m) for m in msgs}
 
 
 async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Awaitable[None]]) -> Outcome:
@@ -1309,13 +1305,16 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
 
 @executor("host.release")
 async def release(id: str, effect: Effect, state: State) -> Outcome | None:
+    cur = state.subjects.get(effect.data["release"])
+    if isinstance(cur, Release) and not cur.open:
+        return None
     if raw := effect.data["stream"]:
         stream, head = (p := Path(raw)), header(p)[0]
         return "host.released", effect.data["release"], await host_driver(head).release(stream, head, state)
-    if not (isinstance(res := state.subjects.get(effect.data["release"]), Release) and res.open):
+    if not isinstance(cur, Release):
         return None
-    status, info = await _teardown(res, state)
-    return ("resource.unverified" if status == "unverified" else "host.released"), res.id, info
+    status, info = await _teardown(cur, state)
+    return ("resource.unverified" if status == "unverified" else "host.released"), cur.id, info
 
 
 def read_pid(path: Path) -> int | None:

@@ -684,7 +684,15 @@ def alive(state: State, event: Event) -> Result:
 
 
 HANDLERS["box.ran"] = lambda s, e: (s.defect("box.failed") if e.data["exit"] is None else s, [])
-HANDLERS["run.ended"] = lambda s, e: ended(s, e, r, e.data["outcome"]) if (r := s[e.subject]).open else (s, [])
+
+
+@on("run.ended")
+def run_ended(state: State, event: Event) -> Result:
+    if (r := state[event.subject]).open:
+        return ended(state, event, r, event.data["outcome"])
+    rel, st = state.subjects.get(f"release-{r.id}"), event.data.get("stream")
+    handed = isinstance(rel, model.Release) and rel.status == "handed_off"
+    return release(state, event, r.id, st) if st and holds(r) and not handed else (state, [])
 
 
 def label(state: State, doc: Mapping[str, Any]) -> str:
