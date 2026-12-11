@@ -691,9 +691,70 @@ def test_unfolded_reply_under_root_never_folds_that_root_including_indirect_supe
         "say", ask_id, doc={"blocks": [{"kind": "text", "text": "follow-up status"}]}, withdraws=ask_root
     )[0].data["post"]
     assert story.state[auto_reply].to == ask_root_ref
-    story(
-        "post.published",
-        auto_reply,
-        ref="https://acme.slack.com/archives/C1/p1700000000000951?thread_ts=1700000000.000950&cid=C1",
-    )
+    story("post.published", auto_reply, ref=f"{ask_root_ref[:-3]}951?thread_ts=1700000000.000950&cid=C1")
     assert not story.state[ask_root].folded
+
+
+def test_manual_keep_survives_recurring_automatic_passes_while_preserving_explicit_controls() -> None:
+    story = threaded()
+    first, second = said(story, "v1"), said(story, "v2")
+    story.at = story.state["curate-lane-a"].wait.deadline
+    effects = story("deadline.fired", "curate-lane-a", deadline=story.at)
+    assert effects == [Effect("judge", {"question": "curate", "about": "curate-lane-a", "thread": KEY})]
+    story("judge.answered", "curate-lane-a", question="curate", fold=[first], covers={first: second})
+    assert story.state[first].folded is True and story.state[first].kept is False
+
+    # Explicit manual --keep restores the post and persists kept=True across publish and recurring passes.
+    assert story("curated", "lane-a", keep=[first]) == [Effect("publish", {"post": first})]
+    assert story.state[first].folded is False and story.state[first].cover is None and story.state[first].kept is True
+    story("post.published", first, ref=story.state[first].ref)
+    assert story.state[first].kept is True
+
+    # A manual bare pass with only [kept, newest] asks nothing.
+    story.at += 1
+    story("curated", "lane-a", fold=[], keep=[])
+    assert story("deadline.fired", "curate-lane-a", deadline=story.at) == []
+    assert not story.state[first].folded and story.state[first].kept is True
+
+    # A later post arms another automatic pass: first stays in context, only second is weighed.
+    story.at += 1
+    third = said(story, "v3")
+    story.at = story.state["curate-lane-a"].wait.deadline
+    effects = story("deadline.fired", "curate-lane-a", deadline=story.at)
+    assert effects == [Effect("judge", {"question": "curate", "about": "curate-lane-a", "thread": KEY})]
+    context, questions = curate.ask(story.state, effects[0].data)
+    assert list(context["posts"]) == [first, second, third] and list(questions) == [second]
+    assert curate.picked(story.state, effects[0].data, {first: "fold", second: "fold"}) == {
+        "fold": [second],
+        "covers": {second: third},
+    }
+    judged = story(
+        "judge.answered", "curate-lane-a", question="curate", fold=[first, second], covers={first: third, second: third}
+    )
+    assert judged == [Effect("publish", {"post": second})]
+    assert not story.state[first].folded and story.state[first].kept is True
+    assert story.state[second].folded is True and story.state[second].cover == third
+
+    # Pinning an already-unfolded post with --keep also protects it from future automatic passes.
+    story.at += 1
+    assert story("curated", "lane-a", keep=[third]) == [Effect("publish", {"post": third})]
+    assert story.state[third].kept is True
+    story.at += 1
+    fourth = said(story, "v4")
+    story.at = story.state["curate-lane-a"].wait.deadline
+    assert story("deadline.fired", "curate-lane-a", deadline=story.at) == []
+    assert not story.state[first].folded and not story.state[third].folded and not story.state[fourth].folded
+
+    # Intentional explicit --fold overrides --keep and clears kept=False.
+    assert story("curated", "lane-a", fold=[first]) == [Effect("publish", {"post": first})]
+    assert story.state[first].folded is True and story.state[first].kept is False
+
+    # Re-keeping sets kept=True again; intentional explicit --withdraws (non-reply-under-root) folds and clears kept.
+    assert story("curated", "lane-a", keep=[first]) == [Effect("publish", {"post": first})]
+    assert story.state[first].kept is True
+    replacement = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "v5"}]}, withdraws=first)[0].data[
+        "post"
+    ]
+    story("post.published", replacement, ref=f"{THREAD[:-3]}990?thread_ts=1700000000.000100&cid=C1")
+    assert story.state[first].folded is True and story.state[first].cover == replacement
+    assert story.state[first].kept is False

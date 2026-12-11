@@ -237,7 +237,7 @@ def sync_posts(state: State, event: Event, posts: Collection[Post]) -> Result:
 
 
 def fold_posts(state: State, event: Event, posts: Collection[Post], cover: str | None = None) -> Result:
-    return sync_posts(state, event, [replace(p, folded=True, cover=cover) for p in posts])
+    return sync_posts(state, event, [replace(p, folded=True, cover=cover, kept=False) for p in posts])
 
 
 def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Result:

@@ -30,7 +30,7 @@ class Curation(Subject):
 
 
 def candidates(posts: list[Post]) -> list[Post]:
-    return [p for p in posts[:-1] if not under(p, p)]
+    return [p for p in posts[:-1] if not (p.kept or under(p, p))]
 
 
 def covers(posts: list[Post]) -> dict[str, str]:
@@ -68,7 +68,7 @@ def curated(state: State, event: Event) -> Result:
     fold = tuple(event.data.get("fold", ()))
     effects: list[Effect] = []
     for id in event.data.get("keep", ()):
-        state, more = publish(state, event, replace(state[id], folded=False, cover=None))
+        state, more = publish(state, event, replace(state[id], folded=False, cover=None, kept=True))
         effects += more
     if fold or effects:
         posts = shown(state, event.subject, folded=True) if fold else []
@@ -155,5 +155,5 @@ def ask(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Question
 def judged(state: State, event: Event) -> Result:
     cur = state[event.subject]
     ok = [id for id in event.data.get("fold", ()) if not refused(state.subjects, cur.lane, {"fold": [id]})]
-    fold = tuple(id for id in ok if not under(state[id], state[id]))
+    fold = tuple(id for id in ok if not (state[id].kept or under(state[id], state[id])))
     return tidy(state.put(replace(cur, wait=None)), event, fold, event.data.get("covers"))
