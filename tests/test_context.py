@@ -955,8 +955,17 @@ async def test_cli_lane_context_put_and_search_against_real_daemon_and_socket(
     written: list[dict[str, Any]] = []
 
     async def fake_write(id: str, effect: Effect, state: State) -> Outcome:
-        written.append(dict(effect.data))
-        return "context.written", effect.data["id"], {"repo": effect.data["repo"], "path": effect.data["path"]}
+        written.append(d := dict(effect.data))
+        if "Broken" in d["text"]:
+            failed = {
+                "op_id": d["op"],
+                "id": d["id"],
+                "repo": d["repo"],
+                "lane": d["lane"],
+                "error": "RuntimeError('no PR')",
+            }
+            return "context.failed", d["id"], failed
+        return "context.written", d["id"], {"repo": d["repo"], "path": d["path"], "op": d["op"], "pr": "o/docs/pull/7"}
 
     async def fake_channel(id: str, effect: Effect, state: State) -> Outcome:
         return "lane.configured", effect.data["lane"], {"channel": "C99"}
@@ -1007,7 +1016,7 @@ async def test_cli_lane_context_put_and_search_against_real_daemon_and_socket(
             put_ok = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["context", "put", str(rec_file), "--lane", "lane-store"]
             )
-            assert put_ok.exit_code == 0
+            assert put_ok.exit_code == 0 and json.loads(put_ok.output)["pr"] == "o/docs/pull/7"
             await drain()
             assert len(written) == 1
             assert written[0]["id"] == "store-v2/CH01"
@@ -1017,6 +1026,13 @@ async def test_cli_lane_context_put_and_search_against_real_daemon_and_socket(
                 CliRunner().invoke, cli.main, ["context", "put", str(rec_file), "--lane", "lane-missing"]
             )
             assert put_bad.exit_code == 1
+
+            rec_file.write_text("---\nkind: chunk\nstatus: open\n---\n# Broken lexer\n")
+            put_failed = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["context", "put", str(rec_file), "--lane", "lane-store"]
+            )
+            assert put_failed.exit_code == 1 and "RuntimeError('no PR')" in put_failed.output
+            assert daemon.watchers == [] and daemon.state["store-v2/CH02"].status == "failed"
 
             (pusher / "context/store-v2/rulings").mkdir(parents=True, exist_ok=True)
             merged_rel = "context/store-v2/rulings/RL009-fresh.md"
@@ -1404,6 +1420,7 @@ async def test_context_put_returns_record_and_bundles_multiple_files_into_one_pr
             one_reply = json.loads(one.output)
             assert one_reply["id"] == "store-v2/CH01"
             assert one_reply["path"] == "context/store-v2/plans/CH01-lexer.md"
+            assert one_reply["pr"] == "https://github.com/o/docs/pull/11"
             assert "records" not in one_reply
             await drain()
             assert daemon.state["store-v2/CH01"].pr == 11
@@ -2001,7 +2018,7 @@ async def test_context_put_refuses_stale_overwrite_when_main_blob_differs_from_r
         )
 
     fk, _, fd = await context.write("1.0", put_effect(""), State())
-    assert fk == "context.failed" and "no --read" in fd["error"] and gh_calls == []
+    assert fk == "context.failed" and f"{notes_rel} is on main: pass --read" in fd["error"] and gh_calls == []
 
     (proj / "unrelated.md").write_text("# Other\n")
     git(clone, "add", ".")
