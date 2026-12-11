@@ -114,14 +114,10 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             return str(error)
     if kind == "change.reported":
         subject, data = normalize_change(subject, data)
-        if not isinstance(subjects.get(subject), Change) and (
-            not isinstance(subject, str) or not changes.PR_ID.fullmatch(subject)
-        ):
-            return f"invalid PR {subject!r}: {changes.PR_HINT}"
-        if (port_of := data.get("port_of")) is not None and (
-            not isinstance(port_of, str) or not changes.PR_ID.fullmatch(port_of)
-        ):
-            return f"invalid --port-of {port_of!r}: {changes.PR_HINT}"
+        for label, val in (("PR", subject), ("--port-of", data.get("port_of"))):
+            skip = isinstance(subjects.get(subject), Change) if label == "PR" else val is None
+            if not skip and (not isinstance(val, str) or not changes.PR_ID.fullmatch(val)):
+                return f"invalid {label} {val!r}: {changes.PR_HINT}"
     if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)):
         return why
     if kind == "change.reported":
@@ -132,9 +128,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
 
 
 async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
-    parts: list[tuple[str, Mapping[str, Any]]] = [("", raw)]
-    if isinstance(thread := raw.get("thread"), Mapping):
-        parts.append(("thread.", thread))
+    parts = [("", raw), *(("thread.", t) for t in (raw.get("thread"),) if isinstance(t, Mapping))]
     parsed: list[tuple[str, doc.Doc]] = []
     for prefix, part in parts:
         try:
@@ -184,12 +178,8 @@ def short_comment(text: str) -> str:
 
 
 def short_change(change: Change) -> dict[str, Any]:
-    prs = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs]
-    return asdict(change) | {
-        "prs": prs,
-        "comments": [short_comment(c) for c in change.comments],
-        "heard": len(change.heard),
-    }
+    prs, comments = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs], [short_comment(c) for c in change.comments]
+    return asdict(change) | {"prs": prs, "comments": comments, "heard": len(change.heard)}
 
 
 class Daemon:
@@ -203,9 +193,7 @@ class Daemon:
         defer: bool = False,
     ) -> None:
         self.log, self.executors, self.now, self._replay = log, executors, now, replay
-        self.ready = not defer
-        self.state = State() if defer else replay(log)
-        self.timer: asyncio.TimerHandle | None = None
+        self.ready, self.state, self.timer = not defer, State() if defer else replay(log), None
         self.running: set[asyncio.Task[None]] = set()
         self.watchers: list[Watcher] = []
         self.drift = now() - time.monotonic()
@@ -223,17 +211,7 @@ class Daemon:
     def finish(self, state: State) -> None:
         self.state, self.ready = state, True
 
-    def submit(
-        self, kind: str, subject: str, data: Mapping[str, Any], done: str | None = None, queued: int | None = None
-    ) -> State:
-        if not self.ready:
-            raise RuntimeError(STARTING)
-        if (drift := self.now() - time.monotonic()) - self.drift > SLEPT:
-            self.drift = drift
-            self.submit("host.woke", "host", {})
-        self.drift = drift
-        if done is None and kind not in ("deadline.fired", "daemon.started", "host.woke"):
-            self.drain()
+    def _append(self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None) -> State:
         before, at = self.state, self.now()
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
@@ -242,6 +220,22 @@ class Daemon:
             self.spawn(id, effect)
         self.arm()
         return self.state
+
+    def _wake(self) -> None:
+        if (drift := self.now() - time.monotonic()) - self.drift > SLEPT:
+            self.drift = drift
+            self._append("host.woke", "host", {}, None, None)
+        self.drift = drift
+
+    def submit(
+        self, kind: str, subject: str, data: Mapping[str, Any], done: str | None = None, queued: int | None = None
+    ) -> State:
+        if not self.ready:
+            raise RuntimeError(STARTING)
+        self._wake()
+        if done is None and kind not in ("deadline.fired", "daemon.started", "host.woke"):
+            self.drain()
+        return self._append(kind, subject, data, done, queued)
 
     def spawn(self, id: str, effect: Effect) -> None:
         if any(task.get_name() == id for task in self.running):
@@ -260,8 +254,7 @@ class Daemon:
             self.log.drop(id)
             return
         kind, subject, data = outcome
-        if kind == "run.ended":
-            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+        data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])} if kind == "run.ended" else data
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 
     def arm(self) -> None:
@@ -278,9 +271,12 @@ class Daemon:
         self.drain()
         self.arm()
 
-    def resume(self) -> None:
+    def flush(self) -> None:
         for row_id, kind, subject, data in self.log.queued():
             self.submit(kind, subject, data, queued=row_id)
+
+    def resume(self) -> None:
+        self.flush()
         for id, effect in self.log.pending():
             self.spawn(id, effect)
         self.arm()
@@ -298,9 +294,7 @@ class Daemon:
             for id, e in pending
             if e.kind == "run.stop"
             and isinstance(r := state.subjects.get(e.data["run"]), Run)
-            and r.open
-            and r.lapses == 0
-            and not reduce.task_stopped(state, r)
+            and (r.open, r.lapses, reduce.task_stopped(state, r)) == (True, 0, False)
         }:
             self.log.drop(*stale)
             for task in [t for t in self.running if t.get_name() in stale]:
@@ -345,12 +339,12 @@ class Daemon:
             where, terms = "(? in ('', kind)) and (? in ('', subject)) and instr(data, ?) > 0", (of, subject, text)
             got = self.log.page(where, data.get("after", 0), before, data.get("limit", 50), terms)
             return {"events": [asdict(e) for e in got]}
+        self.flush()
+        self.drain()
         if kind == "task" and ((request.get("data") or {}).get("needs") or {}).get("fyi"):
             subject = found.id if (found := reduce.owning(self.state, subject)) else subject
         if kind == "task" and data.get("role") == hosts.JOB:
-            r = self.state.subjects.get(data.get("run"))
-            t = self.state.subjects.get(r.about) if isinstance(r, Run) else None
-            if isinstance(t, Task):
+            if (t := changes.task_of(self.state, data.get("run"))) is not None:
                 subject = subject or t.ask
                 data = {**data, "repo": t.repo} if not data.get("repo") and t.repo else data
         if kind == "change.reported":
@@ -369,7 +363,8 @@ class Daemon:
             refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
             self.submit("tool.refused", subject, refused)
             return {"refused": f"{kind} {subject} cannot be applied: {detail}"}
-        state = self.submit(kind, subject, data)
+        self._wake()
+        state = self._append(kind, subject, data, None, None)
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
