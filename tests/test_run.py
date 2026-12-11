@@ -743,18 +743,62 @@ esac
     path.chmod(0o755)
 
 
+FOLLOW = """if [ -e "$FAKE_LOG/box/.cc-remote/steps/$sid/lock" ]; then
+      [ -z "${FAKE_FOLLOW_FAIL:-}" ] || { echo "boat attach error" >&2; exit 1; }
+      cat "$FAKE_STREAM"; exit 0
+    fi"""
+
+
 @pytest.mark.parametrize(
-    ("exit_code", "why", "outcome", "result"),
+    ("body", "said", "code", "kept", "ended"),
     [
-        pytest.param(1, None, "lost", None, id="its transport exited 1"),
-        pytest.param(None, "lost: box m-1 (w-1) is gone", "lost", "lost: box m-1 (w-1) is gone", id="its box is gone"),
+        pytest.param(b"", b"cc-remote: boat detach command: 503\n", 1, False, {"outcome": "unstarted"}, id="silent"),
+        pytest.param(b"", b"", 1, False, {"outcome": "unstarted"}, id="silent, no stderr"),
+        pytest.param(b"", b"", 1, True, {"outcome": "lost"}, id="silent on a kept box"),
+        pytest.param(b'{"type":"system"}\n', b"", 1, False, {"outcome": "lost"}, id="cut off mid-work"),
+        pytest.param(b"", b"", None, False, {"outcome": "lost"}, id="its follower vanished"),
     ],
 )
-def test_a_run_that_never_reported_a_result_was_lost(
-    exit_code: int | None, why: str | None, outcome: str, result: str | None
+def test_a_step_that_exits_having_written_nothing_never_started(
+    tmp_path: Path, body: bytes, said: bytes, code: int | None, kept: bool, ended: dict
 ) -> None:
-    ended = run.ending(None, exit_code, 10, why)
-    assert ended == {"outcome": outcome, "offset": 10} | ({"result": result} if result else {})
+    stream = tmp_path / "1.0.jsonl"
+    head = {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-1-0"} | (
+        {"kept": True} if kept else {}
+    )
+    stream.write_bytes(
+        (json.dumps(head) + "\n").encode() + body + run.EXIT.encode() + json.dumps(code).encode() + b"}\n"
+    )
+    stream.with_suffix(".log").write_bytes(b"cc-remote: step ccu-1-0 on m-1\n" + said)
+    out = run.ending(None, code, 10, None, stream)
+    reason = (said.decode().strip() or "cc-remote: step ccu-1-0 on m-1") if ended["outcome"] == "unstarted" else None
+    assert out == ended | {"offset": 10} | ({"result": f"unstarted: {reason}"} if reason else {})
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_a_builder_whose_step_never_started_retries_on_a_fresh_box_and_tallies_no_lost_host(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wrap_cc_remote(
+        fakes,
+        """  "step --id")
+    if [ ! -f "$FAKE_LOG/refused" ]; then : > "$FAKE_LOG/refused"; echo "boat detach command: 503" >&2; exit 1; fi
+    while [ "$1" != "--" ]; do shift; done; shift; HOME="$FAKE_LOG/box" exec "$@" ;;""",
+    )
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    server = daemon(run.HOME)
+    server.submit("owner.said", "C1/1.0", {"text": "publish the page", "channel": "C1"})
+    await settle(server)
+    seq = server.submit("task", "ask-1", {"brief": "publish the page", "role": "builder"}).seq
+    await settle(server)
+    calls = (fakes / "cc-remote").read_text().splitlines()
+    [first, second] = sorted((r for r in server.state.of(Run) if r.about == f"task-{seq}"), key=lambda r: r.started)
+    assert (first.outcome, second.outcome, server.state[f"task-{seq}"].outcome) == ("unstarted", "ok", "ok")
+    assert first.result == "unstarted: boat detach command: 503"
+    assert len([c for c in calls if c.startswith("pool claim")]) == 2
+    assert calls.count("destroy w-1 --config c.yaml") == 2 and not any(c.startswith("step attach") for c in calls)
+    assert not [d for d in server.state.defects if d.startswith("host.lost")]
 
 
 @pytest.mark.usefixtures("quiet_meta")
@@ -818,13 +862,13 @@ async def test_a_builder_whose_stream_fails_while_its_step_is_still_running_reat
         f"""  "step --id")
     sid="$3"
     while [ "$1" != "--" ]; do shift; done; shift
+    {FOLLOW}
     {holder_cmd} "$FAKE_LOG/box/.cc-remote/steps/$sid/lock" {holder_pid_arg} &
     while [ ! -s {holder_pid_arg} ]; do sleep 0.01; done
     HOME="$FAKE_LOG/box" exec "$@" ;;""",
     )
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
     monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
-    held = b"".join(SPRITE.read_bytes().splitlines(keepends=True)[:20])
     server = daemon(run.HOME)
     try:
         server.submit("owner.said", "C1/1.0", {"text": "rebase public-sanitize", "channel": "C1"})
@@ -842,99 +886,41 @@ async def test_a_builder_whose_stream_fails_while_its_step_is_still_running_reat
     assert (first.outcome, second.outcome, server.state[f"task-{seq}"].outcome) == ("lost", "ok", "ok")
     assert (first.host, first.workspace, second.host, second.workspace) == ("m-1", "w-1", "m-1", "w-1")
     assert [c for c in calls if c.startswith("pool claim")] == [f"pool claim ccu-{seq}-0 --config c.yaml"]
-    assert [c for c in calls if c.startswith("step --id")] == [
-        c for c in calls if c.startswith(f"step --id ccu-{seq}-0 ")
-    ]
-    assert f"step attach m-1 ccu-{seq}-0 --offset {len(held)} --config c.yaml" in calls
+    steps = [c for c in calls if c.startswith("step --id")]
+    assert len(steps) == 2 and all(c.startswith(f"step --id ccu-{seq}-0 ") for c in steps)
     assert len((fakes / "claude").read_text().splitlines()) == 1
     assert calls.count("destroy w-1 --config c.yaml") == 1 and calls[-1] == "destroy w-1 --config c.yaml"
     assert (fakes / "box" / "saved.txt").read_text().strip() == "wip-commit"
-    second_head, second_body, _ = run.stream_body(Path(second.stream))
-    assert second_head["step"] == f"ccu-{seq}-0" and second_body == SPRITE.read_bytes()
+    head, _, body = Path(second.stream).read_bytes().partition(b"\n")
+    assert json.loads(head)["step"] == f"ccu-{seq}-0" and body.startswith(SPRITE.read_bytes())
 
 
-@pytest.mark.parametrize(
-    "mode",
-    ["status_fails", "probe_fails", "no_lock", "no_exit_or_pid"],
-)
-@pytest.mark.usefixtures("quiet_meta")
-async def test_a_builder_with_unknown_step_state_reattaches_read_only_through_transient_outage_and_recovers(
-    mode: str, fakes: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (fakes.parent / "bin" / "claude").write_text(CUT_OFF)
-    attach_case = """  "step attach")
-    tries=0
-    while [ "$tries" -lt 2 ]; do
-      tries=$((tries + 1))
-      printf 'attach-retry-%s\\n' "$tries" >> "$FAKE_LOG/attach_tries"
-      sleep 0.02
-    done
-    if ! grep -q '^destroy ' "$FAKE_LOG/cc-remote" && [ -f "$FAKE_LOG/box/saved.txt" ]; then
-      printf 'clean-before-completion\\n' > "$FAKE_LOG/attach_checked"
-    fi
-    tail -c "+$(( $6 + 1 ))" "$FAKE_STREAM" ;;"""
-    extra = attach_case
-    if mode == "probe_fails":
-        extra += """
+PROBE_FAILS = """
   "step m-1")
     case "$*" in *"ccu.step:"*) echo "box unreachable" >&2; exit 1 ;; esac
     while [ "$1" != "--" ]; do shift; done; shift; HOME="$FAKE_LOG/box" exec "$@" ;;"""
-    elif mode == "no_exit_or_pid":
-        extra += """
-  "step --id")
-    sid="$3"
-    while [ "$1" != "--" ]; do shift; done; shift
-    mkdir -p "$FAKE_LOG/box/.cc-remote/steps/$sid"
-    : > "$FAKE_LOG/box/.cc-remote/steps/$sid/lock"
-    HOME="$FAKE_LOG/box" exec "$@" ;;"""
-    wrap_cc_remote(fakes, extra)
-    if mode == "status_fails":
-        monkeypatch.setenv("FAKE_STATUS_FAIL", "1")
-    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
-    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
-    held = b"".join(SPRITE.read_bytes().splitlines(keepends=True)[:20])
-    server = daemon(run.HOME)
-    server.submit("owner.said", "C1/1.0", {"text": "rebase public-sanitize", "channel": "C1"})
-    await settle(server)
-    seq = server.submit("task", "ask-1", {"brief": "rebase public-sanitize", "role": "builder"}).seq
-    await settle(server)
-    calls = (fakes / "cc-remote").read_text().splitlines()
-    [first, second] = sorted((r for r in server.state.of(Run) if r.about == f"task-{seq}"), key=lambda r: r.started)
-    assert (first.outcome, second.outcome, server.state[f"task-{seq}"].outcome) == ("lost", "ok", "ok")
-    assert second.result == result(SPRITE)["result"]
-    assert (first.host, first.workspace, second.host, second.workspace) == ("m-1", "w-1", "m-1", "w-1")
-    assert [c for c in calls if c.startswith("pool claim")] == [f"pool claim ccu-{seq}-0 --config c.yaml"]
-    assert [c for c in calls if c.startswith("step --id")] == [
-        c for c in calls if c.startswith(f"step --id ccu-{seq}-0 ")
-    ]
-    assert f"step attach m-1 ccu-{seq}-0 --offset {len(held)} --config c.yaml" in calls
-    assert (fakes / "attach_tries").read_text().splitlines() == ["attach-retry-1", "attach-retry-2"]
-    assert (fakes / "attach_checked").read_text().strip() == "clean-before-completion"
-    assert len((fakes / "claude").read_text().splitlines()) == 1
-    assert calls.count("destroy w-1 --config c.yaml") == 1 and calls[-1] == "destroy w-1 --config c.yaml"
-    assert (fakes / "box" / "saved.txt").read_text().strip() == "wip-commit"
-    second_head, second_body, _ = run.stream_body(Path(second.stream))
-    assert second_head["step"] == f"ccu-{seq}-0" and second_body == SPRITE.read_bytes()
 
 
+@pytest.mark.parametrize("follows", [True, False], ids=["follow recovers", "follow fails again"])
 @pytest.mark.parametrize("mode", ["status_fails", "probe_fails"])
 @pytest.mark.usefixtures("quiet_meta")
-async def test_a_builder_with_unknown_step_state_keeps_workspace_when_read_only_attach_never_recovers(
-    mode: str, fakes: Path, monkeypatch: pytest.MonkeyPatch
+async def test_a_builder_with_unknown_step_state_follows_its_own_step_and_keeps_its_box_until_it_ends(
+    mode: str, follows: bool, fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (fakes.parent / "bin" / "claude").write_text(CUT_OFF)
-    extra = '  "step attach") echo "boat attach error" >&2; exit 1 ;;'
-    if mode == "probe_fails":
-        extra += """
-  "step m-1")
-    case "$*" in *"ccu.step:"*) echo "box unreachable" >&2; exit 1 ;; esac
-    while [ "$1" != "--" ]; do shift; done; shift; HOME="$FAKE_LOG/box" exec "$@" ;;"""
-    wrap_cc_remote(fakes, extra)
+    step = f"""  "step --id")
+    sid="$3"
+    {FOLLOW}
+    while [ "$1" != "--" ]; do shift; done; shift
+    mkdir -p "$FAKE_LOG/box/.cc-remote/steps/$sid" && : > "$FAKE_LOG/box/.cc-remote/steps/$sid/lock"
+    HOME="$FAKE_LOG/box" exec "$@" ;;"""
+    wrap_cc_remote(fakes, step + (PROBE_FAILS if mode == "probe_fails" else ""))
     if mode == "status_fails":
         monkeypatch.setenv("FAKE_STATUS_FAIL", "1")
+    if not follows:
+        monkeypatch.setenv("FAKE_FOLLOW_FAIL", "1")
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
     monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
-    held = b"".join(SPRITE.read_bytes().splitlines(keepends=True)[:20])
     server = daemon(run.HOME)
     server.submit("owner.said", "C1/1.0", {"text": "rebase public-sanitize", "channel": "C1"})
     await settle(server)
@@ -942,79 +928,30 @@ async def test_a_builder_with_unknown_step_state_keeps_workspace_when_read_only_
     await settle(server)
     calls = (fakes / "cc-remote").read_text().splitlines()
     [first, second] = sorted((r for r in server.state.of(Run) if r.about == f"task-{seq}"), key=lambda r: r.started)
-    assert (first.outcome, second.outcome, server.state[f"task-{seq}"].outcome) == ("lost", "lost", "lost")
-    assert f"step attach m-1 ccu-{seq}-0 --offset {len(held)} --config c.yaml" in calls
-    assert len([c for c in calls if c.startswith("step --id")]) == 1
+    ended = ("lost", "ok", "ok") if follows else ("lost", "lost", "lost")
+    assert (first.outcome, second.outcome, server.state[f"task-{seq}"].outcome) == ended
+    assert (first.host, first.workspace, second.host, second.workspace) == ("m-1", "w-1", "m-1", "w-1")
+    assert [c for c in calls if c.startswith("pool claim")] == [f"pool claim ccu-{seq}-0 --config c.yaml"]
+    steps = [c for c in calls if c.startswith("step --id")]
+    assert len(steps) == 2 and all(c.startswith(f"step --id ccu-{seq}-0 ") for c in steps)
     assert len((fakes / "claude").read_text().splitlines()) == 1
-    assert not any(c.startswith("destroy ") for c in calls)
     assert (fakes / "box" / "saved.txt").read_text().strip() == "wip-commit"
-
-
-@pytest.mark.parametrize(
-    "mode", ["missing_stream", "status_fails_missing_stream", "missing_step", "glued_exit", "data_after_exit"]
-)
-@pytest.mark.usefixtures("quiet_meta")
-async def test_a_builder_with_unreadable_stream_or_untrustworthy_offset_never_attaches_or_launches_a_second_writer(
-    mode: str, fakes: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (fakes.parent / "bin" / "claude").write_text(CUT_OFF)
-    corrupt_py = fakes / "corrupt_stream.py"
-    corrupt_py.write_text(
-        "import json, pathlib, sys\n"
-        "runs = pathlib.Path(sys.argv[1])\n"
-        "mode = sys.argv[2]\n"
-        "p = sorted(runs.glob('*.jsonl'))[0]\n"
-        "if mode in ('missing_stream', 'status_fails_missing_stream'):\n"
-        "    p.unlink()\n"
-        "elif mode == 'missing_step':\n"
-        "    first, _, rest = p.read_bytes().partition(b'\\n')\n"
-        "    head = json.loads(first)\n"
-        "    head.pop('step', None)\n"
-        "    p.write_bytes((json.dumps(head) + '\\n').encode() + rest)\n"
-        "elif mode == 'glued_exit':\n"
-        "    first, _, rest = p.read_bytes().partition(b'\\n')\n"
-        '    p.write_bytes(first + b\'\\n{"partial{"type":"ccu.exit","code":1}\\n\')\n'
-        "elif mode == 'data_after_exit':\n"
-        '    p.write_bytes(p.read_bytes() + b\'{"type":"assistant","late":true}\\n\')\n'
-    )
-    runs_arg = shlex.quote(str(run.HOME / "runs"))
-    corrupt_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(corrupt_py))} {runs_arg} {shlex.quote(mode)}"
-    status_out = (
-        'echo "status unavailable" >&2; exit 1 ;;'
-        if mode == "status_fails_missing_stream"
-        else 'echo \'{"workspaces": [{"name": "w-1"}]}\' ;;'
-    )
-    wrap_cc_remote(fakes, f"  status*)\n    {corrupt_cmd}\n    {status_out}")
-    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
-    server = daemon(run.HOME)
-    server.submit("owner.said", "C1/1.0", {"text": "rebase public-sanitize", "channel": "C1"})
-    await settle(server)
-    seq = server.submit("task", "ask-1", {"brief": "rebase public-sanitize", "role": "builder"}).seq
-    await settle(server)
-    calls = (fakes / "cc-remote").read_text().splitlines()
-    [first, second] = sorted((r for r in server.state.of(Run) if r.about == f"task-{seq}"), key=lambda r: r.started)
-    assert (first.outcome, second.outcome, server.state[f"task-{seq}"].outcome) == ("lost", "lost", "lost")
-    assert second.result and "workspace kept" in second.result
-    assert not any(c.startswith("step attach") for c in calls)
-    assert len([c for c in calls if c.startswith("step --id")]) == 1
-    assert len((fakes / "claude").read_text().splitlines()) == 1
-    assert not any(c.startswith("destroy ") for c in calls)
-    assert (fakes / "box" / "saved.txt").read_text().strip() == "wip-commit"
+    assert calls.count("destroy w-1 --config c.yaml") == (1 if follows else 0)
 
 
 @pytest.mark.usefixtures("quiet_meta")
-async def test_a_lost_builder_reattaches_exit_zero_resumes_dead_pgrp_and_keeps_workspace_on_retry_loss(
+async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_workspace_on_retry_loss(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (fakes.parent / "bin" / "claude").write_text(CUT_OFF)
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
-    held = b"".join(SPRITE.read_bytes().splitlines(keepends=True)[:20])
 
-    # 1. Step finished with exit 0 while stream was down -> reattach recovers the result with no second writer.
+    # 1. Step finished with exit 0 while stream was down -> following it recovers the result with no second writer.
     wrap_cc_remote(
         fakes,
-        """  "step --id")
+        f"""  "step --id")
     sid="$3"
+    {FOLLOW}
     while [ "$1" != "--" ]; do shift; done; shift
     HOME="$FAKE_LOG/box" "$@"
     rc=$?
@@ -1032,7 +969,7 @@ async def test_a_lost_builder_reattaches_exit_zero_resumes_dead_pgrp_and_keeps_w
     calls1 = (fakes / "cc-remote").read_text().splitlines()
     assert server.state[f"task-{seq1}"].outcome == "ok"
     assert len((fakes / "claude").read_text().splitlines()) == 1
-    assert f"step attach m-1 ccu-{seq1}-0 --offset {len(held)} --config c.yaml" in calls1
+    assert [c.split()[2] for c in calls1 if c.startswith("step --id")] == [f"ccu-{seq1}-0"] * 2
     assert calls1.count("destroy w-1 --config c.yaml") == 1
 
     # 2. Step died without exit file (dead pgrp) -> confirmed finished -> resumes on same box and cleans up.
@@ -1059,22 +996,22 @@ async def test_a_lost_builder_reattaches_exit_zero_resumes_dead_pgrp_and_keeps_w
     assert len((fakes / "claude").read_text().splitlines()) == 2
     assert calls2.count("destroy w-1 --config c.yaml") == 1
 
-    # 3. Reattach fails a second time -> workspace is NOT destroyed while step may still be running.
+    # 3. Following fails a second time -> workspace is NOT destroyed while step may still be running.
     (fakes / "cc-remote").write_text("")
     (fakes / "claude").write_text("")
+    monkeypatch.setenv("FAKE_FOLLOW_FAIL", "1")
     wrap_cc_remote(
         fakes,
-        """  "step --id")
+        f"""  "step --id")
     sid="$3"
+    {FOLLOW}
     while [ "$1" != "--" ]; do shift; done; shift
     HOME="$FAKE_LOG/box" "$@"
     rc=$?
     mkdir -p "$FAKE_LOG/box/.cc-remote/steps/$sid"
     : > "$FAKE_LOG/box/.cc-remote/steps/$sid/lock"
     printf '0\\n' > "$FAKE_LOG/box/.cc-remote/steps/$sid/exit"
-    exit "$rc" ;;
-  "step attach")
-    echo "boat attach error" >&2; exit 1 ;;""",
+    exit "$rc" ;;""",
     )
     seq3 = server.submit("task", "ask-1", {"brief": "attach drops twice", "role": "builder"}).seq
     await settle(server)
@@ -1082,6 +1019,7 @@ async def test_a_lost_builder_reattaches_exit_zero_resumes_dead_pgrp_and_keeps_w
     assert server.state[f"task-{seq3}"].outcome == "lost"
     assert len((fakes / "claude").read_text().splitlines()) == 1
     assert not any(c.startswith("destroy ") for c in calls3)
+    monkeypatch.delenv("FAKE_FOLLOW_FAIL")
 
     # 4. Resume setup fails (keys push fails on retry) -> kept workspace is NOT destroyed.
     (fakes / "cc-remote").write_text("")

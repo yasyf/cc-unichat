@@ -17,7 +17,7 @@ import tomllib
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import aclosing, contextmanager
+from contextlib import aclosing, contextmanager, suppress
 from dataclasses import asdict
 from datetime import datetime
 from itertools import groupby
@@ -702,11 +702,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         picked, root = bound.model if bound else None, not (bound and bound.parent)
         had_head = bool(head)
         found = await kept(state, data["about"]) if sprite and not had_head else None
-        if found and found[0] == "ambiguous":
-            return "run.ended", data["run"], {"outcome": "lost", "result": f"lost: {found[1]['why']}; workspace kept"}
-        attaching = bool(found and found[0] == "attach") or (sprite and had_head and head.get("step") != step)
-        resuming_box = bool(found and found[0] == "resume")
-        resume = found[1]["session"] if resuming_box else resume
+        resume = found["session"] if found and not found["step"] else resume
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
         argv = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
         trees = await checkouts(id) if not sprite and profile.get("checkout") and not gate.exists() else []
@@ -715,32 +711,27 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
             head |= {"base": codex.token_usage(HOME / "codex", fork)} if fork else {}
         elif found:
-            head = {"type": "ccu.start", "host": (info := found[1])["host"], "workspace": info["workspace"]}
-            head["step"] = info["step"] if attaching else step
-            if attaching and not gate.exists():
-                stream.write_bytes((json.dumps(head) + "\n").encode() + info["body"])
+            head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
+            head["step"] = found["step"] or step
         elif not had_head:
             await refresh_remote_config(claim := remote("pool", "claim", step))
             c = json.loads(await output(*claim))
             head = {"type": "ccu.start", "host": c["machine"], "workspace": c["workspace"], "step": step}
-        if not gate.exists() and not attaching:
+        if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
-        if sprite and attaching:
-            _, skip, _, _, _, _, size, _ = inspect_stream(stream)
-            argv, body = attach_argv(head, size - skip), b""
-        elif sprite:
+        if sprite:
             said = await output(*remote("keys", "push", head["host"]))
             try:
                 pushed(head["host"], said)
             except Exception:
                 KEYS.pop(head["host"], None)
-            if not gate.exists():
+            if not gate.exists() and not head.get("kept"):
                 spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
                 await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
                 await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
-            argv = [*remote("step", "--id", step, "--stdin", head["host"]), "--", *env, *argv]
+            argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local = {} if sprite else await environment(data["run"], data["role"])
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
@@ -919,8 +910,22 @@ def spent(paid: Mapping[str, tuple[float, dict[str, int]]]) -> dict[str, Any]:
     return {"dollars": sum(dollars for dollars, _ in paid.values()), "tokens": dict(tokens), "context": ctx}
 
 
-def ending(result: Mapping[str, Any] | None, code: int | None, offset: int, why: str | None = None) -> dict[str, Any]:
+def silent(stream: Path) -> str | None:
+    """Why a fresh step that exited having written nothing past its head never ran: the last line its follower said.
+    A step on a kept box holds earlier work, so its silence is a loss, never a start to throw away."""
+    first, _, rest = stream.read_bytes().partition(b"\n")
+    if parse_json(first).get("kept") or any(parse_json(line).get("type") != "ccu.exit" for line in rest.splitlines()):
+        return None
+    said = err.read_text(errors="replace") if (err := stream.with_suffix(".log")).is_file() else ""
+    return (said.strip().splitlines() or ["it wrote nothing"])[-1][:300]
+
+
+def ending(
+    result: Mapping[str, Any] | None, code: int | None, offset: int, why: str | None = None, stream: Path | None = None
+) -> dict[str, Any]:
     if result is None:
+        if code is not None and stream and (never := silent(stream)):
+            return {"outcome": "unstarted", "offset": offset, "result": f"unstarted: {never}"}
         return {"outcome": "lost", "offset": offset} | ({"result": why} if why else {})
     usage = result.get("modelUsage", {})
     fields = {"input": "inputTokens", "output": "outputTokens", "cache_read": "cacheReadInputTokens"}
@@ -936,11 +941,11 @@ def ending(result: Mapping[str, Any] | None, code: int | None, offset: int, why:
     return out | {"session": result.get("session_id"), "result": text, "offset": offset}
 
 
-def ended_from(run: Run, info: Spool) -> Outcome | None:
+def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | None:
     _, _, result, exited, _, paid, size, _ = info
     if exited is None:
         return None
-    out = ending(result, exited["code"], size, exited.get("why"))
+    out = ending(result, exited["code"], size, exited.get("why"), stream)
     return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
 
 
@@ -964,7 +969,7 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
         if status not in TERMINAL:
             out = {"progress": kw.get("progress") or status}
             return "run.alive", run.id, out | ({"offset": path.stat().st_size} if kw.get("offset") else {})
-    if done := ended_from(run, inspect_stream(path)):
+    if done := ended_from(run, inspect_stream(path), path):
         return done
     paid = await cursor_paid(client, head, rid)
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
@@ -1022,24 +1027,6 @@ def attach_argv(head: Mapping[str, Any], offset: int) -> list[str]:
     return remote("step", "attach", head["host"], head["step"], "--offset", str(offset))
 
 
-def stream_body(path: Path) -> tuple[dict[str, Any], bytes, str | None]:
-    raw = path.read_bytes()
-    first, sep, rest = raw.partition(b"\n")
-    head = parse_json(first) if sep else {}
-    lines: list[bytes] = []
-    saw_exit = False
-    for line in rest.splitlines(keepends=True):
-        rec = parse_json(line)
-        if rec.get("type") == "ccu.exit":
-            saw_exit = True
-            continue
-        if saw_exit or (not rec and b'"ccu.exit"' in line):
-            raise ValueError("prior stream offset is untrustworthy")
-        lines.append(line)
-    session = next((s for line in lines if isinstance(s := parse_json(line).get("session_id"), str)), None)
-    return head, b"".join(lines), session
-
-
 async def step_state(box_host: str, step: str) -> tuple[str, str]:
     argv = [*remote("step", box_host), "--", "python3", "-c", STEP_PROBE, step]
     try:
@@ -1054,32 +1041,25 @@ async def step_state(box_host: str, step: str) -> tuple[str, str]:
     return (kind, detail) if kind in ("running", "ended") else ("unknown", detail or "unknown")
 
 
-async def kept(state: State, about: str) -> tuple[str, dict[str, Any]] | None:
+async def kept(state: State, about: str) -> dict[str, Any] | None:
+    """Where a lost builder's work lives: its step, which `step --id` follows if it started and starts if it never did,
+    or, once that step ended unfinished, its session to resume on the same box."""
     ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
     last = max(ended, key=lambda r: r.finished, default=None)
     if not (last and last.outcome == "lost" and last.host and last.stream):
         return None
-    try:
-        workspaces: list[dict[str, Any]] | None = await box_workspaces()
-    except Exception:
-        workspaces = None
-    if workspaces is not None and not any(w.get("name") == last.workspace for w in workspaces):
+    with suppress(Exception):
+        if not any(w.get("name") == last.workspace for w in await box_workspaces()):
+            return None
+    if not (step := header(stream := Path(last.stream))[0].get("step")):
         return None
-    try:
-        last_head, prior_body, session = stream_body(Path(last.stream))
-    except (OSError, ValueError) as error:
-        return "ambiguous", {"why": f"prior stream unreadable for {last.host} ({last.workspace}): {error}"}
-    last_step = last_head.get("step")
-    head_ok = [last_head.get(k) for k in ("type", "host", "workspace")] == ["ccu.start", last.host, last.workspace]
-    if not (head_ok and isinstance(last_step, str) and last_step):
-        return "ambiguous", {"why": f"prior step id missing for {last.host} ({last.workspace})"}
-    attach = ("attach", {"host": last.host, "workspace": last.workspace, "step": last_step, "body": prior_body})
-    if workspaces is None:
-        return attach
-    status, detail = await step_state(last.host, last_step)
-    if status == "ended" and detail != "0":
-        return "resume", {"host": last.host, "workspace": last.workspace, "session": session}
-    return attach
+    at = {"host": last.host, "workspace": last.workspace, "step": step, "session": None}
+    status, code = await step_state(last.host, step)
+    if status != "ended" or code == "0":
+        return at
+    lines = stream.read_bytes().splitlines()
+    session = next((s for line in lines if isinstance(s := parse_json(line).get("session_id"), str)), None)
+    return at | {"step": None, "session": session}
 
 
 class Host:
@@ -1088,7 +1068,7 @@ class Host:
         if await ours(pid, stream):
             out: dict[str, Any] = {"pid": pid} if pid != run.pid else {}
             return "run.alive", run.id, out | ({"progress": info[4]} if info[4] else {})
-        return ended_from(run, inspect_stream(stream)) or await self.missing(run, stream, info, id, pid, state)
+        return ended_from(run, inspect_stream(stream), stream) or await self.missing(run, stream, info, id, pid, state)
 
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
         why = f"lost: local process {pid} is gone" if pid else "lost: local process missing"
@@ -1149,7 +1129,7 @@ class BoxHost(Host):
                 return "run.alive", run.id, {"pid": ap} | step
             box_host, workspace = head["host"], head.get("workspace")
             if not (workspace and any(w.get("name") == workspace for w in await box_workspaces())):
-                return ended_from(run, inspect_stream(stream)) or closed(
+                return ended_from(run, inspect_stream(stream), stream) or closed(
                     stream, run.id, result, why=f"lost: box {box_host} ({workspace or '?'}) is gone"
                 )
             gate.unlink(missing_ok=True)
@@ -1233,7 +1213,9 @@ def host_driver(head: Mapping[str, Any]) -> Host:
 @executor("run.follow")
 async def follow(id: str, effect: Effect, state: State) -> Outcome:
     run, info = state[effect.data["run"]], inspect_stream(path := Path(effect.data["stream"]))
-    return ended_from(run, info) or await host_driver(info[0]).follow(run, path, info, effect.data["offset"], state)
+    return ended_from(run, info, path) or await host_driver(info[0]).follow(
+        run, path, info, effect.data["offset"], state
+    )
 
 
 @contextmanager
@@ -1276,7 +1258,7 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
                 case "result":
                     result = event
                 case "ccu.exit":
-                    out = ending(result, event["code"], offset, event.get("why"))
+                    out = ending(result, event["code"], offset, event.get("why"), Path(spool.name))
                     return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
                 case _:
                     progress = summary(event) or progress
@@ -1366,4 +1348,4 @@ async def check(id: str, effect: Effect, state: State) -> Outcome:
     if not run.stream:
         return "run.ended", run.id, {"outcome": "lost", "result": "lost: run has no stream"}
     info = inspect_stream(stream := Path(run.stream))
-    return ended_from(run, info) or await host_driver(info[0]).probe(run, stream, info, id, state)
+    return ended_from(run, info, stream) or await host_driver(info[0]).probe(run, stream, info, id, state)
