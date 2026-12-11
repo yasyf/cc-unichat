@@ -11,15 +11,8 @@ from .doc import Change, Doc
 from .hosts import JOB, capped, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
-JUDGE_LEASE = 20.0
-RUN_LEASE = 600.0
-CHECK_LEASE = 60.0
-HEARTBEAT_LIMIT = 3
-PUBLISH_LEASE = 30.0
-PUBLISH_TRIES = 3
-RELEASE_LEASE = 120.0
-RELEASE_TRIES = 3
-UNDO_WINDOW = 600.0
+JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
+PUBLISH_LEASE, PUBLISH_TRIES, RELEASE_LEASE, RELEASE_TRIES, UNDO_WINDOW = 30.0, 3, 120.0, 3, 600.0
 UNDO_PASSED = "the ten minutes to undo this answer have passed; reply in the thread to change it"
 MAIN = "lane-main"
 CCI_LANE = re.compile(r"[\w.:/-]+(?:@[\w.-]+)?")
@@ -95,7 +88,7 @@ def release(state: State, event: Event, id: str, stream: str, tries: int = 0) ->
 
 
 def publish(state: State, event: Event, post: Post) -> Result:
-    fresh = ({"tries": 1} if post.tries >= PUBLISH_TRIES else {}) | {"returned": ()} if not post.open else {}
+    fresh = {"tries": min(post.tries, 1), "returned": ()} if not post.open else {}
     post = replace(post, wait=Wait(deadline=event.at + PUBLISH_LEASE), **fresh)
     return state.put(post), [Effect("publish", {"post": post.id})]
 
@@ -289,13 +282,9 @@ def deliver(state: State, lane: str, ev: Event, ask: str | None = None, wake: bo
 
 
 def child_of(s: Subject) -> str | None:
-    return (
-        s.about
-        if isinstance(s, Post) and (s.draft or s.done)
-        else s.parent
-        if isinstance(s, Ask)
-        else getattr(s, "ask", None)
-    )
+    if isinstance(s, Post):
+        return s.about if s.draft or s.done else None
+    return s.parent if isinstance(s, Ask) else getattr(s, "ask", None)
 
 
 def waiting(state: State, ask: Ask) -> set[str]:
@@ -798,21 +787,11 @@ HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(s[e.subject], read=e.data["
 
 @on("lane.asked")
 def asked(state: State, event: Event) -> Result:
-    id, data = f"ask-{event.seq}", event.data
-    src = state[data["from"]] if "from" in data else None
-    words, brief = (src.words, data["text"]) if src else (data["text"], None)
-    origin = (src.origin or src.id) if src else None
-    ask = Ask(
-        id=id,
-        wait=OWNER,
-        words=words,
-        brief=brief,
-        source=id,
-        about=data.get("about"),
-        parent=data.get("parent"),
-        deliverable=data.get("deliverable", ""),
-        origin=origin,
-    )
+    id, d = f"ask-{event.seq}", event.data
+    src = state[d["from"]] if "from" in d else None
+    words, brief, origin = (src.words, d["text"], src.origin or src.id) if src else (d["text"], None, None)
+    extra = {k: d.get(k) for k in ("about", "parent")} | {"deliverable": d.get("deliverable", ""), "origin": origin}
+    ask = Ask(id=id, wait=OWNER, words=words, brief=brief, source=id, **extra)
     return route(state.put(ask), event, ask, event.subject)
 
 
@@ -931,11 +910,9 @@ HANDLERS |= dict.fromkeys(
 def effect_failed(state: State, event: Event) -> Result:
     kind, refused = event.data["kind"], event.data.get("refused")
     state = state if kind == "host.release" else state.defect(f"effect.failed:{kind}")
-    if kind != "canvas":
-        return state, []
     lid = event.data.get("lane") or (refused.get("lane") if isinstance(refused, Mapping) else None)
-    lanes = state.of(Lane) if lid is None else (s for s in (state.subjects.get(lid),) if isinstance(s, Lane))
-    stuck = [replace(ln, canvassing=False, canvas=None) for ln in lanes if ln.canvassing]
+    lanes = () if kind != "canvas" else state.of(Lane) if lid is None else [state.subjects.get(lid)]
+    stuck = [replace(ln, canvassing=False, canvas=None) for ln in lanes if isinstance(ln, Lane) and ln.canvassing]
     return (state.put(*stuck) if stuck else state), []
 
 
