@@ -894,7 +894,7 @@ def test_options_block_with_reason_validates_and_missing_cc_ui_fails_cleanly(
 def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_cc_ui() -> None:
     installed_pkg = json.loads((pages.MODULES / "cc-ui/package.json").read_text())
     pinned = json.loads((pages.SITE / "package.json").read_text())["dependencies"]["cc-ui"].rpartition("#v")[2]
-    assert installed_pkg["version"] == pinned == "0.4.5"
+    assert installed_pkg["version"] == pinned == "0.4.6"
     arch_doc = {
         "arch": 1,
         "name": "handover",
