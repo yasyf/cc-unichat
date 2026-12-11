@@ -101,7 +101,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 
 def usage(*verbs: str) -> str:
     named = verbs or (
-        *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
+        *"say curate decide task job schedule stop lane ask deliverable ask-parent forward-to-parent".split(),
         *"reply show log ruling page check spend problem tell".split(),
         "context put",
     )
@@ -342,12 +342,16 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
 )
 @click.option("--title", "brief", help="Short label shown on the dashboard; defaults to the command.")
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
+@click.option("--after", multiple=True, metavar="TASK", help="Prerequisite task id that must finish ok (repeatable).")
+@click.option("--priority", type=int, help="Priority within its generation (default 0; higher runs first).")
 @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
 def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
     """Schedule a shell command in the shared job pool (no agent slot) and return; its result wakes you."""
     repo, needs = kw["repo"], {"command": (cmd := shlex.join(command)), "host": kw["host_kind"]}
     needs |= ({"ref": kw["ref"]} if kw["ref"] else {}) | ({"batch": True} if kw["batch"] else {})
-    send("task", ask, brief=kw["brief"] or cmd, role=hosts.JOB, needs=needs, **({"repo": repo} if repo else {}))
+    extra = ({"repo": repo} if repo else {}) | ({"after": list(kw["after"])} if kw["after"] else {})
+    extra |= {"priority": kw["priority"]} if kw["priority"] is not None else {}
+    send("task", ask, brief=kw["brief"] or cmd, role=hosts.JOB, needs=needs, **extra)
 
 
 @main.command()
@@ -364,6 +368,8 @@ def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
 @click.option("--repo", help="The repository an implement task changes, such as acme/app.")
 @click.option("--effort", type=click.Choice(["high", "xhigh"]), help="Effort for an implement task.")
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
+@click.option("--after", multiple=True, metavar="TASK", help="Prerequisite task id that must finish ok (repeatable).")
+@click.option("--priority", type=int, help="Priority within its generation (default 0; higher runs first).")
 @click.option("--advances", help="Which part of the ask's deliverable this task advances.")
 @click.option("--pick", help="Which decision or choice this task's result can change.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
@@ -375,14 +381,33 @@ def task(ask: str, brief: str, **kw: Any) -> None:
     that a --role rote task then opens as a pull request. A pull request `ccu show` knows needs no --at: its merge, red
     CI or review wakes you. Every --at is kept; a judge notes one that only waits for such a pull request.
     """
-    if kw["at"] is not None and kw["eta"] is not None:
-        raise click.UsageError("--at and --eta cannot be combined: a check-back is not running work")
+    if kw["at"] is not None and (bad := [f"--{k}" for k in ("eta", "after", "priority") if kw[k] not in (None, ())]):
+        raise click.UsageError(f"--at and {', '.join(bad)} cannot be combined: a check-back is not running work")
     needs = {k: v for k, v in (("batch", kw.pop("batch") or None), ("eta", kw.pop("eta"))) if v is not None}
     kw["needs"] = needs or None
+    kw["after"] = list(kw["after"]) or None
     if kw["role"] == "implement" and kw["repo"] is None:
         raise click.UsageError("--role implement needs --repo, the repository whose Cursor environment runs it")
     brief = click.get_text_stream("stdin").read() if brief == "-" else brief
     send("task", ask, brief=brief, **{k: v for k, v in kw.items() if v is not None})
+
+
+@main.command()
+@click.argument("task")
+@click.option("--priority", type=int, help="Scheduling priority within its generation (default 0; higher runs first).")
+@click.option("--after", multiple=True, metavar="TASK", help="Replace prerequisite task ids (repeatable).")
+@click.option("--clear-after", is_flag=True, help="Clear all prerequisite task ids.")
+@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
+def schedule(task: str, priority: int | None, after: tuple[str, ...], clear_after: bool, ledger: str | None) -> None:
+    """Reprioritize or update dependencies of an open task without interrupting running work."""
+    if after and clear_after:
+        raise click.UsageError("--after and --clear-after cannot be combined")
+    data: dict[str, Any] = ({"priority": priority} if priority is not None else {}) | (
+        {"after": [] if clear_after else list(after)} if after or clear_after else {}
+    )
+    if not data:
+        raise click.UsageError("pass --priority, --after, or --clear-after")
+    send("task.updated", task, **data, **({"ledger": ledger} if ledger is not None else {}))
 
 
 @main.command()

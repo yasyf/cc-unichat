@@ -68,8 +68,10 @@ def warm(state: State, about: str, now: float, *, cursor: bool = False, since: f
 
 def task_row(state: State, t: Task) -> dict[str, Any]:
     r = next((r for r in reversed(list(state.live(Run))) if r.about == t.id and r.role != "judge"), None)
-    st = ("held" if r.held is not None else "running") if r else "queued"
+    blk = hosts.blocked_by(state, t) if r is None else {}
+    st = ("held" if r.held is not None else "running") if r else ("blocked" if blk else "queued")
     row: dict[str, Any] = {"task": t.id, "role": t.role, "title": t.title or t.brief[:160], "status": st}
+    row |= {"blocked_by": blk} if blk else {}
     if r is not None:
         row |= {"run": r.id} | ({"host": r.host} if r.host else {}) | ({"progress": r.progress} if r.progress else {})
         row |= {k: spend.clock(state, v) for k, v in (("started", r.started), ("stepped", r.stepped)) if v is not None}
@@ -172,9 +174,13 @@ def projection(state: State, about: str) -> dict[str, Any]:
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
     is_lane, summaries = isinstance(subject, Lane), ask_summaries(state, runs_by(state))
     rows = [open_row(state, s, is_lane, summaries) for s in work if s.id not in seen and not isinstance(s, Task | Run)]
+    gens = hosts.generations(state)
     told = [
         {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
         | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
+        | ({"after": list(t.after), "gen": gens[t.id]} if t.after else {})
+        | ({"priority": t.priority} if t.priority else {})
+        | ({"blocked_by": blk} if t.open and (blk := hosts.blocked_by(state, t)) else {})
         | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
         for t in tasks
     ]
