@@ -374,54 +374,49 @@ class Daemon:
             if r.role != "judge" and r.released is None and hosts.holds(r) and reduce.lane_of_run(state, r) == lane_id
         ]
         info = reduce.lane_resources(state, lane_id, self.log.last_at("host.released", hist))
-        cl = state.subjects.get(f"cleanup-{lane_id}")
+        cl, eff_owner = (
+            state.subjects.get(f"cleanup-{lane_id}"),
+            reduce.surviving_owner(state, lane_id, ln.cleanup_owner),
+        )
         c_open = isinstance(cl, Cleanup) and cl.open
         c_status = (
             "supervised"
             if c_open
             else "handed_off"
-            if ln.cleanup_owner and (info["retained"] or (isinstance(cl, Cleanup) and cl.resources))
+            if eff_owner and (info["retained"] or (isinstance(cl, Cleanup) and cl.resources))
             else "verified_recorded"
         )
-        cur_id = f"curate-{lane_id}"
+        cur_id, tasks = (
+            f"curate-{lane_id}",
+            [t for t in before.live(Task) if t.lane == lane_id and not state[t.id].open],
+        )
+        held = [
+            r.id
+            for r in before.live(Run)
+            if reduce.lane_of_run(before, r) == lane_id and r.held is not None and not state[r.id].open
+        ]
         cancelled = {
-            "tasks": sorted(
-                t.id
-                for t in before.live(Task)
-                if t.lane == lane_id and t.wait.deadline is None and not state[t.id].open
-            ),
-            "checkbacks": sorted(
-                t.id
-                for t in before.live(Task)
-                if t.lane == lane_id and t.wait.deadline is not None and not state[t.id].open
-            ),
+            "tasks": sorted(t.id for t in tasks if t.wait.deadline is None),
+            "checkbacks": sorted(t.id for t in tasks if t.wait.deadline is not None),
             "asks": sorted(a.id for a in before.live(Ask) if a.lane == lane_id and not state[a.id].open),
             "curations": [cur_id] if (c := before.subjects.get(cur_id)) and c.open and not state[cur_id].open else [],
-            "held_runs": sorted(
-                r.id
-                for r in before.live(Run)
-                if reduce.lane_of_run(before, r) == lane_id and r.held is not None and not state[r.id].open
-            ),
+            "held_runs": sorted(held),
         }
+        stopping = sorted(
+            r.id for r in state.live(Run) if reduce.lane_of_run(state, r) == lane_id and r.role != "judge"
+        )
+        withdrawn = sorted(d.id for d in before.live(Decision) if d.lane == lane_id and not state[d.id].open)
+        cleanup = {"subject": f"cleanup-{lane_id}" if isinstance(cl, Cleanup) else None, "status": c_status}
+        cleanup |= {"supervised": c_open, "owner": eff_owner, "unresolved": info["unresolved"]}
         return {
             "seq": state.seq,
             "lane": lane_id,
             "stopped": ln.stopped,
             "stopped_at": ln.stopped_at,
             "cancelled": cancelled,
-            "stopping_runs": sorted(
-                r.id for r in state.live(Run) if reduce.lane_of_run(state, r) == lane_id and r.role != "judge"
-            ),
-            "withdrawn_cards": sorted(
-                d.id for d in before.live(Decision) if d.lane == lane_id and not state[d.id].open
-            ),
-            "cleanup": {
-                "subject": f"cleanup-{lane_id}" if isinstance(cl, Cleanup) else None,
-                "status": c_status,
-                "supervised": c_open,
-                "owner": ln.cleanup_owner,
-                "unresolved": info["unresolved"],
-            },
+            "stopping_runs": stopping,
+            "withdrawn_cards": withdrawn,
+            "cleanup": cleanup,
             "resources": info["resources"],
             "confirmed_absence": info["confirmed_absence"],
             "unknown_coverage": info["unknown_coverage"],
