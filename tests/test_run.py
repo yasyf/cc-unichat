@@ -3668,10 +3668,8 @@ async def test_remote_config_refreshes_when_stale_and_swaps_atomically(
     assert (cfg.parent / "inventory.yaml").read_text() == "ccx: 0.96.48\ncaptain_hook: 12.122.4\n"
     assert (root / "tools" / "artifact.sh").stat().st_mode & 0o111
     assert (cfg.parent / "payload-url").stat().st_mode & 0o111
-    ref_sha = subprocess.run(
-        ["git", "-C", str(clone), "rev-parse", run.REMOTE_CONFIG_REF], check=True, capture_output=True, text=True
-    ).stdout.strip()
-    assert ref_sha
+    refs = subprocess.run(["git", "-C", str(clone), "for-each-ref"], check=True, capture_output=True, text=True).stdout
+    assert "refs/ccu/" not in refs
     first_target = root.resolve()
 
     (pusher / "README.md").write_text("unrelated\n")
@@ -3737,7 +3735,7 @@ async def test_remote_config_skips_refresh_when_fresh_and_dedupes_concurrent_ref
     now += 400.0
     await asyncio.gather(run.refresh_remote_config(), run.refresh_remote_config(), run.refresh_remote_config())
     fetches = [a for a in git_calls if a[0] == "fetch"]
-    assert len(fetches) == 1 and f"+dev:{run.REMOTE_CONFIG_REF}" in fetches[0]
+    assert len(fetches) == 1 and "--refmap=" in fetches[0] and fetches[0][-1].startswith("+dev:refs/ccu/fetch/")
     assert not any("FETCH_HEAD" in a for a in git_calls)
     assert (cfg.parent / "inventory.yaml").read_text() == "ccx: 0.96.48\ncaptain_hook: 12.122.4\n"
 

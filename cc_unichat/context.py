@@ -7,6 +7,7 @@ import re
 import signal
 import sys
 import tempfile
+import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -477,7 +478,7 @@ def merged(state: State, event: Event) -> Result:
     prev = next(
         (ln.indexed for ln in state.of(Lane) if ln.indexed and (ln.context or "").startswith(f"{event.subject}:")), None
     )
-    extra = {"number": number} if number is not None else ({"since": prev} if prev else {})
+    extra = ({"number": number} if number is not None else {}) | ({"since": prev} if prev else {})
     return state.put(op), [Effect("context.read", {"repo": event.subject, "commit": commit, "op": op.id} | extra)]
 
 
@@ -622,12 +623,18 @@ async def git(clone: Path, *args: str) -> str:
     return said
 
 
-FETCHING: dict[Path, asyncio.Lock] = {}
-
-
-async def fetch(clone: Path, *refs: str) -> None:
-    async with FETCHING.setdefault(clone, asyncio.Lock()):
-        await git(clone, "fetch", "origin", *refs)
+async def fetch(clone: Path, ref: str = "HEAD", *, track: bool = True) -> str:
+    """Return origin's REF, fetched into a ref only this call writes and then set as origin's REF without checking its
+    old value, so another fetch of the clone, ccu's or another tool's, holds no lock this fetch can fail on."""
+    into, g = f"refs/ccu/fetch/{uuid.uuid4().hex}", ("git", "-C", str(clone))
+    try:
+        await git(clone, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", f"+{ref}:{into}")
+        sha = (await git(clone, "rev-parse", into)).strip()
+    finally:
+        await spawned(*g, "update-ref", "-d", into)
+    if track:
+        await spawned(*g, "update-ref", f"refs/remotes/origin/{ref}", sha)
+    return sha
 
 
 @executor("config.fetch")
@@ -704,7 +711,7 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
     try:
         if (target := repo(repo_name)).clone is None:
             raise RuntimeError(f"{repo_name} has no local clone")
-        await fetch(target.clone)
+        head = await fetch(target.clone)
         branch, (project, _, local_id) = f"ccu-context-{id.replace('.', '-')}", record_id.partition("/")
         tag = ", ".join(i.partition("/")[2] for i in ids) if len(files) > 1 else f"{local_id} {data['title']}"
         headline = f"context({project}): {tag}"[:72]
@@ -715,7 +722,7 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
         await spawned("git", "-C", str(target.clone), "branch", "-D", branch)
         with tempfile.TemporaryDirectory(prefix="ccu-ctx-") as tmp:
             wt = Path(tmp) / "wt"
-            await git(target.clone, "worktree", "add", "-b", branch, str(wt), "origin/HEAD")
+            await git(target.clone, "worktree", "add", "-b", branch, str(wt), head)
             try:
                 targets, read = [(safe_dest(wt, data["base"], f["path"]), f) for f in files], data.get("read", "")
                 for _, f in targets:
@@ -758,20 +765,6 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
         return "context.failed", record_id, err
 
 
-async def pr_changes(home: str, number: int, commit: str) -> tuple[str, list[str], list[str]]:
-    pr = json.loads(await gh("pr", "view", str(number), "-R", home, "--json", "mergeCommit"))
-    jq = ".[] | {filename, status, previous_filename}"
-    raw = await gh("api", "--paginate", "--jq", jq, f"repos/{home}/pulls/{number}/files")
-    files = [json.loads(line) for line in raw.splitlines() if line.strip()]
-    present = [f["filename"] for f in files if f["status"] != "removed"]
-    removed = [
-        f["filename"] if f["status"] == "removed" else f["previous_filename"]
-        for f in files
-        if f["status"] == "removed" or (f["status"] == "renamed" and f.get("previous_filename"))
-    ]
-    return (pr.get("mergeCommit") or {}).get("oid") or commit, present, removed
-
-
 @executor("context.read")
 async def read(id: str, effect: Effect, state: State) -> Outcome:
     data = effect.data
@@ -780,25 +773,20 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
         target = repo(repo_name)
         if target.clone is None or (base is None and not target.context()):
             raise RuntimeError(f"{repo_name} has no clone or context root")
-        await fetch(target.clone)
+        sha = await fetch(target.clone)
         if base is not None:
-            sha = (await git(target.clone, "rev-parse", "origin/HEAD")).strip()
             out = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", base)
             present, removed, prefix = [ln for ln in out.splitlines() if ln], [], f"{base.strip('/')}/"
         else:
-            sha, present, removed = commit, [], []
-            if number is not None:
-                sha, present, removed = await pr_changes(repo_name, number, commit)
-                key = (repo_name, "pending", number)
-                present += [r.path for r in state.of(Record) if (r.repo, r.status, r.pr) == key]
-            if (await spawned("git", "-C", str(target.clone), "cat-file", "-e", f"{sha}^{{commit}}"))[0] != 0:
-                sha = (await git(target.clone, "rev-parse", "origin/HEAD")).strip()
-            if number is None:
-                g, s = ("git", "-C", str(target.clone)), data.get("since")
-                anc = await spawned(*g, "merge-base", "--is-ancestor", s, sha) if s and s != sha else (1, "")
-                full = ("diff-tree", "-m", "--first-parent", "--no-commit-id", "--name-status", "-M", "-r", "--root")
-                diff = ("diff", "--name-status", "-M", s) if anc[0] == 0 else full
-                present, removed = diff_paths(await git(target.clone, *diff, sha))
+            # Main's head against the last indexed commit, so a read that failed is caught up by the next one.
+            g, s = ("git", "-C", str(target.clone)), data.get("since")
+            anc = await spawned(*g, "merge-base", "--is-ancestor", s, sha) if s else (1, "")
+            full = ("diff-tree", "-m", "--first-parent", "--no-commit-id", "--name-status", "-M", "-r", "--root")
+            present, removed = diff_paths(
+                await git(target.clone, *(("diff", "--name-status", "-M", s) if anc[0] == 0 else full), sha)
+            )
+            key = (repo_name, "pending", number)
+            present += [r.path for r in state.of(Record) if number is not None and (r.repo, r.status, r.pr) == key]
             prefix = f"{target.context().strip('/')}/"
         if not ((dest := checkout_dir(repo_name)) / ".git").exists():
             dest.mkdir(parents=True, exist_ok=True)
