@@ -301,6 +301,8 @@ def age(started: float | None, at: float) -> str:
 
 
 def live(state: State, at: float) -> str:
+    from . import pages
+
     def ref(id: str) -> str:
         return s.change if isinstance(s := state.subjects.get(id), Approval | PastQueue) else id
 
@@ -333,6 +335,8 @@ def live(state: State, at: float) -> str:
         title = (ch.title if isinstance(ch, Change) and ch.title else d.title or d.doc.get("title") or cid)[:60]
         cards.append(f"  {cid}  {'pr' if pr else 'decision'}  {d.lane}  {title}")
     parts = (("Lanes", lanes), ("Running", runs), ("Queued", queue), ("Open cards", cards))
+    if idle := pages.idle_lines(state, at):
+        parts = (*parts, ("Idle asks", idle))
     return "\n".join(f"{name} ({len(rows)}):\n" + "\n".join(rows) if rows else f"{name}: none" for name, rows in parts)
 
 
