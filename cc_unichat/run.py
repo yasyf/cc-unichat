@@ -41,7 +41,7 @@ KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 RENEW, RENEW_TIMEOUT = PROFILES["hosts"]["renew_before"], 120.0
-REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT, REMOTE_CONFIG_REF = 300.0, 30.0, "refs/ccu/remote-config"
+REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset({"tokens", "dollars", "session", "offset"})
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
@@ -472,9 +472,8 @@ def remote(*verb: str) -> list[str]:
 
 async def sync_remote_config(root: Path, rel_cfg: Path, clone: Path, ref: str, now: float) -> None:
     (versions := root.parent / f".{root.name}.d").mkdir(parents=True, exist_ok=True)
-    async with context.FETCHING.setdefault(clone, asyncio.Lock()):
-        await context.git(clone, "fetch", "-q", "--no-tags", "--no-prune", "origin", f"+{ref}:{REMOTE_CONFIG_REF}")
-        sha, tree_key = (await context.git(clone, "rev-parse", REMOTE_CONFIG_REF, f"{REMOTE_CONFIG_REF}:tools")).split()
+    sha = await context.fetch(clone, ref, track=False)
+    tree_key = (await context.git(clone, "rev-parse", f"{sha}:tools")).strip()
     if (m := root / ".ccu-refreshed").is_file() and (root / rel_cfg).is_file() and m.read_text().strip() == tree_key:
         os.utime(m, (now, now))
         return

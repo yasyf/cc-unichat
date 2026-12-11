@@ -646,28 +646,8 @@ async def test_rebase_merged_multi_commit_pr_indexes_full_range_and_reconciles_r
     git(clone, "push", "-qu", "origin", "HEAD")
     sha2 = git(clone, "rev-parse", "HEAD")
 
-    pr_files = [
-        {"filename": "context/store-v2/plans/CH01-alpha.md", "status": "added", "previous_filename": None},
-        {"filename": "context/store-v2/rulings/RL001-pure.md", "status": "removed", "previous_filename": None},
-        {"filename": "context/store-v2/plans/CH02-beta.md", "status": "added", "previous_filename": None},
-        {
-            "filename": "archive/RL002-move.md",
-            "status": "renamed",
-            "previous_filename": "context/store-v2/rulings/RL002-move.md",
-        },
-    ]
-
-    async def fake_gh(*argv: str) -> str:
-        if argv[:2] == ("pr", "view"):
-            return json.dumps({"mergeCommit": {"oid": sha2}})
-        if argv[0] == "api" and argv[-1] == "repos/o/docs/pulls/7/files":
-            return "\n".join(json.dumps(item) for item in pr_files) + "\n"
-        raise AssertionError(f"unexpected gh call: {argv}")
-
-    monkeypatch.setattr(context, "gh", fake_gh)
-
     rk, rsub, rdata = await context.read(
-        "3.0", Effect("context.read", {"repo": "o/docs", "commit": sha2, "number": 7}), state
+        "3.0", Effect("context.read", {"repo": "o/docs", "commit": "pr-head", "number": 7, "since": sha0}), state
     )
     assert (rk, rsub, rdata["commit"]) == ("context.indexed", "o/docs", sha2)
     assert {r["id"] for r in rdata["records"]} == {"store-v2/CH01", "store-v2/CH02"}
@@ -1553,19 +1533,6 @@ def merge_gh(origin: Path, default_ref: str, start: int) -> tuple[dict[int, tupl
             branch, _ = prs[num]
             git(origin, "update-ref", default_ref, f"refs/heads/{branch}")
             return ""
-        if argv[:2] == ("pr", "view"):
-            _, sha = prs[int(argv[2])]
-            return json.dumps({"mergeCommit": {"oid": sha}})
-        if argv[0] == "api" and "/pulls/" in argv[-1]:
-            num = int(argv[-1].split("/pulls/")[1].split("/")[0])
-            _, sha = prs[num]
-            diff = git(origin, "diff-tree", "--no-commit-id", "--no-renames", "--name-status", "-r", sha)
-            statuses = {"A": "added", "M": "modified", "D": "removed"}
-            rows = [
-                {"filename": path, "status": statuses[st], "previous_filename": None}
-                for st, path in (line.split("\t", 1) for line in diff.splitlines() if "\t" in line)
-            ]
-            return "\n".join(json.dumps(r) for r in rows) + "\n"
         raise AssertionError(f"unexpected gh call: {argv}")
 
     return prs, fake_gh
@@ -2126,23 +2093,23 @@ def test_moving_lane_to_private_channel_drops_old_slack_thread_and_keeps_same_ch
 
 
 @pytest.mark.anyio
-async def test_fetches_of_one_clone_run_one_at_a_time_and_other_clones_fetch_alongside(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    live: list[Path] = []
-    overlaps: set[tuple[Path, ...]] = set()
-
-    async def git(clone: Path, *args: str) -> str:
-        live.append(clone)
-        overlaps.add(tuple(sorted(live)))
-        await asyncio.sleep(0.01)
-        live.remove(clone)
-        return ""
-
-    monkeypatch.setattr(context, "git", git)
-    one, other = tmp_path / "one", tmp_path / "other"
-    await asyncio.gather(*(context.fetch(clone) for clone in (one, other) * 5))
-    assert max(map(len, overlaps)) == 2 and all(len(set(o)) == len(o) for o in overlaps)
+async def test_fetches_racing_other_tools_fetches_of_the_same_clone_all_return_origins_head(tmp_path: Path) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    git(clone, "commit", "-q", "--allow-empty", "-m", "a")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    pusher = tmp_path / "pusher"
+    subprocess.run(["git", "clone", "-q", str(origin), str(pusher)], check=True)
+    for n in range(4):
+        git(pusher, "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", f"b{n}")
+        git(pusher, "push", "-q", "origin", "HEAD")
+        head = git(pusher, "rev-parse", "HEAD")
+        tools = [
+            await asyncio.create_subprocess_exec("git", "-C", str(clone), "fetch", "-q", "origin") for _ in range(4)
+        ]
+        assert await asyncio.gather(*(context.fetch(clone) for _ in range(4))) == [head] * 4
+        await asyncio.gather(*(tool.wait() for tool in tools))
+        assert git(clone, "rev-parse", "origin/HEAD") == head and "refs/ccu/" not in git(clone, "for-each-ref")
 
 
 def test_context_put_numbers_constraints_and_observations_into_their_folders(tmp_path: Path) -> None:
