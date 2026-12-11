@@ -958,3 +958,147 @@ async def test_a_failed_title_keeps_its_outbox_row_and_retries_on_restart(tmp_pa
     assert restarted.state["ask-1"].title == "Ship release"
     assert restarted.log.pending() == []
     restarted.log.db.close()
+
+
+async def test_transient_title_failure_recovers_live_without_restart_or_delaying_other_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from cc_unichat import config, judge, pages
+
+    wait_entered, release_wait = asyncio.Event(), asyncio.Event()
+    attempts: dict[str, int] = {}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)["messages"][-1]["content"]
+        key = "first" if "Fix parser crash" in body else "second"
+        attempts[key] = attempts.get(key, 0) + 1
+        if key == "first" and attempts[key] == 1:
+            raise httpx.ConnectError("transient network drop")
+        text = "Fix flaky parser crash" if key == "first" else "Trim slow query"
+        return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+    async def secret(name: str, *, fresh: bool = False) -> str:
+        return "csk-live"
+
+    async def gated_wait(seconds: float) -> None:
+        wait_entered.set()
+        await release_wait.wait()
+
+    real = judge.OpenAiEndpointBackend
+    mocked = httpx.MockTransport(handle)
+    monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=mocked, **kw))
+    monkeypatch.setattr(config, "secret", secret)
+    monkeypatch.setattr(judge, "title_wait", gated_wait)
+
+    fakes = Fakes()
+    daemon = fakes.daemon(tmp_path, title=judge.title)
+    daemon.submit("owner.said", "C1/1.0", {"text": "Fix parser crash on empty input"})
+    await wait_entered.wait()
+
+    # Fallback heading works cleanly while the title retry is in flight.
+    assert daemon.state["ask-1"].title is None
+    assert pages.ask_heading(daemon.state, daemon.state["ask-1"]) == "Fix parser crash on empty input"
+
+    # Unrelated message completes routing and starts work without waiting for ask-1's title retry.
+    daemon.submit("owner.said", "C1/2.0", {"text": "Trim slow query on checkout"})
+    ask2 = f"ask-{daemon.state.seq}"
+    non_first_title = [t for t in daemon.running if t.get_name() != "1.2"]
+    while non_first_title:
+        await asyncio.gather(*non_first_title)
+        non_first_title = [t for t in daemon.running if not t.done() and t.get_name() != "1.2"]
+    assert daemon.state[ask2].lane == "lane-a"
+    assert daemon.state[ask2].title == "Trim slow query"
+    assert any(t.get_name() == "1.2" and not t.done() for t in daemon.running)
+
+    # Once the outage clears, ask-1 recovers live without restarting the daemon or tallying a defect.
+    release_wait.set()
+    await settle(daemon)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+    assert attempts == {"first": 2, "second": 1}
+    assert daemon.state["ask-1"].title == "Fix flaky parser crash"
+    assert daemon.log.pending() == []
+    assert daemon.state.defects == {}
+    assert [e for e in daemon.log.events() if e.kind == "effect.failed"] == []
+    daemon.log.db.close()
+
+
+async def test_exhausted_title_retries_keep_outbox_for_restart_and_permanent_errors_fail_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from cc_unichat import config, judge
+
+    waited: list[float] = []
+    mode = {"kind": "429"}
+    calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if mode["kind"] == "429":
+            return httpx.Response(429, json={"message": "Requests per minute limit exceeded"})
+        if mode["kind"] == "400":
+            return httpx.Response(400, json={"error": {"message": "bad model"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Ship clean heading"}}]})
+
+    async def secret(name: str, *, fresh: bool = False) -> str:
+        return "csk-live"
+
+    async def fast_wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    real = judge.OpenAiEndpointBackend
+    mocked = httpx.MockTransport(handle)
+    monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=mocked, **kw))
+    monkeypatch.setattr(config, "secret", secret)
+    monkeypatch.setattr(judge, "title_wait", fast_wait)
+
+    # 1. Exhausted transient 429s tally effect.failed:title, keep outbox row, and replay cleanly on restart.
+    outage_dir = tmp_path / "outage"
+    outage_dir.mkdir()
+    daemon = Fakes().daemon(outage_dir, title=judge.title)
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+    assert calls == 1 + len(judge.TITLE_BACKOFF)
+    assert waited == list(judge.TITLE_BACKOFF)
+    assert daemon.state.defects == {"effect.failed:title": 1}
+    assert daemon.log.pending() == [("1.2", Effect("title", {"about": "ask-1", "text": "ship it"}))]
+    daemon.log.db.close()
+
+    mode["kind"] = "ok"
+    judge.TITLE_GATE.clear()
+    restarted = Fakes().daemon(outage_dir, title=judge.title)
+    restarted.started()
+    restarted.resume()
+    await settle(restarted)
+    if restarted.timer:
+        restarted.timer.cancel()
+    assert restarted.state["ask-1"].title == "Ship clean heading"
+    assert restarted.log.pending() == []
+    restarted.log.db.close()
+
+    # 2. Permanent 400 fails on the first attempt with zero retries and normal defect visibility.
+    calls, waited[:] = 0, []
+    mode["kind"] = "400"
+    judge.TITLE_GATE.clear()
+    perm_dir = tmp_path / "perm"
+    perm_dir.mkdir()
+    perm = Fakes().daemon(perm_dir, title=judge.title)
+    perm.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(perm)
+    if perm.timer:
+        perm.timer.cancel()
+
+    assert calls == 1 and waited == []
+    assert perm.state.defects == {"effect.failed:title": 1}
+    failed = [e.data for e in perm.log.events() if e.kind == "effect.failed"]
+    assert len(failed) == 1 and failed[0]["kind"] == "title" and "HTTP 400:" in failed[0]["error"]
+    perm.log.db.close()
