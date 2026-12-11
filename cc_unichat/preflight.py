@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
-from typing import Any
+from dataclasses import replace
+from typing import Any, NamedTuple
 
 from . import doc, reduce
 from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO
@@ -12,22 +12,21 @@ from .model import OWNER, Ask, Event, Lane, State, Subject, Task, until
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 TASK_ROLES = frozenset(r for r in PROFILES["role"] if r not in ("owner", "side"))
 VALID_ROLES = TASK_ROLES | {JOB}
-TOP_KEYS = frozenset(("deliverable", "kinds", "items", "edges", "limits"))
+TOP_KEYS = frozenset("deliverable kinds items edges limits".split())
 LIMIT_KEYS = frozenset(("workers", "jobs", "local"))
+WORKER_KEYS = frozenset("role repo effort command host ref batch".split())
 KIND_FIELDS = ("worker", "produces", "criteria", "checks", "verify")
 KIND_KEYS = frozenset((*KIND_FIELDS, "deliverable", "acceptance", "resources", "teardown", "card"))
 ITEM_KEYS = KIND_KEYS | frozenset(
     "id brief kind after priority advances pick group repo effort command host ref batch needs research doc".split()
 )
-WORKER_KEYS = frozenset(("role", "repo", "effort", "command", "host", "ref", "batch"))
-CHECK_KINDS, DOC_KINDS = frozenset(("evidence", "job", "doc", "record")), frozenset(("say", "decide", "page"))
+CHECK_KINDS = frozenset(("evidence", "job", "doc", "record"))
 CARD_WORDS = frozenset(("card", "decision", "decision_card"))
 REVIEW_KEYS = frozenset(("deterministic", "judgment", "block_successors", "reviewer_role", "max_rework"))
-Add = Callable[..., None]
+Bad = Callable[..., None]
 
 
-@dataclass(frozen=True)
-class Issue:
+class Issue(NamedTuple):
     """One preflight validation failure naming the offending item and correction."""
 
     item: str
@@ -44,19 +43,15 @@ class PreflightError(ValueError):
         super().__init__(format_issues(self.issues))
 
 
-@dataclass(frozen=True)
-class DriveItem:
+class DriveItem(NamedTuple):
     """Validated starting item ready to dispatch into the task DAG."""
 
     id: str
-    role: str
     deps: tuple[str, ...]
     task: Mapping[str, Any]
-    card: bool
 
 
-@dataclass(frozen=True)
-class DrivePlan:
+class DrivePlan(NamedTuple):
     """Validated drive definition returned by preflight and consumed by dispatch."""
 
     deliverable: str
@@ -68,20 +63,25 @@ class DrivePlan:
 
 def format_issues(issues: Sequence[Issue]) -> str:
     """Format preflight issues with offending item, reason, and correction."""
-    lines = (f"- [{i.item}] ({i.code}): {i.message} -> Fix: {i.fix}" for i in issues)
-    return "drive preflight failed:\n" + "\n".join(lines)
+    return "drive preflight failed:\n" + "\n".join(
+        f"- [{i.item}] ({i.code}): {i.message} -> Fix: {i.fix}" for i in issues
+    )
 
 
 def text_of(val: Any) -> str | None:
     return val.strip() if isinstance(val, str) and val.strip() else None
 
 
-def check_worker(raw: Any, item: str, bad: Add) -> tuple[str | None, dict[str, Any]]:
+def valid_name(val: Any) -> bool:
+    return isinstance(val, str) and bool(NAME_RE.fullmatch(val))
+
+
+def check_worker(raw: Any, item: str, bad: Bad) -> tuple[str | None, dict[str, Any]]:
     if isinstance(raw, str):
         role, opts = raw.strip(), {}
     elif isinstance(raw, Mapping):
-        if extra := sorted(set(raw) - WORKER_KEYS):
-            bad(item, f"unknown worker field {extra[0]!r}", f"use {', '.join(sorted(WORKER_KEYS))}")
+        if ex := sorted(set(raw) - WORKER_KEYS):
+            bad(item, f"unknown worker field {ex[0]!r}", f"use {', '.join(sorted(WORKER_KEYS))}")
         role, opts = text_of(raw.get("role")) or "", {k: v for k, v in raw.items() if k != "role"}
     else:
         bad(item, "worker must be a role or object", "set worker to a role or {'role': ...}")
@@ -93,72 +93,63 @@ def check_worker(raw: Any, item: str, bad: Add) -> tuple[str | None, dict[str, A
     return role, opts
 
 
-def check_checks(raw: Any, item: str, bad: Add) -> tuple[bool, set[str], bool]:
-    ids, decide_doc = set(), False
+def check_checks(raw: Any, item: str, bad: Bad) -> tuple[bool, set[str], bool]:
     if raw is None:
-        return False, ids, False
+        return False, set(), False
     if isinstance(raw, list | tuple):
-        for idx, e in enumerate(raw):
-            loc = f"{item}.checks[{idx}]"
+        ids, decide = set(), False
+        for i, e in enumerate(raw):
             if isinstance(e, str):
                 if not e.strip():
-                    bad(item, f"{loc} is blank", f"provide a check in {loc}")
+                    bad(item, f"{item}.checks[{i}] is blank", f"provide a check in {item}.checks[{i}]")
             elif not isinstance(e, Mapping) or not (set(e) - {"id"}):
-                bad(item, f"{loc} has no check spec", f"add kind, command, or criteria in {loc}")
+                bad(item, f"{item}.checks[{i}] has no check spec", f"define {item}.checks[{i}]")
             else:
-                if (cid := e.get("id")) is not None:
-                    if not isinstance(cid, str) or not NAME_RE.fullmatch(cid):
-                        bad(item, f"{loc}.id {cid!r} is invalid", "use [A-Za-z0-9._-] (1-64 chars)")
-                    elif cid in ids:
-                        bad(item, f"duplicate check id {cid!r}", f"use unique check ids on {item!r}")
-                    else:
-                        ids.add(cid)
-                if (ck := e.get("kind")) in CHECK_KINDS and cid is None:
-                    bad(item, f"{loc} of kind {ck!r} needs 'id'", f"add 'id' to {loc}")
-                if ck == "doc" and (dk := e.get("doc_kind", "say")) not in DOC_KINDS:
-                    bad(item, f"{loc}.doc_kind {dk!r} is invalid", "use say, decide, or page")
-                decide_doc |= ck == "doc" and e.get("doc_kind") == "decide"
-        return bool(raw), ids, decide_doc
+                cid = e.get("id")
+                if cid is not None and (not valid_name(cid) or cid in ids):
+                    bad(item, f"invalid or duplicate check id {cid!r}", f"use unique valid ids on {item!r}")
+                elif cid is not None:
+                    ids.add(cid)
+                if e.get("kind") in CHECK_KINDS and cid is None:
+                    bad(item, f"{item}.checks[{i}] requires 'id'", f"add 'id' to {item}.checks[{i}]")
+                decide |= e.get("kind") == "doc" and e.get("doc_kind") == "decide"
+        return bool(raw), ids, decide
     if isinstance(raw, Mapping):
         if raw and set(raw) <= REVIEW_KEYS and any(k in raw for k in ("deterministic", "judgment")):
             det, jud = raw.get("deterministic") or (), raw.get("judgment") or ()
             if not (isinstance(det, list | tuple) and isinstance(jud, list | tuple)):
-                bad(item, "deterministic/judgment checks must be lists", f"pass lists in {item}.checks")
-                return False, ids, False
-            return bool(det or jud), ids, False
-        for k, v in raw.items():
-            if not isinstance(k, str) or not NAME_RE.fullmatch(k):
-                bad(item, f"invalid check id {k!r}", "use [A-Za-z0-9._-] (1-64 chars)")
-            elif not (text_of(v) or (isinstance(v, Mapping) and v)):
-                bad(item, f"check {k!r} is empty", f"define {k!r} on {item!r}")
-            else:
-                ids.add(k)
-        return bool(raw), ids, False
-    bad(item, "checks must be list or mapping", f"define checks as list/object on {item!r}")
-    return False, ids, False
+                bad(item, "deterministic/judgment checks must be lists", f"fix {item}.checks")
+                return False, set(), False
+            return bool(det or jud), set(), False
+        ok = {k for k, v in raw.items() if valid_name(k) and (text_of(v) or (isinstance(v, Mapping) and v))}
+        if len(ok) != len(raw):
+            bad(item, "invalid check mapping entry", f"use valid ids and non-empty specs in {item}.checks")
+        return bool(raw), ok, False
+    bad(item, "checks must be list or mapping", f"fix {item}.checks")
+    return False, set(), False
 
 
-def check_criteria(criteria: Any, acceptance: Any, item: str, bad: Add) -> tuple[bool, list[str]]:
+def check_criteria(criteria: Any, acceptance: Any, item: str, bad: Bad) -> tuple[bool, list[str]]:
     has_any, refs = False, []
     if isinstance(criteria, str):
         if not (has_any := bool(criteria.strip())):
             bad(item, "criteria string is blank", f"fill or omit {item}.criteria")
     elif isinstance(criteria, list | tuple):
-        for idx, e in enumerate(criteria):
+        for i, e in enumerate(criteria):
             if isinstance(e, Mapping) and e:
                 refs += [r] if (r := text_of(e.get("check"))) else []
             elif not text_of(e):
-                bad(item, f"{item}.criteria[{idx}] is invalid", f"use non-empty string/object in {item}.criteria")
+                bad(item, f"{item}.criteria[{i}] is invalid", f"use non-empty string/object in {item}.criteria")
         has_any = bool(criteria)
     elif isinstance(criteria, Mapping):
         has_any = bool(criteria)
     elif criteria is not None:
         bad(item, "criteria must be string, list, or mapping", f"fix {item}.criteria")
     if acceptance is not None:
-        if not isinstance(acceptance, list | tuple) or not all(text_of(x) for x in acceptance):
-            bad(item, "acceptance must be non-empty strings", f"fix {item}.acceptance")
-        else:
+        if isinstance(acceptance, list | tuple) and all(text_of(x) for x in acceptance):
             has_any |= bool(acceptance)
+        else:
+            bad(item, "acceptance must be non-empty strings", f"fix {item}.acceptance")
     return has_any, refs
 
 
@@ -167,14 +158,14 @@ def check_teardown(raw: Any, item: str, valid_ids: set[str], downstream: set[str
         return None
     if not isinstance(raw, Mapping) or not raw:
         return "must name a teardown owner or downstream teardown item"
-    owner, td_item = raw.get("owner"), raw.get("item")
+    owner, td = raw.get("owner"), raw.get("item")
     if owner is not None and not text_of(owner):
-        return "teardown.owner must be a non-empty string"
-    if td_item is not None and (not isinstance(td_item, str) or td_item not in valid_ids):
-        return f"teardown.item {td_item!r} is not a defined item"
-    if td_item is not None and (td_item == item or td_item not in downstream):
-        return f"teardown.item {td_item!r} must be downstream of {item!r}"
-    return None if (owner is not None or td_item is not None) else "teardown needs 'owner' or downstream 'item'"
+        return "teardown.owner must be non-empty"
+    if td is not None and (not isinstance(td, str) or td not in valid_ids):
+        return f"teardown.item {td!r} is not a defined item"
+    if td is not None and (td == item or td not in downstream):
+        return f"teardown.item {td!r} must be downstream of {item!r}"
+    return None if (owner is not None or td is not None) else "teardown needs 'owner' or downstream 'item'"
 
 
 def reachable(start: str, adj: Mapping[str, Sequence[str]]) -> set[str]:
@@ -215,10 +206,10 @@ def validate(raw: Any, *, local: bool = True) -> DrivePlan:
         issues.append(Issue(item, code, msg, fix))
 
     if not isinstance(raw, Mapping):
-        bad("drive", "drive must be a JSON object", "pass deliverable, kinds, items, edges, limits")
+        bad("drive", "drive must be an object", "pass deliverable, kinds, items, edges, limits")
         raise PreflightError(issues)
-    if extra := sorted(set(raw) - TOP_KEYS):
-        bad("drive", f"unknown field(s): {', '.join(extra)}", f"use {', '.join(sorted(TOP_KEYS))}")
+    if ex := sorted(set(raw) - TOP_KEYS):
+        bad("drive", f"unknown field(s): {', '.join(ex)}", f"use {', '.join(sorted(TOP_KEYS))}")
     for req in sorted(TOP_KEYS - set(raw)):
         bad(req, f"missing required field {req!r}", f"add {req!r} to the drive definition")
     deliverable = text_of(raw.get("deliverable")) or ""
@@ -226,30 +217,30 @@ def validate(raw: Any, *, local: bool = True) -> DrivePlan:
         bad("deliverable", "deliverable must be non-empty", "describe what done means")
 
     limits: dict[str, int] = {}
-    if isinstance(raw_lim := raw.get("limits"), Mapping):
-        if extra := sorted(set(raw_lim) - LIMIT_KEYS):
-            bad("limits", f"unknown limit(s): {', '.join(extra)}", f"use {', '.join(sorted(LIMIT_KEYS))}")
-        for k in ("workers", "jobs", "local"):
-            if k in raw_lim and not (type(v := raw_lim[k]) is int and v >= 1):
+    if isinstance(rl := raw.get("limits"), Mapping):
+        if ex := sorted(set(rl) - LIMIT_KEYS):
+            bad("limits", f"unknown limit(s): {', '.join(ex)}", f"use {', '.join(sorted(LIMIT_KEYS))}")
+        for k in LIMIT_KEYS & set(rl):
+            if type(v := rl[k]) is int and v >= 1:
+                limits[k] = v
+            else:
                 bad(f"limits.{k}", f"limits.{k} must be int >= 1", f"set limits.{k} >= 1")
-            elif k in raw_lim:
-                limits[k] = raw_lim[k]
-        if "workers" not in raw_lim:
+        if "workers" not in rl:
             bad("limits.workers", "missing required worker limit", "set limits.workers >= 1")
     elif "limits" in raw:
         bad("limits", "limits must be an object", "set limits to {'workers': N, ...}")
 
     kinds, kind_workers = {}, {}
-    if isinstance(raw_kinds := raw.get("kinds"), Mapping):
-        for name, spec in raw_kinds.items():
+    if isinstance(rk := raw.get("kinds"), Mapping):
+        for name, spec in rk.items():
             loc = f"kinds.{name}"
-            if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+            if not valid_name(name):
                 bad(loc, f"invalid kind name {name!r}", "use [A-Za-z0-9._-] (1-64 chars)")
             elif not isinstance(spec, Mapping) or not spec:
                 bad(loc, f"kind {name!r} must be a non-empty object", f"define fields on {loc}")
             else:
-                if extra := sorted(set(spec) - KIND_KEYS):
-                    bad(loc, f"unknown field(s): {', '.join(extra)}", f"remove {', '.join(extra)}")
+                if ex := sorted(set(spec) - KIND_KEYS):
+                    bad(loc, f"unknown field(s): {', '.join(ex)}", f"remove {', '.join(ex)}")
                 if "worker" in spec:
                     kind_workers[name] = check_worker(spec["worker"], loc, bad)
                 kinds[name] = dict(spec)
@@ -260,20 +251,21 @@ def validate(raw: Any, *, local: bool = True) -> DrivePlan:
     if "items" in raw and (not isinstance(raw_items, list | tuple) or not raw_items):
         bad("items", "items must be a non-empty list", "add starting items to items")
     entries, seen_ids = [], set()
-    for idx, entry in enumerate(raw_items if isinstance(raw_items, list | tuple) else ()):
-        if not isinstance(entry, Mapping):
-            bad(f"items[{idx}]", "item must be an object", f"fix items[{idx}]")
-        elif not (iid := text_of(entry.get("id"))) or not NAME_RE.fullmatch(iid):
-            bad(f"items[{idx}]", f"invalid item id {entry.get('id')!r}", "use [A-Za-z0-9._-] (1-64 chars)")
+    for i, e in enumerate(raw_items if isinstance(raw_items, list | tuple) else ()):
+        if not isinstance(e, Mapping):
+            bad(f"items[{i}]", "item must be an object", f"fix items[{i}]")
+        elif not valid_name(iid := text_of(e.get("id"))):
+            bad(f"items[{i}]", f"invalid item id {e.get('id')!r}", "use [A-Za-z0-9._-] (1-64 chars)")
         elif iid in seen_ids:
             bad(iid, f"duplicate item id {iid!r}", "give every item a unique id")
         else:
+            assert iid is not None
             seen_ids.add(iid)
-            entries.append((iid, entry))
+            entries.append((iid, e))
 
-    prereqs: dict[str, list[str]] = {iid: [] for iid, _ in entries}
-    succs: dict[str, list[str]] = {iid: [] for iid, _ in entries}
-    raw_in = {iid: 0 for iid, _ in entries}
+    prereqs: dict[str, list[str]] = {i: [] for i, _ in entries}
+    succs: dict[str, list[str]] = {i: [] for i, _ in entries}
+    raw_in = {i: 0 for i, _ in entries}
 
     def add_edge(src: str, dst: str, loc: str) -> None:
         if dst in raw_in:
@@ -286,47 +278,47 @@ def validate(raw: Any, *, local: bool = True) -> DrivePlan:
             prereqs[dst].append(src)
             succs[src].append(dst)
 
-    if isinstance(raw_edges := raw.get("edges"), list | tuple):
-        for idx, edge in enumerate(raw_edges):
-            loc = f"edges[{idx}]"
+    if isinstance(re_list := raw.get("edges"), list | tuple):
+        for i, edge in enumerate(re_list):
+            loc = f"edges[{i}]"
             if not isinstance(edge, Mapping) or set(edge) != {"from", "to"}:
                 bad(loc, "edge must be {'from': ID, 'to': ID}", f"fix {loc}")
-            elif not ((src := text_of(edge.get("from"))) and (dst := text_of(edge.get("to")))):
-                bad(loc, "edge endpoints must be non-empty", f"set from and to on {loc}")
-            else:
+            elif (src := text_of(edge.get("from"))) and (dst := text_of(edge.get("to"))):
                 add_edge(src, dst, loc)
+            else:
+                bad(loc, "edge endpoints must be non-empty", f"set from and to on {loc}")
     elif "edges" in raw:
         bad("edges", "edges must be a list", "set edges to a list of {'from', 'to'} (or [])")
 
-    for iid, entry in entries:
-        if "after" in entry:
-            if not isinstance(after := entry["after"], list | tuple) or not all(text_of(d) for d in after):
-                bad(iid, "after must be a list of item ids", f"fix {iid}.after")
-            else:
-                for dep in after:
+    for iid, e in entries:
+        if "after" in e:
+            if isinstance(af := e["after"], list | tuple) and all(text_of(d) for d in af):
+                for dep in af:
                     add_edge(dep.strip(), iid, iid)
+            else:
+                bad(iid, "after must be a list of item ids", f"fix {iid}.after")
 
-    for cyc in find_cycles([iid for iid, _ in entries], succs):
+    for cyc in find_cycles([i for i, _ in entries], succs):
         chain = " -> ".join(cyc)
         bad(cyc[0], f"dependency cycle: {chain}", f"remove or reverse an edge in {chain}", "cycle")
 
     roles, cards, res_checks, built = {}, [], [], []
-    for iid, entry in entries:
-        if extra := sorted(set(entry) - ITEM_KEYS):
-            bad(iid, f"unknown field(s): {', '.join(extra)}", f"remove {', '.join(extra)} from {iid!r}")
-        if not (brief := text_of(entry.get("brief")) or ""):
+    for iid, e in entries:
+        if ex := sorted(set(e) - ITEM_KEYS):
+            bad(iid, f"unknown field(s): {', '.join(ex)}", f"remove {', '.join(ex)} from {iid!r}")
+        if not (brief := text_of(e.get("brief")) or ""):
             bad(iid, "brief must be non-empty", f"add a non-empty 'brief' to {iid!r}")
-        kname, kspec = entry.get("kind"), {}
+        kname, kspec = e.get("kind"), {}
         if kname is not None and not (isinstance(kname, str) and kname in kinds):
             bad(iid, f"unknown kind {kname!r}", f"define {kname!r} or use: {', '.join(sorted(kinds)) or 'none'}")
         elif isinstance(kname, str):
             kspec = kinds[kname]
 
-        def eff(key: str) -> Any:
-            return entry[key] if key in entry else kspec.get(key)
+        def eff(k: str) -> Any:
+            return e[k] if k in e else kspec.get(k)
 
-        if "worker" in entry:
-            role, wopts = check_worker(entry["worker"], iid, bad)
+        if "worker" in e:
+            role, wopts = check_worker(e["worker"], iid, bad)
         elif isinstance(kname, str) and kname in kind_workers:
             role, wopts = kind_workers[kname]
         else:
@@ -335,21 +327,18 @@ def validate(raw: Any, *, local: bool = True) -> DrivePlan:
         if role is not None:
             roles[iid] = role
 
-        if type(priority := entry.get("priority", 0)) is not int:
+        if type(priority := e.get("priority", 0)) is not int:
             bad(iid, "priority must be an integer", f"set {iid}.priority to int")
             priority = 0
-        raw_needs = entry.get("needs")
-        if raw_needs is not None and not isinstance(raw_needs, Mapping):
-            bad(iid, "needs must be an object", f"set {iid}.needs to an object")
-        base_needs = dict(raw_needs) if isinstance(raw_needs, Mapping) else {}
-        repo, effort = entry.get("repo", wopts.get("repo")), entry.get("effort", wopts.get("effort"))
-        command = entry.get("command", wopts.get("command", base_needs.get("command")))
-        host_kind = entry.get("host", wopts.get("host", base_needs.get("host")))
-        ref = entry.get("ref", wopts.get("ref", base_needs.get("ref")))
-        batch = entry.get("batch", wopts.get("batch", False))
-
+        base_needs = dict(rn) if isinstance(rn := e.get("needs"), Mapping) else {}
+        if rn is not None and not isinstance(rn, Mapping):
+            bad(iid, "needs must be an object", f"fix {iid}.needs")
+        repo, effort = e.get("repo", wopts.get("repo")), e.get("effort", wopts.get("effort"))
+        cmd = e.get("command", wopts.get("command", base_needs.get("command")))
+        hk = e.get("host", wopts.get("host", base_needs.get("host")))
+        ref, batch = e.get("ref", wopts.get("ref", base_needs.get("ref"))), e.get("batch", wopts.get("batch", False))
         if not isinstance(batch, bool):
-            bad(iid, "batch must be a boolean", f"set {iid}.batch to bool")
+            bad(iid, "batch must be bool", f"set {iid}.batch to bool")
         if effort is not None and effort not in ("high", "xhigh"):
             bad(iid, f"invalid effort {effort!r}", "use 'high' or 'xhigh'")
         if repo is not None and (not isinstance(repo, str) or not VALID_REPO.fullmatch(repo)):
@@ -357,25 +346,21 @@ def validate(raw: Any, *, local: bool = True) -> DrivePlan:
         if role == "implement" and not repo:
             bad(iid, "implement worker requires repo", f"set 'repo' on {iid!r}")
         if role == JOB:
-            if not text_of(command):
+            if not text_of(cmd):
                 bad(iid, "job worker requires command", f"set 'command' on {iid!r}")
-            if host_kind is not None and host_kind not in (BOX, "local"):
-                bad(iid, f"unknown job host {host_kind!r}", "use 'box' or 'local'")
-            if not local and host_kind == "local":
+            if hk is not None and hk not in (BOX, "local"):
+                bad(iid, f"unknown job host {hk!r}", "use 'box' or 'local'")
+            if not local and hk == "local":
                 bad(iid, "remote run may schedule only box jobs", f"set {iid}.host to 'box'")
             if ref is not None and (not isinstance(ref, str) or not VALID_REF.fullmatch(ref)):
                 bad(iid, f"invalid ref {ref!r}", f"set {iid}.ref to a valid git ref")
 
         has_crit, crit_refs = check_criteria(eff("criteria"), eff("acceptance"), iid, bad)
         has_chk, chk_ids, decide_doc = check_checks(eff("checks"), iid, bad)
-        raw_ver = eff("verify")
-        if raw_ver is not None and not isinstance(raw_ver, bool | str | Mapping):
-            bad(iid, "verify must be bool, string, or mapping", f"fix or omit {iid}.verify")
-        ver = (
-            raw_ver
-            if isinstance(raw_ver, bool)
-            else bool(text_of(raw_ver) or (isinstance(raw_ver, Mapping) and raw_ver))
-        )
+        rv = eff("verify")
+        if rv is not None and not isinstance(rv, bool | str | Mapping):
+            bad(iid, "verify must be bool, string, or mapping", f"fix {iid}.verify")
+        ver = rv if isinstance(rv, bool) else bool(text_of(rv) or (isinstance(rv, Mapping) and rv))
         if has_crit and not (has_chk or ver):
             where = f" on {iid!r} (or kind {kname!r})" if kspec else f" on {iid!r}"
             bad(iid, "criteria with no check or verification", f"add checks or verify{where}", "unverified_criteria")
@@ -383,54 +368,55 @@ def validate(raw: Any, *, local: bool = True) -> DrivePlan:
             if cid not in chk_ids:
                 bad(iid, f"unknown check {cid!r} in criteria", f"define {cid!r} in {iid}.checks", "unverified_criteria")
 
-        if "doc" in entry:
-            try:
-                if not (doc.Doc.of(entry["doc"]).options and not doc.check_options(entry["doc"], reasons=True)):
-                    bad(iid, "card doc requires an options block", f"add options to {iid}.doc")
-            except (doc.DocError, TypeError) as err:
-                bad(iid, f"invalid card doc: {err}", f"fix {iid}.doc")
+        if "doc" in e:
+            if not isinstance(rd := e["doc"], Mapping):
+                bad(iid, "card doc must be an object", f"fix {iid}.doc")
+            else:
+                try:
+                    if not (doc.Doc.of(rd).options and doc.check_options(rd, reasons=True) is None):
+                        bad(iid, "card doc requires an options block", f"add options to {iid}.doc")
+                except (doc.DocError, TypeError) as err:
+                    bad(iid, f"invalid card doc: {err}", f"fix {iid}.doc")
 
         if (raw_card := eff("card")) is not None and not isinstance(raw_card, bool):
-            bad(iid, "card must be a boolean", f"set {iid}.card to bool")
+            bad(iid, "card must be bool", f"set {iid}.card to bool")
         card_prod = any(
-            isinstance(p, str)
-            and p.strip().lower() in CARD_WORDS
-            or isinstance(p, Mapping)
-            and str(p.get("kind") or p.get("type") or "").strip().lower() in CARD_WORDS
+            (isinstance(p, str) and p.strip().lower() in CARD_WORDS)
+            or (isinstance(p, Mapping) and str(p.get("kind") or p.get("type") or "").strip().lower() in CARD_WORDS)
             for p in (eff("produces"), eff("deliverable"))
         )
-        is_card = bool(raw_card) or card_prod or decide_doc or "doc" in entry
-        research_refs: list[str] = []
-        if "research" in entry:
-            if not isinstance(rs := entry["research"], list | tuple) or not all(text_of(r) for r in rs):
-                bad(iid, "research must be non-empty strings", f"fix {iid}.research")
+        is_card = bool(raw_card) or card_prod or decide_doc or "doc" in e
+        refs: list[str] = []
+        if "research" in e:
+            if isinstance(rs := e["research"], list | tuple) and all(text_of(r) for r in rs):
+                refs = [r.strip() for r in rs]
             else:
-                research_refs = [r.strip() for r in rs]
+                bad(iid, "research must be non-empty strings", f"fix {iid}.research")
         if is_card:
-            cards.append((iid, research_refs))
-
+            cards.append((iid, refs))
         if (raw_res := eff("resources")) is not None:
-            if not isinstance(raw_res, list | tuple):
-                bad(iid, "resources must be a list", f"list resources in {iid}.resources")
-            elif raw_res:
-                res_checks.append((iid, list(raw_res), eff("teardown")))
+            if isinstance(raw_res, list | tuple):
+                if raw_res:
+                    res_checks.append((iid, list(raw_res), eff("teardown")))
+            else:
+                bad(iid, "resources must be a list", f"fix {iid}.resources")
 
         needs: dict[str, Any] = base_needs | {"drive_item": iid} | ({"batch": True} if batch else {})
-        if role == JOB and text_of(command):
-            needs |= {"command": command.strip(), "host": host_kind or BOX} | ({"ref": ref} if ref else {})
+        if role == JOB and text_of(cmd):
+            needs |= {"command": cmd.strip(), "host": hk or BOX} | ({"ref": ref} if ref else {})
         if kspec:
-            over = {k: entry[k] for k in KIND_FIELDS if k in entry}
+            over = {k: e[k] for k in KIND_FIELDS if k in e}
             needs |= {"kind": kname} | ({"overrides": over} if over else {})
         else:
-            needs |= {k: entry[k] for k in (*KIND_FIELDS, "deliverable", "acceptance") if k in entry}
-        extras = {
+            needs |= {k: e[k] for k in (*KIND_FIELDS, "deliverable", "acceptance") if k in e}
+        opt_fields = {
             "resources": raw_res,
             "teardown": eff("teardown"),
             "card": True if is_card else None,
-            "research": research_refs or None,
-            "doc": entry.get("doc"),
+            "research": refs or None,
+            "doc": e.get("doc"),
         }
-        needs |= {k: v for k, v in extras.items() if v is not None}
+        needs |= {k: v for k, v in opt_fields.items() if v is not None}
         task = {
             "brief": brief,
             "needs": needs,
@@ -438,22 +424,22 @@ def validate(raw: Any, *, local: bool = True) -> DrivePlan:
             "repo": repo,
             "effort": effort,
             "priority": priority,
-            "group": entry.get("group") if isinstance(entry.get("group"), str) else None,
-            "advances": str(entry.get("advances") or ""),
-            "pick": str(entry.get("pick") or ""),
+            "group": e.get("group") if isinstance(e.get("group"), str) else None,
+            "advances": str(e.get("advances") or ""),
+            "pick": str(e.get("pick") or ""),
         }
-        built.append(DriveItem(iid, role or "", tuple(prereqs[iid]), task, is_card))
+        built.append(DriveItem(iid, tuple(prereqs[iid]), task))
 
     for iid, res_list, item_td in res_checks:
         down = reachable(iid, succs)
-        for idx, res in enumerate(res_list):
+        for i, res in enumerate(res_list):
             if not (text_of(res) or (isinstance(res, Mapping) and res)):
-                bad(iid, f"{iid}.resources[{idx}] is empty", f"describe resource {idx}")
+                bad(iid, f"{iid}.resources[{i}] is empty", f"describe resource {i}")
                 continue
             label = (
                 res.strip()
                 if isinstance(res, str)
-                else str(res.get("name") or res.get("kind") or res.get("id") or f"resources[{idx}]")
+                else str(res.get("name") or res.get("kind") or res.get("id") or f"resources[{i}]")
             )
             td = res["teardown"] if isinstance(res, Mapping) and "teardown" in res else item_td
             if (why := check_teardown(td, iid, seen_ids, down)) is not None:
@@ -465,7 +451,7 @@ def validate(raw: Any, *, local: bool = True) -> DrivePlan:
             fix = f"add edge from a research item to {iid!r} or cite {iid}.research"
             bad(iid, f"card {iid!r} has no supporting research", fix, "unsupported_card")
 
-    gen0 = tuple(it.id for it in built if raw_in[it.id] == 0 and it.role in TASK_ROLES)
+    gen0 = tuple(it.id for it in built if raw_in[it.id] == 0 and it.task["role"] in TASK_ROLES)
     if (wlim := limits.get("workers")) is not None and entries and len(gen0) < wlim:
         msg = f"first generation has {len(gen0)} worker(s), narrower than limits.workers ({wlim})"
         fix = f"add {wlim - len(gen0)} gen-0 worker(s) or lower limits.workers"
@@ -473,7 +459,7 @@ def validate(raw: Any, *, local: bool = True) -> DrivePlan:
 
     if issues:
         raise PreflightError(issues)
-    return DrivePlan(deliverable=deliverable, kinds=kinds, items=tuple(built), first_generation=gen0, limits=limits)
+    return DrivePlan(deliverable, kinds, tuple(built), gen0, limits)
 
 
 def drive_rule(
@@ -508,7 +494,10 @@ def start_drive(state: State, event: Event) -> reduce.Result:
     state, effects = state.put(ask), []
     if (kind_handler := reduce.HANDLERS.get("kind.defined")) is not None:
         for name, spec in plan.kinds.items():
-            if kf := {k: v for k, v in spec.items() if k in KIND_FIELDS}:
+            kf = {k: spec[k] for k in KIND_FIELDS if k in spec}
+            kf |= {"produces": spec["deliverable"]} if "produces" not in kf and "deliverable" in spec else {}
+            kf |= {"criteria": spec["acceptance"]} if "criteria" not in kf and "acceptance" in spec else {}
+            if kf:
                 ev = Event(event.seq, event.at, "kind.defined", lane.id, {"name": name, **kf})
                 state, more = kind_handler(state, ev)
                 effects += more

@@ -236,6 +236,25 @@ def make_invalid_cases() -> list[tuple[str, dict[str, Any], str, str]]:
         "self-card",
     )
     add(
+        "resource-mixed-second-missing-teardown",
+        lambda d: d["items"].append(
+            {
+                "id": "leak3",
+                "worker": "builder",
+                "brief": "Mixed per-resource teardown",
+                "resources": [{"kind": "vm", "teardown": {"owner": "operator"}}, {"kind": "bucket"}],
+            }
+        ),
+        "missing_teardown",
+        "leak3",
+    )
+    add(
+        "invalid-last-item-doc-null",
+        lambda d: d["items"].append({"id": "bad-doc", "kind": "decision", "brief": "Bad doc", "doc": None}),
+        "schema",
+        "bad-doc",
+    )
+    add(
         "invalid-last-item-implement-no-repo",
         lambda d: d["items"].append({"id": "last-bad", "worker": "implement", "brief": "Missing repo"}),
         "schema",
@@ -536,10 +555,18 @@ async def test_drive_start_on_existing_open_ask_and_kind_defined_hook(
         daemon.submit("lane.asked", "lane-a", {"text": "start engine drive"})
         ask_id = next(a.id for a in daemon.state.of(Ask))
         drive = copy.deepcopy(valid_drive())
+        drive["kinds"]["contracted"] = {
+            "worker": "builder",
+            "deliverable": "patch",
+            "acceptance": ["tests green"],
+            "verify": True,
+        }
         reply = daemon.answer({"kind": "drive.started", "subject": ask_id, "data": {"drive": drive}})
         assert reply["ask"] == ask_id
         assert daemon.state[ask_id].deliverable == drive["deliverable"]
-        assert {d["name"] for _, d in defined} == {"research", "experiment", "decision", "teardown"}
+        assert {d["name"] for _, d in defined} == {"research", "experiment", "decision", "teardown", "contracted"}
+        contracted = next(d for _, d in defined if d["name"] == "contracted")
+        assert contracted["produces"] == "patch" and contracted["criteria"] == ["tests green"]
         # Only 106531 KIND_FIELDS forwarded to kind.defined.
         for lane_id, payload in defined:
             assert lane_id == "lane-a"
