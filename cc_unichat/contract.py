@@ -16,11 +16,12 @@ CHECK_KINDS, DOC_KINDS, UNVERIFIED = (
     frozenset({"say", "decide", "page"}),
     "unverified",
 )
+BASE_KEYS = frozenset({"id", "kind", "summary"})
 CHECK_KEYS = {
-    "evidence": frozenset({"id", "kind", "summary"}),
-    "job": frozenset({"id", "kind", "summary"}),
-    "doc": frozenset({"id", "kind", "summary", "doc_kind", "blocks"}),
-    "record": frozenset({"id", "kind", "summary", "record_kind", "merged"}),
+    "evidence": BASE_KEYS,
+    "job": BASE_KEYS,
+    "doc": BASE_KEYS | {"doc_kind", "blocks"},
+    "record": BASE_KEYS | {"record_kind", "merged"},
 }
 
 
@@ -33,16 +34,14 @@ def non_empty(value: Any, label: str) -> str:
 def normalize_check(raw: Any, i: int) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise ValueError(f"checks[{i}] must be a JSON object")
-    cid = non_empty(raw.get("id"), f"checks[{i}].id")
-    if not CHECK_ID.fullmatch(cid):
+    if not CHECK_ID.fullmatch(cid := non_empty(raw.get("id"), f"checks[{i}].id")):
         raise ValueError(f"checks[{i}].id {cid!r} must match {CHECK_ID.pattern}")
     if (kind := raw.get("kind")) not in CHECK_KINDS:
         raise ValueError(f"checks[{i}].kind must be one of {', '.join(sorted(CHECK_KINDS))}")
     if extra := sorted(set(raw) - CHECK_KEYS[kind]):
         raise ValueError(f"checks[{i}] has unexpected field {extra[0]!r} for kind {kind!r}")
     out: dict[str, Any] = {"id": cid, "kind": kind}
-    if "summary" in raw:
-        out["summary"] = non_empty(raw["summary"], f"checks[{i}].summary")
+    out |= {"summary": non_empty(raw["summary"], f"checks[{i}].summary")} if "summary" in raw else {}
     if kind == "doc":
         if (dk := raw.get("doc_kind", "say")) not in DOC_KINDS:
             raise ValueError(f"checks[{i}].doc_kind must be one of {', '.join(sorted(DOC_KINDS))}")
@@ -52,8 +51,9 @@ def normalize_check(raw: Any, i: int) -> dict[str, Any]:
                 raise ValueError(f"checks[{i}].blocks must be a non-empty list of block kinds")
             out["blocks"] = [non_empty(b, f"checks[{i}].blocks[{j}]") for j, b in enumerate(bs)]
     elif kind == "record":
-        if "record_kind" in raw:
-            out["record_kind"] = non_empty(raw["record_kind"], f"checks[{i}].record_kind")
+        out |= (
+            {"record_kind": non_empty(raw["record_kind"], f"checks[{i}].record_kind")} if "record_kind" in raw else {}
+        )
         if "merged" in raw:
             if not isinstance(raw["merged"], bool):
                 raise ValueError(f"checks[{i}].merged must be a boolean")
@@ -153,80 +153,73 @@ def validate_doc_payload(raw: Any, spec: Mapping[str, Any]) -> str | None:
     return f"missing required block kind: {', '.join(missing)}" if missing else None
 
 
+def verdict(base: Mapping[str, Any], err: str | None, **extra: Any) -> dict[str, Any]:
+    return dict(base) | extra | ({"status": "passed"} if err is None else {"status": "failed", "reason": err})
+
+
 def check_result(state: State, task: Task, spec: Mapping[str, Any]) -> dict[str, Any]:
     """Deterministically evaluate one required check on a task against current state."""
     cid, kind = spec["id"], spec["kind"]
     base: dict[str, Any] = {"id": cid, "kind": kind} | ({"summary": spec["summary"]} if "summary" in spec else {})
     if (ev := task.evidence.get(cid)) is None:
         return base | {"status": "missing", "reason": "no evidence submitted"}
-    sid = str(ev.get("subject") or "")
-    sub = state.subjects.get(sid)
+    sid, sub = (s := str(ev.get("subject") or "")), state.subjects.get(s)
     match kind:
         case "evidence":
             note = str(ev.get("summary") or "").strip()
             refs = [r for r in ev.get("refs", ()) if isinstance(r, str) and r.strip()]
             extra = ({"evidence": note} if note else {}) | ({"refs": refs} if refs else {})
-            ok = ev.get("ok", True) is True and bool(note)
-            return (
-                base
-                | ({"status": "passed"} if ok else {"status": "failed", "reason": note or "reported failed"})
-                | extra
-            )
+            err = None if ev.get("ok", True) is True and note else note or "reported failed"
+            return verdict(base, err, **extra)
         case "job":
             if not isinstance(sub, Task) or sub.role != JOB:
-                return base | {"status": "failed", "subject": sid, "reason": f"{sid or 'missing'} is not a job task"}
+                return verdict(base, f"{sid or 'missing'} is not a job task", subject=sid)
             if sub.open:
                 return base | {"status": "pending", "subject": sid, "reason": f"job {sid} running"}
-            why = f"job {sid} {sub.outcome or 'failed'}" + (f" ({sub.why})" if sub.why else "")
-            return (
-                base
-                | {"subject": sid}
-                | ({"status": "passed"} if sub.outcome == "ok" else {"status": "failed", "reason": why})
+            why = (
+                None
+                if sub.outcome == "ok"
+                else f"job {sid} {sub.outcome or 'failed'}" + (f" ({sub.why})" if sub.why else "")
             )
+            return verdict(base, why, subject=sid)
         case "doc":
             if "doc" in ev:
-                err = validate_doc_payload(ev["doc"], spec)
-                return base | ({"status": "passed"} if err is None else {"status": "failed", "reason": err})
-            if isinstance(sub, Post) and (sub.gone or sub.returned):
-                err = f"post {sid} was retracted or returned"
-            elif isinstance(sub, Decision) and sub.closed is not None:
-                err = f"decision {sid} is closed"
-            elif isinstance(sub, Post | Decision) or (sub is not None and type(sub).__name__ == "Page"):
-                err = validate_doc_payload(sub.doc, spec)
-            else:
-                err = f"{sid or 'missing'} is not a doc subject"
-            return (
-                base | {"subject": sid} | ({"status": "passed"} if err is None else {"status": "failed", "reason": err})
+                return verdict(base, validate_doc_payload(ev["doc"], spec))
+            err = (
+                f"post {sid} was retracted or returned"
+                if isinstance(sub, Post) and (sub.gone or sub.returned)
+                else f"decision {sid} is closed"
+                if isinstance(sub, Decision) and sub.closed is not None
+                else validate_doc_payload(sub.doc, spec)
+                if isinstance(sub, Post | Decision) or (sub is not None and type(sub).__name__ == "Page")
+                else f"{sid or 'missing'} is not a doc subject"
             )
+            return verdict(base, err, subject=sid)
         case _:
-            if not isinstance(sub, Record):
-                err = f"record {sid or 'missing'} not found"
-            elif (want := spec.get("record_kind")) and sub.kind != want:
-                err = f"record {sid} is {sub.kind}, expected {want}"
-            elif spec.get("merged") and not sub.commit:
-                err = f"record {sid} is not merged yet"
-            else:
-                err = None
-            return (
-                base | {"subject": sid} | ({"status": "passed"} if err is None else {"status": "failed", "reason": err})
+            err = (
+                f"record {sid or 'missing'} not found"
+                if not isinstance(sub, Record)
+                else f"record {sid} is {sub.kind}, expected {spec['record_kind']}"
+                if spec.get("record_kind") and sub.kind != spec["record_kind"]
+                else f"record {sid} is not merged yet"
+                if spec.get("merged") and not sub.commit
+                else None
             )
+            return verdict(base, err, subject=sid)
 
 
 def evaluate(state: State, task: Task) -> dict[str, Any]:
     """Evaluate all required checks on a task and return aggregate status, buckets, and per-check results."""
     rows = [check_result(state, task, spec) for spec in task.checks]
-    buckets = {st: [r["id"] for r in rows if r["status"] == st] for st in ("passed", "pending", "failed", "missing")}
+    b = {st: [r["id"] for r in rows if r["status"] == st] for st in ("passed", "pending", "failed", "missing")}
     jobs = list(dict.fromkeys(r["subject"] for r in rows if r["status"] == "pending" and "subject" in r))
-    miss = [f"missing required checks: {', '.join(buckets['missing'])}"] if buckets["missing"] else []
     fails = [f"{r['id']} ({r.get('reason', 'failed')})" for r in rows if r["status"] == "failed"]
-    fail = [f"failed required checks: {'; '.join(fails)}"] if fails else []
-    status = "none" if not rows else "failed" if (fail or miss) else "pending" if buckets["pending"] else "passed"
-    return buckets | {
-        "status": status,
-        "pending_jobs": jobs,
-        "checks": rows,
-        "reason": "; ".join([*miss, *fail]) or None,
-    }
+    parts = [
+        *(["missing required checks: " + ", ".join(b["missing"])] if b["missing"] else ()),
+        *(["failed required checks: " + "; ".join(fails)] if fails else ()),
+    ]
+    st = "none" if not rows else "failed" if parts else "pending" if b["pending"] else "passed"
+    return b | {"status": st, "pending_jobs": jobs, "checks": rows, "reason": "; ".join(parts) or None}
 
 
 def satisfied(state: State, task: Task | str) -> bool:
@@ -279,8 +272,7 @@ def rule_task(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
             return f"{tid} is outside this ask's lane"
         if (spec := check_spec(target, cid)) is None:
             return f"{tid} has no required check {cid!r}"
-        if spec["kind"] != "job":
-            return f"{tid}:{cid} has kind {spec['kind']!r}, expected 'job'"
+        return None if spec["kind"] == "job" else f"{tid}:{cid} has kind {spec['kind']!r}, expected 'job'"
     return None
 
 
@@ -334,8 +326,7 @@ def resolve_task(state: State, event: Event, task: Task) -> Result:
         return state.put(replace(task, wait=until(*ev["pending_jobs"]))), []
     final = "ok" if ev["status"] == "passed" else UNVERIFIED
     state = state.put(replace(task, wait=None, outcome=final, why=None if final == "ok" else ev["reason"]))
-    batch = task.needs.get("batch") and final == "ok"
-    rest = batch and any(t.ask == task.ask for t in state.live(Task))
+    rest = bool(task.needs.get("batch") and final == "ok") and any(t.ask == task.ask for t in state.live(Task))
     if (caller := state.subjects.get(task.needs.get("follow"))) and caller.open:
         return state, []
     return settle(deliver(state, task.lane, event, task.ask, wake=not rest), task.lane, event)
@@ -343,11 +334,10 @@ def resolve_task(state: State, event: Event, task: Task) -> Result:
 
 def settle_waiters(state: State, event: Event, finished_id: str) -> Result:
     effects: list[Effect] = []
-    waiters = sorted(
+    for parent in sorted(
         (t for t in state.live(Task) if t.wait and finished_id in t.wait.until and waiting_on_checks(state, t)),
         key=lambda t: seq(t.id),
-    )
-    for parent in waiters:
+    ):
         state, more = resolve_task(state, event, parent)
         effects += more
     return state, effects

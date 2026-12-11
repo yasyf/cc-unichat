@@ -164,14 +164,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     live_tasks = {t.id for t in all_tasks if t.outcome != "stopped"}
     fresh = [r for r in state.of(Run) if r.about in live_tasks and r.role != "judge" and r.finished is not None]
     unseen = {r.about for r in fresh if last is None or r.finished > after}
-    unseen |= {
-        ver["task"]
-        for r in fresh
-        if (last is None or r.finished > after)
-        and isinstance(t := state.subjects.get(r.about), Task)
-        and isinstance(ver := t.needs.get("verifies"), Mapping)
-        and isinstance(ver.get("task"), str)
-    }
+    unseen |= {t.id for t in all_tasks if any(e.get("subject") in unseen for e in t.evidence.values())}
     tasks = [t for t in all_tasks if t.open or t.id in unseen]
     runs = [r for r in state.of(Run) if r.about in {t.id for t in tasks if t.open} and r.role != "judge"]
     scopes, rulings = ruling_scopes(state, subject, seen, lane), list(state.of(Ruling))
@@ -364,15 +357,14 @@ def returned(state: State, event: Event) -> dict[str, Any]:
             or (c.open and f"{c.home or c.repo}#{c.number}" in named)
         ]
         log = Path(r.stream).with_suffix(".log") if r.stream and r.outcome != "ok" and not r.result else None
-        why = {"why": task.why} if task.why else {}
-        if not why and log and log.is_file() and (lines := log.read_text().strip().splitlines()):
-            why = {"why": lines[-1]}
-        cs = contract.summary(state, task)
+        lines = log.read_text().strip().splitlines() if not task.why and log and log.is_file() else ()
+        extra = ({"changes": changes} if changes else {}) | (
+            {"why": task.why or lines[-1]} if task.why or lines else {}
+        )
         return (
             {"task": task.id, "outcome": task.outcome}
-            | ({"changes": changes} if changes else {})
-            | why
-            | ({"contract": cs} if cs else {})
+            | extra
+            | ({"contract": cs} if (cs := contract.summary(state, task)) else {})
         )
     return {}
 
