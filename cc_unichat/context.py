@@ -35,6 +35,7 @@ DIGITS, DV_ID = re.compile(r"(\d+)"), re.compile(r"DV-(.+)-(\d+)")
 SLUG, PART = re.compile(r"[^a-z0-9]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 CONFIG_BACKOFF, CONFIG_TIMEOUT, config_wait = (2.0, 4.0, 8.0, 16.0), 60.0, wait
 CONFIG_LOCK: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+READ_LOCK: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = WeakKeyDictionary()
 TRANSIENT_FETCH = re.compile(
     r"(?i)timed?\s*out|could not resolve|temporar(?:y failure|ily unavailable)|failed to connect|recv (?:failure|error)"
     r"|connection (?:reset|refused|closed|aborted)|network is unreachable|no route to host|early eof|broken pipe"
@@ -760,56 +761,71 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
         return "context.failed", record_id, err
 
 
+async def read_at(repo_name: str, clone: Path, root: str, data: Mapping[str, Any], state: State, sha: str) -> Outcome:
+    base, number = data.get("base"), data.get("number")
+    if base is not None:
+        out = await git(clone, "ls-tree", "-r", "--name-only", sha, "--", base)
+        present, removed, prefix = [ln for ln in out.splitlines() if ln], [], f"{base.strip('/')}/"
+    else:
+        # Main's head against the oldest indexed commit, so a read that failed is caught up by the next one.
+        g, s = ("git", "-C", str(clone)), data.get("since") or []
+        code, fork = await spawned(*g, "merge-base", "--octopus", *([s] if isinstance(s, str) else s), sha)
+        if s and code == 0:
+            present, removed = diff_paths(await git(clone, "diff", "--name-status", "-M", fork.strip(), sha))
+        else:
+            listed = await git(clone, "ls-tree", "-r", "--name-only", sha, "--", root)
+            present = listed.splitlines()
+            removed = [r.path for r in state.of(Record) if r.repo == repo_name and r.commit and r.path not in present]
+        key = (repo_name, "pending", number)
+        present += [r.path for r in state.of(Record) if number is not None and (r.repo, r.status, r.pr) == key]
+        prefix = f"{root.strip('/')}/"
+    if not ((dest := checkout_dir(repo_name)) / ".git").exists():
+        dest.mkdir(parents=True, exist_ok=True)
+        await git(dest, "init", "-q")
+    await git(dest, "fetch", "--no-tags", str(clone), sha)
+    await git(dest, "checkout", "--detach", "--force", "FETCH_HEAD")
+    await git(dest, "clean", "-fdx")
+
+    def in_scope(path: str) -> bool:
+        return path.startswith(prefix) and path.endswith(".md") and (base is not None or "/" in path[len(prefix) :])
+
+    kept_removed, records = [p for p in dict.fromkeys(removed) if in_scope(p)], []
+    for path in dict.fromkeys(present):
+        if not in_scope(path):
+            continue
+        project = data["project"] if base is not None else path.removeprefix(prefix).split("/", 1)[0]
+        show_code, content = await spawned("git", "-C", str(clone), "show", f"{sha}:{path}")
+        if show_code != 0:
+            kept_removed.append(path)
+        elif entry := record_entry(project, path, content):
+            records.append(entry)
+    out_data: dict[str, Any] = {"commit": sha, "records": records, "removed": list(dict.fromkeys(kept_removed))}
+    out_data |= {k: data[k] for k in ("base", "project", "lane", "op") if data.get(k) is not None}
+    return "context.indexed", repo_name, out_data
+
+
 @executor("context.read")
 async def read(id: str, effect: Effect, state: State) -> Outcome:
     data = effect.data
-    repo_name, base, commit, number = data["repo"], data.get("base"), data.get("commit", ""), data.get("number")
+    repo_name, base, commit = data["repo"], data.get("base"), data.get("commit", "")
     try:
         target = repo(repo_name)
         if target.clone is None or (base is None and not target.context()):
             raise RuntimeError(f"{repo_name} has no clone or context root")
-        sha = await fetch(target.clone)
-        if base is not None:
-            out = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", base)
-            present, removed, prefix = [ln for ln in out.splitlines() if ln], [], f"{base.strip('/')}/"
-        else:
-            # Main's head against the oldest indexed commit, so a read that failed is caught up by the next one.
-            g, s = ("git", "-C", str(target.clone)), data.get("since") or []
-            code, fork = await spawned(*g, "merge-base", "--octopus", *([s] if isinstance(s, str) else s), sha)
-            if s and code == 0:
-                present, removed = diff_paths(await git(target.clone, "diff", "--name-status", "-M", fork.strip(), sha))
-            else:
-                listed = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", target.context())
-                present = listed.splitlines()
-                removed = [
-                    r.path for r in state.of(Record) if r.repo == repo_name and r.commit and r.path not in present
-                ]
-            key = (repo_name, "pending", number)
-            present += [r.path for r in state.of(Record) if number is not None and (r.repo, r.status, r.pr) == key]
-            prefix = f"{target.context().strip('/')}/"
-        if not ((dest := checkout_dir(repo_name)) / ".git").exists():
-            dest.mkdir(parents=True, exist_ok=True)
-            await git(dest, "init", "-q")
-        await git(dest, "fetch", "--no-tags", str(target.clone), sha)
-        await git(dest, "checkout", "--detach", "--force", "FETCH_HEAD")
-        await git(dest, "clean", "-fdx")
-
-        def in_scope(path: str) -> bool:
-            return path.startswith(prefix) and path.endswith(".md") and (base is not None or "/" in path[len(prefix) :])
-
-        kept_removed, records = [p for p in dict.fromkeys(removed) if in_scope(p)], []
-        for path in dict.fromkeys(present):
-            if not in_scope(path):
-                continue
-            project = data["project"] if base is not None else path.removeprefix(prefix).split("/", 1)[0]
-            show_code, content = await spawned("git", "-C", str(target.clone), "show", f"{sha}:{path}")
-            if show_code != 0:
-                kept_removed.append(path)
-            elif entry := record_entry(project, path, content):
-                records.append(entry)
-        out_data: dict[str, Any] = {"commit": sha, "records": records, "removed": list(dict.fromkeys(kept_removed))}
-        out_data |= {k: data[k] for k in ("base", "project", "lane", "op") if data.get(k) is not None}
-        return "context.indexed", repo_name, out_data
+        lock, attempt = READ_LOCK.setdefault(asyncio.get_running_loop(), {}).setdefault(repo_name, asyncio.Lock()), 0
+        while True:
+            if attempt:
+                await config_wait(CONFIG_BACKOFF[attempt - 1])
+            async with lock:
+                try:
+                    sha = await fetch(target.clone, timeout=CONFIG_TIMEOUT)
+                except (RuntimeError, TimeoutError) as e:
+                    ok = isinstance(e, TimeoutError) or TRANSIENT_FETCH.search(str(e))
+                    if not ok or attempt >= len(CONFIG_BACKOFF):
+                        raise
+                    attempt += 1
+                    continue
+                return await read_at(repo_name, target.clone, target.context(), data, state, sha)
     except Exception as error:
         keys = (("op", "op_id"), ("lane", "lane"), ("project", "project"), ("number", "number"))
         err: dict[str, Any] = {"op": "context.read", "repo": repo_name, "commit": commit, "error": repr(error)}
