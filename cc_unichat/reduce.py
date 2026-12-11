@@ -226,11 +226,11 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
 
 
 def post_place(post: Post) -> str:
+    if (m := PERMALINK.search(post.ref or "")) and m[3] and f"{m[3]}{m[4]}" != m[2]:
+        return f"{m[1]}/{m[3]}{m[4]}"
     if post.to and not re.fullmatch(r"[UW][A-Z0-9]+", post.to):
         return permalink(post.to, True) or post.to
-    if m := PERMALINK.search(post.ref or ""):
-        return f"{m[1]}/{m[3]}{m[4]}" if m[3] and f"{m[3]}{m[4]}" != m[2] else f"root:{m[1]}"
-    return f"root:{post.channel}"
+    return f"root:{m[1]}" if m else f"root:{post.channel}"
 
 
 def valid_cover(state: State, post: Post, cover: str | None) -> str | None:
