@@ -957,7 +957,13 @@ async def test_cli_lane_context_put_and_search_against_real_daemon_and_socket(
     async def fake_write(id: str, effect: Effect, state: State) -> Outcome:
         written.append(d := dict(effect.data))
         if "Broken" in d["text"]:
-            failed = {"op_id": d["op"], "repo": d["repo"], "lane": d["lane"], "error": "RuntimeError('no PR')"}
+            failed = {
+                "op_id": d["op"],
+                "id": d["id"],
+                "repo": d["repo"],
+                "lane": d["lane"],
+                "error": "RuntimeError('no PR')",
+            }
             return "context.failed", d["id"], failed
         return "context.written", d["id"], {"repo": d["repo"], "path": d["path"], "op": d["op"], "pr": "o/docs/pull/7"}
 
