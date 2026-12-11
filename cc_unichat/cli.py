@@ -35,6 +35,7 @@ from .sim.live import prefix_tokens, run, unready
 from .speak import ROLES
 
 TASK_ROLES = sorted((r for r in PROFILES["role"] if r not in ROLES), key=lambda role: role != "implement")
+ROLE_HELP = "; ".join(f"{role}: {PROFILES['role'][role].get('help', '')}" for role in TASK_ROLES) + "."
 
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
 
@@ -227,11 +228,7 @@ async def serve() -> None:
 @click.option("--done", is_flag=True, help="This post is the final answer to the ask.")
 @click.option("--to", help="Where to post instead: a Slack permalink or user id, or an ask, decision or post's thread.")
 @click.option("--apart", is_flag=True, help="Post it on its own in the lane's channel, not in a thread.")
-@click.option(
-    "--withdraws",
-    help="A decision or post this one makes stale: a decision closes and its cards"
-    " collapse to Withdrawn; a post is folded once this one is out.",
-)
+@click.option("--withdraws", help="A decision or post this makes stale: closes a decision or folds a post.")
 @click.option("--eta", type=Eta(), help="Expected landing time: future Unix seconds or a duration like 20m or 1.5h.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def say(about: str, doc: Any, done: bool, **kw: Any) -> None:
@@ -333,13 +330,7 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
 @click.argument("ask")
 @click.option("--repo", help="The repository to clone or fetch on the host, as owner/repo.")
 @click.option("--ref", help="The branch or commit to check out before running the command.")
-@click.option(
-    "--host",
-    "host_kind",
-    default="box",
-    type=click.Choice(["box", "local"]),
-    help="Where the job runs: box (fresh remote machine, default) or local (this Mac).",
-)
+@click.option("--host", "host_kind", default="box", type=click.Choice(["box", "local"]), help="Host: box or local.")
 @click.option("--title", "brief", help="Short label shown on the dashboard; defaults to the command.")
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
 @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
@@ -355,12 +346,7 @@ def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
 @click.argument("brief")
 @click.option("--at", type=Eta(), help="Wake the lane then, not start a run: e.g. 20m, 1.5h, or future Unix seconds.")
 @click.option("--eta", type=Eta(), help="Expected landing time for long work: future Unix seconds or e.g. 20m, 1.5h.")
-@click.option(
-    "--role",
-    default="builder",
-    type=click.Choice(TASK_ROLES),
-    help="; ".join(f"{role}: {PROFILES['role'][role].get('help', '')}" for role in TASK_ROLES) + ".",
-)
+@click.option("--role", default="builder", type=click.Choice(TASK_ROLES), help=ROLE_HELP)
 @click.option("--repo", help="The repository an implement task changes, such as acme/app.")
 @click.option("--effort", type=click.Choice(["high", "xhigh"]), help="Effort for an implement task.")
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
@@ -465,16 +451,34 @@ def change(pr: str, **kw: Any) -> None:
     send("change.reported", pr, **fields, **({"ready": False, "why": why} if why else {"ready": True} if ready else {}))
 
 
+def lane_options(fn: Any) -> Any:
+    for opt in (
+        click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger."),
+        click.option("--fresh", is_flag=True, help="Start the next wake fresh from the brief and whole projection."),
+        click.option("--supersede-brief", is_flag=True, help="Clear stale brief guidance and start next wake fresh."),
+        click.option("--brief", help="Curated brief for this lane's next restart (empty clears a stale brief)."),
+    ):
+        fn = opt(fn)
+    return fn
+
+
+def lane_data(kw: Mapping[str, Any], *, auto_fresh: bool = False) -> dict[str, Any]:
+    data = {k: v for k, v in kw.items() if k != "supersede_brief" and v is not None and v is not False}
+    if kw.get("supersede_brief") or (auto_fresh and "brief" in data):
+        data |= {"brief": data.get("brief", ""), "fresh": True}
+    return data
+
+
 @main.command()
 @click.argument("lane")
 @click.argument("text")
-def steer(lane: str, text: str) -> None:
-    """Steer a lane's coordinator as its operator: TEXT is its next turn, and never an ask or a post to the owner.
-
-    The coordinator answers with one line naming the action it will take; steer again only if that line
-    disagrees with the owner's recorded answers.
-    """
-    note = ["--drive", "ccu", "--lane", "operator", "--kind", "note", "--to", f"{lane}@ccu", text]
+@lane_options
+def steer(lane: str, text: str, **kw: Any) -> None:
+    """Steer a lane's coordinator as its operator: TEXT is its next turn, never an ask or a post to the owner."""
+    target = lane.removesuffix("@ccu")
+    if cfg := lane_data(kw, auto_fresh=True):
+        rpc("lane.configured", target, **cfg)
+    note = ["--drive", "ccu", "--lane", "operator", "--kind", "note", "--to", f"{target}@ccu", text]
     subprocess.run(["cci", "post", *note], check=True)
 
 
@@ -519,15 +523,11 @@ def check(kind: str, doc: str) -> None:
 @click.argument("lane")
 @click.option("--model", help="The advisor of this lane's Claude owner, such as fable or opus; a GPT owner has none.")
 @click.option("--context", help="Project context directory as owner/repo:path.")
-@click.option("--brief", help="Curated brief for this lane's next restart.")
-@click.option(
-    "--fresh", is_flag=True, help="Start the next wake in a new session from the brief and the whole projection."
-)
-@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
+@lane_options
 def lane(lane: str, **kw: Any) -> None:
     """Configure a lane's model, context directory, curated brief, or ledger."""
-    if not (data := {k: v for k, v in kw.items() if v is not None and v is not False}):
-        raise click.UsageError("pass --model, --context, --brief, --ledger, or --fresh")
+    if not (data := lane_data(kw)):
+        raise click.UsageError("pass --model, --context, --brief, --supersede-brief, --ledger, or --fresh")
     if (ctx := kw["context"]) is not None and not ((s := context.split_context(ctx))[0] and context.valid_rel(s[1])):
         raise click.BadParameter("expected owner/repo:path", param_hint="--context")
     send("lane.configured", lane, **data)
