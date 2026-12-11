@@ -325,6 +325,8 @@ def resolve_one(state: State, subject: str, data: Mapping[str, Any], seq: int = 
         local_id, rel_path, kind = derived, existing.path, existing.kind or kind
         if not (valid_rel(rel_path) and rel_path.startswith(f"{base}/")):
             raise ValueError(f"{rel_path} escapes {base}")
+        if kind in NUMBERED and (n := str(raw_name or "")).startswith(f"{local_id}-") and n != Path(rel_path).name:
+            raise ValueError(f"{n} != {Path(rel_path).name}; retry with stored filename (edit) or omit id (new record)")
     else:
         if kind in NUMBERED or (kind == "deviation" and not raw_id):
             if lane.indexed is None:
