@@ -10,7 +10,20 @@ from zoneinfo import ZoneInfo
 
 from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import META, PROFILES, blocked_by, capped, generations, holds, local, queued, running, seq
+from .hosts import (
+    META,
+    PROFILES,
+    blocked_by,
+    blockers,
+    capped,
+    generations,
+    holds,
+    local,
+    queued,
+    runnable,
+    running,
+    seq,
+)
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -189,6 +202,11 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
         return (rank(state, r), lane_of(state, r.id) == META, -g, -p, s, r.id)
 
     for run in sorted(held, key=order):
+        if isinstance(t := state.subjects.get(run.about), Task) and not runnable(state, t):
+            state, stopping = state.drop(run.id), stopping | {run.id}
+            if t.open and any(pair := blockers(state, t)):
+                state = state.put(replace(t, wait=OWNER if pair[1] else until(*pair[0])))
+            continue
         if (why := stopped(state, run, event.at)) is None:
             if run.role == "judge":
                 about, state = state.subjects.get(run.about), state.drop(run.id)

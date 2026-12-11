@@ -333,13 +333,15 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
 @click.option("--host", "host_kind", default="box", type=click.Choice(["box", "local"]), help="Host: box or local.")
 @click.option("--title", "brief", help="Short label shown on the dashboard; defaults to the command.")
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
-@click.option("--after", multiple=True, metavar="TASK", help="Prerequisite task id that must finish ok (repeatable).")
+@click.option("--after", multiple=True, metavar="ID", help="Prerequisite task or decision id (repeatable).")
 @click.option("--priority", type=int, help="Priority within its generation (default 0; higher runs first).")
+@click.option("--yield", "yields", is_flag=True, help="Yield your current task until this job finishes with evidence.")
 @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
 def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
     """Schedule a shell command in the shared job pool (no agent slot) and return; its result wakes you."""
     repo, needs = kw["repo"], {"command": (cmd := shlex.join(command)), "host": kw["host_kind"]}
     needs |= ({"ref": kw["ref"]} if kw["ref"] else {}) | ({"batch": True} if kw["batch"] else {})
+    needs |= {"yield": True} if kw["yields"] else {}
     extra = ({"repo": repo} if repo else {}) | ({"after": list(kw["after"])} if kw["after"] else {})
     extra |= {"priority": kw["priority"]} if kw["priority"] is not None else {}
     send("task", ask, brief=kw["brief"] or cmd, role=hosts.JOB, needs=needs, **extra)
@@ -354,7 +356,7 @@ def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
 @click.option("--repo", help="The repository an implement task changes, such as acme/app.")
 @click.option("--effort", type=click.Choice(["high", "xhigh"]), help="Effort for an implement task.")
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
-@click.option("--after", multiple=True, metavar="TASK", help="Prerequisite task id that must finish ok (repeatable).")
+@click.option("--after", multiple=True, metavar="ID", help="Prerequisite task or decision id (repeatable).")
 @click.option("--priority", type=int, help="Priority within its generation (default 0; higher runs first).")
 @click.option("--advances", help="Which part of the ask's deliverable this task advances.")
 @click.option("--pick", help="Which decision or choice this task's result can change.")
