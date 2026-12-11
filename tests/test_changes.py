@@ -1079,7 +1079,9 @@ async def test_ccu_change_normalizes_canonical_pr_urls_to_one_change_record(
         daemon.timer.cancel()
 
 
-def test_a_pr_card_is_addressed_to_its_asks_slack_thread() -> None:
+def test_a_pr_card_publishes_at_channel_root_while_normal_replies_keep_the_asks_thread() -> None:
+    from cc_unichat import slack
+
     thread = "https://acme.slack.com/archives/C1/p1700000000000100"
     story = Story()
     story("owner.said", thread, text="fix the flake", channel="C1")
@@ -1089,7 +1091,10 @@ def test_a_pr_card_is_addressed_to_its_asks_slack_thread() -> None:
     read(story)
     grade(story)
     pr_post = next(p for p in story.state.of(Post) if p.about == APPROVAL)
-    assert pr_post.to == thread
+    assert pr_post.to is None and pr_post.broadcast is False
+    assert slack.target(pr_post) == ["send", "--channel", "C1"]
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "PR is up."}]})
+    assert story.state[f"post-{story.state.seq}"].to == thread
 
 
 def test_moving_a_changes_head_replaces_its_open_approval_and_withdraws_the_old_one() -> None:

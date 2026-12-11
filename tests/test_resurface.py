@@ -70,7 +70,7 @@ def test_a_decision_an_incident_waits_on_comes_back_sooner() -> None:
     assert story.state["dec-3"].wait.deadline == AGAIN[0] < AGAIN[2]
 
 
-def test_a_resurfaced_decision_in_a_thread_updates_in_place_without_leaving_a_stub() -> None:
+def test_a_resurfaced_decision_updates_root_in_place_and_relocates_legacy_threaded_or_broadcast_once() -> None:
     thread = "https://acme.slack.com/archives/C1/p1700000000000100"
     story = Story()
     story("owner.said", thread, text="ship it", channel="C1")
@@ -78,10 +78,10 @@ def test_a_resurfaced_decision_in_a_thread_updates_in_place_without_leaving_a_st
     story("decide", "ask-1", doc=ASKED)
     story("run.ended", "run-2", outcome="ok")
     first = story.state["post-3"]
-    assert (first.to, first.broadcast) == (thread, False)
-    assert slack.target(first) == ["reply", "--url", thread]
-    card_ref = f"{thread[:-3]}200?thread_ts=1700000000.000100&cid=C1"
-    story("post.published", "post-3", ref=card_ref)
+    assert (first.to, first.broadcast) == (None, False)
+    assert slack.target(first) == ["send", "--channel", "C1"]
+    root_ref = "https://acme.slack.com/archives/C1/p1700000000000200"
+    story("post.published", "post-3", ref=root_ref)
 
     deadline = story.state["dec-3"].wait.deadline
     story.at = deadline
@@ -89,10 +89,56 @@ def test_a_resurfaced_decision_in_a_thread_updates_in_place_without_leaving_a_st
     assert effects == [Effect("publish", {"post": "post-3"})]
     assert [p.id for p in story.state.of(Post) if p.about == "dec-3"] == ["post-3"]
     updated = story.state["post-3"]
-    assert (updated.to, updated.ref, updated.folded, updated.cover) == (thread, card_ref, False, None)
+    assert (updated.to, updated.ref, updated.folded, updated.cover) == (None, root_ref, False, None)
+
+    for legacy_broadcast in (False, True):
+        legacy = Story()
+        legacy("owner.said", thread, text="ship it", channel="C1")
+        legacy("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+        legacy("decide", "ask-1", doc=ASKED)
+        legacy("run.ended", "run-2", outcome="ok")
+        legacy.state = legacy.state.put(replace(legacy.state["post-3"], to=thread, broadcast=legacy_broadcast))
+        legacy_ref = f"{thread[:-3]}200?thread_ts=1700000000.000100&cid=C1"
+        legacy("post.published", "post-3", ref=legacy_ref)
+
+        due1 = legacy.state["dec-3"].wait.deadline
+        legacy.at = due1
+        first_effs = legacy("deadline.fired", "dec-3", deadline=due1)
+        assert first_effs == [Effect("publish", {"post": "post-6.dec-3"})]
+        assert not legacy.state["post-3"].folded
+        nudge = legacy.state["post-6.dec-3"]
+        assert (nudge.to, nudge.broadcast) == (None, False) and slack.target(nudge) == ["send", "--channel", "C1"]
+
+        # While pending or failed, a later reminder reuses the SAME pending root post without folding post-3.
+        legacy(
+            "effect.failed",
+            "6.1",
+            kind="publish",
+            error="SlackRefused('invalid_blocks')",
+            refused={"post": "post-6.dec-3"},
+        )
+        assert not legacy.state["post-3"].folded and legacy.state["post-6.dec-3"].ref is None
+        due2 = legacy.state["dec-3"].wait.deadline
+        legacy.at = due2
+        assert legacy("deadline.fired", "dec-3", deadline=due2) == [Effect("publish", {"post": "post-6.dec-3"})]
+        assert [p.id for p in legacy.state.of(Post) if p.about == "dec-3"] == ["post-3", "post-6.dec-3"]
+        assert not legacy.state["post-3"].folded and legacy.state["post-6.dec-3"].at == due1
+
+        # Confirmed delivery retires the legacy threaded/broadcast card with a link to the new root.
+        new_root = "https://acme.slack.com/archives/C1/p1700000000000700"
+        assert legacy("post.published", "post-6.dec-3", ref=new_root) == [Effect("publish", {"post": "post-3"})]
+        assert legacy.state["post-3"].folded is True and legacy.state["post-3"].cover == "post-6.dec-3"
+        assert not legacy.state["post-6.dec-3"].folded
+
+        # Subsequent reminders edit the live root in place with no extra post or stub.
+        due3 = legacy.state["dec-3"].wait.deadline
+        legacy.at = due3
+        assert legacy("deadline.fired", "dec-3", deadline=due3) == [Effect("publish", {"post": "post-6.dec-3"})]
+        assert [p.id for p in legacy.state.of(Post) if p.about == "dec-3"] == ["post-3", "post-6.dec-3"]
+        assert not legacy.state["post-6.dec-3"].folded and legacy.state["post-6.dec-3"].ref == new_root
 
 
-def test_a_card_introduced_by_a_root_post_lives_under_it_and_resurfaces_in_place() -> None:
+def test_a_root_post_referencing_an_open_decision_preserves_its_root_card_and_resurfaces_in_place() -> None:
     story = routed()
     story("decide", "ask-1", doc=ASKED, apart=True)
     root_card = "https://acme.slack.com/archives/C1/p1700000000000200"
@@ -106,25 +152,16 @@ def test_a_card_introduced_by_a_root_post_lives_under_it_and_resurfaces_in_place
     summary_id = said[0].data["post"]
     summary_ref = "https://acme.slack.com/archives/C1/p1700000000000300"
     effects = story("post.published", summary_id, ref=summary_ref)
-    assert effects == [Effect("publish", {"post": "post-3"}), Effect("publish", {"post": f"{summary_id}.dec-3"})]
-    assert story.state["post-3"].folded is True and story.state["post-3"].cover == f"{summary_id}.dec-3"
-    assert not story.state["post-3"].gone
-    threaded_card = story.state[f"{summary_id}.dec-3"]
-    assert (threaded_card.to, threaded_card.broadcast) == (summary_ref, False)
-    assert slack.target(threaded_card) == ["reply", "--url", summary_ref]
-
-    card_ref = "https://acme.slack.com/archives/C1/p1700000000000301?thread_ts=1700000000.000300&cid=C1"
-    redrew = story("post.published", f"{summary_id}.dec-3", ref=card_ref)
-    assert redrew == [Effect("publish", {"post": "post-3"}), Effect("publish", {"post": summary_id})]
+    assert effects == []
+    assert not story.state["post-3"].folded and f"{summary_id}.dec-3" not in story.state.subjects
 
     deadline = story.state["dec-3"].wait.deadline
     story.at = deadline
     resurfaced = story("deadline.fired", "dec-3", deadline=deadline)
-    assert resurfaced == [Effect("publish", {"post": f"{summary_id}.dec-3"})]
-    assert [p.id for p in story.state.of(Post) if p.about == "dec-3"] == ["post-3", f"{summary_id}.dec-3"]
-    live = story.state[f"{summary_id}.dec-3"]
-    assert (live.to, live.ref, live.folded, live.cover) == (summary_ref, card_ref, False, None)
-    assert story.state["post-3"].cover == f"{summary_id}.dec-3"
+    assert resurfaced == [Effect("publish", {"post": "post-3"})]
+    assert [p.id for p in story.state.of(Post) if p.about == "dec-3"] == ["post-3"]
+    live = story.state["post-3"]
+    assert (live.to, live.ref, live.folded, live.cover) == (None, root_card, False, None)
 
 
 def test_folded_cards_redraw_without_controls_resurface_restores_in_place_and_refuse_post_withdraw() -> None:
@@ -238,14 +275,16 @@ def test_resurface_handles_unpublished_cards_and_failed_edit_delivery_without_lo
 
 
 def test_cover_link_resolves_when_decision_closes_before_new_copy_publishes() -> None:
+    thread = "https://acme.slack.com/archives/C1/p1700000000000100"
     story = routed()
-    story("decide", "ask-1", doc=ASKED, apart=True)
-    story("post.published", "post-3", ref="https://acme.slack.com/archives/C1/p1700000000000200")
-    said = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "See {dec-3|which one}."}], "title": "Note"})
-    summary_id = said[0].data["post"]
-    story("post.published", summary_id, ref="https://acme.slack.com/archives/C1/p1700000000000300")
-    child_id = f"{summary_id}.dec-3"
-    assert story.state["post-3"].folded is True and story.state["post-3"].cover == child_id
+    story("decide", "ask-1", doc=ASKED)
+    story.state = story.state.put(replace(story.state["post-3"], to=thread, broadcast=True))
+    story("post.published", "post-3", ref=f"{thread[:-3]}200?thread_ts=1700000000.000100&cid=C1")
+    deadline = story.state["dec-3"].wait.deadline
+    story.at = deadline
+    effects = story("deadline.fired", "dec-3", deadline=deadline)
+    child_id = effects[0].data["post"]
+    assert not story.state["post-3"].folded
     assert story.state[child_id].ref is None
 
     story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "No longer needed"}]}, withdraws="dec-3")
