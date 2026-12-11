@@ -610,3 +610,60 @@ def test_curation_never_touches_unpublished_posts_or_open_answered_or_withdrawn_
     story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "No longer needed."}]}, withdraws=second_card.about)
     assert "keeps its card form" in (curate.refused(story.state.subjects, "lane-a", {"fold": [second_card.id]}) or "")
     assert second_card.id not in [p.id for p in curate.shown(story.state, "lane-a", folded=True)]
+
+
+def test_root_with_hidden_open_decision_or_unpublished_later_root_is_never_folded_and_apart_withdraw_works() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="check rollout")
+    ask = f"ask-{story.state.seq}"
+
+    r1 = story("say", ask, doc={"blocks": [{"kind": "text", "text": "initial status"}]})[0].data["post"]
+    r1_ref = "https://acme.slack.com/archives/C1/p1700000000000100"
+    story("post.published", r1, ref=r1_ref)
+
+    f1 = story("say", ask, doc={"blocks": [{"kind": "text", "text": "in-thread follow-up"}]})[0].data["post"]
+    story(
+        "post.published",
+        f1,
+        ref="https://acme.slack.com/archives/C1/p1700000000000101?thread_ts=1700000000.000100&cid=C1",
+    )
+
+    unpublished_r2 = story("say", ask, doc={"blocks": [{"kind": "text", "text": "draft root"}]}, apart=True)[0].data[
+        "post"
+    ]
+    assert story.state[unpublished_r2].ref is None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [r1]}) is not None
+    assert story("curated", "lane-a", fold=[r1]) == [] and not story.state[r1].folded
+
+    story("decide", ask, doc=ASKED)
+    dec_id, card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story.state = story.state.put(replace(story.state[card_id], broadcast=False))
+    story(
+        "post.published",
+        card_id,
+        ref="https://acme.slack.com/archives/C1/p1700000000000102?thread_ts=1700000000.000100&cid=C1",
+    )
+
+    r2_ref = "https://acme.slack.com/archives/C1/p1700000000000200"
+    story("post.published", unpublished_r2, ref=r2_ref)
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [r1]}) is not None
+    assert [e for e in story("curated", "lane-a", fold=[r1]) if e.kind == "publish"] == []
+    assert not story.state[r1].folded
+
+    story("decide", ask, doc=ASKED, replaces=dec_id, apart=True)
+    relocated = f"post-{story.state.seq}"
+    story("post.published", relocated, ref="https://acme.slack.com/archives/C1/p1700000000000300")
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [r1]}) is None
+    assert story("curated", "lane-a", fold=[r1]) == [Effect("publish", {"post": r1})]
+    assert story.state[r1].folded is True and story.state[r1].cover == unpublished_r2
+
+    r3 = story(
+        "say", ask, doc={"blocks": [{"kind": "text", "text": "new root"}]}, apart=True, withdraws=unpublished_r2
+    )[0].data["post"]
+    r3_ref = "https://acme.slack.com/archives/C1/p1700000000000400"
+    effects = story("post.published", r3, ref=r3_ref)
+    assert Effect("publish", {"post": unpublished_r2}) in effects and Effect("publish", {"post": r1}) in effects
+    assert story.state[unpublished_r2].folded is True and story.state[unpublished_r2].cover == r3
+    assert story.state[r1].cover == r3

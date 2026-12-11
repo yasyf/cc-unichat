@@ -976,7 +976,7 @@ async def test_startup_redraws_stale_answered_cards_without_undo_once_and_is_ide
     story = asked()
     await run(story, published_effect(story))
     story("decide", "ask-1", doc=QUESTION)
-    recent_dec, recent_post = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    recent_dec = f"dec-{story.state.seq}"
     await run(story, published_effect(story))
     story("decide", "ask-1", doc=QUESTION)
     legacy_dec, legacy_post = f"dec-{story.state.seq}", f"post-{story.state.seq}"
@@ -1157,3 +1157,260 @@ async def test_a_typed_answer_folds_to_picked_option_or_answered_and_never_raw_t
     story("decision.answered", tapped_dec, answer="Public repo")
     tapped_drawn = await channel.draw(story.state[tapped_post], story.state)
     assert tapped_drawn.blocks[1] == slack.context(f"✅ *Public repo* · {token}")
+
+
+async def drain_publishes(story: Any, effects: list[Effect]) -> list[Effect]:
+    queue, seen = [e for e in effects if e.kind == "publish"], []
+    while queue:
+        eff = queue.pop(0)
+        seen.append(eff)
+        more = await run(story, eff)
+        queue.extend(e for e in more if e.kind == "publish")
+    return seen
+
+
+def flat_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [item for b in blocks for item in (b, *b.get("child_blocks", ()))]
+
+
+@pytest.mark.anyio
+async def test_reported_root_update_open_decision_and_followup_stays_visible_at_root_through_curation(
+    fake: Fake,
+) -> None:
+    from cc_unichat import curate
+    from cc_unichat.spend import BUDGET, DEFAULT
+
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="Check staging readiness")
+    ask = f"ask-{story.state.seq}"
+
+    root_effs = story("say", ask, doc={"title": "Staging update", "blocks": [{"kind": "text", "text": "Build green."}]})
+    root_id = next(e.data["post"] for e in root_effs if e.kind == "publish")
+    await drain_publishes(story, root_effs)
+    root = story.state[root_id]
+    assert root.to is None and root.ref is not None
+    assert fake.sent("send")[-1][:3] == ("send", "--channel", "C1")
+
+    dec_effs = story("decide", ask, doc=QUESTION)
+    dec_id, card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    await drain_publishes(story, dec_effs)
+    card = story.state[card_id]
+    assert card.to == root.ref and card.broadcast is True
+    card_call = fake.sent("reply")[-1]
+    assert card_call[:4] == ("reply", "--url", root.ref, "--broadcast")
+    assert actions(json.loads(flag(card_call, "--blocks")))[:2] == [
+        (f"ccu:{dec_id}:0", "Ship today"),
+        (f"ccu:{dec_id}:1", "Wait for Friday"),
+    ]
+
+    story.at += 1
+    f1_effs = story("say", ask, doc={"blocks": [{"kind": "text", "text": "Benchmarks finished."}]})
+    f1_id = next(e.data["post"] for e in f1_effs if e.kind == "publish")
+    await drain_publishes(story, f1_effs)
+    assert story.state[f1_id].to == root.ref and story.state[f1_id].broadcast is False
+    assert "--broadcast" not in fake.sent("reply")[-1]
+
+    story.at = story.state["curate-lane-a"].wait.deadline
+    assert story("deadline.fired", "curate-lane-a", deadline=story.at) == []
+    assert not story.state[root_id].folded
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [root_id]}) is not None
+    assert story("curated", "lane-a", fold=[root_id]) == []
+    assert not story.state[root_id].folded
+
+    wd_effs = story("say", ask, doc={"blocks": [{"kind": "text", "text": "Same thread note."}]}, withdraws=root_id)
+    f2_id = next(e.data["post"] for e in wd_effs if e.kind == "publish")
+    await drain_publishes(story, wd_effs)
+    assert not story.state[root_id].folded and story.state[root_id].cover is None
+
+    story.at = story.state["curate-lane-a"].wait.deadline
+    cur_effs = story("deadline.fired", "curate-lane-a", deadline=story.at)
+    assert [e.data["thread"] for e in cur_effs] == [reduce.thread_key(root)]
+    ctx, qs = curate.ask(story.state, cur_effs[0].data)
+    assert list(ctx["posts"]) == [root_id, f1_id, f2_id] and list(qs) == [f1_id]
+    ans = curate.picked(story.state, cur_effs[0].data, {f1_id: "fold"})
+    assert ans == {"fold": [f1_id], "covers": {f1_id: f2_id}}
+    fold_effs = story("judge.answered", "curate-lane-a", question="curate", **ans)
+    await drain_publishes(story, fold_effs)
+    assert not story.state[root_id].folded and story.state[f1_id].folded is True and story.state[f1_id].cover == f2_id
+
+    ans_effs = story("decision.answered", dec_id, answer="Wait for Friday")
+    await drain_publishes(story, ans_effs)
+    edited_card = json.loads(flag(fake.sent("edit")[-1], "--blocks"))
+    assert "✅ *Wait for Friday*" in texts(edited_card)
+    assert actions(edited_card) == [(f"ccu:{dec_id}:undo", "Undo")]
+
+    story.at += 1
+    later_effs = story(
+        "say", ask, doc={"title": "Final summary", "blocks": [{"kind": "text", "text": "All wrapped up."}]}, apart=True
+    )
+    later_id = next(e.data["post"] for e in later_effs if e.kind == "publish")
+    await drain_publishes(story, later_effs)
+    legit_fold = story("curated", "lane-a", fold=[root_id])
+    assert legit_fold == [Effect("publish", {"post": root_id})]
+    await drain_publishes(story, legit_fold)
+    assert story.state[root_id].folded is True and story.state[root_id].cover == later_id
+    folded_root_blocks = json.loads(flag(fake.sent("edit")[-1], "--blocks"))
+    assert folded_root_blocks[0]["elements"][0]["elements"] == [
+        {"type": "text", "text": "Folded: "},
+        {"type": "link", "url": story.state[later_id].ref, "text": "a later post covers it"},
+    ]
+
+
+@pytest.mark.anyio
+async def test_replacing_already_threaded_open_card_relocates_to_root_without_duplicates(fake: Fake) -> None:
+    from cc_unichat import curate
+    from cc_unichat.model import Decision
+    from cc_unichat.spend import BUDGET, DEFAULT
+
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="Decide rollout window")
+    ask = f"ask-{story.state.seq}"
+
+    root_effs = story("say", ask, doc={"title": "Rollout status", "blocks": [{"kind": "text", "text": "Ready."}]})
+    root_id = next(e.data["post"] for e in root_effs if e.kind == "publish")
+    await drain_publishes(story, root_effs)
+    root = story.state[root_id]
+
+    dec_effs = story("decide", ask, doc=QUESTION)
+    dec_id, old_card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story.state = story.state.put(replace(story.state[old_card_id], broadcast=False))
+    await drain_publishes(story, dec_effs)
+    old_card = story.state[old_card_id]
+    assert old_card.to == root.ref and old_card.broadcast is False and old_card.ref is not None
+
+    f1_effs = story("say", ask, doc={"blocks": [{"kind": "text", "text": "Details added in thread."}]})
+    await drain_publishes(story, f1_effs)
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [root_id]}) is not None
+
+    updated = {**QUESTION, "title": "Ship today or wait for Friday? (updated)"}
+    sends_before = len(fake.sent("send"))
+    reloc_effs = story("decide", ask, doc=updated, replaces=dec_id, apart=True)
+    new_card_id = f"post-{story.state.seq}"
+    assert [e.data["post"] for e in reloc_effs if e.kind == "publish"] == [old_card_id, new_card_id]
+    await drain_publishes(story, reloc_effs)
+
+    assert [d.id for d in story.state.of(Decision)] == [dec_id]
+    assert len(fake.sent("send")) == sends_before + 1
+    root_send = fake.sent("send")[-1]
+    assert root_send[:3] == ("send", "--channel", "C1")
+    new_card = story.state[new_card_id]
+    assert new_card.about == dec_id and new_card.to is None and new_card.broadcast is False and not new_card.folded
+    assert actions(json.loads(flag(root_send, "--blocks")))[:2] == [
+        (f"ccu:{dec_id}:0", "Ship today"),
+        (f"ccu:{dec_id}:1", "Wait for Friday"),
+    ]
+
+    old_after = story.state[old_card_id]
+    assert old_after.folded is True and old_after.cover == new_card_id
+    old_edits = [call for call in fake.sent("edit") if flag(call, "--url") == old_card.ref]
+    final_old_blocks = json.loads(flag(old_edits[-1], "--blocks"))
+    assert not any(b["type"] == "actions" or "accessory" in b for b in flat_blocks(final_old_blocks))
+    assert final_old_blocks[0]["elements"][0]["elements"] == [
+        {"type": "text", "text": "Folded: "},
+        {"type": "link", "url": new_card.ref, "text": "a later post covers it"},
+    ]
+
+    live_dec_posts = [p for p in story.state.of(Post) if p.about == dec_id and not (p.gone or p.folded)]
+    assert [p.id for p in live_dec_posts] == [new_card_id]
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [root_id]}) is not None
+    assert not story.state[root_id].folded
+
+    sends_after_reloc = len(fake.sent("send"))
+    updated2 = {**QUESTION, "title": "Ship today or wait for Friday? (v3)"}
+    repeat_apart = story("decide", ask, doc=updated2, replaces=dec_id, apart=True)
+    await drain_publishes(story, repeat_apart)
+    updated3 = {**QUESTION, "title": "Ship today or wait for Friday? (v4)"}
+    repeat_plain = story("decide", ask, doc=updated3, replaces=dec_id)
+    await drain_publishes(story, repeat_plain)
+    assert len(fake.sent("send")) == sends_after_reloc
+    live_dec_posts = [p for p in story.state.of(Post) if p.about == dec_id and not (p.gone or p.folded)]
+    assert [p.id for p in live_dec_posts] == [new_card_id]
+    root_edits = [call for call in fake.sent("edit") if flag(call, "--url") == new_card.ref]
+    assert actions(json.loads(flag(root_edits[-1], "--blocks")))[:2] == [
+        (f"ccu:{dec_id}:0", "Ship today"),
+        (f"ccu:{dec_id}:1", "Wait for Friday"),
+    ]
+
+    ans_effs = story("decision.answered", dec_id, answer="Ship today")
+    await drain_publishes(story, ans_effs)
+    root_ans = [call for call in fake.sent("edit") if flag(call, "--url") == new_card.ref][-1]
+    assert "✅ *Ship today*" in texts(json.loads(flag(root_ans, "--blocks")))
+    assert actions(json.loads(flag(root_ans, "--blocks"))) == [(f"ccu:{dec_id}:undo", "Undo")]
+    old_ans = [call for call in fake.sent("edit") if flag(call, "--url") == old_card.ref][-1]
+    assert not any(
+        b["type"] == "actions" or "accessory" in b for b in flat_blocks(json.loads(flag(old_ans, "--blocks")))
+    )
+
+
+@pytest.mark.anyio
+async def test_replacing_legacy_threaded_open_card_without_apart_broadcasts_and_is_idempotent(fake: Fake) -> None:
+    from cc_unichat.spend import BUDGET, DEFAULT
+
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="Decide schema")
+    ask = f"ask-{story.state.seq}"
+
+    root_effs = story("say", ask, doc={"title": "Schema status", "blocks": [{"kind": "text", "text": "Drafted."}]})
+    root_id = next(e.data["post"] for e in root_effs if e.kind == "publish")
+    await drain_publishes(story, root_effs)
+    root = story.state[root_id]
+
+    dec_effs = story("decide", ask, doc=QUESTION)
+    dec_id, old_card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story.state = story.state.put(replace(story.state[old_card_id], broadcast=False))
+    await drain_publishes(story, dec_effs)
+
+    updated = {**QUESTION, "title": "Ship today or wait for Friday? (broadcast)"}
+    reloc_effs = story("decide", ask, doc=updated, replaces=dec_id)
+    bc_id = f"post-{story.state.seq}"
+    await drain_publishes(story, reloc_effs)
+    bc_card = story.state[bc_id]
+    assert bc_card.to == root.ref and bc_card.broadcast is True
+    assert story.state[old_card_id].folded is True and story.state[old_card_id].cover == bc_id
+    assert fake.sent("reply")[-1][:4] == ("reply", "--url", root.ref, "--broadcast")
+
+    replies_before = len(fake.sent("reply"))
+    again = story("decide", ask, doc={**QUESTION, "title": "Ship today? (v2)"}, replaces=dec_id)
+    await drain_publishes(story, again)
+    assert len(fake.sent("reply")) == replies_before
+    live = [p for p in story.state.of(Post) if p.about == dec_id and not (p.gone or p.folded)]
+    assert [p.id for p in live] == [bc_id]
+
+    apart_effs = story("decide", ask, doc={**QUESTION, "title": "Ship today? (root)"}, replaces=dec_id, apart=True)
+    root_card_id = f"post-{story.state.seq}"
+    await drain_publishes(story, apart_effs)
+    assert story.state[bc_id].folded is True and story.state[bc_id].cover == root_card_id
+    assert story.state[old_card_id].cover == root_card_id
+    assert story.state[root_card_id].to is None and story.state[root_card_id].broadcast is False
+    assert fake.sent("send")[-1][:3] == ("send", "--channel", "C1")
+
+    retry_story = Story()
+    retry_story("budget.configured", BUDGET, **DEFAULT)
+    retry_story("lane.configured", "lane-a", channel="C1")
+    retry_story("lane.asked", "lane-a", text="Retry relocation")
+    r_ask = f"ask-{retry_story.state.seq}"
+    r_root_effs = retry_story("say", r_ask, doc={"blocks": [{"kind": "text", "text": "Root update."}]})
+    await drain_publishes(retry_story, r_root_effs)
+    r_dec_effs = retry_story("decide", r_ask, doc=QUESTION)
+    r_dec_id, r_old_id = f"dec-{retry_story.state.seq}", f"post-{retry_story.state.seq}"
+    retry_story.state = retry_story.state.put(replace(retry_story.state[r_old_id], broadcast=False))
+    await drain_publishes(retry_story, r_dec_effs)
+
+    reloc = retry_story("decide", r_ask, doc=updated, replaces=r_dec_id, apart=True)
+    r_new_id = f"post-{retry_story.state.seq}"
+    new_eff = next(e for e in reloc if e.data["post"] == r_new_id)
+    first_try = await slack.published("r1", new_eff, retry_story.state)
+    retried = retry_story("deadline.fired", r_new_id, deadline=retry_story.state[r_new_id].wait.deadline)
+    await slack.published("r2", retried[0], retry_story.state)
+    assert [flag(call, "--request-key") for call in fake.sent("send")[-2:]] == [
+        f"0-{r_new_id}",
+        f"0-{r_new_id}",
+    ]
+    retry_story(*first_try[:2], **first_try[2])
+    assert [p.id for p in retry_story.state.of(Post) if p.about == r_dec_id and not (p.gone or p.folded)] == [r_new_id]

@@ -1689,3 +1689,37 @@ def test_a_folded_thread_root_still_hosts_its_thread_and_folded_ack_keeps_ask_an
     assert place(story.state, ask2) is None
     story("say", ask2, doc=said("Next note after folded ack."))
     assert story.state[f"post-{story.state.seq}"].to is None
+
+
+def test_say_about_a_decision_never_broadcasts_and_inflight_replace_apart_does_not_duplicate() -> None:
+    root_url = "https://acme.slack.com/archives/C1/p1700000000000100"
+    card_url = "https://acme.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100&cid=C1"
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="pick strategy")
+    ask = f"ask-{story.state.seq}"
+
+    story("say", ask, doc=said("Started."))
+    root = f"post-{story.state.seq}"
+    story("post.published", root, ref=root_url)
+
+    story("decide", ask, doc=ASKED)
+    dec_id, old_card = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    assert story.state[old_card].to == root_url and story.state[old_card].broadcast is True
+    story.state = story.state.put(replace(story.state[old_card], broadcast=False))
+    story("post.published", old_card, ref=card_url)
+
+    story("say", dec_id, doc=said("Side note about the decision."))
+    note = story.state[f"post-{story.state.seq}"]
+    assert note.about == dec_id and note.to == root_url and note.broadcast is False
+
+    first = story("decide", ask, doc={**ASKED, "title": "First replace?"}, replaces=dec_id, apart=True)
+    relocated = f"post-{story.state.seq}"
+    assert [e.data["post"] for e in first if e.kind == "publish"] == [old_card, relocated]
+    assert story.state[relocated].to is None and story.state[relocated].ref is None
+
+    second = story("decide", ask, doc={**ASKED, "title": "Second replace?"}, replaces=dec_id, apart=True)
+    assert [e.data["post"] for e in second if e.kind == "publish"] == [old_card, relocated]
+    assert [p.id for p in story.state.of(Post) if p.about == dec_id and not (p.gone or p.folded)] == [relocated]
+    assert story.state[relocated].doc["title"] == "Second replace?"
