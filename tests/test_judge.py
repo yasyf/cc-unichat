@@ -1280,3 +1280,341 @@ async def test_a_judge_timeout_or_error_drops_silently_with_no_effect_failed_or_
     assert daemon.state.defects == {}
     assert daemon.log.pending() == []
     assert "claude timed out after 15s" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("responses", "expected_waits"),
+    [
+        pytest.param(
+            [httpx.ConnectError("connection reset"), httpx.ConnectError("dns blip")],
+            [2.0, 4.0],
+            id="connect-errors-then-ok",
+        ),
+        pytest.param(
+            [httpx.ReadTimeout("read timed out")],
+            [2.0],
+            id="read-timeout-then-ok",
+        ),
+        pytest.param(
+            [
+                httpx.Response(
+                    429,
+                    headers={"Retry-After": "5"},
+                    json={"message": "Requests per minute limit exceeded", "type": "too_many_requests_error"},
+                )
+            ],
+            [5.0],
+            id="429-without-rate-limit-phrase-and-retry-after",
+        ),
+        pytest.param(
+            [httpx.Response(429, json={"type": "too_many_requests_error"})],
+            [2.0],
+            id="429-without-retry-after",
+        ),
+        pytest.param(
+            [httpx.Response(503, headers={"Retry-After": "3"}, text="upstream restarting")],
+            [3.0],
+            id="503-with-retry-after",
+        ),
+        pytest.param(
+            [httpx.Response(408, text="request timeout")],
+            [2.0],
+            id="408-then-ok",
+        ),
+    ],
+)
+async def test_title_executor_retries_transient_connection_and_rate_limit_errors_with_backoff_and_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+    responses: list[httpx.Response | Exception],
+    expected_waits: list[float],
+) -> None:
+    calls, waited, refreshed = 0, [], []
+    queue: list[httpx.Response | Exception] = [
+        *responses,
+        httpx.Response(200, json={"choices": [{"message": {"content": "Fix parser crash"}}]}),
+    ]
+
+    async def secret(name: str, *, fresh: bool = False) -> str:
+        refreshed.append(fresh)
+        return "csk-live"
+
+    async def wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        item = queue[calls]
+        calls += 1
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    real = judge.OpenAiEndpointBackend
+    mocked = httpx.MockTransport(handle)
+    monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=mocked, **kw))
+    monkeypatch.setattr(config, "secret", secret)
+    monkeypatch.setattr(judge, "title_wait", wait)
+
+    effect = Effect("title", {"about": "ask-1", "text": "Fix the parser crash on empty input"})
+    got = await judge.title("1.0", effect, State())
+    assert got == (
+        "titled",
+        "ask-1",
+        {"title": "Fix parser crash", "text": "Fix the parser crash on empty input", "digest": judge.TITLE_DIGEST},
+    )
+    assert calls == len(responses) + 1
+    assert waited == expected_waits
+    assert refreshed == [False]
+
+
+async def test_title_executor_honors_http_date_retry_after_and_real_title_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from email.utils import formatdate
+
+    waited: list[float] = []
+    target_date = formatdate(timeval=judge.time.time() + 7.0, usegmt=True)
+    calls = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": target_date}, text="slow down")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Fix date parser"}}]})
+
+    async def fake_secret(name: str, *, fresh: bool = False) -> str:
+        return "csk-live"
+
+    async def record_wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    real = judge.OpenAiEndpointBackend
+    mocked = httpx.MockTransport(handle)
+    monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=mocked, **kw))
+    monkeypatch.setattr(config, "secret", fake_secret)
+    monkeypatch.setattr(judge, "title_wait", record_wait)
+
+    got = await judge.title("1.0", Effect("title", {"about": "ask-1", "text": "Fix date parser"}), State())
+    assert got[0] == "titled" and got[2]["title"] == "Fix date parser"
+    assert calls == 2 and len(waited) == 1 and 5.0 <= waited[0] <= 8.5
+
+    assert judge.retry_after(None) is None
+    assert judge.retry_after("not-a-date") is None
+    assert judge.retry_after("nan") is None
+    assert judge.retry_after("inf") is None
+    assert judge.retry_after("-3") == 0.0
+
+    monkeypatch.undo()
+    await judge.title_wait(0.0)
+    await judge.title_wait(0.005)
+    task = asyncio.create_task(judge.title_wait(60.0))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "body"),
+    [
+        pytest.param(400, {}, '{"error": {"message": "bad request"}}', id="400-bad-request"),
+        pytest.param(403, {}, '{"error": {"message": "forbidden"}}', id="403-forbidden"),
+        pytest.param(404, {}, '{"error": {"message": "model not found"}}', id="404-not-found"),
+        pytest.param(422, {}, '{"error": {"message": "unprocessable"}}', id="422-unprocessable"),
+        pytest.param(429, {"Retry-After": "120"}, '{"message": "quota exhausted"}', id="429-over-max-wait"),
+    ],
+)
+async def test_title_executor_does_not_retry_permanent_errors_or_overlong_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    headers: dict[str, str],
+    body: str,
+) -> None:
+    calls, waited, secret_calls = 0, [], []
+
+    async def secret(name: str, *, fresh: bool = False) -> str:
+        secret_calls.append(fresh)
+        return "csk-live"
+
+    async def wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(status, headers=headers, text=body)
+
+    real = judge.OpenAiEndpointBackend
+    mocked = httpx.MockTransport(handle)
+    monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=mocked, **kw))
+    monkeypatch.setattr(config, "secret", secret)
+    monkeypatch.setattr(judge, "title_wait", wait)
+
+    effect = Effect("title", {"about": "ask-1", "text": "Fix parser"})
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        await judge.title("1.0", effect, State())
+    assert f"HTTP {status}:" in str(exc_info.value)
+    assert calls == 1
+    assert waited == []
+    assert secret_calls == [False]
+
+
+async def test_title_executor_stops_after_one_401_key_refresh_and_does_not_retry_malformed_200(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waited: list[float] = []
+
+    async def wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(judge, "title_wait", wait)
+    real = judge.OpenAiEndpointBackend
+    effect = Effect("title", {"about": "ask-1", "text": "Fix parser"})
+
+    # 1. Unchanged key on 401 fails without sending a duplicate HTTP request.
+    calls, secret_calls = 0, []
+
+    async def same_secret(name: str, *, fresh: bool = False) -> str:
+        secret_calls.append(fresh)
+        return "csk-same"
+
+    def always_401(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(401, text="invalid key")
+
+    mocked = httpx.MockTransport(always_401)
+    monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=mocked, **kw))
+    monkeypatch.setattr(config, "secret", same_secret)
+    with pytest.raises(httpx.HTTPStatusError):
+        await judge.title("1.0", effect, State())
+    assert calls == 1 and secret_calls == [False, True] and waited == []
+
+    # 2. Rotated key that also gets 401 stops after trying the rotated key once.
+    calls, secret_calls, seen_auth = 0, [], []
+
+    async def rotated_secret(name: str, *, fresh: bool = False) -> str:
+        secret_calls.append(fresh)
+        return "csk-rotated" if fresh else "csk-old"
+
+    def record_401(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        seen_auth.append(request.headers.get("authorization"))
+        return httpx.Response(401, text="still invalid")
+
+    mocked2 = httpx.MockTransport(record_401)
+    monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=mocked2, **kw))
+    monkeypatch.setattr(config, "secret", rotated_secret)
+    with pytest.raises(httpx.HTTPStatusError):
+        await judge.title("2.0", effect, State())
+    assert calls == 2 and seen_auth == ["Bearer csk-old", "Bearer csk-rotated"]
+    assert secret_calls == [False, True] and waited == []
+
+    # 3. Malformed 200 payload raises BackendCallError immediately with no retries.
+    calls = 0
+
+    def bad_200(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"choices": []})
+
+    mocked3 = httpx.MockTransport(bad_200)
+    monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=mocked3, **kw))
+    with pytest.raises(spawnllm.BackendCallError):
+        await judge.title("3.0", effect, State())
+    assert calls == 1 and waited == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "exc_type"),
+    [
+        pytest.param(httpx.ConnectError("no route to host"), httpx.ConnectError, id="exhausted-connect-error"),
+        pytest.param(
+            httpx.Response(429, json={"message": "Requests per minute limit exceeded"}),
+            httpx.HTTPStatusError,
+            id="exhausted-429",
+        ),
+    ],
+)
+async def test_title_executor_exhausts_bounded_retries_with_paced_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: httpx.Response | Exception,
+    exc_type: type[Exception],
+) -> None:
+    calls, waited = 0, []
+
+    async def secret(name: str, *, fresh: bool = False) -> str:
+        return "csk-live"
+
+    async def wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    real = judge.OpenAiEndpointBackend
+    mocked = httpx.MockTransport(handle)
+    monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=mocked, **kw))
+    monkeypatch.setattr(config, "secret", secret)
+    monkeypatch.setattr(judge, "title_wait", wait)
+
+    with pytest.raises(exc_type):
+        await judge.title("1.0", Effect("title", {"about": "ask-1", "text": "Fix parser"}), State())
+    assert calls == 1 + len(judge.TITLE_BACKOFF)
+    assert waited == list(judge.TITLE_BACKOFF)
+
+
+async def test_title_executor_paces_concurrent_bursts_and_shares_rate_limit_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    inflight = max_inflight = calls = 0
+    waited: list[float] = []
+
+    class PacingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal inflight, max_inflight, calls
+            inflight += 1
+            max_inflight = max(max_inflight, inflight)
+            calls += 1
+            n = calls
+            try:
+                await asyncio.sleep(0.01)
+                if n == 1:
+                    return httpx.Response(429, headers={"Retry-After": "5"}, text="too many requests")
+                return httpx.Response(200, json={"choices": [{"message": {"content": f"Heading {n}"}}]})
+            finally:
+                inflight -= 1
+
+    async def secret(name: str, *, fresh: bool = False) -> str:
+        return "csk-live"
+
+    async def wait(seconds: float) -> None:
+        waited.append(seconds)
+        await asyncio.sleep(0)
+
+    real = judge.OpenAiEndpointBackend
+    transport = PacingTransport()
+    monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=transport, **kw))
+    monkeypatch.setattr(config, "secret", secret)
+    monkeypatch.setattr(judge, "title_wait", wait)
+
+    results = await asyncio.gather(
+        *(
+            judge.title(f"{i}.0", Effect("title", {"about": f"ask-{i}", "text": f"Fix item {i}"}), State())
+            for i in range(4)
+        )
+    )
+    assert all(kind == "titled" and data["title"] for kind, _, data in results)
+    assert max_inflight <= judge.TITLE_LIMIT
+    assert calls == 5
+    # Request #1 waited 5.0s, and queued requests #3/#4 observed the shared cooldown (~5s) before sending.
+    assert len(waited) >= 2 and waited[0] == 5.0 and all(4.0 <= w <= 5.0 for w in waited)

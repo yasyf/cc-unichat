@@ -1,6 +1,16 @@
 {
-  "text": "Today",
+  "text": "ℹ️ Today",
   "blocks": [
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "ℹ️",
+          "verbatim": true
+        }
+      ]
+    },
     {
       "type": "table",
       "column_settings": [

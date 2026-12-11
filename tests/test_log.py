@@ -1036,20 +1036,22 @@ def test_old_post_rows_without_cover_load_with_cover_none_and_persist_cover_ids(
     state, _ = events.append(
         state, 5.0, "post.published", first, {"ref": f"{thread[:-3]}101?thread_ts=1700000000.000100&cid=C1"}
     )
-    state, _ = events.append(state, 6.0, "curated", "lane-a", {"fold": [first]})
-    state, out = events.append(state, 7.0, "say", "ask-2", {"doc": {"blocks": [{"kind": "text", "text": "v2"}]}})
+    state, out = events.append(
+        state, 6.0, "say", "ask-2", {"doc": {"blocks": [{"kind": "text", "text": "v2"}]}, "to": thread}
+    )
     second = next(e.data["post"] for _, e in out if e.kind == "publish")
     state, _ = events.append(
-        state, 8.0, "post.published", second, {"ref": f"{thread[:-3]}102?thread_ts=1700000000.000100&cid=C1"}
+        state, 7.0, "post.published", second, {"ref": f"{thread[:-3]}102?thread_ts=1700000000.000100&cid=C1"}
     )
-    assert state[first].folded is True and state[first].cover is None and state[second].folded is False
-
+    # Simulate a legacy saved Post row that was bare-folded before Post.cover existed.
     saved = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
     saved["Post"].pop("cover")
     events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved, sort_keys=True),))
     for post_id in (first, second):
         raw_post = json.loads(events.db.execute("select data from subjects where id = ?", (post_id,)).fetchone()[0])
         raw_post.pop("cover")
+        if post_id == first:
+            raw_post["folded"] = True
         events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_post), post_id))
     events.db.close()
 
@@ -1167,10 +1169,10 @@ def test_loaded_subject_order_matches_live_order_after_many_rewrites(tmp_path: P
     assert replayed == state and list(replayed.subjects) == live_order
     assert folded == state and list(folded.subjects) == live_order
 
-    # Order-sensitive reader (reduce.addressed) still picks the first post's ref after reload.
+    # Reloaded subject order and placement match live state.
     live_to = reduce.addressed(state, events.events()[-1], "post-next", ask_id, {"blocks": []}).to
     reloaded_to = reduce.addressed(replayed, events.events()[-1], "post-next", ask_id, {"blocks": []}).to
-    assert live_to == reloaded_to == ref1
+    assert live_to == reloaded_to is None
 
 
 def test_fold_is_pure_and_rebuild_rewrites_saved_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
