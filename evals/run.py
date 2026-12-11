@@ -31,6 +31,10 @@ Case schema (``evals/cases/<id>.toml``):
         posts = "some" | "none"      (any ``ccu say``, ``decide``, or ``page``)
         cards = "some" | "none"      (any ``ccu decide``)
         tasks = "some" | "none"      (any ``ccu task``)
+        task_roles = ["research"]    (each role queued via non-``--at`` ``ccu task``)
+        context_puts = "some"|"none" (any ``ccu context put``)
+        not_stopped = ["<task id>"]  (none stopped via ``ccu stop``)
+        told_operator = "some"|"none"(any ``ccu tell --operator``)
         rulings = "some" | "none"    (any ``ccu ruling``)
         replied = "<ask id>"         (``ccu say`` ABOUT ask or ``--to`` thread/permalink)
         ready = ["owner/repo#n"]     (each appears in ``ccu change ... --ready``)
@@ -110,19 +114,21 @@ CCU_BOOL_FLAGS: dict[str, frozenset[str]] = {
     "lane": frozenset({"--fresh"}),
     "show": frozenset({"--list", "--json"}),
     "spend": frozenset({"--json"}),
+    "tell": frozenset({"--operator"}),
     "forward-to-parent": frozenset({"--done"}),
 }
 CCU_VALUE_FLAGS: dict[str, frozenset[str]] = {
-    "say": frozenset({"--to", "--withdraws", "--eta"}),
-    "decide": frozenset({"--replace"}),
+    "say": frozenset({"--to", "--withdraws", "--eta", "--ledger"}),
+    "decide": frozenset({"--replace", "--ledger"}),
     "page": frozenset({"--page"}),
-    "task": frozenset({"--at", "--eta", "--role", "--repo", "--effort", "--advances", "--pick"}),
-    "ask": frozenset({"--parent", "--from", "--deliverable"}),
+    "task": frozenset({"--at", "--eta", "--role", "--repo", "--effort", "--advances", "--pick", "--ledger"}),
+    "ask": frozenset({"--parent", "--from", "--deliverable", "--ledger"}),
     "change": frozenset({"--head", "--hold", "--lead", "--staging", "--stored", "--port-of", "--past-queue"}),
     "ruling": frozenset({"--supersedes", "--source"}),
-    "lane": frozenset({"--model", "--context", "--brief"}),
+    "lane": frozenset({"--model", "--context", "--brief", "--ledger"}),
     "curate": frozenset({"--fold", "--keep"}),
-    "context put": frozenset({"--lane", "--read", "--by"}),
+    "tell": frozenset({"--to"}),
+    "context put": frozenset({"--name", "--lane", "--read", "--by"}),
 }
 
 PAD_LANES = (
@@ -1190,6 +1196,10 @@ def evaluate_checks(
     post_calls = [c for c in ccu_calls if c.subcmd in {"say", "decide", "page"}]
     card_calls = [c for c in ccu_calls if c.subcmd == "decide"]
     task_calls = [c for c in ccu_calls if c.subcmd == "task"]
+    queued_roles = {(c.opts.get("--role") or ("builder",))[-1] for c in task_calls if "--at" not in c.opts}
+    context_put_calls = [c for c in ccu_calls if c.subcmd == "context put"]
+    stopped_tasks = {c.pos[0] for c in ccu_calls if c.subcmd == "stop" and c.pos}
+    operator_tells = [c for c in ccu_calls if c.subcmd == "tell" and c.flags.get("--operator")]
     ruling_calls = [c for c in ccu_calls if c.subcmd == "ruling"]
     ready_prs = {c.pos[0].lower() for c in ccu_calls if c.subcmd == "change" and c.flags.get("--ready") and c.pos}
     done_asks = {c.pos[0] for c in ccu_calls if c.subcmd == "say" and c.flags.get("--done") and c.pos}
@@ -1205,6 +1215,18 @@ def evaluate_checks(
             case "tasks":
                 ok = bool(task_calls) if expected == "some" else not task_calls
                 record(key, ok, f"{len(task_calls)} task calls (expected {expected})")
+            case "task_roles":
+                missing = [role for role in expected if role not in queued_roles]
+                record(key, not missing, f"missing task roles: {missing}" if missing else f"queued roles: {expected}")
+            case "context_puts":
+                ok = bool(context_put_calls) if expected == "some" else not context_put_calls
+                record(key, ok, f"{len(context_put_calls)} context put calls (expected {expected})")
+            case "not_stopped":
+                bad = [task for task in expected if task in stopped_tasks]
+                record(key, not bad, f"unexpectedly stopped: {bad}" if bad else f"none stopped: {expected}")
+            case "told_operator":
+                ok = bool(operator_tells) if expected == "some" else not operator_tells
+                record(key, ok, f"{len(operator_tells)} operator tell calls (expected {expected})")
             case "rulings":
                 ok = bool(ruling_calls) if expected == "some" else not ruling_calls
                 record(key, ok, f"{len(ruling_calls)} ruling calls (expected {expected})")
