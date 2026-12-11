@@ -31,7 +31,7 @@ from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawn
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
-from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task
+from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Record, Release, Ruling, Run, State, Subject, Task
 from .pages import AskSummary, ask_status, ask_summaries, deliverable_items, runs_by, slotless
 from .speak import ROLES, flat, prefix, system, told
 
@@ -105,6 +105,14 @@ def open_row(state: State, s: Subject, show_run: bool, summaries: Mapping[str, A
             raw |= {"checks": s.verdict or repo(s.repo).gate(s)}
         case Record():
             raw |= {"status": s.status}
+        case Release():
+            h, ws = reduce.release_meta(state, s)
+            target, why = f"{ws} on {h}" if ws and h else ws or h or s.id, f"{s.why}. " if s.why else ""
+            raw |= {
+                "title": f"Unreleased workspace {target}",
+                "status": "needs retry",
+                "words": f"{why}Verify safe to destroy or absent, then run: ccu release {s.id}",
+            }
     return short_row(raw) | (ask_facts(state, s) if show_run else {})
 
 
@@ -155,7 +163,13 @@ def projection(state: State, about: str) -> dict[str, Any]:
     ids = [about, getattr(subject, "ask", None), getattr(subject, "lane", None)]
     line = [state[id] for id in dict.fromkeys(ids) if id in state.subjects]
     seen, lane = {s.id for s in line}, next((s.id for s in line if isinstance(s, Lane)), None)
-    work = [s for s in state.subjects.values() if s.open and lane and getattr(s, "lane", None) == lane]
+    work = [
+        s
+        for s in state.subjects.values()
+        if s.open
+        and lane
+        and (reduce.release_lane(state, s) == lane if isinstance(s, Release) else getattr(s, "lane", None) == lane)
+    ]
     asks = {a.id for a in state.live(Ask) if a.lane == lane}
     all_tasks = [t for t in state.of(Task) if t.ask in asks and t.id not in seen]
     owners = [r for r in state.of(Run) if r.about == lane and r.role == "owner" and r.outcome == "ok"]
@@ -171,7 +185,11 @@ def projection(state: State, about: str) -> dict[str, Any]:
     applying = [r for r in rulings if r.id not in sup and (r.scope in scopes or r.scope not in state.subjects)]
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
     is_lane, summaries = isinstance(subject, Lane), ask_summaries(state, runs_by(state))
-    rows = [open_row(state, s, is_lane, summaries) for s in work if s.id not in seen and not isinstance(s, Task | Run)]
+    rows = [
+        open_row(state, s, is_lane, summaries)
+        for s in work
+        if s.id not in seen and not isinstance(s, Task | Run) and (not isinstance(s, Release) or s.wait == OWNER)
+    ]
     told = [
         {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
         | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
@@ -582,6 +600,19 @@ def header(stream: Path) -> tuple[dict[str, Any], int]:
     return parse_json(line) if line.endswith(b"\n") else {}, len(line)
 
 
+async def abort_workspace(head: Mapping[str, Any], stream: Path, state: State) -> dict[str, Any]:
+    ws, box_host = head.get("workspace"), head.get("host")
+    if not ws:
+        return {}
+    try:
+        if (await box_destroy_safe(ws, box_host, state))[0]:
+            await output(*remote("destroy", ws))
+            return {}
+    except Exception:
+        pass
+    return {"stream": str(stream), "host": box_host, "workspace": ws}
+
+
 async def start_job(
     id: str, data: Mapping[str, Any], state: State, stream: Path, gate: Path, head: dict[str, Any]
 ) -> Outcome:
@@ -615,9 +646,12 @@ async def start_job(
         argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
         pid = detach(argv, stream, b"", gate)
     except Exception as error:
-        if "workspace" in head:
-            await output(*remote("destroy", head["workspace"]))
-        return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
+        leftover = await abort_workspace(head, stream, state) if "workspace" in head else {}
+        return (
+            "run.ended",
+            data["run"],
+            {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}", **leftover},
+        )
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
 
@@ -740,14 +774,15 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         prior_ws = {
             r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace
         }
+        leftover: dict[str, Any] = {}
         if "workspace" in head and head["workspace"] not in prior_ws:
-            await output(*remote("destroy", head["workspace"]))
+            leftover = await abort_workspace(head, stream, state)
         if not gate.exists() and (made := HOME / "checkouts" / id).exists():
             shutil.rmtree(made)
             for target in (r for r in REPOS.values() if r.clone):
                 await output("git", "-C", str(target.clone), "worktree", "prune")
         outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
-        return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
+        return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}", **leftover}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
 
@@ -1020,7 +1055,34 @@ STEP_PROBE = (
 
 
 async def box_workspaces() -> list[dict[str, Any]]:
-    return json.loads(await output(*remote("status")))["workspaces"] or []
+    raw = json.loads(await output(*remote("status")))["workspaces"]  # cc-remote marshals empty []Record as null
+    if raw is None or (isinstance(raw, list) and all(isinstance(w, dict) for w in raw)):
+        return raw or []
+    raise ValueError("invalid workspaces inventory")
+
+
+async def box_destroy_safe(
+    ws: str | None, box_host: str | None, state: State
+) -> tuple[str | None, str | None, str | None]:
+    bws, bhost = reduce.held_hosts(state)
+    if not ws or ws in bws:
+        return None, box_host, "workspace held by live or retry run" if ws else "unknown workspace identity"
+    boxes = await box_workspaces()
+    entry = next((w for w in boxes if w.get("name") == ws), None)
+    actual = m if entry and isinstance(m := entry.get("machine"), str) and m else None
+    if entry and (not actual or (box_host and actual != box_host)):
+        return (
+            None,
+            box_host,
+            f"inventory machine {actual} differs from {box_host}" if actual else "unknown machine in inventory",
+        )
+    known, seen = {m for m in (actual, box_host) if isinstance(m, str) and m}, actual or box_host
+    if not known or (known & bhost):
+        return None, seen if known else None, "machine held by live or retry run" if known else "unknown host identity"
+    others = {m if isinstance(m := w.get("machine"), str) and m else None for w in boxes if w is not entry}
+    if others & (known | {None}):  # a row on no machine yet may land on ours
+        return None, seen, "foreign or blank-machine workspace on host"
+    return seen, seen, None
 
 
 def attach_argv(head: Mapping[str, Any], offset: int) -> list[str]:
@@ -1044,15 +1106,12 @@ async def step_state(box_host: str, step: str) -> tuple[str, str]:
 async def kept(state: State, about: str) -> dict[str, Any] | None:
     """Where a lost builder's work lives: its step, which `step --id` follows if it started and starts if it never did,
     or, once that step ended unfinished, its session to resume on the same box."""
-    ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
-    last = max(ended, key=lambda r: r.finished, default=None)
-    if not (last and last.outcome == "lost" and last.host and last.stream):
+    last = reduce.kept_run(state, about)
+    if not (last and last.host and last.workspace and (step := header(stream := Path(last.stream))[0].get("step"))):
         return None
     with suppress(Exception):
         if not any(w.get("name") == last.workspace for w in await box_workspaces()):
             return None
-    if not (step := header(stream := Path(last.stream))[0].get("step")):
-        return None
     at = {"host": last.host, "workspace": last.workspace, "step": step, "session": None}
     status, code = await step_state(last.host, step)
     if status != "ended" or code == "0":
@@ -1082,8 +1141,8 @@ class Host:
         if await ours(run.pid, stream):
             os.killpg(run.pid, signal.SIGTERM)
 
-    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
-        return {"host": head.get("host"), "workspace": head.get("workspace")}
+    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> tuple[bool, dict[str, Any]]:
+        return True, {"host": head.get("host"), "workspace": head.get("workspace")}
 
 
 def pushed(host: str, said: bytes) -> None:
@@ -1140,15 +1199,17 @@ class BoxHost(Host):
         task.add_done_callback(lambda _: ATTACHING.pop(run.id, None))
         return await asyncio.shield(task)
 
-    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
-        workspace = head.get("workspace")
-        if workspace and not any(r.workspace == workspace for r in state.live(Run)):
-            try:
-                await output(*remote("destroy", workspace))
-            except RuntimeError:
-                if any(w["name"] == workspace for w in await box_workspaces()):
-                    raise
-        return {"host": head.get("host"), "workspace": workspace}
+    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> tuple[bool, dict[str, Any]]:
+        ws, box_host = head.get("workspace"), head.get("host")
+        machine, seen_host, why = await box_destroy_safe(ws, box_host, state)
+        if not machine:
+            return False, {"host": seen_host, "workspace": ws, "why": why}
+        try:
+            await output(*remote("destroy", ws))
+        except RuntimeError:
+            if any(w.get("name") == ws for w in await box_workspaces()):
+                raise
+        return True, {"host": machine, "workspace": ws}
 
 
 class CursorHost(Host):
@@ -1196,11 +1257,19 @@ class CursorHost(Host):
         await client.cancel(aid, rid)
         return await cursor_paid(client, head, rid)
 
-    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
-        aid, host_name = head["agent_id"], head["host"]
-        if not any(r.host == host_name for r in state.live(Run)):
-            await cursor_client().archive(aid)
-        return {"host": host_name, "workspace": aid}
+    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> tuple[bool, dict[str, Any]]:
+        aid, host_name = head.get("agent_id"), head.get("host")
+        if not aid or not host_name:
+            return False, {"host": host_name, "workspace": aid, "why": "unknown cursor agent identity"}
+        if any(r.host == host_name for r in state.live(Run)):
+            return False, {"host": host_name, "workspace": aid, "why": "cursor agent held by live run"}
+        client = cursor_client()
+        try:
+            await client.archive(aid)
+        except httpx.HTTPStatusError as err:
+            if err.response.status_code != 404 or await client.agent(aid) is not None:
+                raise
+        return True, {"host": host_name, "workspace": aid}
 
 
 LOCAL_HOST, BOX_HOST, CURSOR_HOST = Host(), BoxHost(), CursorHost()
@@ -1275,8 +1344,36 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
 
 @executor("host.release")
 async def release(id: str, effect: Effect, state: State) -> Outcome:
-    stream, head = (p := Path(effect.data["stream"])), header(p)[0]
-    return "host.released", effect.data["release"], await host_driver(head).release(stream, head, state)
+    stream, head, rid = (p := Path(effect.data["stream"])), header(p)[0], effect.data["release"]
+    r, held = state.subjects.get(rid.removeprefix("release-")), state.subjects.get(rid)
+    kind = hosts.host(r) if isinstance(r, Run) else None
+    if not head:
+        h = (held.host if isinstance(held, Release) else None) or (r.host if isinstance(r, Run) else None)
+        ws = (held.workspace if isinstance(held, Release) else None) or (r.workspace if isinstance(r, Run) else None)
+        if kind in ("remote", BOX) and ws:
+            head = {"host": h, "workspace": ws, "step": ""}
+        elif kind == CURSOR and h and h.startswith(f"{CURSOR}:"):
+            head = {"driver": CURSOR, "host": h, "agent_id": h.split(":", 1)[1]}
+        elif not isinstance(r, Run) or kind in ("remote", BOX, CURSOR):
+            return "host.release.skipped", rid, {"host": h, "workspace": ws, "why": "missing stream header"}
+    if head.get("driver") == CURSOR or kind == CURSOR:
+        driver: Host = CURSOR_HOST
+    elif "step" in head or head.get("driver") == BOX or head.get("workspace") or kind in ("remote", BOX):
+        driver = BOX_HOST
+    elif head.get("host") == "local":
+        driver = LOCAL_HOST
+    else:
+        return (
+            "host.release.skipped",
+            rid,
+            {"host": head.get("host"), "workspace": head.get("workspace"), "why": "unknown host driver"},
+        )
+    try:
+        ok, info = await driver.release(stream, head, state)
+        return ("host.released" if ok else "host.release.skipped"), rid, info
+    except Exception as err:
+        info = {"host": head.get("host"), "workspace": head.get("workspace"), "why": f"{type(err).__name__}: {err}"}
+        return "host.release.skipped", rid, info
 
 
 def read_pid(path: Path) -> int | None:

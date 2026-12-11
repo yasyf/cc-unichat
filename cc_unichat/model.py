@@ -178,6 +178,10 @@ class Run(Subject):
 class Release(Subject):
     stream: str
     tries: int = 0
+    lane: str | None = None
+    host: str | None = None
+    workspace: str | None = None
+    why: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

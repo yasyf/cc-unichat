@@ -1080,9 +1080,17 @@
     }
   },
   "Release": {
+    "host": {
+      "default": true,
+      "type": "str | None"
+    },
     "id": {
       "default": false,
       "type": "str"
+    },
+    "lane": {
+      "default": true,
+      "type": "str | None"
     },
     "stream": {
       "default": false,
@@ -1103,6 +1111,14 @@
     "wait": {
       "default": false,
       "type": "Wait | None"
+    },
+    "why": {
+      "default": true,
+      "type": "str | None"
+    },
+    "workspace": {
+      "default": true,
+      "type": "str | None"
     }
   },
   "Ruling": {

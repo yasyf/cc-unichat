@@ -101,7 +101,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 
 def usage(*verbs: str) -> str:
     named = verbs or (
-        *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
+        *"say curate decide task job stop release lane ask deliverable ask-parent forward-to-parent".split(),
         *"reply show log ruling page check spend problem tell".split(),
         "context put",
     )
@@ -414,6 +414,13 @@ def deliverable(ask: str, text: str) -> None:
 def stop(task: str, why: str) -> None:
     """Stop a task your lane queued. The owner reads WHY on the dashboard, so address them as "you"."""
     send("task.stopped", task, why=why)
+
+
+@main.command()
+@click.argument("subject")
+def release(subject: str) -> None:
+    """Retry releasing an unresolved workspace or host once verified safe to destroy or absent."""
+    send("host.release.retry", subject if subject.startswith("release-") else f"release-{subject}")
 
 
 @main.command()

@@ -8,7 +8,7 @@ from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import reduce
+from . import model, reduce
 from .changes import Approval, Change, PastQueue, read, setting
 from .hosts import LOCAL, META, PROFILES, capped, holds, local, queued, running, seq
 from .meta import Defect
@@ -282,6 +282,14 @@ def summary(state: State, at: float) -> dict[str, Any]:
     return out | {"meta_share": by["class"].get("meta", 0.0) / total if total else 0.0, **hosts(state, at)}
 
 
+def release_row(state: State, r: model.Release) -> dict[str, Any]:
+    h, ws, lane = *reduce.release_meta(state, r), reduce.release_lane(state, r)
+    st = "needs retry" if r.wait == OWNER else "waiting" if r.wait and r.wait.until else "retrying"
+    row: dict[str, Any] = {"id": r.id, "lane": lane, "host": h, "workspace": ws, "status": st, "tries": r.tries}
+    row |= ({"waiting_on": sorted(r.wait.until)} if r.wait and r.wait.until else {}) | ({"why": r.why} if r.why else {})
+    return row | ({"next": f"ccu release {r.id}"} if r.wait == OWNER else {})
+
+
 def hosts(state: State, at: float) -> dict[str, Any]:
     (start, end), runs = bounds(at, zone := budget(state).zone), spent(state, at, zone)
     loc = [
@@ -290,7 +298,9 @@ def hosts(state: State, at: float) -> dict[str, Any]:
         if local(r) and r.started is not None and r.started < end and (r.finished or end) >= start
     ]
     rel = sum(1 for r in runs if r.finished is not None and r.stream and holds(r))
-    return {"released": rel, "held": sorted(r.id for r in state.live(Run) if r.held is not None), "local": loc}
+    unrel = [release_row(state, r) for r in sorted(state.live(model.Release), key=lambda r: r.id)]
+    held = sorted(r.id for r in state.live(Run) if r.held is not None)
+    return {"released": rel, "held": held, "local": loc, "unreleased": unrel}
 
 
 def age(started: float | None, at: float) -> str:
@@ -332,7 +342,19 @@ def live(state: State, at: float) -> str:
         cid, ch = (d.change, state.subjects.get(d.change)) if pr else (d.id, None)
         title = (ch.title if isinstance(ch, Change) and ch.title else d.title or d.doc.get("title") or cid)[:60]
         cards.append(f"  {cid}  {'pr' if pr else 'decision'}  {d.lane}  {title}")
+    unrel = []
+    for r in sorted(state.live(model.Release), key=lambda r: r.id):
+        h, ws = reduce.release_meta(state, r)
+        box = f"{h} ({ws})" if h and ws and ws != h else ws or h or "-"
+        if r.wait == OWNER:
+            st = f"needs retry (ccu release {r.id})"
+        elif r.wait and r.wait.until:
+            st = f"waiting on {', '.join(sorted(r.wait.until))}"
+        else:
+            st = f"retrying ({r.tries}/{reduce.RELEASE_TRIES})"
+        unrel.append(f"  {r.id}  {reduce.release_lane(state, r)}  {box}  {st}")
     parts = (("Lanes", lanes), ("Running", runs), ("Queued", queue), ("Open cards", cards))
+    parts = (*parts, ("Unreleased", unrel)) if unrel else parts
     return "\n".join(f"{name} ({len(rows)}):\n" + "\n".join(rows) if rows else f"{name}: none" for name, rows in parts)
 
 

@@ -14,14 +14,14 @@ from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spen
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
-from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
+from .model import Ask, Decision, Effect, Event, Lane, Release, Run, State, Task
 from .run import ask_facts
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
-    "say decide page task task.stopped ruling change.reported lane.configured context.put "
+    "say decide page task task.stopped host.release.retry ruling change.reported lane.configured context.put "
     "lane.asked ask.deliverable curated problem tell".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
@@ -47,6 +47,11 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             return f"{subject} is not a task"
         parent_reply = target.role == "parent" and state[target.lane].parent == lane
         ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
+        return None if ok else f"{subject} is outside this run's lane"
+    if kind == "host.release.retry":
+        if not isinstance(target := subjects.get(subject), Release) or not target.open:
+            return f"{subject} is not an open release"
+        ok = (local and not data.get("run")) or bool(lane and lane == reduce.release_lane(state, target))
         return None if ok else f"{subject} is outside this run's lane"
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
@@ -130,6 +135,23 @@ def mail(ev: Event) -> dict[str, str]:
     if ev.kind in ("change.read", "github"):
         pr = ev.subject if ev.kind == "change.read" else f"{ev.subject}#{d['numbers'][0]}"
         return {"kind": "change", "text": f"{pr} {'closed' if d.get('gone') else d['state']}"}
+    if ev.subject.startswith("release-"):
+        t = (
+            f"{d['workspace']} on {d['host']}"
+            if d.get("workspace") and d.get("host")
+            else d.get("workspace") or d.get("host") or ev.subject
+        )
+        why = f" ({d['why']})" if d.get("why") else ""
+        return {
+            "kind": ev.kind,
+            "text": f"{ev.subject}: {t} not released{why}; verify safe or absent, then run `ccu release {ev.subject}`",
+        }
+    if ev.kind == "daemon.started" and (left := d.get("stranded")):
+        ids = ", ".join(f"release-{i}" for i in left)
+        return {
+            "kind": ev.kind,
+            "text": f"unreleased workspaces handed off (no auto-destroy): {ids}; run `ccu release <id>` once verified",
+        }
     return {"kind": ev.kind, "text": f"{d['lane']}: {body}" if ev.kind == "cci.record" and d.get("lane") else body}
 
 
@@ -270,7 +292,9 @@ class Daemon:
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
-        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
+        skip, done = self.log.last_at("host.release.skipped"), self.log.last_at("host.released")
+        left = [r.id for r in reduce.stranded(self.state, skip, done)]
+        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at), ("stranded", left)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
         if stale := {
             id
@@ -300,7 +324,12 @@ class Daemon:
         kind, subject, data = request["kind"], request["subject"], request.get("data") or {}
         if kind == "show" and data.get("list"):
             ties, subjects = ("lane", "ask", "about"), self.state.subjects.values()
-            under = [s for s in subjects if subject in (getattr(s, f, None) for f in ties)]
+            under = [
+                s
+                for s in subjects
+                if subject in (getattr(s, f, None) for f in ties)
+                or (isinstance(s, Release) and reduce.release_lane(self.state, s) == subject)
+            ]
             under = under if subject else [s for s in subjects if isinstance(s, Lane)]
             return {s.id: f"{type(s).__name__} {'open' if s.open else 'closed'}" for s in under}
         if kind == "show":
@@ -308,6 +337,8 @@ class Daemon:
                 if isinstance(found, Task):
                     runs = [r.id for r in self.state.of(Run) if r.about == subject and r.role != "judge"]
                     return asdict(found) | {"runs": runs}
+                if isinstance(found, Release):
+                    return asdict(found) | spend.release_row(self.state, found)
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
                 return asdict(found) | ask_facts(self.state, found)
