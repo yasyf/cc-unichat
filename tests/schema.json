@@ -848,6 +848,10 @@
       "default": false,
       "type": "str"
     },
+    "run": {
+      "default": true,
+      "type": "str | None"
+    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -855,6 +859,10 @@
     "title_digest": {
       "default": true,
       "type": "str | None"
+    },
+    "tries": {
+      "default": true,
+      "type": "int"
     },
     "wait": {
       "default": false,
