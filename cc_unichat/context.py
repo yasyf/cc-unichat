@@ -256,10 +256,10 @@ def owns(r: Record, op: str | None = None, pr: int | None = None, cl: Any = None
     return (r.op == op if r.op else r.pr is None) if op else r.pr is None
 
 
-def snap(r: Record, m: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def snap(r: Record, m: Mapping[str, Any] | None = None, run: Any = ...) -> dict[str, Any]:
     s, ln = (m["status"], m.get("lane") or r.lane) if m else ("open" if r.status == "pending" else r.status, r.lane)
     ti, ci = (m["title"], tuple(m.get("cites") or ())) if m else (r.title, r.cites)
-    return {"status": s, "lane": ln, "title": ti, "cites": ci, "run": r.run}
+    return {"status": s, "lane": ln, "title": ti, "cites": ci, "run": r.run if run is ... else run}
 
 
 def release_pending(state: State, ids: Iterable[str], status: str, **kw: Any) -> tuple[State, bool, dict]:
@@ -427,7 +427,9 @@ def written(state: State, event: Event) -> Result:
             ext: dict[str, Any] = {"lane": lane or r.lane, "op": op_id}
             ext |= {"title": ed["title"], "cites": tuple(ed.get("cites") or ()), "run": d.get("run")} if ed else {}
             if cl["state"] == "MERGED" or (cl["state"] == "CLOSED" and r.commit and base):
-                ext |= {"prior": snap(r, base) if base else (r.prior or snap(r)), "commit": head or r.commit}
+                pr_r = r.prior
+                kr = r.run if cl["state"] == "MERGED" else (pr_r["run"] if pr_r and "run" in pr_r else r.run)
+                ext |= {"prior": snap(r, base, kr) if base else (pr_r or snap(r)), "commit": head or r.commit}
             recs.append(replace(r, pr=pr, **ext))
         return (state.put(*recs) if recs else state), []
     if not d.get("unchanged"):
@@ -443,7 +445,8 @@ def written(state: State, event: Event) -> Result:
             cur = (item["status"], item["title"], tuple(item.get("cites") or ()), ln.id if ln else item.get("lane"))
             same = pr_c and cur == tuple(pr_c.get(k) for k in ("status", "title", "cites", "lane"))
             c = r.commit if cl is None and r.commit and same else head or r.commit
-            state, woke = apply_entry(state, rep, c, item, event.at, pr_c["run"] if pr_c and "run" in pr_c else r.run)
+            kr = r.run if cl and cl["state"] == "MERGED" else (pr_c["run"] if pr_c and "run" in pr_c else r.run)
+            state, woke = apply_entry(state, rep, c, item, event.at, kr)
             wake |= {woke} if woke else set()
         else:
             kw = {"op": op_id, "claimed": claimed, "repo": rn, "drop_pr": True, "head": head, "sync": sync}

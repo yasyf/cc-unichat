@@ -3807,14 +3807,20 @@ async def test_editing_existing_record_attributes_putting_run_metadata_and_prese
     monkeypatch.setattr(run, "HOME", tmp_path)
     prs, base_gh = merge_gh(origin, default_ref, 200)
     pr_states: dict[int, str] = {}
+    hold_prs: set[int] = {202}
 
     async def fake_gh(*argv: str) -> str:
         if argv[:2] == ("pr", "view"):
             return json.dumps({"state": pr_states.get(int(argv[2]), "OPEN")})
-        res = await base_gh(*argv)
         if argv[:2] == ("pr", "merge"):
-            pr_states[int(argv[2].rstrip("/").rpartition("/")[2])] = "MERGED"
-        return res
+            num = int(argv[2].rstrip("/").rpartition("/")[2])
+            if num in hold_prs:
+                pr_states[num] = "OPEN"
+                return ""
+            res = await base_gh(*argv)
+            pr_states[num] = "MERGED"
+            return res
+        return await base_gh(*argv)
 
     monkeypatch.setattr(context, "gh", fake_gh)
 
@@ -4003,6 +4009,32 @@ async def test_editing_existing_record_attributes_putting_run_metadata_and_prese
         "run": "run-210",
     }
     assert [row["title"] for row in pages.produced(state).get("run-211", [])] == ["Follow-up OB001"]
+
+    # Probe handoff after a CLOSED unmerged PR on a committed record keeps prior["run"] (not the closed PR's run).
+    pr_states[202] = "CLOSED"
+    state, closed_probe = log.append(
+        state,
+        day_ts + 6.5,
+        "context.put",
+        "lane-store",
+        {
+            "name": "ob1.md",
+            "text": "---\nid: OB001\nkind: observation\ncites: [RQ006]\n---\n# Retry after close\n",
+            "read": sha_m,
+            "run": "run-212",
+        },
+    )
+    cwk, cws, cwd = await context.write(closed_probe[0][0], closed_probe[0][1], state)
+    assert cwk == "context.written" and cwd["pr"].endswith("/203")
+    state, _ = log.append(state, day_ts + 6.6, cwk, cws, cwd)
+    assert (state["store-v2/OB001"].run, state["store-v2/OB001"].title) == ("run-212", "Retry after close")
+    assert state["store-v2/OB001"].prior == {
+        "status": "closed",
+        "lane": "lane-store",
+        "title": "Merged OB001",
+        "cites": ("RQ004",),
+        "run": "run-210",
+    }
     _ = base_notes
 
 
@@ -4354,6 +4386,7 @@ async def test_release_reconciles_held_paths_with_main_past_cursor_and_isolates_
             repo="o/docs",
             pr=142,
             commit=sha0,
+            run="run-142",
             prior={"status": "open", "lane": "lane-a", "title": "Base OB002", "cites": (), "run": "run-0"},
             lane="lane-a",
             op="op-142",
@@ -4368,13 +4401,14 @@ async def test_release_reconciles_held_paths_with_main_past_cursor_and_isolates_
             repo="o/docs",
             pr=143,
             commit="",
+            run="run-143",
             lane="lane-a",
             op="op-143",
         ),
     )
-    for rec_id, path, want_status, want_title, want_cites in (
-        ("store-v2/OB002", ob2_path, "closed", "Merged OB002", ("RQ005",)),
-        ("store-v2/OB003", ob3_path, "done", "Landed OB003", ("RQ006",)),
+    for rec_id, path, want_status, want_title, want_cites, want_run in (
+        ("store-v2/OB002", ob2_path, "closed", "Merged OB002", ("RQ005",), "run-142"),
+        ("store-v2/OB003", ob3_path, "done", "Landed OB003", ("RQ006",), "run-143"),
     ):
         exact = git(origin, "show", f"{sha_u}:{path}") + "\n"
         state, u_put = log.append(
@@ -4386,11 +4420,20 @@ async def test_release_reconciles_held_paths_with_main_past_cursor_and_isolates_
         state, u_out = log.append(state, ts + 9.1, uk, us, ud)
         assert u_out == []
         settled = state[rec_id]
-        assert (settled.status, settled.title, settled.cites, settled.commit, settled.pr, settled.prior) == (
+        assert (
+            settled.status,
+            settled.title,
+            settled.cites,
+            settled.commit,
+            settled.run,
+            settled.pr,
+            settled.prior,
+        ) == (
             want_status,
             want_title,
             want_cites,
             sha_u,
+            want_run,
             None,
             None,
         )
