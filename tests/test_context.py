@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from click.testing import CliRunner
 
@@ -17,7 +18,7 @@ from cc_unichat.daemon import TOOLS, Daemon
 from cc_unichat.effects import Outcome, Refused
 from cc_unichat.hosts import CursorCloud
 from cc_unichat.log import Log
-from cc_unichat.model import Decision, Effect, Lane, Record, Ruling, State, until
+from cc_unichat.model import Decision, Effect, Lane, Record, Ruling, Run, State, until
 from cc_unichat.reduce import RULES
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_cci import record, served
@@ -955,8 +956,17 @@ async def test_cli_lane_context_put_and_search_against_real_daemon_and_socket(
     written: list[dict[str, Any]] = []
 
     async def fake_write(id: str, effect: Effect, state: State) -> Outcome:
-        written.append(dict(effect.data))
-        return "context.written", effect.data["id"], {"repo": effect.data["repo"], "path": effect.data["path"]}
+        written.append(d := dict(effect.data))
+        if "Broken" in d["text"]:
+            failed = {
+                "op_id": d["op"],
+                "id": d["id"],
+                "repo": d["repo"],
+                "lane": d["lane"],
+                "error": "RuntimeError('no PR')",
+            }
+            return "context.failed", d["id"], failed
+        return "context.written", d["id"], {"repo": d["repo"], "path": d["path"], "op": d["op"], "pr": "o/docs/pull/7"}
 
     async def fake_channel(id: str, effect: Effect, state: State) -> Outcome:
         return "lane.configured", effect.data["lane"], {"channel": "C99"}
@@ -1007,7 +1017,8 @@ async def test_cli_lane_context_put_and_search_against_real_daemon_and_socket(
             put_ok = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["context", "put", str(rec_file), "--lane", "lane-store"]
             )
-            assert put_ok.exit_code == 0
+            assert put_ok.exit_code == 0 and json.loads(put_ok.stdout)["pr"] == "o/docs/pull/7"
+            assert "accepted ctx-op-" in put_ok.stderr and json.loads(put_ok.stdout)["op"].startswith("ctx-op-")
             await drain()
             assert len(written) == 1
             assert written[0]["id"] == "store-v2/CH01"
@@ -1017,6 +1028,13 @@ async def test_cli_lane_context_put_and_search_against_real_daemon_and_socket(
                 CliRunner().invoke, cli.main, ["context", "put", str(rec_file), "--lane", "lane-missing"]
             )
             assert put_bad.exit_code == 1
+
+            rec_file.write_text("---\nkind: chunk\nstatus: open\n---\n# Broken lexer\n")
+            put_failed = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["context", "put", str(rec_file), "--lane", "lane-store"]
+            )
+            assert put_failed.exit_code == 1 and "RuntimeError('no PR')" in put_failed.output
+            assert daemon.watchers == [] and daemon.state["store-v2/CH02"].status == "failed"
 
             (pusher / "context/store-v2/rulings").mkdir(parents=True, exist_ok=True)
             merged_rel = "context/store-v2/rulings/RL009-fresh.md"
@@ -1400,10 +1418,11 @@ async def test_context_put_returns_record_and_bundles_multiple_files_into_one_pr
             one = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["context", "put", str(f1), "--lane", "lane-store"]
             )
-            assert one.exit_code == 0
-            one_reply = json.loads(one.output)
+            assert one.exit_code == 0 and "accepted ctx-op-" in one.stderr
+            one_reply = json.loads(one.stdout)
             assert one_reply["id"] == "store-v2/CH01"
             assert one_reply["path"] == "context/store-v2/plans/CH01-lexer.md"
+            assert one_reply["pr"] == "https://github.com/o/docs/pull/11"
             assert "records" not in one_reply
             await drain()
             assert daemon.state["store-v2/CH01"].pr == 11
@@ -1421,8 +1440,8 @@ async def test_context_put_returns_record_and_bundles_multiple_files_into_one_pr
             many = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["context", "put", str(f2), str(f3), "--lane", "lane-store"]
             )
-            assert many.exit_code == 0
-            many_reply = json.loads(many.output)
+            assert many.exit_code == 0 and "accepted ctx-op-" in many.stderr
+            many_reply = json.loads(many.stdout)
             assert many_reply["id"] == "store-v2/CH02"
             assert many_reply["records"] == [
                 {"id": "store-v2/CH02", "path": "context/store-v2/plans/CH02-parser.md"},
@@ -2001,7 +2020,7 @@ async def test_context_put_refuses_stale_overwrite_when_main_blob_differs_from_r
         )
 
     fk, _, fd = await context.write("1.0", put_effect(""), State())
-    assert fk == "context.failed" and "no --read" in fd["error"] and gh_calls == []
+    assert fk == "context.failed" and f"{notes_rel} is on main: pass --read" in fd["error"] and gh_calls == []
 
     (proj / "unrelated.md").write_text("# Other\n")
     git(clone, "add", ".")
@@ -2257,3 +2276,555 @@ def test_a_research_run_that_files_nothing_puts_nothing_into_the_lane_context(tm
     assert state["run-4"].result == "Lean beats Verus."
     assert not [e for _, e in out if e.kind.startswith("context.")]
     assert not list(state.of(Record))
+
+
+@pytest.mark.anyio
+async def test_context_put_refuses_copied_stale_text_in_fresh_checkout_and_allows_new_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    proj = clone / "context/store-v2"
+    (proj / "plans").mkdir(parents=True)
+    ch01_rel = "context/store-v2/plans/CH01-lexer.md"
+    v1 = "---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Lexer v1\n"
+    v2 = "---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Lexer v2\n"
+    (clone / ch01_rel).write_text(v1)
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "v1")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    (clone / ch01_rel).write_text(v2)
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "v2")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    sha2 = git(clone, "rev-parse", "HEAD")
+
+    fresh = tmp_path / "fresh"
+    subprocess.run(["git", "clone", "-q", str(origin), str(fresh)], check=True)
+    assert git(fresh, "rev-parse", "HEAD") == sha2
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    gh_calls: list[tuple[str, ...]] = []
+    pr_num = 20
+
+    async def fake_gh(*argv: str) -> str:
+        nonlocal pr_num
+        gh_calls.append(argv)
+        if argv[:2] == ("pr", "create"):
+            pr_num += 1
+            return f"https://github.com/o/docs/pull/{pr_num}\n"
+        return ""
+
+    monkeypatch.setattr(context, "gh", fake_gh)
+
+    async def fake_channel(id: str, effect: Effect, state: State) -> Outcome:
+        return "lane.configured", effect.data["lane"], {"channel": "C99"}
+
+    async def fake_title(id: str, effect: Effect, state: State) -> Outcome:
+        return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
+
+    daemon = Daemon(
+        Log(tmp_path / "log.db"),
+        {
+            "context.write": context.write,
+            "context.read": context.read,
+            "channel.create": fake_channel,
+            "title": fake_title,
+        },
+    )
+
+    async def drain() -> None:
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            daemon.submit("lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"})
+            await drain()
+
+            # Copy stale v1 text into a fresh checkout at sha2 (both in-place and as a copied file).
+            (fresh / ch01_rel).write_text(v1)
+            copied = fresh / "stale-copy.md"
+            copied.write_text(v1)
+            for target in (fresh / ch01_rel, copied):
+                res = await asyncio.to_thread(
+                    CliRunner().invoke, cli.main, ["context", "put", str(target), "--lane", "lane-store"]
+                )
+                assert res.exit_code == 1
+                assert "accepted ctx-op-" in res.stderr
+                assert f"{ch01_rel} is on main: pass --read" in res.output
+                assert gh_calls == []
+
+            # Symbolic/unknown --read values cannot bypass staleness checks.
+            for bad_read in ("HEAD", "main", "deadbeef"):
+                bad = await asyncio.to_thread(
+                    CliRunner().invoke,
+                    cli.main,
+                    ["context", "put", str(copied), "--lane", "lane-store", "--read", bad_read],
+                )
+                assert bad.exit_code == 1 and "invalid --read commit" in bad.output and gh_calls == []
+
+            # Stale explicit --read is refused with actionable instructions.
+            stale = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["context", "put", str(copied), "--lane", "lane-store", "--read", sha1],
+            )
+            assert stale.exit_code == 1 and f"changed on main since {sha1}" in stale.output and gh_calls == []
+
+            # Explicit fresh --read succeeds and prints PR.
+            (fresh / ch01_rel).write_text("---\nid: CH01\nkind: chunk\nstatus: done\n---\n# Lexer v3\n")
+            ok = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["context", "put", str(fresh / ch01_rel), "--lane", "lane-store", "--read", sha2],
+            )
+            assert ok.exit_code == 0 and json.loads(ok.stdout)["pr"] == "https://github.com/o/docs/pull/21"
+
+            # New record inside fresh checkout needs no inferred --read.
+            new_file = fresh / "new-chunk.md"
+            new_file.write_text("---\nkind: chunk\nstatus: open\n---\n# Brand new parser\n")
+            created = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["context", "put", str(new_file), "--lane", "lane-store"]
+            )
+            assert created.exit_code == 0 and json.loads(created.stdout)["pr"] == "https://github.com/o/docs/pull/22"
+            puts = [e for e in daemon.log.events() if e.kind == "context.put"]
+            assert puts[-1].data["read"] == ""
+    finally:
+        await drain()
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_context_put_checks_mismatched_stamped_target_each_path_and_pending_reput(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    proj = clone / "context/store-v2"
+    (proj / "plans").mkdir(parents=True)
+    ch01_rel = "context/store-v2/plans/CH01-lexer.md"
+    ch02_rel = "context/store-v2/plans/CH02-parser.md"
+    (clone / ch01_rel).write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Lexer\n")
+    (clone / ch02_rel).write_text("---\nid: CH02\nkind: chunk\nstatus: open\n---\n# Parser\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed ch01 ch02")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+
+    fresh = tmp_path / "fresh"
+    subprocess.run(["git", "clone", "-q", str(origin), str(fresh)], check=True)
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    gh_calls: list[tuple[str, ...]] = []
+
+    async def fake_gh(*argv: str) -> str:
+        gh_calls.append(argv)
+        return "https://github.com/o/docs/pull/31\n" if argv[:2] == ("pr", "create") else ""
+
+    monkeypatch.setattr(context, "gh", fake_gh)
+
+    async def fake_channel(id: str, effect: Effect, state: State) -> Outcome:
+        return "lane.configured", effect.data["lane"], {"channel": "C99"}
+
+    async def fake_title(id: str, effect: Effect, state: State) -> Outcome:
+        return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
+
+    daemon = Daemon(
+        Log(tmp_path / "log.db"),
+        {
+            "context.write": context.write,
+            "context.read": context.read,
+            "channel.create": fake_channel,
+            "title": fake_title,
+        },
+    )
+
+    async def drain() -> None:
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            daemon.submit("lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"})
+            await drain()
+
+            # 1. Mismatched stamped target: a file at CH02's path carries id: CH01 (resolving to CH01-lexer.md).
+            (fresh / ch02_rel).write_text("---\nid: CH01\nkind: chunk\nstatus: done\n---\n# Hijack\n")
+            mismatched = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["context", "put", str(fresh / ch02_rel), "--lane", "lane-store"]
+            )
+            assert mismatched.exit_code == 1
+            assert f"{ch01_rel} is on main: pass --read" in mismatched.output
+            assert gh_calls == []
+
+            # 2. Multi-file put checks every path: first is brand-new, second targets existing CH01 without --read.
+            brand_new = fresh / "new.md"
+            brand_new.write_text("---\nkind: chunk\nstatus: open\n---\n# Fresh chunk\n")
+            batch = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["context", "put", str(brand_new), str(fresh / ch02_rel), "--lane", "lane-store"],
+            )
+            assert batch.exit_code == 1 and f"{ch01_rel} is on main: pass --read" in batch.output and gh_calls == []
+
+            # 3. Duplicate resolved id across two submitted files is refused before queueing.
+            dup_a, dup_b = fresh / "a.md", fresh / "b.md"
+            dup_a.write_text("---\nid: CH01\nkind: chunk\n---\n# A\n")
+            dup_b.write_text("---\nid: CH01\nkind: chunk\n---\n# B\n")
+            dup = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["context", "put", str(dup_a), str(dup_b), "--lane", "lane-store"]
+            )
+            assert dup.exit_code == 1 and "duplicate" in dup.output and gh_calls == []
+
+            # 4. Numbered-id slug collision on main is refused even if the id was resolved to another path.
+            eff = Effect(
+                "context.write",
+                {
+                    "repo": "o/docs",
+                    "base": "context/store-v2",
+                    "path": "context/store-v2/plans/CH01-other-slug.md",
+                    "text": "---\nid: CH01\nkind: chunk\n---\n# Other slug\n",
+                    "id": "store-v2/CH01",
+                    "title": "Other slug",
+                    "lane": "lane-store",
+                    "read": "",
+                },
+            )
+            ck, _, cd = await context.write("99.0", eff, State())
+            assert ck == "context.failed" and f"store-v2/CH01 already exists on main at {ch01_rel}" in cd["error"]
+
+            # 5. Pending re-put from a fresh checkout sends read="" (maintaining #131 pending-stamped refusal).
+            daemon.state = daemon.state.put(
+                Record(
+                    id="store-v2/CH01",
+                    wait=None,
+                    kind="chunk",
+                    path=ch01_rel,
+                    title="Lexer",
+                    status="pending",
+                    lane="lane-store",
+                    repo="o/docs",
+                    pr=30,
+                )
+            )
+            reput = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["context", "put", str(dup_a), "--lane", "lane-store"]
+            )
+            assert reput.exit_code == 1 and f"{ch01_rel} is on main: pass --read" in reput.output and gh_calls == []
+            last_put = [e for e in daemon.log.events() if e.kind == "context.put"][-1]
+            assert last_put.data["read"] == ""
+    finally:
+        await drain()
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_context_put_simultaneous_operations_preserve_own_op_correlation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    gate_a, entered_a = asyncio.Event(), asyncio.Event()
+
+    async def fake_write(id: str, effect: Effect, state: State) -> Outcome:
+        d = dict(effect.data)
+        if "Slow A" in d["text"]:
+            entered_a.set()
+            await gate_a.wait()
+            err = {"op_id": d["op"], "id": d["id"], "repo": d["repo"], "lane": d["lane"], "error": "RuntimeError('A')"}
+            return "context.failed", d["id"], err
+        return "context.written", d["id"], {"repo": d["repo"], "path": d["path"], "op": d["op"], "pr": "o/docs/pull/99"}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "titled", effect.data.get("about", id), {"title": "t"}
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {"context.write": fake_write, "title": noop})
+    daemon.submit("lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"})
+    daemon.submit(
+        "context.indexed",
+        "o/docs",
+        {"commit": "init0", "base": "context/store-v2", "project": "store-v2", "records": []},
+    )
+    fa, fb = tmp_path / "a.md", tmp_path / "b.md"
+    fa.write_text("---\nkind: chunk\n---\n# Slow A\n")
+    fb.write_text("---\nkind: chunk\n---\n# Fast B\n")
+
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            task_a = asyncio.create_task(
+                asyncio.to_thread(CliRunner().invoke, cli.main, ["context", "put", str(fa), "--lane", "lane-store"])
+            )
+            await asyncio.wait_for(entered_a.wait(), 5.0)
+            res_b = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["context", "put", str(fb), "--lane", "lane-store"]
+            )
+            assert res_b.exit_code == 0 and json.loads(res_b.stdout)["pr"] == "o/docs/pull/99"
+            assert not task_a.done()
+            gate_a.set()
+            res_a = await task_a
+            assert res_a.exit_code == 1 and "RuntimeError('A')" in res_a.output and "pull/99" not in res_a.output
+            assert daemon.watchers == []
+
+            op_b = json.loads(res_b.stdout)["op"]
+            op_a = re.search(r"ctx-op-\d+", res_a.stderr)[0]
+            assert op_a != op_b
+            wa = await asyncio.to_thread(CliRunner().invoke, cli.main, ["context", "wait", op_a])
+            wb = await asyncio.to_thread(CliRunner().invoke, cli.main, ["context", "wait", op_b])
+            assert wa.exit_code == 1 and "RuntimeError('A')" in wa.output
+            assert wb.exit_code == 0 and json.loads(wb.stdout)["pr"] == "o/docs/pull/99"
+    finally:
+        gate_a.set()
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_context_put_socket_interruption_timeout_restart_and_unknown_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    note = tmp_path / "note.md"
+    note.write_text("---\nkind: chunk\n---\n# Recoverable\n")
+
+    # 1. Socket drop before context.put reply -> distinguishes unknown acceptance.
+    async def drop_immediately(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readline()
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_unix_server(drop_immediately, tmp_path / "ccu.sock"):
+        unknown = await asyncio.to_thread(CliRunner().invoke, cli.main, ["context", "put", str(note)])
+    assert unknown.exit_code == 1
+    assert "acceptance is unknown" in unknown.output and "accepted ctx-op-" not in unknown.stderr
+
+    # 2. Bounded timeout prints accepted op first; later context wait finds terminal success without re-putting.
+    db_path = tmp_path / "log.db"
+    gate, entered = asyncio.Event(), asyncio.Event()
+    mode = ["ok"]
+
+    async def write_gated(id: str, effect: Effect, state: State) -> Outcome:
+        d = dict(effect.data)
+        entered.set()
+        await gate.wait()
+        if mode[0] == "fail":
+            err = {
+                "op_id": d["op"],
+                "id": d["id"],
+                "repo": d["repo"],
+                "lane": d["lane"],
+                "error": "RuntimeError('boom')",
+            }
+            return "context.failed", d["id"], err
+        if mode[0] == "crash":
+            raise Refused("write crashed")
+        return "context.written", d["id"], {"repo": d["repo"], "path": d["path"], "op": d["op"], "pr": "o/docs/pull/77"}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "titled", effect.data.get("about", id), {"title": "t"}
+
+    daemon = Daemon(Log(db_path), {"context.write": write_gated, "title": noop})
+    daemon.submit("lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"})
+    daemon.submit(
+        "context.indexed",
+        "o/docs",
+        {"commit": "init0", "base": "context/store-v2", "project": "store-v2", "records": []},
+    )
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            timed_out = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["context", "put", str(note), "--lane", "lane-store", "--timeout", "0.05"]
+            )
+            assert timed_out.exit_code == 1
+            op1 = re.search(r"ctx-op-\d+", timed_out.stderr)[0]
+            assert f"accepted {op1}" in timed_out.stderr
+            assert f"ccu context wait {op1}" in timed_out.output and "do not submit again" in timed_out.output
+            assert daemon.watchers == []
+
+            gate.set()
+            recovered = await asyncio.to_thread(CliRunner().invoke, cli.main, ["context", "wait", op1])
+            assert recovered.exit_code == 0 and json.loads(recovered.stdout)["pr"] == "o/docs/pull/77"
+            assert len([e for e in daemon.log.events() if e.kind == "context.put"]) == 1
+
+            # 3. Daemon restart mid-write: submit while blocked, crash daemon before write ends, recover on restart.
+            gate.clear()
+            entered.clear()
+            mode[0] = "fail"
+            note2 = tmp_path / "note2.md"
+            note2.write_text("---\nkind: chunk\n---\n# Restart fail\n")
+            put2 = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["context", "put", str(note2), "--lane", "lane-store", "--timeout", "0.05"],
+            )
+            assert put2.exit_code == 1
+            op2 = re.search(r"ctx-op-\d+", put2.stderr)[0]
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        await asyncio.gather(*daemon.running, return_exceptions=True)
+        daemon.log.db.close()
+
+    # Restart daemon from same log.db: outbox replays op2 -> terminal context.failed, then test effect.failed too.
+    gate.set()
+    restarted = Daemon(Log(db_path), {"context.write": write_gated, "title": noop})
+    try:
+        async with await restarted.listen(tmp_path / "ccu.sock"):
+            while pending := [t for t in restarted.running if not t.done()]:
+                await asyncio.gather(*pending)
+            after_restart = await asyncio.to_thread(CliRunner().invoke, cli.main, ["context", "wait", op2])
+            assert after_restart.exit_code == 1 and "RuntimeError('boom')" in after_restart.output
+            assert len([e for e in restarted.log.events() if e.kind == "context.put"]) == 2
+
+            # Verify effect.failed is also recovered as a terminal failure.
+            mode[0] = "crash"
+            note3 = tmp_path / "note3.md"
+            note3.write_text("---\nkind: chunk\n---\n# Crash op\n")
+            crashed = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["context", "put", str(note3), "--lane", "lane-store"]
+            )
+            assert crashed.exit_code == 1 and "write crashed" in crashed.output
+            op3 = re.search(r"ctx-op-\d+", crashed.stderr)[0]
+            again = await asyncio.to_thread(CliRunner().invoke, cli.main, ["context", "wait", op3])
+            assert again.exit_code == 1 and "write crashed" in again.output
+    finally:
+        while pending := [t for t in restarted.running if not t.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)
+        restarted.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_context_put_http_returns_accepted_op_before_waiting_and_handles_disconnects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+    mode = ["ok"]
+
+    async def write_gated(id: str, effect: Effect, state: State) -> Outcome:
+        d = dict(effect.data)
+        await gate.wait()
+        if mode[0] == "fail":
+            err = {
+                "op_id": d["op"],
+                "id": d["id"],
+                "repo": d["repo"],
+                "lane": d["lane"],
+                "error": "RuntimeError('http')",
+            }
+            return "context.failed", d["id"], err
+        return "context.written", d["id"], {"repo": d["repo"], "path": d["path"], "op": d["op"], "pr": "o/docs/pull/88"}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "titled", effect.data.get("about", id), {"title": "t"}
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {"context.write": write_gated, "title": noop})
+    daemon.submit("lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"})
+    daemon.submit(
+        "context.indexed",
+        "o/docs",
+        {"commit": "init0", "base": "context/store-v2", "project": "store-v2", "records": []},
+    )
+    daemon.state = daemon.state.put(
+        Run(
+            id="run-remote",
+            wait=until("task-1"),
+            role="builder",
+            about="task-1",
+            lane="lane-store",
+            host="m-a",
+            workspace="pool-a",
+        )
+    )
+
+    async def fake_run(*args: str) -> str | None:
+        return json.dumps({"Node": {"Name": "pool-a.example.invalid."}, "UserProfile": {"LoginName": "u"}})
+
+    monkeypatch.setattr(web, "run", fake_run)
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, False), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    monkeypatch.setenv("CCU_URL", url)
+    note = tmp_path / "http.md"
+    note.write_text("---\nkind: chunk\n---\n# HTTP note\n")
+
+    try:
+        # 1. Direct HTTP POST /ccu for context.put returns accepted op IMMEDIATELY before write finishes.
+        async with httpx.AsyncClient() as client:
+            put_r = await client.post(
+                f"{url}/ccu",
+                json={
+                    "kind": "context.put",
+                    "subject": "lane-store",
+                    "data": {"name": "a.md", "text": note.read_text()},
+                },
+            )
+            assert put_r.status_code == 200
+            accepted = put_r.json()
+            assert accepted["op"].startswith("ctx-op-") and accepted["id"] == "store-v2/CH01"
+
+            # Bounded wait times out cleanly while write is still blocked.
+            wait_r = await client.post(
+                f"{url}/ccu", json={"kind": "context.wait", "subject": accepted["op"], "data": {"wait": 0.05}}
+            )
+            assert (
+                wait_r.status_code == 200 and wait_r.json()["pending"] is True and daemon.watchers == [channel.changed]
+            )
+
+            gate.set()
+            done_r = await client.post(f"{url}/ccu", json={"kind": "context.wait", "subject": accepted["op"]})
+            assert done_r.status_code == 200 and done_r.json()["pr"] == "o/docs/pull/88"
+
+        # 2. CLI over HTTP prints accepted op before waiting and recovers after a dropped HTTP wait.
+        real_post = cli.httpx.post
+        drop_wait = [True]
+
+        def flaky_post(target: str, *, json: Any, timeout: float) -> Any:
+            if json["kind"] == "context.wait" and drop_wait[0]:
+                drop_wait[0] = False
+                raise httpx.ReadError("connection reset mid-wait")
+            return real_post(target, json=json, timeout=timeout)
+
+        monkeypatch.setattr(cli.httpx, "post", flaky_post)
+        mode[0] = "fail"
+        interrupted = await asyncio.to_thread(
+            CliRunner().invoke, cli.main, ["context", "put", str(note), "--lane", "lane-store"]
+        )
+        assert interrupted.exit_code == 1
+        op_http = re.search(r"ctx-op-\d+", interrupted.stderr)[0]
+        assert f"accepted {op_http}" in interrupted.stderr
+        assert (
+            "was accepted, waiting interrupted" in interrupted.output
+            and f"ccu context wait {op_http}" in interrupted.output
+        )
+
+        # Follow-up wait over HTTP finds the terminal failure without submitting again.
+        checked = await asyncio.to_thread(CliRunner().invoke, cli.main, ["context", "wait", op_http])
+        assert checked.exit_code == 1 and "RuntimeError('http')" in checked.output
+        assert len([e for e in daemon.log.events() if e.kind == "context.put"]) == 2
+
+        # 3. Interrupted HTTP submit before reply -> distinguishes unknown acceptance.
+        def broken_submit(target: str, *, json: Any, timeout: float) -> Any:
+            raise httpx.ReadTimeout("timed out before reply")
+
+        monkeypatch.setattr(cli.httpx, "post", broken_submit)
+        unk = await asyncio.to_thread(
+            CliRunner().invoke, cli.main, ["context", "put", str(note), "--lane", "lane-store"]
+        )
+        assert unk.exit_code == 1 and "acceptance is unknown" in unk.output and "accepted ctx-op-" not in unk.stderr
+    finally:
+        gate.set()
+        server.close()
+        await server.wait_closed()
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)
+        daemon.log.db.close()
