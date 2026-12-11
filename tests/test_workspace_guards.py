@@ -175,8 +175,6 @@ async def test_skipped_release_retries_bounded_then_escalates_durably_without_en
     server.submit("task.stopped", t1, {"why": "superseded", "run": "run-3"})
     rid = f"release-{r1}"
     assert isinstance(server.state.subjects.get(rid), Release) and server.state[rid].open
-    if told := server.state["lane-a"].run:  # sent under the ended turn run-3, so the next turn hears it
-        server.submit("run.ended", told, {"outcome": "ok"})
     assert server.state["lane-a"].run is None
 
     # Bounded skip retries: attempts 1 and 2 reschedule on RELEASE_LEASE without resetting tries or escalating.

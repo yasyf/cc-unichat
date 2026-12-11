@@ -792,8 +792,8 @@ def task(state: State, event: Event) -> Result:
 
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
-    task, why = state[event.subject], event.data["why"]
-    own = event.kind == "judge.answered" or bool(by := event.data.get("run")) and by == state[task.lane].run
+    task, why, by = state[event.subject], event.data["why"], state.subjects.get(event.data.get("run") or "")
+    own = event.kind == "judge.answered" or isinstance(by, Run) and by.role == "owner"  # the coordinator knows
     tell = not own and task.role != "parent" and bool(why) and why != task.why
     if not task.open:  # a late Stop still reaches the coordinator: its reason may ask for more than this task
         state = deliver(state.put(replace(task, why=why)), task.lane, event, live=True) if tell else state
