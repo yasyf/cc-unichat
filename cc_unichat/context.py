@@ -418,7 +418,7 @@ def written(state: State, event: Event) -> Result:
         pr, lane, recs = int(str(raw).rstrip("/").rpartition("/")[2]), d.get("lane"), []
         for i in ids:
             r, cl = state.subjects.get(i), claimed.get(i)
-            if not (isinstance(r, Record) and r.status == "pending" and owns(r, op_id, None, cl)):
+            if not (isinstance(r, Record) and r.status == "pending" and owns(r, op_id, None, cl, rn)):
                 continue
             if cl is None:
                 recs.append(replace(r, pr=pr))
