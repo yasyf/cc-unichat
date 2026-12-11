@@ -603,16 +603,24 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
             stderr=subprocess.PIPE,
         )
 
+    async def wait_ready(proc: subprocess.Popen[bytes]) -> dict[str, Any]:
+        for _ in range(500):
+            if proc.poll() is not None:
+                raise AssertionError(f"daemon exited before ready ({proc.returncode})")
+            try:
+                reply = await rpc("show", BUDGET)
+            except (FileNotFoundError, ConnectionRefusedError):
+                await asyncio.sleep(0.02)
+                continue
+            if "refused" not in reply:
+                return reply
+            await asyncio.sleep(0.02)
+        raise AssertionError("daemon never became ready")
+
     proc1 = spawn_daemon()
     proc2: subprocess.Popen[bytes] | None = None
     try:
-        await until_true(lambda: sock.exists())
-        budget_shown: dict[str, Any] = {}
-        for _ in range(200):
-            budget_shown = await rpc("show", BUDGET)
-            if budget_shown.get("long_run_hours") == DEFAULT["long_run_hours"]:
-                break
-            await asyncio.sleep(0.05)
+        budget_shown = await wait_ready(proc1)
         assert budget_shown.get("long_run_hours") == DEFAULT["long_run_hours"]
 
         assert "seq" in await rpc("lane.configured", "lane-a", model="opus")
@@ -658,7 +666,7 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
 
         # Start daemon 2 via cli.serve against the same temp HOME / log.db.
         proc2 = spawn_daemon()
-        await until_true(lambda: sock.exists())
+        await wait_ready(proc2)
 
         # SPIKE_DOWN (finished while daemon was down) is settled and queued on restart.
         r_down_after: dict[str, Any] = {}
@@ -673,8 +681,20 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
         assert r_down_after["result"] == "down spike completed while daemon was dead"
         assert t_down_after["outcome"] == "ok"
 
-        # SPIKE_LIVE is not lost and remains open and running after restart.
-        r_live_mid = await rpc("show", f"run-{t_live_seq}")
+        # Wait for daemon 2's startup run.check to re-attach SPIKE_LIVE via ours() before releasing it.
+        ds_events = (await rpc("log", "daemon", of="daemon.started"))["events"]
+        assert len(ds_events) == 2
+        ds2_seq = ds_events[-1]["seq"]
+        reattached_mid: list[dict[str, Any]] = []
+        r_live_mid: dict[str, Any] = {}
+        for _ in range(200):
+            alive_events = (await rpc("log", f"run-{t_live_seq}", of="run.alive", after=ds2_seq))["events"]
+            reattached_mid = [e for e in alive_events if "offset" not in e["data"]]
+            r_live_mid = await rpc("show", f"run-{t_live_seq}")
+            if reattached_mid or r_live_mid.get("outcome") is not None:
+                break
+            await asyncio.sleep(0.05)
+        assert reattached_mid
         assert r_live_mid["outcome"] is None and r_live_mid["wait"] is not None
         os.kill(pid_live, 0)
 
