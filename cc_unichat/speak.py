@@ -10,14 +10,12 @@ from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Text
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Subject, Task, until
 from .reduce import HANDLERS, RULES, Result, addressed, advise, on, permalink, publish, returned, settle, withdraw
 
-VOICE = ("voice/rules.md", "voice/examples.md", "voice/gold.md")
-ROLES = ("owner", "side")
-WORDLESS = re.compile(r"\{([^{}|\s]+)\}")
+VOICE, ROLES = ("voice/rules.md", "voice/examples.md", "voice/gold.md"), ("owner", "side")
+WORDLESS, BARE_NUMBER = re.compile(r"\{([^{}|\s]+)\}"), re.compile(r"(?<![\w&/#])#\d+\b")
 RAW_URL = re.compile(r"https?://[^\s<>()|,]*[^\s<>()|,.;:!?]")
-BARE_NUMBER = re.compile(r"(?<![\w&/#])#\d+\b")
 LINK_LINE = re.compile(rf"^\s*(?:[-*•]\s*)?(?:{REF.pattern}|{MARKDOWN_LINK.pattern})\s*$")
+MD_URL, ADDRESS = re.compile(r"\[([^\]\n]+)\]\((https://[^)\s]+)\)"), re.compile(rf"[UW][A-Z0-9]+$|{WEB}|https://")
 NOWHERE = "--to {} is no thread or person: give a Slack permalink, a person's Slack id, or an ask, decision or post"
-ADDRESS = re.compile(rf"[UW][A-Z0-9]+$|{WEB}|https://")
 
 
 def unfurled(hosts: list[str]) -> re.Pattern[str]:
@@ -67,12 +65,8 @@ def thread(subjects: Mapping[str, Subject], to: str | None) -> str | None:
         case Post(ref=ref, to=address):
             return ref or address or ""
         case Decision(ask=ask):
-            cards = (
-                p.ref
-                for p in subjects.values()
-                if isinstance(p, Post) and p.about == to and p.ref and not (p.gone or p.folded)
-            )
-            return next(cards, None) or thread(subjects, ask)
+            ps = [p for p in subjects.values() if isinstance(p, Post) and p.about == to and p.ref]
+            return next((p.ref for p in ps if not (p.gone or p.folded)), None) or thread(subjects, ask)
         case Ask(source=source):
             return source if permalink(source) or source.startswith(WEB) else ""
     return to if ADDRESS.match(to or "") else None
@@ -83,6 +77,25 @@ unaddressed = RULES["say"] = lambda s, _, d: (
 )
 
 
+def withdrawal(state: State, raw: Mapping[str, Any], withdrawn: str) -> str:
+    doc, refs = Doc.of(raw), []
+    first = (doc.title.strip() or next((t.strip() for t in doc.texts if t.strip()), "withdrawn")).splitlines()[0]
+    for txt in (doc.title, *doc.texts):
+        for t, w in (*REF.findall(txt), *((u, w) for w, u in MD_URL.findall(txt))):
+            s = state.subjects.get(t)
+            live = type(s).__name__ in ("Post", "Page") and not getattr(s, "gone", False) and s.about != withdrawn
+            if t != withdrawn and (w := w.strip()) and (isinstance(s, Decision) or t.startswith("https://") or live):
+                refs.append(((0 if s.open else 1) if isinstance(s, Decision) else 2, t, w))
+    plain = MARKDOWN_LINK.sub(r"\1", REF.sub(r"\2", first)).strip()
+    if not refs:
+        return (plain if REF.search(first) or MD_URL.search(first) else first)[:120].rstrip()
+    _, t, w = min(refs, key=lambda item: item[0])
+    if (f"{{{t}|" in first or f"]({t})" in first) and len(plain) <= 120:
+        return first
+    head = plain[:120].rstrip()
+    return f"{{{t}|{head}}}" if head.casefold() == w.casefold() else f"{head} — {{{t}|{w}}}"
+
+
 @on("say")
 def say(state: State, event: Event) -> Result:
     data, withdrawn = event.data, event.data.get("withdraws")
@@ -91,13 +104,10 @@ def say(state: State, event: Event) -> Result:
     if supersedes and not to and not apart:
         to = (o := state[supersedes]).to or (o.ref if not reduce.post_place(o).startswith("root:") else None)
         apart = not to
-    lands = float(eta) if (eta := data.get("eta")) is not None else None
-    post = addressed(state, event, id, event.subject, data["doc"], to, apart, done=bool(data.get("done")), lands=lands)
-    post, effects = replace(post, supersedes=supersedes), []
+    kw = {"done": bool(data.get("done")), "lands": float(e) if (e := data.get("eta")) is not None else None}
+    post, effects = addressed(state, event, id, event.subject, data["doc"], to, apart, supersedes=supersedes, **kw), []
     if withdrawn and not supersedes:
-        fallback = next((t for b in data["doc"]["blocks"] if (t := (b.get("text") or "").strip())), "withdrawn")
-        why = (data["doc"].get("title") or "").strip() or fallback
-        state, closed = withdraw(state, event, withdrawn, why.splitlines()[0][:120])
+        state, closed = withdraw(state, event, withdrawn, withdrawal(state, data["doc"], withdrawn))
         state, woken = settle(state, state[withdrawn].lane, event)
         effects = [*closed, *woken]
     operator = ("run", None) in data.items() and (lane := reduce.lane_of(state, event.subject))
@@ -166,11 +176,10 @@ def failed(state: State, event: Event) -> Result:
 @on("judge:post")
 def checked(state: State, event: Event) -> Result:
     post = state.subjects.get(event.subject)
-    effects: list[Effect] = []
     if isinstance(post, Post) and post.open and post.draft:
         state, effects = released(state, event, post)
-        effects = [*effects, Effect("judge", {"question": "advice", "about": post.id})]
-    return advise(state, event), effects
+        return advise(state, event), [*effects, Effect("judge", {"question": "advice", "about": post.id})]
+    return advise(state, event), []
 
 
 on("judge:advice")(lambda state, event: (advise(state, event), []))
@@ -179,12 +188,12 @@ on("judge:advice")(lambda state, event: (advise(state, event), []))
 def released(state: State, event: Event, post: Post) -> Result:
     if "task" in post.doc:
         return reduce.schedule(state.put(replace(post, wait=None), Task(wait=OWNER, **post.doc["task"])), event)
-    if isinstance(state[post.about], Decision):
-        return publish(state, event, replace(post, draft=False))
-    found, lane = reduce.owning(state, post.about), reduce.lane_of(state, post.about)
     state, effects = publish(state, event, replace(post, draft=False))
-    if isinstance(about := state[post.about], Ask) and post.done:
+    if isinstance(about := state[post.about], Decision):
+        return state, effects
+    if isinstance(about, Ask) and post.done:
         return state.put(replace(about, wait=until(post.id))), effects
+    found, lane = reduce.owning(state, post.about), reduce.lane_of(state, post.about)
     if found is None or not state[found.id].open or lane is None:
         return state, effects
     state, more = settle(state, lane, event)

@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from . import changes, intake, pages, picture, prcard, reduce
-from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
+from .doc import MARKDOWN_LINK, REF, Block, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
 from .model import Ask, Decision, Effect, Event, Lane, Post, State, Task
 from .reduce import AFTER, Result, lane_of, on, owning, publish, undo_until
@@ -35,10 +35,9 @@ TOKEN = re.compile(
     r"|(?P<url>https?://[^\s<>()|]+)",
     re.DOTALL,
 )
-HEADING = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t#]*$", re.MULTILINE)
+HEADING, BULLET = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t#]*$", re.M), re.compile(r"^([ \t]*)[-*+][ \t]+", re.M)
 LEAD_HEAD, BLOCK_START = re.compile(r"^([ \t]*#{1,6}[ \t]+)"), re.compile(r"^[ \t]*(?:[-*+] |\d+\. |> |```)")
 MARK = re.compile(r"^(?:(?:ℹ️?|🙋[\U0001f3fb-\U0001f3ff]?(?:\u200d[♂♀]\ufe0f?)?)[ \t]*)+")
-BULLET = re.compile(r"^([ \t]*)[-*+][ \t]+", re.MULTILINE)
 BOLD, MASK = re.compile(r"\*\*(.+?)\*\*|__(.+?)__"), re.compile(r"\x00(\d+)\x00")
 SBOLD = re.compile(r"(?<![*\w])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?![*\w])")
 STRIKE = re.compile(r"(?<![~\w])~([^\s~](?:[^~\n]*?[^\s~])?)~(?![~\w])")
@@ -122,8 +121,7 @@ class Slack:
             for id, c in rendered.items()
             if answer is None and closed is None and not all(pr["state"] in ("MERGED", "CLOSED") for pr in c["prs"])
         }
-        pictures: dict[Visual, Path] = {}
-        undrawn: list[str] = []
+        pictures, undrawn = {}, []
         for b in (v for v in doc.blocks if isinstance(v, Visual)):
             try:
                 pictures[b] = await picture.draw(b.visual, b.source, self.pictures)
@@ -145,8 +143,12 @@ class Slack:
         view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page)
         view = replace(view, status=not post.folded and (ask is None or ask.open))
         if dec is not None:
-            can_undo = undo_until(state, dec.id) is not None
-            view = replace(view, answered_at=dec.answered_at, closed=closed, closed_at=dec.closed_at, undo=can_undo)
+            ts, seen = closed_refs(dec, state) if closed is not None else [], frozenset({dec.id})
+            if isinstance(dec, changes.Approval) and closed is not None and ts and not REF.search(closed):
+                closed = f"{{{ts[0]}|{closed}}}"
+            ext = {t: u for t in ts if (u := next((r for x in trail(t, state, seen) if (r := resolved(x, state))), ""))}
+            at, can = (dec.answered_at, dec.closed_at), undo_until(state, dec.id) is not None
+            view = replace(view, links=view.links | ext, answered_at=at[0], closed=closed, closed_at=at[1], undo=can)
         drawn = replace(layout(doc, view), undrawn=tuple(undrawn))
         return folded(drawn, resolved(post.cover, state) or None if post.cover else None) if post.folded else drawn
 
@@ -192,20 +194,26 @@ async def reacted(id: str, effect: Effect, state: State) -> Outcome:
 
 @executor("hear")
 async def hear(id: str, effect: Effect, state: State) -> Outcome:
-    named = (channel for repo in changes.REPOS.values() for channel in repo.config.get("hear", ()))
-    channels = sorted({*effect.data["channels"], *named})
-    await cc_slack("hear", *(arg for channel in channels for arg in ("--channel", channel)))
-    return "transport.heard", intake.TRANSPORT, {"channels": channels}
+    cs = sorted({*effect.data["channels"], *(c for r in changes.REPOS.values() for c in r.config.get("hear", ()))})
+    await cc_slack("hear", *(arg for channel in cs for arg in ("--channel", channel)))
+    return "transport.heard", intake.TRANSPORT, {"channels": cs}
 
 
 def marked(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    was = before.subjects
-    if not (moved := {d.id for d in after.of(Decision) if d is not (b := was.get(d.id)) and b and b.open != d.open}):
+    was, decs = before.subjects, list(after.of(Decision))
+    moved = {d.id for d in decs if d is not (b := was.get(d.id)) and b and b.open != d.open}
+    closed = {d.id for d in decs if d.closed is not None and (b := was.get(d.id)) and b.closed != d.closed}
+    live = (p for p in after.of(Post) if p.ref and not (p.gone or p.folded))
+    new = (p for p in live if not isinstance(b := was.get(p.id), Post) or not b.ref or b.folded)
+    if not (moved | (hits := closed | {x for p in new for x in (p.id, p.about)})):
         return after, effects
-    for post in [p for p in after.of(Post) if p.ref and not (p.gone or p.folded or p.draft) and p.about not in moved]:
+    already = {e.data["post"] for e in effects if e.kind == "publish"}
+    stale = {d.id for d in decs if d.closed is not None and d.id not in hits and hits & set(trail(d.id, after))}
+    for post in [p for p in after.of(Post) if p.ref and not (p.gone or p.draft) and p.id not in already]:
         paged = a.about if isinstance(a := after.subjects.get(post.about), pages.Page) else None
-        if moved & set(Doc.of(post.doc).refs) or paged in moved:
-            after, more = publish(after, event, post)
+        refs = bool(moved & set(Doc.of(post.doc).refs) or paged in moved)
+        if post.about in stale or (moved and not post.folded and post.about not in moved and refs):
+            after, more = publish(after, event, replace(post, tries=1, returned=()) if post.about in stale else post)
             effects = [*effects, *more]
     return after, effects
 
@@ -241,14 +249,13 @@ def canvas(state: State, lane: str, at: float) -> str:
 
 
 def canvassed(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    subject = after.subjects.get(event.subject)
-    about = after.subjects.get(getattr(subject, "about", None) or "")
-    drawn = isinstance(subject, pages.Page | Decision | changes.Change | Task | Ask)
-    drawn = drawn or isinstance(about, Decision | changes.Change)
-    if event.kind == "daemon.started":
-        ids = [lane.id for lane in after.of(Lane)]
-    else:
-        ids = [lane_of(after, event.subject) or lane_of(after, getattr(about, "id", "")) or ""] if drawn else []
+    sub = after.subjects.get(event.subject)
+    about = after.subjects.get(getattr(sub, "about", None) or "")
+    drawn = isinstance(sub, pages.Page | Decision | changes.Change | Task | Ask) or isinstance(
+        about, Decision | changes.Change
+    )
+    one = [lane_of(after, event.subject) or lane_of(after, getattr(about, "id", "")) or ""] if drawn else []
+    ids = [lane.id for lane in after.of(Lane)] if event.kind == "daemon.started" else one
     for lane in (after.subjects.get(id) for id in ids):
         if isinstance(lane, Lane) and lane.channel.startswith("C") and f"page-{lane.id}" in after.subjects:
             if event.kind == "daemon.started" or not lane.canvassing:
@@ -276,7 +283,7 @@ def uncovered(before: State, after: State, event: Event, effects: list[Effect]) 
     return after, effects
 
 
-AFTER.extend([marked, tapped, canvassed, uncovered])
+AFTER.extend([uncovered, marked, tapped, canvassed])
 
 
 @on("canvas.drawn")
@@ -317,6 +324,18 @@ def links(doc: Doc, state: State) -> dict[str, str]:
     return {t: u for t in doc.refs if (u := resolved(t, state))}
 
 
+def closed_refs(dec: Decision, state: State) -> list[str]:
+    ch = state.subjects.get(dec.change) if isinstance(dec, changes.Approval) and dec.closed is not None else None
+    fallback = [ch.approval] if isinstance(ch, changes.Change) and ch.approval and ch.approval != dec.id else []
+    return [t for t, _ in REF.findall(dec.closed or "") if t != dec.id] or fallback
+
+
+def trail(target: str, state: State, seen: frozenset[str] = frozenset()) -> list[str]:
+    sub = None if target in seen else state.subjects.get(target)
+    nxt = closed_refs(sub, state) if isinstance(sub, Decision) and sub.closed is not None else ()
+    return [] if target in seen else [*(x for n in nxt for x in trail(n, state, seen | {target})), target]
+
+
 def resolved(target: str, state: State) -> str:
     match state.subjects.get(target):
         case Decision():
@@ -353,7 +372,7 @@ def led(body: list[dict[str, Any]], mark: str, fallback: str) -> list[dict[str, 
 def layout(doc: Doc, view: View) -> Drawn:
     picked = escape(TAPPED.get(view.answer, view.answer)) if view.answer is not None else None
     ans = [context(f"✅ *{picked}*{when(view.answered_at)}")] if picked is not None else []
-    out = [context(f"Withdrawn: {escape(view.closed)}{when(view.closed_at)}")] if view.closed is not None else []
+    out = [] if (c := view.closed) is None else [context(f"Withdrawn: {mrkdwn(c, view.links)}{when(view.closed_at)}")]
     if change := next((b for b in doc.blocks if isinstance(b, Change)), None):
         c, card = view.changes[change.change], view.cards.get(change.change)
         title = badge(doc.title or prcard.card(c, "", None)["title"])
@@ -428,9 +447,7 @@ def folded(drawn: Drawn, cover: str | None = None) -> Drawn:
     return replace(drawn, text=t, blocks=[rt(head), fold | {"default_collapsed": True, "child_blocks": kept}])
 
 
-def blocks(
-    block: Text | Story | Options | Table | Visual | Status | Change, view: View, trailing: bool = False
-) -> list[dict[str, Any]]:
+def blocks(block: Block, view: View, trailing: bool = False) -> list[dict[str, Any]]:
     match block:
         case Text(text=text):
             return text_blocks(text, view.links, trailing)
@@ -443,8 +460,7 @@ def blocks(
         case Table():
             return [table(block, view.links)]
         case Visual(caption=caption) if block in view.pictures:
-            w = caption[:2000]
-            t = {"type": "plain_text", "text": w}
+            t = {"type": "plain_text", "text": (w := caption[:2000])}
             return [{"type": "image", "image_url": str(view.pictures[block]), "alt_text": w, "title": t}]
         case Visual():
             return []
@@ -459,10 +475,9 @@ def choices(options: Options, decision: str, view: View) -> list[dict[str, Any]]
         mrkdwn("\n".join(filter(None, [o.detail, o.cost and f"_Costs:_ {o.cost}", o.label == rec and why])), view.links)
         for o in options.options
     ]
-    items = list(zip(told, tapped(options, decision)))
+    items, mrk = list(zip(told, tapped(options, decision))), {"type": "mrkdwn", "verbatim": True}
     rows = [
-        {"type": "section", "text": {"type": "mrkdwn", "text": f"*{escape(o.label)}*\n{txt}", "verbatim": True}}
-        | {"accessory": b}
+        {"type": "section", "text": mrk | {"text": f"*{escape(o.label)}*\n{txt}"}, "accessory": b}
         for o, (txt, b) in zip(options.options, items)
         if txt.strip()
     ]
@@ -614,8 +629,8 @@ def cell(text: str, links: Mapping[str, str]) -> dict[str, Any]:
         return {"type": "raw_text", "text": text if text.strip() else "—"}
     elements, at = [], 0
     for match in found:
-        elements.append({"type": "text", "text": text[at : match.start()]})
         url, words = resolved_token(match, links)
-        elements.append({"type": "link", "url": url, "text": words} if url else {"type": "text", "text": words})
+        el = {"type": "link", "url": url, "text": words} if url else {"type": "text", "text": words}
+        elements.extend([{"type": "text", "text": text[at : match.start()]}, el])
         at = match.end()
     return rt([e for e in [*elements, {"type": "text", "text": text[at:]}] if e["text"]])
