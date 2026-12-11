@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import click
 import httpx
 import pytest
 from click.testing import CliRunner
@@ -1240,3 +1241,43 @@ async def test_show_change_shortens_prs_and_comments_while_json_and_task_run_sta
 
     assert shown_task.exit_code == 0 and json.loads(shown_task.output)["brief"] == long_brief
     assert shown_run.exit_code == 0 and json.loads(shown_run.output)["result"] == long_result
+
+
+def fake_install(live: Path) -> Path:
+    site = live / "lib/python3.13/site-packages"
+    (site / "pkg-1.dist-info").mkdir(parents=True)
+    (site / "pkg.py").write_text("WORDS = 'old'\n")
+    (site / "pkg-1.dist-info/RECORD").write_text("pkg.py,sha256=a,1\n../../../bin/ccu,sha256=b,1\n")
+    (live / "bin").mkdir()
+    (live / "bin/ccu").write_bytes(b"#!" + bytes(live) + b"/bin/python\nimport pkg\n")
+    (live / "uv-receipt.toml").write_text("[tool]\n")
+    return site
+
+
+def test_a_daemon_runs_from_a_frozen_copy_that_a_reinstall_never_rewrites(tmp_path: Path) -> None:
+    site, into = fake_install(live := tmp_path / "tool"), tmp_path / "installs"
+    os.utime(live, (0, 0))
+    at = cli.freeze(live, into)
+    assert at is not None and at.parent == into and not (at / "uv-receipt.toml").exists()
+    assert at.stat().st_mtime > time.time() - 60 and (into / "current").read_text() == at.name
+    assert cli.freeze(at, into) is None
+    (site / "pkg.py").unlink()
+    assert (at / "lib/python3.13/site-packages/pkg.py").read_text() == "WORDS = 'old'\n"
+    with pytest.raises(click.ClickException, match="still being installed"):
+        cli.freeze(live, tmp_path / "half")
+    assert list((tmp_path / "half").iterdir()) == []
+    (site / "pkg.py").write_text("WORDS = 'new'\n")
+    (site / "pkg-1.dist-info/RECORD").write_text("pkg.py,sha256=c,1\n")
+    os.utime(at, (0, 0))
+    assert (fresh := cli.freeze(live, into)) != at and at.is_dir() and at.stat().st_mtime > time.time() - 60
+    stale = into / "1"
+    stale.mkdir()
+    os.utime(stale, (0, 0))
+    assert cli.freeze(live, into) == fresh and sorted(p.name for p in into.iterdir()) == sorted(
+        [at.name, fresh.name, "current"]
+    )
+
+
+def test_a_test_or_checkout_daemon_runs_in_place(tmp_path: Path) -> None:
+    (tmp_path / "bin").mkdir()
+    assert cli.freeze(tmp_path, tmp_path / "installs") is None
