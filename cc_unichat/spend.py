@@ -179,6 +179,12 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
     return state, effects
 
 
+def run_order(state: State, gens: Mapping[str, int], r: Run) -> tuple[str, bool, int, int, int, str]:
+    t = state.subjects.get(r.about)
+    g, p, s = (gens.get(t.id, 0), t.priority, seq(t.id)) if isinstance(t, Task) else (0, 0, seq(r.id))
+    return (rank(state, r), lane_of(state, r.id) == META, -g, -p, s, r.id)
+
+
 def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
     fresh = {e.data["run"]: e.data for e in effects if e.kind == "run.start" and e.data["run"] in state.subjects}
     state = state.put(*(replace(state[id], held=dict(data)) for id, data in fresh.items()))
@@ -195,13 +201,7 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
     if not (held := [r for r in state.live(Run) if r.held is not None]):
         return state, effects
     stopping, released, gens = set(), [], generations(state)
-
-    def order(r: Run) -> tuple[str, bool, int, int, int, str]:
-        t = state.subjects.get(r.about)
-        g, p, s = (gens.get(t.id, 0), t.priority, seq(t.id)) if isinstance(t, Task) else (0, 0, seq(r.id))
-        return (rank(state, r), lane_of(state, r.id) == META, -g, -p, s, r.id)
-
-    for run in sorted(held, key=order):
+    for run in sorted(held, key=lambda r: run_order(state, gens, r)):
         if isinstance(t := state.subjects.get(run.about), Task) and not runnable(state, t):
             state, stopping = state.drop(run.id), stopping | {run.id}
             if t.open and any(pair := blockers(state, t)):
@@ -325,6 +325,8 @@ def age(started: float | None, at: float) -> str:
 
 
 def live(state: State, at: float) -> str:
+    from . import pages
+
     def ref(id: str) -> str:
         return s.change if isinstance(s := state.subjects.get(id), Approval | PastQueue) else id
 
@@ -342,13 +344,14 @@ def live(state: State, at: float) -> str:
         box = f"{r.host} ({r.workspace})" if r.host and r.workspace and r.workspace != r.host else r.host or r.workspace
         tail = f"  {box}" if box else ""
         runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
+    gens = generations(state)
     queue = [
         f"  {t.id}  {t.role}  {t.lane}  {(t.title or t.brief.strip().split('\n', 1)[0] or t.id)[:60]}"
         for t in queued(state)
     ] + [
         f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  "
         f"held ({'spend' if r.wait and BUDGET in r.wait.until else 'slot'}, {r.about})"
-        for r in sorted((r for r in state.live(Run) if r.held is not None), key=lambda r: (rank(state, r), seq(r.id)))
+        for r in sorted((r for r in state.live(Run) if r.held is not None), key=lambda r: run_order(state, gens, r))
     ]
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
@@ -368,6 +371,8 @@ def live(state: State, at: float) -> str:
         *(("Blocked", blocked),) * bool(blocked),
         ("Open cards", cards),
     )
+    if idle := [pages.idle_text(*e, one_line=True) for e in pages.idle_entries(state, at)]:
+        parts = (*parts, ("Idle asks", idle))
     return "\n".join(f"{name} ({len(rows)}):\n" + "\n".join(rows) if rows else f"{name}: none" for name, rows in parts)
 
 
