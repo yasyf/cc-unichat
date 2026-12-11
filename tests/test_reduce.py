@@ -1769,3 +1769,35 @@ def test_say_about_a_decision_never_broadcasts_and_inflight_replace_preserves_ol
     assert [
         p.id for p in story.state.of(Post) if p.about == dec_id and p.id != note_id and not (p.gone or p.folded)
     ] == [relocated]
+
+
+def test_repeated_identical_judge_picks_do_not_crash_record_defect_or_redraw() -> None:
+    from cc_unichat.reduce import picks
+
+    story = routed()
+    story("decide", "ask-1", doc=ASKED)
+    dec_id, card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story("post.published", card_id, ref="https://acme.slack.com/archives/C1/p1700000000000100")
+
+    typed = "go with option a after checking"
+    story("decision.answered", dec_id, answer=typed)
+    assert story.state[dec_id].picked == () and story.state.defects == {}
+
+    # Empty picks matching the initial empty tuple neither crashes, records a defect, nor redraws.
+    empty_ev = Event(story.state.seq + 1, story.at, "judge:picks", dec_id, {"answer": typed, "picked": []})
+    direct_empty, direct_empty_effects = picks(story.state, empty_ev)
+    assert direct_empty[dec_id].picked == () and direct_empty_effects == []
+    assert story("judge.answered", dec_id, question="picks", answer=typed, picked=[]) == []
+    assert story.state.defects == {} and story.state[dec_id].picked == ()
+
+    # First non-empty pick records picked and redraws the decision card once.
+    first = story("judge.answered", dec_id, question="picks", answer=typed, picked=["a"])
+    assert Effect("publish", {"post": card_id}) in first
+    assert story.state[dec_id].picked == ("a",) and story.state.defects == {}
+
+    # Identical picks arriving a second time neither raises, records a defect, nor emits a redundant redraw.
+    repeat_ev = Event(story.state.seq + 1, story.at, "judge:picks", dec_id, {"answer": typed, "picked": ["a"]})
+    direct_repeat, direct_repeat_effects = picks(story.state, repeat_ev)
+    assert direct_repeat[dec_id].picked == ("a",) and direct_repeat_effects == []
+    assert story("judge.answered", dec_id, question="picks", answer=typed, picked=["a"]) == []
+    assert story.state.defects == {} and story.state[dec_id].picked == ("a",)

@@ -276,11 +276,14 @@ def valid_cover(state: State, post: Post, cover: str | None, *, pending: bool = 
         return None
     if c.gone or c.folded or c.draft or c.returned:
         return None
-    dp = isinstance(sp := get(post.about), Decision) and is_card(post, sp)
-    dc = isinstance(sc := get(c.about), Decision) and is_card(c, sc)
-    if dp or dc:
-        ok = dp and dc and c.about == post.about and (c.ref or (pending and is_root(c) and c.open))
-        return c.id if ok and (is_root(c) or post_place(c) == post_place(post)) else None
+    dp, dc = isinstance(sp := get(post.about), Decision), isinstance(sc := get(c.about), Decision)
+    if dp != dc:
+        return None
+    if dp:
+        cp, cc = is_card(post, sp), is_card(c, sc)
+        if cp or cc:
+            ok = cp and cc and c.about == post.about and (c.ref or (pending and is_root(c) and c.open))
+            return c.id if ok and (is_root(c) or post_place(c) == post_place(post)) else None
     return c.id if c.ref and post_place(c) == post_place(post) else None
 
 
@@ -732,11 +735,12 @@ def decided(state: State, event: Event) -> Result:
 
 @on("judge:picks")
 def picks(state: State, event: Event) -> Result:
-    d = state[event.subject]
-    if d.open or d.answer != event.data["answer"]:
+    decision = state[event.subject]
+    if decision.open or decision.answer != event.data["answer"]:
         return state, []
     picked = tuple(p) if isinstance(p := event.data["picked"], list) else (p,) * bool(p)
-    return redraw(u := state.put(replace(d, picked=picked)), event, d.id) if picked != d.picked else (u, [])
+    updated = state.put(replace(decision, picked=picked))
+    return redraw(updated, event, decision.id) if picked != decision.picked else (updated, [])
 
 
 @on("task")

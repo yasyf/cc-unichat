@@ -894,3 +894,118 @@ def test_cross_place_withdraw_and_cli_curate_by_enforce_same_place_delivered_rep
         assert sent == [("curated", "lane-a", {"fold": [root], "keep": [], "covers": {root: at_root}})]
     finally:
         cli.send = orig_send
+
+
+def test_ordinary_posts_and_decision_notes_never_cover_each_other_across_explicit_by_and_fallback_chains() -> None:
+    story = threaded()
+    ack = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "On it."}]})[0].data["post"]
+    deliver(story, ack, 699)
+    story("decide", "ask-2", doc=ASKED)
+    dec_id, card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    card_ref = deliver(story, card_id, 700)
+
+    # Same thread (under the root decision card): ordinary post, decision note, then ordinary post.
+    ord_t1 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "thread note 1"}]}, to=card_id)[0].data[
+        "post"
+    ]
+    deliver(story, ord_t1, 701)
+    note_t1 = story("say", dec_id, doc={"blocks": [{"kind": "text", "text": "decision note 1"}]})[0].data["post"]
+    deliver(story, note_t1, 702)
+    ord_t2 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "thread note 2"}]}, to=card_id)[0].data[
+        "post"
+    ]
+    deliver(story, ord_t2, 703)
+    assert reduce.post_place(story.state[ord_t1]) == reduce.post_place(story.state[note_t1])
+    assert reduce.post_place(story.state[note_t1]) == reduce.post_place(story.state[ord_t2])
+
+    # Direct valid_cover rejects ordinary<->decision-note and card<->decision-note in both directions.
+    assert reduce.valid_cover(story.state, story.state[ord_t1], note_t1) is None
+    assert reduce.valid_cover(story.state, story.state[note_t1], ord_t2) is None
+    assert reduce.valid_cover(story.state, story.state[card_id], note_t1) is None
+    assert reduce.valid_cover(story.state, story.state[note_t1], card_id) is None
+
+    # Explicit --by refuses to fold an ordinary post under a same-place decision note.
+    assert curate.known_cover(story.state, story.state[ord_t1], {ord_t1: note_t1}) is None
+    assert story("curated", "lane-a", fold=[ord_t1], covers={ord_t1: note_t1}) == []
+    assert not story.state[ord_t1].folded and story.state[ord_t1].cover is None
+
+    # --withdraws from a decision note targeting an ordinary post neither folds on delivery nor via fallback chains.
+    note_wd = story(
+        "say", dec_id, doc={"blocks": [{"kind": "text", "text": "note withdrawing ord"}]}, withdraws=ord_t1
+    )[0].data["post"]
+    deliver(story, note_wd, 704)
+    assert not story.state[ord_t1].folded and story.state[ord_t1].cover is None
+
+    # Attempting to fold a decision note under an ordinary post via tidy or say --withdraws is rejected.
+    story.state, note_tidy = reduce.tidy(
+        story.state, Event(story.state.seq + 1, story.at, "curated", "lane-a", {}), (note_t1,), {note_t1: ord_t2}
+    )
+    assert note_tidy == [] and not story.state[note_t1].folded and story.state[note_t1].cover is None
+    assert refusal(
+        story.state,
+        {
+            "kind": "say",
+            "subject": "ask-2",
+            "data": {"doc": {"blocks": [{"kind": "text", "text": "x"}]}, "withdraws": note_t1},
+        },
+    )
+
+    # Even when note_wd itself folds to a later same-place decision note note_t2, ord_t1's fallback chain
+    # (ord_t1 <- note_wd -> note_t2) still cannot fold ord_t1.
+    note_t2 = story("say", dec_id, doc={"blocks": [{"kind": "text", "text": "decision note 2"}]})[0].data["post"]
+    deliver(story, note_t2, 706)
+    story.state, note_fold = reduce.tidy(
+        story.state, Event(story.state.seq + 1, story.at, "curated", "lane-a", {}), (note_wd,), {note_wd: note_t2}
+    )
+    assert [e.data["post"] for e in note_fold] == [note_wd]
+    assert story.state[note_wd].folded is True and story.state[note_wd].cover == note_t2
+    assert curate.known_cover(story.state, story.state[ord_t1]) is None
+    assert story("curated", "lane-a", fold=[ord_t1]) == []
+    assert not story.state[ord_t1].folded
+
+    # Chained tidy with an ordinary post pointing at a decision note leaves the ordinary post live and never
+    # forwards earlier ordinary posts onto the decision note.
+    story.state, tidy_effs = reduce.tidy(
+        story.state,
+        Event(story.state.seq + 1, story.at, "curated", "lane-a", {}),
+        (ord_t1, ord_t2),
+        {ord_t1: ord_t2, ord_t2: note_t2},
+    )
+    assert [e.data["post"] for e in tidy_effs] == [ord_t1]
+    assert story.state[ord_t1].folded is True and story.state[ord_t1].cover == ord_t2
+    assert not story.state[ord_t2].folded and story.state[ord_t2].cover is None
+
+    # Same channel root (root:C1): ordinary root post vs root decision note (--apart).
+    ord_r1 = root_post(story, "root ordinary 1", 710)
+    note_r1 = story("say", dec_id, doc={"blocks": [{"kind": "text", "text": "root decision note"}]}, apart=True)[
+        0
+    ].data["post"]
+    deliver(story, note_r1, 711)
+    ord_r2 = story(
+        "say", "ask-2", doc={"blocks": [{"kind": "text", "text": "root ordinary 2"}]}, apart=True, withdraws=ord_r1
+    )[0].data["post"]
+    deliver(story, ord_r2, 712)
+    assert reduce.post_place(story.state[ord_r1]) == reduce.post_place(story.state[note_r1]) == "root:C1"
+    assert reduce.valid_cover(story.state, story.state[ord_r1], note_r1) is None
+    assert reduce.valid_cover(story.state, story.state[note_r1], ord_r2) is None
+    # Explicit --by pointing at a decision note is rejected even when a valid ordinary superseder exists.
+    assert curate.known_cover(story.state, story.state[ord_r1], {ord_r1: note_r1}) is None
+    # Unfold ord_r1 and confirm explicit --by note_r1 does not fold it.
+    story("curated", "lane-a", keep=[ord_r1])
+    assert story("curated", "lane-a", fold=[ord_r1], covers={ord_r1: note_r1}) == []
+    assert not story.state[ord_r1].folded
+
+    # Fallback unfolding: if a folded ordinary post's cover ends at a decision note, uncovered unfolds it,
+    # and Slack.draw never renders a cross-kind cover link.
+    before = story.state.put(replace(story.state[ord_r1], folded=True, cover=ord_r2))
+    after = before.put(replace(before[ord_r2], folded=True, cover=note_r1))
+    unfolded, effs = slack_uncovered(before, after, Event(999, story.at, "curated", "lane-a", {}), [])
+    assert unfolded[ord_r1].folded is False and unfolded[ord_r1].cover is None
+    assert Effect("publish", {"post": ord_r1}) in effs
+    bad_ord = replace(story.state[ord_r1], folded=True, cover=note_r1)
+    bad_drawn = asyncio.run(Slack(unused, Path()).draw(bad_ord, story.state.put(bad_ord)))
+    assert bad_drawn.blocks[0]["elements"][0]["elements"] == [{"type": "text", "text": "Folded"}]
+    bad_note = replace(story.state[note_r1], folded=True, cover=ord_r2)
+    bad_note_drawn = asyncio.run(Slack(unused, Path()).draw(bad_note, story.state.put(bad_note)))
+    assert bad_note_drawn.blocks[0]["elements"][0]["elements"] == [{"type": "text", "text": "Folded"}]
+    assert card_ref == story.state[card_id].ref
