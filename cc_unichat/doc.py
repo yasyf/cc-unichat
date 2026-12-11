@@ -149,8 +149,8 @@ class Doc:
     def of(cls, raw: Mapping[str, Any]) -> Doc:
         """Decode and check a raw doc, raising DocError naming the first problem."""
         match raw:
-            case {"blocks": [_, *_] as blocks}:
-                doc = cls(title=raw.get("title", ""), blocks=tuple(block(b) for b in blocks))
+            case {"blocks": [_, *_] as blocks} if isinstance(title := raw.get("title", ""), str):
+                doc = cls(title=title, blocks=tuple(block(b) for b in blocks))
             case _:
                 raise DocError('a doc is {"title": ..., "blocks": [...]} with at least one block')
         kinds = [type(b) for b in doc.blocks]
@@ -159,7 +159,7 @@ class Doc:
         if Options in kinds and not doc.title and Change not in kinds:
             raise DocError("a doc with options needs a title, the question, unless a change block's card asks it")
         if len(doc.title) > TITLE_CHARS:
-            raise DocError(f"a title runs at most {TITLE_CHARS} characters")
+            raise DocError(f"title: {len(doc.title)} characters exceeds max {TITLE_CHARS} characters")
         if Change in kinds and set(kinds) - {Change, Options, Status} or kinds.count(Change) > 1:
             raise DocError("a change block is the whole PR card: one per doc, beside only its options and status")
         return doc
@@ -199,8 +199,8 @@ def block(raw: Mapping[str, Any]) -> Block:
         case {"kind": "options", "options": [_, _, *_] as options}:
             opts = tuple(map(option, options))
             labels = [o.label for o in opts]
-            if long := [label for label in labels if not 0 < len(label) <= LABEL_CHARS]:
-                raise DocError(f"button labels run 1 to {LABEL_CHARS} characters; put the rest in detail: {long}")
+            if bad := next(((i, len(x)) for i, x in enumerate(labels) if not 0 < len(x) <= LABEL_CHARS), None):
+                raise DocError(f"options[{bad[0]}]['label']: {bad[1]} characters (1 to {LABEL_CHARS} characters)")
             if len(set(labels)) < len(labels):
                 raise DocError(f"each option appears once: {labels}")
             if (recommended := raw.get("recommended")) is not None and recommended not in labels:
