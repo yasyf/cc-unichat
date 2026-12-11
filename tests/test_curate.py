@@ -118,15 +118,24 @@ def test_curating_refuses_a_decisions_card_and_another_lanes_post() -> None:
     assert refused == "post-404 is no post the owner can see"
 
 
-def test_a_post_that_withdraws_an_earlier_one_folds_it_with_cover_only_once_it_is_out() -> None:
+def test_a_post_that_withdraws_an_earlier_one_edits_in_place_or_retires_without_a_stub_once_out() -> None:
     story = threaded()
     old = said(story, "the numbers: 5")
-    new = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "the numbers: 6"}]}, withdraws=old)
-    new = new[0].data["post"]
-    assert not story.state[old].folded and not story.state[old].gone
-    effects = story("post.published", new, ref=f"{THREAD[:-3]}999?thread_ts=1700000000.000100&cid=C1")
+    old_ref = story.state[old].ref
+    effects = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "the numbers: 6"}]}, withdraws=old)
     assert Effect("publish", {"post": old}) in effects and "retract" not in story.kinds(effects)
-    assert story.state[old].folded is True and story.state[old].cover == new and not story.state[old].gone
+    assert story.state[old].ref == old_ref and not story.state[old].folded and not story.state[old].gone
+    assert story.state[old].doc == {"blocks": [{"kind": "text", "text": "the numbers: 6"}]}
+    assert len([p for p in story.state.of(Post) if p.about == "ask-2"]) == 1
+
+    moved = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "root update"}]}, withdraws=old, apart=True)
+    new = moved[0].data["post"]
+    assert new != old and not story.state[old].folded and not story.state[old].gone
+    effects = story("post.published", new, ref="https://acme.slack.com/archives/C1/p1700000000000999")
+    assert Effect("retract", {"post": old}) in effects and Effect("publish", {"post": old}) not in effects
+    assert story.state[old].gone is True and not story.state[old].folded and story.state[old].open
+    story("post.retracted", old)
+    assert story.state[old].gone is True and not story.state[old].open
 
 
 def test_a_folded_post_draws_as_one_collapsed_container_titled_by_its_first_line() -> None:
@@ -372,11 +381,13 @@ def test_folding_the_stored_cover_updates_or_clears_the_folded_posts_link() -> N
 
     third, fourth = said(story, "w1"), said(story, "w2")
     story("judge.answered", "curate-lane-a", question="curate", fold=[third], covers={third: fourth})
-    fifth = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "w3"}]}, withdraws=fourth)[0].data["post"]
-    ref = f"{THREAD[:-3]}950?thread_ts=1700000000.000100&cid=C1"
+    fifth = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "w3"}]}, withdraws=fourth, apart=True)[
+        0
+    ].data["post"]
+    ref = "https://acme.slack.com/archives/C1/p1700000000000950"
     effects = story("post.published", fifth, ref=ref)
-    assert Effect("publish", {"post": fourth}) in effects and Effect("publish", {"post": third}) in effects
-    assert story.state[fourth].folded is True and story.state[fourth].cover == fifth and not story.state[fourth].gone
+    assert Effect("retract", {"post": fourth}) in effects and Effect("publish", {"post": third}) in effects
+    assert story.state[fourth].gone is True and not story.state[fourth].folded
     assert story.state[third].folded is True and story.state[third].cover == fifth
     assert asyncio.run(slack.draw(story.state[third], story.state)).blocks[0]["elements"][0]["elements"] == [
         {"type": "text", "text": "Folded: "},

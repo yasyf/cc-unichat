@@ -547,9 +547,9 @@ def test_a_card_published_after_it_was_withdrawn_is_redrawn_in_place() -> None:
     story("say", "ask-1", doc=TEXT)
     late = f"post-{story.state.seq}"
     story.state = story.state.put(replace(story.state[late], gone=True))
-    assert story("post.published", late, ref="C1/3.0") == [Effect("publish", {"post": late})]
-    assert story.state[late].folded is True and not story.state[late].gone
-    assert story("post.published", late, ref="C1/3.0") == []
+    assert story("post.published", late, ref="C1/3.0") == [Effect("retract", {"post": late})]
+    assert story.state[late].gone is True and not story.state[late].folded and story.state[late].open
+    assert story("post.retracted", late) == [] and not story.state[late].open
 
 
 def test_an_approval_card_is_withdrawn_only_by_holding_its_change() -> None:

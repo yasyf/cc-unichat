@@ -51,10 +51,8 @@ NOT_QUEUED = re.compile(
     r"auto[- ]merge is not (?:enabled|allowed)|not set to auto[- ]merge",
     re.IGNORECASE,
 )
-OWN = (
-    "{commits: [.commits[] | {sha, message: .commit.message}],"
-    " files: [.files[] | {filename, status, additions, deletions, patch}]}"
-)
+OWN = "{commits: [.commits[] | {sha, message: .commit.message}],"
+OWN += " files: [.files[] | {filename, status, additions, deletions, patch}]}"
 REPOS: dict[str, Repo] = {}
 PR_REPO = r"[A-Za-z0-9][A-Za-z0-9._-]*/(?:\.[A-Za-z0-9_-]|[A-Za-z0-9_-])[A-Za-z0-9._-]*"
 PR_URL = re.compile(rf"https://github\.com/({PR_REPO})/pull/([1-9]\d*)/?")
@@ -554,16 +552,9 @@ def reported(state: State, event: Event) -> Result:
     if found is None:
         task = state[state[r := data["run"]].about]
         name, _, number = event.subject.partition("#")
-        kw = {"id": event.subject, "wait": None, "repo": name, "number": int(number), "ask": task.ask}
-        change = Change(
-            **kw,
-            lane=task.lane,
-            head=data["head"],
-            active=event.at,
-            run=r,
-            port_of=data.get("port_of"),
-            head_seq=event.seq,
-        )
+        kw = dict(id=event.subject, wait=None, repo=name, number=int(number), ask=task.ask, lane=task.lane)
+        kw |= dict(head=data["head"], active=event.at, run=r, port_of=data.get("port_of"), head_seq=event.seq)
+        change, effects = Change(**kw), []
         effects = [read(change)]
     elif not found.open:
         run = state.subjects.get(data.get("run"))
@@ -663,17 +654,9 @@ def reopened(state: State, event: Event, old: Change, data: Mapping[str, Any]) -
     task = state.subjects.get(run.about) if isinstance(run, Run) else None
     if not isinstance(task, Task):
         return state, []
-    kw = {"id": f"{old.repo}#{old.number}.{event.seq}", "wait": None, "repo": old.repo, "number": old.number}
-    change = Change(
-        **kw,
-        ask=task.ask,
-        lane=task.lane,
-        head=rhead,
-        active=event.at,
-        run=r,
-        port_of=report.get("port_of"),
-        head_seq=at_seq,
-    )
+    kw = dict(id=f"{old.repo}#{old.number}.{event.seq}", wait=None, repo=old.repo, number=old.number, ask=task.ask)
+    kw |= dict(lane=task.lane, head=rhead, active=event.at, run=r, port_of=report.get("port_of"), head_seq=at_seq)
+    change = Change(**kw)
     change, effects = apply_read(state, event, change, data, head_seq=at_seq)
     if change.status == "open":
         effects = [*effects, grade(change)]
@@ -712,11 +695,10 @@ def landing(state: State, event: Event) -> Result:
         return state, []
     if not failed:
         return state, [Effect("withdraw", {"change": change.id, "head": head})]
-    held = (
-        {"ready": False, "why": event.data["held"], "queued": None, "ready_seq": event.seq}
-        if "held" in event.data
-        else {}
-    )
+    if "held" in event.data:
+        held = {"ready": False, "why": event.data["held"], "queued": None, "ready_seq": event.seq}
+    else:
+        held = {}
     return advance(state, event, replace(change, active=event.at, idles=0, **held), [], tell=True)
 
 
@@ -768,12 +750,17 @@ HOLD_CARD = "an approval card is withdrawn by holding its change: ccu change PR 
 
 
 def say_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
-    w = subjects.get(data.get("withdraws") or "")
+    wid, st = data.get("withdraws"), State(subjects=subjects)
+    w = subjects.get(wid or "")
     target = subjects.get(w.about) if isinstance(w, Post) else w
     if msg := unaddressed(subjects, id, data) or (HOLD_CARD if isinstance(target, Approval) else None):
         return msg
+    if wid and not isinstance(w, Decision | Post):
+        return f"{wid} is not a post or decision"
     if isinstance(w, Post) and isinstance(target, Decision):
         return f"{w.id} is the card for {target.id}; withdraw the decision by its id"
+    if isinstance(w, Post) and (ln := reduce.lane_of(st, id)) and reduce.lane_of(st, w.about) != ln:
+        return f"{w.id} is not in {ln}"
     return None
 
 
@@ -866,12 +853,10 @@ def untapped(state: State, event: Event) -> Result:
     return advance(state, event, change, drawn)
 
 
-PULL = (
-    "... on PullRequest { id repository { nameWithOwner } title body state headRefOid baseRefName headRefName"
-    " comments(first: 100) { nodes { body } } files(first: 100) { totalCount nodes { path } } commits(last: 1) {"
-    " nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {"
-    " ... on CheckRun { name conclusion status detailsUrl } ... on StatusContext { context state } } } } } } } }"
-)
+PULL = "... on PullRequest { id repository { nameWithOwner } title body state headRefOid baseRefName headRefName"
+PULL += " comments(first: 100) { nodes { body } } files(first: 100) { totalCount nodes { path } } commits(last: 1) {"
+PULL += " nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {"
+PULL += " ... on CheckRun { name conclusion status detailsUrl } ... on StatusContext { context state } } } } } } } }"
 
 
 async def pull(change: Change, *, by_name: bool = False) -> Mapping[str, Any] | None:

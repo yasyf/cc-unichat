@@ -4,11 +4,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from . import reduce
 from .doc import Doc
 from .hosts import PROFILES, seq
 from .judge import Pick, Questions, question
 from .model import WEB, Ask, Decision, Effect, Event, Post, State, Subject, Wait
-from .reduce import AFTER, RULES, WAKE, Result, label, lane_of, on, owning, permalink, publish, tidy
+from .reduce import AFTER, RULES, WAKE, Result, label, lane_of, on, owning, permalink, tidy
 from .speak import flat
 from .spend import clock
 
@@ -33,11 +34,10 @@ def thread(post: Post) -> str:
 
 
 def covers(posts: list[Post]) -> dict[str, str]:
-    return {
-        p.id: later[-1]
-        for i, p in enumerate(posts[:-1])
-        if (later := [q.id for q in posts[i + 1 :] if not q.folded and q.about == p.about and q.id != f"{p.id}.thread"])
-    }
+    def later(i: int, p: Post) -> list[str]:
+        return [q.id for q in posts[i + 1 :] if not q.folded and q.about == p.about and q.id != f"{p.id}.thread"]
+
+    return {p.id: found[-1] for i, p in enumerate(posts[:-1]) if (found := later(i, p))}
 
 
 def shown(state: State, lane: str, *, folded: bool = False) -> list[Post]:
@@ -47,15 +47,23 @@ def shown(state: State, lane: str, *, folded: bool = False) -> list[Post]:
 
 
 def refused(subjects: Mapping[str, Subject], lane: str, data: Mapping[str, Any]) -> str | None:
-    for id in (*data.get("fold", ()), *data.get("keep", ())):
+    st, prune = State(subjects=subjects), set(data.get("prune", ()))
+    if prune & {*data.get("fold", ()), *data.get("keep", ())}:
+        return "cannot both prune and fold or keep the same post"
+    for id in (*data.get("fold", ()), *data.get("keep", ()), *data.get("prune", ())):
         if isinstance(post := subjects.get(id), Decision):
             return f"{id} is a decision; its card keeps its card form"
-        if not isinstance(post, Post) or post.gone or not post.ref:
+        if not isinstance(post, Post) or (id not in prune and (post.gone or not post.ref)):
             return f"{id} is no post the owner can see"
         if isinstance(card := subjects.get(post.about), Decision):
             return f"{id} is the card for {card.id}, which keeps its card form"
-        if lane_of(State(subjects=subjects), post.about) != lane:
+        if lane_of(st, post.about) != lane:
             return f"{id} is not in {lane}"
+        if id in prune and not post.gone:
+            if not post.folded:
+                return f"{id} is not a folded stub; only folded posts can be pruned"
+            if reduce.has_replies(st, post):
+                return f"{id} has replies; restore it with ccu curate {lane} --keep {id}"
     return None
 
 
@@ -64,18 +72,22 @@ RULES["curated"] = refused
 
 @on("curated")
 def curated(state: State, event: Event) -> Result:
-    fold = tuple(event.data.get("fold", ()))
-    effects: list[Effect] = []
-    for id in event.data.get("keep", ()):
-        state, more = publish(state, event, replace(state[id], folded=False, cover=None))
-        effects += more
-    if fold or effects:
-        posts = shown(state, event.subject, folded=True) if fold else []
-        live = [replace(p, folded=p.folded or p.id in fold) for p in posts]
-        state, more = tidy(state, event, fold, covers(live) or None)
+    fold, prune = tuple(event.data.get("fold", ())), tuple(event.data.get("prune", ()))
+    state, effects = reduce.sync_posts(
+        state, event, [replace(state[i], folded=False, cover=None) for i in event.data.get("keep", ())]
+    )
+    for id in prune:
+        if not (post := state[id]).gone:
+            state, more = reduce.retract(state, event, replace(post, tries=1))
+            effects += more
+    if fold or prune or effects:
+        posts = [
+            replace(p, folded=p.folded or p.id in fold)
+            for p in (shown(state, event.subject, folded=True) if fold else [])
+        ]
+        state, more = tidy(state, event, fold, covers(posts) or None)
         return state, [*effects, *more]
-    now = Curation(id=f"curate-{event.subject}", wait=Wait(deadline=event.at), lane=event.subject)
-    return state.put(now), []
+    return state.put(Curation(id=f"curate-{event.subject}", wait=Wait(deadline=event.at), lane=event.subject)), []
 
 
 def armed(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
@@ -155,6 +167,5 @@ def ask(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Question
 @on("judge:curate")
 def judged(state: State, event: Event) -> Result:
     cur = state[event.subject]
-    state = state.put(replace(cur, wait=None))
     fold = tuple(id for id in event.data.get("fold", ()) if not refused(state.subjects, cur.lane, {"fold": [id]}))
-    return tidy(state, event, fold, event.data.get("covers"))
+    return tidy(state.put(replace(cur, wait=None)), event, fold, event.data.get("covers"))

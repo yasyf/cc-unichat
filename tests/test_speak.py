@@ -407,7 +407,15 @@ def test_a_withdrawn_superseded_or_edited_post_is_left_alone_on_rewrite() -> Non
     superseded("post.published", p2, ref="C1/2.0")
     superseded("say", "ask-1", doc=said("Replacement."), withdraws=p2)
     assert superseded("post.rewritten", p2, doc=shorter, was=orig) == []
-    assert superseded.state[p2].doc == orig
+    assert superseded.state[p2].doc == said("Replacement.")
+
+    moved = routed()
+    moved("say", "ask-1", doc=orig, to="https://acme.slack.com/archives/C1/p1700000000000100")
+    p2m = f"post-{moved.state.seq}"
+    moved("post.published", p2m, ref="https://acme.slack.com/archives/C1/p1700000000000101?thread_ts=1700000000.000100")
+    moved("say", "ask-1", doc=said("Replacement at root."), withdraws=p2m, apart=True)
+    assert moved("post.rewritten", p2m, doc=shorter, was=orig) == []
+    assert moved.state[p2m].doc == orig
 
     edited = routed()
     edited("say", "ask-1", doc=orig)

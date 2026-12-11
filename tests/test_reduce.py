@@ -1308,8 +1308,7 @@ def test_a_returned_unsent_draft_superseded_by_its_rewrite_is_removed_never_publ
     rewrite = f"post-{story.state.seq}"
     story("judge.answered", rewrite, question="post")
     effects = story("post.published", rewrite, ref="https://acme.slack.com/archives/C1/p1700000000000300")
-    assert story.state[draft].folded and story.state[draft].cover == rewrite
-    assert not story.state[draft].gone and story.state[draft].ref is None
+    assert story.state[draft].gone is True and not story.state[draft].folded and story.state[draft].ref is None
     assert [e for e in effects if e.data.get("post") == draft] == []
 
 

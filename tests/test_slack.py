@@ -304,8 +304,19 @@ async def test_an_answer_to_his_slack_message_replies_in_its_thread(fake: Fake) 
     assert call[0] == "reply" and flag(call, "--url") == ROOT
 
 
-def test_no_retract_executor_or_delete_transport_verb_exists() -> None:
-    assert "retract" not in EXECUTORS and "delete" not in slack.TRANSPORT_VERBS
+async def test_retract_executor_deletes_via_transport_and_treats_gone_as_idempotent(fake: Fake) -> None:
+    assert "retract" in EXECUTORS and "delete" in slack.TRANSPORT_VERBS
+    story = routed()
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "stale"}]})
+    pid = f"post-{story.state.seq}"
+    story("post.published", pid, ref=ROOT)
+    out = await EXECUTORS["retract"]("x", Effect("retract", {"post": pid}), story.state)
+    assert out == ("post.retracted", pid, {}) and fake.calls[-1] == ("delete", "--url", ROOT)
+    fake.failures.append(slack.GONE)
+    assert await EXECUTORS["retract"]("y", Effect("retract", {"post": pid}), story.state) == ("post.retracted", pid, {})
+    fake.failures.append("rate_limited")
+    with pytest.raises(SlackError, match="rate_limited"):
+        await EXECUTORS["retract"]("z", Effect("retract", {"post": pid}), story.state)
 
 
 async def test_a_reaction_goes_to_the_message_it_marks(fake: Fake) -> None:

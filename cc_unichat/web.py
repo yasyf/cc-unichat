@@ -33,12 +33,10 @@ NAV = (("queue", "Queue"), ("now", "Now"), ("agents", "Agents"), ("history", "Hi
 KEYS = {"a": "Approve the PR in focus", "u": "Undo your answer", "1-9": "Pick that option", "j": "Next item"}
 KEYS |= {"k": "Previous item", "o": "Open its full view", "/": "Ask about it"}
 KEYS |= {"g": "Go to a screen: q queue, n now, a agents, h history"}
-MOMENTS = (
-    "kind in ('owner.said', 'decision.answered', 'decide', 'run.ended') or "
-    "kind in ('github', 'change.read') and json_extract(data, '$.state') = 'merged'"
-    " and json_extract(data, '$.report') is null or "
-    "kind = 'change.reported' and json_extract(data, '$.head') is not null"
-)
+MOMENTS = "kind in ('owner.said', 'decision.answered', 'decide', 'run.ended') or "
+MOMENTS += "kind in ('github', 'change.read') and json_extract(data, '$.state') = 'merged'"
+MOMENTS += " and json_extract(data, '$.report') is null or "
+MOMENTS += "kind = 'change.reported' and json_extract(data, '$.head') is not null"
 STALE = "Not recorded: this card changed since it was drawn. Read it again, then answer."
 FORBIDDEN = "Not recorded: the daemon did not recognize this tab. Reload the page, then answer."
 CUSTOM = "Not recorded: custom frames may not send write actions."
@@ -221,16 +219,13 @@ def project(state: State, at: float) -> dict[str, Any]:
     by_lane = pages.grouped((state[i] for i in kept_all), lambda t: t.lane)
     lane_counts = {lid: pages.task_counts(state, (t.id for t in ts)) for lid, ts in by_lane.items()}
     all_posts = pages.posts_by(state)
-    decisions = [
-        d
-        for d in state.of(Decision)
-        if (d.open or d.ask in asked or undo_until(state, d.id) is not None) and not pages.rejected(state, d, all_posts)
-    ]
+    decs = [d for d in state.of(Decision) if d.open or d.ask in asked or undo_until(state, d.id) is not None]
+    decisions = [d for d in decs if not pages.rejected(state, d, all_posts)]
     posts_by, since_by, docs = defaultdict(list), {}, [d.doc for d in decisions]
     for p in state.of(Post):
         if p.about in asked:
             docs.append(p.doc)
-            if p.ref:
+            if p.ref and not p.gone:
                 posts_by[p.about].append({"id": p.id, "doc": p.doc, "at": p.at})
         since_by[p.about] = min(p.at, since_by.get(p.about, p.at))
     targets = {t for doc in docs for t, _ in REF.findall(json.dumps(doc))}
@@ -274,20 +269,16 @@ def project(state: State, at: float) -> dict[str, Any]:
             named = next((a.project for a in lane_asks.get(ln.id, ()) if a.project and a.project != MAIN), None)
             lid = named or (ln.id if ln.context or ln.id == META else MAIN)
             by_proj[lane_project(state, lid, names)].setdefault(ln.id, [])
-    projs = [
-        {
-            "name": p,
-            "key": p,
-            "lanes": [
-                {"id": i, "asks": a}
-                for i, a in sorted(d.items(), key=lambda x: (not x[1], -lane_at.get(x[0], 0.0), x[0]))
-            ],
-        }
-        for p, d in sorted(
-            by_proj.items(),
-            key=lambda kv: (not any(kv[1].values()), -max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0]),
-        )
-    ]
+
+    def proj_key(kv: tuple[str, dict[str, list[str]]]) -> tuple[bool, float, str]:
+        return (not any(kv[1].values()), -max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0])
+
+    def lane_rows(d: Mapping[str, list[str]]) -> list[dict[str, Any]]:
+        return [
+            {"id": i, "asks": a} for i, a in sorted(d.items(), key=lambda x: (not x[1], -lane_at.get(x[0], 0.0), x[0]))
+        ]
+
+    projs = [{"name": p, "key": p, "lanes": lane_rows(d)} for p, d in sorted(by_proj.items(), key=proj_key)]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
     keep = {r.id for r in spend.spent(state, at, zone) if r.role != "judge"} | {
         r.id for t in tasks for r in runs_by[t.id]
@@ -302,21 +293,8 @@ def project(state: State, at: float) -> dict[str, Any]:
     pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
-    out["asks"] = {
-        a.id: ask_row(
-            state,
-            a,
-            sums[a.id],
-            held,
-            names,
-            posts_by[a.id],
-            pages_by[a.id],
-            tasks_by[a.id],
-            chgs_by[a.id],
-            decs_by[a.id],
-        )
-        for a in asks
-    }
+    rows = ((a, sums[a.id], posts_by[a.id], pages_by[a.id], tasks_by[a.id], chgs_by[a.id], decs_by[a.id]) for a in asks)
+    out["asks"] = {a.id: ask_row(state, a, s, held, names, p, pg, t, c, d) for a, s, p, pg, t, c, d in rows}
     out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at) for t in tasks}
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
     out["repos"] = sorted({c.repo for c in state.of(Change)})
@@ -427,14 +405,11 @@ def href(state: State, target: str) -> str:
 def news(before: State, after: State) -> list[dict[str, str]]:
     """What a push tells the owner with a browser notification: a new item waiting on them, or a reply to their ask."""
     d_new = [d for d in after.live(Decision) if not (d.id in before.subjects and before[d.id].open)]
-    told = [
-        {
-            "title": "Needs you",
-            "body": after[d.change].title if isinstance(d, Approval) else title(d.doc) or d.title,
-            "href": href(after, d.id),
-        }
-        for d in d_new
-    ]
+
+    def card_body(d: Decision) -> str:
+        return after[d.change].title if isinstance(d, Approval) else title(d.doc) or d.title
+
+    told = [{"title": "Needs you", "body": card_body(d), "href": href(after, d.id)} for d in d_new]
     for p in after.of(Post):
         was = before.subjects.get(p.id)
         if p.ref and not (was and was.ref) and isinstance(asked := after.subjects.get(p.about), Ask):

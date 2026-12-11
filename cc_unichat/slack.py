@@ -19,14 +19,14 @@ from .model import Ask, Decision, Effect, Event, Lane, Post, State, Task
 from .reduce import AFTER, Result, lane_of, on, owning, publish, undo_until
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
-TRANSPORT_VERBS = {"send", "reply", "edit", "react", "status", "channel-create"}
-TRANSPORT_VERBS |= {"hear", "canvas"}
+TRANSPORT_VERBS = {"send", "reply", "edit", "delete", "react", "status", "channel-create", "hear", "canvas"}
 MARKS = {"working": "🚧", "waiting": "⏳", "blocked": "⛔", "failed": "❌", "done": "✅"}
 LANDED = {"MERGED": "🟣 Merged", "CLOSED": "⚪ Closed without merging", "OPEN": "Open"}
 TAPPED = {"Merge": "Approved", "Hold": "Held"}
 TAPPED |= {"Merge past the queue": "Approved past the queue", "Keep it in the queue": "Kept in the queue"}
 WIRE_LIMIT, WIRE_HASH, WIRE_SAFE = 50, "_h", re.compile(r"[^A-Za-z0-9.-]")
-REFUSALS = ("channel_not_found", "not_in_channel", "is_archived", "user_not_found", "invalid_blocks", "msg_too_long")
+REFUSALS = ("channel_not_found", "not_in_channel", "is_archived", "user_not_found")
+REFUSALS += ("invalid_blocks", "msg_too_long", "cant_delete_message", GONE)
 PR = re.compile(r"https://github\.com/[^/\s]+/([^/\s]+)/pull/(\d+)")
 TOKEN = re.compile(
     r"(?P<fence>```.*?```)|(?P<code>`[^`\n]+`)"
@@ -115,6 +115,7 @@ class Slack:
         answer = pages.answer_label(dec) if dec and dec.answer is not None else None
         decision, closed = (dec.id, dec.closed) if dec else (None, None)
         rendered = {b.change: asdict(state[b.change]) for b in doc.blocks if isinstance(b, Change)}
+
         cards = {
             id: await self.card(prcard.card(c, wire(decision) if decision else "", doc.options))
             for id, c in rendered.items()
@@ -134,9 +135,9 @@ class Slack:
         paged = about.about if isinstance(about, pages.Page) else None
         named = [*open, *([paged] if isinstance(state.subjects.get(paged), Decision) and state[paged].open else [])]
         waiting = {
-            t: (state[t].doc.get("title", ""), options)
+            t: (state[t].doc.get("title", ""), o)
             for t in dict.fromkeys(named)
-            if t != decision and (options := Doc.of(state[t].doc).options)
+            if t != decision and (o := Doc.of(state[t].doc).options)
         }
         pgs = ((id, pages.url(id)) for id in (post.about, *doc.refs) if isinstance(state.subjects.get(id), pages.Page))
         page, ask = next(pgs, None), owning(state, paged or post.about)
@@ -176,6 +177,16 @@ async def channel_created(id: str, effect: Effect, state: State) -> Outcome:
     owner = tomllib.loads((HOME / "config.toml").read_text())["owner"]
     made = await cc_slack("channel-create", "--name", f"ccu-{effect.data['lane']}", "--private", "--user", owner)
     return "lane.configured", effect.data["lane"], {"channel": made["channel"]}
+
+
+@executor("retract")
+async def retracted(id: str, effect: Effect, state: State) -> Outcome:
+    try:
+        await cc_slack("delete", "--url", state[effect.data["post"]].ref)
+    except SlackError as error:
+        if GONE not in str(error):
+            raise
+    return "post.retracted", effect.data["post"], {}
 
 
 @executor("react")
@@ -257,12 +268,17 @@ def canvassed(before: State, after: State, event: Event, effects: list[Effect]) 
 
 def uncovered(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     was = before.subjects
-    hid = {p.id for p in after.of(Post) if p.folded and isinstance(b := was.get(p.id), Post) and not b.folded}
-    if not hid:
+
+    def moved(p: Post) -> bool:
+        return isinstance(b := was.get(p.id), Post) and ((p.folded and not b.folded) or (p.gone and not b.gone))
+
+    if not (hid := {p.id for p in after.of(Post) if moved(p)}):
         return after, effects
     already = {e.data["post"] for e in effects if e.kind == "publish"}
     for post in [p for p in after.of(Post) if p.folded and p.cover in hid and not p.gone]:
-        after = after.put(post := replace(post, cover=after[post.cover].cover))
+        c = after[post.cover]
+        rep = next((q.id for q in after.of(Post) if q.supersedes == c.id and not q.gone), None) if c.gone else None
+        after = after.put(post := replace(post, cover=c.cover or rep))
         if post.ref and post.id not in already and (post.cover is None or after[post.cover].ref):
             after, more = publish(after, event, post)
             effects = [*effects, *more]
@@ -313,12 +329,8 @@ def links(doc: Doc, state: State) -> dict[str, str]:
 def resolved(target: str, state: State) -> str:
     match state.subjects.get(target):
         case Decision():
-            posts = (
-                p.ref
-                for p in reversed(list(state.of(Post)))
-                if p.about == target and p.ref and not (p.gone or p.folded)
-            )
-            return next(posts, "")
+            ps = [p.ref for p in state.of(Post) if p.about == target and p.ref and not (p.gone or p.folded)]
+            return ps[-1] if ps else ""
         case Post(ref=str(ref), gone=False):
             return ref
         case pages.Page(id=id):
@@ -364,6 +376,7 @@ def layout(doc: Doc, view: View) -> Drawn:
     view = replace(view, question=text)
     marks = [context("🙋 *Needs you:* " + " · ".join(link(view.links.get(t, ""), w) for t, w in view.needs))]
     body = [*head, *(marks if view.needs else [])]
+
     shown = [
         b
         for b in doc.blocks
@@ -443,6 +456,7 @@ def choices(options: Options, decision: str, view: View) -> list[dict[str, Any]]
         for o in options.options
     ]
     items = list(zip(told, tapped(options, decision)))
+
     rows = [
         {
             "type": "section",

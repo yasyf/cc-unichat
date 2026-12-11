@@ -208,7 +208,7 @@ async def serve() -> None:
 @click.option(
     "--withdraws",
     help="A decision or post this one makes stale: a decision closes and its cards"
-    " collapse to Withdrawn; a post is folded once this one is out.",
+    " collapse to Withdrawn; a post updates in place when compatible, else is retired once this one is out.",
 )
 @click.option("--eta", type=Eta(), help="Expected landing time: future Unix seconds or a duration like 20m or 1.5h.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
@@ -231,9 +231,10 @@ def say(about: str, doc: Any, done: bool, **kw: Any) -> None:
 @click.argument("lane")
 @click.option("--fold", multiple=True, help="A post a later one covers: it collapses to its title, a tap away.")
 @click.option("--keep", multiple=True, help="A folded post the owner still needs: drawn in full again.")
-def curate(lane: str, fold: tuple[str, ...], keep: tuple[str, ...]) -> None:
-    """Fold or unfold a lane's posts so its threads read cleanly; with none, run the lane's pass now."""
-    send("curated", lane, fold=list(fold), keep=list(keep))
+@click.option("--prune", multiple=True, help="An already-folded reply-free stub to remove from Slack.")
+def curate(lane: str, fold: tuple[str, ...], keep: tuple[str, ...], prune: tuple[str, ...]) -> None:
+    """Fold, unfold or prune a lane's posts so its threads read cleanly; with none, run the lane's pass now."""
+    send("curated", lane, fold=list(fold), keep=list(keep), **({"prune": list(prune)} if prune else {}))
 
 
 @main.command()
