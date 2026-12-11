@@ -171,6 +171,7 @@ class Run(Subject):
     read: int = 0
     wakes: frozenset[int] = frozenset()
     warned: bool = False
+    filed: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)

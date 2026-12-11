@@ -169,8 +169,8 @@ def wake_lanes(state: State, ev: Event, lanes: Any, sync: Any = (), lane: str | 
     for lid in sorted(set(lanes) & state.subjects.keys()):
         state, more = settle(deliver(state, lid, ev), lid, ev)
         effs += more
-    for idx, (r, paths) in enumerate(sorted((k, v) for k, v in (sync or {}).items() if k and v)):
-        oid, recs = f"ctx-op-{ev.seq}" + (f"-{idx}" if idx else ""), tuple(sorted(paths.items()))
+    for r, paths in sorted((k, v) for k, v in (sync or {}).items() if k and v):
+        oid, recs = f"ctx-op-{ev.seq}.{len(effs)}", tuple(sorted(paths.items()))
         state = state.put(Pending(id=oid, wait=None, op="context.read", repo=r, lane=lane, records=recs))
         p = {"repo": r, "paths": dict(paths), "op": oid} | ({"lane": lane} if lane else {})
         effs.append(Effect("context.read", p))
@@ -257,12 +257,13 @@ def snap(r: Record, m: Mapping[str, Any] | None = None, run: Any = ...) -> dict[
 
 
 def release_pending(state: State, ids: Iterable[str], status: str, **kw: Any) -> tuple[State, bool, dict]:
-    op, pr, claimed, rn = kw.get("op"), kw.get("pr"), kw.get("claimed") or {}, kw.get("repo")
+    op, pr, clm, rn, lost = kw.get("op"), kw.get("pr"), kw.get("claimed") or {}, kw.get("repo"), kw.get("lost")
     dp, head, recs, sync = kw.get("drop_pr", False), kw.get("head"), [], ({} if kw.get("sync") is None else kw["sync"])
     for i in ids:
-        cl = claimed.get(i)
+        cl = clm.get(i)
         if not (isinstance(r := state.subjects.get(i), Record) and r.status == "pending" and owns(r, op, pr, cl, rn)):
             continue
+        lost += [r.run] if lost is not None and r.run else []
         c = head if head and cl is not None and (cl["state"] == "MERGED" or not r.commit) else r.commit
         upd = r.prior | {"pr": None} if r.prior else {"status": status, "pr": None if dp else r.pr}
         recs.append(nr := replace(r, **upd, prior=None, op=None, commit=c))
@@ -400,7 +401,7 @@ def written(state: State, event: Event) -> Result:
     d = event.data
     state = state.drop(op_id) if (op_id := d.get("op")) and op_id in state.subjects else state
     ids, claimed, head = d.get("ids") or (event.subject,), d.get("claimed") or {}, d.get("head")
-    found, edits, rn = d.get("found") or {}, d.get("edits") or {}, d.get("repo") or ""
+    found, edits, rn, lost = d.get("found") or {}, d.get("edits") or {}, d.get("repo") or "", []
     if raw := d.get("pr"):
         pr, lane, recs = int(str(raw).rstrip("/").rpartition("/")[2]), d.get("lane"), []
         for i in ids:
@@ -410,14 +411,15 @@ def written(state: State, event: Event) -> Result:
             if cl is None:
                 recs.append(replace(r, pr=pr))
             else:
+                lost += [r.run] if cl["state"] == "CLOSED" and r.run else []
                 ed, base, ext = edits.get(i), found.get(i), {"lane": lane or r.lane, "op": op_id}
                 ext |= {"title": ed["title"], "cites": tuple(ed.get("cites") or ()), "run": d.get("run")} if ed else {}
                 if cl["state"] == "MERGED" or (cl["state"] == "CLOSED" and r.commit and base):
                     pr_r = r.prior
-                    kr = r.run if cl["state"] == "MERGED" else (pr_r["run"] if pr_r and "run" in pr_r else r.run)
+                    kr = r.run if cl["state"] == "MERGED" else (pr_r["run"] if pr_r and "run" in pr_r else None)
                     ext |= {"prior": snap(r, base, kr) if base else (pr_r or snap(r)), "commit": head or r.commit}
                 recs.append(replace(r, pr=pr, **ext))
-        return (state.put(*recs) if recs else state), []
+        return reconcile_filed(state.put(*recs) if recs else state, [], lost)
     if not d.get("unchanged"):
         return state, []
     wake, sync = set(), {}
@@ -425,19 +427,21 @@ def written(state: State, event: Event) -> Result:
         r, cl = state.subjects.get(i), claimed.get(i)
         if not (isinstance(r, Record) and r.status == "pending" and owns(r, op_id, None, cl, rn)):
             continue
+        is_closed = bool(cl and cl["state"] == "CLOSED")
         if item := found.get(i):
+            lost += [r.run] if is_closed and r.run else []
             rep, pr_c = r.repo or (cl.get("repo") if cl else rn), r.prior
             ln = bound_lane(state, rep, item["project"], item.get("lane"))
             cur = (item["status"], item["title"], tuple(item.get("cites") or ()), ln.id if ln else item.get("lane"))
             same = pr_c and cur == tuple(pr_c.get(k) for k in ("status", "title", "cites", "lane"))
             c = r.commit if cl is None and r.commit and same else head or r.commit
-            kr = r.run if cl and cl["state"] == "MERGED" else (pr_c["run"] if pr_c and "run" in pr_c else r.run)
-            state, woke = apply_entry(state, rep, c, item, event.at, kr)
+            fb = pr_c["run"] if pr_c and "run" in pr_c else (None if cl else r.run)
+            state, woke = apply_entry(state, rep, c, item, event.at, r.run if cl and cl["state"] == "MERGED" else fb)
             wake |= {woke} if woke else set()
         else:
             kw = {"op": op_id, "claimed": claimed, "repo": rn, "drop_pr": True, "head": head, "sync": sync}
-            state, _, _ = release_pending(state, (i,), "open", **kw)
-    return wake_lanes(state, event, wake, sync, d.get("lane"))
+            state, _, _ = release_pending(state, (i,), "open", **kw, lost=lost if is_closed else None)
+    return reconcile_filed(*wake_lanes(state, event, wake, sync, d.get("lane")), lost)
 
 
 def check_failed(state: State, rn: str, d: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
@@ -481,44 +485,64 @@ def retry_read(state: State, event: Event, op: Pending) -> Result:
     return state.drop(op.id).put(nxt), [Effect("context.read", p)]
 
 
+def failed_op(state: State, event: Event) -> Pending | None:
+    k, s = event.data.get("kind"), event.subject
+    ops = (state.subjects.get(x) for x in (event.data.get("op"), f"ctx-op-{s}", f"ctx-op-{s.partition('.')[0]}") if x)
+    return next((o for o in ops if isinstance(o, Pending) and k in (None, o.op)), None)
+
+
+def reconcile_filed(state: State, effects: list[Effect], runs: Iterable[str]) -> Result:
+    out = list(effects)
+    for rid in dict.fromkeys(r for r in runs if r):
+        r = state.subjects.get(rid)
+        ln = state.subjects.get(r.lane or "") if isinstance(r, Run) else None
+        ok = isinstance(r, Run) and not r.open and not r.filed and r.role == "research" and r.outcome == "ok"
+        if not (ok and r.result and r.about in state.subjects and isinstance(ln, Lane) and ln.context):
+            continue
+        live_w = any(s.op == "context.write" and not s.error and s.run == r.id for s in state.of(Pending))
+        recs = (x for x in state.of(Record) if x.run == r.id)
+        if not live_w and not any(x.status == "pending" or (x.status != "failed" and x.commit) for x in recs):
+            text = f"---\nid: RS-{r.about}\n---\n\n# {state[r.about].brief.splitlines()[0]}\n\n{r.result}\n"
+            state = state.put(replace(r, filed=True))
+            out.append(Effect("context.file", {"lane": ln.id, "text": text, "run": r.id}))
+    return state, out
+
+
 @on("context.failed")
 def ctx_failed(state: State, event: Event) -> Result:
     d, op = event.data, state.subjects.get(op_id) if (op_id := event.data.get("op_id")) else None
+    lost = [op.run] if isinstance(op, Pending) and op.op == "context.write" and op.run else []
     if isinstance(op, Pending) and op.op == "context.read" and op.records:
         state = fail_op(state, op, event.at, str(d.get("error") or ""))
     elif op_id and op_id in state.subjects:
         state = state.drop(op_id)
-    ids, pr, drop = d.get("ids") or ([d["id"]] if d.get("id") else ()), d.get("pr"), d.get("op") == "context.closed"
-    state, changed, sync = release_pending(state, ids, "failed", op=op_id, pr=pr, repo=d["repo"], drop_pr=drop)
+    ids, pr, dp = d.get("ids") or ([d["id"]] if d.get("id") else ()), d.get("pr"), d.get("op") == "context.closed"
+    state, ch, sync = release_pending(state, ids, "failed", op=op_id, pr=pr, repo=d["repo"], drop_pr=dp, lost=lost)
     for cid, c in (d.get("closed") or {}).items():
         cr, cpr = c if isinstance(c, (list, tuple)) else (d["repo"], c)
-        state, _, _ = release_pending(state, (cid,), "failed", pr=cpr, repo=cr, drop_pr=True, sync=sync)
-    return wake_lanes(state, event, None, sync, d.get("lane"), d["repo"]) if changed or pr is None else (state, [])
+        state, m, _ = release_pending(state, (cid,), "failed", pr=cpr, repo=cr, drop_pr=True, sync=sync, lost=lost)
+        ch = ch or m
+    res = wake_lanes(state, event, None, sync, d.get("lane"), d["repo"]) if ch or pr is None else (state, [])
+    return reconcile_filed(*res, lost)
 
 
 @on("effect.failed")
 def effect_failed(state: State, event: Event) -> Result:
     state, effects = prev_failed(state, event)
-    op = state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
-    if not isinstance(op, Pending) or event.data.get("kind") != op.op:
+    if not isinstance(op := failed_op(state, event), Pending):
         return state, effects
     state = fail_op(state, op, event.at, str(event.data.get("error") or ""))
     ids = ([r for r, _ in op.records] or ([op.record] if op.record else ())) if op.op == "context.write" else ()
-    state, _, sync = release_pending(state, ids, "failed", op=op.id, repo=op.repo)
+    lost = [op.run] if op.op == "context.write" and op.run else []
+    state, _, sync = release_pending(state, ids, "failed", op=op.id, repo=op.repo, lost=lost)
     state, more = wake_lanes(state, event, None, sync, op.lane, op.repo)
-    return state, [*effects, *more]
+    return reconcile_filed(state, [*effects, *more], lost)
 
 
 @on("run.ended")
 def filed(state: State, event: Event) -> Result:
-    was_open, (state, effects) = state[event.subject].open, prev_ended(state, event)
-    run, lane = state[event.subject], state.subjects.get(state[event.subject].lane or "")
-    done = run.role == "research" and run.outcome == "ok" and run.result and lane and lane.context
-    writing = any(s.op == "context.write" and not s.error and s.run == run.id for s in state.of(Pending))
-    if not was_open or not done or writing or any(r.run == run.id for r in state.of(Record)):
-        return state, effects
-    text = f"---\nid: RS-{run.about}\n---\n\n# {state[run.about].brief.splitlines()[0]}\n\n{run.result}\n"
-    return state, [*effects, Effect("context.file", {"lane": lane.id, "text": text, "run": run.id})]
+    was_open = state[event.subject].open
+    return reconcile_filed(*prev_ended(state, event), (event.subject,) if was_open else ())
 
 
 @executor("context.file")
@@ -547,27 +571,32 @@ def apply_entry(state: State, rn: str, sha: str, item: Mapping, at: float, run: 
 
 @on("context.indexed")
 def indexed(state: State, event: Event) -> Result:
-    rn, commit, d, wake = event.subject, event.data["commit"], event.data, set()
+    rn, commit, d, wake, lost = event.subject, event.data["commit"], event.data, set(), []
     state = state.drop(op_id) if (op_id := d.get("op")) and op_id in state.subjects else state
     base, proj, drops = d.get("base"), d.get("project"), []
-    closed = {int(x) for x in (d.get("closed") or ()) if x is not None}
-    settled = closed | {int(x) for x in (*(d.get("merged") or ()), d.get("number")) if x is not None}
-    rem, up, pfx = set(d.get("removed") or ()), {i["id"] for i in d["records"]}, f"{base.strip('/')}/" if base else ""
+    m_prs = {int(x) for x in (*(d.get("merged") or ()), d.get("number")) if x is not None}
+    closed = {int(x) for x in (d.get("closed") or ()) if x is not None} - m_prs
+    settled, rem, up = closed | m_prs, set(d.get("removed") or ()), {i["id"] for i in d["records"]}
+    pfx = f"{base.strip('/')}/" if base else ""
     for r in state.of(Record):
         lock = r.status == "pending" and not (r.repo in ("", rn) and r.pr in settled)
         gone = r.path in rem or (pfx and r.commit and r.path.startswith(pfx))
         if r.id not in up and r.repo in ("", rn) and not lock and gone:
+            lost += [r.run] if r.status == "pending" and r.pr in closed and r.run else []
             drops += [r.id, *([f"ruling-{r.id}"] if f"ruling-{r.id}" in state.subjects else [])]
     state = state.drop(*drops) if drops else state
     for item in d["records"]:
         ex = state.subjects.get(item["id"])
         if isinstance(ex, Record) and ex.status == "pending" and not (ex.repo in ("", rn) and ex.pr in settled):
             continue
-        state, woke = apply_entry(state, rn, commit, item, event.at, ex.run if isinstance(ex, Record) else None)
+        was_closed = isinstance(ex, Record) and ex.status == "pending" and ex.repo in ("", rn) and ex.pr in closed
+        lost += [ex.run] if was_closed and ex.run else []
+        rec_run = (ex.prior.get("run") if ex.prior else None) if was_closed else getattr(ex, "run", None)
+        state, woke = apply_entry(state, rn, commit, item, event.at, rec_run)
         wake |= {woke} if woke else set()
     for pr in sorted(closed):
         rel = [r.id for r in state.of(Record) if r.repo in ("", rn) and r.status == "pending" and r.pr == pr]
-        state, _, _ = release_pending(state, rel, "failed", pr=pr, drop_pr=True)
+        state, _, _ = release_pending(state, rel, "failed", pr=pr, drop_pr=True, lost=lost)
     seen = set(d.get("synced") or ()) | {i["path"] for i in d["records"]} | rem
     for s in [s for s in state.of(Pending) if s.op == "context.read" and s.repo == rn and s.error and s.records]:
         left = tuple((p, prj) for p, prj in s.records if p not in seen and not (pfx and p.startswith(pfx)))
@@ -577,7 +606,7 @@ def indexed(state: State, event: Event) -> Result:
             full = (base and parts[1] == base.strip("/")) or (proj and not base and Path(parts[1]).name == proj)
             if full or (base is None and ln.indexed is not None):
                 state = state.put(replace(ln, indexed=commit))
-    return wake_lanes(state, event, wake)
+    return reconcile_filed(*wake_lanes(state, event, wake), lost)
 
 
 def cited(doc: Mapping[str, Any]) -> tuple[str, ...]:

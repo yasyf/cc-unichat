@@ -1176,6 +1176,10 @@
       "default": true,
       "type": "float"
     },
+    "filed": {
+      "default": true,
+      "type": "bool"
+    },
     "finished": {
       "default": true,
       "type": "float | None"
