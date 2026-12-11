@@ -2146,6 +2146,13 @@ async def test_a_merge_read_that_failed_is_caught_up_by_the_next_merges_read(
     assert {"store-v2/CH01", "store-v2/CH02", "store-v2/CH03"} <= set(state.subjects)
     assert state["lane-store"].indexed == git(clone, "rev-parse", "HEAD")
 
+    (plans / "CH01-a.md").unlink()
+    git(clone, "commit", "-qam", "drop a")
+    git(clone, "push", "-q", "origin", "HEAD")
+    kind, _, data = await context.read("9.0", Effect("context.read", {"repo": "o/docs", "commit": "x"}), state)
+    assert kind == "context.indexed" and data["removed"] == ["context/store-v2/plans/CH01-a.md"]
+    assert {r["id"] for r in data["records"]} == {"store-v2/CH02", "store-v2/CH03"}
+
 
 def test_context_put_numbers_constraints_and_observations_into_their_folders(tmp_path: Path) -> None:
     log = Log(tmp_path / "log.db")
