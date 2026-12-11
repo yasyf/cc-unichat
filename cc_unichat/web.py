@@ -69,8 +69,10 @@ def said(state: State, event: Event) -> Result:
 
 
 @executor("publish")
-async def published(id: str, effect: Effect, state: State) -> Outcome:
-    if (p := state[effect.data["post"]]).where.startswith(WEB):
+async def published(id: str, effect: Effect, state: State) -> Outcome | None:
+    if not isinstance(p := state.subjects.get(effect.data["post"]), Post) or p.gone:
+        return None
+    if p.where.startswith(WEB):
         return "post.published", p.id, {"ref": p.where, "drawn": digest(p.doc)}
     return await core_publish(id, effect, state)
 
@@ -115,18 +117,8 @@ def change_row(state: State, c: Change, names: Mapping[str, str]) -> dict[str, A
     return row | {"project": project_name(state, ask, names) if isinstance(ask, Ask) else None}
 
 
-def ask_row(
-    state: State,
-    a: Ask,
-    summary: pages.AskSummary | None,
-    held: Mapping[str, set[str]],
-    names: Mapping[str, str],
-    posts: Sequence[dict[str, Any]],
-    ask_pages: Sequence[pages.Page],
-    tasks: Sequence[Task],
-    changes: Sequence[Change],
-    decs: Sequence[Decision],
-) -> dict[str, Any]:
+def ask_row(state: State, a: Ask, summary: Any, held: Any, names: Any, *items: Sequence[Any]) -> dict[str, Any]:
+    posts, ask_pages, tasks, changes, decs = items
     s = summary or pages.AskSummary("done", None, False, (), (), None)
     made = [{"id": p.id, "title": pages.page_title(state, p)} for p in ask_pages]
     extra = {
@@ -182,12 +174,11 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
         kept, _ = pages.units(state, [t.id for t in state.of(Task) if t.ask == id])
         posts = pages.posts_by(state)
         summary = pages.ask_summaries(state, pages.runs_by(state), at, posts).get(id) if s.open else None
-        ps = [{"id": p.id, "doc": p.doc, "at": p.at} for p in posts[id] if p.ref]
+        ps = [{"id": p.id, "doc": p.doc, "at": p.at} for p in posts[id] if p.ref and not p.gone]
         pgs, cs = [p for p in state.of(pages.Page) if p.about == id], [c for c in state.of(Change) if c.ask == id]
         ds = [d for d in state.of(Decision) if d.ask == id and not pages.rejected(state, d, posts)]
-        return {"kind": "ask"} | ask_row(
-            state, s, summary, holders(state), lane_names(state), ps, pgs, [state[i] for i in kept], cs, ds
-        )
+        h, ns, ts = holders(state), lane_names(state), [state[i] for i in kept]
+        return {"kind": "ask"} | ask_row(state, s, summary, h, ns, ps, pgs, ts, cs, ds)
     if isinstance(s, Task):
         ask_tasks = [t.id for t in state.of(Task) if t.ask == s.ask] if s.ask else [s.id]
         _, absorbed = pages.units(state, ask_tasks)
@@ -230,7 +221,7 @@ def project(state: State, at: float) -> dict[str, Any]:
     for p in state.of(Post):
         if p.about in asked:
             docs.append(p.doc)
-            if p.ref:
+            if p.ref and not p.gone:
                 posts_by[p.about].append({"id": p.id, "doc": p.doc, "at": p.at})
         since_by[p.about] = min(p.at, since_by.get(p.about, p.at))
     targets = {t for doc in docs for t, _ in REF.findall(json.dumps(doc))}
@@ -289,9 +280,8 @@ def project(state: State, at: float) -> dict[str, Any]:
         )
     ]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
-    keep = {r.id for r in spend.spent(state, at, zone) if r.role != "judge"} | {
-        r.id for t in tasks for r in runs_by[t.id]
-    }
+    keep = {r.id for r in spend.spent(state, at, zone) if r.role != "judge"}
+    keep |= {r.id for t in tasks for r in runs_by[t.id]}
     runs = [run_row(state, r, names, made_by) for r in staff if r.open or r.id in keep]
     decs, chgs = sum(i["kind"] == "decision" for i in queue), sum(i["kind"] == "change" for i in queue)
     out: dict[str, Any] = {"nav": [{"id": id, "label": label, "href": f"#/{id}"} for id, label in NAV], "keys": KEYS}
@@ -302,27 +292,13 @@ def project(state: State, at: float) -> dict[str, Any]:
     pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
-    out["asks"] = {
-        a.id: ask_row(
-            state,
-            a,
-            sums[a.id],
-            held,
-            names,
-            posts_by[a.id],
-            pages_by[a.id],
-            tasks_by[a.id],
-            chgs_by[a.id],
-            decs_by[a.id],
-        )
-        for a in asks
-    }
+    rows = ((a, sums[a.id], posts_by[a.id], pages_by[a.id], tasks_by[a.id], chgs_by[a.id], decs_by[a.id]) for a in asks)
+    out["asks"] = {a.id: ask_row(state, a, s, held, names, p, pg, t, c, d) for a, s, p, pg, t, c, d in rows}
     out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at) for t in tasks}
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
-    out["repos"] = sorted({c.repo for c in state.of(Change)})
+    out |= {"repos": sorted({c.repo for c in state.of(Change)}), "cost": cost, "zone": zone}
     out["decisions"] = {d.id: decision_row(state, d, at, all_posts) for d in decisions}
-    out |= {"cost": cost, "listed": pages.listed(state, at, all_posts)}
-    out["zone"] = zone
+    out["listed"] = pages.listed(state, at, all_posts)
     pre = (runs_by, sums, made_by, all_posts)
     out["pages"] = {id: pages.view(state, id, at, pre) for id in [pages.COST, *(p.id for p in shown_pages)]}
     cited = targets | {t for p in all_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
@@ -364,12 +340,7 @@ def project_name(state: State, ask: Ask, names: Mapping[str, str]) -> str:
 
 
 def item(
-    state: State,
-    decision: Decision,
-    held: Mapping[str, set[str]],
-    busy: bool,
-    since: float | None,
-    names: Mapping[str, str],
+    state: State, decision: Decision, held: Mapping[str, set[str]], busy: bool, since: float | None, names: Any
 ) -> dict[str, Any]:
     ask, change = owning(state, decision.id), state[decision.change] if isinstance(decision, Approval) else None
     kinds = (
@@ -387,10 +358,10 @@ def item(
     level = rank(state, ask) if ask else (state[decision.lane].rank if decision.lane in state.subjects else 2)
     unlocks, head = [r for _, _, r in rows], change.title if change else title(decision.doc) or decision.title
     out = {"id": decision.id, "kind": "change" if change else "decision", "lane": decision.lane, "rank": level}
-    out |= {"title": head, "ask": ask.id if ask else None, "runs": [], "answering": busy, "since": since}
     project = project_name(state, ask, names) if ask else names.get(decision.lane)
-    out |= {"project": project, "change": change.id if change else None}
-    out |= {"priorities": list(ask.priorities) if ask else [], "blocks": len(unlocks), "unlocks": unlocks}
+    out |= {"title": head, "ask": ask.id if ask else None, "runs": [], "answering": busy, "since": since}
+    out |= {"project": project, "change": change.id if change else None, "blocks": len(unlocks), "unlocks": unlocks}
+    out["priorities"] = list(ask.priorities) if ask else []
     if busy:
         return out | {"why": "Being answered: it ranks lower until the reply comes back", "options": options(decision)}
     named = [names[p] for p in ask.priorities if p in names and state[p].rank == 1] if level == 1 and ask else []

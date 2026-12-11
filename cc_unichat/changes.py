@@ -771,12 +771,17 @@ HOLD_CARD = "an approval card is withdrawn by holding its change: ccu change PR 
 
 
 def say_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
-    w = subjects.get(data.get("withdraws") or "")
+    wid, st = data.get("withdraws"), State(subjects=subjects)
+    w = subjects.get(wid or "")
     target = subjects.get(w.about) if isinstance(w, Post) else w
     if msg := unaddressed(subjects, id, data) or (HOLD_CARD if isinstance(target, Approval) else None):
         return msg
+    if wid and not isinstance(w, Decision | Post):
+        return f"{wid} is not a post or decision"
     if isinstance(w, Post) and isinstance(target, Decision):
         return f"{w.id} is the card for {target.id}; withdraw the decision by its id"
+    if isinstance(w, Post) and (ln := reduce.lane_of(st, id)) and reduce.lane_of(st, w.about) != ln:
+        return f"{w.id} is not in {ln}"
     return None
 
 
