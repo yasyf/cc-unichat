@@ -52,6 +52,8 @@ class Pending(Subject):
     path: str | None = None
     records: tuple[tuple[str, str], ...] = ()
     error: str = ""
+    queued: Mapping[str, Any] | None = None
+    effect: str | None = None
 
 
 def valid_rel(path: str) -> bool:
@@ -243,6 +245,11 @@ def deliverable_of(ask: Ask) -> str:
     return ask.deliverable or next(configured, "")
 
 
+def queued_ops(state: State, lane: str | None = None) -> list[Pending]:
+    ops = (p for p in state.of(Pending) if p.queued is not None and (lane is None or p.lane == lane))
+    return sorted(ops, key=lambda p: int(p.id.removeprefix("ctx-op-")))
+
+
 @on("lane.configured")
 def configured(state: State, event: Event) -> Result:
     data, existing, new_ctx = event.data, state.subjects.get(event.subject), event.data.get("context")
@@ -258,12 +265,17 @@ def configured(state: State, event: Event) -> Result:
         brief=data.get("brief", old.brief),
         briefed=len(old.ledger) if "brief" in data else old.briefed,
         curated=event.at if data.get("fresh") else old.curated,
+        context_held=data["context_held"] if "context_held" in data else old.context_held,
     )
     state = state.put(lane)
     made = [Effect("channel.create", {"lane": lane.id})] if lane.context and lane.channel.startswith(model.WEB) else []
     for d in (d for d in state.live(Decision) if d.lane == lane.id and old is existing and old.channel != lane.channel):
         state, more = publish(state, event, addressed(state, event, f"post-{event.seq}.{d.id}", d.id, d.doc))
         made += more
+    for p in () if lane.context_held else queued_ops(state, lane.id):
+        state = update_pending(state, (r for r, _ in p.records), match="queued", status="pending")
+        state = state.put(replace(p, queued=None, effect=f"{event.seq}.{len(made)}"))
+        made.append(Effect("context.write", dict(p.queued)))
     if not lane.context or same_ctx:
         return state, made
     repo_name, base = split_context(lane.context)
@@ -283,17 +295,21 @@ def configured(state: State, event: Event) -> Result:
     return state, [*effects, *more]
 
 
-RULES["lane.configured"] = lambda _s, _subject, data: (
+RULES["lane.configured"] = lambda s, subject, data: (
     f"unknown model {m}: expected one of {', '.join(MODELS)}"
     if (m := data.get("model")) is not None and m not in MODELS
     else "context must be owner/repo:path"
     if (c := data.get("context")) is not None and not (split_context(c)[0] and valid_rel(split_context(c)[1]))
+    else "context_held must be a boolean"
+    if (h := data.get("context_held")) is not None and not isinstance(h, bool)
+    else f"{subject} has no bound context"
+    if h is not None and not (data.get("context") or (isinstance(ln := s.get(subject), Lane) and ln.context))
     else None
 )
 
 
-def update_pending(state: State, ids: Iterable[str], **kw: Any) -> State:
-    recs = [replace(r, **kw) for i in ids if isinstance(r := state.subjects.get(i), Record) and r.status == "pending"]
+def update_pending(state: State, ids: Iterable[str], *, match: str = "pending", **kw: Any) -> State:
+    recs = [replace(r, **kw) for i in ids if isinstance(r := state.subjects.get(i), Record) and r.status == match]
     return state.put(*recs) if recs else state
 
 
@@ -393,6 +409,7 @@ def put(state: State, event: Event) -> Result:
         state = state.put(replace(stream, cursor=seq))
     items = resolve_put(state, event.subject, event.data, event.seq)
     day, first, files, records = datetime.fromtimestamp(event.at, UTC).date().isoformat(), items[0], [], []
+    held = first["lane"].context_held
     for p in items:
         ex, rel_path = p["existing"], p["path"]
         skip = rel_path.rpartition("/")[0] == p["base"] and Path(rel_path).name in ROOT_IDLESS
@@ -406,7 +423,7 @@ def put(state: State, event: Event) -> Result:
                     kind=p["kind"],
                     path=rel_path,
                     title=p["title"],
-                    status="pending",
+                    status="queued" if held else "pending",
                     cites=as_cites(p["meta"].get("cites")),
                     lane=first["lane"].id,
                     commit=ex.commit if isinstance(ex, Record) else "",
@@ -415,8 +432,11 @@ def put(state: State, event: Event) -> Result:
                 )
             )
         files.append({"id": p["id"], "path": rel_path, "text": text, "title": p["title"]})
+    head = {k: first[k] for k in ("repo", "base", "path", "id", "title")} | {"lane": first["lane"].id}
+    payload: dict[str, Any] = head | {"op": f"ctx-op-{event.seq}", "read": event.data.get("read", "")}
+    payload |= {"files": files} if len(files) > 1 else {"text": files[0]["text"]}
     op = Pending(
-        id=f"ctx-op-{event.seq}",
+        id=payload["op"],
         wait=None,
         op="context.write",
         repo=first["repo"],
@@ -424,19 +444,9 @@ def put(state: State, event: Event) -> Result:
         record=first["id"],
         path=first["path"],
         records=tuple((p["id"], p["path"]) for p in items),
+        queued=payload if held else None,
     )
-    payload: dict[str, Any] = {
-        "repo": first["repo"],
-        "base": first["base"],
-        "path": first["path"],
-        "id": first["id"],
-        "title": first["title"],
-        "lane": first["lane"].id,
-        "op": op.id,
-        "read": event.data.get("read", ""),
-        **({"files": files} if len(files) > 1 else {"text": files[0]["text"]}),
-    }
-    return state.put(*records, op), [Effect("context.write", payload)]
+    return state.put(*records, op), ([] if held else [Effect("context.write", payload)])
 
 
 @on("context.written")
@@ -500,11 +510,18 @@ def ctx_failed(state: State, event: Event) -> Result:
 prev_failed = HANDLERS["effect.failed"]
 
 
+def pending_for(state: State, event: Event) -> Pending | None:
+    oid = r["op"] if isinstance(r := event.data.get("refused"), Mapping) and isinstance(r.get("op"), str) else ""
+    by_eff = next((p for p in state.of(Pending) if p.effect == event.subject), None)
+    op = state.subjects.get(oid) if oid else by_eff or state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
+    return op if isinstance(op, Pending) else None
+
+
 @on("effect.failed")
 def effect_failed(state: State, event: Event) -> Result:
     state, effects = prev_failed(state, event)
-    op = state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
-    if not isinstance(op, Pending) or event.data.get("kind") != op.op:
+    op = pending_for(state, event)
+    if op is None or event.data.get("kind") != op.op:
         return state, effects
     state = state.put(replace(op, error=str(event.data.get("error") or "")))
     ids = [r for r, _ in op.records] or ([op.record] if op.record else ())

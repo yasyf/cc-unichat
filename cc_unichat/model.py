@@ -69,6 +69,7 @@ class Lane(Subject):
     parent: str | None = None
     canvas: str | None = None
     canvassing: bool = False
+    context_held: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
