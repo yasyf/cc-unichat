@@ -126,21 +126,16 @@ def post_key(post: Post) -> tuple[int, int, float, str]:
 def answered_in_thread(state: State, ask: Ask) -> bool:
     get, src = state.subjects.get, permalink(ask.source, True) if ask.source.startswith((WEB, "https://")) else None
     seen = {p.id for p in told(state, ask)}
-    return any(
-        not p.returned
-        and not p.gone
-        and (p.ref or p.open)
-        and "task" not in p.doc
-        and (
-            p.id in seen
-            or (
-                not isinstance(x := get(p.about), Ask | Post | Run)
-                and owning(state, getattr(x, "about", "") or "") == ask
-            )
+    for p in state.of(Post):
+        if p.returned or p.gone or not (p.ref or p.open) or "task" in p.doc:
+            continue
+        x = get(p.about)
+        mine = p.id in seen or (
+            not isinstance(x, Ask | Post | Run) and owning(state, getattr(x, "about", "") or "") == ask
         )
-        and (src is None or permalink(p.to or p.ref, True) == src)
-        for p in state.of(Post)
-    )
+        if mine and (src is None or permalink(p.ref or p.to, True) == src):
+            return True
+    return False
 
 
 def place(state: State, about: str, to: str | None = None, apart: bool = False) -> str | None:
@@ -152,26 +147,20 @@ def place(state: State, about: str, to: str | None = None, apart: bool = False) 
     ok = s.startswith((WEB, "https://")) if web else s.startswith("https://") and f"/archives/{channel}/" in s
     if to or apart or (ok and ask is not None and not answered_in_thread(state, ask)):
         return to or (None if apart else s)
-    roots = sorted(
-        (
-            p
-            for p in state.of(Post)
-            if not p.to
-            and p.ref
-            and not p.gone
-            and p.channel == channel
-            and p.ref.startswith((WEB, "https://"))
-            and permalink(p.ref) in (None, permalink(p.ref, True))
-        ),
-        key=post_key,
-        reverse=True,
-    )
+    if not web and not isinstance(sub, Decision) and not isinstance(get(under or ""), Decision):
+        return None
+    roots = [
+        p
+        for p in state.of(Post)
+        if p.channel == channel and not (p.to or p.gone) and (p.ref or "").startswith((WEB, "https://"))
+    ]
+    roots = sorted((p for p in roots if permalink(p.ref) in (None, permalink(p.ref, True))), key=post_key, reverse=True)
     own = {t for t in (about, under) if t and not isinstance(get(t), Lane)} - ({ask.id} if ask else set())
-    return next((p.ref for p in roots if p.about in own), None) or (
-        s
-        if ok and permalink(s) in (None, permalink(s, True))
-        else next((p.ref for p in roots if ask and p.about == ask.id), None)
-    )
+    if found := next((p.ref for p in roots if p.about in own), None):
+        return found
+    if ok and permalink(s) in (None, permalink(s, True)):
+        return s
+    return next((p.ref for p in roots if ask and p.about == ask.id), None)
 
 
 def addressed(
@@ -184,24 +173,15 @@ def addressed(
     apart: bool = False,
     **fields: Any,
 ) -> Post:
-    channel = state[lane].channel if (lane := lane_of(state, about)) else model.dashboard(about)
-    return Post(
-        id=id,
-        wait=OWNER,
-        about=about,
-        channel=channel,
-        doc=doc,
-        at=event.at,
-        to=place(state, about, to, apart),
-        **fields,
-    )
+    ch = state[lane].channel if (lane := lane_of(state, about)) else model.dashboard(about)
+    dst = place(state, about, to, apart)
+    return Post(id=id, wait=OWNER, about=about, channel=ch, doc=doc, at=event.at, to=dst, **fields)
 
 
 def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None = None) -> Result:
     effects: list[Effect] = []
-    for drawn in [
-        p for p in state.of(Post) if p.about == about and not p.draft and not p.gone and (p.ref or not p.folded)
-    ]:
+    posts = [p for p in state.of(Post) if p.about == about and not (p.draft or p.gone) and (p.ref or not p.folded)]
+    for drawn in posts:
         if doc is not None:
             tail = [b for b in drawn.doc["blocks"] if b.get("kind") == "status"]
             drawn = replace(drawn, doc={**doc, "blocks": [*doc["blocks"], *tail]})
@@ -228,11 +208,8 @@ def live_cards(state: State, about: str) -> list[Post]:
 def sync_posts(state: State, event: Event, posts: Collection[Post]) -> Result:
     effects: list[Effect] = []
     for post in posts:
-        if post.ref:
-            state, more = publish(state, event, post)
-            effects += more
-        else:
-            state = state.put(replace(post, wait=None))
+        state, more = publish(state, event, post) if post.ref else (state.put(replace(post, wait=None)), [])
+        effects += more
     return state, effects
 
 
@@ -248,12 +225,41 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
     return sync_posts(state, event, posts) if decision else fold_posts(state, event, posts)
 
 
+def post_place(post: Post) -> str:
+    if post.to and not re.fullmatch(r"[UW][A-Z0-9]+", post.to):
+        return permalink(post.to, True) or post.to
+    if m := PERMALINK.search(post.ref or ""):
+        return f"{m[1]}/{m[3]}{m[4]}" if m[3] and f"{m[3]}{m[4]}" != m[2] else f"root:{m[1]}"
+    return f"root:{post.channel}"
+
+
+def valid_cover(state: State, post: Post, cover: str | None) -> str | None:
+    c, get = state.subjects.get(cover or ""), state.subjects.get
+    ok = isinstance(c, Post) and c.id not in (post.id, f"{post.id}.thread") and bool(c.ref)
+    ok = ok and isinstance(get(c.about), Decision) == isinstance(get(post.about), Decision)
+    ok = ok and not (c.gone or c.folded or c.draft or c.returned)
+    return c.id if ok and post_place(c) == post_place(post) and post_key(c) > post_key(post) else None
+
+
+def follow_cover(state: State, id: str, cur: str | None, links: Mapping[str, str] | None = None) -> str | None:
+    seen, get = {id}, state.subjects.get
+    while cur and cur not in seen:
+        if (cur not in links) if links is not None else not (isinstance(t := get(cur), Post) and t.folded):
+            return cur
+        seen.add(cur)
+        cur = links[cur] if links is not None else t.cover
+    return None if cur in seen else cur
+
+
 def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str, str] | None = None) -> Result:
-    effects: list[Effect] = []
-    for post in (state[id] for id in fold):
-        c = state.subjects.get((covers or {}).get(post.id) or "")
-        live = c.id if isinstance(c, Post) and not (c.gone or c.folded) else None
-        state, more = fold_posts(state, event, [post], live)
+    effects, plan, cmap, ids = [], {}, covers or {}, list(dict.fromkeys(fold))
+    for id in sorted(ids, key=lambda i: post_key(state[i]), reverse=True):
+        post = state[id]
+        if not post.gone and not (post.folded and valid_cover(state, post, post.cover)):
+            if live := valid_cover(state, post, follow_cover(state, id, cmap.get(id), plan)):
+                plan[id] = live
+    for id in (i for i in ids if i in plan):
+        state, more = fold_posts(state, event, [state[id]], plan[id])
         effects += more
     return state, effects
 

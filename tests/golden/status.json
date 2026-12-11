@@ -1,6 +1,16 @@
 {
-  "text": "Rebasing the stack on main.",
+  "text": "ℹ️ Rebasing the stack on main.",
   "blocks": [
+    {
+      "type": "context",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "ℹ️",
+          "verbatim": true
+        }
+      ]
+    },
     {
       "type": "context",
       "elements": [
