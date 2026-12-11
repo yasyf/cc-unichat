@@ -59,16 +59,8 @@ def usable_title(text: str | None, source: str | None = None) -> bool:
 
 
 def title_rules() -> str:
-    return "\n".join(
-        (
-            BAD_TITLE.pattern,
-            BAD_ID.pattern,
-            CTRL.pattern,
-            DOUBLED.pattern,
-            inspect.getsource(clean_title),
-            inspect.getsource(usable_title),
-        )
-    )
+    patterns = (p.pattern for p in (BAD_TITLE, BAD_ID, CTRL, DOUBLED))
+    return "\n".join((*patterns, *(inspect.getsource(fn) for fn in (clean_title, usable_title))))
 
 
 VISUALS = ("arch", "mermaid", "chart", "compare", "dot", "code")

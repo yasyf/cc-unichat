@@ -1,11 +1,11 @@
 {
-  "text": "Restart the stuck builder?",
+  "text": "🙋 Restart the stuck builder?",
   "blocks": [
     {
       "type": "header",
       "text": {
         "type": "plain_text",
-        "text": "Restart the stuck builder?",
+        "text": "🙋 Restart the stuck builder?",
         "emoji": true
       }
     },

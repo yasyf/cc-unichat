@@ -1,11 +1,11 @@
 {
-  "text": "Ship the queue fix today or with Friday's release?",
+  "text": "🙋 Ship the queue fix today or with Friday's release?",
   "blocks": [
     {
       "type": "header",
       "text": {
         "type": "plain_text",
-        "text": "Ship the queue fix today or with Friday's release?",
+        "text": "🙋 Ship the queue fix today or with Friday's release?",
         "emoji": true
       }
     },

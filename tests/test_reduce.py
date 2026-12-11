@@ -1193,7 +1193,7 @@ def test_posts_for_a_reply_ask_answer_in_his_thread_then_start_and_follow_their_
 
     story("say", drive_ask, doc=said("Three spikes done."))
     status_next = f"post-{story.state.seq}"
-    assert story.state[status_next].to == drive_root
+    assert story.state[status_next].to is None
 
     story("decide", drive_ask, doc=ASKED)
     dec_post = f"post-{story.state.seq}"
@@ -1203,7 +1203,7 @@ def test_posts_for_a_reply_ask_answer_in_his_thread_then_start_and_follow_their_
     page_id = f"page-{story.state.seq}"
     story("judge.answered", page_id, question="page", waits=False, breaks=[], contradicts=[])
     [page_post] = [p for p in story.state.of(Post) if p.about == page_id]
-    assert page_post.to == drive_root
+    assert page_post.to is None
 
     story("say", drive_ask, doc=said("Linking back."), to=root_post)
     back_post = f"post-{story.state.seq}"
@@ -1350,12 +1350,15 @@ def test_answered_requires_a_live_non_retracted_post_in_his_source_thread() -> N
     story("say", ask1, doc=said("Follow-up after answer."))
     assert story.state[f"post-{story.state.seq}"].to is None
 
-    story("curated", "store-v2", fold=[ack1])
-    assert story.state[ack1].folded is True and not story.state[ack1].gone
+    story("say", ask1, doc=said("Revised reply here."), withdraws=ack1)
+    ack2 = f"post-{story.state.seq}"
+    assert story.state[ack2].to == reply_url
+    story("post.published", ack2, ref=f"{ack_url[:-3]}305?thread_ts=1700000000.000100&cid=C1")
+    assert story.state[ack1].folded is True and story.state[ack1].cover == ack2 and not story.state[ack1].gone
     story("say", ask1, doc=said("Follow-up after fold."))
     assert story.state[f"post-{story.state.seq}"].to is None
 
-    story.state = story.state.put(replace(story.state[ack1], gone=True))
+    story.state = story.state.put(replace(story.state[ack1], gone=True), replace(story.state[ack2], gone=True))
     story("say", ask1, doc=said("Re-answering after legacy retract."))
     assert story.state[f"post-{story.state.seq}"].to == reply_url
 
@@ -1409,8 +1412,8 @@ def test_step_three_picks_latest_matching_root_by_seq_regardless_of_dict_order()
     story("judge.answered", p2, question="post")
     story("post.published", p2, ref=root2)
 
-    story("say", ask, doc=said("Follow latest root."))
-    assert story.state[f"post-{story.state.seq}"].to == root2
+    story("say", ask, doc=said("Next drive update stays at root."))
+    assert story.state[f"post-{story.state.seq}"].to is None
     story("say", ask, doc=said("Force apart."), apart=True)
     assert story.state[f"post-{story.state.seq}"].to is None
     story("say", ask, doc=said("Force explicit."), to=root1)
@@ -1428,7 +1431,7 @@ def test_step_three_picks_latest_matching_root_by_seq_regardless_of_dict_order()
     forward = story.state
     reversed_state = State(subjects=dict(reversed(list(forward.subjects.items()))), seq=forward.seq)
     for st in (forward, reversed_state):
-        assert place(st, ask) == root2
+        assert place(st, ask) is None
         assert place(st, dec_id) == dec_root2
 
 
@@ -1654,10 +1657,12 @@ def test_a_published_post_with_undrawn_pictures_tallies_one_picture_failed_defec
     assert story.state.defects == {"picture.failed": 2}
 
 
-def test_a_folded_thread_root_still_hosts_its_thread_and_folded_ack_keeps_ask_answered() -> None:
+def test_drive_updates_post_at_root_instead_of_under_a_folded_root_and_ack_stays_in_thread() -> None:
     root_url = "https://acme.slack.com/archives/C1/p1700000000000100"
+    root2_url = "https://acme.slack.com/archives/C1/p1700000000000150"
     reply_url = "https://acme.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100&cid=C1"
     ack_url = "https://acme.slack.com/archives/C1/p1700000000000300?thread_ts=1700000000.000100&cid=C1"
+    ack2_url = "https://acme.slack.com/archives/C1/p1700000000000301?thread_ts=1700000000.000100&cid=C1"
 
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
@@ -1666,25 +1671,223 @@ def test_a_folded_thread_root_still_hosts_its_thread_and_folded_ack_keeps_ask_an
     ask1 = f"ask-{story.state.seq}"
     story("say", ask1, doc=said("Release started."))
     root = f"post-{story.state.seq}"
-    story("judge.answered", root, question="post")
     story("post.published", root, ref=root_url)
 
-    story("curated", "lane-a", fold=[root])
-    assert story.state[root].folded is True and not story.state[root].gone
-    assert place(story.state, ask1) == root_url
-    story("say", ask1, doc=said("Still in the folded root's thread."))
-    assert story.state[f"post-{story.state.seq}"].to == root_url
+    # Without a replacement, root cannot be bare-folded; a root replacement folds it and later updates still go to root.
+    assert story("curated", "lane-a", fold=[root]) == []
+    assert not story.state[root].folded
+    story("say", ask1, doc=said("Release v2."), withdraws=root)
+    root2 = f"post-{story.state.seq}"
+    assert story.state[root2].to is None
+    story("post.published", root2, ref=root2_url)
+    assert story.state[root].folded is True and story.state[root].cover == root2
+    assert place(story.state, ask1) is None
+    story("say", ask1, doc=said("Next milestone visible at root."))
+    assert story.state[f"post-{story.state.seq}"].to is None
 
     story("owner.said", reply_url, text="check logs", channel="C1", thread="1700000000.000100")
     ask2 = f"ask-{story.state.seq}"
     story("say", ask2, doc=said("Logs look clean."))
     ack = f"post-{story.state.seq}"
     assert story.state[ack].to == reply_url
-    story("judge.answered", ack, question="post")
     story("post.published", ack, ref=ack_url)
 
-    story("curated", "lane-a", fold=[ack])
-    assert story.state[ack].folded is True and not story.state[ack].gone
+    story("say", ask2, doc=said("Logs verified clean."), withdraws=ack)
+    ack2 = f"post-{story.state.seq}"
+    assert story.state[ack2].to == reply_url
+    story("post.published", ack2, ref=ack2_url)
+    assert story.state[ack].folded is True and story.state[ack].cover == ack2
     assert place(story.state, ask2) is None
     story("say", ask2, doc=said("Next note after folded ack."))
     assert story.state[f"post-{story.state.seq}"].to is None
+
+
+def test_a_non_refusal_publish_failure_returns_to_the_originating_lane_and_retries_cleanly() -> None:
+    story = routed()
+    story("owner.said", "C2/1.0", text="unrelated work", channel="C2")
+    story("judge.answered", "ask-3", question="route", lane="lane-b", channel="C2")
+    story("say", "ask-3", doc=SAID, done=True)
+    story("post.published", f"post-{story.state.seq}", ref="C2/2.0")
+    story("run.ended", "run-4", outcome="ok")
+    assert story.state["lane-b"].run is None
+    story("say", "ask-1", doc=SAID)
+    post_id = f"post-{story.state.seq}"
+    story("run.ended", "run-2", outcome="ok")
+    assert story.state["lane-a"].run is None
+
+    for tries in range(1, PUBLISH_TRIES):
+        failed = story("effect.failed", f"9.{tries}", kind="publish", error="SlackError('rate_limited')")
+        assert not [e for e in failed if e.kind == "publish" or e.data.get("lane") in ("lane-a", "lane-b")]
+        assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+        effects = story("deadline.fired", post_id, deadline=story.state[post_id].wait.deadline)
+        assert story.kinds(effects) == ["publish"]
+        assert story.state["lane-a"].run is None and story.state["lane-b"].run is None
+
+    failed = story("effect.failed", "9.3", kind="publish", error="SlackError('rate_limited')")
+    assert not [e for e in failed if e.kind == "publish" or e.data.get("lane") in ("lane-a", "lane-b")]
+    deadline = story.state[post_id].wait.deadline
+    effects = story("deadline.fired", post_id, deadline=deadline)
+    lost = story.state[post_id]
+    assert (
+        not lost.open
+        and lost.ref is None
+        and lost.returned == (f"it could not be delivered after {PUBLISH_TRIES} tries",)
+    )
+    assert story.state.defects == {"effect.failed:publish": PUBLISH_TRIES, "post.lost": 1}
+    assert "publish" not in story.kinds(effects)
+    [turn] = [e.data for e in effects if e.kind == "run.start"]
+    assert turn["lane"] == "lane-a" and turn["events"] == [story.state.seq]
+    assert story.state["ask-1"].wait == until(turn["run"])
+    assert story.state["lane-b"].run is None and story.state["lane-b"].pending == ()
+    assert story("deadline.fired", post_id, deadline=deadline) == []
+
+    retry_effects = story("say", "ask-1", doc=SAID)
+    retry_id = f"post-{story.state.seq}"
+    assert Effect("publish", {"post": retry_id}) in retry_effects
+    story("post.published", retry_id, ref="C1/99.0")
+    assert (
+        not story.state[retry_id].open
+        and story.state[retry_id].ref == "C1/99.0"
+        and story.state[retry_id].returned == ()
+    )
+
+
+def test_a_decision_card_lost_without_refusal_wakes_only_its_lane_and_replaces_cleanly() -> None:
+    story = routed()
+    story("owner.said", "C2/1.0", text="unrelated work", channel="C2")
+    story("judge.answered", "ask-3", question="route", lane="lane-b", channel="C2")
+    story("say", "ask-3", doc=SAID, done=True)
+    story("post.published", f"post-{story.state.seq}", ref="C2/2.0")
+    story("run.ended", "run-4", outcome="ok")
+    story("say", "ask-1", doc=SAID, done=True)
+    story("post.published", f"post-{story.state.seq}", ref="C1/2.0")
+    story("decide", "lane-a", doc=ASKED)
+    dec_id, post_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story("run.ended", "run-2", outcome="ok")
+    assert story.state["lane-a"].run is None and story.state["lane-b"].run is None
+
+    for _ in range(PUBLISH_TRIES - 1):
+        story("effect.failed", "9.0", kind="publish", error="SlackError('500')")
+        effects = story("deadline.fired", post_id, deadline=story.state[post_id].wait.deadline)
+        assert story.kinds(effects) == ["publish"] and story.state["lane-a"].run is None
+
+    effects = story("deadline.fired", post_id, deadline=story.state[post_id].wait.deadline)
+    assert not story.state[post_id].open and pages.rejected(story.state, story.state[dec_id])
+    [turn] = [e.data for e in effects if e.kind == "run.start"]
+    assert turn["lane"] == "lane-a" and story.state["lane-b"].run is None and story.state["lane-b"].pending == ()
+
+    updated = {
+        "title": "Retried card?",
+        "blocks": [
+            {"kind": "text", "text": "Try again."},
+            {"kind": "options", "options": [{"label": "a"}, {"label": "b"}]},
+        ],
+    }
+    effects = story("decide", "lane-a", doc=updated, replaces=dec_id)
+    assert effects == [Effect("publish", {"post": post_id})]
+    assert story.state[post_id].open and story.state[post_id].tries == 1 and story.state[post_id].returned == ()
+    story("post.published", post_id, ref="C1/88.0", drawn="new")
+    assert not pages.rejected(story.state, story.state[dec_id]) and story.state[post_id].ref == "C1/88.0"
+
+
+def test_a_coverless_fold_schedules_no_redraw_by_design() -> None:
+    story = routed()
+    story("say", "ask-1", doc=SAID, done=True)
+    post_id = f"post-{story.state.seq}"
+    ref = "https://acme.slack.com/archives/C1/p1700000000000300"
+    story("post.published", post_id, ref=ref)
+    story("run.ended", "run-2", outcome="ok")
+    assert not story.state["ask-1"].open and story.state["lane-a"].run is None
+
+    assert story("curated", "lane-a", fold=[post_id]) == []
+    post = story.state[post_id]
+    assert post.wait is None and not post.open and not post.folded and post.ref == ref
+    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+
+
+def test_a_lost_redraw_on_an_already_published_closed_or_folded_post_never_reopens_or_wakes() -> None:
+    orig = {"blocks": [{"kind": "text", "text": "Longer update on progress."}]}
+    shorter = {"blocks": [{"kind": "text", "text": "Short update."}]}
+
+    # Case 1: real outstanding redraw started while open, followed by closing the ask, then terminal failure.
+    story = routed()
+    story("say", "ask-1", doc=orig)
+    post_id = f"post-{story.state.seq}"
+    ref1 = "https://acme.slack.com/archives/C1/p1700000000000300"
+    story("post.published", post_id, ref=ref1)
+    assert story("post.rewritten", post_id, doc=shorter, was=orig) == [Effect("publish", {"post": post_id})]
+    assert story.state[post_id].open and story.state[post_id].wait is not None
+
+    story("say", "ask-1", doc=SAID, done=True)
+    closer = f"post-{story.state.seq}"
+    story("post.published", closer, ref="https://acme.slack.com/archives/C1/p1700000000000400")
+    story("run.ended", "run-2", outcome="ok")
+    assert not story.state["ask-1"].open and story.state["lane-a"].run is None
+    assert story.state[post_id].open and not story.state[post_id].folded
+
+    retries = 0
+    while story.state[post_id].open:
+        effects = story("deadline.fired", post_id, deadline=story.state[post_id].wait.deadline)
+        if story.state[post_id].open:
+            assert effects == [Effect("publish", {"post": post_id})]
+            assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+            retries += 1
+    assert retries == PUBLISH_TRIES
+    post = story.state[post_id]
+    assert not post.open and post.ref == ref1 and post.returned == ()
+    assert story.state.defects == {"post.lost": 1}
+    assert not story.state["ask-1"].open and story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+    assert effects == []
+
+    # Case 2: outstanding redraw followed by a valid same-place fold while the ask stays open, then terminal failure.
+    folded = routed()
+    folded("say", "ask-1", doc=orig)
+    p1 = f"post-{folded.state.seq}"
+    folded("post.published", p1, ref=ref1)
+    folded("say", "ask-1", doc=SAID)
+    p2 = f"post-{folded.state.seq}"
+    folded("post.published", p2, ref="https://acme.slack.com/archives/C1/p1700000000000400")
+    folded("run.ended", "run-2", outcome="ok")
+    assert folded.state["ask-1"].open and folded.state["lane-a"].run is None
+
+    assert folded("post.rewritten", p1, doc=shorter, was=orig) == [Effect("publish", {"post": p1})]
+    assert folded("curated", "lane-a", fold=[p1], covers={p1: p2}) == [Effect("publish", {"post": p1})]
+    assert folded.state[p1].open and folded.state[p1].folded and folded.state[p1].cover == p2
+
+    retries = 0
+    while folded.state[p1].open:
+        effects = folded("deadline.fired", p1, deadline=folded.state[p1].wait.deadline)
+        if folded.state[p1].open:
+            assert effects == [Effect("publish", {"post": p1})]
+            assert folded.state["lane-a"].run is None and folded.state["lane-a"].pending == ()
+            retries += 1
+    assert retries == PUBLISH_TRIES
+    lost = folded.state[p1]
+    assert not lost.open and lost.folded and lost.ref == ref1 and lost.returned == ()
+    assert folded.state.defects == {"post.lost": 1}
+    assert folded.state["lane-a"].run is None and folded.state["lane-a"].pending == ()
+    assert effects == []
+
+    # Case 3: fold-initiated redraw on an already-closed ask with a valid same-place replacement hits terminal failure.
+    closed = routed()
+    closed("say", "ask-1", doc=orig)
+    c1 = f"post-{closed.state.seq}"
+    closed("post.published", c1, ref=ref1)
+    closed("say", "ask-1", doc=SAID, done=True)
+    c2 = f"post-{closed.state.seq}"
+    closed("post.published", c2, ref="https://acme.slack.com/archives/C1/p1700000000000400")
+    closed("run.ended", "run-2", outcome="ok")
+    assert not closed.state["ask-1"].open and closed.state["lane-a"].run is None
+
+    assert closed("curated", "lane-a", fold=[c1], covers={c1: c2}) == [Effect("publish", {"post": c1})]
+    assert closed.state[c1].open and closed.state[c1].folded and closed.state[c1].cover == c2
+    for n in range(1, PUBLISH_TRIES + 1):
+        effects = closed("deadline.fired", c1, deadline=closed.state[c1].wait.deadline)
+        if n < PUBLISH_TRIES:
+            assert effects == [Effect("publish", {"post": c1})]
+    lost = closed.state[c1]
+    assert not lost.open and lost.folded and lost.ref == ref1 and lost.returned == ()
+    assert closed.state.defects == {"post.lost": 1}
+    assert not closed.state["ask-1"].open
+    assert closed.state["lane-a"].run is None and closed.state["lane-a"].pending == ()
+    assert effects == []

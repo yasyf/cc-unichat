@@ -88,6 +88,9 @@ def say(state: State, event: Event) -> Result:
     data, withdrawn = event.data, event.data.get("withdraws")
     supersedes = withdrawn if isinstance(state.subjects.get(withdrawn or ""), Post) else None
     id, apart, to = f"post-{event.seq}", bool(data.get("apart")), thread(state.subjects, data.get("to"))
+    if supersedes and not to and not apart:
+        to = (o := state[supersedes]).to or (o.ref if not reduce.post_place(o).startswith("root:") else None)
+        apart = not to
     lands = float(eta) if (eta := data.get("eta")) is not None else None
     post = addressed(state, event, id, event.subject, data["doc"], to, apart, done=bool(data.get("done")), lands=lands)
     post, effects = replace(post, supersedes=supersedes), []
@@ -126,10 +129,11 @@ def replied_in_thread(state: State, event: Event) -> Result:
 
 @on("post.rewritten")
 def rewritten(state: State, event: Event) -> Result:
-    post, n, w = state.subjects.get(event.subject), event.data.get("doc"), event.data.get("was")
-    cur = {k: v for k, v in post.doc.items() if k != "thread"} if isinstance(post, Post) else None
-    sup = any(p.supersedes == event.subject and not p.gone for p in state.of(Post))
-    if not isinstance(post, Post) or post.gone or post.folded or not post.ref or sup or cur != w:
+    p, n, w = state.subjects.get(event.subject), event.data.get("doc"), event.data.get("was")
+    if not isinstance(p, Post) or p.gone or p.folded or not p.ref:
+        return state, []
+    sup = (q for q in state.of(Post) if q.supersedes == p.id and not (q.gone or q.returned) and (q.ref or q.open))
+    if {k: p.doc[k] for k in p.doc if k != "thread"} != w or reduce.post_place(p) in map(reduce.post_place, sup):
         return state, []
     try:
         d, o = Doc.of(n), Doc.of(w)
@@ -137,7 +141,7 @@ def rewritten(state: State, event: Event) -> Result:
         ok = set(n) == set(w) and n != w and not problems(d, state) and set(d.refs) == set(o.refs) and a == b
     except (DocError, TypeError):
         ok = False
-    return publish(state, event, replace(post, doc={**post.doc, **n}, tries=0)) if ok else (state, [])
+    return publish(state, event, replace(p, doc={**p.doc, **n}, tries=0)) if ok else (state, [])
 
 
 core_failed = HANDLERS["effect.failed"]
