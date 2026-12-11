@@ -17,8 +17,8 @@ from cc_unichat.daemon import TOOLS, Daemon
 from cc_unichat.effects import Outcome, Refused
 from cc_unichat.hosts import CursorCloud
 from cc_unichat.log import Log
-from cc_unichat.model import Decision, Effect, Lane, Record, Ruling, State, until
-from cc_unichat.reduce import RULES
+from cc_unichat.model import Decision, Effect, Event, Lane, Record, Ruling, State, until
+from cc_unichat.reduce import RULES, reduce
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_cci import record, served
 from tests.test_changes import H2
@@ -2259,3 +2259,354 @@ def test_a_research_run_that_files_nothing_puts_nothing_into_the_lane_context(tm
     assert state["run-4"].result == "Lean beats Verus."
     assert not [e for _, e in out if e.kind.startswith("context.")]
     assert not list(state.of(Record))
+
+
+def seeded_numbered_context(log: Log) -> State:
+    indexed = {
+        "commit": "init0",
+        "base": "context/store-v2",
+        "project": "store-v2",
+        "records": [
+            {
+                "id": "store-v2/OB292",
+                "project": "store-v2",
+                "kind": "observation",
+                "path": "context/store-v2/observations/OB292-runtime-behavior.md",
+                "title": "Runtime behavior",
+                "status": "open",
+                "cites": [],
+                "lane": "lane-store",
+            },
+            {
+                "id": "store-v2/QN12",
+                "project": "store-v2",
+                "kind": "question",
+                "path": "context/store-v2/questions/QN12-long-question-title-truncated-at-forty-eight-ch.md",
+                "title": "Long question title truncated at forty eight chars",
+                "status": "open",
+                "cites": [],
+                "lane": "lane-store",
+            },
+            {
+                "id": "store-v2/RL001",
+                "project": "store-v2",
+                "kind": "ruling",
+                "path": "context/store-v2/rulings/RL001-keep-parser-pure.md",
+                "title": "Keep parser pure",
+                "status": "ruled",
+                "cites": [],
+                "lane": "lane-store",
+            },
+            {
+                "id": "store-v2/CH01",
+                "project": "store-v2",
+                "kind": "chunk",
+                "path": "context/store-v2/plans/CH01-lexer-core.md",
+                "title": "Lexer core",
+                "status": "open",
+                "cites": [],
+                "lane": "lane-store",
+            },
+            {
+                "id": "store-v2/CN001",
+                "project": "store-v2",
+                "kind": "constraint",
+                "path": "context/store-v2/constraints/CN001-reads-only.md",
+                "title": "Reads only",
+                "status": "open",
+                "cites": [],
+                "lane": "lane-store",
+            },
+            {
+                "id": "store-v2/RS-lane-store",
+                "project": "store-v2",
+                "kind": "research",
+                "path": "context/store-v2/research/RS-lane-store.md",
+                "title": "Store research",
+                "status": "open",
+                "cites": [],
+                "lane": "lane-store",
+            },
+        ],
+    }
+    state, _ = replay(
+        log,
+        State(),
+        [
+            (1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}),
+            (2.0, "context.indexed", "o/docs", indexed),
+        ],
+    )
+    return state
+
+
+@pytest.mark.anyio
+async def test_context_put_rejects_mismatched_numbered_filenames_for_indexed_and_pending_targets(
+    tmp_path: Path,
+) -> None:
+    log = Log(tmp_path / "log.db")
+    state = seeded_numbered_context(log)
+    state, _ = log.append(
+        state,
+        3.0,
+        "context.put",
+        "lane-store",
+        {"name": "trace.md", "text": "---\nkind: observation\nstatus: open\n---\n# Engine trace\n"},
+    )
+    assert state["store-v2/OB293"].status == "pending"
+    assert state["store-v2/OB293"].path == "context/store-v2/observations/OB293-engine-trace.md"
+
+    writes: list[dict[str, Any]] = []
+
+    async def record_write(id: str, effect: Effect, st: State) -> Outcome:
+        writes.append(dict(effect.data))
+        return None
+
+    daemon = Daemon(log, {"context.write": record_write})
+    daemon.finish(state)
+    seq_before = daemon.state.seq
+    ops_before = [s.id for s in daemon.state.of(context.Pending)]
+
+    cases = [
+        ("OB292", "observation", "OB292-engine-findings.md", "OB292-runtime-behavior.md"),
+        (
+            "QN12",
+            "question",
+            "QN12-long-question-title-truncated-at-forty-eight-chars-full.md",
+            "QN12-long-question-title-truncated-at-forty-eight-ch.md",
+        ),
+        ("RL001", "ruling", "RL001-different-ruling.md", "RL001-keep-parser-pure.md"),
+        ("CH01", "chunk", "CH01-different-chunk.md", "CH01-lexer-core.md"),
+        ("CN001", "constraint", "CN001-different-constraint.md", "CN001-reads-only.md"),
+        ("OB293", "observation", "OB293-other-pending-note.md", "OB293-engine-trace.md"),
+    ]
+    for local_id, kind, submitted, stored in cases:
+        payload = {"name": submitted, "text": f"---\nid: {local_id}\nkind: {kind}\n---\n# Wrong note\n"}
+        refusal = RULES["context.put"](daemon.state.subjects, "lane-store", payload)
+        assert refusal is not None
+        assert submitted in refusal and stored in refusal
+        assert "stored filename" in refusal and "omit id" in refusal
+
+        with pytest.raises(ValueError) as exc_info:
+            context.resolve_put(daemon.state, "lane-store", payload)
+        assert str(exc_info.value) == refusal
+
+        with pytest.raises(ValueError) as put_exc:
+            context.put(daemon.state, Event(seq_before + 1, 4.0, "context.put", "lane-store", payload))
+        assert str(put_exc.value) == refusal
+
+        reply = daemon.answer({"kind": "context.put", "subject": "lane-store", "data": payload})
+        assert reply == {"refused": refusal}
+
+        reduced, effects = reduce(daemon.state, Event(seq_before + 1, 4.0, "context.put", "lane-store", payload))
+        assert effects == []
+        assert {r.id: r for r in reduced.of(Record)} == {r.id: r for r in daemon.state.of(Record)}
+        assert "context.put:PermissionError" in reduced.defects
+
+    assert daemon.state.seq == seq_before
+    assert [s.id for s in daemon.state.of(context.Pending)] == ops_before
+    assert daemon.state["store-v2/OB292"].title == "Runtime behavior"
+    assert daemon.state["store-v2/OB293"].title == "Engine trace"
+    assert writes == []
+    assert log.replay() == daemon.state
+
+
+@pytest.mark.anyio
+async def test_context_put_rejects_whole_batch_when_any_file_has_mismatched_numbered_filename(
+    tmp_path: Path,
+) -> None:
+    log = Log(tmp_path / "log.db")
+    state = seeded_numbered_context(log)
+    state, _ = log.append(
+        state,
+        3.0,
+        "context.put",
+        "lane-store",
+        {"name": "trace.md", "text": "---\nkind: observation\nstatus: open\n---\n# Engine trace\n"},
+    )
+    writes: list[dict[str, Any]] = []
+
+    async def record_write(id: str, effect: Effect, st: State) -> Outcome:
+        writes.append(dict(effect.data))
+        return None
+
+    daemon = Daemon(log, {"context.write": record_write})
+    daemon.finish(state)
+    seq_before = daemon.state.seq
+    records_before = {r.id: r for r in daemon.state.of(Record)}
+
+    batches = [
+        (
+            "OB292-engine-findings.md",
+            "OB292-runtime-behavior.md",
+            [
+                {"name": "fresh.md", "text": "---\nkind: observation\n---\n# Fresh observation\n"},
+                {
+                    "name": "OB292-engine-findings.md",
+                    "text": "---\nid: OB292\nkind: observation\n---\n# Engine findings\n",
+                },
+            ],
+        ),
+        (
+            "OB293-other-slug.md",
+            "OB293-engine-trace.md",
+            [
+                {
+                    "name": "OB292-runtime-behavior.md",
+                    "text": "---\nid: OB292\nkind: observation\n---\n# Edited runtime\n",
+                },
+                {
+                    "name": "OB293-other-slug.md",
+                    "text": "---\nid: OB293\nkind: observation\n---\n# Overwrite pending\n",
+                },
+            ],
+        ),
+        (
+            "OB294-other-slug.md",
+            "OB294-first-in-batch.md",
+            [
+                {"name": "first.md", "text": "---\nkind: observation\n---\n# First in batch\n"},
+                {
+                    "name": "OB294-other-slug.md",
+                    "text": "---\nid: OB294\nkind: observation\n---\n# Second in batch\n",
+                },
+            ],
+        ),
+    ]
+    for submitted, stored, files in batches:
+        payload = {"files": files}
+        refusal = RULES["context.put"](daemon.state.subjects, "lane-store", payload)
+        assert refusal is not None and submitted in refusal and stored in refusal
+        with pytest.raises(ValueError) as exc_info:
+            context.resolve_put(daemon.state, "lane-store", payload)
+        assert str(exc_info.value) == refusal
+        assert daemon.answer({"kind": "context.put", "subject": "lane-store", "data": payload}) == {"refused": refusal}
+
+    assert daemon.state.seq == seq_before
+    assert {r.id: r for r in daemon.state.of(Record)} == records_before
+    assert "store-v2/OB294" not in daemon.state.subjects
+    assert writes == []
+    assert log.replay() == daemon.state
+
+
+def test_context_put_renumbers_unindexed_guessed_id_and_allows_valid_edits_and_retitles(tmp_path: Path) -> None:
+    log = Log(tmp_path / "log.db")
+    state = seeded_numbered_context(log)
+
+    guessed_new = {
+        "name": "OB299-engine-findings.md",
+        "text": "---\nid: OB299\nkind: observation\nstatus: open\n---\n# Engine findings\n",
+    }
+    assert RULES["context.put"](state.subjects, "lane-store", guessed_new) is None
+    state, out_new = log.append(state, 3.0, "context.put", "lane-store", guessed_new)
+    new_eff = out_new[0][1].data
+    assert (new_eff["id"], new_eff["path"]) == (
+        "store-v2/OB293",
+        "context/store-v2/observations/OB293-engine-findings.md",
+    )
+    assert context.parse(new_eff["text"])[0]["id"] == "OB293"
+    assert "store-v2/OB299" not in state.subjects
+
+    bare_edit = {
+        "name": "OB292.md",
+        "text": "---\nid: OB292\nkind: observation\nstatus: open\n---\n# Runtime behavior\n",
+    }
+    assert RULES["context.put"](state.subjects, "lane-store", bare_edit) is None
+    state, out_bare = log.append(state, 4.0, "context.put", "lane-store", bare_edit)
+    assert (out_bare[0][1].data["id"], out_bare[0][1].data["path"]) == (
+        "store-v2/OB292",
+        "context/store-v2/observations/OB292-runtime-behavior.md",
+    )
+
+    stored_retitle = {
+        "name": "OB292-runtime-behavior.md",
+        "text": "---\nid: OB292\nkind: observation\nstatus: open\n---\n# Revised runtime behavior\n",
+    }
+    assert RULES["context.put"](state.subjects, "lane-store", stored_retitle) is None
+    state, out_stored = log.append(state, 5.0, "context.put", "lane-store", stored_retitle)
+    assert (out_stored[0][1].data["id"], out_stored[0][1].data["path"], out_stored[0][1].data["title"]) == (
+        "store-v2/OB292",
+        "context/store-v2/observations/OB292-runtime-behavior.md",
+        "Revised runtime behavior",
+    )
+    assert state["store-v2/OB292"].title == "Revised runtime behavior"
+
+    bare_retitle = {
+        "name": "OB292.md",
+        "text": "---\nid: OB292\nkind: observation\nstatus: open\n---\n# Bare id retitled runtime\n",
+    }
+    assert RULES["context.put"](state.subjects, "lane-store", bare_retitle) is None
+    state, out_bare_retitle = log.append(state, 6.0, "context.put", "lane-store", bare_retitle)
+    assert (out_bare_retitle[0][1].data["path"], state["store-v2/OB292"].title) == (
+        "context/store-v2/observations/OB292-runtime-behavior.md",
+        "Bare id retitled runtime",
+    )
+
+    qn_retry = {
+        "name": "QN12-long-question-title-truncated-at-forty-eight-ch.md",
+        "text": "---\nid: QN12\nkind: question\nstatus: open\n---\n# Clarified question title\n",
+    }
+    state, out_qn = log.append(state, 7.0, "context.put", "lane-store", qn_retry)
+    assert (out_qn[0][1].data["path"], state["store-v2/QN12"].title) == (
+        "context/store-v2/questions/QN12-long-question-title-truncated-at-forty-eight-ch.md",
+        "Clarified question title",
+    )
+
+    pending_stored_retitle = {
+        "name": "OB293-engine-findings.md",
+        "text": "---\nid: OB293\nkind: observation\nstatus: open\n---\n# Updated engine findings\n",
+    }
+    state, out_pending = log.append(state, 8.0, "context.put", "lane-store", pending_stored_retitle)
+    assert (out_pending[0][1].data["path"], state["store-v2/OB293"].title) == (
+        "context/store-v2/observations/OB293-engine-findings.md",
+        "Updated engine findings",
+    )
+
+    pending_bare_retitle = {
+        "name": "OB293.md",
+        "text": "---\nid: OB293\nkind: observation\nstatus: open\n---\n# Bare id updated engine findings\n",
+    }
+    state, out_pending_bare = log.append(state, 8.5, "context.put", "lane-store", pending_bare_retitle)
+    assert (out_pending_bare[0][1].data["path"], state["store-v2/OB293"].title) == (
+        "context/store-v2/observations/OB293-engine-findings.md",
+        "Bare id updated engine findings",
+    )
+
+    omitted_id_new = {
+        "name": "QN12-separate-question.md",
+        "text": "---\nkind: question\nstatus: open\n---\n# Separate question\n",
+    }
+    state, out_omitted = log.append(state, 9.0, "context.put", "lane-store", omitted_id_new)
+    assert (out_omitted[0][1].data["id"], out_omitted[0][1].data["path"]) == (
+        "store-v2/QN13",
+        "context/store-v2/questions/QN13-separate-question.md",
+    )
+
+    plain_draft_edit = {
+        "name": "draft.md",
+        "text": "---\nid: OB292\nkind: observation\nstatus: open\n---\n# Plain draft edit\n",
+    }
+    state, out_plain = log.append(state, 10.0, "context.put", "lane-store", plain_draft_edit)
+    assert (out_plain[0][1].data["id"], out_plain[0][1].data["path"]) == (
+        "store-v2/OB292",
+        "context/store-v2/observations/OB292-runtime-behavior.md",
+    )
+
+    unnamed_edit = {"text": "---\nid: OB292\nkind: observation\nstatus: open\n---\n# Unnamed edit\n"}
+    state, out_unnamed = log.append(state, 10.5, "context.put", "lane-store", unnamed_edit)
+    assert (out_unnamed[0][1].data["id"], out_unnamed[0][1].data["path"]) == (
+        "store-v2/OB292",
+        "context/store-v2/observations/OB292-runtime-behavior.md",
+    )
+
+    non_numbered = {
+        "name": "RS-lane-store-other.md",
+        "text": "---\nid: RS-lane-store\nkind: research\nstatus: open\n---\n# Updated research\n",
+    }
+    state, out_rs = log.append(state, 11.0, "context.put", "lane-store", non_numbered)
+    assert (out_rs[0][1].data["id"], out_rs[0][1].data["path"]) == (
+        "store-v2/RS-lane-store",
+        "context/store-v2/research/RS-lane-store.md",
+    )
+
+    assert log.replay() == state
