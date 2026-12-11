@@ -105,6 +105,10 @@ class Task(Subject):
     pick: str = ""
     after: tuple[str, ...] = ()
     priority: int = 0
+    deliverable: str = ""
+    acceptance: tuple[str, ...] = ()
+    checks: tuple[Mapping[str, Any], ...] = ()
+    evidence: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)

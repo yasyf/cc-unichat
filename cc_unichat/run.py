@@ -26,7 +26,7 @@ from typing import Any, BinaryIO
 
 import httpx
 
-from . import codex, config, context, effects, hosts, reduce, spend
+from . import codex, config, context, contract, effects, hosts, reduce, spend
 from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
@@ -166,6 +166,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     live_tasks = {t.id for t in all_tasks if t.outcome != "stopped"}
     fresh = [r for r in state.of(Run) if r.about in live_tasks and r.role != "judge" and r.finished is not None]
     unseen = {r.about for r in fresh if last is None or r.finished > after}
+    unseen |= {t.id for t in all_tasks if any(e.get("subject") in unseen for e in t.evidence.values())}
     tasks = [t for t in all_tasks if t.open or t.id in unseen]
     runs = [r for r in state.of(Run) if r.about in {t.id for t in tasks if t.open} and r.role != "judge"]
     scopes, rulings = ruling_scopes(state, subject, seen, lane), list(state.of(Ruling))
@@ -182,6 +183,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
         | ({"priority": t.priority} if t.priority else {})
         | ({"blocked_by": blk} if t.open and (blk := hosts.blocked_by(state, t)) else {})
         | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
+        | ({"contract": cs} if (cs := contract.summary(state, t)) else {})
         for t in tasks
     ]
     told = [t | ({"slots_all_busy": n} if (n := len(slotless(state, s))) else {}) for t, s in zip(told, tasks)]
@@ -194,7 +196,15 @@ def projection(state: State, about: str) -> dict[str, Any]:
     out |= {"rulings": [asdict(r) for r in applying]}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
-        out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
+        out["returns"] = [
+            {"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result}
+            | (
+                {"task_outcome": t.outcome, "contract": cs}
+                if isinstance(t := state.subjects.get(r.about), Task) and (cs := contract.summary(state, t))
+                else {}
+            )
+            for r in done
+        ]
     bound = state[lane] if lane and isinstance(state.subjects.get(lane), Lane) else None
     out |= {"ledger": list(recent)} if bound and (recent := bound.ledger[bound.briefed :]) else {}
     out |= {"brief": bound.brief} if bound and bound.brief else {}
@@ -272,7 +282,7 @@ def command(
 
     lead = system(role) if role in ROLES else f"{prefix()}\n\n{told(role)}"
     lead = f"{lead}\n\n{config.text('roles/running.md')}" if role == "owner" else lead
-    verbs = profile.get("verbs", ["problem", "tell"])
+    verbs = profile.get("verbs", ["problem", "tell", "evidence"])
     lead = f"{lead}\n\n<usage>\n{usage() if role == 'owner' else usage(*verbs)}\n</usage>"
     rules = "\n\n".join([lead, *filter(None, (*(r.rules() for r in REPOS.values()), project_rules))])
     if codex.is_codex(picked := profile["model"]):
@@ -355,8 +365,15 @@ def returned(state: State, event: Event) -> dict[str, Any]:
             or (c.open and f"{c.home or c.repo}#{c.number}" in named)
         ]
         log = Path(r.stream).with_suffix(".log") if r.stream and r.outcome != "ok" and not r.result else None
-        why = {"why": lines[-1]} if log and log.is_file() and (lines := log.read_text().strip().splitlines()) else {}
-        return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why
+        lines = log.read_text().strip().splitlines() if not task.why and log and log.is_file() else ()
+        extra = ({"changes": changes} if changes else {}) | (
+            {"why": task.why or lines[-1]} if task.why or lines else {}
+        )
+        return (
+            {"task": task.id, "outcome": task.outcome}
+            | extra
+            | ({"contract": cs} if (cs := contract.summary(state, task)) else {})
+        )
     return {}
 
 
