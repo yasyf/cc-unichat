@@ -1491,6 +1491,338 @@ def test_a_finished_coordinators_hold_is_lifted_by_the_operator_but_not_by_a_bui
     assert enqueues(story("change.reported", FREE, run=None, head=H1, ready=True)) == [{"change": FREE, "head": H1}]
 
 
+@pytest.mark.parametrize(
+    ("holder_kind", "end_holder", "releaser_kind"),
+    [
+        ("builder", False, "builder"),
+        ("builder", True, "lane"),
+        ("builder", True, "operator"),
+        ("lane", False, "lane"),
+        ("lane", True, "operator"),
+        ("operator", False, "operator"),
+    ],
+)
+def test_stale_or_missing_head_ready_never_moves_or_clears_a_held_change_for_any_caller(
+    holder_kind: str, end_holder: bool, releaser_kind: str
+) -> None:
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    read(story, H1, FREE, checks={"Socket": "success"})
+    grade(story, H1, kind="no approval", verdict="green", pr=FREE)
+    story("github", "yasyf/cc-unichat", **pull("g-h2", H2, number=201))
+    read(story, H2, FREE, checks={"Socket": "success"})
+    grade(story, H2, kind="no approval", verdict="green", pr=FREE)
+    lane = story.state["lane-a"].run
+    runs = {"builder": "run-4", "lane": lane, "operator": None}
+    holder_run, releaser = runs[holder_kind], runs[releaser_kind]
+
+    story("change.reported", FREE, run=holder_run, ready=False, why="hold H2")
+    if end_holder:
+        story("run.ended", holder_run, outcome="ok")
+    before = story.state[FREE]
+    assert (before.head, before.ready, before.why, before.holder, before.marked, before.queued) == (
+        H2,
+        False,
+        "hold H2",
+        holder_run,
+        None,
+        None,
+    )
+    assert not changes.landable(story.state, before)
+
+    # Stale H1 ready, missing-head ready, and empty-head ready (even with extra metadata) mutate nothing.
+    for bad in (
+        {"run": releaser, "head": H1, "ready": True, "lead": {"headline": "stale"}, "past_queue": "urgent"},
+        {"run": releaser, "ready": True},
+        {"run": releaser, "head": "", "ready": True},
+    ):
+        assert story("change.reported", FREE, **bad) == []
+        assert story.state[FREE] == before
+        assert not changes.landable(story.state, story.state[FREE])
+        assert story.state.defects == {}
+
+    # When H2 reappears from GitHub/read/grade, the hold is still intact and the change stays unlandable.
+    story("github", "yasyf/cc-unichat", **pull("g-h2-again", H2, number=201))
+    read(story, H2, FREE, checks={"Socket": "success"})
+    assert enqueues(grade(story, H2, kind="no approval", verdict="green", pr=FREE)) == []
+    after_reappear = story.state[FREE]
+    assert (after_reappear.head, after_reappear.ready, after_reappear.why, after_reappear.holder) == (
+        H2,
+        False,
+        "hold H2",
+        holder_run,
+    )
+    assert not changes.landable(story.state, after_reappear)
+
+    # Valid authorized release explicitly naming current head H2 lifts the hold and enqueues H2.
+    assert enqueues(story("change.reported", FREE, run=releaser, head=H2, ready=True)) == [{"change": FREE, "head": H2}]
+    released = story.state[FREE]
+    assert (released.head, released.ready, released.why, released.holder, released.marked, released.queued) == (
+        H2,
+        True,
+        "",
+        None,
+        H2,
+        H2,
+    )
+    assert changes.landable(story.state, released) and story.state.defects == {}
+
+
+def test_hold_authority_preserves_live_finished_operator_cross_lane_and_no_retry_privileges() -> None:
+    story = free_story()
+    story("owner.said", "C2/1.0", text="other lane work", channel="C2")
+    ask_b = f"ask-{story.state.seq}"
+    story("judge.answered", ask_b, question="route", lane="lane-b", channel="C2")
+    lane_a, lane_b = story.state["lane-a"].run, story.state["lane-b"].run
+    assert lane_a and lane_b and lane_a != lane_b
+
+    story("change.reported", FREE, run="run-4", head=H1)
+    story("github", "yasyf/cc-unichat", **pull("g-h2", H2, number=201))
+    read(story, H2, FREE, checks={"Socket": "success"})
+    grade(story, H2, kind="no approval", verdict="green", pr=FREE)
+
+    # Live holder binds: lane coordinator, operator, and cross-lane coordinator are all refused at H2 and H1.
+    story("change.reported", FREE, run="run-4", ready=False, why="live builder hold")
+    held = story.state[FREE]
+    for caller in (lane_a, None, lane_b):
+        for head in (H1, H2):
+            assert story("change.reported", FREE, run=caller, head=head, ready=True) == []
+            assert story.state[FREE] == held
+
+    # Builder run ends lost -> retry run starts on the same task, plus a second builder in lane-a.
+    story("run.ended", "run-4", outcome="lost")
+    retry_run = next(r.id for r in story.state.live(Run) if r.about == story.state["run-4"].about)
+    story("task", "ask-2", brief="other builder")
+    other_builder = next(r.id for r in story.state.live(Run) if r.role == "builder" and r.id != retry_run)
+
+    # Neither the retry run, another builder, nor another lane's coordinator can release the ended holder's hold.
+    for caller in (retry_run, other_builder, lane_b):
+        for head in (H1, H2):
+            assert story("change.reported", FREE, run=caller, head=head, ready=True) == []
+            assert story.state[FREE] == held
+
+    # Same lane's coordinator releases at H2.
+    assert enqueues(story("change.reported", FREE, run=lane_a, head=H2, ready=True)) == [{"change": FREE, "head": H2}]
+    assert (story.state[FREE].ready, story.state[FREE].holder, story.state[FREE].marked) == (True, None, H2)
+
+    # Operator-only hold blocks builders, retry runs, same-lane coordinator, and cross-lane coordinator.
+    story("change.reported", FREE, run=None, ready=False, why="operator only")
+    op_held = story.state[FREE]
+    for caller in (lane_a, lane_b, retry_run, other_builder):
+        assert story("change.reported", FREE, run=caller, head=H2, ready=True) == []
+        assert story.state[FREE] == op_held
+    assert enqueues(story("change.reported", FREE, run=None, head=H2, ready=True)) == [{"change": FREE, "head": H2}]
+    assert story.state.defects == {"host.lost:remote": 1}
+
+
+def test_new_head_reporting_stays_separate_from_hold_release_in_both_github_event_orders() -> None:
+    # Order 1: GitHub pull_request moves held change H1 -> H2 first, then authorized release at H2 lands it.
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    read(story, H1, FREE, checks={"Socket": "success"})
+    grade(story, H1, kind="no approval", verdict="green", pr=FREE)
+    lane = story.state["lane-a"].run
+    story("change.reported", FREE, run="run-4", ready=False, why="waiting on H2")
+    story("run.ended", "run-4", outcome="ok")
+
+    story("github", "yasyf/cc-unichat", **pull("g-h2", H2, number=201))
+    assert (story.state[FREE].head, story.state[FREE].ready, story.state[FREE].why, story.state[FREE].holder) == (
+        H2,
+        False,
+        "waiting on H2",
+        "run-4",
+    )
+    read(story, H2, FREE, checks={"Socket": "success"})
+    assert enqueues(grade(story, H2, kind="no approval", verdict="green", pr=FREE)) == []
+    assert story("change.reported", FREE, run=lane, head=H1, ready=True) == []
+    assert story.state[FREE].head == H2 and not story.state[FREE].ready
+    assert enqueues(story("change.reported", FREE, run=lane, head=H2, ready=True)) == [{"change": FREE, "head": H2}]
+
+    # Order 2a: Head-only report moves H1 -> H2 before GitHub while keeping the hold, then read+grade -> release.
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    read(story, H1, FREE, checks={"Socket": "success"})
+    grade(story, H1, kind="no approval", verdict="green", pr=FREE)
+    lane = story.state["lane-a"].run
+    story("change.reported", FREE, run="run-4", ready=False, why="waiting on H2")
+    assert story("change.reported", FREE, run="run-4", head=H2, ready=True) == []
+    assert (story.state[FREE].head, story.state[FREE].ready) == (H1, False)
+
+    moved_effects = story("change.reported", FREE, run="run-4", head=H2)
+    assert Effect("change.read", {"change": FREE, "head": H2}) in moved_effects
+    assert (story.state[FREE].head, story.state[FREE].ready, story.state[FREE].why, story.state[FREE].holder) == (
+        H2,
+        False,
+        "waiting on H2",
+        "run-4",
+    )
+    story("run.ended", "run-4", outcome="ok")
+    assert story("change.reported", FREE, run=lane, head=H1, ready=True) == []
+    assert story.state[FREE].head == H2 and not story.state[FREE].ready
+    read(story, H2, FREE, checks={"Socket": "success"})
+    assert enqueues(grade(story, H2, kind="no approval", verdict="green", pr=FREE)) == []
+    assert enqueues(story("change.reported", FREE, run=lane, head=H2, ready=True)) == [{"change": FREE, "head": H2}]
+    assert story("github", "yasyf/cc-unichat", **pull("g-h2-late", H2, number=201)) == []
+    assert story.state[FREE].queued == H2
+
+    # Order 2b: Separate head-only report H2 -> release at H2 -> GitHub pull_request H2 + read + grade -> enqueues H2.
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    read(story, H1, FREE, checks={"Socket": "success"})
+    grade(story, H1, kind="no approval", verdict="green", pr=FREE)
+    story("change.reported", FREE, run="run-4", ready=False, why="waiting on H2")
+    story("change.reported", FREE, run="run-4", head=H2)
+    assert not story.state[FREE].ready and story.state[FREE].head == H2
+    assert enqueues(story("change.reported", FREE, run="run-4", head=H2, ready=True)) == []
+    assert (story.state[FREE].ready, story.state[FREE].marked, story.state[FREE].holder) == (True, H2, None)
+    story("github", "yasyf/cc-unichat", **pull("g-h2-after", H2, number=201))
+    read(story, H2, FREE, checks={"Socket": "success"})
+    assert enqueues(grade(story, H2, kind="no approval", verdict="green", pr=FREE)) == [{"change": FREE, "head": H2}]
+
+
+@pytest.mark.anyio
+async def test_cli_refuses_stale_missing_head_and_unauthorized_hold_releases_with_clear_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def judge(id: str, effect: Effect, state: State) -> Outcome:
+        return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "channel": "C1"}
+
+    executors = {
+        "react": noop,
+        "judge": judge,
+        "run.start": noop,
+        "change.read": noop,
+        "change.grade": noop,
+        "enqueue": noop,
+        "withdraw": noop,
+        "title": noop,
+        "canvas": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), executors)
+    daemon.submit("budget.configured", BUDGET, DEFAULT)
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    daemon.submit("task", "ask-2", {"brief": "open PR", "role": "operator"})
+    daemon.submit("task", "ask-2", {"brief": "other task", "role": "operator"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    owner_run = next(r.id for r in daemon.state.of(Run) if r.role == "owner")
+    op_runs = sorted(r.id for r in daemon.state.of(Run) if r.role == "operator")
+    holder_run, other_run = op_runs[0], op_runs[1]
+
+    daemon.submit("change.reported", FREE, {"run": holder_run, "head": H1})
+    daemon.submit("github", "yasyf/cc-unichat", pull("g-h2", H2, number=201))
+    daemon.submit("change.read", FREE, {"asked": H2, "head": H2, **(READ | {"checks": {"Socket": "success"}})})
+    daemon.submit("change.graded", FREE, {"head": H2, "read": H2, "kind": "no approval", "verdict": "green"})
+    daemon.submit("change.reported", FREE, {"run": holder_run, "ready": False, "why": "hold H2"})
+
+    async with await daemon.listen(tmp_path / "ccu.sock"):
+        seq_before, snap = daemon.state.seq, daemon.state[FREE]
+
+        async def invoke(run_id: str | None, *args: str) -> object:
+            if run_id is None:
+                monkeypatch.delenv("CCU_RUN", raising=False)
+            else:
+                monkeypatch.setenv("CCU_RUN", run_id)
+            return await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", FREE, *args])
+
+        # Live holder: missing head and stale H1 are both refused with clear messages.
+        missing = await invoke(holder_run, "--ready")
+        assert missing.exit_code == 1 and f"--head {H2}" in missing.output
+        stale = await invoke(holder_run, "--head", H1, "--ready")
+        assert stale.exit_code == 1 and H2 in stale.output and H1 in stale.output
+
+        # While holder is live, coordinator and operator are refused even at H2.
+        for caller in (owner_run, None):
+            denied = await invoke(caller, "--head", H2, "--ready")
+            assert denied.exit_code == 1 and holder_run in denied.output
+
+        assert daemon.state.seq == seq_before and daemon.state[FREE] == snap and daemon.state.defects == {}
+
+        # Once holder ends, other task run is refused, coordinator stale/missing-head refused, coordinator H2 succeeds.
+        daemon.submit("run.ended", holder_run, {"outcome": "ok"})
+        seq_after_end = daemon.state.seq
+
+        other_denied = await invoke(other_run, "--head", H2, "--ready")
+        assert other_denied.exit_code == 1 and "coordinator or the operator" in other_denied.output
+        coord_stale = await invoke(owner_run, "--head", H1, "--ready")
+        assert coord_stale.exit_code == 1 and H2 in coord_stale.output
+        coord_missing = await invoke(owner_run, "--ready")
+        assert coord_missing.exit_code == 1 and f"--head {H2}" in coord_missing.output
+        assert daemon.state.seq == seq_after_end and daemon.state[FREE] == snap
+
+        ok = await invoke(owner_run, "--head", H2, "--ready")
+        assert ok.exit_code == 0 and json.loads(ok.output) == {"seq": seq_after_end + 1}
+        assert (daemon.state[FREE].ready, daemon.state[FREE].why, daemon.state[FREE].holder) == (True, "", None)
+        assert daemon.state[FREE].marked == H2
+
+        # Operator-only hold refuses coordinator and stale operator, accepts operator at H2.
+        held_op = await invoke(None, "--hold", "operator hold")
+        assert held_op.exit_code == 0
+        seq_op = daemon.state.seq
+        coord_op = await invoke(owner_run, "--head", H2, "--ready")
+        assert coord_op.exit_code == 1 and "the operator" in coord_op.output
+        op_stale = await invoke(None, "--head", H1, "--ready")
+        assert op_stale.exit_code == 1 and H2 in op_stale.output
+        assert daemon.state.seq == seq_op and not daemon.state[FREE].ready
+        op_ok = await invoke(None, "--head", H2, "--ready")
+        assert op_ok.exit_code == 0 and daemon.state[FREE].ready and daemon.state[FREE].marked == H2
+        assert daemon.state.defects == {}
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
+def test_hold_release_guards_match_on_live_state_saved_reload_and_full_replay(tmp_path: Path) -> None:
+    db = tmp_path / "log.db"
+    events = Log(db)
+    state, now = State(), 1.0
+
+    def step(kind: str, subject: str, data: dict) -> None:
+        nonlocal state, now
+        now += 1.0
+        state, _ = events.append(state, now, kind, subject, data)
+
+    step("budget.configured", BUDGET, DEFAULT)
+    step("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
+    step("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    step("task", "ask-2", {"brief": "fix it"})
+    lane = state["lane-a"].run
+    step("change.reported", FREE, {"run": "run-4", "head": H1})
+    step("github", "yasyf/cc-unichat", pull("g-h2", H2, number=201))
+    step("change.read", FREE, {"asked": H2, "head": H2, **(READ | {"checks": {"Socket": "success"}})})
+    step("change.graded", FREE, {"head": H2, "read": H2, "kind": "no approval", "verdict": "green"})
+    step("change.reported", FREE, {"run": "run-4", "ready": False, "why": "hold H2"})
+    step("run.ended", "run-4", {"outcome": "ok"})
+
+    # Historical stale, missing-head, and unauthorized release events in the log must be safe no-ops on replay too.
+    step("change.reported", FREE, {"run": lane, "head": H1, "ready": True})
+    step("change.reported", FREE, {"run": lane, "ready": True})
+    step("change.reported", FREE, {"run": "run-999", "head": H2, "ready": True})
+    step("github", "yasyf/cc-unichat", pull("g-h2-reappear", H2, number=201))
+
+    saved_before = Log(db).replay()
+    rebuilt_before = Log(db).replay(rebuild=True)
+    for st in (state, saved_before, rebuilt_before):
+        c = st[FREE]
+        assert (c.head, c.ready, c.why, c.holder, c.marked, c.queued) == (H2, False, "hold H2", "run-4", None, None)
+        assert not changes.landable(st, c) and st.defects == {}
+
+    step("change.reported", FREE, {"run": lane, "head": H2, "ready": True})
+    saved_after = Log(db).replay()
+    rebuilt_after = Log(db).replay(rebuild=True)
+    for st in (state, saved_after, rebuilt_after):
+        c = st[FREE]
+        assert (c.head, c.ready, c.why, c.holder, c.marked, c.queued) == (H2, True, "", None, H2, H2)
+        assert changes.landable(st, c) and st.defects == {}
+
+
 @pytest.mark.anyio
 async def test_a_red_check_run_already_recorded_unrun_at_this_head_skips_rereading(
     monkeypatch: pytest.MonkeyPatch,
