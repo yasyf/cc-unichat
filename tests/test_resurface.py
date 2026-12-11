@@ -40,6 +40,8 @@ def test_an_open_decision_updates_in_place_each_interval_without_duplicate_posts
     assert story.state["dec-3"].wait.deadline == deadline + AGAIN[2]
 
     drawn = asyncio.run(slack.Slack(unused, Path()).draw(post, story.state))
+    assert drawn.text == "🙋 Which?" and drawn.blocks[0]["text"]["text"] == "🙋 Which?"
+    assert str(drawn.blocks).count("🙋") == 1 and "ℹ️" not in str(drawn.blocks)
     assert any(b["type"] == "actions" for b in drawn.blocks)
     assert line in str(drawn.blocks)
     assert "Folded" not in str(drawn.blocks)
@@ -49,9 +51,13 @@ def test_an_open_decision_updates_in_place_each_interval_without_duplicate_posts
     assert story("deadline.fired", "dec-3", deadline=next_time) == [Effect("publish", {"post": "post-3"})]
     assert [p.id for p in story.state.of(Post) if p.about == "dec-3"] == ["post-3"]
     assert [b for b in Doc.of(story.state["post-3"].doc).blocks if isinstance(b, Status)] == [Status("waiting", line)]
+    drawn_again = asyncio.run(slack.Slack(unused, Path()).draw(story.state["post-3"], story.state))
+    assert drawn_again.text == "🙋 Which?" and str(drawn_again.blocks).count("🙋") == 1
 
     after_second = story.state["dec-3"].wait.deadline
     story("decision.answered", "dec-3", answer="a")
+    answered = asyncio.run(slack.Slack(unused, Path()).draw(story.state["post-3"], story.state))
+    assert answered.text == "Which?" and "🙋" not in str(answered.blocks) and "ℹ️" not in str(answered.blocks)
     story.at = after_second
     assert story("deadline.fired", "dec-3", deadline=after_second) == []
 
@@ -213,7 +219,7 @@ def test_resurface_handles_unpublished_cards_and_failed_edit_delivery_without_lo
         assert story("deadline.fired", "post-3", deadline=lease) == [Effect("publish", {"post": "post-3"})]
     lease = story.state["post-3"].wait.deadline
     story.at = lease
-    assert story("deadline.fired", "post-3", deadline=lease) == []
+    assert [e.kind for e in story("deadline.fired", "post-3", deadline=lease)] == ["run.start"]  # the lane hears
     assert story.state.defects.get("post.lost") == 1
     assert story.state["post-3"].ref == root and not story.state["post-3"].folded
 
@@ -222,9 +228,9 @@ def test_resurface_handles_unpublished_cards_and_failed_edit_delivery_without_lo
     assert story("deadline.fired", "dec-3", deadline=due2) == [Effect("publish", {"post": "post-3"})]
     assert story.state["post-3"].tries == 1 and story.state["post-3"].open
 
-    # 3. Refused edit leaves the live card ref intact and unfolded; next resurface clears returned and retries.
+    # 3. Refused edit leaves the live card ref intact and unfolded; next resurface retries it.
     story("effect.failed", "9.0", kind="publish", error="SlackRefused('invalid_blocks')", refused={"post": "post-3"})
-    assert story.state["post-3"].ref == root and not story.state["post-3"].folded and story.state["post-3"].returned
+    assert story.state["post-3"].ref == root and not story.state["post-3"].folded and not story.state["post-3"].returned
     due3 = story.state["dec-3"].wait.deadline
     story.at = due3
     assert story("deadline.fired", "dec-3", deadline=due3) == [Effect("publish", {"post": "post-3"})]
