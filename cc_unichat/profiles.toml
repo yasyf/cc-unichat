@@ -34,6 +34,10 @@ args = [
     "--permission-mode", "bypassPermissions",
     "--setting-sources", "project,local",
 ]
+# Linux refuses any one argument over 128 KiB (E2BIG), and a lane's owner words alone pass that, so claude's
+# system prompt never rides argv: it leads stdin, $0 bytes long, and claude reads it from a file. dd reads
+# exactly $0 bytes from the regular file stdin is, leaving the prompt behind it; BSD head would read ahead.
+prelude = ["sh", "-c", 'f=$(mktemp) && trap "rm -f $f" 0 && dd bs=$0 count=1 of="$f" 2>/dev/null && "$@" --append-system-prompt-file "$f"']
 settings = { autoMemoryEnabled = false, skillListingMaxDescChars = 300, enabledPlugins = { "captain-hook@captain-hook" = true } }
 packs = ["cc-notes@cc-notes"]
 disallowed = ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]

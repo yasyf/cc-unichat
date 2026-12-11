@@ -254,12 +254,12 @@ def command(
     project_rules: str = "",
     root: bool = True,
     fork: str | None = None,
-) -> list[str]:
+) -> tuple[list[str], bytes]:
     from .cli import usage
 
     if fork is not None:
-        base = command("owner", None, local, model, project_rules, root=root)[:-1]
-        return [*base, "-c", codex.gate(PROFILES["role"][role]["verbs"]), "--ephemeral", "fork", fork, "-"]
+        base = command("owner", None, local, model, project_rules, root=root)[0][:-1]
+        return [*base, "-c", codex.gate(PROFILES["role"][role]["verbs"]), "--ephemeral", "fork", fork, "-"], b""
     session, profile = PROFILES["session"], PROFILES["role"][role]
 
     lead = system(role) if role in ROLES else f"{prefix()}\n\n{told(role)}"
@@ -274,7 +274,7 @@ def command(
         inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
         mcp = [f"mcp_servers.{name}={codex.mcp_server(spec)}" for name, spec in profile.get("mcp", {}).items()]
         cfg = [*profile.get("codex_config", ()), *mcp]
-        return codex.argv(picked, profile["effort"], rules, resume=resume, instructions=inst, config=cfg)
+        return codex.argv(picked, profile["effort"], rules, resume=resume, instructions=inst, config=cfg), b""
     excluded = [str(Path.home() / ".claude" / "CLAUDE.md"), str(HOME / "checkouts/**")]
     extra = {"claudeMdExcludes": excluded} if local else {}
     tools = [",".join(names) for names in (session["disallowed"], session["denied"]) if names]
@@ -285,8 +285,8 @@ def command(
         argv += ["--advisor", advisor]
     argv += ["--plugin-dir", str(PLUGIN)] if profile.get("plugin") else []
     argv += ["--settings", json.dumps(session["settings"] | extra), *profile.get("args", ())]
-    argv += ["--append-system-prompt", rules, "--mcp-config", json.dumps({"mcpServers": profile.get("mcp", {})})]
-    return [*argv, "--resume", resume] if resume else argv
+    argv += ["--mcp-config", json.dumps({"mcpServers": profile.get("mcp", {})}), *(("--resume", resume) * bool(resume))]
+    return [*session["prelude"], str(len(lead := rules.encode())), *argv], lead
 
 
 async def remember_secrets(*, fresh: bool = False) -> list[str]:
@@ -704,7 +704,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         found = await kept(state, data["about"]) if sprite and not had_head else None
         resume = found["session"] if found and not found["step"] else resume
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
-        argv = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
+        argv, lead = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
         trees = await checkouts(id) if not sprite and profile.get("checkout") and not gate.exists() else []
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
@@ -735,7 +735,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local = {} if sprite else await environment(data["run"], data["role"])
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
-        pid = detach(argv, stream, body, gate, None if sprite else local, trees)
+        pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees)
     except Exception as error:
         prior_ws = {
             r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace

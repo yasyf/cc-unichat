@@ -558,8 +558,7 @@ async def test_cli_job_and_daemon_refusals(monkeypatch: pytest.MonkeyPatch, tmp_
 async def test_remote_builder_delegates_mac_work_to_operator_task_under_same_ask(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    builder_argv = run.command("builder", None, False)
-    builder_prompt = builder_argv[builder_argv.index("--append-system-prompt") + 1]
+    builder_prompt = run.command("builder", None, False)[1].decode()
     assert "ccu task <ask>" in builder_prompt
     assert "--role operator" in builder_prompt
     assert "--advances" in builder_prompt and "--pick" in builder_prompt
