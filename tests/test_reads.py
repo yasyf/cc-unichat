@@ -555,6 +555,15 @@ async def test_cli_and_daemon_accept_reused_number_and_keep_old_record_addressab
         assert ready.exit_code == 0, ready.output
         assert daemon.state[new.id].ready is True
 
+        seq_ready = daemon.state.seq
+        stale_closed_run = daemon.answer(
+            {"kind": "change.reported", "subject": PR, "data": {"run": op_run, "head": H2, "ready": True}}
+        )
+        stale_closed_head = daemon.answer(
+            {"kind": "change.reported", "subject": PR, "data": {"run": owner_run, "head": H1, "ready": True}}
+        )
+        assert "refused" in stale_closed_run and "refused" in stale_closed_head and daemon.state.seq == seq_ready
+
         shown_old = daemon.answer({"kind": "show", "subject": PR, "data": {}})
         shown_new = daemon.answer({"kind": "show", "subject": new.id, "data": {}})
         assert shown_old["title"] == "old PR" and shown_old["status"] == "merged"

@@ -12,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 from spawnllm import _core
 
-from cc_unichat import changes, cli, context, meta, picture, run, slack
+from cc_unichat import changes, cli, context, meta, picture, reduce, run, slack
 from cc_unichat.changes import IDLE, VERDICT_LEASE, Approval, Change, Repo, plugin, since
 from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.doc import Doc
@@ -1818,6 +1818,339 @@ def test_hold_release_guards_match_on_live_state_saved_reload_and_full_replay(tm
     saved_after = Log(db).replay()
     rebuilt_after = Log(db).replay(rebuild=True)
     for st in (state, saved_after, rebuilt_after):
+        c = st[FREE]
+        assert (c.head, c.ready, c.why, c.holder, c.marked, c.queued) == (H2, True, "", None, H2, H2)
+        assert changes.landable(st, c) and st.defects == {}
+
+
+@pytest.mark.anyio
+async def test_merge_conflict_hold_passes_to_responsible_lane_on_current_head_not_operator_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Approval-required repo: conflict hold uses CONFLICT sentinel, woken lane clears on rebased head.
+    landing(monkeypatch, "CONFLICTING", "DIRTY", auto=False)
+    story = quiet(approved())
+    story("owner.said", "C2/1.0", text="other lane work", channel="C2")
+    ask_b = f"ask-{story.state.seq}"
+    story("judge.answered", ask_b, question="route", lane="lane-b", channel="C2")
+    story("task", "ask-1", brief="other builder")
+    other_builder = next(r.id for r in story.state.live(Run) if r.role == "builder" and r.id != "run-3")
+
+    outcome = await changes.enqueuing("1.0", Effect("enqueue", {"change": PR, "head": H1}), story.state)
+    why = "It conflicts with main and needs a rebase."
+    assert outcome == ("change.landing", PR, {"head": H1, "held": why})
+    assert "run.start" in story.kinds(story(*outcome[:2], **outcome[2]))
+    lane_a, lane_b = story.state["lane-a"].run, story.state["lane-b"].run
+    assert lane_a and lane_b and lane_a != lane_b
+
+    held = story.state[PR]
+    assert (held.ready, held.holder, held.why, held.queued, held.marked) == (False, changes.CONFLICT, why, None, None)
+
+    # Cross-lane coordinator and non-coordinator builder cannot clear or hijack the conflict hold.
+    for caller in (lane_b, other_builder):
+        assert changes.hold_refusal(story.state, held, {"run": caller, "head": H1, "ready": True}) is not None
+        assert story("change.reported", PR, run=caller, head=H1, ready=True) == []
+        story("change.reported", PR, run=caller, ready=False, why="hijack")
+        assert (story.state[PR].holder, story.state[PR].why) == (changes.CONFLICT, why)
+
+    # Responsible lane cannot clear with missing head or unreported H2 while still tracked at H1.
+    for bad in ({"run": lane_a, "ready": True}, {"run": lane_a, "head": H2, "ready": True}):
+        assert story("change.reported", PR, **bad) == []
+        assert (story.state[PR].head, story.state[PR].ready, story.state[PR].holder) == (H1, False, changes.CONFLICT)
+
+    # Rebase to H2, reject stale H1, then responsible lane clears on H2 and change enqueues once compatible+green.
+    story("change.reported", PR, run=other_builder, head=H2)
+    assert (story.state[PR].head, story.state[PR].ready, story.state[PR].holder) == (H2, False, changes.CONFLICT)
+    assert story("change.reported", PR, run=lane_a, head=H1, ready=True) == []
+    assert story("change.reported", PR, run=lane_b, head=H2, ready=True) == []
+    assert story("change.reported", PR, run=other_builder, head=H2, ready=True) == []
+    story("change.reported", PR, run=lane_a, head=H2, ready=True)
+    assert (story.state[PR].ready, story.state[PR].holder, story.state[PR].why) == (True, None, "")
+    verdict(story, True)
+    read(story, H2)
+    assert enqueues(grade(story, H2, verdict="green")) == [{"change": PR, "head": H2}]
+
+    # No-approval repo: conflict clears marked, lane clears on H2, and operator --hold upgrades to operator-only.
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    read(story, H1, FREE, checks={"Socket": "success"})
+    grade(story, H1, kind="no approval", verdict="green", pr=FREE)
+    lane = story.state["lane-a"].run
+    assert enqueues(story("change.reported", FREE, run=lane, head=H1, ready=True)) == [{"change": FREE, "head": H1}]
+    story("change.landing", FREE, head=H1, held=why)
+    assert (story.state[FREE].ready, story.state[FREE].holder, story.state[FREE].marked) == (
+        False,
+        changes.CONFLICT,
+        None,
+    )
+    story("github", "yasyf/cc-unichat", **pull("g-h2", H2, number=201))
+    read(story, H2, FREE, checks={"Socket": "success"})
+    assert enqueues(grade(story, H2, kind="no approval", verdict="green", pr=FREE)) == []
+    assert enqueues(story("change.reported", FREE, run=lane, head=H2, ready=True)) == [{"change": FREE, "head": H2}]
+    assert (story.state[FREE].ready, story.state[FREE].holder, story.state[FREE].marked) == (True, None, H2)
+
+    # Operator --hold on a conflict-held PR upgrades it to an operator hold that the lane can no longer clear.
+    story("change.landing", FREE, head=H2, held=why)
+    assert story.state[FREE].holder == changes.CONFLICT
+    story("change.reported", FREE, run=None, ready=False, why="operator freeze")
+    assert (story.state[FREE].holder, story.state[FREE].why) == (None, "operator freeze")
+    assert story("change.reported", FREE, run=lane, head=H2, ready=True) == []
+    assert enqueues(story("change.reported", FREE, run=None, head=H2, ready=True)) == [{"change": FREE, "head": H2}]
+
+
+def test_run_hold_request_preserves_operator_live_and_ended_hold_authority() -> None:
+    story = free_story()
+    story("owner.said", "C2/1.0", text="other lane work", channel="C2")
+    ask_b = f"ask-{story.state.seq}"
+    story("judge.answered", ask_b, question="route", lane="lane-b", channel="C2")
+    story("task", "ask-2", brief="other builder")
+    lane_a, lane_b = story.state["lane-a"].run, story.state["lane-b"].run
+    other_builder = next(r.id for r in story.state.live(Run) if r.role == "builder" and r.id != "run-4")
+
+    story("change.reported", FREE, run="run-4", head=H1)
+    read(story, H1, FREE, checks={"Socket": "success"})
+    grade(story, H1, kind="no approval", verdict="green", pr=FREE)
+
+    # Operator places hold; builder, same-lane coordinator, and cross-lane coordinator also request holds.
+    story("change.reported", FREE, run=None, ready=False, why="operator freeze")
+    for caller in ("run-4", lane_a, lane_b):
+        story("change.reported", FREE, run=caller, ready=False, why=f"hold by {caller}")
+        c = story.state[FREE]
+        assert (c.ready, c.holder, c.why, c.marked) == (False, None, "operator freeze", None)
+        assert story("change.reported", FREE, run=caller, head=H1, ready=True) == []
+
+    # Builder reporting a new head alongside --hold moves head but still preserves operator authority.
+    story("change.reported", FREE, run="run-4", head=H2, ready=False, why="wip H2")
+    assert (story.state[FREE].head, story.state[FREE].ready, story.state[FREE].holder, story.state[FREE].why) == (
+        H2,
+        False,
+        None,
+        "operator freeze",
+    )
+    read(story, H2, FREE, checks={"Socket": "success"})
+    grade(story, H2, kind="no approval", verdict="green", pr=FREE)
+    story("run.ended", "run-4", outcome="ok")
+    for caller in ("run-4", lane_a, lane_b, other_builder):
+        assert story("change.reported", FREE, run=caller, head=H2, ready=True) == []
+    assert enqueues(story("change.reported", FREE, run=None, head=H2, ready=True)) == [{"change": FREE, "head": H2}]
+
+    # Live run hold cannot be hijacked by another run's --hold, while operator --hold upgrades authority.
+    story("change.reported", FREE, run=other_builder, ready=False, why="live hold")
+    for caller in (lane_a, lane_b):
+        story("change.reported", FREE, run=caller, ready=False, why="takeover")
+        assert (story.state[FREE].holder, story.state[FREE].why) == (other_builder, "live hold")
+        assert story("change.reported", FREE, run=caller, head=H2, ready=True) == []
+    story("change.reported", FREE, run=None, ready=False, why="operator override")
+    assert (story.state[FREE].holder, story.state[FREE].why) == (None, "operator override")
+    assert story("change.reported", FREE, run=other_builder, head=H2, ready=True) == []
+    assert enqueues(story("change.reported", FREE, run=None, head=H2, ready=True)) == [{"change": FREE, "head": H2}]
+
+    # Ended run hold cannot be hijacked by an unauthorized builder or cross-lane coordinator requesting --hold.
+    story("change.reported", FREE, run=other_builder, ready=False, why="ended hold")
+    story("run.ended", other_builder, outcome="ok")
+    story("task", "ask-2", brief="third builder")
+    third_builder = next(r.id for r in story.state.live(Run) if r.role == "builder")
+    for caller in (third_builder, lane_b):
+        story("change.reported", FREE, run=caller, ready=False, why="hijack ended")
+        assert (story.state[FREE].holder, story.state[FREE].why) == (other_builder, "ended hold")
+        assert story("change.reported", FREE, run=caller, head=H2, ready=True) == []
+    assert enqueues(story("change.reported", FREE, run=lane_a, head=H2, ready=True)) == [{"change": FREE, "head": H2}]
+
+
+@pytest.mark.anyio
+async def test_daemon_validates_ready_against_applied_inbox_and_deadlines_without_false_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    clock = {"now": 100.0}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def judge(id: str, effect: Effect, state: State) -> Outcome:
+        return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "channel": "C1"}
+
+    executors = {
+        "react": noop,
+        "judge": judge,
+        "run.start": noop,
+        "run.follow": noop,
+        "run.check": noop,
+        "run.stop": noop,
+        "host.release": noop,
+        "change.read": noop,
+        "change.grade": noop,
+        "enqueue": noop,
+        "withdraw": noop,
+        "title": noop,
+        "canvas": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), executors, now=lambda: clock["now"])
+    daemon.submit("budget.configured", BUDGET, DEFAULT)
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    daemon.submit("task", "ask-2", {"brief": "open PR", "role": "operator"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    owner_run = next(r.id for r in daemon.state.of(Run) if r.role == "owner")
+    holder_run = next(r.id for r in daemon.state.of(Run) if r.role == "operator")
+
+    daemon.submit("change.reported", FREE, {"run": holder_run, "head": H1})
+    daemon.submit("change.read", FREE, {"asked": H1, "head": H1, **(READ | {"checks": {"Socket": "success"}})})
+    daemon.submit("change.graded", FREE, {"head": H1, "read": H1, "kind": "no approval", "verdict": "green"})
+    daemon.submit("change.reported", FREE, {"run": holder_run, "ready": False, "why": "hold H1"})
+    daemon.submit("run.ended", holder_run, {"outcome": "ok"})
+
+    # Case 1: Unapplied inbox push H1 -> H2 is applied before validating coordinator's stale H1 --ready (CLI + RPC).
+    async with await daemon.listen(tmp_path / "ccu.sock"):
+        daemon.log.enqueue("github", "yasyf/cc-unichat", pull("g-inbox-h2", H2, number=201))
+        monkeypatch.setenv("CCU_RUN", owner_run)
+        cli_stale = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", FREE, "--head", H1, "--ready"])
+        assert cli_stale.exit_code == 1 and H2 in cli_stale.output and H1 in cli_stale.output
+        assert daemon.log.queued() == []
+        assert (daemon.state[FREE].head, daemon.state[FREE].ready, daemon.state[FREE].holder) == (H2, False, holder_run)
+
+    # Case 2: Unapplied inbox operator hold is applied before validating coordinator's H2 --ready.
+    daemon.log.enqueue("change.reported", FREE, {"run": None, "ready": False, "why": "inbox operator hold"})
+    denied_reply = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "head": H2, "ready": True}}
+    )
+    assert "refused" in denied_reply and "the operator" in denied_reply["refused"]
+    assert daemon.log.queued() == []
+    assert (daemon.state[FREE].ready, daemon.state[FREE].holder, daemon.state[FREE].why) == (
+        False,
+        None,
+        "inbox operator hold",
+    )
+
+    # Operator releases at H2; then test unapplied inbox push on unheld unmarked no-approval PR.
+    ok_op = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": None, "head": H2, "ready": True}}
+    )
+    assert "seq" in ok_op and daemon.state[FREE].ready and daemon.state[FREE].marked == H2
+    daemon.log.enqueue("github", "yasyf/cc-unichat", pull("g-inbox-h3", H3, number=201))
+    stale_unheld = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "head": H2, "ready": True}}
+    )
+    assert "refused" in stale_unheld and H3 in stale_unheld["refused"]
+    missing_unheld = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "ready": True}}
+    )
+    assert "refused" in missing_unheld and f"--head {H3}" in missing_unheld["refused"]
+    assert (daemon.state[FREE].head, daemon.state[FREE].marked) == (H3, H2)
+    mark_h3 = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "head": H3, "ready": True}}
+    )
+    assert "seq" in mark_h3 and daemon.state[FREE].marked == H3
+
+    # Case 3a: Due deadline expires live holder before refusal(), allowing coordinator to release immediately.
+    daemon.submit("run.started", owner_run, {"host": "local", "stream": "/tmp/owner.jsonl", "pid": 1})
+    clock["now"] += 10.0
+    daemon.submit("task", "ask-2", {"brief": "second holder", "role": "operator"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    holder2 = next(r.id for r in daemon.state.of(Run) if r.role == "operator" and r.open)
+    daemon.submit("change.reported", FREE, {"run": holder2, "ready": False, "why": "hold H3"})
+    holder2_deadline = daemon.state[holder2].wait.deadline
+    assert holder2_deadline is not None and daemon.state[holder2].open and daemon.state[owner_run].open
+    # Keep owner_run alive with heartbeats while advancing past holder2's unstarted run lease.
+    while clock["now"] <= holder2_deadline:
+        owner_dl = daemon.state[owner_run].wait.deadline
+        if owner_dl is not None and owner_dl <= holder2_deadline:
+            clock["now"] = owner_dl
+            daemon.submit("run.checked", owner_run, {"ok": True})
+        else:
+            clock["now"] = holder2_deadline + 1.0
+    released_after_expire = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "head": H3, "ready": True}}
+    )
+    assert "seq" in released_after_expire and not daemon.state[holder2].open and daemon.state[FREE].ready
+
+    # Case 3b: Due deadline expires coordinator before refusal(), preventing a no-op seq acknowledgement.
+    daemon.submit("task", "ask-2", {"brief": "third holder", "role": "operator"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    holder3 = next(r.id for r in daemon.state.of(Run) if r.role == "operator" and r.open)
+    daemon.submit("change.reported", FREE, {"run": holder3, "ready": False, "why": "hold H3 again"})
+    daemon.submit("run.ended", holder3, {"outcome": "ok"})
+    for _ in range(reduce.HEARTBEAT_LIMIT - 1):
+        clock["now"] = daemon.state[owner_run].wait.deadline
+        daemon.drain()
+    assert daemon.state[owner_run].open
+    clock["now"] = daemon.state[owner_run].wait.deadline + 1.0
+    expired_coord = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "head": H3, "ready": True}}
+    )
+    assert "refused" in expired_coord and not daemon.state[owner_run].open
+    assert (daemon.state[FREE].ready, daemon.state[FREE].holder) == (False, holder3)
+    assert not any(
+        e.kind == "change.reported" and e.data.get("run") == owner_run and e.data.get("ready") is True
+        for e in daemon.log.events()
+        if e.seq > released_after_expire["seq"]
+    )
+
+    # Case 4: Closed PR ready reports from operator/coordinator/stale run are refused instead of returning seq.
+    daemon.submit("github", "yasyf/cc-unichat", pull("g-merge-free", H3, action="closed", state="merged", number=201))
+    assert not daemon.state[FREE].open
+    seq_merged = daemon.state.seq
+    for caller in (None, holder_run, owner_run):
+        closed_reply = daemon.answer(
+            {"kind": "change.reported", "subject": FREE, "data": {"run": caller, "head": H3, "ready": True}}
+        )
+        assert "refused" in closed_reply
+    assert daemon.state.seq == seq_merged
+    assert not any(k.startswith(("change.", "effect.failed")) for k in daemon.state.defects)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
+def test_conflict_and_preserved_operator_holds_match_on_saved_reload_and_full_replay(tmp_path: Path) -> None:
+    db = tmp_path / "log.db"
+    events = Log(db)
+    state, now = State(), 1.0
+
+    def step(kind: str, subject: str, data: dict) -> None:
+        nonlocal state, now
+        now += 1.0
+        state, _ = events.append(state, now, kind, subject, data)
+
+    step("budget.configured", BUDGET, DEFAULT)
+    step("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
+    step("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    step("task", "ask-2", {"brief": "fix it"})
+    lane = state["lane-a"].run
+    step("change.reported", FREE, {"run": "run-4", "head": H1})
+    step("change.read", FREE, {"asked": H1, "head": H1, **(READ | {"checks": {"Socket": "success"}})})
+    step("change.graded", FREE, {"head": H1, "read": H1, "kind": "no approval", "verdict": "green"})
+    step("change.reported", FREE, {"run": lane, "head": H1, "ready": True})
+    step("change.landing", FREE, {"head": H1, "held": "It conflicts with main and needs a rebase."})
+    step("github", "yasyf/cc-unichat", pull("g-h2", H2, number=201))
+    step("change.read", FREE, {"asked": H2, "head": H2, **(READ | {"checks": {"Socket": "success"}})})
+    step("change.graded", FREE, {"head": H2, "read": H2, "kind": "no approval", "verdict": "green"})
+    step("change.reported", FREE, {"run": lane, "head": H2, "ready": True})
+    step("change.reported", FREE, {"run": None, "ready": False, "why": "operator freeze"})
+    step("change.reported", FREE, {"run": "run-4", "ready": False, "why": "builder attempt"})
+    step("change.reported", FREE, {"run": "run-4", "head": H2, "ready": True})
+    step("change.reported", FREE, {"run": lane, "head": H2, "ready": True})
+
+    saved = Log(db).replay()
+    rebuilt = Log(db).replay(rebuild=True)
+    for st in (state, saved, rebuilt):
+        c = st[FREE]
+        assert (c.head, c.ready, c.why, c.holder, c.marked, c.queued) == (
+            H2,
+            False,
+            "operator freeze",
+            None,
+            None,
+            None,
+        )
+        assert not changes.landable(st, c) and st.defects == {}
+
+    step("change.reported", FREE, {"run": None, "head": H2, "ready": True})
+    for st in (state, Log(db).replay(), Log(db).replay(rebuild=True)):
         c = st[FREE]
         assert (c.head, c.ready, c.why, c.holder, c.marked, c.queued) == (H2, True, "", None, H2, H2)
         assert changes.landable(st, c) and st.defects == {}
