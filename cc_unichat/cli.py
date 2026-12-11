@@ -20,7 +20,7 @@ import click
 import httpx
 
 from . import cci, changes, config, context, hosts, intake, pages, spend, web, webhook
-from .daemon import Daemon
+from .daemon import PUT_WAIT, STARTING, Daemon
 from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
@@ -35,6 +35,7 @@ from .speak import ROLES
 TASK_ROLES = sorted((r for r in PROFILES["role"] if r not in ROLES), key=lambda role: role != "implement")
 
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
+RPC_TIMEOUT, WAIT_SLACK = 30.0, 15.0
 
 
 class Said(click.ParamType):
@@ -83,17 +84,18 @@ class Eta(click.ParamType):
 
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     request = {"kind": kind, "subject": subject, "data": {"run": os.environ.get("CCU_RUN"), **data}}
+    t = min(float(data.get("wait", PUT_WAIT)), PUT_WAIT) + WAIT_SLACK if kind == "context.wait" else RPC_TIMEOUT
     if url := os.environ.get("CCU_URL"):
-        r = httpx.post(f"{url.rstrip('/')}/ccu", json=request, timeout=600.0 if kind == "context.put" else 30.0)
+        r = httpx.post(f"{url.rstrip('/')}/ccu", json=request, timeout=t)
         line = (r if r.status_code == 403 else r.raise_for_status()).text.strip()
     else:
         with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(t)
             client.connect(str(HOME / "ccu.sock"))
             client.sendall(json.dumps(request).encode() + b"\n")
             line = client.makefile().readline().strip()
     if not line:
-        took = "; a put it took still writes, so find it in ccu log --kind context.written before putting again"
-        raise click.ClickException(f"daemon dropped the request{took if kind == 'context.put' else ''}")
+        raise click.ClickException("daemon dropped the request")
     if why := (reply := json.loads(line)).get("refused") or reply.get("failed"):
         raise click.ClickException(str(why))
     return reply
@@ -517,21 +519,60 @@ def ctx_group() -> None:
     """Write records to a lane's project context directory."""
 
 
+def wait_context(op: str, accepted: Mapping[str, Any] | None, wait: float) -> dict[str, Any]:
+    if not math.isfinite(wait) or wait < 0:
+        raise click.BadParameter("expected non-negative seconds", param_hint="--timeout")
+    label = f"{op} (seq {accepted['seq']}, {accepted['id']})" if accepted and "id" in accepted else op
+    tag = f"{label} was accepted" if accepted else label
+    tail = f"do not submit again — check with ccu context wait {op}"
+    try:
+        got = rpc("context.wait", op, wait=wait)
+    except (click.ClickException, httpx.HTTPError, OSError) as err:
+        msg = err.message if isinstance(err, click.ClickException) else str(err)
+        if isinstance(err, click.ClickException) and msg not in ("daemon dropped the request", STARTING):
+            raise click.ClickException(msg if op in msg else f"{op}: {msg}") from None
+        raise click.ClickException(f"{tag}, waiting interrupted ({msg}); {tail}") from None
+    if got.get("pending"):
+        still = "and is still running" if accepted else "is still running"
+        raise click.ClickException(f"{tag} {still}; {tail}")
+    return (dict(accepted) | {"pr": got.get("pr")}) if accepted else got
+
+
 @ctx_group.command(name="put")
 @click.argument("files", nargs=-1, required=True, type=click.File())
 @click.option("--name", default="notes.md", help="The record's file name when its text comes on stdin as -.")
 @click.option("--lane", "lane_id", default="", help="The lane whose context directory receives the record.")
-@click.option("--read", default="", help="The commit you read these files at, by default their checkout's HEAD.")
+@click.option("--read", default="", help="The commit you read these files at; required when updating a file on main.")
 @click.option("--by", default="", help="The run that produced these records.")
-def context_put(files: tuple[IO[str], ...], name: str, lane_id: str, read: str, by: str) -> None:
+@click.option("--timeout", "wait", default=PUT_WAIT, type=float, help="Seconds to wait for the write to settle.")
+def context_put(files: tuple[IO[str], ...], name: str, lane_id: str, read: str, by: str, wait: float) -> None:
     """Submit context record markdown files, or one on stdin as -, and print the PR merging them or why none can."""
+    if not math.isfinite(wait) or wait < 0:
+        raise click.BadParameter("expected non-negative seconds", param_hint="--timeout")
     items = [{"name": name if f.name == "<stdin>" else Path(f.name).name, "text": f.read()} for f in files]
-    h = ("git", "-C", str(Path(files[0].name).resolve().parent), "rev-parse", "HEAD")
-    read = read or (
-        "" if files[0].name == "<stdin>" else subprocess.run(h, capture_output=True, text=True).stdout.strip()
-    )
     extra = (items[0] if len(items) == 1 else {"files": items}) | ({"run": by} if by else {})
-    send("context.put", lane_id, read=read, **extra)
+    try:
+        accepted = rpc("context.put", lane_id, read=read, **extra)
+    except (click.ClickException, httpx.HTTPError, OSError) as err:
+        if isinstance(err, click.ClickException) and err.message != "daemon dropped the request":
+            raise
+        msg = err.message if isinstance(err, click.ClickException) else str(err)
+        raise click.ClickException(
+            f"context.put interrupted before daemon confirmed acceptance ({msg}); "
+            "acceptance is unknown — check ccu log --kind context.put before submitting again"
+        ) from None
+    if not (op := accepted.get("op")):
+        return click.echo(json.dumps(accepted, default=sorted))
+    click.echo(f"accepted {op} (seq {accepted['seq']}, {accepted['id']}); check with ccu context wait {op}", err=True)
+    click.echo(json.dumps(wait_context(op, accepted, wait), default=sorted))
+
+
+@ctx_group.command(name="wait")
+@click.argument("op")
+@click.option("--timeout", "wait", default=PUT_WAIT, type=float, help="Seconds to wait for the write to settle.")
+def context_wait(op: str, wait: float) -> None:
+    """Wait for an accepted context.put operation (ctx-op-<seq>) and print its PR or why it failed."""
+    click.echo(json.dumps(wait_context(op, None, wait), default=sorted))
 
 
 @main.command()

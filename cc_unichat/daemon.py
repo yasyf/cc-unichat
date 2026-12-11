@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -18,7 +19,7 @@ from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
 from .run import ask_facts
 
 Watcher = Callable[[State, State, Event], None]
-SLEPT = 60.0
+SLEPT, PUT_WAIT = 60.0, 600.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.stopped ruling change.reported lane.configured context.put lane.asked".split()
@@ -355,12 +356,53 @@ class Daemon:
             return {"refused": f"{kind} {subject} cannot be applied: {detail}"}
         state = self.submit(kind, subject, data)
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
-            more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
-            return {"seq": state.seq, "id": op.record, "path": op.path, **more}
+            return context.op_base(state.seq, op.id, op)
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
+    async def wait_put(self, op: str, data: Mapping[str, Any]) -> dict[str, Any]:
+        if not (op.startswith("ctx-op-") and op[7:].isdigit()):
+            return {"refused": f"invalid context operation {op!r}: expected ctx-op-<seq>"}
+        seq, raw_t = int(op[7:]), data.get("wait", data.get("timeout"))
+        if raw_t is not None and (
+            isinstance(raw_t, bool) or not isinstance(raw_t, int | float) or not math.isfinite(raw_t) or raw_t < 0
+        ):
+            return {"refused": f"invalid timeout {raw_t!r}: expected non-negative seconds"}
+        wait, puts = PUT_WAIT if raw_t is None else min(float(raw_t), PUT_WAIT), self.log.events([seq])
+        p = self.state.subjects.get(op)
+        if not puts or puts[0].kind != "context.put" or (isinstance(p, context.Pending) and p.op != "context.write"):
+            return {"refused": f"unknown context.put operation {op}"}
+        base = context.op_base(seq, op, p)
+        where = (
+            "(kind = 'context.written' and json_extract(data, '$.op') = ?)"
+            " or (kind = 'context.failed' and json_extract(data, '$.op_id') = ?)"
+            " or (kind = 'effect.failed' and subject like ? and json_extract(data, '$.kind') = 'context.write')"
+        )
+        if hits := self.log.page(where, seq, self.state.seq + 1, 1, (op, op, f"{seq}.%")):
+            return context.op_base(seq, op, p, hits[-1]) | (context.settled(op, hits[-1]) or {})
+        if not isinstance(p, context.Pending):
+            return {"refused": f"unknown context.put operation {op}"}
+        if p.error or wait == 0:
+            return base | ({"failed": p.error} if p.error else {"pending": True})
+        done: asyncio.Future[Event] = asyncio.get_running_loop().create_future()
+
+        def watch(_b: State, _a: State, event: Event) -> None:
+            if not done.done() and context.settled(op, event) is not None:
+                done.set_result(event)
+
+        self.watchers.append(watch)
+        try:
+            return base | (context.settled(op, await asyncio.wait_for(done, timeout=wait)) or {})
+        except TimeoutError:
+            return base | {"pending": True}
+        finally:
+            self.watchers.remove(watch)
+
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
-        if self.ready and request["kind"] in ("say", "decide"):
+        if not self.ready:
+            return {"refused": STARTING}
+        if request["kind"] == "context.wait":
+            return await self.wait_put(str(request["subject"]), request.get("data") or {})
+        if request["kind"] in ("say", "decide"):
             subject, data = request["subject"], request.get("data") or {}
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
@@ -368,22 +410,14 @@ class Daemon:
                 return {"refused": why}
             if isinstance(raw := data.get("doc"), Mapping) and (bad := await draw_visuals(raw)):
                 return {"refused": "\n".join(bad)}
-        reply = self.answer(request, local=local)
-        if request["kind"] == "context.put" and (op := f"ctx-op-{reply.get('seq')}") in self.state.subjects:
-            done: asyncio.Future[Event] = asyncio.get_running_loop().create_future()
-
-            def watch(before: State, after: State, event: Event) -> None:
-                if not done.done() and (not isinstance(p := after.subjects.get(op), context.Pending) or p.error):
-                    done.set_result(event)
-
-            self.watchers.append(watch)
-            ev = await done
-            self.watchers.remove(watch)
-            reply |= {"pr": ev.data.get("pr")} if ev.kind == "context.written" else {"failed": str(ev.data["error"])}
-        return reply
+        return self.answer(request, local=local)
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        reply = await self.respond(json.loads(await reader.readline()))
-        writer.write(json.dumps(reply, default=sorted).encode() + b"\n")
-        await writer.drain()
-        writer.close()
+        try:
+            reply = await self.respond(json.loads(await reader.readline()))
+            writer.write(json.dumps(reply, default=sorted).encode() + b"\n")
+            await writer.drain()
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()

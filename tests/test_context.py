@@ -1016,7 +1016,8 @@ async def test_cli_lane_context_put_and_search_against_real_daemon_and_socket(
             put_ok = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["context", "put", str(rec_file), "--lane", "lane-store"]
             )
-            assert put_ok.exit_code == 0 and json.loads(put_ok.output)["pr"] == "o/docs/pull/7"
+            assert put_ok.exit_code == 0 and json.loads(put_ok.stdout)["pr"] == "o/docs/pull/7"
+            assert "accepted ctx-op-" in put_ok.stderr and json.loads(put_ok.stdout)["op"].startswith("ctx-op-")
             await drain()
             assert len(written) == 1
             assert written[0]["id"] == "store-v2/CH01"
@@ -1416,8 +1417,8 @@ async def test_context_put_returns_record_and_bundles_multiple_files_into_one_pr
             one = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["context", "put", str(f1), "--lane", "lane-store"]
             )
-            assert one.exit_code == 0
-            one_reply = json.loads(one.output)
+            assert one.exit_code == 0 and "accepted ctx-op-" in one.stderr
+            one_reply = json.loads(one.stdout)
             assert one_reply["id"] == "store-v2/CH01"
             assert one_reply["path"] == "context/store-v2/plans/CH01-lexer.md"
             assert one_reply["pr"] == "https://github.com/o/docs/pull/11"
@@ -1438,8 +1439,8 @@ async def test_context_put_returns_record_and_bundles_multiple_files_into_one_pr
             many = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["context", "put", str(f2), str(f3), "--lane", "lane-store"]
             )
-            assert many.exit_code == 0
-            many_reply = json.loads(many.output)
+            assert many.exit_code == 0 and "accepted ctx-op-" in many.stderr
+            many_reply = json.loads(many.stdout)
             assert many_reply["id"] == "store-v2/CH02"
             assert many_reply["records"] == [
                 {"id": "store-v2/CH02", "path": "context/store-v2/plans/CH02-parser.md"},
