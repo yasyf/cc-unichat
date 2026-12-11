@@ -179,8 +179,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
     unseen = {r.about for r in fresh if last is None or r.finished > after}
     tasks = [t for t in all_tasks if t.open or t.id in unseen]
     runs = [r for r in state.of(Run) if r.about in {t.id for t in tasks if t.open} and r.role != "judge"]
-    scopes = ruling_scopes(state, subject, seen, lane)
-    applying = [r for r in state.of(Ruling) if r.scope in scopes or r.scope not in state.subjects]
+    scopes, sup = ruling_scopes(state, subject, seen, lane), {r.supersedes for r in state.of(Ruling) if r.supersedes}
+    applying = [r for r in state.of(Ruling) if r.id not in sup and (r.scope in scopes or r.scope not in state.subjects)]
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
     is_lane, summaries = isinstance(subject, Lane), ask_summaries(state, runs_by(state))
     rows = [open_row(state, s, is_lane, summaries) for s in work if s.id not in seen and not isinstance(s, Task | Run)]

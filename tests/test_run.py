@@ -2884,7 +2884,8 @@ async def test_ruling_added_superseded_and_removed_shows_only_in_its_lanes_diff(
     added2 = {r["id"]: r for r in body_a2["changed"]["rulings"] if not r.get("removed")}
     assert set(added2) == {r_sup, "ruling-proj/RL002"}
     assert added2[r_sup]["supersedes"] == r_lane and added2["ruling-proj/RL002"]["supersedes"] == "ruling-proj/RL001"
-    assert [r["id"] for r in body_a2["changed"]["rulings"] if r.get("removed")] == ["ruling-proj/RL001"]
+    assert [r["id"] for r in body_a2["changed"]["rulings"] if r.get("removed")] == [r_lane, "ruling-proj/RL001"]
+    assert r_lane in state.subjects and r_lane not in {r["id"] for r in run.projection(state, "lane-a")["rulings"]}
     assert "changed" not in body_b2
 
     state, _ = log.append(
@@ -3062,6 +3063,169 @@ def test_parent_child_lane_family_rulings_travel_to_coordinators_and_tasks_only(
         "rulings": [{"id": "ruling-9", "words": "new child choice"}]
     }
     assert run.projection_diff(before_other, run.projection(updated, "lane-other")) == {}
+
+
+def test_projection_omits_explicitly_superseded_rulings_while_preserving_history_and_consumers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "SENT", {})
+    log, state = Log(tmp_path / "log.db"), State()
+    t = 10.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> int:
+        nonlocal state, t
+        t += 1.0
+        state, _ = log.append(state, t, kind, subject, data)
+        return state.seq
+
+    step("budget.configured", BUDGET, DEFAULT)
+    step("lane.configured", "lane-a", {"channel": "C1", "context": "o/r:ctx/proj"})
+    step("lane.configured", "lane-b", {"channel": "C2"})
+
+    ask_closed = f"ask-{step('lane.asked', 'lane-a', {'text': 'earlier work'})}"
+    first_owner = next(r.id for r in state.of(Run) if r.about == "lane-a" and r.role == "owner" and r.open)
+    done_doc = {"title": "Done", "blocks": [{"kind": "text", "text": "Done."}]}
+    post_closed = f"post-{step('say', ask_closed, {'doc': done_doc, 'done': True})}"
+    step("post.published", post_closed, {"ref": "C1/1.0"})
+    step("run.ended", first_owner, {"outcome": "ok", "session": "s-1"})
+    assert not state[ask_closed].open
+
+    r_direct_old = f"ruling-{step('ruling', 'lane-a', {'words': 'Batch size is 10'})}"
+    r_direct_new = f"ruling-{step('ruling', 'lane-a', {'words': 'Batch size is 25', 'supersedes': r_direct_old})}"
+
+    r_chain_1 = f"ruling-{step('ruling', 'retries', {'words': 'Retry once'})}"
+    r_chain_2 = f"ruling-{step('ruling', 'retries', {'words': 'Retry twice', 'supersedes': r_chain_1})}"
+    r_chain_3 = f"ruling-{step('ruling', 'retries', {'words': 'Retry three times', 'supersedes': r_chain_2})}"
+
+    r_closed_1 = f"ruling-{step('ruling', 'lane-a', {'words': 'Mode A'})}"
+    r_closed_2 = f"ruling-{step('ruling', ask_closed, {'words': 'Mode B', 'supersedes': r_closed_1})}"
+    r_closed_3 = f"ruling-{step('ruling', 'lane-a', {'words': 'Mode C', 'supersedes': r_closed_2})}"
+
+    r_global = f"ruling-{step('ruling', 'style', {'words': 'Use short titles'})}"
+    r_other_lane = f"ruling-{step('ruling', 'lane-b', {'words': 'Lane B only rule'})}"
+    r_prose_sup = (
+        f"ruling-{step('ruling', 'lane-a', {'words': 'Skip warmup', 'supersedes': f'informal note on {r_global}'})}"
+    )
+    r_text_mention = f"ruling-{step('ruling', 'lane-a', {'words': f'This supersedes {r_global}'})}"
+
+    rl_active = {
+        "id": "proj/RL001",
+        "project": "proj",
+        "kind": "ruling",
+        "path": "ctx/proj/rulings/RL001.md",
+        "title": "Keep logs structured",
+        "status": "open",
+        "words": "Keep logs structured",
+        "lane": "lane-a",
+    }
+    rl_superseded = {
+        "id": "proj/RL002",
+        "project": "proj",
+        "kind": "ruling",
+        "path": "ctx/proj/rulings/RL002.md",
+        "title": "Old RL rule",
+        "status": "superseded",
+        "words": "Old RL rule",
+        "lane": "lane-a",
+    }
+    step(
+        "context.indexed",
+        "o/r",
+        {
+            "commit": "c1",
+            "base": "ctx/proj",
+            "project": "proj",
+            "lane": "lane-a",
+            "records": [rl_active, rl_superseded],
+            "removed": [],
+        },
+    )
+
+    ask_a = f"ask-{step('lane.asked', 'lane-a', {'text': 'active lane a'})}"
+    owner_run_a = next(r.id for r in state.of(Run) if r.about == "lane-a" and r.role == "owner" and r.open)
+    task_a = f"task-{step('task', ask_a, {'brief': 'implement fix', 'role': 'implement'})}"
+    task_run_a = next(r.id for r in state.of(Run) if r.about == task_a)
+
+    ask_b = f"ask-{step('lane.asked', 'lane-b', {'text': 'active lane b'})}"
+    task_b = f"task-{step('task', ask_b, {'brief': 'other lane work', 'role': 'builder'})}"
+
+    for old_id, old_words in (
+        (r_direct_old, "Batch size is 10"),
+        (r_chain_1, "Retry once"),
+        (r_chain_2, "Retry twice"),
+        (r_closed_1, "Mode A"),
+        (r_closed_2, "Mode B"),
+    ):
+        assert isinstance(state[old_id], Ruling) and state[old_id].words == old_words
+
+    expected_a = [
+        r_direct_new,
+        r_chain_3,
+        r_closed_3,
+        r_global,
+        r_prose_sup,
+        r_text_mention,
+        "ruling-proj/RL001",
+    ]
+    expected_b = [r_chain_3, r_global, r_other_lane]
+
+    proj_a = run.projection(state, "lane-a")
+    assert [r["id"] for r in proj_a["rulings"]] == expected_a
+    assert [r["id"] for r in run.projection(state, task_a)["rulings"]] == expected_a
+    assert [r["id"] for r in run.projection(state, "lane-b")["rulings"]] == expected_b
+    assert [r["id"] for r in run.projection(state, task_b)["rulings"]] == expected_b
+
+    owner_prompt = json.loads(run.prompt(state, {"run": owner_run_a, "role": "owner", "about": "lane-a"}))
+    task_prompt = json.loads(run.prompt(state, {"run": task_run_a, "role": "implement", "about": task_a}))
+    assert [r["id"] for r in owner_prompt["projection"]["rulings"]] == expected_a
+    assert [r["id"] for r in task_prompt["projection"]["rulings"]] == expected_a
+
+    r_chain_4 = f"ruling-{step('ruling', 'retries', {'words': 'Retry four times', 'supersedes': r_chain_3})}"
+    after_a = run.projection(state, "lane-a")
+    assert [r["id"] for r in after_a["rulings"]] == [
+        r_direct_new,
+        r_closed_3,
+        r_global,
+        r_prose_sup,
+        r_text_mention,
+        "ruling-proj/RL001",
+        r_chain_4,
+    ]
+    assert run.projection_diff(proj_a, after_a)["rulings"] == [
+        {"id": r_chain_4, "words": "Retry four times", "supersedes": r_chain_3},
+        {"id": r_chain_3, "removed": True},
+    ]
+    assert r_chain_3 in state.subjects
+
+    log.db.close()
+    reopened = Log(tmp_path / "log.db")
+    try:
+        loaded = run.replay_remembering_sent(reopened)
+        assert r_direct_old in loaded.subjects and r_chain_1 in loaded.subjects and r_chain_2 in loaded.subjects
+        assert [r["id"] for r in run.projection(loaded, "lane-a")["rulings"]] == [
+            r_direct_new,
+            r_closed_3,
+            r_global,
+            r_prose_sup,
+            r_text_mention,
+            "ruling-proj/RL001",
+            r_chain_4,
+        ]
+        assert [r["id"] for r in run.SENT["lane-a"][1]["rulings"]] == expected_a
+        rebuilt = reopened.replay(rebuild=True)
+        assert r_direct_old in rebuilt.subjects and r_chain_1 in rebuilt.subjects and r_chain_2 in rebuilt.subjects
+        assert [r["id"] for r in run.projection(rebuilt, "lane-a")["rulings"]] == [
+            r_direct_new,
+            r_closed_3,
+            r_global,
+            r_prose_sup,
+            r_text_mention,
+            "ruling-proj/RL001",
+            r_chain_4,
+        ]
+    finally:
+        reopened.db.close()
 
 
 async def test_a_restart_forgets_the_sent_projection_and_starts_fresh(
