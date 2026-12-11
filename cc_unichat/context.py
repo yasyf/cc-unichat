@@ -786,7 +786,10 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
                 present, removed = diff_paths(await git(target.clone, "diff", "--name-status", "-M", fork.strip(), sha))
             else:
                 listed = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", target.context())
-                present, removed = listed.splitlines(), []
+                present = listed.splitlines()
+                removed = [
+                    r.path for r in state.of(Record) if r.repo == repo_name and r.commit and r.path not in present
+                ]
             key = (repo_name, "pending", number)
             present += [r.path for r in state.of(Record) if number is not None and (r.repo, r.status, r.pr) == key]
             prefix = f"{target.context().strip('/')}/"
