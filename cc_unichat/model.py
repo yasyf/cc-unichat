@@ -206,6 +206,8 @@ class Record(Subject):
     repo: str = ""
     pr: int | None = None
     run: str | None = None
+    prior: Mapping[str, Any] | None = None
+    op: str | None = None
 
 
 @dataclass(frozen=True)

@@ -856,6 +856,10 @@
       "default": true,
       "type": "str | None"
     },
+    "tries": {
+      "default": true,
+      "type": "int"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"
@@ -1046,6 +1050,10 @@
       "default": true,
       "type": "str | None"
     },
+    "op": {
+      "default": true,
+      "type": "str | None"
+    },
     "path": {
       "default": false,
       "type": "str"
@@ -1053,6 +1061,10 @@
     "pr": {
       "default": true,
       "type": "int | None"
+    },
+    "prior": {
+      "default": true,
+      "type": "Mapping[str, Any] | None"
     },
     "repo": {
       "default": true,

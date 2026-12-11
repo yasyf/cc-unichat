@@ -242,6 +242,7 @@ class Daemon:
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
+            extra |= {"op": effect.data["op"]} if isinstance(effect.data.get("op"), str) else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
             self.log.drop(id)

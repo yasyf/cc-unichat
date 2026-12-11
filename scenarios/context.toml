@@ -140,7 +140,7 @@ data = { repo = "o/docs", path = "context/store-v2/plans/CH02-lexer-core.md", id
 effect = "context.read"
 kind = "context.indexed"
 subject = "o/docs"
-data = { commit = "abc1234", records = [
+data = { commit = "abc1234", merged = [5], records = [
   { id = "store-v2/CH02", project = "store-v2", kind = "chunk", path = "context/store-v2/plans/CH02-lexer-core.md", title = "Lexer core", status = "open", cites = ["RQ001"], lane = "lane-store" },
   { id = "store-v2/master", project = "store-v2", kind = "master-plan", path = "context/store-v2/plans/master.md", title = "Master Plan", status = "open", cites = ["RQ001"], lane = "lane-store" },
   { id = "store-v2/RL001", project = "store-v2", kind = "ruling", path = "context/store-v2/rulings/RL001-pure-parser.md", title = "Keep the parser pure", status = "ruled", cites = ["RQ001"], lane = "lane-store", words = "Keep the parser pure" },
