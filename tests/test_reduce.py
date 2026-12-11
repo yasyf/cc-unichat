@@ -561,6 +561,9 @@ def test_late_run_events_after_task_stopped_keep_stopped_outcome_and_release_hos
 
     effects = story("task.stopped", "task-3", run="run-2", why="owner undid dec-6")
     assert [e for e in effects if e.kind == "run.stop"] == [Effect("run.stop", {"run": "run-3"})]
+    woke = story.state["lane-a"].run
+    assert woke is not None and story.state[woke].role == "owner"
+    story("run.ended", woke, outcome="ok")
     assert story.state["lane-a"].run is None
 
     ended = story("run.ended", "run-3", outcome="unstarted")
