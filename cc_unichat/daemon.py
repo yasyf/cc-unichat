@@ -99,22 +99,8 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         except doc.DocError as error:
             return str(error)
     if kind == "change.reported":
-        subject, data = normalize_change(subject, data)
-        if not isinstance(subjects.get(subject), Change) and (
-            not isinstance(subject, str) or not changes.PR_ID.fullmatch(subject)
-        ):
-            return f"invalid PR {subject!r}: {changes.PR_HINT}"
-        if (port_of := data.get("port_of")) is not None and (
-            not isinstance(port_of, str) or not changes.PR_ID.fullmatch(port_of)
-        ):
-            return f"invalid --port-of {port_of!r}: {changes.PR_HINT}"
-    if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)):
-        return why
-    if kind == "change.reported":
-        if subject not in subjects and not data.get("head"):
-            return f"{subject} is not known yet: its first report names its commit, ccu change {subject} --head SHA"
-        return changes.report_refusal(state, subject, data)
-    return None
+        return changes.report_refusal(state, *normalize_change(subject, data))
+    return rule(subjects, subject, data) if (rule := reduce.RULES.get(kind)) else None
 
 
 async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
@@ -214,12 +200,15 @@ class Daemon:
     ) -> State:
         if not self.ready:
             raise RuntimeError(STARTING)
-        if (drift := self.now() - time.monotonic()) - self.drift > SLEPT:
-            self.drift = drift
-            self.submit("host.woke", "host", {})
-        self.drift = drift
         if done is None and kind not in ("deadline.fired", "daemon.started", "host.woke"):
             self.drain()
+        return self.append(kind, subject, data, done, queued)
+
+    def append(self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None) -> State:
+        if (drift := self.now() - time.monotonic()) - self.drift > SLEPT:
+            self.drift = drift
+            self.append("host.woke", "host", {}, None, None)
+        self.drift = drift
         before, at = self.state, self.now()
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
@@ -265,9 +254,12 @@ class Daemon:
         self.drain()
         self.arm()
 
-    def resume(self) -> None:
+    def flush(self) -> None:
         for row_id, kind, subject, data in self.log.queued():
             self.submit(kind, subject, data, queued=row_id)
+
+    def resume(self) -> None:
+        self.flush()
         for id, effect in self.log.pending():
             self.spawn(id, effect)
         self.arm()
@@ -332,12 +324,12 @@ class Daemon:
             where, terms = "(? in ('', kind)) and (? in ('', subject)) and instr(data, ?) > 0", (of, subject, text)
             got = self.log.page(where, data.get("after", 0), before, data.get("limit", 50), terms)
             return {"events": [asdict(e) for e in got]}
+        self.flush()
+        self.drain()
         if kind == "task" and ((request.get("data") or {}).get("needs") or {}).get("fyi"):
             subject = found.id if (found := reduce.owning(self.state, subject)) else subject
         if kind == "task" and data.get("role") == hosts.JOB:
-            r = self.state.subjects.get(data.get("run"))
-            t = self.state.subjects.get(r.about) if isinstance(r, Run) else None
-            if isinstance(t, Task):
+            if (t := changes.task_of(self.state.subjects, data.get("run"))) is not None:
                 subject = subject or t.ask
                 data = {**data, "repo": t.repo} if not data.get("repo") and t.repo else data
         if kind == "change.reported":
@@ -356,7 +348,7 @@ class Daemon:
             refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
             self.submit("tool.refused", subject, refused)
             return {"refused": f"{kind} {subject} cannot be applied: {detail}"}
-        state = self.submit(kind, subject, data)
+        state = self.append(kind, subject, data, None, None)
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
