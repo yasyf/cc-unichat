@@ -21,7 +21,7 @@ Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
-    "say decide page task task.stopped ruling change.reported lane.configured context.put "
+    "say decide page task task.updated task.stopped ruling change.reported lane.configured context.put "
     "lane.asked ask.deliverable curated problem tell".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
@@ -48,6 +48,11 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         parent_reply = target.role == "parent" and state[target.lane].parent == lane
         ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
         return None if ok else f"{subject} is outside this run's lane"
+    if kind == "task.updated":
+        if not isinstance(target := subjects.get(subject), Task):
+            return f"{subject} is not a task"
+        if not ((local and not data.get("run")) or bool(lane and lane == target.lane)):
+            return f"{subject} is outside this run's lane"
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
     if kind == "lane.asked":
@@ -72,9 +77,9 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             return f"{subject} is outside this run's lane"
     if kind == "task":
         if (role := data.get("role", "builder")) == "parent":
-            ok = bool(lane and getattr(subjects.get(lane), "parent", None))
-            return None if ok else "only a child lane may message its parent"
-        if role == hosts.JOB:
+            if not (lane and getattr(subjects.get(lane), "parent", None)):
+                return "only a child lane may message its parent"
+        elif role == hosts.JOB:
             needs = data.get("needs") or {}
             if not isinstance(needs.get("command"), str) or not needs["command"].strip():
                 return "a job needs a command"
@@ -88,10 +93,9 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
                 not isinstance(ref, str) or not hosts.VALID_REF.fullmatch(ref)
             ):
                 return f"invalid --ref {ref!r}"
-            return None
-        if role not in hosts.PROFILES["role"]:
+        elif role not in hosts.PROFILES["role"]:
             return f"unknown role {role}: expected one of {', '.join(hosts.PROFILES['role'])}"
-        if role == "implement" and not data.get("repo"):
+        elif role == "implement" and not data.get("repo"):
             return "--role implement needs --repo"
     if kind == "decide" and isinstance(data.get("doc"), dict):
         try:
@@ -308,7 +312,11 @@ class Daemon:
             if (found := self.state.subjects.get(subject)) is not None:
                 if isinstance(found, Task):
                     runs = [r.id for r in self.state.of(Run) if r.about == subject and r.role != "judge"]
-                    return asdict(found) | {"runs": runs}
+                    gen = hosts.generations(self.state).get(found.id, 0) if found.after else 0
+                    extra: dict[str, Any] = {"runs": runs, "generation": gen}
+                    if found.open and (blk := hosts.blocked_by(self.state, found)):
+                        extra["blocked_by"] = blk
+                    return asdict(found) | extra
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
                 return asdict(found) | ask_facts(self.state, found)

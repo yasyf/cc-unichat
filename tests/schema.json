@@ -1288,6 +1288,10 @@
       "default": true,
       "type": "str"
     },
+    "after": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
     "ask": {
       "default": false,
       "type": "str"
@@ -1323,6 +1327,10 @@
     "pick": {
       "default": true,
       "type": "str"
+    },
+    "priority": {
+      "default": true,
+      "type": "int"
     },
     "rank": {
       "default": true,
