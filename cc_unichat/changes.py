@@ -554,16 +554,9 @@ def reported(state: State, event: Event) -> Result:
     if found is None:
         task = state[state[r := data["run"]].about]
         name, _, number = event.subject.partition("#")
-        kw = {"id": event.subject, "wait": None, "repo": name, "number": int(number), "ask": task.ask}
-        change = Change(
-            **kw,
-            lane=task.lane,
-            head=data["head"],
-            active=event.at,
-            run=r,
-            port_of=data.get("port_of"),
-            head_seq=event.seq,
-        )
+        kw = dict(id=event.subject, wait=None, repo=name, number=int(number), ask=task.ask, lane=task.lane)
+        kw |= dict(head=data["head"], active=event.at, run=r, port_of=data.get("port_of"), head_seq=event.seq)
+        change = Change(**kw)
         effects = [read(change)]
     elif not found.open:
         run = state.subjects.get(data.get("run"))
@@ -663,17 +656,9 @@ def reopened(state: State, event: Event, old: Change, data: Mapping[str, Any]) -
     task = state.subjects.get(run.about) if isinstance(run, Run) else None
     if not isinstance(task, Task):
         return state, []
-    kw = {"id": f"{old.repo}#{old.number}.{event.seq}", "wait": None, "repo": old.repo, "number": old.number}
-    change = Change(
-        **kw,
-        ask=task.ask,
-        lane=task.lane,
-        head=rhead,
-        active=event.at,
-        run=r,
-        port_of=report.get("port_of"),
-        head_seq=at_seq,
-    )
+    kw = dict(id=f"{old.repo}#{old.number}.{event.seq}", wait=None, repo=old.repo, number=old.number, ask=task.ask)
+    kw |= dict(lane=task.lane, head=rhead, active=event.at, run=r, port_of=report.get("port_of"), head_seq=at_seq)
+    change = Change(**kw)
     change, effects = apply_read(state, event, change, data, head_seq=at_seq)
     if change.status == "open":
         effects = [*effects, grade(change)]
@@ -768,12 +753,17 @@ HOLD_CARD = "an approval card is withdrawn by holding its change: ccu change PR 
 
 
 def say_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
-    w = subjects.get(data.get("withdraws") or "")
+    wid, st = data.get("withdraws"), State(subjects=subjects)
+    w = subjects.get(wid or "")
     target = subjects.get(w.about) if isinstance(w, Post) else w
     if msg := unaddressed(subjects, id, data) or (HOLD_CARD if isinstance(target, Approval) else None):
         return msg
+    if wid and not isinstance(w, Decision | Post):
+        return f"{wid} is not a post or decision"
     if isinstance(w, Post) and isinstance(target, Decision):
         return f"{w.id} is the card for {target.id}; withdraw the decision by its id"
+    if isinstance(w, Post) and (ln := reduce.lane_of(st, id)) and reduce.lane_of(st, w.about) != ln:
+        return f"{w.id} is not in {ln}"
     return None
 
 

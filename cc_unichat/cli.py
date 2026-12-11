@@ -207,8 +207,8 @@ async def serve() -> None:
 @click.option("--apart", is_flag=True, help="Post it on its own in the lane's channel, not in a thread.")
 @click.option(
     "--withdraws",
-    help="A decision or post this one makes stale: a decision closes and its cards"
-    " collapse to Withdrawn; a post is folded once this one is out.",
+    help="A decision or post this one makes stale: a decision closes and its cards collapse to Withdrawn;"
+    " a compatible post updates in place, else a same-place replacement folds it once out.",
 )
 @click.option("--eta", type=Eta(), help="Expected landing time: future Unix seconds or a duration like 20m or 1.5h.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")

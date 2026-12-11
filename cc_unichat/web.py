@@ -182,7 +182,7 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
         kept, _ = pages.units(state, [t.id for t in state.of(Task) if t.ask == id])
         posts = pages.posts_by(state)
         summary = pages.ask_summaries(state, pages.runs_by(state), at, posts).get(id) if s.open else None
-        ps = [{"id": p.id, "doc": p.doc, "at": p.at} for p in posts[id] if p.ref]
+        ps = [{"id": p.id, "doc": p.doc, "at": p.at} for p in posts[id] if p.ref and not p.gone]
         pgs, cs = [p for p in state.of(pages.Page) if p.about == id], [c for c in state.of(Change) if c.ask == id]
         ds = [d for d in state.of(Decision) if d.ask == id and not pages.rejected(state, d, posts)]
         return {"kind": "ask"} | ask_row(
@@ -230,7 +230,7 @@ def project(state: State, at: float) -> dict[str, Any]:
     for p in state.of(Post):
         if p.about in asked:
             docs.append(p.doc)
-            if p.ref:
+            if p.ref and not p.gone:
                 posts_by[p.about].append({"id": p.id, "doc": p.doc, "at": p.at})
         since_by[p.about] = min(p.at, since_by.get(p.about, p.at))
     targets = {t for doc in docs for t, _ in REF.findall(json.dumps(doc))}
@@ -302,21 +302,8 @@ def project(state: State, at: float) -> dict[str, Any]:
     pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
-    out["asks"] = {
-        a.id: ask_row(
-            state,
-            a,
-            sums[a.id],
-            held,
-            names,
-            posts_by[a.id],
-            pages_by[a.id],
-            tasks_by[a.id],
-            chgs_by[a.id],
-            decs_by[a.id],
-        )
-        for a in asks
-    }
+    rows = ((a, sums[a.id], posts_by[a.id], pages_by[a.id], tasks_by[a.id], chgs_by[a.id], decs_by[a.id]) for a in asks)
+    out["asks"] = {a.id: ask_row(state, a, s, held, names, p, pg, t, c, d) for a, s, p, pg, t, c, d in rows}
     out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at) for t in tasks}
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
     out["repos"] = sorted({c.repo for c in state.of(Change)})

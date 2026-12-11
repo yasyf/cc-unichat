@@ -27,6 +27,7 @@ TAPPED = {"Merge": "Approved", "Hold": "Held"}
 TAPPED |= {"Merge past the queue": "Approved past the queue", "Keep it in the queue": "Kept in the queue"}
 WIRE_LIMIT, WIRE_HASH, WIRE_SAFE = 50, "_h", re.compile(r"[^A-Za-z0-9.-]")
 REFUSALS = ("channel_not_found", "not_in_channel", "is_archived", "user_not_found", "invalid_blocks", "msg_too_long")
+REFUSALS += ("cant_update_message", GONE)
 PR = re.compile(r"https://github\.com/[^/\s]+/([^/\s]+)/pull/(\d+)")
 TOKEN = re.compile(
     r"(?P<fence>```.*?```)|(?P<code>`[^`\n]+`)"
@@ -167,8 +168,10 @@ async def cc_slack(*args: str, stdin: str | None = None) -> Mapping[str, Any]:
 
 
 @executor("publish")
-async def published(id: str, effect: Effect, state: State) -> Outcome:
-    post, force = state[effect.data["post"]], effect.data.get("force", False)
+async def published(id: str, effect: Effect, state: State) -> Outcome | None:
+    post, force = state.subjects.get(effect.data["post"]), effect.data.get("force", False)
+    if not isinstance(post, Post) or post.gone:
+        return None
     return await Slack(cc_slack, picture.PICTURES).publish(post, state, force)
 
 
