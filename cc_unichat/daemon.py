@@ -130,7 +130,8 @@ def mail(ev: Event) -> dict[str, str]:
     if ev.kind in ("change.read", "github"):
         pr = ev.subject if ev.kind == "change.read" else f"{ev.subject}#{d['numbers'][0]}"
         return {"kind": "change", "text": f"{pr} {'closed' if d.get('gone') else d['state']}"}
-    return {"kind": ev.kind, "text": f"{d['lane']}: {body}" if ev.kind == "cci.record" and d.get("lane") else body}
+    k = f" ({d['kind']})" if d.get("kind") else ""
+    return {"kind": ev.kind, "text": f"{d.get('lane') or 'unknown'}{k}: {body}" if ev.kind == "cci.record" else body}
 
 
 BLOCK = re.compile(r"^(?:[#>|]|```|<|[-*+] |\d+\. |---+)")
