@@ -130,9 +130,14 @@ def replied_in_thread(state: State, event: Event) -> Result:
 @on("post.rewritten")
 def rewritten(state: State, event: Event) -> Result:
     post, n, w = state.subjects.get(event.subject), event.data.get("doc"), event.data.get("was")
-    cur = {k: v for k, v in post.doc.items() if k != "thread"} if isinstance(post, Post) else None
-    sup = any(p.supersedes == event.subject and not p.gone for p in state.of(Post))
-    if not isinstance(post, Post) or post.gone or post.folded or not post.ref or sup or cur != w:
+    if not isinstance(post, Post) or post.gone or post.folded or not post.ref:
+        return state, []
+    cur, at = {k: v for k, v in post.doc.items() if k != "thread"}, reduce.post_place(post)
+    sup = any(
+        p.supersedes == post.id and not (p.gone or p.returned) and (p.ref or p.open) and reduce.post_place(p) == at
+        for p in state.of(Post)
+    )
+    if sup or cur != w:
         return state, []
     try:
         d, o = Doc.of(n), Doc.of(w)
