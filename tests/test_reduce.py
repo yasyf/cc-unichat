@@ -1350,15 +1350,14 @@ def test_answered_requires_a_live_non_retracted_post_in_his_source_thread() -> N
     story("say", ask1, doc=said("Follow-up after answer."))
     assert story.state[f"post-{story.state.seq}"].to is None
 
-    story("say", ask1, doc=said("Revised reply here."), withdraws=ack1)
-    ack2 = f"post-{story.state.seq}"
-    assert story.state[ack2].to == reply_url
-    story("post.published", ack2, ref=f"{ack_url[:-3]}305?thread_ts=1700000000.000100&cid=C1")
-    assert story.state[ack1].folded is True and story.state[ack1].cover == ack2 and not story.state[ack1].gone
-    story("say", ask1, doc=said("Follow-up after fold."))
+    corr = story("say", ask1, doc=said("Revised reply here."), withdraws=ack1)
+    assert Effect("publish", {"post": ack1}) in corr and story.state[ack1].to == reply_url
+    story("post.published", ack1, ref=ack_url)
+    assert not story.state[ack1].folded and not story.state[ack1].gone
+    story("say", ask1, doc=said("Follow-up after in-place edit."))
     assert story.state[f"post-{story.state.seq}"].to is None
 
-    story.state = story.state.put(replace(story.state[ack1], gone=True), replace(story.state[ack2], gone=True))
+    story.state = story.state.put(replace(story.state[ack1], gone=True))
     story("say", ask1, doc=said("Re-answering after legacy retract."))
     assert story.state[f"post-{story.state.seq}"].to == reply_url
 
@@ -1662,7 +1661,6 @@ def test_drive_updates_post_at_root_instead_of_under_a_folded_root_and_ack_stays
     root2_url = "https://acme.slack.com/archives/C1/p1700000000000150"
     reply_url = "https://acme.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100&cid=C1"
     ack_url = "https://acme.slack.com/archives/C1/p1700000000000300?thread_ts=1700000000.000100&cid=C1"
-    ack2_url = "https://acme.slack.com/archives/C1/p1700000000000301?thread_ts=1700000000.000100&cid=C1"
 
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
@@ -1673,14 +1671,19 @@ def test_drive_updates_post_at_root_instead_of_under_a_folded_root_and_ack_stays
     root = f"post-{story.state.seq}"
     story("post.published", root, ref=root_url)
 
-    # Without a replacement, root cannot be bare-folded; a root replacement folds it and later updates still go to root.
+    # Without a replacement, root cannot be bare-folded; same-ask withdraws edits root in place, while a separate-ask
+    # root replacement folds it non-destructively and later updates still go to root.
     assert story("curated", "lane-a", fold=[root]) == []
     assert not story.state[root].folded
-    story("say", ask1, doc=said("Release v2."), withdraws=root)
+    assert Effect("publish", {"post": root}) in story("say", ask1, doc=said("Release v2."), withdraws=root)
+    story("post.published", root, ref=root_url)
+    story("lane.asked", "lane-a", text="next release step")
+    ask_other = f"ask-{story.state.seq}"
+    story("say", ask_other, doc=said("Release v3."), withdraws=root)
     root2 = f"post-{story.state.seq}"
     assert story.state[root2].to is None
     story("post.published", root2, ref=root2_url)
-    assert story.state[root].folded is True and story.state[root].cover == root2
+    assert story.state[root].folded is True and story.state[root].cover == root2 and not story.state[root].gone
     assert place(story.state, ask1) is None
     story("say", ask1, doc=said("Next milestone visible at root."))
     assert story.state[f"post-{story.state.seq}"].to is None
@@ -1692,13 +1695,11 @@ def test_drive_updates_post_at_root_instead_of_under_a_folded_root_and_ack_stays
     assert story.state[ack].to == reply_url
     story("post.published", ack, ref=ack_url)
 
-    story("say", ask2, doc=said("Logs verified clean."), withdraws=ack)
-    ack2 = f"post-{story.state.seq}"
-    assert story.state[ack2].to == reply_url
-    story("post.published", ack2, ref=ack2_url)
-    assert story.state[ack].folded is True and story.state[ack].cover == ack2
+    assert Effect("publish", {"post": ack}) in story("say", ask2, doc=said("Logs verified clean."), withdraws=ack)
+    assert story.state[ack].to == reply_url
+    story("post.published", ack, ref=ack_url)
     assert place(story.state, ask2) is None
-    story("say", ask2, doc=said("Next note after folded ack."))
+    story("say", ask2, doc=said("Next note after edited ack."))
     assert story.state[f"post-{story.state.seq}"].to is None
 
 
@@ -1891,3 +1892,102 @@ def test_a_lost_redraw_on_an_already_published_closed_or_folded_post_never_reope
     assert not closed.state["ask-1"].open
     assert closed.state["lane-a"].run is None and closed.state["lane-a"].pending == ()
     assert effects == []
+
+
+def test_non_destructive_corrections_references_and_deleted_keep_stay_consistent_on_replay(tmp_path: Path) -> None:
+    from cc_unichat import slack, web
+    from cc_unichat.log import Log
+
+    path = tmp_path / "history.db"
+    log, state, at = Log(path), State(), 1_700_000_000.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, box = log.append(state, at, kind, subject, data)
+        return [e for _, e in box]
+
+    step("budget.configured", BUDGET, DEFAULT)
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    step("lane.asked", "lane-a", {"text": "Coordinate release updates"})
+    ask1 = f"ask-{state.seq}"
+
+    # Plain root corrected twice in place.
+    plain_ref = "https://acme.slack.com/archives/C1/p1700000000000100"
+    step("say", ask1, {"doc": said("Draft root v1.")})
+    plain_root = f"post-{state.seq}"
+    step("post.published", plain_root, {"ref": plain_ref, "drawn": "h1"})
+    step("say", ask1, {"doc": said("Corrected root v2."), "withdraws": plain_root})
+    step("post.published", plain_root, {"ref": plain_ref, "drawn": "h2"})
+    step("say", ask1, {"doc": said("Corrected root v3."), "withdraws": plain_root})
+    step("post.published", plain_root, {"ref": plain_ref, "drawn": "h3"})
+
+    # Done thread reply corrected by its own post ID, preserving ask and done, then referenced from a page.
+    thread_ref = "https://acme.slack.com/archives/C1/p1700000000000200"
+    step("say", ask1, {"doc": {**said("Rollout root."), "thread": said("Notes v1.")}, "apart": True})
+    thread_root = f"post-{state.seq}"
+    step("post.published", thread_root, {"ref": thread_ref, "drawn": "t1"})
+    step(
+        "post.published",
+        f"{thread_root}.thread",
+        {"ref": f"{thread_ref[:-3]}201?thread_ts=1700000000.000200&cid=C1", "drawn": "td1"},
+    )
+    step(
+        "owner.said",
+        f"{thread_ref[:-3]}202?thread_ts=1700000000.000200&cid=C1",
+        {"text": "include rollback", "channel": "C1", "thread": "1700000000.000200"},
+    )
+    reply_ask = f"ask-{state.seq}"
+    step("say", reply_ask, {"doc": said("Added rollback."), "done": True})
+    reply_ans = f"post-{state.seq}"
+    ans_ref = f"{thread_ref[:-3]}203?thread_ts=1700000000.000200&cid=C1"
+    step("post.published", reply_ans, {"ref": ans_ref, "drawn": "r1"})
+    step("say", reply_ans, {"doc": said("Added rollback v2."), "withdraws": reply_ans})
+    step("post.published", reply_ans, {"ref": ans_ref, "drawn": "r2"})
+
+    # Drop thread detail on thread_root -> .thread updates in place without deletion.
+    step("say", thread_root, {"doc": said("Rollout root v2."), "withdraws": thread_root})
+    step("post.published", thread_root, {"ref": thread_ref, "drawn": "t2"})
+    step(
+        "post.published",
+        f"{thread_root}.thread",
+        {"ref": f"{thread_ref[:-3]}201?thread_ts=1700000000.000200&cid=C1", "drawn": "td2"},
+    )
+
+    # Another ask supersedes reply_ans in the same thread -> non-destructive fold only, no deletion.
+    step("lane.asked", "lane-a", {"text": "follow up"})
+    ask3 = f"ask-{state.seq}"
+    step("say", ask3, {"doc": said("Final rollback."), "withdraws": reply_ans, "to": thread_ref})
+    final_ans = f"post-{state.seq}"
+    step(
+        "post.published", final_ans, {"ref": f"{thread_ref[:-3]}204?thread_ts=1700000000.000200&cid=C1", "drawn": "r3"}
+    )
+
+    # Decision withdrawn cleanly; gone post via message_not_found omitted from web.project.
+    step("decide", ask1, {"doc": ASKED})
+    dec, card = f"dec-{state.seq}", f"post-{state.seq}"
+    step("post.published", card, {"ref": "https://acme.slack.com/archives/C1/p1700000000000400", "drawn": "c1"})
+    step("say", ask1, {"doc": said("No longer needed."), "withdraws": dec, "apart": True})
+    step("post.published", card, {"ref": "https://acme.slack.com/archives/C1/p1700000000000400", "drawn": "c2"})
+    step("say", ask1, {"doc": said("Deleted externally."), "apart": True})
+    ext = f"post-{state.seq}"
+    ext_ref = "https://acme.slack.com/archives/C1/p1700000000000500"
+    step("post.published", ext, {"ref": ext_ref, "drawn": "x1"})
+    step("say", ext, {"doc": said("Edit after delete."), "withdraws": ext})
+    step(
+        "effect.failed",
+        "e9",
+        {"kind": "publish", "error": "SlackRefused('message_not_found')", "refused": {"post": ext}},
+    )
+    log.db.close()
+
+    rebuilt, loaded = Log(path).replay(rebuild=True), Log(path).replay()
+    assert rebuilt == state and loaded == state
+    assert state[plain_root].ref == plain_ref and state[plain_root].doc == said("Corrected root v3.")
+    assert state[reply_ans].about == reply_ask and state[reply_ans].done is True
+    assert state[reply_ans].gone is False and state[reply_ans].folded is True and state[reply_ans].cover == final_ans
+    assert slack.resolved(reply_ans, state) == ans_ref and not state[reply_ask].open
+    assert not state[f"{thread_root}.thread"].gone and not state[dec].open and not state[card].gone
+    assert state[ext].gone is True and not state[ext].open
+    proj = web.project(state, at)
+    assert all(p["id"] != ext for ask_row in proj["asks"].values() for p in ask_row["posts"])
