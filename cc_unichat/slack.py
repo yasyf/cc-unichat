@@ -16,7 +16,7 @@ from . import changes, intake, pages, picture, prcard, reduce
 from .doc import MARKDOWN_LINK, REF, Block, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
 from .model import Ask, Decision, Effect, Event, Lane, Post, State, Task
-from .reduce import AFTER, Result, lane_of, on, owning, publish, undo_until
+from .reduce import AFTER, Result, active_card, lane_of, on, owning, publish, undo_until
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
 INFO, NEEDS = "ℹ️", "🙋"
@@ -133,11 +133,8 @@ class Slack:
         needs = tuple(open.items()) if post.needs or lines else ()
         paged = about.about if isinstance(about, pages.Page) else None
         named = [*open, *([paged] if isinstance(state.subjects.get(paged), Decision) and state[paged].open else [])]
-        waiting = {
-            t: (state[t].doc.get("title", ""), options)
-            for t in dict.fromkeys(named)
-            if t != decision and (options := Doc.of(state[t].doc).options)
-        }
+        ws = ((t, Doc.of(state[t].doc).options) for t in dict.fromkeys(named) if t != decision)
+        waiting = {t: (state[t].doc.get("title", ""), o) for t, o in ws if o}
         pgs = ((id, pages.url(id)) for id in (post.about, *doc.refs) if isinstance(state.subjects.get(id), pages.Page))
         page, ask = next(pgs, None), owning(state, paged or post.about)
         view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page)
@@ -150,7 +147,8 @@ class Slack:
             at, can = (dec.answered_at, dec.closed_at), undo_until(state, dec.id) is not None
             view = replace(view, links=view.links | ext, answered_at=at[0], closed=closed, closed_at=at[1], undo=can)
         drawn = replace(layout(doc, view), undrawn=tuple(undrawn))
-        return folded(drawn, resolved(post.cover, state) or None if post.cover else None) if post.folded else drawn
+        cover = resolved(cid, state) if (cid := reduce.valid_cover(state, post, post.cover)) else None
+        return folded(drawn, cover or None) if post.folded else drawn
 
     async def card(self, card: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
         with tempfile.NamedTemporaryFile("w", suffix=".json") as file:
@@ -251,9 +249,8 @@ def canvas(state: State, lane: str, at: float) -> str:
 def canvassed(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     sub = after.subjects.get(event.subject)
     about = after.subjects.get(getattr(sub, "about", None) or "")
-    drawn = isinstance(sub, pages.Page | Decision | changes.Change | Task | Ask) or isinstance(
-        about, Decision | changes.Change
-    )
+    drawn = isinstance(sub, pages.Page | Decision | changes.Change | Task | Ask)
+    drawn = drawn or isinstance(about, Decision | changes.Change)
     one = [lane_of(after, event.subject) or lane_of(after, getattr(about, "id", "")) or ""] if drawn else []
     ids = [lane.id for lane in after.of(Lane)] if event.kind == "daemon.started" else one
     for lane in (after.subjects.get(id) for id in ids):
@@ -273,9 +270,7 @@ def uncovered(before: State, after: State, event: Event, effects: list[Effect]) 
     already = {e.data["post"] for e in effects if e.kind == "publish"}
     for post in [p for p in after.of(Post) if p.folded and p.cover in hid and not p.gone] if hid else ():
         nxt = reduce.follow_cover(after, post.id, after[post.cover].cover if after[post.cover].folded else None)
-        t, dec = after.subjects.get(nxt or ""), isinstance(after.subjects.get(post.about), Decision)
-        ok_dec = dec and isinstance(t, Post) and not (t.gone or t.folded or t.returned) and (t.ref or t.open)
-        live = reduce.valid_cover(after, post, nxt) or (t.id if ok_dec else None)
+        live = reduce.valid_cover(after, post, nxt, pending=True)
         after = after.put(post := replace(post, folded=bool(live), cover=live))
         if post.ref and post.id not in already and (not post.folded or after[post.cover].ref):
             after, more = publish(after, event, post)
@@ -338,9 +333,8 @@ def trail(target: str, state: State, seen: frozenset[str] = frozenset()) -> list
 
 def resolved(target: str, state: State) -> str:
     match state.subjects.get(target):
-        case Decision():
-            live = [p.ref for p in state.of(Post) if p.about == target and p.ref and not (p.gone or p.folded)]
-            return live[-1] if live else ""
+        case Decision() as dec:
+            return card.ref if (card := active_card(state.subjects, dec)) else ""
         case Post(ref=str(ref), gone=False):
             return ref
         case pages.Page(id=id):
@@ -400,11 +394,9 @@ def layout(doc: Doc, view: View) -> Drawn:
     head, view = ([header(badge(doc.title, mark))] if doc.title else []), replace(view, question=text)
     lead = " · ".join(link(view.links.get(t, ""), w) for t, w in view.needs)
     body = [*head, *([context(f"{'' if head else f'{NEEDS} '}*Needs you:* {lead}")] if view.needs else [])]
+    raw_b = (b for b in doc.blocks if view.status or not isinstance(b, Status))
     shown = [
-        b
-        for b in doc.blocks
-        if not (isinstance(b, Text) and (m := REF.fullmatch(b.text.strip())) and m[1] in view.asked)
-        and (view.status or not isinstance(b, Status))
+        b for b in raw_b if not (isinstance(b, Text) and (m := REF.fullmatch(b.text.strip())) and m[1] in view.asked)
     ]
     for i, b in enumerate(shown):
         body.extend(blocks(b, view, i == len(shown) - 1 and bool(body)))

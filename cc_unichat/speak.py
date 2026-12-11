@@ -64,9 +64,8 @@ def thread(subjects: Mapping[str, Subject], to: str | None) -> str | None:
     match subjects.get(to):
         case Post(ref=ref, to=address):
             return ref or address or ""
-        case Decision(ask=ask):
-            ps = [p for p in subjects.values() if isinstance(p, Post) and p.about == to and p.ref]
-            return next((p.ref for p in ps if not (p.gone or p.folded)), None) or thread(subjects, ask)
+        case Decision(ask=ask) as dec:
+            return card.ref if (card := reduce.active_card(subjects, dec)) else thread(subjects, ask)
         case Ask(source=source):
             return source if permalink(source) or source.startswith(WEB) else ""
     return to if ADDRESS.match(to or "") else None

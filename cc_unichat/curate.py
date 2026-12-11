@@ -38,7 +38,9 @@ def picks(state: State, posts: list[Post]) -> Questions:
     return {
         p.id: Pick(ASK.format(id=p.id), {"keep": KEEP} | {q.id: f"Fold it as replaced by `posts.{q.id}`." for q in ls})
         for i, p in enumerate(posts[:-1])
-        if not p.kept and (ls := [q for q in posts[i + 1 :] if reduce.valid_cover(state, p, q.id)])
+        if not p.kept
+        and not reduce.root_blocked(state.subjects, p)
+        and (ls := [q for q in posts[i + 1 :] if reduce.valid_cover(state, p, q.id)])
     }
 
 
@@ -53,7 +55,8 @@ def known_cover(state: State, post: Post, explicit: Mapping[str, str] | None = N
 
 
 def refused(subjects: Mapping[str, Subject], lane: str, data: Mapping[str, Any]) -> str | None:
-    for id in (*data.get("fold", ()), *data.get("keep", ())):
+    fold = tuple(data.get("fold", ()))
+    for id in (*fold, *data.get("keep", ())):
         if isinstance(post := subjects.get(id), Decision):
             return f"{id} is a decision; its card keeps its card form"
         if not isinstance(post, Post) or post.gone or not post.ref:
@@ -62,6 +65,8 @@ def refused(subjects: Mapping[str, Subject], lane: str, data: Mapping[str, Any])
             return f"{id} is the card for {card.id}, which keeps its card form"
         if lane_of(State(subjects=subjects), post.about) != lane:
             return f"{id} is not in {lane}"
+        if id in fold and reduce.root_blocked(subjects, post, fold):
+            return f"{id} is a thread root whose only covering post is in its own thread"
     return None
 
 

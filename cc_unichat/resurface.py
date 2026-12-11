@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import replace
 
 from .hosts import PROFILES
-from .model import WEB, Ask, Decision, Effect, Event, Post, State, Wait
-from .reduce import AFTER, WAKE, Result, owning, post_key, publish
+from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Wait
+from .reduce import AFTER, WAKE, Result, is_card, is_root, owning, post_key, publish
 from .spend import clock
 from .web import blocking, holders, rank
 
@@ -28,15 +28,24 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
 
 def resurface(state: State, event: Event, decision: Decision) -> Result:
     state = state.put(due(state, event, decision))
-    shown = [p for p in state.of(Post) if p.about == decision.id and p.ref and not (p.draft or p.where.startswith(WEB))]
+    posts = [p for p in state.of(Post) if p.about == decision.id and not p.draft and is_card(p, decision)]
+    shown = [p for p in posts if p.ref and not p.where.startswith(WEB)]
     if not (live := [p for p in shown if not p.gone]):
         return state, []
-    last = max(live, key=lambda p: (not p.folded, p.at, post_key(p)))
     asked = clock(state, min(p.at for p in shown), "%a %-I:%M %p")
     held = "; ".join(f"“{ask.words}”" for ask in waiting(state, decision))
     line = f"Still waiting on you, first asked {asked}" + (f". It holds up {held}." if held else ".")
     doc = {**decision.doc, "blocks": [*decision.doc["blocks"], {"kind": "status", "state": "waiting", "text": line}]}
-    return publish(state, event, replace(last, doc=doc, folded=False, cover=None, tries=1, returned=()))
+    last = max([p for p in live if is_root(p)] or live, key=lambda p: (not p.folded, p.at, post_key(p)))
+    if is_root(last):
+        return publish(state, event, replace(last, doc=doc, folded=False, cover=None, tries=1, returned=()))
+    if pend := [p for p in posts if is_root(p) and p.channel == last.channel and not (p.ref or p.gone or p.folded)]:
+        p = max(pend, key=lambda p: (p.open, post_key(p)))
+        return publish(state, event, replace(p, doc=doc, tries=1, returned=()))
+    nid = f"post-{event.seq}.{decision.id}"
+    return publish(
+        state, event, Post(id=nid, wait=OWNER, about=decision.id, channel=last.channel, doc=doc, at=event.at)
+    )
 
 
 AFTER.append(armed)
