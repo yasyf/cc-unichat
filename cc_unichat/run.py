@@ -290,13 +290,10 @@ def command(
 
 
 async def remember_secrets(*, fresh: bool = False) -> list[str]:
-    missing: list[str] = []
-    for name in sorted(config.settings()["secrets"].keys() - config.kept()):
-        if value := await config.secret(name, fresh=fresh):
-            os.environ[name] = value
-        else:
-            missing.append(name)
-    return missing
+    names = sorted(config.settings()["secrets"].keys() - config.kept())
+    got = {n: await config.secret(n, fresh=fresh) for n in names}
+    os.environ.update({n: v for n, v in got.items() if v})
+    return [n for n, v in got.items() if not v]
 
 
 async def inherited_env() -> dict[str, str]:
@@ -310,13 +307,8 @@ async def environment(run: str, role: str) -> dict[str, str]:
     session, profile = PROFILES["session"], PROFILES["role"][role]
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
-    hooks = {
-        "HOOKS_CCU": str(Path(sys.executable).with_name("ccu")),
-        "HOOKS_CCU_RUN": run,
-        "HOOKS_CCN_REPOS": repos,
-        "HOOKS_CCN_LEDGER_NOTE": "off",
-        "CAPT_HOOK_PACKS": packs,
-    }
+    hooks = {"HOOKS_CCU": str(Path(sys.executable).with_name("ccu")), "HOOKS_CCU_RUN": run, "CAPT_HOOK_PACKS": packs}
+    hooks |= {"HOOKS_CCN_REPOS": repos, "HOOKS_CCN_LEDGER_NOTE": "off"}
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if codex.is_codex(profile["model"]) else {}
     return inherited | session["env"] | profile.get("env", {}) | {"CCU_RUN": run} | hooks | extra
 
@@ -1044,9 +1036,7 @@ async def step_state(box_host: str, step: str) -> tuple[str, str]:
 async def kept(state: State, about: str) -> dict[str, Any] | None:
     """Where a lost builder's work lives: its step, which `step --id` follows if it started and starts if it never did,
     or, once that step ended unfinished, its session to resume on the same box."""
-    ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
-    last = max(ended, key=lambda r: r.finished, default=None)
-    if not (last and last.outcome == "lost" and last.host and last.stream):
+    if not ((last := reduce.kept_run(state, about)) and last.host and last.workspace):
         return None
     with suppress(Exception):
         if not any(w.get("name") == last.workspace for w in await box_workspaces()):
@@ -1141,14 +1131,21 @@ class BoxHost(Host):
         return await asyncio.shield(task)
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
-        workspace = head.get("workspace")
-        if workspace and not any(r.workspace == workspace for r in state.live(Run)):
-            try:
-                await output(*remote("destroy", workspace))
-            except RuntimeError:
-                if any(w["name"] == workspace for w in await box_workspaces()):
-                    raise
-        return {"host": head.get("host"), "workspace": workspace}
+        workspace, box_host = head.get("workspace"), head.get("host")
+        busy_ws, busy_hosts = reduce.held_hosts(state)
+        if workspace and workspace not in busy_ws and box_host not in busy_hosts:
+            boxes: list[dict[str, Any]] = []
+            with suppress(Exception):
+                boxes = await box_workspaces()
+            mine = next((w.get("machine") for w in boxes if w.get("name") == workspace), None) or box_host
+            shared = bool(mine and any(w.get("name") != workspace and w.get("machine") == mine for w in boxes))
+            if not shared and mine not in busy_hosts:
+                try:
+                    await output(*remote("destroy", workspace))
+                except RuntimeError:
+                    if any(w["name"] == workspace for w in await box_workspaces()):
+                        raise
+        return {"host": box_host, "workspace": workspace}
 
 
 class CursorHost(Host):
@@ -1276,6 +1273,9 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
 @executor("host.release")
 async def release(id: str, effect: Effect, state: State) -> Outcome:
     stream, head = (p := Path(effect.data["stream"])), header(p)[0]
+    if not head and isinstance(r := state.subjects.get(effect.data["release"].removeprefix("release-")), Run):
+        if r.workspace and hosts.host(r) in ("remote", BOX):
+            head = {"host": r.host, "workspace": r.workspace, "step": ""}
     return "host.released", effect.data["release"], await host_driver(head).release(stream, head, state)
 
 

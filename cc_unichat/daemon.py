@@ -21,22 +21,8 @@ Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
-    {
-        "say",
-        "decide",
-        "page",
-        "task",
-        "task.stopped",
-        "ruling",
-        "change.reported",
-        "lane.configured",
-        "context.put",
-        "lane.asked",
-        "ask.deliverable",
-        "curated",
-        "problem",
-        "tell",
-    }
+    "say decide page task task.stopped ruling change.reported lane.configured"
+    " context.put lane.asked ask.deliverable curated problem tell".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
@@ -182,12 +168,8 @@ def short_comment(text: str) -> str:
 
 
 def short_change(change: Change) -> dict[str, Any]:
-    prs = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs]
-    return asdict(change) | {
-        "prs": prs,
-        "comments": [short_comment(c) for c in change.comments],
-        "heard": len(change.heard),
-    }
+    prs, comments = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs], [short_comment(c) for c in change.comments]
+    return asdict(change) | {"prs": prs, "comments": comments, "heard": len(change.heard)}
 
 
 class Daemon:
@@ -289,8 +271,11 @@ class Daemon:
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
-        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
-        state = self.submit("daemon.started", "daemon", {"following": following} | extra)
+        orphan = reduce.stranded(self.state)
+        done = self.log.last_at("host.released", [f"release-{r.id}" for r in orphan])
+        stranded = [r.id for r in orphan if f"release-{r.id}" not in done]
+        pairs = (("titling", titling), ("answered_at", answered_at), ("stranded", stranded))
+        state = self.submit("daemon.started", "daemon", {"following": following} | {k: v for k, v in pairs if v})
         if stale := {
             id
             for id, e in pending

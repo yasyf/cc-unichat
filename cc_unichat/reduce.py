@@ -359,11 +359,8 @@ def updates_for(state: State, ask: Ask) -> list[Post]:
     return [
         p
         for p in told(state, ask)
-        if not (p.returned or p.draft or p.gone)
-        and (p.ref or p.open)
-        and not p.id.endswith(".thread")
-        and not isinstance(state.subjects.get(p.about), Decision)
-        and "task" not in p.doc
+        if not (p.returned or p.draft or p.gone) and (p.ref or p.open) and not p.id.endswith(".thread")
+        if not isinstance(state.subjects.get(p.about), Decision) and "task" not in p.doc
     ]
 
 
@@ -456,6 +453,31 @@ def retried(state: State, event: Event, run: Run) -> State:
     return state
 
 
+def kept_run(state: State, tid: str) -> Run | None:
+    runs = (r for r in state.of(Run) if r.about == tid and r.role != "judge" and r.stream and r.finished is not None)
+    last = max(runs, key=lambda r: (r.finished, seq(r.id)), default=None)
+    return last if last and last.outcome == "lost" and host(last) == "remote" else None
+
+
+def held_hosts(state: State) -> tuple[set[str], set[str]]:
+    runs = [*state.live(Run), *(r for t in state.live(Task) if (r := kept_run(state, t.id)))]
+    return {r.workspace for r in runs if r.workspace}, {r.host for r in runs if r.host}
+
+
+def stranded(state: State) -> list[Run]:
+    busy_ws, busy_hosts = held_hosts(state)
+    rel, busy_t = {x.stream for x in state.live(model.Release)}, {r.about for r in state.live(Run)}
+    done = (r for r in state.of(Run) if r.finished is not None and r.role != "judge" and r.workspace)
+    latest = {r.workspace: r for r in sorted(done, key=lambda r: (r.finished, seq(r.id)))}
+    return [
+        r
+        for ws, r in sorted(latest.items())
+        if r.outcome == "lost" and host(r) == "remote" and r.stream and r.stream not in rel
+        if ws not in busy_ws and r.host not in busy_hosts and f"release-{r.id}" not in state.subjects
+        if not (isinstance(t := state.subjects.get(r.about), Task) and (t.open or t.id in busy_t))
+    ]
+
+
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data = event.data
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
@@ -479,10 +501,10 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             task, effects, kept = state[run.about], [], False
             if task.open:
                 tried = [r.outcome for r in state.of(Run) if r.about == task.id].count(outcome)
-                lost = outcome == "lost"
-                kept = lost and host(run) == "remote"
-                state = state.defect(f"host.lost:{host(run)}") if lost else state
-                if tried == 1 and (outcome == "unstarted" or lost):
+                retry = tried == 1 and outcome in ("unstarted", "lost")
+                kept = retry and outcome == "lost" and host(run) == "remote"
+                state = state.defect(f"host.lost:{host(run)}") if outcome == "lost" else state
+                if retry:
                     state = state.put(replace(task, wait=OWNER))
                 else:
                     state = state.put(replace(task, wait=None, outcome=outcome))
@@ -492,9 +514,12 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                         state = deliver(state, task.lane, event, task.ask, wake=not rest)
                         state, effects = settle(state, task.lane, event)
             state, more = schedule(state, event)
-            if run.stream is None or not holds(run) or kept:
+            open_task = state[task.id].open or any(r.about == task.id for r in state.live(Run))
+            own = run if run.stream is not None and holds(run) and not kept else None
+            target = own or (None if open_task else kept_run(state, task.id))
+            if target is None or f"release-{target.id}" in state.subjects:
                 return state, [*effects, *more]
-            state, released = release(state, event, run.id, run.stream)
+            state, released = release(state, event, target.id, target.stream)
             return state, [*effects, *more, *released]
 
 
@@ -614,7 +639,11 @@ def daemon_started(state: State, event: Event) -> Result:
         for p in () if wait or landed else cards[d.id]:
             updates.append(replace(p, wait=Wait(deadline=event.at + PUBLISH_LEASE)))
             effects.append(Effect("publish", {"post": p.id}))
-    return (state.put(*updates) if updates else state), effects
+    state, wanted = state.put(*updates) if updates else state, set(event.data.get("stranded", ()))
+    for r in [r for r in stranded(state) if r.id in wanted] if wanted else ():
+        state, rel = release(state, event, r.id, r.stream)
+        effects += rel
+    return state, effects
 
 
 @on("run.alive")
@@ -759,6 +788,9 @@ def stop_task(state: State, event: Event) -> Result:
     if parent_task or (state[task.lane].run is None and left):
         state = deliver(state, task.lane, event, task.ask)
     state, effects = settle(state, task.lane, event)
+    if not runs and (prev := kept_run(state, task.id)) and f"release-{prev.id}" not in state.subjects:
+        state, rel = release(state, event, prev.id, prev.stream)
+        effects = [*effects, *rel]
     return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 
 
@@ -799,19 +831,9 @@ HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(s[e.subject], read=e.data["
 def asked(state: State, event: Event) -> Result:
     id, data = f"ask-{event.seq}", event.data
     src = state[data["from"]] if "from" in data else None
-    words, brief = (src.words, data["text"]) if src else (data["text"], None)
-    origin = (src.origin or src.id) if src else None
-    ask = Ask(
-        id=id,
-        wait=OWNER,
-        words=words,
-        brief=brief,
-        source=id,
-        about=data.get("about"),
-        parent=data.get("parent"),
-        deliverable=data.get("deliverable", ""),
-        origin=origin,
-    )
+    words, brief, origin = (src.words, data["text"], src.origin or src.id) if src else (data["text"], None, None)
+    extra = {k: data[k] for k in ("about", "parent", "deliverable") if k in data}
+    ask = Ask(id=id, wait=OWNER, words=words, brief=brief, source=id, origin=origin, **extra)
     return route(state.put(ask), event, ask, event.subject)
 
 
