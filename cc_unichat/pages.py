@@ -22,7 +22,7 @@ from . import context, doc, prcard
 from .changes import APPROVE, HOLD, Approval, Change
 from .doc import CTRL, REF, clean_title, usable_title
 from .effects import HOME
-from .hosts import META, local, running, seq
+from .hosts import META, blocked_by, local, running, seq
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task
 from .picture import MODULES, SITE
 from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, undo_until, unheard
@@ -286,6 +286,9 @@ def task_info(
     held = run_status(state, live[-1])[1] if live and all(r.held is not None for r in live) else None
     if others := slotless(state, task):
         held = f"Waiting for a {'local' if any(local(r) for r in others) else 'host'} slot, all {len(others)} in use"
+    if not live and (blk := blocked_by(state, task)):
+        parts = [f"{id} ({st})" if st not in ("running", "queued") else id for id, st in blk.items()]
+        held = f"Blocked by {', '.join(parts)}"
     return ("held" if held else "working"), held, progress, attempts
 
 

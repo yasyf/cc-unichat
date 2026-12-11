@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import CURSOR, JOB, capped, holds, host, queued, running, seq
+from .hosts import CURSOR, JOB, blockers, capped, failed_ancestor, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -441,11 +441,19 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
 
 
 def schedule(state: State, event: Event) -> Result:
+    busy = {r.about for r in state.live(Run)}
+    for t in [t for t in state.live(Task) if t.after and t.wait.deadline is None and t.role != "parent"]:
+        if t.id not in busy and (pair := blockers(state, t)) != ([], []):
+            want = OWNER if pair[1] else until(*pair[0])
+            if t.wait != want:
+                state = state.put(replace(t, wait=want))
     effects: list[Effect] = []
     for task in queued(state):
         hosts, cap = running(state, task)
         if capped(task.role) and len(hosts) >= cap:
-            state = state.put(replace(task, wait=until(*hosts)))
+            want = until(*hosts) if hosts else OWNER
+            if task.wait != want:
+                state = state.put(replace(task, wait=want))
             continue
         own = task.id == f"task-{event.seq}"
         h = "local" if task.role == JOB and task.needs.get("host") == "local" else None
@@ -510,7 +518,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 else:
                     state = state.put(replace(task, wait=None, outcome=outcome))
                     batch = task.needs.get("batch") and outcome == "ok"
-                    rest = batch and any(t.ask == task.ask for t in state.live(Task))
+                    rest = batch and any(t.ask == task.ask and not failed_ancestor(state, t) for t in state.live(Task))
                     if not ((caller := state.subjects.get(task.needs.get("follow"))) and caller.open):
                         state = deliver(state, task.lane, event, task.ask, wake=not rest)
                         state, effects = settle(state, task.lane, event)
@@ -737,12 +745,78 @@ def picks(state: State, event: Event) -> Result:
     return redraw(updated, event, decision.id) if picked != decision.picked else (updated, [])
 
 
+def valid_priority(value: Any) -> str | None:
+    return None if type(value) is int else "priority must be an integer"
+
+
+def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, self_id: str | None = None) -> str | None:
+    if not isinstance(after, list | tuple) or not all(isinstance(d, str) and d for d in after):
+        return "--after expects task ids"
+    deps = tuple(dict.fromkeys(after))
+    for d in deps:
+        if self_id and d == self_id:
+            return f"cyclic dependency: {self_id} cannot depend on itself"
+        if not isinstance(target := subjects.get(d), Task):
+            return f"unknown dependency {d}: not a task" if target is None else f"dependency {d} is not a task"
+        if lane and target.lane != lane:
+            return f"dependency {d} is outside {lane}"
+        if target.role == "parent" or (target.open and target.wait.deadline is not None) or target.outcome == "due":
+            return f"dependency {d} is not schedulable work"
+    if self_id:
+        seen, stack = set(), list(deps)
+        while stack:
+            cur = stack.pop()
+            if cur == self_id:
+                return f"cyclic dependency involving {self_id}"
+            if cur not in seen and isinstance(node := subjects.get(cur), Task):
+                seen.add(cur)
+                stack.extend(node.after)
+    return None
+
+
+def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if "after" not in data and "priority" not in data:
+        return None
+    if "at" in data or data.get("role") == "parent":
+        return "check-back and parent tasks cannot use --after or --priority"
+    if "priority" in data and (why := valid_priority(data["priority"])):
+        return why
+    lane = ask.lane if isinstance(ask := subjects.get(subject), Ask) else None
+    return valid_deps(subjects, lane, data["after"]) if "after" in data else None
+
+
+def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if not isinstance(target := subjects.get(subject), Task):
+        return f"{subject} is not a task"
+    if not target.open:
+        return f"{subject} is already closed"
+    if target.role == "parent" or target.wait.deadline is not None:
+        return f"{subject} is not schedulable work"
+    if "priority" not in data and "after" not in data:
+        return "pass --priority, --after, or --clear-after"
+    if "priority" in data and (why := valid_priority(data["priority"])):
+        return why
+    if "after" in data:
+        if any(isinstance(r, Run) and r.open and r.about == target.id and r.role != "judge" for r in subjects.values()):
+            return f"cannot change dependencies of {subject} once a run exists"
+        return valid_deps(subjects, target.lane, data["after"], target.id)
+    return None
+
+
+RULES["task"] = task_rule
+RULES["task.updated"] = task_updated_rule
+
+
 @on("task")
 def task(state: State, event: Event) -> Result:
     ask, data = state[event.subject], event.data
     fields = dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=data.get("needs", {}), group=data.get("group"))
     fields |= dict(rank=state[ask.lane].rank, role=data.get("role", "builder"), repo=data.get("repo"))
     fields |= dict(effort=data.get("effort")) | {k: data[k] for k in ("advances", "pick") if k in data}
+    if "after" in data:
+        fields["after"] = tuple(dict.fromkeys(data["after"]))
+    if "priority" in data:
+        fields["priority"] = data["priority"]
     id = f"task-{event.seq}"
     if fields["role"] == "parent":
         pa, n = ask.parent, fields["needs"]
@@ -758,6 +832,17 @@ def task(state: State, event: Event) -> Result:
     return state, [*effects, *([Effect("judge", {"question": "advice", "about": id})] if judged else [])]
 
 
+@on("task.updated")
+def update_task(state: State, event: Event) -> Result:
+    task, data = state[event.subject], event.data
+    fields: dict[str, Any] = {}
+    if "priority" in data:
+        fields["priority"] = data["priority"]
+    if "after" in data:
+        fields["after"] = tuple(dict.fromkeys(data["after"]))
+    return schedule(state.put(replace(task, **fields)), event)
+
+
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
     if not (task := state[event.subject]).open:
@@ -767,11 +852,12 @@ def stop_task(state: State, event: Event) -> Result:
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"
     state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
+    state, more = schedule(state, event)
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
     if parent_task or (state[task.lane].run is None and left):
         state = deliver(state, task.lane, event, task.ask)
     state, effects = settle(state, task.lane, event)
-    return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+    return state, [*effects, *more, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 
 
 @on("judge:checkback")
