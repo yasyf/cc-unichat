@@ -494,21 +494,27 @@ def page(about: str, doc: Any, page: str | None) -> None:
 @main.command()
 @click.argument("lane")
 @click.option("--model", help="The advisor of this lane's Claude owner, such as fable or opus; a GPT owner has none.")
-@click.option("--context", "ctx", help="Project context directory as owner/repo:path.")
+@click.option("--context", help="Project context directory as owner/repo:path.")
+@click.option(
+    "--context-puts",
+    type=click.Choice(["hold", "release"]),
+    help="hold queues this lane's future puts without PRs (does not retract open PRs); release publishes once.",
+)
 @click.option("--brief", help="Curated brief for this lane's next restart.")
 @click.option(
     "--fresh", is_flag=True, help="Start the next wake in a new session from the brief and the whole projection."
 )
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def lane(lane: str, model: str | None, ctx: str | None, brief: str | None, fresh: bool, ledger: str | None) -> None:
-    """Configure a lane's model, context directory, curated brief, or ledger."""
-    if model is None and ctx is None and brief is None and ledger is None and not fresh:
-        raise click.UsageError("pass --model, --context, --brief, --ledger, or --fresh")
+def lane(lane: str, **kw: Any) -> None:
+    """Configure a lane's model, context directory, context-put quiet window, curated brief, or ledger."""
+    ctx, puts = kw.get("context"), kw.pop("context_puts")
     if ctx is not None and not (context.split_context(ctx)[0] and context.valid_rel(context.split_context(ctx)[1])):
         raise click.BadParameter("expected owner/repo:path", param_hint="--context")
-    pairs = (("model", model), ("context", ctx), ("brief", brief), ("ledger", ledger))
-    data = {k: v for k, v in pairs if v is not None}
-    send("lane.configured", lane, **data, **({"fresh": True} if fresh else {}))
+    data: dict[str, Any] = {k: v for k, v in kw.items() if v is not None and v is not False}
+    data |= {"context_held": puts == "hold"} if puts is not None else {}
+    if not data:
+        raise click.UsageError("pass --model, --context, --context-puts, --brief, --ledger, or --fresh")
+    send("lane.configured", lane, **data)
 
 
 @main.group(name="context")

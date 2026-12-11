@@ -367,10 +367,16 @@ class Daemon:
             refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
             self.submit("tool.refused", subject, refused)
             return {"refused": f"{kind} {subject} cannot be applied: {detail}"}
+        was_q = [p.id for p in context.queued_ops(self.state, subject)] if kind == "lane.configured" else []
         state = self.submit(kind, subject, data)
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
-            return {"seq": state.seq, "id": op.record, "path": op.path, **more}
+            st = "queued" if op.queued is not None else "pending"
+            return {"seq": state.seq, "id": op.record, "path": op.path, "op": op.id, "status": st, **more}
+        if kind == "lane.configured" and "context_held" in data:
+            now_q = [p.id for p in context.queued_ops(state, subject)]
+            extra = {"queued": now_q} if data["context_held"] else {"released": [i for i in was_q if i not in now_q]}
+            return {"seq": state.seq, "context_held": data["context_held"], **extra}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:

@@ -654,6 +654,10 @@
       "default": true,
       "type": "str | None"
     },
+    "context_held": {
+      "default": true,
+      "type": "bool"
+    },
     "curated": {
       "default": true,
       "type": "float"
@@ -816,6 +820,10 @@
     }
   },
   "Pending": {
+    "effect": {
+      "default": true,
+      "type": "str | None"
+    },
     "error": {
       "default": true,
       "type": "str"
@@ -835,6 +843,10 @@
     "path": {
       "default": true,
       "type": "str | None"
+    },
+    "queued": {
+      "default": true,
+      "type": "Mapping[str, Any] | None"
     },
     "record": {
       "default": true,
