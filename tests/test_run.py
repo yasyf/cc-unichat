@@ -1240,7 +1240,7 @@ async def test_a_dropped_builder_client_reattaches_to_its_spool_on_the_sprite(
     assert b"\n".join(body) + b"\n" == SPRITE.read_bytes()
 
 
-def test_queued_tasks_start_in_rank_then_seq_order_within_each_rank_cap_and_each_cap_hit_is_a_defect(
+def test_queued_tasks_start_in_rank_then_seq_order_within_each_rank_cap_and_waiting_is_no_defect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setitem(CAPS, 1, 1)
@@ -1254,10 +1254,8 @@ def test_queued_tasks_start_in_rank_then_seq_order_within_each_rank_cap_and_each
     assert story.kinds(story("task", "ask-1", brief="a2")) == ["title"]
     assert story.kinds(story("task", "ask-3", brief="b1")) == ["run.start", "title"]
     assert story.kinds(story("task", "ask-3", brief="b2")) == ["title"]
-    a3 = story("task", "ask-1", brief="a3")
-    [fix] = [t.id for t in story.state.of(Task) if t.lane == META]
-    assert [e.data["about"] for e in a3 if e.kind == "run.start"] == [fix] and "title" in story.kinds(a3)
-    assert story.state.defects == {"cap.host:2": 2, "cap.host:1": 1}
+    assert story.kinds(story("task", "ask-1", brief="a3")) == ["title"]
+    assert story.state.defects == {} and not [t for t in story.state.of(Task) if t.lane == META]
     assert [t.id for t in queued(story.state)] == ["task-8", "task-6", "task-9"]
     assert story.state["task-6"].wait == until("run-5")
     started = story("run.ended", "run-7", outcome="ok")
