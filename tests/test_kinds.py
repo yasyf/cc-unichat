@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import kinds
+from cc_unichat import changes, context, kinds, run
 from cc_unichat.daemon import TOOLS, Daemon
 from cc_unichat.kinds import (
     CheckRerun,
@@ -490,6 +490,17 @@ async def test_daemon_refusals_and_lane_scoping_for_kind_defined(tmp_path: Path)
         )
         assert "seq" in ok
         assert kind_id("lane-a", "k") in d.state.subjects
+
+        # Patch clears a field with explicit None; replace=True drops omitted fields.
+        d.submit("kind.defined", "lane-a", {"name": "k", "worker": "research", "produces": "out.md"})
+        k2 = lookup(d.state, "lane-a", "k")
+        assert k2 is not None and k2.revision == 2 and k2.criteria == ["c1"] and k2.worker == "research"
+        d.submit("kind.defined", "lane-a", {"name": "k", "produces": None})
+        k3 = lookup(d.state, "lane-a", "k")
+        assert k3 is not None and k3.revision == 3 and k3.produces is None and k3.worker == "research"
+        d.submit("kind.defined", "lane-a", {"name": "k", "criteria": ["only-this"], "replace": True})
+        k4 = lookup(d.state, "lane-a", "k")
+        assert k4 is not None and k4.revision == 4 and dict(k4.fields) == {"criteria": ["only-this"]}
     finally:
         for t in list(d.running):
             t.cancel()
@@ -497,3 +508,99 @@ async def test_daemon_refusals_and_lane_scoping_for_kind_defined(tmp_path: Path)
         if d.timer:
             d.timer.cancel()
         d.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_run_start_isolates_assigned_verifier_from_thought_trail_and_editorial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "SENT", {})
+    monkeypatch.setitem(changes.REPOS, "o/r", changes.Repo("o/r", {"rules": "Repo editorial rule"}))
+
+    async def fake_rules(_ctx: str) -> str:
+        return "Project RULES.md editorial"
+
+    monkeypatch.setattr(context, "rules_for", fake_rules)
+    captured: list[tuple[list[str], bytes, dict[str, str] | None, Any]] = []
+    monkeypatch.setattr(
+        run,
+        "detach",
+        lambda argv, stream, stdin, gate, env=None, trees=(): (captured.append((argv, stdin, env, trees)), 99)[1],
+    )
+
+    log, state = make_log_with_lane(tmp_path / "verify.db")
+    state, _ = log.append(
+        state,
+        5.0,
+        "lane.configured",
+        "lane-a",
+        {"brief": "Coordinator editorial: go easy on item A", "ledger": "Ledger note: shortcut taken"},
+    )
+    state, _ = log.append(state, 6.0, "ruling", "lane-a", {"words": "Standing ruling editorial"})
+    state, out = log.append(state, 7.0, "task", "ask-2", {"brief": "Worker editorial instructions", "role": "research"})
+    task_id = f"task-{state.seq}"
+    worker_run = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["about"] == task_id)
+    state, _ = log.append(
+        state,
+        8.0,
+        "run.ended",
+        worker_run,
+        {"outcome": "ok", "session": "sess-worker-thought-trail", "result": "Worker thought trail: tried X failed Y"},
+    )
+
+    v_run = "run-999"
+    state = state.put(
+        replace(state[worker_run], id=v_run, wait=state["lane-a"].wait, role="review", finished=None, outcome=None)
+    )
+    eff = Effect(
+        "run.start",
+        {
+            "run": v_run,
+            "role": "review",
+            "about": task_id,
+            "lane": "lane-a",
+            "verifier_input": {
+                "artifact": {
+                    "path": "report.md",
+                    "content": "p99 = 11ms",
+                    "thought_trail": "Worker scratchpad leak",
+                    "brief": "Coordinator hint leak",
+                },
+                "criteria": ["Must report p99 latency"],
+            },
+        },
+    )
+    kind, subj, started = await run.start("999.0", eff, state)
+    assert (kind, subj) == ("run.started", v_run) and started["host"] == "local"
+    assert len(captured) == 1
+    argv, stdin_bytes, env, trees = captured[0]
+
+    payload = json.loads(stdin_bytes)
+    assert set(payload.keys()) == {"artifact", "criteria"}
+    assert payload["artifact"] == {"path": "report.md", "content": "p99 = 11ms"}
+    assert payload["criteria"] == ["Must report p99 latency"]
+
+    sys_prompt = argv[argv.index("--append-system-prompt") + 1]
+    assert sys_prompt == run.VERIFY_RULES
+    assert "--resume" not in argv and "--plugin-dir" not in argv
+    assert trees == []
+    assert env is not None
+    for forbidden_env in ("CCU_RUN", "HOOKS_CCU", "HOOKS_CCU_RUN", "HOOKS_CCN_REPOS", "CAPT_HOOK_PACKS"):
+        assert forbidden_env not in env
+
+    combined = stdin_bytes.decode() + "\n" + " ".join(argv)
+    for leak in (
+        "Coordinator editorial",
+        "Ledger note",
+        "Standing ruling editorial",
+        "Worker editorial instructions",
+        "sess-worker-thought-trail",
+        "Worker thought trail",
+        "Repo editorial rule",
+        "Project RULES.md editorial",
+        "Worker scratchpad leak",
+        "Coordinator hint leak",
+    ):
+        assert leak not in combined
+    log.db.close()

@@ -35,9 +35,8 @@ def canonicalize(value: Any) -> Any:
         case list() | tuple():
             return [canonicalize(v) for v in value]
         case set() | frozenset():
-            return sorted(
-                (canonicalize(v) for v in value), key=lambda v: json.dumps(v, sort_keys=True, separators=(",", ":"))
-            )
+            items = (canonicalize(v) for v in value)
+            return sorted(items, key=lambda v: json.dumps(v, sort_keys=True, separators=(",", ":")))
         case _:
             return value
 
@@ -235,7 +234,7 @@ class Seam:
     dispatcher: CheckDispatcher
 
 
-def infer_mode(entry: Mapping[str, Any], has_verify: bool) -> str:
+def infer_mode(entry: Mapping[Any, Any], has_verify: bool) -> str:
     if (mode := entry.get("mode")) in ("deterministic", "verify"):
         return str(mode)
     tag = str(entry.get("kind") or entry.get("type") or "").lower()
@@ -256,8 +255,10 @@ def normalize_checks(fields: Mapping[str, Any]) -> tuple[CheckSpec, ...]:
             spec = {"text": entry} if mode == "verify" else {"command": entry}
             specs.append(CheckSpec(cid, mode, canonicalize(spec), mode == "verify", True))
         elif isinstance(entry, Mapping):
-            cid = str(key or entry.get("id") or entry.get("name") or f"check-{idx}")
-            mode = infer_mode(entry, has_verify)
+            cid, mode = (
+                str(key or entry.get("id") or entry.get("name") or f"check-{idx}"),
+                infer_mode(entry, has_verify),
+            )
             uc, up = bool(entry.get("uses_criteria", mode == "verify")), bool(entry.get("uses_produces", True))
             specs.append(CheckSpec(cid, mode, canonicalize(dict(entry)), uc, up))
     if (has_verify or criteria is not None) and not any(s.mode == "verify" for s in specs):
@@ -278,17 +279,9 @@ def resolve(
     base = dict(kind.fields) if kind is not None else {}
     over = {k: canonicalize(v) for k, v in (overrides or {}).items() if k in KIND_FIELDS}
     merged = {k: over[k] if k in over else base[k] for k in KIND_FIELDS if k in over or k in base}
-    inherited = frozenset(k for k in KIND_FIELDS if k not in over and k in base)
-    return ResolvedItem(
-        kind.name if kind else name,
-        kind.lane if kind else lane,
-        kind.revision if kind else 0,
-        merged,
-        inherited,
-        frozenset(over),
-        field_digests(merged),
-        normalize_checks(merged),
-    )
+    inh = frozenset(k for k in KIND_FIELDS if k not in over and k in base)
+    nm, ln, rev = (kind.name, kind.lane, kind.revision) if kind else (name, lane, 0)
+    return ResolvedItem(nm, ln, rev, merged, inh, frozenset(over), field_digests(merged), normalize_checks(merged))
 
 
 def resolve_item(
@@ -338,9 +331,8 @@ def verification_token(
     valid = {(e.check_id, e.fingerprint) for e in evidence if e.valid and e.status == "passed"}
     if not all((cid, fp) in valid for cid, fp in fps.items()):
         return None
-    return canonical_digest(
-        {"kind": resolved.kind, "artifact": artifact_digest, "contract": resolved.digests["contract"], "checks": fps}
-    )
+    body = {"kind": resolved.kind, "artifact": artifact_digest, "contract": resolved.digests["contract"], "checks": fps}
+    return canonical_digest(body)
 
 
 def accept_evidence(
@@ -372,8 +364,7 @@ def plan_revision(
     kind: ItemKind, from_revision: int, changed: Sequence[str], items: Sequence[ItemSnapshot]
 ) -> RevisionPlan:
     """Compute deterministic invalidations, check reruns and dependent holds for a kind revision."""
-    changed_t, affected, unchanged, invalidations, reruns = tuple(changed), [], [], [], []
-    sources: set[str] = set()
+    changed_t, affected, unchanged, invs, reruns, sources = tuple(changed), [], [], [], [], set()
     for item in items:
         if item.lane != kind.lane or item.kind != kind.name or not (rel := relevant_changes(changed_t, item.overrides)):
             unchanged.append(item.id)
@@ -384,17 +375,18 @@ def plan_revision(
         art_digest, resolved = item.artifact_digest or canonical_digest(item.artifact), resolve(kind, item.overrides)
         fps = {spec.id: check_fingerprint(art_digest, spec, resolved) for spec in resolved.check_specs}
         rel_t = tuple(k for k in KIND_FIELDS if k in rel)
-        reason = f"kind {kind.name} rev {kind.revision} changed {', '.join(rel_t)}"
-        valid_cur, dirty = set(), False
+        why = f"kind {kind.name} rev {kind.revision} changed {', '.join(rel_t)}"
+        valid_cur, dirty, clean_art = set(), False, sanitize_artifact(item.artifact)
         for ev in (e for e in item.evidence if e.valid):
             if fps.get(ev.check_id) == ev.fingerprint:
                 valid_cur.add(ev.check_id)
             else:
                 dirty = True
-                inv = Invalidation(
-                    item.id, ev.check_id, ev.fingerprint, fps.get(ev.check_id), kind.name, kind.revision, rel_t, reason
+                invs.append(
+                    Invalidation(
+                        item.id, ev.check_id, ev.fingerprint, fps.get(ev.check_id), kind.name, kind.revision, rel_t, why
+                    )
                 )
-                invalidations.append(inv)
         for spec in (s for s in resolved.check_specs if s.id not in valid_cur):
             fp, dirty = fps[spec.id], True
             if (spec.id, fp) in item.active_checks:
@@ -415,7 +407,7 @@ def plan_revision(
                     spec.mode,
                     fp,
                     spec.spec,
-                    sanitize_artifact(item.artifact),
+                    clean_art,
                     v_in,
                     sup,
                 )
@@ -435,9 +427,9 @@ def plan_revision(
                 seen.add((child.id, root))
                 held_src.setdefault(child.id, []).append(root)
                 queue.append((child.id, root))
-    why = f"upstream kind {kind.name} revised to rev {kind.revision}; re-authorization required"
+    hold_why = f"upstream kind {kind.name} revised to rev {kind.revision}; re-authorization required"
     holds = tuple(
-        DependentHold(cid, tuple(dict.fromkeys(rs)), why, by_id[cid].artifact is not None)
+        DependentHold(cid, tuple(dict.fromkeys(rs)), hold_why, by_id[cid].artifact is not None)
         for cid, rs in sorted(held_src.items())
     )
     return RevisionPlan(
@@ -448,7 +440,7 @@ def plan_revision(
         changed_t,
         tuple(affected),
         tuple(unchanged),
-        tuple(invalidations),
+        tuple(invs),
         tuple(reruns),
         holds,
     )
@@ -457,16 +449,12 @@ def plan_revision(
 def task_snapshot(task: Task) -> ItemSnapshot:
     needs = task.needs if isinstance(task.needs, Mapping) else {}
     kind = raw if isinstance(raw := needs.get("kind"), str) else None
-    over = {k: needs[k] for k in KIND_FIELDS if k in needs}
-    over |= (
-        {k: v for k, v in exp.items() if k in KIND_FIELDS} if isinstance(exp := needs.get("overrides"), Mapping) else {}
+    exp = needs.get("overrides")
+    over = {k: needs[k] for k in KIND_FIELDS if k in needs} | (
+        {k: v for k, v in exp.items() if k in KIND_FIELDS} if isinstance(exp, Mapping) else {}
     )
-    art = needs.get("artifact")
-    ad = (
-        d
-        if isinstance(d := needs.get("artifact_digest"), str)
-        else (canonical_digest(art) if art is not None else None)
-    )
+    art, raw_ad = needs.get("artifact"), needs.get("artifact_digest")
+    ad = raw_ad if isinstance(raw_ad, str) else (canonical_digest(art) if art is not None else None)
     evs = tuple(
         EvidenceSnapshot(
             str(e["check_id"]),
@@ -478,21 +466,17 @@ def task_snapshot(task: Task) -> ItemSnapshot:
         for e in (needs.get("evidence") or ())
         if isinstance(e, Mapping) and "check_id" in e and "fingerprint" in e
     )
-    pending = needs.get("pending_checks") if isinstance(needs.get("pending_checks"), Mapping) else {}
+    pending = raw_p if isinstance(raw_p := needs.get("pending_checks"), Mapping) else {}
     active, active_ids = set(), {}
     for cid, meta in pending.items():
-        if isinstance(meta, Mapping) and isinstance(fp := meta.get("fingerprint"), str):
+        fp = meta.get("fingerprint") if isinstance(meta, Mapping) else meta if isinstance(meta, str) else None
+        if isinstance(fp, str):
             active.add((str(cid), fp))
-            active_ids[str(cid)] = (str(meta.get("run") or f"{task.id}:{cid}:{fp}"),)
-        elif isinstance(meta, str):
-            active.add((str(cid), meta))
-            active_ids[str(cid)] = (f"{task.id}:{cid}:{meta}",)
+            run_tag = meta.get("run") if isinstance(meta, Mapping) else None
+            active_ids[str(cid)] = (str(run_tag or f"{task.id}:{cid}:{fp}"),)
     deps = tuple(str(x) for x in (needs.get("depends_on") or ()))
-    auth = (
-        {str(k): str(v) for k, v in raw_a.items()}
-        if isinstance(raw_a := needs.get("authorized_upstreams"), Mapping)
-        else {}
-    )
+    raw_a = needs.get("authorized_upstreams")
+    auth = {str(k): str(v) for k, v in raw_a.items()} if isinstance(raw_a, Mapping) else {}
     return ItemSnapshot(task.id, task.lane, kind, over, art, ad, evs, frozenset(active), active_ids, deps, auth)
 
 
@@ -512,29 +496,24 @@ class TaskItemStore:
                 removed_by.setdefault(inv.item_id, set()).add(inv.check_id)
         for r in plan.reruns:
             reruns_by.setdefault(r.item_id, []).append(r)
+
+        def mark(row: Any, table: Mapping[tuple[str, str], Invalidation]) -> Any:
+            if not isinstance(row, Mapping):
+                return row
+            if not (inv := table.get((str(row.get("check_id")), str(row.get("fingerprint"))))):
+                return dict(row)
+            meta = {"valid": False, "stale": True, "invalidated_at_revision": inv.kind_revision}
+            return {**row, **meta, "invalidated_seq": event.seq, "invalidation_reason": inv.reason}
+
         updated: list[Subject] = []
         for item_id in sorted(set(inv_by) | set(reruns_by)):
             if not isinstance(task := state.subjects.get(item_id), Task):
                 continue
             needs = dict(task.needs)
             if item_id in inv_by:
-                needs["evidence"] = [
-                    {
-                        **row,
-                        "valid": False,
-                        "stale": True,
-                        "invalidated_at_revision": inv.kind_revision,
-                        "invalidated_seq": event.seq,
-                        "invalidation_reason": inv.reason,
-                    }
-                    if isinstance(row, Mapping)
-                    and (inv := inv_by[item_id].get((str(row.get("check_id")), str(row.get("fingerprint")))))
-                    else (dict(row) if isinstance(row, Mapping) else row)
-                    for row in (needs.get("evidence") or ())
-                ]
-            pending = {
-                k: v for k, v in (needs.get("pending_checks") or {}).items() if k not in removed_by.get(item_id, ())
-            }
+                needs["evidence"] = [mark(row, inv_by[item_id]) for row in (needs.get("evidence") or ())]
+            drop = removed_by.get(item_id, ())
+            pending = {k: v for k, v in (needs.get("pending_checks") or {}).items() if k not in drop}
             for r in reruns_by.get(item_id, ()):
                 pending[r.check_id] = {
                     "fingerprint": r.fingerprint,
@@ -553,15 +532,14 @@ class TaskItemStore:
         for hold in plan.dependent_holds:
             if not isinstance(dep := state.subjects.get(hold.item_id), Task):
                 continue
-            stale = dict(dep.needs.get("stale_upstreams") or {})
-            for uid in hold.upstream_ids:
-                stale[uid] = {
-                    "kind": plan.kind,
-                    "kind_revision": plan.to_revision,
-                    "seq": event.seq,
-                    "reason": hold.reason,
-                    "had_artifact": hold.has_artifact,
-                }
+            info = {
+                "kind": plan.kind,
+                "kind_revision": plan.to_revision,
+                "seq": event.seq,
+                "reason": hold.reason,
+                "had_artifact": hold.has_artifact,
+            }
+            stale = dict(dep.needs.get("stale_upstreams") or {}) | dict.fromkeys(hold.upstream_ids, info)
             held.append(replace(dep, needs={**dep.needs, "stale_upstreams": stale}))
         return state.put(*held) if held else state
 
@@ -570,25 +548,14 @@ class EffectCheckDispatcher:
     """Default CheckDispatcher emitting check.rerun effects for 106350's execution seam."""
 
     def dispatch_reruns(self, state: State, event: Event, plan: RevisionPlan) -> Result:
-        return state, [
-            Effect(
-                "check.rerun",
-                {
-                    "item": r.item_id,
-                    "lane": r.lane,
-                    "kind": r.kind,
-                    "kind_revision": r.kind_revision,
-                    "check_id": r.check_id,
-                    "mode": r.mode,
-                    "fingerprint": r.fingerprint,
-                    "check": dict(r.check),
-                    "artifact": r.artifact,
-                    **({"verifier_input": dict(r.verifier_input)} if r.verifier_input is not None else {}),
-                    **({"supersedes": list(r.supersedes)} if r.supersedes else {}),
-                },
-            )
-            for r in plan.reruns
-        ]
+        def body(r: CheckRerun) -> dict[str, Any]:
+            out: dict[str, Any] = {"item": r.item_id, "lane": r.lane, "kind": r.kind, "kind_revision": r.kind_revision}
+            out |= {"check_id": r.check_id, "mode": r.mode, "fingerprint": r.fingerprint, "check": dict(r.check)}
+            out |= {"artifact": r.artifact}
+            out |= {"verifier_input": dict(r.verifier_input)} if r.verifier_input is not None else {}
+            return out | ({"supersedes": list(r.supersedes)} if r.supersedes else {})
+
+        return state, [Effect("check.rerun", body(r)) for r in plan.reruns]
 
 
 DEFAULT_SEAM = Seam(TaskItemStore(), EffectCheckDispatcher())
@@ -621,18 +588,17 @@ def kind_rule(subjects: Mapping[str, Subject], lane: str, data: Mapping[str, Any
         return f"unknown kind field(s): {', '.join(extra)}"
     if kind_id(lane, name) not in subjects and not any(data.get(k) is not None for k in KIND_FIELDS):
         return f"kind {name} needs at least one of {', '.join(KIND_FIELDS)}"
-    if (w := data.get("worker")) is not None and not (
-        (isinstance(w, str) and w.strip()) or (isinstance(w, Mapping) and w)
-    ):
+    w = data.get("worker")
+    if w is not None and not ((isinstance(w, str) and w.strip()) or (isinstance(w, Mapping) and w)):
         return "worker must be a non-empty string or mapping"
     for key in ("produces", "criteria"):
         if (v := data.get(key)) is not None and not isinstance(v, str | list | tuple | Mapping):
             return f"{key} must be a string, list, or mapping"
-    if (c := data.get("checks")) is not None:
-        if not (
-            isinstance(c, Mapping) or (isinstance(c, list | tuple) and all(isinstance(x, str | Mapping) for x in c))
-        ):
-            return "checks must be a list of strings/mappings or a mapping"
+    c = data.get("checks")
+    if c is not None and not (
+        isinstance(c, Mapping) or (isinstance(c, list | tuple) and all(isinstance(x, str | Mapping) for x in c))
+    ):
+        return "checks must be a list of strings/mappings or a mapping"
     if (v := data.get("verify")) is not None and not isinstance(v, bool | str | Mapping):
         return "verify must be a bool, string, or mapping"
     return None
