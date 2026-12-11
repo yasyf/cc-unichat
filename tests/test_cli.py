@@ -173,6 +173,185 @@ def test_cli_ledger_forwards_on_action_verbs_and_lane(monkeypatch: pytest.Monkey
     assert bare.exit_code == 2 and "--ledger" in bare.output
 
 
+def test_cli_steer_ledger_and_supersede_brief_preserve_provenance_and_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str, Any]] = []
+    monkeypatch.setattr(
+        cli, "rpc", lambda kind, subject, **data: events.append(("rpc", (kind, subject, data))) or {"seq": 9}
+    )
+    monkeypatch.setattr(
+        cli,
+        "subprocess",
+        type(
+            "Sub",
+            (),
+            {"run": staticmethod(lambda argv, check=False: events.append(("cci", (list(argv), check))))},
+        ),
+    )
+    runner = CliRunner()
+
+    plain = runner.invoke(main, ["steer", "lane-a", "Check PR #12"])
+    assert plain.exit_code == 0 and plain.output == ""
+    assert events == [
+        (
+            "cci",
+            (
+                [
+                    "cci",
+                    "post",
+                    "--drive",
+                    "ccu",
+                    "--lane",
+                    "operator",
+                    "--kind",
+                    "note",
+                    "--to",
+                    "lane-a@ccu",
+                    "Check PR #12",
+                ],
+                True,
+            ),
+        ),
+    ]
+
+    events.clear()
+    with_ledger = runner.invoke(main, ["steer", "lane-a@ccu", "Use DAG dispatch", "--ledger", "Operator: use DAG"])
+    assert with_ledger.exit_code == 0 and with_ledger.output == ""
+    assert events == [
+        ("rpc", ("lane.configured", "lane-a", {"ledger": "Operator: use DAG"})),
+        (
+            "cci",
+            (
+                [
+                    "cci",
+                    "post",
+                    "--drive",
+                    "ccu",
+                    "--lane",
+                    "operator",
+                    "--kind",
+                    "note",
+                    "--to",
+                    "lane-a@ccu",
+                    "Use DAG dispatch",
+                ],
+                True,
+            ),
+        ),
+    ]
+
+    events.clear()
+    superseded = runner.invoke(
+        main,
+        [
+            "steer",
+            "lane-a",
+            "Withdraw serial brief",
+            "--supersede-brief",
+            "--ledger",
+            "Operator: withdrew serial brief",
+        ],
+    )
+    assert superseded.exit_code == 0 and superseded.output == ""
+    assert events == [
+        (
+            "rpc",
+            ("lane.configured", "lane-a", {"brief": "", "fresh": True, "ledger": "Operator: withdrew serial brief"}),
+        ),
+        (
+            "cci",
+            (
+                [
+                    "cci",
+                    "post",
+                    "--drive",
+                    "ccu",
+                    "--lane",
+                    "operator",
+                    "--kind",
+                    "note",
+                    "--to",
+                    "lane-a@ccu",
+                    "Withdraw serial brief",
+                ],
+                True,
+            ),
+        ),
+    ]
+
+    events.clear()
+    replaced = runner.invoke(
+        main,
+        ["steer", "lane-a", "Switch to DAG", "--brief", "Phase 2: DAG", "--ledger", "Operator: replaced brief"],
+    )
+    assert replaced.exit_code == 0 and replaced.output == ""
+    assert events == [
+        (
+            "rpc",
+            (
+                "lane.configured",
+                "lane-a",
+                {"brief": "Phase 2: DAG", "fresh": True, "ledger": "Operator: replaced brief"},
+            ),
+        ),
+        (
+            "cci",
+            (
+                [
+                    "cci",
+                    "post",
+                    "--drive",
+                    "ccu",
+                    "--lane",
+                    "operator",
+                    "--kind",
+                    "note",
+                    "--to",
+                    "lane-a@ccu",
+                    "Switch to DAG",
+                ],
+                True,
+            ),
+        ),
+    ]
+
+    events.clear()
+    fresh_only = runner.invoke(main, ["steer", "lane-a", "Reset", "--fresh", "--ledger", "Operator: fresh"])
+    assert fresh_only.exit_code == 0 and fresh_only.output == ""
+    assert events[0] == ("rpc", ("lane.configured", "lane-a", {"fresh": True, "ledger": "Operator: fresh"}))
+    assert events[1][0] == "cci" and events[1][1][0][-1] == "Reset"
+
+    events.clear()
+    cleared_brief = runner.invoke(main, ["steer", "lane-a", "Clear", "--brief", ""])
+    assert cleared_brief.exit_code == 0 and cleared_brief.output == ""
+    assert events[0] == ("rpc", ("lane.configured", "lane-a", {"brief": "", "fresh": True}))
+    assert events[1][0] == "cci" and events[1][1][0][-1] == "Clear"
+
+    events.clear()
+
+    def refuse(*_a: Any, **_kw: Any) -> Any:
+        raise click.ClickException("lane-a is outside this run's lane")
+
+    monkeypatch.setattr(cli, "rpc", refuse)
+    failed = runner.invoke(main, ["steer", "lane-a", "Blocked", "--ledger", "no"])
+    assert failed.exit_code == 1 and "outside this run's lane" in failed.output and events == []
+
+    sent: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(cli, "send", lambda kind, subject, **data: sent.append((kind, subject, data)))
+    assert runner.invoke(main, ["lane", "lane-a", "--supersede-brief"]).exit_code == 0
+    assert runner.invoke(main, ["lane", "lane-a", "--supersede-brief", "--ledger", "Operator: cleared"]).exit_code == 0
+    assert runner.invoke(main, ["lane", "lane-a", "--supersede-brief", "--brief", "Phase 2"]).exit_code == 0
+    assert runner.invoke(main, ["lane", "lane-a", "--brief", ""]).exit_code == 0
+    assert sent == [
+        ("lane.configured", "lane-a", {"brief": "", "fresh": True}),
+        ("lane.configured", "lane-a", {"brief": "", "fresh": True, "ledger": "Operator: cleared"}),
+        ("lane.configured", "lane-a", {"brief": "Phase 2", "fresh": True}),
+        ("lane.configured", "lane-a", {"brief": ""}),
+    ]
+    steer_help = runner.invoke(main, ["steer", "--help"]).output
+    assert all(flag in steer_help for flag in ("--ledger", "--brief", "--supersede-brief", "--fresh"))
+    assert "--supersede-brief" in cli.usage("lane")
+
+
 def test_cli_change_normalizes_pr_urls_and_keeps_usage_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[tuple[str, str, dict[str, Any]]] = []
     monkeypatch.setattr(cli, "send", lambda kind, subject, **data: sent.append((kind, subject, data)))

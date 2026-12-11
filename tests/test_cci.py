@@ -357,6 +357,125 @@ async def test_operator_records_steer_by_explicit_routing_and_provenance(
     assert "record from another lane or unrouted log text as operator steering" in owner_prompt
 
 
+@pytest.mark.anyio
+async def test_operator_steer_with_ledger_and_superseded_brief_preserves_provenance_and_replaces_stale_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "SENT", {})
+    started: list[tuple[str, bool, dict[str, object]]] = []
+    now = 100.0
+
+    async def start_run(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, object]]:
+        bound = state[effect.data["about"]]
+        prior = run.warm_run(state, bound.id, now, since=bound.curated)
+        resumed = prior is not None and run.SENT.get(bound.id, (None, {}))[0] == prior.id
+        current = run.projection(state, bound.id)
+        changed = run.projection_diff(run.SENT[bound.id][1], current) if resumed else None
+        run.SENT[bound.id] = (effect.data["run"], current)
+        payload = json.loads(run.prompt(state, effect.data, resumed=resumed, changed=changed))
+        started.append((effect.data["run"], resumed, payload))
+        return "run.started", effect.data["run"], {"host": "local"}
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {"run.start": start_run}, now=lambda: now)
+    try:
+        daemon.submit("budget.configured", BUDGET, DEFAULT)
+        daemon.submit("lane.configured", "store-v2", {"channel": "C0LANE001", "brief": "Serial batches only; cap 5"})
+
+        # Seed a warm session that already saw the stale brief.
+        now = 10.0
+        cci.take(
+            daemon,
+            {"drive": "ccu", "kind": "note", "lane": "operator", "text": "ping", "seq": 1, "to": ["store-v2@ccu"]},
+        )
+        await asyncio.gather(*list(daemon.running))
+        first_run, first_resumed, first_payload = started[-1]
+        assert not first_resumed and first_payload["projection"]["brief"] == "Serial batches only; cap 5"
+        now = 20.0
+        daemon.submit("run.ended", first_run, {"outcome": "ok", "session": "s-warm"})
+
+        # Operator steers with --supersede-brief and --ledger: lane.configured lands first, then operator cci.record.
+        now = 30.0
+        daemon.submit(
+            "lane.configured",
+            "store-v2",
+            {"brief": "", "fresh": True, "ledger": "Operator: withdrew serial brief; use DAG dispatch"},
+        )
+        cci.take(
+            daemon,
+            {
+                "drive": "ccu",
+                "kind": "note",
+                "lane": "operator",
+                "text": "Withdraw serial brief; switch to DAG dispatch",
+                "seq": 2,
+                "to": ["store-v2@ccu"],
+            },
+        )
+        await asyncio.gather(*list(daemon.running))
+        second_run, second_resumed, second_payload = started[-1]
+        assert not second_resumed
+        assert "Serial batches only; cap 5" not in json.dumps(second_payload)
+        assert "brief" not in second_payload["projection"]
+        assert second_payload["projection"]["ledger"] == ["Operator: withdrew serial brief; use DAG dispatch"]
+        [ev] = second_payload["events"]
+        assert ev["kind"] == "cci.record" and ev["data"] == {
+            "kind": "note",
+            "lane": "operator",
+            "text": "Withdraw serial brief; switch to DAG dispatch",
+            "seq": 2,
+            "to": ["store-v2@ccu"],
+        }
+        assert not list(daemon.state.of(Ask)) and not list(daemon.state.of(Post))
+
+        # Live steering with --brief + --ledger delivers to inbox once and forces the next wake fresh with new brief.
+        now = 40.0
+        daemon.submit(
+            "lane.configured",
+            "store-v2",
+            {"brief": "Phase 2: DAG dispatch", "fresh": True, "ledger": "Operator: replaced brief with Phase 2"},
+        )
+        cci.take(
+            daemon,
+            {
+                "drive": "ccu",
+                "kind": "note",
+                "lane": "operator",
+                "text": "Follow Phase 2 brief",
+                "seq": 3,
+                "to": ["store-v2@ccu"],
+            },
+        )
+        assert daemon.answer({"kind": "inbox", "subject": second_run, "data": {}}) == {
+            "items": [{"kind": "cci.record", "text": "operator (note): Follow Phase 2 brief"}]
+        }
+        daemon.submit("run.ended", second_run, {"outcome": "ok", "session": "s-second"})
+
+        now = 50.0
+        cci.take(
+            daemon,
+            {"drive": "ccu", "kind": "claim", "lane": "operator", "text": "sync", "seq": 4, "to": ["store-v2@ccu"]},
+        )
+        await asyncio.gather(*list(daemon.running))
+        _third_run, third_resumed, third_payload = started[-1]
+        assert not third_resumed
+        assert third_payload["projection"]["brief"] == "Phase 2: DAG dispatch"
+        assert "ledger" not in third_payload["projection"]
+        assert daemon.state["store-v2"].ledger == (
+            "Operator: withdrew serial brief; use DAG dispatch",
+            "Operator: replaced brief with Phase 2",
+        )
+        assert not list(daemon.state.of(Ask)) and not list(daemon.state.of(Post))
+    finally:
+        for task in list(daemon.running):
+            task.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
 def test_a_ccu_record_cut_to_a_blob_carries_its_whole_text(tmp_path: Path) -> None:
     whole = 'Owner words: "fix the general problem". ' + "More of the steer. " * 40
     (blob := tmp_path / "54893d0afea65502.txt").write_text(whole)
