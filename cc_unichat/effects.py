@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
@@ -20,3 +21,13 @@ class Refused(Exception):
 
 def executor(kind: str) -> Callable[[Executor], Executor]:
     return lambda run: EXECUTORS.update({kind: run}) or run
+
+
+async def wait(seconds: float) -> None:
+    if seconds > 0:
+        done = (loop := asyncio.get_running_loop()).create_future()
+        h = loop.call_later(seconds, lambda: done.done() or done.set_result(None))
+        try:
+            await done
+        finally:
+            h.cancel()
