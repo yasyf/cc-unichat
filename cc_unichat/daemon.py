@@ -276,7 +276,11 @@ class Daemon:
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
-        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
+        skip = {s.removeprefix("release-") for s in self.log.last_at("host.release.skipped")}
+        orphan = reduce.stranded(self.state, skip)
+        done = self.log.last_at("host.released", [f"release-{r.id}" for r in orphan])
+        left = [r.id for r in orphan if f"release-{r.id}" not in done]
+        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at), ("stranded", left)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
         if stale := {
             id
