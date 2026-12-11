@@ -848,10 +848,6 @@
       "default": false,
       "type": "str"
     },
-    "run": {
-      "default": true,
-      "type": "str | None"
-    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -1175,10 +1171,6 @@
     "dollars": {
       "default": true,
       "type": "float"
-    },
-    "filed": {
-      "default": true,
-      "type": "bool"
     },
     "finished": {
       "default": true,

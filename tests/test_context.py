@@ -2270,9 +2270,9 @@ async def test_every_runs_rules_carry_the_owners_brief_and_constraints_verbatim(
     )
 
 
-async def test_a_research_run_that_files_nothing_has_its_result_filed_into_the_lane_context(tmp_path: Path) -> None:
+def test_a_research_run_that_files_nothing_puts_nothing_into_the_lane_context(tmp_path: Path) -> None:
     log = Log(tmp_path / "log.db")
-    brief = "Rethink the verification picks\nGoal: one strategy"
+    brief = "Rethink the verification picks\nGoal: one strategy, no context put"
     state, _ = replay(
         log,
         State(),
@@ -2283,16 +2283,10 @@ async def test_a_research_run_that_files_nothing_has_its_result_filed_into_the_l
             (4.0, "task", "ask-2", {"brief": brief, "role": "research"}),
         ],
     )
-    ended = {"outcome": "ok", "result": "Lean beats Verus for agents."}
-    state, out = log.append(state, 5.0, "run.ended", "run-4", ended)
-    filed = [effect for _, effect in out if effect.kind == "context.file"]
-    text = "---\nid: RS-task-4\n---\n\n# Rethink the verification picks\n\nLean beats Verus for agents.\n"
-    assert filed == [Effect("context.file", {"lane": "lane-store", "text": text, "run": "run-4"})]
-    kind, subject, data = await context.file_result("5.0", filed[0], state)
-    state, _ = log.append(state, 6.0, kind, subject, data)
-    assert state["store-v2/RS-task-4"].path == "context/store-v2/research/RS-task-4.md"
-    state, again = log.append(state, 7.0, "run.ended", "run-4", {"outcome": "ok", "result": "again"})
-    assert [effect for _, effect in again if effect.kind == "context.file"] == []
+    state, out = log.append(state, 5.0, "run.ended", "run-4", {"outcome": "ok", "result": "Lean beats Verus."})
+    assert state["run-4"].result == "Lean beats Verus."
+    assert not [e for _, e in out if e.kind.startswith("context.")]
+    assert not list(state.of(Record))
 
 
 @pytest.mark.anyio
@@ -4554,8 +4548,8 @@ async def test_research_run_ending_during_pending_handoff_avoids_duplicate_rs_an
     )
     state = state.put(ob1_seed, ob2_seed)
 
-    # 1. Successful MERGED-PR handoff: research run ends BEFORE context.write returns -> no duplicate RS filed,
-    #    unconfirmed owner stays untouched until written, and a concurrent normal no-put run still files RS.
+    # 1. Successful MERGED-PR handoff: research run ends BEFORE context.write returns -> no automatic context effect,
+    #    unconfirmed owner stays untouched until written, and a concurrent no-put run also emits no context effect.
     run_a = start_research(ts + 2.0, "Follow up OB001")
     run_noput = start_research(ts + 2.1, "Standalone note without put")
     state, put_a = log.append(
@@ -4571,17 +4565,16 @@ async def test_research_run_ending_during_pending_handoff_avoids_duplicate_rs_an
         },
     )
     op_a = state[put_a[0][1].data["op"]]
-    assert isinstance(op_a, context.Pending) and op_a.run == run_a and op_a.error == ""
+    assert isinstance(op_a, context.Pending) and op_a.error == ""
     assert state["store-v2/OB001"] == ob1_seed
 
     state, end_a = log.append(state, ts + 2.3, "run.ended", run_a, {"outcome": "ok", "result": "Updated OB001."})
-    assert [e for _, e in end_a if e.kind == "context.file"] == []
+    assert not [e for _, e in end_a if e.kind.startswith("context.")]
 
     state, end_np = log.append(
         state, ts + 2.4, "run.ended", run_noput, {"outcome": "ok", "result": "Standalone findings."}
     )
-    filed_np = [e for _, e in end_np if e.kind == "context.file"]
-    assert len(filed_np) == 1 and filed_np[0].data["run"] == run_noput
+    assert not [e for _, e in end_np if e.kind.startswith("context.")]
 
     wk_a, ws_a, wd_a = await context.write(put_a[0][0], put_a[0][1], state)
     assert wk_a == "context.written" and wd_a["pr"].endswith("/201")
@@ -4596,7 +4589,7 @@ async def test_research_run_ending_during_pending_handoff_avoids_duplicate_rs_an
     assert not any(r.id.startswith("store-v2/RS-") and r.run == run_a for r in state.of(Record))
     assert log.replay()["store-v2/OB001"] == state["store-v2/OB001"]
 
-    # 2. Successful CLOSED-PR handoff: research run ends BEFORE context.write returns -> no duplicate RS,
+    # 2. Successful CLOSED-PR handoff: research run ends BEFORE context.write returns -> no fallback RS,
     #    edit attributes to run_b while preserving prior["run"] from the merged commit (run-210).
     pr_states[201] = "CLOSED"
     run_b = start_research(ts + 3.0, "Retry OB001 after close")
@@ -4614,26 +4607,25 @@ async def test_research_run_ending_during_pending_handoff_avoids_duplicate_rs_an
     )
     assert state["store-v2/OB001"].pr == 201 and state["store-v2/OB001"].run == run_a
     state, end_b = log.append(state, ts + 3.2, "run.ended", run_b, {"outcome": "ok", "result": "Retried OB001."})
-    assert [e for _, e in end_b if e.kind == "context.file"] == []
+    assert not [e for _, e in end_b if e.kind.startswith("context.")]
     wk_b, ws_b, wd_b = await context.write(put_b[0][0], put_b[0][1], state)
     assert wk_b == "context.written" and wd_b["pr"].endswith("/202")
     state, wb_out = log.append(state, ts + 3.3, wk_b, ws_b, wd_b)
-    assert [e.data["run"] for _, e in wb_out if e.kind == "context.file"] == [run_a]
-    assert state[run_a].filed is True and state[run_b].filed is False
+    assert not [e for _, e in wb_out if e.kind.startswith("context.")]
     assert (state["store-v2/OB001"].pr, state["store-v2/OB001"].run, state["store-v2/OB001"].prior["run"]) == (
         202,
         run_b,
         "run-210",
     )
 
-    # 3. Successful unchanged handoff: research run ends BEFORE context.write returns -> no duplicate RS.
+    # 3. Successful unchanged handoff: research run ends BEFORE context.write returns -> no fallback RS.
     run_u = start_research(ts + 4.0, "Confirm OB002 unchanged")
     exact_ob2 = git(origin, "show", f"{sha_m}:{ob2_path}") + "\n"
     state, put_u = log.append(
         state, ts + 4.1, "context.put", "lane-store", {"name": "ob2.md", "text": exact_ob2, "read": sha_m, "run": run_u}
     )
     state, end_u = log.append(state, ts + 4.2, "run.ended", run_u, {"outcome": "ok", "result": "OB002 matches main."})
-    assert [e for _, e in end_u if e.kind == "context.file"] == []
+    assert not [e for _, e in end_u if e.kind.startswith("context.")]
     u_eff = Effect("context.write", put_u[0][1].data | {"text": exact_ob2})
     uk, us, ud = await context.write(put_u[0][0], u_eff, state)
     assert uk == "context.written" and ud.get("unchanged") is True
@@ -4645,7 +4637,7 @@ async def test_research_run_ending_during_pending_handoff_avoids_duplicate_rs_an
     )
 
     # 4. Failures BEFORE run.ended (OPEN, UNKNOWN, effect.failed with empty error): unconfirmed owner #202 is
-    #    never treated as merged, and run.ended still falls back to filing RS.
+    #    never treated as merged, and run.ended emits no automatic context put.
     owner_202 = state["store-v2/OB001"]
     for idx, mode in enumerate(("OPEN", "UNKNOWN", "effect.failed")):
         pr_states[202] = "OPEN" if mode == "effect.failed" else mode
@@ -4679,10 +4671,10 @@ async def test_research_run_ending_during_pending_handoff_avoids_duplicate_rs_an
         state, end_f = log.append(
             state, ts + 5.3 + idx, "run.ended", run_f, {"outcome": "ok", "result": f"Note {mode}"}
         )
-        assert [e.data["run"] for _, e in end_f if e.kind == "context.file"] == [run_f]
+        assert not [e for _, e in end_f if e.kind.startswith("context.")]
 
-    # 5. Failure AFTER run.ended (unconfirmed OPEN owner): no premature RS, unconfirmed owner untouched,
-    #    lane wakes with failure, and late failure reconciles exactly one fallback RS for the failing run.
+    # 5. Failure AFTER run.ended (unconfirmed OPEN owner): unconfirmed owner stays untouched,
+    #    lane wakes with failure, and no automatic fallback record is emitted.
     pr_states[202] = "OPEN"
     run_late = start_research(ts + 9.0, "Late-failing probe")
     state, put_late = log.append(
@@ -4698,18 +4690,17 @@ async def test_research_run_ending_during_pending_handoff_avoids_duplicate_rs_an
         },
     )
     state, end_late = log.append(state, ts + 9.2, "run.ended", run_late, {"outcome": "ok", "result": "Tried edit."})
-    assert [e for _, e in end_late if e.kind == "context.file"] == []
+    assert not [e for _, e in end_late if e.kind.startswith("context.")]
     while owner_run := state["lane-store"].run:
         state, _ = log.append(state, ts + 9.25, "run.ended", owner_run, {"outcome": "ok"})
     flk, fls, fld = await context.write(put_late[0][0], put_late[0][1], state)
     assert flk == "context.failed" and "PR #202 is open" in fld["error"]
     state, woke_late = log.append(state, ts + 9.3, flk, fls, fld)
     assert [e.data["lane"] for _, e in woke_late if e.kind == "run.start"] == ["lane-store"]
-    late_filed = [e for _, e in woke_late if e.kind == "context.file"]
-    assert [e.data["run"] for e in late_filed] == [run_late] and state[run_late].filed is True
+    assert not [e for _, e in woke_late if e.kind.startswith("context.")]
     assert state["store-v2/OB001"] == owner_202
     assert run_late not in pages.produced(state)
-    assert log.replay()["store-v2/OB001"] == owner_202 and log.replay()[run_late].filed is True
+    assert log.replay()["store-v2/OB001"] == owner_202
 
 
 @pytest.mark.anyio
@@ -5047,7 +5038,7 @@ async def test_failed_targeted_reread_preserves_paths_for_bounded_retry_and_next
 
 
 @pytest.mark.anyio
-async def test_research_fallback_reconciles_failures_before_and_after_end_closure_reverted_claims_and_replay(
+async def test_explicit_write_failures_closures_and_reverted_claims_preserve_attribution_without_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     origin, clone = init_docs_repo(tmp_path)
@@ -5117,8 +5108,7 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
         state, out = log.append(state, at, "task", ask_id, {"brief": brief, "role": "research"})
         return next(e.data["run"] for _, e in out if e.kind == "run.start")
 
-    # 1. Edit OB001 pending at run.ended -> PR closes -> reverts OB001 to run-old AND files RS once;
-    #    a duplicate failure or a failure of the fallback RS itself never files a second RS.
+    # 1. Edit OB001 pending at run.ended -> PR closes -> reverts OB001 to run-old and emits no automatic fallback.
     hold_prs.add(401)
     r_close = start_research(ts + 2.0, "Edit OB001 then PR closes")
     state, p_close = log.append(
@@ -5138,7 +5128,7 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
     state, e_close_end = log.append(
         state, ts + 2.3, "run.ended", r_close, {"outcome": "ok", "result": "Edit findings."}
     )
-    assert [e for _, e in e_close_end if e.kind == "context.file"] == []
+    assert not [e for _, e in e_close_end if e.kind.startswith("context.")]
     pr_states[401] = "CLOSED"
     rec_c = Recorder(state)
     cci.take(
@@ -5151,31 +5141,9 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
         "open",
         None,
     )
-    filed_c = [e for _, e in close_out if e.kind == "context.file"]
-    assert [e.data["run"] for e in filed_c] == [r_close] and state[r_close].filed is True
-    # Executing fallback RS and then failing that fallback write must NOT infinite-loop / re-file.
-    fk_rs, fs_rs, fd_rs = await context.file_result("rs.0", filed_c[0], state)
-    state, rs_put = log.append(state, ts + 2.5, fk_rs, fs_rs, fd_rs)
-    rs_id = rs_put[0][1].data["id"]
-    state, rs_fail = log.append(
-        state,
-        ts + 2.6,
-        "context.failed",
-        rs_id,
-        {
-            "op": "context.write",
-            "id": rs_id,
-            "path": state[rs_id].path,
-            "repo": "o/docs",
-            "lane": "lane-store",
-            "op_id": rs_put[0][1].data["op"],
-            "error": "push failed",
-        },
-    )
-    drain_owner(ts + 2.65, rs_fail)
-    assert [e for _, e in rs_fail if e.kind == "context.file"] == []
+    assert not [e for _, e in close_out if e.kind == "context.file"]
 
-    # 2. Edit OB001 pending at run.ended -> write fails via effect.failed -> reverts to run-old and files RS once.
+    # 2. Edit OB001 pending at run.ended -> write fails via effect.failed -> reverts to run-old, no fallback.
     r_ef = start_research(ts + 3.0, "Edit OB001 then effect.failed")
     state, p_ef = log.append(
         state,
@@ -5185,14 +5153,14 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
         {"name": "ob1.md", "text": "---\nid: OB001\nkind: observation\n---\n# Crash edit\n", "read": sha0, "run": r_ef},
     )
     state, e_ef_end = log.append(state, ts + 3.2, "run.ended", r_ef, {"outcome": "ok", "result": "Crash findings."})
-    assert [e for _, e in e_ef_end if e.kind == "context.file"] == []
+    assert not [e for _, e in e_ef_end if e.kind.startswith("context.")]
     state, ef_out = log.append(state, ts + 3.3, "effect.failed", p_ef[0][0], {"kind": "context.write", "error": "boom"})
     drain_owner(ts + 3.35, ef_out)
     assert state["store-v2/OB001"].run == "run-old"
-    assert [e.data["run"] for _, e in ef_out if e.kind == "context.file"] == [r_ef]
+    assert not [e for _, e in ef_out if e.kind == "context.file"]
 
     # 3. Edit OB001 pending at run.ended -> PR closes and is discovered via context.indexed(closed=[pr]):
-    #    restores prior run-old (never misattributes main to closed PR's run) and files RS once.
+    #    restores prior run-old (never misattributes main to closed PR's run) and emits no fallback.
     hold_prs.add(402)
     r_idx = start_research(ts + 4.0, "Edit OB001 then indexed closed")
     state, p_idx = log.append(
@@ -5210,7 +5178,7 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
     state, _ = log.append(state, ts + 4.2, *await context.write(p_idx[0][0], p_idx[0][1], state))
     assert (state["store-v2/OB001"].pr, state["store-v2/OB001"].run) == (402, r_idx)
     state, e_idx_end = log.append(state, ts + 4.3, "run.ended", r_idx, {"outcome": "ok", "result": "Indexed findings."})
-    assert [e for _, e in e_idx_end if e.kind == "context.file"] == []
+    assert not [e for _, e in e_idx_end if e.kind.startswith("context.")]
     pr_states[402] = "CLOSED"
     state, m_idx = log.append(state, ts + 4.4, "context.merged", "o/docs", {"commit": sha0, "number": 499})
     ik, isub, idata = await context.read(m_idx[0][0], m_idx[0][1], state)
@@ -5221,10 +5189,10 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
         "open",
         None,
     )
-    assert [e.data["run"] for _, e in idx_out if e.kind == "context.file"] == [r_idx]
+    assert not [e for _, e in idx_out if e.kind == "context.file"]
 
     # 4. Edit OB001 pending at run.ended -> PR closes -> another run probes with unchanged content ->
-    #    reconciles closed PR's original run once without filing fallback for the unchanged prober.
+    #    restores run-old without attributing main to either run or emitting fallback.
     hold_prs.add(403)
     r_orig = start_research(ts + 5.0, "Edit OB001 then unchanged prober")
     state, p_orig = log.append(
@@ -5248,17 +5216,16 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
         state, ts + 5.5, "context.put", "lane-store", {"name": "ob1.md", "text": exact_ob1, "read": sha0, "run": r_unch}
     )
     state, end_unch = log.append(state, ts + 5.6, "run.ended", r_unch, {"outcome": "ok", "result": "Already matches."})
-    assert [e for _, e in end_unch if e.kind == "context.file"] == []
+    assert not [e for _, e in end_unch if e.kind.startswith("context.")]
     uk, us, ud = await context.write(
         p_unch[0][0], Effect("context.write", p_unch[0][1].data | {"text": exact_ob1}), state
     )
     assert uk == "context.written" and ud.get("unchanged") is True
     state, unch_out = log.append(state, ts + 5.7, uk, us, ud)
     assert state["store-v2/OB001"].run == "run-old"
-    assert [e.data["run"] for _, e in unch_out if e.kind == "context.file"] == [r_orig]
-    assert state[r_orig].filed is True and state[r_unch].filed is False
+    assert not [e for _, e in unch_out if e.kind == "context.file"]
 
-    # 5. Failed new numbered record BEFORE run.ended AND AFTER run.ended must NOT suppress fallback.
+    # 5. Failed new numbered record BEFORE run.ended AND AFTER run.ended keep truthful terminal status, no fallback.
     r_new_before = start_research(ts + 6.0, "New OB fails before end")
     state, p_nb = log.append(
         state,
@@ -5284,12 +5251,12 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
         },
     )
     drain_owner(ts + 6.25, nb_fail)
-    assert [e for _, e in nb_fail if e.kind == "context.file"] == []
+    assert not [e for _, e in nb_fail if e.kind == "context.file"]
     assert (state[nb_id].status, state[nb_id].run, state[nb_id].commit) == ("failed", r_new_before, "")
     state, nb_end = log.append(
         state, ts + 6.3, "run.ended", r_new_before, {"outcome": "ok", "result": "Before findings."}
     )
-    assert [e.data["run"] for _, e in nb_end if e.kind == "context.file"] == [r_new_before]
+    assert not [e for _, e in nb_end if e.kind.startswith("context.")]
 
     hold_prs.add(404)
     r_new_after = start_research(ts + 7.0, "New OB fails after end")
@@ -5305,7 +5272,7 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
     state, na_end = log.append(
         state, ts + 7.3, "run.ended", r_new_after, {"outcome": "ok", "result": "After findings."}
     )
-    assert [e for _, e in na_end if e.kind == "context.file"] == []
+    assert not [e for _, e in na_end if e.kind.startswith("context.")]
     pr_states[404] = "CLOSED"
     rec_na = Recorder(state)
     cci.take(
@@ -5314,11 +5281,11 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
     state, na_close = log.append(state, ts + 7.4, *rec_na.submitted[0])
     drain_owner(ts + 7.45, na_close)
     assert (state[na_id].status, state[na_id].run, state[na_id].pr) == ("failed", r_new_after, None)
-    assert [e.data["run"] for _, e in na_close if e.kind == "context.file"] == [r_new_after]
+    assert not [e for _, e in na_close if e.kind == "context.file"]
 
     # 6. Multiple writes from one research run:
-    #    - 1st fails while 2nd pending -> no fallback; 2nd lands -> never files fallback.
-    #    - 1st fails while 2nd pending -> no fallback; 2nd also fails -> files fallback exactly once.
+    #    - 1st fails while 2nd lands -> 1st stays failed, 2nd lands with run attribution; no fallback.
+    #    - 1st and 2nd both fail -> both stay failed; no fallback.
     r_two_ok = start_research(ts + 8.0, "Two puts one succeeds")
     state, p_t1 = log.append(
         state,
@@ -5352,14 +5319,14 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
         },
     )
     drain_owner(ts + 8.45, t1_fail)
-    assert [e for _, e in t1_fail if e.kind == "context.file"] == [] and state[r_two_ok].filed is False
+    assert state[t1_id].status == "failed" and not [e for _, e in t1_fail if e.kind == "context.file"]
     wk_t2, ws_t2, wd_t2 = await context.write(p_t2[0][0], p_t2[0][1], state)
     t2_pr = int(wd_t2["pr"].rstrip("/").rpartition("/")[2])
     state, _ = log.append(state, ts + 8.5, wk_t2, ws_t2, wd_t2)
     _, sha_t2 = prs[t2_pr]
     state, m_t2 = log.append(state, ts + 8.6, "context.merged", "o/docs", {"commit": sha_t2, "number": t2_pr})
     state, _ = log.append(state, ts + 8.7, *await context.read(m_t2[0][0], m_t2[0][1], state))
-    assert (state[t2_id].run, state[t2_id].commit, state[r_two_ok].filed) == (r_two_ok, sha_t2, False)
+    assert (state[t2_id].run, state[t2_id].commit, state[t2_id].status) == (r_two_ok, sha_t2, "open")
 
     r_two_fail = start_research(ts + 9.0, "Two puts both fail")
     state, p_f1 = log.append(
@@ -5394,7 +5361,7 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
         },
     )
     drain_owner(ts + 9.45, f1_out)
-    assert [e for _, e in f1_out if e.kind == "context.file"] == []
+    assert state[f1_id].status == "failed" and not [e for _, e in f1_out if e.kind == "context.file"]
     state, f2_out = log.append(
         state,
         ts + 9.5,
@@ -5411,9 +5378,9 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
         },
     )
     drain_owner(ts + 9.55, f2_out)
-    assert [e.data["run"] for _, e in f2_out if e.kind == "context.file"] == [r_two_fail]
+    assert state[f2_id].status == "failed" and not [e for _, e in f2_out if e.kind == "context.file"]
 
-    # 7. Overlapping fixed-id owners: failing earlier op leaves newer owner intact and still reconciles earlier run.
+    # 7. Overlapping fixed-id owners: failing earlier op leaves newer owner intact without emitting fallback.
     r_ov1 = start_research(ts + 10.0, "Overlapping notes owner 1")
     r_ov2 = start_research(ts + 10.05, "Overlapping notes owner 2")
     state, p_ov1 = log.append(
@@ -5426,7 +5393,7 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
     state, end_ov1 = log.append(
         state, ts + 10.2, "run.ended", r_ov1, {"outcome": "ok", "result": "Overlap 1 findings."}
     )
-    assert [e for _, e in end_ov1 if e.kind == "context.file"] == []
+    assert not [e for _, e in end_ov1 if e.kind.startswith("context.")]
     state, p_ov2 = log.append(
         state,
         ts + 10.3,
@@ -5452,15 +5419,14 @@ async def test_research_fallback_reconciles_failures_before_and_after_end_closur
     )
     drain_owner(ts + 10.45, ov1_fail)
     assert (state["store-v2/notes-lane-store"].run, state["store-v2/notes-lane-store"].title) == (r_ov2, "Notes 2")
-    assert [e.data["run"] for _, e in ov1_fail if e.kind == "context.file"] == [r_ov1]
-    assert state[r_ov2].filed is False
+    assert not [e for _, e in ov1_fail if e.kind == "context.file"]
 
-    # 8. Replay matches live state for every run's filed flag and every record.
+    # 8. Replay matches live state for every record and no RS fallback records were created.
     replayed = log.replay()
-    for rid in (r_close, r_ef, r_idx, r_orig, r_unch, r_new_before, r_new_after, r_two_ok, r_two_fail, r_ov1, r_ov2):
-        assert replayed[rid].filed == state[rid].filed
+    assert not any(r.id.startswith("store-v2/RS-") for r in state.of(Record))
     assert replayed["store-v2/OB001"] == state["store-v2/OB001"]
     assert replayed["store-v2/notes-lane-store"] == state["store-v2/notes-lane-store"]
+    assert replayed[t2_id] == state[t2_id] and replayed[nb_id] == state[nb_id] and replayed[na_id] == state[na_id]
 
 
 @pytest.mark.anyio
