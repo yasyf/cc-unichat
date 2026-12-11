@@ -37,6 +37,7 @@ from cc_unichat.model import (
     Lane,
     Post,
     Record,
+    Release,
     Ruling,
     Run,
     State,
@@ -936,7 +937,19 @@ async def test_a_builder_with_unknown_step_state_follows_its_own_step_and_keeps_
     assert len(steps) == 2 and all(c.startswith(f"step --id ccu-{seq}-0 ") for c in steps)
     assert len((fakes / "claude").read_text().splitlines()) == 1
     assert (fakes / "box" / "saved.txt").read_text().strip() == "wip-commit"
-    assert calls.count("destroy w-1 --config c.yaml") == 1 and calls[-1] == "destroy w-1 --config c.yaml"
+    if mode == "status_fails":
+        assert calls.count("destroy w-1 --config c.yaml") == 0
+        assert not [e for e in server.log.events() if e.kind == "host.released"]
+        [held] = list(server.state.live(Release))
+        monkeypatch.delenv("FAKE_STATUS_FAIL")
+        server.submit("deadline.fired", held.id, {"deadline": held.wait.deadline})
+        await settle(server)
+        calls = (fakes / "cc-remote").read_text().splitlines()
+        assert calls.count("destroy w-1 --config c.yaml") == 1 and calls[-1] == "destroy w-1 --config c.yaml"
+        assert [e.subject for e in server.log.events() if e.kind == "host.released"] == [held.id]
+        assert not list(server.state.live(Release))
+    else:
+        assert calls.count("destroy w-1 --config c.yaml") == 1 and calls[-1] == "destroy w-1 --config c.yaml"
 
 
 @pytest.mark.usefixtures("quiet_meta")
@@ -1887,24 +1900,27 @@ def test_stopping_a_task_with_a_kept_lost_workspace_releases_it_once_no_retry_re
 
 
 @pytest.mark.parametrize(
-    ("recorded", "extra_subjects", "should_destroy"),
+    ("recorded", "extra_subjects", "should_destroy", "expected_kind"),
     [
         pytest.param(
             [{"name": "w-1", "machine": "m-1"}, {"name": "w-other", "machine": "m-1"}],
             (),
             False,
+            "host.release.skipped",
             id="shared machine in status",
         ),
         pytest.param(
             [{"name": "w-1", "machine": "m-1"}],
             (Run(id="run-live", wait=Wait(deadline=1.0), role="builder", about="task-9", host="m-2", workspace="w-1"),),
             False,
+            "host.release.skipped",
             id="live run on same workspace",
         ),
         pytest.param(
             [{"name": "w-1", "machine": "m-1"}],
             (Run(id="run-live", wait=Wait(deadline=1.0), role="builder", about="task-9", host="m-1", workspace="w-2"),),
             False,
+            "host.release.skipped",
             id="live run on same machine",
         ),
         pytest.param(
@@ -1920,6 +1936,7 @@ def test_stopping_a_task_with_a_kept_lost_workspace_releases_it_once_no_retry_re
                 ),
             ),
             False,
+            "host.release.skipped",
             id="live run on actual status machine",
         ),
         pytest.param(
@@ -1939,12 +1956,42 @@ def test_stopping_a_task_with_a_kept_lost_workspace_releases_it_once_no_retry_re
                 ),
             ),
             False,
+            "host.release.skipped",
             id="open task pending retry",
+        ),
+        pytest.param(
+            [{"name": "w-1"}, {"name": "w-other", "machine": "m-2"}],
+            (),
+            False,
+            "host.release.skipped",
+            id="unknown target machine with other workspace",
+        ),
+        pytest.param(
+            [{"name": "w-1"}],
+            (Run(id="run-live", wait=Wait(deadline=1.0), role="builder", about="task-9", host="m-2", workspace="w-2"),),
+            False,
+            "host.release.skipped",
+            id="unknown target machine with live run",
+        ),
+        pytest.param(
+            [{"name": "w-1", "machine": "m-1"}, {"name": "w-other"}],
+            (),
+            False,
+            "host.release.skipped",
+            id="other workspace machine unknown",
+        ),
+        pytest.param(
+            [{"name": "w-2", "machine": "m-1"}],
+            (Run(id="run-live", wait=Wait(deadline=1.0), role="builder", about="task-9", host="m-1", workspace="w-2"),),
+            False,
+            "host.released",
+            id="authoritatively absent while host is busy",
         ),
         pytest.param(
             [{"name": "w-1", "machine": "m-1"}, {"name": "w-other", "machine": "m-2"}],
             (Task(id="task-6", wait=None, ask="ask-1", lane="lane-a", brief="done", role="builder", outcome="lost"),),
             True,
+            "host.released",
             id="confirmed orphan on dedicated machine",
         ),
     ],
@@ -1956,6 +2003,7 @@ async def test_box_release_never_destroys_shared_or_live_machine_or_pending_retr
     recorded: list[dict[str, str]],
     extra_subjects: tuple[Any, ...],
     should_destroy: bool,
+    expected_kind: str,
 ) -> None:
     path = spool(tmp_path, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-6-0"}, b"")
     effect = Effect("host.release", {"release": "release-run-6", "stream": str(path)})
@@ -1963,12 +2011,151 @@ async def test_box_release_never_destroys_shared_or_live_machine_or_pending_retr
     monkeypatch.setenv("FAKE_RECORDED", json.dumps(recorded))
     state = State().put(*extra_subjects)
     assert await run.release("9.0", effect, state) == (
-        "host.released",
+        expected_kind,
         "release-run-6",
         {"host": "m-1", "workspace": "w-1"},
     )
     calls = (fakes / "cc-remote").read_text().splitlines() if (fakes / "cc-remote").exists() else []
     assert calls.count("destroy w-1 --config c.yaml") == (1 if should_destroy else 0)
+
+
+async def test_box_release_refuses_destroy_when_inventory_is_unavailable_or_unknown(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = spool(tmp_path, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-6-0"}, b"")
+    effect = Effect("host.release", {"release": "release-run-6", "stream": str(path)})
+    wrap_cc_remote(fakes, '  "destroy "*) ;;')
+
+    # Unavailable status inventory must fail closed without destroying or acknowledging host.released.
+    monkeypatch.setenv("FAKE_STATUS_FAIL", "1")
+    with pytest.raises(RuntimeError, match="status unavailable"):
+        await run.release("9.0", effect, State())
+    calls = (fakes / "cc-remote").read_text().splitlines()
+    assert not any(c.startswith("destroy ") for c in calls)
+    monkeypatch.delenv("FAKE_STATUS_FAIL")
+
+    # Malformed inventory must also fail closed without destroying.
+    (fakes / "cc-remote").write_text("")
+    monkeypatch.setenv("FAKE_RECORDED", "123")
+    with pytest.raises(ValueError, match="invalid workspaces inventory"):
+        await run.release("9.1", effect, State())
+    assert not any(c.startswith("destroy ") for c in (fakes / "cc-remote").read_text().splitlines())
+
+    # Unknown machine on both stream header and inventory must skip without destroying or acknowledging host.released.
+    (fakes / "cc-remote").write_text("")
+    (no_host_dir := tmp_path / "nohost").mkdir()
+    no_host = spool(no_host_dir, {"type": "ccu.start", "workspace": "w-1", "step": "ccu-6-0"}, b"")
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    out = await run.release(
+        "9.2", Effect("host.release", {"release": "release-run-6", "stream": str(no_host)}), State()
+    )
+    assert out == ("host.release.skipped", "release-run-6", {"host": None, "workspace": "w-1"})
+    assert not any(c.startswith("destroy ") for c in (fakes / "cc-remote").read_text().splitlines())
+
+
+async def test_unstarted_retry_on_kept_workspace_retains_original_session_and_releases_once_done(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wrap_cc_remote(fakes, '  "destroy "*) ;;')
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1", "machine": "m-1"}]')
+    (orig_dir := tmp_path / "orig").mkdir()
+    orig_stream = spool(
+        orig_dir,
+        {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-3-0"},
+        b'{"type":"system","session_id":"sess-orig"}\n',
+    )
+    (retry_dir := tmp_path / "retry").mkdir()
+    retry_stream = spool(
+        retry_dir,
+        {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-5-0", "kept": True},
+        b"",
+    )
+    step_dir = fakes / "box" / ".cc-remote" / "steps" / "ccu-3-0"
+    step_dir.mkdir(parents=True)
+    (step_dir / "lock").write_text("")
+    (step_dir / "exit").write_text("1\n")
+
+    def start_lost_then_unstarted(*, capped_retry: bool = False) -> tuple[Story, str]:
+        s = routed()
+        if capped_retry:
+            s("budget.configured", BUDGET, **(DEFAULT | {"caps": 1}))
+        s("task", "ask-1", brief="work", role="builder")
+        tid = next(t.id for t in s.state.of(Task))
+        r1 = next(r.id for r in s.state.live(Run) if r.about == tid)
+        s("run.started", r1, host="m-1", workspace="w-1", stream=str(orig_stream), pid=7)
+        assert not any(e.kind == "host.release" for e in s("run.ended", r1, outcome="lost"))
+        r2 = next(r.id for r in s.state.live(Run) if r.about == tid)
+        s("run.started", r2, host="m-1", workspace="w-1", stream=str(retry_stream), pid=8)
+        if capped_retry:
+            s("task", "ask-1", brief="fills cap", role="builder")
+            blocker = next(t for t in s.state.of(Task) if t.id != tid)
+            s.state = s.state.put(replace(blocker, rank=0))
+        eff = s("run.ended", r2, outcome="unstarted")
+        assert s.state[tid].open and not any(e.kind == "host.release" for e in eff)
+        assert reduce.kept_run(s.state, tid) == s.state[r1]
+        assert reduce.held_hosts(s.state)[0] >= {"w-1"} and reduce.held_hosts(s.state)[1] >= {"m-1"}
+        return s, tid
+
+    # 1. Original session is retained for the pending retry and BoxHost.release refuses to destroy it.
+    story_ok, tid_ok = start_lost_then_unstarted()
+    info = await run.kept(story_ok.state, tid_ok)
+    assert info == {"host": "m-1", "workspace": "w-1", "step": None, "session": "sess-orig"}
+    rel_check = await run.release(
+        "9.0", Effect("host.release", {"release": "release-run-3", "stream": str(orig_stream)}), story_ok.state
+    )
+    assert rel_check == ("host.release.skipped", "release-run-3", {"host": "m-1", "workspace": "w-1"})
+    assert not (fakes / "cc-remote").read_text().splitlines() or not any(
+        c.startswith("destroy ") for c in (fakes / "cc-remote").read_text().splitlines()
+    )
+    r3_ok = next(r.id for r in story_ok.state.live(Run) if r.about == tid_ok)
+    story_ok("run.started", r3_ok, host="m-1", workspace="w-1", stream="/s/7.jsonl", pid=9)
+    done_ok = story_ok("run.ended", r3_ok, outcome="ok")
+    assert [e for e in done_ok if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{r3_ok}", "stream": "/s/7.jsonl"})
+    ]
+    assert reduce.kept_run(story_ok.state, tid_ok) is None
+
+    # 2. Second unstarted retry (on the kept workspace) closes task and releases original workspace once.
+    story_u1, tid_u1 = start_lost_then_unstarted()
+    r1_u1 = reduce.kept_run(story_u1.state, tid_u1).id
+    r3_u1 = next(r.id for r in story_u1.state.live(Run) if r.about == tid_u1)
+    story_u1("run.started", r3_u1, host="m-1", workspace="w-1", stream="/s/7.jsonl", pid=9)
+    done_u1 = story_u1("run.ended", r3_u1, outcome="unstarted")
+    assert not story_u1.state[tid_u1].open and story_u1.state[tid_u1].outcome == "unstarted"
+    assert [e for e in done_u1 if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{r1_u1}", "stream": str(orig_stream)})
+    ]
+
+    # 3. Second unstarted retry without a stream closes task and releases original workspace once.
+    story_u2, tid_u2 = start_lost_then_unstarted()
+    r1_u2 = reduce.kept_run(story_u2.state, tid_u2).id
+    r3_u2 = next(r.id for r in story_u2.state.live(Run) if r.about == tid_u2)
+    done_u2 = story_u2("run.ended", r3_u2, outcome="unstarted")
+    assert not story_u2.state[tid_u2].open and story_u2.state[tid_u2].outcome == "unstarted"
+    assert [e for e in done_u2 if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{r1_u2}", "stream": str(orig_stream)})
+    ]
+
+    # 4. Task stopped while pending retry is queued at host cap releases original workspace once.
+    story_cap, tid_cap = start_lost_then_unstarted(capped_retry=True)
+    r1_cap = reduce.kept_run(story_cap.state, tid_cap).id
+    assert not any(r.about == tid_cap for r in story_cap.state.live(Run))
+    stopped_cap = story_cap("task.stopped", tid_cap, run="run-2", why="cancelled")
+    assert [e for e in stopped_cap if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{r1_cap}", "stream": str(orig_stream)})
+    ]
+
+    # 5. Task stopped while pending retry is live without a stream waits until retry ends, then releases once.
+    story_stop, tid_stop = start_lost_then_unstarted()
+    r1_stop = reduce.kept_run(story_stop.state, tid_stop).id
+    r3_stop = next(r.id for r in story_stop.state.live(Run) if r.about == tid_stop)
+    stop_eff = story_stop("task.stopped", tid_stop, run="run-2", why="cancelled")
+    assert not any(e.kind == "host.release" for e in stop_eff)
+    assert reduce.held_hosts(story_stop.state)[0] >= {"w-1"}
+    ended_stop = story_stop("run.ended", r3_stop, outcome="stopped")
+    assert [e for e in ended_stop if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{r1_stop}", "stream": str(orig_stream)})
+    ]
 
 
 async def test_daemon_restart_safely_reconciles_already_stranded_workspaces_once(
@@ -1985,6 +2172,8 @@ async def test_daemon_restart_safely_reconciles_already_stranded_workspaces_once
         {"name": "w-recovered", "machine": "m-recovered"},
         {"name": "w-shared", "machine": "m-shared"},
         {"name": "w-external", "machine": "m-shared"},
+        {"name": "w-ok-shared", "machine": "m-ok-shared"},
+        {"name": "w-ok-ext", "machine": "m-ok-shared"},
     ]
     monkeypatch.setenv("FAKE_RECORDED", json.dumps(boxes))
 
@@ -2000,6 +2189,7 @@ async def test_daemon_restart_safely_reconciles_already_stranded_workspaces_once
     already_stream = mk_stream("already", "m-already", "w-already", "ccu-15-0")
     rec_stream = mk_stream("rec", "m-recovered", "w-recovered", "ccu-16-0")
     shared_stream = mk_stream("shared", "m-shared", "w-shared", "ccu-18-0")
+    ok_shared_stream = mk_stream("okshared", "m-ok-shared", "w-ok-shared", "ccu-19-0")
 
     def make_task(tid: str, outcome: str | None) -> Task:
         return Task(
@@ -2048,13 +2238,16 @@ async def test_daemon_restart_safely_reconciles_already_stranded_workspaces_once
         make_run("run-17", "task-16", "m-recovered", "w-recovered", rec_stream, "ok", 107.0),
         make_task("task-18", "lost"),
         make_run("run-18", "task-18", "m-shared", "w-shared", shared_stream, "lost", 108.0),
+        make_task("task-19", "ok"),
+        make_run("run-19", "task-19", "m-ok-shared", "w-ok-shared", ok_shared_stream, "ok", 109.0),
     )
     db = tmp_path / "restart.db"
     log = Log(db)
     log.persist(State(), replace(seed, seq=1), {}, full=True)
-    log.append(
+    s, _ = log.append(
         replace(seed, seq=1), 110.0, "host.released", "release-run-15", {"host": "m-already", "workspace": "w-already"}
     )
+    log.append(s, 111.0, "host.release.skipped", "release-run-19", {"host": "m-ok-shared", "workspace": "w-ok-shared"})
     log.db.close()
 
     async def noop(id: str, effect: Effect, state: State) -> Outcome:
@@ -2065,25 +2258,59 @@ async def test_daemon_restart_safely_reconciles_already_stranded_workspaces_once
     restarted.started()
     await settle(restarted)
     destroyed = [c for c in (fakes / "cc-remote").read_text().splitlines() if c.startswith("destroy ")]
-    assert destroyed == ["destroy w-nostream --config c.yaml", "destroy w-orphan --config c.yaml"]
+    assert sorted(destroyed) == ["destroy w-nostream --config c.yaml", "destroy w-orphan --config c.yaml"]
     assert {e.subject for e in restarted.log.events() if e.kind == "host.released"} == {
         "release-run-10",
         "release-run-11",
         "release-run-15",
-        "release-run-18",
     }
+    assert {e.subject for e in restarted.log.events() if e.kind == "host.release.skipped"} == {
+        "release-run-18",
+        "release-run-19",
+    }
+    assert not list(restarted.state.live(Release))
     restarted.log.db.close()
 
-    # A second restart must not re-release already reconciled workspaces.
+    # A second restart while still shared skips again without re-releasing done workspaces or spinning.
     (fakes / "cc-remote").write_text("")
     again = Daemon(Log(db), execs)
     again.started()
     await settle(again)
     assert not [c for c in (fakes / "cc-remote").read_text().splitlines() if c.startswith("destroy ")]
-    assert not [e for e in again.log.events()[-1:] if e.data.get("stranded")]
+    started_ev = next(e for e in reversed(again.log.events()) if e.kind == "daemon.started")
+    assert sorted(started_ev.data.get("stranded", ())) == ["run-18", "run-19"]
+    assert not list(again.state.live(Release))
     again.log.db.close()
 
-    # Replaying a full log containing terminal loss + daemon.started(stranded) + host.released folds cleanly.
+    # Once external siblings leave, the next restart retries and releases both skipped workspaces once.
+    (fakes / "cc-remote").write_text("")
+    unshared = [b for b in boxes if b["name"] not in ("w-external", "w-ok-ext")]
+    monkeypatch.setenv("FAKE_RECORDED", json.dumps(unshared))
+    cleared = Daemon(Log(db), execs)
+    cleared.started()
+    await settle(cleared)
+    destroyed3 = [c for c in (fakes / "cc-remote").read_text().splitlines() if c.startswith("destroy ")]
+    assert sorted(destroyed3) == ["destroy w-ok-shared --config c.yaml", "destroy w-shared --config c.yaml"]
+    assert {e.subject for e in cleared.log.events() if e.kind == "host.released"} == {
+        "release-run-10",
+        "release-run-11",
+        "release-run-15",
+        "release-run-18",
+        "release-run-19",
+    }
+    cleared.log.db.close()
+
+    # A fourth restart finds nothing left to release.
+    (fakes / "cc-remote").write_text("")
+    final = Daemon(Log(db), execs)
+    final.started()
+    await settle(final)
+    assert not [c for c in (fakes / "cc-remote").read_text().splitlines() if c.startswith("destroy ")]
+    final_ev = next(e for e in reversed(final.log.events()) if e.kind == "daemon.started")
+    assert not final_ev.data.get("stranded")
+    final.log.db.close()
+
+    # Replaying a full log containing terminal loss + skipped retry + later host.released folds cleanly.
     full_db = tmp_path / "replay.db"
     replay_log = Log(full_db)
     s = State()
@@ -2097,8 +2324,9 @@ async def test_daemon_restart_safely_reconciles_already_stranded_workspaces_once
         s, _ = replay_log.append(s, at, kind, sub, data)
     retry_id = next(r.id for r in s.live(Run) if r.about == "task-3")
     s, _ = replay_log.append(s, 6.0, "run.ended", retry_id, {"outcome": "lost"})
-    s, _ = replay_log.append(s, 7.0, "daemon.started", "daemon", {"following": [], "stranded": ["run-3"]})
-    s, _ = replay_log.append(s, 8.0, "host.released", "release-run-3", {"host": "m-1", "workspace": "w-1"})
+    s, _ = replay_log.append(s, 7.0, "host.release.skipped", "release-run-3", {"host": "m-1", "workspace": "w-1"})
+    s, _ = replay_log.append(s, 8.0, "daemon.started", "daemon", {"following": [], "stranded": ["run-3"]})
+    s, _ = replay_log.append(s, 9.0, "host.released", "release-run-3", {"host": "m-1", "workspace": "w-1"})
     rebuilt = replay_log.replay(rebuild=True)
     assert "release-run-3" not in rebuilt.subjects and not rebuilt["task-3"].open
     replay_log.db.close()

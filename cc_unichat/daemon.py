@@ -271,7 +271,8 @@ class Daemon:
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
-        orphan = reduce.stranded(self.state)
+        skip = {s.removeprefix("release-") for s in self.log.last_at("host.release.skipped")}
+        orphan = reduce.stranded(self.state, skip)
         done = self.log.last_at("host.released", [f"release-{r.id}" for r in orphan])
         stranded = [r.id for r in orphan if f"release-{r.id}" not in done]
         pairs = (("titling", titling), ("answered_at", answered_at), ("stranded", stranded))
@@ -279,11 +280,8 @@ class Daemon:
         if stale := {
             id
             for id, e in pending
-            if e.kind == "run.stop"
-            and isinstance(r := state.subjects.get(e.data["run"]), Run)
-            and r.open
-            and r.lapses == 0
-            and not reduce.task_stopped(state, r)
+            if e.kind == "run.stop" and isinstance(r := state.subjects.get(e.data["run"]), Run)
+            if r.open and r.lapses == 0 and not reduce.task_stopped(state, r)
         }:
             self.log.drop(*stale)
             for task in [t for t in self.running if t.get_name() in stale]:

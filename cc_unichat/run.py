@@ -763,17 +763,9 @@ def summary(event: Mapping[str, Any]) -> str | None:
     return None
 
 
-CURSOR_TOOLS = {
-    "run_terminal_cmd": "Shell",
-    "read_file": "Read",
-    "edit_file": "Edit",
-    "write_file": "Write",
-    "delete_file": "Delete",
-    "grep_search": "Grep",
-    "file_search": "Glob",
-    "web_fetch": "WebFetch",
-    "web_search": "WebSearch",
-}
+CURSOR_TOOLS = {"run_terminal_cmd": "Shell", "read_file": "Read", "edit_file": "Edit", "write_file": "Write"}
+CURSOR_TOOLS |= {"delete_file": "Delete", "grep_search": "Grep", "file_search": "Glob", "web_fetch": "WebFetch"}
+CURSOR_TOOLS["web_search"] = "WebSearch"
 ACTION_TOOLS = frozenset("Read Edit Write MultiEdit NotebookEdit Delete Grep Glob WebFetch WebSearch".split())
 SHELL_WRAP = re.compile(r"^(?:/\S+/)?(?:z|ba)?sh\s+-[a-z]*c\s+")
 STEP_ARGS = tuple("command pattern globPattern query path file_path url targetDirectory prompt title".split())
@@ -1012,7 +1004,10 @@ STEP_PROBE = (
 
 
 async def box_workspaces() -> list[dict[str, Any]]:
-    return json.loads(await output(*remote("status")))["workspaces"] or []
+    raw = json.loads(await output(*remote("status")))["workspaces"]
+    if raw is not None and not (isinstance(raw, list) and all(isinstance(w, dict) for w in raw)):
+        raise ValueError("invalid workspaces inventory")
+    return raw or []
 
 
 def attach_argv(head: Mapping[str, Any], offset: int) -> list[str]:
@@ -1072,7 +1067,7 @@ class Host:
         if await ours(run.pid, stream):
             os.killpg(run.pid, signal.SIGTERM)
 
-    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
+    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         return {"host": head.get("host"), "workspace": head.get("workspace")}
 
 
@@ -1130,22 +1125,24 @@ class BoxHost(Host):
         task.add_done_callback(lambda _: ATTACHING.pop(run.id, None))
         return await asyncio.shield(task)
 
-    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
-        workspace, box_host = head.get("workspace"), head.get("host")
-        busy_ws, busy_hosts = reduce.held_hosts(state)
-        if workspace and workspace not in busy_ws and box_host not in busy_hosts:
-            boxes: list[dict[str, Any]] = []
-            with suppress(Exception):
-                boxes = await box_workspaces()
-            mine = next((w.get("machine") for w in boxes if w.get("name") == workspace), None) or box_host
-            shared = bool(mine and any(w.get("name") != workspace and w.get("machine") == mine for w in boxes))
-            if not shared and mine not in busy_hosts:
-                try:
-                    await output(*remote("destroy", workspace))
-                except RuntimeError:
-                    if any(w["name"] == workspace for w in await box_workspaces()):
-                        raise
-        return {"host": box_host, "workspace": workspace}
+    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
+        ws, box_host, (busy_ws, busy_hosts) = head.get("workspace"), head.get("host"), reduce.held_hosts(state)
+        if not ws or ws in busy_ws:
+            return None if ws else {"host": box_host, "workspace": ws}
+        boxes = await box_workspaces()
+        entry = next((w for w in boxes if w.get("name") == ws), None)
+        others, actual = [w for w in boxes if w.get("name") != ws], entry.get("machine") if entry else None
+        mine, shared = actual or box_host, any(w.get("machine") in (None, "", actual or box_host) for w in others)
+        if entry is None and (not box_host or box_host in busy_hosts or shared):
+            return {"host": box_host, "workspace": ws}
+        if entry and (not mine or (not actual and (others or busy_hosts)) or shared or {box_host, mine} & busy_hosts):
+            return None
+        try:
+            await output(*remote("destroy", ws))
+        except RuntimeError:
+            if any(w.get("name") == ws for w in await box_workspaces()):
+                raise
+        return {"host": box_host, "workspace": ws}
 
 
 class CursorHost(Host):
@@ -1193,10 +1190,11 @@ class CursorHost(Host):
         await client.cancel(aid, rid)
         return await cursor_paid(client, head, rid)
 
-    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
+    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         aid, host_name = head["agent_id"], head["host"]
-        if not any(r.host == host_name for r in state.live(Run)):
-            await cursor_client().archive(aid)
+        if any(r.host == host_name for r in state.live(Run)):
+            return None
+        await cursor_client().archive(aid)
         return {"host": host_name, "workspace": aid}
 
 
@@ -1276,7 +1274,9 @@ async def release(id: str, effect: Effect, state: State) -> Outcome:
     if not head and isinstance(r := state.subjects.get(effect.data["release"].removeprefix("release-")), Run):
         if r.workspace and hosts.host(r) in ("remote", BOX):
             head = {"host": r.host, "workspace": r.workspace, "step": ""}
-    return "host.released", effect.data["release"], await host_driver(head).release(stream, head, state)
+    done = await host_driver(head).release(stream, head, state)
+    data = done if done is not None else {"host": head.get("host"), "workspace": head.get("workspace")}
+    return ("host.released" if done is not None else "host.release.skipped"), effect.data["release"], data
 
 
 def read_pid(path: Path) -> int | None:
