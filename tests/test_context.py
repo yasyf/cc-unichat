@@ -4617,7 +4617,9 @@ async def test_research_run_ending_during_pending_handoff_avoids_duplicate_rs_an
     assert [e for _, e in end_b if e.kind == "context.file"] == []
     wk_b, ws_b, wd_b = await context.write(put_b[0][0], put_b[0][1], state)
     assert wk_b == "context.written" and wd_b["pr"].endswith("/202")
-    state, _ = log.append(state, ts + 3.3, wk_b, ws_b, wd_b)
+    state, wb_out = log.append(state, ts + 3.3, wk_b, ws_b, wd_b)
+    assert [e.data["run"] for _, e in wb_out if e.kind == "context.file"] == [run_a]
+    assert state[run_a].filed is True and state[run_b].filed is False
     assert (state["store-v2/OB001"].pr, state["store-v2/OB001"].run, state["store-v2/OB001"].prior["run"]) == (
         202,
         run_b,
@@ -4680,7 +4682,7 @@ async def test_research_run_ending_during_pending_handoff_avoids_duplicate_rs_an
         assert [e.data["run"] for _, e in end_f if e.kind == "context.file"] == [run_f]
 
     # 5. Failure AFTER run.ended (unconfirmed OPEN owner): no premature RS, unconfirmed owner untouched,
-    #    no attribution to failing run, and lane wakes with failure.
+    #    lane wakes with failure, and late failure reconciles exactly one fallback RS for the failing run.
     pr_states[202] = "OPEN"
     run_late = start_research(ts + 9.0, "Late-failing probe")
     state, put_late = log.append(
@@ -4703,9 +4705,11 @@ async def test_research_run_ending_during_pending_handoff_avoids_duplicate_rs_an
     assert flk == "context.failed" and "PR #202 is open" in fld["error"]
     state, woke_late = log.append(state, ts + 9.3, flk, fls, fld)
     assert [e.data["lane"] for _, e in woke_late if e.kind == "run.start"] == ["lane-store"]
+    late_filed = [e for _, e in woke_late if e.kind == "context.file"]
+    assert [e.data["run"] for e in late_filed] == [run_late] and state[run_late].filed is True
     assert state["store-v2/OB001"] == owner_202
     assert run_late not in pages.produced(state)
-    assert log.replay()["store-v2/OB001"] == owner_202
+    assert log.replay()["store-v2/OB001"] == owner_202 and log.replay()[run_late].filed is True
 
 
 @pytest.mark.anyio
@@ -5040,3 +5044,592 @@ async def test_failed_targeted_reread_preserves_paths_for_bounded_retry_and_next
     state, _ = log.append(state, ts + 270.1, *await context.read(sync_c[0], sync_c[1], state))
     assert (state["store-v2/notes-lane-a"].title, state["store-v2/notes-lane-a"].status) == ("Notes A3", "closed")
     assert log.replay()["store-v2/notes-lane-a"] == state["store-v2/notes-lane-a"]
+
+
+@pytest.mark.anyio
+async def test_research_fallback_reconciles_failures_before_and_after_end_closure_reverted_claims_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    ob1_path = "context/store-v2/observations/OB001-base.md"
+    notes_path = "context/store-v2/lanes/lane-store/notes.md"
+    (clone / ob1_path).parent.mkdir(parents=True)
+    (clone / notes_path).parent.mkdir(parents=True)
+    (clone / ob1_path).write_text(
+        "---\nid: OB001\nkind: observation\nstatus: open\nlane: lane-store\ncites: [RQ001]\n---\n# Base OB001\n"
+    )
+    (clone / notes_path).write_text("---\nkind: notes\nstatus: open\nlane: lane-store\n---\n# Base notes\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed base records")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    default_ref = git(origin, "symbolic-ref", "HEAD")
+    sha0 = git(clone, "rev-parse", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    prs, base_gh = merge_gh(origin, default_ref, 400)
+    pr_states: dict[int, str] = {}
+    hold_prs: set[int] = set()
+
+    async def fake_gh(*argv: str) -> str:
+        if argv[:2] == ("pr", "view"):
+            return json.dumps({"state": pr_states.get(int(argv[2]), "OPEN")})
+        if argv[:2] == ("pr", "merge"):
+            num = int(argv[2].rstrip("/").rpartition("/")[2])
+            if num in hold_prs:
+                pr_states[num] = "OPEN"
+                return ""
+            res = await base_gh(*argv)
+            pr_states[num] = "MERGED"
+            return res
+        return await base_gh(*argv)
+
+    monkeypatch.setattr(context, "gh", fake_gh)
+
+    log = Log(tmp_path / "log.db")
+    ts = 1796601600.0
+    state, init_out = log.append(
+        State(), ts, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}
+    )
+    init_read = next(item for item in init_out if item[1].kind == "context.read")
+    state, _ = log.append(state, ts + 0.5, *await context.read(init_read[0], init_read[1], state))
+    state = state.put(
+        state["store-v2/OB001"].__class__(**{**state["store-v2/OB001"].__dict__, "run": "run-old"}),
+        state["store-v2/notes-lane-store"].__class__(
+            **{**state["store-v2/notes-lane-store"].__dict__, "run": "run-old"}
+        ),
+    )
+    state, asked_out = log.append(state, ts + 1.0, "lane.asked", "lane-store", {"text": "Research context"})
+    ask_id = f"ask-{state.seq}"
+
+    def drain_owner(at: float, outbox: list[tuple[str, Effect]]) -> None:
+        nonlocal state
+        for _, eff in outbox:
+            if eff.kind == "run.start" and eff.data.get("role") == "owner":
+                state, _ = log.append(state, at, "run.ended", eff.data["run"], {"outcome": "ok"})
+
+    drain_owner(ts + 1.05, asked_out)
+
+    def start_research(at: float, brief: str) -> str:
+        nonlocal state
+        state, out = log.append(state, at, "task", ask_id, {"brief": brief, "role": "research"})
+        return next(e.data["run"] for _, e in out if e.kind == "run.start")
+
+    # 1. Edit OB001 pending at run.ended -> PR closes -> reverts OB001 to run-old AND files RS once;
+    #    a duplicate failure or a failure of the fallback RS itself never files a second RS.
+    hold_prs.add(401)
+    r_close = start_research(ts + 2.0, "Edit OB001 then PR closes")
+    state, p_close = log.append(
+        state,
+        ts + 2.1,
+        "context.put",
+        "lane-store",
+        {
+            "name": "ob1.md",
+            "text": "---\nid: OB001\nkind: observation\n---\n# Closed edit\n",
+            "read": sha0,
+            "run": r_close,
+        },
+    )
+    state, _ = log.append(state, ts + 2.2, *await context.write(p_close[0][0], p_close[0][1], state))
+    assert (state["store-v2/OB001"].pr, state["store-v2/OB001"].run) == (401, r_close)
+    state, e_close_end = log.append(
+        state, ts + 2.3, "run.ended", r_close, {"outcome": "ok", "result": "Edit findings."}
+    )
+    assert [e for _, e in e_close_end if e.kind == "context.file"] == []
+    pr_states[401] = "CLOSED"
+    rec_c = Recorder(state)
+    cci.take(
+        rec_c, record("pull_request", "closed", {"repo": "o/docs", "base": "main", "branch": "b"}, prs=("o/docs#401",))
+    )
+    state, close_out = log.append(state, ts + 2.4, *rec_c.submitted[0])
+    drain_owner(ts + 2.45, close_out)
+    assert (state["store-v2/OB001"].run, state["store-v2/OB001"].status, state["store-v2/OB001"].pr) == (
+        "run-old",
+        "open",
+        None,
+    )
+    filed_c = [e for _, e in close_out if e.kind == "context.file"]
+    assert [e.data["run"] for e in filed_c] == [r_close] and state[r_close].filed is True
+    # Executing fallback RS and then failing that fallback write must NOT infinite-loop / re-file.
+    fk_rs, fs_rs, fd_rs = await context.file_result("rs.0", filed_c[0], state)
+    state, rs_put = log.append(state, ts + 2.5, fk_rs, fs_rs, fd_rs)
+    rs_id = rs_put[0][1].data["id"]
+    state, rs_fail = log.append(
+        state,
+        ts + 2.6,
+        "context.failed",
+        rs_id,
+        {
+            "op": "context.write",
+            "id": rs_id,
+            "path": state[rs_id].path,
+            "repo": "o/docs",
+            "lane": "lane-store",
+            "op_id": rs_put[0][1].data["op"],
+            "error": "push failed",
+        },
+    )
+    drain_owner(ts + 2.65, rs_fail)
+    assert [e for _, e in rs_fail if e.kind == "context.file"] == []
+
+    # 2. Edit OB001 pending at run.ended -> write fails via effect.failed -> reverts to run-old and files RS once.
+    r_ef = start_research(ts + 3.0, "Edit OB001 then effect.failed")
+    state, p_ef = log.append(
+        state,
+        ts + 3.1,
+        "context.put",
+        "lane-store",
+        {"name": "ob1.md", "text": "---\nid: OB001\nkind: observation\n---\n# Crash edit\n", "read": sha0, "run": r_ef},
+    )
+    state, e_ef_end = log.append(state, ts + 3.2, "run.ended", r_ef, {"outcome": "ok", "result": "Crash findings."})
+    assert [e for _, e in e_ef_end if e.kind == "context.file"] == []
+    state, ef_out = log.append(state, ts + 3.3, "effect.failed", p_ef[0][0], {"kind": "context.write", "error": "boom"})
+    drain_owner(ts + 3.35, ef_out)
+    assert state["store-v2/OB001"].run == "run-old"
+    assert [e.data["run"] for _, e in ef_out if e.kind == "context.file"] == [r_ef]
+
+    # 3. Edit OB001 pending at run.ended -> PR closes and is discovered via context.indexed(closed=[pr]):
+    #    restores prior run-old (never misattributes main to closed PR's run) and files RS once.
+    hold_prs.add(402)
+    r_idx = start_research(ts + 4.0, "Edit OB001 then indexed closed")
+    state, p_idx = log.append(
+        state,
+        ts + 4.1,
+        "context.put",
+        "lane-store",
+        {
+            "name": "ob1.md",
+            "text": "---\nid: OB001\nkind: observation\n---\n# Indexed close\n",
+            "read": sha0,
+            "run": r_idx,
+        },
+    )
+    state, _ = log.append(state, ts + 4.2, *await context.write(p_idx[0][0], p_idx[0][1], state))
+    assert (state["store-v2/OB001"].pr, state["store-v2/OB001"].run) == (402, r_idx)
+    state, e_idx_end = log.append(state, ts + 4.3, "run.ended", r_idx, {"outcome": "ok", "result": "Indexed findings."})
+    assert [e for _, e in e_idx_end if e.kind == "context.file"] == []
+    pr_states[402] = "CLOSED"
+    state, m_idx = log.append(state, ts + 4.4, "context.merged", "o/docs", {"commit": sha0, "number": 499})
+    ik, isub, idata = await context.read(m_idx[0][0], m_idx[0][1], state)
+    assert 402 in idata.get("closed", [])
+    state, idx_out = log.append(state, ts + 4.5, ik, isub, idata)
+    assert (state["store-v2/OB001"].run, state["store-v2/OB001"].status, state["store-v2/OB001"].pr) == (
+        "run-old",
+        "open",
+        None,
+    )
+    assert [e.data["run"] for _, e in idx_out if e.kind == "context.file"] == [r_idx]
+
+    # 4. Edit OB001 pending at run.ended -> PR closes -> another run probes with unchanged content ->
+    #    reconciles closed PR's original run once without filing fallback for the unchanged prober.
+    hold_prs.add(403)
+    r_orig = start_research(ts + 5.0, "Edit OB001 then unchanged prober")
+    state, p_orig = log.append(
+        state,
+        ts + 5.1,
+        "context.put",
+        "lane-store",
+        {
+            "name": "ob1.md",
+            "text": "---\nid: OB001\nkind: observation\n---\n# Closed orig\n",
+            "read": sha0,
+            "run": r_orig,
+        },
+    )
+    state, _ = log.append(state, ts + 5.2, *await context.write(p_orig[0][0], p_orig[0][1], state))
+    state, _ = log.append(state, ts + 5.3, "run.ended", r_orig, {"outcome": "ok", "result": "Orig findings."})
+    pr_states[403] = "CLOSED"
+    r_unch = start_research(ts + 5.4, "Unchanged prober after close")
+    exact_ob1 = git(origin, "show", f"{sha0}:{ob1_path}") + "\n"
+    state, p_unch = log.append(
+        state, ts + 5.5, "context.put", "lane-store", {"name": "ob1.md", "text": exact_ob1, "read": sha0, "run": r_unch}
+    )
+    state, end_unch = log.append(state, ts + 5.6, "run.ended", r_unch, {"outcome": "ok", "result": "Already matches."})
+    assert [e for _, e in end_unch if e.kind == "context.file"] == []
+    uk, us, ud = await context.write(
+        p_unch[0][0], Effect("context.write", p_unch[0][1].data | {"text": exact_ob1}), state
+    )
+    assert uk == "context.written" and ud.get("unchanged") is True
+    state, unch_out = log.append(state, ts + 5.7, uk, us, ud)
+    assert state["store-v2/OB001"].run == "run-old"
+    assert [e.data["run"] for _, e in unch_out if e.kind == "context.file"] == [r_orig]
+    assert state[r_orig].filed is True and state[r_unch].filed is False
+
+    # 5. Failed new numbered record BEFORE run.ended AND AFTER run.ended must NOT suppress fallback.
+    r_new_before = start_research(ts + 6.0, "New OB fails before end")
+    state, p_nb = log.append(
+        state,
+        ts + 6.1,
+        "context.put",
+        "lane-store",
+        {"name": "ob_new.md", "text": "---\nkind: observation\n---\n# New OB fail before\n", "run": r_new_before},
+    )
+    nb_id = p_nb[0][1].data["id"]
+    state, nb_fail = log.append(
+        state,
+        ts + 6.2,
+        "context.failed",
+        nb_id,
+        {
+            "op": "context.write",
+            "id": nb_id,
+            "path": state[nb_id].path,
+            "repo": "o/docs",
+            "lane": "lane-store",
+            "op_id": p_nb[0][1].data["op"],
+            "error": "git push failed",
+        },
+    )
+    drain_owner(ts + 6.25, nb_fail)
+    assert [e for _, e in nb_fail if e.kind == "context.file"] == []
+    assert (state[nb_id].status, state[nb_id].run, state[nb_id].commit) == ("failed", r_new_before, "")
+    state, nb_end = log.append(
+        state, ts + 6.3, "run.ended", r_new_before, {"outcome": "ok", "result": "Before findings."}
+    )
+    assert [e.data["run"] for _, e in nb_end if e.kind == "context.file"] == [r_new_before]
+
+    hold_prs.add(404)
+    r_new_after = start_research(ts + 7.0, "New OB fails after end")
+    state, p_na = log.append(
+        state,
+        ts + 7.1,
+        "context.put",
+        "lane-store",
+        {"name": "ob_new2.md", "text": "---\nkind: observation\n---\n# New OB fail after\n", "run": r_new_after},
+    )
+    na_id = p_na[0][1].data["id"]
+    state, _ = log.append(state, ts + 7.2, *await context.write(p_na[0][0], p_na[0][1], state))
+    state, na_end = log.append(
+        state, ts + 7.3, "run.ended", r_new_after, {"outcome": "ok", "result": "After findings."}
+    )
+    assert [e for _, e in na_end if e.kind == "context.file"] == []
+    pr_states[404] = "CLOSED"
+    rec_na = Recorder(state)
+    cci.take(
+        rec_na, record("pull_request", "closed", {"repo": "o/docs", "base": "main", "branch": "b"}, prs=("o/docs#404",))
+    )
+    state, na_close = log.append(state, ts + 7.4, *rec_na.submitted[0])
+    drain_owner(ts + 7.45, na_close)
+    assert (state[na_id].status, state[na_id].run, state[na_id].pr) == ("failed", r_new_after, None)
+    assert [e.data["run"] for _, e in na_close if e.kind == "context.file"] == [r_new_after]
+
+    # 6. Multiple writes from one research run:
+    #    - 1st fails while 2nd pending -> no fallback; 2nd lands -> never files fallback.
+    #    - 1st fails while 2nd pending -> no fallback; 2nd also fails -> files fallback exactly once.
+    r_two_ok = start_research(ts + 8.0, "Two puts one succeeds")
+    state, p_t1 = log.append(
+        state,
+        ts + 8.1,
+        "context.put",
+        "lane-store",
+        {"name": "t1.md", "text": "---\nkind: observation\n---\n# Two fail first\n", "run": r_two_ok},
+    )
+    state, p_t2 = log.append(
+        state,
+        ts + 8.2,
+        "context.put",
+        "lane-store",
+        {"name": "t2.md", "text": "---\nkind: observation\n---\n# Two land second\n", "run": r_two_ok},
+    )
+    t1_id, t2_id = p_t1[0][1].data["id"], p_t2[0][1].data["id"]
+    state, _ = log.append(state, ts + 8.3, "run.ended", r_two_ok, {"outcome": "ok", "result": "Two puts findings."})
+    state, t1_fail = log.append(
+        state,
+        ts + 8.4,
+        "context.failed",
+        t1_id,
+        {
+            "op": "context.write",
+            "id": t1_id,
+            "path": state[t1_id].path,
+            "repo": "o/docs",
+            "lane": "lane-store",
+            "op_id": p_t1[0][1].data["op"],
+            "error": "failed",
+        },
+    )
+    drain_owner(ts + 8.45, t1_fail)
+    assert [e for _, e in t1_fail if e.kind == "context.file"] == [] and state[r_two_ok].filed is False
+    wk_t2, ws_t2, wd_t2 = await context.write(p_t2[0][0], p_t2[0][1], state)
+    t2_pr = int(wd_t2["pr"].rstrip("/").rpartition("/")[2])
+    state, _ = log.append(state, ts + 8.5, wk_t2, ws_t2, wd_t2)
+    _, sha_t2 = prs[t2_pr]
+    state, m_t2 = log.append(state, ts + 8.6, "context.merged", "o/docs", {"commit": sha_t2, "number": t2_pr})
+    state, _ = log.append(state, ts + 8.7, *await context.read(m_t2[0][0], m_t2[0][1], state))
+    assert (state[t2_id].run, state[t2_id].commit, state[r_two_ok].filed) == (r_two_ok, sha_t2, False)
+
+    r_two_fail = start_research(ts + 9.0, "Two puts both fail")
+    state, p_f1 = log.append(
+        state,
+        ts + 9.1,
+        "context.put",
+        "lane-store",
+        {"name": "f1.md", "text": "---\nkind: observation\n---\n# Both fail 1\n", "run": r_two_fail},
+    )
+    state, p_f2 = log.append(
+        state,
+        ts + 9.2,
+        "context.put",
+        "lane-store",
+        {"name": "f2.md", "text": "---\nkind: observation\n---\n# Both fail 2\n", "run": r_two_fail},
+    )
+    f1_id, f2_id = p_f1[0][1].data["id"], p_f2[0][1].data["id"]
+    state, _ = log.append(state, ts + 9.3, "run.ended", r_two_fail, {"outcome": "ok", "result": "Both fail findings."})
+    state, f1_out = log.append(
+        state,
+        ts + 9.4,
+        "context.failed",
+        f1_id,
+        {
+            "op": "context.write",
+            "id": f1_id,
+            "path": state[f1_id].path,
+            "repo": "o/docs",
+            "lane": "lane-store",
+            "op_id": p_f1[0][1].data["op"],
+            "error": "err1",
+        },
+    )
+    drain_owner(ts + 9.45, f1_out)
+    assert [e for _, e in f1_out if e.kind == "context.file"] == []
+    state, f2_out = log.append(
+        state,
+        ts + 9.5,
+        "context.failed",
+        f2_id,
+        {
+            "op": "context.write",
+            "id": f2_id,
+            "path": state[f2_id].path,
+            "repo": "o/docs",
+            "lane": "lane-store",
+            "op_id": p_f2[0][1].data["op"],
+            "error": "err2",
+        },
+    )
+    drain_owner(ts + 9.55, f2_out)
+    assert [e.data["run"] for _, e in f2_out if e.kind == "context.file"] == [r_two_fail]
+
+    # 7. Overlapping fixed-id owners: failing earlier op leaves newer owner intact and still reconciles earlier run.
+    r_ov1 = start_research(ts + 10.0, "Overlapping notes owner 1")
+    r_ov2 = start_research(ts + 10.05, "Overlapping notes owner 2")
+    state, p_ov1 = log.append(
+        state,
+        ts + 10.1,
+        "context.put",
+        "lane-store",
+        {"name": "notes.md", "text": "---\nkind: notes\n---\n# Notes 1\n", "run": r_ov1},
+    )
+    state, end_ov1 = log.append(
+        state, ts + 10.2, "run.ended", r_ov1, {"outcome": "ok", "result": "Overlap 1 findings."}
+    )
+    assert [e for _, e in end_ov1 if e.kind == "context.file"] == []
+    state, p_ov2 = log.append(
+        state,
+        ts + 10.3,
+        "context.put",
+        "lane-store",
+        {"name": "notes.md", "text": "---\nkind: notes\n---\n# Notes 2\n", "run": r_ov2},
+    )
+    assert state["store-v2/notes-lane-store"].run == r_ov2
+    state, ov1_fail = log.append(
+        state,
+        ts + 10.4,
+        "context.failed",
+        "store-v2/notes-lane-store",
+        {
+            "op": "context.write",
+            "id": "store-v2/notes-lane-store",
+            "path": notes_path,
+            "repo": "o/docs",
+            "lane": "lane-store",
+            "op_id": p_ov1[0][1].data["op"],
+            "error": "stale",
+        },
+    )
+    drain_owner(ts + 10.45, ov1_fail)
+    assert (state["store-v2/notes-lane-store"].run, state["store-v2/notes-lane-store"].title) == (r_ov2, "Notes 2")
+    assert [e.data["run"] for _, e in ov1_fail if e.kind == "context.file"] == [r_ov1]
+    assert state[r_ov2].filed is False
+
+    # 8. Replay matches live state for every run's filed flag and every record.
+    replayed = log.replay()
+    for rid in (r_close, r_ef, r_idx, r_orig, r_unch, r_new_before, r_new_after, r_two_ok, r_two_fail, r_ov1, r_ov2):
+        assert replayed[rid].filed == state[rid].filed
+    assert replayed["store-v2/OB001"] == state["store-v2/OB001"]
+    assert replayed["store-v2/notes-lane-store"] == state["store-v2/notes-lane-store"]
+
+
+@pytest.mark.anyio
+async def test_multi_repo_scoped_reread_effect_failed_preserves_second_op_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    origin_a, clone_a = init_docs_repo(tmp_path / "a")
+    origin_b, clone_b = init_docs_repo(tmp_path / "b")
+    path_a = "context/proj-a/lanes/lane-a/notes.md"
+    path_b = "context/proj-b/observations/OB001-b.md"
+    (clone_a / path_a).parent.mkdir(parents=True)
+    (clone_b / path_b).parent.mkdir(parents=True)
+    (clone_a / path_a).write_text("---\nkind: notes\nstatus: open\nlane: lane-a\n---\n# Main A\n")
+    (clone_b / path_b).write_text("---\nid: OB001\nkind: observation\nstatus: closed\nlane: lane-a\n---\n# Main B\n")
+    for c in (clone_a, clone_b):
+        git(c, "add", ".")
+        git(c, "commit", "-qm", "seed")
+        git(c, "push", "-qu", "origin", "HEAD")
+        git(c, "remote", "set-head", "origin", "-a")
+    sha_a, sha_b = git(clone_a, "rev-parse", "HEAD"), git(clone_b, "rev-parse", "HEAD")
+    _ = origin_a, origin_b
+
+    monkeypatch.setitem(REPOS, "o/a", Repo("o/a", {"context": "context"}, clone=clone_a))
+    monkeypatch.setitem(REPOS, "o/b", Repo("o/b", {"context": "context"}, clone=clone_b))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    ts = 1796601600.0
+    state, init_out = log.append(
+        State(), ts, "lane.configured", "lane-a", {"model": "fable", "context": "o/a:context/proj-a"}
+    )
+    init_read = next(item for item in init_out if item[1].kind == "context.read")
+    state, _ = log.append(state, ts + 0.5, *await context.read(init_read[0], init_read[1], state))
+
+    # Seed pending records in TWO repos so a single context.failed releases both and emits two scoped reads.
+    rec_a = Record(
+        id="proj-a/notes-lane-a",
+        wait=None,
+        kind="notes",
+        path=path_a,
+        title="Pending A",
+        status="pending",
+        lane="lane-a",
+        commit=sha_a,
+        repo="o/a",
+        pr=None,
+        op="ctx-op-write",
+        prior={"status": "open", "lane": "lane-a", "title": "Stale A", "cites": (), "run": None},
+    )
+    rec_b = Record(
+        id="proj-b/OB001",
+        wait=None,
+        kind="observation",
+        path=path_b,
+        title="Pending B",
+        status="pending",
+        lane="lane-a",
+        commit=sha_b,
+        repo="o/b",
+        pr=77,
+        prior={"status": "open", "lane": "lane-a", "title": "Stale B", "cites": (), "run": None},
+    )
+    state = state.put(rec_a, rec_b)
+
+    state, fail_out = log.append(
+        state,
+        ts + 1.0,
+        "context.failed",
+        "proj-a/notes-lane-a",
+        {
+            "op": "context.write",
+            "id": "proj-a/notes-lane-a",
+            "path": path_a,
+            "repo": "o/a",
+            "lane": "lane-a",
+            "op_id": "ctx-op-write",
+            "error": "push failed",
+            "closed": {"proj-b/OB001": ["o/b", 77]},
+        },
+    )
+    for _, eff in fail_out:
+        if eff.kind == "run.start":
+            state, _ = log.append(state, ts + 1.05, "run.ended", eff.data["run"], {"outcome": "ok"})
+    reads = [item for item in fail_out if item[1].kind == "context.read"]
+    assert len(reads) == 2
+    (id_a, eff_a), (id_b, eff_b) = reads
+    assert (eff_a.data["repo"], eff_b.data["repo"]) == ("o/a", "o/b")
+    assert eff_a.data["op"] == f"ctx-op-{id_a}" and eff_b.data["op"] == f"ctx-op-{id_b}"
+
+    # 1. Second op crashes via effect.failed WHILE first op is still in flight ->
+    #    only second op gets error + retry deadline; first op remains clean.
+    state, ef_b = log.append(state, ts + 2.0, "effect.failed", id_b, {"kind": "context.read", "error": "boom-b"})
+    for _, eff in ef_b:
+        if eff.kind == "run.start":
+            state, _ = log.append(state, ts + 2.05, "run.ended", eff.data["run"], {"outcome": "ok"})
+    op_a, op_b = state[eff_a.data["op"]], state[eff_b.data["op"]]
+    assert op_a.error == "" and op_a.wait is None
+    assert op_b.error == "boom-b" and op_b.records == ((path_b, "proj-b"),) and op_b.wait is not None
+    assert (
+        run.returned(
+            state, context.Event(999, ts + 2.0, "effect.failed", id_b, {"kind": "context.read", "error": "boom-b"})
+        )["context"]["id"]
+        == op_b.id
+    )
+
+    # First op succeeds (dropped); second op retries on deadline and recovers Main B from o/b.
+    state, _ = log.append(state, ts + 2.5, *await context.read(id_a, eff_a, state))
+    assert eff_a.data["op"] not in state.subjects and state["proj-a/notes-lane-a"].title == "Main A"
+    state, retry_out = log.append(
+        state, op_b.wait.deadline, "deadline.fired", op_b.id, {"deadline": op_b.wait.deadline}
+    )
+    retry_b = next(item for item in retry_out if item[1].kind == "context.read")
+    state, _ = log.append(state, op_b.wait.deadline + 0.1, *await context.read(retry_b[0], retry_b[1], state))
+    assert (state["proj-b/OB001"].title, state["proj-b/OB001"].status) == ("Main B", "closed")
+    assert [s for s in state.of(context.Pending) if s.op == "context.read"] == []
+    assert log.replay()["proj-b/OB001"] == state["proj-b/OB001"]
+
+    # 2. First op already succeeded/dropped before second op fails via effect.failed -> second op still preserved.
+    state2, fail_out2 = log.append(
+        state.put(rec_a, rec_b),
+        ts + 30.0,
+        "context.failed",
+        "proj-a/notes-lane-a",
+        {
+            "op": "context.write",
+            "id": "proj-a/notes-lane-a",
+            "path": path_a,
+            "repo": "o/a",
+            "lane": "lane-a",
+            "op_id": "ctx-op-write",
+            "error": "push failed again",
+            "closed": {"proj-b/OB001": ["o/b", 77]},
+        },
+    )
+    for _, eff in fail_out2:
+        if eff.kind == "run.start":
+            state2, _ = log.append(state2, ts + 30.05, "run.ended", eff.data["run"], {"outcome": "ok"})
+    (id_a2, eff_a2), (id_b2, eff_b2) = [item for item in fail_out2 if item[1].kind == "context.read"]
+    state2, _ = log.append(state2, ts + 30.1, *await context.read(id_a2, eff_a2, state2))
+    assert eff_a2.data["op"] not in state2.subjects
+    state2, ef_b2 = log.append(state2, ts + 30.2, "effect.failed", id_b2, {"kind": "context.read", "error": "boom-2"})
+    for _, eff in ef_b2:
+        if eff.kind == "run.start":
+            state2, _ = log.append(state2, ts + 30.25, "run.ended", eff.data["run"], {"outcome": "ok"})
+    op_b2 = state2[eff_b2.data["op"]]
+    assert op_b2.error == "boom-2" and op_b2.records == ((path_b, "proj-b"),) and op_b2.wait is not None
+    assert log.replay()[op_b2.id] == op_b2
+
+    # 3. Daemon.execute attaches "op" on unhandled exception so shifted effect ids still resolve exact Pending.
+    shifted_op = context.Pending(
+        id="ctx-op-999.5",
+        wait=None,
+        op="context.read",
+        repo="o/b",
+        lane="lane-a",
+        records=((path_b, "proj-b"),),
+    )
+
+    async def boom_read(eid: str, eff: Effect, st: State) -> Outcome:
+        raise RuntimeError("unhandled crash")
+
+    d_log = Log(tmp_path / "daemon.db")
+    daemon = Daemon(d_log, {"context.read": boom_read}, now=lambda: ts + 50.0)
+    daemon.state = State().put(shifted_op)
+    await daemon.execute(
+        "999.1", Effect("context.read", {"repo": "o/b", "paths": {path_b: "proj-b"}, "op": "ctx-op-999.5"})
+    )
+    got = daemon.state["ctx-op-999.5"]
+    assert got.error and got.records == ((path_b, "proj-b"),) and got.wait is not None

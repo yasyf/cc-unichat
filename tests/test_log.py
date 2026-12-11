@@ -477,6 +477,7 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             result="ok",
             asks=frozenset({"ask-1"}),
             context=1200,
+            filed=True,
         ),
         Release(id="rel-1", wait=Wait(deadline=20.0), stream="/s/1.jsonl"),
         Ruling(id="rul-1", wait=None, words="always", scope="lane-1", at=2.0, supersedes="rul-0", source="ask-1"),
