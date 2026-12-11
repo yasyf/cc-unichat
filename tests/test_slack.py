@@ -1078,7 +1078,7 @@ async def test_status_blocks_drop_when_folded_or_ask_closes_and_closing_republis
     plain_post = published_effect(story).data["post"]
     await run(story, published_effect(story))
 
-    story("curated", "lane-a", fold=[status_post])
+    story("curated", "lane-a", fold=[status_post], covers={status_post: plain_post})
     folded_drawn = await Slack(fake, tmp_path / "pics").draw(story.state[status_post], story.state)
     assert "Running CI" not in texts(flat(folded_drawn.blocks))
 
