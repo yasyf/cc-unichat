@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -100,7 +101,7 @@ def test_cli_sim_live_with_path_skips_layer_scenarios(tmp_path: Path, monkeypatc
 
 def test_cli_context_put_forwards_read_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[tuple[str, str, dict[str, Any]]] = []
-    monkeypatch.setattr(cli, "send", lambda kind, subject, **data: sent.append((kind, subject, data)))
+    monkeypatch.setattr(cli, "rpc", lambda kind, subject, **data: sent.append((kind, subject, data)) or {"seq": 1})
     note = tmp_path / "notes.md"
     note.write_text("# Notes\n")
     result = CliRunner().invoke(main, ["context", "put", str(note), "--lane", "lane-a", "--read", "abc1234"])
@@ -108,6 +109,16 @@ def test_cli_context_put_forwards_read_commit(tmp_path: Path, monkeypatch: pytes
     assert sent == [("context.put", "lane-a", {"read": "abc1234", "name": "notes.md", "text": "# Notes\n"})]
     piped = CliRunner().invoke(main, ["context", "put", "-", "--lane", "lane-a", "--read", "abc1234"], input="# New\n")
     assert piped.exit_code == 0 and sent[-1][2] == {"read": "abc1234", "name": "notes.md", "text": "# New\n"}
+    assert CliRunner().invoke(main, ["context", "put", str(note)]).exit_code == 0 and sent[-1][2]["read"] == ""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    who = ("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "notes.md"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), *who, "commit", "-q", "-m", "read"], check=True)
+    note.write_text("# Edited notes\n")
+    assert CliRunner().invoke(main, ["context", "put", str(note)]).exit_code == 0 and sent[-1][2]["read"] == ""
+    assert (
+        CliRunner().invoke(main, ["context", "put", "-"], input="# New\n").exit_code == 0 and sent[-1][2]["read"] == ""
+    )
 
 
 def test_cli_ask_batch_and_show_list_send_expected_events(monkeypatch: pytest.MonkeyPatch) -> None:

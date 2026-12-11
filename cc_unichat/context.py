@@ -473,6 +473,32 @@ def resolve_put(state: State, subject: str, data: Mapping[str, Any], seq: int = 
     return out
 
 
+def op_base(seq: int, op: str, p: Any, ev: Event | None = None) -> dict[str, Any]:
+    if isinstance(p, Pending) and p.record:
+        recs = [{"id": i, "path": pt} for i, pt in p.records]
+        return {"seq": seq, "op": op, "id": p.record, "path": p.path} | ({"records": recs} if len(recs) > 1 else {})
+    if ev is None or ev.kind not in ("context.written", "context.failed"):
+        return {"seq": seq, "op": op}
+    d = ev.data
+    recs = [{"id": i, "path": pt} for i, pt in zip(d.get("ids") or (), d.get("paths") or ())]
+    info = {"id": d.get("id") or ev.subject} | ({"path": d["path"]} if d.get("path") else {})
+    return {"seq": seq, "op": op} | info | ({"records": recs} if recs else {})
+
+
+def settled(op: str, ev: Event) -> dict[str, Any] | None:
+    k, d = ev.kind, ev.data
+    if k == "context.written" and d.get("op") == op:
+        return {"pr": d.get("pr")}
+    ef = (
+        k == "effect.failed"
+        and d.get("kind") == "context.write"
+        and (d.get("op") == op or ev.subject.startswith(f"{op[7:]}."))
+    )
+    if ef or (k == "context.failed" and d.get("op_id") == op):
+        return {"failed": str(d.get("error") or "context.write failed")}
+    return None
+
+
 def put_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
     try:
         resolve_put(State(subjects=subjects), subject, data)
@@ -1008,7 +1034,7 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                 g, root, rd = ("git", "-C", str(wt)), wt.resolve(), str(data.get("read") or "").strip()
                 targets, found = [(safe_dest(wt, data["base"], f["path"]), f) for f in files], {}
                 if rd and (not HEX.fullmatch(rd) or (await spawned(*g, "cat-file", "-e", f"{rd}^{{commit}}"))[0]):
-                    raise RuntimeError(f"unknown --read commit {rd!r}")
+                    raise RuntimeError(f"invalid --read commit {rd!r}: pass the commit SHA you read on main")
                 out = {"repo": repo_name, "path": rel_path} | multi | ({"op": data["op"]} if data.get("op") else {})
                 if claimed:
                     ed = {f["id"]: {k: f.get(k, []) for k in ("title", "cites")} for f in files if f["id"] in claimed}
@@ -1039,7 +1065,8 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                     now = await spawned(*g, "rev-parse", f"HEAD:{fp}")
                     gone = bool(rd and was[0] == 0 and now[0] != 0)
                     if gone or (now[0] == 0 and (not rd or was[0] != 0 or now[1] != was[1])):
-                        raise RuntimeError(f"{fp} changed on main since {rd or 'no --read'}")
+                        tail = f"changed on main since {rd}: re-read at main" if rd else "is on main"
+                        raise RuntimeError(f"{fp} {tail}: pass --read <commit you read>")
                     if f["id"] in claimed and now[0] == 0:
                         sc, cur = await spawned(*g, "show", f"HEAD:{fp}")
                         if sc == 0 and (entry := record_entry(project, fp, cur)):
