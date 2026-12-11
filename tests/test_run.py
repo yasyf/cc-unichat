@@ -1099,7 +1099,9 @@ async def test_a_builder_whose_rules_pass_linuxs_one_argument_limit_starts_and_r
     systems = [p.read_text() for p in fakes.glob("system.*")]
     assert run.command("builder", None, False)[1].decode() in systems
     assert all(words.strip() in system for system in systems)
-    briefs = [json.loads(p.read_text())["projection"]["subject"] for p in fakes.glob("stdin.*")]
+    briefs = [
+        b["projection"]["subject"] for p in fakes.glob("stdin.*") if "projection" in (b := json.loads(p.read_text()))
+    ]
     assert [b["brief"] for b in briefs if b["id"] == f"task-{seq}"] == ["fix the flaky test"]
 
 
