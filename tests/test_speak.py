@@ -202,7 +202,7 @@ def test_an_operator_post_about_a_drive_ask_reaches_the_drive_as_its_next_turn()
     assert starts == [[operator]]
 
 
-def test_every_answer_to_a_relayed_ask_lands_in_the_thread_of_its_first_answer() -> None:
+def test_substantive_updates_on_a_relayed_ask_stay_visible_at_channel_root() -> None:
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
     story("lane.configured", "store-v2", channel="C0LANE001")
@@ -214,7 +214,7 @@ def test_every_answer_to_a_relayed_ask_lands_in_the_thread_of_its_first_answer()
         ref = f"https://acme.slack.com/archives/C0LANE001/p{story.state.seq}"
         story("post.published", post, ref=ref)
     first, second = [p for p in story.state.of(Post) if p.about == ask]
-    assert second.to == first.ref
+    assert first.to is None and second.to is None
 
 
 def test_a_task_brief_starts_at_once_and_its_advice_follows() -> None:
