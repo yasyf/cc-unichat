@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from . import config
-from .model import Lane, Run, State, Task
+from .model import Decision, Lane, Run, State, Task
 
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
@@ -27,6 +27,11 @@ VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
 SSE = tuple[str | None, str, dict[str, Any]]
 
 
+def deps(task: Task) -> tuple[str, ...]:
+    raw = (*task.after, *(a if isinstance(a := task.needs.get("after"), list | tuple) else ()))
+    return tuple(dict.fromkeys(d for d in raw if isinstance(d, str) and d))
+
+
 def generations(state: State) -> dict[str, int]:
     memo: dict[str, int] = {}
 
@@ -36,7 +41,7 @@ def generations(state: State) -> dict[str, int]:
         if not isinstance(t := state.subjects.get(tid), Task) or tid in stack:
             return 0
         nxt = stack | {tid}
-        g = max((depth(d, nxt) + 1 for d in t.after if isinstance(state.subjects.get(d), Task)), default=0)
+        g = max((depth(d, nxt) + 1 for d in deps(t) if isinstance(state.subjects.get(d), Task)), default=0)
         return memo.setdefault(tid, g)
 
     for t in state.of(Task):
@@ -44,11 +49,23 @@ def generations(state: State) -> dict[str, int]:
     return memo
 
 
+def dep_state(state: State, dep_id: str) -> str:
+    match state.subjects.get(dep_id):
+        case Task(role="parent"):
+            return "invalid"
+        case Task() as t:
+            return "waiting" if t.open else "ready" if t.outcome == "ok" else (t.outcome or "failed")
+        case Decision() as d:
+            return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
+        case _:
+            return "missing"
+
+
 def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
     waiting, failed = [], []
-    for d in task.after:
-        if not (isinstance(p := state.subjects.get(d), Task) and not p.open and p.outcome == "ok"):
-            (waiting if isinstance(p, Task) and p.open else failed).append(d)
+    for d in deps(task):
+        if (st := dep_state(state, d)) != "ready":
+            (waiting if st == "waiting" else failed).append(d)
     return waiting, failed
 
 
@@ -57,19 +74,26 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
     if not (waiting or failed):
         return {}
     live, need = {r.about for r in state.live(Run) if r.held is None}, {*waiting, *failed}
-    return {
-        d: "missing"
-        if not isinstance(t := state.subjects.get(d), Task)
-        else (t.outcome or "failed")
-        if not t.open
-        else "running"
-        if d in live
-        else "blocked"
-        if any(blockers(state, t))
-        else "queued"
-        for d in task.after
-        if d in need
-    }
+    out: dict[str, str] = {}
+    for d in deps(task):
+        if d not in need:
+            continue
+        match state.subjects.get(d):
+            case Decision() as dec:
+                out[d] = "open" if dec.open else "withdrawn"
+            case Task() as t:
+                out[d] = (
+                    (t.outcome or "failed")
+                    if not t.open
+                    else "running"
+                    if d in live
+                    else "blocked"
+                    if any(blockers(state, t))
+                    else "queued"
+                )
+            case _:
+                out[d] = "missing"
+    return out
 
 
 def failed_ancestor(state: State, task: Task) -> bool:
@@ -81,18 +105,40 @@ def failed_ancestor(state: State, task: Task) -> bool:
         waiting, failed = blockers(state, cur)
         if failed:
             return True
-        stack.extend(state[d] for d in waiting)
+        stack.extend(s for d in waiting if isinstance(s := state.subjects.get(d), Task))
     return False
+
+
+def runnable(state: State, task: Task) -> bool:
+    return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
 
 
 def queued(state: State) -> list[Task]:
     busy, gens = {run.about for run in state.live(Run)}, generations(state)
-    waiting = [
-        t
-        for t in state.live(Task)
-        if t.wait.deadline is None and t.role != "parent" and t.id not in busy and not any(blockers(state, t))
-    ]
+    waiting = [t for t in state.live(Task) if t.id not in busy and runnable(state, t)]
     return sorted(waiting, key=lambda t: (t.rank, t.lane == META, -gens[t.id], -t.priority, seq(t.id)))
+
+
+def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for d in deps(task):
+        match state.subjects.get(d):
+            case Task(wait=None) as dep:
+                runs = [r for r in state.of(Run) if r.about == dep.id and r.role != "judge" and r.finished is not None]
+                last = max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
+                row = {"id": dep.id, "kind": "task", "role": dep.role, "title": dep.title or dep.brief[:160]}
+                rows.append(
+                    row
+                    | {
+                        "outcome": dep.outcome,
+                        "run": last.id if last else None,
+                        "result": last.result if last else dep.why,
+                    }
+                )
+            case Decision(wait=None, answer=str() as ans, closed=None) as dec:
+                row = {"id": dec.id, "kind": "decision", "title": dec.title or dec.doc.get("title")}
+                rows.append(row | {"answer": ans, "picked": list(dec.picked)})
+    return rows
 
 
 def seq(id: str) -> int:
@@ -121,7 +167,7 @@ def running(state: State, task: Task) -> tuple[list[str], int]:
 
 
 def capped(role: str) -> bool:
-    return role == JOB or role != "judge" and PROFILES["role"][role]["host"] in ("remote", CURSOR)
+    return role not in ("owner", "side", "judge", "parent")
 
 
 def host(run: Run) -> str | None:
