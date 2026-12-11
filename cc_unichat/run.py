@@ -370,20 +370,20 @@ def prompt(
     events = [asdict(e) | {"data": d} | returned(state, e) for e, d in zip(evs, clean)]
     about, ended = data["about"], [r for r in state.of(Run) if r.about == data["about"] and r.finished]
     ctx = max(ended, key=lambda r: r.finished).context if ended else 0
-    resumed_body = ({"changed": changed} if changed else {}) | {"session": {"context": ctx}}
-    cold: dict[str, Any] = (
-        {"role": f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>", "ask": about}
-        if data["role"] == "side"
-        else {"projection": projection(state, about)}
-    )
-    cold |= {"notes": notes} if notes else {}
-    lane = isinstance(state.subjects.get(about), Lane)
+    if resumed:
+        body: dict[str, Any] = ({"changed": changed} if changed else {}) | {"session": {"context": ctx}}
+    else:
+        body = (
+            {"role": f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>", "ask": about}
+            if data["role"] == "side"
+            else {"projection": projection(state, about)}
+        ) | ({"notes": notes} if notes else {})
+    lane, now = isinstance(state.subjects.get(about), Lane), spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z")
     goals = deliverable_items(state, about) if lane else []
     running = [row for t in state.live(Task) if lane and t.lane == about and "run" in (row := task_row(state, t))]
-    now = {"now": spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z"), "events": events}
-    now |= {"posting": config.text("voice/turn.md").strip()} if data["role"] in ROLES else {}
-    head = ({"deliverables": goals} if goals else {}) | now | ({"running": running} if running else {})
-    return json.dumps(head | (resumed_body if resumed else cold), default=sorted).encode()
+    head: dict[str, Any] = ({"deliverables": goals} if goals else {}) | {"now": now, "events": events}
+    head |= {"posting": config.text("voice/turn.md").strip()} if data["role"] in ROLES else {}
+    return json.dumps(head | ({"running": running} if running else {}) | body, default=sorted).encode()
 
 
 JOB_PY = (
@@ -625,13 +625,17 @@ async def start_job(
 @executor("run.start")
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
-    gate, head = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}
-    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, state[data["run"]], time.time()):
-        return "run.held", data["run"], dict(data)
+    gate, head, cur = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}, state[data["run"]]
+    if not gate.exists() and not head.get("agent_id"):
+        if not cur.open or reduce.task_stopped(state, cur):
+            extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
+            return "run.ended", data["run"], extra
+        if spend.stopped(state, cur, time.time()):
+            return "run.held", data["run"], dict(data)
     stream.parent.mkdir(parents=True, exist_ok=True)
     if data["role"] == JOB:
         return await start_job(id, data, state, stream, gate, head)
-    profile, read = PROFILES["role"][data["role"]], len(state[data["run"]].inbox)
+    profile, read, about = PROFILES["role"][data["role"]], len(cur.inbox), data["about"]
     bound = lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
     found: tuple[str, dict[str, Any]] | None = None
     try:
@@ -681,27 +685,21 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             started = {"stream": str(stream), "pid": None, "host": head["host"], "model": head["model"], "read": read}
             return "run.started", data["run"], started
         sprite, step = profile["host"] == "remote", "ccu-" + id.replace(".", "-")
-        owner = data["role"] == "owner"
-        resuming = not sprite and profile.get("resume", True)
+        owner, resuming = data["role"] == "owner", not sprite and profile.get("resume", True)
         since = bound.curated if owner and bound else 0.0
-        prior = warm_run(state, data["about"], time.time(), since=since) if resuming else None
+        prior = warm_run(state, about, time.time(), since=since) if resuming else None
         resume, events_only, changed = prior.session if prior else None, False, None
         if owner:
-            current = projection(state, data["about"])
-            if prior is not None:
-                sent_run, sent = SENT.get(data["about"], (None, {}))
-                if sent_run == prior.id:
-                    changed, events_only = projection_diff(sent, current), True
-                else:
-                    resume = None
+            current, (sent_run, sent) = projection(state, about), SENT.get(about, (None, {}))
+            events_only = prior is not None and sent_run == prior.id
+            changed, resume = (projection_diff(sent, current), resume) if events_only else (None, None)
             if not gate.exists():
-                SENT[data["about"]] = (data["run"], current)
+                SENT[about] = (data["run"], current)
         cold = owner and not events_only and bound and bound.context
         notes = await context.notes_for(bound.context, bound.id) if cold else None
         body = prompt(state, data, resumed=events_only, changed=changed, notes=notes)
         picked, root = bound.model if bound else None, not (bound and bound.parent)
-        had_head = bool(head)
-        found = await kept(state, data["about"]) if sprite and not had_head else None
+        found = await kept(state, about) if sprite and not head else None
         resume = found["session"] if found and not found["step"] else resume
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
         argv, lead = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
@@ -713,7 +711,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         elif found:
             head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
             head["step"] = found["step"] or step
-        elif not had_head:
+        elif not head:
             await refresh_remote_config(claim := remote("pool", "claim", step))
             c = json.loads(await output(*claim))
             head = {"type": "ccu.start", "host": c["machine"], "workspace": c["workspace"], "step": step}
@@ -737,9 +735,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
         pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees)
     except Exception as error:
-        prior_ws = {
-            r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace
-        }
+        prior_ws = {r.workspace for r in state.of(Run) if r.about == about and r.id != data["run"] and r.workspace}
         if "workspace" in head and head["workspace"] not in prior_ws:
             await output(*remote("destroy", head["workspace"]))
         if not gate.exists() and (made := HOME / "checkouts" / id).exists():

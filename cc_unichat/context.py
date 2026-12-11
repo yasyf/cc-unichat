@@ -20,7 +20,7 @@ from .changes import CONFIG, PLUGIN, RED, REPOS, gh, repo, spawned
 from .doc import REF
 from .effects import EXECUTORS, HOME, Outcome, Refused, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, Wait, until
-from .reduce import AFTER, HANDLERS, RULES, Result, addressed, deliver, on, publish, settle
+from .reduce import AFTER, HANDLERS, RULES, Result, addressed, deliver, lane_stopped, on, publish, settle
 
 MODELS, FOLDERS = ("fable", "opus", "sonnet"), {"research": "research", "edge": "edges"}
 NUMBERED = {"ruling": ("RL", "rulings", 3), "question": ("QN", "questions", 2), "chunk": ("CH", "plans", 2)}
@@ -189,17 +189,20 @@ def resolve_lane(state: State, subject: str, data: Mapping[str, Any], meta: Mapp
 
 def wake_lanes(state: State, event: Event, lanes: Iterable[str]) -> Result:
     effects: list[Effect] = []
-    for lid in sorted(set(lanes)):
-        if lid in state.subjects:
-            state, more = settle(deliver(state, lid, event), lid, event)
-            effects += more
+    for lid in (i for i in sorted(set(lanes)) if i in state.subjects):
+        state, more = settle(deliver(state, lid, event), lid, event)
+        effects += more
     return state, effects
 
 
-def affected_lanes(state: State, repo_name: str, lane_id: str | None) -> list[str]:
-    if lane_id and lane_id in state.subjects:
-        return [lane_id]
-    return [ln.id for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name]
+def affected_lanes(state: State, repo_name: str, lane_id: str | None, op: str = "") -> list[str]:
+    asked = {a.lane for a in state.of(Ask) if a.lane}
+    if isinstance(ln := state.subjects.get(lane_id or ""), Lane):
+        done = op == "context.read" and not ln.open and ln.indexed and ln.id in asked
+        return [] if lane_stopped(state, ln.id) or done else [ln.id]
+    bound = [ln for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name]
+    live = [ln.id for ln in bound if ln.open and not lane_stopped(state, ln.id)]
+    return live or [ln.id for ln in bound if not lane_stopped(state, ln.id) and ln.id not in asked]
 
 
 def index_rows(state: State, ctx: str) -> list[str]:
@@ -493,10 +496,9 @@ def merged(state: State, event: Event) -> Result:
 @on("context.failed")
 def ctx_failed(state: State, event: Event) -> Result:
     data = event.data
-    if (op_id := data.get("op_id")) and op_id in state.subjects:
-        state = state.drop(op_id)
+    state = state.drop(op_id) if (op_id := data.get("op_id")) in state.subjects else state
     state = update_pending(state, data.get("ids") or ([data["id"]] if data.get("id") else ()), status="failed")
-    return wake_lanes(state, event, affected_lanes(state, data["repo"], data.get("lane")))
+    return wake_lanes(state, event, affected_lanes(state, data["repo"], data.get("lane"), data.get("op", "")))
 
 
 prev_failed = HANDLERS["effect.failed"]
@@ -508,10 +510,9 @@ def effect_failed(state: State, event: Event) -> Result:
     op = state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
     if not isinstance(op, Pending) or event.data.get("kind") != op.op:
         return state, effects
-    state = state.put(replace(op, error=str(event.data.get("error") or "")))
     ids = [r for r, _ in op.records] or ([op.record] if op.record else ())
-    state = update_pending(state, ids, status="failed")
-    state, more = wake_lanes(state, event, affected_lanes(state, op.repo, op.lane))
+    state = update_pending(state.put(replace(op, error=str(event.data.get("error") or ""))), ids, status="failed")
+    state, more = wake_lanes(state, event, affected_lanes(state, op.repo, op.lane, op.op))
     return state, [*effects, *more]
 
 
