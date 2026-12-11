@@ -115,13 +115,14 @@ def codex_overrides(argv: list[str]) -> list[str]:
     return [argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"]
 
 
-def rules_of(argv: list[str]) -> str:
+def rules_of(launch: tuple[list[str], bytes]) -> str:
+    argv, lead = launch
     if argv[0] == "codex":
         raw = next(
             item.split("=", 1)[1] for item in codex_overrides(argv) if item.startswith("developer_instructions=")
         )
         return json.loads(raw)
-    return argv[argv.index("--append-system-prompt") + 1]
+    return lead.decode()
 
 
 @contextmanager
@@ -1217,7 +1218,7 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path / "home")
     monkeypatch.delenv("CODEX_HOME", raising=False)
-    argv = command(role, None, True)
+    argv = command(role, None, True)[0]
     profile = PROFILES["role"][role]
     assert profile["effort"] in ("high", "medium")
     assert "--advisor" not in argv
@@ -1299,7 +1300,7 @@ def test_a_roles_configured_mcp_servers_and_denied_tools_reach_it_and_a_builder_
     pin_claude_owner(monkeypatch)
     monkeypatch.setitem(PROFILES["role"], "owner", PROFILES["role"]["owner"] | {"mcp": SEARCH})
     monkeypatch.setitem(PROFILES["session"], "denied", ["mcp__plugin_metrics__delete_*", "mcp__plugin_metrics__edit_*"])
-    owner, builder = command("owner", None, True), command("builder", None, False)
+    owner, builder = command("owner", None, True)[0], command("builder", None, False)[0]
     assert json.loads(owner[owner.index("--mcp-config") + 1])["mcpServers"] == SEARCH
     assert json.loads(builder[builder.index("--mcp-config") + 1]) == {"mcpServers": {}}
     assert [owner[i + 1] for i, arg in enumerate(owner) if arg == "--disallowedTools"] == [
@@ -1311,8 +1312,8 @@ def test_a_roles_configured_mcp_servers_and_denied_tools_reach_it_and_a_builder_
 def test_checkout_and_a_strict_mcp_config_are_two_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(PROFILES["role"], "find", PROFILES["role"]["find"] | {"checkout": True})
     monkeypatch.setitem(PROFILES["role"], "review", PROFILES["role"]["review"] | {"strict_mcp": False})
-    assert "--strict-mcp-config" in command("find", None, True)
-    assert "--strict-mcp-config" not in command("review", None, True)
+    assert "--strict-mcp-config" in command("find", None, True)[0]
+    assert "--strict-mcp-config" not in command("review", None, True)[0]
 
 
 async def test_the_daemon_runs_each_secret_command_once_and_every_run_inherits_it(
@@ -1332,7 +1333,7 @@ async def test_the_daemon_runs_each_secret_command_once_and_every_run_inherits_i
     envs = [await environment(f"run-{n}", role) for n in range(100) for role in ("owner", "operator", "research")]
     assert asked == [["keychain", "read", "search-key"]]
     assert {env["SEARCH_KEY"] for env in envs} == {"search-secret"}
-    argv = command("research", None, True)
+    argv = command("research", None, True)[0]
     assert json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["search"]["headers"] == {
         "x-api-key": "${SEARCH_KEY:-}"
     }
@@ -1574,7 +1575,7 @@ def test_roles_get_the_models_the_owner_set() -> None:
     assert PROFILES["role"]["owner"]["instructions"] == "roles/codex.md"
     for role in COMMAND_ROLES:
         for lane_model in (None, "fable", "opus"):
-            argv = command(role, None, PROFILES["role"][role]["host"] == "local", model=lane_model)
+            argv = command(role, None, PROFILES["role"][role]["host"] == "local", model=lane_model)[0]
             assert "--advisor" not in argv
     owner = command("owner", None, True)
     told = rules_of(owner)
@@ -1617,8 +1618,8 @@ def test_a_loaded_repos_rules_follow_every_roles_prompt(monkeypatch: pytest.Monk
     monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"rules": "Land through the queue."}))
     monkeypatch.setitem(REPOS, "o/s", Repo("o/s", {}))
     for role in COMMAND_ROLES:
-        argv = command(role, None, role != "builder")
-        prompt = rules_of(argv)
+        argv, lead = command(role, None, role != "builder")
+        prompt = rules_of((argv, lead))
         assert prompt.count("Land through") == 1
         if argv[0] == "codex" and PROFILES["role"][role].get("plugin"):
             assert "</usage>\n\nLand through the queue.\n\n" in prompt
@@ -1641,7 +1642,7 @@ def test_a_turn_resumes_only_while_the_cache_is_warm_and_always_gets_the_project
     assert warm(state.put(Run(**{**ended.__dict__, "outcome": "failed"})), "lane-a", 101.0) is None
     turn = json.loads(run.prompt(state, {"run": "run-2", "role": "owner", "about": "lane-a", "events": []}))
     assert turn["events"] == [] and turn["projection"]["subject"]["id"] == "lane-a"
-    assert command("owner", "s-1", True)[-3:] == ["resume", "s-1", "-"]
+    assert command("owner", "s-1", True)[0][-3:] == ["resume", "s-1", "-"]
 
 
 def test_a_cold_turn_is_handed_the_events_it_wakes_for_not_their_numbers(
@@ -1809,7 +1810,7 @@ async def test_a_side_run_forks_the_live_coordinators_codex_session_ephemerally(
     assert argv[-4:] == ["--ephemeral", "fork", "t-live", "-"]
     gate = next(item for item in codex_overrides(argv) if item.startswith("hooks.PreToolUse="))
     assert "cc_unichat.codex gate say show search tell" in gate
-    assert rules_of(argv) == rules_of(command("owner", None, True))
+    assert rules_of((argv, b"")) == rules_of(command("owner", None, True))
     parsed = json.loads(body)
     assert "aside" not in parsed
     assert parsed["role"] == f"{run.told('side')}\n\n<usage>\n{cli.usage('say', 'show', 'search', 'tell')}\n</usage>"
@@ -4222,8 +4223,8 @@ async def test_codex_command_builds_fresh_and_resumed_argv_with_skills_instructi
     monkeypatch.setattr(run, "HOME", tmp_path)
     monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
 
-    fresh = command("owner", None, True, model="fable", project_rules="Keep it short.")
-    resumed = command("owner", "01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2", True)
+    fresh = command("owner", None, True, model="fable", project_rules="Keep it short.")[0]
+    resumed = command("owner", "01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2", True)[0]
 
     assert fresh[:8] == [
         "codex",
@@ -4299,9 +4300,9 @@ def test_a_codex_roles_mcp_servers_reach_it_and_its_side_chats_with_header_secre
         },
         "tools": tools,
     }
-    assert servers(command("owner", None, True)) == want
-    assert servers(command("side", None, True, fork="01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2")) == want
-    assert servers(command("review", None, True)) == {}
+    assert servers(command("owner", None, True)[0]) == want
+    assert servers(command("side", None, True, fork="01a25a8a-3cd0-7401-9cea-c5f5ca7d86e2")[0]) == want
+    assert servers(command("review", None, True)[0]) == {}
 
 
 def test_a_failed_codex_turn_records_its_last_calls_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

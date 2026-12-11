@@ -759,22 +759,21 @@ async def test_run_command_and_cursor_full_apply_lane_model_and_project_rules(
     monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"cursor_env": "app", "rules": "Repo rule."}))
     claude_owner = {"model": "opus", "advisor": "fable", "effort": "high", "host": "local", "plugin": True}
     monkeypatch.setitem(run.PROFILES["role"], "owner", claude_owner)
-    owner_argv = run.command("owner", None, True, model="fable", project_rules="Project rule.")
+    owner_argv, owner_lead = run.command("owner", None, True, model="fable", project_rules="Project rule.")
     assert owner_argv[owner_argv.index("--model") + 1] == "opus"
     assert owner_argv[owner_argv.index("--advisor") + 1] == "fable"
-    escalated = run.command("owner", None, True, model="opus")
+    escalated = run.command("owner", None, True, model="opus")[0]
     assert escalated[escalated.index("--model") + 1] == "opus"
     assert escalated[escalated.index("--advisor") + 1] == "opus"
-    defaulted = run.command("owner", None, True)
+    defaulted = run.command("owner", None, True)[0]
     assert defaulted[defaulted.index("--model") + 1] == "opus"
     assert defaulted[defaulted.index("--advisor") + 1] == "fable"
-    owner_prompt = owner_argv[owner_argv.index("--append-system-prompt") + 1]
-    assert owner_prompt.endswith("\n\nRepo rule.\n\nProject rule.")
+    assert owner_lead.decode().endswith("\n\nRepo rule.\n\nProject rule.")
 
-    builder_argv = run.command("builder", None, False, model="fable", project_rules="Project rule.")
+    builder_argv, builder_lead = run.command("builder", None, False, model="fable", project_rules="Project rule.")
     assert builder_argv[builder_argv.index("--model") + 1] == "opus"
     assert "--advisor" not in builder_argv
-    assert builder_argv[builder_argv.index("--append-system-prompt") + 1].endswith("\n\nRepo rule.\n\nProject rule.")
+    assert builder_lead.decode().endswith("\n\nRepo rule.\n\nProject rule.")
 
     clone = tmp_path / "docs"
     clone.mkdir()
