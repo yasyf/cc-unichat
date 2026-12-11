@@ -21,7 +21,7 @@ from typing import IO, Any
 import click
 import httpx
 
-from . import cci, changes, config, context, hosts, intake, pages, spend, web, webhook
+from . import cci, changes, config, context, hosts, intake, pages, preflight, spend, web, webhook
 from .daemon import Daemon
 from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
@@ -104,6 +104,8 @@ def usage(*verbs: str) -> str:
         *"say curate decide task job schedule stop lane ask deliverable ask-parent forward-to-parent".split(),
         *"reply show log ruling page check spend problem tell".split(),
         "context put",
+        "drive check",
+        "drive start",
     )
     lines = []
     for words in (verb.split() for verb in named):
@@ -538,6 +540,51 @@ def check(kind: str, doc: str) -> None:
     """
     check_doc(kind, click.open_file("-").read() if doc == "-" else doc, reasons=kind == "decide")
     click.echo(json.dumps({"ok": True, "kind": kind}))
+
+
+def load_drive(raw: str) -> tuple[Any, preflight.DrivePlan]:
+    if raw == "-":
+        text = click.open_file("-").read()
+    elif raw.lstrip()[:1] in ("{", "["):
+        text = raw
+    elif (path := Path(raw)).is_file():
+        text = path.read_text()
+    else:
+        raise click.BadParameter(f"expected JSON, '-', or file path: {raw}", param_hint="DEFINITION")
+    try:
+        parsed = json.loads(text)
+        return parsed, preflight.validate(parsed)
+    except (ValueError, preflight.PreflightError) as err:
+        raise click.BadParameter(str(err), param_hint="DEFINITION") from None
+
+
+@main.group(name="drive")
+def drive_group() -> None:
+    """Validate and start drives through one preflight boundary."""
+
+
+@drive_group.command(name="check")
+@click.argument("definition")
+def drive_check(definition: str) -> None:
+    """Validate one drive definition (JSON, file path, or `-` for stdin) offline without creating runnable work."""
+    _, plan = load_drive(definition)
+    out = {"ok": True, "deliverable": plan.deliverable, "kinds": sorted(plan.kinds)}
+    out |= {
+        "items": [it.id for it in plan.items],
+        "first_generation": list(plan.first_generation),
+        "limits": dict(plan.limits),
+    }
+    click.echo(json.dumps(out))
+
+
+@drive_group.command(name="start")
+@click.argument("target")
+@click.argument("definition")
+@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
+def drive_start(target: str, definition: str, ledger: str | None) -> None:
+    """Validate DEFINITION with drive preflight, then atomically dispatch its items on TARGET (a lane or open ask)."""
+    parsed, _ = load_drive(definition)
+    send("drive.started", target, drive=parsed, **({"ledger": ledger} if ledger is not None else {}))
 
 
 @main.command()

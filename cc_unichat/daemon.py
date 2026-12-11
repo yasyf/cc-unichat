@@ -10,7 +10,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spend
+from . import changes, clock, context, doc, hosts, picture, prcard, preflight, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -22,7 +22,7 @@ SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.updated task.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell".split()
+    "lane.asked ask.deliverable curated problem tell drive.started".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
@@ -104,6 +104,17 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             return str(error)
     if kind == "change.reported":
         return changes.report_refusal(state, *normalize_change(subject, data))
+    if kind == "drive.started":
+        target = subjects.get(subject)
+        t_lane = target.id if isinstance(target, Lane) else target.lane if isinstance(target, Ask) else None
+        if data.get("run"):
+            if t_lane is not None and lane != t_lane:
+                return f"{subject} is outside this run's lane"
+            if isinstance(target, Lane) and (not isinstance(run, Run) or run.role != "owner"):
+                return "only a lane's coordinator opens a drive on it"
+        elif not local:
+            return f"{subject} is outside this run's lane"
+        return preflight.drive_rule(subjects, subject, data, local=local)
     return rule(subjects, subject, data) if (rule := reduce.RULES.get(kind)) else None
 
 
@@ -360,6 +371,11 @@ class Daemon:
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
+        if kind == "drive.started":
+            ask_id = subject if isinstance(state.subjects.get(subject), Ask) else f"ask-{state.seq}"
+            prefix = f"task-{state.seq}."
+            tasks = {t.needs["drive_item"]: t.id for t in state.of(Task) if t.id.startswith(prefix)}
+            return {"seq": state.seq, "ask": ask_id, "tasks": tasks}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
