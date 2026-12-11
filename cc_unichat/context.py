@@ -256,7 +256,7 @@ def configured(state: State, event: Event) -> Result:
         indexed=old.indexed if same_ctx else None,
         channel=data.get("channel") or old.channel,
         brief=data.get("brief", old.brief),
-        briefed=len(old.ledger) if "brief" in data else old.briefed,
+        briefed=len(old.ledger) + bool(data.get("ledger")) if data.get("brief") else old.briefed,
         curated=event.at if data.get("fresh") else old.curated,
     )
     state = state.put(lane)
