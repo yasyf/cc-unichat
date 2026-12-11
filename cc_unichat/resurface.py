@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import replace
 
 from .hosts import PROFILES
-from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Wait
-from .reduce import AFTER, WAKE, Result, fold_posts, owning, post_key, publish
+from .model import WEB, Ask, Decision, Effect, Event, Post, State, Wait
+from .reduce import AFTER, WAKE, Result, owning, post_key, publish
 from .spend import clock
 from .web import blocking, holders, rank
 
@@ -39,14 +39,7 @@ def resurface(state: State, event: Event, decision: Decision) -> Result:
     held = "; ".join(f"“{ask.words}”" for ask in waiting(state, decision))
     line = f"Still waiting on you, first asked {asked}" + (f". It holds up {held}." if held else ".")
     doc = {**decision.doc, "blocks": [*decision.doc["blocks"], {"kind": "status", "state": "waiting", "text": line}]}
-    id = f"post-{event.seq}.{decision.id}"
-    again = replace(
-        last, id=id, wait=OWNER, doc=doc, at=event.at, ref=None, drawn=None, broadcast=True, folded=False, cover=None
-    )
-    stale = [last, *(p for p in posts if not (p.ref or p.gone))]
-    state, folded = fold_posts(state, event, stale, id)
-    state, more = publish(state, event, again)
-    return state, [*folded, *more]
+    return publish(state, event, replace(last, doc=doc, folded=False, cover=None, tries=1, returned=()))
 
 
 AFTER.append(armed)

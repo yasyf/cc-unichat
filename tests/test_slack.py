@@ -338,9 +338,13 @@ def test_a_reference_resolves_to_slack_for_open_and_answered_cards_and_to_words_
     deadline = story.state["dec-3"].wait.deadline
     story.at = deadline
     story("deadline.fired", "dec-3", deadline=deadline)
+    assert slack.links(doc, story.state) == {"dec-3": ROOT, "post-3": ROOT}
+    said = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Summary: {dec-3|ship day}."}]})
+    summary_id = said[0].data["post"]
+    story("post.published", summary_id, ref=f"{ROOT[:-1]}5")
     assert slack.links(doc, story.state) == {"post-3": ROOT}
-    newer = f"{ROOT[:-1]}9"
-    story("post.published", "post-5.dec-3", ref=newer, drawn="d2")
+    newer = f"{ROOT[:-1]}9?thread_ts=1700000000.000005&cid=C1"
+    story("post.published", f"{summary_id}.dec-3", ref=newer, drawn="d2")
     assert slack.links(doc, story.state) == {"dec-3": newer, "post-3": ROOT}
     assert f"[ship day]({newer})" in texts(layout(doc, View(links=slack.links(doc, story.state))).blocks)
     story("decision.answered", "dec-3", answer="Ship today")
