@@ -419,6 +419,8 @@ def offer(change: Change) -> dict[str, Any]:
 
 
 def advance(state: State, event: Event, change: Change, effects: list[Effect], tell: bool = False) -> Result:
+    if reduce.lane_stopped(state, change.lane):
+        return state.put(replace(change, wait=None)), effects
     prior, updated = state.subjects.get(change.id), None
     bypass = state.subjects.get(change.bypass) if change.bypass else None
     if bypass is not None and bypass.open and (bypass.head != change.head or change.status != "open"):
@@ -783,6 +785,8 @@ HOLD_CARD = "an approval card is withdrawn by holding its change: ccu change PR 
 
 
 def say_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
+    if data.get("done") and isinstance(a := subjects.get(id), reduce.Ask) and a.stopped is not None:
+        return f"{id} was stopped and cannot be marked done"
     w = subjects.get(data.get("withdraws") or "")
     target = subjects.get(w.about) if isinstance(w, Post) else w
     if msg := unaddressed(subjects, id, data) or (HOLD_CARD if isinstance(target, Approval) else None):

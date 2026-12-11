@@ -29,8 +29,9 @@ SSE = tuple[str | None, str, dict[str, Any]]
 
 def queued(state: State) -> list[Task]:
     busy = {run.about for run in state.live(Run)}
+    stopped = {ln.id for ln in state.of(Lane) if ln.stopped is not None}
     waiting = [t for t in state.live(Task) if t.wait.deadline is None and t.role != "parent" and t.id not in busy]
-    return sorted(waiting, key=lambda task: (task.rank, task.lane == META, seq(task.id)))
+    return sorted((t for t in waiting if t.lane not in stopped), key=lambda t: (t.rank, t.lane == META, seq(t.id)))
 
 
 def seq(id: str) -> int:

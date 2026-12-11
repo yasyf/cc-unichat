@@ -101,7 +101,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 
 def usage(*verbs: str) -> str:
     named = verbs or (
-        *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
+        *"say curate decide task job stop stop-lane lane ask deliverable ask-parent forward-to-parent".split(),
         *"reply show log ruling page check spend problem tell".split(),
         "context put",
     )
@@ -414,6 +414,18 @@ def deliverable(ask: str, text: str) -> None:
 def stop(task: str, why: str) -> None:
     """Stop a task your lane queued. The owner reads WHY on the dashboard, so address them as "you"."""
     send("task.stopped", task, why=why)
+
+
+@main.command("stop-lane")
+@click.argument("lane")
+@click.argument("why")
+@click.option(
+    "--owner",
+    help="Identified surviving owner outside the stopped lane for unresolved cleanup (e.g. operator or a lane id).",
+)
+def stop_lane(lane: str, why: str, owner: str | None) -> None:
+    """Stop a lane durably, cancel queued work and check-backs, withdraw open cards, and report known resources."""
+    send("lane.stopped", lane, why=why, **({"owner": owner} if owner is not None else {}))
 
 
 @main.command()

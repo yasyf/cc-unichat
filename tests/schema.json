@@ -114,6 +114,10 @@
       "default": true,
       "type": "str | None"
     },
+    "stopped": {
+      "default": true,
+      "type": "str | None"
+    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -459,6 +463,36 @@
       "type": "str"
     }
   },
+  "Cleanup": {
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "owner": {
+      "default": true,
+      "type": "str | None"
+    },
+    "resources": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
   "Curation": {
     "id": {
       "default": false,
@@ -650,6 +684,10 @@
       "default": false,
       "type": "str"
     },
+    "cleanup_owner": {
+      "default": true,
+      "type": "str | None"
+    },
     "context": {
       "default": true,
       "type": "str | None"
@@ -693,6 +731,14 @@
     "run": {
       "default": true,
       "type": "str | None"
+    },
+    "stopped": {
+      "default": true,
+      "type": "str | None"
+    },
+    "stopped_at": {
+      "default": true,
+      "type": "float | None"
     },
     "title": {
       "default": true,
@@ -1211,6 +1257,10 @@
     "read": {
       "default": true,
       "type": "int"
+    },
+    "released": {
+      "default": true,
+      "type": "bool | None"
     },
     "result": {
       "default": true,

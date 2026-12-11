@@ -183,6 +183,11 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
         return state, effects
     stopping, released = set(), []
     for run in sorted(held, key=lambda r: (rank(state, r), lane_of(state, r.id) == META, seq(r.id))):
+        if reduce.lane_stopped(state, reduce.lane_of_run(state, run)):
+            why = state[reduce.lane_of_run(state, run)].stopped
+            done = replace(run, wait=None, held=None, outcome="stopped", result=f"stopped: {why}", finished=event.at)
+            state, stopping = state.put(done), stopping | {run.id}
+            continue
         if (why := stopped(state, run, event.at)) is None:
             if run.role == "judge":
                 about, state = state.subjects.get(run.about), state.drop(run.id)
@@ -242,7 +247,12 @@ def configured(state: State, event: Event) -> Result:
 
 @on("run.held")
 def unlaunched(state: State, event: Event) -> Result:
-    if not (run := state[event.subject]).open or run.held is not None or not state[run.about].open:
+    if (
+        not (run := state[event.subject]).open
+        or run.held is not None
+        or not state[run.about].open
+        or reduce.lane_stopped(state, reduce.lane_of_run(state, run))
+    ):
         return state, []
     return state.put(replace(run, held=dict(event.data), started=None)), []
 

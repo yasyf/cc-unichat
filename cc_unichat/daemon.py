@@ -14,14 +14,14 @@ from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spen
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
-from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
+from .model import Ask, Cleanup, Decision, Effect, Event, Lane, Run, State, Task
 from .run import ask_facts
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
-    "say decide page task task.stopped ruling change.reported lane.configured context.put "
+    "say decide page task task.stopped lane.stopped ruling change.reported lane.configured context.put "
     "lane.asked ask.deliverable curated problem tell".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
@@ -48,6 +48,12 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         parent_reply = target.role == "parent" and state[target.lane].parent == lane
         ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
         return None if ok else f"{subject} is outside this run's lane"
+    if kind == "lane.stopped":
+        if not isinstance(target := subjects.get(subject), Lane):
+            return f"{subject} is not a lane"
+        if not ((local and not data.get("run")) or bool(lane and lane in (target.id, target.parent))):
+            return f"{subject} is outside this run's lane"
+        return reduce.RULES["lane.stopped"](subjects, subject, data)
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
     if kind == "lane.asked":
@@ -70,6 +76,8 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             return f"{subject} is not an ask{hint if kind == 'task' and isinstance(ask, Lane) else ''}"
         if data.get("run") and lane != ask.lane:
             return f"{subject} is outside this run's lane"
+        if kind == "task" and reduce.lane_stopped(state, ask.lane):
+            return f"{ask.lane} is stopped: {state[ask.lane].stopped}"
     if kind == "task":
         if (role := data.get("role", "builder")) == "parent":
             ok = bool(lane and getattr(subjects.get(lane), "parent", None))
@@ -267,10 +275,11 @@ class Daemon:
     def started(self) -> State:
         pending = self.log.pending()
         following = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
+        stopping = sorted({e.data["run"] for _, e in pending if e.kind == "run.stop"})
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
-        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
+        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at), ("stopping", stopping)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
         if stale := {
             id
@@ -348,11 +357,75 @@ class Daemon:
             refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
             self.submit("tool.refused", subject, refused)
             return {"refused": f"{kind} {subject} cannot be applied: {detail}"}
+        before = self.state
         state = self.append(kind, subject, data, None, None)
+        if kind == "lane.stopped":
+            return self.stop_report(before, state, subject)
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
+
+    def stop_report(self, before: State, state: State, lane_id: str) -> dict[str, Any]:
+        ln: Lane = state[lane_id]
+        hist = [
+            f"release-{r.id}"
+            for r in state.of(Run)
+            if r.role != "judge" and r.released is None and hosts.holds(r) and reduce.lane_of_run(state, r) == lane_id
+        ]
+        info = reduce.lane_resources(state, lane_id, self.log.last_at("host.released", hist))
+        cl = state.subjects.get(f"cleanup-{lane_id}")
+        c_open = isinstance(cl, Cleanup) and cl.open
+        c_status = (
+            "supervised"
+            if c_open
+            else "handed_off"
+            if ln.cleanup_owner and (info["retained"] or (isinstance(cl, Cleanup) and cl.resources))
+            else "verified_recorded"
+        )
+        cur_id = f"curate-{lane_id}"
+        cancelled = {
+            "tasks": sorted(
+                t.id
+                for t in before.live(Task)
+                if t.lane == lane_id and t.wait.deadline is None and not state[t.id].open
+            ),
+            "checkbacks": sorted(
+                t.id
+                for t in before.live(Task)
+                if t.lane == lane_id and t.wait.deadline is not None and not state[t.id].open
+            ),
+            "asks": sorted(a.id for a in before.live(Ask) if a.lane == lane_id and not state[a.id].open),
+            "curations": [cur_id] if (c := before.subjects.get(cur_id)) and c.open and not state[cur_id].open else [],
+            "held_runs": sorted(
+                r.id
+                for r in before.live(Run)
+                if reduce.lane_of_run(before, r) == lane_id and r.held is not None and not state[r.id].open
+            ),
+        }
+        return {
+            "seq": state.seq,
+            "lane": lane_id,
+            "stopped": ln.stopped,
+            "stopped_at": ln.stopped_at,
+            "cancelled": cancelled,
+            "stopping_runs": sorted(
+                r.id for r in state.live(Run) if reduce.lane_of_run(state, r) == lane_id and r.role != "judge"
+            ),
+            "withdrawn_cards": sorted(
+                d.id for d in before.live(Decision) if d.lane == lane_id and not state[d.id].open
+            ),
+            "cleanup": {
+                "subject": f"cleanup-{lane_id}" if isinstance(cl, Cleanup) else None,
+                "status": c_status,
+                "supervised": c_open,
+                "owner": ln.cleanup_owner,
+                "unresolved": info["unresolved"],
+            },
+            "resources": info["resources"],
+            "confirmed_absence": info["confirmed_absence"],
+            "unknown_coverage": info["unknown_coverage"],
+        }
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
         if self.ready and request["kind"] in ("say", "decide"):

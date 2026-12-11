@@ -251,7 +251,9 @@ def ask_summaries(
 
 
 def ask_status(ask: Ask, summaries: Mapping[str, AskSummary]) -> tuple[str, str | None]:
-    return (summaries[ask.id].status, summaries[ask.id].reason) if ask.open else ("done", None)
+    if not ask.open:
+        return ("stopped", ask.stopped) if ask.stopped is not None else ("done", None)
+    return summaries[ask.id].status, summaries[ask.id].reason
 
 
 def task_counts(state: State, kept: Iterable[str]) -> dict[str, int]:
@@ -629,7 +631,7 @@ def deliverable_items(state: State, lane_id: str) -> list[dict[str, Any]]:
             *(f"{t.id}: {label(t)}" for t in ts if not t.open and t.outcome in OK),
             *(f"{d.id}: {d.doc.get('title') or d.title or d.id} -> {answer_label(d)}" for d in ds if d.answer),
             *(f"{c.id}: {c.title or c.id} (merged)" for c in cs if c.status == "merged"),
-            *(f"{k.id}: {goal_of(k)}" for k in ks if not k.open),
+            *(f"{k.id}: {goal_of(k)}" for k in ks if not k.open and k.stopped is None),
         ]
         left = [
             *(f"{d.id} (decision): {d.doc.get('title') or d.title or d.id}" for d in ds if d.open),

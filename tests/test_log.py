@@ -26,6 +26,7 @@ from cc_unichat.meta import Defect
 from cc_unichat.model import (
     OWNER,
     Ask,
+    Cleanup,
     Decision,
     Lane,
     Post,
@@ -569,6 +570,7 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
         Transport(id="transport", wait=None, attempt=1, tries=0, up=5.0, cursor=0, error="eof", lost=3.0),
         Heard(id="heard:f1", wait=None, kind="owner.said", at=6.0),
         Undo(id="undo-dec-1", wait=Wait(deadline=600.0), decision="dec-1"),
+        Cleanup(id="cleanup-lane-1", wait=OWNER, lane="lane-1", owner="operator", resources=("w-1",)),
     ]
     kinds = log.kinds().items()
     concrete = {name for name, cls in kinds if cls is not Subject and cls.__module__.startswith("cc_unichat.")}

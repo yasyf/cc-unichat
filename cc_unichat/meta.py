@@ -32,6 +32,8 @@ def earns(state: State, defect: Defect) -> bool:
 
 
 def earn(state: State, event: Event, defect: Defect) -> Result:
+    if isinstance(existing := state.subjects.get(META), Lane) and existing.stopped is not None:
+        return state, []
     total = count(state, defect)
     seen = total - defect.tasked
     words = (
