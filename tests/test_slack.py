@@ -2204,3 +2204,53 @@ async def test_valid_cover_narrow_decision_exception_wrong_decision_approval_res
     story.at = app_due2
     app_nudge2 = story("deadline.fired", app_id, deadline=app_due2)
     assert [e.data["post"] for e in app_nudge2 if e.kind == "publish"] == [app_post2]
+
+
+async def test_in_place_correction_edits_existing_slack_message_preserves_buttons_and_skips_gone(fake: Fake) -> None:
+    story = routed()
+    story("decide", "ask-1", doc=QUESTION)
+    dec_id, card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    await run(story, Effect("publish", {"post": card_id}))
+
+    first_doc = {
+        "title": "Status update",
+        "blocks": [{"kind": "text", "text": "First draft."}, {"kind": "text", "text": f"{{{dec_id}|pick now}}"}],
+    }
+    effects = story("say", "ask-1", doc=first_doc, apart=True)
+    post_id = next(e.data["post"] for e in effects if e.kind == "publish")
+    await run(story, Effect("publish", {"post": post_id}))
+    original_ref = story.state[post_id].ref
+    sends_before = len(fake.sent("send"))
+    assert ("ccu:" + dec_id + ":0", "Ship today") in actions(json.loads(flag(fake.sent("send")[-1], "--blocks")))
+
+    # Correct in place: Slack receives edit --url <original_ref>, no new send, no delete, buttons intact.
+    fixed_doc = {
+        "title": "Corrected status",
+        "blocks": [{"kind": "text", "text": "Corrected details."}, {"kind": "text", "text": f"{{{dec_id}|pick now}}"}],
+    }
+    corr = story("say", "ask-1", doc=fixed_doc, withdraws=post_id)
+    assert Effect("publish", {"post": post_id}) in corr
+    await run(story, Effect("publish", {"post": post_id}))
+    assert story.state[post_id].ref == original_ref
+    assert len(fake.sent("send")) == sends_before and fake.sent("delete") == []
+    edit_call = fake.sent("edit")[-1]
+    assert flag(edit_call, "--url") == original_ref
+    edited_blocks = json.loads(flag(edit_call, "--blocks"))
+    assert "Corrected details." in texts(edited_blocks)
+    assert ("ccu:" + dec_id + ":0", "Ship today") in actions(edited_blocks)
+
+    # Repeated redraw with unchanged doc issues no extra Slack edit.
+    edits_before = len(fake.sent("edit"))
+    await run(story, Effect("publish", {"post": post_id}))
+    assert len(fake.sent("edit")) == edits_before
+
+    # Answering the decision clears buttons on the corrected post; publish executor skips gone posts.
+    ans = story("decision.answered", dec_id, answer="Ship today")
+    assert Effect("publish", {"post": post_id}) in ans
+    await run(story, Effect("publish", {"post": post_id}))
+    cleared_blocks = json.loads(flag(fake.sent("edit")[-1], "--blocks"))
+    assert actions(cleared_blocks) == [] and "Corrected details." in texts(cleared_blocks)
+
+    gone_state = story.state.put(replace(story.state[post_id], gone=True))
+    assert await EXECUTORS["publish"]("skip", Effect("publish", {"post": post_id}), gone_state) is None
+    assert {"cant_update_message", slack.GONE} <= set(slack.REFUSALS)
