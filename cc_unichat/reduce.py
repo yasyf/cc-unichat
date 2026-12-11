@@ -161,7 +161,8 @@ def valid_cover(p: Post, c: Post) -> bool:
 
 
 def root_blocked(subjects: Mapping[str, Subject], post: Post, folding: Collection[str] = ()) -> bool:
-    live = [p for p in subjects.values() if isinstance(p, Post) and p.id not in folding and not (p.gone or p.folded)]
+    live = [p for p in subjects.values() if isinstance(p, Post) and p.ref and not (p.gone or p.folded)]
+    live = [p for p in live if p.channel == post.channel and p.id not in folding]
     if not (under := [q for q in live if own_reply(post, q)]):
         return False
     decs = {d.id for q in under if isinstance(d := subjects.get(q.about), Decision) and d.open}
