@@ -732,3 +732,58 @@ async def test_rewrite_executor_calls_gemini_medium_records_spend_respects_ceili
     [live_post] = [p for p in daemon.state.of(Post) if p.about == "ask-1"]
     assert live_post.doc == orig and live_post.ref is not None
     assert daemon.state.defects.get("effect.failed:rewrite") == 1
+
+
+def test_withdrawing_a_decision_preserves_its_replacement_reference_across_doc_shapes() -> None:
+    story = routed()
+    story("decide", "ask-1", doc=ASKED)
+    story("decide", "ask-1", doc={**ASKED, "title": "Rollout plan"})
+    story("page", "lane-a", title="Plan", blocks=[{"kind": "text", "text": "Summary."}])
+    old_id, new_id = "dec-3", "dec-4"
+
+    # Separate title with replacement ref in a later block (including trailing ref-only decision line)
+    titled = {
+        "title": "Superseded",
+        "blocks": [
+            {"kind": "text", "text": "Split the rollout into two phases."},
+            {"kind": "text", "text": f"{{{new_id}|Rollout plan}}"},
+        ],
+    }
+    assert speak.withdrawal(story.state, titled, old_id) == f"Superseded — {{{new_id}|Rollout plan}}"
+
+    # Same title and ref label avoids stuttering
+    same_title = {"title": "Rollout plan", "blocks": [{"kind": "text", "text": f"See {{{new_id}|Rollout plan}}."}]}
+    assert speak.withdrawal(story.state, same_title, old_id) == f"{{{new_id}|Rollout plan}}"
+
+    # Inline ref on line 1 is kept intact
+    inline = said(f"Replaced by {{{new_id}|the revised pick}}.")
+    assert speak.withdrawal(story.state, inline, old_id) == f"Replaced by {{{new_id}|the revised pick}}."
+
+    # Long line (>120 chars) never slices inside {target|words}
+    long_doc = said(f"{'x' * 130} see {{{new_id}|revised pick}}")
+    long_why = speak.withdrawal(story.state, long_doc, old_id)
+    assert long_why.endswith(f"— {{{new_id}|revised pick}}") and "{" not in long_why.split(" — ", 1)[0]
+
+    # Prefers open replacement decision over page ref and ignores self-ref to withdrawn decision
+    multi = said(f"Withdrew {{{old_id}|old}}, see {{page-5|Plan}} and {{{new_id}|Rollout plan}}.")
+    assert speak.withdrawal(story.state, multi, old_id) == (
+        f"Withdrew {{{old_id}|old}}, see {{page-5|Plan}} and {{{new_id}|Rollout plan}}."
+    )
+    multi_titled = {"title": "Superseded", "blocks": multi["blocks"]}
+    assert speak.withdrawal(story.state, multi_titled, old_id) == f"Superseded — {{{new_id}|Rollout plan}}"
+
+    # Self-ref only drops raw braces instead of linking to itself
+    self_only = said(f"Closing {{{old_id}|the old question}}.")
+    assert speak.withdrawal(story.state, self_only, old_id) == "Closing the old question."
+
+    # Markdown URL link is preserved when no decision ref is present
+    md_url = {
+        "title": "Superseded",
+        "blocks": [{"kind": "text", "text": "See [new card](https://acme.slack.com/archives/C1/p2)."}],
+    }
+    assert (
+        speak.withdrawal(story.state, md_url, old_id) == "Superseded — {https://acme.slack.com/archives/C1/p2|new card}"
+    )
+
+    # Plain withdrawal without any ref stays verbatim
+    assert speak.withdrawal(story.state, said("No longer needed"), old_id) == "No longer needed"
