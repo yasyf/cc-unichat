@@ -189,7 +189,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"caps": lane_caps(state, subject)} if is_lane else {})
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
-    out |= ({"earlier_runs": earlier} if tries else {}) | {"rulings": [asdict(r) for r in applying]}
+    ev = hosts.dep_evidence(state, subject) if isinstance(subject, Task) else []
+    out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
+    out |= {"rulings": [asdict(r) for r in applying]}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
