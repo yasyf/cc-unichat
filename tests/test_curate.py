@@ -126,12 +126,21 @@ def test_curating_refuses_a_decisions_card_and_another_lanes_post() -> None:
     assert refused == "post-404 is no post the owner can see"
 
 
-def test_a_post_that_withdraws_an_earlier_one_folds_it_with_cover_only_once_it_is_out() -> None:
+def test_a_post_that_withdraws_an_earlier_one_edits_in_place_or_folds_with_cover_once_out() -> None:
     story = threaded()
     old = said(story, "the numbers: 5")
-    new = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "the numbers: 6"}]}, withdraws=old)
+    old_ref = story.state[old].ref
+    effects = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "the numbers: 6"}]}, withdraws=old)
+    assert Effect("publish", {"post": old}) in effects and "retract" not in story.kinds(effects)
+    assert story.state[old].ref == old_ref and not story.state[old].folded and not story.state[old].gone
+    assert story.state[old].doc == {"blocks": [{"kind": "text", "text": "the numbers: 6"}]}
+    story("post.published", old, ref=old_ref)
+
+    story("lane.asked", "lane-a", text="later")
+    ask3 = f"ask-{story.state.seq}"
+    new = story("say", ask3, doc={"blocks": [{"kind": "text", "text": "the numbers: 7"}]}, withdraws=old, to=THREAD)
     new = new[0].data["post"]
-    assert not story.state[old].folded and not story.state[old].gone
+    assert new != old and not story.state[old].folded and not story.state[old].gone
     effects = story("post.published", new, ref=f"{THREAD[:-3]}999?thread_ts=1700000000.000100&cid=C1")
     assert Effect("publish", {"post": old}) in effects and "retract" not in story.kinds(effects)
     assert story.state[old].folded is True and story.state[old].cover == new and not story.state[old].gone
@@ -321,7 +330,11 @@ def test_cli_fold_reuses_known_supersedes_or_explicit_cover_and_leaves_uncertain
     assert story("curated", "lane-a", fold=[older], covers={older: newer}) == []
 
     # After unfolding, a post with an explicit supersedes relationship can be refolded without repeating --by.
-    replaced = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "v2"}]}, withdraws=newer)[0].data["post"]
+    story("lane.asked", "lane-a", text="later")
+    ask3 = f"ask-{story.state.seq}"
+    replaced = story("say", ask3, doc={"blocks": [{"kind": "text", "text": "v2"}]}, withdraws=newer, to=THREAD)[0].data[
+        "post"
+    ]
     story("post.published", replaced, ref=f"{THREAD[:-3]}950?thread_ts=1700000000.000100&cid=C1")
     assert story.state[newer].folded is True and story.state[newer].cover == replaced
     assert story.state[older].cover == replaced
@@ -387,8 +400,12 @@ def test_losing_a_cover_forwards_to_a_valid_replacement_or_unfolds_instead_of_st
     assert story("curated", "lane-a", fold=[second]) == []
     assert story.state[first].folded is True and story.state[first].cover == second and not story.state[second].folded
 
-    # If second is replaced by third, first forwards its cover link to third.
-    third = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "v3"}]}, withdraws=second)[0].data["post"]
+    # If second is replaced by third (different ask in same thread), first forwards its cover link to third.
+    story("lane.asked", "lane-a", text="later ask")
+    ask3 = f"ask-{story.state.seq}"
+    third = story("say", ask3, doc={"blocks": [{"kind": "text", "text": "v3"}]}, withdraws=second, to=THREAD)[0].data[
+        "post"
+    ]
     ref = f"{THREAD[:-3]}950?thread_ts=1700000000.000100&cid=C1"
     effects = story("post.published", third, ref=ref)
     assert Effect("publish", {"post": second}) in effects and Effect("publish", {"post": first}) in effects
@@ -754,11 +771,14 @@ def test_repeated_curation_never_redraws_tombstones_and_failed_or_removed_covers
     assert story("judge.answered", "curate-lane-a", question="curate", fold=[r1], covers={r1: r3}) == []
     assert story.state[r1].cover == r2
 
-    # A replacement via --withdraws that fails delivery (refused or lost) never folds or strands the existing root.
+    # A separate replacement via --withdraws that fails delivery never folds or strands the existing root.
+    story("lane.asked", "lane-a", text="owner ask")
+    owned_ask = f"ask-{story.state.seq}"
+    story.state = story.state.put(replace(story.state[r2], about=owned_ask))
     failed = story("say", "lane-a", doc={"blocks": [{"kind": "text", "text": "Phase 1 v3"}]}, withdraws=r2)[0].data[
         "post"
     ]
-    assert story.state[failed].to is None and not story.state[r2].folded
+    assert failed != r2 and story.state[failed].to is None and not story.state[r2].folded
     story("effect.failed", "99.0", kind="publish", error="SlackRefused('invalid_blocks')", refused={"post": failed})
     assert not story.state[r2].folded and story.state[r1].folded and story.state[r1].cover == r2
 
@@ -884,10 +904,12 @@ def test_own_thread_replies_never_fold_or_cover_root_on_actual_delivery_or_repla
     # Actual delivery or replay with to=None whose Slack ref carries thread_ts=root never folds the root.
     story.at += 1
     root3 = root_post(story, "third root", 950)
+    story("lane.asked", "lane-a", text="other root ask")
+    other_ask = f"ask-{story.state.seq}"
     r_actual = story(
-        "say", "lane-a", doc={"blocks": [{"kind": "text", "text": "delivered in thread"}]}, withdraws=root3
+        "say", other_ask, doc={"blocks": [{"kind": "text", "text": "delivered in thread"}]}, withdraws=root3
     )[0].data["post"]
-    assert story.state[r_actual].to is None
+    assert r_actual != root3 and story.state[r_actual].to is None
     story(
         "post.published",
         r_actual,
@@ -898,7 +920,7 @@ def test_own_thread_replies_never_fold_or_cover_root_on_actual_delivery_or_repla
     # Indirect supersession via slack.uncovered never points a folded root at its own reply; it unfolds instead.
     story.at += 1
     mid = story(
-        "say", "lane-a", doc={"blocks": [{"kind": "text", "text": "channel replacement"}]}, apart=True, withdraws=root3
+        "say", other_ask, doc={"blocks": [{"kind": "text", "text": "channel replacement"}]}, apart=True, withdraws=root3
     )[0].data["post"]
     story("post.published", mid, ref="https://acme.slack.com/archives/C1/p1700000000000960")
     assert story.state[root3].folded is True and story.state[root3].cover == mid
@@ -969,12 +991,14 @@ def test_manual_keep_survives_recurring_automatic_passes_while_preserving_explic
     assert story("curated", "lane-a", fold=[first], covers={first: fourth}) == [Effect("publish", {"post": first})]
     assert story.state[first].folded is True and story.state[first].cover == fourth and story.state[first].kept is False
 
-    # Re-keeping sets kept=True again; intentional same-place --withdraws folds and clears kept.
+    # Re-keeping sets kept=True again; intentional same-place replacement --withdraws folds and clears kept.
     assert story("curated", "lane-a", keep=[first]) == [Effect("publish", {"post": first})]
     assert story.state[first].kept is True
-    replacement = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "v5"}]}, withdraws=first)[0].data[
-        "post"
-    ]
+    story("lane.asked", "lane-a", text="later replacement")
+    later_ask = f"ask-{story.state.seq}"
+    replacement = story("say", later_ask, doc={"blocks": [{"kind": "text", "text": "v5"}]}, withdraws=first, to=THREAD)[
+        0
+    ].data["post"]
     story("post.published", replacement, ref=f"{THREAD[:-3]}990?thread_ts=1700000000.000100&cid=C1")
     assert story.state[first].folded is True and story.state[first].cover == replacement
     assert story.state[first].kept is False

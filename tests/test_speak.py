@@ -11,8 +11,8 @@ from typing import Any
 import pytest
 import spawnllm
 
-from cc_unichat import config, judge, speak
-from cc_unichat.daemon import Daemon
+from cc_unichat import config, curate, judge, reduce, slack, speak, web
+from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.doc import Doc
 from cc_unichat.log import Log
 from cc_unichat.model import Effect, Post, Run, State, Task, until
@@ -407,7 +407,17 @@ def test_a_withdrawn_superseded_or_edited_post_is_left_alone_on_rewrite() -> Non
     superseded("post.published", p2, ref="C1/2.0")
     superseded("say", "ask-1", doc=said("Replacement."), withdraws=p2)
     assert superseded("post.rewritten", p2, doc=shorter, was=orig) == []
-    assert superseded.state[p2].doc == orig
+    assert superseded.state[p2].doc == said("Replacement.")
+
+    cross_ask = routed()
+    cross_ask("say", "ask-1", doc=orig)
+    p2c = f"post-{cross_ask.state.seq}"
+    cross_ask("post.published", p2c, ref="C1/2.0")
+    cross_ask("lane.asked", "lane-a", text="next ask")
+    ask2 = f"ask-{cross_ask.state.seq}"
+    cross_ask("say", ask2, doc=said("Replacement."), withdraws=p2c)
+    assert cross_ask("post.rewritten", p2c, doc=shorter, was=orig) == []
+    assert cross_ask.state[p2c].doc == orig
 
     edited = routed()
     edited("say", "ask-1", doc=orig)
@@ -567,3 +577,331 @@ async def test_rewrite_executor_calls_gemini_medium_records_spend_respects_ceili
     [live_post] = [p for p in daemon.state.of(Post) if p.about == "ask-1"]
     assert live_post.doc == orig and live_post.ref is not None
     assert daemon.state.defects.get("effect.failed:rewrite") == 1
+
+
+def test_review_case_1_correcting_done_thread_reply_by_post_id_preserves_id_permalink_ask_and_done() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    thread = "https://acme.slack.com/archives/C1/p1700000000000100"
+    reply_ref = "https://acme.slack.com/archives/C1/p1700000000000101?thread_ts=1700000000.000100&cid=C1"
+    story("owner.said", thread, text="what is the error rate?", channel="C1")
+    ask1 = f"ask-{story.state.seq}"
+    story("judge.answered", ask1, question="route", lane="lane-a", channel="C1")
+
+    story("say", ask1, doc=said("Error rate is 5%."), done=True)
+    p1 = f"post-{story.state.seq}"
+    story("post.published", p1, ref=reply_ref, drawn="d1")
+    assert story.state[p1].about == ask1 and story.state[p1].done is True and not story.state[ask1].open
+
+    # Correcting the done thread reply by its own post ID edits in place, keeping ID, permalink, ask, and done.
+    eff = story("say", p1, doc=said("Error rate is 0.5%."), withdraws=p1)
+    assert Effect("publish", {"post": p1}) in eff and "retract" not in story.kinds(eff)
+    assert f"post-{story.state.seq}" not in story.state.subjects
+    assert story.state[p1].ref == reply_ref and story.state[p1].about == ask1 and story.state[p1].done is True
+    assert not story.state[p1].gone and not story.state[p1].folded and not story.state[ask1].open
+    story("post.published", p1, ref=reply_ref, drawn="d2")
+    assert story.state[p1].doc == said("Error rate is 0.5%.") and not story.state[ask1].open
+
+    # Explicitly addressing the same thread still edits in place; cross-destination creates a new post without folding.
+    same_eff = story("say", p1, doc=said("Error rate is 0.4%."), withdraws=p1, to=thread)
+    assert Effect("publish", {"post": p1}) in same_eff and f"post-{story.state.seq}" not in story.state.subjects
+    story("post.published", p1, ref=reply_ref, drawn="d3")
+    apart_eff = story("say", p1, doc=said("Root summary."), withdraws=p1, apart=True)
+    root_new = next(e.data["post"] for e in apart_eff if e.kind == "publish")
+    assert root_new != p1 and story.state[root_new].to is None
+    story("post.published", root_new, ref="https://acme.slack.com/archives/C1/p1700000000000200", drawn="r1")
+    assert not story.state[p1].folded and not story.state[p1].gone and story.state[p1].about == ask1
+
+
+def test_review_case_2_another_ask_never_transfers_or_retires_existing_answer() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    thread = "https://acme.slack.com/archives/C1/p1700000000000100"
+    reply_ref = "https://acme.slack.com/archives/C1/p1700000000000101?thread_ts=1700000000.000100&cid=C1"
+    story("owner.said", thread, text="first question", channel="C1")
+    ask1 = f"ask-{story.state.seq}"
+    story("judge.answered", ask1, question="route", lane="lane-a", channel="C1")
+    story("say", ask1, doc=said("First answer."), done=True)
+    p1 = f"post-{story.state.seq}"
+    story("post.published", p1, ref=reply_ref, drawn="a1")
+
+    # Another ask in the same thread must NOT transfer p1 or delete it; same-place confirmed replacement folds only.
+    story("lane.asked", "lane-a", text="second question")
+    ask2 = f"ask-{story.state.seq}"
+    eff = story("say", ask2, doc=said("Updated answer."), withdraws=p1, to=thread, done=True)
+    p2 = next(e.data["post"] for e in eff if e.kind == "publish")
+    assert p2 != p1 and story.state[p2].about == ask2 and story.state[p1].about == ask1 and story.state[p1].done is True
+    assert not story.state[p1].folded and not story.state[p1].gone
+    pub = story(
+        "post.published",
+        p2,
+        ref="https://acme.slack.com/archives/C1/p1700000000000102?thread_ts=1700000000.000100&cid=C1",
+    )
+    assert "retract" not in story.kinds(pub) and Effect("publish", {"post": p1}) in pub
+    assert story.state[p1].gone is False and story.state[p1].ref == reply_ref
+    assert story.state[p1].about == ask1 and story.state[p1].done is True
+    assert story.state[p1].folded is True and story.state[p1].cover == p2
+    assert reduce.answered_in_thread(story.state, story.state[ask1])
+
+    # Owner reply under a root post: withdrawing the root from the reply ask answers in thread, leaving root untouched.
+    root_ref = "https://acme.slack.com/archives/C1/p1700000000000300"
+    story("lane.asked", "lane-a", text="release")
+    ask_r = f"ask-{story.state.seq}"
+    story("say", ask_r, doc=said("Release v1."), done=True)
+    r1 = f"post-{story.state.seq}"
+    story("post.published", r1, ref=root_ref, drawn="r1")
+    owner_reply = "https://acme.slack.com/archives/C1/p1700000000000301?thread_ts=1700000000.000300&cid=C1"
+    story("owner.said", owner_reply, text="add rollback note", channel="C1", thread="1700000000.000300")
+    ask_reply = f"ask-{story.state.seq}"
+    eff_r = story("say", ask_reply, doc=said("Rollback added."), withdraws=r1, done=True)
+    ans = next(e.data["post"] for e in eff_r if e.kind == "publish")
+    assert ans != r1 and story.state[ans].to == owner_reply
+    story(
+        "post.published",
+        ans,
+        ref="https://acme.slack.com/archives/C1/p1700000000000302?thread_ts=1700000000.000300&cid=C1",
+    )
+    assert story.state[r1].about == ask_r and story.state[r1].done is True
+    assert not story.state[r1].folded and not story.state[r1].gone and not story.state[ask_reply].open
+
+
+def test_review_case_3_referenced_posts_stay_addressable_across_posts_pages_decisions_and_replay(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "refs.db"
+    log, state, at = Log(path), State(), 1_700_000_000.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, box = log.append(state, at, kind, subject, data)
+        return [e for _, e in box]
+
+    step("budget.configured", BUDGET, DEFAULT)
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    step("lane.asked", "lane-a", {"text": "track numbers"})
+    ask1 = f"ask-{state.seq}"
+    t_root = "https://acme.slack.com/archives/C1/p1700000000000100"
+    p1_ref = "https://acme.slack.com/archives/C1/p1700000000000101?thread_ts=1700000000.000100&cid=C1"
+    step("say", ask1, {"doc": said("Numbers v1."), "to": t_root, "done": True})
+    p1 = f"post-{state.seq}"
+    step("post.published", p1, {"ref": p1_ref, "drawn": "d1"})
+
+    # Reference p1 from another post, a page, and a decision.
+    post_doc = said(f"See {{{p1}|original numbers}}.")
+    page_blocks = [{"kind": "text", "text": f"Summary citing {{{p1}|numbers}}."}]
+    dec_doc = {
+        "title": "Ship?",
+        "blocks": [
+            {"kind": "text", "text": f"Based on {{{p1}|numbers}}."},
+            {"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]},
+        ],
+    }
+    step("say", ask1, {"doc": post_doc, "apart": True})
+    ref_post = f"post-{state.seq}"
+    step("post.published", ref_post, {"ref": "https://acme.slack.com/archives/C1/p1700000000000200", "drawn": "rp1"})
+    step("page", "lane-a", {"page": "page-notes", "title": "Notes", "blocks": page_blocks})
+    page_post = next(p.id for p in state.of(Post) if p.about == "page-notes")
+    step("post.published", page_post, {"ref": "https://acme.slack.com/archives/C1/p1700000000000210", "drawn": "pg1"})
+    step("decide", ask1, {"doc": dec_doc})
+    dec = f"dec-{state.seq}"
+
+    # 1. In-place self-correction preserves p1's ID and permalink.
+    step("say", p1, {"doc": said("Numbers v2."), "withdraws": p1})
+    step("post.published", p1, {"ref": p1_ref, "drawn": "d2"})
+
+    # 2. Same-place replacement from another ask folds non-destructively (no delete); remove/prune never delete.
+    step("lane.asked", "lane-a", {"text": "follow-up"})
+    ask2 = f"ask-{state.seq}"
+    step("say", ask2, {"doc": said("Numbers v3."), "withdraws": p1, "to": t_root})
+    p2 = f"post-{state.seq}"
+    step(
+        "post.published",
+        p2,
+        {"ref": "https://acme.slack.com/archives/C1/p1700000000000102?thread_ts=1700000000.000100&cid=C1"},
+    )
+    step("curated", "lane-a", {"fold": [p1], "remove": [p1, page_post], "prune": [p1, page_post]})
+    log.db.close()
+
+    assert state[p1].gone is False and state[p1].ref == p1_ref and state[p1].folded is True and state[p1].cover == p2
+    assert state[page_post].gone is False and state[page_post].folded is False
+    for doc in (state[ref_post].doc, state["page-notes"].doc, state[dec].doc):
+        assert slack.links(Doc.of(doc), state)[p1] == p1_ref
+        assert problems(Doc.of(doc), state) == []
+    assert slack.resolved(p1, state) == p1_ref and web.href(state, p1) == f"#/item/{ask1}"
+    assert Log(path).replay(rebuild=True) == state and Log(path).replay() == state
+
+
+def test_review_case_4_keep_or_revive_never_leaves_deleted_message_claiming_live(tmp_path: Path) -> None:
+    path = tmp_path / "keep-race.db"
+    log, state, at = Log(path), State(), 1_700_000_000.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, box = log.append(state, at, kind, subject, data)
+        return [e for _, e in box]
+
+    step("budget.configured", BUDGET, DEFAULT)
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    step("lane.asked", "lane-a", {"text": "updates"})
+    ask1 = f"ask-{state.seq}"
+
+    r1_ref = "https://acme.slack.com/archives/C1/p1700000000000100"
+    r2_ref = "https://acme.slack.com/archives/C1/p1700000000000200"
+    r3_ref = "https://acme.slack.com/archives/C1/p1700000000000300"
+    step("say", ask1, {"doc": said("v1.")})
+    r1 = f"post-{state.seq}"
+    step("post.published", r1, {"ref": r1_ref, "drawn": "h1"})
+    step("say", ask1, {"doc": said("v2.")})
+    r2 = f"post-{state.seq}"
+    step("post.published", r2, {"ref": r2_ref, "drawn": "h2"})
+    step("say", ask1, {"doc": said("v3.")})
+    r3 = f"post-{state.seq}"
+    step("post.published", r3, {"ref": r3_ref, "drawn": "h3"})
+
+    # Fold r1 under r2, and r2 under r3.
+    step("curated", "lane-a", {"fold": [r1], "covers": {r1: r2}})
+    step("post.published", r1, {"ref": r1_ref, "drawn": "h1f"})
+    step("curated", "lane-a", {"fold": [r2], "covers": {r2: r3}})
+    step("post.published", r2, {"ref": r2_ref, "drawn": "h2f"})
+
+    # Subcase A: --keep on r2 emits publish, but Slack reports message_not_found -> marks r2 gone, not live/kept.
+    eff = step("curated", "lane-a", {"keep": [r2]})
+    assert Effect("publish", {"post": r2}) in eff and state[r2].kept is True
+    step(
+        "effect.failed",
+        "e1",
+        {"kind": "publish", "error": "SlackRefused('message_not_found')", "refused": {"post": r2}},
+    )
+    assert state[r2].gone is True and not state[r2].open and not state[r2].kept and not state[r2].folded
+    # A late post.published echo on an already-gone published post never revives it.
+    assert step("post.published", r2, {"ref": r2_ref, "drawn": "late"}) == []
+    assert state[r2].gone is True
+    # Subsequent --keep on the gone post is refused.
+    assert curate.refused(state.subjects, "lane-a", {"keep": [r2]}) == f"{r2} is no post the owner can see"
+
+    # Subcase B: --keep on r3 races with a post.retracted event -> r3 ends gone=True and r1 (covered by r3) unfolds.
+    step("curated", "lane-a", {"keep": [r3]})
+    assert state[r3].kept is True and state[r1].folded is True and state[r1].cover == r3
+    race_eff = step("post.retracted", r3, {"ref": r3_ref})
+    assert state[r3].gone is True and not state[r3].open and not state[r3].kept and not state[r3].folded
+    assert state[r1].folded is False and state[r1].cover is None and Effect("publish", {"post": r1}) in race_eff
+    log.db.close()
+
+    assert Log(path).replay(rebuild=True) == state and Log(path).replay() == state
+
+
+def test_in_place_correction_root_dm_thread_detail_page_links_and_delivery_failures() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.configured", "lane-b", channel="C2")
+    story("lane.asked", "lane-a", text="ship release")
+    ask1 = f"ask-{story.state.seq}"
+    story("lane.asked", "lane-b", text="other lane")
+    ask_b = f"ask-{story.state.seq}"
+
+    # 1. Thread-bearing root: update detail, drop detail (non-destructive notice), re-add detail, in-flight convergence.
+    root_ref = "https://acme.slack.com/archives/C1/p1700000000000100"
+    t_ref = "https://acme.slack.com/archives/C1/p1700000000000101?thread_ts=1700000000.000100&cid=C1"
+    story("say", ask1, doc={**said("Release v1."), "thread": said("Notes v1.")}, done=True)
+    root = f"post-{story.state.seq}"
+    assert story("post.published", root, ref=root_ref, drawn="d1") == [Effect("publish", {"post": f"{root}.thread"})]
+    story("post.published", f"{root}.thread", ref=t_ref, drawn="t1")
+
+    story("say", ask1, doc={**said("Release v2."), "thread": said("Notes v2.")}, withdraws=root)
+    assert story("post.published", root, ref=root_ref, drawn="d2") == [Effect("publish", {"post": f"{root}.thread"})]
+    assert story.state[f"{root}.thread"].doc == said("Notes v2.") and story.state[f"{root}.thread"].ref == t_ref
+    story("post.published", f"{root}.thread", ref=t_ref, drawn="t2")
+
+    # Dropping thread detail updates .thread in place to a link notice rather than deleting or leaving stale text.
+    story("say", ask1, doc=said("Release v3."), withdraws=root)
+    assert story("post.published", root, ref=root_ref, drawn="d3") == [Effect("publish", {"post": f"{root}.thread"})]
+    assert not story.state[f"{root}.thread"].gone and root in story.state[f"{root}.thread"].doc["blocks"][0]["text"]
+    assert slack.resolved(f"{root}.thread", story.state) == t_ref
+    assert story("post.published", f"{root}.thread", ref=t_ref, drawn="t3") == []
+
+    # Re-adding thread detail reuses the same live .thread post in place.
+    story("say", ask1, doc={**said("Release v4."), "thread": said("Notes v4.")}, withdraws=root)
+    assert story("post.published", root, ref=root_ref, drawn="d4") == [Effect("publish", {"post": f"{root}.thread"})]
+    assert story.state[f"{root}.thread"].doc == said("Notes v4.") and not story.state[f"{root}.thread"].gone
+    story("post.published", f"{root}.thread", ref=t_ref, drawn="t4")
+
+    # In-flight .thread reply converges when parent edits before .thread publishes.
+    r2_ref = "https://acme.slack.com/archives/C1/p1700000000000200"
+    story("say", ask1, doc={**said("Second v1."), "thread": said("Draft detail.")}, apart=True)
+    r2 = f"post-{story.state.seq}"
+    story("post.published", r2, ref=r2_ref, drawn="s1")
+    assert story.state[f"{r2}.thread"].ref is None
+    story("say", ask1, doc={**said("Second v2."), "thread": said("Final detail.")}, withdraws=r2)
+    assert story("post.published", r2, ref=r2_ref, drawn="s2") == []
+    r2_tref = "https://acme.slack.com/archives/C1/p1700000000000201?thread_ts=1700000000.000200&cid=C1"
+    assert story("post.published", f"{r2}.thread", ref=r2_tref, drawn="st1") == [
+        Effect("publish", {"post": f"{r2}.thread"})
+    ]
+    assert story.state[f"{r2}.thread"].doc == said("Final detail.")
+
+    # 2. DM posts: same user or own post ID edits in place; different user or channel posts fresh, leaving DM intact.
+    dm = story("say", ask1, doc=said("DM v1."), to="U1")[0].data["post"]
+    dm_ref = "https://acme.slack.com/archives/D1/p1700000000000400"
+    story("post.published", dm, ref=dm_ref, drawn="dm1")
+    assert story("say", ask1, doc=said("DM v2."), to="U1", withdraws=dm)[0] == Effect("publish", {"post": dm})
+    story("post.published", dm, ref=dm_ref, drawn="dm2")
+    assert story("say", dm, doc=said("DM v3."), withdraws=dm)[0] == Effect("publish", {"post": dm})
+    story("post.published", dm, ref=dm_ref, drawn="dm3")
+    diff_dm = story("say", ask1, doc=said("For U2."), to="U2", withdraws=dm)[0].data["post"]
+    assert diff_dm != dm and story.state[diff_dm].to == "U2"
+    story("post.published", diff_dm, ref="https://acme.slack.com/archives/D2/p1700000000000401")
+    assert not story.state[dm].gone and not story.state[dm].folded
+
+    # 3. Uncovered page link post is never overwritten or removed.
+    story("decide", ask1, doc=ASKED)
+    dec = f"dec-{story.state.seq}"
+    story("page", dec, page="page-story", title="Story", blocks=[{"kind": "text", "text": "Read."}])
+    page_post = next(p.id for p in story.state.of(Post) if p.about == "page-story")
+    story("post.published", page_post, ref="https://acme.slack.com/archives/C1/p1700000000000500")
+    sep = story("say", ask1, doc=said("Separate."), withdraws=page_post)[0].data["post"]
+    assert sep != page_post and story.state[page_post].about == "page-story"
+    assert story("curated", "lane-a", fold=[page_post], remove=[page_post]) == []
+    assert not story.state[page_post].gone and not story.state[page_post].folded
+
+    # 4. Explicit withdraw refusals protect cross-lane and unknown targets.
+    p_b = story("say", ask_b, doc=said("Lane B."))[0].data["post"]
+    story("post.published", p_b, ref="https://acme.slack.com/archives/C2/p1700000000000600")
+    assert "not in lane-a" in (
+        refusal(story.state, {"kind": "say", "subject": ask1, "data": {"doc": said("No."), "withdraws": p_b}}) or ""
+    )
+    assert "not a post or decision" in (
+        refusal(story.state, {"kind": "say", "subject": ask1, "data": {"doc": said("No."), "withdraws": "post-999"}})
+        or ""
+    )
+
+    # 5. Delivery failures: invalid_blocks stays editable in place; cant_update_message and GONE send fresh.
+    story("say", ask1, doc=said("Bad blocks."), withdraws=root)
+    story("effect.failed", "e1", kind="publish", error="SlackRefused('invalid_blocks')", refused={"post": root})
+    assert not story.state[root].open and not story.state[root].gone and story.state[root].ref == root_ref
+    assert story("say", ask1, doc=said("Good blocks."), withdraws=root)[0] == Effect("publish", {"post": root})
+    story("post.published", root, ref=root_ref, drawn="d5")
+
+    story("say", ask1, doc=said("Cant update."), withdraws=root)
+    story("effect.failed", "e2", kind="publish", error="SlackRefused('cant_update_message')", refused={"post": root})
+    assert not story.state[root].gone and story.state[root].returned
+    fresh = story("say", ask1, doc=said("Fresh post."), withdraws=root)[0].data["post"]
+    assert fresh != root and story.state[fresh].supersedes == root
+
+    # 6. Unanswered Slack ask in thread T2 never reuses a post from thread T1.
+    t1, t2 = (
+        "https://acme.slack.com/archives/C1/p1700000000000700",
+        "https://acme.slack.com/archives/C1/p1700000000000800",
+    )
+    story("owner.said", t1, text="first topic", channel="C1")
+    a_t1 = f"ask-{story.state.seq}"
+    story("judge.answered", a_t1, question="route", lane="lane-a", channel="C1")
+    p_t1 = story("say", a_t1, doc=said("In T1."))[0].data["post"]
+    story("post.published", p_t1, ref=f"{t1[:-3]}701?thread_ts=1700000000.000700&cid=C1")
+    story("owner.said", t2, text="second topic", channel="C1")
+    a_t2 = f"ask-{story.state.seq}"
+    story("judge.answered", a_t2, question="route", lane="lane-a", channel="C1")
+    p_t2 = story("say", a_t2, doc=said("In T2."), withdraws=p_t1)[0].data["post"]
+    assert p_t2 != p_t1 and story.state[p_t2].to == t2
