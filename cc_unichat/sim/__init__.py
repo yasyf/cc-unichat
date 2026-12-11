@@ -93,6 +93,8 @@ def scripted(scenario: Scenario, daemon: Daemon, was: dict[int, int], ids: dict[
             if why := (got := daemon.answer(req, local=hosts.local(state[rid]))).get("refused"):
                 raise Refused(why)
             ids[was.setdefault(id(entry), got["seq"])] = got["seq"]
+            if effect.data["role"] == "owner":
+                daemon.answer({"kind": "inbox", "subject": rid, "data": {}})
         return "run.ended", rid, {"outcome": turn.get("outcome", "ok"), "dollars": turn.get("dollars", 0.0)}
 
     async def stub(id: str, effect: Effect, state: State) -> Outcome:
