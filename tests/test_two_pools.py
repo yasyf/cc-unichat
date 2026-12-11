@@ -12,17 +12,17 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, cli, run, web
+from cc_unichat import changes, cli, pages, run, web
 from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
-from cc_unichat.hosts import BOX, JOB, META, lane_caps
+from cc_unichat.hosts import BOX, JOB, LOCAL, META, lane_caps, local
 from cc_unichat.log import Log
 from cc_unichat.model import Ask, Effect, Event, Run, State, Task, until
 from cc_unichat.reduce import reduce
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
-from tests.test_reduce import Story
+from tests.test_reduce import SAID, Story
 from tests.test_run import dead, fakes, judge, publish, react, settle, ticking, title
 from tests.walk import CEILINGS, closed, moves, spending
 
@@ -620,7 +620,7 @@ async def test_remote_builder_delegates_mac_work_to_operator_task_under_same_ask
     execs = {**EXECUTORS, "judge": judge, "react": react, "publish": publish, "title": title, "run.start": start_stub}
     execs["run.follow"] = lambda id, effect, state: asyncio.sleep(3600)
     d = Daemon(Log(tmp_path / "delegate.db"), execs)
-    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 1})
+    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 3})
     d.submit("owner.said", "C1/1.0", {"text": "mac work", "channel": "C1"})
     await asyncio.sleep(0.05)
     d.submit("owner.said", "C2/1.0", {"text": "other lane", "channel": "C2"})
@@ -794,3 +794,389 @@ def test_property_two_pools_never_stalls_or_dangles(seed: int) -> None:
         state, _ = reduce(state, Event(step, float(step), kind, subject, data))
         assert dangling(state) == [], (seed, step, kind, dangling(state))
         assert stalled(state) == [], (seed, step, kind, stalled(state))
+
+
+def test_research_only_twelve_ready_cap_ten_starts_ten_and_refills_same_turn() -> None:
+    story = two_pool_story(caps=10, job_caps=30)
+
+    runs: list[str] = []
+    tasks: list[str] = []
+    for i in range(12):
+        effs = story("task", "ask-2", brief=f"research {i}", role="research")
+        tasks.append(f"task-{story.state.seq}")
+        started = [e.data["run"] for e in effs if e.kind == "run.start" and e.data["role"] == "research"]
+        if i < 10:
+            assert len(started) == 1
+            runs.append(started[0])
+        else:
+            assert started == []
+    story("run.ended", "run-3", outcome="ok")
+    assert story.state["lane-a"].run is None
+
+    assert len(runs) == 10
+    assert story.state[tasks[10]].wait == until(*runs)
+    assert story.state[tasks[11]].wait == until(*runs)
+    proj = run.projection(story.state, "lane-a")
+    assert proj["caps"] == {
+        "agents": {"in_use": 10, "cap": 10, "scope": "lane"},
+        "jobs": {"in_use": 0, "cap": 30, "scope": "shared"},
+        "local": {"in_use": 10, "cap": LOCAL, "scope": "machine"},
+    }
+    busy = {t["id"]: t["slots_all_busy"] for t in proj["tasks"] if "slots_all_busy" in t}
+    assert busy == {tasks[10]: 10, tasks[11]: 10}
+    assert pages.task_info(story.state, story.state[tasks[10]], ()) == (
+        "held",
+        "Waiting for an agent slot, all 10 in use",
+        None,
+        [],
+    )
+    view_tasks = web.project(story.state, 1.0)["tasks"]
+    assert view_tasks[tasks[10]]["status"] == "held"
+    assert view_tasks[tasks[10]]["reason"] == "Waiting for an agent slot, all 10 in use"
+
+    done_effs = story("run.ended", runs[0], outcome="ok", result="findings 0")
+    started_on_end = [(e.data["role"], e.data["about"]) for e in done_effs if e.kind == "run.start"]
+    assert ("research", tasks[10]) in started_on_end
+    assert ("owner", "lane-a") in started_on_end
+    assert ("research", tasks[11]) not in started_on_end
+    refilled_run = next(e.data["run"] for e in done_effs if e.kind == "run.start" and e.data["about"] == tasks[10])
+    assert story.state[refilled_run].held is None
+    assert story.state[tasks[11]].wait == until(*runs[1:], refilled_run)
+    after_proj = run.projection(story.state, "lane-a")
+    assert after_proj["caps"] == {
+        "agents": {"in_use": 10, "cap": 10, "scope": "lane"},
+        "jobs": {"in_use": 0, "cap": 30, "scope": "shared"},
+        "local": {"in_use": 11, "cap": LOCAL, "scope": "machine"},
+    }
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+
+@pytest.mark.parametrize(
+    "roles",
+    [
+        ["builder"] * 6 + ["research"] * 6,
+        ["research"] * 6 + ["builder"] * 6,
+    ],
+)
+def test_mixed_six_builder_and_six_research_never_exceed_ten(roles: list[str]) -> None:
+    story = two_pool_story(caps=10, job_caps=30)
+    tasks: list[str] = []
+    started_runs: list[tuple[str, str]] = []
+    for i, role in enumerate(roles):
+        effs = story("task", "ask-2", brief=f"{role} {i}", role=role)
+        tid = f"task-{story.state.seq}"
+        tasks.append(tid)
+        started = [e.data["run"] for e in effs if e.kind == "run.start" and e.data["about"] == tid]
+        if i < 10:
+            assert len(started) == 1
+            started_runs.append((role, started[0]))
+        else:
+            assert started == []
+        active = [r for r in story.state.live(Run) if r.held is None and r.role not in ("owner", "side", "judge")]
+        assert len(active) <= 10
+        assert lane_caps(story.state, story.state["lane-a"])["agents"]["in_use"] == len(active)
+
+    proj = run.projection(story.state, "lane-a")
+    assert proj["caps"]["agents"] == {"in_use": 10, "cap": 10, "scope": "lane"}
+    busy = {t["id"]: t["slots_all_busy"] for t in proj["tasks"] if "slots_all_busy" in t}
+    assert busy == {tasks[10]: 10, tasks[11]: 10}
+    for tid in (tasks[10], tasks[11]):
+        assert pages.task_info(story.state, story.state[tid], ()) == (
+            "held",
+            "Waiting for an agent slot, all 10 in use",
+            None,
+            [],
+        )
+
+    done_effs = story("run.ended", started_runs[0][1], outcome="ok", result="done 0")
+    started_on_end = [(e.data["role"], e.data["about"]) for e in done_effs if e.kind == "run.start"]
+    assert (roles[10], tasks[10]) in started_on_end
+    assert (roles[11], tasks[11]) not in started_on_end
+    assert lane_caps(story.state, story.state["lane-a"])["agents"] == {"in_use": 10, "cap": 10, "scope": "lane"}
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+
+def test_two_lanes_respect_machine_local_cap_and_separate_local_vs_agent_display() -> None:
+    story = two_pool_story(caps=10, job_caps=30)
+    story("owner.said", "C2/1.0", text="lane b work", channel="C2")
+    ask_b = f"ask-{story.state.seq}"
+    story("judge.answered", ask_b, question="route", lane="lane-b", channel="C2")
+
+    # 2 active owner runs + 6 research on lane-a + 4 research on lane-b fill machine LOCAL (12)
+    # while both lanes stay below their per-lane agent cap of 10.
+    runs_a: list[str] = []
+    for i in range(6):
+        effs = story("task", "ask-2", brief=f"a research {i}", role="research")
+        runs_a.append(next(e.data["run"] for e in effs if e.kind == "run.start"))
+
+    runs_b: list[str] = []
+    held_b: list[tuple[str, str]] = []
+    for i in range(6):
+        effs = story("task", ask_b, brief=f"b research {i}", role="research")
+        tid = f"task-{story.state.seq}"
+        rid = f"run-{story.state.seq}"
+        if i < LOCAL - 8:
+            assert any(e.kind == "run.start" and e.data["run"] == rid for e in effs)
+            assert story.state[rid].held is None
+            runs_b.append(rid)
+        else:
+            assert not any(e.kind == "run.start" for e in effs)
+            assert story.state[rid].held is not None
+            held_b.append((tid, rid))
+
+    assert len([r for r in story.state.live(Run) if r.held is None and local(r)]) == LOCAL
+    assert lane_caps(story.state, story.state["lane-a"]) == {
+        "agents": {"in_use": 6, "cap": 10, "scope": "lane"},
+        "jobs": {"in_use": 0, "cap": 30, "scope": "shared"},
+        "local": {"in_use": LOCAL, "cap": LOCAL, "scope": "machine"},
+    }
+    assert lane_caps(story.state, story.state["lane-b"]) == {
+        "agents": {"in_use": 4, "cap": 10, "scope": "lane"},
+        "jobs": {"in_use": 0, "cap": 30, "scope": "shared"},
+        "local": {"in_use": LOCAL, "cap": LOCAL, "scope": "machine"},
+    }
+    t_b5, r_b5 = held_b[0]
+    assert pages.run_status(story.state, story.state[r_b5]) == (
+        "held",
+        "Waiting for a local slot",
+        "Waiting for a local slot",
+    )
+    assert pages.task_info(story.state, story.state[t_b5], [story.state[r_b5]]) == (
+        "held",
+        "Waiting for a local slot",
+        None,
+        [],
+    )
+    web_runs = {r["id"]: r for r in web.project(story.state, 1.0)["runs"]}
+    assert (web_runs[r_b5]["status"], web_runs[r_b5]["held"], web_runs[r_b5]["live"]) == (
+        "held",
+        "Waiting for a local slot",
+        False,
+    )
+
+    # Remote builders on lane-b do not need local slots and can fill the remaining 6 lane-b agent slots.
+    builders_b: list[str] = []
+    for i in range(6):
+        effs = story("task", ask_b, brief=f"b builder {i}", role="builder")
+        builders_b.append(next(e.data["run"] for e in effs if e.kind == "run.start"))
+    assert lane_caps(story.state, story.state["lane-b"])["agents"] == {"in_use": 10, "cap": 10, "scope": "lane"}
+
+    # Freeing one local slot on lane-a must NOT let held r_b5 exceed lane-b's 10-agent cap;
+    # its hold transitions cleanly from local slot to agent slot.
+    end_a = story("run.ended", runs_a[0], outcome="ok")
+    assert not any(e.kind == "run.start" and e.data["run"] == r_b5 for e in end_a)
+    assert story.state[r_b5].held is not None
+    assert pages.run_status(story.state, story.state[r_b5]) == (
+        "held",
+        "Waiting for an agent slot",
+        "Waiting for an agent slot",
+    )
+
+    # Freeing a builder slot on lane-b releases r_b5 without exceeding either cap.
+    end_b = story("run.ended", builders_b[0], outcome="ok")
+    assert any(e.kind == "run.start" and e.data["run"] == r_b5 for e in end_b)
+    assert story.state[r_b5].held is None
+    assert lane_caps(story.state, story.state["lane-b"])["agents"] == {"in_use": 10, "cap": 10, "scope": "lane"}
+    assert len([r for r in story.state.live(Run) if r.held is None and local(r)]) == LOCAL
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+
+def test_saturated_lane_still_answers_owner_and_side_and_excludes_judge() -> None:
+    story = two_pool_story(caps=10, job_caps=30)
+    story("owner.said", "C2/1.0", text="other lane", channel="C2")
+    ask_b = f"ask-{story.state.seq}"
+    story("judge.answered", ask_b, question="route", lane="lane-b", channel="C2")
+
+    for i in range(10):
+        story("task", "ask-2", brief=f"a {i}", role="research")
+    story("run.ended", "run-3", outcome="ok")
+    assert story.state["lane-a"].run is None
+    for i in range(LOCAL - 10):
+        story("task", ask_b, brief=f"b {i}", role="research")
+    story("run.ended", story.state["lane-b"].run, outcome="ok")
+    assert story.state["lane-b"].run is None
+    assert lane_caps(story.state, story.state["lane-a"]) == {
+        "agents": {"in_use": 10, "cap": 10, "scope": "lane"},
+        "jobs": {"in_use": 0, "cap": 30, "scope": "shared"},
+        "local": {"in_use": LOCAL, "cap": LOCAL, "scope": "machine"},
+    }
+
+    # Owner message wakes lane-a immediately despite saturated lane agent cap and machine local cap.
+    said1 = story("owner.said", "C1/2.0", text="status?", channel="C1")
+    assert any(e.kind == "judge" and e.data["question"] == "route" for e in said1)
+    ask_owner1 = f"ask-{story.state.seq}"
+    routed1 = story("judge.answered", ask_owner1, question="route", lane="lane-a", channel="C1")
+    owner_run = next(e.data["run"] for e in routed1 if e.kind == "run.start" and e.data["role"] == "owner")
+    assert story.state[owner_run].held is None
+    assert lane_caps(story.state, story.state["lane-a"])["agents"] == {"in_use": 10, "cap": 10, "scope": "lane"}
+
+    # Second owner message while owner run is live starts a side run immediately without touching agent slots.
+    story("owner.said", "C1/3.0", text="also check this", channel="C1")
+    ask_owner2 = f"ask-{story.state.seq}"
+    routed2 = story("judge.answered", ask_owner2, question="route", lane="lane-a", channel="C1")
+    side_run = next(e.data["run"] for e in routed2 if e.kind == "run.start" and e.data["role"] == "side")
+    assert story.state[side_run].held is None
+    assert lane_caps(story.state, story.state["lane-a"])["agents"] == {"in_use": 10, "cap": 10, "scope": "lane"}
+
+    # Judge calls remain unblocked and uncounted.
+    said_post = story("say", "ask-2", doc=SAID)
+    assert any(e.kind == "judge" for e in said_post)
+    assert lane_caps(story.state, story.state["lane-a"])["agents"] == {"in_use": 10, "cap": 10, "scope": "lane"}
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+
+def test_jobs_do_not_consume_agent_slots_and_local_jobs_need_both_job_and_machine_capacity() -> None:
+    # Part A: box and local jobs never consume lane agent slots; queued jobs report job slots.
+    story = two_pool_story(caps=10, job_caps=2)
+    eff_box = story("task", "ask-2", brief="box job", role=JOB, needs={"command": "echo b", "host": BOX})
+    eff_loc = story("task", "ask-2", brief="local job", role=JOB, needs={"command": "echo l", "host": "local"})
+    story("run.ended", "run-3", outcome="ok")
+    assert story.state["lane-a"].run is None
+    assert any(e.kind == "run.start" and e.data["role"] == JOB for e in eff_box)
+    assert any(e.kind == "run.start" and e.data["role"] == JOB for e in eff_loc)
+    assert lane_caps(story.state, story.state["lane-a"]) == {
+        "agents": {"in_use": 0, "cap": 10, "scope": "lane"},
+        "jobs": {"in_use": 2, "cap": 2, "scope": "shared"},
+        "local": {"in_use": 1, "cap": LOCAL, "scope": "machine"},
+    }
+
+    for i in range(10):
+        effs = story("task", "ask-2", brief=f"research {i}", role="research")
+        assert any(e.kind == "run.start" and e.data["role"] == "research" for e in effs)
+    assert lane_caps(story.state, story.state["lane-a"]) == {
+        "agents": {"in_use": 10, "cap": 10, "scope": "lane"},
+        "jobs": {"in_use": 2, "cap": 2, "scope": "shared"},
+        "local": {"in_use": 11, "cap": LOCAL, "scope": "machine"},
+    }
+
+    # 3rd job (local) queues against the 2 shared jobs even with a free local slot, and displays job slot wait.
+    eff_qjob = story("task", "ask-2", brief="queued local job", role=JOB, needs={"command": "echo q", "host": "local"})
+    qjob_id = f"task-{story.state.seq}"
+    assert not any(e.kind == "run.start" for e in eff_qjob)
+    assert pages.task_info(story.state, story.state[qjob_id], ()) == (
+        "held",
+        "Waiting for a job slot, all 2 in use",
+        None,
+        [],
+    )
+    proj = run.projection(story.state, "lane-a")
+    assert {t["id"]: t["slots_all_busy"] for t in proj["tasks"] if "slots_all_busy" in t} == {qjob_id: 2}
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+    # Part B: local job held on machine local cap releases only once BOTH local and job capacity are available.
+    dual = two_pool_story(caps=10, job_caps=2)
+    dual("owner.said", "C2/1.0", text="lane b", channel="C2")
+    ask_b = f"ask-{dual.state.seq}"
+    dual("judge.answered", ask_b, question="route", lane="lane-b", channel="C2")
+
+    # 2 active owner runs + 5 research on lane-a + 5 research on lane-b fill machine LOCAL (12).
+    a_runs = [
+        next(e.data["run"] for e in dual("task", "ask-2", brief=f"a {i}", role="research") if e.kind == "run.start")
+        for i in range(5)
+    ]
+    b_runs = [
+        next(e.data["run"] for e in dual("task", ask_b, brief=f"b {i}", role="research") if e.kind == "run.start")
+        for i in range(LOCAL - 7)
+    ]
+    assert len(a_runs) + len(b_runs) + 2 == LOCAL
+
+    eff_lj = dual("task", "ask-2", brief="local spike", role=JOB, needs={"command": "echo s", "host": "local"})
+    lj_run = f"run-{dual.state.seq}"
+    assert not any(e.kind == "run.start" for e in eff_lj)
+    assert dual.state[lj_run].held is not None
+    assert lane_caps(dual.state, dual.state["lane-a"])["jobs"] == {"in_use": 0, "cap": 2, "scope": "shared"}
+    assert pages.run_status(dual.state, dual.state[lj_run]) == (
+        "held",
+        "Waiting for a local slot",
+        "Waiting for a local slot",
+    )
+
+    # Box jobs still fill the 2 shared job slots while the local job waits on machine local capacity.
+    box_runs = [
+        next(
+            e.data["run"]
+            for e in dual("task", "ask-2", brief=f"box {i}", role=JOB, needs={"command": f"echo {i}", "host": BOX})
+            if e.kind == "run.start"
+        )
+        for i in range(2)
+    ]
+    assert lane_caps(dual.state, dual.state["lane-a"])["jobs"] == {"in_use": 2, "cap": 2, "scope": "shared"}
+
+    # Freeing a local slot while job_caps is full keeps the local job held, now waiting on a job slot.
+    freed_local = dual("run.ended", b_runs[0], outcome="ok")
+    assert not any(e.kind == "run.start" and e.data["run"] == lj_run for e in freed_local)
+    assert dual.state[lj_run].held is not None
+    assert pages.run_status(dual.state, dual.state[lj_run]) == (
+        "held",
+        "Waiting for a job slot",
+        "Waiting for a job slot",
+    )
+
+    # Freeing one box job satisfies both job and machine capacity, admitting the local job.
+    freed_job = dual("run.ended", box_runs[0], outcome="ok")
+    assert any(e.kind == "run.start" and e.data["run"] == lj_run for e in freed_job)
+    assert dual.state[lj_run].held is None
+    assert lane_caps(dual.state, dual.state["lane-a"])["jobs"] == {"in_use": 2, "cap": 2, "scope": "shared"}
+    assert len([r for r in dual.state.live(Run) if r.held is None and local(r)]) == LOCAL
+    assert dangling(dual.state) == [] and stalled(dual.state) == []
+
+
+async def test_run_start_rechecks_lane_agent_cap_for_local_research_and_dual_caps_for_local_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    story = two_pool_story(caps=2, job_caps=2)
+    eff_r1 = story("task", "ask-2", brief="r1", role="research")
+    start_r1 = next(e for e in eff_r1 if e.kind == "run.start")
+    story("task", "ask-2", brief="b1", role="builder")
+
+    # Lowering lane cap to 1 after r1 was admitted causes run.start to hold r1 against the lane agent cap.
+    story("budget.configured", BUDGET, **(DEFAULT | {"caps": 1, "job_caps": 2}))
+    outcome = await run.start("10.0", start_r1, story.state)
+    assert outcome == ("run.held", start_r1.data["run"], dict(start_r1.data))
+    story(outcome[0], outcome[1], **outcome[2])
+    assert story.state[start_r1.data["run"]].held == start_r1.data
+    assert pages.run_status(story.state, story.state[start_r1.data["run"]]) == (
+        "held",
+        "Waiting for an agent slot",
+        "Waiting for an agent slot",
+    )
+
+    # Local job admitted before job_caps drops is held at start time too.
+    eff_j1 = story("task", "ask-2", brief="j1", role=JOB, needs={"command": "echo 1", "host": "local"})
+    start_j1 = next(e for e in eff_j1 if e.kind == "run.start")
+    story("task", "ask-2", brief="j2", role=JOB, needs={"command": "echo 2", "host": BOX})
+    story("budget.configured", BUDGET, **(DEFAULT | {"caps": 1, "job_caps": 1}))
+    j_outcome = await run.start("11.0", start_j1, story.state)
+    assert j_outcome == ("run.held", start_j1.data["run"], dict(start_j1.data))
+    story(j_outcome[0], j_outcome[1], **j_outcome[2])
+    assert pages.run_status(story.state, story.state[start_j1.data["run"]]) == (
+        "held",
+        "Waiting for a job slot",
+        "Waiting for a job slot",
+    )
+
+    # Local job admitted before machine LOCAL fills is held at start time against LOCAL.
+    loc_story = two_pool_story(caps=10, job_caps=5)
+    loc_story("owner.said", "C2/1.0", text="lane b", channel="C2")
+    ask_b = f"ask-{loc_story.state.seq}"
+    loc_story("judge.answered", ask_b, question="route", lane="lane-b", channel="C2")
+    eff_lj = loc_story("task", "ask-2", brief="lj", role=JOB, needs={"command": "echo 1", "host": "local"})
+    start_lj = next(e for e in eff_lj if e.kind == "run.start")
+    for i in range(5):
+        loc_story("task", "ask-2", brief=f"a {i}", role="research")
+    for i in range(LOCAL - 8):
+        loc_story("task", ask_b, brief=f"b {i}", role="research")
+    # Add one more active local run (an owner on lane-c) so 12 OTHER local runs exist besides start_lj.
+    loc_story("owner.said", "C3/1.0", text="lane c", channel="C3")
+    loc_story("judge.answered", f"ask-{loc_story.state.seq}", question="route", lane="lane-c", channel="C3")
+    loc_story("owner.said", "C4/1.0", text="lane d", channel="C4")
+    loc_story("judge.answered", f"ask-{loc_story.state.seq}", question="route", lane="lane-d", channel="C4")
+    loc_outcome = await run.start("12.0", start_lj, loc_story.state)
+    assert loc_outcome == ("run.held", start_lj.data["run"], dict(start_lj.data))
+    loc_story(loc_outcome[0], loc_outcome[1], **loc_outcome[2])
+    assert pages.run_status(loc_story.state, loc_story.state[start_lj.data["run"]]) == (
+        "held",
+        "Waiting for a local slot",
+        "Waiting for a local slot",
+    )

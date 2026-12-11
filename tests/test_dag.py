@@ -127,7 +127,7 @@ def test_reprioritization_changes_next_admission_without_interrupting_running_wo
 
     # Local pool (held runs in spend.gate) also respects generation + priority + lowered configured LOCAL cap.
     monkeypatch.setitem(hosts.PROFILES["hosts"], "local", 2)
-    local_story = dag_story(caps=2, job_caps=2)
+    local_story = dag_story(caps=6, job_caps=2)
     loc: list[str] = []
     for i in range(4):
         local_story("task", "ask-3", brief=f"local {i}", role="research", needs={"batch": True})

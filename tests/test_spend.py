@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from cc_unichat import judge, run
-from cc_unichat.hosts import CAPS, LOCAL, META, local, queued
+from cc_unichat.hosts import LOCAL, META, local, queued
 from cc_unichat.model import OWNER, Ask, Effect, Lane, Run, State, Task, until
 from cc_unichat.spend import (
     BUDGET,
@@ -244,13 +244,21 @@ def test_a_product_task_queued_behind_a_meta_task_of_the_same_rank_goes_first() 
 
 def test_at_most_twelve_local_sessions_run_and_the_next_waits_without_a_defect_until_one_ends() -> None:
     story = Story()
+    story("budget.configured", BUDGET, ceilings=CEILINGS, meta=0.15, zone=NY, caps=10)
     lane(story, 0)
-    for n in range(LOCAL):
-        story("task", "ask-1", brief=f"local {n}", role="research")
+    ask_a = f"ask-{story.state.seq - 1}"
+    lane(story, 1)
+    ask_b = f"ask-{story.state.seq - 1}"
+    first_research = ""
+    for n in range(LOCAL - 1):
+        ask = ask_a if n < 6 else ask_b
+        story("task", ask, brief=f"local {n}", role="research")
+        if not first_research:
+            first_research = f"run-{story.state.seq}"
     last = f"run-{story.state.seq}"
     assert story.state[last].held is not None
-    assert len([r for r in story.state.live(Run) if r.held is None]) == LOCAL
-    effects = story("run.ended", "run-3", outcome="ok")
+    assert len([r for r in story.state.live(Run) if r.held is None and local(r)]) == LOCAL
+    effects = story("run.ended", first_research, outcome="ok")
     assert last in [e.data["run"] for e in effects if e.kind == "run.start"]
     assert story.state.defects == {} and not list(story.state.of(Raise))
 
@@ -294,14 +302,17 @@ def test_a_lane_that_still_owes_him_an_answer_starts_its_run_past_the_local_cap(
 
 def test_a_coordinator_never_waits_behind_local_task_runs_while_tasks_still_wait_on_the_cap() -> None:
     story = Story()
-    story("budget.configured", BUDGET, ceilings=CEILINGS, meta=0.15, zone=NY)
+    story("budget.configured", BUDGET, ceilings=CEILINGS, meta=0.15, zone=NY, caps=10)
     lane(story, 1)
-    for i in range(LOCAL):
-        story("task", "ask-2", brief=f"local {i}", role="research")
+    ask_1 = f"ask-{story.state.seq - 1}"
+    lane(story, 3)
+    ask_3 = f"ask-{story.state.seq - 1}"
+    for i in range(LOCAL - 2):
+        story("task", ask_1 if i < 6 else ask_3, brief=f"local {i}", role="research")
     assert len([r for r in story.state.live(Run) if r.held is None and local(r)]) == LOCAL
     lane(story, 2)
     assert story.state[f"run-{story.state.seq}"].held is None
-    story("task", "ask-2", brief="one more", role="research")
+    story("task", ask_3, brief="one more", role="research")
     assert story.state[f"run-{story.state.seq}"].held is not None
 
 
@@ -514,19 +525,18 @@ def test_spend_and_web_share_one_ask_attribution_including_page_rewrites_and_che
     assert rows["run-multi"]["for_title"] == pages.lane_name(state, "lane-a")
 
 
-def test_hosted_rank_caps_count_only_remote_and_cursor_runs() -> None:
+def test_lane_worker_caps_count_local_and_remote_task_roles_and_exclude_judge() -> None:
     story = Story()
-    story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY, caps=4)
     lane(story, 1)
     assert "judge" in story.kinds(story("say", "ask-2", doc=SAID))
-    for i in range(CAPS[2] + 1):
-        effs = story("task", "ask-2", brief=f"local {i}", role="research")
-        assert "run.start" in story.kinds(effs)
-    started = [
-        "run.start" in story.kinds(story("task", "ask-2", brief=f"remote {i}", role="builder"))
-        for i in range(CAPS[2] + 1)
-    ]
-    assert started == [True] * CAPS[2] + [False] and story.state.defects == {}
+    roles = ("research", "review", "find", "operator")
+    started = ["run.start" in story.kinds(story("task", "ask-2", brief=f"local {r}", role=r)) for r in roles]
+    assert started == [True, True, True, True]
+    for extra_role in ("builder", "rote", "research"):
+        effs = story("task", "ask-2", brief=f"over {extra_role}", role=extra_role)
+        assert "run.start" not in story.kinds(effs)
+    assert story.state.defects == {}
 
 
 def test_lane_caps_give_each_lane_its_own_cap_so_lane_meta_runs_independently() -> None:

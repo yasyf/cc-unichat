@@ -22,7 +22,7 @@ from . import context, doc, prcard
 from .changes import APPROVE, HOLD, Approval, Change
 from .doc import CTRL, REF, clean_title, usable_title
 from .effects import HOME
-from .hosts import META, blocked_by, local, running, seq
+from .hosts import JOB, META, PROFILES, blocked_by, capped, local, running, seq
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task
 from .picture import MODULES, SITE
 from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, undo_until, unheard
@@ -139,11 +139,17 @@ def failure(outcome: str | None, result: str | None = None) -> str:
 
 
 def run_status(state: State, run: Run) -> tuple[str, str | None, str | None]:
-    held = None
+    held, ids = None, (run.wait.until if run.open and run.held is not None and run.wait else frozenset())
     if run.open and run.held is not None:
-        ids = run.wait.until if run.wait else frozenset()
-        is_local = any(local(r) for id in ids if isinstance(r := state.subjects.get(id), Run))
-        held = "Spend ceiling reached" if BUDGET in ids else f"Waiting for a {'local' if is_local else 'host'} slot"
+        on = [r for id in ids if isinstance(r := state.subjects.get(id), Run)]
+        loc = (
+            local(run)
+            and on
+            and all(local(r) for r in on)
+            and (len(on) >= PROFILES["hosts"]["local"] or not capped(run.role))
+        )
+        slot = "a local" if loc else "a job" if run.role == JOB else "an agent"
+        held = "Spend ceiling reached" if BUDGET in ids else f"Waiting for {slot} slot"
     end = "done" if run.outcome in OK else "stopped" if run.outcome == "stopped" else "failed"
     st = "held" if held else "working" if run.open else end
     return st, held, held or (failure(run.outcome, run.result) or None if st in ("failed", "stopped") else None)
@@ -276,13 +282,13 @@ def task_info(
         if task.outcome not in fine and isinstance(ask := state.subjects.get(task.ask), Ask) and not ask.open:
             return "stopped", "Superseded by later work", None, attempts
         said = "done" if task.outcome in OK else "stopped" if task.outcome == "stopped" else "failed"
-        reason = task.why if said == "stopped" else runs[-1].result if runs else None
+        reason = task.why or (runs[-1].result if runs else None)
         return said, None if said == "done" else failure(task.outcome, reason), None, attempts
     if due := due_at(state, task, at):
         return due, None, None, attempts
     held = run_status(state, live[-1])[1] if live and all(r.held is not None for r in live) else None
     if others := slotless(state, task):
-        held = f"Waiting for a {'local' if any(local(r) for r in others) else 'host'} slot, all {len(others)} in use"
+        held = f"Waiting for {'a job' if task.role == JOB else 'an agent'} slot, all {len(others)} in use"
     if not live and (blk := blocked_by(state, task)):
         parts = [f"{id} ({st})" if st not in ("running", "queued") else id for id, st in blk.items()]
         held = f"Blocked by {', '.join(parts)}"
