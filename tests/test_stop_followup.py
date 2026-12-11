@@ -85,8 +85,8 @@ async def test_same_lane_coordinator_stop_is_not_suppressed_live_or_on_unread_ro
     assert ans["ask"] == "ask-2" and "ccu task ask-2" in ans["instruction"]
     assert {t.id for t in server.state.of(Task)} == tasks_before
     assert not server.state[t_spike].open and server.state[t_spike].why == reason
-    # Automatic guarantee: exact Stop event lands durably in the live coordinator's inbox + wakes once.
-    assert stop_seq in server.state[own_run].inbox and stop_seq in server.state[own_run].wakes
+    # Automatic guarantee: exact Stop event lands in live inbox without self-waking on clean exit.
+    assert stop_seq in server.state[own_run].inbox and stop_seq not in server.state[own_run].wakes
 
     # Duplicate Stop from same coordinator (including whitespace variant) does not double-deliver.
     server.answer({"kind": "task.stopped", "subject": t_spike, "data": {"run": own_run, "why": f"  {reason}  "}})
@@ -100,17 +100,22 @@ async def test_same_lane_coordinator_stop_is_not_suppressed_live_or_on_unread_ro
     # Because inbox was read, ending own_run does NOT wake an extra turn.
     server.submit("run.ended", own_run, {"outcome": "ok"})
     assert server.state["lane-a"].run is None and server.state["lane-a"].pending == ()
+    assert server.state["lane-a"].held == ()
 
-    # Now verify unread rollover: coordinator sends Stop and ends its turn BEFORE reading inbox.
+    # Clean exit without reading inbox preserves the self-sent Stop in lane.held without waking a spurious extra turn.
     server.submit("lane.asked", "lane-a", {"text": "second spike turn"})
     owner1 = server.state["lane-a"].run
     assert owner1 is not None
     t_spike2 = f"task-{server.submit('task', 'ask-2', {'brief': 'launch second spike', 'role': 'builder'}).seq}"
     ans2 = server.answer({"kind": "task.stopped", "subject": t_spike2, "data": {"run": owner1, "why": reason}})
-    assert ans2["seq"] in server.state[owner1].inbox and ans2["seq"] in server.state[owner1].wakes
+    assert ans2["seq"] in server.state[owner1].inbox and ans2["seq"] not in server.state[owner1].wakes
 
-    # owner1 ends without reading inbox -> stop_seq rolls over via lane.pending to surviving owner2 ONCE.
     server.submit("run.ended", owner1, {"outcome": "ok"})
+    assert server.state["lane-a"].run is None and server.state["lane-a"].pending == ()
+    assert server.state["lane-a"].held == (ans2["seq"],)
+
+    # Next wake delivers the held Stop ONCE with exact reason and explicit ccu task instruction.
+    server.submit("lane.asked", "lane-a", {"text": "next turn sees held stop"})
     owner2 = server.state["lane-a"].run
     assert owner2 is not None and owner2 != owner1 and server.state[owner2].role == "owner"
     eff2 = next(e for _, e in server.log.pending() if e.kind == "run.start" and e.data["run"] == owner2)
@@ -121,7 +126,19 @@ async def test_same_lane_coordinator_stop_is_not_suppressed_live_or_on_unread_ro
     assert stops2[0]["ask"] == "ask-2" and "ccu task ask-2" in stops2[0]["instruction"]
     assert {t.id for t in server.state.of(Task)} == tasks_before | {t_spike2}
 
-    server.submit("run.ended", owner2, {"outcome": "ok"})
+    # If the live coordinator fails/crashes before reading its Stop inbox item, retry wakes immediately with it.
+    t_spike3 = f"task-{server.submit('task', 'ask-2', {'brief': 'launch third spike', 'role': 'builder'}).seq}"
+    ans3 = server.answer({"kind": "task.stopped", "subject": t_spike3, "data": {"run": owner2, "why": reason}})
+    assert ans3["seq"] in server.state[owner2].inbox and ans3["seq"] not in server.state[owner2].wakes
+    server.submit("run.ended", owner2, {"outcome": "error"})
+    owner3 = server.state["lane-a"].run
+    assert owner3 is not None and owner3 != owner2 and server.state[owner3].role == "owner"
+    eff3 = next(e for _, e in server.log.pending() if e.kind == "run.start" and e.data["run"] == owner3)
+    evs3 = prompt_events(monkeypatch, db, server.state, eff3)
+    stops3 = [e for e in evs3 if e["kind"] == "task.stopped" and e["subject"] == t_spike3]
+    assert len(stops3) == 1 and stops3[0]["data"]["why"] == reason and "ccu task ask-2" in stops3[0]["instruction"]
+
+    server.submit("run.ended", owner3, {"outcome": "ok"})
     assert server.state["lane-a"].run is None and server.state["lane-a"].pending == ()
     assert dangling(server.state) == [] and stalled(server.state) == []
     await close_daemon(server)
@@ -177,8 +194,8 @@ async def test_e2e_offline_same_lane_stop_to_queued_followup_vs_explanatory_stop
     assert "open_tasks" not in stop_res
     tasks_after_stop = {t.id for t in server.state.of(Task)}
 
-    # owner1 exits before reading inbox -> surviving owner2 wakes with exact reason and instruction.
-    server.submit("run.ended", owner1, {"outcome": "ok"})
+    # owner1 crashes before reading inbox -> retry wakes surviving owner2 with exact reason and instruction.
+    server.submit("run.ended", owner1, {"outcome": "error"})
     owner2 = server.state["lane-a"].run
     assert owner2 is not None and owner2 != owner1
     eff2 = next(e for _, e in server.log.pending() if e.kind == "run.start" and e.data["run"] == owner2)
@@ -210,12 +227,12 @@ async def test_e2e_offline_same_lane_stop_to_queued_followup_vs_explanatory_stop
     server.submit("run.ended", owner2, {"outcome": "ok"})
     assert server.state["lane-a"].run is None
 
-    # Also verify rollover prompt links already-queued work when a follow-up is queued before unread rollover.
+    # Also verify unread rollover prompt links already-queued work when a non-self Stop arrives while owner3 is live.
     server.submit("lane.asked", "lane-a", {"text": "third ec2 turn"})
     owner3 = server.state["lane-a"].run
     assert owner3 is not None
     t_ec2_c = f"task-{server.submit('task', 'ask-2', {'brief': 'third spike', 'role': 'builder'}).seq}"
-    server.answer({"kind": "task.stopped", "subject": t_ec2_c, "data": {"run": owner3, "why": teardown_why}})
+    server.answer({"kind": "task.stopped", "subject": t_ec2_c, "data": {"why": teardown_why}}, local=True)
     server.submit("run.ended", owner3, {"outcome": "ok"})
     owner4 = server.state["lane-a"].run
     assert owner4 is not None
@@ -336,23 +353,31 @@ async def test_stop_exit_races_and_duplicate_late_stops(tmp_path: Path, monkeypa
     owner_a = server.state["lane-a"].run
     assert owner_a is not None and not server.state[t1].open and server.state[t1].outcome == "ok"
 
+    # A1: Same-coordinator late stop lands in owner_a.inbox (deduped), readable via inbox, no self-wake on ok exit.
     why = "Archive the Cursor agent"
     stop_res = server.answer({"kind": "task.stopped", "subject": t1, "data": {"run": owner_a, "why": why}}, local=True)
     stop_seq = stop_res["seq"]
     assert server.state[t1].outcome == "ok" and server.state[t1].why == why
-    assert stop_seq in server.state[owner_a].inbox and stop_seq in server.state[owner_a].wakes
-
-    # Duplicate late stop on already-ended task does not add a second inbox entry.
+    assert stop_seq in server.state[owner_a].inbox and stop_seq not in server.state[owner_a].wakes
     server.answer({"kind": "task.stopped", "subject": t1, "data": {"run": owner_a, "why": f"  {why}\n"}}, local=True)
     assert server.state[owner_a].inbox == (stop_seq,)
+    inbox_a = server.answer({"kind": "inbox", "subject": owner_a, "data": {}})["items"]
+    assert len(inbox_a) == 1 and json.dumps(why) in inbox_a[0]["text"]
 
-    # If owner_a ends without reading inbox, stop_seq rolls over to owner_b ONCE.
+    # A2: External late stop while owner_a is live lands in inbox + wakes and rolls over to owner_b ONCE if unread.
+    why_ext = "Terminate leftover Cursor cloud VM."
+    ext_res = server.answer({"kind": "task.stopped", "subject": t1, "data": {"why": why_ext}}, local=True)
+    ext_seq = ext_res["seq"]
+    assert ext_seq in server.state[owner_a].inbox and ext_seq in server.state[owner_a].wakes
+    server.answer({"kind": "task.stopped", "subject": t1, "data": {"why": f"  {why_ext}\n"}}, local=True)
+    assert server.state[owner_a].inbox == (stop_seq, ext_seq)
+
     server.submit("run.ended", owner_a, {"outcome": "ok"})
     owner_b = server.state["lane-a"].run
     assert owner_b is not None and owner_b != owner_a
     eff_b = next(e for _, e in server.log.pending() if e.kind == "run.start" and e.data["run"] == owner_b)
     evs_b = prompt_events(monkeypatch, db, server.state, eff_b)
-    assert [e["data"]["why"] for e in evs_b if e["kind"] == "task.stopped"] == [why]
+    assert [e["data"]["why"] for e in evs_b if e["kind"] == "task.stopped"] == [why_ext]
     server.submit("run.ended", owner_b, {"outcome": "ok"})
     assert server.state["lane-a"].run is None and server.state["lane-a"].pending == ()
 
@@ -384,18 +409,23 @@ async def test_restart_and_replay_preserve_stop_delivery_unread_inbox_and_dedupl
     owner1 = server.state["lane-a"].run
     assert owner1 is not None
 
-    # Coordinator itself sends a second Stop on another task while owner1 is live and unread, right before restart.
+    # External Stop (res2) and same-coordinator Stop (res3) arrive while owner1 is live and unread before restart.
     t2 = f"task-{server.submit('task', 'ask-2', {'brief': 'cursor spike', 'role': 'builder'}).seq}"
     why2 = "Archive the Cursor agent"
-    res2 = server.answer({"kind": "task.stopped", "subject": t2, "data": {"run": owner1, "why": why2}}, local=True)
-    assert res2["seq"] in server.state[owner1].inbox and res2["seq"] in server.state[owner1].wakes
+    res2 = server.answer({"kind": "task.stopped", "subject": t2, "data": {"why": why2}}, local=True)
+    t3 = f"task-{server.submit('task', 'ask-2', {'brief': 'ec2 spike', 'role': 'builder'}).seq}"
+    why3 = "Kill the 61 EC2 instances you launched."
+    res3 = server.answer({"kind": "task.stopped", "subject": t3, "data": {"run": owner1, "why": why3}}, local=True)
+    assert server.state[owner1].inbox == (res2["seq"], res3["seq"])
+    assert res2["seq"] in server.state[owner1].wakes and res3["seq"] not in server.state[owner1].wakes
     await close_daemon(server)
 
-    # Restart: both incremental replay and full rebuild preserve state, outbox, and unread inbox.
+    # Restart: both incremental replay and full rebuild preserve state, outbox, and unread inbox/wakes.
     for reloaded in (Log(db).replay(), Log(db).replay(rebuild=True)):
         assert reloaded["lane-a"].run == owner1
-        assert reloaded[t1].why == why1 and reloaded[t2].why == why2
-        assert res2["seq"] in reloaded[owner1].inbox and res2["seq"] in reloaded[owner1].wakes
+        assert reloaded[t1].why == why1 and reloaded[t2].why == why2 and reloaded[t3].why == why3
+        assert reloaded[owner1].inbox == (res2["seq"], res3["seq"])
+        assert res2["seq"] in reloaded[owner1].wakes and res3["seq"] not in reloaded[owner1].wakes
         assert dangling(reloaded) == [] and stalled(reloaded) == []
 
     seen_starts: list[dict[str, Any]] = []
@@ -410,15 +440,16 @@ async def test_restart_and_replay_preserve_stop_delivery_unread_inbox_and_dedupl
     restarted = Daemon(Log(db), execs | {"run.start": fake_start})
     # Duplicate stops after restart are still deduplicated.
     restarted.answer({"kind": "task.stopped", "subject": t1, "data": {"why": why1}}, local=True)
-    restarted.answer({"kind": "task.stopped", "subject": t2, "data": {"run": owner1, "why": f" {why2} "}}, local=True)
-    assert restarted.state[owner1].inbox == (res2["seq"],)
+    restarted.answer({"kind": "task.stopped", "subject": t2, "data": {"why": f" {why2} "}}, local=True)
+    restarted.answer({"kind": "task.stopped", "subject": t3, "data": {"run": owner1, "why": f" {why3} "}}, local=True)
+    assert restarted.state[owner1].inbox == (res2["seq"], res3["seq"])
 
-    # Resume runs pending outbox (owner1 gets res1); owner1 finishes unread so owner2 wakes with res2 ONCE.
+    # Resume runs pending outbox (owner1 gets res1); owner1 ends unread -> owner2 wakes ONCE with held res3 + res2.
     restarted.resume()
     while pending := [t for t in restarted.running if not t.done()]:
         await asyncio.gather(*pending)
     owner_events = [d["events"] for d in seen_starts if d.get("role") == "owner"]
-    assert owner_events == [[res1["seq"]], [res2["seq"]]]
+    assert owner_events == [[res1["seq"]], [res3["seq"], res2["seq"]]]
     await close_daemon(restarted)
 
 
@@ -461,4 +492,52 @@ async def test_cli_stop_has_explicit_task_guidance_no_extra_flags_and_parent_rep
     eff = next(e for _, e in server.log.pending() if e.kind == "run.start" and e.data["run"] == child_owner)
     [ev] = [e for e in prompt_events(monkeypatch, db, server.state, eff) if e["kind"] == "task.stopped"]
     assert "instruction" not in ev and ev["data"]["why"] == "Keep it"
+    await close_daemon(server)
+
+
+async def test_ten_same_coordinator_stops_deliver_exact_reasons_and_clean_undo_does_not_rewake(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "log.db"
+    server = make_daemon(db)
+    reasons = [
+        "Kill the 61 EC2 instances you launched.",
+        "Stop the instances and release the boxes.",
+        "Archive the Cursor agent",
+        "Terminate the EC2 benchmark fleet and verify zero running instances.",
+        "Tear down the temporary VPC and EBS volumes.",
+        "Delete the staging S3 scratch prefix before exiting.",
+        "Release the borrowed remote builder host.",
+        "Cancel the queued deploy workflow and verify it stopped.",
+        "Shut down the GPU spot workers you started.",
+        "Clean up the temporary IAM role and test bucket.",
+    ]
+    assert len(reasons) == 10
+    for idx, reason in enumerate(reasons):
+        server.submit("lane.asked", "lane-a", {"text": f"turn {idx}"})
+        owner = server.state["lane-a"].run
+        assert owner is not None
+        tid = f"task-{server.submit('task', 'ask-2', {'brief': f'worker {idx}', 'role': 'builder'}).seq}"
+        before = {t.id for t in server.state.of(Task)}
+        ans = server.answer({"kind": "task.stopped", "subject": tid, "data": {"run": owner, "why": reason}})
+        assert ans["ask"] == "ask-2" and "ccu task ask-2" in ans["instruction"]
+        assert {t.id for t in server.state.of(Task)} == before
+        assert ans["seq"] in server.state[owner].inbox and ans["seq"] not in server.state[owner].wakes
+        items = server.answer({"kind": "inbox", "subject": owner, "data": {}})["items"]
+        assert len(items) == 1 and json.dumps(reason) in items[0]["text"] and "ccu task ask-2" in items[0]["text"]
+        server.submit("run.ended", owner, {"outcome": "ok"})
+        assert server.state["lane-a"].run is None and server.state["lane-a"].pending == ()
+
+    # Ordinary decision undo (self-stop exiting ok without reading inbox) does not wake an extra owner turn.
+    server.submit("lane.asked", "lane-a", {"text": "handle undo"})
+    undo_owner = server.state["lane-a"].run
+    assert undo_owner is not None
+    tid = f"task-{server.submit('task', 'ask-2', {'brief': 'merge pr', 'role': 'builder'}).seq}"
+    undo_ans = server.answer(
+        {"kind": "task.stopped", "subject": tid, "data": {"run": undo_owner, "why": "owner undid dec-7"}}
+    )
+    server.submit("run.ended", undo_owner, {"outcome": "ok"})
+    assert server.state["lane-a"].run is None and server.state["lane-a"].pending == ()
+    assert server.state["lane-a"].held == (undo_ans["seq"],)
+    assert dangling(server.state) == [] and stalled(server.state) == []
     await close_daemon(server)
