@@ -698,6 +698,41 @@ async def test_a_canvas_draw_cc_slack_refuses_is_drawn_again_on_the_next_page_ch
     assert (kind, lane, "refused" in data) == ("canvas.drawn", "lane-a", False) and data["digest"]
 
 
+def test_a_canvas_effect_failure_clears_only_that_lanes_canvassing_and_allows_retry() -> None:
+    story = routed()
+    story("owner.said", "C2/1.0", text="other lane", channel="C2")
+    story("judge.answered", "ask-3", question="route", lane="lane-b", channel="C2")
+    story("canvas.drawn", "lane-a", digest="d0")
+    story("canvas.drawn", "lane-b", digest="d0")
+    story("decide", "ask-1", doc=QUESTION)
+    story("decide", "ask-3", doc=QUESTION)
+    assert story.state["lane-a"].canvassing and story.state["lane-b"].canvassing
+
+    effects = story("effect.failed", "7.0", kind="canvas", lane="lane-a", error="OSError('broken pipe')")
+    assert effects == []
+    assert (story.state["lane-a"].canvas, story.state["lane-a"].canvassing) == (None, False)
+    assert (story.state["lane-b"].canvas, story.state["lane-b"].canvassing) == ("d0", True)
+    assert story.state.defects == {"effect.failed:canvas": 1}
+
+    card = next(p.id for p in story.state.of(Post) if p.about == "dec-7")
+    retry = [
+        e for e in story("post.published", card, ref="https://acme.slack.com/archives/C1/p9") if e.kind == "canvas"
+    ]
+    assert retry == [Effect("canvas", {"lane": "lane-a", "at": story.at})]
+    story("canvas.drawn", "lane-a", digest="d1")
+    assert (story.state["lane-a"].canvas, story.state["lane-a"].canvassing) == ("d1", False)
+
+    # A stale canvas failure arriving after canvas.drawn already cleared canvassing preserves the confirmed digest.
+    stale = story("effect.failed", "7.5", kind="canvas", lane="lane-a", error="OSError('late')")
+    assert not [e for e in stale if e.kind == "canvas" or e.data.get("lane") in ("lane-a", "lane-b")]
+    assert (story.state["lane-a"].canvas, story.state["lane-a"].canvassing) == ("d1", False)
+
+    # Legacy effect.failed without a lane key still clears any stuck canvassing lane.
+    legacy = story("effect.failed", "8.0", kind="canvas", error="RuntimeError('boom')")
+    assert not [e for e in legacy if e.kind == "canvas" or e.data.get("lane") in ("lane-a", "lane-b")]
+    assert (story.state["lane-b"].canvas, story.state["lane-b"].canvassing) == (None, False)
+
+
 def test_a_lane_page_draws_no_hitch_sentences_and_its_coordinator_hears_which_task_waits_for_a_machine() -> None:
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)

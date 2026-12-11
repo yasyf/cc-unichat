@@ -757,7 +757,7 @@ def test_legacy_budget_defaults_and_unconditional_cap_refill(tmp_path: Path) -> 
     assert st[BUDGET].job_caps is None and st[BUDGET].repo_caps == {}
     assert eff_trace[5][1] == []
     assert not any(r.about == "task-5" for r in st.live(Run))
-    assert st.defects == {"cap.host:2": 1}
+    assert st.defects == {}
 
     # Install restart setting job_caps = 30 refills task-5 and round-trips through saved state.
     after, outbox = log.append(st, 10.0, "budget.configured", BUDGET, DEFAULT | {"caps": 2, "job_caps": 30})

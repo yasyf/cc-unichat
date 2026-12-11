@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import config, webhook
+from cc_unichat import config, context, webhook
 from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import SLEPT, Daemon
 from cc_unichat.effects import EXECUTORS
@@ -140,6 +140,20 @@ def shown(cwd: Path, *argv: str) -> str:
     return subprocess.run(["git", "-C", str(cwd), *argv], capture_output=True, text=True, check=True).stdout.strip()
 
 
+def published_on(tmp_path: Path, name: str, branch: str, files: dict[str, str]) -> tuple[Path, Path]:
+    source = tmp_path / f"{name}-source"
+    for path, text in files.items():
+        (source / ".claude/unichat" / path).parent.mkdir(parents=True, exist_ok=True)
+        (source / ".claude/unichat" / path).write_text(text)
+    (source / "README.md").write_text("app\n")
+    git(source, "init", "-q", "-b", branch)
+    git(source, "add", "-A")
+    git(source, "commit", "-q", "-m", "init")
+    clone = tmp_path / name
+    git(tmp_path, "clone", "-q", str(source), str(clone))
+    return clone, source
+
+
 @pytest.mark.anyio
 async def test_a_merged_config_toml_a_fresh_daemon_starts_on_restarts_ccu_after_its_fetch_is_done_and_only_once(
     tmp_path: Path, layers: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
@@ -220,6 +234,286 @@ async def test_a_merged_config_a_fresh_daemon_refuses_is_told_once_and_its_fix_r
     assert await fetch("e3", main, State()) is None
     await asyncio.sleep(0)
     assert (killed.calls, seen.read_text()) == ([(os.getpid(), signal.SIGTERM, None)], f"{post}\n{line}\n")
+
+
+@pytest.mark.anyio
+async def test_transient_config_fetch_timeout_keeps_last_good_config_and_refreshes_without_another_merge(
+    tmp_path: Path, layers: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clone, source = published_on(
+        tmp_path, "app", "dev", {"config.toml": '[budget]\nzone = "UTC"\n', "voice/gold.md": "# Old gold\n"}
+    )
+    layers[0].write_text(f'[repos]\n"acme/app" = "{clone}"\n')
+    assert config.raw("voice/gold.md") == "# Old gold\n"
+    (source / ".claude/unichat/voice/gold.md").write_text("# New gold\n")
+    git(source, "commit", "-qam", "gold")
+
+    real_git, attempts, waited = context.git, 0, []
+    wait_entered, release_wait = asyncio.Event(), asyncio.Event()
+
+    async def flaky_git(path: Path, *args: str) -> str:
+        nonlocal attempts
+        if args and args[0] == "fetch":
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError(
+                    "git fetch origin dev: fatal: unable to access '...': Recv failure: Operation timed out"
+                )
+            if attempts == 2:
+                raise TimeoutError("git fetch origin dev timed out after 60s")
+        return await real_git(path, *args)
+
+    async def gated_wait(seconds: float) -> None:
+        waited.append(seconds)
+        if len(waited) == 1:
+            wait_entered.set()
+            await release_wait.wait()
+
+    monkeypatch.setattr(context, "git", flaky_git)
+    monkeypatch.setattr(context, "config_wait", gated_wait)
+    monkeypatch.setattr(os, "kill", killed := Killed(None))
+    daemon = Daemon(Log(tmp_path / "log.db"), EXECUTORS)
+    daemon.submit("config.merged", "acme/app", {"base": "dev"})
+    await wait_entered.wait()
+
+    # While backing off: last known good config is retained, outbox row stays pending (no early success), no defect.
+    assert config.raw("voice/gold.md") == "# Old gold\n"
+    assert daemon.log.pending() == [("1.0", Effect("config.fetch", {"base": "dev"}))]
+    assert daemon.state.defects == {}
+
+    release_wait.set()
+    await asyncio.gather(*daemon.running)
+    assert attempts == 3
+    assert waited == list(context.CONFIG_BACKOFF[:2])
+    assert config.raw("voice/gold.md") == "# New gold\n"
+    assert daemon.log.pending() == []
+    assert daemon.state.defects == {}
+    assert [e for e in daemon.log.events() if e.kind == "effect.failed"] == []
+    assert killed.calls == []
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_persistent_config_fetch_timeout_is_bounded_retains_last_good_config_and_records_defect(
+    tmp_path: Path, layers: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clone, source = published_on(
+        tmp_path, "app", "dev", {"config.toml": '[budget]\nzone = "UTC"\n', "voice/gold.md": "# Old gold\n"}
+    )
+    layers[0].write_text(f'[repos]\n"acme/app" = "{clone}"\n')
+    before_head = shown(clone, "rev-parse", "origin/dev")
+    assert (config.raw("voice/gold.md"), config.settings()["budget"]["zone"]) == ("# Old gold\n", "UTC")
+    (source / ".claude/unichat/voice/gold.md").write_text("# New gold\n")
+    (source / ".claude/unichat/config.toml").write_text('[budget]\nzone = "America/New_York"\n')
+    git(source, "commit", "-qam", "both")
+
+    real_git, attempts, waited = context.git, 0, []
+
+    async def always_timeout(path: Path, *args: str) -> str:
+        nonlocal attempts
+        if args and args[0] == "fetch":
+            attempts += 1
+            raise RuntimeError("git fetch origin dev: fatal: unable to access '...': Recv failure: Operation timed out")
+        return await real_git(path, *args)
+
+    async def fast_wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(context, "git", always_timeout)
+    monkeypatch.setattr(context, "config_wait", fast_wait)
+    monkeypatch.setattr(os, "kill", killed := Killed(None))
+    daemon = Daemon(Log(tmp_path / "log.db"), EXECUTORS)
+    daemon.submit("config.merged", "acme/app", {"base": "dev"})
+    await asyncio.gather(*daemon.running)
+
+    assert attempts == 1 + len(context.CONFIG_BACKOFF)
+    assert waited == list(context.CONFIG_BACKOFF)
+    assert shown(clone, "rev-parse", "origin/dev") == before_head
+    assert (config.raw("voice/gold.md"), config.settings()["budget"]["zone"]) == ("# Old gold\n", "UTC")
+    assert killed.calls == []
+    assert daemon.log.pending() == []
+    assert daemon.state.defects == {"effect.failed:config.fetch": 1}
+    failed = [e.data for e in daemon.log.events() if e.kind == "effect.failed"]
+    assert len(failed) == 1 and failed[0]["kind"] == "config.fetch" and "Operation timed out" in failed[0]["error"]
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        pytest.param("fatal: couldn't find remote ref dev", id="missing-remote-ref"),
+        pytest.param("remote: Repository not found.", id="repository-not-found"),
+        pytest.param("fatal: Authentication failed for 'https://example.invalid/acme/app.git/'", id="auth-failed"),
+    ],
+)
+async def test_permanent_config_fetch_error_fails_immediately_without_retrying_or_clearing_config(
+    tmp_path: Path, layers: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, stderr: str
+) -> None:
+    clone, _ = published_on(
+        tmp_path, "app", "dev", {"config.toml": '[budget]\nzone = "UTC"\n', "voice/gold.md": "# Old gold\n"}
+    )
+    layers[0].write_text(f'[repos]\n"acme/app" = "{clone}"\n')
+    assert config.raw("voice/gold.md") == "# Old gold\n"
+
+    real_git, attempts, waited = context.git, 0, []
+
+    async def perm_fail(path: Path, *args: str) -> str:
+        nonlocal attempts
+        if args and args[0] == "fetch":
+            attempts += 1
+            raise RuntimeError(f"git fetch origin dev: {stderr}")
+        return await real_git(path, *args)
+
+    async def record_wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(context, "git", perm_fail)
+    monkeypatch.setattr(context, "config_wait", record_wait)
+    daemon = Daemon(Log(tmp_path / "log.db"), EXECUTORS)
+    daemon.submit("config.merged", "acme/app", {"base": "dev"})
+    await asyncio.gather(*daemon.running)
+
+    assert attempts == 1 and waited == []
+    assert config.raw("voice/gold.md") == "# Old gold\n"
+    assert daemon.log.pending() == []
+    assert daemon.state.defects == {"effect.failed:config.fetch": 1}
+    [failed] = [e.data for e in daemon.log.events() if e.kind == "effect.failed"]
+    assert failed["kind"] == "config.fetch" and stderr in failed["error"]
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_hung_config_fetch_hits_timeout_cleans_temp_ref_and_recovers_on_retry(
+    tmp_path: Path, layers: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clone, source = published_on(
+        tmp_path, "app", "dev", {"config.toml": '[budget]\nzone = "UTC"\n', "voice/gold.md": "# Old gold\n"}
+    )
+    layers[0].write_text(f'[repos]\n"acme/app" = "{clone}"\n')
+    assert config.raw("voice/gold.md") == "# Old gold\n"
+    (source / ".claude/unichat/voice/gold.md").write_text("# New gold\n")
+    git(source, "commit", "-qam", "gold")
+
+    real_git, attempts, waited = context.git, 0, []
+
+    async def hang_once(path: Path, *args: str) -> str:
+        nonlocal attempts
+        if args and args[0] == "fetch":
+            attempts += 1
+            if attempts == 1:
+                await asyncio.Event().wait()
+        return await real_git(path, *args)
+
+    async def fast_wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(context, "git", hang_once)
+    monkeypatch.setattr(context, "config_wait", fast_wait)
+    monkeypatch.setattr(context, "CONFIG_TIMEOUT", 0.05)
+    with pytest.raises(TimeoutError, match=r"git fetch origin dev timed out after 0\.05s"):
+        await context.fetch(clone, "dev", timeout=0.05)
+    assert shown(clone, "for-each-ref", "refs/ccu/fetch/") == ""
+    attempts, waited[:] = 0, []
+    assert await EXECUTORS["config.fetch"]("e1", Effect("config.fetch", {"base": "dev"}), State()) is None
+    assert attempts == 2 and waited == [context.CONFIG_BACKOFF[0]]
+    assert config.raw("voice/gold.md") == "# New gold\n"
+    assert shown(clone, "for-each-ref", "refs/ccu/fetch/") == ""
+
+
+@pytest.mark.anyio
+async def test_concurrent_config_merged_during_backoff_restarts_at_most_once(
+    tmp_path: Path, layers: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clone, source = published_on(
+        tmp_path, "app", "dev", {"config.toml": '[budget]\nzone = "UTC"\n', "voice/gold.md": "# Old gold\n"}
+    )
+    layers[0].write_text(f'[repos]\n"acme/app" = "{clone}"\n')
+    assert config.settings()["budget"]["zone"] == "UTC"
+    (source / ".claude/unichat/config.toml").write_text('[budget]\nzone = "America/New_York"\n')
+    git(source, "commit", "-qam", "zone")
+
+    real_git, attempts = context.git, 0
+    wait_entered, release_wait = asyncio.Event(), asyncio.Event()
+
+    async def fail_first(path: Path, *args: str) -> str:
+        nonlocal attempts
+        if args and args[0] == "fetch":
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError(
+                    "git fetch origin dev: fatal: unable to access '...': Recv failure: Operation timed out"
+                )
+        return await real_git(path, *args)
+
+    async def gated_wait(seconds: float) -> None:
+        wait_entered.set()
+        await release_wait.wait()
+
+    monkeypatch.setattr(context, "git", fail_first)
+    monkeypatch.setattr(context, "config_wait", gated_wait)
+    daemon = Daemon(Log(tmp_path / "log.db"), EXECUTORS)
+    monkeypatch.setattr(os, "kill", killed := Killed(Log(daemon.log.path)))
+
+    daemon.submit("config.merged", "acme/app", {"base": "dev"})
+    await wait_entered.wait()
+    daemon.submit("config.merged", "acme/app", {"base": "dev"})
+    other = [t for t in daemon.running if t.get_name() != "1.0"]
+    await asyncio.gather(*other)
+    assert len(killed.calls) == 1 and killed.calls[0][:2] == (os.getpid(), signal.SIGTERM)
+
+    release_wait.set()
+    await asyncio.gather(*daemon.running)
+    assert len(killed.calls) == 1
+    assert daemon.log.pending() == []
+    assert daemon.state.defects == {}
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_restart_during_config_fetch_backoff_replays_outbox_and_refreshes(
+    tmp_path: Path, layers: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clone, source = published_on(
+        tmp_path, "app", "dev", {"config.toml": '[budget]\nzone = "UTC"\n', "voice/gold.md": "# Old gold\n"}
+    )
+    layers[0].write_text(f'[repos]\n"acme/app" = "{clone}"\n')
+    assert config.raw("voice/gold.md") == "# Old gold\n"
+    (source / ".claude/unichat/voice/gold.md").write_text("# New gold\n")
+    git(source, "commit", "-qam", "gold")
+
+    real_git, wait_entered = context.git, asyncio.Event()
+
+    async def fail_fetch(path: Path, *args: str) -> str:
+        if args and args[0] == "fetch":
+            raise RuntimeError("git fetch origin dev: fatal: unable to access '...': Recv failure: Operation timed out")
+        return await real_git(path, *args)
+
+    async def hold_wait(seconds: float) -> None:
+        wait_entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(context, "git", fail_fetch)
+    monkeypatch.setattr(context, "config_wait", hold_wait)
+    db = tmp_path / "log.db"
+    first = Daemon(Log(db), EXECUTORS)
+    first.submit("config.merged", "acme/app", {"base": "dev"})
+    await wait_entered.wait()
+    for task in list(first.running):
+        task.cancel()
+    await asyncio.gather(*first.running, return_exceptions=True)
+    assert first.log.pending() == [("1.0", Effect("config.fetch", {"base": "dev"}))]
+    assert config.raw("voice/gold.md") == "# Old gold\n"
+    first.log.db.close()
+
+    monkeypatch.setattr(context, "git", real_git)
+    restarted = Daemon(Log(db), EXECUTORS)
+    restarted.resume()
+    await asyncio.gather(*restarted.running)
+    assert config.raw("voice/gold.md") == "# New gold\n"
+    assert restarted.log.pending() == []
+    assert restarted.state.defects == {}
+    restarted.log.db.close()
 
 
 @pytest.mark.anyio

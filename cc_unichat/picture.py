@@ -166,8 +166,8 @@ class DevTools(asyncio.Protocol):
 
 
 def named(kind: str, source: str, grammars: dict[str, str]) -> str:
-    drawn = f"{kind}\n{source}\n{PAGE}\n{(SITE / 'visuals.js').read_text()}\n{json.dumps(grammars, sort_keys=True)}"
-    return hashlib.sha256(drawn.encode()).hexdigest()[:16]
+    parts = (kind, source, PAGE, (SITE / "visuals.js").read_text(), (SITE / "package.json").read_text())
+    return hashlib.sha256("\n".join((*parts, json.dumps(grammars, sort_keys=True))).encode()).hexdigest()[:16]
 
 
 def grammar(name: str, grammars: dict[str, str]) -> tuple[int, bytes]:

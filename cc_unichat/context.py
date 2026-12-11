@@ -13,26 +13,34 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from . import config, model
 from .changes import CONFIG, PLUGIN, RED, REPOS, gh, repo, spawned
 from .doc import REF
-from .effects import EXECUTORS, HOME, Outcome, Refused, executor
+from .effects import EXECUTORS, HOME, Outcome, Refused, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, Wait, until
 from .reduce import AFTER, HANDLERS, RULES, Result, addressed, deliver, on, publish, settle
 
-MODELS = ("fable", "opus", "sonnet")
+MODELS, FOLDERS = ("fable", "opus", "sonnet"), {"research": "research", "edge": "edges"}
 NUMBERED = {"ruling": ("RL", "rulings", 3), "question": ("QN", "questions", 2), "chunk": ("CH", "plans", 2)}
 NUMBERED |= {"constraint": ("CN", "constraints", 3), "observation": ("OB", "observations", 3)}
 PREFIXES = {"RL": "ruling", "QN": "question", "CH": "chunk", "RS": "research", "EC": "edge", "DV": "deviation"}
 PREFIXES |= {"CN": "constraint", "OB": "observation"}
-FOLDERS = {"research": "research", "edge": "edges"}
 ROOT_IDLESS = frozenset({"PRIMER.md", "RULES.md", "brief.md", "architecture.md", "terms.md"})
 IDLESS_KINDS = frozenset({"notes", "requirements"})
 FRONT = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 HEADING, QUOTE = re.compile(r"^#\s+(.+)$", re.MULTILINE), re.compile(r"^>\s*(.+)$", re.MULTILINE)
 DIGITS, DV_ID, HEX = re.compile(r"(\d+)"), re.compile(r"DV-(.+)-(\d+)"), re.compile(r"[0-9a-fA-F]{4,40}")
 SLUG, PART = re.compile(r"[^a-z0-9]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+CONFIG_BACKOFF, CONFIG_TIMEOUT, config_wait = (2.0, 4.0, 8.0, 16.0), 60.0, wait
+CONFIG_LOCK: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
+TRANSIENT_FETCH = re.compile(
+    r"(?i)timed?\s*out|could not resolve|temporar(?:y failure|ily unavailable)|failed to connect|recv (?:failure|error)"
+    r"|connection (?:reset|refused|closed|aborted)|network is unreachable|no route to host|early eof|broken pipe"
+    r"|unexpected (?:disconnect|eof)|hung up unexpectedly|transfer closed|not closed cleanly|rpc failed"
+    r"|internal server error|(?:returned error:|http) (?:429|5\d\d)|cannot lock ref"
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -119,9 +127,7 @@ def stamp(text: str, local_id: str | None, lane: str | None = None, *, kind: str
 
 
 def title_of(meta: Mapping[str, Any], body: str, fallback: str) -> str:
-    if meta.get("title"):
-        return str(meta["title"]).strip()
-    return m[1].strip() if (m := HEADING.search(body)) else fallback
+    return str(t).strip() if (t := meta.get("title")) else (m[1].strip() if (m := HEADING.search(body)) else fallback)
 
 
 def target_path(base: str, kind: str, local_id: str, title: str, lane: str | None) -> str:
@@ -530,25 +536,6 @@ def effect_failed(state: State, event: Event) -> Result:
     return state, [*effects, *more]
 
 
-prev_ended = HANDLERS["run.ended"]
-
-
-@on("run.ended")
-def filed(state: State, event: Event) -> Result:
-    was_open, (state, effects) = state[event.subject].open, prev_ended(state, event)
-    run, lane = state[event.subject], state.subjects.get(state[event.subject].lane or "")
-    done = run.role == "research" and run.outcome == "ok" and run.result and lane and lane.context
-    if not was_open or not done or any(r.run == run.id for r in state.of(Record)):
-        return state, effects
-    text = f"---\nid: RS-{run.about}\n---\n\n# {state[run.about].brief.splitlines()[0]}\n\n{run.result}\n"
-    return state, [*effects, Effect("context.file", {"lane": lane.id, "text": text, "run": run.id})]
-
-
-@executor("context.file")
-async def file_result(id: str, effect: Effect, state: State) -> Outcome:
-    return "context.put", effect.data["lane"], {"text": effect.data["text"], "run": effect.data["run"]}
-
-
 @on("context.indexed")
 def indexed(state: State, event: Event) -> Result:
     repo_name, commit, wake = event.subject, event.data["commit"], set()
@@ -624,12 +611,10 @@ def deviations(before: State, after: State, event: Event, effects: list[Effect])
     for d in after.live(Decision):
         for id in cited(d.doc):
             citing.setdefault(id, []).append(d.id)
-    open_devs = [
-        r
-        for r in after.of(Record)
-        if r.kind == "deviation" and (r.open or (r.status == "open" and (r.id in citing or qualifies(after, r.cites))))
-    ]
-    for rec in open_devs:
+    for rec in after.of(Record):
+        ok = rec.open or (rec.status == "open" and (rec.id in citing or qualifies(after, rec.cites)))
+        if rec.kind != "deviation" or not ok:
+            continue
         lane_open = bool(rec.lane and rec.lane in after.subjects and after[rec.lane].open)
         want = until(*citing[rec.id]) if rec.id in citing else until(rec.lane) if lane_open else None
         after = after.put(replace(rec, wait=want)) if rec.wait != want else after
@@ -646,13 +631,18 @@ async def git(clone: Path, *args: str) -> str:
     return said
 
 
-async def fetch(clone: Path, ref: str = "HEAD", *, track: bool = True) -> str:
+async def fetch(clone: Path, ref: str = "HEAD", *, track: bool = True, timeout: float | None = None) -> str:
     """Return origin's REF, fetched into a ref only this call writes, so another fetch of the clone, ccu's or another
     tool's, holds no lock this fetch can fail on. origin's REF then moves forward to it only from the value read."""
     into, g = f"refs/ccu/fetch/{uuid.uuid4().hex}", ("git", "-C", str(clone))
     try:
-        await git(clone, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", f"+{ref}:{into}")
+        op = git(clone, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", f"+{ref}:{into}")
+        await (op if timeout is None else asyncio.wait_for(op, timeout))
         sha = (await git(clone, "rev-parse", into)).strip()
+    except TimeoutError as e:
+        if timeout is None or str(e):
+            raise
+        raise TimeoutError(f"git fetch origin {ref} timed out after {timeout:g}s") from None
     finally:
         await spawned(*g, "update-ref", "-d", into)
     code, old = await spawned(*g, "rev-parse", "-q", "--verify", tracked := f"refs/remotes/origin/{ref}")
@@ -663,12 +653,24 @@ async def fetch(clone: Path, ref: str = "HEAD", *, track: bool = True) -> str:
 
 @executor("config.fetch")
 async def refetch(id: str, effect: Effect, state: State) -> Outcome:
-    name, clone, head = config.target()
-    if (await git(clone, "rev-parse", "--abbrev-ref", "origin/HEAD")).strip() != f"origin/{effect.data['base']}":
-        return None
-    await fetch(clone, effect.data["base"])
-    config.found.cache_clear(), config.repo_file.cache_clear()
-    if not (diff := await git(clone, "diff", "--name-only", head, (new := config.target()[2]), "--", CONFIG, PLUGIN)):
+    base, lock = effect.data["base"], CONFIG_LOCK.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+    for attempt in range(len(CONFIG_BACKOFF) + 1):
+        async with lock:
+            name, clone, head = config.target()
+            if (await git(clone, "rev-parse", "--abbrev-ref", "origin/HEAD")).strip() != f"origin/{base}":
+                return None
+            try:
+                await fetch(clone, base, timeout=CONFIG_TIMEOUT)
+            except (RuntimeError, TimeoutError) as e:
+                ok = isinstance(e, TimeoutError) or TRANSIENT_FETCH.search(str(e))
+                if not ok or attempt >= len(CONFIG_BACKOFF):
+                    raise
+            else:
+                config.found.cache_clear(), config.repo_file.cache_clear()
+                new = config.target()[2]
+                break
+        await config_wait(CONFIG_BACKOFF[attempt])
+    if not (diff := await git(clone, "diff", "--name-only", head, new, "--", CONFIG, PLUGIN)):
         return None
     code, said = await spawned(sys.executable, "-m", "cc_unichat", "daemon", "--check")
     if not code:
@@ -705,24 +707,14 @@ def record_entry(project: str, path: str, content: str) -> dict[str, Any] | None
     if not local_id:
         return None
     kind, title = PREFIXES.get(local_id[:2], kind), title_of(meta, body, local_id)
-    entry: dict[str, Any] = {
-        "id": f"{project}/{local_id}",
-        "project": project,
-        "kind": kind,
-        "path": path,
-        "title": title,
-        "status": str(meta.get("status") or "open"),
-        "cites": list(as_cites(meta.get("cites"))),
-        "lane": lane,
-    }
+    entry = {"id": f"{project}/{local_id}", "project": project, "kind": kind, "path": path, "title": title}
+    entry |= {"status": str(meta.get("status") or "open"), "cites": list(as_cites(meta.get("cites"))), "lane": lane}
     if kind == "ruling":
         q = m[1].strip() if (m := QUOTE.search(body)) else title
         entry["words"] = str(meta["words"]).strip() if meta.get("words") else q
         entry["source"] = str(meta.get("source") or "")
-        if meta.get("supersedes"):
-            entry["supersedes"] = str(meta["supersedes"])
-    if kind == "deviation" and meta.get("criterion"):
-        entry["criterion"] = str(meta["criterion"])
+        entry |= {"supersedes": str(s)} if (s := meta.get("supersedes")) else {}
+    entry |= {"criterion": str(c)} if kind == "deviation" and (c := meta.get("criterion")) else {}
     return entry
 
 

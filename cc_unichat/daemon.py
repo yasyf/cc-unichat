@@ -22,8 +22,8 @@ Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT = 60.0, 600.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
-    "say decide page task task.stopped ruling change.reported lane.configured context.put lane.asked".split()
-    + "ask.deliverable curated problem tell".split()
+    "say decide page task task.stopped ruling change.reported lane.configured context.put "
+    "lane.asked ask.deliverable curated problem tell".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
@@ -240,6 +240,7 @@ class Daemon:
             outcome = await self.executors[effect.kind](id, effect, self.state)
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
+            extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
             self.log.drop(id)

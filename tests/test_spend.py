@@ -522,10 +522,11 @@ def test_hosted_rank_caps_count_only_remote_and_cursor_runs() -> None:
     for i in range(CAPS[2] + 1):
         effs = story("task", "ask-2", brief=f"local {i}", role="research")
         assert "run.start" in story.kinds(effs)
-    assert "cap.host:2" not in story.state.defects
-    for i in range(CAPS[2] + 1):
-        story("task", "ask-2", brief=f"remote {i}", role="builder")
-    assert "cap.host:2" in story.state.defects
+    started = [
+        "run.start" in story.kinds(story("task", "ask-2", brief=f"remote {i}", role="builder"))
+        for i in range(CAPS[2] + 1)
+    ]
+    assert started == [True] * CAPS[2] + [False] and story.state.defects == {}
 
 
 def test_lane_caps_give_each_lane_its_own_cap_so_lane_meta_runs_independently() -> None:
