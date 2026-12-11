@@ -395,7 +395,8 @@ NO_PAGE = (
 )
 RULES["page"] = lambda s, _, d: (
     f"{id} {NO_PAGE}"
-    if (id := d.get("page")) and not (isinstance(s.get(id), Page) or isinstance(s.get(id.removeprefix("page-")), Lane))
+    if (id := d.get("page"))
+    and not (isinstance(s.get(id), Page) or id[:5] == "page-" and isinstance(s.get(id[5:]), Lane))
     else None
 )
 
