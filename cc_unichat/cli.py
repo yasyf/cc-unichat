@@ -39,27 +39,26 @@ TASK_ROLES = sorted((r for r in PROFILES["role"] if r not in ROLES), key=lambda 
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
 
 
-class Said(click.ParamType):
-    name = "doc"
-
-    def __init__(self, decides: bool) -> None:
-        self.decides = decides
-
-    def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> Any:
-        try:
-            raw = json.loads(value)
-        except ValueError:
-            self.fail('DOC is JSON: {"title": ..., "blocks": [{"kind": "text", "text": ...}]}', param, ctx)
-        try:
-            doc, _ = Doc.of(raw), Doc.of(raw["thread"]) if "thread" in raw else None
-            check_options(raw)
-        except ValueError as error:
-            self.fail(str(error), param, ctx)
-        if self.decides and not doc.options:
-            self.fail("a decision carries one options block: the buttons the owner taps", param, ctx)
-        if not self.decides and doc.options:
-            self.fail("options go through ccu decide, which binds their buttons to a Decision", param, ctx)
-        return raw
+def check_doc(kind: str, value: str, *, reasons: bool = False) -> Any:
+    try:
+        raw = json.loads(value)
+    except ValueError as error:
+        hint = 'DOC is JSON: {"title": ..., "blocks": [{"kind": "text", "text": ...}]}'
+        raise click.BadParameter(str(error) if kind == "page" else hint, param_hint="DOC") from None
+    try:
+        if kind == "page":
+            asyncio.run(pages.install())
+            pages.check(raw)
+            return raw
+        doc, _ = Doc.of(raw), (Doc.of(raw["thread"]), check_options(raw["thread"])) if "thread" in raw else None
+        check_options(raw, reasons=reasons)
+    except ValueError as error:
+        raise click.BadParameter(str(error), param_hint="DOC") from None
+    if (kind == "decide") != bool(doc.options):
+        msg = "a decision carries one options block: the buttons the owner taps"
+        other = "options go through ccu decide, which binds their buttons to a Decision"
+        raise click.BadParameter(msg if kind == "decide" else other, param_hint="DOC")
+    return raw
 
 
 class Eta(click.ParamType):
@@ -103,7 +102,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 def usage(*verbs: str) -> str:
     named = verbs or (
         *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
-        *"reply show log ruling page spend problem tell".split(),
+        *"reply show log ruling page check spend problem tell".split(),
         "context put",
     )
     lines = []
@@ -114,7 +113,7 @@ def usage(*verbs: str) -> str:
         shown = ["ccu", *words]
         for p in cmd.params:
             if isinstance(p, click.Argument):
-                shown.append(f"{p.human_readable_name}{'...' if p.nargs == -1 else ''}")
+                shown.append(f"{p.metavar or p.human_readable_name}{'...' if p.nargs == -1 else ''}")
             else:
                 metavar = p.metavar or "|".join(getattr(p.type, "choices", [p.type.name.upper()]))
                 metavar = "" if p.is_flag else f" {metavar}"
@@ -224,7 +223,7 @@ async def serve() -> None:
 
 @main.command()
 @click.argument("about")
-@click.argument("doc", type=Said(decides=False))
+@click.argument("doc", type=lambda v: check_doc("say", v))
 @click.option("--done", is_flag=True, help="This post is the final answer to the ask.")
 @click.option("--to", help="Where to post instead: a Slack permalink or user id, or an ask, decision or post's thread.")
 @click.option("--apart", is_flag=True, help="Post it on its own in the lane's channel, not in a thread.")
@@ -265,7 +264,7 @@ def curate(lane: str, fold: tuple[str, ...], cover: str | None, keep: tuple[str,
 
 @main.command()
 @click.argument("ask")
-@click.argument("doc", type=Said(decides=True))
+@click.argument("doc", type=lambda v: check_doc("decide", v))
 @click.option("--replace", "replaces", metavar="DECISION", help="An open decision to correct and redraw in place.")
 @click.option("--apart", is_flag=True, help="Post it on its own in the lane's channel, not in a thread.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
@@ -492,22 +491,28 @@ def ruling(scope: str, words: str, **kw: Any) -> None:
 
 @main.command()
 @click.argument("about")
-@click.argument("doc", type=json.loads)
+@click.argument("doc", type=lambda v: check_doc("page", v))
 @click.option("--page", help="A page that exists to revise in place, or page-<lane> for a lane's page.")
 def page(about: str, doc: Any, page: str | None) -> None:
     """Draw a page from cc-ui blocks: DOC is {"title", "summary", "glance", "blocks"} with compare, before_after,
     diagram, chart, risk, custom, and live blocks (tasks, cards, progress/steps, scope).
 
-    Blocks may fold with "fold": true. Live blocks (tasks, cards, live, progress, path, waits, stack, staging, approve)
-    bind by "scope": "lane:<id>"|"ask:<id>"|"all", "items": [ids], or "steps" (for progress/path); {"kind": "cost"}
-    tracks spend; custom takes sandboxed html, css and code.
+    Blocks fold with "fold": true; live blocks bind by "scope", "items", or "steps"; {"kind": "cost"} tracks spend;
+    custom takes sandboxed html, css and code. Validate offline with `ccu check page DOC`; publishing is not a preview.
     """
-    asyncio.run(pages.install())
-    try:
-        pages.check(doc)
-    except ValueError as error:
-        raise click.BadParameter(str(error), param_hint="DOC") from error
     send("page", about, **doc, **({"page": page} if page else {}))
+
+
+@main.command()
+@click.argument("kind", type=click.Choice(["page", "say", "decide"]), metavar="page|say|decide")
+@click.argument("doc")
+def check(kind: str, doc: str) -> None:
+    """Validate a page, say post or decision card offline without publishing; never use a throwaway page or post.
+
+    Reuses the exact parser, schema and limit checks with no daemon, events, judges or Slack posts; pass `-` for stdin.
+    """
+    check_doc(kind, click.open_file("-").read() if doc == "-" else doc, reasons=kind == "decide")
+    click.echo(json.dumps({"ok": True, "kind": kind}))
 
 
 @main.command()

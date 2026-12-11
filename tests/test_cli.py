@@ -1281,3 +1281,154 @@ def test_a_daemon_runs_from_a_frozen_copy_that_a_reinstall_never_rewrites(tmp_pa
 def test_a_test_or_checkout_daemon_runs_in_place(tmp_path: Path) -> None:
     (tmp_path / "bin").mkdir()
     assert cli.freeze(tmp_path, tmp_path / "installs") is None
+
+
+def test_cli_check_validates_page_say_and_decide_offline_without_side_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setenv("CCU_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("CCU_RUN", "run-999")
+
+    def forbid(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"ccu check must not contact daemon or emit events: {args} {kwargs}")
+
+    monkeypatch.setattr(cli, "rpc", forbid)
+    monkeypatch.setattr(cli, "send", forbid)
+    runner = CliRunner()
+
+    # Discoverability & author documentation
+    assert "check" in runner.invoke(main, ["--help"]).output
+    check_help = runner.invoke(main, ["check", "--help"]).output
+    assert "page|say|decide DOC" in check_help and "throwaway" in check_help
+    assert "ccu check page|say|decide DOC" in cli.usage()
+    assert "ccu check page DOC" in runner.invoke(main, ["page", "--help"]).output
+    owner_prompt = run.system("owner")
+    assert "ccu check page|say|decide DOC" in owner_prompt and "publishing is not a preview" in owner_prompt
+
+    def arch_page(note_len: int = 56, hold_len: int = 60) -> dict[str, Any]:
+        return {
+            "title": "Service map",
+            "blocks": [
+                {
+                    "kind": "diagram",
+                    "arch": {
+                        "arch": 1,
+                        "name": "svc",
+                        "title": "Service layout",
+                        "nodes": [
+                            {
+                                "id": "api",
+                                "kind": "service",
+                                "name": "API",
+                                "role": "handles calls",
+                                "nodes": [
+                                    {
+                                        "id": "db",
+                                        "kind": "store",
+                                        "name": "DB",
+                                        "role": "stores rows",
+                                        "medium": "disk",
+                                        "holds": [{"text": "rows", "note": "h" * hold_len}],
+                                    }
+                                ],
+                            }
+                        ],
+                        "notes": [{"on": "api", "text": "n" * note_len}],
+                    },
+                }
+            ],
+        }
+
+    # Valid page (at exact nested limits), say post, and decision card (including stdin '-')
+    ok_page = runner.invoke(main, ["check", "page", json.dumps(arch_page(56, 60))])
+    assert ok_page.exit_code == 0 and json.loads(ok_page.output) == {"ok": True, "kind": "page"}
+    ok_stdin = runner.invoke(main, ["check", "page", "-"], input=json.dumps(arch_page(55, 59)))
+    assert ok_stdin.exit_code == 0 and json.loads(ok_stdin.output) == {"ok": True, "kind": "page"}
+
+    say_doc = {"title": "s" * 150, "blocks": [{"kind": "text", "text": "All green."}]}
+    ok_say = runner.invoke(main, ["check", "say", json.dumps(say_doc)])
+    assert ok_say.exit_code == 0 and json.loads(ok_say.output) == {"ok": True, "kind": "say"}
+
+    dec_doc = {
+        "title": "d" * 150,
+        "blocks": [
+            {
+                "kind": "options",
+                "options": [{"label": "a" * 30}, {"label": "b"}],
+                "recommended": "b",
+                "reason": "Lower risk",
+            }
+        ],
+    }
+    ok_dec = runner.invoke(main, ["check", "decide", json.dumps(dec_doc)])
+    assert ok_dec.exit_code == 0 and json.loads(ok_dec.output) == {"ok": True, "kind": "decide"}
+
+    # Normal submission and check paths produce identical field + bound rejections
+    bad_cases = [
+        (
+            "page",
+            arch_page(note_len=57),
+            "page['blocks'][0]['arch']['notes'][0]['text']: 57 characters exceeds max 56 characters",
+        ),
+        (
+            "page",
+            arch_page(hold_len=61),
+            "page['blocks'][0]['arch']['nodes'][0]['nodes'][0]['holds'][0]['note']: "
+            "61 characters exceeds max 60 characters",
+        ),
+        (
+            "page",
+            {"title": "t" * 151, "blocks": [{"kind": "text", "text": "ok"}]},
+            "page['title']: 151 characters exceeds max 150 characters",
+        ),
+        (
+            "say",
+            {"title": "s" * 151, "blocks": [{"kind": "text", "text": "ok"}]},
+            "title: 151 characters exceeds max 150 characters",
+        ),
+        (
+            "say",
+            {
+                "blocks": [{"kind": "text", "text": "ok"}],
+                "thread": {"title": "t" * 151, "blocks": [{"kind": "text", "text": "ok"}]},
+            },
+            "title: 151 characters exceeds max 150 characters",
+        ),
+        (
+            "say",
+            dec_doc,
+            "options go through ccu decide, which binds their buttons to a Decision",
+        ),
+        (
+            "decide",
+            {"title": "Pick?", "blocks": [{"kind": "text", "text": "no buttons"}]},
+            "a decision carries one options block: the buttons the owner taps",
+        ),
+        (
+            "decide",
+            {"title": "Pick?", "blocks": [{"kind": "options", "options": [{"label": "a" * 31}, {"label": "b"}]}]},
+            "options[0]['label']: 31 characters (1 to 30 characters)",
+        ),
+    ]
+    for kind, doc, expected in bad_cases:
+        checked = runner.invoke(main, ["check", kind, json.dumps(doc)])
+        submitted = runner.invoke(main, [kind, "ask-1", json.dumps(doc)])
+        assert checked.exit_code == 2 and expected in checked.output
+        assert submitted.exit_code == 2 and expected in submitted.output
+
+    # Decision missing recommendation reason is rejected offline by `ccu check decide`
+    no_reason = {
+        "title": "Ship?",
+        "blocks": [{"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}], "recommended": "Yes"}],
+    }
+    res = runner.invoke(main, ["check", "decide", json.dumps(no_reason)])
+    assert res.exit_code == 2 and "a recommended option needs a reason explaining why" in res.output
+
+    # Malformed JSON is refused cleanly on all three kinds
+    for kind in ("page", "say", "decide"):
+        bad_json = runner.invoke(main, ["check", kind, "{not-json"])
+        assert bad_json.exit_code == 2
+
+    # Nothing written to HOME (no log.db, no ccu.sock, no state)
+    assert list(tmp_path.iterdir()) == []
