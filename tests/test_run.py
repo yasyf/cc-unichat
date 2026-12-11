@@ -4093,6 +4093,21 @@ def test_task_return_prompt_names_run_and_task_ids_and_owner_prompt_points_to_cc
     assert "writes nothing" in skill_text and "never as a call of its own" in skill_text
 
 
+def test_coordinator_guidance_parallelizes_independent_decisions_without_serial_or_duplicate_rules() -> None:
+    prompt = rules_of(command("owner", None, True))
+    for phrase in (
+        "Advance independent work and independent decisions in parallel",
+        "Presentation or reading order is never a dependency",
+        "without holding ready cards for unrelated tests, evidence or other items",
+        "While a decision card waits on the owner, keep moving every independent item",
+        "what answer unlocks what",
+    ):
+        assert phrase in prompt
+    assert "Every open ask then ends your turn with a next step" not in prompt
+    assert prompt.count("`caps` in your projection") == 1
+    assert prompt.count("publishing is not a preview") == 1
+
+
 def test_an_open_check_back_shows_its_lane_when_it_wakes() -> None:
     story = routed()
     story("task", "ask-1", brief="check the push run", at=7200.0, role="find")
