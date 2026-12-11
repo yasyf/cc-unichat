@@ -32,6 +32,7 @@ IDLESS_KINDS = frozenset({"notes", "requirements"})
 FRONT = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 HEADING, QUOTE = re.compile(r"^#\s+(.+)$", re.MULTILINE), re.compile(r"^>\s*(.+)$", re.MULTILINE)
 DIGITS, DV_ID = re.compile(r"(\d+)"), re.compile(r"DV-(.+)-(\d+)")
+HEX, NUM_FILE = re.compile(r"[0-9a-fA-F]{4,40}"), re.compile(r"^([A-Z]{2}\d+)(?:-(.+))?$")
 SLUG, PART = re.compile(r"[^a-z0-9]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 CONFIG_BACKOFF, CONFIG_TIMEOUT, config_wait = (2.0, 4.0, 8.0, 16.0), 60.0, wait
 CONFIG_LOCK: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
@@ -130,13 +131,17 @@ def title_of(meta: Mapping[str, Any], body: str, fallback: str) -> str:
     return str(t).strip() if (t := meta.get("title")) else (m[1].strip() if (m := HEADING.search(body)) else fallback)
 
 
+def slug_of(title: str) -> str:
+    return SLUG.sub("-", title.lower()).strip("-")[:48]
+
+
 def target_path(base: str, kind: str, local_id: str, title: str, lane: str | None) -> str:
     check(base, "context path", rel=True)
     check(local_id, "record id")
     if kind == "master-plan":
         return f"{base}/plans/master.md"
     if kind in NUMBERED:
-        slug = SLUG.sub("-", title.lower()).strip("-")[:48]
+        slug = slug_of(title)
         return f"{base}/{NUMBERED[kind][1]}/{f'{local_id}-{slug}' if slug else local_id}.md"
     if kind in FOLDERS:
         return f"{base}/{FOLDERS[kind]}/{local_id}.md"
@@ -303,55 +308,67 @@ def next_id(state: State, project: str, prefix: str, width: int) -> str:
     return f"{prefix}{max(nums, default=0) + 1:0{width}d}"
 
 
-def resolve_one(state: State, subject: str, data: Mapping[str, Any], seq: int = 0) -> dict[str, Any]:
+def resolve_one(
+    state: State, subject: str, data: Mapping[str, Any], seq: int = 0, ids: State | None = None
+) -> dict[str, Any]:
     text, raw_name = data.get("text", ""), data.get("name")
+    if isinstance(raw_name, str) and ("/" in raw_name or "\\" in raw_name):
+        raise ValueError(f"invalid record name: {raw_name!r}")
     meta, body = parse(text)
     if (lane := resolve_lane(state, subject, data, meta)) is None or not lane.context:
         raise ValueError("no lane with a bound context: bind one with ccu lane <lane> --context <repo>:<path>")
     repo_name, base = split_context(lane.context)
     project = Path(check(base, "context path", rel=True)).name
     raw_id = check(raw, "record id") if (raw := str(meta.get("id") or "").strip()) else ""
-    dv = DV_ID.fullmatch(raw_id)
+    dv, meta_kind = DV_ID.fullmatch(raw_id), str(meta.get("kind") or "").strip()
     rec_lane = check((dv[1] if dv else str(meta.get("lane") or "").strip()) or lane.id, "lane")
-    kind = PREFIXES.get(raw_id[:2], str(meta.get("kind") or "").strip()) or (
+    kind = PREFIXES.get(raw_id[:2], meta_kind) or (
         "master-plan" if raw_id == "master" else "requirements" if not raw_id and raw_name == "requirements.md" else ""
     )
     if kind == "edge" and not raw_id:
         raise ValueError("edge records require an id")
+    stem = Path(raw_name).stem if isinstance(raw_name, str) and raw_name else ""
+    fm = NUM_FILE.fullmatch(stem)
+    file_id = fm[1] if fm and PREFIXES.get(fm[1][:2]) in NUMBERED else stem if DV_ID.fullmatch(stem) else ""
+    if file_id and raw_id and file_id != raw_id:
+        raise ValueError(f"filename {raw_name!r} conflicts with id {raw_id!r}")
+    if file_id and not raw_id:
+        raise ValueError(f"numbered filename {raw_name!r} requires matching id: {file_id}")
     fixed = {"master-plan": "master", "notes": f"notes-{rec_lane}", "requirements": "requirements"}
     derived = fixed.get(kind) or (f"RS-{rec_lane}" if kind == "research" and not raw_id else raw_id)
     existing = state.subjects.get(f"{project}/{derived}") if derived else None
     if isinstance(existing, Record):
         local_id, rel_path, kind = derived, existing.path, existing.kind or kind
+        title = title_of(meta, body, local_id)
         if not (valid_rel(rel_path) and rel_path.startswith(f"{base}/")):
             raise ValueError(f"{rel_path} escapes {base}")
+        if meta_kind and existing.kind and meta_kind != existing.kind:
+            raise ValueError(f"kind {meta_kind!r} conflicts with {existing.id} ({existing.kind})")
+        if file_id and Path(raw_name).name != Path(rel_path).name:
+            raise ValueError(f"filename {raw_name!r} does not match {existing.id} at {rel_path}")
+        if kind in NUMBERED:
+            stored = Path(rel_path).stem
+            path_slug = stored[len(local_id) + 1 :] if stored.startswith(f"{local_id}-") else ""
+            old_slug = slug_of(existing.title) if existing.title and existing.title != local_id else ""
+            if (allowed := {s for s in (path_slug, old_slug) if s}) and slug_of(title) not in allowed:
+                raise ValueError(f"title {title!r} conflicts with {existing.id} at {rel_path}")
     else:
         if kind in NUMBERED or (kind == "deviation" and not raw_id):
             if lane.indexed is None:
                 raise PermissionError(f"{lane.id} has not finished indexing {lane.context}")
+            if raw_id and kind in NUMBERED:
+                raise ValueError(f"{project}/{raw_id} is not indexed; omit id: only to create a new {kind}")
             prefix, width = (NUMBERED[kind][0], NUMBERED[kind][2]) if kind in NUMBERED else (f"DV-{rec_lane}-", 2)
-            local_id = next_id(state, project, prefix, width)
+            local_id = next_id(ids or state, project, prefix, width)
         elif derived:
             local_id = check(derived, "record id")
         else:
-            if isinstance(raw_name, str) and ("/" in raw_name or "\\" in raw_name):
-                raise ValueError(f"invalid record name: {raw_name!r}")
             local_id = check(Path(raw_name or f"rec-{seq}").stem, "record id")
-        rel_path = target_path(base, kind, local_id, title_of(meta, body, local_id), rec_lane)
-    return {
-        "lane": lane,
-        "repo": repo_name,
-        "base": base,
-        "id": f"{project}/{local_id}",
-        "local": local_id,
-        "kind": kind,
-        "path": rel_path,
-        "title": title_of(meta, body, local_id),
-        "rec_lane": rec_lane,
-        "existing": existing,
-        "meta": meta,
-        "text": text,
-    }
+        title = title_of(meta, body, local_id)
+        rel_path = target_path(base, kind, local_id, title, rec_lane)
+    head = {"lane": lane, "repo": repo_name, "base": base, "id": f"{project}/{local_id}", "local": local_id}
+    mid = {"kind": kind, "path": rel_path, "title": title, "rec_lane": rec_lane}
+    return head | mid | {"existing": existing, "meta": meta, "text": text}
 
 
 def resolve_put(state: State, subject: str, data: Mapping[str, Any], seq: int = 0) -> list[dict[str, Any]]:
@@ -360,14 +377,17 @@ def resolve_put(state: State, subject: str, data: Mapping[str, Any], seq: int = 
         raise ValueError("context.put files must be a non-empty list")
     shared = {k: data[k] for k in ("run", "lane") if data.get(k)}
     items = [shared | item for item in raw_files] if raw_files is not None else [dict(data)]
-    work, out, paths = state, [], set()
+    work, out, paths, ids = state, [], set(), set()
     for i, item in enumerate(items):
-        p = resolve_one(work, subject, item, seq + i)
+        p = resolve_one(state, subject, item, seq + i, work)
         if out and (p["repo"], p["base"]) != (out[0]["repo"], out[0]["base"]):
             raise ValueError("context.put files must target one context directory")
         if p["path"] in paths:
             raise ValueError(f"duplicate target path in context.put: {p['path']}")
+        if p["id"] in ids:
+            raise ValueError(f"duplicate record id in context.put: {p['id']}")
         paths.add(p["path"])
+        ids.add(p["id"])
         out.append(p)
         work = work.put(Record(id=p["id"], wait=None, kind=p["kind"], path=p["path"], title="", status="pending"))
     return out
@@ -717,12 +737,31 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
             wt = Path(tmp) / "wt"
             await git(target.clone, "worktree", "add", "-b", branch, str(wt), head)
             try:
-                targets, read = [(safe_dest(wt, data["base"], f["path"]), f) for f in files], data.get("read", "")
-                for _, f in targets:
-                    was = await spawned("git", "-C", str(wt), "rev-parse", f"{read}:{f['path']}")
-                    now = await spawned("git", "-C", str(wt), "rev-parse", f"HEAD:{f['path']}")
-                    if now[0] == 0 and (not read or was[0] != 0 or now[1] != was[1]):
-                        raise RuntimeError(f"{f['path']} changed on main since {read or 'no --read'}")
+                g, root, read = ("git", "-C", str(wt)), wt.resolve(), str(data.get("read") or "").strip()
+                targets = [(safe_dest(wt, data["base"], f["path"]), f) for f in files]
+                if read and (not HEX.fullmatch(read) or (await spawned(*g, "cat-file", "-e", f"{read}^{{commit}}"))[0]):
+                    raise RuntimeError(f"unknown --read commit {read!r}")
+                for dest, f in targets:
+                    lid, fp = f["id"].partition("/")[2], f["path"]
+                    for other in dest.parent.glob(f"{lid}*.md") if PREFIXES.get(lid[:2]) in NUMBERED else ():
+                        if other != dest and (other.stem == lid or other.stem.startswith(f"{lid}-")):
+                            raise RuntimeError(
+                                f"{f['id']} already exists on main at {other.relative_to(root).as_posix()}"
+                            )
+                    was = await spawned(*g, "rev-parse", f"{read}:{fp}") if read else (1, "")
+                    now = await spawned(*g, "rev-parse", f"HEAD:{fp}")
+                    gone = bool(read and was[0] == 0 and now[0] != 0)
+                    if gone or (now[0] == 0 and (not read or was[0] != 0 or now[1] != was[1])):
+                        raise RuntimeError(f"{fp} changed on main since {read or 'no --read'}")
+                    if now[0] == 0:
+                        cur_meta, _ = parse(dest.read_text())
+                        new_meta, _ = parse(f["text"])
+                        if (cur_id := str(cur_meta.get("id") or "").strip()) and cur_id != lid:
+                            raise RuntimeError(f"{fp} holds {cur_id}, not {lid}")
+                        ck = str(cur_meta.get("kind") or "").strip() or PREFIXES.get(cur_id[:2], "")
+                        nk = str(new_meta.get("kind") or "").strip()
+                        if ck and nk and ck != nk:
+                            raise RuntimeError(f"{fp} has kind {ck!r}, not {nk!r}")
                 for dest, f in targets:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_text(f["text"])
