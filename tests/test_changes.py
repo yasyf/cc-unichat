@@ -19,7 +19,7 @@ from cc_unichat.doc import Doc
 from cc_unichat.effects import Outcome
 from cc_unichat.intake import event_of
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Effect, Post, Run, State, until
+from cc_unichat.model import OWNER, Effect, Post, Run, State, Wait, until
 from cc_unichat.prcard import card
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests import test_intake
@@ -486,13 +486,27 @@ def test_a_failed_landing_wakes_the_lane_and_ready_enqueues_again() -> None:
     assert enqueues(story("change.reported", PR, ready=True)) == [{"change": PR, "head": H1}]
 
 
-def test_an_idle_change_wakes_the_lane_once_then_waits_on_the_owner() -> None:
+def test_an_idle_ready_change_wakes_the_lane_once_then_rereads_hourly() -> None:
     story = quiet(approved(verdict="pending"))
     assert story.state[PR].wait.deadline == IDLE
     story.at = IDLE
     assert story.kinds(story("deadline.fired", PR, deadline=IDLE)) == ["change.read", "run.start"]
-    story("deadline.fired", PR, deadline=2 * IDLE)
-    assert story.state[PR].wait == OWNER and story.state.defects == {"change.idle": 1}
+    story.at = 2 * IDLE
+    assert story("deadline.fired", PR, deadline=2 * IDLE) == [Effect("change.read", {"change": PR, "head": H1})]
+    assert story.state[PR].wait == Wait(deadline=3 * IDLE) and story.state.defects == {}
+    quiet(story)("change.reported", PR, run="run-3", head=H1, ready=True)
+    story.at = story.state[PR].wait.deadline
+    assert "run.start" in story.kinds(story("deadline.fired", PR, deadline=story.at))
+
+
+def test_a_held_change_rereads_hourly_without_waking_the_lane() -> None:
+    story = quiet(built())
+    story("change.reported", PR, run="run-3", head=H1, ready=False, why="Rebuilt by another task.")
+    for hour in range(1, 4):
+        story.at = deadline = story.state[PR].wait.deadline
+        assert story("deadline.fired", PR, deadline=deadline) == [Effect("change.read", {"change": PR, "head": H1})]
+        assert story.state["lane-a"].run is None, hour
+    assert story.state[PR].wait.deadline == story.at + IDLE and story.state.defects == {}
 
 
 def test_catching_up_reads_every_open_change() -> None:
