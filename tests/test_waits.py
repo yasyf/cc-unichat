@@ -675,15 +675,12 @@ def test_cli_after_and_yield_flags_and_pages_status(monkeypatch: pytest.MonkeyPa
         cli.main, ["task", "ask-2", "follow-up", "--role", "research", "--after", "dec-5", "--after", "task-6"]
     )
     assert r_task.exit_code == 0, r_task.output
-    assert sent[-1] == (
-        "task",
-        "ask-2",
-        {"brief": "follow-up", "role": "research", "needs": {"after": ["dec-5", "task-6"]}},
-    )
+    assert sent[-1] == ("task", "ask-2", {"brief": "follow-up", "role": "research", "after": ["dec-5", "task-6"]})
 
     r_job = CliRunner().invoke(cli.main, ["job", "ask-2", "--yield", "--after", "dec-5", "--", "python", "bench.py"])
     assert r_job.exit_code == 0, r_job.output
-    assert sent[-1][2]["needs"] == {"command": "python bench.py", "host": BOX, "after": ["dec-5"], "yield": True}
+    assert sent[-1][2]["after"] == ["dec-5"]
+    assert sent[-1][2]["needs"] == {"command": "python bench.py", "host": BOX, "yield": True}
 
     r_bad = CliRunner().invoke(cli.main, ["task", "ask-2", "bad", "--at", "20m", "--after", "dec-5"])
     assert r_bad.exit_code != 0 and "--at and --after" in r_bad.output
@@ -722,7 +719,24 @@ def test_graph_integration_seam_supports_future_task_after_and_deps_attributes()
         after=("task-3", "dec-1"),
         deps=("task-4",),
     )
-    assert waits.deps(t) == ("dec-1", "task-3", "task-4")
+    assert waits.deps(t) == ("task-3", "dec-1", "task-4")
+    t2 = waits.with_deps(t, ("task-5",), yielded_run="run-9")
+    assert t2.after == ("task-3", "dec-1", "task-4", "task-5") and t2.needs["yielded_run"] == "run-9"
+
+    # Top-level data["after"] (105025 wire format) works end-to-end with partition() and token_status().
+    story, ask = setup_story(caps=4, job_caps=10)
+    story("decide", ask, doc=card_doc("Gate 105025"))
+    dec = f"dec-{story.state.seq}"
+    story("task", ask, brief="top-level after", role="research", after=[dec])
+    t_top = f"task-{story.state.seq}"
+    assert waits.partition(story.state, story.state[t_top]) == ([dec], [])
+    assert waits.token_status(story.state, dec) == "waiting"
+    assert waits.token_status(story.state, t_top) == "blocked"
+    assert waits.token_status(story.state, "task-9999") == "missing"
+    story("decision.answered", dec, answer="Option A")
+    assert waits.token_status(story.state, dec) == "answered"
+    assert waits.partition(story.state, story.state[t_top]) == ([], [])
+    assert waits.token_status(story.state, t_top) == "running"
 
 
 @pytest.mark.parametrize("seed", range(100))

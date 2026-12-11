@@ -759,8 +759,9 @@ def task(state: State, event: Event) -> Result:
     if needs.get("yield") or needs.get("for"):
         caller = waits.yield_target(state.subjects, data.get("run")) if needs.get("yield") else state[needs["for"]]
         needs = {k: v for k, v in needs.items() if k != "yield"} | {"for": caller.id}
-    if "after" in needs:
-        needs["after"] = list(waits.normalize_deps(needs["after"]))
+    has_after, raw_after = waits.event_after(data)
+    if has_after:
+        needs["after"] = list(waits.normalize_deps(raw_after))
     fields = dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=needs, group=data.get("group"))
     fields |= dict(rank=state[ask.lane].rank, role=data.get("role", "builder"), repo=data.get("repo"))
     fields |= dict(effort=data.get("effort")) | {k: data[k] for k in ("advances", "pick") if k in data}

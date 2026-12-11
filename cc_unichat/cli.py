@@ -342,15 +342,16 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
 )
 @click.option("--title", "brief", help="Short label shown on the dashboard; defaults to the command.")
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
-@click.option("--after", multiple=True, help="Task or decision id this job waits on.")
+@click.option("--after", multiple=True, metavar="TOKEN", help="Task or decision id this job waits on.")
 @click.option("--yield", "yields", is_flag=True, help="Yield your current task until this job finishes with evidence.")
 @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
 def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
     """Schedule a shell command in the shared job pool (no agent slot) and return; its result wakes you."""
     repo, needs = kw["repo"], {"command": (cmd := shlex.join(command)), "host": kw["host_kind"]}
     needs |= ({"ref": kw["ref"]} if kw["ref"] else {}) | ({"batch": True} if kw["batch"] else {})
-    needs |= ({"after": list(kw["after"])} if kw["after"] else {}) | ({"yield": True} if kw["yields"] else {})
-    send("task", ask, brief=kw["brief"] or cmd, role=hosts.JOB, needs=needs, **({"repo": repo} if repo else {}))
+    needs |= {"yield": True} if kw["yields"] else {}
+    extra = ({"repo": repo} if repo else {}) | ({"after": list(kw["after"])} if kw["after"] else {})
+    send("task", ask, brief=kw["brief"] or cmd, role=hosts.JOB, needs=needs, **extra)
 
 
 @main.command()
@@ -367,7 +368,7 @@ def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
 @click.option("--repo", help="The repository an implement task changes, such as acme/app.")
 @click.option("--effort", type=click.Choice(["high", "xhigh"]), help="Effort for an implement task.")
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
-@click.option("--after", multiple=True, help="Task or decision id this task waits on.")
+@click.option("--after", multiple=True, metavar="TOKEN", help="Task or decision id this task waits on.")
 @click.option("--advances", help="Which part of the ask's deliverable this task advances.")
 @click.option("--pick", help="Which decision or choice this task's result can change.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
@@ -385,8 +386,8 @@ def task(ask: str, brief: str, **kw: Any) -> None:
     if kw["at"] is not None and after:
         raise click.UsageError("--at and --after cannot be combined: a check-back is not running work")
     needs = {k: v for k, v in (("batch", kw.pop("batch") or None), ("eta", kw.pop("eta"))) if v is not None}
-    needs |= {"after": after} if after else {}
     kw["needs"] = needs or None
+    kw["after"] = after or None
     if kw["role"] == "implement" and kw["repo"] is None:
         raise click.UsageError("--role implement needs --repo, the repository whose Cursor environment runs it")
     brief = click.get_text_stream("stdin").read() if brief == "-" else brief

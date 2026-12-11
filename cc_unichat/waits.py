@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import Any, Literal
 
 from .model import OWNER, Ask, Decision, Run, State, Subject, Task, Wait, until
@@ -18,7 +18,7 @@ def normalize_deps(raw: Any) -> tuple[str, ...]:
 
 def deps(task: Task) -> tuple[str, ...]:
     """Return deduplicated dependency token ids declared on a task."""
-    raw = (task.needs.get("after"), getattr(task, "after", None), getattr(task, "deps", None))
+    raw = (getattr(task, "after", None), task.needs.get("after"), getattr(task, "deps", None))
     return tuple(dict.fromkeys(d for part in raw for d in normalize_deps(part)))
 
 
@@ -37,29 +37,53 @@ def token_state(subjects: Mapping[str, Subject], id: str) -> TokenState:
             return "invalid"
 
 
+def partition(state: State, task: Task) -> tuple[list[str], list[str]]:
+    """Split unsatisfied dependency tokens of task into (waiting, failed) lists."""
+    waiting, failed = [], []
+    for d in deps(task):
+        if (st := token_state(state.subjects, d)) != "ready":
+            (waiting if st == "waiting" else failed).append(d)
+    return waiting, failed
+
+
 def blockers(state: State, task: Task) -> tuple[str, ...]:
     """Return open dependency token ids that currently hold a task."""
-    return tuple(d for d in deps(task) if token_state(state.subjects, d) == "waiting")
+    return tuple(partition(state, task)[0])
+
+
+def token_status(state: State, id: str) -> str:
+    """Return human-readable status of one dependency token for DAG blocked_by views."""
+    match s := state.subjects.get(id):
+        case None:
+            return "missing"
+        case Decision(wait=Wait()):
+            return "waiting"
+        case Decision(answer=str(), closed=None):
+            return "answered"
+        case Decision():
+            return "withdrawn"
+        case Task(wait=None):
+            return s.outcome or "failed"
+        case Task():
+            if any(r.about == id and r.held is None for r in state.live(Run)):
+                return "running"
+            return "blocked" if any(partition(state, s)) else "queued"
+        case _:
+            return "invalid"
 
 
 def failed_dep(state: State, task: Task) -> tuple[str, str] | None:
     """Return the first terminally unsatisfied dependency (id, reason), if any."""
-    for d in deps(task):
-        if token_state(state.subjects, d) in ("blocked", "invalid"):
-            s = state.subjects.get(d)
-            return d, (
-                "withdrawn"
-                if isinstance(s, Decision)
-                else (s.outcome or "closed")
-                if isinstance(s, Task)
-                else "invalid"
-            )
-    return None
+    if not (failed := partition(state, task)[1]):
+        return None
+    d, s = failed[0], state.subjects.get(failed[0])
+    why = "withdrawn" if isinstance(s, Decision) else (s.outcome or "closed") if isinstance(s, Task) else "invalid"
+    return d, why
 
 
 def ready(state: State, task: Task) -> bool:
     """Return True iff every dependency token of task is satisfied."""
-    return all(token_state(state.subjects, d) == "ready" for d in deps(task))
+    return not any(partition(state, task))
 
 
 def has_cycle(
@@ -119,23 +143,35 @@ def yield_target(subjects: Mapping[str, Subject], run_id: str | None) -> Task | 
 
 
 def with_deps(task: Task, add: Iterable[str], **extra: Any) -> Task:
-    """Return task with dependency token ids appended to needs['after']."""
-    return replace(task, needs=dict(task.needs) | {"after": list(dict.fromkeys((*deps(task), *add)))} | extra)
+    """Return task with dependency token ids appended (using Task.after when present, else needs['after'])."""
+    merged = tuple(dict.fromkeys((*deps(task), *add)))
+    if any(f.name == "after" for f in fields(task)):
+        kw: dict[str, Any] = {"after": merged, "needs": dict(task.needs) | extra}
+        return replace(task, **kw)
+    return replace(task, needs=dict(task.needs) | {"after": list(merged)} | extra)
+
+
+def event_after(data: Mapping[str, Any]) -> tuple[bool, Any]:
+    needs = data.get("needs") if isinstance(data.get("needs"), Mapping) else {}
+    if "after" in data and "after" in needs:
+        a, b = data["after"], needs["after"]
+        return True, ([*a, *b] if isinstance(a, list | tuple) and isinstance(b, list | tuple) else a)
+    return (True, data["after"]) if "after" in data else (True, needs["after"]) if "after" in needs else (False, None)
 
 
 def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
-    """Validate --after and --yield edges on a task event."""
+    """Validate --after and --yield edges on a task event (supports top-level data['after'] and needs['after'])."""
     if (needs := data.get("needs")) is not None and not isinstance(needs, Mapping):
         return "needs must be a mapping"
-    needs, ask = needs or {}, subjects.get(subject)
-    if "after" in needs:
+    needs, ask, (has_after, raw_after) = needs or {}, subjects.get(subject), event_after(data)
+    if has_after:
         if "at" in data:
             return "--at and --after cannot be combined"
         if data.get("role") == "parent":
             return "parent messages cannot have --after dependencies"
         if not isinstance(ask, Ask) or not ask.lane:
             return f"{subject} is not an ask"
-        if err := validate_edges(subjects, "", needs["after"], lane=ask.lane):
+        if err := validate_edges(subjects, "", raw_after, lane=ask.lane):
             return err
     if not (needs.get("yield") or needs.get("for")):
         return None
@@ -160,7 +196,7 @@ def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
             return f"run {rid} does not own {caller.id}"
     if caller.lane != ask.lane:
         return f"{caller.id} is outside {ask.lane}"
-    if has_cycle(subjects, caller.id, (YIELD_JOB,), extra={YIELD_JOB: normalize_deps(needs.get("after"))}):
+    if has_cycle(subjects, caller.id, (YIELD_JOB,), extra={YIELD_JOB: normalize_deps(raw_after)}):
         return f"cycle: {caller.id} cannot yield to a job that depends on it"
     return None
 
@@ -177,8 +213,7 @@ def sync(state: State) -> tuple[State, list[Task]]:
         if not newly:
             break
         state, blocked = (state.drop(*drop).put(*newly) if drop else state.put(*newly)), [*blocked, *newly]
-    updates: list[Subject] = []
-    drop_held: list[str] = []
+    updates, drop_held = [], []
     for t in (t for t in state.live(Task) if deps(t) and t.role != "parent" and t.wait.deadline is None):
         live_runs = [r for r in state.live(Run) if r.about == t.id and r.role != "judge"]
         if wait_on := blockers(state, t):
@@ -201,14 +236,12 @@ def evidence(state: State, task: Task) -> list[dict[str, Any]]:
                 runs = [r for r in state.of(Run) if r.about == dep.id and r.role != "judge" and r.finished is not None]
                 last = max(runs, key=lambda r: (r.finished or 0.0, int(r.id.split("-")[1].split(".")[0])), default=None)
                 row = {"id": dep.id, "kind": "task", "role": dep.role, "title": dep.title or dep.brief[:160]}
-                rows.append(
-                    row
-                    | {
-                        "outcome": dep.outcome,
-                        "run": last.id if last else None,
-                        "result": last.result if last else dep.why,
-                    }
-                )
+                out = {
+                    "outcome": dep.outcome,
+                    "run": last.id if last else None,
+                    "result": last.result if last else dep.why,
+                }
+                rows.append(row | out)
             case Decision(wait=None, answer=str() as ans, closed=None) as dec:
                 row = {"id": dec.id, "kind": "decision", "title": dec.title or dec.doc.get("title")}
                 rows.append(row | {"answer": ans, "picked": list(dec.picked)})
