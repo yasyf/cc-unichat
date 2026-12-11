@@ -1678,9 +1678,17 @@ def test_run_rows_carry_result_timestamps_and_produced_records() -> None:
     story("task", "ask-3", brief="Research lexer", role="research")
     story("context.put", "lane-store", run="run-4", name="chunk.md", text="---\nkind: chunk\n---\n# Lexer\n")
     story(
+        "context.written",
+        "store-v2/CH01",
+        repo="o/docs",
+        path="context/store-v2/plans/CH01-lexer.md",
+        pr="https://github.com/o/docs/pull/1",
+    )
+    story(
         "context.indexed",
         "o/docs",
         commit="sha1",
+        merged=[1],
         records=[
             {
                 "id": "store-v2/CH01",

@@ -136,8 +136,16 @@ def test_context_put_assigns_monotonic_ids_without_collisions_and_preserves_name
     assert "pending put" in (
         RULES["context.put"](state.subjects, "lane-store", {"name": "c.md", "text": updated_chunk}) or ""
     )
+    state, _ = log.append(
+        state,
+        6.2,
+        "context.written",
+        "store-v2/CH01",
+        {"repo": "o/docs", "path": e4.data["path"], "op": e4.data["op"], "pr": "https://github.com/o/docs/pull/1"},
+    )
     indexed_ch01 = {
         "commit": "c1",
+        "merged": [1],
         "records": [
             {
                 "id": "store-v2/CH01",
@@ -2306,11 +2314,18 @@ async def test_stamped_pending_guards_block_clobbers_while_unlocking_merged_reco
     monkeypatch.setattr(run, "HOME", tmp_path)
     prs, base_gh = merge_gh(origin, default_ref, 40)
     hold_prs: set[str] = {"/41", "/43", "/44"}
+    pr_states: dict[int, str] = {}
 
     async def fake_gh(*argv: str) -> str:
+        if argv[:2] == ("pr", "view"):
+            return json.dumps({"state": pr_states.get(int(argv[2]), "OPEN")})
         if argv[:2] == ("pr", "merge") and any(argv[2].endswith(s) for s in hold_prs):
+            pr_states[int(argv[2].rstrip("/").rpartition("/")[2])] = "OPEN"
             return ""
-        return await base_gh(*argv)
+        res = await base_gh(*argv)
+        if argv[:2] == ("pr", "merge"):
+            pr_states[int(argv[2].rstrip("/").rpartition("/")[2])] = "MERGED"
+        return res
 
     monkeypatch.setattr(context, "gh", fake_gh)
 
@@ -2319,6 +2334,7 @@ async def test_stamped_pending_guards_block_clobbers_while_unlocking_merged_reco
         sha = git(origin, "rev-parse", f"refs/heads/{branch}")
         git(origin, "update-ref", default_ref, sha)
         prs[num] = (branch, sha)
+        pr_states[num] = "MERGED"
         return sha
 
     log = Log(tmp_path / "log.db")
@@ -2429,7 +2445,8 @@ async def test_stamped_pending_guards_block_clobbers_while_unlocking_merged_reco
     }
     state, claim_out = log.append(state, day_ts + 4, "context.put", "lane-a", ob1_c)
     ck, cs, cd = await context.write(claim_out[0][0], claim_out[0][1], state)
-    assert ck == "context.written" and cd["pr"].endswith("/42") and cd["claimed"] == ["store-v2/OB001"]
+    assert ck == "context.written" and cd["pr"].endswith("/42")
+    assert cd["claimed"] == {"store-v2/OB001": {"pr": 41, "state": "MERGED"}}
     state, _ = log.append(state, day_ts + 4.1, ck, cs, cd)
     _, sha2 = prs[42]
     assert (state["store-v2/OB001"].pr, state["store-v2/OB001"].commit) == (42, sha1)
@@ -2696,9 +2713,16 @@ async def test_closed_unmerged_new_pr_releases_record_and_superseded_fixed_id_op
         ),
         state["lane-a"].__class__(**{**state["lane-a"].__dict__, "indexed": sha1}),
     )
+
+    async def fake_read_gh(*argv: str) -> str:
+        if argv[:2] == ("pr", "view"):
+            return json.dumps({"state": {70: "MERGED", 71: "OPEN"}[int(argv[2])]})
+        raise AssertionError(f"unexpected gh call: {argv}")
+
+    monkeypatch.setattr(context, "gh", fake_read_gh)
     state, m_out = log.append(state, 6.0, "context.merged", "o/docs", {"commit": sha2, "number": 72})
     ik, isub, idata = await context.read(m_out[0][0], m_out[0][1], state)
-    assert ik == "context.indexed"
+    assert ik == "context.indexed" and idata["merged"] == [70, 72]
     state, _ = log.append(state, 6.1, ik, isub, idata)
     assert (state["store-v2/OB002"].status, state["store-v2/OB002"].commit, state["store-v2/OB002"].title) == (
         "open",
