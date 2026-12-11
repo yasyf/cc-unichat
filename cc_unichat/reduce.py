@@ -364,11 +364,17 @@ def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
 
 
 def task_stopped(state: State, run: Run) -> bool:
-    return isinstance(about := state.subjects.get(run.about), Task) and not about.open
+    from . import checks
+
+    return isinstance(about := state.subjects.get(run.about), Task | checks.Check) and not about.open
 
 
 def stopped_outcome(state: State, run: Run) -> dict[str, str]:
-    if isinstance(task := state.subjects.get(run.about), Task) and not task.open and task.outcome == "stopped":
+    from . import checks
+
+    about = state.subjects.get(run.about)
+    task = state.subjects.get(about.task) if isinstance(about, checks.Check) else about
+    if isinstance(task, Task) and not task.open and task.outcome == "stopped":
         return {"outcome": "stopped", "result": f"stopped: {task.why}"}
     return {}
 
@@ -478,6 +484,8 @@ def retried(state: State, event: Event, run: Run) -> State:
 
 
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
+    from . import checks
+
     data = event.data
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
@@ -497,21 +505,22 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
             return settle(retried(state, event, run), run.lane, event)
         case _:
-            task, effects, kept = state[run.about], [], False
-            if task.open:
-                tried = [r.outcome for r in state.of(Run) if r.about == task.id].count(outcome)
-                lost = outcome == "lost"
-                kept = lost and host(run) == "remote"
-                state = state.defect(f"host.lost:{host(run)}") if lost else state
-                if tried == 1 and (outcome == "unstarted" or lost):
-                    state = state.put(replace(task, wait=OWNER))
-                else:
-                    state = state.put(replace(task, wait=None, outcome=outcome))
-                    batch = task.needs.get("batch") and outcome == "ok"
-                    rest = batch and any(t.ask == task.ask for t in state.live(Task))
-                    if not ((caller := state.subjects.get(task.needs.get("follow"))) and caller.open):
-                        state = deliver(state, task.lane, event, task.ask, wake=not rest)
-                        state, effects = settle(state, task.lane, event)
+            if isinstance(state.subjects.get(run.about), checks.Check):
+                state, effects, kept = checks.review_ended(state, event, run, outcome, text)
+            else:
+                task, effects, kept = state[run.about], [], False
+                if task.open:
+                    tried = [r.outcome for r in state.of(Run) if r.about == task.id].count(outcome)
+                    lost = outcome == "lost"
+                    kept = lost and host(run) == "remote"
+                    state = state.defect(f"host.lost:{host(run)}") if lost else state
+                    if tried == 1 and (outcome == "unstarted" or lost):
+                        state = state.put(replace(task, wait=OWNER))
+                    elif outcome == "ok" and checks.spec_of(task) is not None:
+                        state, effects = checks.worker_completed(state, event, task, run)
+                    else:
+                        state = state.put(replace(task, wait=None, outcome=outcome))
+                        state, effects = checks.task_closed(state, event, task, outcome)
             state, more = schedule(state, event)
             if run.stream is None or not holds(run) or kept:
                 return state, [*effects, *more]
@@ -736,6 +745,8 @@ def picks(state: State, event: Event) -> Result:
 
 @on("task")
 def task(state: State, event: Event) -> Result:
+    from . import checks
+
     ask, data = state[event.subject], event.data
     fields = dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=data.get("needs", {}), group=data.get("group"))
     fields |= dict(rank=state[ask.lane].rank, role=data.get("role", "builder"), repo=data.get("repo"))
@@ -750,13 +761,16 @@ def task(state: State, event: Event) -> Result:
     if "at" in data:
         asked = Effect("judge", {"question": "checkback_note", "about": id})
         return state.put(Task(id=id, wait=Wait(deadline=data["at"]), **fields)), [asked]
-    state, effects = schedule(state.put(Task(id=id, wait=OWNER, **fields)), event)
+    made = Task(id=id, wait=OWNER, **fields)
+    state, effects = schedule(state.put(replace(made, wait=checks.initial_wait(state, made))), event)
     judged = state[ask.lane].context and fields["role"] != JOB
     return state, [*effects, *([Effect("judge", {"question": "advice", "about": id})] if judged else [])]
 
 
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
+    from . import checks
+
     if not (task := state[event.subject]).open:
         return state, []
     runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
@@ -764,11 +778,12 @@ def stop_task(state: State, event: Event) -> Result:
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"
     state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
+    state, chk_stops = checks.stop_check(state, event, task)
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
     if parent_task or (state[task.lane].run is None and left):
         state = deliver(state, task.lane, event, task.ask)
     state, effects = settle(state, task.lane, event)
-    return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+    return state, [*effects, *chk_stops, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 
 
 @on("judge:checkback")

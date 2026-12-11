@@ -459,6 +459,96 @@
       "type": "str"
     }
   },
+  "Check": {
+    "ask": {
+      "default": false,
+      "type": "str"
+    },
+    "block_successors": {
+      "default": true,
+      "type": "bool"
+    },
+    "deterministic": {
+      "default": true,
+      "type": "tuple[Mapping[str, Any], ...]"
+    },
+    "evidence": {
+      "default": true,
+      "type": "Mapping[str, Any]"
+    },
+    "failures": {
+      "default": true,
+      "type": "tuple[Mapping[str, Any], ...]"
+    },
+    "history": {
+      "default": true,
+      "type": "tuple[Mapping[str, Any], ...]"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "judgment": {
+      "default": true,
+      "type": "tuple[Mapping[str, Any], ...]"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "max_rework": {
+      "default": true,
+      "type": "int"
+    },
+    "phase": {
+      "default": true,
+      "type": "str"
+    },
+    "review_retries": {
+      "default": true,
+      "type": "int"
+    },
+    "reviewer_role": {
+      "default": true,
+      "type": "str"
+    },
+    "reviewer_run": {
+      "default": true,
+      "type": "str | None"
+    },
+    "reworks": {
+      "default": true,
+      "type": "int"
+    },
+    "round": {
+      "default": true,
+      "type": "int"
+    },
+    "task": {
+      "default": false,
+      "type": "str"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
+    "verdict": {
+      "default": true,
+      "type": "str | None"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    },
+    "worker_run": {
+      "default": true,
+      "type": "str | None"
+    }
+  },
   "Curation": {
     "id": {
       "default": false,

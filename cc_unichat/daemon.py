@@ -10,7 +10,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spend
+from . import changes, checks, clock, context, doc, hosts, picture, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -74,6 +74,8 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         if (role := data.get("role", "builder")) == "parent":
             ok = bool(lane and getattr(subjects.get(lane), "parent", None))
             return None if ok else "only a child lane may message its parent"
+        if (why := checks.refusal(state, subject, data)) is not None:
+            return why
         if role == hosts.JOB:
             needs = data.get("needs") or {}
             if not isinstance(needs.get("command"), str) or not needs["command"].strip():
@@ -307,7 +309,8 @@ class Daemon:
             if (found := self.state.subjects.get(subject)) is not None:
                 if isinstance(found, Task):
                     runs = [r.id for r in self.state.of(Run) if r.about == subject and r.role != "judge"]
-                    return asdict(found) | {"runs": runs}
+                    chk = {"check": acc} if (acc := checks.acceptance_result(self.state, subject)) else {}
+                    return asdict(found) | {"runs": runs} | chk
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
                 return asdict(found) | ask_facts(self.state, found)

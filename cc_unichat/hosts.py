@@ -28,8 +28,14 @@ SSE = tuple[str | None, str, dict[str, Any]]
 
 
 def queued(state: State) -> list[Task]:
+    from . import checks
+
     busy = {run.about for run in state.live(Run)}
-    waiting = [t for t in state.live(Task) if t.wait.deadline is None and t.role != "parent" and t.id not in busy]
+    waiting = [
+        t
+        for t in state.live(Task)
+        if t.wait.deadline is None and t.role != "parent" and t.id not in busy and checks.runnable(state, t)
+    ]
     return sorted(waiting, key=lambda task: (task.rank, task.lane == META, seq(task.id)))
 
 
@@ -50,10 +56,13 @@ def pool_cap(state: State, task: Task, pool: str) -> int:
 
 
 def running(state: State, task: Task) -> tuple[list[str], int]:
+    from . import checks
+
     if task.role == JOB:
         held = [r.id for r in state.live(Run) if r.role == JOB and r.held is None]
         return held, pool_cap(state, task, "jobs")
     pool = {t.id for t in state.of(Task) if t.lane == task.lane and t.role != JOB}
+    pool |= {c.id for c in state.of(checks.Check) if c.lane == task.lane}
     held = [r.id for r in state.live(Run) if r.about in pool and r.held is None and capped(r.role)]
     return held, pool_cap(state, task, "agents")
 

@@ -8,7 +8,7 @@ from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import reduce
+from . import checks, reduce
 from .changes import Approval, Change, PastQueue, read, setting
 from .hosts import LOCAL, META, PROFILES, capped, holds, local, queued, running, seq
 from .meta import Defect
@@ -131,8 +131,10 @@ def stopped(state: State, run: Run, at: float) -> tuple[str, Wait] | None:
     locals = [r.id for r in live if run.role not in ("owner", "side") or r.role in ("owner", "side")]
     if local(run) and len(locals) >= LOCAL and not answers_owner(state, run):
         return "local", until(*locals)
-    if capped(run.role) and isinstance(task := state.subjects.get(run.about), Task):
-        held, cap = running(state, task)
+    about = state.subjects.get(run.about)
+    target = state.subjects.get(about.task) if isinstance(about, checks.Check) else about
+    if capped(run.role) and isinstance(target, Task):
+        held, cap = running(state, target)
         if len(hosts := [id for id in held if id != run.id]) >= cap:
             return "host", until(*hosts)
     return None

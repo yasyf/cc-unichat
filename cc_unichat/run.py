@@ -26,7 +26,7 @@ from typing import Any, BinaryIO
 
 import httpx
 
-from . import codex, config, context, effects, hosts, reduce, spend
+from . import checks, codex, config, context, effects, hosts, reduce, spend
 from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
@@ -171,11 +171,20 @@ def projection(state: State, about: str) -> dict[str, Any]:
     applying = [r for r in rulings if r.id not in sup and (r.scope in scopes or r.scope not in state.subjects)]
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
     is_lane, summaries = isinstance(subject, Lane), ask_summaries(state, runs_by(state))
-    rows = [open_row(state, s, is_lane, summaries) for s in work if s.id not in seen and not isinstance(s, Task | Run)]
+    rows = [
+        open_row(state, s, is_lane, summaries)
+        for s in work
+        if s.id not in seen and not isinstance(s, Task | Run | checks.Check)
+    ]
     told = [
         {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
         | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
         | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
+        | (
+            {"check": {k: acc[k] for k in ("phase", "verdict", "reworks", "blocks")}}
+            if (acc := checks.acceptance_result(state, t.id))
+            else {}
+        )
         for t in tasks
     ]
     told = [t | ({"slots_all_busy": n} if (n := len(slotless(state, s))) else {}) for t, s in zip(told, tasks)]
@@ -184,6 +193,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     out |= ({"earlier_runs": earlier} if tries else {}) | {"rulings": [asdict(r) for r in applying]}
+    out |= checks.projection_extra(state, subject)
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
@@ -334,8 +344,16 @@ def returned(state: State, event: Event) -> dict[str, Any]:
         return {"long_running": {"task": r.about, "hours": hours, "host": r.host}}
     if event.kind == "deadline.fired" and isinstance(task := state.subjects.get(event.subject), Task):
         return {"task": task.id, "brief": task.brief}
+    if event.kind == "check.evaluated" and isinstance(chk := state.subjects.get(event.subject), checks.Check):
+        return {"task": chk.task, "check": checks.acceptance_result(state, chk.task)}
+    if event.kind == "deadline.fired" and isinstance(chk := state.subjects.get(event.subject), checks.Check):
+        return {"task": chk.task, "check": checks.acceptance_result(state, chk.task)}
     if event.kind in ("run.ended", "deadline.fired") and isinstance(r := state.subjects.get(event.subject), Run):
-        if r.open or not isinstance(task := state.subjects.get(r.about), Task):
+        if r.open:
+            return {}
+        if isinstance(chk := state.subjects.get(r.about), checks.Check):
+            return {"task": chk.task, "check": checks.acceptance_result(state, chk.task)}
+        if not isinstance(task := state.subjects.get(r.about), Task):
             return {}
         runs, named = {x.id for x in state.of(Run) if x.about == task.id}, set(CHANGE_ID.findall(task.brief))
         live_for = {f"{c.home or c.repo}#{c.number}" for c in state.live(Change)}
@@ -639,9 +657,14 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         if profile["host"] == CURSOR:
             if not head.get("agent_id"):
                 await remember_secrets()
-                task, client = state[data["about"]], cursor_client()
-                aid = data.get("agent_id") or task.needs.get("agent_id")
-                aid = aid or (warm(state, task.id, time.time(), cursor=True) if profile.get("resume", True) else None)
+                about_sub = state[data["about"]]
+                task = state[about_sub.task] if isinstance(about_sub, checks.Check) else about_sub
+                client = cursor_client()
+                aid = data.get("agent_id") or (
+                    None if isinstance(about_sub, checks.Check) else task.needs.get("agent_id")
+                )
+                resuming_cursor = profile.get("resume", True) and not isinstance(about_sub, checks.Check)
+                aid = aid or (warm(state, task.id, time.time(), cursor=True) if resuming_cursor else None)
                 text, env = prompt(state, data).decode(), None
                 if aid:
                     res = await client.followup(aid, text, steer=bool(data.get("steer") or task.needs.get("steer")))
@@ -682,7 +705,11 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             return "run.started", data["run"], started
         sprite, step = profile["host"] == "remote", "ccu-" + id.replace(".", "-")
         owner = data["role"] == "owner"
-        resuming = not sprite and profile.get("resume", True)
+        resuming = (
+            not sprite
+            and profile.get("resume", True)
+            and not isinstance(state.subjects.get(data["about"]), checks.Check)
+        )
         since = bound.curated if owner and bound else 0.0
         prior = warm_run(state, data["about"], time.time(), since=since) if resuming else None
         resume, events_only, changed = prior.session if prior else None, False, None
