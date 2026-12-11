@@ -512,14 +512,14 @@ def apply_report(
         change, judged = moved(change, data["head"], event)
         change, effects = replace(change, head_seq=seq), [*effects, *judged, read(change)]
     bound = data.get("head", change.head) == change.head
-    extra: dict[str, Any] = {
-        k: data[k] for k in ("lead", "staging") if k in data and (seq >= change.head_seq or not getattr(change, k))
-    }
-    if "stored" in data and (seq >= change.head_seq or not change.stored):
-        extra["stored"] = tuple(data["stored"])
-    held = not change.ready and change.why and data.get("run") != change.holder
+    new = [k for k in ("lead", "staging", "stored") if k in data and (seq >= change.head_seq or not getattr(change, k))]
+    extra: dict[str, Any] = {k: tuple(data[k]) if k == "stored" else data[k] for k in new}
+    run, holder = data.get("run"), state.subjects.get(change.holder or "")
+    gone = change.holder and not (isinstance(holder, Run) and holder.open)  # an ended run's hold passes to its lane
+    lifts = run == change.holder or gone and run in (None, getattr(state.subjects.get(change.lane or ""), "run", None))
+    held = not change.ready and change.why and not lifts
     if bound and "ready" in data and seq >= change.ready_seq and not (data["ready"] and held):
-        clear = {"queued": None} if data["ready"] else {"marked": None, "holder": data.get("run")}
+        clear = {"queued": None} if data["ready"] else {"marked": None, "holder": run}
         extra |= {"ready": data["ready"], "why": data.get("why", ""), "ready_seq": seq} | clear
         if data["ready"] and data.get("head") == before and not setting(change.repo, "approval", True):
             extra |= {"marked": before}
