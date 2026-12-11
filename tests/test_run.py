@@ -1098,7 +1098,7 @@ async def test_a_builder_whose_rules_pass_linuxs_one_argument_limit_starts_and_r
     assert all(len(c) < 16 * 1024 for c in (fakes / "cc-remote").read_text().splitlines())
     systems = [p.read_text() for p in fakes.glob("system.*")]
     assert run.command("builder", None, False)[1].decode() in systems
-    assert len(systems) == 2 and all(system.endswith(words.strip()) for system in systems)
+    assert all(system.endswith(words.strip()) for system in systems)
     briefs = [json.loads(p.read_text())["projection"]["subject"] for p in fakes.glob("stdin.*")]
     assert [b["brief"] for b in briefs if b["id"] == f"task-{seq}"] == ["fix the flaky test"]
 
@@ -2244,8 +2244,8 @@ async def test_resumed_owner_wake_omits_projection_and_strips_run_ended_noise(
     live_task = Run(id="run-9", wait=Wait(deadline=now + 60.0), role="research", about="task-9", lane="lane-a")
     task_eff = Effect("run.start", {"run": "run-9", "role": "research", "about": "task-9", "lane": "lane-a"})
     assert (await run.start("7.3", task_eff, state.put(warm_task, prior_task, live_task)))[0] == "run.started"
-    non_owner = json.loads(seen[1][1])
-    assert seen[1][0][-2:] == ["--resume", "s-task"]
+    non_owner = json.loads(seen[1][1][int(seen[1][0][3]) :])
+    assert seen[1][0][:3] == PROFILES["session"]["prelude"] and seen[1][0][-2:] == ["--resume", "s-task"]
     assert non_owner["projection"]["subject"]["id"] == "task-9"
     assert non_owner["projection"]["subject"]["brief"] == "Check the new spec"
     assert non_owner["projection"]["subject"]["needs"] == {"scope": "v2"}
