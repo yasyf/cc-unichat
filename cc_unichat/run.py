@@ -1142,11 +1142,11 @@ class BoxHost(Host):
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         workspace = head.get("workspace")
-        if workspace and not any(r.workspace == workspace for r in state.live(Run)):
+        if workspace and not reduce.workspace_held(state, workspace):
             try:
                 await output(*remote("destroy", workspace))
             except RuntimeError:
-                if any(w["name"] == workspace for w in await box_workspaces()):
+                if any(w.get("name") == workspace for w in await box_workspaces()):
                     raise
         return {"host": head.get("host"), "workspace": workspace}
 
@@ -1276,6 +1276,9 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
 @executor("host.release")
 async def release(id: str, effect: Effect, state: State) -> Outcome:
     stream, head = (p := Path(effect.data["stream"])), header(p)[0]
+    run = state.subjects.get(effect.data["release"].removeprefix("release-"))
+    if isinstance(run, Run) and run.workspace and head.get("workspace") != run.workspace:
+        raise RuntimeError(f"release target mismatch: {head.get('workspace')!r} != {run.workspace!r}")
     return "host.released", effect.data["release"], await host_driver(head).release(stream, head, state)
 
 
