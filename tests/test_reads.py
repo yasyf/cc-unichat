@@ -547,7 +547,11 @@ async def test_cli_and_daemon_accept_reused_number_and_keep_old_record_addressab
         assert daemon.state[new.id].ready is False and daemon.state[new.id].why == "reviewing"
         assert daemon.state[PR].ready is True and daemon.state[PR].title == "old PR"
 
-        ready = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", PR, "--ready"])
+        missing_head = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", PR, "--ready"])
+        assert missing_head.exit_code == 1 and f"--head {H2}" in missing_head.output
+        assert daemon.state[new.id].ready is False and daemon.state[new.id].why == "reviewing"
+
+        ready = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", PR, "--head", H2, "--ready"])
         assert ready.exit_code == 0, ready.output
         assert daemon.state[new.id].ready is True
 
@@ -557,3 +561,47 @@ async def test_cli_and_daemon_accept_reused_number_and_keep_old_record_addressab
         assert shown_new["title"] == "new PR" and shown_new["status"] == "open"
     if daemon.timer:
         daemon.timer.cancel()
+
+
+@pytest.mark.anyio
+async def test_delayed_reopened_ready_probe_cannot_move_or_release_held_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh_head = {"head": H2}
+
+    async def fake_gh(*argv: str) -> str:
+        return pulled_pr(argv[-1], "o/r", node="PR_new", head=gh_head["head"], state="OPEN", title="new PR")
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+    story = free_story()
+    story("change.reported", PR, run="run-4", head=H1)
+    feed_read(story, H1, PR, node="PR_old", home="o/r")
+    story("github", "o/r", **pull("g-merge", H1, action="closed", state="merged", number=7))
+    story("task", "ask-2", brief="replacement")
+    new_run = next(r.id for r in story.state.live(Run) if r.role == "builder" and r.id != "run-4")
+
+    probe = story("change.reported", PR, run=new_run, head=H2)
+    await drive(story, probe)
+    new = next(c for c in story.state.of(Change) if c.id != PR)
+    story("change.reported", new.id, run=new_run, ready=False, why="hold replacement")
+    before = story.state[new.id]
+
+    # A stale H1 ready probe arriving via change.read (even with a newer seq) must not move or unhold live replacement.
+    stale_report = {"run": new_run, "head": H1, "ready": True, "seq": story.state.seq + 1}
+    raw_read = {
+        "asked": H1,
+        "head": H1,
+        "title": "new PR",
+        "body": "",
+        "state": "open",
+        "base": "main",
+        "branch": "fix",
+        "files": ["a.py"],
+        "comments": [],
+        "checks": {},
+        "node": "PR_new",
+        "home": "o/r",
+        "report": stale_report,
+    }
+    assert story("change.read", PR, **raw_read) == []
+    assert story.state[new.id] == before and story.state.defects == {}

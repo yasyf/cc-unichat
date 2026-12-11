@@ -730,7 +730,7 @@ def closed_line(
                 when, why = replies[-1].at, replies[-1].doc.get("title") or "withdrawn"
     same = bool(when and at) and clock(state, when, "%Y-%m-%d") == clock(state, at, "%Y-%m-%d")
     stamp = f" {clock(state, when, '%-I:%M %p' if same else '%b %-d %-I:%M %p')}" if when else ""
-    return f"Closed{stamp}: {why or 'withdrawn'}"
+    return f"Closed{stamp}: {doc.MARKDOWN_LINK.sub(r'\1', REF.sub(r'\2', why)) if why else 'withdrawn'}"
 
 
 def withdrawn(state: State, page: Page, posts: Mapping[str, Sequence[Post]] | None = None) -> bool:

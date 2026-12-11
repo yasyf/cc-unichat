@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 import spawnllm
 
-from cc_unichat import config, judge, speak
+from cc_unichat import config, judge, slack, speak
 from cc_unichat.daemon import Daemon
 from cc_unichat.doc import Doc
 from cc_unichat.log import Log
@@ -284,54 +284,219 @@ def test_a_judge_note_never_holds_post_page_decision_or_task_and_reaches_the_run
     assert story.state.defects == {}
 
 
-def test_a_rewritten_outcome_replaces_the_doc_keeps_its_thread_and_edits_the_same_ref_in_place() -> None:
+def test_a_rewritten_outcome_keeps_an_authored_title_and_thread_while_editing_the_body_in_place() -> None:
     story = routed()
     story("decide", "ask-1", doc=ASKED)
     orig = {"title": "Long status title", "blocks": [{"kind": "text", "text": "Waiting on {dec-3|the open decision}."}]}
     thread = said("Extra background.")
+    story.at = 100.0
     said_effects = story("say", "ask-1", doc={**orig, "thread": thread})
     post_id = f"post-{story.state.seq}"
     assert Effect("judge", {"question": "advice", "about": post_id}) in said_effects
     assert Effect("rewrite", {"post": post_id, "doc": orig}) in said_effects
+    story.at = 101.0
     pub = story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000000900")
     assert pub == [Effect("publish", {"post": f"{post_id}.dec-3"}), Effect("publish", {"post": f"{post_id}.thread"})]
 
-    shorter = {"title": "Short title", "blocks": [{"kind": "text", "text": "Needs {dec-3|your pick}."}]}
+    story.at = 122.0
+    re_titled = {"title": "Short title", "blocks": [{"kind": "text", "text": "Needs {dec-3|your pick}."}]}
+    assert story("post.rewritten", post_id, doc=re_titled, was=orig) == []
+    assert story.state[post_id].doc == {**orig, "thread": thread}
+
+    shorter = {"title": "Long status title", "blocks": [{"kind": "text", "text": "Needs {dec-3|your pick}."}]}
     effects = story("post.rewritten", post_id, doc=shorter, was=orig)
     assert effects == [Effect("publish", {"post": post_id})]
     post = story.state[post_id]
     assert post.ref == "https://acme.slack.com/archives/C1/p1700000000000900" and post.tries == 0
     assert post.doc == {**shorter, "thread": thread}
     advice_ctx, _ = judge.QUESTIONS["advice"][0](story.state, {"about": post_id})
-    assert "Short title" in advice_ctx["post"] and "Long status title" not in advice_ctx["post"]
+    assert "Long status title" in advice_ctx["post"] and "Needs your pick." in advice_ctx["post"]
     assert story("post.published", post_id, ref=post.ref) == []
+
+
+def test_authored_slack_post_title_stays_stable_when_delayed_rewrite_arrives_15_to_30s_later() -> None:
+    story = routed()
+    orig = {
+        "title": "Uploads CI costs 79% less",
+        "blocks": [{"kind": "text", "text": "The integration test moved to the merge queue."}],
+    }
+    story.at = 1000.0
+    said_effects = story("say", "ask-1", doc=orig)
+    post_id = f"post-{story.state.seq}"
+    assert Effect("publish", {"post": post_id}) in said_effects
+
+    story.at = 1001.0
+    story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000001000")
+    assert story.state[post_id].to is None
+    first = slack.layout(Doc.of(story.state[post_id].doc), slack.View())
+    assert first.text == "ℹ️ Uploads CI costs 79% less"
+    assert first.blocks[0] == {
+        "type": "header",
+        "text": {"type": "plain_text", "text": "ℹ️ Uploads CI costs 79% less", "emoji": True},
+    }
+
+    story.at = 1020.0
+    title_only = {"title": "CI savings", "blocks": orig["blocks"]}
+    assert story("post.rewritten", post_id, doc=title_only, was=orig) == []
+
+    story.at = 1028.0
+    title_and_body = {
+        "title": "CI savings",
+        "blocks": [{"kind": "text", "text": "Integration tests moved to the merge queue."}],
+    }
+    assert story("post.rewritten", post_id, doc=title_and_body, was=orig) == []
+
+    after = slack.layout(Doc.of(story.state[post_id].doc), slack.View())
+    assert after == first
+    assert story.state[post_id].doc == orig
+    assert story.state[post_id].to is None
+
+
+@pytest.mark.parametrize(
+    "orig",
+    [
+        pytest.param(
+            {"blocks": [{"kind": "text", "text": "Integration tests moved to the merge queue."}]},
+            id="no-key",
+        ),
+        pytest.param(
+            {"title": "", "blocks": [{"kind": "text", "text": "Integration tests moved to the merge queue."}]},
+            id="empty-title",
+        ),
+        pytest.param(
+            {"title": "   ", "blocks": [{"kind": "text", "text": "Integration tests moved to the merge queue."}]},
+            id="blank-title",
+        ),
+    ],
+)
+def test_untitled_post_publishes_immediately_and_accepts_one_generated_title_without_re_rewriting(orig: dict) -> None:
+    story = routed()
+    thread = said("Extra thread context.")
+    story.at = 2000.0
+    said_effects = story("say", "ask-1", doc={**orig, "thread": thread})
+    post_id = f"post-{story.state.seq}"
+    assert Effect("publish", {"post": post_id}) in said_effects
+    assert Effect("rewrite", {"post": post_id, "doc": orig}) in said_effects
+
+    story.at = 2001.0
+    story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000002000")
+
+    story.at = 2020.0
+    generated = {
+        "title": "Integration tests moved to the merge queue",
+        "blocks": [{"kind": "text", "text": "Daily CI minutes dropped 79%."}],
+    }
+    effects = story("post.rewritten", post_id, doc=generated, was=orig)
+    assert effects == [Effect("publish", {"post": post_id})]
+    assert story.state[post_id].doc == {**generated, "thread": thread}
+
+    story.at = 2035.0
+    second = {**generated, "title": "Another title"}
+    assert story("post.rewritten", post_id, doc=second, was=orig) == []
+    assert story("post.rewritten", post_id, doc=second, was=generated) == []
+    assert story.state[post_id].doc == {**generated, "thread": thread}
 
 
 @pytest.mark.parametrize(
     "bad",
     [
-        pytest.param({"title": "Short", "blocks": [{"kind": "text", "text": "Needs your pick."}]}, id="dropped-ref"),
+        pytest.param({"title": "", "blocks": [{"kind": "text", "text": "Short."}]}, id="added-empty-title"),
+        pytest.param({"title": "   ", "blocks": [{"kind": "text", "text": "Short."}]}, id="added-blank-title"),
+        pytest.param({"title": "Line 1\nLine 2", "blocks": [{"kind": "text", "text": "Short."}]}, id="multiline-title"),
+        pytest.param({"title": ["bad"], "blocks": [{"kind": "text", "text": "Short."}]}, id="non-string-title"),
+        pytest.param({"title": "x" * 151, "blocks": [{"kind": "text", "text": "Short."}]}, id="too-long-title"),
         pytest.param(
-            {"title": "Short", "blocks": [{"kind": "text", "text": "Needs {ask-1|your pick}."}]}, id="changed-ref"
+            {"title": "See https://bad.example/1", "blocks": [{"kind": "text", "text": "Short."}]},
+            id="raw-url-in-generated-title",
         ),
         pytest.param(
-            {"title": "Short", "blocks": [{"kind": "text", "text": "Needs {dec-3|pick} and {ask-1|ask}."}]},
+            {"title": "Fixed #123", "blocks": [{"kind": "text", "text": "Short."}]},
+            id="bare-number-in-generated-title",
+        ),
+        pytest.param(
+            {"title": "Generated", "blocks": [{"kind": "text", "text": "Short."}], "extra": True},
+            id="generated-title-with-extra-key",
+        ),
+    ],
+)
+def test_invalid_generated_title_for_untitled_post_is_rejected(bad: Any) -> None:
+    story = routed()
+    orig = said("Long original update.")
+    story("say", "ask-1", doc=orig)
+    post_id = f"post-{story.state.seq}"
+    story("post.published", post_id, ref="C1/9.0")
+    assert story("post.rewritten", post_id, doc=bad, was=orig) == []
+    assert story.state[post_id].doc == orig
+
+
+def test_late_rewrite_never_overrides_explicit_correction_of_untitled_post() -> None:
+    orig = said("Initial unconfirmed update.")
+    generated = {"title": "Generated title", "blocks": [{"kind": "text", "text": "Short update."}]}
+
+    corrected = routed()
+    corrected.at = 3000.0
+    corrected("say", "ask-1", doc=orig)
+    p1 = f"post-{corrected.state.seq}"
+    corrected.at = 3001.0
+    corrected("post.published", p1, ref="C1/3.0")
+    explicit = {"title": "Explicitly corrected title", "blocks": [{"kind": "text", "text": "Verified fix."}]}
+    corrected.state = corrected.state.put(replace(corrected.state[p1], doc=explicit))
+    corrected.at = 3022.0
+    assert corrected("post.rewritten", p1, doc=generated, was=orig) == []
+    assert corrected.state[p1].doc == explicit
+
+    superseded = routed()
+    superseded.at = 3000.0
+    superseded("say", "ask-1", doc=orig)
+    p2 = f"post-{superseded.state.seq}"
+    superseded.at = 3001.0
+    superseded("post.published", p2, ref="C1/4.0")
+    superseded.at = 3010.0
+    superseded("say", "ask-1", doc=explicit, withdraws=p2)
+    replacement = f"post-{superseded.state.seq}"
+    superseded.at = 3025.0
+    assert superseded("post.rewritten", p2, doc=generated, was=orig) == []
+    assert superseded.state[p2].doc == orig
+    assert superseded.state[p2].to is None and superseded.state[replacement].to is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param({"title": "Status", "blocks": [{"kind": "text", "text": "Needs your pick."}]}, id="dropped-ref"),
+        pytest.param(
+            {"title": "Status", "blocks": [{"kind": "text", "text": "Needs {ask-1|your pick}."}]}, id="changed-ref"
+        ),
+        pytest.param(
+            {"title": "Status", "blocks": [{"kind": "text", "text": "Needs {dec-3|pick} and {ask-1|ask}."}]},
             id="added-ref",
         ),
         pytest.param({"blocks": [{"kind": "text", "text": "Needs {dec-3|pick}."}]}, id="missing-key"),
         pytest.param(
-            {"title": "Short", "blocks": [{"kind": "text", "text": "Needs {dec-3|pick}."}], "extra": True},
+            {"title": "Short", "blocks": [{"kind": "text", "text": "Needs {dec-3|pick}."}]},
+            id="changed-authored-title",
+        ),
+        pytest.param(
+            {"title": "", "blocks": [{"kind": "text", "text": "Needs {dec-3|pick}."}]},
+            id="blanked-authored-title",
+        ),
+        pytest.param(
+            {"title": ["Status"], "blocks": [{"kind": "text", "text": "Needs {dec-3|pick}."}]},
+            id="non-string-title",
+        ),
+        pytest.param(
+            {"title": "Status", "blocks": [{"kind": "text", "text": "Needs {dec-3|pick}."}], "extra": True},
             id="extra-key",
         ),
         pytest.param(
-            {"title": "Short", "blocks": [{"kind": "text", "text": "Needs {dec-3|pick}."}], "thread": said("x")},
+            {"title": "Status", "blocks": [{"kind": "text", "text": "Needs {dec-3|pick}."}], "thread": said("x")},
             id="added-thread-key",
         ),
-        pytest.param({"title": "Short", "blocks": []}, id="doc-refused-empty"),
-        pytest.param({"title": "Short", "blocks": [{"kind": "unknown"}]}, id="doc-refused-block"),
+        pytest.param({"title": "Status", "blocks": []}, id="doc-refused-empty"),
+        pytest.param({"title": "Status", "blocks": [{"kind": "unknown"}]}, id="doc-refused-block"),
         pytest.param(None, id="doc-refused-none"),
         pytest.param(
-            {"title": "Short", "blocks": [{"kind": "text", "text": "Needs {dec-3|pick}, see https://bad.example/1"}]},
+            {"title": "Status", "blocks": [{"kind": "text", "text": "Needs {dec-3|pick}, see https://bad.example/1"}]},
             id="problems-raw-url",
         ),
         pytest.param(
@@ -567,3 +732,58 @@ async def test_rewrite_executor_calls_gemini_medium_records_spend_respects_ceili
     [live_post] = [p for p in daemon.state.of(Post) if p.about == "ask-1"]
     assert live_post.doc == orig and live_post.ref is not None
     assert daemon.state.defects.get("effect.failed:rewrite") == 1
+
+
+def test_withdrawing_a_decision_preserves_its_replacement_reference_across_doc_shapes() -> None:
+    story = routed()
+    story("decide", "ask-1", doc=ASKED)
+    story("decide", "ask-1", doc={**ASKED, "title": "Rollout plan"})
+    story("page", "lane-a", title="Plan", blocks=[{"kind": "text", "text": "Summary."}])
+    old_id, new_id = "dec-3", "dec-4"
+
+    # Separate title with replacement ref in a later block (including trailing ref-only decision line)
+    titled = {
+        "title": "Superseded",
+        "blocks": [
+            {"kind": "text", "text": "Split the rollout into two phases."},
+            {"kind": "text", "text": f"{{{new_id}|Rollout plan}}"},
+        ],
+    }
+    assert speak.withdrawal(story.state, titled, old_id) == f"Superseded — {{{new_id}|Rollout plan}}"
+
+    # Same title and ref label avoids stuttering
+    same_title = {"title": "Rollout plan", "blocks": [{"kind": "text", "text": f"See {{{new_id}|Rollout plan}}."}]}
+    assert speak.withdrawal(story.state, same_title, old_id) == f"{{{new_id}|Rollout plan}}"
+
+    # Inline ref on line 1 is kept intact
+    inline = said(f"Replaced by {{{new_id}|the revised pick}}.")
+    assert speak.withdrawal(story.state, inline, old_id) == f"Replaced by {{{new_id}|the revised pick}}."
+
+    # Long line (>120 chars) never slices inside {target|words}
+    long_doc = said(f"{'x' * 130} see {{{new_id}|revised pick}}")
+    long_why = speak.withdrawal(story.state, long_doc, old_id)
+    assert long_why.endswith(f"— {{{new_id}|revised pick}}") and "{" not in long_why.split(" — ", 1)[0]
+
+    # Prefers open replacement decision over page ref and ignores self-ref to withdrawn decision
+    multi = said(f"Withdrew {{{old_id}|old}}, see {{page-5|Plan}} and {{{new_id}|Rollout plan}}.")
+    assert speak.withdrawal(story.state, multi, old_id) == (
+        f"Withdrew {{{old_id}|old}}, see {{page-5|Plan}} and {{{new_id}|Rollout plan}}."
+    )
+    multi_titled = {"title": "Superseded", "blocks": multi["blocks"]}
+    assert speak.withdrawal(story.state, multi_titled, old_id) == f"Superseded — {{{new_id}|Rollout plan}}"
+
+    # Self-ref only drops raw braces instead of linking to itself
+    self_only = said(f"Closing {{{old_id}|the old question}}.")
+    assert speak.withdrawal(story.state, self_only, old_id) == "Closing the old question."
+
+    # Markdown URL link is preserved when no decision ref is present
+    md_url = {
+        "title": "Superseded",
+        "blocks": [{"kind": "text", "text": "See [new card](https://acme.slack.com/archives/C1/p2)."}],
+    }
+    assert (
+        speak.withdrawal(story.state, md_url, old_id) == "Superseded — {https://acme.slack.com/archives/C1/p2|new card}"
+    )
+
+    # Plain withdrawal without any ref stays verbatim
+    assert speak.withdrawal(story.state, said("No longer needed"), old_id) == "No longer needed"

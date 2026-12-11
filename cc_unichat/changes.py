@@ -496,6 +496,29 @@ def resolve_change(
     return live if live is not None else (closed[-1] if closed and run is None else None)
 
 
+def hold_refusal(state: State, change: Change, data: Mapping[str, Any]) -> str | None:
+    if change.ready or not data.get("ready"):
+        return None
+    if not (head := data.get("head")):
+        return f"{change.id} is held at {change.head}; pass --head {change.head} with --ready to release it"
+    if head != change.head:
+        return f"{change.id} is held at {change.head}, not {head}; report the new head separately before --ready"
+    run, holder = data.get("run"), state.subjects.get(change.holder or "")
+    gone = bool(change.holder) and not (isinstance(holder, Run) and holder.open)
+    if run == change.holder or gone and run in (None, getattr(state.subjects.get(change.lane or ""), "run", None)):
+        return None
+    who = f"{change.lane}'s coordinator or the operator" if gone else change.holder or "the operator"
+    return f"{change.id} is held by {change.holder or 'the operator'}; only {who} can release it"
+
+
+def report_refusal(state: State, subject: str, data: Mapping[str, Any]) -> str | None:
+    if not isinstance(found := state.subjects.get(subject), Change):
+        return None
+    live, _ = by_number(state, found.repo, found.number)
+    target = found if found.open else (live if PR_ID.fullmatch(subject) else None)
+    return hold_refusal(state, target, data) if target is not None else None
+
+
 def apply_report(
     state: State,
     event: Event,
@@ -507,19 +530,17 @@ def apply_report(
     at_seq: int | None = None,
     may_move: bool = True,
 ) -> Result:
+    if hold_refusal(state, change, data):
+        return state, []
     seq = event.seq if at_seq is None else at_seq
     if may_move and data.get("head", change.head) != change.head:
         change, judged = moved(change, data["head"], event)
         change, effects = replace(change, head_seq=seq), [*effects, *judged, read(change)]
     bound = data.get("head", change.head) == change.head
-    extra: dict[str, Any] = {
-        k: data[k] for k in ("lead", "staging") if k in data and (seq >= change.head_seq or not getattr(change, k))
-    }
-    if "stored" in data and (seq >= change.head_seq or not change.stored):
-        extra["stored"] = tuple(data["stored"])
-    held = not change.ready and change.why and data.get("run") != change.holder
-    if bound and "ready" in data and seq >= change.ready_seq and not (data["ready"] and held):
-        clear = {"queued": None} if data["ready"] else {"marked": None, "holder": data.get("run")}
+    new = [k for k in ("lead", "staging", "stored") if k in data and (seq >= change.head_seq or not getattr(change, k))]
+    extra: dict[str, Any] = {k: tuple(data[k]) if k == "stored" else data[k] for k in new}
+    if bound and "ready" in data and seq >= change.ready_seq:
+        clear = {"queued": None, "holder": None} if data["ready"] else {"marked": None, "holder": data.get("run")}
         extra |= {"ready": data["ready"], "why": data.get("why", ""), "ready_seq": seq} | clear
         if data["ready"] and data.get("head") == before and not setting(change.repo, "approval", True):
             extra |= {"marked": before}
@@ -555,15 +576,8 @@ def reported(state: State, event: Event) -> Result:
         task = state[state[r := data["run"]].about]
         name, _, number = event.subject.partition("#")
         kw = {"id": event.subject, "wait": None, "repo": name, "number": int(number), "ask": task.ask}
-        change = Change(
-            **kw,
-            lane=task.lane,
-            head=data["head"],
-            active=event.at,
-            run=r,
-            port_of=data.get("port_of"),
-            head_seq=event.seq,
-        )
+        kw |= {"lane": task.lane, "head": data["head"], "active": event.at, "run": r}
+        change = Change(**kw, port_of=data.get("port_of"), head_seq=event.seq)
         effects = [read(change)]
     elif not found.open:
         run = state.subjects.get(data.get("run"))
@@ -642,7 +656,7 @@ def reopened(state: State, event: Event, old: Change, data: Mapping[str, Any]) -
         return state, []
     at_seq = report.get("seq", event.seq)
     if live is not None:
-        if live.node and live.node != node:
+        if live.node and live.node != node or hold_refusal(state, live, report):
             return state, []
         effects: list[Effect] = []
         before = live.head
@@ -664,16 +678,8 @@ def reopened(state: State, event: Event, old: Change, data: Mapping[str, Any]) -
     if not isinstance(task, Task):
         return state, []
     kw = {"id": f"{old.repo}#{old.number}.{event.seq}", "wait": None, "repo": old.repo, "number": old.number}
-    change = Change(
-        **kw,
-        ask=task.ask,
-        lane=task.lane,
-        head=rhead,
-        active=event.at,
-        run=r,
-        port_of=report.get("port_of"),
-        head_seq=at_seq,
-    )
+    kw |= {"ask": task.ask, "lane": task.lane, "head": rhead, "active": event.at, "run": r}
+    change = Change(**kw, port_of=report.get("port_of"), head_seq=at_seq)
     change, effects = apply_read(state, event, change, data, head_seq=at_seq)
     if change.status == "open":
         effects = [*effects, grade(change)]
@@ -712,12 +718,9 @@ def landing(state: State, event: Event) -> Result:
         return state, []
     if not failed:
         return state, [Effect("withdraw", {"change": change.id, "head": head})]
-    held = (
-        {"ready": False, "why": event.data["held"], "queued": None, "ready_seq": event.seq}
-        if "held" in event.data
-        else {}
-    )
-    return advance(state, event, replace(change, active=event.at, idles=0, **held), [], tell=True)
+    held = {"ready": False, "why": event.data.get("held", ""), "queued": None, "ready_seq": event.seq, "holder": None}
+    extra = held if "held" in event.data else {}
+    return advance(state, event, replace(change, active=event.at, idles=0, **extra), [], tell=True)
 
 
 @on("change.withdrawn")
