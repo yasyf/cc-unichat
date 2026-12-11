@@ -172,6 +172,7 @@ class Run(Subject):
     read: int = 0
     wakes: frozenset[int] = frozenset()
     warned: bool = False
+    resources: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)

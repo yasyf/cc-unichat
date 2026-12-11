@@ -590,7 +590,9 @@ class Web:
                 text = "Opened this change on the dashboard to review it"
                 return "owner.said", f"{WEB}review/{id}@{head}", {"text": text, "about": id}
             case "stop", Task(id=id):
-                opts = {k: extra[k] for k in ("followup", "role", "repo") if extra and extra.get(k) is not None}
+                opts = {
+                    k: extra[k] for k in ("followup", "role", "repo", "handoff") if extra and extra.get(k) is not None
+                }
                 return "task.stopped", id, {"why": value, "source": "web", **opts}
             case "ask", _:
                 id, _, about = rest.partition(":")

@@ -1212,6 +1212,10 @@
       "default": true,
       "type": "int"
     },
+    "resources": {
+      "default": true,
+      "type": "Mapping[str, Any]"
+    },
     "result": {
       "default": true,
       "type": "str | None"

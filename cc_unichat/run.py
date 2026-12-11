@@ -27,7 +27,7 @@ from typing import Any, BinaryIO
 import httpx
 
 from . import codex, config, context, effects, hosts, reduce, spend
-from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawned
+from .changes import CHANGE_ID, REPOS, Approval, Change, Repo, identities, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
@@ -644,7 +644,15 @@ async def start_job(
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
     gate, head = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}
-    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, state[data["run"]], time.time()):
+    run_obj = state[data["run"]]
+    if (
+        (not run_obj.open or reduce.task_stopped(state, run_obj))
+        and not gate.exists()
+        and not head.get("workspace")
+        and not head.get("agent_id")
+    ):
+        return "run.ended", data["run"], {"outcome": "stopped", "result": "stopped before launch"}
+    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, run_obj, time.time()):
         return "run.held", data["run"], dict(data)
     stream.parent.mkdir(parents=True, exist_ok=True)
     if data["role"] == JOB:
@@ -1380,6 +1388,30 @@ async def ours(pid: int | None, stream: Path) -> bool:
         return False
     code, shown = await spawned("ps", "-ww", "-o", "command=", "-p", str(pid))
     return not code and any(str(g) in shown for g in gates)
+
+
+@executor("resource.verify")
+async def verify_resources(id: str, effect: Effect, state: State) -> Outcome:
+    run_obj = state.subjects.get(effect.data["run"])
+    if not isinstance(run_obj, Run):
+        return "resource.unverified", effect.data["run"], {"why": "unknown run"}
+    task = state.subjects.get(run_obj.about)
+    if (
+        not (isinstance(task, Task) and task.repo)
+        or type(plug := repo(task.repo)).verify_teardown is Repo.verify_teardown
+    ):
+        return "resource.unverified", run_obj.id, {"why": "no automated teardown verifier"}
+    try:
+        proof = await plug.verify_teardown(run_obj)
+    except Exception as error:
+        return (
+            "resource.unverified",
+            run_obj.id,
+            {"why": f"teardown verification failed: {type(error).__name__}: {error}"},
+        )
+    if isinstance(proof, str) and proof.strip():
+        return "resource.verified", run_obj.id, {"proof": proof.strip()}
+    return "resource.unverified", run_obj.id, {"why": "provider reported incomplete or unverified teardown"}
 
 
 def closed(stream: Path, run: str, result: dict[str, Any] | None, *, why: str | None = None) -> Outcome:

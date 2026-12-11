@@ -225,6 +225,10 @@ class Repo:
             if not NOT_QUEUED.search(str(error)):
                 raise
 
+    async def verify_teardown(self, run: Any) -> str | None:
+        """Verify external resource teardown for RUN via a real provider; return proof, or None when unverified."""
+        return None
+
 
 def repo(name: str) -> Repo:
     return REPOS.get(name) or Repo(name, {})
