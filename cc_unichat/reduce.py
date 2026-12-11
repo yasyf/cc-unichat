@@ -759,7 +759,7 @@ def task(state: State, event: Event) -> Result:
 def stop_task(state: State, event: Event) -> Result:
     if not (task := state[event.subject]).open:
         return state, []
-    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge" and (r.stream or r.held)]
+    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     lease = Wait(deadline=event.at + CHECK_LEASE)
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"

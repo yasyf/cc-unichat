@@ -1841,20 +1841,16 @@ def test_a_late_start_of_a_local_run_stops_its_process_without_a_release() -> No
     assert not story.state[rid].open and story.state[rid].pid == 9
 
 
-async def test_a_task_stopped_while_its_run_launches_stops_that_run_once_it_starts(tmp_path: Path) -> None:
+async def test_a_task_stopped_while_its_run_launches_stops_the_launched_process_and_ends_once(tmp_path: Path) -> None:
     gate, stops = asyncio.Event(), []
 
     async def start(id: str, effect: Effect, state: State) -> Outcome:
         if effect.data["role"] != "owner":
             await gate.wait()
-        return (
-            "run.started",
-            effect.data["run"],
-            {"stream": str(tmp_path / f"{id}.jsonl"), "pid": None, "host": "local"},
-        )
+        return "run.started", effect.data["run"], {"stream": str(tmp_path / f"{id}.jsonl"), "pid": 4, "host": "local"}
 
     async def stop(id: str, effect: Effect, state: State) -> Outcome:
-        stops.append(effect.data["run"])
+        stops.append((effect.data["run"], state[effect.data["run"]].pid))
         return "run.ended", effect.data["run"], {"outcome": "lost", "result": "lost: killed"}
 
     async def follow(id: str, effect: Effect, state: State) -> None:
@@ -1869,12 +1865,14 @@ async def test_a_task_stopped_while_its_run_launches_stops_that_run_once_it_star
     for _ in range(5):
         await asyncio.sleep(0)
     server.submit("task.stopped", tid, {"why": "not needed"})
-    assert stops == [] and server.state[rid].open
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not server.state[rid].open and stops == [(rid, None)]
     gate.set()
     await settle(server)
-    assert stops == [rid]
+    assert stops == [(rid, None), (rid, 4)]
     assert [e.data["outcome"] for e in kinds(server, "run.ended", rid)] == ["stopped"]
-    assert not server.state[rid].open and server.state[rid].result == "stopped: not needed"
+    assert server.state[rid].result == "stopped: not needed" and server.state[rid].stream is not None
 
 
 def test_a_failed_host_release_is_retried_on_its_deadline_until_it_is_released() -> None:
