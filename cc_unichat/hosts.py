@@ -54,7 +54,14 @@ def dep_state(state: State, dep_id: str) -> str:
         case Task(role="parent"):
             return "invalid"
         case Task() as t:
-            return "waiting" if t.open else "ready" if t.outcome == "ok" else (t.outcome or "failed")
+            if t.open:
+                return "waiting"
+            if t.outcome == "ok" and t.checks:
+                from . import contract
+
+                if not contract.satisfied(state, t):
+                    return contract.UNVERIFIED
+            return "ready" if t.outcome == "ok" else (t.outcome or "failed")
         case Decision() as d:
             return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
         case _:
@@ -110,7 +117,14 @@ def failed_ancestor(state: State, task: Task) -> bool:
 
 
 def runnable(state: State, task: Task) -> bool:
-    return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
+    if not (task.open and task.wait.deadline is None and task.role != "parent") or any(blockers(state, task)):
+        return False
+    if task.checks:
+        from . import contract
+
+        if contract.waiting_on_checks(state, task):
+            return False
+    return True
 
 
 def queued(state: State) -> list[Task]:
