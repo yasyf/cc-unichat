@@ -421,6 +421,8 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             effort="xhigh",
             outcome=None,
             why=None,
+            after=("task-0",),
+            priority=3,
         ),
         Decision(
             id="dec-1",
@@ -789,8 +791,8 @@ def test_saved_state_schema_matches_recorded_schema(tmp_path: Path, monkeypatch:
         assert_schema(recorded, removed_class)
 
     # Adding a new field without a default fails.
-    required_new = {**live, "Task": {**live["Task"], "priority": {"type": "int", "default": False}}}
-    with pytest.raises(AssertionError, match=r"Task\.priority: new field has no default"):
+    required_new = {**live, "Task": {**live["Task"], "weight": {"type": "int", "default": False}}}
+    with pytest.raises(AssertionError, match=r"Task\.weight: new field has no default"):
         assert_schema(recorded, required_new)
 
     # Adding only defaulted fields passes and tells you to refresh tests/schema.json.

@@ -101,6 +101,8 @@ class Task(Subject):
     why: str | None = None
     advances: str = ""
     pick: str = ""
+    after: tuple[str, ...] = ()
+    priority: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)
