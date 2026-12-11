@@ -2259,3 +2259,272 @@ def test_a_research_run_that_files_nothing_puts_nothing_into_the_lane_context(tm
     assert state["run-4"].result == "Lean beats Verus."
     assert not [e for _, e in out if e.kind.startswith("context.")]
     assert not list(state.of(Record))
+
+
+@pytest.mark.anyio
+async def test_numbered_filename_id_kind_and_slug_consistency_blocks_wrong_record_overwrites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    obs = clone / "context/store-v2/observations"
+    obs.mkdir(parents=True)
+    ob1_rel = "context/store-v2/observations/OB001-cache.md"
+    (clone / ob1_rel).write_text(
+        "---\nid: OB001\nkind: observation\nstatus: open\n---\n# Cache\n\nInitial cache note.\n"
+    )
+    (obs / "OB002-legacy.md").write_text("---\nid: OB002\nkind: observation\nstatus: open\n---\n# Legacy cache layer\n")
+    devs = clone / "context/store-v2/lanes/lane-a"
+    devs.mkdir(parents=True)
+    (devs / "DV-lane-a-01.md").write_text("---\nid: DV-lane-a-01\nkind: deviation\nstatus: open\n---\n# Dev one\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed records")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    default_ref = git(origin, "symbolic-ref", "HEAD")
+    sha0 = git(clone, "rev-parse", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    prs, fake_gh = merge_gh(origin, default_ref, 10)
+    gh_calls: list[tuple[str, ...]] = []
+
+    async def tracked_gh(*argv: str) -> str:
+        gh_calls.append(argv)
+        return await fake_gh(*argv)
+
+    monkeypatch.setattr(context, "gh", tracked_gh)
+
+    log = Log(tmp_path / "log.db")
+    day_ts = 1796601600.0
+    state, out = log.append(
+        State(), day_ts, "lane.configured", "lane-a", {"model": "fable", "context": "o/docs:context/store-v2"}
+    )
+    read_id, read_eff = next(item for item in out if item[1].kind == "context.read")
+    state, _ = log.append(state, day_ts + 1, *await context.read(read_id, read_eff, state))
+    assert state["store-v2/OB001"].path == ob1_rel
+
+    bad_cases = [
+        (
+            {
+                "name": "OB300-columnar-copies.md",
+                "text": "---\nid: OB001\nkind: observation\n---\n# Columnar copies\n",
+                "read": sha0,
+            },
+            "conflicts with id",
+        ),
+        (
+            {
+                "name": "OB300-columnar-copies.md",
+                "text": "---\nid: OB001\nkind: observation\n---\n# Cache\n",
+                "read": sha0,
+            },
+            "conflicts with id",
+        ),
+        (
+            {
+                "name": "OB001-columnar-copies.md",
+                "text": "---\nid: OB001\nkind: observation\n---\n# Cache\n",
+                "read": sha0,
+            },
+            "does not match store-v2/OB001",
+        ),
+        (
+            {"name": "OB001.md", "text": "---\nid: OB001\nkind: observation\n---\n# Cache\n", "read": sha0},
+            "does not match store-v2/OB001",
+        ),
+        (
+            {"name": "draft.md", "text": "---\nid: OB001\nkind: observation\n---\n# Columnar copies\n", "read": sha0},
+            "title 'Columnar copies' conflicts with store-v2/OB001",
+        ),
+        (
+            {
+                "name": "OB001-cache.md",
+                "text": "---\nid: OB001\nkind: observation\n---\n# Columnar copies\n",
+                "read": sha0,
+            },
+            "title 'Columnar copies' conflicts with store-v2/OB001",
+        ),
+        (
+            {"name": "OB001-cache.md", "text": "---\nid: OB001\nkind: ruling\n---\n# Cache\n", "read": sha0},
+            "kind 'ruling' conflicts with store-v2/OB001",
+        ),
+        (
+            {
+                "name": "OB300-columnar-copies.md",
+                "text": "---\nkind: observation\n---\n# Columnar copies\n",
+                "read": sha0,
+            },
+            "requires matching id: OB300",
+        ),
+        (
+            {"name": "DV-lane-a-02.md", "text": "---\nid: DV-lane-a-01\nkind: deviation\n---\n# Dev\n", "read": sha0},
+            "conflicts with id",
+        ),
+        (
+            {"name": "draft.md", "text": "---\nid: OB099\nkind: observation\n---\n# Unknown\n", "read": sha0},
+            "is not indexed",
+        ),
+        (
+            {"name": "../OB001-cache.md", "text": "---\nid: OB001\nkind: observation\n---\n# Cache\n", "read": sha0},
+            "invalid record name",
+        ),
+        (
+            {
+                "read": sha0,
+                "files": [
+                    {"name": "OB001-cache.md", "text": "---\nid: OB001\nkind: observation\n---\n# Cache\n"},
+                    {"name": "notes.md", "text": "---\nid: OB001\nkind: observation\n---\n# Cache\n"},
+                ],
+            },
+            "duplicate",
+        ),
+        (
+            {
+                "read": sha0,
+                "files": [
+                    {"name": "new.md", "text": "---\nkind: observation\n---\n# New one\n"},
+                    {"name": "again.md", "text": "---\nid: OB003\nkind: observation\n---\n# New one\n"},
+                ],
+            },
+            "is not indexed",
+        ),
+    ]
+    for payload, expected in bad_cases:
+        err = RULES["context.put"](state.subjects, "lane-a", payload)
+        assert err is not None and expected in err, (payload, err)
+        with pytest.raises(ValueError, match=re.escape(expected)):
+            context.resolve_put(state, "lane-a", payload)
+
+    assert gh_calls == []
+    assert git(origin, "rev-parse", default_ref) == sha0
+
+    edit1 = {
+        "name": "OB001-cache.md",
+        "text": "---\nid: OB001\nkind: observation\nstatus: closed\n---\n# Cache\n\nUpdated body.\n",
+        "read": sha0,
+    }
+    assert RULES["context.put"](state.subjects, "lane-a", edit1) is None
+    state, e1 = log.append(state, day_ts + 2, "context.put", "lane-a", edit1)
+    wk, ws, wd = await context.write(e1[0][0], e1[0][1], state)
+    assert wk == "context.written" and wd["pr"].endswith("/11")
+    state, _ = log.append(state, day_ts + 2.5, wk, ws, wd)
+    _, sha1 = prs[11]
+    state, m1 = log.append(state, day_ts + 3, "context.merged", "o/docs", {"commit": sha1, "number": 11})
+    state, _ = log.append(state, day_ts + 3.5, *await context.read(m1[0][0], m1[0][1], state))
+    assert (state["store-v2/OB001"].status, state["store-v2/OB001"].path) == ("closed", ob1_rel)
+    assert "Updated body." in git(origin, "show", f"{sha1}:{ob1_rel}")
+
+    edit2 = {
+        "name": "notes.md",
+        "text": "---\nid: OB001\nkind: observation\nstatus: open\n---\n# Cache\n\nReopened.\n",
+        "read": sha1,
+    }
+    assert RULES["context.put"](state.subjects, "lane-a", edit2) is None
+
+    for ok_title in ("Legacy cache layer", "Legacy"):
+        ok_legacy = {"name": "edit.md", "text": f"---\nid: OB002\nkind: observation\n---\n# {ok_title}\n", "read": sha1}
+        assert RULES["context.put"](state.subjects, "lane-a", ok_legacy) is None
+    bad_legacy = {
+        "name": "edit.md",
+        "text": "---\nid: OB002\nkind: observation\n---\n# Columnar copies\n",
+        "read": sha1,
+    }
+    assert "conflicts with store-v2/OB002" in (RULES["context.put"](state.subjects, "lane-a", bad_legacy) or "")
+
+    create = {"name": "engine-292.md", "text": "---\nkind: observation\n---\n# Columnar copies\n"}
+    assert RULES["context.put"](state.subjects, "lane-a", create) is None
+    state, c1 = log.append(state, day_ts + 4, "context.put", "lane-a", create)
+    assert c1[0][1].data["id"] == "store-v2/OB003"
+    assert c1[0][1].data["path"] == "context/store-v2/observations/OB003-columnar-copies.md"
+    assert log.replay()["store-v2/OB001"] == state["store-v2/OB001"]
+
+
+@pytest.mark.anyio
+async def test_context_write_blocks_invalid_read_sibling_numbered_collision_deleted_and_on_main_identity_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    obs = clone / "context/store-v2/observations"
+    obs.mkdir(parents=True)
+    ob1_rel = "context/store-v2/observations/OB001-cache.md"
+    ob3_rel = "context/store-v2/observations/OB003-runtime.md"
+    ob4_rel = "context/store-v2/observations/OB004-kind.md"
+    ob5_rel = "context/store-v2/observations/OB005-gone.md"
+    (clone / ob1_rel).write_text("---\nid: OB292\nkind: observation\n---\n# Wrong id on main\n")
+    (clone / ob3_rel).write_text("---\nid: OB003\nkind: observation\n---\n# Runtime\n")
+    (clone / ob4_rel).write_text("---\nid: OB004\nkind: ruling\n---\n# Kind mismatch\n")
+    (clone / ob5_rel).write_text("---\nid: OB005\nkind: observation\n---\n# Gone\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed main")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha0 = git(clone, "rev-parse", "HEAD")
+
+    (clone / ob5_rel).unlink()
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "remove OB005")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    gh_calls: list[tuple[str, ...]] = []
+
+    async def no_gh(*argv: str) -> str:
+        gh_calls.append(argv)
+        return ""
+
+    monkeypatch.setattr(context, "gh", no_gh)
+
+    def make_eff(rid: str, path: str, text: str, read: str) -> Effect:
+        return Effect(
+            "context.write",
+            {
+                "repo": "o/docs",
+                "base": "context/store-v2",
+                "path": path,
+                "text": text,
+                "id": rid,
+                "title": "Test",
+                "lane": "lane-a",
+                "read": read,
+            },
+        )
+
+    cases = [
+        (
+            make_eff("store-v2/OB001", ob1_rel, "---\nid: OB001\nkind: observation\n---\n# Cache\n", "HEAD"),
+            "unknown --read commit",
+        ),
+        (
+            make_eff("store-v2/OB001", ob1_rel, "---\nid: OB001\nkind: observation\n---\n# Cache\n", "deadbeef"),
+            "unknown --read commit",
+        ),
+        (
+            make_eff(
+                "store-v2/OB003",
+                "context/store-v2/observations/OB003-columnar-copies.md",
+                "---\nid: OB003\nkind: observation\n---\n# Columnar copies\n",
+                "",
+            ),
+            f"already exists on main at {ob3_rel}",
+        ),
+        (
+            make_eff("store-v2/OB005", ob5_rel, "---\nid: OB005\nkind: observation\n---\n# Gone\n", sha0),
+            f"changed on main since {sha0}",
+        ),
+        (
+            make_eff("store-v2/OB001", ob1_rel, "---\nid: OB001\nkind: observation\n---\n# Cache\n", sha1),
+            "holds OB292, not OB001",
+        ),
+        (
+            make_eff("store-v2/OB004", ob4_rel, "---\nid: OB004\nkind: observation\n---\n# Kind mismatch\n", sha1),
+            "has kind 'ruling', not 'observation'",
+        ),
+    ]
+    for idx, (eff, expected) in enumerate(cases, 1):
+        kind, _, data = await context.write(f"{idx}.0", eff, State())
+        assert kind == "context.failed" and expected in data["error"], (idx, data)
+
+    assert gh_calls == []
+    assert git(origin, "rev-parse", "HEAD") == sha1
+    assert git(origin, "for-each-ref", "--format=%(refname:short)", "refs/heads/ccu-context-*") == ""
