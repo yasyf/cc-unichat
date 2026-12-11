@@ -1053,7 +1053,8 @@ async def box_destroy_safe(ws: str | None, box_host: str | None, state: State) -
     if entry and (not actual or (box_host and actual != box_host)):
         return None
     known = {m for m in (actual, box_host) if isinstance(m, str) and m}
-    if not known or (known & bhost) or any(w.get("machine") in known for w in boxes if w.get("name") != ws):
+    others = {w.get("machine") or None for w in boxes if w is not entry}  # a row on no machine yet may land on ours
+    if not known or (known & bhost) or (others & (known | {None})):
         return None
     return actual or box_host
 

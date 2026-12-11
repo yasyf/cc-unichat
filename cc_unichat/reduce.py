@@ -599,8 +599,9 @@ def fired(state: State, event: Event) -> Result:
             if subject.folded or subject.gone or (subject.ref and not about.open):
                 return state, []
             return returned(state, event, subject, [f"it could not be delivered after {subject.tries} tries"])
+        case model.Release() if subject.tries + 1 >= RELEASE_TRIES:  # still unanswered after its tries
+            return release_skipped(state, event)
         case model.Release():
-            state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
             return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
         case model.Undo():
             return sync_posts(state.put(replace(subject, wait=None)), event, live_cards(state, subject.decision))

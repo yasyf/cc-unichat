@@ -132,8 +132,8 @@ def mail(ev: Event) -> dict[str, str]:
         return {"kind": "change", "text": f"{pr} {'closed' if d.get('gone') else d['state']}"}
     if ev.kind == "task.stopped":
         return {"kind": ev.kind, "text": f"{ev.subject}: {d.get('why', '')}"}
-    if ev.kind == "host.release.skipped":
-        return {"kind": ev.kind, "text": f"{ev.subject}: skipped workspace {d.get('workspace')} on {d.get('host')}"}
+    if ev.subject.startswith("release-"):
+        return {"kind": ev.kind, "text": f"{ev.subject}: {d.get('workspace')} on {d.get('host')} not released"}
     return {"kind": ev.kind, "text": f"{d['lane']}: {body}" if ev.kind == "cci.record" and d.get("lane") else body}
 
 
