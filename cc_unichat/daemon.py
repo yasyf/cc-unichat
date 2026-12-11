@@ -130,6 +130,8 @@ def mail(ev: Event) -> dict[str, str]:
     if ev.kind in ("change.read", "github"):
         pr = ev.subject if ev.kind == "change.read" else f"{ev.subject}#{d['numbers'][0]}"
         return {"kind": "change", "text": f"{pr} {'closed' if d.get('gone') else d['state']}"}
+    if ev.kind == "task.stopped":
+        return {"kind": ev.kind, "text": f"{ev.subject}: {d.get('why', '')}"}
     return {"kind": ev.kind, "text": f"{d['lane']}: {body}" if ev.kind == "cci.record" and d.get("lane") else body}
 
 
