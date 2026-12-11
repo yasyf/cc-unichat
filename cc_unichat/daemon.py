@@ -22,9 +22,9 @@ SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell".split()
+    "lane.asked ask.deliverable curated problem tell budget.ceiling".split()
 )
-MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
+MAKES = frozenset("change.reported lane.configured lane.asked ruling context.put problem budget.ceiling".split())
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 
 
@@ -35,10 +35,16 @@ def normalize_change(subject: Any, data: Mapping[str, Any]) -> tuple[Any, Mappin
     return subject, data
 
 
-def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) -> str | None:
+def refusal(state: State, request: Mapping[str, Any], *, local: bool = False, at: float | None = None) -> str | None:
     if (kind := request["kind"]) not in TOOLS:
         return kind
     subject, data, subjects = request["subject"], request["data"], state.subjects
+    if kind == "budget.ceiling":
+        if not local or data.get("run"):
+            return "only a local operator session may change today's meta ceiling"
+        if subject != spend.BUDGET:
+            return f"expected subject {spend.BUDGET}, not {subject}"
+        return spend.ceiling_refusal(state, data, time.time() if at is None else at)
     run, lane = (r := subjects.get(data.get("run"))), r.lane if isinstance(r, Run) else None
     if local and isinstance(run, Run) and hosts.host(run) == "remote":
         return f"{run.id} is a remote run and must call the daemon over the tailnet"
@@ -75,7 +81,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             ok = bool(lane and getattr(subjects.get(lane), "parent", None))
             return None if ok else "only a child lane may message its parent"
         if role == hosts.JOB:
-            needs = data.get("needs") or {}
+            needs, ref = data.get("needs") or {}, (data.get("needs") or {}).get("ref")
             if not isinstance(needs.get("command"), str) or not needs["command"].strip():
                 return "a job needs a command"
             if (kind_h := needs.get("host", hosts.BOX)) not in (hosts.BOX, "local"):
@@ -84,9 +90,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
                 return "a remote run may schedule only box jobs"
             if (repo := data.get("repo")) and not hosts.VALID_REPO.fullmatch(repo):
                 return f"invalid --repo {repo!r}: expected owner/repo"
-            if (ref := needs.get("ref")) is not None and (
-                not isinstance(ref, str) or not hosts.VALID_REF.fullmatch(ref)
-            ):
+            if ref is not None and (not isinstance(ref, str) or not hosts.VALID_REF.fullmatch(ref)):
                 return f"invalid --ref {ref!r}"
             return None
         if role not in hosts.PROFILES["role"]:
@@ -104,24 +108,19 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
 
 
 async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
-    parts: list[tuple[str, Mapping[str, Any]]] = [("", raw)]
-    if isinstance(thread := raw.get("thread"), Mapping):
-        parts.append(("thread.", thread))
-    parsed: list[tuple[str, doc.Doc]] = []
-    for prefix, part in parts:
-        try:
-            parsed.append((prefix, doc.Doc.of(part)))
-        except doc.DocError as error:
-            return [str(error)]
+    parts = [("", raw), *(("thread.", t) for t in (raw.get("thread"),) if isinstance(t, Mapping))]
+    try:
+        parsed = [(p, doc.Doc.of(part)) for p, part in parts]
+    except doc.DocError as error:
+        return [str(error)]
     found: list[str] = []
-    for prefix, item in parsed:
-        for i, block in enumerate(item.blocks):
-            if isinstance(block, doc.Visual):
-                try:
-                    await picture.draw(block.visual, block.source, picture.PICTURES)
-                except picture.PictureError as error:
-                    name = f"{block.visual}, {block.caption!r}" if block.caption else block.visual
-                    found.append(f"{prefix}blocks[{i}] ({name}): {error}")
+    vis = [(p, i, b) for p, it in parsed for i, b in enumerate(it.blocks) if isinstance(b, doc.Visual)]
+    for prefix, i, block in vis:
+        try:
+            await picture.draw(block.visual, block.source, picture.PICTURES)
+        except picture.PictureError as error:
+            name = f"{block.visual}, {block.caption!r}" if block.caption else block.visual
+            found.append(f"{prefix}blocks[{i}] ({name}): {error}")
     return found
 
 
@@ -157,12 +156,8 @@ def short_comment(text: str) -> str:
 
 
 def short_change(change: Change) -> dict[str, Any]:
-    prs = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs]
-    return asdict(change) | {
-        "prs": prs,
-        "comments": [short_comment(c) for c in change.comments],
-        "heard": len(change.heard),
-    }
+    prs, comments = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs], [short_comment(c) for c in change.comments]
+    return asdict(change) | {"prs": prs, "comments": comments, "heard": len(change.heard)}
 
 
 class Daemon:
@@ -176,12 +171,8 @@ class Daemon:
         defer: bool = False,
     ) -> None:
         self.log, self.executors, self.now, self._replay = log, executors, now, replay
-        self.ready = not defer
-        self.state = State() if defer else replay(log)
-        self.timer: asyncio.TimerHandle | None = None
-        self.running: set[asyncio.Task[None]] = set()
-        self.watchers: list[Watcher] = []
-        self.drift = now() - time.monotonic()
+        self.ready, self.state, self.timer = not defer, State() if defer else replay(log), None
+        self.running, self.watchers, self.drift = set(), [], now() - time.monotonic()
 
     async def replay(self) -> State:
         def fold() -> State:
@@ -209,8 +200,7 @@ class Daemon:
         if (drift := self.now() - time.monotonic()) - self.drift > SLEPT:
             self.drift = drift
             self.append("host.woke", "host", {}, None, None)
-        self.drift = drift
-        before, at = self.state, self.now()
+        self.drift, before, at = drift, self.state, self.now()
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
@@ -220,11 +210,9 @@ class Daemon:
         return self.state
 
     def spawn(self, id: str, effect: Effect) -> None:
-        if any(task.get_name() == id for task in self.running):
-            return
-        task = asyncio.create_task(self.execute(id, effect), name=id)
-        self.running.add(task)
-        task.add_done_callback(self.running.discard)
+        if not any(task.get_name() == id for task in self.running):
+            self.running.add(task := asyncio.create_task(self.execute(id, effect), name=id))
+            task.add_done_callback(self.running.discard)
 
     async def execute(self, id: str, effect: Effect) -> None:
         try:
@@ -234,11 +222,9 @@ class Daemon:
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
-            self.log.drop(id)
-            return
+            return self.log.drop(id)
         kind, subject, data = outcome
-        if kind == "run.ended":
-            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+        data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])} if kind == "run.ended" else data
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 
     def arm(self) -> None:
@@ -273,15 +259,12 @@ class Daemon:
         answered_at = self.log.last_at("decision.answered", missing)
         extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
-        if stale := {
-            id
-            for id, e in pending
-            if e.kind == "run.stop"
-            and isinstance(r := state.subjects.get(e.data["run"]), Run)
-            and r.open
-            and r.lapses == 0
-            and not reduce.task_stopped(state, r)
-        }:
+
+        def stale_stop(e: Effect) -> bool:
+            r = state.subjects.get(e.data["run"]) if e.kind == "run.stop" else None
+            return isinstance(r, Run) and r.open and r.lapses == 0 and not reduce.task_stopped(state, r)
+
+        if stale := {id for id, e in pending if stale_stop(e)}:
             self.log.drop(*stale)
             for task in [t for t in self.running if t.get_name() in stale]:
                 self.running.discard(task)
@@ -300,9 +283,8 @@ class Daemon:
             return {"refused": STARTING}
         kind, subject, data = request["kind"], request["subject"], request.get("data") or {}
         if kind == "show" and data.get("list"):
-            ties, subjects = ("lane", "ask", "about"), self.state.subjects.values()
-            under = [s for s in subjects if subject in (getattr(s, f, None) for f in ties)]
-            under = under if subject else [s for s in subjects if isinstance(s, Lane)]
+            ties, subs = ("lane", "ask", "about"), self.state.subjects.values()
+            under = [s for s in subs if subject in (getattr(s, f, 0) for f in ties)] if subject else self.state.of(Lane)
             return {s.id: f"{type(s).__name__} {'open' if s.open else 'closed'}" for s in under}
         if kind == "show":
             if (found := self.state.subjects.get(subject)) is not None:
@@ -339,7 +321,8 @@ class Daemon:
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
             subject = found
-        if (why := refusal(self.state, {**request, "subject": subject, "data": data}, local=local)) is not None:
+        req = {**request, "subject": subject, "data": data}
+        if (why := refusal(self.state, req, local=local, at=self.now())) is not None:
             return {"refused": why}
         trial = Event(self.state.seq + 1, self.now(), kind, subject, json.loads(json.dumps(data)))
         try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
@@ -353,6 +336,8 @@ class Daemon:
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
+        if kind == "budget.ceiling" and (over := spend.budget(state).meta_day):
+            return {"seq": state.seq, **over}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:

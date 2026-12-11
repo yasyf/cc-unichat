@@ -36,6 +36,9 @@ from .speak import ROLES
 
 TASK_ROLES = sorted((r for r in PROFILES["role"] if r not in ROLES), key=lambda role: role != "implement")
 
+ROLE_HELP = "; ".join(f"{r}: {PROFILES['role'][r].get('help', '')}" for r in TASK_ROLES) + "."
+HOST_HELP = "Where the job runs: box (fresh remote machine, default) or local (this Mac)."
+FRESH_HELP = "Start the next wake in a new session from the brief and the whole projection."
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
 
 
@@ -83,41 +86,33 @@ class Eta(click.ParamType):
 
 
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
-    request = {"kind": kind, "subject": subject, "data": {"run": os.environ.get("CCU_RUN"), **data}}
+    req = {"kind": kind, "subject": subject, "data": {"run": os.environ.get("CCU_RUN"), **data}}
     if url := os.environ.get("CCU_URL"):
-        r = httpx.post(f"{url.rstrip('/')}/ccu", json=request, timeout=30.0)
+        r = httpx.post(f"{url.rstrip('/')}/ccu", json=req, timeout=30.0)
         line = (r if r.status_code == 403 else r.raise_for_status()).text.strip()
     else:
         with socket.socket(socket.AF_UNIX) as client:
             client.connect(str(HOME / "ccu.sock"))
-            client.sendall(json.dumps(request).encode() + b"\n")
+            client.sendall(json.dumps(req).encode() + b"\n")
             line = client.makefile().readline().strip()
-    if not line:
-        raise click.ClickException("daemon dropped the request")
-    if "refused" in (reply := json.loads(line)):
-        raise click.ClickException(str(reply["refused"]))
+    if not line or "refused" in (reply := json.loads(line)):
+        raise click.ClickException("daemon dropped the request" if not line else str(reply["refused"]))
     return reply
 
 
 def usage(*verbs: str) -> str:
-    named = verbs or (
-        *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
-        *"reply show log ruling page check spend problem tell".split(),
-        "context put",
-    )
+    base = "say curate decide task job stop lane ask deliverable ask-parent forward-to-parent "
+    default = (*(base + "reply show log ruling page check spend problem tell").split(), "context put")
     lines = []
-    for words in (verb.split() for verb in named):
+    for words in (verb.split() for verb in verbs or default):
         cmd = main
         for word in words:
             cmd = cmd.commands[word]
         shown = ["ccu", *words]
         for p in cmd.params:
-            if isinstance(p, click.Argument):
-                shown.append(f"{p.metavar or p.human_readable_name}{'...' if p.nargs == -1 else ''}")
-            else:
-                metavar = p.metavar or "|".join(getattr(p.type, "choices", [p.type.name.upper()]))
-                metavar = "" if p.is_flag else f" {metavar}"
-                shown.append(f"[{p.opts[0]}{metavar}]")
+            val = p.metavar or "|".join(getattr(p.type, "choices", [p.type.name.upper()]))
+            arg = f"{p.metavar or p.human_readable_name}{'...' if p.nargs == -1 else ''}"
+            shown.append(arg if isinstance(p, click.Argument) else f"[{p.opts[0]}{'' if p.is_flag else f' {val}'}]")
         told = cmd.help if verbs and cmd.help else cmd.get_short_help_str(limit=200)
         lines.append(f"{' '.join(shown)}  # {told}")
         lines += [f"  {p.opts[0]}: {p.help}" for p in cmd.params if getattr(p.type, "choices", None) and p.help]
@@ -194,8 +189,7 @@ async def serve() -> None:
     config = tomllib.loads((HOME / "config.toml").read_text())
     table = dict(EXECUTORS)
     running = Daemon(Log(HOME / "log.db"), table, replay=replay_remembering_sent, defer=True)
-    table["subscribe"] = intake.subscriber(running.submit, config["owner"])
-    table["cci.follow"] = cci.follower(running)
+    table.update({"subscribe": intake.subscriber(running.submit, config["owner"]), "cci.follow": cci.follower(running)})
     pre = asyncio.create_task(intake.connect(intake.SOCKET, running.log.enqueue, config["owner"], lambda: None))
     try:
         async with await running.listen(HOME / "ccu.sock") as server:
@@ -258,8 +252,7 @@ def curate(lane: str, fold: tuple[str, ...], cover: str | None, keep: tuple[str,
     """Fold or unfold a lane's posts so its threads read cleanly; with none, run the lane's pass now."""
     if cover and not fold:
         raise click.UsageError("--by needs --fold")
-    extra = {"covers": dict.fromkeys(fold, cover)} if cover else {}
-    send("curated", lane, fold=list(fold), keep=list(keep), **extra)
+    send("curated", lane, fold=list(fold), keep=list(keep), **({"covers": dict.fromkeys(fold, cover)} if cover else {}))
 
 
 @main.command()
@@ -280,8 +273,8 @@ def decide(ask: str, doc: Any, replaces: str | None, apart: bool, ledger: str | 
     it with `ccu page <lane> DOC --page page-<decision>`.
     """
     placed = ({"apart": True} if apart else {}) | ({"ledger": ledger} if ledger is not None else {})
-    placed |= {"replaces": replaces} if replaces is not None else {"opens": True}
-    said = rpc("decide", ask, doc=doc, **placed)
+    rep = {"replaces": replaces} if replaces is not None else {"opens": True}
+    said = rpc("decide", ask, doc=doc, **placed, **rep)
     click.echo(json.dumps(said | {"decision": replaces or f"dec-{said['seq']}"}, default=sorted))
 
 
@@ -320,10 +313,9 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
                             raise SystemExit(int(code[1]))
                         click.echo(line)
                         lines += 1
-            except httpx.ConnectError:
-                break
-            except httpx.TransportError:
-                pass
+            except httpx.TransportError as error:
+                if isinstance(error, httpx.ConnectError):
+                    break
             if task is None:
                 raise click.ClickException("ccu box: the daemon dropped the request before it named the job")
     raise click.ClickException(f"ccu box: the daemon is gone; {task} runs on, and ccu box --follow {task} picks it up")
@@ -333,13 +325,7 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
 @click.argument("ask")
 @click.option("--repo", help="The repository to clone or fetch on the host, as owner/repo.")
 @click.option("--ref", help="The branch or commit to check out before running the command.")
-@click.option(
-    "--host",
-    "host_kind",
-    default="box",
-    type=click.Choice(["box", "local"]),
-    help="Where the job runs: box (fresh remote machine, default) or local (this Mac).",
-)
+@click.option("--host", "host_kind", default="box", type=click.Choice(["box", "local"]), help=HOST_HELP)
 @click.option("--title", "brief", help="Short label shown on the dashboard; defaults to the command.")
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
 @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
@@ -355,12 +341,7 @@ def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
 @click.argument("brief")
 @click.option("--at", type=Eta(), help="Wake the lane then, not start a run: e.g. 20m, 1.5h, or future Unix seconds.")
 @click.option("--eta", type=Eta(), help="Expected landing time for long work: future Unix seconds or e.g. 20m, 1.5h.")
-@click.option(
-    "--role",
-    default="builder",
-    type=click.Choice(TASK_ROLES),
-    help="; ".join(f"{role}: {PROFILES['role'][role].get('help', '')}" for role in TASK_ROLES) + ".",
-)
+@click.option("--role", default="builder", type=click.Choice(TASK_ROLES), help=ROLE_HELP)
 @click.option("--repo", help="The repository an implement task changes, such as acme/app.")
 @click.option("--effort", type=click.Choice(["high", "xhigh"]), help="Effort for an implement task.")
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
@@ -377,8 +358,9 @@ def task(ask: str, brief: str, **kw: Any) -> None:
     """
     if kw["at"] is not None and kw["eta"] is not None:
         raise click.UsageError("--at and --eta cannot be combined: a check-back is not running work")
-    needs = {k: v for k, v in (("batch", kw.pop("batch") or None), ("eta", kw.pop("eta"))) if v is not None}
-    kw["needs"] = needs or None
+    kw["needs"] = {
+        k: v for k, v in (("batch", kw.pop("batch") or None), ("eta", kw.pop("eta"))) if v is not None
+    } or None
     if kw["role"] == "implement" and kw["repo"] is None:
         raise click.UsageError("--role implement needs --repo, the repository whose Cursor environment runs it")
     brief = click.get_text_stream("stdin").read() if brief == "-" else brief
@@ -520,9 +502,7 @@ def check(kind: str, doc: str) -> None:
 @click.option("--model", help="The advisor of this lane's Claude owner, such as fable or opus; a GPT owner has none.")
 @click.option("--context", help="Project context directory as owner/repo:path.")
 @click.option("--brief", help="Curated brief for this lane's next restart.")
-@click.option(
-    "--fresh", is_flag=True, help="Start the next wake in a new session from the brief and the whole projection."
-)
+@click.option("--fresh", is_flag=True, help=FRESH_HELP)
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def lane(lane: str, **kw: Any) -> None:
     """Configure a lane's model, context directory, curated brief, or ledger."""
@@ -573,12 +553,11 @@ def search(query: str, lane_id: str | None, project: str | None) -> None:
             raise click.ClickException("pass --lane <lane> or configure one repo with context")
         repo_name, base = found[0][0], found[0][1].strip("/")
         path = f"{base}/{project.strip('/')}" if project else base
-    if not context.valid_rel(path):
-        raise click.ClickException(f"invalid context path: {path!r}")
-    if not ((checkout := context.checkout_dir(repo_name, HOME)) / ".git").exists():
-        raise click.ClickException(f"no indexed context checkout for {repo_name}: bind a lane or wait for indexing")
-    result = subprocess.run(["ccx", "code", "search", "--semantic", "--content", "docs", query, path], cwd=checkout)
-    raise SystemExit(result.returncode)
+    if not context.valid_rel(path) or not ((checkout := context.checkout_dir(repo_name, HOME)) / ".git").exists():
+        msg = f"no indexed context checkout for {repo_name}: bind a lane or wait for indexing"
+        raise click.ClickException(msg if context.valid_rel(path) else f"invalid context path: {path!r}")
+    cmd = ["ccx", "code", "search", "--semantic", "--content", "docs", query, path]
+    raise SystemExit(subprocess.run(cmd, cwd=checkout).returncode)
 
 
 @main.command()
@@ -588,9 +567,8 @@ def search(query: str, lane_id: str | None, project: str | None) -> None:
 def show(subject: str, listed: bool, raw: bool) -> None:
     """Print a live summary, or one subject as JSON."""
     if subject or listed or raw:
-        send("show", subject, list=listed, **({"json": True} if raw else {}))
-    else:
-        click.echo(rpc("show", "")["text"])
+        return send("show", subject, list=listed, **({"json": True} if raw else {}))
+    click.echo(rpc("show", "")["text"])
 
 
 @main.command()
@@ -631,12 +609,23 @@ def logged(subject: str, kind: str, text: str, after: int, before: int, limit: i
         click.echo(json.dumps(event, default=sorted))
 
 
-@main.command(name="spend")
+@main.group(name="spend", invoke_without_command=True)
 @click.option("--json", "raw", is_flag=True, help="Print the full JSON, with tokens, hosts and the per-ask map.")
-def spent(raw: bool) -> None:
+@click.pass_context
+def spent(ctx: click.Context, raw: bool) -> None:
     """Print today's spend: total, ceilings, top lanes, roles, models, per-unit cost and meta share."""
-    got = rpc("spend", "")
-    click.echo(json.dumps(got, default=sorted) if raw else spend.brief(got))
+    if ctx.invoked_subcommand is None:
+        got = rpc("spend", "")
+        click.echo(json.dumps(got, default=sorted) if raw else spend.brief(got))
+
+
+@spent.command(name="meta")
+@click.argument("ceiling", type=float)
+@click.option("--source", required=True, help="Owner authorization for this ceiling, such as a card or note id.")
+@click.option("--day", help="Day in the budget's time zone as YYYY-MM-DD; defaults to today.")
+def spend_meta(ceiling: float, source: str, day: str | None) -> None:
+    """Set today's meta spending ceiling in dollars without editing config or restarting; expires at midnight."""
+    send("budget.ceiling", spend.BUDGET, ceiling=ceiling, source=source, **({"day": day} if day is not None else {}))
 
 
 @main.command()
@@ -651,9 +640,9 @@ def sim(paths: tuple[Path, ...], live: bool, runs: int, serve: int | None) -> No
         with tempfile.TemporaryDirectory() as home:
             asyncio.run(shown(Scenario.load(roots[0]), Path(home), serve))
     failed = False
-    if live and (why := unready()):
-        raise click.UsageError("ccu sim --live cannot grade:\n- " + "\n- ".join(why))
     if live:
+        if why := unready():
+            raise click.UsageError("ccu sim --live cannot grade:\n- " + "\n- ".join(why))
         click.echo(f"voice prefix  {asyncio.run(prefix_tokens())} tokens")
     lived = {Path(p): config.raw(p) or "" for p in config.listed("scenarios/live")} if live and not paths else {}
     found = (([root] if root.is_file() else [*root.glob("*.toml"), *root.glob("live/*.toml")]) for root in roots)
