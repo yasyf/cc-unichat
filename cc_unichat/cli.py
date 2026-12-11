@@ -230,10 +230,14 @@ def say(about: str, doc: Any, done: bool, **kw: Any) -> None:
 @main.command()
 @click.argument("lane")
 @click.option("--fold", multiple=True, help="A post a later one covers: it collapses to its title, a tap away.")
+@click.option("--by", "cover", help="The later post in the same place that replaces every --fold post.")
 @click.option("--keep", multiple=True, help="A folded post the owner still needs: drawn in full again.")
-def curate(lane: str, fold: tuple[str, ...], keep: tuple[str, ...]) -> None:
+def curate(lane: str, fold: tuple[str, ...], cover: str | None, keep: tuple[str, ...]) -> None:
     """Fold or unfold a lane's posts so its threads read cleanly; with none, run the lane's pass now."""
-    send("curated", lane, fold=list(fold), keep=list(keep))
+    if cover and not fold:
+        raise click.UsageError("--by needs --fold")
+    extra = {"covers": dict.fromkeys(fold, cover)} if cover else {}
+    send("curated", lane, fold=list(fold), keep=list(keep), **extra)
 
 
 @main.command()

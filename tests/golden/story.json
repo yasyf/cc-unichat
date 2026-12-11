@@ -1,11 +1,11 @@
 {
-  "text": "The claims fix is green and its PR is approved.",
+  "text": "ℹ️ The claims fix is green and its PR is approved.",
   "blocks": [
     {
       "type": "section",
       "text": {
         "type": "mrkdwn",
-        "text": "The claims fix is green and <https://github.com/acme/queue/pull/412|its PR> is approved. Friday's release freezes at noon; a fix shipped alone today skips the release candidate.",
+        "text": "ℹ️ The claims fix is green and <https://github.com/acme/queue/pull/412|its PR> is approved. Friday's release freezes at noon; a fix shipped alone today skips the release candidate.",
         "verbatim": true
       }
     },
