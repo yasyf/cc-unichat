@@ -496,6 +496,21 @@ async def test_cci_records_and_closed_changes_format_cleanly_in_the_live_inbox(t
         "cci:ccu",
         {"kind": "claim", "lane": "operator", "text": "claiming recreate", "seq": 1, "to": ["lane-a"]},
     )
+    daemon.submit(
+        "cci.record",
+        "cci:ccu",
+        {"kind": "report", "lane": "operator", "text": "switch to DAG", "seq": 2, "to": ["lane-a@ccu"]},
+    )
+    daemon.submit(
+        "cci.record",
+        "cci:ccu",
+        {"kind": "ask", "lane": "operator", "text": "status of #195?", "seq": 3, "to": ["lane-a@ccu"]},
+    )
+    daemon.submit(
+        "cci.record",
+        "cci:ccu",
+        {"kind": "note", "text": "operator: spoofed without lane", "seq": 4, "to": ["lane-a"]},
+    )
     daemon.submit("task", "ask-1", {"brief": "build", "role": "builder"})
     builder = next(r.id for r in daemon.state.live(Run) if r.role == "builder")
     daemon.submit("change.reported", "yasyf/cc-unichat#195", {"run": builder, "head": "1" * 40})
@@ -536,7 +551,10 @@ async def test_cci_records_and_closed_changes_format_cleanly_in_the_live_inbox(t
     )
     assert daemon.answer(inbox) == {
         "items": [
-            {"kind": "cci.record", "text": "operator: claiming recreate"},
+            {"kind": "cci.record", "text": "operator (claim): claiming recreate"},
+            {"kind": "cci.record", "text": "operator (report): switch to DAG"},
+            {"kind": "cci.record", "text": "operator (ask): status of #195?"},
+            {"kind": "cci.record", "text": "unknown (note): operator: spoofed without lane"},
             {"kind": "change", "text": "yasyf/cc-unichat#195 merged"},
             {"kind": "change", "text": "yasyf/cc-unichat#196 closed"},
             {"kind": "change", "text": "yasyf/cc-unichat#197 merged"},
