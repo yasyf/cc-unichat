@@ -395,7 +395,7 @@ def test_a_post_that_waits_on_him_leads_with_its_open_card_until_he_answers_it()
     story("post.published", post, ref=f"{THREAD[:-3]}160?thread_ts=1700000000.000100&cid=C1")
     slack = Slack(unused, Path())
     drawn = asyncio.run(slack.draw(story.state[post], story.state))
-    assert drawn.text == "Needs you: the pick is up"
+    assert drawn.text == "🙋 the pick is up"
     assert drawn.blocks[0]["elements"][0]["text"].startswith(f"🙋 *Needs you:* <{THREAD[:-3]}150")
     assert [b["text"] for b in drawn.blocks[1:-1]] == ["the pick is up"]
     asked = story.state[card].about
@@ -407,7 +407,7 @@ def test_a_post_that_waits_on_him_leads_with_its_open_card_until_he_answers_it()
     effects = story("decision.answered", story.state[card].about, answer="a")
     assert Effect("publish", {"post": post}) in effects
     drawn = asyncio.run(slack.draw(story.state[post], story.state))
-    assert (drawn.text, [b["text"] for b in drawn.blocks]) == ("the pick is up", ["the pick is up"])
+    assert (drawn.text, [b["text"] for b in drawn.blocks]) == ("ℹ️ the pick is up", ["ℹ️ the pick is up"])
 
 
 def test_a_page_post_about_an_open_decision_carries_its_buttons_and_a_stray_decision_page_is_refused() -> None:

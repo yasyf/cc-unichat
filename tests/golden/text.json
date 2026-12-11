@@ -1,9 +1,9 @@
 {
-  "text": "Where it stands",
+  "text": "ℹ️ Where it stands",
   "blocks": [
     {
       "type": "markdown",
-      "text": "## Where it stands\nThe **queue** fix is up as [the claims PR](https://github.com/acme/queue/pull/412). Your pick waits on the release question; [yesterday's pick](https://acme.slack.com/archives/C1/p1700000000000100) chose Friday.\n- the plan: [step 7](https://example.com/plan#7)\n- the run log: [ci.example.com](https://ci.example.com/runs/88)\n- `claims` - one row per claim, **`hosts` and [the map](https://example.com/map)** included\n```\nif a < b && b > c: claim()\n```"
+      "text": "## ℹ️ Where it stands\nThe **queue** fix is up as [the claims PR](https://github.com/acme/queue/pull/412). Your pick waits on the release question; [yesterday's pick](https://acme.slack.com/archives/C1/p1700000000000100) chose Friday.\n- the plan: [step 7](https://example.com/plan#7)\n- the run log: [ci.example.com](https://ci.example.com/runs/88)\n- `claims` - one row per claim, **`hosts` and [the map](https://example.com/map)** included\n```\nif a < b && b > c: claim()\n```"
     }
   ]
 }
