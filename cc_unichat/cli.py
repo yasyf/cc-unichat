@@ -411,9 +411,16 @@ def deliverable(ask: str, text: str) -> None:
 @main.command()
 @click.argument("task")
 @click.argument("why")
-def stop(task: str, why: str) -> None:
+@click.option("--followup", help="Actionable follow-up work assigned to a surviving role (never the stopped run).")
+@click.option("--role", type=click.Choice(TASK_ROLES), help="Surviving role for --followup (defaults to operator).")
+@click.option("--repo", help="Repository for --followup when --role implement is used.")
+def stop(task: str, why: str, **kw: Any) -> None:
     """Stop a task your lane queued. The owner reads WHY on the dashboard, so address them as "you"."""
-    send("task.stopped", task, why=why)
+    if (kw["role"] or kw["repo"]) and not kw["followup"]:
+        raise click.UsageError("--role and --repo require --followup")
+    if kw["role"] == "implement" and not kw["repo"]:
+        raise click.UsageError("--role implement needs --repo")
+    send("task.stopped", task, why=why, **{k: v for k, v in kw.items() if v})
 
 
 @main.command()

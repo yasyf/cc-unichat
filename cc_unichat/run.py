@@ -334,6 +334,8 @@ def returned(state: State, event: Event) -> dict[str, Any]:
         return {"long_running": {"task": r.about, "hours": hours, "host": r.host}}
     if event.kind == "deadline.fired" and isinstance(task := state.subjects.get(event.subject), Task):
         return {"task": task.id, "brief": task.brief}
+    if event.kind == "task.stopped" and isinstance(task := state.subjects.get(event.subject), Task):
+        return {"task": task.id, "ask": task.ask, "role": task.role, "brief": task.brief[:200]}
     if event.kind in ("run.ended", "deadline.fired") and isinstance(r := state.subjects.get(event.subject), Run):
         if r.open or not isinstance(task := state.subjects.get(r.about), Task):
             return {}
