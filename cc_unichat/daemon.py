@@ -27,6 +27,11 @@ TOOLS = frozenset(
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
+PUT_DONE = (
+    "(kind = 'context.written' and json_extract(data, '$.op') = ?)"
+    " or (kind = 'context.failed' and json_extract(data, '$.op_id') = ?)"
+    " or (kind = 'effect.failed' and subject like ? and json_extract(data, '$.kind') = 'context.write')"
+)
 
 
 def normalize_change(subject: Any, data: Mapping[str, Any]) -> tuple[Any, Mapping[str, Any]]:
@@ -363,36 +368,27 @@ class Daemon:
     async def wait_put(self, op: str, data: Mapping[str, Any]) -> dict[str, Any]:
         if not (op.startswith("ctx-op-") and op[7:].isdigit()):
             return {"refused": f"invalid context operation {op!r}: expected ctx-op-<seq>"}
-        seq, raw_t = int(op[7:]), data.get("wait", data.get("timeout"))
-        if raw_t is not None and (
-            isinstance(raw_t, bool) or not isinstance(raw_t, int | float) or not math.isfinite(raw_t) or raw_t < 0
-        ):
-            return {"refused": f"invalid timeout {raw_t!r}: expected non-negative seconds"}
-        wait, puts = PUT_WAIT if raw_t is None else min(float(raw_t), PUT_WAIT), self.log.events([seq])
-        p = self.state.subjects.get(op)
-        if not puts or puts[0].kind != "context.put" or (isinstance(p, context.Pending) and p.op != "context.write"):
-            return {"refused": f"unknown context.put operation {op}"}
-        base = context.op_base(seq, op, p)
-        where = (
-            "(kind = 'context.written' and json_extract(data, '$.op') = ?)"
-            " or (kind = 'context.failed' and json_extract(data, '$.op_id') = ?)"
-            " or (kind = 'effect.failed' and subject like ? and json_extract(data, '$.kind') = 'context.write')"
-        )
-        if hits := self.log.page(where, seq, self.state.seq + 1, 1, (op, op, f"{seq}.%")):
+        seq, raw = int(op[7:]), data.get("wait", data.get("timeout"))
+        if raw is not None and (type(raw) not in (int, float) or not math.isfinite(raw) or raw < 0):
+            return {"refused": f"invalid timeout {raw!r}: expected non-negative seconds"}
+        puts, p = self.log.events([seq]), self.state.subjects.get(op)
+        ok = bool(puts and puts[0].kind == "context.put")
+        if ok and (hits := self.log.page(PUT_DONE, seq, self.state.seq + 1, 1, (op, op, f"{seq}.%"))):
             return context.op_base(seq, op, p, hits[-1]) | (context.settled(op, hits[-1]) or {})
-        if not isinstance(p, context.Pending):
+        if not (ok and isinstance(p, context.Pending) and p.op == "context.write"):
             return {"refused": f"unknown context.put operation {op}"}
+        base, wait = context.op_base(seq, op, p), PUT_WAIT if raw is None else min(float(raw), PUT_WAIT)
         if p.error or wait == 0:
             return base | ({"failed": p.error} if p.error else {"pending": True})
-        done: asyncio.Future[Event] = asyncio.get_running_loop().create_future()
+        done: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
 
-        def watch(_b: State, _a: State, event: Event) -> None:
-            if not done.done() and context.settled(op, event) is not None:
-                done.set_result(event)
+        def watch(_b: State, _a: State, ev: Event) -> None:
+            if not done.done() and (got := context.settled(op, ev)) is not None:
+                done.set_result(got)
 
         self.watchers.append(watch)
         try:
-            return base | (context.settled(op, await asyncio.wait_for(done, timeout=wait)) or {})
+            return base | await asyncio.wait_for(done, timeout=wait)
         except TimeoutError:
             return base | {"pending": True}
         finally:

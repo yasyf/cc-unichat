@@ -333,33 +333,21 @@ def resolve_one(state: State, subject: str, data: Mapping[str, Any], seq: int = 
             local_id = next_id(state, project, prefix, width)
         elif derived:
             local_id = check(derived, "record id")
+        elif isinstance(raw_name, str) and ("/" in raw_name or "\\" in raw_name):
+            raise ValueError(f"invalid record name: {raw_name!r}")
         else:
-            if isinstance(raw_name, str) and ("/" in raw_name or "\\" in raw_name):
-                raise ValueError(f"invalid record name: {raw_name!r}")
             local_id = check(Path(raw_name or f"rec-{seq}").stem, "record id")
         rel_path = target_path(base, kind, local_id, title_of(meta, body, local_id), rec_lane)
-    return {
-        "lane": lane,
-        "repo": repo_name,
-        "base": base,
-        "id": f"{project}/{local_id}",
-        "local": local_id,
-        "kind": kind,
-        "path": rel_path,
-        "title": title_of(meta, body, local_id),
-        "rec_lane": rec_lane,
-        "existing": existing,
-        "meta": meta,
-        "text": text,
-    }
+    head = {"lane": lane, "repo": repo_name, "base": base, "id": f"{project}/{local_id}", "local": local_id}
+    rest = {"kind": kind, "path": rel_path, "title": title_of(meta, body, local_id), "rec_lane": rec_lane}
+    return head | rest | {"existing": existing, "meta": meta, "text": text}
 
 
 def resolve_put(state: State, subject: str, data: Mapping[str, Any], seq: int = 0) -> list[dict[str, Any]]:
-    raw_files = data.get("files")
-    if raw_files is not None and (not isinstance(raw_files, list) or not raw_files):
+    if (raw := data.get("files")) is not None and (not isinstance(raw, list) or not raw):
         raise ValueError("context.put files must be a non-empty list")
     shared = {k: data[k] for k in ("run", "lane") if data.get(k)}
-    items = [shared | item for item in raw_files] if raw_files is not None else [dict(data)]
+    items = [shared | item for item in raw] if raw is not None else [dict(data)]
     work, out, paths, ids = state, [], set(), set()
     for i, item in enumerate(items):
         p = resolve_one(work, subject, item, seq + i)
@@ -374,24 +362,23 @@ def resolve_put(state: State, subject: str, data: Mapping[str, Any], seq: int = 
 
 
 def op_base(seq: int, op: str, p: Any, ev: Event | None = None) -> dict[str, Any]:
-    base: dict[str, Any] = {"seq": seq, "op": op}
     if isinstance(p, Pending) and p.record:
         recs = [{"id": i, "path": pt} for i, pt in p.records]
-        return base | {"id": p.record, "path": p.path} | ({"records": recs} if len(recs) > 1 else {})
+        return {"seq": seq, "op": op, "id": p.record, "path": p.path} | ({"records": recs} if len(recs) > 1 else {})
     if ev is None or ev.kind not in ("context.written", "context.failed"):
-        return base
+        return {"seq": seq, "op": op}
     d = ev.data
     recs = [{"id": i, "path": pt} for i, pt in zip(d.get("ids") or (), d.get("paths") or ())]
-    path = {"path": d["path"]} if d.get("path") else {}
-    return base | {"id": d.get("id") or ev.subject} | path | ({"records": recs} if recs else {})
+    info = {"id": d.get("id") or ev.subject} | ({"path": d["path"]} if d.get("path") else {})
+    return {"seq": seq, "op": op} | info | ({"records": recs} if recs else {})
 
 
 def settled(op: str, ev: Event) -> dict[str, Any] | None:
     k, d = ev.kind, ev.data
     if k == "context.written" and d.get("op") == op:
         return {"pr": d.get("pr")}
-    is_ef = k == "effect.failed" and d.get("kind") == "context.write" and ev.subject.startswith(f"{op[7:]}.")
-    if (k == "context.failed" and d.get("op_id") == op) or is_ef:
+    ef = k == "effect.failed" and d.get("kind") == "context.write" and ev.subject.startswith(f"{op[7:]}.")
+    if ef or (k == "context.failed" and d.get("op_id") == op):
         return {"failed": str(d.get("error") or "context.write failed")}
     return None
 
@@ -422,44 +409,18 @@ def put(state: State, event: Event) -> Result:
         lid = None if p["kind"] in IDLESS_KINDS else p["local"]
         text = p["text"] if skip else stamp(p["text"], lid, p["rec_lane"], kind=p["kind"], updated=day)
         if not skip:
-            records.append(
-                Record(
-                    id=p["id"],
-                    wait=ex.wait if isinstance(ex, Record) else None,
-                    kind=p["kind"],
-                    path=rel_path,
-                    title=p["title"],
-                    status="pending",
-                    cites=as_cites(p["meta"].get("cites")),
-                    lane=first["lane"].id,
-                    commit=ex.commit if isinstance(ex, Record) else "",
-                    repo=p["repo"],
-                    run=event.data.get("run"),
-                )
-            )
+            old = ex if isinstance(ex, Record) else None
+            rec = {"id": p["id"], "wait": old.wait if old else None, "kind": p["kind"], "path": rel_path}
+            rec |= {"title": p["title"], "status": "pending", "cites": as_cites(p["meta"].get("cites"))}
+            rec |= {"lane": first["lane"].id, "commit": old.commit if old else "", "repo": p["repo"]}
+            records.append(Record(**rec, run=event.data.get("run")))
         files.append({"id": p["id"], "path": rel_path, "text": text, "title": p["title"]})
-    op = Pending(
-        id=f"ctx-op-{event.seq}",
-        wait=None,
-        op="context.write",
-        repo=first["repo"],
-        lane=first["lane"].id,
-        record=first["id"],
-        path=first["path"],
-        records=tuple((p["id"], p["path"]) for p in items),
-    )
-    payload: dict[str, Any] = {
-        "repo": first["repo"],
-        "base": first["base"],
-        "path": first["path"],
-        "id": first["id"],
-        "title": first["title"],
-        "lane": first["lane"].id,
-        "op": op.id,
-        "read": event.data.get("read", ""),
-        **({"files": files} if len(files) > 1 else {"text": files[0]["text"]}),
-    }
-    return state.put(*records, op), [Effect("context.write", payload)]
+    om = {"repo": first["repo"], "lane": first["lane"].id, "record": first["id"], "path": first["path"]}
+    recs = tuple((p["id"], p["path"]) for p in items)
+    op = Pending(id=f"ctx-op-{event.seq}", wait=None, op="context.write", records=recs, **om)
+    body = {"files": files} if len(files) > 1 else {"text": files[0]["text"]}
+    payload = {k: first[k] for k in ("repo", "base", "path", "id", "title")} | {"lane": first["lane"].id, "op": op.id}
+    return state.put(*records, op), [Effect("context.write", payload | {"read": event.data.get("read", "")} | body)]
 
 
 @on("context.written")
@@ -481,23 +442,13 @@ def check_failed(state: State, repo_name: str, data: Mapping[str, Any]) -> list[
     for rec in sorted(state.of(Record), key=lambda r: r.id):
         if rec.repo == repo_name and rec.status == "pending" and rec.pr is not None and rec.pr in numbers:
             by_pr.setdefault(rec.pr, []).append(rec)
-    detail = ", ".join(f"{k}: {v}" for k, v in sorted(red.items()))
-    return [
-        (
-            recs[0].id,
-            {
-                "op": "context.check",
-                "id": recs[0].id,
-                "path": recs[0].path,
-                "repo": repo_name,
-                "lane": recs[0].lane,
-                "pr": pr,
-                "error": f"PR #{pr} check failed ({detail})",
-                **({"ids": [r.id for r in recs], "paths": [r.path for r in recs]} if len(recs) > 1 else {}),
-            },
-        )
-        for pr, recs in sorted(by_pr.items())
-    ]
+    detail, out = ", ".join(f"{k}: {v}" for k, v in sorted(red.items())), []
+    for pr, recs in sorted(by_pr.items()):
+        r0 = recs[0]
+        extra = {"ids": [r.id for r in recs], "paths": [r.path for r in recs]} if len(recs) > 1 else {}
+        info = {"op": "context.check", "id": r0.id, "path": r0.path, "repo": repo_name, "lane": r0.lane, "pr": pr}
+        out.append((r0.id, info | {"error": f"PR #{pr} check failed ({detail})"} | extra))
+    return out
 
 
 @on("context.merged")
@@ -560,35 +511,17 @@ def indexed(state: State, event: Event) -> Result:
         wait: Wait | None = None
         if kind == "deviation" and status == "open" and qualifies(state, cites, item.get("criterion")):
             wait = until(lane.id) if lane is not None else None
-        rec = Record(
-            id=record_id,
-            wait=wait,
-            kind=kind,
-            path=item["path"],
-            title=item["title"],
-            status=status,
-            cites=cites,
-            lane=lane.id if lane else item.get("lane"),
-            commit=commit,
-            repo=repo_name,
-            run=existing.run if isinstance(existing, Record) else None,
-        )
-        state = state.put(rec)
+        rf = {"id": record_id, "wait": wait, "kind": kind, "path": item["path"], "title": item["title"]}
+        rf |= {"status": status, "cites": cites, "lane": lane.id if lane else item.get("lane")}
+        rf |= {"commit": commit, "repo": repo_name, "run": existing.run if isinstance(existing, Record) else None}
+        state = state.put(rec := Record(**rf))
         if kind == "ruling" and status != "superseded":
             sup = item.get("supersedes")
             if sup and not sup.startswith("ruling-"):
                 sup = f"ruling-{project}/{sup}" if "/" not in sup else f"ruling-{sup}"
-            state = state.put(
-                Ruling(
-                    id=f"ruling-{record_id}",
-                    wait=None,
-                    words=item.get("words") or rec.title,
-                    at=event.at,
-                    supersedes=sup,
-                    scope=lane.id if lane is not None else project,
-                    source=item.get("source", ""),
-                )
-            )
+            rl = {"id": f"ruling-{record_id}", "wait": None, "words": item.get("words") or rec.title, "at": event.at}
+            rl |= {"supersedes": sup, "scope": lane.id if lane else project, "source": item.get("source", "")}
+            state = state.put(Ruling(**rl))
         elif kind == "ruling" and f"ruling-{record_id}" in state.subjects:
             state = state.drop(f"ruling-{record_id}")
         if wait is not None and lane is not None and not (isinstance(existing, Record) and existing.open):
@@ -742,8 +675,7 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
             try:
                 g, root, read = ("git", "-C", str(wt)), wt.resolve(), str(data.get("read") or "").strip()
                 targets = [(safe_dest(wt, data["base"], f["path"]), f) for f in files]
-                chk = ("rev-parse", "--verify", f"{read}^{{commit}}")
-                if read and (not HEX.fullmatch(read) or (await spawned(*g, *chk))[0]):
+                if read and (not HEX.fullmatch(read) or (await spawned(*g, "cat-file", "-e", f"{read}^{{commit}}"))[0]):
                     raise RuntimeError(f"invalid --read commit {read!r}: pass the commit SHA you read on main")
                 for dest, f in targets:
                     lid = f["id"].partition("/")[2]
@@ -753,8 +685,7 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                             raise RuntimeError(f"{f['id']} already exists on main at {rel}")
                     was = await spawned(*g, "rev-parse", f"{read}:{f['path']}") if read else (1, "")
                     now = await spawned(*g, "rev-parse", f"HEAD:{f['path']}")
-                    gone = bool(read) and was[0] == 0 and now[0] != 0
-                    if gone or (now[0] == 0 and (not read or was[0] != 0 or now[1] != was[1])):
+                    if (read and was[0] == 0 and now[0]) or (now[0] == 0 and (not read or was[0] or now[1] != was[1])):
                         tail = f"changed on main since {read}: re-read at main" if read else "is on main"
                         raise RuntimeError(f"{f['path']} {tail}: pass --read <commit you read>")
                 for dest, f in targets:
@@ -762,7 +693,7 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                     dest.write_text(f["text"])
                 await git(wt, "add", *paths)
                 out = {"repo": repo_name, "path": rel_path} | multi | ({"op": data["op"]} if data.get("op") else {})
-                if (await spawned("git", "-C", str(wt), "diff", "--cached", "--quiet"))[0] == 0:
+                if (await spawned(*g, "diff", "--cached", "--quiet"))[0] == 0:
                     return "context.written", record_id, out
                 await git(wt, "commit", "-m", headline)
                 await git(wt, "push", "-u", "--force", "origin", branch)
