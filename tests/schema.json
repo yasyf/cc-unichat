@@ -1026,6 +1026,10 @@
     }
   },
   "Record": {
+    "blob": {
+      "default": true,
+      "type": "str"
+    },
     "cites": {
       "default": true,
       "type": "tuple[str, ...]"

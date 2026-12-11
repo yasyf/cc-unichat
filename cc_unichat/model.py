@@ -203,6 +203,7 @@ class Record(Subject):
     cites: tuple[str, ...] = ()
     lane: str | None = None
     commit: str = ""
+    blob: str = ""
     repo: str = ""
     pr: int | None = None
     run: str | None = None
