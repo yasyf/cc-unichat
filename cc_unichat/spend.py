@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import LOCAL, META, PROFILES, capped, holds, local, queued, running, seq
+from .hosts import META, PROFILES, blocked_by, capped, generations, holds, local, queued, running, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -129,7 +129,7 @@ def stopped(state: State, run: Run, at: float) -> tuple[str, Wait] | None:
             return key, until(BUDGET)
     live = (r for r in state.live(Run) if r.held is None and r.id != run.id and local(r))
     locals = [r.id for r in live if run.role not in ("owner", "side") or r.role in ("owner", "side")]
-    if local(run) and len(locals) >= LOCAL and not answers_owner(state, run):
+    if local(run) and len(locals) >= PROFILES["hosts"]["local"] and not answers_owner(state, run):
         return "local", until(*locals)
     if capped(run.role) and isinstance(task := state.subjects.get(run.about), Task):
         held, cap = running(state, task)
@@ -181,8 +181,14 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
             effects = [e for e in effects if e is not effect]
     if not (held := [r for r in state.live(Run) if r.held is not None]):
         return state, effects
-    stopping, released = set(), []
-    for run in sorted(held, key=lambda r: (rank(state, r), lane_of(state, r.id) == META, seq(r.id))):
+    stopping, released, gens = set(), [], generations(state)
+
+    def order(r: Run) -> tuple[str, bool, int, int, int, str]:
+        t = state.subjects.get(r.about)
+        g, p, s = (gens.get(t.id, 0), t.priority, seq(t.id)) if isinstance(t, Task) else (0, 0, seq(r.id))
+        return (rank(state, r), lane_of(state, r.id) == META, -g, -p, s, r.id)
+
+    for run in sorted(held, key=order):
         if (why := stopped(state, run, event.at)) is None:
             if run.role == "judge":
                 about, state = state.subjects.get(run.about), state.drop(run.id)
@@ -326,13 +332,24 @@ def live(state: State, at: float) -> str:
         f"held ({'spend' if r.wait and BUDGET in r.wait.until else 'slot'}, {r.about})"
         for r in sorted((r for r in state.live(Run) if r.held is not None), key=lambda r: (rank(state, r), seq(r.id)))
     ]
+    blocked = [
+        f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
+        for t in sorted(state.live(Task), key=lambda t: seq(t.id))
+        if (blk := blocked_by(state, t))
+    ]
     cards = []
     for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id)):
         pr = isinstance(d, Approval | PastQueue)
         cid, ch = (d.change, state.subjects.get(d.change)) if pr else (d.id, None)
         title = (ch.title if isinstance(ch, Change) and ch.title else d.title or d.doc.get("title") or cid)[:60]
         cards.append(f"  {cid}  {'pr' if pr else 'decision'}  {d.lane}  {title}")
-    parts = (("Lanes", lanes), ("Running", runs), ("Queued", queue), ("Open cards", cards))
+    parts = (
+        ("Lanes", lanes),
+        ("Running", runs),
+        ("Queued", queue),
+        *(("Blocked", blocked),) * bool(blocked),
+        ("Open cards", cards),
+    )
     return "\n".join(f"{name} ({len(rows)}):\n" + "\n".join(rows) if rows else f"{name}: none" for name, rows in parts)
 
 

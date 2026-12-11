@@ -27,10 +27,72 @@ VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
 SSE = tuple[str | None, str, dict[str, Any]]
 
 
+def generations(state: State) -> dict[str, int]:
+    memo: dict[str, int] = {}
+
+    def depth(tid: str, stack: frozenset[str] = frozenset()) -> int:
+        if tid in memo:
+            return memo[tid]
+        if not isinstance(t := state.subjects.get(tid), Task) or tid in stack:
+            return 0
+        nxt = stack | {tid}
+        g = max((depth(d, nxt) + 1 for d in t.after if isinstance(state.subjects.get(d), Task)), default=0)
+        return memo.setdefault(tid, g)
+
+    for t in state.of(Task):
+        depth(t.id)
+    return memo
+
+
+def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
+    waiting, failed = [], []
+    for d in task.after:
+        if not (isinstance(p := state.subjects.get(d), Task) and not p.open and p.outcome == "ok"):
+            (waiting if isinstance(p, Task) and p.open else failed).append(d)
+    return waiting, failed
+
+
+def blocked_by(state: State, task: Task) -> dict[str, str]:
+    waiting, failed = blockers(state, task)
+    if not (waiting or failed):
+        return {}
+    live, need = {r.about for r in state.live(Run) if r.held is None}, {*waiting, *failed}
+    return {
+        d: "missing"
+        if not isinstance(t := state.subjects.get(d), Task)
+        else (t.outcome or "failed")
+        if not t.open
+        else "running"
+        if d in live
+        else "blocked"
+        if any(blockers(state, t))
+        else "queued"
+        for d in task.after
+        if d in need
+    }
+
+
+def failed_ancestor(state: State, task: Task) -> bool:
+    seen, stack = set(), [task]
+    while stack:
+        if (cur := stack.pop()).id in seen:
+            continue
+        seen.add(cur.id)
+        waiting, failed = blockers(state, cur)
+        if failed:
+            return True
+        stack.extend(state[d] for d in waiting)
+    return False
+
+
 def queued(state: State) -> list[Task]:
-    busy = {run.about for run in state.live(Run)}
-    waiting = [t for t in state.live(Task) if t.wait.deadline is None and t.role != "parent" and t.id not in busy]
-    return sorted(waiting, key=lambda task: (task.rank, task.lane == META, seq(task.id)))
+    busy, gens = {run.about for run in state.live(Run)}, generations(state)
+    waiting = [
+        t
+        for t in state.live(Task)
+        if t.wait.deadline is None and t.role != "parent" and t.id not in busy and not any(blockers(state, t))
+    ]
+    return sorted(waiting, key=lambda t: (t.rank, t.lane == META, -gens[t.id], -t.priority, seq(t.id)))
 
 
 def seq(id: str) -> int:
@@ -79,7 +141,7 @@ def lane_caps(state: State, lane: Lane) -> dict[str, Any]:
     return {
         "agents": {"in_use": len(used), "cap": cap, "scope": "lane"},
         "jobs": {"in_use": len(jobs), "cap": job_cap, "scope": "shared"},
-        "local": {"in_use": loc, "cap": LOCAL, "scope": "machine"},
+        "local": {"in_use": loc, "cap": PROFILES["hosts"]["local"], "scope": "machine"},
     }
 
 
