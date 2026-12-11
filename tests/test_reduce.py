@@ -390,21 +390,18 @@ def test_a_resumed_session_that_fails_before_any_usage_books_nothing() -> None:
     assert (run.dollars, run.tokens) == (0, {})
 
 
-def test_a_decision_card_lands_in_the_asks_thread_and_undo_posts_no_second_card() -> None:
+def test_a_decision_card_lands_at_channel_root_and_undo_posts_no_second_card() -> None:
     thread = "https://acme.slack.com/archives/C1/p1700000000000100"
     story = Story()
     story("owner.said", thread, text="ship it", channel="C1")
     story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
     story("decide", "ask-1", doc=ASKED)
-    assert story.state["post-3"].to == thread
-    story(
-        "post.published",
-        "post-3",
-        ref="https://acme.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100&cid=C1",
-    )
+    assert story.state["post-3"].to is None and story.state["post-3"].broadcast is False
+    story("post.published", "post-3", ref="https://acme.slack.com/archives/C1/p1700000000000200")
     story("decision.answered", "dec-3", answer="a")
     story("decision.undone", "dec-3")
     story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Still open: {dec-3|which one}."}]})
+    assert story.state["post-7"].to == thread
     story("judge.answered", "post-7", question="post")
     story(
         "post.published",
@@ -412,6 +409,7 @@ def test_a_decision_card_lands_in_the_asks_thread_and_undo_posts_no_second_card(
         ref="https://acme.slack.com/archives/C1/p1700000000000300?thread_ts=1700000000.000100&cid=C1",
     )
     assert [p.id for p in story.state.of(Post) if p.about == "dec-3"] == ["post-3"]
+    assert not story.state["post-3"].folded
 
 
 def test_a_post_or_card_the_run_puts_apart_starts_its_own_thread() -> None:
@@ -425,7 +423,7 @@ def test_a_post_or_card_the_run_puts_apart_starts_its_own_thread() -> None:
     assert [story.state[p].to for p in ("post-3", "post-4", "post-5")] == [None, None, thread]
 
 
-def test_a_root_published_card_does_not_suppress_its_thread_copy_on_replay() -> None:
+def test_a_thread_reply_links_to_active_root_card_and_promotes_only_legacy_non_root_cards() -> None:
     thread = "https://acme.slack.com/archives/C1/p1700000000000100"
     story = Story()
     story("owner.said", thread, text="ship it", channel="C1")
@@ -439,8 +437,33 @@ def test_a_root_published_card_does_not_suppress_its_thread_copy_on_replay() -> 
         "post-5",
         ref="https://acme.slack.com/archives/C1/p1700000000000300?thread_ts=1700000000.000100&cid=C1",
     )
-    assert effects == [Effect("publish", {"post": "post-5.dec-3"})]
-    assert story.state["post-5.dec-3"].to == thread
+    assert effects == []
+    assert not story.state["post-3"].folded and "post-5.dec-3" not in story.state.subjects
+
+    for legacy_broadcast in (False, True):
+        legacy = Story()
+        legacy("owner.said", thread, text="ship it", channel="C1")
+        legacy("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+        legacy("decide", "ask-1", doc=ASKED)
+        legacy.state = legacy.state.put(replace(legacy.state["post-3"], to=thread, broadcast=legacy_broadcast))
+        legacy(
+            "post.published",
+            "post-3",
+            ref="https://acme.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100&cid=C1",
+        )
+        legacy("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Still open: {dec-3|which one}."}]})
+        legacy("judge.answered", "post-5", question="post")
+        promoted = legacy(
+            "post.published",
+            "post-5",
+            ref="https://acme.slack.com/archives/C1/p1700000000000300?thread_ts=1700000000.000100&cid=C1",
+        )
+        assert promoted == [Effect("publish", {"post": "post-5.dec-3"})]
+        assert not legacy.state["post-3"].folded
+        assert (legacy.state["post-5.dec-3"].to, legacy.state["post-5.dec-3"].broadcast) == (None, False)
+        confirmed = legacy("post.published", "post-5.dec-3", ref="https://acme.slack.com/archives/C1/p1700000000000400")
+        assert confirmed == [Effect("publish", {"post": "post-3"}), Effect("publish", {"post": "post-5"})]
+        assert legacy.state["post-3"].folded is True and legacy.state["post-3"].cover == "post-5.dec-3"
 
 
 def test_replaying_a_pre_fix_log_with_duplicate_thread_cards_records_no_defect() -> None:
@@ -1197,7 +1220,7 @@ def test_posts_for_a_reply_ask_answer_in_his_thread_then_start_and_follow_their_
 
     story("decide", drive_ask, doc=ASKED)
     dec_post = f"post-{story.state.seq}"
-    assert story.state[dec_post].to == drive_root
+    assert story.state[dec_post].to is None and story.state[dec_post].broadcast is False
 
     story("page", drive_ask, title="Research summary", blocks=[{"kind": "text", "text": "Summary."}])
     page_id = f"page-{story.state.seq}"
@@ -1700,6 +1723,84 @@ def test_drive_updates_post_at_root_instead_of_under_a_folded_root_and_ack_stays
     assert place(story.state, ask2) is None
     story("say", ask2, doc=said("Next note after folded ack."))
     assert story.state[f"post-{story.state.seq}"].to is None
+
+
+def test_say_about_a_decision_never_broadcasts_and_inflight_replace_preserves_old_controls_until_delivery() -> None:
+    root_url = "https://acme.slack.com/archives/C1/p1700000000000100"
+    card_url = "https://acme.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100&cid=C1"
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="pick strategy")
+    ask = f"ask-{story.state.seq}"
+
+    story("say", ask, doc=said("Started."))
+    root = f"post-{story.state.seq}"
+    story("post.published", root, ref=root_url)
+
+    story("decide", ask, doc=ASKED)
+    dec_id, old_card = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    assert story.state[old_card].to is None and story.state[old_card].broadcast is False
+    story.state = story.state.put(replace(story.state[old_card], to=root_url, broadcast=True))
+    story("post.published", old_card, ref=card_url)
+
+    story("say", dec_id, doc=said("Side note about the decision."))
+    note_id = f"post-{story.state.seq}"
+    note = story.state[note_id]
+    assert note.about == dec_id and note.to == root_url and note.broadcast is False
+
+    first = story("decide", ask, doc={**ASKED, "title": "First replace?"}, replaces=dec_id)
+    relocated = f"post-{story.state.seq}"
+    assert [e.data["post"] for e in first if e.kind == "publish"] == [relocated]
+    reloc_post = story.state[relocated]
+    assert reloc_post.to is None and reloc_post.broadcast is False and reloc_post.ref is None
+    assert not story.state[old_card].folded
+
+    second = story("decide", ask, doc={**ASKED, "title": "Second replace?"}, replaces=dec_id)
+    assert [e.data["post"] for e in second if e.kind == "publish"] == [relocated]
+    assert not story.state[old_card].folded and not story.state[note_id].folded
+    assert story.state[relocated].doc["title"] == "Second replace?"
+    assert story.state[note_id].doc == said("Side note about the decision.")
+
+    confirmed = story("post.published", relocated, ref="https://acme.slack.com/archives/C1/p1700000000000300")
+    assert [e.data["post"] for e in confirmed if e.kind == "publish"] == [old_card]
+    assert story.state[old_card].folded is True and story.state[old_card].cover == relocated
+    assert not story.state[note_id].folded and story.state[note_id].doc == said("Side note about the decision.")
+    assert [
+        p.id for p in story.state.of(Post) if p.about == dec_id and p.id != note_id and not (p.gone or p.folded)
+    ] == [relocated]
+
+
+def test_repeated_identical_judge_picks_do_not_crash_record_defect_or_redraw() -> None:
+    from cc_unichat.reduce import picks
+
+    story = routed()
+    story("decide", "ask-1", doc=ASKED)
+    dec_id, card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story("post.published", card_id, ref="https://acme.slack.com/archives/C1/p1700000000000100")
+
+    typed = "go with option a after checking"
+    story("decision.answered", dec_id, answer=typed)
+    assert story.state[dec_id].picked == () and story.state.defects == {}
+
+    # Empty picks matching the initial empty tuple neither crashes, records a defect, nor redraws.
+    empty_ev = Event(story.state.seq + 1, story.at, "judge:picks", dec_id, {"answer": typed, "picked": []})
+    direct_empty, direct_empty_effects = picks(story.state, empty_ev)
+    assert direct_empty[dec_id].picked == () and direct_empty_effects == []
+    assert story("judge.answered", dec_id, question="picks", answer=typed, picked=[]) == []
+    assert story.state.defects == {} and story.state[dec_id].picked == ()
+
+    # First non-empty pick records picked and redraws the decision card once.
+    first = story("judge.answered", dec_id, question="picks", answer=typed, picked=["a"])
+    assert Effect("publish", {"post": card_id}) in first
+    assert story.state[dec_id].picked == ("a",) and story.state.defects == {}
+
+    # Identical picks arriving a second time neither raises, records a defect, nor emits a redundant redraw.
+    repeat_ev = Event(story.state.seq + 1, story.at, "judge:picks", dec_id, {"answer": typed, "picked": ["a"]})
+    direct_repeat, direct_repeat_effects = picks(story.state, repeat_ev)
+    assert direct_repeat[dec_id].picked == ("a",) and direct_repeat_effects == []
+    assert story("judge.answered", dec_id, question="picks", answer=typed, picked=["a"]) == []
+    assert story.state.defects == {} and story.state[dec_id].picked == ("a",)
 
 
 def test_a_non_refusal_publish_failure_returns_to_the_originating_lane_and_retries_cleanly() -> None:

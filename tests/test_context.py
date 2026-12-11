@@ -2073,7 +2073,7 @@ def test_moving_lane_to_private_channel_drops_old_slack_thread_and_keeps_same_ch
             (3.0, "decide", "ask-1", {"doc": doc}),
         ],
     )
-    assert (state["post-3"].channel, state["post-3"].to) == ("C1", old_thread)
+    assert (state["post-3"].channel, state["post-3"].to, state["post-3"].broadcast) == ("C1", None, False)
 
     state, moved = replay(log, state, [(4.0, "lane.configured", "lane-store", {"channel": "C12345678"})])
     reposted = state[next(e.data["post"] for e in moved if e.kind == "publish")]
@@ -2087,9 +2087,11 @@ def test_moving_lane_to_private_channel_drops_old_slack_thread_and_keeps_same_ch
             (5.0, "owner.said", new_thread, {"text": "follow up in private channel", "channel": "C12345678"}),
             (6.0, "judge.answered", "ask-5", {"question": "route", "lane": "lane-store", "channel": "C12345678"}),
             (7.0, "decide", "ask-5", {"doc": doc | {"title": "Next?"}}),
+            (8.0, "say", "ask-5", {"doc": {"blocks": [{"kind": "text", "text": "Looking into it."}]}}),
         ],
     )
-    assert (state["post-7"].channel, state["post-7"].to) == ("C12345678", new_thread)
+    assert (state["post-7"].channel, state["post-7"].to, state["post-7"].broadcast) == ("C12345678", None, False)
+    assert (state["post-8"].channel, state["post-8"].to) == ("C12345678", new_thread)
 
 
 @pytest.mark.anyio
