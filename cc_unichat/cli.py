@@ -523,18 +523,19 @@ def wait_context(op: str, accepted: Mapping[str, Any] | None, wait: float) -> di
     if not math.isfinite(wait) or wait < 0:
         raise click.BadParameter("expected non-negative seconds", param_hint="--timeout")
     label = f"{op} (seq {accepted['seq']}, {accepted['id']})" if accepted and "id" in accepted else op
-    tag = f"{label} was accepted" if accepted else label
-    tail = f"do not submit again — check with ccu context wait {op}"
+    tag, tail = (
+        f"{label} was accepted" if accepted else label,
+        f"do not submit again — check with ccu context wait {op}",
+    )
     try:
         got = rpc("context.wait", op, wait=wait)
-    except (click.ClickException, httpx.HTTPError, OSError) as err:
+    except (click.ClickException, httpx.HTTPError, OSError, ValueError) as err:
         msg = err.message if isinstance(err, click.ClickException) else str(err)
         if isinstance(err, click.ClickException) and msg not in ("daemon dropped the request", STARTING):
             raise click.ClickException(msg if op in msg else f"{op}: {msg}") from None
         raise click.ClickException(f"{tag}, waiting interrupted ({msg}); {tail}") from None
     if got.get("pending"):
-        still = "and is still running" if accepted else "is still running"
-        raise click.ClickException(f"{tag} {still}; {tail}")
+        raise click.ClickException(f"{tag}{' and' if accepted else ''} is still running; {tail}")
     return (dict(accepted) | {"pr": got.get("pr")}) if accepted else got
 
 
@@ -553,7 +554,7 @@ def context_put(files: tuple[IO[str], ...], name: str, lane_id: str, read: str, 
     extra = (items[0] if len(items) == 1 else {"files": items}) | ({"run": by} if by else {})
     try:
         accepted = rpc("context.put", lane_id, read=read, **extra)
-    except (click.ClickException, httpx.HTTPError, OSError) as err:
+    except (click.ClickException, httpx.HTTPError, OSError, ValueError) as err:
         if isinstance(err, click.ClickException) and err.message != "daemon dropped the request":
             raise
         msg = err.message if isinstance(err, click.ClickException) else str(err)

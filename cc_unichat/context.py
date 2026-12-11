@@ -384,7 +384,7 @@ def settled(op: str, ev: Event) -> dict[str, Any] | None:
     k, d = ev.kind, ev.data
     if k == "context.written" and d.get("op") == op:
         return {"pr": d.get("pr")}
-    is_ef = k == "effect.failed" and d.get("kind") == "context.write" and ev.subject.split(".", 1)[0] == op[7:]
+    is_ef = k == "effect.failed" and d.get("kind") == "context.write" and ev.subject.startswith(f"{op[7:]}.")
     if (k == "context.failed" and d.get("op_id") == op) or is_ef:
         return {"failed": str(d.get("error") or "context.write failed")}
     return None
@@ -748,7 +748,7 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
             wt = Path(tmp) / "wt"
             await git(target.clone, "worktree", "add", "-b", branch, str(wt), head)
             try:
-                g, root, read = ("git", "-C", str(wt)), wt.resolve(), str(data.get("read") or "")
+                g, root, read = ("git", "-C", str(wt)), wt.resolve(), str(data.get("read") or "").strip()
                 targets = [(safe_dest(wt, data["base"], f["path"]), f) for f in files]
                 chk = ("rev-parse", "--verify", f"{read}^{{commit}}")
                 if read and (not HEX.fullmatch(read) or (await spawned(*g, *chk))[0]):
