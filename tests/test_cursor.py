@@ -503,14 +503,15 @@ async def test_daemon_supervises_implement_run_into_web_projection_and_archives_
     assert spend.hosts(daemon.state, daemon.now())["released"] == 1
 
 
-def test_a_late_start_of_a_cursor_run_releases_it_for_archiving() -> None:
+def test_a_late_start_of_a_cursor_run_cancels_it_and_releases_it_for_archiving() -> None:
     story = routed()
     story("task", "ask-1", brief="fix it", role="implement", repo="o/r")
     story.at = RUN_LEASE
     story("deadline.fired", "run-3", deadline=RUN_LEASE)
     assert story.state["run-3"].outcome == "lost"
     effects = story("run.started", "run-3", stream="/s/3.jsonl", pid=None, host=f"{CURSOR}:bc-late")
-    assert effects == [Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})]
+    release = Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
+    assert effects == [Effect("run.stop", {"run": "run-3"}), release]
     assert story.state["release-run-3"].open
 
 

@@ -591,15 +591,15 @@ def follow(run: Run, offset: int) -> Effect:
 @on("run.started")
 def started(state: State, event: Event) -> Result:
     run, data = state[event.subject], event.data
-    if not run.open:
-        late = run.stream is None and data.get("host") is not None and holds(run)
-        return release(state, event, run.id, data["stream"]) if late else (state, [])
+    if not run.open and (run.stream is not None or data.get("stream") is None):
+        return state, []
     fresh = run.stream is None and data.get("stream") is not None
     kept = {key: data[key] for key in ("host", "workspace", "attach", "model", "stream") if key in data}
-    stopped = task_stopped(state, run)
-    lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE))
+    stopped = not run.open or task_stopped(state, run)
+    lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open else None
+    state, rel = (state, []) if run.open or not holds(run) else release(state, event, run.id, data["stream"])
     run = replace(run, **kept, pid=data.get("pid"), wait=lease, read=max(run.read, data.get("read", 0)))
-    return state.put(run), [Effect("run.stop", {"run": run.id})] if stopped else [follow(run, 0)] if fresh else []
+    return state.put(run), [Effect("run.stop", {"run": run.id}), *rel] if stopped else [follow(run, 0)] if fresh else []
 
 
 @on("daemon.started")
@@ -759,7 +759,7 @@ def task(state: State, event: Event) -> Result:
 def stop_task(state: State, event: Event) -> Result:
     if not (task := state[event.subject]).open:
         return state, []
-    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
+    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge" and (r.stream or r.held)]
     lease = Wait(deadline=event.at + CHECK_LEASE)
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"

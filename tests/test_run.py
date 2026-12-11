@@ -1816,15 +1816,65 @@ async def test_a_side_run_forks_the_live_coordinators_codex_session_ephemerally(
     assert run.header(Path(started["stream"]))[0]["base"] == base
 
 
-def test_a_late_start_of_a_remote_run_whose_lease_already_lapsed_releases_its_host() -> None:
+def test_a_late_start_of_a_remote_run_whose_lease_already_lapsed_stops_it_and_releases_its_host() -> None:
     story = routed()
     story("task", "ask-1", brief="build it")
     story.at = RUN_LEASE
     story("deadline.fired", "run-3", deadline=RUN_LEASE)
     assert story.state["run-3"].outcome == "lost"
     effects = story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1")
-    assert effects == [Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})]
+    release = Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
+    assert effects == [Effect("run.stop", {"run": "run-3"}), release]
     assert story.state["release-run-3"].open
+    assert not story.state["run-3"].open and story.state["run-3"].outcome == "lost"
+    assert (story.state["run-3"].stream, story.state["run-3"].pid) == ("/s/3.jsonl", 7)
+    assert story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1") == []
+
+
+def test_a_late_start_of_a_local_run_stops_its_process_without_a_release() -> None:
+    story = routed()
+    story("task", "ask-1", brief="look it up", role="operator")
+    rid = next(r.id for r in story.state.live(Run) if r.role == "operator")
+    story.at = RUN_LEASE
+    story("deadline.fired", rid, deadline=RUN_LEASE)
+    assert story("run.started", rid, stream="/s/op.jsonl", pid=9, host="local") == [Effect("run.stop", {"run": rid})]
+    assert not story.state[rid].open and story.state[rid].pid == 9
+
+
+async def test_a_task_stopped_while_its_run_launches_stops_that_run_once_it_starts(tmp_path: Path) -> None:
+    gate, stops = asyncio.Event(), []
+
+    async def start(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "owner":
+            await gate.wait()
+        return (
+            "run.started",
+            effect.data["run"],
+            {"stream": str(tmp_path / f"{id}.jsonl"), "pid": None, "host": "local"},
+        )
+
+    async def stop(id: str, effect: Effect, state: State) -> Outcome:
+        stops.append(effect.data["run"])
+        return "run.ended", effect.data["run"], {"outcome": "lost", "result": "lost: killed"}
+
+    async def follow(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    fakes = {"run.start": start, "run.stop": stop, "run.follow": follow}
+    server = Daemon(Log(tmp_path / "log.db"), {**EXECUTORS, "judge": judge, "title": title, **fakes})
+    server.submit("owner.said", "C1/1.0", {"text": "build it", "channel": "C1"})
+    await settle(server)
+    tid = f"task-{server.submit('task', 'ask-1', {'brief': 'build it', 'role': 'builder'}).seq}"
+    rid = next(r.id for r in server.state.live(Run) if r.about == tid)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    server.submit("task.stopped", tid, {"why": "not needed"})
+    assert stops == [] and server.state[rid].open
+    gate.set()
+    await settle(server)
+    assert stops == [rid]
+    assert [e.data["outcome"] for e in kinds(server, "run.ended", rid)] == ["stopped"]
+    assert not server.state[rid].open and server.state[rid].result == "stopped: not needed"
 
 
 def test_a_failed_host_release_is_retried_on_its_deadline_until_it_is_released() -> None:
