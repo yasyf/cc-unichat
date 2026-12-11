@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -310,7 +311,119 @@ async def inherited_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)}
 
 
-async def environment(run: str, role: str) -> dict[str, str]:
+AWS_BAD = re.compile(r"[^A-Za-z0-9_+=,.@-]+")
+AWS_SEC = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$")
+AWS_SRC = frozenset({"source_profile", "credential_source", "web_identity_token_file"})
+AWS_SSO = frozenset({"sso_session", "sso_start_url", "sso_account_id", "sso_role_name"})
+
+
+def aws_session_name(run: str) -> str:
+    clean = AWS_BAD.sub("-", run.strip()).strip("-")
+    name = clean if clean.startswith("ccu-") else f"ccu-{clean}" if clean else "ccu-run"
+    return name if len(name) <= 64 else f"{name[:55]}-{hashlib.sha256(run.encode()).hexdigest()[:8]}"
+
+
+def rewrite_aws_config(text: str, session: str, preserve: Sequence[str] = ()) -> tuple[str, dict[str, Any]]:
+    secs, by_name = [], {}
+    for chunk in filter(None, re.split(r"(?m)^(?=\s*\[)", text)):
+        lines, kv, hits, sub = chunk.splitlines(keepends=True), {}, [], False
+        h = m[1].strip() if (m := AWS_SEC.match(lines[0])) else ""
+        p = "default" if h == "default" else h[7:].strip() if h[:7] == "profile" and h[7:8].isspace() else None
+        for i, ln in enumerate(lines[1:], 1) if p is not None else ():
+            if (s := ln.strip()) and s[0] not in "#;" and not (ln[:1].isspace() and sub) and "=" in s:
+                key, val = s.partition("=")[0].strip().lower(), s.partition("=")[2].strip()
+                sub = not val and key != "role_session_name"
+                if key == "role_session_name":
+                    hits.append(i)
+                elif key and val:
+                    kv[key] = val
+            elif s and s[0] not in "#;" and not ln[:1].isspace():
+                sub = False
+        secs.append((p, lines, hits))
+        if p is not None:
+            by_name.setdefault(p, {}).update(kv)
+    kept = {p for p in preserve if p}
+    while more := {s for p in kept if (s := by_name.get(p, {}).get("source_profile")) and s not in kept}:
+        kept |= more
+    out, attributed, preserved, uncovered = [], [], [], {}
+    for p, lines, hits in secs:
+        if p is None or p in kept:
+            if p is not None:
+                preserved.append(p)
+            out.extend(lines)
+        elif (k := by_name[p]).get("role_arn") and k.keys() & AWS_SRC:
+            attributed.append(p)
+            sec = [ln for i, ln in enumerate(lines) if i not in hits[1:]]
+            if hits:
+                indent = (ln := sec[hits[0]])[: len(ln) - len(ln.lstrip())]
+                sec[hits[0]] = f"{indent}role_session_name = {session}\n"
+            else:
+                at = next((i for i in range(len(sec), 1, -1) if sec[i - 1].strip()), 1)
+                sec[at - 1] += "" if sec[at - 1].endswith("\n") else "\n"
+                sec.insert(at, f"role_session_name = {session}\n")
+            out.extend(sec)
+        else:
+            why = "sso" if k.keys() & AWS_SSO else "credential_process" if k.get("credential_process") else None
+            uncovered[p] = why or ("incomplete_role" if k.get("role_arn") else "static")
+            out.extend(lines)
+    meta = {"session_name": session, "attributed": tuple(dict.fromkeys(attributed))}
+    return "".join(out), meta | {"preserved": tuple(dict.fromkeys(preserved)), "uncovered": uncovered}
+
+
+def aws_identity(run: str, env: Mapping[str, str], dest: Path | None = None) -> tuple[dict[str, str], dict[str, Any]]:
+    session = aws_session_name(run)
+    active = env.get("AWS_PROFILE") or env.get("AWS_DEFAULT_PROFILE") or "default"
+    static_env = bool(env.get("AWS_ACCESS_KEY_ID") and env.get("AWS_SECRET_ACCESS_KEY"))
+    web_env = not static_env and bool(env.get("AWS_WEB_IDENTITY_TOKEN_FILE") and env.get("AWS_ROLE_ARN"))
+    keep_env = PROFILES["session"].get("aws_preserve_env", ("DEVBOX_AWS_PROFILE",))
+    preserve = [*PROFILES["session"].get("aws_preserve_profiles", ()), *(env[k] for k in keep_env if env.get(k))]
+    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+    raw = env.get("AWS_CONFIG_FILE") or ""
+    base = (home / raw[2:] if raw.startswith("~/") else Path(raw).expanduser()) if raw else home / ".aws" / "config"
+    updates: dict[str, str] = {"AWS_ROLE_SESSION_NAME": session} if web_env else {}
+    info: dict[str, Any] = {
+        "run": run,
+        "session_name": session,
+        "base_config": str(base) if base.is_file() else None,
+        "config_file": None,
+        "attributed": (),
+        "preserved": (),
+        "uncovered": {},
+        "web_identity": web_env,
+        "env_override": "static_env_credentials" if static_env else None,
+        "active_profile": active,
+    }
+    if base.is_file():
+        rewritten, meta = rewrite_aws_config(base.read_text(encoding="utf-8", errors="replace"), session, preserve)
+        info |= meta
+        if meta["attributed"]:
+            target = (dest or HOME / "runs" / f"{session}.aws-config").resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}")
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                f.write(rewritten)
+            os.replace(tmp, target)
+            updates["AWS_CONFIG_FILE"] = info["config_file"] = str(target)
+    ok = not static_env and (web_env or active in info["attributed"])
+    return updates, info | {"default_attributed": ok, "enforced": web_env or bool(info["attributed"])}
+
+
+def attribution_label(info: Mapping[str, Any]) -> str:
+    if why := info.get("env_override"):
+        return f"local:incomplete:{why}"
+    if info.get("web_identity"):
+        return f"local:web-identity:{info['session_name']} (partial)"
+    active = info.get("active_profile") or "default"
+    if info.get("default_attributed"):
+        return f"local:aws-profile:{active}={info['session_name']} (partial)"
+    if active in info.get("preserved", ()):
+        return f"local:incomplete:preserved_profile:{active}"
+    if why := (info.get("uncovered") or {}).get(active):
+        return f"local:incomplete:{why}:{active}"
+    return "local:incomplete:no_config"
+
+
+async def local_env(run: str, role: str) -> tuple[dict[str, str], dict[str, Any]]:
     inherited = await inherited_env()
     session, profile = PROFILES["session"], PROFILES["role"][role]
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
@@ -323,7 +436,13 @@ async def environment(run: str, role: str) -> dict[str, str]:
         "CAPT_HOOK_PACKS": packs,
     }
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if codex.is_codex(profile["model"]) else {}
-    return inherited | session["env"] | profile.get("env", {}) | {"CCU_RUN": run} | hooks | extra
+    env = inherited | session["env"] | profile.get("env", {}) | {"CCU_RUN": run} | hooks | extra
+    updates, info = aws_identity(run, env)
+    return env | updates, info
+
+
+async def environment(run: str, role: str) -> dict[str, str]:
+    return (await local_env(run, role))[0]
 
 
 def returned(state: State, event: Event) -> dict[str, Any]:
@@ -617,12 +736,13 @@ async def start_job(
                 trees = [await checkout(id, target.clone, target.name, ref)]
             elif ref and not task.repo:
                 raise ValueError("--ref with --host local requires --repo")
-            head = {"type": "ccu.start", "host": "local"}
+            base = (await inherited_env()) | {"CCU_RUN": data["run"]}
+            updates, info = aws_identity(data["run"], base)
+            head = {"type": "ccu.start", "host": "local", "identity": info}
             if not gate.exists():
                 stream.write_text(json.dumps(head) + "\n")
-            env = (await inherited_env()) | {"CCU_RUN": data["run"]}
-            pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
-            started = {"stream": str(stream), "pid": pid, "host": "local", "attribution": "local:unattributed"}
+            pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, base | updates, trees)
+            started = {"stream": str(stream), "pid": pid, "host": "local", "attribution": attribution_label(info)}
             return "run.started", data["run"], started
         if not head:
             await refresh_remote_config(claim := remote("pool", "claim", step))
@@ -748,8 +868,11 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
         argv = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
         trees = await checkouts(id) if not sprite and profile.get("checkout") and not gate.exists() else []
+        local: dict[str, str] = {}
+        identity_info: dict[str, Any] = {}
         if not sprite:
-            head = {"type": "ccu.start", "host": "local"}
+            local, identity_info = await local_env(data["run"], data["role"])
+            head = {"type": "ccu.start", "host": "local", "identity": identity_info}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
             head |= {"base": codex.token_usage(HOME / "codex", fork)} if fork else {}
         elif found:
@@ -774,9 +897,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
-        roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
-        local = {} if sprite else await environment(data["run"], data["role"])
-        local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
+        else:
+            roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
+            local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
         pid = detach(argv, stream, body, gate, None if sprite else local, trees)
     except Exception as error:
         prior_ws = {
@@ -792,7 +915,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}", **leftover}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
-    attr = {"attribution": "box:unattributed" if sprite else "local:unattributed"} if run_obj.cleanup else {}
+    label = "box:unattributed" if sprite else attribution_label(identity_info)
+    attr = {"attribution": label} if run_obj.cleanup else {}
     return (
         "run.started",
         data["run"],
