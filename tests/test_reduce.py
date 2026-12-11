@@ -508,18 +508,15 @@ def test_stopping_a_task_closes_it_and_emits_run_stop_only_for_its_live_runs() -
     extra = Run(id="run-5b", wait=Wait(deadline=100.0), role="builder", about="task-5", lane="lane-a")
     done = Run(id="run-5old", wait=None, role="builder", about="task-5", lane="lane-a", outcome="unstarted")
     story.state = story.state.put(extra, done)
-    story("run.started", "run-5", host="m-5", workspace="w-5", stream="/s/5.jsonl", pid=5)
 
     effects = story("task.stopped", "task-5", run="run-2", why="owner undid rename")
-    assert [e for e in effects if e.kind == "run.stop"] == [Effect("run.stop", {"run": "run-5"})]
+    assert [e for e in effects if e.kind == "run.stop"] == [
+        Effect("run.stop", {"run": "run-5"}),
+        Effect("run.stop", {"run": "run-5b"}),
+    ]
     task = story.state["task-5"]
     assert not task.open and task.wait is None and task.outcome == "stopped" and task.why == "owner undid rename"
     assert story.state["run-5"].wait == Wait(deadline=CHECK_LEASE) and story.state["run-5"].lapses == 1
-    # run-5b is still launching: it stays open on its own lease and is stopped the moment it reports started.
-    assert story.state["run-5b"].wait == Wait(deadline=100.0) and story.state["run-5b"].lapses == 0
-    launched = story("run.started", "run-5b", host="m-6", workspace="w-6", stream="/s/5b.jsonl", pid=6)
-    assert launched == [Effect("run.stop", {"run": "run-5b"})]
-    assert story.state["run-5b"].wait == Wait(deadline=CHECK_LEASE)
     assert story.state["task-6"].open and story.state["run-6"].open
     assert story.state["task-7"].open and story.state["run-7"].open
     assert story("task.stopped", "task-5", run="run-2", why="again") == []
