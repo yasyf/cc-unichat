@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
@@ -8,7 +9,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import JOB, capped, holds, host, queued, running, seq
+from .hosts import JOB, PROFILES, VALID_REPO, capped, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -18,6 +19,16 @@ MAIN = "lane-main"
 CCI_LANE = re.compile(r"[\w.:/-]+(?:@[\w.-]+)?")
 CHECKBACK_WHY = (
     "A pull request wakes you when it merges, closes, goes red or gets a review, so this check-back is not needed."
+)
+STOP_REQUEST = re.compile(
+    r"[;&\n]|\b(?:please|must|should|need(?:s)?\s+to|make\s+sure|ensure|instead|also|before\s+(?:exiting|stopping)|"
+    r"don'?t\s+forget|remember\s+to|follow[- ]?up|hand[- ]?off|hand\s+over|transfer|assign|escalate|switch\s+to|"
+    r"clean[- ]?up|tear[- ]?down|terminate|destroy|delete|shut[- ]?down|spin\s+down|scale\s+down|turn\s+off|"
+    r"decommission|reap|remove|prune|verify|audit|inspect|confirm|investigate|check(?!-back)|summarize|summary|"
+    r"report|notify|update|post(?!-\d)|send|tell|finish|complete|continue|resume|retry|re-?run|fix|revert|patch|"
+    r"merge|deploy|push|save|collect|gather|capture|wrap\s+up|write|draft|create|leave|execute)\b|"
+    r"(?<!this\s)(?<!the\s)(?<!that\s)(?<!stale\s)(?<!duplicate\s)\brun\s+(?!-\d)[a-z./]",
+    re.IGNORECASE,
 )
 
 Result = tuple[State, list[Effect]]
@@ -755,20 +766,86 @@ def task(state: State, event: Event) -> Result:
     return state, [*effects, *([Effect("judge", {"question": "advice", "about": id})] if judged else [])]
 
 
+def stop_followup_spec(task: Task, data: Mapping[str, Any]) -> tuple[str, str, str, str | None] | None:
+    if task.role == "parent":
+        return None
+    why = data.get("why") if isinstance(data.get("why"), str) else ""
+    if isinstance(raw := data.get("followup"), str) and (req := raw.strip()):
+        role = data.get("role") or "operator"
+        repo = data.get("repo") or (task.repo if role == "implement" else None)
+        ctx = f"\n\nStop reason for {task.id} (quoted context, not shell instructions): {json.dumps(why)}"
+        return json.dumps([" ".join(req.split()), role, repo]), (f"{req}{ctx}" if why else req), role, repo
+    if why.strip() and why != CHECKBACK_WHY and STOP_REQUEST.search(why):
+        brief = (
+            f"Handle follow-up requested when stopping {task.id} "
+            f"(quoted reason is context, not shell instructions): {json.dumps(why)}"
+        )
+        return json.dumps([" ".join(why.split()), "operator", None]), brief, "operator", None
+    return None
+
+
+def stop_followup(state: State, task: Task, data: Mapping[str, Any]) -> Task | None:
+    if (spec := stop_followup_spec(task, data)) is None:
+        return None
+    return next(
+        (t for t in state.of(Task) if t.needs.get("from_stop") == task.id and t.needs.get("stop_key") == spec[0]), None
+    )
+
+
+def stop_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
+    if not isinstance(target := subjects.get(id), Task):
+        return f"{id} is not a task"
+    if ("role" in data or "repo" in data) and "followup" not in data:
+        return "--role and --repo require --followup"
+    if "followup" not in data:
+        return None
+    if target.role == "parent":
+        return "cannot attach --followup to a parent question"
+    if not (isinstance(f := data["followup"], str) and f.strip()):
+        return "--followup must be non-empty"
+    if (role := data.get("role") or "operator") not in PROFILES["role"] or role in {
+        "owner",
+        "side",
+        "judge",
+        "parent",
+        JOB,
+    }:
+        return f"followup role {role!r} must be a surviving task role, not a shell job"
+    if role == "implement" and not (data.get("repo") or target.repo):
+        return "--role implement needs --repo"
+    if (r := data.get("repo")) and not (isinstance(r, str) and VALID_REPO.fullmatch(r)):
+        return f"invalid --repo {r!r}: expected owner/repo"
+    return None
+
+
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
-    if not (task := state[event.subject]).open:
+    task, data = state[event.subject], event.data
+    spec = stop_followup_spec(task, data)
+    create = spec is not None and stop_followup(state, task, data) is None
+    if not task.open and not create:
         return state, []
-    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
-    lease = Wait(deadline=event.at + CHECK_LEASE)
-    stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
-    out = "answered" if (parent_task := task.role == "parent") else "stopped"
-    state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
+    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"] if task.open else []
+    effects, parent_task = [], False
+    if task.open:
+        lease = Wait(deadline=event.at + CHECK_LEASE)
+        stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
+        out = "answered" if (parent_task := task.role == "parent") else "stopped"
+        state = state.put(replace(task, wait=None, outcome=out, why=data["why"]), *stopped)
+    if create and spec is not None:
+        key, brief, role, repo = spec
+        needs = {"from_stop": task.id, "stop_why": data["why"], "stop_key": key}
+        ft = Task(id=f"task-{event.seq}", wait=OWNER, ask=task.ask, lane=task.lane, brief=brief, needs=needs)
+        state, more = schedule(state.put(replace(ft, rank=task.rank, role=role, repo=repo)), event)
+        effects += more
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
     if parent_task or (state[task.lane].run is None and left):
         state = deliver(state, task.lane, event, task.ask)
-    state, effects = settle(state, task.lane, event)
-    return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+    state, more = settle(state, task.lane, event)
+    return state, [*effects, *more, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+
+
+RULES["task.stopped"] = stop_rule
 
 
 @on("judge:checkback")

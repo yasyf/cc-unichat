@@ -23,7 +23,7 @@ from .hosts import JOB, META, seq
 from .log import Log
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
-from .reduce import HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, lane_of, on, owning, route, undo_until
+from .reduce import HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, lane_of, on, owning, route, stop_followup, undo_until
 from .run import box_lines, steps
 from .threads import placed
 
@@ -574,7 +574,9 @@ class Web:
             db.execute("drop index if exists moments")
             db.execute(sql)
 
-    def heard(self, action: str, value: str, head: str | None = None) -> Outcome | None:
+    def heard(
+        self, action: str, value: str, head: str | None = None, extra: Mapping[str, Any] | None = None
+    ) -> Outcome | None:
         """Turn a tap, key, answer or question on the dashboard into the event Slack would produce for it."""
         verb, _, rest = action.partition(":")
         match verb, self.daemon.state.subjects.get(rest):
@@ -588,7 +590,10 @@ class Web:
                 text = "Opened this change on the dashboard to review it"
                 return "owner.said", f"{WEB}review/{id}@{head}", {"text": text, "about": id}
             case "stop", Task(id=id):
-                return "task.stopped", id, {"why": value, "source": "web"}
+                opts = {
+                    k: extra[k] for k in ("followup", "role", "repo") if extra and k in extra and extra[k] is not None
+                }
+                return "task.stopped", id, {"why": value, "source": "web", **opts}
             case "ask", _:
                 id, _, about = rest.partition(":")
                 return "owner.said", f"{WEB}{id}", {"text": value} | ({"about": about} if about else {})
@@ -769,7 +774,7 @@ class Web:
         if not allowed or body.get("fromCustom"):
             return 403, response(403, json.dumps({"error": FORBIDDEN if not allowed else CUSTOM}).encode())
         try:
-            outcome = self.heard(body["action"], body.get("value", ""), body.get("head"))
+            outcome = self.heard(body["action"], body.get("value", ""), body.get("head"), body)
         except WebError as error:
             return 400, response(400, json.dumps({"error": str(error)}).encode())
         self.daemon.drain()
@@ -778,7 +783,8 @@ class Web:
         state = self.daemon.submit(*outcome)
         if outcome[0] == "decision.answered" and state[outcome[1]].answer is None:
             return 409, response(409, json.dumps({"error": STALE}).encode())
-        return 200, response(200, json.dumps({"seq": state.seq}).encode())
+        ft = stop_followup(state, state[outcome[1]], outcome[2]) if outcome[0] == "task.stopped" else None
+        return 200, response(200, json.dumps({"seq": state.seq} | ({"followup": ft.id} if ft else {})).encode())
 
     async def stream(self, writer: asyncio.StreamWriter, after: int) -> None:
         woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
