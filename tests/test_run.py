@@ -4146,13 +4146,20 @@ def test_task_return_prompt_names_run_and_task_ids_and_owner_prompt_points_to_cc
 def test_coordinator_guidance_parallelizes_independent_decisions_without_serial_or_duplicate_rules() -> None:
     prompt = rules_of(command("owner", None, True))
     for phrase in (
-        "Advance independent work and independent decisions in parallel",
+        "Queue every known independent work item as soon as you identify it — including beyond current capacity",
+        "never filler",
+        "`caps` in your projection (`agents`, `jobs`, `local` — never a number the owner once said) "
+        "bounds only running concurrency, never what you queue",
+        "you own the task graph and reprioritize as evidence arrives",
+        "code deterministically starts the next eligible work in parallel up to capacity as slots open "
+        "rather than serializing",
         "Presentation or reading order is never a dependency",
         "without holding ready cards for unrelated tests, evidence or other items",
         "While a decision card waits on the owner, keep moving every independent item",
         "what answer unlocks what",
     ):
         assert phrase in prompt
+    assert "Advance independent work and independent decisions in parallel, up to `caps`" not in prompt
     assert "Every open ask then ends your turn with a next step" not in prompt
     assert prompt.count("`caps` in your projection") == 1
     assert prompt.count("publishing is not a preview") == 1
