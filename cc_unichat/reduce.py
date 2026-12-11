@@ -415,7 +415,6 @@ def schedule(state: State, event: Event) -> Result:
     for task in queued(state):
         hosts, cap = running(state, task)
         if capped(task.role) and len(hosts) >= cap:
-            state = state.defect(f"cap.host:{task.rank}") if task.wait.owner else state
             state = state.put(replace(task, wait=until(*hosts)))
             continue
         own = task.id == f"task-{event.seq}"
