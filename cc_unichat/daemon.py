@@ -22,9 +22,11 @@ SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell".split()
+    "lane.asked ask.deliverable curated problem tell kind.defined".split()
 )
-MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
+MAKES = frozenset(
+    {"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem", "kind.defined"}
+)
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 
 
@@ -48,7 +50,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         parent_reply = target.role == "parent" and state[target.lane].parent == lane
         ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
         return None if ok else f"{subject} is outside this run's lane"
-    if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
+    if kind in ("curated", "lane.configured", "kind.defined") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
     if kind == "lane.asked":
         parent, target = data.get("parent"), subjects.get(subject)

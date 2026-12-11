@@ -625,6 +625,56 @@
       "type": "Wait | None"
     }
   },
+  "ItemKind": {
+    "changed": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "digests": {
+      "default": true,
+      "type": "Mapping[str, str]"
+    },
+    "fields": {
+      "default": true,
+      "type": "Mapping[str, Any]"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "name": {
+      "default": false,
+      "type": "str"
+    },
+    "revision": {
+      "default": true,
+      "type": "int"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
+    "updated_at": {
+      "default": true,
+      "type": "float"
+    },
+    "updated_seq": {
+      "default": true,
+      "type": "int"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
   "Lane": {
     "asks": {
       "default": true,

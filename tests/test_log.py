@@ -21,6 +21,7 @@ from cc_unichat.context import Pending
 from cc_unichat.curate import Curation
 from cc_unichat.daemon import Daemon
 from cc_unichat.intake import Follower, Heard, Transport
+from cc_unichat.kinds import ItemKind
 from cc_unichat.log import Log, StateError
 from cc_unichat.meta import Defect
 from cc_unichat.model import (
@@ -568,6 +569,18 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
         Follower(id="cci:ccu", wait=None, attempt=2, tries=1, up=4.0, cursor=99),
         Transport(id="transport", wait=None, attempt=1, tries=0, up=5.0, cursor=0, error="eof", lost=3.0),
         Heard(id="heard:f1", wait=None, kind="owner.said", at=6.0),
+        ItemKind(
+            id="kind:lane-1:research",
+            wait=None,
+            lane="lane-1",
+            name="research",
+            revision=2,
+            fields={"worker": "research", "criteria": ["cite sources"]},
+            digests={"criteria": "deadbeef"},
+            changed=("criteria",),
+            updated_seq=7,
+            updated_at=8.0,
+        ),
         Undo(id="undo-dec-1", wait=Wait(deadline=600.0), decision="dec-1"),
     ]
     kinds = log.kinds().items()
