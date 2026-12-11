@@ -386,6 +386,7 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             model="opus",
             context="o/r:ctx/p",
             indexed="abc",
+            indexed_rev=2,
             brief="b",
             ledger=("l1", "l2"),
             briefed=1,
@@ -494,6 +495,7 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             repo="o/r",
             pr=7,
             run="run-1",
+            rev=3,
         ),
         Budget(
             id="budget",
@@ -563,6 +565,7 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             path="ctx/p/RL001.md",
             records=(("p/RL001", "ctx/p/RL001.md"), ("p/RL002", "ctx/p/RL002.md")),
             error="",
+            tries=1,
         ),
         Curation(id="curate-lane-1", wait=Wait(deadline=50.0), lane="lane-1"),
         Follower(id="cci:ccu", wait=None, attempt=2, tries=1, up=4.0, cursor=99),

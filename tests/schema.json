@@ -670,6 +670,10 @@
       "default": true,
       "type": "str | None"
     },
+    "indexed_rev": {
+      "default": true,
+      "type": "int"
+    },
     "ledger": {
       "default": true,
       "type": "tuple[str, ...]"
@@ -855,6 +859,10 @@
     "title_digest": {
       "default": true,
       "type": "str | None"
+    },
+    "tries": {
+      "default": true,
+      "type": "int"
     },
     "wait": {
       "default": false,
@@ -1057,6 +1065,10 @@
     "repo": {
       "default": true,
       "type": "str"
+    },
+    "rev": {
+      "default": true,
+      "type": "int"
     },
     "run": {
       "default": true,

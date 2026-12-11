@@ -325,10 +325,8 @@ def returned(state: State, event: Event) -> dict[str, Any]:
     pid = f"post-{event.seq}" if event.kind == "say" else reduce.post_id(event) or event.subject
     if isinstance(p := state.subjects.get(pid), Post) and (p.returned or event.kind == "deadline.fired" and not p.open):
         return {"returned": list(p.returned) or [f"it could not be updated after {p.tries} tries"], "doc": p.doc}
-    if event.kind == "effect.failed":
-        op = state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
-        if isinstance(op, context.Pending):
-            return {"context": asdict(op)}
+    if event.kind == "effect.failed" and (op := context.find_op(state, event.subject)) is not None:
+        return {"context": asdict(op)}
     if event.kind == "run.alive" and isinstance(r := state.subjects.get(event.subject), Run) and r.warned:
         hours = round((event.at - r.started) / 3600, 1) if r.started is not None else 0.0
         return {"long_running": {"task": r.about, "hours": hours, "host": r.host}}

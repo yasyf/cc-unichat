@@ -62,6 +62,7 @@ class Lane(Subject):
     model: str | None = None
     context: str | None = None
     indexed: str | None = None
+    indexed_rev: int = 0
     brief: str = ""
     ledger: tuple[str, ...] = ()
     briefed: int = 0
@@ -206,6 +207,7 @@ class Record(Subject):
     repo: str = ""
     pr: int | None = None
     run: str | None = None
+    rev: int = 0
 
 
 @dataclass(frozen=True)
