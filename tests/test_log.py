@@ -1425,3 +1425,41 @@ def test_rebuild_replays_old_decision_answered_events_without_window_state(tmp_p
     assert "undo-dec-3" not in rebuilt.subjects
     assert reduce.undo_until(rebuilt, "dec-3") is None
     assert reduce.RULES["decision.undone"](rebuilt.subjects, "dec-3", {}) == reduce.UNDO_PASSED
+
+
+def test_budget_meta_day_survives_replay_and_rebuild_and_loads_legacy_budget_without_meta_day(tmp_path: Path) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from cc_unichat.spend import ceiling
+
+    la = "America/Los_Angeles"
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    t0 = datetime(2026, 12, 11, 15, 0, tzinfo=ZoneInfo(la)).timestamp()
+    midnight = datetime(2026, 12, 12, 0, 0, tzinfo=ZoneInfo(la)).timestamp()
+
+    db_path = tmp_path / "meta-day.db"
+    events, state = Log(db_path), State()
+    state, _ = events.append(state, t0, "budget.configured", BUDGET, cfg)
+
+    # Legacy saved Budget row without meta_day loads cleanly.
+    raw = json.loads(events.db.execute("select data from subjects where id = ?", (BUDGET,)).fetchone()[0])
+    raw.pop("meta_day", None)
+    events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw), BUDGET))
+    loaded = log.read_state(Log(db_path).db)
+    assert loaded == state and loaded[BUDGET].meta_day is None
+
+    # Day-scoped ceiling persists across replay() and rebuild=True.
+    state, _ = events.append(state, t0 + 60.0, "budget.ceiling", BUDGET, {"ceiling": 1300.0, "source": "auth-1"})
+    replayed = Log(db_path).replay()
+    rebuilt = Log(db_path).replay(rebuild=True)
+    assert replayed == state and rebuilt == state and not rebuilt.defects
+    assert ceiling(replayed, "meta", t0 + 60.0) == pytest.approx(1300.0)
+    assert ceiling(rebuilt, "meta", midnight) == pytest.approx(525.0)
+
+    # Midnight rollover clears meta_day in both saved-state replay and full rebuild.
+    state, _ = events.append(state, midnight, "deadline.fired", BUDGET, {"deadline": midnight})
+    assert state[BUDGET].meta_day is None
+    assert Log(db_path).replay() == state
+    assert Log(db_path).replay(rebuild=True) == state
+    events.db.close()
