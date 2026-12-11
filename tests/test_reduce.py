@@ -1687,3 +1687,80 @@ def test_a_folded_thread_root_still_hosts_its_thread_and_folded_ack_keeps_ask_an
     assert place(story.state, ask2) is None
     story("say", ask2, doc=said("Next note after folded ack."))
     assert story.state[f"post-{story.state.seq}"].to is None
+
+
+def test_synthetic_message_history_corrections_withdraws_and_prune_stay_consistent_on_replay(tmp_path: Path) -> None:
+    from cc_unichat import web
+    from cc_unichat.log import Log
+
+    path = tmp_path / "history.db"
+    log, state = Log(path), State()
+    at = 1_700_000_000.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, box = log.append(state, at, kind, subject, data)
+        return [e for _, e in box]
+
+    step("budget.configured", BUDGET, DEFAULT)
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    step("lane.asked", "lane-a", {"text": "Coordinate release updates"})
+    ask1 = f"ask-{state.seq}"
+
+    # Plain root corrected twice in place.
+    plain_ref = "https://acme.slack.com/archives/C1/p1700000000000100"
+    step("say", ask1, {"doc": said("Draft root v1.")})
+    plain_root = f"post-{state.seq}"
+    step("post.published", plain_root, {"ref": plain_ref, "drawn": "h1"})
+    step("say", ask1, {"doc": said("Corrected root v2."), "withdraws": plain_root})
+    step("post.published", plain_root, {"ref": plain_ref, "drawn": "h2"})
+    step("say", ask1, {"doc": said("Corrected root v3."), "withdraws": plain_root})
+    step("post.published", plain_root, {"ref": plain_ref, "drawn": "h3"})
+
+    # Thread-bearing root with owner reply: corrected in place, then superseded to another thread (root preserved).
+    thread_ref = "https://acme.slack.com/archives/C1/p1700000000000200"
+    step("say", ask1, {"doc": said("Rollout root v1."), "apart": True})
+    thread_root = f"post-{state.seq}"
+    step("post.published", thread_root, {"ref": thread_ref, "drawn": "t1"})
+    step(
+        "owner.said",
+        "https://acme.slack.com/archives/C1/p1700000000000201?thread_ts=1700000000.000200&cid=C1",
+        {"text": "include rollback note", "channel": "C1", "thread": "1700000000.000200"},
+    )
+    reply_ask = f"ask-{state.seq}"
+    step("say", reply_ask, {"doc": said("Rollout root v2 with rollback."), "withdraws": thread_root, "done": True})
+    step("post.published", thread_root, {"ref": thread_ref, "drawn": "t2"})
+    step("say", ask1, {"doc": said("Side note elsewhere."), "withdraws": thread_root, "to": plain_ref})
+    side_post = f"post-{state.seq}"
+    step("post.published", side_post, {"ref": f"{plain_ref[:-3]}105?thread_ts=1700000000.000100&cid=C1", "drawn": "s1"})
+
+    # Already-folded stub pruned safely; repeat prune is a no-op; open decision withdrawn cleanly.
+    stub_ref = "https://acme.slack.com/archives/C1/p1700000000000300"
+    step("say", ask1, {"doc": said("Old stub."), "apart": True})
+    stub = f"post-{state.seq}"
+    step("post.published", stub, {"ref": stub_ref, "drawn": "u1"})
+    step("curated", "lane-a", {"fold": [stub]})
+    step("post.published", stub, {"ref": stub_ref, "drawn": "u2"})
+    step("curated", "lane-a", {"prune": [stub]})
+    step("post.retracted", stub, {})
+    assert step("curated", "lane-a", {"prune": [stub]}) == []
+
+    step("decide", ask1, {"doc": ASKED})
+    dec, card = f"dec-{state.seq}", f"post-{state.seq}"
+    step("post.published", card, {"ref": "https://acme.slack.com/archives/C1/p1700000000000400", "drawn": "c1"})
+    step("say", ask1, {"doc": said("No longer needed."), "withdraws": dec, "apart": True})
+    step("post.published", card, {"ref": "https://acme.slack.com/archives/C1/p1700000000000400", "drawn": "c2"})
+    log.db.close()
+
+    rebuilt = Log(path).replay(rebuild=True)
+    loaded = Log(path).replay()
+    assert rebuilt == state and loaded == state
+    assert state.defects == {}
+    assert state[plain_root].ref == plain_ref and state[plain_root].doc == said("Corrected root v3.")
+    assert state[thread_root].ref == thread_ref and not state[thread_root].gone and not state[thread_root].folded
+    assert not state[reply_ask].open
+    assert state[stub].gone is True and not state[stub].open
+    assert not state[dec].open and state[dec].closed is not None and not state[card].gone
+    proj = web.project(state, at)
+    assert all(p["id"] != stub for ask_row in proj["asks"].values() for p in ask_row["posts"])

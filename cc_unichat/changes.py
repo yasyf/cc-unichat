@@ -554,7 +554,7 @@ def reported(state: State, event: Event) -> Result:
         name, _, number = event.subject.partition("#")
         kw = dict(id=event.subject, wait=None, repo=name, number=int(number), ask=task.ask, lane=task.lane)
         kw |= dict(head=data["head"], active=event.at, run=r, port_of=data.get("port_of"), head_seq=event.seq)
-        change, effects = Change(**kw), []
+        change = Change(**kw)
         effects = [read(change)]
     elif not found.open:
         run = state.subjects.get(data.get("run"))

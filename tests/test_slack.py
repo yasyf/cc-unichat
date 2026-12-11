@@ -1168,3 +1168,52 @@ async def test_a_typed_answer_folds_to_picked_option_or_answered_and_never_raw_t
     story("decision.answered", tapped_dec, answer="Public repo")
     tapped_drawn = await channel.draw(story.state[tapped_post], story.state)
     assert tapped_drawn.blocks[1] == slack.context(f"✅ *Public repo* · {token}")
+
+
+@pytest.mark.anyio
+async def test_in_place_correction_edits_existing_slack_message_and_preserves_decision_buttons(
+    tmp_path: Path, fake: Fake
+) -> None:
+    story = routed()
+    story("decide", "ask-1", doc=QUESTION)
+    dec_id, card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    await run(story, Effect("publish", {"post": card_id}))
+
+    first_doc = {
+        "title": "Status update",
+        "blocks": [{"kind": "text", "text": "First draft."}, {"kind": "text", "text": f"{{{dec_id}|pick now}}"}],
+    }
+    effects = story("say", "ask-1", doc=first_doc, apart=True)
+    post_id = next(e.data["post"] for e in effects if e.kind == "publish")
+    await run(story, Effect("publish", {"post": post_id}))
+    original_ref = story.state[post_id].ref
+    sends_before = len(fake.sent("send"))
+    assert ("ccu:" + dec_id + ":0", "Ship today") in actions(json.loads(flag(fake.sent("send")[-1], "--blocks")))
+
+    # Correct in place: Slack receives edit --url <original_ref>, no new send, no delete, buttons intact.
+    fixed_doc = {
+        "title": "Corrected status",
+        "blocks": [{"kind": "text", "text": "Corrected details."}, {"kind": "text", "text": f"{{{dec_id}|pick now}}"}],
+    }
+    corr = story("say", "ask-1", doc=fixed_doc, withdraws=post_id)
+    assert Effect("publish", {"post": post_id}) in corr
+    await run(story, Effect("publish", {"post": post_id}))
+    assert story.state[post_id].ref == original_ref
+    assert len(fake.sent("send")) == sends_before and fake.sent("delete") == []
+    edit_call = fake.sent("edit")[-1]
+    assert flag(edit_call, "--url") == original_ref
+    edited_blocks = json.loads(flag(edit_call, "--blocks"))
+    assert "Corrected details." in texts(edited_blocks)
+    assert ("ccu:" + dec_id + ":0", "Ship today") in actions(edited_blocks)
+
+    # Repeated redraw with unchanged doc does not issue another Slack edit.
+    edits_before = len(fake.sent("edit"))
+    await run(story, Effect("publish", {"post": post_id}))
+    assert len(fake.sent("edit")) == edits_before
+
+    # Answering the decision still clears the buttons on the corrected post.
+    ans = story("decision.answered", dec_id, answer="Ship today")
+    assert Effect("publish", {"post": post_id}) in ans
+    await run(story, Effect("publish", {"post": post_id}))
+    cleared_blocks = json.loads(flag(fake.sent("edit")[-1], "--blocks"))
+    assert actions(cleared_blocks) == [] and "Corrected details." in texts(cleared_blocks)

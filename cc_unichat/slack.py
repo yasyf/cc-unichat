@@ -115,7 +115,6 @@ class Slack:
         answer = pages.answer_label(dec) if dec and dec.answer is not None else None
         decision, closed = (dec.id, dec.closed) if dec else (None, None)
         rendered = {b.change: asdict(state[b.change]) for b in doc.blocks if isinstance(b, Change)}
-
         cards = {
             id: await self.card(prcard.card(c, wire(decision) if decision else "", doc.options))
             for id, c in rendered.items()
@@ -376,7 +375,6 @@ def layout(doc: Doc, view: View) -> Drawn:
     view = replace(view, question=text)
     marks = [context("🙋 *Needs you:* " + " · ".join(link(view.links.get(t, ""), w) for t, w in view.needs))]
     body = [*head, *(marks if view.needs else [])]
-
     shown = [
         b
         for b in doc.blocks
@@ -456,7 +454,6 @@ def choices(options: Options, decision: str, view: View) -> list[dict[str, Any]]
         for o in options.options
     ]
     items = list(zip(told, tapped(options, decision)))
-
     rows = [
         {
             "type": "section",

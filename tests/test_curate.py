@@ -603,3 +603,83 @@ def test_curation_never_touches_unpublished_posts_or_open_answered_or_withdrawn_
     story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "No longer needed."}]}, withdraws=second_card.about)
     assert "keeps its card form" in (curate.refused(story.state.subjects, "lane-a", {"fold": [second_card.id]}) or "")
     assert second_card.id not in [p.id for p in curate.shown(story.state, "lane-a", folded=True)]
+
+
+def test_curate_prune_repairs_reply_free_folded_stubs_safely_and_protects_live_and_thread_bearing_roots() -> None:
+    story = threaded()
+    story("lane.configured", "lane-b", channel="C2")
+    story("lane.asked", "lane-b", text="other lane")
+    ask_b = f"ask-{story.state.seq}"
+    other_post = story("say", ask_b, doc={"blocks": [{"kind": "text", "text": "other"}]})[0].data["post"]
+    story("post.published", other_post, ref="https://acme.slack.com/archives/C2/p1700000000000910")
+    story("curated", "lane-b", fold=[other_post])
+
+    plain_stub = root_post(story, "stale stub", 810)
+    live_post = root_post(story, "still live", 820)
+    bot_thread_root = root_post(story, "root with bot reply", 830)
+    bot_reply = story(
+        "say", "lane-a", doc={"blocks": [{"kind": "text", "text": "detail"}]}, to=story.state[bot_thread_root].ref
+    )[0].data["post"]
+    story(
+        "post.published",
+        bot_reply,
+        ref="https://acme.slack.com/archives/C1/p1700000000000831?thread_ts=1700000000.000830",
+    )
+    owner_thread_root = root_post(story, "root with owner reply", 840)
+    story(
+        "owner.said",
+        "https://acme.slack.com/archives/C1/p1700000000000841?thread_ts=1700000000.000840&cid=C1",
+        text="following up",
+        channel="C1",
+        thread="1700000000.000840",
+    )
+    story("decide", "ask-2", doc=ASKED)
+    card = next(p.id for p in story.state.of(Post) if p.about.startswith("dec-"))
+    story("post.published", card, ref=f"{THREAD[:-3]}850?thread_ts=1700000000.000100&cid=C1")
+
+    # Simulate legacy folded stubs created before in-place replacement.
+    story("curated", "lane-a", fold=[plain_stub, bot_thread_root, owner_thread_root])
+
+    # Refusals: live/unfolded posts, thread-bearing roots, decision cards, other lanes, and conflicting flags.
+    assert "not a folded stub" in (curate.refused(story.state.subjects, "lane-a", {"prune": [live_post]}) or "")
+    assert "--keep" in (curate.refused(story.state.subjects, "lane-a", {"prune": [bot_thread_root]}) or "")
+    assert "--keep" in (curate.refused(story.state.subjects, "lane-a", {"prune": [owner_thread_root]}) or "")
+    assert "keeps its card form" in (curate.refused(story.state.subjects, "lane-a", {"prune": [card]}) or "")
+    assert "not in lane-a" in (curate.refused(story.state.subjects, "lane-a", {"prune": [other_post]}) or "")
+    assert "cannot both prune" in (
+        curate.refused(story.state.subjects, "lane-a", {"prune": [plain_stub], "keep": [plain_stub]}) or ""
+    )
+
+    # Atomic repair: --prune removes the plain stub while --keep restores the folded thread-bearing roots.
+    effects = story("curated", "lane-a", prune=[plain_stub], keep=[bot_thread_root, owner_thread_root])
+    assert Effect("retract", {"post": plain_stub}) in effects
+    assert Effect("publish", {"post": bot_thread_root}) in effects
+    assert Effect("publish", {"post": owner_thread_root}) in effects
+    assert story.state[plain_stub].gone is True and not story.state[plain_stub].folded and story.state[plain_stub].open
+    assert not story.state[bot_thread_root].folded and not story.state[owner_thread_root].folded
+
+    # Transient retract failure retries up to PUBLISH_TRIES, then closes on post.retracted (or permanent refusal).
+    story.at = story.state[plain_stub].wait.deadline
+    assert story("deadline.fired", plain_stub, deadline=story.at) == [Effect("retract", {"post": plain_stub})]
+    story("post.retracted", plain_stub)
+    assert not story.state[plain_stub].open and story.state[plain_stub].gone is True
+
+    # Safe on repeats: repeating --prune on an already-gone stub is a no-op and does not arm curation.
+    cur_before = story.state.subjects.get("curate-lane-a")
+    assert curate.refused(story.state.subjects, "lane-a", {"prune": [plain_stub]}) is None
+    assert story("curated", "lane-a", prune=[plain_stub]) == []
+    assert story.state.subjects.get("curate-lane-a") == cur_before
+
+    # Permanent retract refusal closes the post cleanly without stalling.
+    stub2 = root_post(story, "unremovable stub", 860)
+    story("curated", "lane-a", fold=[stub2])
+    story("curated", "lane-a", prune=[stub2])
+    assert story.state[stub2].gone and story.state[stub2].open
+    story("effect.failed", "r1", kind="retract", error="SlackRefused('cant_delete_message')", refused={"post": stub2})
+    assert story.state[stub2].gone and not story.state[stub2].open
+
+    # Unsent folded stub (ref=None) prunes cleanly without emitting a Slack delete effect.
+    unsent = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "unsent"}]})[0].data["post"]
+    story.state = story.state.put(replace(story.state[unsent], wait=None, folded=True))
+    assert story("curated", "lane-a", prune=[unsent]) == []
+    assert story.state[unsent].gone is True and not story.state[unsent].open

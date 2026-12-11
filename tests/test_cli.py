@@ -1240,3 +1240,16 @@ async def test_show_change_shortens_prs_and_comments_while_json_and_task_run_sta
 
     assert shown_task.exit_code == 0 and json.loads(shown_task.output)["brief"] == long_brief
     assert shown_run.exit_code == 0 and json.loads(shown_run.output)["result"] == long_result
+
+
+def test_cli_curate_prune_sends_prune_only_when_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(cli, "rpc", lambda kind, subject, **data: sent.append((kind, subject, data)) or {"seq": 4})
+    res1 = CliRunner().invoke(main, ["curate", "lane-a", "--prune", "post-4", "--keep", "post-5"])
+    assert res1.exit_code == 0 and sent[-1] == (
+        "curated",
+        "lane-a",
+        {"fold": [], "keep": ["post-5"], "prune": ["post-4"]},
+    )
+    res2 = CliRunner().invoke(main, ["curate", "lane-a", "--keep", "post-5"])
+    assert res2.exit_code == 0 and sent[-1] == ("curated", "lane-a", {"fold": [], "keep": ["post-5"]})

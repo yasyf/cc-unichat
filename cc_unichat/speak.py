@@ -88,10 +88,13 @@ def dest_of(ch: str, to: str | None, ref: str | None = None) -> tuple[str, ...]:
 
 def in_place(state: State, event: Event, old: Post, to: str | None, apart: bool) -> bool:
     bad = not old.ref or old.gone or "task" in old.doc or "task" in event.data["doc"]
-    gone_edit = isinstance(state.subjects.get(old.about), Decision) or any(
-        "message_not_found" in w for w in old.returned
-    )
-    if bad or gone_edit:
+    owner = state.subjects.get(old.about)
+    if (
+        bad
+        or isinstance(owner, Decision)
+        or type(owner).__name__ == "Page"
+        or any("message_not_found" in w for w in old.returned)
+    ):
         return False
     lane = reduce.lane_of(state, event.subject)
     ch = state[lane].channel if lane and lane in state.subjects else dashboard(event.subject)
