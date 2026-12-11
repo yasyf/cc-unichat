@@ -439,8 +439,9 @@ def test_a_root_published_card_does_not_suppress_its_thread_copy_on_replay() -> 
         "post-5",
         ref="https://acme.slack.com/archives/C1/p1700000000000300?thread_ts=1700000000.000100&cid=C1",
     )
-    assert effects == [Effect("publish", {"post": "post-5.dec-3"})]
-    assert story.state["post-5.dec-3"].to == thread
+    assert effects == [Effect("publish", {"post": "post-3"}), Effect("publish", {"post": "post-5.dec-3"})]
+    assert story.state["post-3"].folded is True and story.state["post-3"].cover == "post-5.dec-3"
+    assert (story.state["post-5.dec-3"].to, story.state["post-5.dec-3"].broadcast) == (thread, True)
 
 
 def test_replaying_a_pre_fix_log_with_duplicate_thread_cards_records_no_defect() -> None:

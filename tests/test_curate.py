@@ -91,12 +91,23 @@ def test_curation_cannot_delete_posts_and_only_offers_keep_or_fold() -> None:
     assert story("curated", "lane-a", keep=[alone], remove=[root]) == [Effect("publish", {"post": alone})]
     assert not story.state[alone].folded and not story.state[root].gone
 
-    effects = story("curated", "lane-a", fold=[alone, root])
-    assert effects == [Effect("publish", {"post": alone}), Effect("publish", {"post": root})]
-    assert story.state[alone].folded is True and story.state[alone].cover == reply_id and not story.state[alone].gone
-    assert story.state[root].folded is True and story.state[root].cover == reply_id and not story.state[root].gone
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [root]}) is not None
+    assert story("curated", "lane-a", fold=[alone, root]) == []
+    assert not story.state[alone].folded and not story.state[root].folded
+
+    effects = story("curated", "lane-a", fold=[alone])
+    assert effects == [Effect("publish", {"post": alone})]
+    assert story.state[alone].folded is True and story.state[alone].cover == root and not story.state[alone].gone
+    assert not story.state[root].folded and not story.state[root].gone
+
     story("curated", "lane-a", fold=[reply_id])
-    assert story.state[root].cover is None and not story.state[root].gone and not story.state[reply_id].gone
+    assert story.state[reply_id].folded is True and not story.state[reply_id].gone
+    assert story("curated", "lane-a", fold=[root]) == [
+        Effect("publish", {"post": root}),
+        Effect("publish", {"post": alone}),
+    ]
+    assert story.state[root].folded is True and story.state[root].cover is None and not story.state[root].gone
+    assert story.state[alone].cover is None and not story.state[alone].gone
 
 
 def root_post(story: Story, text: str, n: int) -> str:
@@ -271,7 +282,7 @@ def test_fold_as_covered_is_offered_only_for_a_later_live_post_with_the_same_abo
     )
     story.state = story.state.put(thread_reply)
     _, root_qs = curate.ask(story.state, {"about": "curate-lane-a", "thread": "C1/1700000000000800"})
-    assert list(root_qs) == [root] and root_qs[root].options == {"keep": "Keep it as it is.", "fold": "Fold it."}
+    assert root_qs == {}
 
 
 def test_bare_fold_and_folded_root_with_replies_say_only_folded() -> None:
@@ -343,12 +354,19 @@ def test_top_level_posts_in_one_dm_are_keyed_apart() -> None:
     story("post.published", reply, ref=reply_ref)
     assert curate.thread(story.state[reply]) == "D1/1700000000000010"
     story.at = story.state["curate-lane-dm"].wait.deadline
+    assert story("deadline.fired", "curate-lane-dm", deadline=story.at) == []
+
+    story.at += 1
+    reply2 = story("say", "lane-dm", doc={"blocks": [{"kind": "text", "text": "follow-up 2"}]}, to=ref1)[0].data["post"]
+    reply2_ref = "https://acme.slack.com/archives/D1/p1700000000000050?thread_ts=1700000000.000010&cid=D1"
+    story("post.published", reply2, ref=reply2_ref)
+    story.at = story.state["curate-lane-dm"].wait.deadline
     effects = story("deadline.fired", "curate-lane-dm", deadline=story.at)
     assert effects == [
         Effect("judge", {"question": "curate", "about": "curate-lane-dm", "thread": "D1/1700000000000010"})
     ]
     context, questions = curate.ask(story.state, effects[0].data)
-    assert list(context["posts"]) == [p1, reply] and list(questions) == [p1]
+    assert list(context["posts"]) == [p1, reply, reply2] and list(questions) == [reply]
 
 
 def test_folding_the_stored_cover_updates_or_clears_the_folded_posts_link() -> None:

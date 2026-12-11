@@ -1068,7 +1068,7 @@ async def test_status_blocks_drop_when_folded_or_ask_closes_and_closing_republis
     await run(story, published_effect(story))
     assert "Running CI" in texts(json.loads(flag(fake.sent("send")[-1], "--blocks")))
 
-    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Plain note."}]})
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Plain note."}]}, apart=True)
     plain_post = published_effect(story).data["post"]
     await run(story, published_effect(story))
 

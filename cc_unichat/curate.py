@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from . import reduce
 from .doc import Doc
 from .hosts import PROFILES, seq
 from .judge import Pick, Questions, question
@@ -28,15 +29,14 @@ class Curation(Subject):
     lane: str
 
 
-def thread(post: Post) -> str:
-    return permalink(post.to if post.to and post.to.startswith("https://") else post.ref, True) or ""
+thread = reduce.thread_key
 
 
 def covers(posts: list[Post]) -> dict[str, str]:
     return {
         p.id: later[-1]
         for i, p in enumerate(posts[:-1])
-        if (later := [q.id for q in posts[i + 1 :] if not q.folded and q.about == p.about and q.id != f"{p.id}.thread"])
+        if (later := [q.id for q in posts[i + 1 :] if q.about == p.about and reduce.valid_cover(p, q)])
     }
 
 
@@ -47,7 +47,8 @@ def shown(state: State, lane: str, *, folded: bool = False) -> list[Post]:
 
 
 def refused(subjects: Mapping[str, Subject], lane: str, data: Mapping[str, Any]) -> str | None:
-    for id in (*data.get("fold", ()), *data.get("keep", ())):
+    fold = tuple(data.get("fold", ()))
+    for id in (*fold, *data.get("keep", ())):
         if isinstance(post := subjects.get(id), Decision):
             return f"{id} is a decision; its card keeps its card form"
         if not isinstance(post, Post) or post.gone or not post.ref:
@@ -56,6 +57,8 @@ def refused(subjects: Mapping[str, Subject], lane: str, data: Mapping[str, Any])
             return f"{id} is the card for {card.id}, which keeps its card form"
         if lane_of(State(subjects=subjects), post.about) != lane:
             return f"{id} is not in {lane}"
+        if id in fold and reduce.root_blocked(subjects, post, fold):
+            return f"{id} is a thread root whose only covering post is in its own thread"
     return None
 
 
@@ -98,12 +101,12 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
 
 def wake(state: State, event: Event, cur: Curation) -> Result:
     posts = shown(state, cur.lane)
-    keys = [thread(p) for p in posts]
+    replies = [thread(p) for p in posts if not reduce.is_root(p)]
     heard = {
         k: seq(a.id) for a in state.of(Ask) if a.source.startswith("https://") and (k := permalink(a.source, True))
     }
-    unanswered = [k for p, k in zip(posts, keys) if seq(p.id) > heard.get(k, 0)]
-    if not (threads := [k for k in dict.fromkeys(unanswered) if keys.count(k) > 1]):
+    unanswered = [k for p in posts if not reduce.is_root(p) and seq(p.id) > heard.get(k := thread(p), 0)]
+    if not (threads := [k for k in dict.fromkeys(unanswered) if replies.count(k) > 1]):
         return state.put(replace(cur, wait=None)), []
     state = state.put(replace(cur, wait=Wait(deadline=event.at + LEASE)))
     return state, [Effect("judge", {"question": "curate", "about": cur.id, "thread": key}) for key in threads]
@@ -149,6 +152,7 @@ def ask(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Question
             PICKS | ({"fold": f"Fold it as covered by `posts.{c}`."} if (c := covered.get(p.id)) else {}),
         )
         for p in posts[:-1]
+        if not reduce.is_root(p)
     }
 
 

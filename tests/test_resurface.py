@@ -88,8 +88,8 @@ def test_a_resurfaced_decision_broadcasts_in_the_asks_thread() -> None:
     story("decide", "ask-1", doc=ASKED)
     story("run.ended", "run-2", outcome="ok")
     first = story.state["post-3"]
-    assert (first.to, first.broadcast) == (thread, False)
-    assert slack.target(first) == ["reply", "--url", thread]
+    assert (first.to, first.broadcast) == (thread, True)
+    assert slack.target(first) == ["reply", "--url", thread, "--broadcast"]
     story("post.published", "post-3", ref=f"{thread[:-3]}200?thread_ts=1700000000.000100&cid=C1")
     deadline = story.state["dec-3"].wait.deadline
     story.at = deadline
@@ -101,7 +101,7 @@ def test_a_resurfaced_decision_broadcasts_in_the_asks_thread() -> None:
     assert slack.target(again) == ["reply", "--url", thread, "--broadcast"]
 
 
-def test_a_card_introduced_by_a_root_post_lives_under_it_only_and_broadcasts_only_on_resurface() -> None:
+def test_a_card_introduced_by_a_root_post_broadcasts_under_it_and_on_resurface() -> None:
     story = routed()
     story("decide", "ask-1", doc=ASKED, apart=True)
     root_card = "https://acme.slack.com/archives/C1/p1700000000000200"
@@ -119,8 +119,8 @@ def test_a_card_introduced_by_a_root_post_lives_under_it_only_and_broadcasts_onl
     assert story.state["post-3"].folded is True and story.state["post-3"].cover == f"{summary_id}.dec-3"
     assert not story.state["post-3"].gone
     threaded_card = story.state[f"{summary_id}.dec-3"]
-    assert (threaded_card.to, threaded_card.broadcast) == (summary_ref, False)
-    assert slack.target(threaded_card) == ["reply", "--url", summary_ref]
+    assert (threaded_card.to, threaded_card.broadcast) == (summary_ref, True)
+    assert slack.target(threaded_card) == ["reply", "--url", summary_ref, "--broadcast"]
 
     card_ref = "https://acme.slack.com/archives/C1/p1700000000000301?thread_ts=1700000000.000300&cid=C1"
     redrew = story("post.published", f"{summary_id}.dec-3", ref=card_ref)
