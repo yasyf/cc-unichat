@@ -470,7 +470,7 @@ def ruling(scope: str, words: str, supersedes: str | None, source: str, ledger: 
 @main.command()
 @click.argument("about")
 @click.argument("doc", type=json.loads)
-@click.option("--page", help="A page of yours to revise in place instead of making a new one.")
+@click.option("--page", help="A page that exists to revise in place, or page-<lane> for a lane's page.")
 def page(about: str, doc: Any, page: str | None) -> None:
     """Draw a page from cc-ui blocks: DOC is {"title", "summary", "glance", "blocks"} with compare, before_after,
     diagram, chart, risk, custom, and live blocks (tasks, cards, progress/steps, scope).

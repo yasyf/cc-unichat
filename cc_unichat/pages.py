@@ -389,11 +389,13 @@ def made(state: State, event: Event) -> Result:
 
 
 core = {k: HANDLERS[k] for k in ("decide", "judge:route", "lane.configured", "post.rewritten")}
+NO_PAGE = (
+    "names no page: --page revises a page that exists or draws page-<lane> for a lane; leave it off to draw a new"
+    " page, and ccu decide draws a decision's page"
+)
 RULES["page"] = lambda s, _, d: (
-    f"{id} is not a page: --page names a page of yours or a new page-... id"
-    if (id := d.get("page")) and not (isinstance(o := s.get(id), Page) or o is None and id.startswith("page-"))
-    else f"{id} names no decision: a decision's page is drawn by ccu decide, and ccu decide --replace redraws it"
-    if id and id.startswith("page-dec-") and id not in s
+    f"{id} {NO_PAGE}"
+    if (id := d.get("page")) and not (isinstance(s.get(id), Page) or isinstance(s.get(id.removeprefix("page-")), Lane))
     else None
 )
 

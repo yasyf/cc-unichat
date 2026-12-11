@@ -415,12 +415,12 @@ def test_a_page_post_about_an_open_decision_carries_its_buttons_and_a_stray_deci
     story("decide", "ask-2", doc=ASKED)
     decision = next(d for d in story.state.subjects if d.startswith("dec-"))
     page = {"title": "The whole story", "blocks": [{"kind": "text", "text": "Pick on the card."}]}
-    story("page", decision, page="page-story", **page)
-    post = next(p for p in story.state.of(Post) if p.about == "page-story")
+    story("page", decision, **page)
+    post = next(p for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
     drawn = asyncio.run(Slack(unused, Path()).draw(post, story.state))
     assert [e["text"]["text"] for e in drawn.blocks[-1]["elements"]] == ["a", "b", "Other"]
     assert refusal(story.state, {"kind": "page", "subject": "ask-2", "data": {"page": "page-dec-1", **page}}) == (
-        "page-dec-1 names no decision: a decision's page is drawn by ccu decide, and ccu decide --replace redraws it"
+        f"page-dec-1 {pages.NO_PAGE}"
     )
 
 

@@ -209,23 +209,26 @@ def test_the_cost_page_and_the_dashboard_draw_the_same_numbers_as_ccu_spend() ->
     assert view["pages"] == {id: pages.view(story.state, id, 0.0) for id in ("cost", "page-lane-a", "page-dec-4")}
 
 
-def test_the_page_tool_writes_only_a_page_of_its_own_or_a_new_page_id() -> None:
+def test_the_page_tool_revises_only_a_page_that_exists_or_draws_a_lanes_own_page() -> None:
     story = asked()
     words = {"title": "Mine", "blocks": [{"kind": "text", "text": "hi"}]}
-    for bad in ("ask-1", "budget"):
+    unknown = ("ask-1", "budget", "page-mine", "page-dec-9", "page-ask-1", "page-nonexistent-probe")
+    for bad in unknown:
         assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": bad, **words}}) == (
-            f"{bad} is not a page: --page names a page of yours or a new page-... id"
+            f"{bad} {pages.NO_PAGE}"
         )
-    for ok in ("page-mine", "page-dec-4", None):
+    for ok in ("page-lane-a", "page-dec-4", None):
         data = words if ok is None else {"page": ok, **words}
         assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": data}) is None
-    story("page", "ask-1", page="ask-1", **words)
-    story("page", "ask-1", page="budget", **words)
-    assert story.state["ask-1"].words == "ship it" and "budget" not in story.state.subjects
-    assert story.state.defects["page:PermissionError"] == 2
-    story("page", "ask-1", page="page-mine", **words)
+    for bad in unknown:
+        story("page", "ask-1", page=bad, **words)
+    assert story.state["ask-1"].words == "ship it" and not set(unknown[1:]) & story.state.subjects.keys()
+    assert story.state.defects["page:PermissionError"] == len(unknown)
     story("page", "ask-1", page="page-dec-4", **words)
-    assert story.state["page-mine"].title == story.state["page-dec-4"].title == "Mine"
+    assert story.state["page-dec-4"].title == "Mine"
+    story.state = story.state.put(Lane(id="lane-b", wait=OWNER, channel="C2"))
+    story("page", "lane-b", page="page-lane-b", **words)
+    assert (story.state["page-lane-b"].about, story.state["page-lane-b"].title) == ("lane-b", "Mine")
 
 
 def test_replaying_a_pre_pr_lane_link_post_records_no_defect_and_keeps_it_resolvable(tmp_path: Path) -> None:
