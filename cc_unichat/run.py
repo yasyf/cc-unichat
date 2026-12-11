@@ -323,8 +323,10 @@ async def environment(run: str, role: str) -> dict[str, str]:
 
 def returned(state: State, event: Event) -> dict[str, Any]:
     pid = f"post-{event.seq}" if event.kind == "say" else reduce.post_id(event) or event.subject
-    if isinstance(post := state.subjects.get(pid), Post) and post.returned:
-        return {"returned": list(post.returned), "doc": post.doc}
+    if isinstance(post := state.subjects.get(pid), Post):
+        lost = [f"it could not be updated after {post.tries} tries"]
+        if why := list(post.returned) or (lost if event.kind == "deadline.fired" and not post.open else []):
+            return {"returned": why, "doc": post.doc}
     if event.kind == "effect.failed":
         op = state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
         if isinstance(op, context.Pending):

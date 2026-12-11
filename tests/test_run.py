@@ -1755,6 +1755,34 @@ def test_a_returned_post_carries_its_return_reasons_in_the_lanes_prompt(
     assert "SlackRefused('channel_not_found')" in refused["returned"][0]
 
 
+def test_a_lost_post_without_refusal_carries_its_return_reason_and_doc_in_the_lanes_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    log, state = Log(tmp_path / "log.db"), State()
+    for kind, subject, data in (
+        ("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        ("judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}),
+        ("task", "ask-1", {"brief": "work"}),
+        ("run.ended", "run-2", {"outcome": "ok"}),
+    ):
+        state, _ = log.append(state, 0.0, kind, subject, data)
+    said = {"blocks": [{"kind": "text", "text": "Progress update."}]}
+    state, _ = log.append(state, 0.0, "say", "ask-1", {"doc": said})
+    post = f"post-{state.seq}"
+    for n in range(1, reduce.PUBLISH_TRIES + 1):
+        state, _ = log.append(
+            state, float(n), "effect.failed", f"9.{n}", {"kind": "publish", "error": "SlackError('500')"}
+        )
+        state, outbox = log.append(
+            state, float(n) * 30.0, "deadline.fired", post, {"deadline": state[post].wait.deadline}
+        )
+    [again] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
+    [lost] = json.loads(run.prompt(state, again))["events"]
+    assert (lost["kind"], lost["subject"], lost["doc"]) == ("deadline.fired", post, said)
+    assert lost["returned"] == [f"it could not be delivered after {reduce.PUBLISH_TRIES} tries"]
+
+
 def test_a_tell_sent_before_the_coordinator_starts_reaches_its_first_prompt_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
