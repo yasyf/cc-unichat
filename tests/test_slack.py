@@ -1161,3 +1161,118 @@ async def test_a_typed_answer_folds_to_picked_option_or_answered_and_never_raw_t
     story("decision.answered", tapped_dec, answer="Public repo")
     tapped_drawn = await channel.draw(story.state[tapped_post], story.state)
     assert tapped_drawn.blocks[1] == slack.context(f"✅ *Public repo* · {token}")
+
+
+@pytest.mark.anyio
+async def test_superseded_decision_links_replacement_handles_late_or_failed_delivery_and_chains(
+    tmp_path: Path, fake: Fake
+) -> None:
+    channel = Slack(fake, tmp_path / "pics")
+    story = asked()
+    await run(story, published_effect(story))
+    old_ref = story.state["post-3"].ref
+
+    # Open replacement dec-B (unpublished so far) and withdraw dec-3 pointing to it via separate title + body ref.
+    story("decide", "ask-1", doc=QUESTION | {"title": "Updated ship day?"})
+    dec_b, post_b = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story.at = 1_700_003_600.0
+    token = "<!date^1700003600^{date_short_pretty} {time}|Nov 14 23:13 UTC>"
+    wd_doc = {
+        "title": "Superseded",
+        "blocks": [
+            {"kind": "text", "text": "Revised with fresh numbers."},
+            {"kind": "text", "text": f"{{{dec_b}|Updated ship day}}"},
+        ],
+    }
+    wd_effects = story("say", "ask-1", doc=wd_doc, withdraws="dec-3")
+    assert Effect("publish", {"post": "post-3"}) in wd_effects
+    assert (
+        pages.closed_line(story.state, story.state["dec-3"]) == "Closed Nov 14 11:13 PM: Superseded — Updated ship day"
+    )
+
+    # Before dec-B publishes (or while its delivery fails), old card renders clean words without raw braces or dead URL.
+    story("effect.failed", "9.0", kind="publish", error="SlackRefused('invalid_blocks')", refused={"post": post_b})
+    before_pub = await channel.draw(story.state["post-3"], story.state)
+    assert before_pub.blocks[1] == slack.context(f"Withdrawn: Superseded — Updated ship day · {token}")
+    assert f"{{{dec_b}|" not in before_pub.blocks[1]["elements"][0]["text"]
+
+    # Repair dec-B via --replace and publish it: dec-3 automatically redraws with a live clickable link to dec-B.
+    story("decide", "ask-1", doc=QUESTION | {"title": "Updated ship day?"}, replaces=dec_b)
+    ref_b = "https://acme.slack.com/archives/C1/p1700000000000200"
+    pub_b_effects = story("post.published", post_b, ref=ref_b, drawn="db")
+    assert Effect("publish", {"post": "post-3"}) in pub_b_effects
+    assert story.state["post-3"].tries == 1
+    with_link = await channel.draw(story.state["post-3"], story.state)
+    assert with_link.blocks[1] == slack.context(f"Withdrawn: Superseded — <{ref_b}|Updated ship day> · {token}")
+    assert story("post.published", "post-3", ref=old_ref, drawn=with_link.digest) == []
+
+    # Replacement moved into a summary post's thread: dec-3 updates to the new live threaded card.
+    said = story(
+        "say", "ask-1", doc={"blocks": [{"kind": "text", "text": f"Thread for {{{dec_b}|Updated ship day}}."}]}
+    )
+    summary_id = said[0].data["post"]
+    story("post.published", summary_id, ref="https://acme.slack.com/archives/C1/p1700000000000250")
+    ref_b_thread = "https://acme.slack.com/archives/C1/p1700000000000251?thread_ts=1700000000.000250&cid=C1"
+    moved_effects = story("post.published", f"{summary_id}.{dec_b}", ref=ref_b_thread, drawn="dbt")
+    assert Effect("publish", {"post": "post-3"}) in moved_effects
+    moved_draw = await channel.draw(story.state["post-3"], story.state)
+    assert moved_draw.blocks[1] == slack.context(f"Withdrawn: Superseded — <{ref_b_thread}|Updated ship day> · {token}")
+
+    # Multi-hop replacement chain dec-3 -> dec-B -> dec-C:
+    # While dec-C is still unpublished, dec-3 falls back to dec-B's live card; once dec-C publishes, both jump to dec-C.
+    story("decide", "ask-1", doc=QUESTION | {"title": "Final ship day?"})
+    dec_c, post_c = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story(
+        "say",
+        "ask-1",
+        doc={"blocks": [{"kind": "text", "text": f"Replaced by {{{dec_c}|Final ship day}}."}]},
+        withdraws=dec_b,
+    )
+    fallback_draw = await channel.draw(story.state["post-3"], story.state)
+    assert fallback_draw.blocks[1] == slack.context(
+        f"Withdrawn: Superseded — <{ref_b_thread}|Updated ship day> · {token}"
+    )
+
+    ref_c = "https://acme.slack.com/archives/C1/p1700000000000300"
+    pub_c_effects = story("post.published", post_c, ref=ref_c, drawn="dc")
+    assert {"post-3", f"{summary_id}.{dec_b}"} <= {e.data["post"] for e in pub_c_effects if e.kind == "publish"}
+    chain_draw = await channel.draw(story.state["post-3"], story.state)
+    assert chain_draw.blocks[1] == slack.context(f"Withdrawn: Superseded — <{ref_c}|Updated ship day> · {token}")
+
+    # Answering dec-C does not spuriously redraw dec-3 and keeps its link intact.
+    ans_effects = story("decision.answered", dec_c, answer="Ship today")
+    assert "post-3" not in {e.data["post"] for e in ans_effects if e.kind == "publish"}
+    after_ans = await channel.draw(story.state["post-3"], story.state)
+    assert after_ans.blocks[1] == slack.context(f"Withdrawn: Superseded — <{ref_c}|Updated ship day> · {token}")
+
+    # Cycle in closed refs terminates safely without recursion errors.
+    story.state = story.state.put(replace(story.state[dec_c], closed="Loop {dec-3|back}"))
+    assert slack.trail("dec-3", story.state)
+
+
+@pytest.mark.anyio
+async def test_superseded_pr_approval_links_to_the_newer_approval_card_once_published(
+    tmp_path: Path, fake: Fake
+) -> None:
+    from tests.test_changes import APPROVAL, CARD, H1, H2, built, grade, pull, read
+
+    story = built(verdict="green")
+    story("post.published", CARD, ref=ROOT)
+    story.at = 1_700_003_600.0
+    token = "<!date^1700003600^{date_short_pretty} {time}|Nov 14 23:13 UTC>"
+    story("github", "o/r", **pull("g1", H2))
+    read(story, H2)
+    grade(story, H2, verdict="green")
+    new_approval = f"o/r#7@{H2[:7]}"
+    new_post = next(p for p in story.state.of(Post) if p.about == new_approval)
+
+    channel = Slack(fake, tmp_path / "pics")
+    before = await channel.draw(story.state[CARD], story.state)
+    assert before.blocks[1] == slack.context(f"Withdrawn: the PR changed · {token}")
+
+    new_ref = "https://acme.slack.com/archives/C1/p1700000000000400"
+    pub_effects = story("post.published", new_post.id, ref=new_ref, drawn="d2")
+    assert Effect("publish", {"post": CARD}) in pub_effects
+    after = await channel.draw(story.state[CARD], story.state)
+    assert after.blocks[1] == slack.context(f"Withdrawn: <{new_ref}|the PR changed> · {token}")
+    assert story.state[APPROVAL].closed == "the PR changed"

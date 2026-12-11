@@ -13,8 +13,7 @@ AGAIN = {int(rank): float(seconds) for rank, seconds in PROFILES["resurface"].it
 
 def waiting(state: State, decision: Decision) -> list[Ask]:
     asks = [state[id] for id in sorted(blocking(holders(state), decision.id)) if isinstance(state[id], Ask)]
-    own = owning(state, decision.id)
-    return asks or ([own] if own else [])
+    return asks or ([own] if (own := owning(state, decision.id)) else [])
 
 
 def due(state: State, event: Event, decision: Decision) -> Decision:
@@ -23,15 +22,13 @@ def due(state: State, event: Event, decision: Decision) -> Decision:
 
 
 def armed(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    if bare := [d for d in after.live(Decision) if d.wait.deadline is None]:
-        after = after.put(*(due(after, event, d) for d in bare))
-    return after, effects
+    bare = [due(after, event, d) for d in after.live(Decision) if d.wait.deadline is None]
+    return (after.put(*bare) if bare else after), effects
 
 
 def resurface(state: State, event: Event, decision: Decision) -> Result:
     state = state.put(due(state, event, decision))
-    posts = [p for p in state.of(Post) if p.about == decision.id and not p.draft]
-    shown = [p for p in posts if p.ref and not p.where.startswith(WEB)]
+    shown = [p for p in state.of(Post) if p.about == decision.id and p.ref and not (p.draft or p.where.startswith(WEB))]
     if not (live := [p for p in shown if not p.gone]):
         return state, []
     last = max(live, key=lambda p: (not p.folded, p.at, post_key(p)))
