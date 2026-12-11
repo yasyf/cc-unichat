@@ -210,15 +210,22 @@ class Daemon:
         self.state, self.ready = state, True
 
     def submit(
-        self, kind: str, subject: str, data: Mapping[str, Any], done: str | None = None, queued: int | None = None
+        self,
+        kind: str,
+        subject: str,
+        data: Mapping[str, Any],
+        done: str | None = None,
+        queued: int | None = None,
+        *,
+        drain: bool = True,
     ) -> State:
         if not self.ready:
             raise RuntimeError(STARTING)
         if (drift := self.now() - time.monotonic()) - self.drift > SLEPT:
             self.drift = drift
-            self.submit("host.woke", "host", {})
+            self.submit("host.woke", "host", {}, drain=False)
         self.drift = drift
-        if done is None and kind not in ("deadline.fired", "daemon.started", "host.woke"):
+        if drain and done is None and kind not in ("deadline.fired", "daemon.started", "host.woke"):
             self.drain()
         before, at = self.state, self.now()
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
@@ -265,9 +272,12 @@ class Daemon:
         self.drain()
         self.arm()
 
-    def resume(self) -> None:
+    def flush(self) -> None:
         for row_id, kind, subject, data in self.log.queued():
             self.submit(kind, subject, data, queued=row_id)
+
+    def resume(self) -> None:
+        self.flush()
         for id, effect in self.log.pending():
             self.spawn(id, effect)
         self.arm()
@@ -332,12 +342,12 @@ class Daemon:
             where, terms = "(? in ('', kind)) and (? in ('', subject)) and instr(data, ?) > 0", (of, subject, text)
             got = self.log.page(where, data.get("after", 0), before, data.get("limit", 50), terms)
             return {"events": [asdict(e) for e in got]}
+        self.flush()
+        self.drain()
         if kind == "task" and ((request.get("data") or {}).get("needs") or {}).get("fyi"):
             subject = found.id if (found := reduce.owning(self.state, subject)) else subject
         if kind == "task" and data.get("role") == hosts.JOB:
-            r = self.state.subjects.get(data.get("run"))
-            t = self.state.subjects.get(r.about) if isinstance(r, Run) else None
-            if isinstance(t, Task):
+            if (t := changes.task_of(self.state, data.get("run"))) is not None:
                 subject = subject or t.ask
                 data = {**data, "repo": t.repo} if not data.get("repo") and t.repo else data
         if kind == "change.reported":
@@ -356,7 +366,7 @@ class Daemon:
             refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
             self.submit("tool.refused", subject, refused)
             return {"refused": f"{kind} {subject} cannot be applied: {detail}"}
-        state = self.submit(kind, subject, data)
+        state = self.submit(kind, subject, data, drain=False)
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
