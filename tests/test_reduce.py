@@ -1193,7 +1193,7 @@ def test_posts_for_a_reply_ask_answer_in_his_thread_then_start_and_follow_their_
 
     story("say", drive_ask, doc=said("Three spikes done."))
     status_next = f"post-{story.state.seq}"
-    assert story.state[status_next].to == drive_root
+    assert story.state[status_next].to is None
 
     story("decide", drive_ask, doc=ASKED)
     dec_post = f"post-{story.state.seq}"
@@ -1203,7 +1203,7 @@ def test_posts_for_a_reply_ask_answer_in_his_thread_then_start_and_follow_their_
     page_id = f"page-{story.state.seq}"
     story("judge.answered", page_id, question="page", waits=False, breaks=[], contradicts=[])
     [page_post] = [p for p in story.state.of(Post) if p.about == page_id]
-    assert page_post.to == drive_root
+    assert page_post.to is None
 
     story("say", drive_ask, doc=said("Linking back."), to=root_post)
     back_post = f"post-{story.state.seq}"
@@ -1350,12 +1350,15 @@ def test_answered_requires_a_live_non_retracted_post_in_his_source_thread() -> N
     story("say", ask1, doc=said("Follow-up after answer."))
     assert story.state[f"post-{story.state.seq}"].to is None
 
-    story("curated", "store-v2", fold=[ack1])
-    assert story.state[ack1].folded is True and not story.state[ack1].gone
+    story("say", ask1, doc=said("Revised reply here."), withdraws=ack1)
+    ack2 = f"post-{story.state.seq}"
+    assert story.state[ack2].to == reply_url
+    story("post.published", ack2, ref=f"{ack_url[:-3]}305?thread_ts=1700000000.000100&cid=C1")
+    assert story.state[ack1].folded is True and story.state[ack1].cover == ack2 and not story.state[ack1].gone
     story("say", ask1, doc=said("Follow-up after fold."))
     assert story.state[f"post-{story.state.seq}"].to is None
 
-    story.state = story.state.put(replace(story.state[ack1], gone=True))
+    story.state = story.state.put(replace(story.state[ack1], gone=True), replace(story.state[ack2], gone=True))
     story("say", ask1, doc=said("Re-answering after legacy retract."))
     assert story.state[f"post-{story.state.seq}"].to == reply_url
 
@@ -1409,8 +1412,8 @@ def test_step_three_picks_latest_matching_root_by_seq_regardless_of_dict_order()
     story("judge.answered", p2, question="post")
     story("post.published", p2, ref=root2)
 
-    story("say", ask, doc=said("Follow latest root."))
-    assert story.state[f"post-{story.state.seq}"].to == root2
+    story("say", ask, doc=said("Next drive update stays at root."))
+    assert story.state[f"post-{story.state.seq}"].to is None
     story("say", ask, doc=said("Force apart."), apart=True)
     assert story.state[f"post-{story.state.seq}"].to is None
     story("say", ask, doc=said("Force explicit."), to=root1)
@@ -1428,7 +1431,7 @@ def test_step_three_picks_latest_matching_root_by_seq_regardless_of_dict_order()
     forward = story.state
     reversed_state = State(subjects=dict(reversed(list(forward.subjects.items()))), seq=forward.seq)
     for st in (forward, reversed_state):
-        assert place(st, ask) == root2
+        assert place(st, ask) is None
         assert place(st, dec_id) == dec_root2
 
 
@@ -1654,10 +1657,12 @@ def test_a_published_post_with_undrawn_pictures_tallies_one_picture_failed_defec
     assert story.state.defects == {"picture.failed": 2}
 
 
-def test_a_folded_thread_root_still_hosts_its_thread_and_folded_ack_keeps_ask_answered() -> None:
+def test_drive_updates_post_at_root_instead_of_under_a_folded_root_and_ack_stays_in_thread() -> None:
     root_url = "https://acme.slack.com/archives/C1/p1700000000000100"
+    root2_url = "https://acme.slack.com/archives/C1/p1700000000000150"
     reply_url = "https://acme.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100&cid=C1"
     ack_url = "https://acme.slack.com/archives/C1/p1700000000000300?thread_ts=1700000000.000100&cid=C1"
+    ack2_url = "https://acme.slack.com/archives/C1/p1700000000000301?thread_ts=1700000000.000100&cid=C1"
 
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
@@ -1666,25 +1671,32 @@ def test_a_folded_thread_root_still_hosts_its_thread_and_folded_ack_keeps_ask_an
     ask1 = f"ask-{story.state.seq}"
     story("say", ask1, doc=said("Release started."))
     root = f"post-{story.state.seq}"
-    story("judge.answered", root, question="post")
     story("post.published", root, ref=root_url)
 
-    story("curated", "lane-a", fold=[root])
-    assert story.state[root].folded is True and not story.state[root].gone
-    assert place(story.state, ask1) == root_url
-    story("say", ask1, doc=said("Still in the folded root's thread."))
-    assert story.state[f"post-{story.state.seq}"].to == root_url
+    # Without a replacement, root cannot be bare-folded; a root replacement folds it and later updates still go to root.
+    assert story("curated", "lane-a", fold=[root]) == []
+    assert not story.state[root].folded
+    story("say", ask1, doc=said("Release v2."), withdraws=root)
+    root2 = f"post-{story.state.seq}"
+    assert story.state[root2].to is None
+    story("post.published", root2, ref=root2_url)
+    assert story.state[root].folded is True and story.state[root].cover == root2
+    assert place(story.state, ask1) is None
+    story("say", ask1, doc=said("Next milestone visible at root."))
+    assert story.state[f"post-{story.state.seq}"].to is None
 
     story("owner.said", reply_url, text="check logs", channel="C1", thread="1700000000.000100")
     ask2 = f"ask-{story.state.seq}"
     story("say", ask2, doc=said("Logs look clean."))
     ack = f"post-{story.state.seq}"
     assert story.state[ack].to == reply_url
-    story("judge.answered", ack, question="post")
     story("post.published", ack, ref=ack_url)
 
-    story("curated", "lane-a", fold=[ack])
-    assert story.state[ack].folded is True and not story.state[ack].gone
+    story("say", ask2, doc=said("Logs verified clean."), withdraws=ack)
+    ack2 = f"post-{story.state.seq}"
+    assert story.state[ack2].to == reply_url
+    story("post.published", ack2, ref=ack2_url)
+    assert story.state[ack].folded is True and story.state[ack].cover == ack2
     assert place(story.state, ask2) is None
     story("say", ask2, doc=said("Next note after folded ack."))
     assert story.state[f"post-{story.state.seq}"].to is None
