@@ -351,18 +351,8 @@ def brief(out: Mapping[str, Any], top: int = 10) -> str:
         for name, (u, c) in out["ceilings"].items()
     ]
     by = out["by"]
-    parts = [
-        f"Spend {out['day']}: {usd(out['dollars'])}",
-        "Ceilings:",
-        *caps,
-        f"By lane ({len(by['lane'])}):",
-        *ranked(by["lane"], top),
-        "By role:",
-        *ranked(by["role"]),
-        "By model:",
-        *ranked(by["model"]),
-        f"Per merged change: {usd(out['per_merged_change'])}",
-        f"Per answered ask: {usd(out['per_answered_ask'])}",
-        f"Meta share: {out['meta_share']:.0%}",
-    ]
-    return "\n".join(parts)
+    head = [f"Spend {out['day']}: {usd(out['dollars'])}", "Ceilings:", *caps]
+    sections = ((f"By lane ({len(by['lane'])})", "lane", top), ("By role", "role", None), ("By model", "model", None))
+    rows = [s for title, k, n in sections for s in (f"{title}:", *ranked(by[k], n))]
+    tail = [f"Per merged change: {usd(out['per_merged_change'])}", f"Per answered ask: {usd(out['per_answered_ask'])}"]
+    return "\n".join([*head, *rows, *tail, f"Meta share: {out['meta_share']:.0%}"])

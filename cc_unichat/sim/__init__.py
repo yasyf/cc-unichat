@@ -46,9 +46,7 @@ class Trace:
 
 
 def after(seconds: float) -> asyncio.Future[None]:
-    loop = asyncio.get_running_loop()
-    done = loop.create_future()
-    loop.call_later(seconds, done.set_result, None)
+    (loop := asyncio.get_running_loop()).call_later(seconds, (done := loop.create_future()).set_result, None)
     return done
 
 
@@ -57,37 +55,31 @@ def renamed(data: Any, ids: Mapping[int, int]) -> Any:
 
 
 def scripted(scenario: Scenario, daemon: Daemon, was: dict[int, int], ids: dict[int, int]) -> dict[str, Executor]:
-    asked = [(answer.get("question", "route"), answer) for answer in scenario.judge]
-    queues = {question: iter([a for q, a in asked if q == question]) for question, _ in asked}
-    turns = {r: iter([t for t in scenario.turns if t["role"] == r]) for r in {t["role"] for t in scenario.turns}}
+    def by(items: list[Mapping[str, Any]], key: str, default: str = "") -> dict[str, Any]:
+        return {k: iter([x for x in items if x.get(key, default) == k]) for k in {x.get(key, default) for x in items}}
+
+    queues, turns = by(scenario.judge, "question", "route"), by(scenario.turns, "role")
+    stubbed = by(scenario.outcomes, "effect")
     unread = {"advice": {"note": None}, "defect": {"cluster": "new"}, "checkback_note": {"note": None}}
     unread |= {"page": {"breaks": []}, "picks": {"answer": None, "picked": []}}
-
-    async def react(id: str, effect: Effect, state: State) -> Outcome:
-        return "reacted", effect.data["ref"], {"emoji": effect.data.get("emoji")}
-
-    async def hear(id: str, effect: Effect, state: State) -> Outcome:
-        return "transport.heard", TRANSPORT, {"channels": effect.data["channels"]}
 
     async def judge(id: str, effect: Effect, state: State) -> Outcome:
         question = effect.data["question"]
         answer = next(queues.get(question, iter(())), unread.get(question))
         return "judge.answered", effect.data["about"], {"question": question, **answer}
 
-    async def publish(id: str, effect: Effect, state: State) -> Outcome:
-        return "post.published", effect.data["post"], {"ref": f"sim/{id}"}
+    replies = {
+        "react": lambda i, d: ("reacted", d["ref"], {"emoji": d.get("emoji")}),
+        "hear": lambda i, d: ("transport.heard", TRANSPORT, {"channels": d["channels"]}),
+        "publish": lambda i, d: ("post.published", d["post"], {"ref": f"sim/{i}"}),
+        "rewrite": lambda i, d: ("post.rewritten", d["post"], {"doc": d["doc"], "was": d["doc"]}),
+        "channel.create": lambda i, d: ("lane.configured", d["lane"], {"channel": f"CSIM{d['lane'].upper()[:8]}"}),
+        "title": lambda i, d: ("titled", d["about"], {"title": d["text"][:40], "text": d["text"]}),
+        "canvas": lambda i, d: ("canvas.drawn", d["lane"], {"digest": "sim"}),
+    }
 
-    async def rewrite(id: str, effect: Effect, state: State) -> Outcome:
-        return "post.rewritten", effect.data["post"], {"doc": effect.data["doc"], "was": effect.data["doc"]}
-
-    async def channel_create(id: str, effect: Effect, state: State) -> Outcome:
-        return "lane.configured", effect.data["lane"], {"channel": f"CSIM{effect.data['lane'].upper()[:8]}"}
-
-    async def title(id: str, effect: Effect, state: State) -> Outcome:
-        return "titled", effect.data["about"], {"title": effect.data["text"][:40], "text": effect.data["text"]}
-
-    async def canvas(id: str, effect: Effect, state: State) -> Outcome:
-        return "canvas.drawn", effect.data["lane"], {"digest": "sim"}
+    async def reply(id: str, effect: Effect, state: State) -> Outcome:
+        return replies["react" if effect.kind == "status" else effect.kind](id, effect.data)
 
     async def run(effect_id: str, effect: Effect, state: State) -> Outcome | None:
         turn, rid = next(turns[effect.data["role"]]), effect.data["run"]
@@ -102,9 +94,6 @@ def scripted(scenario: Scenario, daemon: Daemon, was: dict[int, int], ids: dict[
                 raise Refused(why)
             ids[was.setdefault(id(entry), got["seq"])] = got["seq"]
         return "run.ended", rid, {"outcome": turn.get("outcome", "ok"), "dollars": turn.get("dollars", 0.0)}
-
-    effects = [o["effect"] for o in scenario.outcomes]
-    stubbed = {e: iter([s for s in scenario.outcomes if s["effect"] == e]) for e in effects}
 
     async def stub(id: str, effect: Effect, state: State) -> Outcome:
         outcome = renamed(next(stubbed[effect.kind]), ids)
@@ -127,8 +116,7 @@ def scripted(scenario: Scenario, daemon: Daemon, was: dict[int, int], ids: dict[
         await follow(lines(), ack, daemon.submit, scenario.owner)
         return "transport.lost", TRANSPORT, {**attempt, "error": "the scenario has no more Slack frames"}
 
-    table = dict(react=react, hear=hear, judge=judge, publish=publish, title=title, canvas=canvas, subscribe=subscribe)
-    table |= dict(rewrite=rewrite, status=react) | {"channel.create": channel_create, "run.start": run}
+    table = dict.fromkeys((*replies, "status"), reply) | {"judge": judge, "run.start": run, "subscribe": subscribe}
     return table | dict.fromkeys(stubbed, stub)
 
 
