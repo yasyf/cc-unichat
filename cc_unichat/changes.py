@@ -344,7 +344,7 @@ def asks(change: Change) -> bool:
 def waited(state: State, change: Change) -> Wait:
     if change.approval and (approval := state.subjects.get(change.approval)) and approval.open:
         return Wait(until=frozenset({change.approval}), deadline=change.active + IDLE)
-    if change.held or change.idles > 1:
+    if change.held:
         return OWNER
     if change.judging or checking(change, change.span):
         return Wait(deadline=change.judged + VERDICT_LEASE)
@@ -811,10 +811,8 @@ def expired(state: State, event: Event, change: Change) -> Result:
         return advance(state, event, replace(change, faithful=False), [])
     if change.approval and (card := state.subjects.get(change.approval)) is not None and card.open:
         return advance(state, event, replace(change, active=event.at), [read(change)])
-    change = replace(change, active=event.at, idles=change.idles + 1)
-    if change.idles > 1:
-        return advance(state.defect("change.idle"), event, change, [])
-    return advance(state, event, change, [read(change)], tell=True)
+    tell = change.ready and not change.idles
+    return advance(state, event, replace(change, active=event.at, idles=change.idles + 1), [read(change)], tell=tell)
 
 
 WAKE[Change] = expired
