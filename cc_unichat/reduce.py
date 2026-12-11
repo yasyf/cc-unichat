@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import JOB, capped, holds, host, queued, running, seq
+from .hosts import JOB, PROFILES, VALID_REPO, capped, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -755,20 +755,71 @@ def task(state: State, event: Event) -> Result:
     return state, [*effects, *([Effect("judge", {"question": "advice", "about": id})] if judged else [])]
 
 
+def stop_followup(state: State, task: Task, data: Mapping[str, Any]) -> Task | None:
+    if not isinstance(raw := data.get("followup"), str) or not (brief := raw.strip()):
+        return None
+    role, repo = data.get("role") or "operator", data.get("repo")
+    repo = repo or (task.repo if role == "implement" else None)
+    hit = (t for t in state.of(Task) if t.needs.get("from_stop") == task.id)
+    return next((t for t in hit if (t.brief, t.role, t.repo) == (brief, role, repo)), None)
+
+
+def stop_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
+    if not isinstance(target := subjects.get(id), Task):
+        return f"{id} is not a task"
+    if ("role" in data or "repo" in data) and "followup" not in data:
+        return "--role and --repo require --followup"
+    if "followup" not in data:
+        return None
+    if target.role == "parent":
+        return "cannot attach --followup to a parent question"
+    if not (isinstance(f := data["followup"], str) and f.strip()):
+        return "--followup must be non-empty"
+    if (role := data.get("role") or "operator") not in PROFILES["role"] or role in (
+        "owner",
+        "side",
+        "judge",
+        "parent",
+        JOB,
+    ):
+        return f"followup role {role!r} must be a surviving task role, not a shell job"
+    if role == "implement" and not (data.get("repo") or target.repo):
+        return "--role implement needs --repo"
+    if (r := data.get("repo")) and not (isinstance(r, str) and VALID_REPO.fullmatch(r)):
+        return f"invalid --repo {r!r}: expected owner/repo"
+    return None
+
+
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
-    if not (task := state[event.subject]).open:
+    task, data = state[event.subject], event.data
+    raw = data.get("followup")
+    brief = raw.strip() if isinstance(raw, str) and raw.strip() else ""
+    create = bool(brief) and stop_followup(state, task, data) is None
+    if not task.open and not create:
         return state, []
-    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
-    lease = Wait(deadline=event.at + CHECK_LEASE)
-    stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
-    out = "answered" if (parent_task := task.role == "parent") else "stopped"
-    state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
+    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"] if task.open else []
+    effects, parent_task = [], False
+    if task.open:
+        lease = Wait(deadline=event.at + CHECK_LEASE)
+        stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
+        out = "answered" if (parent_task := task.role == "parent") else "stopped"
+        state = state.put(replace(task, wait=None, outcome=out, why=data["why"]), *stopped)
+    if create:
+        role = data.get("role") or "operator"
+        repo = data.get("repo") or (task.repo if role == "implement" else None)
+        needs = {"from_stop": task.id, "stop_why": data["why"]}
+        ft = Task(id=f"task-{event.seq}", wait=OWNER, ask=task.ask, lane=task.lane, brief=brief, needs=needs)
+        state, more = schedule(state.put(replace(ft, rank=task.rank, role=role, repo=repo)), event)
+        effects += more
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
     if parent_task or (state[task.lane].run is None and left):
         state = deliver(state, task.lane, event, task.ask)
-    state, effects = settle(state, task.lane, event)
-    return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+    state, more = settle(state, task.lane, event)
+    return state, [*effects, *more, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+
+
+RULES["task.stopped"] = stop_rule
 
 
 @on("judge:checkback")
