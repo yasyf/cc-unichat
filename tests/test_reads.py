@@ -547,7 +547,11 @@ async def test_cli_and_daemon_accept_reused_number_and_keep_old_record_addressab
         assert daemon.state[new.id].ready is False and daemon.state[new.id].why == "reviewing"
         assert daemon.state[PR].ready is True and daemon.state[PR].title == "old PR"
 
-        ready = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", PR, "--ready"])
+        missing_head = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", PR, "--ready"])
+        assert missing_head.exit_code == 1 and f"--head {H2}" in missing_head.output
+        assert daemon.state[new.id].ready is False and daemon.state[new.id].why == "reviewing"
+
+        ready = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", PR, "--head", H2, "--ready"])
         assert ready.exit_code == 0, ready.output
         assert daemon.state[new.id].ready is True
 
