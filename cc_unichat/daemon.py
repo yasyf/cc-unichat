@@ -22,7 +22,7 @@ SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell".split()
+    "lane.asked ask.deliverable curated problem tell receipt.opened receipt.updated receipt.closed".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
@@ -49,6 +49,13 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
         return None if ok else f"{subject} is outside this run's lane"
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
+        return f"{subject} is outside this run's lane"
+    if kind == "receipt.opened" and not ((local and not data.get("run")) or (lane and lane == subject)):
+        return f"{subject} is outside this run's lane"
+    if kind in ("receipt.updated", "receipt.closed") and not (
+        (local and not data.get("run"))
+        or (lane and getattr(subjects.get(subject), "lane", None) == lane and data.get("lane") in (None, lane))
+    ):
         return f"{subject} is outside this run's lane"
     if kind == "lane.asked":
         parent, target = data.get("parent"), subjects.get(subject)
@@ -352,7 +359,9 @@ class Daemon:
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
-        return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
+        extra = {"id": f"ask-{state.seq}"} if kind == "lane.asked" else {}
+        extra |= {"id": f"rcpt-{state.seq}"} if kind == "receipt.opened" else {}
+        return {"seq": state.seq} | extra
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
         if self.ready and request["kind"] in ("say", "decide"):

@@ -1025,6 +1025,72 @@
       "type": "Wait | None"
     }
   },
+  "Receipt": {
+    "ask": {
+      "default": true,
+      "type": "str | None"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "interval": {
+      "default": true,
+      "type": "float"
+    },
+    "kind": {
+      "default": true,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "owner": {
+      "default": false,
+      "type": "str"
+    },
+    "proof": {
+      "default": true,
+      "type": "str"
+    },
+    "retained": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
+    },
+    "spec": {
+      "default": true,
+      "type": "Mapping[str, Any]"
+    },
+    "status": {
+      "default": true,
+      "type": "str"
+    },
+    "target": {
+      "default": true,
+      "type": "str"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
+    "token": {
+      "default": false,
+      "type": "str"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
   "Record": {
     "cites": {
       "default": true,

@@ -41,6 +41,7 @@ from cc_unichat.model import (
     until,
 )
 from cc_unichat.pages import Page
+from cc_unichat.receipts import Receipt
 from cc_unichat.spend import BUDGET, DEFAULT, Budget, Raise
 from tests import schema
 from tests.walk import walk
@@ -569,6 +570,19 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
         Transport(id="transport", wait=None, attempt=1, tries=0, up=5.0, cursor=0, error="eof", lost=3.0),
         Heard(id="heard:f1", wait=None, kind="owner.said", at=6.0),
         Undo(id="undo-dec-1", wait=Wait(deadline=600.0), decision="dec-1"),
+        Receipt(
+            id="rcpt-1",
+            wait=Wait(deadline=3600.0),
+            lane="lane-1",
+            owner="lane-1",
+            token="tok-1",
+            ask="ask-1",
+            kind="compute",
+            spec={"size": "large"},
+            target="ext-1",
+            retained=("vol-1",),
+            status="active",
+        ),
     ]
     kinds = log.kinds().items()
     concrete = {name for name, cls in kinds if cls is not Subject and cls.__module__.startswith("cc_unichat.")}

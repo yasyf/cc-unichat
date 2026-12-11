@@ -948,7 +948,9 @@ def lane_work(state: State) -> tuple[list[Lane], dict[str, set[str]], dict[str, 
         elif type(s) is model.Record and s.kind == "deviation":
             devs.append(s)
         elif not (type(s) is Run and s.role == "judge") and (
-            isinstance(s, Ask | Task | Decision | Post | Run) or getattr(s, "ask", None) is not None
+            isinstance(s, Ask | Task | Decision | Post | Run)
+            or getattr(s, "ask", None) is not None
+            or type(s).__name__ == "Receipt"
         ):
             if lid := lane_of(state, s.about) if type(s) is Post else getattr(s, "lane", None):
                 work.setdefault(lid, set()).add(s.id)
