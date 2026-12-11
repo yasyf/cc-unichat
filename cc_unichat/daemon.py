@@ -133,6 +133,8 @@ def mail(ev: Event) -> dict[str, str]:
         return {"kind": "change", "text": f"{pr} {'closed' if d.get('gone') else d['state']}"}
     if ev.kind == "task.stopped":
         return {"kind": ev.kind, "text": f"{ev.subject}: {d.get('why', '')}"}
+    if ev.kind == "host.release.skipped":
+        return {"kind": ev.kind, "text": f"{ev.subject}: skipped workspace {d.get('workspace')} on {d.get('host')}"}
     return {"kind": ev.kind, "text": f"{d['lane']}: {body}" if ev.kind == "cci.record" and d.get("lane") else body}
 
 
@@ -273,7 +275,9 @@ class Daemon:
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
-        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
+        skip, done = self.log.last_at("host.release.skipped"), self.log.last_at("host.released")
+        left = [r.id for r in reduce.stranded(self.state, skip, done)]
+        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at), ("stranded", left)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
         if stale := {
             id
