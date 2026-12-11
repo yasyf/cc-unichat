@@ -426,17 +426,9 @@ def put(state: State, event: Event) -> Result:
                 )
             )
         files.append({"id": p["id"], "path": rel_path, "text": text, "title": p["title"]})
-    payload: dict[str, Any] = {
-        "repo": first["repo"],
-        "base": first["base"],
-        "path": first["path"],
-        "id": first["id"],
-        "title": first["title"],
-        "lane": first["lane"].id,
-        "op": f"ctx-op-{event.seq}",
-        "read": event.data.get("read", ""),
-        **({"files": files} if len(files) > 1 else {"text": files[0]["text"]}),
-    }
+    head = {k: first[k] for k in ("repo", "base", "path", "id", "title")} | {"lane": first["lane"].id}
+    payload: dict[str, Any] = head | {"op": f"ctx-op-{event.seq}", "read": event.data.get("read", "")}
+    payload |= {"files": files} if len(files) > 1 else {"text": files[0]["text"]}
     op = Pending(
         id=payload["op"],
         wait=None,
