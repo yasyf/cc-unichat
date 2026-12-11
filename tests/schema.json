@@ -654,6 +654,10 @@
       "default": true,
       "type": "str | None"
     },
+    "context_held": {
+      "default": true,
+      "type": "bool"
+    },
     "curated": {
       "default": true,
       "type": "float"

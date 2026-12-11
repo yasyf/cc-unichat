@@ -519,15 +519,22 @@ def check(kind: str, doc: str) -> None:
 @click.argument("lane")
 @click.option("--model", help="The advisor of this lane's Claude owner, such as fable or opus; a GPT owner has none.")
 @click.option("--context", help="Project context directory as owner/repo:path.")
+@click.option(
+    "--context-puts",
+    type=click.Choice(["hold", "release"]),
+    help="hold queues this lane's future puts without PRs (does not retract open PRs); release publishes once.",
+)
 @click.option("--brief", help="Curated brief for this lane's next restart.")
 @click.option(
     "--fresh", is_flag=True, help="Start the next wake in a new session from the brief and the whole projection."
 )
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def lane(lane: str, **kw: Any) -> None:
-    """Configure a lane's model, context directory, curated brief, or ledger."""
-    if not (data := {k: v for k, v in kw.items() if v is not None and v is not False}):
-        raise click.UsageError("pass --model, --context, --brief, --ledger, or --fresh")
+    """Configure a lane's model, context directory, context-put quiet window, curated brief, or ledger."""
+    puts = kw.pop("context_puts")
+    extra = {"context_held": puts == "hold"} if puts is not None else {}
+    if not (data := {k: v for k, v in kw.items() if v is not None and v is not False} | extra):
+        raise click.UsageError("pass --model, --context, --context-puts, --brief, --ledger, or --fresh")
     if (ctx := kw["context"]) is not None and not ((s := context.split_context(ctx))[0] and context.valid_rel(s[1])):
         raise click.BadParameter("expected owner/repo:path", param_hint="--context")
     send("lane.configured", lane, **data)

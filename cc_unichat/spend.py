@@ -310,7 +310,7 @@ def live(state: State, at: float) -> str:
         kids = [ref(s.id) for s in (*state.live(Decision), *state.live(Change), *state.live(Task)) if s.lane == ln.id]
         owner = any(d.lane == ln.id for d in state.live(Decision))
         on = [*filter(None, [ln.run]), *sorted(ln.wait.until), *(ref(i) for a in asks for i in sorted(a.wait.until))]
-        on = list(dict.fromkeys([*on, *kids, *(("owner",) if owner else ())]))
+        on = list(dict.fromkeys([*on, *kids, *(["owner"] * owner), *(["context-held"] * ln.context_held)]))
         if on:
             lanes.append(f"  {ln.id}  waiting: {', '.join(on[:5])}" + (f" (+{len(on) - 5})" if len(on) > 5 else ""))
     runs = []

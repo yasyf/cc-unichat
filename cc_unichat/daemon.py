@@ -204,6 +204,12 @@ class Daemon:
             self.drain()
         return self.append(kind, subject, data, done, queued)
 
+    def held(self, lane: str | None) -> bool:
+        return bool(getattr(self.state.subjects.get(lane), "context_held", False))
+
+    def writes(self, lane: str | None) -> list[tuple[str, Effect]]:
+        return [(i, e) for i, e in self.log.pending() if e.kind == "context.write" and e.data.get("lane") == lane]
+
     def append(self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None) -> State:
         if (drift := self.now() - time.monotonic()) - self.drift > SLEPT:
             self.drift = drift
@@ -215,12 +221,18 @@ class Daemon:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
         for id, effect in outbox:
             self.spawn(id, effect)
+        if kind == "lane.configured" and data.get("context_held") is False and (ws := self.writes(subject)):
+            self.spawn(*ws[0])
         self.arm()
         return self.state
 
     def spawn(self, id: str, effect: Effect) -> None:
         if any(task.get_name() == id for task in self.running):
             return
+        if effect.kind == "context.write":
+            lane = effect.data.get("lane")
+            if self.held(lane) or ((ws := self.writes(lane)) and ws[0][0] != id):
+                return
         task = asyncio.create_task(self.execute(id, effect), name=id)
         self.running.add(task)
         task.add_done_callback(self.running.discard)
@@ -234,11 +246,13 @@ class Daemon:
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
             self.log.drop(id)
-            return
-        kind, subject, data = outcome
-        if kind == "run.ended":
-            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
-        self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
+        else:
+            kind, subject, data = outcome
+            if kind == "run.ended":
+                data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+            self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
+        if effect.kind == "context.write" and (ws := self.writes(effect.data.get("lane"))):
+            self.spawn(*ws[0])
 
     def arm(self) -> None:
         if self.timer:
@@ -348,10 +362,17 @@ class Daemon:
             refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
             self.submit("tool.refused", subject, refused)
             return {"refused": f"{kind} {subject} cannot be applied: {detail}"}
+        held_cfg = kind == "lane.configured" and "context_held" in data
+        was, busy = held_cfg and self.held(subject), {t.get_name() for t in self.running}
+        q = [e.data.get("op", i) for i, e in self.writes(subject) if i not in busy] if held_cfg else []
         state = self.append(kind, subject, data, None, None)
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
+            more |= {"op": op.id, "status": "queued"} if self.held(op.lane) else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
+        if held_cfg:
+            extra = {"queued": q} if data["context_held"] else {"released": q if was else []}
+            return {"seq": state.seq, "context_held": data["context_held"], **extra}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:

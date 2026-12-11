@@ -258,8 +258,10 @@ def configured(state: State, event: Event) -> Result:
         brief=data.get("brief", old.brief),
         briefed=len(old.ledger) if "brief" in data else old.briefed,
         curated=event.at if data.get("fresh") else old.curated,
+        context_held=data.get("context_held", old.context_held),
     )
-    state = state.put(lane)
+    unheld = [replace(r, status="pending") for r in state.of(Record) if r.lane == lane.id and r.status == "queued"]
+    state = state.put(lane, *(() if lane.context_held else unheld))
     made = [Effect("channel.create", {"lane": lane.id})] if lane.context and lane.channel.startswith(model.WEB) else []
     for d in (d for d in state.live(Decision) if d.lane == lane.id and old is existing and old.channel != lane.channel):
         state, more = publish(state, event, addressed(state, event, f"post-{event.seq}.{d.id}", d.id, d.doc))
@@ -283,11 +285,15 @@ def configured(state: State, event: Event) -> Result:
     return state, [*effects, *more]
 
 
-RULES["lane.configured"] = lambda _s, _subject, data: (
+RULES["lane.configured"] = lambda s, subject, data: (
     f"unknown model {m}: expected one of {', '.join(MODELS)}"
     if (m := data.get("model")) is not None and m not in MODELS
     else "context must be owner/repo:path"
     if (c := data.get("context")) is not None and not (split_context(c)[0] and valid_rel(split_context(c)[1]))
+    else "context_held must be a boolean"
+    if (h := data.get("context_held")) is not None and not isinstance(h, bool)
+    else f"{subject} has no bound context"
+    if h is not None and not (data.get("context") or (isinstance(ln := s.get(subject), Lane) and ln.context))
     else None
 )
 
@@ -406,7 +412,7 @@ def put(state: State, event: Event) -> Result:
                     kind=p["kind"],
                     path=rel_path,
                     title=p["title"],
-                    status="pending",
+                    status="queued" if first["lane"].context_held else "pending",
                     cites=as_cites(p["meta"].get("cites")),
                     lane=first["lane"].id,
                     commit=ex.commit if isinstance(ex, Record) else "",
