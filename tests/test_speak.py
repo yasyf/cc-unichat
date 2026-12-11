@@ -294,7 +294,7 @@ def test_a_rewritten_outcome_replaces_the_doc_keeps_its_thread_and_edits_the_sam
     assert Effect("judge", {"question": "advice", "about": post_id}) in said_effects
     assert Effect("rewrite", {"post": post_id, "doc": orig}) in said_effects
     pub = story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000000900")
-    assert pub == [Effect("publish", {"post": f"{post_id}.dec-3"}), Effect("publish", {"post": f"{post_id}.thread"})]
+    assert pub == [Effect("publish", {"post": f"{post_id}.thread"})]
 
     shorter = {"title": "Short title", "blocks": [{"kind": "text", "text": "Needs {dec-3|your pick}."}]}
     effects = story("post.rewritten", post_id, doc=shorter, was=orig)

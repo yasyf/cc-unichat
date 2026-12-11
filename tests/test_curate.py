@@ -639,7 +639,7 @@ def test_root_with_hidden_open_decision_or_unpublished_later_root_is_never_folde
 
     story("decide", ask, doc=ASKED)
     dec_id, card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
-    story.state = story.state.put(replace(story.state[card_id], broadcast=False))
+    story.state = story.state.put(replace(story.state[card_id], to=r1_ref, broadcast=True))
     story(
         "post.published",
         card_id,
@@ -652,8 +652,9 @@ def test_root_with_hidden_open_decision_or_unpublished_later_root_is_never_folde
     assert [e for e in story("curated", "lane-a", fold=[r1]) if e.kind == "publish"] == []
     assert not story.state[r1].folded
 
-    story("decide", ask, doc=ASKED, replaces=dec_id, apart=True)
+    story("decide", ask, doc=ASKED, replaces=dec_id)
     relocated = f"post-{story.state.seq}"
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [r1]}) is not None
     story("post.published", relocated, ref="https://acme.slack.com/archives/C1/p1700000000000300")
     assert curate.refused(story.state.subjects, "lane-a", {"fold": [r1]}) is None
     assert story("curated", "lane-a", fold=[r1]) == [Effect("publish", {"post": r1})]
