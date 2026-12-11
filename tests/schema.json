@@ -848,6 +848,10 @@
       "default": false,
       "type": "str"
     },
+    "run": {
+      "default": true,
+      "type": "str | None"
+    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -855,6 +859,10 @@
     "title_digest": {
       "default": true,
       "type": "str | None"
+    },
+    "tries": {
+      "default": true,
+      "type": "int"
     },
     "wait": {
       "default": false,
@@ -1042,6 +1050,10 @@
       "default": true,
       "type": "str | None"
     },
+    "op": {
+      "default": true,
+      "type": "str | None"
+    },
     "path": {
       "default": false,
       "type": "str"
@@ -1049,6 +1061,10 @@
     "pr": {
       "default": true,
       "type": "int | None"
+    },
+    "prior": {
+      "default": true,
+      "type": "Mapping[str, Any] | None"
     },
     "repo": {
       "default": true,
