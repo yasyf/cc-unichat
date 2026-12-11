@@ -327,11 +327,12 @@ def test_authored_slack_post_title_stays_stable_when_delayed_rewrite_arrives_15_
 
     story.at = 1001.0
     story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000001000")
+    assert story.state[post_id].to is None
     first = slack.layout(Doc.of(story.state[post_id].doc), slack.View())
-    assert first.text == "Uploads CI costs 79% less"
+    assert first.text == "ℹ️ Uploads CI costs 79% less"
     assert first.blocks[0] == {
         "type": "header",
-        "text": {"type": "plain_text", "text": "Uploads CI costs 79% less", "emoji": True},
+        "text": {"type": "plain_text", "text": "ℹ️ Uploads CI costs 79% less", "emoji": True},
     }
 
     story.at = 1020.0
@@ -348,6 +349,7 @@ def test_authored_slack_post_title_stays_stable_when_delayed_rewrite_arrives_15_
     after = slack.layout(Doc.of(story.state[post_id].doc), slack.View())
     assert after == first
     assert story.state[post_id].doc == orig
+    assert story.state[post_id].to is None
 
 
 @pytest.mark.parametrize(
@@ -451,9 +453,11 @@ def test_late_rewrite_never_overrides_explicit_correction_of_untitled_post() -> 
     superseded("post.published", p2, ref="C1/4.0")
     superseded.at = 3010.0
     superseded("say", "ask-1", doc=explicit, withdraws=p2)
+    replacement = f"post-{superseded.state.seq}"
     superseded.at = 3025.0
     assert superseded("post.rewritten", p2, doc=generated, was=orig) == []
     assert superseded.state[p2].doc == orig
+    assert superseded.state[p2].to is None and superseded.state[replacement].to is None
 
 
 @pytest.mark.parametrize(
