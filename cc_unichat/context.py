@@ -475,8 +475,8 @@ def check_failed(state: State, repo_name: str, data: Mapping[str, Any]) -> list[
 def merged(state: State, event: Event) -> Result:
     number, commit = event.data.get("number"), event.data["commit"]
     op = Pending(id=f"ctx-op-{event.seq}", wait=None, op="context.read", repo=event.subject)
-    prev = next(
-        (ln.indexed for ln in state.of(Lane) if ln.indexed and (ln.context or "").startswith(f"{event.subject}:")), None
+    prev = sorted(
+        {ln.indexed for ln in state.of(Lane) if ln.indexed and split_context(ln.context or "")[0] == event.subject}
     )
     extra = ({"number": number} if number is not None else {}) | ({"since": prev} if prev else {})
     return state.put(op), [Effect("context.read", {"repo": event.subject, "commit": commit, "op": op.id} | extra)]
@@ -586,7 +586,7 @@ def indexed(state: State, event: Event) -> Result:
     for lane in list(state.of(Lane)):
         if lane.context and (parts := split_context(lane.context))[0] == repo_name:
             full = (base and parts[1] == base.strip("/")) or (proj and not base and Path(parts[1]).name == proj)
-            if full or lane.indexed is not None:
+            if full or (base is None and lane.indexed is not None):
                 state = state.put(replace(lane, indexed=commit))
     return wake_lanes(state, event, wake)
 
@@ -624,16 +624,17 @@ async def git(clone: Path, *args: str) -> str:
 
 
 async def fetch(clone: Path, ref: str = "HEAD", *, track: bool = True) -> str:
-    """Return origin's REF, fetched into a ref only this call writes and then set as origin's REF without checking its
-    old value, so another fetch of the clone, ccu's or another tool's, holds no lock this fetch can fail on."""
+    """Return origin's REF, fetched into a ref only this call writes, so another fetch of the clone, ccu's or another
+    tool's, holds no lock this fetch can fail on. origin's REF then moves forward to it only from the value read."""
     into, g = f"refs/ccu/fetch/{uuid.uuid4().hex}", ("git", "-C", str(clone))
     try:
         await git(clone, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", f"+{ref}:{into}")
         sha = (await git(clone, "rev-parse", into)).strip()
     finally:
         await spawned(*g, "update-ref", "-d", into)
-    if track:
-        await spawned(*g, "update-ref", f"refs/remotes/origin/{ref}", sha)
+    code, old = await spawned(*g, "rev-parse", "-q", "--verify", tracked := f"refs/remotes/origin/{ref}")
+    if track and code == 0 and (await spawned(*g, "merge-base", "--is-ancestor", old.strip(), sha))[0] == 0:
+        await spawned(*g, "update-ref", tracked, sha, old.strip())
     return sha
 
 
@@ -778,13 +779,14 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
             out = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", base)
             present, removed, prefix = [ln for ln in out.splitlines() if ln], [], f"{base.strip('/')}/"
         else:
-            # Main's head against the last indexed commit, so a read that failed is caught up by the next one.
-            g, s = ("git", "-C", str(target.clone)), data.get("since")
-            anc = await spawned(*g, "merge-base", "--is-ancestor", s, sha) if s else (1, "")
-            full = ("diff-tree", "-m", "--first-parent", "--no-commit-id", "--name-status", "-M", "-r", "--root")
-            present, removed = diff_paths(
-                await git(target.clone, *(("diff", "--name-status", "-M", s) if anc[0] == 0 else full), sha)
-            )
+            # Main's head against the oldest indexed commit, so a read that failed is caught up by the next one.
+            g, s = ("git", "-C", str(target.clone)), data.get("since") or []
+            code, fork = await spawned(*g, "merge-base", "--octopus", *([s] if isinstance(s, str) else s), sha)
+            if s and code == 0:
+                present, removed = diff_paths(await git(target.clone, "diff", "--name-status", "-M", fork.strip(), sha))
+            else:
+                listed = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", target.context())
+                present, removed = listed.splitlines(), []
             key = (repo_name, "pending", number)
             present += [r.path for r in state.of(Record) if number is not None and (r.repo, r.status, r.pr) == key]
             prefix = f"{target.context().strip('/')}/"

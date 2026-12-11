@@ -2112,6 +2112,41 @@ async def test_fetches_racing_other_tools_fetches_of_the_same_clone_all_return_o
         assert git(clone, "rev-parse", "origin/HEAD") == head and "refs/ccu/" not in git(clone, "for-each-ref")
 
 
+@pytest.mark.anyio
+async def test_a_merge_read_that_failed_is_caught_up_by_the_next_merges_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    plans = clone / "context/store-v2/plans"
+    plans.mkdir(parents=True)
+    (plans / "CH01-a.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# A\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "a")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    log = Log(tmp_path / "log.db")
+    state, out = log.append(
+        State(), 1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}
+    )
+    state, _ = log.append(state, 2.0, *await context.read(*next(o for o in out if o[1].kind == "context.read"), state))
+    for n, (name, at) in enumerate([("CH02-b", 3.0), ("CH03-c", 5.0)]):
+        (plans / f"{name}.md").write_text(f"---\nid: {name[:4]}\nkind: chunk\nstatus: open\n---\n# {name}\n")
+        git(clone, "add", ".")
+        git(clone, "commit", "-qm", name)
+        git(clone, "push", "-q", "origin", "HEAD")
+        state, out = log.append(state, at, "context.merged", "o/docs", {"commit": "pr-head", "number": 7 + n})
+        if n == 0:
+            failed = {"op": "context.read", "repo": "o/docs", "commit": "pr-head", "error": "boom", "op_id": out[0][0]}
+            state, _ = log.append(state, at + 1, "context.failed", "o/docs", failed)
+            continue
+        kind, subject, data = await context.read(out[0][0], out[0][1], state)
+        state, _ = log.append(state, at + 1, kind, subject, data)
+    assert {"store-v2/CH01", "store-v2/CH02", "store-v2/CH03"} <= set(state.subjects)
+    assert state["lane-store"].indexed == git(clone, "rev-parse", "HEAD")
+
+
 def test_context_put_numbers_constraints_and_observations_into_their_folders(tmp_path: Path) -> None:
     log = Log(tmp_path / "log.db")
     indexed = {"commit": "init0", "base": "context/store-v2", "project": "store-v2", "records": []}
