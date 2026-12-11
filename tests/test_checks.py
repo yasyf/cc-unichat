@@ -28,7 +28,7 @@ from cc_unichat.checks import (
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Effect, Record, Run, State, Task, until
+from cc_unichat.model import OWNER, Effect, Event, Record, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import Story
@@ -114,7 +114,7 @@ def stub_executors(
             case "title":
                 return "titled", effect.data["about"], {"title": effect.data["text"][:40], "text": effect.data["text"]}
             case "publish":
-                return "post.published", effect.data["post"], {"ref": f"https://ex.slack.com/archives/C1/p{id}"}
+                return "post.published", effect.data["post"], {"ref": f"https://acme.slack.com/archives/C1/p{id}"}
             case "judge":
                 q = effect.data["question"]
                 if q == "route":
@@ -359,10 +359,10 @@ def test_standing_advisory_publication_judge_never_holds_owner_output_even_under
     assert any(e.kind == "publish" and e.data["post"] == post_id for e in say_effs)
     assert any(e.kind == "judge" and e.data == {"question": "advice", "about": post_id} for e in say_effs)
 
-    story("post.published", post_id, ref="https://ex.slack.com/archives/C1/p100")
+    story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p100")
     advice_effs = story("judge.answered", post_id, question="advice", note="Consider adding a chart.")
     assert advice_effs == []
-    assert story.state[post_id].ref == "https://ex.slack.com/archives/C1/p100"
+    assert story.state[post_id].ref == "https://acme.slack.com/archives/C1/p100"
     assert not story.state[post_id].returned and not story.state[post_id].gone and not story.state[post_id].folded
 
     dec_doc = {
@@ -372,9 +372,9 @@ def test_standing_advisory_publication_judge_never_holds_owner_output_even_under
     dec_effs = story("decide", "ask-2", doc=dec_doc)
     card_id = f"post-{story.state.seq}"
     assert any(e.kind == "publish" and e.data["post"] == card_id for e in dec_effs)
-    story("post.published", card_id, ref="https://ex.slack.com/archives/C1/p101")
+    story("post.published", card_id, ref="https://acme.slack.com/archives/C1/p101")
     assert story("judge.answered", card_id, question="advice", note="Trim wording.") == []
-    assert story.state[card_id].ref == "https://ex.slack.com/archives/C1/p101" and not story.state[card_id].returned
+    assert story.state[card_id].ref == "https://acme.slack.com/archives/C1/p101" and not story.state[card_id].returned
 
     # Standing advice note does NOT affect task A's check or block task B.
     assert story("judge.answered", task_a, question="advice", note="Brief could be tighter.") == []
@@ -726,6 +726,7 @@ async def test_stop_task_timeout_diamond_deps_and_daemon_refusals(tmp_path: Path
         ({"checks": {"deterministic": [{"id": "x", "kind": "bogus"}]}}, "unknown deterministic"),
         ({"checks": {"deterministic": [{"id": "x", "kind": "quote"}, {"id": "x", "kind": "quote"}]}}, "unique"),
         ({"checks": {"judgment": [""]}}, "judgment criterion"),
+        ({"checks": {"block_successors": True}}, "at least one"),
         ({"after": ["task-999"]}, "not a task"),
     ]
     for needs, expected in bad_cases:
@@ -733,6 +734,61 @@ async def test_stop_task_timeout_diamond_deps_and_daemon_refusals(tmp_path: Path
             {"kind": "task", "subject": "ask-2", "data": {"brief": "x", "role": "research", "needs": needs}}
         )
         assert "refused" in reply and expected in reply["refused"], (needs, reply)
+
+    # 5. ccu show on a checked Task surfaces its check acceptance summary.
+    ok_req = {
+        "kind": "task",
+        "subject": "ask-2",
+        "data": {"brief": "show-me", "role": "research", "needs": {"checks": det}},
+    }
+    added = d.answer(ok_req)
+    tid = f"task-{added['seq']}"
+    w_show = next(r.id for r in d.state.live(Run) if r.about == tid)
+    d.submit("run.ended", w_show, {"outcome": "ok", "result": "x"})
+    shown = d.answer({"kind": "show", "subject": tid})
+    assert shown["check"]["check"] == check_id(tid) and shown["check"]["phase"] == "deterministic"
+
+    # 6. daemon.started recovers lost check.run from outbox while deduplicating pending ones.
+    chk_sub = d.state[check_id(tid)]
+    assert chk_sub.phase == "deterministic"
+    d.log.db.execute("delete from outbox where kind = 'check.run'")
+    rec_effs = checks.recover_checks(d.state, Event(99, 10.0, "daemon.started", "daemon", {"checking": []}))
+    assert len(rec_effs[1]) == 1 and rec_effs[1][0].data["check"] == check_id(tid)
+    dedup_effs = checks.recover_checks(
+        d.state, Event(99, 10.0, "daemon.started", "daemon", {"checking": [check_id(tid)]})
+    )
+    assert dedup_effs == ([], [])
+
+    # 7. Nonempty string evidence values never satisfy structured deterministic validators.
+    str_ev = {"q1": "nonempty", "rec1": "DR-101", "img1": "/tmp/a.png", "gloss1": "LRU means cache"}
+    assert (await checks.validate_quote({"id": "q1", "kind": "quote", "source": "nonempty"}, str_ev, State()))[
+        "status"
+    ] == "missing_evidence"
+    assert (await checks.validate_record({"id": "rec1", "kind": "record", "confirmed": ["DR-101"]}, str_ev, State()))[
+        "status"
+    ] == "missing_evidence"
+    assert (await checks.validate_rendered_images({"id": "img1", "kind": "rendered_images"}, str_ev, State()))[
+        "status"
+    ] == "missing_evidence"
+    assert (await checks.validate_glossary({"id": "gloss1", "kind": "glossary", "terms": ["LRU"]}, str_ev, State()))[
+        "status"
+    ] == "missing_evidence"
+
+    # 8. Even when reviewer_role matches task.role, the second worker uses a distinct Check subject and Run id.
+    same_role = {
+        "judgment": [{"id": "c1", "criterion": "Check options."}],
+        "reviewer_role": "research",
+        "block_successors": True,
+    }
+    st_same = setup_story()
+    st_same("task", "ask-2", brief="A", role="research", needs={"checks": same_role})
+    t_same = f"task-{st_same.state.seq}"
+    w_same = next(r.id for r in st_same.state.live(Run) if r.about == t_same)
+    eff_same = st_same("run.ended", w_same, outcome="ok", result="done", session="sess-worker-1")
+    rev_eff = next(e for e in eff_same if e.kind == "run.start" and e.data["about"] == check_id(t_same))
+    assert rev_eff.data["run"] != w_same and rev_eff.data["role"] == "research"
+    assert run.warm_run(st_same.state, check_id(t_same), 10.0) is None
+
     for t in list(d.running):
         t.cancel()
     await asyncio.gather(*list(d.running), return_exceptions=True)

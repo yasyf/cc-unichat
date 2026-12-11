@@ -270,10 +270,11 @@ class Daemon:
         pending = self.log.pending()
         following = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
+        checking = sorted({e.data["check"] for _, e in pending if e.kind == "check.run"})
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
         extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
-        state = self.submit("daemon.started", "daemon", {"following": following} | extra)
+        state = self.submit("daemon.started", "daemon", {"following": following, "checking": checking} | extra)
         if stale := {
             id
             for id, e in pending

@@ -613,12 +613,15 @@ def started(state: State, event: Event) -> Result:
 
 @on("daemon.started")
 def daemon_started(state: State, event: Event) -> Result:
+    from . import checks
+
     live, d = [r for r in state.live(Run) if r.held is None and not task_stopped(state, r)], event.data
     filled, seen, has_seen = d.get("answered_at", {}), set(d.get("following", ())), "following" in d
+    chk_updates, chk_effects = checks.recover_checks(state, event)
     updates: list[Subject] = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
-    updates += [replace(state[id], answered_at=at) for id, at in filled.items()]
+    updates += [replace(state[id], answered_at=at) for id, at in filled.items()] + chk_updates
     effects = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None]
-    effects += [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen]
+    effects += [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen] + chk_effects
     stale = [x for x in state.of(Decision) if not x.open and x.answer is not None and x.closed is None]
     stale = [x for x in stale if f"undo-{x.id}" not in state.subjects]
     cards: dict[str, list[Post]] = defaultdict(list)
