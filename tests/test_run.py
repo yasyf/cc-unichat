@@ -37,6 +37,7 @@ from cc_unichat.model import (
     Lane,
     Post,
     Record,
+    Release,
     Ruling,
     Run,
     State,
@@ -786,7 +787,7 @@ async def test_a_builder_whose_step_never_started_retries_on_a_fresh_box_and_tal
     while [ "$1" != "--" ]; do shift; done; shift; HOME="$FAKE_LOG/box" exec "$@" ;;""",
     )
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
-    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1", "machine": "m-1"}]')
     server = daemon(run.HOME)
     server.submit("owner.said", "C1/1.0", {"text": "publish the page", "channel": "C1"})
     await settle(server)
@@ -820,7 +821,7 @@ async def test_a_builder_cut_off_mid_work_resumes_its_session_on_the_same_box(
     exit "$rc" ;;""",
     )
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
-    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1", "machine": "m-1"}]')
     server = daemon(run.HOME)
     server.submit("owner.said", "C1/1.0", {"text": "rebase public-sanitize", "channel": "C1"})
     await settle(server)
@@ -868,7 +869,7 @@ async def test_a_builder_whose_stream_fails_while_its_step_is_still_running_reat
     HOME="$FAKE_LOG/box" exec "$@" ;;""",
     )
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
-    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1", "machine": "m-1"}]')
     server = daemon(run.HOME)
     try:
         server.submit("owner.said", "C1/1.0", {"text": "rebase public-sanitize", "channel": "C1"})
@@ -920,7 +921,7 @@ async def test_a_builder_with_unknown_step_state_follows_its_own_step_and_keeps_
     if not follows:
         monkeypatch.setenv("FAKE_FOLLOW_FAIL", "1")
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
-    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1", "machine": "m-1"}]')
     server = daemon(run.HOME)
     server.submit("owner.said", "C1/1.0", {"text": "rebase public-sanitize", "channel": "C1"})
     await settle(server)
@@ -936,11 +937,23 @@ async def test_a_builder_with_unknown_step_state_follows_its_own_step_and_keeps_
     assert len(steps) == 2 and all(c.startswith(f"step --id ccu-{seq}-0 ") for c in steps)
     assert len((fakes / "claude").read_text().splitlines()) == 1
     assert (fakes / "box" / "saved.txt").read_text().strip() == "wip-commit"
-    assert calls.count("destroy w-1 --config c.yaml") == (1 if follows else 0)
+    if mode == "status_fails":
+        assert calls.count("destroy w-1 --config c.yaml") == 0
+        assert not [e for e in server.log.events() if e.kind == "host.released"]
+        [held] = list(server.state.live(Release))
+        monkeypatch.delenv("FAKE_STATUS_FAIL")
+        server.submit("deadline.fired", held.id, {"deadline": held.wait.deadline})
+        await settle(server)
+        calls = (fakes / "cc-remote").read_text().splitlines()
+        assert calls.count("destroy w-1 --config c.yaml") == 1 and calls[-1] == "destroy w-1 --config c.yaml"
+        assert [e.subject for e in server.log.events() if e.kind == "host.released"] == [held.id]
+        assert not list(server.state.live(Release))
+    else:
+        assert calls.count("destroy w-1 --config c.yaml") == 1 and calls[-1] == "destroy w-1 --config c.yaml"
 
 
 @pytest.mark.usefixtures("quiet_meta")
-async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_workspace_on_retry_loss(
+async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_releases_workspace_after_retry_loss(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (fakes.parent / "bin" / "claude").write_text(CUT_OFF)
@@ -960,7 +973,7 @@ async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_work
     printf '0\\n' > "$FAKE_LOG/box/.cc-remote/steps/$sid/exit"
     exit "$rc" ;;""",
     )
-    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1", "machine": "m-1"}]')
     server = daemon(run.HOME)
     server.submit("owner.said", "C1/1.0", {"text": "rebase", "channel": "C1"})
     await settle(server)
@@ -996,7 +1009,7 @@ async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_work
     assert len((fakes / "claude").read_text().splitlines()) == 2
     assert calls2.count("destroy w-1 --config c.yaml") == 1
 
-    # 3. Following fails a second time -> workspace is NOT destroyed while step may still be running.
+    # 3. Following fails a second time -> task closes lost and releases the abandoned workspace once.
     (fakes / "cc-remote").write_text("")
     (fakes / "claude").write_text("")
     monkeypatch.setenv("FAKE_FOLLOW_FAIL", "1")
@@ -1018,10 +1031,10 @@ async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_work
     calls3 = (fakes / "cc-remote").read_text().splitlines()
     assert server.state[f"task-{seq3}"].outcome == "lost"
     assert len((fakes / "claude").read_text().splitlines()) == 1
-    assert not any(c.startswith("destroy ") for c in calls3)
+    assert calls3.count("destroy w-1 --config c.yaml") == 1 and calls3[-1] == "destroy w-1 --config c.yaml"
     monkeypatch.delenv("FAKE_FOLLOW_FAIL")
 
-    # 4. Resume setup fails (keys push fails on retry) -> kept workspace is NOT destroyed.
+    # 4. Resume setup fails (keys push fails on retry) -> task closes lost and daemon releases prior kept workspace.
     (fakes / "cc-remote").write_text("")
     (fakes / "claude").write_text("")
     wrap_cc_remote(
@@ -1045,7 +1058,7 @@ async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_work
     calls4 = (fakes / "cc-remote").read_text().splitlines()
     assert server.state[f"task-{seq4}"].outcome == "lost"
     assert len((fakes / "claude").read_text().splitlines()) == 1
-    assert not any(c.startswith("destroy ") for c in calls4)
+    assert calls4.count("destroy w-1 --config c.yaml") == 1 and calls4[-1] == "destroy w-1 --config c.yaml"
 
     # 5. Box confirmed gone from status -> retry claims a fresh box and runs fresh (no --resume).
     (fakes / "cc-remote").write_text("")
@@ -1868,7 +1881,7 @@ async def test_a_release_whose_destroy_fails_counts_only_once_the_workspace_is_g
     monkeypatch.setenv("FAKE_DESTROY", "1")
     released = ("host.released", "release-run-6", {"host": "m-1", "workspace": "w-1"})
     assert await run.release("9.0", effect, State()) == released
-    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1", "machine": "m-1"}]')
     with pytest.raises(RuntimeError, match="no workspace is recorded"):
         await run.release("9.1", effect, State())
 
