@@ -205,7 +205,7 @@ class Record(Subject):
     repo: str = ""
     pr: int | None = None
     run: str | None = None
-    prior: tuple[str, str | None] | None = None
+    prior: Mapping[str, Any] | None = None
     op: str | None = None
 
 

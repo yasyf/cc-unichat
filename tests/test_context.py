@@ -2473,7 +2473,11 @@ async def test_stamped_pending_guards_block_clobbers_while_unlocking_merged_reco
         (sha0, f"changed on main since {sha0}"),
     ):
         state, bad_out = log.append(state, day_ts + 6, "context.put", "lane-b", ob1_b | {"read": bad_read})
-        assert state["store-v2/OB001"].status == "pending" and state["store-v2/OB001"].title == committed.title
+        assert (
+            state["store-v2/OB001"].status == "pending"
+            and state["store-v2/OB001"].title == "Engine query plan"
+            and (state["store-v2/OB001"].prior or {}).get("title") == committed.title
+        )
         fk, fs, fd = await context.write(bad_out[0][0], bad_out[0][1], state)
         assert fk == "context.failed" and want_err in fd["error"]
         state, woke = log.append(state, day_ts + 6.5, fk, fs, fd)
@@ -3044,7 +3048,7 @@ async def test_write_uses_authoritative_owning_pr_state_not_main_file_changes(
             repo="o/docs",
             pr=42,
             commit=sha0,
-            prior=("open", "lane-a"),
+            prior={"status": "open", "lane": "lane-a"},
             lane="lane-a",
             op="op-42",
         ),
@@ -3070,7 +3074,7 @@ async def test_write_uses_authoritative_owning_pr_state_not_main_file_changes(
             repo="o/docs",
             pr=44,
             commit=sha0,
-            prior=("open", "lane-a"),
+            prior={"status": "open", "lane": "lane-a"},
             lane="lane-a",
             op="op-44",
         ),
@@ -3084,7 +3088,7 @@ async def test_write_uses_authoritative_owning_pr_state_not_main_file_changes(
             repo="o/docs",
             pr=45,
             commit=sha0,
-            prior=("open", "lane-a"),
+            prior={"status": "open", "lane": "lane-a"},
             lane="lane-a",
             op="op-45",
         ),
@@ -3098,7 +3102,7 @@ async def test_write_uses_authoritative_owning_pr_state_not_main_file_changes(
             repo="o/docs",
             pr=46,
             commit=sha_ext,
-            prior=("open", "lane-a"),
+            prior={"status": "open", "lane": "lane-a"},
             lane="lane-a",
             op="op-46",
         ),
@@ -3533,7 +3537,7 @@ async def test_read_and_indexed_use_authoritative_owning_pr_state_and_minimize_q
             repo="o/docs",
             pr=82,
             commit=sha0,
-            prior=("open", "lane-a"),
+            prior={"status": "open", "lane": "lane-a"},
             lane="lane-a",
         ),
         Record(
@@ -3546,7 +3550,7 @@ async def test_read_and_indexed_use_authoritative_owning_pr_state_and_minimize_q
             repo="o/docs",
             pr=83,
             commit=sha0,
-            prior=("open", "lane-a"),
+            prior={"status": "open", "lane": "lane-a"},
             lane="lane-a",
         ),
         Record(
@@ -3559,7 +3563,7 @@ async def test_read_and_indexed_use_authoritative_owning_pr_state_and_minimize_q
             repo="o/docs",
             pr=None,
             commit=sha0,
-            prior=("open", "lane-a"),
+            prior={"status": "open", "lane": "lane-a"},
             lane="lane-a",
         ),
         Record(
@@ -3605,7 +3609,7 @@ async def test_read_and_indexed_use_authoritative_owning_pr_state_and_minimize_q
             repo="o/docs",
             pr=88,
             commit=sha0,
-            prior=("open", "lane-a"),
+            prior={"status": "open", "lane": "lane-a"},
             lane="lane-a",
         ),
         Record(

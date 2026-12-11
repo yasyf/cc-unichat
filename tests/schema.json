@@ -1056,7 +1056,7 @@
     },
     "prior": {
       "default": true,
-      "type": "tuple[str, str | None] | None"
+      "type": "Mapping[str, Any] | None"
     },
     "repo": {
       "default": true,
