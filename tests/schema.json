@@ -670,6 +670,10 @@
       "default": true,
       "type": "str | None"
     },
+    "indexed_rev": {
+      "default": true,
+      "type": "int"
+    },
     "ledger": {
       "default": true,
       "type": "tuple[str, ...]"
@@ -836,6 +840,10 @@
       "default": true,
       "type": "str | None"
     },
+    "payload": {
+      "default": true,
+      "type": "Mapping[str, Any] | None"
+    },
     "record": {
       "default": true,
       "type": "str | None"
@@ -855,6 +863,10 @@
     "title_digest": {
       "default": true,
       "type": "str | None"
+    },
+    "tries": {
+      "default": true,
+      "type": "int"
     },
     "wait": {
       "default": false,
@@ -1046,6 +1058,10 @@
       "default": true,
       "type": "str | None"
     },
+    "op": {
+      "default": true,
+      "type": "str | None"
+    },
     "path": {
       "default": false,
       "type": "str"
@@ -1054,9 +1070,17 @@
       "default": true,
       "type": "int | None"
     },
+    "prior": {
+      "default": true,
+      "type": "Mapping[str, Any] | None"
+    },
     "repo": {
       "default": true,
       "type": "str"
+    },
+    "rev": {
+      "default": true,
+      "type": "int"
     },
     "run": {
       "default": true,
