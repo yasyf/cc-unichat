@@ -20,7 +20,7 @@ from .reduce import AFTER, Result, active_card, lane_of, on, owning, publish, un
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
 INFO, NEEDS = "ℹ️", "🙋"
-TRANSPORT_VERBS = {"send", "reply", "edit", "react", "status", "channel-create", "hear", "canvas"}
+TRANSPORT_VERBS = {"send", "reply", "edit", "delete", "react", "status", "channel-create", "hear", "canvas"}
 MARKS = {"working": "🚧", "waiting": "⏳", "blocked": "⛔", "failed": "❌", "done": "✅"}
 LANDED = {"MERGED": "🟣 Merged", "CLOSED": "⚪ Closed without merging", "OPEN": "Open"}
 TAPPED = {"Merge": "Approved", "Hold": "Held"}
@@ -98,6 +98,10 @@ class Slack:
     pictures: Path
 
     async def publish(self, post: Post, state: State, force: bool = False) -> Outcome:
+        if post.gone:
+            if post.ref:
+                await ignoring_gone(self.run, "delete", "--url", post.ref)
+            return "post.retracted", post.id, {"ref": post.ref} if post.ref else {}
         drawn = await self.draw(post, state)
         body = ["--text", drawn.text, "--blocks", json.dumps(drawn.blocks)]
         extra = {"undrawn": list(drawn.undrawn)} if drawn.undrawn else {}
@@ -127,15 +131,16 @@ class Slack:
                 pictures[b] = await picture.draw(b.visual, b.source, self.pictures)
             except picture.PictureError as error:
                 undrawn.append(str(error))
-        asked = frozenset(t for t in doc.refs if isinstance(state.subjects.get(t), Decision))
+        get = state.subjects.get
+        asked = frozenset(t for t in doc.refs if isinstance(get(t), Decision))
         lines = any(isinstance(b, Text) and (m := REF.fullmatch(b.text.strip())) and m[1] in asked for b in doc.blocks)
         open = {t: w for text in doc.texts for t, w in REF.findall(text) if t in asked and state[t].open}
         needs = tuple(open.items()) if post.needs or lines else ()
         paged = about.about if isinstance(about, pages.Page) else None
-        named = [*open, *([paged] if isinstance(state.subjects.get(paged), Decision) and state[paged].open else [])]
+        named = [*open, *([paged] if isinstance(get(paged), Decision) and state[paged].open else [])]
         ws = ((t, Doc.of(state[t].doc).options) for t in dict.fromkeys(named) if t != decision)
         waiting = {t: (state[t].doc.get("title", ""), o) for t, o in ws if o}
-        pgs = ((id, pages.url(id)) for id in (post.about, *doc.refs) if isinstance(state.subjects.get(id), pages.Page))
+        pgs = ((i, pages.url(i)) for i in (post.about, *doc.refs) if isinstance(p := get(i), pages.Page) and not p.gone)
         page, ask = next(pgs, None), owning(state, paged or post.about)
         view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page)
         view = replace(view, status=not post.folded and (ask is None or ask.open))
@@ -179,14 +184,18 @@ async def channel_created(id: str, effect: Effect, state: State) -> Outcome:
     return "lane.configured", effect.data["lane"], {"channel": made["channel"]}
 
 
-@executor("react")
-async def reacted(id: str, effect: Effect, state: State) -> Outcome:
-    removes = ["--remove"] if effect.data.get("remove") else []
+async def ignoring_gone(run: Run, *args: str) -> None:
     try:
-        await cc_slack("react", "--url", effect.data["ref"], "--name", effect.data["emoji"], *removes)
+        await run(*args)
     except SlackError as error:
         if GONE not in str(error):
             raise
+
+
+@executor("react")
+async def reacted(id: str, effect: Effect, state: State) -> Outcome:
+    removes = ["--remove"] if effect.data.get("remove") else []
+    await ignoring_gone(cc_slack, "react", "--url", effect.data["ref"], "--name", effect.data["emoji"], *removes)
     return "reacted", effect.data["ref"], {"emoji": effect.data["emoji"]}
 
 
@@ -254,10 +263,13 @@ def canvassed(before: State, after: State, event: Event, effects: list[Effect]) 
     one = [lane_of(after, event.subject) or lane_of(after, getattr(about, "id", "")) or ""] if drawn else []
     ids = [lane.id for lane in after.of(Lane)] if event.kind == "daemon.started" else one
     for lane in (after.subjects.get(id) for id in ids):
-        if isinstance(lane, Lane) and lane.channel.startswith("C") and f"page-{lane.id}" in after.subjects:
+        pg = after.subjects.get(f"page-{lane.id}") if isinstance(lane, Lane) else None
+        if isinstance(lane, Lane) and lane.channel.startswith("C") and isinstance(pg, pages.Page) and not pg.gone:
             if event.kind == "daemon.started" or not lane.canvassing:
-                after = after.put(replace(lane, canvassing=True))
-                effects = [*effects, Effect("canvas", {"lane": lane.id, "at": event.at})]
+                after, effects = (
+                    after.put(replace(lane, canvassing=True)),
+                    [*effects, Effect("canvas", {"lane": lane.id, "at": event.at})],
+                )
     return after, effects
 
 
@@ -337,7 +349,7 @@ def resolved(target: str, state: State) -> str:
             return card.ref if (card := active_card(state.subjects, dec)) else ""
         case Post(ref=str(ref), gone=False):
             return ref
-        case pages.Page(id=id):
+        case pages.Page(id=id, gone=False):
             return pages.url(id)
     return ""
 
@@ -403,8 +415,8 @@ def layout(doc: Doc, view: View) -> Drawn:
     body = body if head or view.needs else led(body, mark, text)
     pg = [button("Open page", f"{ACTION}:open:{wire(view.page[0])}") | {"url": view.page[1]}] if view.page else []
     asks = [
-        {"type": "actions", "elements": [*tapped(options, id), other(options, id, replace(view, question=q))]}
-        for id, (q, options) in view.waiting.items()
+        {"type": "actions", "elements": [*tapped(o, i), other(o, i, replace(view, question=q))]}
+        for i, (q, o) in view.waiting.items()
     ]
     return Drawn(badge(text, mark), [*body, *([{"type": "actions", "elements": pg}] if pg else []), *asks])
 
@@ -422,12 +434,12 @@ def pack(items: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def folded(drawn: Drawn, cover: str | None = None) -> Drawn:
-    kept = [
-        {k: v for k, v in item.items() if k != "accessory"}
+    raw_b = (
+        sections(mrkdwn(b["text"], {})) if b["type"] == "markdown" else [b]
         for b in drawn.blocks
         if b["type"] not in ("header", "actions")
-        for item in (sections(mrkdwn(b["text"], {})) if b["type"] == "markdown" else [b])
-    ]
+    )
+    kept = [{k: v for k, v in item.items() if k != "accessory"} for group in raw_b for item in group]
     kept = pack(kept) if len(kept) > 10 else kept
     link_el = {"type": "link", "url": cover, "text": "a later post covers it"}
     head = [{"type": "text", "text": "Folded: "}, link_el] if cover else [{"type": "text", "text": "Folded"}]
@@ -469,18 +481,18 @@ def choices(options: Options, decision: str, view: View) -> list[dict[str, Any]]
     ]
     items, mrk = list(zip(told, tapped(options, decision))), {"type": "mrkdwn", "verbatim": True}
     rows = [
-        {"type": "section", "text": mrk | {"text": f"*{escape(o.label)}*\n{txt}"}, "accessory": b}
-        for o, (txt, b) in zip(options.options, items)
-        if txt.strip()
+        {"type": "section", "text": mrk | {"text": f"*{escape(o.label)}*\n{t}"}, "accessory": b}
+        for o, (t, b) in zip(options.options, items)
+        if t.strip()
     ]
     loose = [b for txt, b in items if not txt.strip()]
     return [*rows, {"type": "actions", "elements": [*loose, other(options, decision, view)]}]
 
 
 def tapped(options: Options, decision: str) -> list[dict[str, Any]]:
-    wired = wire(decision)
+    w = wire(decision)
     return [
-        button(o.label, f"{ACTION}:{wired}:{i}", tagged(decision, wired, o.label), o.label == options.recommended)
+        button(o.label, f"{ACTION}:{w}:{i}", tagged(decision, w, o.label), o.label == options.recommended)
         for i, o in enumerate(options.options)
     ]
 

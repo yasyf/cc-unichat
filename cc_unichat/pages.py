@@ -18,12 +18,12 @@ import anyio
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
-from . import context, doc, prcard
+from . import context, doc, prcard, reduce
 from .changes import APPROVE, HOLD, Approval, Change
 from .doc import CTRL, REF, clean_title, usable_title
 from .effects import HOME
 from .hosts import META, local, running, seq
-from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task
+from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task, until
 from .picture import MODULES, SITE
 from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, undo_until, unheard
 from .spend import BUDGET, answered_card, clock, lane_of, summary
@@ -37,6 +37,9 @@ ROLES |= {"rote": "Worker", "operator": "Operator", "judge": "Triage"}
 UNITS = {"Length": "character", "Items": "item", "Properties": "field"}
 RUN_TITLE_WORDS = 6
 AskSummary = namedtuple("AskSummary", "status reason has_work controls on progress")
+By = Mapping[str, Sequence[Run]]
+Sums = Mapping[str, AskSummary]
+Posts = Mapping[str, Sequence[Post]] | None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -48,6 +51,7 @@ class Page(Subject):
     blocks: tuple[Mapping[str, Any], ...] = ()
     post: str | None = None
     head: Mapping[str, Any] | None = None
+    gone: bool = False
 
     @property
     def doc(self) -> dict[str, Any]:
@@ -185,8 +189,7 @@ def units(state: State, ids: Sequence[str]) -> tuple[list[str], dict[str, list[d
             for nxt in group[idx + 1 :]:
                 same = bool((a := bags[t.id]) and (b := bags[nxt.id]) and len(a & b) / min(len(a), len(b)) >= 0.4)
                 if t.group and t.group == nxt.group or same or t.outcome == "unstarted" and idx == len(group) - 2:
-                    if runs is None:
-                        runs = {r.about: r for r in state.of(Run) if r.role != "judge"}
+                    runs = runs if runs is not None else {r.about: r for r in state.of(Run) if r.role != "judge"}
                     last = runs.get(t.id)
                     why = failure(t.outcome, last.result if last else None)
                     row = {"id": t.id, "role": role_name(last.role if last else t.role), "status": "failed"}
@@ -203,9 +206,7 @@ def due_at(state: State, task: Task, at: float = 0.0) -> str | None:
     return f"looks again {clock(state, due, 'at %-I:%M %p' if same else '%b %-d at %-I:%M %p')}"
 
 
-def ask_summaries(
-    state: State, by: Mapping[str, Sequence[Run]], at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None
-) -> dict[str, AskSummary]:
+def ask_summaries(state: State, by: By, at: float = 0.0, posts: Posts = None) -> dict[str, AskSummary]:
     kids, heard = live_by(state)
     posts = posts_by(state) if posts is None else posts
     out, meta = {}, {}
@@ -213,11 +214,8 @@ def ask_summaries(
         own = [s for s in own if not (isinstance(s, Decision) and rejected(state, s, posts))]
         ask, sub = state[aid], [(out[s.id], meta[s.id]) for s in own if isinstance(s, Ask)]
         open_c = {s.id: (s.change if isinstance(s, Approval) else s.id,) for s in own if isinstance(s, Decision)}
-        open_c |= {
-            s.id: tuple(s.id if c == s.approval else c for c in (s.approval, s.bypass) if c and state[c].open)
-            for s in own
-            if isinstance(s, Change)
-        }
+        for s in (s for s in own if isinstance(s, Change)):
+            open_c[s.id] = tuple(s.id if c == s.approval else c for c in (s.approval, s.bypass) if c and state[c].open)
         ctrls = tuple(dict.fromkeys(c for v in (*open_c.values(), *(k.controls for k, _ in sub)) for c in v))
         due = {s.id: (s.wait.deadline, d) for s in own if isinstance(s, Task) and (d := due_at(state, s, at))}
         tm = min((*(m[0] for _, m in sub if m[0]), *due.values()), default=None)
@@ -229,23 +227,18 @@ def ask_summaries(
         held = (hs[-1] if all(hs) else "") if hs else None
         ps = [(r.wait.deadline or r.started or 0, seq(r.id), p) for r, h in zip(rs, dh) if not h and (p := r.progress)]
         prog, has_work = max([*(m[3] for _, m in sub if m[3]), *ps], default=None), non_tm or tm is not None
-        on_own = (
-            s.change if isinstance(s, Approval) else s.id
-            for s in own
-            if not isinstance(s, Ask) or out[s.id].controls or out[s.id].has_work
-        )
-        st, why = (
-            ("waiting on you", None)
+        kept_s = [s for s in own if not isinstance(s, Ask) or out[s.id].controls or out[s.id].has_work]
+        on_own = (s.change if isinstance(s, Approval) else s.id for s in kept_s)
+        other = tm[1] if not non_tm and tm else "held" if held else "working"
+        st = (
+            "waiting on you"
             if ctrls
-            else (("unanswered" if unheard(state, ask, heard) else "idle"), None)
+            else ("unanswered" if unheard(state, ask, heard) else "idle")
             if not has_work
-            else (tm[1], None)
-            if not non_tm and tm
-            else ("held", held)
-            if held
-            else ("working", None)
+            else other
         )
-        out[aid] = AskSummary(st, why, has_work, ctrls, tuple(sorted({*on_own, *ctrls})), prog[2] if prog else None)
+        why, ptext = held if st == "held" else None, prog[2] if prog else None
+        out[aid] = AskSummary(st, why, has_work, ctrls, tuple(sorted({*on_own, *ctrls})), ptext)
         meta[aid] = (tm, non_tm, held, prog)
     return out
 
@@ -336,13 +329,11 @@ def check(raw: Mapping[str, Any]) -> None:
     if not (isinstance(raw, Mapping) and isinstance(raw.get("title"), str) and raw["title"].strip()):
         raise doc.DocError('a page is {"title": ..., "blocks": [...]} with at least one block')
     if isinstance(bs := raw.get("blocks"), list | tuple):
+        bs = [b for b in bs if isinstance(b, Mapping) and b.get("kind") == "options"]
         opts = [
             b
             for b in bs
-            if isinstance(b, Mapping)
-            and b.get("kind") == "options"
-            and isinstance(b.get("options"), list | tuple)
-            and all(isinstance(o, Mapping) for o in b["options"])
+            if isinstance(os := b.get("options"), list | tuple) and all(isinstance(o, Mapping) for o in os)
         ]
         doc.check_options({"blocks": opts})
     if not installed():
@@ -390,12 +381,57 @@ NO_PAGE = (
     "names no page: --page revises a page that exists or draws page-<lane> for a lane; leave it off to draw a new"
     " page, and ccu decide draws a decision's page"
 )
-RULES["page"] = lambda s, _, d: (
-    f"{id} {NO_PAGE}"
-    if (id := d.get("page"))
-    and not (isinstance(s.get(id), Page) or id[:5] == "page-" and isinstance(s.get(id[5:]), Lane))
-    else None
-)
+
+
+def page_rule(s: Mapping[str, Subject], _: str, d: Mapping[str, Any]) -> str | None:
+    if not (id := d.get("page")):
+        return None
+    p = s.get(id)
+    ok = (isinstance(p, Page) and not p.gone) or (p is None and id[:5] == "page-" and isinstance(s.get(id[5:]), Lane))
+    return None if ok else f"{id} {NO_PAGE}"
+
+
+RULES["page"] = page_rule
+
+
+def has_thread(subjects: Mapping[str, Subject], post: Post) -> bool:
+    if not (reduce.is_root(post) and (k := reduce.thread_key(post))):
+        return False
+    pl, ref, vals = reduce.permalink, reduce.permalink(post.ref), subjects.values()
+    live = (s for s in vals if isinstance(s, Post) and s.id != post.id and not s.gone and (s.ref or s.open))
+    if any((s.to and pl(s.to, True) == k) or (not reduce.is_root(s) and reduce.thread_key(s) == k) for s in live):
+        return True
+    return any(isinstance(s, Ask) and not s.deleted and pl(s.source, True) == k and pl(s.source) != ref for s in vals)
+
+
+def remove_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if not isinstance(t := subjects.get(subject), Post | Page):
+        return f"{subject} is not a post or page"
+    rl = getattr(subjects.get(data["run"]), "lane", None) if data.get("run") else None
+    if data.get("run") and (not rl or rl != lane_of(State(subjects=subjects), subject)):
+        return f"{subject} is outside this run's lane"
+    is_pg = isinstance(t, Page)
+    for d in (subjects.get(t.id.removeprefix("page-")), subjects.get(t.about)) if is_pg else (subjects.get(t.about),):
+        if isinstance(d, Decision) and (d.open or d.answer is not None) and (is_pg or reduce.is_card(t, d)):
+            return f"{subject} is the {'page' if is_pg else 'card'} for {d.id}"
+    return f"{subject} starts a thread with retained messages" if not is_pg and has_thread(subjects, t) else None
+
+
+RULES["removed"] = remove_rule
+
+
+@on("removed")
+def removed(state: State, event: Event) -> Result:
+    if isinstance(t := state[event.subject], Page):
+        return (state if t.gone else state.put(replace(t, gone=True))), []
+    gone = replace(t, gone=True, folded=False, cover=None, kept=False, draft=False, done=False)
+    if isinstance(a := state.subjects.get(t.about), Ask) and a.open and t.id in a.wait.until:
+        lr = getattr(state.subjects.get(a.lane or ""), "run", None)
+        on_w = reduce.waiting(state.put(replace(gone, wait=None)), a) | ({lr} if lr else set())
+        state = state.put(replace(a, wait=until(*on_w) if on_w else OWNER))
+    if not gone.ref or gone.where.startswith(WEB):
+        return state.put(replace(gone, wait=None, ref=None, drawn=None, returned=())), []
+    return (state, []) if t.gone and t.open else publish(state, event, replace(gone, tries=1, returned=()))
 
 
 @on("post.rewritten")
@@ -403,7 +439,9 @@ def rewritten(state: State, event: Event) -> Result:
     if not isinstance(p := state.subjects.get(event.subject), Page):
         return core["post.rewritten"](state, event)
     n, w = event.data.get("doc"), event.data.get("was")
-    if p.doc != w or not (isinstance(n, Mapping) and set(n) == set(w) and isinstance(bs := n["blocks"], list | tuple)):
+    if p.gone or p.doc != w:
+        return state, []
+    if not (isinstance(n, Mapping) and set(n) == set(w) and isinstance(bs := n["blocks"], list | tuple)):
         return state, []
     kept = [b for b in p.blocks if b["kind"] in BOUND]
     kinds = [k if isinstance(b, Mapping) and isinstance(k := b.get("kind"), str) and k in BOUND else None for b in bs]
@@ -450,23 +488,22 @@ def routed(state: State, event: Event) -> Result:
     return state.put(page), effects
 
 
-BEFORE.append(
-    lambda s, e, i: (
-        publish(s, replace(e, at=p.at), link(s, e, p, i))[0]
-        if (p := next((p for p in s.of(Page) if p.post == i), None)) and (not p.lane or p.lane in s.subjects)
-        else s
-    )
-)
+def restore_page(s: State, e: Event, i: str) -> State:
+    p = next((p for p in s.of(Page) if p.post == i and not p.gone), None)
+    return publish(s, replace(e, at=p.at), link(s, e, p, i))[0] if p and (not p.lane or p.lane in s.subjects) else s
+
+
+BEFORE.append(restore_page)
 
 
 def shown(
     state: State,
     id: str,
-    by: Mapping[str, Sequence[Run]],
-    summaries: Mapping[str, AskSummary],
+    by: By,
+    summaries: Sums,
     attempts: Sequence[dict[str, Any]] = (),
     at: float = 0.0,
-    posts: Mapping[str, Sequence[Post]] | None = None,
+    posts: Posts = None,
 ) -> dict[str, Any]:
     s, waits = state[id], sorted(state[id].wait.until) if state[id].wait else []
     base: dict[str, Any] = {"id": id, "kind": type(s).__name__.lower(), "open": s.open, "waits": waits}
@@ -502,18 +539,16 @@ def rows(
     state: State,
     block: Mapping[str, Any],
     at: float,
-    by: Mapping[str, Sequence[Run]],
-    summaries: Mapping[str, AskSummary],
+    by: By,
+    summaries: Sums,
     made: Mapping[str, Sequence[dict[str, Any]]],
-    posts: Mapping[str, Sequence[Post]] | None = None,
+    posts: Posts = None,
 ) -> dict[str, Any]:
     """What a cc-ui block draws live: its `items`, or every task, decision and PR under its `scope`, as they stand."""
     if block["kind"] == "cost":
         cost = summary(state, at)
         lanes = {id: lane_name(state, id) for id in cost["by"]["lane"] if id != "unknown"}
-        asks = {
-            id: ask_heading(state, a, 72) for id in cost["by"]["ask"] if isinstance(a := state.subjects.get(id), Ask)
-        }
+        asks = {i: ask_heading(state, a, 72) for i in cost["by"]["ask"] if isinstance(a := state.subjects.get(i), Ask)}
         return {"cost": cost, "lanes": lanes, "asks": asks, "roles": {r: role_name(r) for r in cost["by"]["role"]}}
     kind, _, of = block.get("scope", "all").partition(":")
     asks = {a.id for a in state.of(Ask) if {"all": a.open, "ask": of == a.id}.get(kind, of in (a.lane, *a.priorities))}
@@ -545,27 +580,22 @@ def rows(
             opts = next((b for b in s.doc["blocks"] if b["kind"] == "options"), {})
             story = next((b for b in s.doc["blocks"] if b["kind"] == "story"), {})
             choices = {"card": s.id, "options": opts.get("options", []), "recommended": opts.get("recommended")}
-            extra = {
-                k: v
-                for k, v in (
-                    ("reason", opts.get("reason")),
-                    ("happened", story.get("happened")),
-                    ("matters", story.get("matters")),
-                    ("picked", list(s.picked)),
-                )
-                if v
-            }
+            extra = {k: v for k, v in (("reason", opts.get("reason")), ("picked", list(s.picked))) if v}
+            extra |= {k: v for k in ("happened", "matters") if (v := story.get(k))}
             tail = {"answered": {"label": item["answer"]}} if s.answer else {}
             tail |= {"closed": c} if not s.answer and (c := closed_line(state, s, at, posts)) else {}
             out["decisions"].append(item | choices | extra | tail)
-    order = {"working": 0, "held": 0, "failed": 1, "done": 2, "stopped": 3}
-    out["tasks"].sort(
-        key=lambda t: (
+    order, done_s = {"working": 0, "held": 0, "failed": 1, "done": 2, "stopped": 3}, ("done", "stopped")
+
+    def tkey(t: Mapping[str, Any]) -> tuple[int, float, int]:
+        d = t["state"] in done_s
+        return (
             order.get(t["state"], 0),
-            -(t["finished"] or t["started"] or 0.0) if t["state"] in ("done", "stopped") else 0.0,
-            -seq(t["id"]) if t["state"] in ("done", "stopped") else 0,
+            -(t["finished"] or t["started"] or 0.0) if d else 0.0,
+            -seq(t["id"]) if d else 0,
         )
-    )
+
+    out["tasks"].sort(key=tkey)
     if n := len({state[t["id"]].ask for t in out["tasks"]}):
         out["asks"] = n
     return out
@@ -576,17 +606,12 @@ def page_title(state: State, page: Page) -> str:
     return lane_name(state, page.about, True) if is_lane else page.title
 
 
-def derived(
-    state: State, about: Lane, summaries: Mapping[str, AskSummary], posts: Mapping[str, Sequence[Post]] | None = None
-) -> list[dict[str, Any]]:
+def derived(state: State, about: Lane, summaries: Sums, posts: Posts = None) -> list[dict[str, Any]]:
     lid, asks = about.id, {a.id: a for a in state.of(Ask) if a.lane == about.id}
     tasks = [t.id for t in state.of(Task) if t.lane == lid or t.ask in asks]
     live = [id for id, a in asks.items() if a.open]
-    wait = [
-        s.id
-        for s in [*state.live(Decision), *state.live(Change)]
-        if type(s) is not Approval and s.lane == lid and not (isinstance(s, Decision) and rejected(state, s, posts))
-    ]
+    live_w = (s for s in (*state.live(Decision), *state.live(Change)) if type(s) is not Approval and s.lane == lid)
+    wait = [s.id for s in live_w if not (isinstance(s, Decision) and rejected(state, s, posts))]
     wait = list(dict.fromkeys([*wait, *(c for id in live for c in summaries[id].controls)]))
     live_asks = [] if len(live) == 1 else live
     if about.context:
@@ -611,8 +636,7 @@ def derived(
 
 def deliverable_items(state: State, lane_id: str) -> list[dict[str, Any]]:
     def label(t: Task) -> str:
-        head = t.advances or heading(t.title, t.brief, 72)
-        return f"{head} (pick: {t.pick})" if t.pick else head
+        return f"{h} (pick: {t.pick})" if (h := t.advances or heading(t.title, t.brief, 72)) and t.pick else h
 
     def goal_of(k: Ask) -> str:
         return context.deliverable_of(k) or ask_heading(state, k, 72)
@@ -657,33 +681,23 @@ def deliverable_blocks(state: State, about: Lane) -> list[dict[str, Any]]:
 def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None = None) -> dict[str, Any]:
     """A page drawn from live state: its blocks with every bound subject read as it stands now."""
     if id == COST:
-        return {
-            "id": COST,
-            "title": "Where the money goes",
-            "blocks": [{"id": "b0", "kind": "cost"}],
-            "rows": {"b0": rows(state, {"kind": "cost"}, at, {}, {}, {})},
-        }
-    if pre is not None:
-        by, s, made, posts = pre
-    else:
-        by, made, posts = runs_by(state), produced(state), posts_by(state)
-        s = ask_summaries(state, by, at, posts)
+        b = {"id": "b0", "kind": "cost"}
+        r = rows(state, b, at, {}, {}, {})
+        return {"id": COST, "title": "Where the money goes", "blocks": [b], "rows": {"b0": r}}
+    by, made, posts = (pre[0], pre[2], pre[3]) if pre else (runs_by(state), produced(state), posts_by(state))
+    s = pre[1] if pre else ask_summaries(state, by, at, posts)
     page, raw, about = state[id], state[id].blocks, state.subjects.get(state[id].about)
     match state.subjects.get(id.removeprefix("page-")):
         case Decision() as dec:
             about, raw = dec, [{"kind": "cards", "items": [dec.id]}, *raw]
         case Lane() as lane:
-            kept = {b["kind"] for b in raw if b["kind"] in BOUND}
-            tail = [
-                b for b in derived(state, lane, s, posts) if b["kind"] not in kept and (not raw or b["kind"] in BOUND)
-            ]
+            kept, d_blks = {b["kind"] for b in raw if b["kind"] in BOUND}, derived(state, lane, s, posts)
+            tail = [b for b in d_blks if b["kind"] not in kept and (not raw or b["kind"] in BOUND)]
             raw = [*deliverable_blocks(state, lane), *raw, *tail]
-        case _ if not raw and isinstance(about, Decision | Lane):
-            raw = (
-                [{"kind": "cards", "items": [about.id]}]
-                if isinstance(about, Decision)
-                else derived(state, about, s, posts)
-            )
+        case _ if not raw and isinstance(about, Decision):
+            raw = [{"kind": "cards", "items": [about.id]}]
+        case _ if not raw and isinstance(about, Lane):
+            raw = derived(state, about, s, posts)
     blocks = [{"id": f"b{i}"} | b for i, b in enumerate(raw)]
     sub = state.subjects.get(about.ask or "") if isinstance(about, Decision | Change | Task) else about
     default = {"scope": f"ask:{sub.id}"} if isinstance(sub, Ask) else {}
@@ -708,16 +722,14 @@ def posts_by(state: State) -> dict[str, list[Post]]:
     return grouped(state.of(Post), lambda p: p.about)
 
 
-def rejected(state: State, d: Decision, posts: Mapping[str, Sequence[Post]] | None = None) -> bool:
+def rejected(state: State, d: Decision, posts: Posts = None) -> bool:
     if d.answer is not None:
         return False
     ps = posts.get(d.id, ()) if posts is not None else [p for p in state.of(Post) if p.about == d.id]
     return bool(ps) and not any(p.ref or p.open for p in ps) and any(p.returned for p in ps)
 
 
-def closed_line(
-    state: State, dec: Decision, at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None
-) -> str | None:
+def closed_line(state: State, dec: Decision, at: float = 0.0, posts: Posts = None) -> str | None:
     if dec.open or dec.answer is not None or rejected(state, dec, posts):
         return None
     when, why = dec.closed_at, dec.closed
@@ -733,13 +745,13 @@ def closed_line(
     return f"Closed{stamp}: {doc.MARKDOWN_LINK.sub(r'\1', REF.sub(r'\2', why)) if why else 'withdrawn'}"
 
 
-def withdrawn(state: State, page: Page, posts: Mapping[str, Sequence[Post]] | None = None) -> bool:
+def withdrawn(state: State, page: Page, posts: Posts = None) -> bool:
     dec = page.id.startswith("page-dec-")
     s = state.subjects.get(page.id.removeprefix("page-") if dec else page.about)
-    return rejected(state, s, posts) if isinstance(s, Decision) else dec
+    return page.gone or (rejected(state, s, posts) if isinstance(s, Decision) else dec)
 
 
-def listed(state: State, at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None) -> list[dict[str, Any]]:
+def listed(state: State, at: float = 0.0, posts: Posts = None) -> list[dict[str, Any]]:
     """Every page, newest first, for the dashboard's Pages section and its filters."""
     out = []
     for p in sorted((p for p in state.of(Page) if not withdrawn(state, p, posts)), key=lambda p: -p.at):

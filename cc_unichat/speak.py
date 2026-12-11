@@ -62,7 +62,7 @@ def problems(doc: Doc, state: State) -> list[str]:
 
 def thread(subjects: Mapping[str, Subject], to: str | None) -> str | None:
     match subjects.get(to):
-        case Post(ref=ref, to=address):
+        case Post(ref=ref, to=address, gone=False):
             return ref or address or ""
         case Decision(ask=ask) as dec:
             return card.ref if (card := reduce.active_card(subjects, dec)) else thread(subjects, ask)
@@ -129,7 +129,7 @@ core_published = HANDLERS["post.published"]
 def replied_in_thread(state: State, event: Event) -> Result:
     state, effects = core_published(state, event)
     post = state[event.subject]
-    if post.folded or not (thread := post.doc.get("thread")) or f"{post.id}.thread" in state.subjects:
+    if post.gone or post.folded or not (thread := post.doc.get("thread")) or f"{post.id}.thread" in state.subjects:
         return state, effects
     reply = Post(id=f"{post.id}.thread", wait=OWNER, about=post.about, channel=post.channel, doc=thread, at=event.at)
     state, more = publish(state, event, replace(reply, to=event.data["ref"]))
@@ -168,7 +168,9 @@ def failed(state: State, event: Event) -> Result:
     if event.data["kind"] != "publish" or refused is None or not state[refused["post"]].open:
         return state, effects
     why = f"it could not be delivered, and sending it again would fail the same way: {event.data['error']}"
-    state, more = returned(state, event, state[refused["post"]], [why])
+    if (post := state[refused["post"]]).gone:
+        return state.put(replace(post, wait=None, returned=(why,))), effects
+    state, more = returned(state, event, post, [why])
     return state, [*effects, *more]
 
 

@@ -347,7 +347,7 @@ def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
         if s.open and isinstance(s, Ask):
             asks.append(s.id)
             raw[s.id] += [t for i in s.wait.until if (t := state.subjects.get(i)) and t.open and not isinstance(t, Run)]
-        if isinstance(s, Post) and not s.returned:
+        if isinstance(s, Post) and not (s.returned or s.gone):
             cur = getattr(state.subjects.get(s.about), "ask", None) or s.about
             while cur and cur not in heard:
                 heard.add(cur)
@@ -400,7 +400,8 @@ def told(state: State, ask: Ask) -> list[Post]:
 
 def unanswered(state: State, post: Post) -> list[Ask]:
     told = {getattr(s, k, None) for s in state.subjects.values() for k in ("ask", "parent")}
-    at, told = permalink(post.to or post.ref, True), told | {p.about for p in state.of(Post) if not p.returned}
+    told |= {p.about for p in state.of(Post) if not (p.returned or p.gone)}
+    at = permalink(post.to or post.ref, True)
     return [a for a in state.live(Ask) if a.id not in told and permalink(a.source) and permalink(a.source, True) == at]
 
 
@@ -816,7 +817,7 @@ def asked(state: State, event: Event) -> Result:
 
 HANDLERS["ask.deliverable"] = lambda s, e: (s.put(replace(s[e.subject], deliverable=e.data["deliverable"])), [])
 RULES["lane.asked"] = lambda s, _, d: (
-    None if isinstance(s.get(d.get("from", "")), Ask) or "from" not in d else (f"{d['from']} is not an ask")
+    None if "from" not in d or isinstance(s.get(d["from"]), Ask) else f"{d['from']} is not an ask"
 )
 
 
@@ -839,10 +840,10 @@ def about(state: State, root: str) -> Subject | None:
     if ask := next((a for a in state.of(Ask) if permalink(a.source) == root), None):
         return ask
     posts = list(state.of(Post))
-    post = next((p for p in posts if permalink(p.ref) == root), None) or next(
+    p = next((p for p in posts if permalink(p.ref) == root), None) or next(
         (p for p in reversed(posts) if permalink(p.to) == root), None
     )
-    return state[post.about] if post else None
+    return state[p.about] if p else None
 
 
 def named(state: State, ref: str) -> str | None:
@@ -877,6 +878,9 @@ def published(state: State, event: Event) -> Result:
     state, effects = state.put(post), []
     for _ in event.data.get("undrawn", ()):
         state = state.defect("picture.failed")
+    if post.gone:
+        gone = replace(post, ref=None, drawn=None)
+        return (state.put(gone), []) if post.where.startswith(WEB) else publish(state, event, replace(post, tries=1))
     about, is_dec = state[post.about], isinstance(state[post.about], Decision)
     withdrawn, no_undo = is_dec and about.closed is not None, is_dec and undo_until(state, about.id) is None
     stale = no_undo and (post.drawn or "").endswith(":undo")
@@ -884,7 +888,7 @@ def published(state: State, event: Event) -> Result:
         for covered in [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]:
             state, more = publish(state, event, covered)
             effects += more
-    if is_dec and is_card(post, about) and is_root(post) and not (post.folded or post.gone):
+    if is_dec and is_card(post, about) and is_root(post) and not post.folded:
         live = [p for p in decision_cards(state.subjects, about) if p.id != post.id]
         if newer := [p for p in live if is_root(p) and p.ref and post_key(p) > post_key(post)]:
             state, more = fold_posts(state, event, [post], max(newer, key=post_key).id)
@@ -892,9 +896,8 @@ def published(state: State, event: Event) -> Result:
         if dupes := [p for p in live if not is_root(p) or post_key(p) < post_key(post)]:
             state, more = fold_posts(state, event, dupes, post.id)
             effects += more
-    if post.gone or stale or (not was.ref and (post.folded or withdrawn or (is_dec and about.answer is not None))):
-        updated = replace(post, gone=False, folded=post.folded if withdrawn else True) if post.gone else post
-        state, more = publish(state, event, updated)
+    if stale or (not was.ref and (post.folded or withdrawn or (is_dec and about.answer is not None))):
+        state, more = publish(state, event, post)
         return state, [*effects, *more]
     if post.folded:
         return state, effects
@@ -920,10 +923,15 @@ def published(state: State, event: Event) -> Result:
     return state, effects
 
 
+@on("post.retracted")
+def retracted(state: State, event: Event) -> Result:
+    p = state.subjects.get(event.subject)
+    ok = isinstance(p, Post) and p.gone and event.data.get("ref") in (None, p.ref)
+    return (state.put(replace(p, wait=None, ref=None, drawn=None, returned=())), []) if ok else (state, [])
+
+
 HANDLERS["host.released"] = lambda s, e: (s.drop(e.subject), [])
-HANDLERS |= dict.fromkeys(
-    ("transport.heard", "reacted", "post.retracted", "person.said", "owner.reacted"), lambda s, e: (s, [])
-)
+HANDLERS |= dict.fromkeys(("transport.heard", "reacted", "person.said", "owner.reacted"), lambda s, e: (s, []))
 
 
 @on("effect.failed")
@@ -954,9 +962,10 @@ def lane_work(state: State) -> tuple[list[Lane], dict[str, set[str]], dict[str, 
                 work.setdefault(lid, set()).add(s.id)
                 if isinstance(s, Decision):
                     decs.setdefault(lid, set()).add(s.id)
-                if (type(s) is not Ask and not (type(s) is Task and s.role == "parent")) or (
-                    type(s) is Ask and (s.wait.owner or s.front or s.wait.deadline is not None or s.id in parents)
-                ):
+                w = s.wait
+                if type(s) is Ask and (w.owner or s.front or w.deadline is not None or s.id in parents):
+                    direct.add(lid)
+                elif type(s) is not Ask and not (type(s) is Task and s.role == "parent"):
                     direct.add(lid)
     return lanes, decs, work, direct, devs
 
