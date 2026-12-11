@@ -278,17 +278,13 @@ class Daemon:
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
-        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
+        orph = reduce.stranded(self.state, self.log.last_at("host.release.skipped"))
+        done = self.log.last_at("host.released", [f"release-{r.id}" for r in orph])
+        left = [r.id for r in orph if f"release-{r.id}" not in done]
+        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at), ("stranded", left)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
-        if stale := {
-            id
-            for id, e in pending
-            if e.kind == "run.stop"
-            and isinstance(r := state.subjects.get(e.data["run"]), Run)
-            and r.open
-            and r.lapses == 0
-            and not reduce.task_stopped(state, r)
-        }:
+        ok = {r.id for r in state.live(Run) if not r.lapses and not reduce.task_stopped(state, r)}
+        if stale := {i for i, e in pending if e.kind == "run.stop" and e.data["run"] in ok}:
             self.log.drop(*stale)
             for task in [t for t in self.running if t.get_name() in stale]:
                 self.running.discard(task)

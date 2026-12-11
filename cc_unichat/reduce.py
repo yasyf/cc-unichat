@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import JOB, capped, holds, host, queued, running, seq
+from .hosts import BOX, JOB, capped, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -71,6 +71,8 @@ def start(ev: Event, role: str, about: str, lane: str | None, name: str | None =
 
 
 def release(state: State, event: Event, id: str, stream: str, tries: int = 0) -> Result:
+    if not tries and f"release-{id}" in state.subjects:
+        return state, []
     held = model.Release(id=f"release-{id}", wait=Wait(deadline=event.at + RELEASE_LEASE), stream=stream, tries=tries)
     return state.put(held), [Effect("host.release", {"release": held.id, "stream": stream})]
 
@@ -477,12 +479,34 @@ def retried(state: State, event: Event, run: Run) -> State:
     return state
 
 
+def kept_run(state: State, tid: str) -> Run | None:
+    runs = (r for r in state.of(Run) if r.about == tid and r.role != "judge" and r.stream and r.finished is not None)
+    last = max((r for r in runs if r.outcome != "unstarted"), key=lambda r: (r.finished, seq(r.id)), default=None)
+    return last if last and last.outcome == "lost" and host(last) == "remote" else None
+
+
+def held_hosts(state: State) -> tuple[set[str], set[str]]:
+    active = {t.id for t in state.live(Task)} | {r.about for r in state.live(Run)}
+    runs = [r for r in (*state.live(Run), *(kept_run(state, i) for i in active)) if r and host(r) in ("remote", BOX)]
+    return {r.workspace for r in runs if r.workspace}, {r.host for r in runs if r.host}
+
+
+def stranded(state: State, skipped: Collection[str] = ()) -> list[Run]:
+    bws, bhost, skip = *held_hosts(state), {s.removeprefix("release-") for s in skipped}
+    rel = {x for r in state.of(model.Release) for x in (r.id, r.stream)}
+    busy = {t.id for t in state.live(Task)} | {r.about for r in state.live(Run)}
+    done = (r for r in state.of(Run) if r.finished is not None and r.workspace and r.role != "judge")
+    keep = sorted((r for r in done if r.outcome != "unstarted" or r.id in skip), key=lambda r: (r.finished, seq(r.id)))
+    free = (r for ws, r in sorted({r.workspace: r for r in keep}.items()) if ws not in bws and r.host not in bhost)
+    idle = (r for r in free if r.stream and r.about not in busy and not ({r.stream, f"release-{r.id}"} & rel))
+    return [r for r in idle if (r.outcome == "lost" and host(r) == "remote") or (r.id in skip and holds(r))]
+
+
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
-    data = event.data
+    data, text = event.data, reason if event.data.get("result") is None else event.data["result"]
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
-    text = data.get("result") if data.get("result") is not None else reason
-    run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
-    state = state.put(replace(run, finished=event.at, context=data.get("context", run.context)))
+    run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text, finished=event.at)
+    state = state.put(replace(run, context=data.get("context", run.context)))
     match run.role:
         case "side":
             ask = state[run.about]
@@ -497,26 +521,24 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
             return settle(retried(state, event, run), run.lane, event)
         case _:
-            task, effects, kept = state[run.about], [], False
-            if task.open:
-                tried = [r.outcome for r in state.of(Run) if r.about == task.id].count(outcome)
-                lost = outcome == "lost"
-                kept = lost and host(run) == "remote"
-                state = state.defect(f"host.lost:{host(run)}") if lost else state
-                if tried == 1 and (outcome == "unstarted" or lost):
-                    state = state.put(replace(task, wait=OWNER))
-                else:
-                    state = state.put(replace(task, wait=None, outcome=outcome))
-                    batch = task.needs.get("batch") and outcome == "ok"
-                    rest = batch and any(t.ask == task.ask for t in state.live(Task))
-                    if not ((caller := state.subjects.get(task.needs.get("follow"))) and caller.open):
-                        state = deliver(state, task.lane, event, task.ask, wake=not rest)
-                        state, effects = settle(state, task.lane, event)
+            t, tid, effects, kept = state[run.about], run.about, [], False
+            if t.open:
+                tried = [r.outcome for r in state.of(Run) if r.about == tid].count(outcome)
+                retry = tried == 1 and outcome in ("unstarted", "lost")
+                kept = retry and outcome == "lost" and host(run) == "remote"
+                state = state.defect(f"host.lost:{host(run)}") if outcome == "lost" else state
+                state = state.put(replace(t, wait=OWNER if retry else None, outcome=t.outcome if retry else outcome))
+                if not retry:
+                    rest = t.needs.get("batch") and outcome == "ok" and any(x.ask == t.ask for x in state.live(Task))
+                    if not ((caller := state.subjects.get(t.needs.get("follow"))) and caller.open):
+                        state, effects = settle(deliver(state, t.lane, event, t.ask, wake=not rest), t.lane, event)
             state, more = schedule(state, event)
-            if run.stream is None or not holds(run) or kept:
-                return state, [*effects, *more]
-            state, released = release(state, event, run.id, run.stream)
-            return state, [*effects, *more, *released]
+            open_t, prev = state[tid].open or any(r.about == tid for r in state.live(Run)), kept_run(state, tid)
+            reused = prev is not None and (run.workspace == prev.workspace if prev.workspace else run.host == prev.host)
+            own = run if run.stream is not None and holds(run) and not kept and not (open_t and reused) else None
+            target = prev if not open_t and (own is None or (reused and outcome == "unstarted")) else own
+            state, rel = release(state, event, target.id, target.stream) if target else (state, [])
+            return state, [*effects, *more, *rel]
 
 
 @on("owner.said")
@@ -613,19 +635,20 @@ def daemon_started(state: State, event: Event) -> Result:
     stale = [x for x in state.of(Decision) if not x.open and x.answer is not None and x.closed is None]
     stale = [x for x in stale if f"undo-{x.id}" not in state.subjects]
     cards: dict[str, list[Post]] = defaultdict(list)
-    for p in state.of(Post) if stale else ():
-        if p.ref and not (p.draft or p.gone or p.folded):
-            cards[p.about].append(p)
+    for p in (p for p in state.of(Post) if stale and p.ref and not (p.draft or p.gone or p.folded)):
+        cards[p.about].append(p)
     for dec in stale:
         landed = (ch := getattr(dec, "change", None)) is not None and not state[ch].open
-        answered = filled.get(dec.id, dec.answered_at)
-        deadline = answered + UNDO_WINDOW if not landed and answered is not None else None
-        wait = Wait(deadline=deadline) if deadline is not None and deadline > event.at else None
+        dl = ans + UNDO_WINDOW if not landed and (ans := filled.get(dec.id, dec.answered_at)) is not None else None
+        wait = Wait(deadline=dl) if dl is not None and dl > event.at else None
         updates.append(model.Undo(id=f"undo-{dec.id}", wait=wait, decision=dec.id))
         for p in () if wait or landed else cards[dec.id]:
             updates.append(replace(p, wait=Wait(deadline=event.at + PUBLISH_LEASE)))
             effects.append(Effect("publish", {"post": p.id}))
-    return (state.put(*updates) if updates else state), effects
+    state, wanted = state.put(*updates) if updates else state, set(d.get("stranded", ()))
+    for r in [r for r in stranded(state, wanted) if r.id in wanted] if wanted else ():
+        state, effects = (res := release(state, event, r.id, r.stream))[0], [*effects, *res[1]]
+    return state, effects
 
 
 @on("run.alive")
@@ -760,15 +783,15 @@ def stop_task(state: State, event: Event) -> Result:
     if not (task := state[event.subject]).open:
         return state, []
     runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
-    lease = Wait(deadline=event.at + CHECK_LEASE)
-    stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
+    stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=Wait(deadline=event.at + CHECK_LEASE)) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"
     state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
     if parent_task or (state[task.lane].run is None and left):
         state = deliver(state, task.lane, event, task.ask)
     state, effects = settle(state, task.lane, event)
-    return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+    state, rel = release(state, event, p.id, p.stream) if not runs and (p := kept_run(state, task.id)) else (state, [])
+    return state, [*effects, *rel, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 
 
 @on("judge:checkback")
@@ -920,7 +943,7 @@ def published(state: State, event: Event) -> Result:
     return state, effects
 
 
-HANDLERS["host.released"] = lambda s, e: (s.drop(e.subject), [])
+HANDLERS |= dict.fromkeys(("host.released", "host.release.skipped"), lambda s, e: (s.drop(e.subject), []))
 HANDLERS |= dict.fromkeys(
     ("transport.heard", "reacted", "post.retracted", "person.said", "owner.reacted"), lambda s, e: (s, [])
 )
