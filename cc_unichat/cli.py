@@ -7,8 +7,10 @@ import math
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -138,11 +140,35 @@ async def check_startup() -> None:
     await remember_secrets(fresh=True)
 
 
+def freeze(live: Path, into: Path) -> Path | None:
+    if not (live / "uv-receipt.toml").is_file():
+        return None
+    stamp = max(r.stat().st_mtime_ns for r in live.glob("lib/*/site-packages/*.dist-info/RECORD"))
+    if not (at := into / str(stamp)).is_dir():
+        tmp = into / f".{at.name}.{os.getpid()}"
+        shutil.copytree(live, tmp, symlinks=True, ignore=shutil.ignore_patterns("uv-receipt.toml"), dirs_exist_ok=True)
+        records = tmp.glob("lib/*/site-packages/*.dist-info/RECORD")
+        rows = [(r, f.rsplit(",", 2)[0]) for r in records for f in r.read_text().splitlines()]
+        if gone := [f for r, f in rows if not (r.parent.parent / f).exists()]:
+            shutil.rmtree(tmp)
+            raise click.ClickException(f"{live} is still being installed ({gone[0]} is missing); start again after it")
+        tmp.rename(at)
+    if (current := into / "current").is_file() and (retired := into / current.read_text()).is_dir():
+        os.utime(retired)
+    os.utime(at)
+    current.write_text(at.name)
+    for old in [p for p in into.iterdir() if p.is_dir() and p != at and p.stat().st_mtime < time.time() - 2 * 86400]:
+        shutil.rmtree(old, ignore_errors=True)
+    return at
+
+
 @main.command()
 @click.option("--check", is_flag=True, hidden=True)
 def daemon(check: bool) -> None:
     """Run the daemon: the only writer of the event log."""
     HOME.mkdir(parents=True, exist_ok=True)
+    if not check and (at := freeze(Path(sys.prefix), HOME / "installs")):
+        os.execv(at / "bin" / "python", [str(at / "bin" / "python"), "-P", "-m", "cc_unichat", "daemon"])
     if found := config.problems():
         raise click.ClickException("ccu's config cannot work as it stands:\n- " + "\n- ".join(found))
     if check:
