@@ -134,6 +134,7 @@ class Post(Subject):
     returned: tuple[str, ...] = ()
     needs: bool = False
     folded: bool = False
+    kept: bool = False
     cover: str | None = None
     supersedes: str | None = None
     lands: float | None = None
