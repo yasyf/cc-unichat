@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import math
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, NamedTuple
+from weakref import WeakKeyDictionary
 
+import httpx
 import spawnllm
-from spawnllm import BackendCallError, ClaudeCliBackend, ClaudeConfig, GeminiCliBackend, RunSpec
+from spawnllm import ClaudeCliBackend, ClaudeConfig, GeminiCliBackend, RunSpec
 from spawnllm.backends.openai_endpoint import OpenAiEndpointBackend
 
 from . import config, context, hosts, spend
@@ -23,13 +28,14 @@ from .pages import Page, answered_card, page_title, run_titled
 from .reduce import AFTER, MAIN, Result, on, owning, unanswered
 from .speak import flat, problems
 
-MODEL = "jev-1.14.0"
-JEV_DOLLARS_PER_TOKEN = 0.042 / 1_000_000
+MODEL, JEV_DOLLARS_PER_TOKEN = "jev-1.14.0", 0.042 / 1_000_000
 YES, NO, PICKED = 0.7, 0.3, 0.6
 JEV_SECONDS, SONNET_SECONDS, NOTE_SECONDS = 4.0, 15, 90
 ALERT = ("source", "title", "text", "service", "count")
-ROUTE_ASKS = 5
-RETITLE_INFLIGHT = 8
+ROUTE_ASKS, RETITLE_INFLIGHT = 5, 8
+UNTITLED, TITLE = set[str](), config.settings()["title"]
+TITLE_BACKOFF, TITLE_MAX_WAIT, TITLE_TIMEOUT, TITLE_LIMIT = (2.0, 4.0, 8.0, 16.0), 60.0, 30, 2
+TITLE_GATE: WeakKeyDictionary[asyncio.AbstractEventLoop, list[Any]] = WeakKeyDictionary()
 SONNET_RULES = (
     "You answer small typed questions about the JSON `state` you are given, for a system that runs software work "
     "for one owner. Each question names the fields of `state` it asks about by backticked path. A question with "
@@ -149,27 +155,26 @@ def routed(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str,
 
 @question("route", routed)
 def route(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
-    message = state[data["about"]]
-    if isinstance(card := state.subjects.get(message.about), Decision):
+    msg = state[data["about"]]
+    if isinstance(card := state.subjects.get(msg.about), Decision):
         doc = Doc.of(card.doc)
-        question = doc.title or (f"Merge “{state[card.change].title}”?" if isinstance(card, Approval) else "")
-        labels = [o.label for o in doc.options.options] if doc.options else []
-        return {"message": message.words, "card": {"question": question, "options": labels}}, {"answers": ANSWERS}
-    lanes = {MAIN: Lane(id=MAIN, wait=OWNER, channel=dashboard(MAIN))} | {lane.id: lane for lane in state.of(Lane)}
-    live = [a for a in state.live(Ask) if a.id != message.id]
+        q = doc.title or (f"Merge “{state[card.change].title}”?" if isinstance(card, Approval) else "")
+        opts = [o.label for o in doc.options.options] if doc.options else []
+        return {"message": msg.words, "card": {"question": q, "options": opts}}, {"answers": ANSWERS}
+    lanes = {MAIN: Lane(id=MAIN, wait=OWNER, channel=dashboard(MAIN))} | {ln.id: ln for ln in state.of(Lane)}
+    live = [a for a in state.live(Ask) if a.id != msg.id]
     asks = {id: [a.title or a.words for a in live if id in (a.lane, a.project)][-ROUTE_ASKS:] for id in lanes}
-    kinds = {id: "priority" if lane.rank < 2 else "project" for id, lane in lanes.items()}
+    kinds = {k: "priority" if ln.rank < 2 else "project" for k, ln in lanes.items()}
     pg = {id: page_title(state, p) for id in lanes if isinstance(p := state.subjects.get(f"page-{id}"), Page)}
     rows = {
-        k: {"kind": kinds[k], "channel": lane.channel, "page": pg.get(k, ""), "asks": asks[k]}
-        | ({"title": lane.title} if lane.title else {})
-        for k, lane in lanes.items()
+        k: {"kind": kinds[k], "channel": ln.channel, "page": pg.get(k, ""), "asks": asks[k]}
+        | ({"title": ln.title} if ln.title else {})
+        for k, ln in lanes.items()
     }
-    context = {"message": message.words, "channel": data.get("channel"), "lanes": rows}
     projects = {MAIN: "No other project fits, or the message is about the work as a whole."} | {
-        id: f"The project in `lanes.{id}` (`channel`, `page` title and `asks`)."
-        for id, lane in lanes.items()
-        if lane.rank >= 2 and id != MAIN
+        k: f"The project in `lanes.{k}` (`channel`, `page` title and `asks`)."
+        for k, ln in lanes.items()
+        if ln.rank >= 2 and k != MAIN
     }
     questions: Questions = {"opens": OPENS}
     if len(projects) > 1:
@@ -179,13 +184,13 @@ def route(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
             " `channel` belongs there unless it clearly names another.",
             projects,
         )
-    for id in (id for id, lane in lanes.items() if lane.rank < 2):
-        questions[f"priority.{id}"] = Yes(
-            f"Does `message` (in `channel`) belong to the priority `lanes.{id}`: does it continue, answer, correct,"
-            f" ask status of or add to `lanes.{id}` (`channel`, `page` or `asks`)?",
+    for k in (k for k, ln in lanes.items() if ln.rank < 2):
+        questions[f"priority.{k}"] = Yes(
+            f"Does `message` (in `channel`) belong to the priority `lanes.{k}`: does it continue, answer, correct,"
+            f" ask status of or add to `lanes.{k}` (`channel`, `page` or `asks`)?",
             no="It is about other work, even work in the same project.",
         )
-    return context, questions
+    return {"message": msg.words, "channel": data.get("channel"), "lanes": rows}, questions
 
 
 def owner_lines(words: Mapping[str, str]) -> list[str]:
@@ -206,11 +211,9 @@ ADVICE = Note(
 
 
 def advised(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str, Any]:
-    about = state[data["about"]]
-    docs = (
-        [] if isinstance(about, Page | Task) else [about.doc, *([about.doc["thread"]] if "thread" in about.doc else [])]
-    )
-    found = [problem for doc in docs for problem in problems(Doc.of(doc), state)]
+    a = state[data["about"]]
+    docs = [] if isinstance(a, Page | Task) else ([a.doc, a.doc["thread"]] if "thread" in a.doc else [a.doc])
+    found = [p for d in docs for p in problems(Doc.of(d), state)]
     said = [f"“{q}”: {c['note']}" if (q := c["quote"].strip()) else c["note"] for c in answers.get("note", [])]
     return {"note": "\n".join([*found, *said]) or None}
 
@@ -226,8 +229,8 @@ def advice(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Quest
         drawn = about.brief if isinstance(about, Task) else {"title": about.title, **head, "blocks": list(about.blocks)}
         told = {"post": drawn, "wrote": [ask.words] if ask else [], "owner": data.get("owner", [])}
         return told | ({"card": card.doc} if card else {}), {"note": ADVICE}
-    asked = [ask := owning(state, about.about), *unanswered(state, about)]
-    wrote = [a.words for a in asked if a]
+    ask = owning(state, about.about)
+    wrote = [a.words for a in (ask, *unanswered(state, about)) if a]
     tasks = {t.id: t.brief for t in state.of(Task) if ask and t.ask == ask.id}
     reports = {tasks[r.about]: r.result for r in state.of(Run) if r.about in tasks and r.result}
     opened = {d.id: flat(d.doc) for d in state.live(Decision) if ask and d.ask == ask.id and d.id != about.about}
@@ -236,9 +239,6 @@ def advice(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Quest
     told = {"post": flat(about.doc), "wrote": wrote, "owner": data.get("owner", []), "open": opened}
     extra = ({"visuals": visuals} if visuals else {}) | ({"reports": json.dumps(reports)[-8000:]} if reports else {})
     return told | extra, {"note": ADVICE}
-
-
-UNTITLED, TITLE = set[str](), config.settings()["title"]
 
 
 def title_digest(body: str) -> str:
@@ -252,21 +252,17 @@ def labels(decision: Decision) -> list[str]:
     return [o["label"] for b in decision.doc.get("blocks", ()) for o in b.get("options", ())]
 
 
-@question(
-    "picks",
-    lambda state, data, answers: {
-        "answer": state[data["about"]].answer,
-        "picked": [label for n, label in enumerate(labels(state[data["about"]])) if answers.get(str(n))],
-    },
-)
+def picked(s: State, d: Mapping[str, Any], a: Answers) -> dict[str, Any]:
+    return {"answer": (c := s[d["about"]]).answer, "picked": [lb for n, lb in enumerate(labels(c)) if a.get(str(n))]}
+
+
+@question("picks", picked)
 def picks(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
-    card = state[data["about"]]
+    c, opts = (card := state[data["about"]]), dict(enumerate(labels(card)))
     ask = "`answer` is the owner's own words answering `card`. Does it pick `options.{}`, alone or with others?"
+    yes = "It picks that option, alone or combined with another."
     no = "It names a different option, or an answer of their own that no option names."
-    options = dict(enumerate(labels(card)))
-    return {"card": card.doc, "answer": card.answer, "options": options}, {
-        str(n): Yes(ask.format(n), "It picks that option, alone or combined with another.", no) for n in options
-    }
+    return {"card": c.doc, "answer": c.answer, "options": opts}, {str(n): Yes(ask.format(n), yes, no) for n in opts}
 
 
 @question("relevant", lambda state, data, answers: {"relevant": answers["relevant"]})
@@ -285,10 +281,9 @@ def port(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questio
 
 @question("compatible", carried)
 def compatible(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
-    change = state[data["about"]]
-    context = {"change": {"title": change.title, "body": change.body}}
-    context |= named(data, ("scope", "same_patch", "commits", "files"))
-    return context, {"compatible": CARRIES if data.get("approved") else APPROVES}
+    c = state[data["about"]]
+    ctx = {"change": {"title": c.title, "body": c.body}} | named(data, ("scope", "same_patch", "commits", "files"))
+    return ctx, {"compatible": CARRIES if data.get("approved") else APPROVES}
 
 
 def checkback_noted(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str, Any]:
@@ -298,11 +293,9 @@ def checkback_noted(state: State, data: Mapping[str, Any], answers: Answers) -> 
 
 @question("checkback_note", checkback_noted)
 def checkback_note(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
-    task, ask = (t := state[data["about"]]), state[t.ask]
-    tracked = {
-        c.id: c.title for c in state.live(Change) if c.lane == t.lane or c.id in t.brief or f"#{c.number}" in t.brief
-    }
-    return {"brief": task.brief, "ask": ask.words, "tracked": tracked}, {"redundant": CHECKBACK}
+    t = state[data["about"]]
+    tr = {c.id: c.title for c in state.live(Change) if c.lane == t.lane or c.id in t.brief or f"#{c.number}" in t.brief}
+    return {"brief": t.brief, "ask": state[t.ask].words, "tracked": tr}, {"redundant": CHECKBACK}
 
 
 @question("defect", lambda state, data, answers: {"cluster": answers.get("cluster", "new")})
@@ -330,18 +323,12 @@ def grouped(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str
 @question("group", grouped)
 def group(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
     tasks = [state[id] for id in data["tasks"]]
-    context = {"tasks": {task.id: {"brief": task.brief, "needs": dict(task.needs)} for task in tasks}}
+    ctx = {"tasks": {t.id: {"brief": t.brief, "needs": dict(t.needs)} for t in tasks}}
     alone = {"alone": "None of them: it is separate work, even in the same code."}
-    questions: Questions = {
-        task.id: Pick(
-            f"Which task in `tasks` does `tasks.{task.id}` belong with: the same change, so one builder does both in"
-            " one pull request?",
-            alone | {other.id: None for other in tasks if other.id != task.id},
-        )
-        for task in tasks
-        if task.group is None and len(tasks) > 1
-    }
-    return context, questions
+    ask = "Which task in `tasks` does `tasks.{}` belong with: the same change, so one builder does both in"
+    todo = [t for t in tasks if t.group is None] if len(tasks) > 1 else []
+    q = f"{ask} one pull request?"
+    return ctx, {t.id: Pick(q.format(t.id), alone | {o.id: None for o in tasks if o.id != t.id}) for t in todo}
 
 
 async def jev(context: dict[str, Any], questions: Questions) -> tuple[Answers, list[dict[str, Any]]]:
@@ -371,45 +358,37 @@ async def jev(context: dict[str, Any], questions: Questions) -> tuple[Answers, l
 async def sonnet(
     context: dict[str, Any], questions: Questions, spent: list[dict[str, Any]], *, cwd: str | None = None
 ) -> tuple[Answers, list[dict[str, Any]]]:
-    fields = {"quote": {"type": "string"}, "note": {"type": "string"}}
-    item = {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False}
-    QUOTED = {"type": "array", "items": item}
-    shapes = {
-        k: {"enum": list(q.options)} if isinstance(q, Pick) else QUOTED if isinstance(q, Note) else {"type": "boolean"}
+    f = {"quote": {"type": "string"}, "note": {"type": "string"}}
+    item = {"type": "object", "properties": f, "required": list(f), "additionalProperties": False}
+    qt = {"type": "array", "items": item}
+    sh = {
+        k: {"enum": list(q.options)} if isinstance(q, Pick) else qt if isinstance(q, Note) else {"type": "boolean"}
         for k, q in questions.items()
     }
-    schema = {"type": "object", "properties": shapes, "required": list(questions), "additionalProperties": False}
-    told = {k: q._asdict() for k, q in questions.items()}
-    noted = any(isinstance(q, Note) for q in questions.values())
-    claude_kw = {"tools": ("Read",), "permission_mode": "bypassPermissions"} if cwd else {"tools": ()}
-    spec = RunSpec(
-        prompt=json.dumps({"state": context, "questions": told}, ensure_ascii=False),
-        model="sonnet",
-        schema=schema,
-        timeout=240 if cwd else NOTE_SECONDS if noted else max(SONNET_SECONDS, len(questions)),
-        max_attempts=1,
-        provider_configs={"claude": ClaudeConfig(system_prompt=SONNET_RULES, **claude_kw)},
-        **({"agent": True, "cwd": cwd} if cwd else {}),
-    )
-    backend = ClaudeCliBackend()
-    response = await spawnllm.run(spec, backend=backend)
-    if response.error is not None:
-        raise response.error.ex
-    dollars, usage = backend.accounting(response.output.raw)
-    raw = json.loads(response.output.raw)
+    schema = {"type": "object", "properties": sh, "required": list(questions), "additionalProperties": False}
+    told, noted = {k: q._asdict() for k, q in questions.items()}, any(isinstance(q, Note) for q in questions.values())
+    ckw = {"tools": ("Read",), "permission_mode": "bypassPermissions"} if cwd else {"tools": ()}
+    to = 240 if cwd else NOTE_SECONDS if noted else max(SONNET_SECONDS, len(questions))
+    p = json.dumps({"state": context, "questions": told}, ensure_ascii=False)
+    ex = {"agent": True, "cwd": cwd} if cwd else {}
+    cfgs = {"claude": ClaudeConfig(system_prompt=SONNET_RULES, **ckw)}
+    spec = RunSpec(p, "sonnet", schema=schema, timeout=to, max_attempts=1, provider_configs=cfgs, **ex)
+    res = await spawnllm.run(spec, backend=(be := ClaudeCliBackend()))
+    if res.error is not None:
+        raise res.error.ex
+    (dollars, usage), raw = be.accounting(res.output.raw), json.loads(res.output.raw)
     ev = next((e for e in reversed(raw) if e.get("type") == "result"), {}) if isinstance(raw, list) else raw
     model = max((mu := ev.get("modelUsage") or {}), key=lambda m: mu[m].get("costUSD", 0.0), default="sonnet")
-    tokens = {kind: usage[f"{kind}_tokens"] for kind in ("input", "cache_creation_input", "cache_read_input", "output")}
-    return json.loads(response.result.raw), [*spent, {"model": model, "tokens": tokens, "dollars": dollars}]
+    tokens = {k: usage[f"{k}_tokens"] for k in ("input", "cache_creation_input", "cache_read_input", "output")}
+    return json.loads(res.result.raw), [*spent, {"model": model, "tokens": tokens, "dollars": dollars}]
 
 
 async def answer(name: str, state: State, data: Mapping[str, Any]) -> dict[str, Any]:
     build, reader = QUESTIONS[name]
-    context, questions = build(state, data)
-    answers, spent = await jev(context, questions) if questions else ({}, [])
-    dollars = sum(call["dollars"] for call in spent)
-    chars = len(json.dumps(context, ensure_ascii=False))
-    return {"question": name, **reader(state, data, answers), "spent": spent, "dollars": dollars, "state_chars": chars}
+    ctx, qs = build(state, data)
+    ans, spent = await jev(ctx, qs) if qs else ({}, [])
+    dollars, chars = sum(c["dollars"] for c in spent), len(json.dumps(ctx, ensure_ascii=False))
+    return {"question": name, **reader(state, data, ans), "spent": spent, "dollars": dollars, "state_chars": chars}
 
 
 @executor("judge")
@@ -424,19 +403,16 @@ async def judge(id: str, effect: Effect, state: State) -> Outcome | None:
         data = effect.data | ({"owner": owner_lines(await context.owner_words(bound))} if bound else {})
         return "judge.answered", about, await answer(effect.data["question"], state, data)
     except Exception as error:
-        q, target = effect.data.get("question"), effect.data.get("about")
-        print(f"ccu: judge {q} on {target} dropped: {error}", file=sys.stderr)
+        q, to = effect.data.get("question"), effect.data.get("about")
+        print(f"ccu: judge {q} on {to} dropped: {error}", file=sys.stderr)
         return None
 
 
 def raw(s: Subject | None, state: State) -> str | None:
     if isinstance(s, Ask) and answered_card(state, s) is not None:
         return None
-    return getattr(
-        s,
-        {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and run_titled(s) else "_"),
-        None,
-    )
+    attr = {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and run_titled(s) else "_")
+    return getattr(s, attr, None)
 
 
 def title_order(s: Subject) -> tuple[int, str]:
@@ -445,58 +421,90 @@ def title_order(s: Subject) -> tuple[int, str]:
 
 
 def stale_title(s: Subject, state: State) -> bool:
-    return bool(
-        isinstance(s, Ask | Task | Run)
-        and s.title_digest != TITLE_DIGEST
-        and (text := raw(s, state))
-        and (
-            (s.open and isinstance(s, Ask | Task))
-            or not usable_title(s.title, text)
-            or (isinstance(s, Ask) and s.title.strip().lower() == text.strip().lower())
-        )
-    )
+    if not (isinstance(s, Ask | Task | Run) and s.title_digest != TITLE_DIGEST and (t := raw(s, state))):
+        return False
+    same = isinstance(s, Ask) and bool(s.title) and s.title.strip().lower() == t.strip().lower()
+    return (s.open and isinstance(s, Ask | Task)) or not usable_title(s.title, t) or same
 
 
 def unfinished(s: Subject, state: State) -> bool:
-    return bool(
-        isinstance(s, Ask | Task | Run)
-        and s.title
-        and s.title_digest == TITLE_DIGEST
-        and (text := raw(s, state))
-        and not usable_title(s.title, text)
-    )
+    t = raw(s, state) if isinstance(s, Ask | Task | Run) and s.title and s.title_digest == TITLE_DIGEST else None
+    return bool(t and not usable_title(s.title, t))
 
 
 def titling(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    was = before.subjects
-    changed = [
-        s
-        for s in after.subjects.values()
-        if s is not (p := was.get(s.id)) and (text := raw(s, after)) and text != raw(p, before)
-    ]
+    was, subs = before.subjects, after.subjects.values()
+    changed = [s for s in subs if s is not (p := was.get(s.id)) and (t := raw(s, after)) and t != raw(p, before)]
     if event.kind == "daemon.started":
         seen = set(event.data.get("titling", ()))
-        stale = sorted((s for s in after.subjects.values() if stale_title(s, after)), key=title_order, reverse=True)
+        stale = sorted((s for s in subs if stale_title(s, after)), key=title_order, reverse=True)
         if already := [s for s in stale if s.id in seen]:
             after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in already))
         inflight = sum(1 for id in seen if (s := after.subjects.get(id)) and s.title_digest == TITLE_DIGEST)
-        retry = sorted(
-            (s for s in after.subjects.values() if s.id not in seen and unfinished(s, after)),
-            key=title_order,
-            reverse=True,
-        )
+        retry = sorted((s for s in subs if s.id not in seen and unfinished(s, after)), key=title_order, reverse=True)
         if batch := ([s for s in stale if s.id not in seen] + retry)[: max(0, RETITLE_INFLIGHT - inflight)]:
             if fresh := [s for s in batch if s.title_digest != TITLE_DIGEST]:
                 after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in fresh))
             changed += batch
     elif event.kind == "titled" and (prev := was.get(event.subject)) is not None and prev.title_digest == TITLE_DIGEST:
-        if more := max((s for s in after.subjects.values() if stale_title(s, after)), key=title_order, default=None):
+        if more := max((s for s in subs if stale_title(s, after)), key=title_order, default=None):
             after = after.put(replace(more, title_digest=TITLE_DIGEST))
             changed.append(more)
     return after, [*effects, *(Effect("title", {"about": s.id, "text": raw(s, after)}) for s in changed)]
 
 
 AFTER.append(titling)
+
+
+def retry_after(raw: str | None) -> float | None:
+    if not (val := (raw or "").strip()):
+        return None
+    try:
+        return max(0.0, s) if math.isfinite(s := float(val)) else None
+    except ValueError:
+        try:
+            return max(0.0, dt.timestamp() - time.time()) if (dt := parsedate_to_datetime(val)).tzinfo else None
+        except (TypeError, ValueError):
+            return None
+
+
+async def title_wait(seconds: float) -> None:
+    if seconds > 0:
+        done = (loop := asyncio.get_running_loop()).create_future()
+        h = loop.call_later(seconds, lambda: done.done() or done.set_result(None))
+        try:
+            await done
+        finally:
+            h.cancel()
+
+
+async def call_title(name: str, key: str, prompt: str) -> str:
+    loop, attempt, refreshed, waited_to = asyncio.get_running_loop(), 0, False, 0.0
+    gate = TITLE_GATE.setdefault(loop, [asyncio.Semaphore(TITLE_LIMIT), 0.0])
+    while True:
+        async with gate[0]:
+            if (due := gate[1]) > (base := max(loop.time(), waited_to)):
+                await title_wait(due - base)
+                waited_to = due
+            try:
+                return await spawnllm.call(prompt, backend=small(key))
+            except (httpx.HTTPStatusError, httpx.TransportError, TimeoutError) as err:
+                status = err.response.status_code if isinstance(err, httpx.HTTPStatusError) else None
+                ra = retry_after(err.response.headers.get("retry-after")) if status is not None else None
+                if status == 401 and not refreshed:
+                    refreshed, fresh = True, await config.secret(name, fresh=True)
+                    if not fresh or fresh == key:
+                        raise
+                    key = fresh
+                    continue
+                ok = status is None or status in (408, 429) or 500 <= status < 600
+                if not ok or attempt >= len(TITLE_BACKOFF) or (ra is not None and ra > TITLE_MAX_WAIT):
+                    raise
+                delay, target = (d := max(TITLE_BACKOFF[attempt], ra or 0.0)), loop.time() + d
+                if status == 429 or ra is not None:
+                    gate[1] = max(gate[1], target)
+        await title_wait(delay)
+        waited_to, attempt = target, attempt + 1
 
 
 @executor("title")
@@ -511,21 +519,27 @@ async def title(id: str, effect: Effect, state: State) -> Outcome:
     meta = [f"Kind: {type(sub).__name__.lower()}"] if sub else []
     meta += [f"Ask: {ask.title}"] if isinstance(ask, Ask) and ask.id != about and usable_title(ask.title) else []
     body = config.text("voice/titles.md").strip()
-    prompt = "\n".join([body, "", *meta, f"Record:\n{text}"])
-    try:
-        said = await spawnllm.call(prompt, backend=small(key))
-    except BackendCallError:
-        said = await spawnllm.call(prompt, backend=small(await config.secret(name, fresh=True) or key))
-    digest = title_digest(body)
-    cleaned = clean_title(said)
-    return "titled", about, {"title": cleaned if usable_title(cleaned, text) else None, "text": text, "digest": digest}
+    c = clean_title(await call_title(name, key, "\n".join([body, "", *meta, f"Record:\n{text}"])))
+    return "titled", about, {"title": c if usable_title(c, text) else None, "text": text, "digest": title_digest(body)}
 
 
 def small(key: str) -> OpenAiEndpointBackend:
-    return OpenAiEndpointBackend(TITLE["url"], TITLE["model"], api_key=key, reasoning_effort="low")
+    be = OpenAiEndpointBackend(TITLE["url"], TITLE["model"], api_key=key, reasoning_effort="low")
+    go, res = be.aexecute, be.resolve
+
+    def resolve(r: httpx.Response, spec: RunSpec) -> Any:
+        if not r.is_success:
+            raise httpx.HTTPStatusError(f"HTTP {r.status_code}: {r.text[:240]}", request=r.request, response=r)
+        if (out := res(r, spec)).error is not None:
+            raise out.error.ex
+        return out
+
+    be.resolve, be.aexecute = resolve, lambda s: go(replace(s, timeout=min(s.timeout, TITLE_TIMEOUT)))
+    return be
 
 
 on("title.off")(lambda state, event: (state, []))
+on("judge.held")(lambda state, event: (state, [Effect("judge", dict(event.data))]))
 
 
 @on("titled")
@@ -533,17 +547,11 @@ def titled(state: State, event: Event) -> Result:
     if (s := state.subjects.get(event.subject)) and event.data.get("text") in (None, src := raw(s, state)):
         if isinstance(s, Ask) and answered_card(state, s) is not None or isinstance(s, Run) and not run_titled(s):
             return (state.put(replace(s, title=None)), []) if s.title is not None else (state, [])
-        got = clean_title(event.data.get("title"))
-        if usable_title(got, src):
-            return state.put(replace(s, title=got, title_digest=event.data.get("digest") or s.title_digest)), []
-        keep = clean_title(s.title) if usable_title(s.title, src) else None
-        digest = event.data.get("digest") or s.title_digest
+        got, digest = clean_title(event.data.get("title")), event.data.get("digest") or s.title_digest
+        keep = got if usable_title(got, src) else clean_title(s.title) if usable_title(s.title, src) else None
         if keep != s.title or digest != s.title_digest:
             return state.put(replace(s, title=keep, title_digest=digest)), []
     return state, []
-
-
-on("judge.held")(lambda state, event: (state, [Effect("judge", dict(event.data))]))
 
 
 @executor("rewrite")
