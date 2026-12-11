@@ -21,22 +21,8 @@ Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
-    {
-        "say",
-        "decide",
-        "page",
-        "task",
-        "task.stopped",
-        "ruling",
-        "change.reported",
-        "lane.configured",
-        "context.put",
-        "lane.asked",
-        "ask.deliverable",
-        "curated",
-        "problem",
-        "tell",
-    }
+    "say decide page task task.stopped ruling change.reported lane.configured context.put "
+    "lane.asked ask.deliverable curated problem tell".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
