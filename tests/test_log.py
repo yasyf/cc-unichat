@@ -562,6 +562,8 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             path="ctx/p/RL001.md",
             records=(("p/RL001", "ctx/p/RL001.md"), ("p/RL002", "ctx/p/RL002.md")),
             error="",
+            run="run-1",
+            tries=1,
         ),
         Curation(id="curate-lane-1", wait=Wait(deadline=50.0), lane="lane-1"),
         Follower(id="cci:ccu", wait=None, attempt=2, tries=1, up=4.0, cursor=99),
