@@ -26,7 +26,7 @@ from typing import Any, BinaryIO
 
 import httpx
 
-from . import codex, config, context, effects, hosts, reduce, spend
+from . import cloud, codex, config, context, effects, hosts, reduce, spend
 from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
@@ -305,7 +305,7 @@ async def inherited_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)}
 
 
-async def environment(run: str, role: str) -> dict[str, str]:
+async def local_env(run: str, role: str) -> tuple[dict[str, str], dict[str, Any]]:
     inherited = await inherited_env()
     session, profile = PROFILES["session"], PROFILES["role"][role]
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
@@ -318,7 +318,13 @@ async def environment(run: str, role: str) -> dict[str, str]:
         "CAPT_HOOK_PACKS": packs,
     }
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if codex.is_codex(profile["model"]) else {}
-    return inherited | session["env"] | profile.get("env", {}) | {"CCU_RUN": run} | hooks | extra
+    env = inherited | session["env"] | profile.get("env", {}) | {"CCU_RUN": run} | hooks | extra
+    updates, info = cloud.aws_identity(run, env, HOME / "runs" / f"{cloud.aws_session_name(run)}.aws-config")
+    return env | updates, info
+
+
+async def environment(run: str, role: str) -> dict[str, str]:
+    return (await local_env(run, role))[0]
 
 
 def returned(state: State, event: Event) -> dict[str, Any]:
@@ -598,12 +604,15 @@ async def start_job(
                 trees = [await checkout(id, target.clone, target.name, ref)]
             elif ref and not task.repo:
                 raise ValueError("--ref with --host local requires --repo")
-            head = {"type": "ccu.start", "host": "local"}
+            base = (await inherited_env()) | {"CCU_RUN": data["run"]}
+            updates, info = cloud.aws_identity(
+                data["run"], base, HOME / "runs" / f"{cloud.aws_session_name(data['run'])}.aws-config"
+            )
+            head = {"type": "ccu.start", "host": "local", "identity": info}
             if not gate.exists():
                 stream.write_text(json.dumps(head) + "\n")
-            env = (await inherited_env()) | {"CCU_RUN": data["run"]}
-            pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
-            return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
+            pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, base | updates, trees)
+            return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local", "identity": info}
         if not head:
             await refresh_remote_config(claim := remote("pool", "claim", step))
             c = json.loads(await output(*claim))
@@ -706,8 +715,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
         argv = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
         trees = await checkouts(id) if not sprite and profile.get("checkout") and not gate.exists() else []
+        local, info = {}, None
         if not sprite:
-            head = {"type": "ccu.start", "host": "local"}
+            local, info = await local_env(data["run"], data["role"])
+            head = {"type": "ccu.start", "host": "local", "identity": info}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
             head |= {"base": codex.token_usage(HOME / "codex", fork)} if fork else {}
         elif found:
@@ -732,9 +743,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
-        roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
-        local = {} if sprite else await environment(data["run"], data["role"])
-        local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
+        else:
+            roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
+            local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
         pid = detach(argv, stream, body, gate, None if sprite else local, trees)
     except Exception as error:
         prior_ws = {
@@ -749,7 +760,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
-    return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
+    started = {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
+    return "run.started", data["run"], started | ({"identity": info} if info is not None else {})
 
 
 def summary(event: Mapping[str, Any]) -> str | None:
