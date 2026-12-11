@@ -597,9 +597,9 @@ def started(state: State, event: Event) -> Result:
     kept = {key: data[key] for key in ("host", "workspace", "attach", "model", "stream") if key in data}
     stopped = not run.open or task_stopped(state, run)
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open else None
-    state, rel = (state, []) if run.open or not holds(run) else release(state, event, run.id, data["stream"])
+    state = state if run.open or not holds(run) else release(state, event, run.id, data["stream"])[0]
     run = replace(run, **kept, pid=data.get("pid"), wait=lease, read=max(run.read, data.get("read", 0)))
-    return state.put(run), [Effect("run.stop", {"run": run.id}), *rel] if stopped else [follow(run, 0)] if fresh else []
+    return state.put(run), [Effect("run.stop", {"run": run.id})] if stopped else [follow(run, 0)] if fresh else []
 
 
 @on("daemon.started")

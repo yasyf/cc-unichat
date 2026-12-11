@@ -18,7 +18,7 @@ from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.hosts import CURSOR, META, CursorCloud, holds, host, local
 from cc_unichat.log import Log
 from cc_unichat.model import Ask, Effect, Lane, Release, Run, State, Task, Wait
-from cc_unichat.reduce import RUN_LEASE
+from cc_unichat.reduce import RELEASE_LEASE, RUN_LEASE
 from cc_unichat.run import warm
 
 from .test_reduce import routed, settle
@@ -510,9 +510,11 @@ def test_a_late_start_of_a_cursor_run_cancels_it_and_releases_it_for_archiving()
     story("deadline.fired", "run-3", deadline=RUN_LEASE)
     assert story.state["run-3"].outcome == "lost"
     effects = story("run.started", "run-3", stream="/s/3.jsonl", pid=None, host=f"{CURSOR}:bc-late")
-    release = Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
-    assert effects == [Effect("run.stop", {"run": "run-3"}), release]
-    assert story.state["release-run-3"].open
+    assert effects == [Effect("run.stop", {"run": "run-3"})]
+    assert story.state["release-run-3"].wait.deadline == story.at + RELEASE_LEASE
+    story.at = story.state["release-run-3"].wait.deadline
+    released = story("deadline.fired", "release-run-3", deadline=story.at)
+    assert released == [Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})]
 
 
 def test_cli_task_enforces_repo_for_implement_and_rejects_removed_host_option(
