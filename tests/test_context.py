@@ -2609,3 +2609,151 @@ def test_context_put_renumbers_unindexed_guessed_id_and_allows_valid_edits_and_r
     )
 
     assert log.replay() == state
+
+
+@pytest.mark.anyio
+async def test_reapplying_lane_context_preserves_existing_ruling_dates_and_projection_stability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    proj = clone / "context/store-v2"
+    (proj / "rulings").mkdir(parents=True)
+    (clone / "context/other").mkdir(parents=True)
+    (proj / "rulings/RL001-pure.md").write_text(
+        "---\nid: RL001\nkind: ruling\nstatus: ruled\nsource: chat Dec 8\n---\n# Pure\n> Keep the parser pure.\n"
+    )
+    (clone / "context/other/PRIMER.md").write_text("# Other\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed ruling")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    state, out1 = log.append(
+        State(), 99.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}
+    )
+    read1_id, read1_eff = next(item for item in out1 if item[1].kind == "context.read")
+    k1, s1, d1 = await context.read(read1_id, read1_eff, state)
+    state, _ = log.append(state, 100.0, k1, s1, d1)
+    assert state["ruling-store-v2/RL001"].at == 100.0
+    before = run.projection(state, "lane-store")
+
+    state, out_same = log.append(state, 150.0, "lane.configured", "lane-store", {"context": "o/docs:context/store-v2"})
+    assert not [e for _, e in out_same if e.kind == "context.read"]
+    assert state["ruling-store-v2/RL001"].at == 100.0
+
+    state, out_slash = log.append(
+        state, 200.0, "lane.configured", "lane-store", {"context": "o/docs:context/store-v2/"}
+    )
+    read_s_id, read_s_eff = next(item for item in out_slash if item[1].kind == "context.read")
+    ks, ss, ds = await context.read(read_s_id, read_s_eff, state)
+    state, _ = log.append(state, 201.0, ks, ss, ds)
+    assert state["ruling-store-v2/RL001"].at == 100.0
+
+    state, out_away = log.append(state, 250.0, "lane.configured", "lane-store", {"context": "o/docs:context/other"})
+    read_a_id, read_a_eff = next(item for item in out_away if item[1].kind == "context.read")
+    ka, sa, da = await context.read(read_a_id, read_a_eff, state)
+    state, _ = log.append(state, 251.0, ka, sa, da)
+
+    state, out_back = log.append(state, 300.0, "lane.configured", "lane-store", {"context": "o/docs:context/store-v2"})
+    read_b_id, read_b_eff = next(item for item in out_back if item[1].kind == "context.read")
+    kb, sb, db = await context.read(read_b_id, read_b_eff, state)
+    state, _ = log.append(state, 301.0, kb, sb, db)
+    assert state["ruling-store-v2/RL001"].at == 100.0
+    assert run.projection_diff(before, run.projection(state, "lane-store")) == {}
+    assert web.citation(state, state["ruling-store-v2/RL001"])["at"] == 100.0
+
+    (proj / "rulings/RL001-pure.md").write_text(
+        "---\nid: RL001\nkind: ruling\nstatus: ruled\nsource: chat Dec 8\n---\n# Pure\n> Keep every parser pass pure.\n"
+    )
+    (proj / "rulings/RL002-new.md").write_text(
+        "---\nid: RL002\nkind: ruling\nstatus: ruled\nsource: chat Dec 11\n---\n# New\n> Never invent history.\n"
+    )
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "edit RL001 and add RL002")
+    git(clone, "push", "-qu", "origin", "HEAD")
+
+    state, out_other = log.append(
+        state, 400.0, "lane.configured", "lane-other", {"model": "fable", "context": "o/docs:context/store-v2"}
+    )
+    read_o_id, read_o_eff = next(item for item in out_other if item[1].kind == "context.read")
+    ko, so, do = await context.read(read_o_id, read_o_eff, state)
+    state, _ = log.append(state, 401.0, ko, so, do)
+    assert (state["ruling-store-v2/RL001"].at, state["ruling-store-v2/RL001"].words) == (
+        100.0,
+        "Keep every parser pass pure.",
+    )
+    assert (state["ruling-store-v2/RL002"].at, state["ruling-store-v2/RL002"].words) == (
+        401.0,
+        "Never invent history.",
+    )
+    for replayed in (log.replay(), log.replay(rebuild=True)):
+        assert replayed["ruling-store-v2/RL001"].at == 100.0
+        assert replayed["ruling-store-v2/RL002"].at == 401.0
+
+
+@pytest.mark.anyio
+async def test_reapplying_context_preserves_explicit_supersedes_filtering_without_mutating_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    proj = clone / "context/store-v2"
+    (proj / "rulings").mkdir(parents=True)
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    state, _ = log.append(State(), 1.0, "lane.configured", "lane-store", {"channel": "C1"})
+    state, _ = log.append(state, 10.0, "ruling", "lane-store", {"words": "old direct"})
+    r_old = f"ruling-{state.seq}"
+    state, _ = log.append(state, 11.0, "ruling", "lane-store", {"words": "new direct", "supersedes": r_old})
+    r_new = f"ruling-{state.seq}"
+    state, _ = log.append(state, 12.0, "ruling", "lane-store", {"words": "kept despite prose"})
+    r_kept = f"ruling-{state.seq}"
+    state, _ = log.append(
+        state, 13.0, "ruling", "lane-store", {"words": "prose note", "supersedes": f"replaces {r_kept}"}
+    )
+    r_prose = f"ruling-{state.seq}"
+    state, _ = log.append(state, 14.0, "ruling", "lane-store", {"words": "replaced by RL003"})
+    r_target = f"ruling-{state.seq}"
+
+    (proj / "rulings/RL001-base.md").write_text(
+        "---\nid: RL001\nkind: ruling\nstatus: ruled\n---\n# Base\n> Base rule.\n"
+    )
+    (proj / "rulings/RL002-link.md").write_text(
+        "---\nid: RL002\nkind: ruling\nstatus: ruled\nsupersedes: RL001\n---\n# Link\n> Follows RL001.\n"
+    )
+    (proj / "rulings/RL003-explicit.md").write_text(
+        f"---\nid: RL003\nkind: ruling\nstatus: ruled\nsupersedes: {r_target}\n---\n# Explicit\n> Replaces event.\n"
+    )
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed rulings with supersedes")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+
+    state, out1 = log.append(state, 19.0, "lane.configured", "lane-store", {"context": "o/docs:context/store-v2"})
+    r1_id, r1_eff = next(item for item in out1 if item[1].kind == "context.read")
+    k1, s1, d1 = await context.read(r1_id, r1_eff, state)
+    state, _ = log.append(state, 20.0, k1, s1, d1)
+
+    state, out2 = log.append(state, 199.0, "lane.configured", "lane-store", {"context": "o/docs:context/store-v2/"})
+    r2_id, r2_eff = next(item for item in out2 if item[1].kind == "context.read")
+    k2, s2, d2 = await context.read(r2_id, r2_eff, state)
+    state, _ = log.append(state, 200.0, k2, s2, d2)
+
+    want = [
+        r_new,
+        r_kept,
+        r_prose,
+        "ruling-store-v2/RL001",
+        "ruling-store-v2/RL002",
+        "ruling-store-v2/RL003",
+    ]
+    for candidate in (state, log.replay(), log.replay(rebuild=True)):
+        assert [r["id"] for r in run.projection(candidate, "lane-store")["rulings"]] == want
+        assert candidate[r_old] == state[r_old] and candidate[r_old].at == 10.0
+        assert candidate[r_target] == state[r_target] and candidate[r_target].at == 14.0
+        for rid in ("ruling-store-v2/RL001", "ruling-store-v2/RL002", "ruling-store-v2/RL003"):
+            assert candidate[rid].at == 20.0
