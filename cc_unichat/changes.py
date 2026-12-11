@@ -27,24 +27,18 @@ GREEN = frozenset({"success", "neutral", "skipped"})
 CONFIG, PLUGIN = ".claude/unichat/config.toml", ".claude/unichat/plugin.py"
 PRE_PUSH = """#!/bin/sh
 export GIT_NO_REPLACE_OBJECTS=1
-shallow=$(git rev-parse --path-format=absolute --git-path shallow)
-[ -f "$shallow" ] || shallow=/dev/null
+shallow=$(git rev-parse --path-format=absolute --git-path shallow); [ -f "$shallow" ] || shallow=/dev/null
 tips=$(while read -r _ sha _ _; do case $sha in (*[!0]*) echo "$sha" ;; esac; done)
-roots=$(echo "$tips" | git rev-list --max-parents=0 --stdin | grep -vxFf "$shallow")
-[ -n "$roots" ] || exit 0
+roots=$(echo "$tips" | git rev-list --max-parents=0 --stdin | grep -vxFf "$shallow"); [ -n "$roots" ] || exit 0
 git fetch -q --no-tags --no-write-fetch-head "$2" +HEAD:refs/ccu/push-check </dev/null 2>/dev/null || {
   heads=$(git ls-remote --heads "$2" </dev/null) && [ -z "$heads" ] && exit 0
-  echo "ccu: refusing to push to $2: its default branch could not be fetched to check this push's history." >&2
-  exit 1
+  echo "ccu: refusing to push to $2: its default branch could not be fetched to check this push's history." >&2; exit 1
 }
 trap 'git update-ref -d refs/ccu/push-check' EXIT
-for root in $roots; do
-  git merge-base --is-ancestor "$root" refs/ccu/push-check && continue
+for root in $roots; do git merge-base --is-ancestor "$root" refs/ccu/push-check && continue
   echo "ccu: refusing to push to $2: this push's history starts at $root, which that remote's default branch \
-does not hold. Branch from a fresh fetch of it instead." >&2
-  exit 1
-done
-"""
+does not hold. Branch from a fresh fetch of it instead." >&2; exit 1
+done"""
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 NOT_QUEUED = re.compile(
     r"not[ _-]queued|not in (?:the )?queue|not currently submitted to (?:the )?queue|"
@@ -57,8 +51,7 @@ OWN = (
 )
 REPOS: dict[str, Repo] = {}
 PR_REPO = r"[A-Za-z0-9][A-Za-z0-9._-]*/(?:\.[A-Za-z0-9_-]|[A-Za-z0-9_-])[A-Za-z0-9._-]*"
-PR_URL = re.compile(rf"https://github\.com/({PR_REPO})/pull/([1-9]\d*)/?")
-PR_ID = re.compile(rf"{PR_REPO}#[1-9]\d*")
+PR_URL, PR_ID = re.compile(rf"https://github\.com/({PR_REPO})/pull/([1-9]\d*)/?"), re.compile(rf"{PR_REPO}#[1-9]\d*")
 CHANGE_ID = re.compile(rf"{PR_REPO}#[1-9]\d*(?:\.[1-9]\d*)?")
 REPORT_KEYS = ("run", "head", "port_of", "lead", "staging", "stored", "ready", "why", "past_queue")
 PR_HINT = "expected owner/repo#number or https://github.com/owner/repo/pull/number"
@@ -225,6 +218,10 @@ class Repo:
             if not NOT_QUEUED.search(str(error)):
                 raise
 
+    async def release_resource(self, resource: Any) -> str | None:
+        """Tear down and verify a claimed cloud resource; return verification detail, or None if unsupported."""
+        return None
+
 
 def repo(name: str) -> Repo:
     return REPOS.get(name) or Repo(name, {})
@@ -252,10 +249,6 @@ def identities() -> tuple[str, dict[str, str]]:
 def unrun(home: str, check: Mapping[str, Any]) -> tuple[str, int] | None:
     m = re.match(rf"https://github\.com/{re.escape(home)}/actions/runs/(\d+)/job/(\d+)", check.get("detailsUrl") or "")
     return (m[1], int(m[2])) if m and (check.get("conclusion") or "").lower() == "failure" else None
-
-
-def worst(state: str) -> int:
-    return 3 if state in RED else 0 if state in GREEN else 1 if state == "unrun" else 2
 
 
 def clip(text: str, limit: int) -> str:
@@ -371,8 +364,7 @@ def moved(change: Change, head: str, event: Event) -> tuple[Change, list[Effect]
 
 def revoked(change: Change, facts: Mapping[str, Any]) -> Change:
     url = f"https://github.com/{change.home or change.repo}/compare/{change.approved}...{change.head}"
-    commits = "; ".join(message.splitlines()[0] for message in facts.get("commits", ()))
-    raw = facts.get("files", ())
+    commits, raw = "; ".join(message.splitlines()[0] for message in facts.get("commits", ())), facts.get("files", ())
     files = ", ".join(f"{f['file']} ({f['status']}, +{f['additions']} -{f['deletions']})" for f in raw)
     changed = f"[Changed since your approval]({url})" + (f": {commits}" if commits else "")
     changed += f". Files: {files}" if files else ""
@@ -387,8 +379,7 @@ def since(then: Mapping[str, Any], now: Mapping[str, Any]) -> dict[str, Any]:
     if any(len(side["files"]) >= COMPARED or any(not f.get("patch") for f in side["files"]) for side in (then, now)):
         return {}
     before = {f["filename"]: patched(f) for f in then["files"]}
-    after = {f["filename"]: (f["status"], patched(f)) for f in now["files"]}
-    files = []
+    after, files = {f["filename"]: (f["status"], patched(f)) for f in now["files"]}, []
     for name in sorted(before.keys() | after.keys()):
         old, (status, new) = before.get(name, []), after.get(name, ("dropped from the pull request", []))
         if old == new:
@@ -901,8 +892,7 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
     if (pr := await pull(change, by_name=report is not None)) is None:
         gone = {"asked": effect.data["head"], "head": effect.data["head"], "gone": True} | extra
         return "change.read", change.id, gone
-    home = pr["repository"]["nameWithOwner"]
-    files = [f["path"] for f in pr["files"]["nodes"]]
+    home, files = pr["repository"]["nameWithOwner"], [f["path"] for f in pr["files"]["nodes"]]
     if pr["files"]["totalCount"] > len(files):
         files = await gh("api", "--paginate", f"repos/{home}/pulls/{change.number}/files", "--jq", ".[].filename")
         files = files.split()
@@ -922,7 +912,13 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
         name = check.get("name") or check["context"]
         at = (check.get("conclusion") or check.get("status") or check["state"]).lower()
         at = "unrun" if (job := unrun(home, check)) and job[1] in zero else at
-        checks[name] = max(at, checks.get(name, at), key=worst) if admin else at
+        checks[name] = (
+            max(
+                at, checks.get(name, at), key=lambda s: 3 if s in RED else 0 if s in GREEN else 1 if s == "unrun" else 2
+            )
+            if admin
+            else at
+        )
     return "change.read", change.id, out | {"checks": checks} | extra
 
 
@@ -970,8 +966,7 @@ def patch(title: str, side: Mapping[str, Any]) -> dict[str, Any] | None:
 @executor("withdraw")
 async def enqueuing(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
     c, head, land = state[effect.data["change"]], effect.data["head"], effect.kind == "enqueue"
-    kind = "change.landing" if land else "change.withdrawn"
-    plug = REPOS.get(c.repo) or repo(c.repo)
+    kind, plug = "change.landing" if land else "change.withdrawn", REPOS.get(c.repo) or repo(c.repo)
     if land and not (c.open and c.head == c.queued == head and c.fresh and c.verdict == "green" and landable(state, c)):
         return kind, c.id, {"head": head, "stale": True}
     try:

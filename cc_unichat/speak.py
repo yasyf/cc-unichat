@@ -119,11 +119,11 @@ def say(state: State, event: Event) -> Result:
     more += [] if ch or "task" in d else [Effect("rewrite", {"post": post.id, "doc": d})]
     if operator:
         state, woken = settle(state, lane, event)
-        more = [*more, *woken]
+        more += woken
     return state, [*effects, *more]
 
 
-core_published = HANDLERS["post.published"]
+core_published, core_failed = HANDLERS["post.published"], HANDLERS["effect.failed"]
 
 
 @on("post.published")
@@ -151,15 +151,11 @@ def rewritten(state: State, event: Event) -> Result:
             raise DocError("title must be text")
         a, b = ([s for k in x.blocks if isinstance(k, Text) and REF.fullmatch(s := k.text.strip())] for x in (d, o))
         gen = not o.title.strip() and bool(d.title.strip()) and "\n" not in d.title
-        keep = n.get("title") == w.get("title") or gen
-        keys = set(w) | ({"title"} if gen else set())
+        keep, keys = n.get("title") == w.get("title") or gen, set(w) | ({"title"} if gen else set())
         ok = keep and set(n) == keys and n != w and not problems(d, state) and set(d.refs) == set(o.refs) and a == b
     except (DocError, TypeError):
         ok = False
     return publish(state, event, replace(p, doc={**p.doc, **n}, tries=0)) if ok else (state, [])
-
-
-core_failed = HANDLERS["effect.failed"]
 
 
 @on("effect.failed")
@@ -189,10 +185,10 @@ def released(state: State, event: Event, post: Post) -> Result:
     if "task" in post.doc:
         return reduce.schedule(state.put(replace(post, wait=None), Task(wait=OWNER, **post.doc["task"])), event)
     state, effects = publish(state, event, replace(post, draft=False))
-    if isinstance(about := state[post.about], Decision):
+    if isinstance(d := state[post.about], Decision):
         return state, effects
-    if isinstance(about, Ask) and post.done:
-        return state.put(replace(about, wait=until(post.id))), effects
+    if isinstance(d, Ask) and post.done:
+        return state.put(replace(d, wait=until(post.id))), effects
     found, lane = reduce.owning(state, post.about), reduce.lane_of(state, post.about)
     if found is None or not state[found.id].open or lane is None:
         return state, effects

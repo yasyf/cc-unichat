@@ -8,9 +8,9 @@ from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import reduce
+from . import model, reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import LOCAL, META, PROFILES, capped, holds, local, queued, running, seq
+from .hosts import BOX, CURSOR, LOCAL, META, PROFILES, capped, cursor_agent_id, holds, host, local, queued, running, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -190,7 +190,15 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
                     state = state.put(replace(about, wait=Wait(deadline=event.at + JUDGE_LEASE)))
                 released.append(Effect("judge", run.held))
             else:
-                state = state.put(replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE)))
+                admitted = replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE))
+                rid, t = f"release-{run.id}", state.subjects.get(run.about)
+                rel = []
+                if holds(run) and isinstance(t, Task) and rid not in state.subjects:
+                    prov = CURSOR if host(run) == CURSOR else BOX
+                    ref = (t.needs.get("agent_id") or cursor_agent_id(state, t, run.id)) if prov == CURSOR else ""
+                    meta = dict(provider=prov, ref=ref, run=run.id, task=t.id, ask=t.ask, lane=t.lane, repo=t.repo)
+                    rel = [model.Release(id=rid, wait=until(run.id), stream="", status="owned", **meta)]
+                state = state.put(admitted, *rel)
                 released += [] if run.id in fresh else [Effect("run.start", run.held)]
             continue
         key, wait = why
@@ -244,6 +252,9 @@ def configured(state: State, event: Event) -> Result:
 def unlaunched(state: State, event: Event) -> Result:
     if not (run := state[event.subject]).open or run.held is not None or not state[run.about].open:
         return state, []
+    r = state.subjects.get(f"release-{run.id}")
+    if isinstance(r, model.Release) and r.status == "owned" and not run.stream:
+        state = state.drop(r.id)
     return state.put(replace(run, held=dict(event.data), started=None)), []
 
 
@@ -284,27 +295,36 @@ def summary(state: State, at: float) -> dict[str, Any]:
 
 def hosts(state: State, at: float) -> dict[str, Any]:
     (start, end), runs = bounds(at, zone := budget(state).zone), spent(state, at, zone)
-    loc = [
-        {"run": r.id, "role": r.role, "about": r.about, "started": r.started, "finished": r.finished}
+    loc_runs = [
+        r
         for r in state.of(Run)
         if local(r) and r.started is not None and r.started < end and (r.finished or end) >= start
+    ]
+    loc = [
+        {"run": r.id, "role": r.role, "about": r.about, "started": r.started, "finished": r.finished} for r in loc_runs
     ]
     rel = sum(1 for r in runs if r.finished is not None and r.stream and holds(r))
     return {"released": rel, "held": sorted(r.id for r in state.live(Run) if r.held is not None), "local": loc}
 
 
 def age(started: float | None, at: float) -> str:
-    if started is None:
-        return "starting"
-    s = max(0, int(at - started))
-    return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h{(s % 3600) // 60}m"
+    s = max(0, int(at - started)) if started is not None else -1
+    return (
+        "starting"
+        if s < 0
+        else f"{s}s"
+        if s < 60
+        else f"{s // 60}m"
+        if s < 3600
+        else f"{s // 3600}h{(s % 3600) // 60}m"
+    )
 
 
 def live(state: State, at: float) -> str:
     def ref(id: str) -> str:
         return s.change if isinstance(s := state.subjects.get(id), Approval | PastQueue) else id
 
-    lanes = []
+    lanes, runs, cards = [], [], []
     for ln in sorted(state.live(Lane), key=lambda x: x.id):
         asks = [a for a in state.live(Ask) if a.lane == ln.id]
         kids = [ref(s.id) for s in (*state.live(Decision), *state.live(Change), *state.live(Task)) if s.lane == ln.id]
@@ -313,20 +333,20 @@ def live(state: State, at: float) -> str:
         on = list(dict.fromkeys([*on, *kids, *(("owner",) if owner else ())]))
         if on:
             lanes.append(f"  {ln.id}  waiting: {', '.join(on[:5])}" + (f" (+{len(on) - 5})" if len(on) > 5 else ""))
-    runs = []
     for r in sorted((r for r in state.live(Run) if r.held is None), key=lambda r: (r.started or at, r.id)):
         box = f"{r.host} ({r.workspace})" if r.host and r.workspace and r.workspace != r.host else r.host or r.workspace
         tail = f"  {box}" if box else ""
         runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
+
+    def _held_row(r: Run) -> str:
+        why = "spend" if r.wait and BUDGET in r.wait.until else "slot"
+        return f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  held ({why}, {r.about})"
+
+    q_runs = sorted((r for r in state.live(Run) if r.held is not None), key=lambda r: (rank(state, r), seq(r.id)))
     queue = [
         f"  {t.id}  {t.role}  {t.lane}  {(t.title or t.brief.strip().split('\n', 1)[0] or t.id)[:60]}"
         for t in queued(state)
-    ] + [
-        f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  "
-        f"held ({'spend' if r.wait and BUDGET in r.wait.until else 'slot'}, {r.about})"
-        for r in sorted((r for r in state.live(Run) if r.held is not None), key=lambda r: (rank(state, r), seq(r.id)))
-    ]
-    cards = []
+    ] + [_held_row(r) for r in q_runs]
     for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id)):
         pr = isinstance(d, Approval | PastQueue)
         cid, ch = (d.change, state.subjects.get(d.change)) if pr else (d.id, None)
@@ -349,8 +369,7 @@ def brief(out: Mapping[str, Any], top: int = 10) -> str:
         f"  {name}  {usd(u)} / {usd(c)}" + ("  OVER" if u > c else "  AT CEILING" if u == c else "")
         for name, (u, c) in out["ceilings"].items()
     ]
-    by = out["by"]
-    head = [f"Spend {out['day']}: {usd(out['dollars'])}", "Ceilings:", *caps]
+    by, head = out["by"], [f"Spend {out['day']}: {usd(out['dollars'])}", "Ceilings:", *caps]
     sections = ((f"By lane ({len(by['lane'])})", "lane", top), ("By role", "role", None), ("By model", "model", None))
     rows = [s for title, k, n in sections for s in (f"{title}:", *ranked(by[k], n))]
     tail = [f"Per merged change: {usd(out['per_merged_change'])}", f"Per answered ask: {usd(out['per_answered_ask'])}"]

@@ -16,8 +16,7 @@ from typing import Any
 from zoneinfo import available_timezones
 
 SLOT, GRAMMAR = re.compile(r"\{\{(\w+)\}\}"), re.compile(r"grammars/[\w-]+\.js")
-LAYERS = ("cc_unichat/profiles.toml", ".claude/unichat/config.toml")
-SECRET_TIMEOUT = 10.0
+LAYERS, SECRET_TIMEOUT = ("cc_unichat/profiles.toml", ".claude/unichat/config.toml"), 10.0
 KEYS: dict[str, str] = {}
 SETTINGS: dict[str, Any] = {}
 
@@ -188,14 +187,9 @@ async def secret(name: str, *, fresh: bool = False) -> str | None:
     try:
         code, said = await asyncio.wait_for(changes.spawned(*command), SECRET_TIMEOUT)
     except (OSError, TimeoutError, subprocess.TimeoutExpired, UnicodeDecodeError) as error:
-        secret_failed(name, command, type(error).__name__)
-        return None
-    if code:
-        secret_failed(name, command, f"exit {code}")
-        return None
-    if not (value := said.strip()):
-        secret_failed(name, command, "empty output")
-        return None
+        return secret_failed(name, command, type(error).__name__)
+    if code or not (value := said.strip()):
+        return secret_failed(name, command, f"exit {code}" if code else "empty output")
     KEYS[name] = value
     return value
 

@@ -58,8 +58,7 @@ core_publish, core_react = EXECUTORS["publish"], EXECUTORS["react"]
 @on("owner.said")
 def said(state: State, event: Event) -> Result:
     data, about = event.data, event.data.get("about")
-    home = owning(state, about) if about else None
-    card = state.subjects.get(about) if about else None
+    home, card = owning(state, about) if about else None, state.subjects.get(about) if about else None
     lane = home.lane if home is not None else lane_of(state, about) if isinstance(card, Decision) else None
     if lane is None or any(ask.source == event.subject for ask in state.of(Ask)):
         return core_said(state, event)
@@ -121,12 +120,9 @@ def ask_row(
     summary: pages.AskSummary | None,
     held: Mapping[str, set[str]],
     names: Mapping[str, str],
-    posts: Sequence[dict[str, Any]],
-    ask_pages: Sequence[pages.Page],
-    tasks: Sequence[Task],
-    changes: Sequence[Change],
-    decs: Sequence[Decision],
+    *lists: Sequence[Any],
 ) -> dict[str, Any]:
+    posts, ask_pages, tasks, changes, decs = lists
     s = summary or pages.AskSummary("done", None, False, (), (), None)
     made = [{"id": p.id, "title": pages.page_title(state, p)} for p in ask_pages]
     extra = {
@@ -149,8 +145,7 @@ def task_row(state: State, t: Task, runs: Sequence[Run], prior: Sequence[dict[st
 
 
 def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Sequence[Post]]) -> dict[str, Any]:
-    ch = d.change if isinstance(d, Approval) else None
-    live = d.open and not pages.rejected(state, d, posts)
+    ch, live = d.change if isinstance(d, Approval) else None, d.open and not pages.rejected(state, d, posts)
     row = {f: getattr(d, f) for f in ("id", "answered_at", "closed_at", "picked", "ask", "lane")}
     row |= {"answer": pages.answer_label(d) if d.answer else None, "open": live, "doc": d.doc}
     row |= {"title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
@@ -179,8 +174,7 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
     if isinstance(s, pages.Page):
         return None
     if isinstance(s, Ask):
-        kept, _ = pages.units(state, [t.id for t in state.of(Task) if t.ask == id])
-        posts = pages.posts_by(state)
+        kept, posts = pages.units(state, [t.id for t in state.of(Task) if t.ask == id])[0], pages.posts_by(state)
         summary = pages.ask_summaries(state, pages.runs_by(state), at, posts).get(id) if s.open else None
         ps = [{"id": p.id, "doc": p.doc, "at": p.at} for p in posts[id] if p.ref]
         pgs, cs = [p for p in state.of(pages.Page) if p.about == id], [c for c in state.of(Change) if c.ask == id]
@@ -217,8 +211,7 @@ def project(state: State, at: float) -> dict[str, Any]:
     all_tasks = list(state.of(Task))
     tasks = [t for t in all_tasks if t.open or t.ask in asked]
     kept_all, absorbed = pages.units(state, [t.id for t in all_tasks])
-    kept = set(kept_all)
-    by_lane = pages.grouped((state[i] for i in kept_all), lambda t: t.lane)
+    kept, by_lane = set(kept_all), pages.grouped((state[i] for i in kept_all), lambda t: t.lane)
     lane_counts = {lid: pages.task_counts(state, (t.id for t in ts)) for lid, ts in by_lane.items()}
     all_posts = pages.posts_by(state)
     decisions = [
@@ -233,8 +226,7 @@ def project(state: State, at: float) -> dict[str, Any]:
             if p.ref:
                 posts_by[p.about].append({"id": p.id, "doc": p.doc, "at": p.at})
         since_by[p.about] = min(p.at, since_by.get(p.about, p.at))
-    targets = {t for doc in docs for t, _ in REF.findall(json.dumps(doc))}
-    names = lane_names(state)
+    targets, names = {t for doc in docs for t, _ in REF.findall(json.dumps(doc))}, lane_names(state)
     lane_asks = pages.grouped(state.of(Ask), lambda a: a.lane)
     by_proj: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     active, asks_by_lane, busy_decs = {}, defaultdict(list), set()
@@ -257,37 +249,31 @@ def project(state: State, at: float) -> dict[str, Any]:
     lanes, lane_at = [], {}
     for ln in state.of(Lane):
         page = p if isinstance(p := state.subjects.get(f"page-{ln.id}"), pages.Page) else None
-        head = (page.head or {}) if page else {}
-        lane_at[ln.id] = at_ln = max(page.at if page else 0.0, run_at.get(ln.id, 0.0))
+        head, lane_at[ln.id] = (page.head or {}) if page else {}, max(page.at if page else 0.0, run_at.get(ln.id, 0.0))
         headline = page.title if page and page.blocks else None
         fallback = headline if headline and headline != names[ln.id] else ""
         summary = head.get("summary") or (head.get("glance") or {}).get("status") or fallback
-        row = {"id": ln.id, "name": names[ln.id], "rank": ln.rank, "run": ln.run, "at": at_ln}
+        row = {"id": ln.id, "name": names[ln.id], "rank": ln.rank, "run": ln.run, "at": lane_at[ln.id]}
         row |= {"kind": "priority" if ln.rank < 2 else "project", "asks": asks_by_lane[ln.id]}
         row |= {"title": names[ln.id], "headline": headline, "summary": summary}
         counts = lane_counts.get(ln.id, {"done": 0, "failed": 0, "working": 0, "stopped": 0, "total": 0})
         paid = cost["by"]["lane"].get(ln.id, 0.0)
         lanes.append(row | {"page": page.id if page else None, "tasks": dict(counts), "dollars": paid})
-        if ln.id not in active and (
-            lane_asks.get(ln.id) or counts["total"] or ln.id in run_at or (page and (page.blocks or head))
-        ):
+        has_any = lane_asks.get(ln.id) or counts["total"] or ln.id in run_at or (page and (page.blocks or head))
+        if ln.id not in active and has_any:
             named = next((a.project for a in lane_asks.get(ln.id, ()) if a.project and a.project != MAIN), None)
             lid = named or (ln.id if ln.context or ln.id == META else MAIN)
             by_proj[lane_project(state, lid, names)].setdefault(ln.id, [])
-    projs = [
-        {
-            "name": p,
-            "key": p,
-            "lanes": [
-                {"id": i, "asks": a}
-                for i, a in sorted(d.items(), key=lambda x: (not x[1], -lane_at.get(x[0], 0.0), x[0]))
-            ],
-        }
-        for p, d in sorted(
-            by_proj.items(),
-            key=lambda kv: (not any(kv[1].values()), -max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0]),
-        )
-    ]
+
+    def proj_key(kv: tuple[str, dict[str, list[str]]]) -> tuple[bool, float, str]:
+        return not any(kv[1].values()), -max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0]
+
+    def proj_lanes(d: Mapping[str, list[str]]) -> list[dict[str, Any]]:
+        return [
+            {"id": i, "asks": a} for i, a in sorted(d.items(), key=lambda x: (not x[1], -lane_at.get(x[0], 0.0), x[0]))
+        ]
+
+    projs = [{"name": p, "key": p, "lanes": proj_lanes(d)} for p, d in sorted(by_proj.items(), key=proj_key)]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
     keep = {r.id for r in spend.spent(state, at, zone) if r.role != "judge"} | {
         r.id for t in tasks for r in runs_by[t.id]
@@ -302,27 +288,13 @@ def project(state: State, at: float) -> dict[str, Any]:
     pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
-    out["asks"] = {
-        a.id: ask_row(
-            state,
-            a,
-            sums[a.id],
-            held,
-            names,
-            posts_by[a.id],
-            pages_by[a.id],
-            tasks_by[a.id],
-            chgs_by[a.id],
-            decs_by[a.id],
-        )
-        for a in asks
-    }
+    maps = (posts_by, pages_by, tasks_by, chgs_by, decs_by)
+    out["asks"] = {a.id: ask_row(state, a, sums[a.id], held, names, *(m[a.id] for m in maps)) for a in asks}
     out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at) for t in tasks}
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
-    out["repos"] = sorted({c.repo for c in state.of(Change)})
-    out["decisions"] = {d.id: decision_row(state, d, at, all_posts) for d in decisions}
+    out |= {"repos": sorted({c.repo for c in state.of(Change)}), "zone": zone}
+    out |= {"decisions": {d.id: decision_row(state, d, at, all_posts) for d in decisions}}
     out |= {"cost": cost, "listed": pages.listed(state, at, all_posts)}
-    out["zone"] = zone
     pre = (runs_by, sums, made_by, all_posts)
     out["pages"] = {id: pages.view(state, id, at, pre) for id in [pages.COST, *(p.id for p in shown_pages)]}
     cited = targets | {t for p in all_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
@@ -427,14 +399,11 @@ def href(state: State, target: str) -> str:
 def news(before: State, after: State) -> list[dict[str, str]]:
     """What a push tells the owner with a browser notification: a new item waiting on them, or a reply to their ask."""
     d_new = [d for d in after.live(Decision) if not (d.id in before.subjects and before[d.id].open)]
-    told = [
-        {
-            "title": "Needs you",
-            "body": after[d.change].title if isinstance(d, Approval) else title(d.doc) or d.title,
-            "href": href(after, d.id),
-        }
-        for d in d_new
-    ]
+
+    def _body(d: Decision) -> str:
+        return after[d.change].title if isinstance(d, Approval) else title(d.doc) or d.title
+
+    told = [{"title": "Needs you", "body": _body(d), "href": href(after, d.id)} for d in d_new]
     for p in after.of(Post):
         was = before.subjects.get(p.id)
         if p.ref and not (was and was.ref) and isinstance(asked := after.subjects.get(p.about), Ask):
@@ -536,7 +505,7 @@ def keyed(key: str, value: Any) -> dict[str, Any] | None:
 
 def fingerprints(view: Mapping[str, Any]) -> dict[str, Any]:
     return {
-        k: {sk: digest(sv) for sk, sv in items.items()} if (items := keyed(k, v)) is not None else digest(v)
+        k: {sk: digest(sv) for sk, sv in it.items()} if (it := keyed(k, v)) is not None else digest(v)
         for k, v in view.items()
     }
 
@@ -560,12 +529,9 @@ class Web:
     """The web channel: serves the dashboard from the daemon's own loop and pushes each change over one SSE stream."""
 
     def __init__(self, daemon: Daemon, owner: str | None = None) -> None:
-        self.daemon, self.owner = daemon, owner
-        self.shown: dict[str, Any] = {}
+        self.daemon, self.owner, self.shown = daemon, owner, {}
         self.token = webhook.secret(daemon.log.path.parent, "web-token").decode()
-        self.streams: dict[asyncio.Event, dict[str, Any]] = {}
-        self.digests: dict[asyncio.Event, list[dict[str, Any]]] = {}
-        self.followers: dict[asyncio.Event, str] = {}
+        self.streams, self.digests, self.followers = {}, {}, {}
         self.awake = asyncio.Event()  # set by the first event once the daemon is ready
         daemon.watchers.append(self.changed)
         sql, db = f"create index moments on events (seq) where {MOMENTS}", daemon.log.db
@@ -615,22 +581,18 @@ class Web:
 
     def page(self, after: int = 0, before: int | None = None) -> dict[str, Any]:
         state, cursor = self.daemon.state, before or self.daemon.state.seq + 1
-        names, full = lane_names(state), False
-        rows: dict[str | int, dict[str, Any]] = {}
-        while len(rows) < PAGE:
-            chunk = self.daemon.log.page(MOMENTS, after, cursor, PAGE)
-            if not chunk:
-                full = False
-                break
+        names, full, rows = lane_names(state), False, {}
+        while len(rows) < PAGE and (chunk := self.daemon.log.page(MOMENTS, after, cursor, PAGE)):
             cursor, full = chunk[0].seq, len(chunk) == PAGE
             for e in reversed(chunk):
                 if (m := moment(e, state, names)) is not None:
                     rows[m["subject"] if m["kind"] in ("merged", "run.ended") else m["seq"]] = m
             if not full:
                 break
+        else:
+            full = False if len(rows) < PAGE else full
         hist = sorted(rows.values(), key=lambda m: m["seq"])
-        extra = len(hist) > PAGE
-        hist = hist[-PAGE:]
+        extra, hist = len(hist) > PAGE, hist[-PAGE:]
         has_older = extra or (full and bool(self.daemon.log.page(MOMENTS, after, cursor, 1)))
         more = (hist[0]["seq"] if extra else cursor) if hist and has_older else None
         span = {
@@ -669,8 +631,7 @@ class Web:
             head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
             method, target, _ = head[0].split(" ", 2)
             headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:] if line)}
-            path = target.split("?")[0]
-            signed = secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
+            path, signed = target.split("?")[0], secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
             if path == "/box" and not self.daemon.ready:  # a box caller rides through a restart: hold it till ready
                 await self.awake.wait()
             api = path.startswith("/api/item/") or (path.startswith("/api/run/") and path.endswith("/steps"))
@@ -782,14 +743,9 @@ class Web:
 
     async def stream(self, writer: asyncio.StreamWriter, after: int) -> None:
         woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
-        raw = self.snapshot(after)
-        digests = [self.shown, self.shown]
-        writer.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-            b"Content-Encoding: gzip\r\nCache-Control: no-store\r\n\r\n"
-            + gz.compress(raw)
-            + gz.flush(zlib.Z_SYNC_FLUSH)
-        )
+        raw, digests = self.snapshot(after), [self.shown, self.shown]
+        hdr = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\n"
+        writer.write(hdr + b"Cache-Control: no-store\r\n\r\n" + gz.compress(raw) + gz.flush(zlib.Z_SYNC_FLUSH))
         self.streams[woke], self.digests[woke] = pending, digests
         try:
             await writer.drain()

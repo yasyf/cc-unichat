@@ -176,6 +176,14 @@ def moves(state: State, random: Random, slack: bool) -> Iterator[tuple[str, str,
                                 yield "task", ask.id, data
                     for task in (t for t in state.live(Task) if t.lane == subject.lane):
                         yield "task.stopped", task.id, {"run": subject.id, "why": "no longer wanted"}
+                        if random.random() < 0.2:
+                            yield (
+                                "task.stopped",
+                                task.id,
+                                {"run": subject.id, "why": "stop", "followup": "verify cleanup", "role": "operator"},
+                            )
+                        if random.random() < 0.2:
+                            yield "task.stopped", task.id, {"run": subject.id, "why": "handoff", "handoff": "operator"}
             case Change():
                 yield (
                     "owner.said",
@@ -211,6 +219,8 @@ def moves(state: State, random: Random, slack: bool) -> Iterator[tuple[str, str,
                 yield "say", subject.id, {"doc": SAID}
             case Release():
                 yield "host.released", subject.id, {"host": "h", "workspace": "w"}
+                yield "resource.unverified", subject.id, {"why": "unsupported"}
+                yield "resource.handed_off", subject.id, {"owner": "operator", "why": "take over"}
     for late in (r for r in state.of(Run) if not r.open and r.stream is None):
         yield "run.started", late.id, {"host": "m-1", "stream": f"/s/{late.id}", "pid": 1}
 

@@ -64,8 +64,7 @@ def latency(*traces: Trace) -> str:
         return f"{name} p50 {p(0.5, samples):.1f} s p90 {p(0.9, samples):.1f} s" if samples else ""
 
     answered = seconds("answer", [s for t in traces for s in answers(t)])
-    said = seconds("say", [s for t in traces for s in says(t)])
-    routed = [r for t in traces for r in routes(t)]
+    said, routed = seconds("say", [s for t in traces for s in says(t)]), [r for t in traces for r in routes(t)]
     jev, sonnet = [at for at, up in routed if not up], [at for at, up in routed if up]
     route = f"route escalated {len(sonnet)}/{len(routed)}" if routed else ""
     alone, escalated = seconds("route by Jev alone", jev), seconds("route with Sonnet", sonnet)

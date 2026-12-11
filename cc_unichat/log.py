@@ -11,21 +11,17 @@ from typing import Any
 from .model import Effect, Event, Run, State, Subject, Undo, Wait, until
 from .reduce import reduce
 
-SCHEMA = """
-pragma journal_mode = wal; pragma synchronous = normal;
+SCHEMA = """pragma journal_mode = wal; pragma synchronous = normal;
 create table if not exists events (seq integer primary key, at real not null, kind text not null,
     subject text not null, data text not null);
 create table if not exists outbox (id text primary key, kind text not null, data text not null);
 create table if not exists subjects (id text primary key, kind text not null, data text not null);
 create table if not exists state (key text primary key, value text not null);
 create table if not exists inbox (id integer primary key, kind text not null,
-    subject text not null, data text not null, frame text unique);
-"""
+    subject text not null, data text not null, frame text unique);"""
 UPSERT_SUB = "insert into subjects values(?,?,?) on conflict(id) do update set kind=excluded.kind, data=excluded.data"
 UPSERT_META = "insert into state values(?,?) on conflict(key) do update set value=excluded.value"
-SCALARS = (str, int, float, bool, type(None))
-
-Outbox = list[tuple[str, Effect]]
+SCALARS, Outbox = (str, int, float, bool, type(None)), list[tuple[str, Effect]]
 Sent = dict[str, tuple[str, dict[str, Any]]]
 MIGRATE: dict[tuple[str, str], Callable[[Any], Any]] = {}
 
@@ -184,15 +180,7 @@ class Log:
         query = f"select subject, at, max(seq) from events where kind = ? and subject in ({marks}) group by subject"
         return {subject: at for subject, at, _ in self.db.execute(query, (kind, *subjects))}
 
-    def persist(
-        self,
-        before: State,
-        after: State,
-        sent: Sent,
-        *,
-        full: bool = False,
-        refresh: Mapping[str, Mapping[str, str]] | None = None,
-    ) -> None:
+    def persist(self, before: State, after: State, sent: Sent, *, full: bool = False, refresh: Any = None) -> None:
         if full:
             self.db.execute("delete from subjects")
             self.db.execute("delete from state where key like 'sent:%'")
@@ -254,12 +242,10 @@ class Log:
         return out
 
     def enqueue(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
+        sql = "insert or ignore into inbox (kind, subject, data, frame) values (?, ?, ?, ?)"
         self.db.execute("begin immediate")
         with self.db:
-            self.db.execute(
-                "insert or ignore into inbox (kind, subject, data, frame) values (?, ?, ?, ?)",
-                (kind, subject, json.dumps(data), data.get("frame")),
-            )
+            self.db.execute(sql, (kind, subject, json.dumps(data), data.get("frame")))
 
     def queued(self) -> list[tuple[int, str, str, dict[str, Any]]]:
         rows = self.db.execute("select id, kind, subject, data from inbox order by id")

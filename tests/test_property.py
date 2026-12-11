@@ -18,6 +18,7 @@ EXPECTED = (
     "cci.unread",
     "box.failed",
     "host.lost:",
+    "host.unreleased",
 )
 
 

@@ -178,6 +178,16 @@ class Run(Subject):
 class Release(Subject):
     stream: str
     tries: int = 0
+    provider: str = ""
+    ref: str = ""
+    run: str | None = None
+    task: str | None = None
+    ask: str | None = None
+    lane: str | None = None
+    repo: str | None = None
+    status: str = "releasing"
+    owner: str | None = None
+    why: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

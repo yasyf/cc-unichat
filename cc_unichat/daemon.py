@@ -14,15 +14,14 @@ from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spen
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
-from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
-from .run import ask_facts
+from .model import Ask, Decision, Effect, Event, Lane, Release, Run, State, Task
+from .run import ask_facts, supported_resource, unsupported_notice
 
-Watcher = Callable[[State, State, Event], None]
-SLEPT = 60.0
+Watcher, SLEPT = Callable[[State, State, Event], None], 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell".split()
+    "lane.asked ask.deliverable curated problem tell resource.claimed resource.verify resource.handed_off".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
@@ -46,8 +45,41 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         if not isinstance(target := subjects.get(subject), Task):
             return f"{subject} is not a task"
         parent_reply = target.role == "parent" and state[target.lane].parent == lane
-        ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
-        return None if ok else f"{subject} is outside this run's lane"
+        if not ((local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))):
+            return f"{subject} is outside this run's lane"
+        if "followup" in data:
+            if not (isinstance(f := data["followup"], str) and f.strip()):
+                return "--followup must be non-empty"
+            fr = data.get("role", "operator")
+            if fr not in hosts.PROFILES["role"] or fr in ("owner", "side", "judge", "parent", hosts.JOB):
+                return f"followup role {fr!r} must be a surviving task role, not a shell job"
+            if fr == "implement" and not (data.get("repo") or target.repo):
+                return "--role implement needs --repo"
+        if "handoff" in data and not (isinstance(h := data["handoff"], str) and h.strip()):
+            return "--handoff must name a responsible owner"
+        return None
+    if kind == "resource.claimed":
+        if not isinstance(subjects.get(subject), Run | Task | Ask | Lane):
+            return f"{subject} cannot own a resource"
+        if data.get("run") and (tl := reduce.lane_of(state, subject)) and lane != tl:
+            return f"{subject} is outside this run's lane"
+        if not all(isinstance(data.get(k), str) and data[k].strip() for k in ("provider", "ref")):
+            return "resource claim requires non-empty provider and ref"
+        r = data.get("repo")
+        return f"invalid --repo {r!r}: expected owner/repo" if r and not hosts.VALID_REPO.fullmatch(r) else None
+    if kind in ("resource.verify", "resource.handed_off"):
+        if not isinstance(res := subjects.get(subject), Release) or not res.open:
+            return f"{subject} is not an open resource"
+        if data.get("run") and res.lane and lane != res.lane:
+            return f"{subject} is outside this run's lane"
+        if kind == "resource.handed_off":
+            return None if isinstance(o := data.get("owner"), str) and o.strip() else "handoff must name an owner"
+        if supported_resource(res):
+            msg = f"{res.id} ({res.provider}) verifies teardown via provider; omit --proof"
+            return msg if "proof" in data else None
+        if not (isinstance(p := data.get("proof"), str) and p.strip()):
+            return f"{res.id} cannot close without proof: {unsupported_notice(res)}"
+        return None
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
     if kind == "lane.asked":
@@ -147,8 +179,7 @@ def mail(ev: Event) -> dict[str, str]:
     return {"kind": ev.kind, "text": f"{d['lane']}: {body}" if ev.kind == "cci.record" and d.get("lane") else body}
 
 
-BLOCK = re.compile(r"^(?:[#>|]|```|<|[-*+] |\d+\. |---+)")
-PR_FIELDS = ("url", "title", "state")
+BLOCK, PR_FIELDS = re.compile(r"^(?:[#>|]|```|<|[-*+] |\d+\. |---+)"), ("url", "title", "state")
 
 
 def lead_block(para: str) -> str:
@@ -189,12 +220,8 @@ class Daemon:
         defer: bool = False,
     ) -> None:
         self.log, self.executors, self.now, self._replay = log, executors, now, replay
-        self.ready = not defer
-        self.state = State() if defer else replay(log)
-        self.timer: asyncio.TimerHandle | None = None
-        self.running: set[asyncio.Task[None]] = set()
-        self.watchers: list[Watcher] = []
-        self.drift = now() - time.monotonic()
+        self.ready, self.state, self.timer = not defer, State() if defer else replay(log), None
+        self.running, self.watchers, self.drift = set(), [], now() - time.monotonic()
 
     async def replay(self) -> State:
         def fold() -> State:
@@ -360,6 +387,12 @@ class Daemon:
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
+        if kind == "resource.claimed":
+            res, sup = state[f"res-{state.seq}"], supported_resource(state[f"res-{state.seq}"])
+            note = {} if sup else {"notice": unsupported_notice(res)}
+            return {"seq": state.seq, "id": res.id, "supported": sup, **note}
+        if kind == "task.stopped" and f"task-{state.seq}" in state.subjects:
+            return {"seq": state.seq, "followup": f"task-{state.seq}"}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:

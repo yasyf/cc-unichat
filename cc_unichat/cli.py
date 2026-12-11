@@ -62,8 +62,7 @@ def check_doc(kind: str, value: str, *, reasons: bool = False) -> Any:
 
 
 class Eta(click.ParamType):
-    name = "eta"
-    UNITS = {"s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600, "hr": 3600, "d": 86400}
+    name, UNITS = "eta", {"s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600, "hr": 3600, "d": 86400}
 
     def convert(self, value: Any, param: click.Parameter | None, ctx: click.Context | None) -> float:
         s = str(value).strip().lower()
@@ -101,7 +100,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 
 def usage(*verbs: str) -> str:
     named = verbs or (
-        *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
+        *"say curate decide task job stop resource lane ask deliverable ask-parent forward-to-parent".split(),
         *"reply show log ruling page check spend problem tell".split(),
         "context put",
     )
@@ -132,11 +131,6 @@ def send(kind: str, subject: str, **data: Any) -> None:
 @click.version_option(package_name="cc-unichat")
 def main() -> None:
     """One event log and one model behind every agent, Slack card and dashboard page."""
-
-
-async def check_startup() -> None:
-    await changes.load(HOME / "config.toml")
-    await remember_secrets(fresh=True)
 
 
 def freeze(live: Path, into: Path) -> Path | None:
@@ -170,7 +164,8 @@ def daemon(check: bool) -> None:
     if found := config.problems():
         raise click.ClickException("ccu's config cannot work as it stands:\n- " + "\n- ".join(found))
     if check:
-        asyncio.run(check_startup())
+        asyncio.run(changes.load(HOME / "config.toml"))
+        asyncio.run(remember_secrets(fresh=True))
         caps = [int(n) for r in changes.REPOS.values() for n in dict(r.config.get("caps") or {}).values()]
         return click.echo(f"ccu would follow {sorted(cci.drives())} with repo caps {caps}")
     click.echo(config.described(), err=True)
@@ -191,8 +186,7 @@ async def install_ui(daemon: Daemon) -> None:
 
 async def serve() -> None:
     await changes.load(HOME / "config.toml")
-    config = tomllib.loads((HOME / "config.toml").read_text())
-    table = dict(EXECUTORS)
+    config, table = tomllib.loads((HOME / "config.toml").read_text()), dict(EXECUTORS)
     running = Daemon(Log(HOME / "log.db"), table, replay=replay_remembering_sent, defer=True)
     table["subscribe"] = intake.subscriber(running.submit, config["owner"])
     table["cci.follow"] = cci.follower(running)
@@ -411,9 +405,39 @@ def deliverable(ask: str, text: str) -> None:
 @main.command()
 @click.argument("task")
 @click.argument("why")
-def stop(task: str, why: str) -> None:
+@click.option("--followup", help="Actionable follow-up work assigned to a surviving actor (never the stopped run).")
+@click.option("--role", type=click.Choice(TASK_ROLES), help="Surviving role for --followup (defaults to operator).")
+@click.option("--repo", help="Repository for --followup when --role implement is used.")
+@click.option("--handoff", metavar="OWNER", help="Named owner taking over any open cloud resources of TASK.")
+def stop(task: str, why: str, **kw: Any) -> None:
     """Stop a task your lane queued. The owner reads WHY on the dashboard, so address them as "you"."""
-    send("task.stopped", task, why=why)
+    if (kw["role"] or kw["repo"]) and not kw["followup"]:
+        raise click.UsageError("--role and --repo require --followup")
+    if kw["role"] == "implement" and not kw["repo"]:
+        raise click.UsageError("--role implement needs --repo")
+    send("task.stopped", task, why=why, **{k: v for k, v in kw.items() if v})
+
+
+@main.command()
+@click.argument("action", type=click.Choice(["claim", "release", "handoff"]), metavar="claim|release|handoff")
+@click.argument("args", nargs=-1, required=True)
+@click.option("--about", help="Owning run, task, ask or lane for claim (defaults to CCU_RUN).")
+@click.option("--repo", help="Repository plugin for teardown/verification on claim, as owner/repo.")
+@click.option("--note", help="Context for claim.")
+@click.option("--proof", help="Verification evidence for release on an unsupported provider.")
+@click.option("--why", default="", help="Reason for handoff.")
+def resource(action: str, args: tuple[str, ...], **kw: Any) -> None:
+    """Track cloud resources before launch (claim) and verify teardown (release) or named handoff (handoff)."""
+    if action == "claim":
+        if len(args) != 2 or not (target := kw["about"] or os.environ.get("CCU_RUN")):
+            raise click.UsageError("claim takes PROVIDER REF (and --about outside a ccu run)")
+        extra = {k: kw[k] for k in ("repo", "note") if kw[k]}
+        return send("resource.claimed", target, provider=args[0], ref=args[1], **extra)
+    if action == "release" and len(args) == 1:
+        return send("resource.verify", args[0], **({"proof": kw["proof"]} if kw["proof"] is not None else {}))
+    if action == "handoff" and len(args) == 2:
+        return send("resource.handed_off", args[0], owner=args[1], **({"why": kw["why"]} if kw["why"] else {}))
+    raise click.UsageError("release takes RESOURCE; handoff takes RESOURCE OWNER")
 
 
 @main.command()

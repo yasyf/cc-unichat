@@ -35,51 +35,29 @@ CHROME_APPS = (
 )
 CHROME_NAMES = ("google-chrome", "chromium", "chromium-browser", "chrome")
 REMAP = "import os, sys; a = sys.argv; os.dup2(int(a[1]), 3); os.dup2(int(a[2]), 4); os.execvp(a[3], a[3:])"
-TYPES = {
-    ".js": "text/javascript",
-    ".mjs": "text/javascript",
-    ".css": "text/css",
-    ".html": "text/html",
-    ".wasm": "application/wasm",
-}
-PAGE = """<!doctype html>
-<html data-print><head><meta charset="utf-8"><style>
-html,body{margin:0;background:#fff}
-#visual{display:inline-block}
-#visual:not([data-kind=code]){padding:8px}
-#visual[data-kind=arch]{display:block;width:960px}
-.smap.printing>.smap-canvas{max-height:none!important}
-.smap-readout:not(:has(> :not(.smap-hint))){display:none}
-</style></head>
+TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".html": "text/html"}
+TYPES |= {".wasm": "application/wasm"}
+PAGE = """<!doctype html><html data-print><head><meta charset="utf-8"><style>
+html,body{margin:0;background:#fff}#visual{display:inline-block}#visual:not([data-kind=code]){padding:8px}
+#visual[data-kind=arch]{display:block;width:960px}.smap.printing>.smap-canvas{max-height:none!important}
+.smap-readout:not(:has(> :not(.smap-hint))){display:none}</style></head>
 <body><div id="visual"></div><script type="application/json" id="source">SOURCE</script>
-<script>window.__done = new Promise((r) => { window.__finish = r; });
-addEventListener("error", () => { if (!window.__started) window.__finish(); });</script>
-<script type="module" onerror="window.__finish()">import { draw, LOCAL } from "./visuals.js";
-window.__started = true;
-const host = document.getElementById("visual");
-const shown = JSON.parse(document.getElementById("source").textContent);
-try {
-  await draw(host, shown.kind, shown.source);
-  await document.fonts.ready;
-  document.documentElement.dataset.grammars = (await LOCAL).join(" ");
-  const box = host.getBoundingClientRect(), pad = getComputedStyle(host);
-  const shape = ":is(path,rect,circle,ellipse,line,polyline,polygon):not(.background):not([aria-hidden=true])";
-  const hasMark = (el) => !el.closest("defs") && !el.matches("g.graph > polygon")
-    && ((r) => r.width > 0 || r.height > 0)(el.getBoundingClientRect())
-    && (el.tagName.toLowerCase() !== "text" || el.textContent.trim().length > 0);
-  const ok = box.width > parseFloat(pad.paddingLeft) + parseFloat(pad.paddingRight)
-    && box.height > parseFloat(pad.paddingTop) + parseFloat(pad.paddingBottom)
-    && (host.innerText.trim() || [...host.querySelectorAll(`canvas,img,svg text,svg ${shape}`)].some(hasMark));
-  document.documentElement.dataset.drawn = ok ? `${Math.ceil(box.width)}x${Math.ceil(box.height)}` : "empty";
-} catch (error) {
-  document.documentElement.dataset.drawn = String(error?.message ?? error);
-} finally {
-  window.__finish();
-}
-</script></body></html>
-"""
-DRAWN = re.compile(r'<html[^>]*\bdata-drawn="([^"]*)"')
-SIZE = re.compile(r"(\d+)x(\d+)")
+<script>window.__done=new Promise(r=>{window.__finish=r});
+addEventListener("error",()=>{if(!window.__started)window.__finish()});</script>
+<script type="module" onerror="window.__finish()">import {draw,LOCAL} from "./visuals.js";window.__started=true;
+const host=document.getElementById("visual"),shown=JSON.parse(document.getElementById("source").textContent);
+try{await draw(host,shown.kind,shown.source);await document.fonts.ready;
+document.documentElement.dataset.grammars=(await LOCAL).join(" ");
+const box=host.getBoundingClientRect(),pad=getComputedStyle(host);
+const shape=":is(path,rect,circle,ellipse,line,polyline,polygon):not(.background):not([aria-hidden=true])";
+const hasMark=el=>!el.closest("defs")&&!el.matches("g.graph > polygon")&&((r)=>r.width>0||r.height>0)(
+  el.getBoundingClientRect())&&(el.tagName.toLowerCase()!=="text"||el.textContent.trim().length>0);
+const ok=box.width>parseFloat(pad.paddingLeft)+parseFloat(pad.paddingRight)
+  &&box.height>parseFloat(pad.paddingTop)+parseFloat(pad.paddingBottom)
+  &&(host.innerText.trim()||[...host.querySelectorAll(`canvas,img,svg text,svg ${shape}`)].some(hasMark));
+document.documentElement.dataset.drawn=ok?`${Math.ceil(box.width)}x${Math.ceil(box.height)}`:"empty";}
+catch(e){document.documentElement.dataset.drawn=String(e?.message??e);}finally{window.__finish();}</script></body></html>"""
+DRAWN, SIZE = re.compile(r'<html[^>]*\bdata-drawn="([^"]*)"'), re.compile(r"(\d+)x(\d+)")
 FAILED, LOCAL = re.compile(r'<html[^>]*\bdata-grammars="([^"]+)"'), "/local/grammars/"
 WAIT_DRAWN = "Promise.resolve(window.__done)"
 Handler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
@@ -226,8 +204,7 @@ def served(root: Path, grammars: dict[str, str] | None = None) -> Handler:
         base = Path(os.path.normpath(root))
         target = Path(os.path.normpath(base / unquote(path).lstrip("/")))
         found = target.is_relative_to(base) and target.is_file()
-        body = target.read_bytes() if found else b""
-        kind = TYPES.get(target.suffix, "application/octet-stream")
+        body, kind = target.read_bytes() if found else b"", TYPES.get(target.suffix, "application/octet-stream")
         local = path.startswith(LOCAL) and grammar(path.removeprefix(LOCAL), grammars or {})[1]
         writer.write(local or response(200 if found else 404, body, kind))
         await writer.drain()
@@ -273,14 +250,9 @@ async def capture(
 ) -> tuple[str, bytes]:
     width, height = size
     flags = (
-        "--headless=new",
-        "--incognito",
-        "--disable-gpu",
-        "--no-first-run",
-        "--hide-scrollbars",
-        f"--user-data-dir={profile}",
-        "--use-mock-keychain",
+        *"--headless=new --incognito --disable-gpu --no-first-run --hide-scrollbars --use-mock-keychain".split(),
         "--remote-debugging-pipe",
+        f"--user-data-dir={profile}",
         f"--window-size={width},{height}",
     )
     executable, (to_r, to_w), (from_r, from_w) = chrome(), os.pipe(), os.pipe()

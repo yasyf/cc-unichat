@@ -1080,13 +1080,49 @@
     }
   },
   "Release": {
+    "ask": {
+      "default": true,
+      "type": "str | None"
+    },
     "id": {
       "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": true,
+      "type": "str | None"
+    },
+    "owner": {
+      "default": true,
+      "type": "str | None"
+    },
+    "provider": {
+      "default": true,
+      "type": "str"
+    },
+    "ref": {
+      "default": true,
+      "type": "str"
+    },
+    "repo": {
+      "default": true,
+      "type": "str | None"
+    },
+    "run": {
+      "default": true,
+      "type": "str | None"
+    },
+    "status": {
+      "default": true,
       "type": "str"
     },
     "stream": {
       "default": false,
       "type": "str"
+    },
+    "task": {
+      "default": true,
+      "type": "str | None"
     },
     "title": {
       "default": true,
@@ -1103,6 +1139,10 @@
     "wait": {
       "default": false,
       "type": "Wait | None"
+    },
+    "why": {
+      "default": true,
+      "type": "str | None"
     }
   },
   "Ruling": {

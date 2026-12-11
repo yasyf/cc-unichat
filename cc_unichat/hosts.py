@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any
 import httpx
 
 from . import config
-from .model import Lane, Run, State, Task
+from .model import Ask, Lane, Run, State, Task
 
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
@@ -23,8 +24,7 @@ CURSOR_OWNERS = frozenset(o.lower() for o in PROFILES["hosts"].get("cursor_owner
 CURSOR_ENVS: dict[str, dict[str, str]] = {}
 ENV_INFLIGHT: dict[str, asyncio.Task[dict[str, str]]] = {}
 VALID_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
-VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
-SSE = tuple[str | None, str, dict[str, Any]]
+VALID_REF, SSE = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$"), tuple[str | None, str, dict[str, Any]]
 
 
 def queued(state: State) -> list[Task]:
@@ -85,6 +85,14 @@ def lane_caps(state: State, lane: Lane) -> dict[str, Any]:
 
 def holds(run: Run) -> bool:
     return host(run) in ("remote", CURSOR, BOX)
+
+
+def cursor_agent_id(state: State, task: Task, run_id: str) -> str:
+    ps = [r for r in state.of(Run) if r.about == task.id and r.role != "judge" and r.id != run_id]
+    prior = sorted(ps, key=lambda r: seq(r.id))
+    unstarted = [r.id for i, r in enumerate(prior) if all(x.outcome == "unstarted" for x in prior[i:])]
+    src = ask.source if isinstance(ask := state.subjects.get(task.ask), Ask) else ""
+    return f"bc-{uuid.uuid5(uuid.NAMESPACE_URL, f'{src}:{unstarted[0] if unstarted else run_id}')}"
 
 
 def parse_json(raw: bytes | str) -> dict[str, Any]:

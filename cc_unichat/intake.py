@@ -10,17 +10,15 @@ from typing import Any
 
 from .effects import HOME, Executor, Outcome
 from .model import Ask, Effect, Event, Lane, State, Subject, Wait
-from .reduce import AFTER, WAKE, Result, deliver, on, permalink, settle
+from .reduce import AFTER, HANDLERS, WAKE, Result, deliver, on, permalink, settle
 
-UNWIRE = re.compile(r"(?:_[0-9a-f]{2})+")
-SOCKET = HOME.parent / "cc-slack/transport.sock"
-TRANSPORT = "transport"
-CONNECT = 10.0
-LEASE = 3 * CONNECT
-NAMESPACE = "ccu"
-REDELIVERY = 3 * 3600.0
-HEALTHY = 60.0
-CCU = "cci:ccu"
+UNWIRE, SOCKET, TRANSPORT, CONNECT = (
+    re.compile(r"(?:_[0-9a-f]{2})+"),
+    HOME.parent / "cc-slack/transport.sock",
+    "transport",
+    10.0,
+)
+LEASE, NAMESPACE, REDELIVERY, HEALTHY, CCU = 3 * CONNECT, "ccu", 3 * 3600.0, 60.0, "cci:ccu"
 
 Submit = Callable[[str, str, Mapping[str, Any]], Any]
 
@@ -198,10 +196,7 @@ def reading(before: State, after: State, event: Event, effects: list[Effect]) ->
 AFTER.append(reading)
 
 
-@on("cci.unread")
-@on("transport.unread")
-def unread(state: State, event: Event) -> Result:
-    return state.defect(event.kind), []
+HANDLERS["cci.unread"] = HANDLERS["transport.unread"] = lambda s, e: (s.defect(e.kind), [])
 
 
 @on("cci.record")
@@ -230,10 +225,6 @@ def once(before: State, after: State, event: Event, effects: list[Effect]) -> Re
 AFTER.insert(0, once)
 
 
-def told(state: State, lane: str | None, event: Event, ask: str | None = None) -> Result:
-    return (state, []) if lane is None else settle(deliver(state, lane, event, ask), lane, event)
-
-
 def source(state: State, ref: str) -> Ask | None:
     key = permalink(ref)
     return next((ask for ask in state.of(Ask) if key and not ask.deleted and permalink(ask.source) == key), None)
@@ -243,17 +234,19 @@ def source(state: State, ref: str) -> Ask | None:
 def edited(state: State, event: Event) -> Result:
     if (ask := source(state, event.subject)) is None or ask.words == event.data["text"]:
         return state, []
-    return told(state.put(replace(ask, words=event.data["text"])), ask.lane, event, ask.id)
+    st = state.put(replace(ask, words=event.data["text"]))
+    return (st, []) if ask.lane is None else settle(deliver(st, ask.lane, event, ask.id), ask.lane, event)
 
 
 @on("owner.deleted")
 def deleted(state: State, event: Event) -> Result:
     if (ask := source(state, event.subject)) is None:
         return state, []
-    state = state.put(replace(ask, wait=None, deleted=True))
-    return told(state, ask.lane, event, ask.id) if ask.open else (state, [])
+    st = state.put(replace(ask, wait=None, deleted=True))
+    return settle(deliver(st, ask.lane, event, ask.id), ask.lane, event) if ask.open and ask.lane else (st, [])
 
 
 @on("decision.explain")
 def explain(state: State, event: Event) -> Result:
-    return told(state, (decision := state[event.subject]).lane, event, decision.ask)
+    d = state[event.subject]
+    return settle(deliver(state, d.lane, event, d.ask), d.lane, event) if d.lane else (state, [])

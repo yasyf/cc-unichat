@@ -19,8 +19,7 @@ ADDRESS = ("127.0.0.1", 7377)
 DRIVES = {"github": ("github",), "trunk": ("ejected",), "context": ("ccu.context",), "ccu": ()}
 CCU_FIELDS = ("kind", "lane", "text", "seq", "id", "re", "topic", "refs", "to")
 EVENTS = {"pull_request": "pull_request", "review": "pull_request_review", "check": "check_run"}
-SHUT = ("closed", "merged")
-SESSION = "ccu-daemon"
+SHUT, SESSION = ("closed", "merged"), "ccu-daemon"
 
 
 def drives() -> set[str]:
@@ -83,8 +82,7 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
 def follower(daemon: Daemon) -> Executor:
     async def follow(id: str, effect: Effect, state: State) -> Outcome:
         drive, attempt = effect.data["drive"], {"attempt": effect.data["attempt"]}
-        subject = f"cci:{drive}"
-        params = [f"drive={drive}", *(f"kind={kind}" for kind in DRIVES[drive])]
+        subject, params = f"cci:{drive}", [f"drive={drive}", *(f"kind={kind}" for kind in DRIVES[drive])]
         if isinstance(stream := state.subjects.get(subject), Follower) and stream.cursor:
             params.append(f"since={stream.cursor}")
         writer: asyncio.StreamWriter | None = None

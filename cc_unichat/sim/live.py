@@ -117,11 +117,9 @@ async def run(text: str, runs: int) -> tuple[list[str], str]:
             escalations.append(time.monotonic() - started)
     if routes:
         jev = [seconds for seconds, sonnet in routes if not sonnet]
-        notes = [
-            f"route escalated {sum(sonnet for _, sonnet in routes)}/{len(routes)}",
-            f"Jev alone p50 {p(0.5, jev):.1f} s" if jev else "",
-            f"Sonnet alone on each route case p50 {p(0.5, escalations):.1f} s p90 {p(0.9, escalations):.1f} s",
-        ]
+        s_line = f"Sonnet alone on each route case p50 {p(0.5, escalations):.1f} s p90 {p(0.9, escalations):.1f} s"
+        notes = [f"route escalated {sum(sonnet for _, sonnet in routes)}/{len(routes)}", s_line]
+        notes.insert(1, f"Jev alone p50 {p(0.5, jev):.1f} s" if jev else "")
     failures += [f"{c['name']}: {f}" for c in doc.get("front", []) for _ in range(runs) for f in await fronted(c)]
     pages = criteria("11-pages")
     for case in doc.get("pages", []):
@@ -165,8 +163,7 @@ async def prefix_tokens() -> int:
     from spawnllm.backends.claude import ClaudeCliBackend
 
     async def tokens(system: str, cwd: str) -> int:
-        backend = ClaudeCliBackend()
-        config = ClaudeConfig(system_prompt=system, tools=(), output_format="json")
+        backend, config = ClaudeCliBackend(), ClaudeConfig(system_prompt=system, tools=(), output_format="json")
         spec = RunSpec(prompt="ok", model="sonnet", cwd=cwd, provider_configs={"claude": config})
         _, usage = backend.accounting((await run(spec, backend=backend)).output.raw)
         return min(sum(call[f"{kind}_tokens"] for kind in KINDS) for call in usage["iterations"])

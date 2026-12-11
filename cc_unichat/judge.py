@@ -61,8 +61,7 @@ class Note(NamedTuple):
     ask: str
 
 
-Questions = dict[str, Yes | Pick | Note]
-Answers = Mapping[str, bool | str]
+Questions, Answers = dict[str, Yes | Pick | Note], Mapping[str, bool | str]
 Builder = Callable[[State, Mapping[str, Any]], tuple[dict[str, Any], Questions]]
 Reader = Callable[[State, Mapping[str, Any], Answers], dict[str, Any]]
 QUESTIONS: dict[str, tuple[Builder, Reader]] = {}
@@ -326,8 +325,7 @@ def group(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
     ctx = {"tasks": {t.id: {"brief": t.brief, "needs": dict(t.needs)} for t in tasks}}
     alone = {"alone": "None of them: it is separate work, even in the same code."}
     ask = "Which task in `tasks` does `tasks.{}` belong with: the same change, so one builder does both in"
-    todo = [t for t in tasks if t.group is None] if len(tasks) > 1 else []
-    q = f"{ask} one pull request?"
+    todo, q = [t for t in tasks if t.group is None] if len(tasks) > 1 else [], f"{ask} one pull request?"
     return ctx, {t.id: Pick(q.format(t.id), alone | {o.id: None for o in tasks if o.id != t.id}) for t in todo}
 
 
@@ -370,8 +368,7 @@ async def sonnet(
     ckw = {"tools": ("Read",), "permission_mode": "bypassPermissions"} if cwd else {"tools": ()}
     to = 240 if cwd else NOTE_SECONDS if noted else max(SONNET_SECONDS, len(questions))
     p = json.dumps({"state": context, "questions": told}, ensure_ascii=False)
-    ex = {"agent": True, "cwd": cwd} if cwd else {}
-    cfgs = {"claude": ClaudeConfig(system_prompt=SONNET_RULES, **ckw)}
+    ex, cfgs = {"agent": True, "cwd": cwd} if cwd else {}, {"claude": ClaudeConfig(system_prompt=SONNET_RULES, **ckw)}
     spec = RunSpec(p, "sonnet", schema=schema, timeout=to, max_attempts=1, provider_configs=cfgs, **ex)
     res = await spawnllm.run(spec, backend=(be := ClaudeCliBackend()))
     if res.error is not None:

@@ -8,8 +8,7 @@ from typing import Any, Literal, get_args
 
 from .effects import Refused
 
-REF = re.compile(r"\{([^{}|\s]+)\|([^{}]+)\}")
-MARKDOWN_LINK = re.compile(r"\[([^\]\n]+)\]\([^)\s]+\)")
+REF, MARKDOWN_LINK = re.compile(r"\{([^{}|\s]+)\|([^{}]+)\}"), re.compile(r"\[([^\]\n]+)\]\([^)\s]+\)")
 BAD_TITLE = re.compile(
     r"(?i)^(?:brief\s+title|short\s+heading|summary\s+of\s+the\s+request|title\s+for\s+quick)\b"
     r"|^(?:ask|task|run):\s*"
@@ -20,10 +19,8 @@ BAD_ID = re.compile(
     r"\b(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{7,}\b"
     r"|\b[a-z][a-z0-9_]*(?:(?:\.[a-z][a-z0-9_]*)+:[A-Za-z0-9_.-]+|:[A-Za-z][A-Za-z0-9_.-]*)"
 )
-CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-DOUBLED = re.compile(r"(.{4,}?)(?:\s*\1)+")
-LABEL_CHARS = 30
-TITLE_CHARS = 150
+CTRL, DOUBLED = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]"), re.compile(r"(.{4,}?)(?:\s*\1)+")
+LABEL_CHARS, TITLE_CHARS = 30, 150
 
 
 def clean_title(text: str | None) -> str:

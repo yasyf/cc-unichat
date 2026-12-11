@@ -9,16 +9,13 @@ from .doc import Options
 
 REFRESHER_HEADINGS = ("refresher", "eli5", "in plain words", "context")
 HATE_HEADINGS = ("what you'll hate most", "what you will hate most", "what you'll hate the most")
-PLAN_HEADINGS = ("against the plan", "differs from the plan", "plan deviations")
-TITLE_CHARS = 140
+PLAN_HEADINGS, TITLE_CHARS = ("against the plan", "differs from the plan", "plan deviations"), 140
 LEAD_LABELS = (("why", "Why this exists"), ("what", "What changes"), ("downstream", "Downstream"))
 EMOJI_MARKS = {chr(0xFE0E), chr(0xFE0F), chr(0x20E3), *map(chr, range(0x1F3FB, 0x1F400))}
 
 KIND_WORD = re.compile(r"(?:Fix|New|Cleanup|Port):\s*", re.IGNORECASE)
-CONVENTIONAL = re.compile(r"[a-z]+(?:\([^)]*\))?!?:\s*")
-SCOPED = re.compile(r"[a-z0-9][a-z0-9_./-]*:\s*(?=\S)")
-HEADING = re.compile(r"#{1,2}[ \t]+(.+?)[ \t#]*")
-FENCE_LINE = re.compile(r"[ \t]*```")
+CONVENTIONAL, SCOPED = re.compile(r"[a-z]+(?:\([^)]*\))?!?:\s*"), re.compile(r"[a-z0-9][a-z0-9_./-]*:\s*(?=\S)")
+HEADING, FENCE_LINE = re.compile(r"#{1,2}[ \t]+(.+?)[ \t#]*"), re.compile(r"[ \t]*```")
 COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 CODE = re.compile(r"(^[ \t]*```.*?^[ \t]*```|`[^`\n]*`|https?://\S+)", re.DOTALL | re.MULTILINE)
 TRAILER = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+:[ \t]+\S.*")
@@ -29,8 +26,7 @@ HTML_TAG = re.compile(
 )
 STORED_HEADING = re.compile(r"migrat|\bhow (?:the )?old\b|data[- ]location|stored data")
 REFRESHER_HEADING = re.compile(r"^#{2,3}[ \t]+(?:Refresher|ELI5)[ \t]*$", re.MULTILINE | re.IGNORECASE)
-NEXT_HEADING = re.compile(r"^#{1,3}[ \t]", re.MULTILINE)
-SENTENCES = re.compile(r"(?<=[.!?])\s+")
+NEXT_HEADING, SENTENCES = re.compile(r"^#{1,3}[ \t]", re.MULTILINE), re.compile(r"(?<=[.!?])\s+")
 PARENTHETICAL = re.compile(r"\s*\([^()\n]*\)")
 NOTHING = re.compile(
     r"(?:none|nothing(?: differ(?:s|ed))?|no (?:departures?|deviations?)(?: from the plan)?|n/a)[.!]?", re.IGNORECASE

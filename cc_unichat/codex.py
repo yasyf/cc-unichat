@@ -16,8 +16,7 @@ OAIAPI = (
 )
 SHELL_ENV = 'shell_environment_policy={inherit="all",exclude=["OPENAI_API_KEY"]}'
 BASE_CONFIG = ("features.multi_agent=false", "features.skip_host_skill_discovery=true", SHELL_ENV)
-DEFAULT_FLAGS = ("--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust")
-WARM = 1680.0
+DEFAULT_FLAGS, WARM = ("--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"), 1680.0
 
 
 def is_codex(model: str) -> bool:
@@ -34,21 +33,16 @@ def argv(
     rules: str,
     *,
     resume: str | None = None,
-    instructions: str | Path | None = None,
-    config: Sequence[str] = (),
+    instructions: Any = None,
+    config: Any = (),
     hooks: bool = True,
     binary: str = "codex",
-    flags: Sequence[str] = DEFAULT_FLAGS,
-    tail: Sequence[str] = (),
+    flags: Any = DEFAULT_FLAGS,
+    tail: Any = (),
 ) -> list[str]:
-    overrides = [
-        f"model_reasoning_effort={effort}",
-        OAIAPI,
-        "model_provider=oaiapi",
-        f"developer_instructions={json.dumps(rules, ensure_ascii=False)}",
-        *BASE_CONFIG,
-        f"features.hooks={'true' if hooks else 'false'}",
-    ]
+    overrides = [f"model_reasoning_effort={effort}", OAIAPI, "model_provider=oaiapi"]
+    overrides += [f"developer_instructions={json.dumps(rules, ensure_ascii=False)}", *BASE_CONFIG]
+    overrides.append(f"features.hooks={'true' if hooks else 'false'}")
     if instructions is not None:
         overrides.append(f"model_instructions_file={json.dumps(str(instructions), ensure_ascii=False)}")
     overrides.extend(config)
@@ -101,8 +95,7 @@ def dollars(
     output: int,
     prices: Mapping[str, Mapping[str, float]] = PRICES,
 ) -> float:
-    r = prices[model]
-    keys = ("input_tokens", "cache_read_input_tokens", "cache_write_input_tokens", "output_tokens")
+    r, keys = prices[model], ("input_tokens", "cache_read_input_tokens", "cache_write_input_tokens", "output_tokens")
     return sum(n * r[k] for n, k in zip((uncached, cache_read, cache_write, output), keys)) / 1_000_000
 
 
