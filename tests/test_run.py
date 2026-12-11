@@ -1823,9 +1823,11 @@ def test_a_late_start_of_a_remote_run_whose_lease_already_lapsed_stops_it_and_re
     story("deadline.fired", "run-3", deadline=RUN_LEASE)
     assert story.state["run-3"].outcome == "lost"
     effects = story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1")
-    release = Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
-    assert effects == [Effect("run.stop", {"run": "run-3"}), release]
-    assert story.state["release-run-3"].open
+    assert effects == [Effect("run.stop", {"run": "run-3"})]
+    # The host is released only after the stop has had its lease, never alongside it.
+    story.at = story.state["release-run-3"].wait.deadline
+    released = story("deadline.fired", "release-run-3", deadline=story.at)
+    assert released == [Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})]
     assert not story.state["run-3"].open and story.state["run-3"].outcome == "lost"
     assert (story.state["run-3"].stream, story.state["run-3"].pid) == ("/s/3.jsonl", 7)
     assert story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1") == []
