@@ -119,6 +119,8 @@ def test_cli_ask_batch_and_show_list_send_expected_events(monkeypatch: pytest.Mo
     assert CliRunner().invoke(main, ["show", "--list"]).exit_code == 0
     assert CliRunner().invoke(main, ["lane", "lane-a", "--brief", "Plan A", "--fresh"]).exit_code == 0
     assert CliRunner().invoke(main, ["lane", "lane-a", "--brief", "Plan B"]).exit_code == 0
+    assert CliRunner().invoke(main, ["lane", "lane-a", "--context-puts", "hold"]).exit_code == 0
+    assert CliRunner().invoke(main, ["lane", "lane-a", "--context-puts", "release"]).exit_code == 0
     assert CliRunner().invoke(main, ["ask", "lane-child", "Own storage", "--parent", "ask-1"]).exit_code == 0
     assert CliRunner().invoke(main, ["ask-parent", "ask-5", "Which table?"]).exit_code == 0
     assert CliRunner().invoke(main, ["forward-to-parent", "chg-1", "PR open"]).exit_code == 0
@@ -132,6 +134,8 @@ def test_cli_ask_batch_and_show_list_send_expected_events(monkeypatch: pytest.Mo
         ("show", "", {"list": True}),
         ("lane.configured", "lane-a", {"brief": "Plan A", "fresh": True}),
         ("lane.configured", "lane-a", {"brief": "Plan B"}),
+        ("lane.configured", "lane-a", {"context_held": True}),
+        ("lane.configured", "lane-a", {"context_held": False}),
         ("lane.asked", "lane-child", {"text": "Own storage", "parent": "ask-1"}),
         ("task", "ask-5", {"brief": "Which table?", "role": "parent"}),
         ("task", "chg-1", {"brief": "PR open", "role": "parent", "needs": {"fyi": True, "ref": "chg-1"}}),

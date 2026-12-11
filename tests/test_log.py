@@ -393,6 +393,7 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             parent="lane-0",
             canvas="c1",
             canvassing=True,
+            context_held=True,
         ),
         Ask(
             id="ask-1",
