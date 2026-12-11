@@ -12,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 from spawnllm import _core
 
-from cc_unichat import changes, cli, context, meta, picture, run, slack
+from cc_unichat import changes, cli, context, meta, picture, reduce, run, slack
 from cc_unichat.changes import IDLE, VERDICT_LEASE, Approval, Change, Repo, plugin, since
 from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.doc import Doc
@@ -1109,6 +1109,9 @@ def test_a_pr_card_publishes_at_channel_root_while_normal_replies_keep_the_asks_
     assert slack.target(pr_post) == ["send", "--channel", "C1"]
     story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "PR is up."}]})
     assert story.state[f"post-{story.state.seq}"].to == thread
+    story("change.reported", PR, past_queue="users are down")
+    pq_post = next(p for p in story.state.of(Post) if p.about == f"{PR}@1111111.past")
+    assert pq_post.to is None and pq_post.broadcast is False and slack.target(pq_post) == ["send", "--channel", "C1"]
 
 
 def test_moving_a_changes_head_replaces_its_open_approval_and_withdraws_the_old_one() -> None:
@@ -1303,7 +1306,7 @@ async def test_an_approved_change_that_conflicts_is_held_wakes_its_lane_and_land
     story = quiet(approved())
     outcome = await changes.enqueuing("1.0", Effect("enqueue", {"change": PR, "head": H1}), story.state)
     why = "It conflicts with main and needs a rebase."
-    assert outcome == ("change.landing", PR, {"head": H1, "held": why})
+    assert outcome == ("change.landing", PR, {"head": H1, "held": why, "holder": changes.CONFLICT})
     effects = story(*outcome[:2], **outcome[2])
     assert story.kinds(effects) == ["run.start"]
     change = story.state[PR]
@@ -1840,6 +1843,714 @@ def test_hold_release_guards_match_on_live_state_saved_reload_and_full_replay(tm
         c = st[FREE]
         assert (c.head, c.ready, c.why, c.holder, c.marked, c.queued) == (H2, True, "", None, H2, H2)
         assert changes.landable(st, c) and st.defects == {}
+
+
+@pytest.mark.anyio
+async def test_new_conflict_hold_stamps_conflict_holder_and_passes_to_lane_not_operator_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Approval-required repo: new conflict hold stamps CONFLICT, wakes lane, clears on exact rebased head.
+    landing(monkeypatch, "CONFLICTING", "DIRTY", auto=False)
+    story = quiet(approved())
+    story("owner.said", "C2/1.0", text="other lane work", channel="C2")
+    ask_b = f"ask-{story.state.seq}"
+    story("judge.answered", ask_b, question="route", lane="lane-b", channel="C2")
+    story("task", "ask-1", brief="other builder")
+    other_builder = next(r.id for r in story.state.live(Run) if r.role == "builder" and r.id != "run-3")
+
+    outcome = await changes.enqueuing("1.0", Effect("enqueue", {"change": PR, "head": H1}), story.state)
+    why = "It conflicts with main and needs a rebase."
+    assert outcome == ("change.landing", PR, {"head": H1, "held": why, "holder": changes.CONFLICT})
+    assert "run.start" in story.kinds(story(*outcome[:2], **outcome[2]))
+    lane_a, lane_b = story.state["lane-a"].run, story.state["lane-b"].run
+    assert lane_a and lane_b and lane_a != lane_b
+
+    held = story.state[PR]
+    assert (held.ready, held.holder, held.why, held.queued, held.marked) == (False, changes.CONFLICT, why, None, None)
+
+    # Cross-lane coordinator, builder, and spoofed sentinel cannot release or take over at request time.
+    for caller in (lane_b, other_builder, changes.CONFLICT):
+        rel = refusal(
+            story.state, {"kind": "change.reported", "subject": PR, "data": {"run": caller, "head": H1, "ready": True}}
+        )
+        assert rel and "a merge conflict" in rel and "lane-a's coordinator or the operator" in rel and "release" in rel
+        assert story("change.reported", PR, run=caller, head=H1, ready=True) == []
+        take = refusal(
+            story.state,
+            {"kind": "change.reported", "subject": PR, "data": {"run": caller, "ready": False, "why": "hijack"}},
+        )
+        assert (
+            take and "a merge conflict" in take and "lane-a's coordinator or the operator" in take and "replace" in take
+        )
+
+    # Responsible lane cannot clear with missing head or unreported H2 while still tracked at H1.
+    for bad in ({"run": lane_a, "ready": True}, {"run": lane_a, "head": H2, "ready": True}):
+        assert refusal(story.state, {"kind": "change.reported", "subject": PR, "data": bad}) is not None
+        assert story("change.reported", PR, **bad) == []
+        assert (story.state[PR].head, story.state[PR].ready, story.state[PR].holder) == (H1, False, changes.CONFLICT)
+
+    # Legitimate head-only report moves H1 -> H2 while preserving the conflict hold; lane clears on H2.
+    assert (
+        refusal(story.state, {"kind": "change.reported", "subject": PR, "data": {"run": other_builder, "head": H2}})
+        is None
+    )
+    story("change.reported", PR, run=other_builder, head=H2)
+    assert (story.state[PR].head, story.state[PR].ready, story.state[PR].holder) == (H2, False, changes.CONFLICT)
+    assert story("change.reported", PR, run=lane_a, head=H1, ready=True) == []
+    assert story("change.reported", PR, run=lane_b, head=H2, ready=True) == []
+    assert story("change.reported", PR, run=other_builder, head=H2, ready=True) == []
+    assert (
+        refusal(
+            story.state, {"kind": "change.reported", "subject": PR, "data": {"run": lane_a, "head": H2, "ready": True}}
+        )
+        is None
+    )
+    story("change.reported", PR, run=lane_a, head=H2, ready=True)
+    assert (story.state[PR].ready, story.state[PR].holder, story.state[PR].why) == (True, None, "")
+    verdict(story, True)
+    read(story, H2)
+    assert enqueues(grade(story, H2, verdict="green")) == [{"change": PR, "head": H2}]
+
+    # No-approval repo: new conflict clears marked, lane clears on H2, operator --hold upgrades to operator-only,
+    # and saved reload matches full rebuild.
+    db = tmp_path / "new-conflict.db"
+    events = Log(db)
+    state, now = State(), 1.0
+
+    def step(kind: str, subject: str, data: dict) -> None:
+        nonlocal state, now
+        now += 1.0
+        state, _ = events.append(state, now, kind, subject, data)
+
+    step("budget.configured", BUDGET, DEFAULT)
+    step("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
+    step("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    step("task", "ask-2", {"brief": "fix it"})
+    lane = state["lane-a"].run
+    step("change.reported", FREE, {"run": "run-4", "head": H1})
+    step("change.read", FREE, {"asked": H1, "head": H1, **(READ | {"checks": {"Socket": "success"}})})
+    step("change.graded", FREE, {"head": H1, "read": H1, "kind": "no approval", "verdict": "green"})
+    step("change.reported", FREE, {"run": lane, "head": H1, "ready": True})
+    step("change.landing", FREE, {"head": H1, "held": why, "holder": changes.CONFLICT})
+    for st in (state, Log(db).replay(), Log(db).replay(rebuild=True)):
+        c = st[FREE]
+        assert (c.ready, c.holder, c.why, c.marked, c.queued) == (False, changes.CONFLICT, why, None, None)
+        assert (
+            refusal(st, {"kind": "change.reported", "subject": FREE, "data": {"run": lane, "head": H1, "ready": True}})
+            is None
+        )
+        assert (
+            refusal(st, {"kind": "change.reported", "subject": FREE, "data": {"run": None, "head": H1, "ready": True}})
+            is None
+        )
+        assert (
+            refusal(
+                st, {"kind": "change.reported", "subject": FREE, "data": {"run": "run-4", "head": H1, "ready": True}}
+            )
+            is not None
+        )
+    step("github", "yasyf/cc-unichat", pull("g-h2", H2, number=201))
+    step("change.read", FREE, {"asked": H2, "head": H2, **(READ | {"checks": {"Socket": "success"}})})
+    step("change.graded", FREE, {"head": H2, "read": H2, "kind": "no approval", "verdict": "green"})
+    step("change.reported", FREE, {"run": lane, "head": H2, "ready": True})
+    assert (state[FREE].ready, state[FREE].holder, state[FREE].marked, state[FREE].queued) == (True, None, H2, H2)
+
+    # Operator --hold on a new conflict hold upgrades it to operator-only; lane can no longer release or replace.
+    step("change.landing", FREE, {"head": H2, "held": why, "holder": changes.CONFLICT})
+    step("change.reported", FREE, {"run": None, "ready": False, "why": "operator freeze"})
+    for st in (state, Log(db).replay(), Log(db).replay(rebuild=True)):
+        c = st[FREE]
+        assert (c.ready, c.holder, c.why, c.marked) == (False, None, "operator freeze", None)
+        rel = refusal(
+            st, {"kind": "change.reported", "subject": FREE, "data": {"run": lane, "head": H2, "ready": True}}
+        )
+        take = refusal(
+            st, {"kind": "change.reported", "subject": FREE, "data": {"run": lane, "ready": False, "why": "rehold"}}
+        )
+        assert rel and "the operator" in rel and take and "the operator" in take
+        assert (
+            refusal(st, {"kind": "change.reported", "subject": FREE, "data": {"run": None, "head": H2, "ready": True}})
+            is None
+        )
+
+
+@pytest.mark.anyio
+async def test_historical_old_format_conflict_and_successive_holds_match_between_saved_and_rebuilt(
+    tmp_path: Path,
+) -> None:
+    # Fixture 1: Pre-upgrade SQLite DB with OLD-format change.landing (no "holder" field) on a no-approval PR.
+    # Saved state persisted before upgrade kept holder=None (operator-only) and marked=H1 unchanged.
+    db_old_conflict = tmp_path / "old-conflict.db"
+    events = Log(db_old_conflict)
+    state, now = State(), 1.0
+
+    def append_ev(ev_log: Log, st: State, t: float, kind: str, subject: str, data: dict) -> tuple[State, float]:
+        t += 1.0
+        st, _ = ev_log.append(st, t, kind, subject, data)
+        return st, t
+
+    for kind, subject, data in (
+        ("budget.configured", BUDGET, DEFAULT),
+        ("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"}),
+        ("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        ("owner.said", "C2/1.0", {"text": "other", "channel": "C2"}),
+        ("judge.answered", "ask-4", {"question": "route", "lane": "lane-b", "channel": "C2"}),
+        ("task", "ask-2", {"brief": "fix it"}),
+    ):
+        state, now = append_ev(events, state, now, kind, subject, data)
+    lane_a, lane_b = state["lane-a"].run, state["lane-b"].run
+    builder = next(r.id for r in state.live(Run) if r.role == "builder")
+    for kind, subject, data in (
+        ("change.reported", FREE, {"run": builder, "head": H1}),
+        ("change.read", FREE, {"asked": H1, "head": H1, **(READ | {"checks": {"Socket": "success"}})}),
+        ("change.graded", FREE, {"head": H1, "read": H1, "kind": "no approval", "verdict": "green"}),
+        ("change.reported", FREE, {"run": lane_a, "head": H1, "ready": True}),
+    ):
+        state, now = append_ev(events, state, now, kind, subject, data)
+    assert state[FREE].marked == H1 and state[FREE].queued == H1
+
+    # Write OLD-format change.landing event (no "holder") and persist exact pre-upgrade saved subject row.
+    why = "It conflicts with main and needs a rebase."
+    now += 1.0
+    seq = events.db.execute(
+        "insert into events values(null,?,?,?,?)",
+        (now, "change.landing", FREE, json.dumps({"head": H1, "held": why})),
+    ).lastrowid
+    pre_upgrade_change = replace(
+        state[FREE],
+        wait=Wait(deadline=now + IDLE),
+        active=now,
+        idles=0,
+        ready=False,
+        why=why,
+        queued=None,
+        ready_seq=seq,
+        holder=None,
+        marked=H1,
+    )
+    pre_upgrade_state = State(state.subjects | {FREE: pre_upgrade_change}, seq, state.defects)
+    events.persist(state, pre_upgrade_state, {}, full=True)
+
+    saved_conflict = Log(db_old_conflict).replay()
+    rebuilt_conflict = Log(db_old_conflict).replay(rebuild=True)
+    for st in (saved_conflict, rebuilt_conflict):
+        c = st[FREE]
+        assert (c.head, c.ready, c.holder, c.why, c.marked, c.queued, c.ready_seq) == (
+            H1,
+            False,
+            None,
+            why,
+            H1,
+            None,
+            seq,
+        )
+        # Operator-only release and takeover permissions match identically on saved and rebuilt state.
+        for caller in (lane_a, lane_b, builder, changes.CONFLICT):
+            rel = refusal(
+                st, {"kind": "change.reported", "subject": FREE, "data": {"run": caller, "head": H1, "ready": True}}
+            )
+            take = refusal(
+                st, {"kind": "change.reported", "subject": FREE, "data": {"run": caller, "ready": False, "why": "take"}}
+            )
+            assert rel and "the operator" in rel and "release" in rel
+            assert take and "the operator" in take and "replace" in take
+        assert (
+            refusal(st, {"kind": "change.reported", "subject": FREE, "data": {"run": None, "ready": True}}) is not None
+        )
+        assert (
+            refusal(st, {"kind": "change.reported", "subject": FREE, "data": {"run": None, "head": H1, "ready": True}})
+            is None
+        )
+        assert refusal(st, {"kind": "change.reported", "subject": FREE, "data": {"run": builder, "head": H2}}) is None
+    assert saved_conflict[FREE] == rebuilt_conflict[FREE]
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    executors = {"change.read": noop, "enqueue": noop, "withdraw": noop}
+    # Verify live Daemon.answer on saved-reload DB vs rebuilt DB agrees on release/takeover/head-only permissions.
+    events.db.execute("pragma wal_checkpoint(truncate)")
+    db_conflict_saved = tmp_path / "old-conflict-saved.db"
+    db_conflict_saved.write_bytes(db_old_conflict.read_bytes())
+    db_conflict_rebuilt = tmp_path / "old-conflict-rebuilt.db"
+    db_conflict_rebuilt.write_bytes(db_old_conflict.read_bytes())
+    Log(db_conflict_rebuilt).replay(rebuild=True)
+    for dpath in (db_conflict_saved, db_conflict_rebuilt):
+        d = Daemon(Log(dpath), executors, now=lambda: now)
+        assert "refused" in d.answer(
+            {"kind": "change.reported", "subject": FREE, "data": {"run": lane_a, "head": H1, "ready": True}}
+        )
+        assert "refused" in d.answer(
+            {"kind": "change.reported", "subject": FREE, "data": {"run": lane_a, "ready": False, "why": "hijack"}}
+        )
+        assert "seq" in d.answer(
+            {"kind": "change.reported", "subject": FREE, "data": {"run": builder, "head": H2}}, local=False
+        )
+        assert (d.state[FREE].head, d.state[FREE].holder, d.state[FREE].marked) == (H2, None, H1)
+        assert "refused" in d.answer(
+            {"kind": "change.reported", "subject": FREE, "data": {"run": lane_a, "head": H2, "ready": True}}
+        )
+        assert "seq" in d.answer(
+            {"kind": "change.reported", "subject": FREE, "data": {"run": None, "head": H2, "ready": True}}
+        )
+        assert (d.state[FREE].ready, d.state[FREE].holder, d.state[FREE].marked) == (True, None, H2)
+        while pending := [t for t in d.running if not t.done()]:
+            await asyncio.gather(*pending)
+        if d.timer:
+            d.timer.cancel()
+
+    # Fixture 2: Pre-upgrade SQLite DB with OLD-format successive holds where first holder ends while second stays live.
+    db_holds = tmp_path / "old-successive-holds.db"
+    hlog = Log(db_holds)
+    hstate, hnow = State(), 1.0
+    for kind, subject, data in (
+        ("budget.configured", BUDGET, DEFAULT),
+        ("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"}),
+        ("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        ("owner.said", "C2/1.0", {"text": "other", "channel": "C2"}),
+        ("judge.answered", "ask-4", {"question": "route", "lane": "lane-b", "channel": "C2"}),
+        ("task", "ask-2", {"brief": "first builder"}),
+        ("task", "ask-2", {"brief": "second builder"}),
+    ):
+        hstate, hnow = append_ev(hlog, hstate, hnow, kind, subject, data)
+    h_lane_a, h_lane_b = hstate["lane-a"].run, hstate["lane-b"].run
+    builders = sorted(r.id for r in hstate.live(Run) if r.role == "builder")
+    first_holder, second_holder = builders[0], builders[1]
+    for kind, subject, data in (
+        ("change.reported", FREE, {"run": first_holder, "head": H1}),
+        ("change.read", FREE, {"asked": H1, "head": H1, **(READ | {"checks": {"Socket": "success"}})}),
+        ("change.graded", FREE, {"head": H1, "read": H1, "kind": "no approval", "verdict": "green"}),
+        ("change.reported", FREE, {"run": h_lane_a, "head": H1, "ready": True}),
+        ("change.reported", FREE, {"run": first_holder, "ready": False, "why": "first hold"}),
+    ):
+        hstate, hnow = append_ev(hlog, hstate, hnow, kind, subject, data)
+
+    # Write historical accepted hold replacement by second_holder (OLD format, accepted before upgrade),
+    # then end first_holder while second_holder stays live; persist exact pre-upgrade saved state.
+    hnow += 1.0
+    seq_takeover = hlog.db.execute(
+        "insert into events values(null,?,?,?,?)",
+        (hnow, "change.reported", FREE, json.dumps({"run": second_holder, "ready": False, "why": "second hold"})),
+    ).lastrowid
+    held_by_second = replace(
+        hstate[FREE],
+        wait=Wait(deadline=hnow + IDLE),
+        active=hnow,
+        idles=0,
+        ready=False,
+        why="second hold",
+        ready_seq=seq_takeover,
+        marked=None,
+        holder=second_holder,
+    )
+    hstate = State(hstate.subjects | {FREE: held_by_second}, seq_takeover, hstate.defects)
+    hlog.persist(State(), hstate, {}, full=True)
+    hstate, hnow = append_ev(hlog, hstate, hnow, "run.ended", first_holder, {"outcome": "ok"})
+    assert not hstate[first_holder].open and hstate[second_holder].open
+
+    saved_holds = Log(db_holds).replay()
+    rebuilt_holds = Log(db_holds).replay(rebuild=True)
+    for st in (saved_holds, rebuilt_holds):
+        c = st[FREE]
+        assert (c.head, c.ready, c.holder, c.why, c.marked, c.queued, c.ready_seq) == (
+            H1,
+            False,
+            second_holder,
+            "second hold",
+            None,
+            None,
+            seq_takeover,
+        )
+        # Second holder is live, so only second_holder can release; coordinator, operator, first_holder are refused.
+        for caller in (h_lane_a, h_lane_b, None, first_holder):
+            rel = refusal(
+                st, {"kind": "change.reported", "subject": FREE, "data": {"run": caller, "head": H1, "ready": True}}
+            )
+            assert rel and second_holder in rel and "release" in rel
+        assert (
+            refusal(
+                st,
+                {"kind": "change.reported", "subject": FREE, "data": {"run": second_holder, "head": H1, "ready": True}},
+            )
+            is None
+        )
+        # Request-time takeover by coordinator / first_holder / cross-lane is refused; operator override allowed.
+        for caller in (h_lane_a, h_lane_b, first_holder):
+            take = refusal(
+                st, {"kind": "change.reported", "subject": FREE, "data": {"run": caller, "ready": False, "why": "take"}}
+            )
+            assert take and f"{second_holder} or the operator" in take and "replace" in take
+        assert (
+            refusal(
+                st, {"kind": "change.reported", "subject": FREE, "data": {"run": None, "ready": False, "why": "op"}}
+            )
+            is None
+        )
+    assert saved_holds[FREE] == rebuilt_holds[FREE]
+
+    # Verify live Daemon.answer on saved-reload DB vs rebuilt DB agrees on successive-hold permissions too.
+    hlog.db.execute("pragma wal_checkpoint(truncate)")
+    db_holds_saved = tmp_path / "old-holds-saved.db"
+    db_holds_saved.write_bytes(db_holds.read_bytes())
+    db_holds_rebuilt = tmp_path / "old-holds-rebuilt.db"
+    db_holds_rebuilt.write_bytes(db_holds.read_bytes())
+    Log(db_holds_rebuilt).replay(rebuild=True)
+    for dpath in (db_holds_saved, db_holds_rebuilt):
+        d = Daemon(Log(dpath), executors, now=lambda: hnow)
+        assert "refused" in d.answer(
+            {"kind": "change.reported", "subject": FREE, "data": {"run": h_lane_a, "head": H1, "ready": True}}
+        )
+        assert "refused" in d.answer(
+            {"kind": "change.reported", "subject": FREE, "data": {"run": None, "head": H1, "ready": True}}
+        )
+        assert "refused" in d.answer(
+            {"kind": "change.reported", "subject": FREE, "data": {"run": first_holder, "head": H1, "ready": True}},
+            local=False,
+        )
+        assert "seq" in d.answer(
+            {"kind": "change.reported", "subject": FREE, "data": {"run": second_holder, "head": H1, "ready": True}},
+            local=False,
+        )
+        assert (d.state[FREE].ready, d.state[FREE].holder, d.state[FREE].marked) == (True, None, H1)
+        while pending := [t for t in d.running if not t.done()]:
+            await asyncio.gather(*pending)
+        if d.timer:
+            d.timer.cancel()
+
+
+@pytest.mark.anyio
+async def test_request_time_refuses_unauthorized_takeovers_and_noop_holds_while_allowing_head_only_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def judge(id: str, effect: Effect, state: State) -> Outcome:
+        lane = "lane-a" if effect.data["about"] == "ask-2" else "lane-b"
+        channel = "C2" if lane == "lane-b" else "C1"
+        return "judge.answered", effect.data["about"], {"question": "route", "lane": lane, "channel": channel}
+
+    executors = {
+        "react": noop,
+        "judge": judge,
+        "run.start": noop,
+        "change.read": noop,
+        "change.grade": noop,
+        "enqueue": noop,
+        "withdraw": noop,
+        "title": noop,
+        "canvas": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), executors)
+    daemon.submit("budget.configured", BUDGET, DEFAULT)
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    daemon.submit("owner.said", "C2/1.0", {"text": "other lane", "channel": "C2"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    daemon.submit("task", "ask-2", {"brief": "first", "role": "operator"})
+    daemon.submit("task", "ask-2", {"brief": "second", "role": "operator"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    lane_a, lane_b = daemon.state["lane-a"].run, daemon.state["lane-b"].run
+    op_runs = sorted(r.id for r in daemon.state.of(Run) if r.role == "operator")
+    run_a, run_b = op_runs[0], op_runs[1]
+
+    daemon.submit("change.reported", FREE, {"run": run_a, "head": H1})
+    daemon.submit("change.read", FREE, {"asked": H1, "head": H1, **(READ | {"checks": {"Socket": "success"}})})
+    daemon.submit("change.graded", FREE, {"head": H1, "read": H1, "kind": "no approval", "verdict": "green"})
+
+    # 1. Operator hold: runs cannot take over (including no-op same-why holds and --head + --hold),
+    # while legitimate head-only reports succeed and preserve the operator hold.
+    ok_op = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": None, "ready": False, "why": "operator freeze"}}
+    )
+    assert "seq" in ok_op
+    seq_op = daemon.state.seq
+    for caller in (run_a, run_b, lane_a, lane_b, changes.CONFLICT):
+        for payload in (
+            {"run": caller, "ready": False, "why": "hijack"},
+            {"run": caller, "ready": False, "why": "operator freeze"},  # no-op hold
+            {"run": caller, "head": H1, "ready": False, "why": "operator freeze"},
+            {"run": caller, "head": H2, "ready": False, "why": "wip H2"},
+            {"run": caller, "ready": False},
+        ):
+            rep = daemon.answer({"kind": "change.reported", "subject": FREE, "data": payload})
+            assert "refused" in rep and "the operator" in rep["refused"] and "replace" in rep["refused"]
+    assert daemon.state.seq == seq_op
+    assert (daemon.state[FREE].head, daemon.state[FREE].ready, daemon.state[FREE].holder, daemon.state[FREE].why) == (
+        H1,
+        False,
+        None,
+        "operator freeze",
+    )
+
+    # Legitimate head-only report moves H1 -> H2 without disturbing the operator hold.
+    head_only = daemon.answer({"kind": "change.reported", "subject": FREE, "data": {"run": run_a, "head": H2}})
+    assert "seq" in head_only
+    assert (daemon.state[FREE].head, daemon.state[FREE].ready, daemon.state[FREE].holder, daemon.state[FREE].why) == (
+        H2,
+        False,
+        None,
+        "operator freeze",
+    )
+    daemon.submit("change.read", FREE, {"asked": H2, "head": H2, **(READ | {"checks": {"Socket": "success"}})})
+    daemon.submit("change.graded", FREE, {"head": H2, "read": H2, "kind": "no approval", "verdict": "green"})
+    assert "seq" in daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": None, "head": H2, "ready": True}}
+    )
+
+    # 2. Unheld PR: cross-lane run and non-open/spoofed runs cannot place holds or mark ready.
+    seq_unheld = daemon.state.seq
+    cross_hold = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": lane_b, "ready": False, "why": "cross"}}
+    )
+    assert "refused" in cross_hold and "outside this run's lane" in cross_hold["refused"]
+    spoof_hold = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": changes.CONFLICT, "ready": False, "why": "spoof"}}
+    )
+    assert "refused" in spoof_hold and "not an open run" in spoof_hold["refused"]
+    cross_ready = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": lane_b, "head": H2, "ready": True}}
+    )
+    assert "refused" in cross_ready and "outside this run's lane" in cross_ready["refused"]
+    assert daemon.state.seq == seq_unheld
+
+    # 3. Live run hold: another builder, same-lane coordinator, and cross-lane coordinator are refused for --hold;
+    # live holder updating its own hold and operator override both succeed.
+    assert "seq" in daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": run_a, "ready": False, "why": "live hold"}}
+    )
+    seq_live = daemon.state.seq
+    for caller in (run_b, lane_a, lane_b):
+        rep = daemon.answer(
+            {"kind": "change.reported", "subject": FREE, "data": {"run": caller, "ready": False, "why": "takeover"}}
+        )
+        assert "refused" in rep and f"{run_a} or the operator" in rep["refused"] and "replace" in rep["refused"]
+    assert daemon.state.seq == seq_live
+    assert "seq" in daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": run_a, "ready": False, "why": "updated live"}}
+    )
+    assert (daemon.state[FREE].holder, daemon.state[FREE].why) == (run_a, "updated live")
+
+    # 4. Ended run hold: ended holder, other builder, cross-lane coordinator refused for --hold;
+    # same-lane coordinator succeeds via CLI and RPC, and operator override succeeds.
+    daemon.submit("run.ended", run_a, {"outcome": "ok"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    async with await daemon.listen(tmp_path / "ccu.sock"):
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+        seq_ended = daemon.state.seq
+        for caller in (run_a, run_b, lane_b):
+            monkeypatch.setenv("CCU_RUN", caller)
+            res = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", FREE, "--hold", "hijack ended"])
+            assert (
+                res.exit_code == 1 and "lane-a's coordinator or the operator" in res.output and "replace" in res.output
+            )
+        assert daemon.state.seq == seq_ended and (daemon.state[FREE].holder, daemon.state[FREE].why) == (
+            run_a,
+            "updated live",
+        )
+
+        # Legitimate head-only CLI report by run_b succeeds without touching ended hold.
+        monkeypatch.setenv("CCU_RUN", run_b)
+        head_cli = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", FREE, "--head", H3])
+        assert head_cli.exit_code == 0 and (daemon.state[FREE].head, daemon.state[FREE].holder) == (H3, run_a)
+
+        # Same-lane coordinator can replace ended hold, and operator can override to operator-only.
+        monkeypatch.setenv("CCU_RUN", lane_a)
+        coord_hold = await asyncio.to_thread(
+            CliRunner().invoke, cli.main, ["change", FREE, "--hold", "lane takes over"]
+        )
+        assert coord_hold.exit_code == 0 and (daemon.state[FREE].holder, daemon.state[FREE].why) == (
+            lane_a,
+            "lane takes over",
+        )
+        monkeypatch.delenv("CCU_RUN", raising=False)
+        op_override = await asyncio.to_thread(
+            CliRunner().invoke, cli.main, ["change", FREE, "--hold", "operator override"]
+        )
+        assert op_override.exit_code == 0 and (daemon.state[FREE].holder, daemon.state[FREE].why) == (
+            None,
+            "operator override",
+        )
+
+    # 5. Ended run cannot place a new hold on an unheld PR either.
+    assert "seq" in daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": None, "head": H3, "ready": True}}
+    )
+    ended_new = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": run_a, "ready": False, "why": "zombie"}}
+    )
+    assert "refused" in ended_new and "not an open run" in ended_new["refused"]
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
+@pytest.mark.anyio
+async def test_daemon_validates_ready_and_holds_against_applied_inbox_and_deadlines_without_false_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    clock = {"now": 100.0}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def judge(id: str, effect: Effect, state: State) -> Outcome:
+        return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "channel": "C1"}
+
+    executors = {
+        "react": noop,
+        "judge": judge,
+        "run.start": noop,
+        "run.follow": noop,
+        "run.check": noop,
+        "run.stop": noop,
+        "host.release": noop,
+        "change.read": noop,
+        "change.grade": noop,
+        "enqueue": noop,
+        "withdraw": noop,
+        "title": noop,
+        "canvas": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), executors, now=lambda: clock["now"])
+    daemon.submit("budget.configured", BUDGET, DEFAULT)
+    daemon.submit("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    daemon.submit("task", "ask-2", {"brief": "open PR", "role": "operator"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    owner_run = next(r.id for r in daemon.state.of(Run) if r.role == "owner")
+    holder_run = next(r.id for r in daemon.state.of(Run) if r.role == "operator")
+
+    daemon.submit("change.reported", FREE, {"run": holder_run, "head": H1})
+    daemon.submit("change.read", FREE, {"asked": H1, "head": H1, **(READ | {"checks": {"Socket": "success"}})})
+    daemon.submit("change.graded", FREE, {"head": H1, "read": H1, "kind": "no approval", "verdict": "green"})
+    daemon.submit("change.reported", FREE, {"run": holder_run, "ready": False, "why": "hold H1"})
+    daemon.submit("run.ended", holder_run, {"outcome": "ok"})
+
+    # Case 1: Unapplied inbox push H1 -> H2 is applied before validating coordinator's stale H1 --ready (CLI + RPC).
+    async with await daemon.listen(tmp_path / "ccu.sock"):
+        daemon.log.enqueue("github", "yasyf/cc-unichat", pull("g-inbox-h2", H2, number=201))
+        monkeypatch.setenv("CCU_RUN", owner_run)
+        cli_stale = await asyncio.to_thread(CliRunner().invoke, cli.main, ["change", FREE, "--head", H1, "--ready"])
+        assert cli_stale.exit_code == 1 and H2 in cli_stale.output and H1 in cli_stale.output
+        assert daemon.log.queued() == []
+        assert (daemon.state[FREE].head, daemon.state[FREE].ready, daemon.state[FREE].holder) == (H2, False, holder_run)
+
+    # Case 2: Unapplied inbox operator hold is applied before validating coordinator's H2 --ready and --hold takeover.
+    daemon.log.enqueue("change.reported", FREE, {"run": None, "ready": False, "why": "inbox operator hold"})
+    denied_reply = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "head": H2, "ready": True}}
+    )
+    assert "refused" in denied_reply and "the operator" in denied_reply["refused"]
+    assert daemon.log.queued() == []
+    denied_takeover = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "ready": False, "why": "takeover"}}
+    )
+    assert "refused" in denied_takeover and "the operator" in denied_takeover["refused"]
+    assert (daemon.state[FREE].ready, daemon.state[FREE].holder, daemon.state[FREE].why) == (
+        False,
+        None,
+        "inbox operator hold",
+    )
+
+    # Operator releases at H2; then test unapplied inbox push on unheld unmarked no-approval PR.
+    ok_op = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": None, "head": H2, "ready": True}}
+    )
+    assert "seq" in ok_op and daemon.state[FREE].ready and daemon.state[FREE].marked == H2
+    daemon.log.enqueue("github", "yasyf/cc-unichat", pull("g-inbox-h3", H3, number=201))
+    stale_unheld = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "head": H2, "ready": True}}
+    )
+    assert "refused" in stale_unheld and H3 in stale_unheld["refused"]
+    missing_unheld = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "ready": True}}
+    )
+    assert "refused" in missing_unheld and f"--head {H3}" in missing_unheld["refused"]
+    assert (daemon.state[FREE].head, daemon.state[FREE].marked) == (H3, H2)
+    mark_h3 = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "head": H3, "ready": True}}
+    )
+    assert "seq" in mark_h3 and daemon.state[FREE].marked == H3
+    # Already-marked no-approval PR still refuses mismatched --head alongside --ready instead of moving unmarked.
+    mismatched_marked = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "head": H2, "ready": True}}
+    )
+    assert "refused" in mismatched_marked and H3 in mismatched_marked["refused"] and H2 in mismatched_marked["refused"]
+    assert (daemon.state[FREE].head, daemon.state[FREE].marked) == (H3, H3)
+
+    # Case 3a: Due deadline expires live holder before refusal(), allowing coordinator to release immediately.
+    daemon.submit("run.started", owner_run, {"host": "local", "stream": "/tmp/owner.jsonl", "pid": 1})
+    clock["now"] += 10.0
+    daemon.submit("task", "ask-2", {"brief": "second holder", "role": "operator"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    holder2 = next(r.id for r in daemon.state.of(Run) if r.role == "operator" and r.open)
+    daemon.submit("change.reported", FREE, {"run": holder2, "ready": False, "why": "hold H3"})
+    holder2_deadline = daemon.state[holder2].wait.deadline
+    assert holder2_deadline is not None and daemon.state[holder2].open and daemon.state[owner_run].open
+    while clock["now"] <= holder2_deadline:
+        owner_dl = daemon.state[owner_run].wait.deadline
+        if owner_dl is not None and owner_dl <= holder2_deadline:
+            clock["now"] = owner_dl
+            daemon.submit("run.checked", owner_run, {"ok": True})
+        else:
+            clock["now"] = holder2_deadline + 1.0
+    released_after_expire = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "head": H3, "ready": True}}
+    )
+    assert "seq" in released_after_expire and not daemon.state[holder2].open and daemon.state[FREE].ready
+
+    # Case 3b: Due deadline expires coordinator before refusal(), preventing false seq on both --ready and --hold.
+    daemon.submit("task", "ask-2", {"brief": "third holder", "role": "operator"})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    holder3 = next(r.id for r in daemon.state.of(Run) if r.role == "operator" and r.open)
+    daemon.submit("change.reported", FREE, {"run": holder3, "ready": False, "why": "hold H3 again"})
+    daemon.submit("run.ended", holder3, {"outcome": "ok"})
+    for _ in range(reduce.HEARTBEAT_LIMIT - 1):
+        clock["now"] = daemon.state[owner_run].wait.deadline
+        daemon.drain()
+    assert daemon.state[owner_run].open
+    clock["now"] = daemon.state[owner_run].wait.deadline + 1.0
+    expired_coord = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "head": H3, "ready": True}}
+    )
+    assert "refused" in expired_coord and not daemon.state[owner_run].open
+    expired_hold = daemon.answer(
+        {"kind": "change.reported", "subject": FREE, "data": {"run": owner_run, "ready": False, "why": "expired"}}
+    )
+    assert "refused" in expired_hold
+    assert (daemon.state[FREE].ready, daemon.state[FREE].holder) == (False, holder3)
+    assert not any(
+        e.kind == "change.reported" and e.data.get("run") == owner_run and "ready" in e.data
+        for e in daemon.log.events()
+        if e.seq > released_after_expire["seq"]
+    )
+
+    # Case 4: Closed PR --ready and --hold from operator/coordinator/stale run are refused instead of returning seq.
+    daemon.submit("github", "yasyf/cc-unichat", pull("g-merge-free", H3, action="closed", state="merged", number=201))
+    assert not daemon.state[FREE].open
+    seq_merged = daemon.state.seq
+    for caller in (None, holder_run, owner_run):
+        for extra in ({"head": H3, "ready": True}, {"ready": False, "why": "closed hold"}):
+            closed_reply = daemon.answer({"kind": "change.reported", "subject": FREE, "data": {"run": caller, **extra}})
+            assert "refused" in closed_reply
+    assert daemon.state.seq == seq_merged
+    assert not any(k.startswith(("change.", "effect.failed")) for k in daemon.state.defects)
+    if daemon.timer:
+        daemon.timer.cancel()
 
 
 @pytest.mark.anyio
