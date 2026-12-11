@@ -137,8 +137,13 @@ def rewritten(state: State, event: Event) -> Result:
         return state, []
     try:
         d, o = Doc.of(n), Doc.of(w)
+        if not isinstance(d.title, str):
+            raise DocError("title must be text")
         a, b = ([s for k in x.blocks if isinstance(k, Text) and REF.fullmatch(s := k.text.strip())] for x in (d, o))
-        ok = set(n) == set(w) and n != w and not problems(d, state) and set(d.refs) == set(o.refs) and a == b
+        gen = not o.title.strip() and bool(d.title.strip()) and "\n" not in d.title
+        keep = n.get("title") == w.get("title") or gen
+        keys = set(w) | ({"title"} if gen else set())
+        ok = keep and set(n) == keys and n != w and not problems(d, state) and set(d.refs) == set(o.refs) and a == b
     except (DocError, TypeError):
         ok = False
     return publish(state, event, replace(p, doc={**p.doc, **n}, tries=0)) if ok else (state, [])
