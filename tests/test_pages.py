@@ -212,7 +212,7 @@ def test_the_cost_page_and_the_dashboard_draw_the_same_numbers_as_ccu_spend() ->
 def test_the_page_tool_revises_only_a_page_that_exists_or_draws_a_lanes_own_page() -> None:
     story = asked()
     words = {"title": "Mine", "blocks": [{"kind": "text", "text": "hi"}]}
-    unknown = ("ask-1", "budget", "page-mine", "page-dec-9", "page-ask-1", "page-nonexistent-probe")
+    unknown = ("ask-1", "budget", "lane-a", "page-mine", "page-dec-9", "page-ask-1", "page-nonexistent-probe")
     for bad in unknown:
         assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": {"page": bad, **words}}) == (
             f"{bad} {pages.NO_PAGE}"
@@ -222,7 +222,8 @@ def test_the_page_tool_revises_only_a_page_that_exists_or_draws_a_lanes_own_page
         assert refusal(story.state, {"kind": "page", "subject": "ask-1", "data": data}) is None
     for bad in unknown:
         story("page", "ask-1", page=bad, **words)
-    assert story.state["ask-1"].words == "ship it" and not set(unknown[1:]) & story.state.subjects.keys()
+    assert story.state["ask-1"].words == "ship it" and isinstance(story.state["lane-a"], Lane)
+    assert not set(unknown[3:]) & story.state.subjects.keys() and "budget" not in story.state.subjects
     assert story.state.defects["page:PermissionError"] == len(unknown)
     story("page", "ask-1", page="page-dec-4", **words)
     assert story.state["page-dec-4"].title == "Mine"
