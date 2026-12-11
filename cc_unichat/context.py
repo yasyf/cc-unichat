@@ -825,7 +825,7 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
                         raise
                     attempt += 1
                     continue
-                return await read_at(repo_name, target.clone, target.context(), data, state, sha)
+                return await read_at(repo_name, target.clone, target.context() or "", data, state, sha)
     except Exception as error:
         keys = (("op", "op_id"), ("lane", "lane"), ("project", "project"), ("number", "number"))
         err: dict[str, Any] = {"op": "context.read", "repo": repo_name, "commit": commit, "error": repr(error)}
