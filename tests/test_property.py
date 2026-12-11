@@ -15,7 +15,6 @@ EXPECTED = (
     "turn.failed",
     "post.lost",
     "change.idle",
-    "stopped.",
     "cci.unread",
     "box.failed",
     "host.lost:",

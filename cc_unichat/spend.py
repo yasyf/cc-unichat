@@ -197,9 +197,8 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
         if wait.until == {BUDGET} and BUDGET not in state.subjects:
             state = state.put(replace(budget(state), wait=Wait(deadline=bounds(event.at, budget(state).zone)[1])))
         state, stopping = state.put(replace(run, wait=wait)), stopping | {run.id}
-        if run.id in fresh:
-            state = state if wait.until == {BUDGET} else state.defect(f"stopped.{key}")
-            state, told = tell(state, event, run, key) if wait.until == {BUDGET} else (state, [])
+        if run.id in fresh and wait.until == {BUDGET}:
+            state, told = tell(state, event, run, key)
             released += told
     return state, [*(e for e in effects if e.kind != "run.start" or e.data["run"] not in stopping), *released]
 
