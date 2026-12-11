@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -93,18 +94,15 @@ def short_row(item: Mapping[str, Any]) -> dict[str, Any]:
 
 def open_row(state: State, s: Subject, show_run: bool, summaries: Mapping[str, AskSummary]) -> dict[str, Any]:
     raw: dict[str, Any] = {"id": s.id, "kind": type(s).__name__.lower(), "title": s.title or None}
-    match s:
-        case Ask():
-            raw |= {"words": s.words, "status": ask_status(s, summaries)[0]}
-        case Approval():
-            raw |= {"title": s.title or state[s.change].title or None}
-        case Decision():
-            raw |= {"title": s.title or s.doc.get("title") or None}
-        case Change():
-            raw |= {"status": s.status, "head": s.head, "ready": s.ready, "queued": s.queued}
-            raw |= {"checks": s.verdict or repo(s.repo).gate(s)}
-        case Record():
-            raw |= {"status": s.status}
+    if isinstance(s, Ask):
+        raw |= {"words": s.words, "status": ask_status(s, summaries)[0]}
+    elif isinstance(s, Approval | Decision):
+        raw |= {"title": s.title or (state[s.change].title if isinstance(s, Approval) else s.doc.get("title")) or None}
+    elif isinstance(s, Change):
+        raw |= {"status": s.status, "head": s.head, "ready": s.ready, "queued": s.queued}
+        raw |= {"checks": s.verdict or repo(s.repo).gate(s)}
+    elif isinstance(s, Record):
+        raw |= {"status": s.status}
     return short_row(raw) | (ask_facts(state, s) if show_run else {})
 
 
@@ -114,24 +112,19 @@ def subject_row(s: Subject) -> dict[str, Any]:
 
 
 def lineage_set(edges: Sequence[tuple[str, str]], *seeds: str) -> set[str]:
-    if not seeds:
-        return set()
     up: dict[str, set[str]] = {}
     down: dict[str, set[str]] = {}
     for parent, child in edges:
         up.setdefault(child, set()).add(parent)
         down.setdefault(parent, set()).add(child)
-
-    def walk(adj: Mapping[str, set[str]]) -> set[str]:
-        found, todo = set(seeds), list(seeds)
+    found: set[str] = set()
+    for adj in (up, down):
+        seen, todo = set(seeds), list(seeds)
         while todo:
-            for nxt in adj.get(todo.pop(), ()):
-                if nxt not in found:
-                    found.add(nxt)
-                    todo.append(nxt)
-        return found
-
-    return walk(up) | walk(down)
+            seen |= (nxt := adj.get(todo.pop(), set()) - seen)
+            todo.extend(nxt)
+        found |= seen
+    return found
 
 
 def ruling_scopes(state: State, subject: Subject, seen: set[str], lane: str | None) -> set[str]:
@@ -145,9 +138,8 @@ def ruling_scopes(state: State, subject: Subject, seen: set[str], lane: str | No
     if isinstance(subject, Lane):
         ask_edges = [(a.parent, a.id) for a in state.of(Ask) if a.parent and a.lane in family]
         return seen | family | lineage_set(ask_edges, *(a.id for a in state.live(Ask) if a.lane in family))
-    ask_edges = [(a.parent, a.id) for a in state.of(Ask) if a.parent]
     aid = subject.id if isinstance(subject, Ask) else getattr(subject, "ask", None)
-    return seen | family | (lineage_set(ask_edges, aid) if aid else set())
+    return seen | family | (lineage_set([(a.parent, a.id) for a in state.of(Ask) if a.parent], aid) if aid else set())
 
 
 def projection(state: State, about: str) -> dict[str, Any]:
@@ -176,9 +168,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
         {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
         | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
         | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
+        | ({"slots_all_busy": n} if (n := len(slotless(state, t))) else {})
         for t in tasks
     ]
-    told = [t | ({"slots_all_busy": n} if (n := len(slotless(state, s))) else {}) for t, s in zip(told, tasks)]
     slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"caps": lane_caps(state, subject)} if is_lane else {})
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
@@ -195,18 +187,15 @@ def projection(state: State, about: str) -> dict[str, Any]:
 
 def normalized(proj: Mapping[str, Any]) -> dict[str, Any]:
     raw: dict[str, Any] = json.loads(json.dumps(proj, default=sorted))
-    out: dict[str, Any] = {}
-    for key, value in raw.items():
-        if key == "returns":
-            continue
-        if key == "subject" and isinstance(value, dict):
-            out[key] = {k: v for k, v in value.items() if k not in LANE_QUIET}
-        elif id_list(value):
-            skip = RUN_QUIET if key == "runs" else ITEM_QUIET
-            out[key] = [{k: v for k, v in item.items() if k not in skip} for item in value]
-        else:
-            out[key] = value
-    return out
+    return {
+        k: {x: y for x, y in v.items() if x not in LANE_QUIET}
+        if k == "subject" and isinstance(v, dict)
+        else [{x: y for x, y in item.items() if x not in (RUN_QUIET if k == "runs" else ITEM_QUIET)} for item in v]
+        if id_list(v)
+        else v
+        for k, v in raw.items()
+        if k != "returns"
+    }
 
 
 def id_list(value: Any) -> bool:
@@ -220,30 +209,24 @@ def replay_remembering_sent(log: Log) -> State:
 
 
 def projection_diff(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict[str, Any]:
-    old, new = normalized(before), normalized(after)
-    delta: dict[str, Any] = {}
-    for key in dict.fromkeys((*old, *new)):
+    old, new, delta = normalized(before), normalized(after), {}
+    for key in (k for k in dict.fromkeys((*old, *new)) if old.get(k) != new.get(k)):
         was, now = old.get(key), new.get(key)
-        if was == now:
-            continue
         if not (id_list(was or []) and id_list(now or [])):
             delta[key] = None if now is None else "changed"
             continue
         prev, kept = {item["id"]: item for item in was or []}, {item["id"] for item in now or []}
-        moved = [item for item in now or [] if prev.get(item["id"]) != item]
-        rows = [short_row(item) for item in moved]
+        rows = [short_row(item) for item in now or [] if prev.get(item["id"]) != item]
         delta[key] = rows + [{"id": id, "removed": True} for id in prev if id not in kept]
     return delta
 
 
 def live_session(live: Run) -> str:
-    if not live.stream:
-        raise RuntimeError(f"{live.id} has no stream")
-    with Path(live.stream).open("rb") as lines:
-        for line in lines:
-            if isinstance(tid := parse_json(line).get("thread_id"), str) and tid:
+    if live.stream:
+        with Path(live.stream).open("rb") as lines:
+            if tid := next((t for ln in lines if isinstance(t := parse_json(ln).get("thread_id"), str) and t), ""):
                 return tid
-    raise RuntimeError(f"{live.id} has no thread_id in {live.stream}")
+    raise RuntimeError(f"{live.id} has no {'thread_id in ' + live.stream if live.stream else 'stream'}")
 
 
 def command(
@@ -292,10 +275,7 @@ def command(
 async def remember_secrets(*, fresh: bool = False) -> list[str]:
     missing: list[str] = []
     for name in sorted(config.settings()["secrets"].keys() - config.kept()):
-        if value := await config.secret(name, fresh=fresh):
-            os.environ[name] = value
-        else:
-            missing.append(name)
+        os.environ.__setitem__(name, v) if (v := await config.secret(name, fresh=fresh)) else missing.append(name)
     return missing
 
 
@@ -305,20 +285,98 @@ async def inherited_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)}
 
 
-async def environment(run: str, role: str) -> dict[str, str]:
-    inherited = await inherited_env()
-    session, profile = PROFILES["session"], PROFILES["role"][role]
+AWS_BAD, AWS_SEC = re.compile(r"[^A-Za-z0-9_+=,.@-]+"), re.compile(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$")
+AWS_SRC = frozenset({"source_profile", "credential_source", "web_identity_token_file"})
+AWS_SSO = frozenset({"sso_session", "sso_start_url", "sso_account_id", "sso_role_name"})
+
+
+def aws_session_name(run: str) -> str:
+    clean = AWS_BAD.sub("-", run.strip()).strip("-")
+    name = clean if clean.startswith("ccu-") else f"ccu-{clean}" if clean else "ccu-run"
+    return name if len(name) <= 64 else f"{name[:55]}-{hashlib.sha256(run.encode()).hexdigest()[:8]}"
+
+
+def rewrite_aws_config(text: str, session: str, preserve: Sequence[str] = ()) -> tuple[str, dict[str, Any]]:
+    secs, by_name = [], {}
+    for chunk in filter(None, re.split(r"(?m)^(?=\s*\[)", text)):
+        lines, kv, hits, sub = chunk.splitlines(keepends=True), {}, [], False
+        h = m[1].strip() if (m := AWS_SEC.match(lines[0])) else ""
+        p = "default" if h == "default" else h[7:].strip() if h[:7] == "profile" and h[7:8].isspace() else None
+        for i, ln in enumerate(lines[1:], 1) if p is not None else ():
+            if (s := ln.strip()) and s[0] not in "#;" and not (ln[:1].isspace() and sub) and "=" in s:
+                key, val = s.partition("=")[0].strip().lower(), s.partition("=")[2].strip()
+                sub = not val and key != "role_session_name"
+                hits.append(i) if key == "role_session_name" else (kv.__setitem__(key, val) if key and val else None)
+            elif s and s[0] not in "#;" and not ln[:1].isspace():
+                sub = False
+        secs.append((p, lines, hits))
+        by_name.setdefault(p, {}).update(kv) if p is not None else None
+    kept = {p for p in preserve if p}
+    while more := {s for p in kept if (s := by_name.get(p, {}).get("source_profile")) and s not in kept}:
+        kept |= more
+    out, attributed, preserved, uncovered = [], [], [], {}
+    for p, lines, hits in secs:
+        if p is None or p in kept:
+            preserved += [p] if p is not None else []
+            out.extend(lines)
+        elif (k := by_name[p]).get("role_arn") and k.keys() & AWS_SRC:
+            attributed.append(p)
+            sec = [ln for i, ln in enumerate(lines) if i not in hits[1:]]
+            if hits:
+                sec[hits[0]] = f"{(ln := sec[hits[0]])[: len(ln) - len(ln.lstrip())]}role_session_name = {session}\n"
+            else:
+                at = next((i for i in range(len(sec), 1, -1) if sec[i - 1].strip()), 1)
+                sec[at - 1] += "" if sec[at - 1].endswith("\n") else "\n"
+                sec.insert(at, f"role_session_name = {session}\n")
+            out.extend(sec)
+        else:
+            why = "sso" if k.keys() & AWS_SSO else "credential_process" if k.get("credential_process") else None
+            uncovered[p] = why or ("incomplete_role" if k.get("role_arn") else "static")
+            out.extend(lines)
+    meta = {"session_name": session, "attributed": tuple(dict.fromkeys(attributed))}
+    return "".join(out), meta | {"preserved": tuple(dict.fromkeys(preserved)), "uncovered": uncovered}
+
+
+def aws_identity(run: str, env: Mapping[str, str], dest: Path | None = None) -> tuple[dict[str, str], dict[str, Any]]:
+    session, active = aws_session_name(run), env.get("AWS_PROFILE") or env.get("AWS_DEFAULT_PROFILE") or "default"
+    static_env = bool(env.get("AWS_ACCESS_KEY_ID") and env.get("AWS_SECRET_ACCESS_KEY"))
+    web_env = not static_env and bool(env.get("AWS_WEB_IDENTITY_TOKEN_FILE") and env.get("AWS_ROLE_ARN"))
+    keep_env = PROFILES["session"].get("aws_preserve_env", ("DEVBOX_AWS_PROFILE",))
+    preserve = [*PROFILES["session"].get("aws_preserve_profiles", ()), *(env[k] for k in keep_env if env.get(k))]
+    home, raw = Path(env["HOME"]) if env.get("HOME") else Path.home(), env.get("AWS_CONFIG_FILE") or ""
+    base = (home / raw[2:] if raw.startswith("~/") else Path(raw).expanduser()) if raw else home / ".aws" / "config"
+    updates: dict[str, str] = {"AWS_ROLE_SESSION_NAME": session} if web_env else {}
+    info: dict[str, Any] = {"run": run, "session_name": session, "base_config": str(base) if base.is_file() else None}
+    info |= {"config_file": None, "attributed": (), "preserved": (), "uncovered": {}, "web_identity": web_env}
+    info |= {"env_override": "static_env_credentials" if static_env else None, "active_profile": active}
+    if base.is_file():
+        rewritten, meta = rewrite_aws_config(base.read_text(encoding="utf-8", errors="replace"), session, preserve)
+        info |= meta
+        if meta["attributed"]:
+            target = (dest or HOME / "runs" / f"{session}.aws-config").resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}")
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                f.write(rewritten)
+            os.replace(tmp, target)
+            updates["AWS_CONFIG_FILE"] = info["config_file"] = str(target)
+    ok = not static_env and (web_env or active in info["attributed"])
+    return updates, info | {"default_attributed": ok, "enforced": web_env or bool(info["attributed"])}
+
+
+async def local_env(run: str, role: str) -> tuple[dict[str, str], dict[str, Any]]:
+    inherited, session, profile = await inherited_env(), PROFILES["session"], PROFILES["role"][role]
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
-    hooks = {
-        "HOOKS_CCU": str(Path(sys.executable).with_name("ccu")),
-        "HOOKS_CCU_RUN": run,
-        "HOOKS_CCN_REPOS": repos,
-        "HOOKS_CCN_LEDGER_NOTE": "off",
-        "CAPT_HOOK_PACKS": packs,
-    }
+    hooks = {"HOOKS_CCU": str(Path(sys.executable).with_name("ccu")), "HOOKS_CCU_RUN": run, "HOOKS_CCN_REPOS": repos}
+    hooks |= {"HOOKS_CCN_LEDGER_NOTE": "off", "CAPT_HOOK_PACKS": packs, "CCU_RUN": run}
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if codex.is_codex(profile["model"]) else {}
-    return inherited | session["env"] | profile.get("env", {}) | {"CCU_RUN": run} | hooks | extra
+    updates, info = aws_identity(run, env := inherited | session["env"] | profile.get("env", {}) | hooks | extra)
+    return env | updates, info
+
+
+async def environment(run: str, role: str) -> dict[str, str]:
+    return (await local_env(run, role))[0]
 
 
 def returned(state: State, event: Event) -> dict[str, Any]:
@@ -371,12 +429,10 @@ def prompt(
     about, ended = data["about"], [r for r in state.of(Run) if r.about == data["about"] and r.finished]
     ctx = max(ended, key=lambda r: r.finished).context if ended else 0
     resumed_body = ({"changed": changed} if changed else {}) | {"session": {"context": ctx}}
-    cold: dict[str, Any] = (
-        {"role": f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>", "ask": about}
-        if data["role"] == "side"
-        else {"projection": projection(state, about)}
+    side = {"role": f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>", "ask": about}
+    cold: dict[str, Any] = (side if data["role"] == "side" else {"projection": projection(state, about)}) | (
+        {"notes": notes} if notes else {}
     )
-    cold |= {"notes": notes} if notes else {}
     lane = isinstance(state.subjects.get(about), Lane)
     goals = deliverable_items(state, about) if lane else []
     running = [row for t in state.live(Task) if lane and t.lane == about and "run" in (row := task_row(state, t))]
@@ -388,8 +444,8 @@ def prompt(
 
 JOB_PY = (
     "import json, subprocess, sys\n"
-    "p = subprocess.Popen(['bash', '-lc', sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,"
-    " text=True, errors='replace')\n"
+    "p = subprocess.Popen(['bash', '-lc', sys.argv[1]], stdout=subprocess.PIPE,"
+    " stderr=subprocess.STDOUT, text=True, errors='replace')\n"
     "out = ''\n"
     "for line in p.stdout or ():\n"
     "    out = (out + line)[-32000:]\n"
@@ -578,8 +634,7 @@ def header(stream: Path) -> tuple[dict[str, Any], int]:
     if not stream.is_file():
         return {}, 0
     with stream.open("rb") as lines:
-        line = lines.readline()
-    return parse_json(line) if line.endswith(b"\n") else {}, len(line)
+        return (parse_json(line), len(line)) if (line := lines.readline()).endswith(b"\n") else ({}, len(line))
 
 
 async def start_job(
@@ -598,11 +653,11 @@ async def start_job(
                 trees = [await checkout(id, target.clone, target.name, ref)]
             elif ref and not task.repo:
                 raise ValueError("--ref with --host local requires --repo")
-            head = {"type": "ccu.start", "host": "local"}
+            updates, info = aws_identity(data["run"], base := (await inherited_env()) | {"CCU_RUN": data["run"]})
+            head = {"type": "ccu.start", "host": "local", "identity": info}
             if not gate.exists():
                 stream.write_text(json.dumps(head) + "\n")
-            env = (await inherited_env()) | {"CCU_RUN": data["run"]}
-            pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
+            pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, base | updates, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
         if not head:
             await refresh_remote_config(claim := remote("pool", "claim", step))
@@ -690,10 +745,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             current = projection(state, data["about"])
             if prior is not None:
                 sent_run, sent = SENT.get(data["about"], (None, {}))
-                if sent_run == prior.id:
-                    changed, events_only = projection_diff(sent, current), True
-                else:
-                    resume = None
+                changed, events_only = (projection_diff(sent, current), True) if sent_run == prior.id else (None, False)
+                resume = resume if sent_run == prior.id else None
             if not gate.exists():
                 SENT[data["about"]] = (data["run"], current)
         cold = owner and not events_only and bound and bound.context
@@ -706,8 +759,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
         argv = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
         trees = await checkouts(id) if not sprite and profile.get("checkout") and not gate.exists() else []
+        local: dict[str, str] = {}
         if not sprite:
-            head = {"type": "ccu.start", "host": "local"}
+            local, info = await local_env(data["run"], data["role"])
+            head = {"type": "ccu.start", "host": "local", "identity": info}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
             head |= {"base": codex.token_usage(HOME / "codex", fork)} if fork else {}
         elif found:
@@ -732,9 +787,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
-        roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
-        local = {} if sprite else await environment(data["run"], data["role"])
-        local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
+        else:
+            roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
+            local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
         pid = detach(argv, stream, body, gate, None if sprite else local, trees)
     except Exception as error:
         prior_ws = {
@@ -755,39 +810,29 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
 def summary(event: Mapping[str, Any]) -> str | None:
     if event.get("type") == "item.completed":
         event = codex.Translator().translate(event)
-    match event.get("type"):
-        case "assistant":
-            for block in event["message"]["content"]:
-                if block["type"] == "text" and block["text"].strip():
-                    return block["text"].strip().splitlines()[0][:200]
-                if block["type"] == "tool_use" and (step := tool_step(block.get("name") or "", block["input"])):
-                    return step
-        case "cursor.assistant" if text := (event.get("text") or "").strip():
-            return text.splitlines()[0][:200]
-        case "cursor.tool_call":
-            return tool_step(*cursor_tool(event))
-        case "job.out" if text := (event.get("text") or "").strip():
-            return text[:200]
+    kind = event.get("type")
+    if kind == "assistant":
+        for b in event["message"]["content"]:
+            if b["type"] == "text" and b["text"].strip():
+                return b["text"].strip().splitlines()[0][:200]
+            if b["type"] == "tool_use" and (step := tool_step(b.get("name") or "", b["input"])):
+                return step
+    elif kind == "cursor.tool_call":
+        return tool_step(*cursor_tool(event))
+    elif kind in ("cursor.assistant", "job.out") and (text := (event.get("text") or "").strip()):
+        return (text.splitlines()[0] if kind == "cursor.assistant" else text)[:200]
     return None
 
 
-CURSOR_TOOLS = {
-    "run_terminal_cmd": "Shell",
-    "read_file": "Read",
-    "edit_file": "Edit",
-    "write_file": "Write",
-    "delete_file": "Delete",
-    "grep_search": "Grep",
-    "file_search": "Glob",
-    "web_fetch": "WebFetch",
-    "web_search": "WebSearch",
-}
+CURSOR_TOOLS = {"run_terminal_cmd": "Shell", "read_file": "Read", "edit_file": "Edit", "write_file": "Write"}
+CURSOR_TOOLS |= {"delete_file": "Delete", "grep_search": "Grep", "file_search": "Glob", "web_fetch": "WebFetch"}
+CURSOR_TOOLS |= {"web_search": "WebSearch"}
 ACTION_TOOLS = frozenset("Read Edit Write MultiEdit NotebookEdit Delete Grep Glob WebFetch WebSearch".split())
 SHELL_WRAP = re.compile(r"^(?:/\S+/)?(?:z|ba)?sh\s+-[a-z]*c\s+")
 STEP_ARGS = tuple("command pattern globPattern query path file_path url targetDirectory prompt title".split())
 STEP_SKIP = frozenset(
-    "parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior "
-    "hardTimeout fileOutputThresholdBytes closeStdin timeout description explanation".split()
+    "parsingResult simpleCommands toolCallId conversationId requestId timeoutBehavior hardTimeout"
+    " fileOutputThresholdBytes closeStdin timeout description explanation".split()
 )
 
 
@@ -844,11 +889,10 @@ def step_output(raw: Any) -> str:
     if k := next((k for k in ("content", "diffString", "output", "message", "text") if k in raw), None):
         return step_output(raw[k])
     if isinstance(wr := raw.get("workspaceResults"), Mapping):
-        found = [
-            *(f for v in wr.values() for f in (v.get("files") or {}).get("files", ())),
-            *(m["file"] for v in wr.values() for m in (v.get("content") or {}).get("matches", ())),
+        found = [f for v in wr.values() for f in (v.get("files") or {}).get("files", ())]
+        return "\n".join(found + [m["file"] for v in wr.values() for m in (v.get("content") or {}).get("matches", ())])[
+            :4000
         ]
-        return "\n".join(found)[:4000]
     if isinstance(fs := raw.get("files"), list) or "pattern" in raw:
         return "\n".join(map(str, fs or ()))[:4000]
     return json.dumps(raw)[:4000]
@@ -902,9 +946,7 @@ def cost(message: Mapping[str, Any]) -> tuple[float, dict[str, int]]:
 
 
 def spent(paid: Mapping[str, tuple[float, dict[str, int]]]) -> dict[str, Any]:
-    tokens: Counter[str] = Counter()
-    for _, counts in paid.values():
-        tokens.update(counts)
+    tokens = sum((Counter(counts) for _, counts in paid.values()), Counter())
     last = list(paid.values())[-1][1] if paid else {}
     ctx = sum(v for k, v in last.items() if not k.endswith("/output"))
     return {"dollars": sum(dollars for dollars, _ in paid.values()), "tokens": dict(tokens), "context": ctx}
@@ -988,15 +1030,11 @@ STEP_PROBE = (
     "steps = pathlib.Path.home() / '.cc-remote' / 'steps'\n"
     "d = steps / sys.argv[1]\n"
     "if d.parent != steps or not (lock := d / 'lock').is_file():\n"
-    "    print('ccu.step:unknown:no lock')\n"
-    "    raise SystemExit(0)\n"
+    "    print('ccu.step:unknown:no lock'); raise SystemExit(0)\n"
     "fd = os.open(lock, os.O_RDONLY)\n"
     "try:\n"
-    "    try:\n"
-    "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
-    "    except BlockingIOError:\n"
-    "        print('ccu.step:running')\n"
-    "        raise SystemExit(0)\n"
+    "    try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "    except BlockingIOError: print('ccu.step:running'); raise SystemExit(0)\n"
     "    fcntl.flock(fd, fcntl.LOCK_UN)\n"
     "    if (ex := d / 'exit').is_file():\n"
     "        code = ex.read_text().strip()\n"
@@ -1004,18 +1042,12 @@ STEP_PROBE = (
     "    elif (pf := d / 'pid').is_file() and (raw := pf.read_text().strip()).isdigit() and int(raw) > 0:\n"
     "        alive = False\n"
     "        for target in (-int(raw), int(raw)):\n"
-    "            try:\n"
-    "                os.kill(target, 0)\n"
-    "                alive = True\n"
-    "            except ProcessLookupError:\n"
-    "                pass\n"
-    "            except PermissionError:\n"
-    "                alive = True\n"
+    "            try: os.kill(target, 0); alive = True\n"
+    "            except ProcessLookupError: pass\n"
+    "            except PermissionError: alive = True\n"
     "        print('ccu.step:running' if alive else 'ccu.step:ended:')\n"
-    "    else:\n"
-    "        print('ccu.step:unknown:no exit or pid')\n"
-    "finally:\n"
-    "    os.close(fd)\n"
+    "    else: print('ccu.step:unknown:no exit or pid')\n"
+    "finally: os.close(fd)\n"
 )
 
 
@@ -1037,8 +1069,7 @@ async def step_state(box_host: str, step: str) -> tuple[str, str]:
     if not lines:
         return "unknown", f"unexpected probe output: {said.strip()[:120] or 'empty'}"
     _, kind, *rest = lines[-1].split(":", 2)
-    detail = rest[0] if rest else ""
-    return (kind, detail) if kind in ("running", "ended") else ("unknown", detail or "unknown")
+    return (kind, rest[0] if rest else "") if kind in ("running", "ended") else ("unknown", "".join(rest) or "unknown")
 
 
 async def kept(state: State, about: str) -> dict[str, Any] | None:
@@ -1212,10 +1243,9 @@ def host_driver(head: Mapping[str, Any]) -> Host:
 
 @executor("run.follow")
 async def follow(id: str, effect: Effect, state: State) -> Outcome:
-    run, info = state[effect.data["run"]], inspect_stream(path := Path(effect.data["stream"]))
-    return ended_from(run, info, path) or await host_driver(info[0]).follow(
-        run, path, info, effect.data["offset"], state
-    )
+    d, path = effect.data, Path(effect.data["stream"])
+    run, info = state[d["run"]], inspect_stream(path)
+    return ended_from(run, info, path) or await host_driver(info[0]).follow(run, path, info, d["offset"], state)
 
 
 @contextmanager
@@ -1254,14 +1284,13 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
             event = tr.translate(parse_json(line))
             if event.get("type") == "assistant" and event["message"].get("usage"):
                 paid[event["message"].get("id")] = cost(event["message"])
-            match event.get("type"):
-                case "result":
-                    result = event
-                case "ccu.exit":
-                    out = ending(result, event["code"], offset, event.get("why"), Path(spool.name))
-                    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
-                case _:
-                    progress = summary(event) or progress
+            if event.get("type") == "result":
+                result = event
+            elif event.get("type") == "ccu.exit":
+                out = ending(result, event["code"], offset, event.get("why"), Path(spool.name))
+                return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
+            else:
+                progress = summary(event) or progress
         window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
         due = None if result or offset == start else since + window - loop.time()
         try:
@@ -1280,22 +1309,20 @@ async def release(id: str, effect: Effect, state: State) -> Outcome:
 
 
 def read_pid(path: Path) -> int | None:
-    try:
+    with suppress(OSError, ValueError):
         return int(path.read_text().strip())
-    except (OSError, ValueError):
-        return None
+    return None
 
 
 def living(pid: int | None) -> bool:
     if pid is None:
         return False
-    try:
-        return not os.waitpid(pid, os.WNOHANG)[0]
-    except ChildProcessError:
+    with suppress(ProcessLookupError, PermissionError):
         try:
+            return not os.waitpid(pid, os.WNOHANG)[0]
+        except ChildProcessError:
             return os.kill(pid, 0) is None
-        except (ProcessLookupError, PermissionError):
-            return False
+    return False
 
 
 def inspect_stream(stream: Path) -> Spool:
@@ -1344,8 +1371,7 @@ def closed(stream: Path, run: str, result: dict[str, Any] | None, *, why: str | 
 
 @executor("run.check")
 async def check(id: str, effect: Effect, state: State) -> Outcome:
-    run: Run = state[effect.data["run"]]
-    if not run.stream:
+    if not (run := state[effect.data["run"]]).stream:
         return "run.ended", run.id, {"outcome": "lost", "result": "lost: run has no stream"}
     info = inspect_stream(stream := Path(run.stream))
     return ended_from(run, info, stream) or await host_driver(info[0]).probe(run, stream, info, id, state)
