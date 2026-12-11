@@ -1787,3 +1787,89 @@ def test_a_decision_pages_unscoped_live_blocks_show_only_its_own_asks_work() -> 
     assert [t["id"] for t in drawn["rows"]["b1"]["tasks"]] == [own_task]
     assert [t["id"] for t in drawn["rows"]["b2"]["tasks"]] == [own_task]
     assert {t["id"] for t in drawn["rows"]["b3"]["tasks"]} == {own_task, other_task}
+
+
+def test_pages_check_reports_field_and_exact_bounds_under_at_and_over_limits() -> None:
+    def arch_page(**extra: Any) -> dict[str, Any]:
+        arch = {
+            "arch": 1,
+            "name": "svc",
+            "title": "Service layout",
+            "nodes": [{"id": "api", "kind": "service", "name": "API", "role": "handles calls"}],
+            **extra,
+        }
+        return {"title": "Architecture", "blocks": [{"kind": "diagram", "arch": arch}]}
+
+    # Page title: max 150 characters
+    for n in (149, 150):
+        pages.check({"title": "t" * n, "blocks": [{"kind": "text", "text": "ok"}]})
+    with pytest.raises(DocError) as exc:
+        pages.check({"title": "t" * 151, "blocks": [{"kind": "text", "text": "ok"}]})
+    assert str(exc.value) == "page['title']: 151 characters exceeds max 150 characters"
+
+    # Nested architecture sticky note text: min 1, max 56 characters
+    for n in (1, 55, 56):
+        pages.check(arch_page(notes=[{"on": "api", "text": "n" * n}]))
+    with pytest.raises(DocError) as exc:
+        pages.check(arch_page(notes=[{"on": "api", "text": "n" * 57}]))
+    assert str(exc.value) == "page['blocks'][0]['arch']['notes'][0]['text']: 57 characters exceeds max 56 characters"
+    with pytest.raises(DocError) as exc:
+        pages.check(arch_page(notes=[{"on": "api", "text": ""}]))
+    assert str(exc.value) == "page['blocks'][0]['arch']['notes'][0]['text']: 0 characters is below min 1 character"
+
+    # Deeply nested architecture node hold note: max 60 characters
+    def nested_hold(note_len: int) -> dict[str, Any]:
+        return arch_page(
+            nodes=[
+                {
+                    "id": "api",
+                    "kind": "service",
+                    "name": "API",
+                    "role": "handles calls",
+                    "nodes": [
+                        {
+                            "id": "db",
+                            "kind": "store",
+                            "name": "DB",
+                            "role": "stores rows",
+                            "medium": "disk",
+                            "holds": [{"text": "rows", "note": "h" * note_len}],
+                        }
+                    ],
+                }
+            ]
+        )
+
+    for n in (59, 60):
+        pages.check(nested_hold(n))
+    with pytest.raises(DocError) as exc:
+        pages.check(nested_hold(61))
+    assert str(exc.value) == (
+        "page['blocks'][0]['arch']['nodes'][0]['nodes'][0]['holds'][0]['note']: 61 characters exceeds max 60 characters"
+    )
+
+    # Option label max 30 characters, blocks min 1 item, options min 2 items, custom height 80..2400
+    for n in (29, 30):
+        pages.check({"title": "Pick", "blocks": [{"kind": "options", "options": [{"label": "a" * n}, {"label": "b"}]}]})
+    with pytest.raises(DocError) as exc:
+        pages.check(
+            {"title": "Pick", "blocks": [{"kind": "options", "options": [{"label": "a" * 31}, {"label": "b"}]}]}
+        )
+    assert str(exc.value) == "page['blocks'][0]['options'][0]['label']: 31 characters exceeds max 30 characters"
+
+    with pytest.raises(DocError) as exc:
+        pages.check({"title": "Empty", "blocks": []})
+    assert str(exc.value) == "page['blocks']: 0 items is below min 1 item"
+
+    with pytest.raises(DocError) as exc:
+        pages.check({"title": "One", "blocks": [{"kind": "options", "options": [{"label": "only"}]}]})
+    assert str(exc.value) == "page['blocks'][0]['options']: 1 item is below min 2 items"
+
+    for h in (80, 2400):
+        pages.check({"title": "Widget", "blocks": [{"kind": "custom", "html": "<div/>", "code": "x", "height": h}]})
+    with pytest.raises(DocError) as exc:
+        pages.check({"title": "Widget", "blocks": [{"kind": "custom", "html": "<div/>", "code": "x", "height": 79}]})
+    assert str(exc.value) == "page['blocks'][0]['height']: 79 is less than the minimum of 80"
+    with pytest.raises(DocError) as exc:
+        pages.check({"title": "Widget", "blocks": [{"kind": "custom", "html": "<div/>", "code": "x", "height": 2401}]})
+    assert str(exc.value) == "page['blocks'][0]['height']: 2401 is greater than the maximum of 2400"

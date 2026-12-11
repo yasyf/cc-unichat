@@ -174,3 +174,18 @@ def test_a_recommended_option_needs_a_reason_at_the_daemon(tmp_path: Path, monke
     story = routed()
     assert "reason" in (refusal(story.state, {"kind": "decide", "subject": "ask-1", "data": {"doc": missing}}) or "")
     assert refusal(story.state, {"kind": "decide", "subject": "ask-1", "data": {"doc": with_reason}}) is None
+
+
+def test_doc_limit_rejections_identify_field_and_exact_bounds_around_limits() -> None:
+    for n in (149, 150):
+        assert len(Doc.of({"title": "t" * n, "blocks": [TEXT]}).title) == n
+    with pytest.raises(DocError) as title_err:
+        Doc.of({"title": "t" * 151, "blocks": [TEXT]})
+    assert str(title_err.value) == "title: 151 characters exceeds max 150 characters"
+
+    for n in (1, 29, 30):
+        Doc.of({"title": "Pick?", "blocks": [options("a" * n, "ok")]})
+    for n in (0, 31):
+        with pytest.raises(DocError) as label_err:
+            Doc.of({"title": "Pick?", "blocks": [options("ok", "a" * n)]})
+        assert str(label_err.value) == f"options[1]['label']: {n} characters (1 to 30 characters)"

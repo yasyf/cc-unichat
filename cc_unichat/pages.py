@@ -34,6 +34,7 @@ KINDS = json.loads((SITE / "kinds.schema.json").read_text())
 STOP = frozenset("a an and for from in of on the to with".split())
 ROLES = {"owner": "Coordinator", "builder": "Builder", "implement": "Implementer", "side": "Side chat"}
 ROLES |= {"rote": "Worker", "operator": "Operator", "judge": "Triage"}
+UNITS = {"Length": "character", "Items": "item", "Properties": "field"}
 RUN_TITLE_WORDS = 6
 AskSummary = namedtuple("AskSummary", "status reason has_work controls on progress")
 
@@ -347,13 +348,16 @@ def check(raw: Mapping[str, Any]) -> None:
     if not installed():
         raise doc.DocError("cc-ui is not installed yet")
     if error := best_match(schema_for(MODULES / "cc-ui/dist/page.schema.json").iter_errors(raw)):
-        msg = error.message
-        if error.validator == "additionalProperties":
+        msg, val, kind = error.message, error.validator_value, error.validator
+        if kind == "additionalProperties":
             extra = sorted(error.instance.keys() - error.schema["properties"].keys())
             msg = f"unexpected field {extra[0]!r}; takes {sorted(error.schema['properties'])}"
-        if error.validator in ("anyOf", "oneOf") and "is not valid under any" in msg:
-            if all(isinstance(s, dict) and list(s) == ["required"] for s in error.validator_value):
-                msg = f"needs one of {[', '.join(s['required']) for s in error.validator_value]}"
+        elif kind in ("anyOf", "oneOf") and "is not valid under any" in msg:
+            if all(isinstance(s, dict) and list(s) == ["required"] for s in val):
+                msg = f"needs one of {[', '.join(s['required']) for s in val]}"
+        elif kind[:3] in ("max", "min") and (u := UNITS.get(kind[3:])):
+            n, cmp = len(error.instance), "exceeds max" if kind.startswith("max") else "is below min"
+            msg = f"{n} {u}{'' if n == 1 else 's'} {cmp} {val} {u}{'' if val == 1 else 's'}"
         raise doc.DocError(f"page{''.join(f'[{p!r}]' for p in error.absolute_path)}: {msg}")
     ids = [b["id"] for b in raw["blocks"] if "id" in b]
     if dup := next((id for i, id in enumerate(ids) if id in ids[:i]), None):
