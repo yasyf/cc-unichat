@@ -30,22 +30,23 @@ def resurface(state: State, event: Event, decision: Decision) -> Result:
     state = state.put(due(state, event, decision))
     posts = [p for p in state.of(Post) if p.about == decision.id and not p.draft and is_card(p, decision)]
     shown = [p for p in posts if p.ref and not p.where.startswith(WEB)]
-    if not (live := [p for p in shown if not p.gone]):
+    if not shown:
         return state, []
+    live = [p for p in shown if not p.gone]
     asked = clock(state, min(p.at for p in shown), "%a %-I:%M %p")
     held = "; ".join(f"“{ask.words}”" for ask in waiting(state, decision))
     line = f"Still waiting on you, first asked {asked}" + (f". It holds up {held}." if held else ".")
     doc = {**decision.doc, "blocks": [*decision.doc["blocks"], {"kind": "status", "state": "waiting", "text": line}]}
-    last = max([p for p in live if is_root(p)] or live, key=lambda p: (not p.folded, p.at, post_key(p)))
-    if is_root(last):
+    roots = [p for p in live if is_root(p)]
+    last = max(roots or live, key=lambda p: (not p.folded, p.at, post_key(p))) if live else None
+    if last and is_root(last):
         return publish(state, event, replace(last, doc=doc, folded=False, cover=None, tries=1, returned=()))
-    if pend := [p for p in posts if is_root(p) and p.channel == last.channel and not (p.ref or p.gone or p.folded)]:
+    ch = (last or max(shown, key=post_key)).channel
+    if pend := [p for p in posts if is_root(p) and p.channel == ch and not (p.ref or p.gone or p.folded)]:
         p = max(pend, key=lambda p: (p.open, post_key(p)))
         return publish(state, event, replace(p, doc=doc, tries=1, returned=()))
     nid = f"post-{event.seq}.{decision.id}"
-    return publish(
-        state, event, Post(id=nid, wait=OWNER, about=decision.id, channel=last.channel, doc=doc, at=event.at)
-    )
+    return publish(state, event, Post(id=nid, wait=OWNER, about=decision.id, channel=ch, doc=doc, at=event.at))
 
 
 AFTER.append(armed)

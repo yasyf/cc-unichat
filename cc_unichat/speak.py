@@ -7,7 +7,7 @@ from typing import Any
 
 from . import config, reduce
 from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Text
-from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Subject, Task, until
+from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Subject, Task, dashboard, until
 from .reduce import HANDLERS, RULES, Result, addressed, advise, on, permalink, publish, returned, settle, withdraw
 
 VOICE, ROLES = ("voice/rules.md", "voice/examples.md", "voice/gold.md"), ("owner", "side")
@@ -60,15 +60,26 @@ def problems(doc: Doc, state: State) -> list[str]:
     return found
 
 
+def live_ref(subjects: Mapping[str, Subject], ref: str | None) -> bool:
+    if not ref or not (k := permalink(ref)):
+        return True
+    ps = [p for p in subjects.values() if isinstance(p, Post) and p.ref]
+    gone = {permalink(p.ref) for p in ps if p.gone} - {permalink(p.ref) for p in ps if not p.gone}
+    return k not in gone and permalink(ref, True) not in gone
+
+
 def thread(subjects: Mapping[str, Subject], to: str | None) -> str | None:
     match subjects.get(to):
+        case Post(gone=True):
+            return None
         case Post(ref=ref, to=address):
-            return ref or address or ""
+            return found if live_ref(subjects, found := ref or address or "") else None
         case Decision(ask=ask) as dec:
             return card.ref if (card := reduce.active_card(subjects, dec)) else thread(subjects, ask)
         case Ask(source=source):
-            return source if permalink(source) or source.startswith(WEB) else ""
-    return to if ADDRESS.match(to or "") else None
+            ok = permalink(source) or source.startswith(WEB)
+            return (source if live_ref(subjects, source) else None) if ok else ""
+    return to if ADDRESS.match(to or "") and live_ref(subjects, to) else None
 
 
 unaddressed = RULES["say"] = lambda s, _, d: (
@@ -95,23 +106,70 @@ def withdrawal(state: State, raw: Mapping[str, Any], withdrawn: str) -> str:
     return f"{{{t}|{head}}}" if head.casefold() == w.casefold() else f"{head} — {{{t}|{w}}}"
 
 
+def dest_of(ch: str, to: str | None, ref: str | None = None) -> str:
+    if (m := reduce.PERMALINK.search(ref or "")) and m[3] and f"{m[3]}{m[4]}" != m[2]:
+        return f"{m[1]}/{m[3]}{m[4]}"
+    if to:
+        return to if to.startswith(WEB) else (permalink(to, True) or to) if to.startswith("https://") else f"dm:{to}"
+    return ch if ch.startswith(WEB) else f"root:{m[1] if m else ch}"
+
+
+def need_src(state: State, subject: str, drop: str) -> tuple[str | None, str, Ask | None, str]:
+    lane, ask = reduce.lane_of(state, subject), reduce.owning(state, subject)
+    ch = state[lane].channel if lane and lane in state.subjects else dashboard(subject)
+    ok = bool(ask and (src := ask.source).startswith("https://") and f"/archives/{ch}/" in src)
+    return lane, ch, ask, src if ok and not reduce.answered_in_thread(state.drop(drop), ask) else ""
+
+
+def in_place(state: State, event: Event, old: Post, about: str, to: str | None, apart: bool) -> bool:
+    bad = not old.ref or old.gone or "task" in old.doc or "task" in event.data["doc"]
+    owner, uned = state.subjects.get(old.about), any("cant_update_message" in w for w in old.returned)
+    if bad or isinstance(owner, Decision) or type(owner).__name__ == "Page" or uned:
+        return False
+    lane, ch, ask, src = need_src(state, about, old.id)
+    old_ask, sub, sub_s = reduce.owning(state, old.about), event.subject, state.subjects.get(event.subject)
+    bad_sub = isinstance(sub_s, Post | Decision) or type(sub_s).__name__ == "Page"
+    cross = sub != old.id and (bad_sub or ask != old_ask or (old.done and sub != old.about))
+    if reduce.lane_of(state, old.about) != lane or old.channel != ch or cross:
+        return False
+    od = dest_of(old.channel, old.to, old.ref)
+    if apart or to or sub == old.id or od.startswith("dm:"):
+        return od == dest_of(ch, None if apart else to) if apart or to else sub == old.id
+    if src:
+        return reduce.post_place(old) == permalink(src, True)
+    same = old.about == about or (ask is not None and old_ask == ask)
+    return od.startswith(("root:", WEB)) or same or od == dest_of(ch, reduce.place(state.drop(old.id), about))
+
+
 @on("say")
 def say(state: State, event: Event) -> Result:
     data, withdrawn = event.data, event.data.get("withdraws")
-    supersedes = withdrawn if isinstance(state.subjects.get(withdrawn or ""), Post) else None
+    old = state.subjects.get(withdrawn or "")
+    supersedes = withdrawn if isinstance(old, Post) else None
     id, apart, to = f"post-{event.seq}", bool(data.get("apart")), thread(state.subjects, data.get("to"))
-    if supersedes and not to and not apart:
-        to = (o := state[supersedes]).to or (o.ref if not reduce.post_place(o).startswith("root:") else None)
-        apart = not to
-    kw = {"done": bool(data.get("done")), "lands": float(e) if (e := data.get("eta")) is not None else None}
-    post, effects = addressed(state, event, id, event.subject, data["doc"], to, apart, supersedes=supersedes, **kw), []
-    if withdrawn and not supersedes:
-        state, closed = withdraw(state, event, withdrawn, withdrawal(state, data["doc"], withdrawn))
-        state, woken = settle(state, state[withdrawn].lane, event)
-        effects = [*closed, *woken]
-    operator = ("run", None) in data.items() and (lane := reduce.lane_of(state, event.subject))
+    self_corr = isinstance(old, Post) and event.subject == old.id
+    about = old.about if self_corr else event.subject
+    done = (old.done if isinstance(old, Post) and about == old.about else False) or bool(data.get("done"))
+    lands, effects = (float(eta) if (eta := data.get("eta")) is not None else None), []
+    if isinstance(old, Post) and in_place(state, event, old, about, to, apart):
+        kw = dict(about=about, doc=data["doc"], wait=OWNER, tries=1, draft=False, returned=(), folded=False)
+        post = replace(old, **kw, cover=None, supersedes=None, done=done, lands=old.lands if lands is None else lands)
+    else:
+        if isinstance(old, Post) and not to and not apart:
+            src = need_src(state, about, old.id)[3]
+            dm = bool(old.to and re.fullmatch(r"[UW][A-Z0-9]+", old.to))
+            if (not dm or self_corr) and (self_corr or not src or reduce.post_place(old) == permalink(src, True)):
+                cand = old.to or (old.ref if not reduce.post_place(old).startswith("root:") else None)
+                to, apart = (cand, False) if cand and live_ref(state.subjects, cand) else (None, True)
+        kw = dict(done=done, lands=lands, supersedes=supersedes)
+        post = addressed(state, event, id, about, data["doc"], to, apart, **kw)
+        if withdrawn and not supersedes:
+            state, closed = withdraw(state, event, withdrawn, withdrawal(state, data["doc"], withdrawn))
+            state, woken = settle(state, state[withdrawn].lane, event)
+            effects = [*closed, *woken]
+    operator = ("run", None) in data.items() and (lane := reduce.lane_of(state, about))
     if operator:
-        state = reduce.deliver(state, lane, event, ask.id if (ask := reduce.owning(state, event.subject)) else None)
+        state = reduce.deliver(state, lane, event, ask.id if (ask := reduce.owning(state, post.about)) else None)
     d, ch = {k: post.doc[k] for k in post.doc if k != "thread"}, any(type(b) is Change for b in Doc.of(post.doc).blocks)
     state, more = (publish if ch else released)(state, event, post)
     more += [] if ch else [Effect("judge", {"question": "advice", "about": post.id})]
@@ -128,18 +186,35 @@ core_published = HANDLERS["post.published"]
 @on("post.published")
 def replied_in_thread(state: State, event: Event) -> Result:
     state, effects = core_published(state, event)
-    post = state[event.subject]
-    if post.folded or not (thread := post.doc.get("thread")) or f"{post.id}.thread" in state.subjects:
+    if (post := state[event.subject]).folded or post.gone:
         return state, effects
-    reply = Post(id=f"{post.id}.thread", wait=OWNER, about=post.about, channel=post.channel, doc=thread, at=event.at)
-    state, more = publish(state, event, replace(reply, to=event.data["ref"]))
+    if base := reduce.detail_parent(post.id):
+        par = state.subjects.get(base)
+        ex, par = (post, par) if isinstance(par, Post) and not (par.gone or par.folded) else (None, None)
+    else:
+        par = post
+        live = [p for p in state.of(Post) if not p.gone and reduce.detail_parent(p.id) == post.id]
+        if (ex := max(live, key=reduce.post_key) if live else None) is None:
+            if not (want := post.doc.get("thread")):
+                return state, effects
+            pre = f"{post.id}.thread"
+            tid = pre if pre not in state.subjects else f"{pre}.{event.seq}"
+            reply = Post(id=tid, wait=OWNER, about=post.about, channel=post.channel, doc=want, at=event.at)
+            state, more = publish(state, event, replace(reply, to=event.data["ref"]))
+            return state, [*effects, *more]
+    if par is None or ex is None or not ex.ref:
+        return state, effects
+    want = par.doc.get("thread") or {"blocks": [{"kind": "text", "text": f"Updated in {{{par.id}|the post above}}."}]}
+    if ex.doc == want and not ex.folded:
+        return state, effects
+    state, more = publish(state, event, replace(ex, about=par.about, doc=want, folded=False, cover=None, tries=1))
     return state, [*effects, *more]
 
 
 @on("post.rewritten")
 def rewritten(state: State, event: Event) -> Result:
     p, n, w = state.subjects.get(event.subject), event.data.get("doc"), event.data.get("was")
-    if not isinstance(p, Post) or p.gone or p.folded or not p.ref:
+    if not isinstance(p, Post) or p.gone or p.folded or p.returned or not p.ref:
         return state, []
     sup = (q for q in state.of(Post) if q.supersedes == p.id and not (q.gone or q.returned) and (q.ref or q.open))
     if {k: p.doc[k] for k in p.doc if k != "thread"} != w or reduce.post_place(p) in map(reduce.post_place, sup):
@@ -163,12 +238,25 @@ core_failed = HANDLERS["effect.failed"]
 
 @on("effect.failed")
 def failed(state: State, event: Event) -> Result:
+    refused, kind = event.data.get("refused"), event.data["kind"]
+    if kind == "publish" and refused and isinstance(p := state.subjects.get(refused["post"]), Post) and p.gone:
+        return state, []
     state, effects = core_failed(state, event)
-    refused = event.data.get("refused")
-    if event.data["kind"] != "publish" or refused is None or not state[refused["post"]].open:
+    if kind != "publish" or refused is None:
         return state, effects
-    why = f"it could not be delivered, and sending it again would fail the same way: {event.data['error']}"
-    state, more = returned(state, event, state[refused["post"]], [why])
+    p, err = state[refused["post"]], event.data["error"]
+    was_open, why = p.open, f"it could not be delivered, and sending it again would fail the same way: {err}"
+    if p.ref and "message_not_found" in err:
+        p = replace(p, wait=None, gone=True, folded=False, cover=None, kept=False)
+        state = state.put(p)
+        if isinstance(dec := state.subjects.get(p.about), Decision) and reduce.is_card(p, dec):
+            state, more = reduce.recover_card(state, event, p)
+            return state, [*effects, *more]
+    if not was_open:
+        return state, effects
+    if p.ref and "cant_update_message" in err:
+        p = replace(p, returned=(why,))
+    state, more = returned(state, event, p, [why])
     return state, [*effects, *more]
 
 
@@ -190,7 +278,7 @@ def released(state: State, event: Event, post: Post) -> Result:
     state, effects = publish(state, event, replace(post, draft=False))
     if isinstance(about := state[post.about], Decision):
         return state, effects
-    if isinstance(about, Ask) and post.done:
+    if isinstance(about, Ask) and post.done and about.open:
         return state.put(replace(about, wait=until(post.id))), effects
     found, lane = reduce.owning(state, post.about), reduce.lane_of(state, post.about)
     if found is None or not state[found.id].open or lane is None:

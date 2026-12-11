@@ -256,17 +256,22 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
     return sync_posts(state, event, posts) if decision else fold_posts(state, event, posts)
 
 
+def detail_parent(id: str) -> str | None:
+    base, sep, tail = id.partition(".thread")
+    return base if sep and (not tail or (tail[0] == "." and tail[1:].isdigit())) else None
+
+
 def post_place(post: Post) -> str:
     if (m := PERMALINK.search(post.ref or "")) and m[3] and f"{m[3]}{m[4]}" != m[2]:
         return f"{m[1]}/{m[3]}{m[4]}"
     if post.to and not re.fullmatch(r"[UW][A-Z0-9]+", post.to):
         return permalink(post.to, True) or post.to
-    return f"root:{m[1]}" if m else f"root:{post.channel}"
+    return f"root:{m[1]}" if m else f"dm:{post.to}" if post.to else f"root:{post.channel}"
 
 
 def valid_cover(state: State, post: Post, cover: str | None, *, pending: bool = False) -> str | None:
     c, get = state.subjects.get(cover or ""), state.subjects.get
-    if not isinstance(c, Post) or c.id in (post.id, f"{post.id}.thread") or post_key(c) <= post_key(post):
+    if not isinstance(c, Post) or c.id == post.id or detail_parent(c.id) == post.id or post_key(c) <= post_key(post):
         return None
     if c.gone or c.folded or c.draft or c.returned:
         return None
@@ -389,7 +394,7 @@ def owner_ask(state: State, ask: Ask) -> bool:
 
 def updates_for(state: State, ask: Ask) -> list[Post]:
     get = state.subjects.get
-    ps = (p for p in told(state, ask) if not (p.returned or p.draft or p.gone or p.id.endswith(".thread")))
+    ps = (p for p in told(state, ask) if not (p.returned or p.draft or p.gone or detail_parent(p.id)))
     return [p for p in ps if (p.ref or p.open) and "task" not in p.doc and not isinstance(get(p.about), Decision)]
 
 
@@ -562,6 +567,8 @@ def fired(state: State, event: Event) -> Result:
             return state.put(lapsed), [Effect(act, {"run": subject.id})]
         case Post() if "task" in subject.doc:
             return schedule(state.put(replace(subject, wait=None), Task(wait=OWNER, **subject.doc["task"])), event)
+        case Post(gone=True):
+            return state.put(replace(subject, wait=None)), []
         case Post() if subject.draft or subject.tries < PUBLISH_TRIES:
             return publish(state, event, replace(subject, draft=False, tries=subject.tries + 1))
         case Post():
@@ -870,14 +877,33 @@ def legacy_card(state: State, event: Event, id: str) -> State:
 BEFORE.append(legacy_card)
 
 
+def recover_card(state: State, event: Event, post: Post) -> Result:
+    dec = state.subjects.get(post.about)
+    if not (isinstance(dec, Decision) and dec.open and is_card(post, dec)):
+        return state, []
+    cards = [q for q in decision_cards(state.subjects, dec) if not q.draft]
+    if any(is_root(q) and (q.ref or q.open) for q in cards):
+        return state, []
+    tail = [b for b in post.doc.get("blocks", ()) if b.get("kind") == "status"]
+    body = {**dec.doc, "blocks": [*dec.doc["blocks"], *tail]} if tail else dec.doc
+    if pend := [q for q in cards if is_root(q) and q.channel == post.channel and not q.ref]:
+        return publish(state, event, replace(max(pend, key=post_key), doc=body, tries=1, returned=()))
+    fresh = Post(id=f"post-{event.seq}.{dec.id}", wait=OWNER, about=dec.id, channel=post.channel, doc=body, at=event.at)
+    return publish(state, event, fresh)
+
+
 @on("post.published")
 def published(state: State, event: Event) -> Result:
     was = state[event.subject]
+    if was.gone and was.ref:
+        return state, []
     post = replace(was, wait=None, ref=event.data["ref"], drawn=event.data.get("drawn"), returned=())
     state, effects = state.put(post), []
     for _ in event.data.get("undrawn", ()):
         state = state.defect("picture.failed")
     about, is_dec = state[post.about], isinstance(state[post.about], Decision)
+    if not was.ref and post.folded and not is_dec and not valid_cover(state, post, post.cover):
+        state = state.put(post := replace(post, folded=False, cover=None))
     withdrawn, no_undo = is_dec and about.closed is not None, is_dec and undo_until(state, about.id) is None
     stale = no_undo and (post.drawn or "").endswith(":undo")
     if not was.ref:
@@ -902,10 +928,11 @@ def published(state: State, event: Event) -> Result:
         state, more = tidy(state, event, (old.id,), {old.id: post.id})
         effects += more
     if post.done and isinstance(about, Ask) and about.open:
-        state = state.put(replace(about, wait=None))
+        if not any(q.supersedes == post.id and q.open and q.done and not q.gone for q in state.of(Post)):
+            state = state.put(replace(about, wait=None))
     if is_dec:
-        parent_id, sep, dec_id = post.id.partition(".")
-        parent = state.subjects.get(parent_id) if not was.ref and sep and dec_id == post.about else None
+        suf = f".{post.about}"
+        parent = state.subjects.get(post.id.removesuffix(suf)) if not was.ref and post.id.endswith(suf) else None
         if isinstance(parent, Post) and parent.ref and not parent.gone:
             state, more = publish(state, event, parent)
             effects += more
@@ -920,10 +947,17 @@ def published(state: State, event: Event) -> Result:
     return state, effects
 
 
+@on("post.retracted")
+def retracted(state: State, event: Event) -> Result:
+    p = state.subjects.get(event.subject)
+    if not isinstance(p, Post) or (p.gone and not p.open) or (event.data.get("ref") and event.data["ref"] != p.ref):
+        return state, []
+    gone = replace(p, wait=None, gone=True, folded=False, cover=None, kept=False)
+    return recover_card(state.put(gone), event, gone)
+
+
 HANDLERS["host.released"] = lambda s, e: (s.drop(e.subject), [])
-HANDLERS |= dict.fromkeys(
-    ("transport.heard", "reacted", "post.retracted", "person.said", "owner.reacted"), lambda s, e: (s, [])
-)
+HANDLERS |= dict.fromkeys(("transport.heard", "reacted", "person.said", "owner.reacted"), lambda s, e: (s, []))
 
 
 @on("effect.failed")
