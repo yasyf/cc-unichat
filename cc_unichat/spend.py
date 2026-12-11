@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
+from .context import queued_ops
 from .hosts import LOCAL, META, PROFILES, capped, holds, local, queued, running, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
@@ -310,7 +311,9 @@ def live(state: State, at: float) -> str:
         kids = [ref(s.id) for s in (*state.live(Decision), *state.live(Change), *state.live(Task)) if s.lane == ln.id]
         owner = any(d.lane == ln.id for d in state.live(Decision))
         on = [*filter(None, [ln.run]), *sorted(ln.wait.until), *(ref(i) for a in asks for i in sorted(a.wait.until))]
-        on = list(dict.fromkeys([*on, *kids, *(("owner",) if owner else ())]))
+        on = list(
+            dict.fromkeys([*on, *kids, *(("owner",) if owner else ()), *(("context-held",) if ln.context_held else ())])
+        )
         if on:
             lanes.append(f"  {ln.id}  waiting: {', '.join(on[:5])}" + (f" (+{len(on) - 5})" if len(on) > 5 else ""))
     runs = []
@@ -318,14 +321,20 @@ def live(state: State, at: float) -> str:
         box = f"{r.host} ({r.workspace})" if r.host and r.workspace and r.workspace != r.host else r.host or r.workspace
         tail = f"  {box}" if box else ""
         runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
-    queue = [
-        f"  {t.id}  {t.role}  {t.lane}  {(t.title or t.brief.strip().split('\n', 1)[0] or t.id)[:60]}"
-        for t in queued(state)
-    ] + [
-        f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  "
-        f"held ({'spend' if r.wait and BUDGET in r.wait.until else 'slot'}, {r.about})"
-        for r in sorted((r for r in state.live(Run) if r.held is not None), key=lambda r: (rank(state, r), seq(r.id)))
-    ]
+    queue = (
+        [
+            f"  {t.id}  {t.role}  {t.lane}  {(t.title or t.brief.strip().split('\n', 1)[0] or t.id)[:60]}"
+            for t in queued(state)
+        ]
+        + [
+            f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  "
+            f"held ({'spend' if r.wait and BUDGET in r.wait.until else 'slot'}, {r.about})"
+            for r in sorted(
+                (r for r in state.live(Run) if r.held is not None), key=lambda r: (rank(state, r), seq(r.id))
+            )
+        ]
+        + [f"  {p.id}  context.put  {p.lane or '-'}  queued ({p.record or p.path or p.id})" for p in queued_ops(state)]
+    )
     cards = []
     for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id)):
         pr = isinstance(d, Approval | PastQueue)

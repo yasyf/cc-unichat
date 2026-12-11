@@ -190,6 +190,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
     bound = state[lane] if lane and isinstance(state.subjects.get(lane), Lane) else None
     out |= {"ledger": list(recent)} if bound and (recent := bound.ledger[bound.briefed :]) else {}
     out |= {"brief": bound.brief} if bound and bound.brief else {}
+    if bound and (q := context.queued_ops(state, bound.id)):
+        out["queued_context"] = [{"id": p.id, "record": p.record, "path": p.path, "read": p.queued["read"]} for p in q]
     return out | ({"context": context.index_rows(state, bound.context)} if bound and bound.context else {})
 
 

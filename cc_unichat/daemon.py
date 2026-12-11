@@ -364,9 +364,14 @@ class Daemon:
             refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
             self.submit("tool.refused", subject, refused)
             return {"refused": f"{kind} {subject} cannot be applied: {detail}"}
+        was_q = [p.id for p in context.queued_ops(self.state, subject)] if kind == "lane.configured" else []
         state = self.submit(kind, subject, data)
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             return context.op_base(state.seq, op.id, op)
+        if kind == "lane.configured" and "context_held" in data:
+            now_q = [p.id for p in context.queued_ops(state, subject)]
+            extra = {"queued": now_q} if data["context_held"] else {"released": [i for i in was_q if i not in now_q]}
+            return {"seq": state.seq, "context_held": data["context_held"], **extra}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     async def wait_put(self, op: str, data: Mapping[str, Any]) -> dict[str, Any]:
@@ -377,8 +382,9 @@ class Daemon:
             return {"refused": f"invalid timeout {raw!r}: expected non-negative seconds"}
         puts, p = self.log.events([seq]), self.state.subjects.get(op)
         ok = bool(puts and puts[0].kind == "context.put")
-        if ok and (hits := self.log.page(PUT_DONE, seq, self.state.seq + 1, 1, (op, op, op, f"{seq}.%"))):
-            return context.op_base(seq, op, p, hits[-1]) | (context.settled(op, hits[-1]) or {})
+        eff = p.effect if isinstance(p, context.Pending) and p.effect else f"{seq}.%"
+        if ok and (hits := self.log.page(PUT_DONE, seq, self.state.seq + 1, 1, (op, op, op, eff))):
+            return context.op_base(seq, op, p, hits[-1]) | (context.settled(op, hits[-1], self.state) or {})
         if not (ok and isinstance(p, context.Pending) and p.op == "context.write"):
             return {"refused": f"unknown context.put operation {op}"}
         base, wait = context.op_base(seq, op, p), PUT_WAIT if raw is None else min(float(raw), PUT_WAIT)
@@ -386,15 +392,15 @@ class Daemon:
             return base | ({"failed": p.error} if p.error else {"pending": True})
         done: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
 
-        def watch(_b: State, _a: State, ev: Event) -> None:
-            if not done.done() and (got := context.settled(op, ev)) is not None:
+        def watch(_b: State, after: State, ev: Event) -> None:
+            if not done.done() and (got := context.settled(op, ev, after)) is not None:
                 done.set_result(got)
 
         self.watchers.append(watch)
         try:
             return base | await asyncio.wait_for(done, timeout=wait)
         except TimeoutError:
-            return base | {"pending": True}
+            return context.op_base(seq, op, self.state.subjects.get(op)) | {"pending": True}
         finally:
             self.watchers.remove(watch)
 

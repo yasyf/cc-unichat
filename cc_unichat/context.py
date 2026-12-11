@@ -56,6 +56,8 @@ class Pending(Subject):
     records: tuple[tuple[str, str], ...] = ()
     error: str = ""
     tries: int = 0
+    queued: Mapping[str, Any] | None = None
+    effect: str | None = None
 
 
 def valid_rel(path: str) -> bool:
@@ -251,6 +253,11 @@ def deliverable_of(ask: Ask) -> str:
     return ask.deliverable or next(configured, "")
 
 
+def queued_ops(state: State, lane: str | None = None) -> list[Pending]:
+    ops = (p for p in state.of(Pending) if p.queued is not None and (lane is None or p.lane == lane))
+    return sorted(ops, key=lambda p: int(p.id.removeprefix("ctx-op-")))
+
+
 @on("lane.configured")
 def configured(state: State, event: Event) -> Result:
     data, existing, new_ctx = event.data, state.subjects.get(event.subject), event.data.get("context")
@@ -267,12 +274,21 @@ def configured(state: State, event: Event) -> Result:
         brief=data.get("brief", old.brief),
         briefed=len(old.ledger) if "brief" in data else old.briefed,
         curated=event.at if data.get("fresh") else old.curated,
+        context_held=data.get("context_held", old.context_held),
     )
     state = state.put(lane)
     made = [Effect("channel.create", {"lane": lane.id})] if lane.context and lane.channel.startswith(model.WEB) else []
     for d in (d for d in state.live(Decision) if d.lane == lane.id and old is existing and old.channel != lane.channel):
         state, more = publish(state, event, addressed(state, event, f"post-{event.seq}.{d.id}", d.id, d.doc))
         made += more
+    for p in () if lane.context_held else queued_ops(state, lane.id):
+        recs = [
+            replace(r, status="pending")
+            for rid, _ in p.records
+            if isinstance(r := state.subjects.get(rid), Record) and r.status == "queued" and r.op in (None, p.id)
+        ]
+        state = state.put(*recs, replace(p, queued=None, effect=f"{event.seq}.{len(made)}"))
+        made.append(Effect("context.write", dict(p.queued)))
     failed_bind = [
         p
         for p in state.of(Pending)
@@ -298,11 +314,15 @@ def configured(state: State, event: Event) -> Result:
     return state, [*effects, *more]
 
 
-RULES["lane.configured"] = lambda _s, _subject, data: (
+RULES["lane.configured"] = lambda s, subject, data: (
     f"unknown model {m}: expected one of {', '.join(MODELS)}"
     if (m := data.get("model")) is not None and m not in MODELS
     else "context must be owner/repo:path"
     if (c := data.get("context")) is not None and not (split_context(c)[0] and valid_rel(split_context(c)[1]))
+    else "context_held must be a boolean"
+    if (h := data.get("context_held")) is not None and not isinstance(h, bool)
+    else f"{subject} has no bound context"
+    if h is not None and not (data.get("context") or (isinstance(ln := s.get(subject), Lane) and ln.context))
     else None
 )
 
@@ -421,13 +441,23 @@ def resolve_one(
             allowed = {s for s in (path_slug, old_slug) if s}
             if allowed and slug_of(title) not in allowed:
                 raise ValueError(f"title {title!r} conflicts with {existing.id} at {rel_path}")
-        if raw_id and (kind in NUMBERED or kind == "deviation") and existing.status == "pending":
+        if raw_id and (kind in NUMBERED or kind == "deviation") and existing.status in ("pending", "queued"):
             live_w = (s for s in state.of(Pending) if s.op == "context.write" and not s.error)
             busy = any(i == existing.id for s in live_w for i, _ in s.records)
-            if busy or not read or existing.pr is None:
-                ref = f" (PR #{existing.pr})" if existing.pr is not None else " (PR unknown)" if not busy else ""
-                tail = "" if busy or existing.pr is None else "; pass --read <commit> if already merged or closed"
-                raise ValueError(f"{existing.id} already has a pending put{ref}{tail}")
+            if existing.status == "queued" or busy or not read or existing.pr is None:
+                ref = (
+                    f" (PR #{existing.pr})"
+                    if existing.pr is not None
+                    else " (PR unknown)"
+                    if not busy and existing.status == "pending"
+                    else ""
+                )
+                tail = (
+                    ""
+                    if existing.status == "queued" or busy or existing.pr is None
+                    else "; pass --read <commit> if already merged or closed"
+                )
+                raise ValueError(f"{existing.id} already has a {existing.status} put{ref}{tail}")
             probe = True
     else:
         if kind in NUMBERED or (kind == "deviation" and not raw_id):
@@ -475,8 +505,9 @@ def resolve_put(state: State, subject: str, data: Mapping[str, Any], seq: int = 
 
 def op_base(seq: int, op: str, p: Any, ev: Event | None = None) -> dict[str, Any]:
     if isinstance(p, Pending) and p.record:
-        recs = [{"id": i, "path": pt} for i, pt in p.records]
-        return {"seq": seq, "op": op, "id": p.record, "path": p.path} | ({"records": recs} if len(recs) > 1 else {})
+        recs, st = [{"id": i, "path": pt} for i, pt in p.records], "queued" if p.queued is not None else "pending"
+        out = {"seq": seq, "op": op, "id": p.record, "path": p.path, "status": st}
+        return out | ({"records": recs} if len(recs) > 1 else {})
     if ev is None or ev.kind not in ("context.written", "context.failed"):
         return {"seq": seq, "op": op}
     d = ev.data
@@ -485,15 +516,13 @@ def op_base(seq: int, op: str, p: Any, ev: Event | None = None) -> dict[str, Any
     return {"seq": seq, "op": op} | info | ({"records": recs} if recs else {})
 
 
-def settled(op: str, ev: Event) -> dict[str, Any] | None:
+def settled(op: str, ev: Event, state: State | None = None) -> dict[str, Any] | None:
     k, d = ev.kind, ev.data
     if k == "context.written" and d.get("op") == op:
         return {"pr": d.get("pr")}
-    ef = (
-        k == "effect.failed"
-        and d.get("kind") == "context.write"
-        and (d.get("op") == op or ev.subject.startswith(f"{op[7:]}."))
-    )
+    p = failed_op(state, ev) if state is not None and k == "effect.failed" else None
+    mine = p.id == op if p is not None else (d.get("op") == op or ev.subject.startswith(f"{op[7:]}."))
+    ef = k == "effect.failed" and d.get("kind") == "context.write" and mine
     if ef or (k == "context.failed" and d.get("op_id") == op):
         return {"failed": str(d.get("error") or "context.write failed")}
     return None
@@ -519,6 +548,7 @@ def put(state: State, event: Event) -> Result:
         state = state.put(replace(stream, cursor=seq))
     items = resolve_put(state, event.subject, event.data, event.seq)
     day, first, op_id = datetime.fromtimestamp(event.at, UTC).date().isoformat(), items[0], f"ctx-op-{event.seq}"
+    held, rec_status = first["lane"].context_held, "queued" if first["lane"].context_held else "pending"
     run_id, files, records = event.data.get("run"), [], []
     for p in items:
         ex, rel_path, probe = p["existing"], p["path"], p["probe"]
@@ -531,7 +561,7 @@ def put(state: State, event: Event) -> Result:
             base_r = ex if has else Record(id=p["id"], wait=None, kind=p["kind"], path=rel_path, title="", status="")
             upd = {
                 "title": p["title"],
-                "status": "pending",
+                "status": rec_status,
                 "cites": cites,
                 "lane": first["lane"].id,
                 "repo": p["repo"],
@@ -543,6 +573,10 @@ def put(state: State, event: Event) -> Result:
         extra |= {"cites": list(cites)} if cites else {}
         files.append({"id": p["id"], "path": rel_path, "text": text, "title": p["title"]} | extra)
     recs = tuple((p["id"], p["path"]) for p in items)
+    single = {"text": files[0]["text"]} | {k: files[0][k] for k in ("pending", "cites") if k in files[0]}
+    head = {k: first[k] for k in ("repo", "base", "path", "id", "title")} | {"lane": first["lane"].id, "op": op_id}
+    tail = {"read": event.data.get("read", "")} | ({"run": run_id} if run_id is not None else {})
+    payload: dict[str, Any] = head | tail | ({"files": files} if len(files) > 1 else single)
     op = Pending(
         id=op_id,
         wait=None,
@@ -552,12 +586,9 @@ def put(state: State, event: Event) -> Result:
         record=first["id"],
         path=first["path"],
         records=recs,
+        queued=payload if held else None,
     )
-    single = {"text": files[0]["text"]} | {k: files[0][k] for k in ("pending", "cites") if k in files[0]}
-    head = {k: first[k] for k in ("repo", "base", "path", "id", "title")} | {"lane": first["lane"].id, "op": op.id}
-    tail = {"read": event.data.get("read", "")} | ({"run": run_id} if run_id is not None else {})
-    payload: dict[str, Any] = head | tail | ({"files": files} if len(files) > 1 else single)
-    return state.put(*records, op), [Effect("context.write", payload)]
+    return state.put(*records, op), ([] if held else [Effect("context.write", payload)])
 
 
 @on("context.written")
@@ -681,9 +712,16 @@ def retry_read(state: State, event: Event, op: Pending) -> Result:
 
 def failed_op(state: State, event: Event) -> Pending | None:
     kind, subj = event.data.get("kind"), event.subject
-    cands = (event.data.get("op"), f"ctx-op-{subj}", f"ctx-op-{subj.partition('.')[0]}")
-    for cid in cands:
+    ref = event.data.get("refused")
+    ref_op = ref["op"] if isinstance(ref, Mapping) and isinstance(ref.get("op"), str) else None
+    by_eff = next((p for p in state.of(Pending) if p.effect == subj and kind in (None, p.op)), None)
+    for cid in (event.data.get("op"), ref_op):
         if cid and isinstance(op := state.subjects.get(cid), Pending) and kind in (None, op.op):
+            return op
+    if by_eff is not None:
+        return by_eff
+    for cid in (f"ctx-op-{subj}", f"ctx-op-{subj.partition('.')[0]}"):
+        if isinstance(op := state.subjects.get(cid), Pending) and kind in (None, op.op):
             return op
     return None
 
@@ -780,7 +818,9 @@ def indexed(state: State, event: Event) -> Result:
     for rec in state.of(Record):
         if rec.id in upserted or rec.repo not in ("", repo_name):
             continue
-        locked = rec.status == "pending" and not (rec.repo in ("", repo_name) and rec.pr in settled)
+        locked = rec.status == "queued" or (
+            rec.status == "pending" and not (rec.repo in ("", repo_name) and rec.pr in settled)
+        )
         ln = bound_lane(state, repo_name, rec.id.partition("/")[0], rec.lane)
         obsolete = bool(rev and (rec.rev > rev or (ln is not None and ln.indexed_rev > rev)))
         gone = rec.path in removed_paths or bool(pfx and rec.commit and rec.path.startswith(pfx))
@@ -792,7 +832,9 @@ def indexed(state: State, event: Event) -> Result:
         ln = bound_lane(state, repo_name, item["project"], item.get("lane"))
         if rev and ((isinstance(ex, Record) and ex.rev > rev) or (ln is not None and ln.indexed_rev > rev)):
             continue
-        if isinstance(ex, Record) and ex.status == "pending" and not (ex.repo in ("", repo_name) and ex.pr in settled):
+        if isinstance(ex, Record) and (
+            ex.status == "queued" or (ex.status == "pending" and not (ex.repo in ("", repo_name) and ex.pr in settled))
+        ):
             continue
         was_closed = (
             isinstance(ex, Record) and ex.status == "pending" and ex.repo in ("", repo_name) and ex.pr in closed_prs
