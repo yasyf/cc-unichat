@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import struct
 import subprocess
@@ -471,3 +472,157 @@ async def test_an_empty_visual_fails_with_picture_error_while_a_valid_chart_draw
     vega = '{"data":{"values":[{"x":"a","y":2}]},"mark":"bar","encoding":{"x":{"field":"x"},"y":{"field":"y"}}}'
     out = await picture.draw("chart", vega, pics)
     assert out.is_file() and len(drawn) == 1 and png_box(out) == drawn_box(drawn[0])
+
+
+async def test_arch_picture_preserves_statuses_badges_roles_notes_and_zoomed_start(
+    tmp_path: Path, layers: tuple[Path, Path], drawn: list[str]
+) -> None:
+    pics = tmp_path / "pictures"
+    full = {
+        "arch": 1,
+        "name": "storage-map",
+        "title": "Storage architecture: settled core vs open decisions",
+        "nodes": [
+            {
+                "id": "api",
+                "kind": "service",
+                "name": "Write API",
+                "role": "Validates requests",
+                "status": "live",
+                "badges": [{"tone": "ok", "text": "Ruled"}],
+            },
+            {
+                "id": "wal",
+                "kind": "log",
+                "name": "Commit Log",
+                "role": "Appends durable entries",
+                "medium": "disk",
+                "tag": "NVME",
+                "status": "live",
+                "badges": [{"tone": "ok", "text": "Ruled"}],
+            },
+            {
+                "id": "compactor",
+                "kind": "worker",
+                "name": "Compactor",
+                "role": "Merges segments",
+                "status": "planned",
+                "badges": [{"tone": "ask", "text": "Open: trigger"}],
+            },
+            {
+                "id": "legacy",
+                "kind": "store",
+                "name": "Legacy Index",
+                "role": "Old per-host index",
+                "medium": "disk",
+                "status": "retired",
+                "badges": [{"tone": "warn", "text": "Retiring"}],
+            },
+        ],
+        "edges": [
+            {"from": "api", "to": "wal", "kind": "sync", "label": "append batch"},
+            {"from": "wal", "to": "compactor", "kind": "async", "label": "closed segment"},
+            {"from": "api", "to": "legacy", "kind": "control", "label": "shadow read"},
+        ],
+        "notes": [
+            {"on": "wal", "text": "Ruled: fsync before ack"},
+            {"on": "compactor", "text": "Open: size vs time"},
+            {"edge": {"from": "wal", "to": "compactor"}, "text": "Target: < 10s lag"},
+        ],
+    }
+    out = await picture.draw("arch", json.dumps(full), pics)
+    assert out.is_file() and png_box(out) == drawn_box(drawn[0])
+    dom = drawn[0]
+    assert 'class="smap clean printing"' in dom and 'class="smap clean compact' not in dom
+    for expected in (
+        "Validates requests",
+        "Appends durable entries",
+        "Merges segments",
+        "Old per-host index",
+        "PLANNED",
+        "RETIRED",
+        "Ruled",
+        "? Open: trigger",
+        "Retiring",
+        "Ruled: fsync before ack",
+        "Open: size vs time",
+        "Target: &lt; 10s lag",
+    ):
+        assert expected in dom
+
+    # Explicit semantics only: no badges or LIVE pill invented when omitted from input.
+    status_only = {
+        "arch": 1,
+        "name": "status-only",
+        "title": "Explicit statuses only",
+        "nodes": [
+            {"id": "a", "kind": "service", "name": "Gate", "role": "Checks tokens", "status": "live"},
+            {"id": "b", "kind": "worker", "name": "Worker", "role": "Runs jobs", "status": "planned"},
+        ],
+        "edges": [{"from": "a", "to": "b", "kind": "async", "label": "enqueue"}],
+        "notes": [{"on": "b", "text": "Open: backoff"}],
+    }
+    out_plain = await picture.draw("arch", json.dumps(status_only), pics)
+    assert out_plain.is_file() and png_box(out_plain) == drawn_box(drawn[1])
+    dom_plain = drawn[1]
+    assert 'class="bd ' not in dom_plain and 'class="bub"' not in dom_plain
+    assert "LIVE</tspan>" not in dom_plain and "PLANNED</tspan>" in dom_plain
+    assert "Checks tokens" in dom_plain and "Runs jobs" in dom_plain and "Open: backoff" in dom_plain
+
+    # Zoomed-in start.node view frames tightly onto the inside layer instead of overview bounds.
+    zoomed = {
+        "arch": 1,
+        "name": "query-engine",
+        "title": "Zoomed into planner",
+        "start": {"node": "planner"},
+        "nodes": [
+            {"id": "gw", "kind": "service", "name": "Gateway", "role": "Routes requests"},
+            {
+                "id": "planner",
+                "kind": "service",
+                "name": "Planner",
+                "role": "Builds query plans",
+                "nodes": [
+                    {
+                        "id": "parser",
+                        "kind": "service",
+                        "name": "Parser",
+                        "role": "Parses SQL",
+                        "status": "live",
+                        "badges": [{"tone": "ok", "text": "Ruled"}],
+                    },
+                    {
+                        "id": "opt",
+                        "kind": "service",
+                        "name": "Optimizer",
+                        "role": "Picks join order",
+                        "status": "planned",
+                        "badges": [{"tone": "ask", "text": "Open: stats"}],
+                    },
+                ],
+            },
+        ],
+        "edges": [{"from": "gw", "to": "parser", "label": "SQL"}, {"from": "parser", "to": "opt", "label": "AST"}],
+        "notes": [{"on": "opt", "text": "Open: histograms"}],
+    }
+    out_zoomed = await picture.draw("arch", json.dumps(zoomed), pics)
+    assert out_zoomed.is_file() and png_box(out_zoomed) == drawn_box(drawn[2])
+    dom_zoomed = drawn[2]
+    assert 'class="smap clean printing focused inside"' in dom_zoomed
+    assert "Parses SQL" in dom_zoomed and "Picks join order" in dom_zoomed
+    assert "? Open: stats" in dom_zoomed and "PLANNED" in dom_zoomed and "Open: histograms" in dom_zoomed
+    # Tightly framed height is well below overview height (~1400 px at 2x).
+    assert png_box(out_zoomed)[1] < 1000
+
+
+def test_picture_named_invalidates_when_site_package_pin_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "visuals.js").write_text("export async function draw() {}\n")
+    (site / "package.json").write_text('{"dependencies":{"cc-ui":"github:yasyf/cc-ui#v0.4.5"}}\n')
+    monkeypatch.setattr(picture, "SITE", site)
+    before = picture.named("arch", "{}", {})
+    (site / "package.json").write_text('{"dependencies":{"cc-ui":"github:yasyf/cc-ui#v0.4.6"}}\n')
+    assert picture.named("arch", "{}", {}) != before

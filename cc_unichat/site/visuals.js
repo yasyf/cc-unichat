@@ -63,6 +63,11 @@ const CSS = `
 .visual-scroll-cue{display:none;position:sticky;right:0;float:right;margin-top:4px;padding:1px 7px;border-radius:999px;background:#eef3ee;border:1px solid #d4dfd5;color:#266b5c;font:500 10px/1.5 ${SANS};pointer-events:none}
 .visual-scroll-more>.visual-scroll-cue{display:inline-block}
 .smap svg g.strip:has(> .k-ink3 ~ .k-ink3 ~ .k-ink3){transform-box:fill-box;transform-origin:left center;transform:scale(.7)}
+:root[data-print] .smap svg .bd.pass .face{fill:var(--wb-green-soft);stroke:var(--wb-green)}
+:root[data-print] .smap svg .bd.pass .t-ink3{fill:var(--wb-green)}
+:root[data-print] .smap svg .bub path{fill:color-mix(in srgb,var(--wb-marker) 13%,var(--wb-paper));stroke:var(--wb-marker)}
+:root[data-print] .smap svg .bub text{fill:var(--wb-marker)}
+:root[data-print] .smap svg .pill.warn rect{fill:var(--wb-amber-soft)}
 `;
 
 // A target repo lists grammars under [site] grammars in its .claude/unichat/config.toml; the daemon serves them at
@@ -364,6 +369,23 @@ async function arch(host, source) {
   const drawn = mount(host, JSON.parse(source), { key: false });
   await drawn.ready;
   if (drawn.problems.length) throw new Error(drawn.problems.join("; "));
+  if (!host.ownerDocument.documentElement.hasAttribute("data-print")) return;
+  const smap = host.querySelector(".smap");
+  const svg = smap?.querySelector(".smap-svg");
+  const canvas = smap?.querySelector(".smap-canvas");
+  const inside = smap?.classList.contains("inside");
+  const bb = svg?.querySelector(inside ? ".inside-layer" : ".overview")?.getBBox();
+  if (bb && bb.width > 0 && bb.height > 0 && canvas) {
+    const pad = inside ? Math.max(8, Math.min(bb.width, bb.height) * 0.08) : 20;
+    const vw = bb.width + pad * 2, vh = bb.height + pad * 2;
+    const want = `${bb.x - pad} ${bb.y - pad} ${vw} ${vh}`, ratio = `${Math.ceil(vw)} / ${Math.ceil(vh)}`;
+    const lock = () => {
+      if (svg.getAttribute("viewBox") !== want) svg.setAttribute("viewBox", want);
+      if (canvas.style.aspectRatio !== ratio) canvas.style.aspectRatio = ratio;
+    };
+    lock();
+    new MutationObserver(lock).observe(svg, { attributes: true, attributeFilter: ["viewBox"] });
+  }
 }
 
 export async function draw(host, kind, source) {
