@@ -59,7 +59,7 @@ def running(state: State, task: Task) -> tuple[list[str], int]:
 
 
 def capped(role: str) -> bool:
-    return role == JOB or role != "judge" and PROFILES["role"][role]["host"] in ("remote", CURSOR)
+    return role not in ("owner", "side", "judge", "parent")
 
 
 def host(run: Run) -> str | None:

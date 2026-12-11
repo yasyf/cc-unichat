@@ -621,7 +621,7 @@ async def test_remote_builder_delegates_mac_work_to_operator_task_under_same_ask
     execs = {**EXECUTORS, "judge": judge, "react": react, "publish": publish, "title": title, "run.start": start_stub}
     execs["run.follow"] = lambda id, effect, state: asyncio.sleep(3600)
     d = Daemon(Log(tmp_path / "delegate.db"), execs)
-    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 1})
+    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 3})
     d.submit("owner.said", "C1/1.0", {"text": "mac work", "channel": "C1"})
     await asyncio.sleep(0.05)
     d.submit("owner.said", "C2/1.0", {"text": "other lane", "channel": "C2"})
