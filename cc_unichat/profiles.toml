@@ -175,3 +175,10 @@ gemini = { input_tokens = 3.0, output_tokens = 15.0, cache_read_input_tokens = 0
 approval = false
 admin_merge = true
 email = "709645+yasyf@users.noreply.github.com"
+
+[resources]
+complete = false
+scopes = []
+task_tag_keys = []
+lane_tag_keys = []
+lane_rules = []

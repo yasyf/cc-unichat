@@ -10,7 +10,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spend
+from . import changes, clock, context, doc, hosts, picture, prcard, reduce, resources, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -181,8 +181,11 @@ class Daemon:
         replay: Callable[[Log], State] = Log.replay,
         *,
         defer: bool = False,
+        inventory: resources.Inventory | None = None,
+        resources_cfg: Mapping[str, Any] | None = None,
     ) -> None:
         self.log, self.executors, self.now, self._replay = log, executors, now, replay
+        self.inventory, self.resources_cfg = inventory, resources_cfg
         self.ready = not defer
         self.state = State() if defer else replay(log)
         self.timer: asyncio.TimerHandle | None = None
@@ -373,17 +376,26 @@ class Daemon:
             for r in state.of(Run)
             if r.role != "judge" and r.released is None and hosts.holds(r) and reduce.lane_of_run(state, r) == lane_id
         ]
-        info = reduce.lane_resources(state, lane_id, self.log.last_at("host.released", hist))
+        info = resources.report(
+            state,
+            lane_id,
+            self.log.last_at("host.released", hist),
+            provider=self.inventory,
+            cfg=self.resources_cfg,
+        )
         cl, eff_owner = (
             state.subjects.get(f"cleanup-{lane_id}"),
             reduce.surviving_owner(state, lane_id, ln.cleanup_owner),
         )
         c_open = isinstance(cl, Cleanup) and cl.open
+        ext_unres = info["cloud_coverage"]["ownership"]["unresolved"]
         c_status = (
             "supervised"
             if c_open
             else "handed_off"
-            if eff_owner and (info["retained"] or (isinstance(cl, Cleanup) and cl.resources))
+            if eff_owner and (info["retained"] or ext_unres or (isinstance(cl, Cleanup) and cl.resources))
+            else "owner_required"
+            if ext_unres
             else "verified_recorded"
         )
         cur_id, tasks = (
@@ -420,6 +432,8 @@ class Daemon:
             "resources": info["resources"],
             "confirmed_absence": info["confirmed_absence"],
             "unknown_coverage": info["unknown_coverage"],
+            "cloud_coverage": info["cloud_coverage"],
+            "launch_path_gaps": info["launch_path_gaps"],
         }
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
