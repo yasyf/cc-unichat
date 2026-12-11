@@ -48,20 +48,7 @@ USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cach
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
 LANE_QUIET = frozenset({"pending", "held", "run", "wait", "asks"})
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
-ROW_FIELDS = (
-    "id",
-    "kind",
-    "role",
-    "status",
-    "outcome",
-    "title",
-    "words",
-    "supersedes",
-    "head",
-    "ready",
-    "queued",
-    "checks",
-)
+ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued checks".split())
 PLUGIN = Path(__file__).with_name("plugin")
 Spool = tuple[dict[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
 
@@ -179,8 +166,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
     unseen = {r.about for r in fresh if last is None or r.finished > after}
     tasks = [t for t in all_tasks if t.open or t.id in unseen]
     runs = [r for r in state.of(Run) if r.about in {t.id for t in tasks if t.open} and r.role != "judge"]
-    scopes = ruling_scopes(state, subject, seen, lane)
-    applying = [r for r in state.of(Ruling) if r.scope in scopes or r.scope not in state.subjects]
+    scopes, rulings = ruling_scopes(state, subject, seen, lane), list(state.of(Ruling))
+    sup = {s for r in rulings if (s := r.supersedes) and s != r.id and re.fullmatch(r"ruling-[0-9]+", s)}
+    applying = [r for r in rulings if r.id not in sup and (r.scope in scopes or r.scope not in state.subjects)]
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
     is_lane, summaries = isinstance(subject, Lane), ask_summaries(state, runs_by(state))
     rows = [open_row(state, s, is_lane, summaries) for s in work if s.id not in seen and not isinstance(s, Task | Run)]
