@@ -2610,3 +2610,1036 @@ def test_context_put_renumbers_unindexed_guessed_id_and_allows_valid_edits_and_r
     )
 
     assert log.replay() == state
+
+
+def read_daemon(db: Path) -> tuple[Daemon, list[Effect]]:
+    started: list[Effect] = []
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        if effect.kind == "run.start":
+            started.append(effect)
+        return None
+
+    executors = {"context.read": context.read, "context.write": noop, "channel.create": noop, "run.start": noop}
+    return Daemon(Log(db), executors), started
+
+
+@pytest.mark.anyio
+async def test_failed_context_read_recovers_without_further_merge_and_cleans_temp_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    plans = clone / "context/store-v2/plans"
+    plans.mkdir(parents=True)
+    (plans / "CH01-a.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# A\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    daemon, started = read_daemon(tmp_path / "log.db")
+    daemon.submit("lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"})
+    await asyncio.gather(*daemon.running)
+    assert "store-v2/CH01" in daemon.state.subjects
+
+    (plans / "CH02-b.md").write_text("---\nid: CH02\nkind: chunk\nstatus: open\n---\n# B\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "add CH02")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    real_git, attempts, waited = context.git, 0, []
+    wait_entered, release_wait = asyncio.Event(), asyncio.Event()
+
+    async def flaky_git(path: Path, *args: str) -> str:
+        nonlocal attempts
+        if path == clone and args and args[0] == "fetch":
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError(
+                    "git fetch origin HEAD: fatal: unable to access '...': Recv failure: Operation timed out"
+                )
+            if attempts == 2:
+                await asyncio.Event().wait()
+        return await real_git(path, *args)
+
+    async def gated_wait(seconds: float) -> None:
+        waited.append(seconds)
+        if len(waited) == 1:
+            wait_entered.set()
+            await release_wait.wait()
+            monkeypatch.setattr(context, "CONFIG_TIMEOUT", 0.05)
+        else:
+            monkeypatch.setattr(context, "CONFIG_TIMEOUT", 60.0)
+
+    monkeypatch.setattr(context, "git", flaky_git)
+    monkeypatch.setattr(context, "config_wait", gated_wait)
+    daemon.submit("context.merged", "o/docs", {"commit": sha1, "number": 10})
+    await wait_entered.wait()
+
+    assert len(daemon.log.pending()) == 1 and daemon.log.pending()[0][1].kind == "context.read"
+    assert "store-v2/CH02" not in daemon.state.subjects
+    assert [e for e in daemon.log.events() if e.kind == "context.failed"] == []
+    assert started == []
+
+    release_wait.set()
+    await asyncio.gather(*daemon.running)
+    assert attempts == 3 and waited == list(context.CONFIG_BACKOFF[:2])
+    assert daemon.state["store-v2/CH02"].commit == sha1 and daemon.state["store-v2/CH02"].status == "open"
+    assert daemon.state["lane-store"].indexed == sha1
+    assert git(context.checkout_dir("o/docs", tmp_path), "rev-parse", "HEAD") == sha1
+    assert git(clone, "for-each-ref", "refs/ccu/fetch/") == ""
+    assert daemon.log.pending() == [] and daemon.state.defects == {}
+    assert [e for e in daemon.log.events() if e.kind == "context.failed"] == []
+    assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_context_read_retry_preserves_scoped_base_and_merge_pr_number_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    store_plans = clone / "context/store-v2/plans"
+    other_plans = clone / "context/other-v2/plans"
+    store_plans.mkdir(parents=True)
+    other_plans.mkdir(parents=True)
+    ch01_same = "---\nid: CH01\nkind: chunk\nstatus: done\nupdated: 2026-12-07\nlane: lane-store\n---\n# Keep\n"
+    (store_plans / "CH00-drop.md").write_text("---\nid: CH00\nkind: chunk\nstatus: open\n---\n# Drop\n")
+    (store_plans / "CH01-keep.md").write_text(ch01_same)
+    (other_plans / "CH01-other.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Other\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed two projects")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha0 = git(clone, "rev-parse", "HEAD")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    real_git, waited, fail_next = context.git, [], True
+
+    async def fail_once(path: Path, *args: str) -> str:
+        nonlocal fail_next
+        if path == clone and args and args[0] == "fetch" and fail_next:
+            fail_next = False
+            raise RuntimeError("git fetch origin HEAD: The requested URL returned error: 503")
+        return await real_git(path, *args)
+
+    async def fast_wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(context, "git", fail_once)
+    monkeypatch.setattr(context, "config_wait", fast_wait)
+    daemon, _ = read_daemon(tmp_path / "log.db")
+    daemon.state = daemon.state.put(
+        Lane(id="lane-other", wait=None, channel="web/lane-other", context="o/docs:context/other-v2")
+    )
+    daemon.submit("lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"})
+    await asyncio.gather(*daemon.running)
+    assert waited == [context.CONFIG_BACKOFF[0]]
+    assert {"store-v2/CH00", "store-v2/CH01"} <= set(daemon.state.subjects)
+    assert "other-v2/CH01" not in daemon.state.subjects
+    assert daemon.state["lane-store"].indexed == sha0 and daemon.state["lane-other"].indexed is None
+    assert [p for p in daemon.state.of(context.Pending)] == []
+
+    daemon.submit(
+        "context.put",
+        "lane-store",
+        {
+            "read": sha0,
+            "files": [
+                {"name": "CH01-keep.md", "text": ch01_same},
+                {"name": "ch02.md", "text": "---\nkind: chunk\n---\n# Added\n"},
+            ],
+        },
+    )
+    daemon.submit(
+        "context.written",
+        "store-v2/CH01",
+        {
+            "repo": "o/docs",
+            "path": "context/store-v2/plans/CH01-keep.md",
+            "ids": ["store-v2/CH01", "store-v2/CH02"],
+            "pr": "https://github.com/o/docs/pull/31",
+        },
+    )
+    assert (daemon.state["store-v2/CH01"].status, daemon.state["store-v2/CH01"].pr) == ("pending", 31)
+    assert (daemon.state["store-v2/CH02"].status, daemon.state["store-v2/CH02"].pr) == ("pending", 31)
+
+    (store_plans / "CH00-drop.md").unlink()
+    (store_plans / "CH02-added.md").write_text("---\nid: CH02\nkind: chunk\nstatus: open\n---\n# Added\n")
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "merge PR 31")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    fail_next, waited[:] = True, []
+    daemon.submit("context.merged", "o/docs", {"commit": sha1, "number": 31})
+    await asyncio.gather(*daemon.running)
+    assert waited == [context.CONFIG_BACKOFF[0]]
+    assert "store-v2/CH00" not in daemon.state.subjects
+    assert (
+        daemon.state["store-v2/CH01"].status,
+        daemon.state["store-v2/CH01"].commit,
+        daemon.state["store-v2/CH01"].pr,
+    ) == ("done", sha1, None)
+    assert (
+        daemon.state["store-v2/CH02"].status,
+        daemon.state["store-v2/CH02"].commit,
+        daemon.state["store-v2/CH02"].pr,
+    ) == ("open", sha1, None)
+    assert daemon.state["lane-store"].indexed == sha1
+    assert daemon.log.pending() == []
+    assert [e for e in daemon.log.events() if e.kind == "context.failed"] == []
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_persistent_transient_context_read_failure_is_bounded_with_no_runaway_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    (clone / "context/store-v2/plans").mkdir(parents=True)
+    (clone / "context/store-v2/plans/CH01-a.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# A\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    daemon, started = read_daemon(tmp_path / "log.db")
+    daemon.submit("lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"})
+    await asyncio.gather(*daemon.running)
+
+    real_git, attempts, waited = context.git, 0, []
+
+    async def always_timeout(path: Path, *args: str) -> str:
+        nonlocal attempts
+        if path == clone and args and args[0] == "fetch":
+            attempts += 1
+            raise RuntimeError(
+                "git fetch origin HEAD: fatal: unable to access '...': Recv failure: Operation timed out"
+            )
+        return await real_git(path, *args)
+
+    async def fast_wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(context, "git", always_timeout)
+    monkeypatch.setattr(context, "config_wait", fast_wait)
+    daemon.submit("context.merged", "o/docs", {"commit": "deadbeef", "number": 44})
+    await asyncio.gather(*daemon.running)
+
+    assert attempts == 1 + len(context.CONFIG_BACKOFF)
+    assert waited == list(context.CONFIG_BACKOFF)
+    failed = [e for e in daemon.log.events() if e.kind == "context.failed"]
+    assert len(failed) == 1 and failed[0].data["op"] == "context.read" and failed[0].data["number"] == 44
+    assert "Operation timed out" in failed[0].data["error"]
+    assert len(started) == 1
+    assert daemon.log.pending() == []
+    assert list(daemon.state.of(context.Pending)) == []
+    assert daemon.state.defects == {}
+    assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        pytest.param("fatal: couldn't find remote ref HEAD", id="missing-remote-ref"),
+        pytest.param("remote: Repository not found.", id="repository-not-found"),
+        pytest.param("fatal: Authentication failed for 'https://example.invalid/o/docs.git/'", id="auth-failed"),
+    ],
+)
+async def test_permanent_context_read_error_fails_immediately_without_retrying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr: str
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    (clone / "README.md").write_text("hi\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "init")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    real_git, attempts, waited = context.git, 0, []
+
+    async def perm_fail(path: Path, *args: str) -> str:
+        nonlocal attempts
+        if path == clone and args and args[0] == "fetch":
+            attempts += 1
+            raise RuntimeError(f"git fetch origin HEAD: {stderr}")
+        return await real_git(path, *args)
+
+    async def record_wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(context, "git", perm_fail)
+    monkeypatch.setattr(context, "config_wait", record_wait)
+    daemon, _ = read_daemon(tmp_path / "log.db")
+    daemon.submit("context.merged", "o/docs", {"commit": "deadbeef", "number": 45})
+    await asyncio.gather(*daemon.running)
+
+    assert attempts == 1 and waited == []
+    failed = [e for e in daemon.log.events() if e.kind == "context.failed"]
+    assert len(failed) == 1 and stderr in failed[0].data["error"]
+    assert daemon.log.pending() == [] and list(daemon.state.of(context.Pending)) == []
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_retrying_and_concurrent_context_reads_never_regress_a_later_successful_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    plans = clone / "context/store-v2/plans"
+    plans.mkdir(parents=True)
+    (plans / "CH00-old.md").write_text("---\nid: CH00\nkind: chunk\nstatus: open\n---\n# Old0\n")
+    (plans / "CH01-item.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# V0\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "v0")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    daemon, _ = read_daemon(tmp_path / "log.db")
+    daemon.submit("lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"})
+    await asyncio.gather(*daemon.running)
+
+    (plans / "CH01-item.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# V1\n")
+    git(clone, "commit", "-qam", "v1")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    real_git, fail_first = context.git, True
+    wait_entered, release_wait = asyncio.Event(), asyncio.Event()
+
+    async def fail_first_fetch(path: Path, *args: str) -> str:
+        nonlocal fail_first
+        if path == clone and args and args[0] == "fetch" and fail_first:
+            fail_first = False
+            raise RuntimeError("git fetch origin HEAD: Recv failure: Connection reset by peer")
+        return await real_git(path, *args)
+
+    async def gated_wait(seconds: float) -> None:
+        wait_entered.set()
+        await release_wait.wait()
+
+    monkeypatch.setattr(context, "git", fail_first_fetch)
+    monkeypatch.setattr(context, "config_wait", gated_wait)
+    daemon.submit("context.merged", "o/docs", {"commit": sha1, "number": 11})
+    await wait_entered.wait()
+    first_task = next(iter(daemon.running))
+
+    (plans / "CH00-old.md").unlink()
+    (plans / "CH01-item.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# V2\n")
+    (plans / "CH02-new.md").write_text("---\nid: CH02\nkind: chunk\nstatus: open\n---\n# New2\n")
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "v2")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha2 = git(clone, "rev-parse", "HEAD")
+
+    daemon.submit("context.merged", "o/docs", {"commit": sha2, "number": 12})
+    other = [t for t in daemon.running if t is not first_task]
+    await asyncio.gather(*other)
+    assert daemon.state["store-v2/CH01"].title == "V2"
+    assert "store-v2/CH00" not in daemon.state.subjects and "store-v2/CH02" in daemon.state.subjects
+    assert daemon.state["lane-store"].indexed == sha2
+
+    release_wait.set()
+    await asyncio.gather(*daemon.running)
+    assert daemon.state["store-v2/CH01"].title == "V2"
+    assert "store-v2/CH00" not in daemon.state.subjects and "store-v2/CH02" in daemon.state.subjects
+    assert daemon.state["lane-store"].indexed == sha2
+    assert git(context.checkout_dir("o/docs", tmp_path), "rev-parse", "HEAD") == sha2
+
+    (plans / "CH01-item.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# V3\n")
+    git(clone, "commit", "-qam", "v3")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha3 = git(clone, "rev-parse", "HEAD")
+
+    hold_entered, release_hold, held_once, seen_indexed_before_second_fetch = (
+        asyncio.Event(),
+        asyncio.Event(),
+        False,
+        [],
+    )
+
+    async def hold_third_fetch(path: Path, *args: str) -> str:
+        nonlocal held_once
+        if path == clone and args and args[0] == "fetch":
+            if not held_once:
+                held_once = True
+                out = await real_git(path, *args)
+                hold_entered.set()
+                await release_hold.wait()
+                return out
+            seen_indexed_before_second_fetch.append(daemon.state["lane-store"].indexed)
+        return await real_git(path, *args)
+
+    monkeypatch.setattr(context, "git", hold_third_fetch)
+    before_count = len([e for e in daemon.log.events() if e.kind == "context.indexed"])
+    daemon.submit("context.merged", "o/docs", {"commit": sha3, "number": 13})
+    await hold_entered.wait()
+
+    (plans / "CH01-item.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# V4\n")
+    git(clone, "commit", "-qam", "v4")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha4 = git(clone, "rev-parse", "HEAD")
+    daemon.submit("context.merged", "o/docs", {"commit": sha4, "number": 14})
+    await asyncio.sleep(0)
+
+    release_hold.set()
+    await asyncio.gather(*daemon.running)
+    indexed_commits = [e.data["commit"] for e in daemon.log.events() if e.kind == "context.indexed"][before_count:]
+    assert indexed_commits == [sha3, sha4]
+    assert seen_indexed_before_second_fetch == [sha3]
+    assert daemon.state["store-v2/CH01"].title == "V4"
+    assert daemon.state["lane-store"].indexed == sha4
+    assert git(context.checkout_dir("o/docs", tmp_path), "rev-parse", "HEAD") == sha4
+    assert [e for e in daemon.log.events() if e.kind == "context.failed"] == []
+    assert daemon.log.pending() == []
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_restart_during_context_read_backoff_replays_outbox_and_indexes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    plans = clone / "context/store-v2/plans"
+    plans.mkdir(parents=True)
+    (plans / "CH01-a.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# A\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha0 = git(clone, "rev-parse", "HEAD")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    db = tmp_path / "log.db"
+    first, _ = read_daemon(db)
+    first.submit("lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"})
+    await asyncio.gather(*first.running)
+    assert first.state["lane-store"].indexed == sha0
+
+    (plans / "CH02-b.md").write_text("---\nid: CH02\nkind: chunk\nstatus: open\n---\n# B\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "add CH02")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    real_git, wait_entered = context.git, asyncio.Event()
+
+    async def fail_fetch(path: Path, *args: str) -> str:
+        if path == clone and args and args[0] == "fetch":
+            raise RuntimeError(
+                "git fetch origin HEAD: fatal: unable to access '...': Recv failure: Operation timed out"
+            )
+        return await real_git(path, *args)
+
+    async def hold_wait(seconds: float) -> None:
+        wait_entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(context, "git", fail_fetch)
+    monkeypatch.setattr(context, "config_wait", hold_wait)
+    first.submit("context.merged", "o/docs", {"commit": sha1, "number": 21})
+    await wait_entered.wait()
+    for task in list(first.running):
+        task.cancel()
+    await asyncio.gather(*first.running, return_exceptions=True)
+    pending = first.log.pending()
+    assert len(pending) == 1 and pending[0][1].kind == "context.read"
+    assert pending[0][1].data["number"] == 21 and pending[0][1].data["since"] == [sha0]
+    assert "store-v2/CH02" not in first.state.subjects
+    first.log.db.close()
+
+    monkeypatch.setattr(context, "git", real_git)
+    restarted, _ = read_daemon(db)
+    restarted.resume()
+    await asyncio.gather(*restarted.running)
+    assert restarted.state["store-v2/CH02"].commit == sha1
+    assert restarted.state["lane-store"].indexed == sha1
+    assert git(context.checkout_dir("o/docs", tmp_path), "rev-parse", "HEAD") == sha1
+    assert restarted.log.pending() == []
+    assert [e for e in restarted.log.events() if e.kind == "context.failed"] == []
+    restarted.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_backoff_retry_preserves_newer_pending_edits_checks_sibling_scopes_identical_bytes_and_later_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    store_plans = clone / "context/store-v2/plans"
+    other_plans = clone / "context/other-v2/plans"
+    store_plans.mkdir(parents=True)
+    other_plans.mkdir(parents=True)
+    (store_plans / "CH01-alpha.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Alpha V0\n")
+    (store_plans / "CH03-gamma.md").write_text("---\nid: CH03\nkind: chunk\nstatus: open\n---\n# Gamma V0\n")
+    (store_plans / "CH05-same.md").write_text("---\nid: CH05\nkind: chunk\nstatus: done\n---\n# Same V0\n")
+    (store_plans / "master.md").write_text("---\nid: master\nkind: master-plan\nstatus: open\n---\n# Master V0\n")
+    (other_plans / "CH01-sibling.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Sibling V0\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "v0")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context", "required": ["lint"]}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    daemon, started = read_daemon(tmp_path / "log.db")
+    daemon.submit("lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"})
+    daemon.submit("lane.configured", "lane-other", {"model": "fable", "context": "o/docs:context/other-v2"})
+    await asyncio.gather(*daemon.running)
+
+    # Read #1a (PR #11) and Read #1b (PR #10) BOTH enter backoff before sha2, so both carry reducer-built since=[sha0].
+    (store_plans / "CH01-alpha.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Alpha V1\n")
+    git(clone, "commit", "-qam", "v1")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    real_git, fail_count = context.git, 2
+    waits: list[asyncio.Event] = [asyncio.Event(), asyncio.Event()]
+    releases: list[asyncio.Event] = [asyncio.Event(), asyncio.Event()]
+    wait_idx = 0
+
+    async def fail_selected_fetches(path: Path, *args: str) -> str:
+        nonlocal fail_count
+        if path == clone and args and args[0] == "fetch" and fail_count > 0:
+            fail_count -= 1
+            raise RuntimeError("git fetch origin HEAD: Recv failure: Connection reset by peer")
+        return await real_git(path, *args)
+
+    async def gated_wait(seconds: float) -> None:
+        nonlocal wait_idx
+        slot = wait_idx
+        wait_idx += 1
+        waits[slot].set()
+        await releases[slot].wait()
+
+    monkeypatch.setattr(context, "git", fail_selected_fetches)
+    monkeypatch.setattr(context, "config_wait", gated_wait)
+    daemon.submit("context.merged", "o/docs", {"commit": sha1, "number": 11})
+    await waits[0].wait()
+    first_retry = next(iter(daemon.running))
+    daemon.submit("context.merged", "o/docs", {"commit": sha1, "number": 10})
+    await waits[1].wait()
+    second_retry = next(t for t in daemon.running if t is not first_retry)
+
+    # During backoff, Read #2 (PR #12) indexes main at sha2 across both scopes and deletes master.md.
+    ch05_v2 = "---\nid: CH05\nkind: chunk\nstatus: done\nupdated: 2026-12-11\nlane: lane-store\n---\n# Same V2\n"
+    (store_plans / "CH01-alpha.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Alpha V2\n")
+    (store_plans / "CH03-gamma.md").write_text("---\nid: CH03\nkind: chunk\nstatus: open\n---\n# Gamma V2\n")
+    (store_plans / "CH05-same.md").write_text(ch05_v2)
+    (store_plans / "master.md").unlink()
+    (other_plans / "CH01-sibling.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Sibling V2\n")
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "v2")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha2 = git(clone, "rev-parse", "HEAD")
+
+    daemon.submit("context.merged", "o/docs", {"commit": sha2, "number": 12})
+    await asyncio.gather(*(t for t in daemon.running if t not in (first_retry, second_retry)))
+    assert daemon.state["lane-store"].indexed == sha2 and daemon.state["lane-other"].indexed == sha2
+    assert "store-v2/master" not in daemon.state.subjects
+
+    # Open edits started on sha2 before Read #1a / Read #1b retry:
+    # - PR #77: differing edit on store-v2/CH01 (same file as stale diff)
+    # - PR #79: differing edit on a different file store-v2/CH03 (also in stale diff)
+    # - PR #81: differing edit in sibling scope other-v2/CH01 (also in stale diff)
+    # - PR #82: brand-new record store-v2/CH06
+    # - PR #83: identical-byte edit on store-v2/CH05 + brand-new store-v2/CH07
+    # - PR #84: newly recreated store-v2/master at a path deleted in stale diff
+    daemon.submit(
+        "context.put",
+        "lane-store",
+        {"read": sha2, "name": "CH01-alpha.md", "text": "---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Draft 77\n"},
+    )
+    daemon.submit(
+        "context.written",
+        "store-v2/CH01",
+        {"repo": "o/docs", "path": "context/store-v2/plans/CH01-alpha.md", "pr": "https://github.com/o/docs/pull/77"},
+    )
+    daemon.submit(
+        "context.put",
+        "lane-store",
+        {"read": sha2, "name": "CH03-gamma.md", "text": "---\nid: CH03\nkind: chunk\nstatus: open\n---\n# Draft 79\n"},
+    )
+    daemon.submit(
+        "context.written",
+        "store-v2/CH03",
+        {"repo": "o/docs", "path": "context/store-v2/plans/CH03-gamma.md", "pr": "https://github.com/o/docs/pull/79"},
+    )
+    daemon.submit(
+        "context.put",
+        "lane-other",
+        {
+            "read": sha2,
+            "name": "CH01-sibling.md",
+            "text": "---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Sibling Draft 81\n",
+        },
+    )
+    daemon.submit(
+        "context.written",
+        "other-v2/CH01",
+        {"repo": "o/docs", "path": "context/other-v2/plans/CH01-sibling.md", "pr": "https://github.com/o/docs/pull/81"},
+    )
+    daemon.submit(
+        "context.put",
+        "lane-store",
+        {"read": sha2, "name": "new.md", "text": "---\nkind: chunk\nstatus: open\n---\n# Brand New 82\n"},
+    )
+    daemon.submit(
+        "context.written",
+        "store-v2/CH06",
+        {
+            "repo": "o/docs",
+            "path": "context/store-v2/plans/CH06-brand-new-82.md",
+            "pr": "https://github.com/o/docs/pull/82",
+        },
+    )
+    daemon.submit(
+        "context.put",
+        "lane-store",
+        {
+            "read": sha2,
+            "files": [
+                {"name": "CH05-same.md", "text": ch05_v2},
+                {"name": "new7.md", "text": "---\nkind: chunk\nstatus: open\n---\n# Paired 83\n"},
+            ],
+        },
+    )
+    daemon.submit(
+        "context.written",
+        "store-v2/CH05",
+        {
+            "repo": "o/docs",
+            "path": "context/store-v2/plans/CH05-same.md",
+            "ids": ["store-v2/CH05", "store-v2/CH07"],
+            "pr": "https://github.com/o/docs/pull/83",
+        },
+    )
+    daemon.submit(
+        "context.put",
+        "lane-store",
+        {"read": sha2, "name": "master.md", "text": "---\nid: master\nkind: master-plan\n---\n# Master Draft 84\n"},
+    )
+    daemon.submit(
+        "context.written",
+        "store-v2/master",
+        {"repo": "o/docs", "path": "context/store-v2/plans/master.md", "pr": "https://github.com/o/docs/pull/84"},
+    )
+
+    # Redundant Read #1a retries at the SAME main SHA (sha2): every open PR association must survive.
+    releases[0].set()
+    await first_retry
+    assert (
+        daemon.state["store-v2/CH01"].status,
+        daemon.state["store-v2/CH01"].title,
+        daemon.state["store-v2/CH01"].commit,
+        daemon.state["store-v2/CH01"].pr,
+    ) == ("pending", "Draft 77", sha2, 77)
+    assert (
+        daemon.state["store-v2/CH03"].status,
+        daemon.state["store-v2/CH03"].title,
+        daemon.state["store-v2/CH03"].pr,
+    ) == ("pending", "Draft 79", 79)
+    assert (
+        daemon.state["other-v2/CH01"].status,
+        daemon.state["other-v2/CH01"].title,
+        daemon.state["other-v2/CH01"].pr,
+    ) == ("pending", "Sibling Draft 81", 81)
+    assert (daemon.state["store-v2/CH06"].status, daemon.state["store-v2/CH06"].pr) == ("pending", 82)
+    assert (daemon.state["store-v2/CH05"].status, daemon.state["store-v2/CH05"].pr) == ("pending", 83)
+    assert (daemon.state["store-v2/CH07"].status, daemon.state["store-v2/CH07"].pr) == ("pending", 83)
+    assert (daemon.state["store-v2/master"].status, daemon.state["store-v2/master"].pr) == ("pending", 84)
+
+    # Required check failure on open PR #77 is delivered via webhook and wakes lane-store.
+    started.clear()
+    webhook.deliver(
+        daemon,
+        "o/docs",
+        {"event": "check_run", "numbers": [77], "head": "pr77", "check": {"lint": "failure"}},
+    )
+    await asyncio.gather(*(t for t in daemon.running if t is not second_retry))
+    assert daemon.state["store-v2/CH01"].status == "failed" and daemon.state["store-v2/CH01"].pr == 77
+    assert any(e.kind == "context.failed" and e.data.get("pr") == 77 for e in daemon.log.events())
+    assert len(started) == 1
+
+    # Harder interleaving: an unrelated PR advances origin/main to sha3 BEFORE Read #1b (still holding since=[sha0])
+    # wakes from backoff. Unchanged blobs at sha3 keep both pending PRs (#79/#81/#83/#84) and failed PR #77 intact
+    # while indexing CH09 at sha3.
+    (store_plans / "CH09-unrelated.md").write_text("---\nid: CH09\nkind: chunk\nstatus: open\n---\n# Unrelated\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "v3 unrelated")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha3 = git(clone, "rev-parse", "HEAD")
+
+    releases[1].set()
+    await asyncio.gather(*daemon.running)
+    assert daemon.state["store-v2/CH09"].commit == sha3
+    assert (daemon.state["store-v2/CH01"].status, daemon.state["store-v2/CH01"].pr) == ("failed", 77)
+    assert (daemon.state["store-v2/CH03"].status, daemon.state["store-v2/CH03"].pr) == ("pending", 79)
+    assert (daemon.state["other-v2/CH01"].status, daemon.state["other-v2/CH01"].pr) == ("pending", 81)
+    assert (daemon.state["store-v2/CH05"].status, daemon.state["store-v2/CH05"].pr) == ("pending", 83)
+    assert (daemon.state["store-v2/master"].status, daemon.state["store-v2/master"].pr) == ("pending", 84)
+
+    # Identical-byte open PR #83 check failure still reports both CH05 and CH07.
+    chk83 = context.check_failed(daemon.state, "o/docs", {"numbers": [83], "check": {"lint": "failure"}})
+    assert len(chk83) == 1 and chk83[0][1]["ids"] == ["store-v2/CH05", "store-v2/CH07"]
+
+    # Genuine merges after retry settle differing edit (#79), sibling scope (#81), and identical-byte pair (#83).
+    (store_plans / "CH03-gamma.md").write_text("---\nid: CH03\nkind: chunk\nstatus: open\n---\n# Draft 79\n")
+    git(clone, "commit", "-qam", "merge PR 79")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha4 = git(clone, "rev-parse", "HEAD")
+    daemon.submit("context.merged", "o/docs", {"commit": sha4, "number": 79})
+    await asyncio.gather(*daemon.running)
+    assert (
+        daemon.state["store-v2/CH03"].status,
+        daemon.state["store-v2/CH03"].title,
+        daemon.state["store-v2/CH03"].commit,
+        daemon.state["store-v2/CH03"].pr,
+    ) == ("open", "Draft 79", sha4, None)
+
+    (other_plans / "CH01-sibling.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Sibling Draft 81\n")
+    git(clone, "commit", "-qam", "merge PR 81")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha5 = git(clone, "rev-parse", "HEAD")
+    daemon.submit("context.merged", "o/docs", {"commit": sha5, "number": 81})
+    await asyncio.gather(*daemon.running)
+    assert (
+        daemon.state["other-v2/CH01"].status,
+        daemon.state["other-v2/CH01"].title,
+        daemon.state["other-v2/CH01"].commit,
+        daemon.state["other-v2/CH01"].pr,
+    ) == ("open", "Sibling Draft 81", sha5, None)
+
+    (store_plans / "CH07-paired-83.md").write_text("---\nid: CH07\nkind: chunk\nstatus: open\n---\n# Paired 83\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "merge PR 83")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha6 = git(clone, "rev-parse", "HEAD")
+    daemon.submit("context.merged", "o/docs", {"commit": sha6, "number": 83})
+    await asyncio.gather(*daemon.running)
+    assert (
+        daemon.state["store-v2/CH05"].status,
+        daemon.state["store-v2/CH05"].commit,
+        daemon.state["store-v2/CH05"].pr,
+    ) == (
+        "done",
+        sha6,
+        None,
+    )
+    assert (
+        daemon.state["store-v2/CH07"].status,
+        daemon.state["store-v2/CH07"].commit,
+        daemon.state["store-v2/CH07"].pr,
+    ) == (
+        "open",
+        sha6,
+        None,
+    )
+    assert daemon.log.replay() == daemon.state
+    assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_legitimate_merge_catchup_and_delayed_identical_byte_pr_retry_preserve_other_open_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    plans = clone / "context/store-v2/plans"
+    plans.mkdir(parents=True)
+    ch01_same = "---\nid: CH01\nkind: chunk\nstatus: done\nupdated: 2026-12-11\nlane: lane-store\n---\n# Identical\n"
+    (plans / "CH01-same.md").write_text(ch01_same)
+    (plans / "CH03-edit.md").write_text("---\nid: CH03\nkind: chunk\nstatus: open\n---\n# Edit V0\n")
+    (plans / "CH04-open.md").write_text("---\nid: CH04\nkind: chunk\nstatus: open\n---\n# Open V0\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha0 = git(clone, "rev-parse", "HEAD")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context", "required": ["lint"]}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    daemon, _ = read_daemon(tmp_path / "log.db")
+    daemon.submit("lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"})
+    await asyncio.gather(*daemon.running)
+
+    # Part A: PR #11 (byte-identical CH01 + new CH02) merges and its read enters backoff;
+    # PR #12 (new CH05) indexes sha2 first; an open PR #88 edits CH04;
+    # then PR #11's retry settles CH01 via number=11 while keeping PR #88 pending.
+    daemon.submit(
+        "context.put",
+        "lane-store",
+        {
+            "read": sha0,
+            "files": [
+                {"name": "CH01-same.md", "text": ch01_same},
+                {"name": "ch02.md", "text": "---\nkind: chunk\nstatus: open\n---\n# From 11\n"},
+            ],
+        },
+    )
+    daemon.submit(
+        "context.written",
+        "store-v2/CH01",
+        {
+            "repo": "o/docs",
+            "path": "context/store-v2/plans/CH01-same.md",
+            "ids": ["store-v2/CH01", "store-v2/CH02"],
+            "pr": "https://github.com/o/docs/pull/11",
+        },
+    )
+    (plans / "CH02-from-11.md").write_text("---\nid: CH02\nkind: chunk\nstatus: open\n---\n# From 11\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "merge PR 11")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    real_git, fail_once = context.git, True
+    wait_entered, release_wait = asyncio.Event(), asyncio.Event()
+
+    async def fail_first(path: Path, *args: str) -> str:
+        nonlocal fail_once
+        if path == clone and args and args[0] == "fetch" and fail_once:
+            fail_once = False
+            raise RuntimeError("git fetch origin HEAD: Recv failure: Connection reset by peer")
+        return await real_git(path, *args)
+
+    async def gated_wait(seconds: float) -> None:
+        wait_entered.set()
+        await release_wait.wait()
+
+    monkeypatch.setattr(context, "git", fail_first)
+    monkeypatch.setattr(context, "config_wait", gated_wait)
+    daemon.submit("context.merged", "o/docs", {"commit": sha1, "number": 11})
+    await wait_entered.wait()
+    pr11_task = next(iter(daemon.running))
+
+    (plans / "CH05-from-12.md").write_text("---\nid: CH05\nkind: chunk\nstatus: open\n---\n# From 12\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "merge PR 12")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha2 = git(clone, "rev-parse", "HEAD")
+    daemon.submit("context.merged", "o/docs", {"commit": sha2, "number": 12})
+    await asyncio.gather(*(t for t in daemon.running if t is not pr11_task))
+    assert daemon.state["store-v2/CH02"].commit == sha2 and daemon.state["store-v2/CH02"].pr is None
+    assert (daemon.state["store-v2/CH01"].status, daemon.state["store-v2/CH01"].pr) == ("pending", 11)
+
+    daemon.submit(
+        "context.put",
+        "lane-store",
+        {
+            "read": sha2,
+            "name": "CH04-open.md",
+            "text": "---\nid: CH04\nkind: chunk\nstatus: open\n---\n# Open Draft 88\n",
+        },
+    )
+    daemon.submit(
+        "context.written",
+        "store-v2/CH04",
+        {"repo": "o/docs", "path": "context/store-v2/plans/CH04-open.md", "pr": "https://github.com/o/docs/pull/88"},
+    )
+
+    release_wait.set()
+    await asyncio.gather(*daemon.running)
+    assert (
+        daemon.state["store-v2/CH01"].status,
+        daemon.state["store-v2/CH01"].commit,
+        daemon.state["store-v2/CH01"].pr,
+    ) == (
+        "done",
+        sha2,
+        None,
+    )
+    assert (daemon.state["store-v2/CH04"].status, daemon.state["store-v2/CH04"].pr) == ("pending", 88)
+
+    # Part B: Legitimate merge catch-up after a permanently failed read updates merged differing edits
+    # (PR #21 editing CH03 and adding CH06) when PR #22 merges, while preserving unrelated open PR #88 on CH04.
+    daemon.submit(
+        "context.put",
+        "lane-store",
+        {
+            "read": sha2,
+            "files": [
+                {"name": "CH03-edit.md", "text": "---\nid: CH03\nkind: chunk\nstatus: open\n---\n# Edit V1\n"},
+                {"name": "ch06.md", "text": "---\nkind: chunk\nstatus: open\n---\n# Added 21\n"},
+            ],
+        },
+    )
+    daemon.submit(
+        "context.written",
+        "store-v2/CH03",
+        {
+            "repo": "o/docs",
+            "path": "context/store-v2/plans/CH03-edit.md",
+            "ids": ["store-v2/CH03", "store-v2/CH06"],
+            "pr": "https://github.com/o/docs/pull/21",
+        },
+    )
+    (plans / "CH03-edit.md").write_text("---\nid: CH03\nkind: chunk\nstatus: open\n---\n# Edit V1\n")
+    (plans / "CH06-added-21.md").write_text("---\nid: CH06\nkind: chunk\nstatus: open\n---\n# Added 21\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "merge PR 21")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha3 = git(clone, "rev-parse", "HEAD")
+
+    async def perm_fail(path: Path, *args: str) -> str:
+        if path == clone and args and args[0] == "fetch":
+            raise RuntimeError("git fetch origin HEAD: fatal: Authentication failed")
+        return await real_git(path, *args)
+
+    monkeypatch.setattr(context, "git", perm_fail)
+    daemon.submit("context.merged", "o/docs", {"commit": sha3, "number": 21})
+    await asyncio.gather(*daemon.running)
+    assert daemon.state["lane-store"].indexed == sha2
+    assert (daemon.state["store-v2/CH03"].status, daemon.state["store-v2/CH03"].pr) == ("pending", 21)
+
+    monkeypatch.setattr(context, "git", real_git)
+    (plans / "CH07-from-22.md").write_text("---\nid: CH07\nkind: chunk\nstatus: open\n---\n# From 22\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "merge PR 22")
+    git(clone, "push", "-q", "origin", "HEAD")
+    sha4 = git(clone, "rev-parse", "HEAD")
+    daemon.submit("context.merged", "o/docs", {"commit": sha4, "number": 22})
+    await asyncio.gather(*daemon.running)
+
+    assert (
+        daemon.state["store-v2/CH03"].status,
+        daemon.state["store-v2/CH03"].title,
+        daemon.state["store-v2/CH03"].commit,
+        daemon.state["store-v2/CH03"].pr,
+    ) == ("open", "Edit V1", sha4, None)
+    assert (
+        daemon.state["store-v2/CH06"].status,
+        daemon.state["store-v2/CH06"].commit,
+        daemon.state["store-v2/CH06"].pr,
+    ) == (
+        "open",
+        sha4,
+        None,
+    )
+    assert daemon.state["store-v2/CH07"].commit == sha4
+    assert (daemon.state["store-v2/CH04"].status, daemon.state["store-v2/CH04"].pr) == ("pending", 88)
+    assert len(context.check_failed(daemon.state, "o/docs", {"numbers": [88], "check": {"lint": "failure"}})) == 1
+    assert daemon.log.replay() == daemon.state
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_scoped_reread_and_legacy_record_without_blob_preserve_pending_edits_and_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    plans = clone / "context/store-v2/plans"
+    plans.mkdir(parents=True)
+    main_ch01 = "---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Main title\n"
+    (plans / "CH01-item.md").write_text(main_ch01)
+    (clone / "README.md").write_text("tracked\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha0 = git(clone, "rev-parse", "HEAD")
+    (clone / "local-untracked.txt").write_text("keep me\n")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context", "required": ["lint"]}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    state, out = log.append(
+        State(), 1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}
+    )
+    read_id, read_eff = next(item for item in out if item[1].kind == "context.read")
+    state, _ = log.append(state, 2.0, *await context.read(read_id, read_eff, state))
+
+    state, _ = log.append(
+        state,
+        3.0,
+        "context.put",
+        "lane-store",
+        {"name": "CH01-item.md", "text": "---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Pending draft\n"},
+    )
+    state, _ = log.append(
+        state,
+        3.5,
+        "context.written",
+        "store-v2/CH01",
+        {"repo": "o/docs", "path": "context/store-v2/plans/CH01-item.md", "pr": "https://github.com/o/docs/pull/77"},
+    )
+    state, _ = log.append(
+        state,
+        4.0,
+        "context.put",
+        "lane-store",
+        {"name": "ch02.md", "text": "---\nkind: chunk\nstatus: open\n---\n# Brand new\n"},
+    )
+    state, _ = log.append(
+        state,
+        4.5,
+        "context.written",
+        "store-v2/CH02",
+        {
+            "repo": "o/docs",
+            "path": "context/store-v2/plans/CH02-brand-new.md",
+            "pr": "https://github.com/o/docs/pull/78",
+        },
+    )
+
+    scoped = Effect(
+        "context.read",
+        {"repo": "o/docs", "base": "context/store-v2", "project": "store-v2", "lane": "lane-store", "op": "ctx-op-99"},
+    )
+    rk, rsub, rdata = await context.read("99.0", scoped, state)
+    state, _ = log.append(state, 5.0, rk, rsub, rdata)
+
+    assert git(origin, "rev-parse", "HEAD") == sha0 and git(clone, "rev-parse", "HEAD") == sha0
+    assert (plans / "CH01-item.md").read_text() == main_ch01
+    assert (clone / "README.md").read_text() == "tracked\n"
+    assert (clone / "local-untracked.txt").read_text() == "keep me\n"
+    assert git(context.checkout_dir("o/docs", tmp_path), "rev-parse", "HEAD") == sha0
+
+    # Differing pending edit and brand-new pending record BOTH retain pending/pr tracking and check visibility.
+    assert (
+        state["store-v2/CH01"].status,
+        state["store-v2/CH01"].title,
+        state["store-v2/CH01"].commit,
+        state["store-v2/CH01"].pr,
+    ) == ("pending", "Pending draft", sha0, 77)
+    assert len(context.check_failed(state, "o/docs", {"numbers": [77], "check": {"lint": "failure"}})) == 1
+    assert (
+        state["store-v2/CH02"].status,
+        state["store-v2/CH02"].title,
+        state["store-v2/CH02"].commit,
+        state["store-v2/CH02"].pr,
+    ) == ("pending", "Brand new", "", 78)
+    assert len(context.check_failed(state, "o/docs", {"numbers": [78], "check": {"lint": "failure"}})) == 1
+
+    # Pre-upgrade Record rows saved without `blob` load cleanly with blob="" and still protect same-SHA retries.
+    raw = json.loads(log.db.execute("select data from subjects where id = ?", ("store-v2/CH01",)).fetchone()[0])
+    raw.pop("blob", None)
+    log.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw), "store-v2/CH01"))
+    saved_schema = json.loads(log.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved_schema["Record"].pop("blob", None)
+    log.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved_schema, sort_keys=True),))
+    log.db.close()
+
+    reloaded = Log(tmp_path / "log.db")
+    loaded = reloaded.replay()
+    assert loaded["store-v2/CH01"].blob == "" and loaded["store-v2/CH01"].pr == 77
+    after, _ = reloaded.append(loaded, 6.0, rk, rsub, rdata)
+    assert (after["store-v2/CH01"].status, after["store-v2/CH01"].title, after["store-v2/CH01"].pr) == (
+        "pending",
+        "Pending draft",
+        77,
+    )
+    reloaded.db.close()
