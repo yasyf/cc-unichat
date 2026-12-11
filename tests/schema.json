@@ -459,6 +459,92 @@
       "type": "str"
     }
   },
+  "Cleanup": {
+    "accepted_at": {
+      "default": true,
+      "type": "float"
+    },
+    "ask": {
+      "default": true,
+      "type": "str | None"
+    },
+    "attribution": {
+      "default": true,
+      "type": "Mapping[str, Any]"
+    },
+    "disposition": {
+      "default": true,
+      "type": "Mapping[str, Any] | None"
+    },
+    "ended_at": {
+      "default": true,
+      "type": "float | None"
+    },
+    "evidence": {
+      "default": true,
+      "type": "Mapping[str, Any]"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "notified": {
+      "default": true,
+      "type": "str"
+    },
+    "provider": {
+      "default": false,
+      "type": "str"
+    },
+    "receipts": {
+      "default": true,
+      "type": "tuple[Mapping[str, Any], ...]"
+    },
+    "resources": {
+      "default": true,
+      "type": "tuple[Mapping[str, Any], ...]"
+    },
+    "run": {
+      "default": false,
+      "type": "str"
+    },
+    "session": {
+      "default": false,
+      "type": "str"
+    },
+    "started_at": {
+      "default": true,
+      "type": "float | None"
+    },
+    "status": {
+      "default": true,
+      "type": "str"
+    },
+    "task": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
+    "unresolved": {
+      "default": true,
+      "type": "tuple[str, ...]"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    }
+  },
   "Curation": {
     "id": {
       "default": false,

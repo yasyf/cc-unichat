@@ -17,6 +17,7 @@ from click.testing import CliRunner
 
 from cc_unichat import cli, clock, log, reduce, run, web
 from cc_unichat.changes import Approval, Change, PastQueue
+from cc_unichat.cloud import Cleanup
 from cc_unichat.context import Pending
 from cc_unichat.curate import Curation
 from cc_unichat.daemon import Daemon
@@ -569,6 +570,26 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
         Transport(id="transport", wait=None, attempt=1, tries=0, up=5.0, cursor=0, error="eof", lost=3.0),
         Heard(id="heard:f1", wait=None, kind="owner.said", at=6.0),
         Undo(id="undo-dec-1", wait=Wait(deadline=600.0), decision="dec-1"),
+        Cleanup(
+            id="cleanup-run-1",
+            wait=OWNER,
+            run="run-1",
+            lane="lane-1",
+            session="ccu-run-1",
+            provider="aws",
+            ask="ask-1",
+            task="task-1",
+            status="unresolved",
+            accepted_at=1.0,
+            started_at=2.0,
+            ended_at=5.0,
+            attribution={"default_attributed": True, "enforced": True},
+            receipts=({"resources": [{"id": "vol-1", "kind": "ebs_volume"}], "complete": False},),
+            resources=({"id": "vol-1", "kind": "ebs_volume", "store": True, "retained": True},),
+            unresolved=("retained_resources:1",),
+            evidence={"audit_complete": True},
+            notified="fp-1",
+        ),
     ]
     kinds = log.kinds().items()
     concrete = {name for name, cls in kinds if cls is not Subject and cls.__module__.startswith("cc_unichat.")}

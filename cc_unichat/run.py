@@ -105,6 +105,8 @@ def open_row(state: State, s: Subject, show_run: bool, summaries: Mapping[str, A
             raw |= {"checks": s.verdict or repo(s.repo).gate(s)}
         case Record():
             raw |= {"status": s.status}
+        case cloud.Cleanup():
+            return short_row(raw) | cloud.open_fields(s)
     return short_row(raw) | (ask_facts(state, s) if show_run else {})
 
 
@@ -596,6 +598,8 @@ async def start_job(
     step = "ccu-" + id.replace(".", "-")
     try:
         if kind == "local":
+            if why := cloud.missing_acceptance(state, data["run"]):
+                return "run.ended", data["run"], {"outcome": "unstarted", "result": f"refused: {why}"}
             trees: list[Path] = []
             if task.repo and not gate.exists():
                 target = REPOS.get(task.repo)
@@ -717,6 +721,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         trees = await checkouts(id) if not sprite and profile.get("checkout") and not gate.exists() else []
         local, info = {}, None
         if not sprite:
+            if why := cloud.missing_acceptance(state, data["run"]):
+                return "run.ended", data["run"], {"outcome": "unstarted", "result": f"refused: {why}"}
             local, info = await local_env(data["run"], data["role"])
             head = {"type": "ccu.start", "host": "local", "identity": info}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}

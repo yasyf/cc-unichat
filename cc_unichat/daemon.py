@@ -10,7 +10,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spend
+from . import changes, clock, cloud, context, doc, hosts, picture, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -22,7 +22,7 @@ SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell".split()
+    "lane.asked ask.deliverable curated problem tell cloud.receipt cloud.check cloud.dispose".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
@@ -98,6 +98,14 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             doc.check_options(doc.Doc.of(data["doc"]) and data["doc"], reasons=True)
         except doc.DocError as error:
             return str(error)
+    if kind in ("cloud.receipt", "cloud.check", "cloud.dispose"):
+        c = subjects.get(cloud.cleanup_id(subject))
+        if not isinstance(c, cloud.Cleanup):
+            return f"{subject} is not a cleanup record"
+        if kind == "cloud.dispose" and not (local and not data.get("run")):
+            return "only explicit owner disposition can close an unresolved cleanup"
+        if data.get("run") and lane != c.lane:
+            return f"{c.id} is outside this run's lane"
     if kind == "change.reported":
         return changes.report_refusal(state, *normalize_change(subject, data))
     return rule(subjects, subject, data) if (rule := reduce.RULES.get(kind)) else None
@@ -130,6 +138,9 @@ def mail(ev: Event) -> dict[str, str]:
     if ev.kind in ("change.read", "github"):
         pr = ev.subject if ev.kind == "change.read" else f"{ev.subject}#{d['numbers'][0]}"
         return {"kind": "change", "text": f"{pr} {'closed' if d.get('gone') else d['state']}"}
+    if ev.kind == "cloud.verified":
+        ids = [r["id"] for r in d.get("resources", ()) if isinstance(r, Mapping) and r.get("id")]
+        return {"kind": "cloud", "text": f"{ev.subject}: resources={ids} unresolved={d.get('incomplete', [])}"}
     return {"kind": ev.kind, "text": f"{d['lane']}: {body}" if ev.kind == "cci.record" and d.get("lane") else body}
 
 
@@ -268,9 +279,10 @@ class Daemon:
         pending = self.log.pending()
         following = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
+        verifying = sorted({e.data["cleanup"] for _, e in pending if e.kind == "cloud.verify"})
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
-        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
+        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at), ("verifying", verifying)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
         if stale := {
             id

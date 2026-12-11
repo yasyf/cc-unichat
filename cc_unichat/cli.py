@@ -551,6 +551,38 @@ def context_put(files: tuple[IO[str], ...], name: str, lane_id: str, read: str, 
     send("context.put", lane_id, read=read, **extra)
 
 
+@main.group(name="cloud")
+def cloud_group() -> None:
+    """Record launch receipts, re-verify external resources, or record owner disposition."""
+
+
+@cloud_group.command(name="receipt")
+@click.argument("target")
+@click.argument("resources", type=json.loads)
+@click.option("--complete", is_flag=True, help="Attest this receipt covers every launch from the run.")
+@click.option("--source", default="declared", help="Receipt origin, such as wrapper or declared.")
+def cloud_receipt(target: str, resources: Any, complete: bool, source: str) -> None:
+    """Record a launch receipt (JSON list of resource objects) for TARGET (run or cleanup id)."""
+    send("cloud.receipt", target, resources=resources, complete=complete, source=source)
+
+
+@cloud_group.command(name="check")
+@click.argument("target")
+def cloud_check(target: str) -> None:
+    """Re-run read-only external cleanup verification for TARGET (run or cleanup id)."""
+    send("cloud.check", target)
+
+
+@cloud_group.command(name="dispose")
+@click.argument("target")
+@click.argument("disposition")
+@click.option("--why", required=True, help="Owner's explicit disposition reason.")
+@click.option("--source", default="owner", help="Reference to the owner's disposition.")
+def cloud_dispose(target: str, disposition: str, why: str, source: str) -> None:
+    """Record explicit owner disposition on an unresolved cleanup without deleting resources."""
+    send("cloud.dispose", target, disposition=disposition, why=why, source=source)
+
+
 @main.command()
 @click.argument("query")
 @click.option("--lane", "lane_id", help="Search the context directory bound to this lane.")
