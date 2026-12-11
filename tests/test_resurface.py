@@ -40,6 +40,8 @@ def test_an_open_decision_updates_in_place_each_interval_without_duplicate_posts
     assert story.state["dec-3"].wait.deadline == deadline + AGAIN[2]
 
     drawn = asyncio.run(slack.Slack(unused, Path()).draw(post, story.state))
+    assert drawn.text == "🙋 Which?" and drawn.blocks[0]["text"]["text"] == "🙋 Which?"
+    assert str(drawn.blocks).count("🙋") == 1 and "ℹ️" not in str(drawn.blocks)
     assert any(b["type"] == "actions" for b in drawn.blocks)
     assert line in str(drawn.blocks)
     assert "Folded" not in str(drawn.blocks)
@@ -49,9 +51,13 @@ def test_an_open_decision_updates_in_place_each_interval_without_duplicate_posts
     assert story("deadline.fired", "dec-3", deadline=next_time) == [Effect("publish", {"post": "post-3"})]
     assert [p.id for p in story.state.of(Post) if p.about == "dec-3"] == ["post-3"]
     assert [b for b in Doc.of(story.state["post-3"].doc).blocks if isinstance(b, Status)] == [Status("waiting", line)]
+    drawn_again = asyncio.run(slack.Slack(unused, Path()).draw(story.state["post-3"], story.state))
+    assert drawn_again.text == "🙋 Which?" and str(drawn_again.blocks).count("🙋") == 1
 
     after_second = story.state["dec-3"].wait.deadline
     story("decision.answered", "dec-3", answer="a")
+    answered = asyncio.run(slack.Slack(unused, Path()).draw(story.state["post-3"], story.state))
+    assert answered.text == "Which?" and "🙋" not in str(answered.blocks) and "ℹ️" not in str(answered.blocks)
     story.at = after_second
     assert story("deadline.fired", "dec-3", deadline=after_second) == []
 

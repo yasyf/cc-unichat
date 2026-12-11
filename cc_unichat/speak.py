@@ -101,9 +101,11 @@ def say(state: State, event: Event) -> Result:
     data, withdrawn = event.data, event.data.get("withdraws")
     supersedes = withdrawn if isinstance(state.subjects.get(withdrawn or ""), Post) else None
     id, apart, to = f"post-{event.seq}", bool(data.get("apart")), thread(state.subjects, data.get("to"))
-    lands = float(eta) if (eta := data.get("eta")) is not None else None
-    post = addressed(state, event, id, event.subject, data["doc"], to, apart, done=bool(data.get("done")), lands=lands)
-    post, effects = replace(post, supersedes=supersedes), []
+    if supersedes and not to and not apart:
+        to = (o := state[supersedes]).to or (o.ref if not reduce.post_place(o).startswith("root:") else None)
+        apart = not to
+    kw = {"done": bool(data.get("done")), "lands": float(e) if (e := data.get("eta")) is not None else None}
+    post, effects = addressed(state, event, id, event.subject, data["doc"], to, apart, supersedes=supersedes, **kw), []
     if withdrawn and not supersedes:
         state, closed = withdraw(state, event, withdrawn, withdrawal(state, data["doc"], withdrawn))
         state, woken = settle(state, state[withdrawn].lane, event)
