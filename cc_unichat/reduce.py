@@ -497,6 +497,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
             return settle(retried(state, event, run), run.lane, event)
         case _:
+            from . import contract
+
             task, effects, kept = state[run.about], [], False
             if task.open:
                 tried = [r.outcome for r in state.of(Run) if r.about == task.id].count(outcome)
@@ -505,6 +507,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 state = state.defect(f"host.lost:{host(run)}") if lost else state
                 if tried == 1 and (outcome == "unstarted" or lost):
                     state = state.put(replace(task, wait=OWNER))
+                elif outcome == "ok" and task.checks:
+                    state, effects = contract.resolve_task(state, event, task)
                 else:
                     state = state.put(replace(task, wait=None, outcome=outcome))
                     batch = task.needs.get("batch") and outcome == "ok"
@@ -512,6 +516,9 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     if not ((caller := state.subjects.get(task.needs.get("follow"))) and caller.open):
                         state = deliver(state, task.lane, event, task.ask, wake=not rest)
                         state, effects = settle(state, task.lane, event)
+                if not state[task.id].open:
+                    state, waited = contract.settle_waiters(state, event, task.id)
+                    effects += waited
             state, more = schedule(state, event)
             if run.stream is None or not holds(run) or kept:
                 return state, [*effects, *more]
@@ -736,10 +743,13 @@ def picks(state: State, event: Event) -> Result:
 
 @on("task")
 def task(state: State, event: Event) -> Result:
+    from . import contract
+
     ask, data = state[event.subject], event.data
     fields = dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=data.get("needs", {}), group=data.get("group"))
     fields |= dict(rank=state[ask.lane].rank, role=data.get("role", "builder"), repo=data.get("repo"))
     fields |= dict(effort=data.get("effort")) | {k: data[k] for k in ("advances", "pick") if k in data}
+    fields |= contract.normalize_contract(data)
     id = f"task-{event.seq}"
     if fields["role"] == "parent":
         pa, n = ask.parent, fields["needs"]
@@ -750,13 +760,18 @@ def task(state: State, event: Event) -> Result:
     if "at" in data:
         asked = Effect("judge", {"question": "checkback_note", "about": id})
         return state.put(Task(id=id, wait=Wait(deadline=data["at"]), **fields)), [asked]
-    state, effects = schedule(state.put(Task(id=id, wait=OWNER, **fields)), event)
+    state = state.put(Task(id=id, wait=OWNER, **fields))
+    if fields["role"] == JOB:
+        state = contract.link_verifies(state, event, id, fields["needs"])
+    state, effects = schedule(state, event)
     judged = state[ask.lane].context and fields["role"] != JOB
     return state, [*effects, *([Effect("judge", {"question": "advice", "about": id})] if judged else [])]
 
 
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
+    from . import contract
+
     if not (task := state[event.subject]).open:
         return state, []
     runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
@@ -764,11 +779,12 @@ def stop_task(state: State, event: Event) -> Result:
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"
     state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
+    state, waited = contract.settle_waiters(state, event, task.id)
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
     if parent_task or (state[task.lane].run is None and left):
         state = deliver(state, task.lane, event, task.ask)
     state, effects = settle(state, task.lane, event)
-    return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+    return state, [*effects, *waited, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 
 
 @on("judge:checkback")

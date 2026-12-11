@@ -103,6 +103,10 @@ class Task(Subject):
     why: str | None = None
     advances: str = ""
     pick: str = ""
+    deliverable: str = ""
+    acceptance: tuple[str, ...] = ()
+    checks: tuple[Mapping[str, Any], ...] = ()
+    evidence: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)

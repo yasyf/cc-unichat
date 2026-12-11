@@ -10,7 +10,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spend
+from . import changes, clock, context, contract, doc, hosts, picture, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -21,7 +21,7 @@ Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
-    "say decide page task task.stopped ruling change.reported lane.configured context.put "
+    "say decide page task task.stopped task.evidence ruling change.reported lane.configured context.put "
     "lane.asked ask.deliverable curated problem tell".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
@@ -48,6 +48,11 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         parent_reply = target.role == "parent" and state[target.lane].parent == lane
         ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
         return None if ok else f"{subject} is outside this run's lane"
+    if kind == "task.evidence":
+        if not isinstance(target := subjects.get(subject), Task):
+            return f"{subject} is not a task"
+        ok = (local and not data.get("run")) or bool(lane and lane == target.lane)
+        return contract.rule_evidence(subjects, subject, data) if ok else f"{subject} is outside this run's lane"
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
     if kind == "lane.asked":
@@ -88,7 +93,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
                 not isinstance(ref, str) or not hosts.VALID_REF.fullmatch(ref)
             ):
                 return f"invalid --ref {ref!r}"
-            return None
+            return contract.rule_task(subjects, subject, data)
         if role not in hosts.PROFILES["role"]:
             return f"unknown role {role}: expected one of {', '.join(hosts.PROFILES['role'])}"
         if role == "implement" and not data.get("repo"):
@@ -307,7 +312,8 @@ class Daemon:
             if (found := self.state.subjects.get(subject)) is not None:
                 if isinstance(found, Task):
                     runs = [r.id for r in self.state.of(Run) if r.about == subject and r.role != "judge"]
-                    return asdict(found) | {"runs": runs}
+                    cs = contract.summary(self.state, found)
+                    return asdict(found) | {"runs": runs} | ({"contract": cs} if cs else {})
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
                 return asdict(found) | ask_facts(self.state, found)
@@ -352,6 +358,10 @@ class Daemon:
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
+        if kind == "task.evidence":
+            spec = contract.check_spec(state[subject], data["check"])
+            res = contract.check_result(state, state[subject], spec) if spec else {}
+            return {"seq": state.seq, "check": data["check"], "result": res}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:

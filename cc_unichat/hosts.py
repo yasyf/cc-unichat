@@ -29,7 +29,14 @@ SSE = tuple[str | None, str, dict[str, Any]]
 
 def queued(state: State) -> list[Task]:
     busy = {run.about for run in state.live(Run)}
-    waiting = [t for t in state.live(Task) if t.wait.deadline is None and t.role != "parent" and t.id not in busy]
+    waiting = [
+        t
+        for t in state.live(Task)
+        if t.wait.deadline is None
+        and t.role != "parent"
+        and t.id not in busy
+        and not (t.wait.until and all(isinstance(state.subjects.get(i), Task) for i in t.wait.until))
+    ]
     return sorted(waiting, key=lambda task: (task.rank, task.lane == META, seq(task.id)))
 
 

@@ -18,7 +18,7 @@ import anyio
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
-from . import context, doc, prcard
+from . import context, contract, doc, prcard
 from .changes import APPROVE, HOLD, Approval, Change
 from .doc import CTRL, REF, clean_title, usable_title
 from .effects import HOME
@@ -276,10 +276,13 @@ def task_info(
         if task.outcome not in fine and isinstance(ask := state.subjects.get(task.ask), Ask) and not ask.open:
             return "stopped", "Superseded by later work", None, attempts
         said = "done" if task.outcome in OK else "stopped" if task.outcome == "stopped" else "failed"
-        reason = task.why if said == "stopped" else runs[-1].result if runs else None
+        reason = task.why or (runs[-1].result if runs else None)
         return said, None if said == "done" else failure(task.outcome, reason), None, attempts
     if due := due_at(state, task, at):
         return due, None, None, attempts
+    if contract.waiting_on_checks(state, task):
+        pending = contract.evaluate(state, task)["pending"]
+        progress = f"Verifying checks: {', '.join(pending)}" if pending else progress
     held = run_status(state, live[-1])[1] if live and all(r.held is not None for r in live) else None
     if others := slotless(state, task):
         held = f"Waiting for a {'local' if any(local(r) for r in others) else 'host'} slot, all {len(others)} in use"

@@ -21,7 +21,7 @@ from typing import IO, Any
 import click
 import httpx
 
-from . import cci, changes, config, context, hosts, intake, pages, spend, web, webhook
+from . import cci, changes, config, context, contract, hosts, intake, pages, spend, web, webhook
 from .daemon import Daemon
 from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
@@ -101,7 +101,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 
 def usage(*verbs: str) -> str:
     named = verbs or (
-        *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
+        *"say curate decide task job evidence stop lane ask deliverable ask-parent forward-to-parent".split(),
         *"reply show log ruling page check spend problem tell".split(),
         "context put",
     )
@@ -342,12 +342,29 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
 )
 @click.option("--title", "brief", help="Short label shown on the dashboard; defaults to the command.")
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
+@click.option("--verifies", metavar="TASK:CHECK", help="Required job check on TASK that this job verifies.")
 @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
 def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
     """Schedule a shell command in the shared job pool (no agent slot) and return; its result wakes you."""
     repo, needs = kw["repo"], {"command": (cmd := shlex.join(command)), "host": kw["host_kind"]}
     needs |= ({"ref": kw["ref"]} if kw["ref"] else {}) | ({"batch": True} if kw["batch"] else {})
+    if kw["verifies"]:
+        try:
+            tid, cid = contract.parse_verifies(kw["verifies"])
+        except ValueError as err:
+            raise click.BadParameter(str(err), param_hint="--verifies") from None
+        needs["verifies"] = {"task": tid, "check": cid}
     send("task", ask, brief=kw["brief"] or cmd, role=hosts.JOB, needs=needs, **({"repo": repo} if repo else {}))
+
+
+def parse_json_opt(raw: str, param: str) -> dict[str, Any]:
+    try:
+        val = json.loads(raw)
+    except ValueError as err:
+        raise click.BadParameter(str(err), param_hint=param) from None
+    if not isinstance(val, dict):
+        raise click.BadParameter("expected a JSON object", param_hint=param)
+    return val
 
 
 @main.command()
@@ -366,6 +383,10 @@ def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
 @click.option("--batch", is_flag=True, help="Wake you when its ask's last task ends, not this one, unless it fails.")
 @click.option("--advances", help="Which part of the ask's deliverable this task advances.")
 @click.option("--pick", help="Which decision or choice this task's result can change.")
+@click.option("--deliverable", "item_deliverable", help="Concrete deliverable this task produces.")
+@click.option("--accept", "acceptance", multiple=True, help="Acceptance criterion for this task (repeatable).")
+@click.option("--check", "checks", multiple=True, metavar="JSON", help='Required check JSON {"id", "kind", ...}.')
+@click.option("--contract", "spec", metavar="JSON", help='Item contract JSON {"deliverable", "acceptance", "checks"}.')
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def task(ask: str, brief: str, **kw: Any) -> None:
     """Queue one unit of work for an ask (BRIEF, or - to read it from stdin), or a check-back time.
@@ -379,10 +400,58 @@ def task(ask: str, brief: str, **kw: Any) -> None:
         raise click.UsageError("--at and --eta cannot be combined: a check-back is not running work")
     needs = {k: v for k, v in (("batch", kw.pop("batch") or None), ("eta", kw.pop("eta"))) if v is not None}
     kw["needs"] = needs or None
+    deliv, acc, chks, raw_spec = kw.pop("item_deliverable"), kw.pop("acceptance"), kw.pop("checks"), kw.pop("spec")
+    merged: dict[str, Any] = {}
+    if raw_spec is not None:
+        parsed = parse_json_opt(raw_spec, "--contract")
+        if extra := sorted(set(parsed) - {"deliverable", "acceptance", "checks"}):
+            raise click.BadParameter(f"unexpected field {extra[0]!r}", param_hint="--contract")
+        merged.update(parsed)
+    if deliv is not None:
+        if "deliverable" in merged:
+            raise click.UsageError("--deliverable cannot be combined with deliverable inside --contract")
+        merged["deliverable"] = deliv
+    if acc:
+        merged["acceptance"] = [*merged.get("acceptance", ()), *acc]
+    if chks:
+        merged["checks"] = [*merged.get("checks", ()), *(parse_json_opt(c, "--check") for c in chks)]
+    if merged:
+        if kw["at"] is not None:
+            raise click.UsageError("--at cannot be combined with item contract flags")
+        try:
+            norm = contract.normalize_contract(merged)
+        except ValueError as err:
+            raise click.BadParameter(str(err)) from None
+        kw |= {k: list(v) if isinstance(v, tuple) else v for k, v in norm.items()}
     if kw["role"] == "implement" and kw["repo"] is None:
         raise click.UsageError("--role implement needs --repo, the repository whose Cursor environment runs it")
     brief = click.get_text_stream("stdin").read() if brief == "-" else brief
     send("task", ask, brief=brief, **{k: v for k, v in kw.items() if v is not None})
+
+
+@main.command()
+@click.argument("task_id", metavar="TASK")
+@click.argument("check_id", metavar="CHECK")
+@click.option("--summary", help="What was produced or verified (required for evidence checks).")
+@click.option("--fail", "failed", is_flag=True, help="Report that this check failed instead of passed.")
+@click.option("--ref", "refs", multiple=True, help="Evidence reference: file path, commit, record id, or URL.")
+@click.option("--doc", "doc_json", metavar="JSON", help="Inline doc JSON (or - for stdin) for a doc check.")
+@click.option("--subject", help="Linked job task id, record id, or doc subject id.")
+def evidence(task_id: str, check_id: str, **kw: Any) -> None:
+    """Record worker evidence or a linked verification subject for one required check on TASK."""
+    data: dict[str, Any] = {"check": check_id}
+    if kw["summary"] is not None:
+        data["summary"] = kw["summary"]
+    if kw["failed"]:
+        data["ok"] = False
+    if kw["refs"]:
+        data["refs"] = list(kw["refs"])
+    if kw["doc_json"] is not None:
+        raw = click.get_text_stream("stdin").read() if kw["doc_json"] == "-" else kw["doc_json"]
+        data["doc"] = parse_json_opt(raw, "--doc")
+    if kw["subject"] is not None:
+        data["subject"] = kw["subject"]
+    send("task.evidence", task_id, **data)
 
 
 @main.command()
