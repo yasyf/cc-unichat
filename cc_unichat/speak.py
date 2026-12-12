@@ -33,8 +33,12 @@ def system(role: str) -> str:
     return f"{prefix()}\n\n{config.text(f'roles/{role}.md')}"
 
 
+def worker_rules(role: str) -> str:
+    return "" if role in ROLES else config.text("roles/worker.md").strip()
+
+
 def told(role: str) -> str:
-    return config.text(f"roles/{role}.md").strip()
+    return "\n".join(filter(None, (config.text(f"roles/{role}.md").strip(), worker_rules(role))))
 
 
 def flat(doc: Mapping[str, Any]) -> str:
