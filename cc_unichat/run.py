@@ -463,12 +463,23 @@ async def keyed(machine: str, only: list[str] | None = None) -> None:
 Read = dict[str, tuple[int, list[str], int | None]]
 
 
+def box_runs(state: State, task: str) -> list[Run]:
+    runs = sorted(
+        (r for r in state.of(Run) if r.about == task and r.role != "judge" and not hosts.run_fenced(state, r)),
+        key=lambda r: seq(r.id),
+    )
+    done = [i + 1 for i, r in enumerate(runs) if not r.open and r.outcome in ("ok", "failed")]
+    opened = isinstance(t := state.subjects.get(task), Task) and t.open
+    cut = done[-1] if done and opened else next((n for n in reversed(done) if n < len(runs)), 0)
+    return runs[cut:]
+
+
 def box_lines(state: State, task: str, seen: Read) -> tuple[list[str], int | None]:
-    """A box job's printed lines across its retried runs, split as httpx splits them, and its exit once it has one.
+    """A box job's printed lines for its current attempt, split as httpx splits them, and its exit once it has one.
 
     seen keeps each run's read offset, lines and exit, so a follower reads only what was appended."""
     lines: list[str] = []
-    for r in sorted((r for r in state.of(Run) if r.about == task), key=lambda r: seq(r.id)):
+    for r in box_runs(state, task):
         offset, out, code = seen.get(r.id, (0, [], None))
         if r.stream and Path(r.stream).is_file():
             with open(r.stream, "rb") as spool:

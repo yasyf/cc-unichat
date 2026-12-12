@@ -597,8 +597,9 @@ class Web:
     def changed(self, before: State, after: State, event: Event) -> None:
         moved = after.subjects.get(event.subject)
         self.awake.set()
+        about = moved.about if isinstance(moved, Run) else None
         for woke, task in self.followers.items():
-            if event.subject == task or (isinstance(moved, Run) and moved.about == task):
+            if about == task or before.subjects.get(task) != after.subjects.get(task):
                 woke.set()
         if not self.streams or (shown := fingerprints(view := project(after, self.daemon.now()))) == self.shown:
             return
@@ -741,19 +742,24 @@ class Web:
             writer.write(response(403, json.dumps(ans).encode()))
             return await writer.drain()
         writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nccu box: following {task}\n".encode())
+        t = self.daemon.state.subjects.get(task)
+        fence = t.needs.get("fence_seq", 0) if isinstance(t, Task) else 0
         moved, sent, seen = asyncio.Event(), int(body.get("lines") or 0), {}
         self.followers[moved] = task
         try:
             while True:
                 moved.clear()
-                lines, code = box_lines(self.daemon.state, task, seen)
+                st = self.daemon.state
+                if isinstance(cur := st.subjects.get(task), Task) and (cf := cur.needs.get("fence_seq", 0)) != fence:
+                    fence, sent, seen = cf, 0, {}
+                lines, code = box_lines(st, task, seen)
                 said = [*lines[sent:], *[f"exit {code}"] * (code is not None)]
                 writer.write("".join(f"{line}\n" for line in said).encode())
                 sent = max(sent, len(lines))
                 await writer.drain()
                 if code is not None:
                     return
-                live = [Path(r.stream) for r in self.daemon.state.live(Run) if r.about == task and r.stream]
+                live = [Path(r.stream) for r in runner.box_runs(st, task) if r.open and r.stream]
                 if not (live and live[-1].is_file()):
                     await moved.wait()
                     continue
