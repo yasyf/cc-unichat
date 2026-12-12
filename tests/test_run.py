@@ -2094,7 +2094,7 @@ async def test_a_task_stopped_while_its_run_launches_stops_the_launched_process_
 
     async def stop(id: str, effect: Effect, state: State) -> Outcome:
         stops.append((effect.data["run"], state[effect.data["run"]].pid))
-        return "run.ended", effect.data["run"], {"outcome": "lost", "result": "lost: killed"}
+        return "run.ended", effect.data["run"], reduce.stopped_outcome(state, state[effect.data["run"]])
 
     async def follow(id: str, effect: Effect, state: State) -> None:
         return None
@@ -2360,7 +2360,6 @@ async def test_start_failure_racing_with_stop_or_timeout_preserves_outcome_and_r
     clock = [1000.0]
     wrap_cc_remote(fakes, '  "keys push") echo "ssh unreachable" >&2; exit 1 ;;')
     failed_start, gate = asyncio.Event(), asyncio.Event()
-    stop_gate = asyncio.Event()
 
     async def judge(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
         if effect.data["question"] == "route":
@@ -2383,15 +2382,9 @@ async def test_start_failure_racing_with_stop_or_timeout_preserves_outcome_and_r
         await gate.wait()
         return outcome
 
-    async def gated_stop(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
-        if race == "stop-open":
-            await stop_gate.wait()
-        return await EXECUTORS["run.stop"](id, effect, state)
-
     execs = {
         **EXECUTORS,
         "run.start": gated_start,
-        "run.stop": gated_stop,
         "judge": judge,
         "react": noop,
         "publish": noop,
@@ -2408,9 +2401,10 @@ async def test_start_failure_racing_with_stop_or_timeout_preserves_outcome_and_r
         server.submit("task.stopped", tid, {"why": "cancel"})
         assert server.state[rid].open and not server.state[tid].open
         assert not any(e.kind == "run.stop" for _, e in server.log.pending())
-        server.submit("run.ended", rid, {"outcome": "stopped", "result": "stopped: cancel"})
+        clock[0] = server.state[rid].wait.deadline
+        server.drain()
         assert not server.state[rid].open
-        expected_outcome, expected_result = "stopped", "stopped: cancel"
+        expected_outcome, expected_result = "lost", "lost: run never started"
     elif race == "stop-open":
         server.submit("task.stopped", tid, {"why": "cancel"})
         assert server.state[rid].open and not server.state[tid].open
@@ -2423,7 +2417,6 @@ async def test_start_failure_racing_with_stop_or_timeout_preserves_outcome_and_r
         expected_outcome, expected_result = "lost", "lost: run never started"
 
     gate.set()
-    stop_gate.set()
     await settle(server)
     assert server.state[rid].outcome == expected_outcome and server.state[rid].result == expected_result
     assert server.state[rid].workspace is None
@@ -2660,7 +2653,7 @@ async def test_enospc_on_header_write_handles_stop_and_timeout_races_for_both_ro
         return real_write_text(self, data, *args, **kwargs)
 
     monkeypatch.setattr(Path, "write_text", enospc_runs)
-    failed_start, gate, stop_gate = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    failed_start, gate = asyncio.Event(), asyncio.Event()
 
     async def judge(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
         if effect.data["question"] == "route":
@@ -2683,15 +2676,9 @@ async def test_enospc_on_header_write_handles_stop_and_timeout_races_for_both_ro
         await gate.wait()
         return outcome
 
-    async def gated_stop(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
-        if race == "stop-open":
-            await stop_gate.wait()
-        return await EXECUTORS["run.stop"](id, effect, state)
-
     execs = {
         **EXECUTORS,
         "run.start": gated_start,
-        "run.stop": gated_stop,
         "judge": judge,
         "react": noop,
         "publish": noop,
@@ -2708,7 +2695,12 @@ async def test_enospc_on_header_write_handles_stop_and_timeout_races_for_both_ro
         server.submit("task.stopped", tid, {"why": "cancel"})
         assert server.state[rid].open and not server.state[tid].open
         assert not any(e.kind == "run.stop" for _, e in server.log.pending())
-        server.submit("run.ended", rid, {"outcome": "stopped", "result": "stopped: cancel"})
+        start_id, start_eff = next(
+            (i, e) for i, e in server.log.pending() if e.kind == "run.start" and e.data["run"] == rid
+        )
+        early = await EXECUTORS["run.start"](start_id, start_eff, server.state)
+        assert early == ("run.ended", rid, {"outcome": "stopped", "result": "stopped: cancel"})
+        server.submit(*early)
         assert not server.state[rid].open
         expected_outcome, expected_result = "stopped", "stopped: cancel"
     elif race == "stop-open":
@@ -2723,7 +2715,6 @@ async def test_enospc_on_header_write_handles_stop_and_timeout_races_for_both_ro
         expected_outcome, expected_result = "lost", "lost: run never started"
 
     gate.set()
-    stop_gate.set()
     await settle(server)
     assert server.state[rid].outcome == expected_outcome and server.state[rid].result == expected_result
     assert server.state[rid].stream == "" and server.state[rid].workspace is None

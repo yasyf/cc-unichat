@@ -2001,3 +2001,346 @@ async def test_stop_held_retry_releases_retained_workspace_once_and_repeat_follo
     await close_daemon(server)
     for st in (Log(db).replay(), Log(db).replay(rebuild=True)):
         assert list(st.of(Release)) == [] and dangling(st) == [] and stalled(st) == []
+
+
+async def test_review_121299_box_gone_after_stop_preserves_loss_uncertainty_reason_and_single_followup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "remote", lambda *verb: ["cc-remote", *verb])
+    destroys: list[str] = []
+
+    async def fake_output(*argv: str) -> bytes:
+        if argv[:2] == ("cc-remote", "status"):
+            return json.dumps({"workspaces": []}).encode()
+        if argv[:2] == ("cc-remote", "destroy"):
+            destroys.append(argv[2])
+            raise RuntimeError(f"workspace {argv[2]} not found")
+        raise AssertionError(f"unexpected remote call: {argv!r}")
+
+    monkeypatch.setattr(run, "output", fake_output)
+    check_entered, check_gate, stop_gate = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    captured_inputs: list[dict[str, Any]] = []
+    clock = [3000.0]
+
+    async def start_exec(id: str, effect: Effect, state: State) -> Any:
+        rid, role = effect.data["run"], effect.data["role"]
+        if role == "operator":
+            captured_inputs.append(json.loads(run.prompt(state, effect.data)))
+            return "run.ended", rid, {"outcome": "ok", "result": "audited box gone"}
+        if role == "owner":
+            return "run.ended", rid, {"outcome": "ok", "result": "owner"}
+        return None
+
+    async def gated_check(id: str, effect: Effect, state: State) -> Any:
+        check_entered.set()
+        await check_gate.wait()
+        return await EXECUTORS["run.check"](id, effect, state)
+
+    async def gated_stop(id: str, effect: Effect, state: State) -> Any:
+        await stop_gate.wait()
+        return await EXECUTORS["run.stop"](id, effect, state)
+
+    db = tmp_path / "box-gone.db"
+    execs = {
+        "run.start": start_exec,
+        "run.check": gated_check,
+        "run.stop": gated_stop,
+        "host.release": run.release,
+    }
+    server = make_daemon(db, execs)
+    server.now = lambda: clock[0]
+
+    t1 = f"task-{server.submit('task', 'ask-2', {'brief': 'box work', 'role': 'builder'}).seq}"
+    r1 = live_runs_for(server.state, t1)[0].id
+    stream = tmp_path / "runs" / f"{r1}.jsonl"
+    stream.parent.mkdir(parents=True, exist_ok=True)
+    stream.write_text(json.dumps({"type": "ccu.start", "host": "m-gone", "workspace": "w-gone", "step": "s-1"}) + "\n")
+    server.submit("run.started", r1, {"host": "m-gone", "workspace": "w-gone", "stream": str(stream), "pid": None})
+
+    # Trigger a real run.check via heartbeat deadline, pause it in flight, then Stop with --followup.
+    clock[0] = server.state[r1].wait.deadline
+    server.drain()
+    await asyncio.wait_for(check_entered.wait(), 5.0)
+    ft1 = server.answer(
+        {
+            "kind": "task.stopped",
+            "subject": t1,
+            "data": {"why": "Cancel box spike.", "followup": "Audit w-gone teardown.", "role": "operator"},
+        },
+        local=True,
+    )["task"]
+    assert server.state[r1].open and server.state[ft1].wait == until(r1)
+    assert captured_inputs == []
+
+    # Real run.check completes first with BoxHost.missing -> lost: box m-gone (w-gone) is gone.
+    check_gate.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    stop_gate.set()
+    await settle_daemon(server)
+
+    expected_why = "lost: box m-gone (w-gone) is gone"
+    assert not server.state[t1].open and server.state[t1].outcome == "stopped"
+    assert [r.id for r in server.state.of(Run) if r.about == t1 and r.role != "judge"] == [r1]
+    assert not server.state[r1].open and server.state[r1].outcome == "lost" and server.state[r1].result == expected_why
+    assert not server.state[ft1].open and server.state[ft1].outcome == "ok"
+    assert len(captured_inputs) == 1
+    stgt = captured_inputs[0]["projection"]["stop_target"]
+    assert stgt["task"] == t1 and stgt["why"] == "Cancel box spike."
+    assert stgt["outcome"] == "lost" and stgt["uncertain"] is True
+    assert stgt["host"] == "m-gone" and stgt["workspace"] == "w-gone"
+    assert stgt["runs"] == [
+        {"id": r1, "outcome": "lost", "host": "m-gone", "workspace": "w-gone", "result": expected_why}
+    ]
+    assert destroys == ["w-gone"] and list(server.state.of(Release)) == []
+
+    # Crash/restart after BoxHost.missing wrote ccu.exit(lost: ...) before run.ended: real run.stop preserves loss too.
+    t2 = f"task-{server.submit('task', 'ask-2', {'brief': 'box crash', 'role': 'builder'}).seq}"
+    r2 = live_runs_for(server.state, t2)[0].id
+    stream2 = tmp_path / "runs" / f"{r2}.jsonl"
+    stream2.write_text(
+        json.dumps({"type": "ccu.start", "host": "m-c2", "workspace": "w-c2", "step": "s-2"})
+        + "\n"
+        + json.dumps({"type": "ccu.exit", "code": None, "why": "lost: box m-c2 (w-c2) is gone"})
+        + "\n"
+    )
+    server.submit("run.started", r2, {"host": "m-c2", "workspace": "w-c2", "stream": str(stream2), "pid": None})
+    ft2 = server.answer(
+        {
+            "kind": "task.stopped",
+            "subject": t2,
+            "data": {"why": "Cancel after crash.", "followup": "Audit w-c2.", "role": "operator"},
+        },
+        local=True,
+    )["task"]
+    await settle_daemon(server)
+    assert server.state[r2].outcome == "lost" and server.state[r2].result == "lost: box m-c2 (w-c2) is gone"
+    assert len(captured_inputs) == 2 and captured_inputs[1]["projection"]["stop_target"]["uncertain"] is True
+    assert captured_inputs[1]["projection"]["stop_target"]["runs"][0]["result"] == "lost: box m-c2 (w-c2) is gone"
+    await close_daemon(server)
+
+    for st in (Log(db).replay(), Log(db).replay(rebuild=True)):
+        assert st[r1].outcome == "lost" and st[r1].result == expected_why
+        assert run.projection(st, ft1)["stop_target"]["uncertain"] is True
+        assert run.projection(st, ft1)["stop_target"]["runs"][0]["result"] == expected_why
+        assert st[r2].outcome == "lost" and st[r2].result == "lost: box m-c2 (w-c2) is gone"
+        assert run.projection(st, ft2)["stop_target"]["uncertain"] is True
+        assert list(st.of(Release)) == [] and dangling(st) == [] and stalled(st) == []
+
+
+async def test_review_121299_cursor_404_status_unknown_and_confirmed_stop_executor_to_followup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import AsyncIterator
+
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(hosts, "CURSOR_ENVS", {})
+
+    async def no_secrets(*, fresh: bool = False) -> list[str]:
+        return []
+
+    monkeypatch.setattr(run, "remember_secrets", no_secrets)
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+
+    def sse(event: str, data: dict[str, Any], eid: str) -> bytes:
+        return f"id: {eid}\nevent: {event}\ndata: {json.dumps(data)}\n\n".encode()
+
+    cases = [
+        ("bc-404", "cr-404"),
+        ("bc-exp", "cr-exp"),
+        ("bc-unk", "cr-unk"),
+        ("bc-ok", "cr-ok"),
+    ]
+    idx = [0]
+    opened = {aid: asyncio.Event() for aid, _ in cases}
+    release_stream = {aid: asyncio.Event() for aid, _ in cases}
+
+    class ScriptedStream(httpx.AsyncByteStream):
+        def __init__(self, aid: str) -> None:
+            self.aid = aid
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield sse("assistant", {"text": f"working {self.aid}"}, eid="e1")
+            opened[self.aid].set()
+            await release_stream[self.aid].wait()
+            if self.aid == "bc-ok":
+                yield sse("status", {"agentId": "bc-ok", "runId": "cr-ok", "status": "CANCELLED"}, eid="e2")
+
+        async def aclose(self) -> None:
+            pass
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        if req.method == "GET" and path == "/v1/environments":
+            return httpx.Response(
+                200, json={"items": [{"id": "env-1", "name": "env-1", "repos": [{"url": "https://github.com/o/r"}]}]}
+            )
+        if req.method == "POST" and path == "/v1/agents":
+            aid, rid = cases[idx[0]]
+            idx[0] += 1
+            return httpx.Response(201, json={"agent": {"id": aid}, "run": {"id": rid}})
+        if req.method == "GET" and path.endswith("/stream"):
+            aid = path.split("/")[3]
+            return httpx.Response(200, stream=ScriptedStream(aid))
+        if req.method == "POST" and path == "/v1/agents/bc-404/runs/cr-404/cancel":
+            release_stream["bc-404"].set()
+            return httpx.Response(404, json={"error": {"code": "not_found"}})
+        if req.method == "GET" and path == "/v1/agents/bc-404/runs/cr-404":
+            return httpx.Response(404, json={"error": {"code": "not_found"}})
+        if req.method == "POST" and path == "/v1/agents/bc-exp/runs/cr-exp/cancel":
+            release_stream["bc-exp"].set()
+            return httpx.Response(500, json={"error": {"code": "internal"}})
+        if req.method == "GET" and path == "/v1/agents/bc-exp/runs/cr-exp":
+            return httpx.Response(200, json={"id": "cr-exp", "status": "EXPIRED"})
+        if req.method == "POST" and path == "/v1/agents/bc-unk/runs/cr-unk/cancel":
+            release_stream["bc-unk"].set()
+            return httpx.Response(500, json={"error": {"code": "internal"}})
+        if req.method == "GET" and path == "/v1/agents/bc-unk/runs/cr-unk":
+            return httpx.Response(200, json={"id": "cr-unk", "status": "UNKNOWN"})
+        if req.method == "POST" and path == "/v1/agents/bc-ok/runs/cr-ok/cancel":
+            release_stream["bc-ok"].set()
+            return httpx.Response(200, json={"status": "CANCELLED"})
+        if req.method == "GET" and path == "/v1/agents/bc-ok/runs/cr-ok":
+            return httpx.Response(200, json={"id": "cr-ok", "status": "CANCELLED"})
+        if req.method == "GET" and path.endswith("/usage"):
+            return httpx.Response(200, json={"totalUsage": {"inputTokens": 10, "outputTokens": 5}})
+        if req.method == "POST" and path.endswith("/archive"):
+            return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    client = hosts.CursorCloud("test-key", transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(run, "cursor_client", lambda: client)
+    captured_inputs: dict[str, dict[str, Any]] = {}
+    clock = [4000.0]
+
+    async def start_exec(id: str, effect: Effect, state: State) -> Any:
+        role, rid = effect.data["role"], effect.data["run"]
+        if role == "implement":
+            return await EXECUTORS["run.start"](id, effect, state)
+        if role == "operator":
+            captured_inputs[effect.data["about"]] = json.loads(run.prompt(state, effect.data))
+            return "run.ended", rid, {"outcome": "ok", "result": "audited"}
+        return "run.ended", rid, {"outcome": "ok", "result": "owner"}
+
+    execs = {
+        "run.start": start_exec,
+        "run.follow": EXECUTORS["run.follow"],
+        "run.check": EXECUTORS["run.check"],
+        "run.stop": EXECUTORS["run.stop"],
+        "host.release": EXECUTORS["host.release"],
+    }
+    db = tmp_path / "cursor-loss.db"
+    server = make_daemon(db, execs)
+    server.now = lambda: clock[0]
+
+    # 1. Cursor agent 404 after Stop -> uncertain=True, actual 404 reason preserved, follow-up once.
+    t404 = f"task-{server.submit('task', 'ask-2', {'brief': 'c404', 'role': 'implement', 'repo': 'o/r'}).seq}"
+    r404 = live_runs_for(server.state, t404)[0].id
+    await asyncio.wait_for(opened["bc-404"].wait(), 5.0)
+    ft404 = server.answer(
+        {
+            "kind": "task.stopped",
+            "subject": t404,
+            "data": {"why": "Stop 404.", "followup": "Audit 404.", "role": "operator"},
+        },
+        local=True,
+    )["task"]
+    await settle_daemon(server)
+    assert server.state[r404].outcome == "lost"
+    assert server.state[r404].result == "lost: cursor agent bc-404 is gone (404)"
+    assert [r.id for r in server.state.of(Run) if r.about == t404 and r.role != "judge"] == [r404]
+    st404 = captured_inputs[ft404]["projection"]["stop_target"]
+    assert st404["outcome"] == "lost" and st404["uncertain"] is True
+    assert st404["runs"][0]["result"] == "lost: cursor agent bc-404 is gone (404)"
+
+    # 2. Cursor terminal non-confirmed status (EXPIRED) after Stop -> uncertain=True, actual status reason preserved.
+    texp = f"task-{server.submit('task', 'ask-2', {'brief': 'cexp', 'role': 'implement', 'repo': 'o/r'}).seq}"
+    rexp = live_runs_for(server.state, texp)[0].id
+    await asyncio.wait_for(opened["bc-exp"].wait(), 5.0)
+    ftexp = server.answer(
+        {
+            "kind": "task.stopped",
+            "subject": texp,
+            "data": {"why": "Stop exp.", "followup": "Audit exp.", "role": "operator"},
+        },
+        local=True,
+    )["task"]
+    await settle_daemon(server)
+    assert server.state[rexp].outcome == "lost"
+    assert server.state[rexp].result == "lost: cursor run cr-exp ended with status EXPIRED"
+    assert [r.id for r in server.state.of(Run) if r.about == texp and r.role != "judge"] == [rexp]
+    stexp = captured_inputs[ftexp]["projection"]["stop_target"]
+    assert stexp["outcome"] == "lost" and stexp["uncertain"] is True
+    assert stexp["runs"][0]["result"] == "lost: cursor run cr-exp ended with status EXPIRED"
+
+    # 3. Cursor status UNKNOWN (non-terminal) + cancel 500 across restart -> stays waiting until HEARTBEAT_LIMIT loss.
+    tunk = f"task-{server.submit('task', 'ask-2', {'brief': 'cunk', 'role': 'implement', 'repo': 'o/r'}).seq}"
+    runk = live_runs_for(server.state, tunk)[0].id
+    await asyncio.wait_for(opened["bc-unk"].wait(), 5.0)
+    ftunk = server.answer(
+        {
+            "kind": "task.stopped",
+            "subject": tunk,
+            "data": {"why": "Stop unk.", "followup": "Audit unk.", "role": "operator"},
+        },
+        local=True,
+    )["task"]
+    await settle_daemon(server)
+    assert server.state[runk].open and server.state[ftunk].wait == until(runk)
+    assert ftunk not in captured_inputs
+    await close_daemon(server)
+
+    # Restart while status is still UNKNOWN: follow-up remains blocked until CHECK_LEASE exhausts HEARTBEAT_LIMIT.
+    base = {k: noop_exec for k in ("judge", "publish", "react", "status", "title", "canvas", "rewrite")}
+    restarted = Daemon(Log(db), base | execs, now=lambda: clock[0])
+    restarted.started()
+    restarted.resume()
+    await settle_daemon(restarted)
+    assert restarted.state[runk].open and restarted.state[ftunk].wait == until(runk)
+    assert ftunk not in captured_inputs
+    while restarted.state[runk].open:
+        clock[0] = restarted.state[runk].wait.deadline
+        restarted.drain()
+        await settle_daemon(restarted)
+    assert restarted.state[runk].outcome == "lost" and restarted.state[runk].result == "lost: stop did not finish"
+    assert [r.id for r in restarted.state.of(Run) if r.about == tunk and r.role != "judge"] == [runk]
+    stunk = captured_inputs[ftunk]["projection"]["stop_target"]
+    assert stunk["outcome"] == "lost" and stunk["uncertain"] is True
+    assert stunk["runs"][0]["result"] == "lost: stop did not finish"
+
+    # 4. Confirmed Cursor stop (cancel 200 + SSE CANCELLED) -> uncertain=False, outcome="stopped", stop why preserved.
+    tok = f"task-{restarted.submit('task', 'ask-2', {'brief': 'cok', 'role': 'implement', 'repo': 'o/r'}).seq}"
+    rok = live_runs_for(restarted.state, tok)[0].id
+    await asyncio.wait_for(opened["bc-ok"].wait(), 5.0)
+    ftok = restarted.answer(
+        {
+            "kind": "task.stopped",
+            "subject": tok,
+            "data": {"why": "Confirmed cancel.", "followup": "Audit ok.", "role": "operator"},
+        },
+        local=True,
+    )["task"]
+    await settle_daemon(restarted)
+    assert restarted.state[rok].outcome == "stopped" and restarted.state[rok].result == "stopped: Confirmed cancel."
+    assert [r.id for r in restarted.state.of(Run) if r.about == tok and r.role != "judge"] == [rok]
+    stok = captured_inputs[ftok]["projection"]["stop_target"]
+    assert stok["outcome"] == "stopped" and stok["uncertain"] is False
+    assert stok["runs"][0]["result"] == "stopped: Confirmed cancel."
+    await close_daemon(restarted)
+
+    for st in (Log(db).replay(), Log(db).replay(rebuild=True)):
+        assert run.projection(st, ft404)["stop_target"]["uncertain"] is True
+        assert (
+            run.projection(st, ft404)["stop_target"]["runs"][0]["result"] == "lost: cursor agent bc-404 is gone (404)"
+        )
+        assert run.projection(st, ftexp)["stop_target"]["uncertain"] is True
+        assert (
+            run.projection(st, ftexp)["stop_target"]["runs"][0]["result"]
+            == "lost: cursor run cr-exp ended with status EXPIRED"
+        )
+        assert run.projection(st, ftunk)["stop_target"]["uncertain"] is True
+        assert run.projection(st, ftunk)["stop_target"]["runs"][0]["result"] == "lost: stop did not finish"
+        assert run.projection(st, ftok)["stop_target"]["uncertain"] is False
+        assert run.projection(st, ftok)["stop_target"]["runs"][0]["result"] == "stopped: Confirmed cancel."
+        assert list(st.of(Release)) == [] and dangling(st) == [] and stalled(st) == []
