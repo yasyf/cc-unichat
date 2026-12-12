@@ -288,6 +288,39 @@ def extract_option_texts(data: Mapping[str, Any]) -> list[str]:
     return texts
 
 
+def validate_trace_input_digest(case: DriveCase, trace: DriveTrace) -> str:
+    """Verify ``trace.input_digest`` matches trusted ``case.input_digest(trace.order_id)`` exactly."""
+    if trace.case_id != case.id:
+        raise ValueError(f"trace case_id {trace.case_id!r} does not match case {case.id!r}")
+    if not isinstance(trace.order_id, str) or trace.order_id not in case.orders:
+        raise ValueError(
+            f"trace {trace.trace_id!r} order_id {trace.order_id!r} is not in case {case.id!r} "
+            f"orders ({sorted(case.orders)})"
+        )
+    expected = case.input_digest(trace.order_id)
+    if not isinstance(expected, str) or not expected or expected != expected.strip():
+        raise ValueError(
+            f"trusted case {case.id!r} order {trace.order_id!r} produced invalid input_digest {expected!r}"
+        )
+    actual = trace.input_digest
+    if actual is None or (isinstance(actual, str) and not actual.strip()):
+        raise ValueError(
+            f"trace {trace.trace_id!r} is missing input_digest for {case.id!r}/{trace.order_id!r} "
+            f"(expected {expected!r})"
+        )
+    if not isinstance(actual, str):
+        raise ValueError(
+            f"trace {trace.trace_id!r} has malformed input_digest {actual!r} for {case.id!r}/{trace.order_id!r} "
+            f"(expected {expected!r})"
+        )
+    if actual != expected:
+        raise ValueError(
+            f"trace {trace.trace_id!r} input_digest mismatch for {case.id!r}/{trace.order_id!r}: "
+            f"got {actual!r}, expected {expected!r}"
+        )
+    return expected
+
+
 def score_trace(
     case: DriveCase,
     trace: DriveTrace,
@@ -301,8 +334,7 @@ def score_trace(
     """
     if errors := trace.validate():
         raise ValueError(f"invalid trace {trace.trace_id!r}: {'; '.join(errors)}")
-    if trace.case_id != case.id:
-        raise ValueError(f"trace case_id {trace.case_id!r} does not match case {case.id!r}")
+    validate_trace_input_digest(case, trace)
 
     price_map = dict(prices) if prices is not None else eval_run.load_models()[2]
     wake_by_id = {w.id: w for w in case.wakes}

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from evals import run as eval_run
-from evals.drives.metrics import DriveMetrics, score_trace
+from evals.drives.metrics import DriveMetrics, score_trace, validate_trace_input_digest
 from evals.drives.schema import (
     MAX_MATCHED_JUDGE_CALLS,
     PRICED_PILOT_CASE_COUNT,
@@ -373,6 +373,7 @@ def render_anonymous_prompt(
     blind_id: str,
     forbidden: Sequence[re.Pattern[str]],
 ) -> str:
+    validate_trace_input_digest(case, trace)
     j = metrics.judgment
     s = metrics.scheduler
     good_lines = [f"{i + 1}. {item}" for i, item in enumerate(case.good)]
@@ -471,6 +472,10 @@ def build_blind_bundle(
         if case_order_cfg in seen_case_order_cfg:
             raise ValueError(f"duplicate (case, order, config) across repeats: {case_order_cfg}")
         seen_case_order_cfg.add(case_order_cfg)
+        case = cases_by_id.get(trace.case_id)
+        if case is None:
+            raise ValueError(f"trace {trace.trace_id!r} references unknown case_id {trace.case_id!r}")
+        validate_trace_input_digest(case, trace)
 
     scored: dict[str, DriveMetrics] = {}
     for trace in traces:
