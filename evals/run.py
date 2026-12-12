@@ -2692,6 +2692,7 @@ def cmd_drives_check_gold(args: argparse.Namespace) -> int:
             and not r["impossible_waves"]
             for r in results
         ),
+        "digest_version": drives.INPUT_DIGEST_VERSION,
         "order": args.order,
         "wave_mode": args.wave_mode,
         "live_execution_authorized": False,
@@ -2784,9 +2785,9 @@ def build_parser() -> argparse.ArgumentParser:
     dgold_p.add_argument("--order", default="order-a", choices=["order-a", "order-b"], help="Completion order.")
     dgold_p.add_argument(
         "--wave-mode",
-        default="strict",
-        choices=["strict", "running_first"],
-        help="Wave completion matching mode against the real deterministic scheduler.",
+        default="order_policy",
+        choices=["order_policy", "strict", "running_first"],
+        help="Wave completion matching mode (order_policy respects fixed_waves on A and rank_running on B).",
     )
     dgold_p.set_defaults(func=cmd_drives_check_gold)
 

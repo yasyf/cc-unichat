@@ -40,6 +40,7 @@ from evals.drives.metrics import (
     score_trace,
 )
 from evals.drives.offline_driver import (
+    VALID_WAVE_MODES,
     OfflineRunResult,
     OfflineSessionView,
     ScriptedCoordinator,

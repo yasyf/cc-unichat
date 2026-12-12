@@ -458,6 +458,11 @@ class DriveCase:
                     f"case {self.id}/{oid}: invalid selection_mode {order.selection_mode!r}; "
                     f"expected one of {sorted(VALID_SELECTION_MODES)}"
                 )
+            if oid == "order-a" and order.selection_mode != "fixed_waves":
+                errors.append(
+                    f"case {self.id}/{oid}: order-a must preserve selection_mode='fixed_waves', "
+                    f"got {order.selection_mode!r}"
+                )
             for wid in order.waves:
                 if wid not in wake_set:
                     errors.append(f"case {self.id}/{oid}: unknown wake {wid!r} in completion waves")

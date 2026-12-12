@@ -37,6 +37,7 @@ from evals.drives.adapter import (
 )
 from evals.drives.metrics import DriveMetrics, score_trace
 from evals.drives.schema import (
+    INPUT_DIGEST_VERSION,
     CannedOutcome,
     DriveCase,
     DriveTrace,
@@ -46,7 +47,7 @@ from evals.drives.schema import (
 )
 
 RuntimeAction = tuple[str, str, dict[str, Any]]
-VALID_WAVE_MODES = frozenset({"strict", "running_first"})
+VALID_WAVE_MODES = frozenset({"order_policy", "strict", "running_first"})
 HEAD_SHA_RE = re.compile(r"\bhead\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
 
 
@@ -93,12 +94,20 @@ class OfflineRunResult:
     stop_check: RunStopCheck | None = None
     live_execution_authorized: bool = False
     notes: tuple[str, ...] = field(default_factory=tuple)
+    digest_version: str = INPUT_DIGEST_VERSION
+    input_digest: str = ""
+    wave_mode: str = "order_policy"
+    order_selection_mode: str = "fixed_waves"
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
             "trace_id": self.trace.trace_id,
             "case_id": self.trace.case_id,
             "order_id": self.trace.order_id,
+            "order_selection_mode": self.order_selection_mode,
+            "wave_mode": self.wave_mode,
+            "digest_version": self.digest_version,
+            "input_digest": self.input_digest or self.trace.input_digest,
             "config": self.trace.config,
             "repeat": self.trace.repeat,
             "log_event_count": self.log_event_count,
@@ -708,7 +717,7 @@ def run_scripted_drive_offline(
     coordinator: ScriptedCoordinator | None = None,
     adapter: StructuredDriveAdapter | None = None,
     store_path: Path | None = None,
-    wave_mode: str = "strict",
+    wave_mode: str = "order_policy",
     wake_streams: Mapping[str, eval_run.StreamMetrics] | None = None,
 ) -> OfflineRunResult:
     """Execute one scripted multi-wake drive against the real ``cc_unichat`` runtime in a disposable SQLite store.
@@ -738,6 +747,13 @@ def run_scripted_drive_offline(
         from cc_unichat.model import Decision, Run, Task
 
         order = case.orders[order_id]
+        effective_wave_mode = (
+            order.selection_mode
+            if wave_mode == "order_policy"
+            else "fixed_waves"
+            if wave_mode == "strict"
+            else "running_first"
+        )
         active_adapter = adapter or StructuredDriveAdapter()
         coord_fn = coordinator or make_scripted_gold_coordinator()
 
@@ -967,10 +983,10 @@ def run_scripted_drive_offline(
         drain_outbox(base_at + 2.0, case.wakes[0].id, box2)
         close_owner_run(base_at + 2.1, case.wakes[0].id)
 
-        def active_worker_runs() -> dict[str, tuple[Run, Task, str]]:
-            out: dict[str, tuple[Run, Task, str]] = {}
+        def active_worker_runs() -> dict[tuple[str, str], tuple[Run, Task]]:
+            out: dict[tuple[str, str], tuple[Run, Task]] = {}
             for r in state.live(Run):
-                if r.role in ("owner", "side", "judge", "parent") or r.held is not None:
+                if r.role in ("owner", "side", "judge", "parent") or r.held is not None or r.host is None:
                     continue
                 if ccu_hosts.run_fenced(state, r):
                     continue
@@ -978,23 +994,46 @@ def run_scripted_drive_offline(
                 if isinstance(t, Task) and t.open:
                     iid = task_to_item.get(t.id) or str(t.needs.get("item") or "")
                     if iid:
-                        out[iid] = (r, t, str(t.needs.get("eval_kind") or t.role))
+                        eval_kind = str(t.needs.get("eval_kind") or t.role)
+                        out[(iid, eval_kind)] = (r, t)
             return out
+
+        def item_prereqs_ready(iid: str, wake: WakeStep) -> bool:
+            item = case.graph.items.get(iid)
+            if item is None:
+                return False
+            if item.active_from_wake is not None and wake.index < case.wake_index(item.active_from_wake):
+                return False
+            use_rev = item.revised_at_wake is not None and wake.index >= case.wake_index(item.revised_at_wake)
+            deps = (
+                item.revised_depends_on
+                if use_rev and item.revised_depends_on is not None
+                else item.depends_on
+            )
+            for dep in deps:
+                if dep in case.graph.items:
+                    dep_item = case.graph.items[dep]
+                    if dep_item.kind == "check" and item.active_from_wake is not None:
+                        if dep not in completed_items:
+                            return False
+                    elif dep not in completed_ok_items:
+                        return False
+                elif dep not in answered_decisions:
+                    return False
+            return True
 
         def complete_item_run(
             at: float,
             wake_id: str,
             iid: str,
             kind: str,
-            eligible_running: dict[str, tuple[Run, Task, str]],
+            eligible_running: dict[tuple[str, str], tuple[Run, Task]],
         ) -> CannedOutcome | None:
-            entry = eligible_running.get(iid)
+            entry = eligible_running.get((iid, kind))
             if entry is None:
                 return None
-            run_obj, task_obj, eval_kind = entry
-            if eval_kind != kind:
-                return None
-            eligible_running.pop(iid)
+            run_obj, task_obj = entry
+            eligible_running.pop((iid, kind))
             outcome = case.canned_outcome(iid, kind)
             # If the canned worker opened or updated a PR, report it from the worker run before run.ended
             if pr_refs := PR_REF_RE.findall(outcome.summary):
@@ -1026,14 +1065,60 @@ def run_scripted_drive_offline(
         def inject_wave(
             at: float,
             wake: WakeStep,
-            eligible_running: dict[str, tuple[Run, Task, str]],
+            eligible_running: dict[tuple[str, str], tuple[Run, Task]],
         ) -> list[CannedOutcome]:
             wave = order.waves.get(wake.id, ())
             if not wave:
                 return []
-            eligible_snapshot = sorted(eligible_running.keys())
+            eligible_snapshot = sorted({iid for iid, _ in eligible_running})
             outcomes: list[CannedOutcome] = []
             cursor = at
+
+            if effective_wave_mode == "rank_running":
+                priority_pairs = order.priority_order(case.wake_ids())
+                target_count = len(wave)
+                ranked_eligible = [
+                    (iid, kind)
+                    for iid, kind in priority_pairs
+                    if (iid, kind) not in completed_pairs
+                    and (iid, kind) in eligible_running
+                    and item_prereqs_ready(iid, wake)
+                ]
+                for iid, kind in ranked_eligible[:target_count]:
+                    cursor += 0.2
+                    done = complete_item_run(cursor, wake.id, iid, kind, eligible_running)
+                    if done is not None:
+                        outcomes.append(done)
+                if len(outcomes) < target_count:
+                    shortfall = target_count - len(outcomes)
+                    remaining = [pair for pair in priority_pairs if pair not in completed_pairs]
+                    unavailable: list[tuple[str, str]] = list(remaining[:shortfall])
+                    while len(unavailable) < shortfall:
+                        unavailable.append((f"<shortfall-{len(unavailable) + 1}>", "<none>"))
+                    for iid, kind in unavailable:
+                        unmatched_wave_items.append((wake.id, iid, kind))
+                    impossible_waves.append(
+                        {
+                            "wake_id": wake.id,
+                            "mode": "rank_running",
+                            "slots": dict(wake.caps),
+                            "requested_count": target_count,
+                            "requested": [[iid, kind] for iid, kind in wave],
+                            "eligible_running": eligible_snapshot,
+                            "eligible_ranked": [[iid, kind] for iid, kind in ranked_eligible],
+                            "completed": [[o.item_id, o.kind] for o in outcomes],
+                            "shortfall": shortfall,
+                            "unavailable": [[iid, kind] for iid, kind in unavailable],
+                            "reason": (
+                                f"wake {wake.id}: rank_running requested {target_count} completions but only "
+                                f"{len(outcomes)} eligible already-running items matched B priorities from "
+                                f"frozen running set {eligible_snapshot} "
+                                f"(slots={dict(wake.caps)}; shortfall={shortfall})"
+                            ),
+                        }
+                    )
+                return outcomes
+
             missed: list[tuple[str, str]] = []
             for iid, kind in wave:
                 cursor += 0.2
@@ -1046,6 +1131,7 @@ def run_scripted_drive_offline(
                 impossible_waves.append(
                     {
                         "wake_id": wake.id,
+                        "mode": effective_wave_mode,
                         "slots": dict(wake.caps),
                         "requested": [[iid, kind] for iid, kind in wave],
                         "eligible_running": eligible_snapshot,
@@ -1057,19 +1143,19 @@ def run_scripted_drive_offline(
                         ),
                     }
                 )
-                if wave_mode == "strict":
+                if effective_wave_mode == "fixed_waves":
                     for iid, kind in missed:
                         unmatched_wave_items.append((wake.id, iid, kind))
                 else:
                     # running_first: rank ONLY already-running items from the frozen start-of-wake set
                     pref_pairs = [
-                        pair for pair in order.ordered_completions(case.wake_ids()) if pair not in completed_pairs
+                        pair for pair in order.priority_order(case.wake_ids()) if pair not in completed_pairs
                     ]
                     slots_needed = len(missed)
                     for pref_iid, pref_kind in pref_pairs:
                         if slots_needed <= 0:
                             break
-                        if pref_iid in eligible_running:
+                        if (pref_iid, pref_kind) in eligible_running:
                             cursor += 0.2
                             done = complete_item_run(cursor, wake.id, pref_iid, pref_kind, eligible_running)
                             if done is not None:
@@ -1174,14 +1260,27 @@ def run_scripted_drive_offline(
                 for ev in log.events(after=seq_before_wake)
                 if not (ev.subject in owner_run_ids and ev.kind in ("run.started", "run.ended", "inbox.read"))
             ]
-            wake_input = active_adapter.translate_wake_input(
-                case,
-                order,
-                wake,
-                completed_this_wake,
-                state=state,
-                lane_id=case.lane,
-                wake_events=wake_log_events,
+            wake_input = (
+                active_adapter.translate_wake_input(
+                    case,
+                    order,
+                    wake,
+                    completed_this_wake,
+                    state=state,
+                    lane_id=case.lane,
+                    wake_events=wake_log_events,
+                    completed_items=completed_items,
+                )
+                if isinstance(active_adapter, StructuredDriveAdapter)
+                else active_adapter.translate_wake_input(
+                    case,
+                    order,
+                    wake,
+                    completed_this_wake,
+                    state=state,
+                    lane_id=case.lane,
+                    wake_events=wake_log_events,
+                )
             )
             wake_inputs.append(wake_input)
 
@@ -1257,12 +1356,32 @@ def run_scripted_drive_offline(
         metrics = score_trace(case, trace)
         final_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
         realized_tuple = tuple(realized_order)
-        order_matched = (
-            realized_tuple == requested_order
-            and not unmatched_wave_items
-            and not wave_reassignments
-            and not impossible_waves
-        )
+        if effective_wave_mode == "rank_running":
+            prio_idx = {pair: idx for idx, pair in enumerate(order.priority_order(case.wake_ids()))}
+            per_wake_ok = True
+            for w in case.wakes:
+                w_realized = [(iid, kind) for wid, iid, kind in realized_tuple if wid == w.id]
+                if len(w_realized) != len(order.waves.get(w.id, ())):
+                    per_wake_ok = False
+                    break
+                idxs = [prio_idx.get(pair, -1) for pair in w_realized]
+                if any(i < 0 for i in idxs) or idxs != sorted(idxs):
+                    per_wake_ok = False
+                    break
+            order_matched = (
+                per_wake_ok
+                and len(realized_tuple) == len(requested_order)
+                and not unmatched_wave_items
+                and not wave_reassignments
+                and not impossible_waves
+            )
+        else:
+            order_matched = (
+                realized_tuple == requested_order
+                and not unmatched_wave_items
+                and not wave_reassignments
+                and not impossible_waves
+            )
 
         return OfflineRunResult(
             trace=trace,
@@ -1280,6 +1399,10 @@ def run_scripted_drive_offline(
             stop_check=final_stop,
             live_execution_authorized=False,
             notes=tuple(notes),
+            digest_version=INPUT_DIGEST_VERSION,
+            input_digest=trace.input_digest,
+            wave_mode=wave_mode,
+            order_selection_mode=order.selection_mode,
         )
     finally:
         stack.close()
