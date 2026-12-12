@@ -563,13 +563,9 @@ def mark_clear(id: str) -> None:
 
 
 def now_for(run: Run) -> float:
-    return (
-        ctx.now()
-        if (ctx := CTX.get())
-        else run.started
-        if run.started is not None and run.started < 1e9
-        else time.time()
-    )
+    if ctx := CTX.get():
+        return ctx.now()
+    return run.started if run.started is not None and run.started < 1e9 else time.time()
 
 
 def claim_deadline(run: Run, now: float) -> float:
@@ -862,9 +858,8 @@ def box_claim(head: Mapping[str, Any], state: State, run: Run, found: Any = None
 
 def claim_stopped(handle: ClaimHandle, state: State, me: Run) -> bool:
     cur = live_state(state)
-    return (
-        handle.aborted or not isinstance(r := cur.subjects.get(me.id), Run) or not r.open or reduce.task_stopped(cur, r)
-    )
+    r = cur.subjects.get(me.id)
+    return handle.aborted or not isinstance(r, Run) or not r.open or reduce.task_stopped(cur, r)
 
 
 @executor("run.start")
@@ -1029,8 +1024,7 @@ async def start_once(id: str, effect: Effect, state: State, handle: ClaimHandle,
                 raw = await asyncio.wait_for(output(*claim), remaining)
             finally:
                 CLAIM_GATE.reset(token)
-            c = json.loads(raw)
-            if not isinstance(c, Mapping):
+            if not isinstance(c := json.loads(raw), Mapping):
                 raise RuntimeError(f"invalid pool claim output for {step}")
             ws_name, machine = c.get("workspace"), c.get("machine")
             if not (isinstance(ws_name, str) and ws_name.strip()):
