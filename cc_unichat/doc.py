@@ -243,3 +243,17 @@ def check_options(raw: Mapping[str, Any], reasons: bool = False) -> None:
                 raise DocError(f"an option takes only label, detail, cost and quiet, not {bad}: {o!r}")
         if reasons and b.get("recommended") is not None and not str(b.get("reason") or "").strip():
             raise DocError("a recommended option needs a reason explaining why")
+
+
+def check_card(raw: Mapping[str, Any], *, reasons: bool = True) -> Doc:
+    """Validate a decision card document with the exact decide rules."""
+    parsed = Doc.of(raw)
+    if "thread" in raw:
+        if not isinstance(th := raw["thread"], Mapping):
+            raise DocError('thread must be {"title": ..., "blocks": [...]}')
+        Doc.of(th)
+        check_options(th)
+    check_options(raw, reasons=reasons)
+    if not parsed.options:
+        raise DocError("a decision carries one options block: the buttons the owner taps")
+    return parsed

@@ -105,7 +105,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             return "--role implement needs --repo"
     if kind == "decide" and isinstance(data.get("doc"), dict):
         try:
-            doc.check_options(doc.Doc.of(data["doc"]) and data["doc"], reasons=True)
+            doc.check_card(data["doc"])
         except doc.DocError as error:
             return str(error)
     if kind == "change.reported":
@@ -255,6 +255,9 @@ class Daemon:
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
+            self.log.drop(id)
+            return
+        if effect.kind == "card.post" and drive.stale_card_outcome(self.state, effect.data):
             self.log.drop(id)
             return
         kind, subject, data = outcome

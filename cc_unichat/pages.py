@@ -452,7 +452,10 @@ def configured(state: State, event: Event) -> Result:
 def decide(state: State, event: Event) -> Result:
     dec_id = event.data.get("replaces") or f"dec-{event.seq}"
     id, title = f"page-{dec_id}", event.data["doc"].get("title", "")
+    before = state
     state, effects = core["decide"](state, event)
+    if state is before or dec_id not in state.subjects or (event.data.get("card") and not state[dec_id].open):
+        return state, effects
     if isinstance(old := state.subjects.get(id), Page):
         return state.put(replace(old, title=title)), effects
     return state.put(Page(id=id, wait=None, about=dec_id, lane=state[dec_id].lane, title=title, at=event.at)), effects
@@ -839,6 +842,8 @@ def ask_activity(
                     exts.append(
                         f"{s.id} ({s.why or ('queued to merge' if s.queued else f'PR {s.verdict or s.status}')})"
                     )
+            case _ if type(s).__name__ == "Card":
+                active |= s.wait.deadline is not None
             case _ if not isinstance(s, Run | Decision):
                 exts.append(f"{s.id} ({type(s).__name__.lower()})")
     grps = (("decision", od), ("PR", op), ("task", ot), ("child ask", [a.id for a in asks[1:]]))

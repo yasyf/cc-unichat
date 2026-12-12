@@ -261,6 +261,60 @@
       "type": "str"
     }
   },
+  "Card": {
+    "after": {
+      "default": false,
+      "type": "str"
+    },
+    "ask": {
+      "default": false,
+      "type": "str"
+    },
+    "attempt": {
+      "default": true,
+      "type": "int"
+    },
+    "decision": {
+      "default": true,
+      "type": "str | None"
+    },
+    "id": {
+      "default": false,
+      "type": "str"
+    },
+    "lane": {
+      "default": false,
+      "type": "str"
+    },
+    "outcome": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title": {
+      "default": true,
+      "type": "str | None"
+    },
+    "title_digest": {
+      "default": true,
+      "type": "str | None"
+    },
+    "tries": {
+      "default": true,
+      "type": "int"
+    },
+    "wait": {
+      "default": false,
+      "type": "Wait | None"
+    },
+    "why": {
+      "default": true,
+      "type": "str | None"
+    },
+    "work": {
+      "default": false,
+      "type": "str"
+    }
+  },
   "Change": {
     "active": {
       "default": false,

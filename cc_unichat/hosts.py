@@ -74,6 +74,10 @@ def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
             return "waiting" if t.open else "ready" if t.outcome == "ok" else (t.outcome or "failed")
         case Decision() as d:
             return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
+        case s if type(s).__name__ == "Card":
+            if always:
+                return "ready" if not s.open or failed_ancestor(state, state[s.after]) else "waiting"
+            return "waiting" if s.open else dep_state(state, s.decision) if s.decision else (s.outcome or "failed")
         case _:
             return "missing"
 
@@ -100,6 +104,14 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
                 if not t.open:
                     return t.outcome or "failed"
                 return "running" if d in live else "blocked" if any(blockers(state, t)) else "queued"
+            case s if type(s).__name__ == "Card":
+                return (
+                    "posting"
+                    if s.open and s.wait.deadline is not None
+                    else "blocked"
+                    if s.open
+                    else (s.outcome or "failed")
+                )
             case _:
                 return "missing"
 
@@ -115,7 +127,11 @@ def failed_ancestor(state: State, task: Task) -> bool:
         waiting, failed = blockers(state, cur)
         if failed:
             return True
-        stack.extend(s for d in waiting if isinstance(s := state.subjects.get(d), Task))
+        for d in waiting:
+            if isinstance(s := state.subjects.get(d), Task):
+                stack.append(s)
+            elif type(s).__name__ == "Card" and isinstance(up := state.subjects.get(s.after), Task):
+                stack.append(up)
     return False
 
 

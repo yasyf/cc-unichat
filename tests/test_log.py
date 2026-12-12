@@ -20,6 +20,7 @@ from cc_unichat.changes import Approval, Change, PastQueue
 from cc_unichat.context import Pending
 from cc_unichat.curate import Curation
 from cc_unichat.daemon import Daemon
+from cc_unichat.drive import Card
 from cc_unichat.intake import Follower, Heard, Transport
 from cc_unichat.log import Log, StateError
 from cc_unichat.meta import Defect
@@ -572,6 +573,16 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
         Heard(id="heard:f1", wait=None, kind="owner.said", at=6.0),
         Undo(id="undo-dec-1", wait=Wait(deadline=600.0), decision="dec-1"),
         Idle(id="idle-ask-1", wait=Wait(deadline=600.0), target="ask-1", lane="lane-1"),
+        Card(
+            id="card-1.pick",
+            wait=Wait(deadline=60.0),
+            work="task-1.pick",
+            after="task-1.pick.review",
+            ask="ask-1",
+            lane="lane-1",
+            attempt=9,
+            tries=1,
+        ),
     ]
     kinds = log.kinds().items()
     concrete = {name for name, cls in kinds if cls is not Subject and cls.__module__.startswith("cc_unichat.")}
