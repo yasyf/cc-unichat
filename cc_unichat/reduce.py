@@ -938,8 +938,8 @@ def effect_failed(state: State, event: Event) -> Result:
     return (state.put(*stuck) if stuck else state), []
 
 
-def lane_work(state: State) -> tuple[list[Lane], dict[str, set[str]], dict[str, set[str]], set[str], list[Any]]:
-    lanes, decs, work, direct, devs = [], {}, {}, set(), []
+def lane_work(state: State) -> tuple[list[Lane], set[str], dict[str, set[str]], set[str], list[Any]]:
+    lanes, decs, work, direct, devs = [], set(), {}, set(), []
     parents = {a.parent for a in state.live(Ask) if a.parent}
     for s in state.subjects.values():
         if s.wait is None:
@@ -955,7 +955,7 @@ def lane_work(state: State) -> tuple[list[Lane], dict[str, set[str]], dict[str, 
             if lid := lane_of(state, s.about) if type(s) is Post else getattr(s, "lane", None):
                 work.setdefault(lid, set()).add(s.id)
                 if isinstance(s, Decision):
-                    decs.setdefault(lid, set()).add(s.id)
+                    decs.add(lid)
                 if (type(s) is not Ask and not (type(s) is Task and s.role == "parent")) or (
                     type(s) is Ask and (s.wait.owner or s.front or s.wait.deadline is not None or s.id in parents)
                 ):
@@ -992,12 +992,8 @@ def sync_lanes(before: State, state: State) -> State:
     lanes, decs, work, _, devs = lane_work(state)
     waits = {}
     for ln in lanes:
-        if ln.run:
-            waits[ln.id] = until(ln.run)
-        elif d := decs.get(ln.id):
-            waits[ln.id] = Wait(until=frozenset(work.get(ln.id, set()) | d), owner=True)
-        else:
-            waits[ln.id] = until(*wk) if (wk := work.get(ln.id)) else None
+        wk = work.get(ln.id)
+        waits[ln.id] = until(ln.run) if ln.run else Wait(frozenset(wk), owner=ln.id in decs) if wk else None
     moved: list[Subject] = [replace(ln, wait=waits[ln.id]) for ln in lanes if waits[ln.id] != ln.wait]
     moved += [replace(r, wait=None) for r in devs if waits.get(r.lane, True) is None and r.wait == until(r.lane)]
     return state.put(*moved) if moved else state
