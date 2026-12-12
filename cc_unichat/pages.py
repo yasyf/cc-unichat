@@ -89,12 +89,15 @@ def card_title(state: State, card: Decision, limit: int = 96) -> str:
     return short(text, limit, True) if text else ""
 
 
+def option_labels(card: Decision) -> list[str]:
+    return [o["label"] for b in card.doc.get("blocks", ()) for o in b.get("options", ())]
+
+
 def answer_label(card: Decision, answer: str | None = None) -> str:
     if (raw := card.answer if answer is None else answer) is None:
         return "answered"
     key = raw.strip().casefold()
-    opts = [o["label"] for b in card.doc.get("blocks", ()) if b.get("kind") == "options" for o in b.get("options", ())]
-    if matched := next((o for o in opts if o.casefold() == key), None):
+    if matched := next((o for o in option_labels(card) if o.casefold() == key), None):
         return matched
     if card.picked and (answer is None or (card.answer is not None and key == card.answer.strip().casefold())):
         return ", ".join(card.picked)
@@ -678,12 +681,6 @@ def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None
                 b for b in derived(state, lane, s, posts) if b["kind"] not in kept and (not raw or b["kind"] in BOUND)
             ]
             raw = [*deliverable_blocks(state, lane), *raw, *tail]
-        case _ if not raw and isinstance(about, Decision | Lane):
-            raw = (
-                [{"kind": "cards", "items": [about.id]}]
-                if isinstance(about, Decision)
-                else derived(state, about, s, posts)
-            )
     blocks = [{"id": f"b{i}"} | b for i, b in enumerate(raw)]
     sub = state.subjects.get(about.ask or "") if isinstance(about, Decision | Change | Task) else about
     default = {"scope": f"ask:{sub.id}"} if isinstance(sub, Ask) else {}
