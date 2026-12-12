@@ -165,8 +165,8 @@ def usage_update(
     c0, l0 = list(prev.get("c") or ()), dict(prev.get("l") or {})
     pk = (f"{g}:{rest}" if g else rest) if uk else None if g and not alive else run.id
     pk = next(iter(p0)) if not uk and alive and len(p0) == 1 else pk
-    if run.usage is None and (base := [(k, v) for k, v in (("", run.dollars), *run.tokens.items()) if v]):
-        l0 |= {k: v for k, v in base if late or v < 0}
+    if run.usage is None and (base := [("", run.dollars), *run.tokens.items()]) and (run.dollars or run.tokens):
+        l0 |= dict(base) if late else {k: v for k, v in base if v < 0}
         p0 |= {pk or run.id: pos} if not late and (pos := {k: v for k, v in base if v > 0}) else {}
     changed = bool(g and g != prev_g and (run.dollars or run.tokens))
     renames = [(k, f"{g}:{k}") for k in p0 if g and k != run.id and ":" not in k]
@@ -185,8 +185,8 @@ def usage_update(
             rv = r.dollars if not k else r.tokens.get(k, 0)
             rec += 0.0 if final and r.id == run.id else rv
             u, a = (my_u if r.id == run.id else r.usage), (r.admitted if r.admitted is not None else seq(r.id))
-            if lv := rv if u is None else (u.get("l") or {}).get(k, 0):
-                leg, leg_at = leg + lv, max(leg_at, a)
+            if (bool(r.dollars or r.tokens) if not k else k in r.tokens) if u is None else k in (u.get("l") or {}):
+                leg, leg_at = leg + (rv if u is None else u["l"][k]), max(leg_at, a)
             for rpk, mv in ((p, m) for p, row in (u.get("p") or {}).items() if (m := row.get(k))) if u else ():
                 for t in (per,) if r.open else (per, cper):
                     t[rpk] = (min(t[rpk][0], a), max(t[rpk][1], mv)) if rpk in t else (a, mv)
