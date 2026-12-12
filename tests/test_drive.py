@@ -928,20 +928,30 @@ def test_worker_prompt_projects_deliverable_criteria_checks_resources_and_teardo
         raw = run.prompt(state, {"run": rid, "about": tid, "role": state[tid].role})
         return json.loads(raw.decode())["projection"]
 
+    def ask_deliverable(proj: dict[str, Any]) -> str:
+        return next(s["deliverable"] for s in proj["lineage"] if s["id"] == ask_id)
+
     p_inh, p_over, p_kless = worker_proj(e_inh), worker_proj(e_over), worker_proj(kindless)
-    assert p_inh["deliverable"] == "Benchmark engines and ship storage winner"
+    for proj in (p_inh, p_over, p_kless):
+        assert "deliverable" not in proj
+        assert ask_deliverable(proj) == "Benchmark engines and ship storage winner"
+        assert "overrides" not in proj["subject"]["needs"]
+        assert "kinds" not in next(s for s in proj["lineage"] if s["id"] == "lane-a")
+
     assert p_inh["criteria"] == [{"id": "c1", "text": "Measure p99 latency"}]
     assert p_inh["checks"] == [{"id": "bench", "command": "pytest -q tests/bench", "host": "box"}]
     assert p_inh["resources"] == [{"kind": "cloud-vm", "scope": "sandbox"}]
     assert p_inh["teardown"] == {"owner": "ops-v1"}
 
-    assert p_over["deliverable"] == "Benchmark engines and ship storage winner"
     assert p_over["criteria"] == [{"id": "c1", "text": "Custom p99 target", "check": "bench"}]
     assert p_over["checks"] == [{"id": "bench", "command": "pytest -q tests/bench", "host": "box"}]
     assert p_over["resources"] == [{"kind": "cloud-vm", "scope": "sandbox"}]
     assert p_over["teardown"] == {"item": "cleanup"}
+    raw_over = json.dumps(p_over)
+    assert (
+        raw_over.count("Custom p99 target") == 1 and "Measure p99 latency" not in raw_over and "ops-v1" not in raw_over
+    )
 
-    assert p_kless["deliverable"] == "Benchmark engines and ship storage winner"
     assert p_kless["criteria"] == [
         {"id": "c1", "text": "All engine tests pass"},
         {"id": "j1", "text": "No planner regressions"},
@@ -950,10 +960,12 @@ def test_worker_prompt_projects_deliverable_criteria_checks_resources_and_teardo
     assert p_kless["resources"] == [{"kind": "gpu-box", "name": "g1"}]
     assert p_kless["teardown"] == "terminate g1 before exit"
 
-    # Top-level deliverable edit propagates to all workers.
+    # Top-level deliverable edit propagates via lineage without duplicating a top-level deliverable key.
     step(4.0, "ask.deliverable", ask_id, {"deliverable": "Updated top-level deliverable"})
-    assert worker_proj(e_inh)["deliverable"] == "Updated top-level deliverable"
-    assert worker_proj(kindless)["deliverable"] == "Updated top-level deliverable"
+    for wid in (e_inh, kindless):
+        pw = worker_proj(wid)
+        assert "deliverable" not in pw and ask_deliverable(pw) == "Updated top-level deliverable"
+        assert json.dumps(pw).count("Updated top-level deliverable") == 1
 
     # Renaming a check still referenced by e_over's overridden criterion must refuse by item and check name.
     bad_rename = {
@@ -1438,3 +1450,154 @@ async def test_kind_defined_validates_combined_effective_fields_for_every_affect
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def test_recompiling_kindless_work_retains_checks_verification_and_children_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat.model import Event
+
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "log.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> State:
+        nonlocal state
+        state, _ = log.append(state, at, kind, subject, data)
+        return state
+
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    brace_cmd = "find . -name '*.py' -exec grep -l '{item}' {} +"
+    defn = {
+        "deliverable": "Kindless work survives recompilation with checks and review intact",
+        "items": [
+            {
+                "id": "det_rev",
+                "worker": {"role": "implement", "repo": "yasyf/cc-unichat", "effort": "high"},
+                "brief": "Implement with deterministic checks and judgment review",
+                "acceptance": ["Unit suite green"],
+                "checks": {"deterministic": [brace_cmd], "judgment": ["Clean design"]},
+                "resources": [{"kind": "gpu-box", "name": "g1"}],
+                "teardown": "terminate g1 before exit",
+            },
+            {
+                "id": "ver_only",
+                "worker": "operator",
+                "brief": "Verify teardown receipt",
+                "after": ["det_rev"],
+                "criteria": ["Receipt confirms zero VMs"],
+                "verify": True,
+            },
+            {
+                "id": "chk_list",
+                "worker": "builder",
+                "brief": "Run explicit named check list",
+                "criteria": [{"id": "c1", "text": "Lint clean", "check": "lint"}],
+                "checks": [{"id": "lint", "command": "ruff check"}],
+                "verify": "review",
+            },
+        ],
+    }
+    step(3.0, "drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    det_rev, ver_only, chk_list = f"task-{s}.det_rev", f"task-{s}.ver_only", f"task-{s}.chk_list"
+
+    for wid, expected_kids in (
+        (det_rev, [f"{det_rev}.check.check-1", f"{det_rev}.review"]),
+        (ver_only, [f"{ver_only}.review"]),
+        (chk_list, [f"{chk_list}.check.lint", f"{chk_list}.review"]),
+    ):
+        work = state[wid]
+        assert not ({"checks", "review", "gate", "criteria"} & set(work.needs))
+        assert work.needs["children"] == expected_kids
+        issues, chk = drive.checker()
+        eff = drive.effective_fields(state, work)
+        _, _, nodes, _ = drive.validate_work(state.subjects, work, eff, chk)
+        assert issues == [], (wid, issues)
+        assert [f"{wid}{suffix}" for suffix, *_ in nodes] == expected_kids
+        next_state, effs, dirty, gate = drive.sync_nodes(
+            state, Event(state.seq + 1, 10.0, "kind.defined", "lane-a", {}), work, nodes, fencing=True
+        )
+        assert not dirty and effs == [] and gate == expected_kids[-1] and next_state == state
+    assert state[ver_only].after == (f"{det_rev}.review",)
+    assert state[f"{det_rev}.check.check-1"].needs["command"] == brace_cmd
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+
+def test_worker_projection_omits_duplicate_raw_overrides_and_keeps_repo_deliverable_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat import changes
+    from cc_unichat.changes import Repo
+
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setitem(changes.REPOS, "o/r", Repo("o/r", {"deliverables": {"lane-a": "Repo fallback goal"}}))
+    db = tmp_path / "log.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> State:
+        nonlocal state
+        state, _ = log.append(state, at, kind, subject, data)
+        return state
+
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    defn = {
+        "deliverable": "Ask-owned deliverable",
+        "kinds": {
+            "exp": {
+                "worker": "builder",
+                "criteria": ["Kind base criterion"],
+                "checks": [{"id": "c1", "command": "pytest -q"}],
+                "teardown": {"owner": "kind-owner"},
+            }
+        },
+        "items": [
+            {
+                "id": "k_over",
+                "kind": "exp",
+                "brief": "Overridden kind item",
+                "criteria": [{"id": "c1", "text": "Item custom criterion", "check": "c1"}],
+                "teardown": {"owner": "item-owner"},
+            },
+            {
+                "id": "kless",
+                "worker": "builder",
+                "brief": "Kindless work item",
+                "criteria": ["Kindless criterion"],
+                "checks": [{"id": "k1", "command": "echo ok"}],
+                "resources": ["sandbox-box"],
+                "teardown": "destroy sandbox-box",
+            },
+        ],
+    }
+    step(3.0, "drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    ask_id, k_over, kless = f"ask-{s}", f"task-{s}.k_over", f"task-{s}.kless"
+
+    # Stored state keeps overrides for recompilation; worker prompts strip raw overrides and lane kinds.
+    assert "overrides" in state[k_over].needs and "overrides" in state[kless].needs
+    for wid in (k_over, kless):
+        proj = json.loads(run.prompt(state, {"run": live_run(state, wid), "about": wid, "role": "builder"}).decode())[
+            "projection"
+        ]
+        assert "overrides" not in proj["subject"]["needs"]
+        assert "kinds" not in next(x for x in proj["lineage"] if x["id"] == "lane-a")
+        assert "deliverable" not in proj
+        assert next(x["deliverable"] for x in proj["lineage"] if x["id"] == ask_id) == "Ask-owned deliverable"
+
+    # Coordinator projection on the lane itself retains subject.kinds.
+    coord_proj = run.projection(state, "lane-a")
+    assert "exp" in coord_proj["subject"]["kinds"]
+
+    # When ask.deliverable is cleared, lineage no longer provides it, so repo fallback IS projected at top level.
+    step(4.0, "ask.deliverable", ask_id, {"deliverable": ""})
+    proj_fb = json.loads(
+        run.prompt(state, {"run": live_run(state, kless), "about": kless, "role": "builder"}).decode()
+    )["projection"]
+    assert next(x["deliverable"] for x in proj_fb["lineage"] if x["id"] == ask_id) == ""
+    assert proj_fb["deliverable"] == "Repo fallback goal"
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()

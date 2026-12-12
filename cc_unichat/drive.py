@@ -19,7 +19,6 @@ TOP_KEYS = frozenset("deliverable kinds items edges limits".split())
 LIMIT_KEYS = frozenset(("workers", "jobs", "local"))
 WORKER_KEYS = frozenset("role repo effort command host ref".split())
 KIND_FIELDS = ("worker", "produces", "criteria", "checks", "verify")
-PROMPT_KEYS = ("criteria", "acceptance", "resources", "teardown")
 KIND_KEYS = frozenset(
     (*KIND_FIELDS, *"deliverable acceptance resources teardown card max_rework block_successors reviewer_role".split())
 )
@@ -305,7 +304,11 @@ def work_projection(state: State, work: Task) -> dict[str, Any]:
         for c in kids
         if c.needs.get("node") == "check" and "command" in c.needs
     ]
-    if isinstance(ask := state.subjects.get(work.ask), Ask) and (goal := context.deliverable_of(ask)):
+    if (
+        isinstance(ask := state.subjects.get(work.ask), Ask)
+        and not ask.deliverable
+        and (goal := context.deliverable_of(ask))
+    ):
         out["deliverable"] = goal
     out |= ({"criteria": crit} if crit else {}) | ({"checks": chks} if chks else {})
     if isinstance(res := eff.get("resources"), list | tuple) and res:
@@ -535,13 +538,14 @@ def compile_drive(
         wid = f"task-{base_seq}.{iid}"
         gates[iid] = f"{wid}{nodes[-1][0]}" if nodes else wid
         lim = limits.get("jobs" if role == JOB else "workers")
+        bneeds.pop("overrides", None)
         needs = bneeds | {"item": iid, "node": "work", "order": idx, "reworks": 0}
         needs |= {"max_rework": mr, "block_successors": bs} | ({"pool_limit": lim} if lim else {})
         if role == JOB and text(cmd):
             needs |= {"command": cmd.strip(), "host": hk or BOX} | ({"ref": ref} if ref else {})
         if kspec:
             needs["kind"] = kname
-        if ov := {k: e[k] for k in (KIND_KEYS if kspec else PROMPT_KEYS) if k in e}:
+        if ov := {k: e[k] for k in KIND_KEYS if k in e}:
             needs["overrides"] = ov
         grp = e.get("group") if isinstance(e.get("group"), str) else None
         tf = {"brief": brief, "needs": needs, "role": role or "", "repo": repo, "effort": effort, "priority": prio}

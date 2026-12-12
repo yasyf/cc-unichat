@@ -111,9 +111,12 @@ def open_row(state: State, s: Subject, show_run: bool, summaries: Mapping[str, A
     return short_row(raw) | (ask_facts(state, s) if show_run else {})
 
 
-def subject_row(s: Subject) -> dict[str, Any]:
-    skip = ("brief", "ledger", "briefed") if isinstance(s, Lane) else ()
-    return {k: v for k, v in asdict(s).items() if k not in skip}
+def subject_row(s: Subject, *, lineage: bool = False) -> dict[str, Any]:
+    skip = ("brief", "ledger", "briefed", *(("kinds",) if lineage else ())) if isinstance(s, Lane) else ()
+    row = {k: v for k, v in asdict(s).items() if k not in skip}
+    if isinstance(s, Task) and s.needs.get("node") == "work" and "overrides" in row["needs"]:
+        row["needs"] = {k: v for k, v in row["needs"].items() if k != "overrides"}
+    return row
 
 
 def lineage_set(edges: Sequence[tuple[str, str]], *seeds: str) -> set[str]:
@@ -172,7 +175,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     scopes, rulings = ruling_scopes(state, subject, seen, lane), list(state.of(Ruling))
     sup = {s for r in rulings if (s := r.supersedes) and s != r.id and re.fullmatch(r"ruling-[0-9]+", s)}
     applying = [r for r in rulings if r.id not in sup and (r.scope in scopes or r.scope not in state.subjects)]
-    out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
+    out = {"subject": subject_row(subject), "lineage": [subject_row(s, lineage=True) for s in line[1:]]}
     is_lane, summaries = isinstance(subject, Lane), ask_summaries(state, runs_by(state))
     rows = [open_row(state, s, is_lane, summaries) for s in work if s.id not in seen and not isinstance(s, Task | Run)]
     gens = hosts.generations(state)
