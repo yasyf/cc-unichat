@@ -1,0 +1,148 @@
+{
+  "text": "ℹ️ claim every host in one call",
+  "blocks": [
+    {
+      "type": "header",
+      "text": {
+        "type": "plain_text",
+        "text": "ℹ️ claim every host in one call",
+        "emoji": true
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Why this exists:* Each claim waited on a round trip, so a 12-host task took 9 seconds to start.",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "divider"
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*claim every host in one call*\n<https://github.com/acme/queue/pull/412|queue PR 412>",
+        "verbatim": true
+      },
+      "accessory": {
+        "type": "button",
+        "text": {
+          "type": "plain_text",
+          "text": "Open",
+          "emoji": true
+        },
+        "action_id": "cc-slack-card:link:github-412",
+        "url": "https://github.com/acme/queue/pull/412"
+      }
+    },
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "*Summary*\nThe queue claims all the hosts a task needs in one call instead of one call per host.\n\n*Refresher*\nA task names the hosts it needs; the queue claims each before the task starts.\n\n*What you'll hate most*\nIt adds a `claims` column that the old reader ignores.",
+        "verbatim": true
+      }
+    },
+    {
+      "type": "actions",
+      "block_id": "card-actions",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Ack",
+            "emoji": true
+          },
+          "action_id": "cc-slack-card:ack",
+          "value": "Ack"
+        },
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Pause",
+            "emoji": true
+          },
+          "action_id": "cc-slack-card:pause",
+          "value": "Pause",
+          "style": "danger"
+        }
+      ]
+    },
+    {
+      "type": "actions",
+      "block_id": "card-fold",
+      "elements": [
+        {
+          "type": "button",
+          "text": {
+            "type": "plain_text",
+            "text": "Explain more",
+            "emoji": true
+          },
+          "action_id": "cc-slack-card:fold",
+          "value": "Explain more"
+        }
+      ]
+    },
+    {
+      "type": "context",
+      "block_id": "card-tag",
+      "elements": [
+        {
+          "type": "mrkdwn",
+          "text": "cc-unichat · 1:00am",
+          "verbatim": true
+        }
+      ]
+    }
+  ],
+  "fold": [
+    [
+      {
+        "type": "section",
+        "text": {
+          "type": "mrkdwn",
+          "text": "*<https://github.com/acme/queue/pull/412|queue PR 412, its description>*",
+          "verbatim": true
+        }
+      },
+      {
+        "type": "section",
+        "text": {
+          "type": "mrkdwn",
+          "text": "*Summary*\nThe queue claims all the hosts a task needs in one call instead of one call per host.",
+          "verbatim": true
+        }
+      },
+      {
+        "type": "section",
+        "text": {
+          "type": "mrkdwn",
+          "text": "*Refresher*\nA task names the hosts it needs; the queue claims each before the task starts.",
+          "verbatim": true
+        }
+      },
+      {
+        "type": "section",
+        "text": {
+          "type": "mrkdwn",
+          "text": "*What you'll hate most*\nIt adds a `claims` column that the old reader ignores (see 4f9e2a1c).",
+          "verbatim": true
+        }
+      },
+      {
+        "type": "section",
+        "text": {
+          "type": "mrkdwn",
+          "text": "*Against the plan*\nNone.",
+          "verbatim": true
+        }
+      }
+    ]
+  ]
+}
