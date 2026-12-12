@@ -2541,3 +2541,129 @@ def test_start_failure_hands_newly_claimed_workspace_to_release_and_handles_clos
     sp2("host.released", "release-run-3", host="m-1", workspace="w-ok")
     assert sp2("run.ended", "run-3", outcome="unstarted", stream="/s/late.jsonl", workspace="w-late") == []
     assert sp2.state["run-3"].dollars == 2.0 and not list(sp2.state.of(Release))
+
+
+def test_headerless_start_failure_and_held_workspace_release_semantics() -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # 1. Headerless ENOSPC handoff (stream="", workspace="w-1") creates durable Release for both builder and box job.
+    for role, extra in (("builder", {}), ("job", {"needs": {"command": "pytest"}})):
+        s = routed()
+        s("task", "ask-1", brief=f"enospc {role}", role=role, **extra)
+        [r1] = [r for r in s.state.live(Run) if r.about == "task-3"]
+        effs = s("run.ended", r1.id, outcome="unstarted", result="OSError: ENOSPC", stream="", workspace="w-1")
+        assert releases(effs) == [Effect("host.release", {"release": f"release-{r1.id}", "stream": ""})]
+        rel = s.state[f"release-{r1.id}"]
+        assert rel.open and rel.stream == "" and rel.workspace == "w-1"
+        assert s.state[r1.id].stream == "" and s.state[r1.id].workspace is None
+        s.at = rel.wait.deadline
+        assert releases(s("deadline.fired", rel.id, deadline=s.at)) == [
+            Effect("host.release", {"release": rel.id, "stream": ""})
+        ]
+        assert s.state[rel.id].stream == "" and s.state[rel.id].workspace == "w-1" and s.state[rel.id].tries == 1
+        s("host.released", rel.id, host=None, workspace="w-1")
+        assert rel.id not in s.state.subjects
+        # Duplicate run.ended and late run.started after host.released remain no-ops because r1.stream is "" not None.
+        assert s("run.ended", r1.id, outcome="unstarted", stream="", workspace="w-1") == []
+        assert s("run.started", r1.id, host="m-1", workspace="w-1", stream="/s/late.jsonl", pid=9) == []
+
+    # 2. Closed-run race with headerless handoff preserves outcome/spend and releases once.
+    sc = routed()
+    sc("task", "ask-1", brief="closed enospc race")
+    sc.at = RUN_LEASE
+    sc("deadline.fired", "run-3", deadline=RUN_LEASE)
+    race = sc("run.ended", "run-3", outcome="unstarted", result="OSError: ENOSPC", stream="", workspace="w-1")
+    assert race == [Effect("host.release", {"release": "release-run-3", "stream": ""})]
+    assert sc.state["run-3"].outcome == "lost" and sc.state["run-3"].stream == ""
+    assert sc.state["release-run-3"].workspace == "w-1"
+    sc("host.released", "release-run-3", host=None, workspace="w-1")
+    assert sc("run.ended", "run-3", outcome="unstarted", stream="", workspace="w-1") == []
+
+    # 3. Closing task on 2nd unstarted with headerless fresh w-2 while r1 retains w-1 releases both w-2 and w-1.
+    sb = routed()
+    sb("task", "ask-1", brief="both released")
+    sb("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
+    sb.at = 10.0
+    sb("run.ended", "run-3", outcome="lost")
+    [r2] = [r for r in sb.state.live(Run) if r.about == "task-3"]
+    sb.at = 20.0
+    sb("run.ended", r2.id, outcome="unstarted")
+    [r3] = [r for r in sb.state.live(Run) if r.about == "task-3"]
+    sb.at = 30.0
+    both = releases(sb("run.ended", r3.id, outcome="unstarted", result="OSError: ENOSPC", stream="", workspace="w-2"))
+    assert both == [
+        Effect("host.release", {"release": f"release-{r3.id}", "stream": ""}),
+        Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"}),
+    ]
+    assert sb.state[f"release-{r3.id}"].workspace == "w-2" and sb.state["release-run-3"].workspace == "w-1"
+
+    # 4. run.held with fresh claimed workspace releases durably without colliding with later completion or cap.
+    for role, extra in (("builder", {}), ("job", {"needs": {"command": "pytest"}})):
+        sh = Story()
+        sh("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone=DEFAULT["zone"])
+        sh("owner.said", "C1/1.0", text="ship", channel="C1")
+        sh("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
+        sh("task", "ask-2", brief=f"hold {role}", role=role, **extra)
+        tid = f"task-{sh.state.seq}"
+        [r1] = [r for r in sh.state.live(Run) if r.about == tid]
+        sh("run.ended", "run-3", outcome="ok", dollars=1.0)
+        base_data = {"run": r1.id, "role": role, "about": tid, "lane": "lane-a"}
+        held_effs = sh("run.held", r1.id, **base_data, stream="/s/h.jsonl", workspace="w-held")
+        rel_id = f"release-{r1.id}.{sh.state.seq}"
+        assert releases(held_effs) == [Effect("host.release", {"release": rel_id, "stream": "/s/h.jsonl"})]
+        assert sh.state[rel_id].open and sh.state[rel_id].workspace == "w-held"
+        assert sh.state[r1.id].held == base_data and sh.state[r1.id].wait == until(BUDGET)
+        assert sh.state[r1.id].stream is None and sh.state[r1.id].workspace is None
+        # While w-held release stays open, raising ceiling launches r1 on w-2 and finishes with a separate Release.
+        sh("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 10.0}, meta=0.15, zone=DEFAULT["zone"])
+        assert sh.state[r1.id].held is None
+        sh("run.started", r1.id, host="m-2", workspace="w-2", stream="/s/new.jsonl", pid=8)
+        done_effs = sh("run.ended", r1.id, outcome="ok")
+        assert releases(done_effs) == [
+            Effect("host.release", {"release": f"release-{r1.id}", "stream": "/s/new.jsonl"})
+        ]
+        assert sh.state[rel_id].workspace == "w-held" and sh.state[f"release-{r1.id}"].workspace == "w-2"
+
+    # 5. Stopped task before run.held releases claimed workspace without re-holding; non-box roles release nothing.
+    st = routed()
+    st("task", "ask-1", brief="stop before hold")
+    st("task.stopped", "task-3", run="run-2", why="cancel")
+    held_stop = st(
+        "run.held",
+        "run-3",
+        run="run-3",
+        role="builder",
+        about="task-3",
+        lane="lane-a",
+        stream="/s/hs.jsonl",
+        workspace="w-stop",
+    )
+    rel_stop = f"release-run-3.{st.state.seq}"
+    assert held_stop == [Effect("host.release", {"release": rel_stop, "stream": "/s/hs.jsonl"})]
+    assert st.state["run-3"].held is None and st.state[rel_stop].workspace == "w-stop"
+
+    for role, extra in (
+        ("operator", {}),
+        ("implement", {"repo": "o/r"}),
+        ("job", {"needs": {"command": "ls", "host": "local"}}),
+    ):
+        sn = routed()
+        sn("task", "ask-1", brief=f"non-box hold {role}", role=role, **extra)
+        [r1] = [r for r in sn.state.live(Run) if r.about == "task-3"]
+        assert (
+            releases(
+                sn(
+                    "run.held",
+                    r1.id,
+                    run=r1.id,
+                    role=role,
+                    about="task-3",
+                    lane="lane-a",
+                    stream="/s/x.jsonl",
+                    workspace="w-1",
+                )
+            )
+            == []
+        )
+        assert not list(sn.state.of(Release))
