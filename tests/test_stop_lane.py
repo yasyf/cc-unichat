@@ -314,6 +314,7 @@ async def test_late_launch_after_check_lease_and_restart_and_cli_drive_stop(
                 CliRunner().invoke, cli.main, ["drive", "stop", "lane-a", "halt research", "--owner", META], env={}
             )
             assert res.exit_code == 0, res.output
+            assert json.loads(res.output) == {"seq": d1.state.seq, "cleanup": f"task-cleanup-lane-a.{META}"}
         assert d1.state["lane-a"].stopped == "halt research" and d1.state["lane-a"].cleanup_owner == META
         deadline = d1.state[rid].wait.deadline
         d1.submit("deadline.fired", rid, {"deadline": deadline})
@@ -421,3 +422,203 @@ def test_property_lane_stopped_never_stalls_or_dangles(seed: int) -> None:
         for ln in state.of(Lane):
             if ln.wait and ln.wait.owner:
                 assert any(d.lane == ln.id for d in state.live(Decision)), (seed, step, ln)
+
+
+async def test_stop_report_large_history_scoping_and_bounded_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = Daemon(Log(tmp_path / "large.db"), _noop_executors(), now=lambda: 1000.0)
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT)
+        for lid, ch in (("lane-a", "C1"), ("lane-b", "C2"), ("lane-other", "C3"), ("lane-ops", "C4")):
+            d.submit("lane.configured", lid, {"channel": ch})
+        bulk = 34_000
+        d.log.db.execute(
+            "insert into events values(null,?,?,?,?)",
+            (900.0, "host.released", "release-run-10", json.dumps({"host": "bx_a", "workspace": "w-a"})),
+        )
+        d.log.db.execute(
+            "insert into events values(null,?,?,?,?)",
+            (
+                950.0,
+                "host.released",
+                f"release-run-b-{bulk - 1}",
+                json.dumps({"host": "bx_b", "workspace": f"w-b-{bulk - 1}"}),
+            ),
+        )
+        extra_runs = [
+            Run(
+                id="run-10",
+                wait=None,
+                role="builder",
+                about="task-10",
+                lane="lane-a",
+                host="bx_a",
+                workspace="w-a",
+                outcome="ok",
+            ),
+            Run(
+                id="run-11",
+                wait=None,
+                role="judge",
+                about="ask-11",
+                lane="lane-a",
+                host="bx_j",
+                workspace="w-j",
+                outcome="ok",
+            ),
+            *(
+                Run(
+                    id=f"run-o-{i}",
+                    wait=None,
+                    role="builder",
+                    about=f"task-o-{i}",
+                    lane="lane-other",
+                    host="bx_o",
+                    workspace=f"w-o-{i}",
+                    outcome="ok",
+                )
+                for i in range(bulk)
+            ),
+            *(
+                Run(
+                    id=f"run-b-{i}",
+                    wait=None,
+                    role="builder",
+                    about=f"task-b-{i}",
+                    lane="lane-b",
+                    host="bx_b",
+                    workspace=f"w-b-{i}",
+                    outcome="ok",
+                )
+                for i in range(bulk)
+            ),
+        ]
+        d.state = d.state.put(*extra_runs)
+
+        seen: list[list[str]] = []
+        orig_last_at = d.log.last_at
+
+        def spy_last_at(kind: str, subjects: Any) -> dict[str, float]:
+            seen.append(list(subjects))
+            return orig_last_at(kind, subjects)
+
+        monkeypatch.setattr(d.log, "last_at", spy_last_at)
+
+        rep_a = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "stop a", "owner": "lane-ops"}})
+        assert "refused" not in rep_a and "retained" not in rep_a
+        assert seen == [["release-run-10"]]
+        by_id_a = {row["id"]: row for row in rep_a["resources"]}
+        assert by_id_a["w-a"]["recorded_state"] == "released_recorded"
+        assert by_id_a["w-a"]["verified_absent"] is True
+
+        rep_b = d.answer(
+            {"kind": "lane.stopped", "subject": "lane-b", "data": {"why": "stop huge", "owner": "lane-ops"}}
+        )
+        assert "refused" not in rep_b and len(seen[-1]) == bulk
+        by_id_b = {row["id"]: row for row in rep_b["resources"]}
+        assert by_id_b[f"w-b-{bulk - 1}"]["recorded_state"] == "released_recorded"
+        assert by_id_b[f"w-b-{bulk - 1}"]["verified_absent"] is True
+        assert by_id_b["w-b-0"]["recorded_state"] == "released_unconfirmed"
+    finally:
+        await _close(d)
+
+
+async def test_local_uncertain_stop_restores_pid_and_cleanup_owner_prompt_and_cli_minimal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    monkeypatch.delenv("CCU_RUN", raising=False)
+
+    d = Daemon(Log(tmp_path / "log.db"), _noop_executors(), now=lambda: 1000.0)
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT)
+        for lid, ch in (("lane-a", "C1"), ("lane-ops", "C2"), ("lane-c", "C3")):
+            d.submit("lane.configured", lid, {"channel": ch})
+        d.submit("lane.asked", "lane-a", {"text": "local work"})
+        ask_a = next(a.id for a in d.state.live(Ask) if a.lane == "lane-a")
+        owner_run = d.state["lane-a"].run
+        assert owner_run is not None
+        d.submit("run.started", owner_run, {"host": "local", "stream": "/s/owner.jsonl", "pid": 4101})
+        d.submit("task", ask_a, {"brief": "local research", "role": "research"})
+        res_run = next(r.id for r in d.state.live(Run) if r.role == "research")
+        d.submit("run.started", res_run, {"host": "local", "stream": "/s/res.jsonl", "pid": 4102})
+
+        async with await d.listen(tmp_path / "ccu.sock"):
+            sp = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["stop-lane", "lane-a", "halt local", "--owner", "lane-ops"]
+            )
+            assert sp.exit_code == 0, sp.output
+            assert json.loads(sp.output) == {"seq": d.state.seq, "cleanup": "task-cleanup-lane-a.lane-ops"}
+
+        info = reduce.lane_resources(d.state, "lane-a")
+        assert "retained" not in info
+        by_id = {row["id"]: row for row in info["resources"]}
+        assert by_id[owner_run]["pid"] == 4101 and by_id[owner_run]["recorded_state"] == "stopping"
+        assert by_id[res_run]["pid"] == 4102 and by_id[res_run]["recorded_state"] == "stopping"
+
+        ctask_run = next(r.id for r in d.state.live(Run) if r.about == "task-cleanup-lane-a.lane-ops")
+        c_prompt = json.loads(
+            run.prompt(
+                d.state, {"run": ctask_run, "role": "operator", "about": "task-cleanup-lane-a.lane-ops", "events": []}
+            )
+        )
+        c_by_id = {row["id"]: row for row in c_prompt["projection"]["stop_lane"]["resources"]}
+        assert c_by_id[owner_run]["pid"] == 4101 and c_by_id[res_run]["pid"] == 4102
+
+        # Finish lane-ops initial owner run, then exhaust CHECK_LEASE on local task run -> uncertain stop.
+        d.submit("run.ended", d.state["lane-ops"].run, {"outcome": "ok"})
+        d.log.db.execute("delete from outbox")
+        while d.state[res_run].open:
+            d.submit("deadline.fired", res_run, {"deadline": d.state[res_run].wait.deadline})
+        assert d.state[res_run].outcome == "lost" and "stop did not finish" in (d.state[res_run].result or "")
+
+        info_after = reduce.lane_resources(d.state, "lane-a")
+        assert "retained" not in info_after
+        by_id_after = {row["id"]: row for row in info_after["resources"]}
+        assert by_id_after[res_run]["pid"] == 4102
+        assert by_id_after[res_run]["recorded_state"] == "stop_unconfirmed"
+        assert res_run in info_after["unresolved"]
+
+        wake = next(e for _, e in d.log.pending() if e.kind == "run.start" and e.data["about"] == "lane-ops")
+        for resumed in (False, True):
+            prompted = json.loads(run.prompt(d.state, wake.data, resumed=resumed))
+            ev = next(e for e in prompted["events"] if e["subject"] == res_run)
+            assert (ev["lane"], ev["run"], ev["pid"], ev["outcome"]) == ("lane-a", res_run, 4102, "lost")
+            assert "stop did not finish" in ev["result"]
+            p_res = {row["id"]: row for row in ev["stop_lane"]["resources"]}
+            assert p_res[res_run]["pid"] == 4102 and p_res[res_run]["recorded_state"] == "stop_unconfirmed"
+            assert res_run in ev["stop_lane"]["unresolved"]
+
+        # Exhaust CHECK_LEASE on stopped lane-a's local owner run -> cleanup owner lane-ops is also woken with pid.
+        d.submit("run.ended", d.state["lane-ops"].run, {"outcome": "ok"})
+        d.log.db.execute("delete from outbox")
+        while d.state[owner_run].open:
+            d.submit("deadline.fired", owner_run, {"deadline": d.state[owner_run].wait.deadline})
+        wake2 = next(e for _, e in d.log.pending() if e.kind == "run.start" and e.data["about"] == "lane-ops")
+        prompted2 = json.loads(run.prompt(d.state, wake2.data, resumed=False))
+        ev2 = next(e for e in prompted2["events"] if e["subject"] == owner_run)
+        assert (ev2["lane"], ev2["run"], ev2["pid"], ev2["outcome"]) == ("lane-a", owner_run, 4101, "lost")
+        assert "stop did not finish" in ev2["result"]
+        assert {row["id"]: row for row in ev2["stop_lane"]["resources"]}[owner_run]["pid"] == 4101
+
+        # Non-lane operator cleanup owner gets operator.tell carrying pid on owner-run uncertain stop.
+        d.submit("lane.asked", "lane-c", {"text": "operator owned"})
+        c_owner = d.state["lane-c"].run
+        assert c_owner is not None
+        d.submit("run.started", c_owner, {"host": "local", "stream": "/s/c-owner.jsonl", "pid": 4201})
+        d.answer({"kind": "lane.stopped", "subject": "lane-c", "data": {"why": "halt c", "owner": "operator"}})
+        d.log.db.execute("delete from outbox")
+        while d.state[c_owner].open:
+            d.submit("deadline.fired", c_owner, {"deadline": d.state[c_owner].wait.deadline})
+        assert any(
+            e.kind == "operator.tell" and "pid=4201" in e.data["text"] and c_owner in e.data["text"]
+            for _, e in d.log.pending()
+        )
+
+        assert Log(tmp_path / "log.db").replay(rebuild=True) == d.state
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await _close(d)

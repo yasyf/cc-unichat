@@ -430,7 +430,8 @@ def stop(task: str, why: str) -> None:
 @click.option("--owner", help="Named surviving owner outside LANE for cleanup (e.g. operator or a surviving lane id).")
 def stop_lane(lane: str, why: str, owner: str | None) -> None:
     """Stop a lane durably, cancel work and check-backs, withdraw open cards, and assign cleanup."""
-    send("lane.stopped", lane, why=why, **({"owner": owner} if owner is not None else {}))
+    rep = rpc("lane.stopped", lane, why=why, **({"owner": owner} if owner is not None else {}))
+    click.echo(json.dumps({"seq": rep["seq"], "cleanup": rep["cleanup"]["task"]}))
 
 
 @main.command()

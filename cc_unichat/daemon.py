@@ -386,7 +386,11 @@ class Daemon:
 
     def stop_report(self, before: State, state: State, lane_id: str) -> dict[str, Any]:
         ln, lor = state[lane_id], reduce.lane_of_run
-        hist = [f"release-{r.id}" for r in state.of(Run) if r.released is None and hosts.holds(r)]
+        hist = [
+            f"release-{r.id}"
+            for r in state.of(Run)
+            if r.role != "judge" and r.released is None and hosts.holds(r) and lor(state, r) == lane_id
+        ]
         info = reduce.lane_resources(state, lane_id, self.log.last_at("host.released", hist))
         owner = reduce.surviving_owner(state, lane_id, ln.cleanup_owner)
         ctask = next((t.id for t in state.live(Task) if t.needs.get("cleanup_for") == lane_id), None)

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, drive, hosts, run, spend
+from cc_unichat import cli, drive, hosts, reduce, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
@@ -837,10 +837,11 @@ async def test_disposable_offline_store_cli_check_start_revise_and_stop(
             )
             assert sp.exit_code == 0, sp.output
             stopped_out = json.loads(sp.output)
-            assert stopped_out["lane"] == "lane-drive"
-            assert stopped_out["cleanup"]["task"] == "task-cleanup-lane-drive.lane-ops"
-            assert stopped_out["confirmed_absence"]["external_cloud_resources"] is False
-            assert stopped_out["unknown_coverage"]["external_cloud_launches"] == "unknown"
+            assert set(stopped_out) == {"seq", "cleanup"}
+            assert stopped_out["cleanup"] == "task-cleanup-lane-drive.lane-ops"
+            info = reduce.lane_resources(daemon.state, "lane-drive")
+            assert info["confirmed_absence"]["external_cloud_resources"] is False
+            assert info["unknown_coverage"]["external_cloud_launches"] == "unknown"
 
         assert Log(tmp_path / "log.db").replay(rebuild=True) == daemon.state
     finally:

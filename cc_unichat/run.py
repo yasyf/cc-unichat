@@ -192,6 +192,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     ev = hosts.dep_evidence(state, subject) if isinstance(subject, Task) else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
+    if isinstance(subject, Task) and (cf := subject.needs.get("cleanup_for")):
+        out["stop_lane"] = reduce.lane_resources(state, cf)
     if isinstance(subject, Task) and (subject.needs.get("failures") or subject.needs.get("history")):
         n = subject.needs
         r = n.get("reworks", 0)
@@ -359,6 +361,9 @@ def returned(state: State, event: Event) -> dict[str, Any]:
     if event.kind == "deadline.fired" and isinstance(task := state.subjects.get(event.subject), Task):
         return {"task": task.id, "brief": task.brief}
     if event.kind in ("run.ended", "deadline.fired") and isinstance(r := state.subjects.get(event.subject), Run):
+        if not r.open and reduce.lane_stopped(state, lid := reduce.lane_of_run(state, r)):
+            info = {"lane": lid, "run": r.id, "pid": r.pid, "outcome": r.outcome, "result": r.result}
+            return info | {"stop_lane": reduce.lane_resources(state, lid)}
         if r.open or not isinstance(task := state.subjects.get(r.about), Task):
             return {}
         runs, named = {x.id for x in state.of(Run) if x.about == task.id}, set(CHANGE_ID.findall(task.brief))

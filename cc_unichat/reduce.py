@@ -665,6 +665,15 @@ def retried(state: State, event: Event, run: Run) -> State:
     return state
 
 
+def unconfirmed_stop(state: State, event: Event, run: Run, lid: str) -> Result:
+    if not (lane_stopped(state, lid) and run.outcome == "lost" and host(run) == "local"):
+        return state, []
+    if "stop did not finish" not in (run.result or ""):
+        return state, []
+    note = f"Local run {run.id} in stopped {lid} did not confirm stop; verify pid={run.pid}."
+    return notify_cleanup(state, event, lid, state[lid].cleanup_owner, note)
+
+
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data = event.data
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
@@ -675,7 +684,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
         case "side":
             ask = state[run.about]
             if lane_stopped(state, run.lane):
-                return (state.put(replace(ask, front=None)) if ask.front == run.id else state), []
+                state = state.put(replace(ask, front=None)) if ask.front == run.id else state
+                return unconfirmed_stop(state, event, run, run.lane)
             done = {p.id for p in state.live(Post) if p.about == ask.id and p.done}
             if ask.open and not done:
                 return reopen(state, event, ask)
@@ -684,7 +694,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
         case "owner":
             state = state.put(replace(state[run.lane], run=None))
             if lane_stopped(state, run.lane):
-                return state, []
+                return unconfirmed_stop(state, event, run, run.lane)
             for s in (s for s in run.inbox[run.read :] if s in run.wakes or f"ask-{s}" not in state.subjects):
                 state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
             return settle(retried(state, event, run), run.lane, event)
@@ -711,10 +721,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             state, more = schedule(state, event)
             lid = lane_of_run(state, run)
             ls = lane_stopped(state, lid)
-            if ls and outcome == "lost" and host(run) == "local" and "stop did not finish" in (text or ""):
-                note = f"Local run {run.id} in stopped {lid} did not confirm stop; verify pid={run.pid}."
-                state, told = notify_cleanup(state, event, lid, state[lid].cleanup_owner, note)
-                effects += told
+            state, told = unconfirmed_stop(state, event, run, lid)
+            effects += told
             keep_ws = kept and not ls
             if run.stream is None or not holds(run) or keep_ws:
                 if keep_ws or (run.stream is None and holds(run) and (run.workspace or run.host)):
@@ -1383,6 +1391,7 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
         co = ol if others and not lh else (owner or ("daemon" if unres else None))
         own = {"lane": ol, "cleanup_owner": co, "held_by": [*lh, *(r.id for r in others)]}
         row = {"id": rid, "kind": kind, "host": "local" if kind == "local" else last.host, "runs": [r.id for r in grp]}
+        row |= {"pid": last.pid} if kind == "local" else {}
         resources.append(row | {"recorded_state": st, "verified_absent": absent, "ownership": own})
         if unres:
             unresolved.append(rid)

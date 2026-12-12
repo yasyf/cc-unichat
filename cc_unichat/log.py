@@ -178,11 +178,10 @@ class Log:
         return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in reversed(rows)]
 
     def last_at(self, kind: str, subjects: Sequence[str]) -> dict[str, float]:
-        if not subjects:
+        if not (want := set(subjects)):
             return {}
-        marks = ", ".join("?" * len(subjects))
-        query = f"select subject, at, max(seq) from events where kind = ? and subject in ({marks}) group by subject"
-        return {subject: at for subject, at, _ in self.db.execute(query, (kind, *subjects))}
+        query = "select subject, at, max(seq) from events where kind = ? group by subject"
+        return {subject: at for subject, at, _ in self.db.execute(query, (kind,)) if subject in want}
 
     def persist(
         self,
