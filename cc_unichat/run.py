@@ -1042,11 +1042,7 @@ async def step_state(box_host: str, step: str) -> tuple[str, str]:
 
 
 async def kept(state: State, about: str) -> dict[str, Any] | None:
-    """Where a lost builder's work lives: its step, which `step --id` follows if it started and starts if it never did,
-    or, once that step ended unfinished, its session to resume on the same box."""
-    ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
-    last = max(ended, key=lambda r: r.finished, default=None)
-    if not (last and last.outcome == "lost" and last.host and last.stream):
+    if not ((last := reduce.retained(state, about)) and last.host and last.stream):
         return None
     with suppress(Exception):
         if not any(w.get("name") == last.workspace for w in await box_workspaces()):
@@ -1054,12 +1050,10 @@ async def kept(state: State, about: str) -> dict[str, Any] | None:
     if not (step := header(stream := Path(last.stream))[0].get("step")):
         return None
     at = {"host": last.host, "workspace": last.workspace, "step": step, "session": None}
-    status, code = await step_state(last.host, step)
-    if status != "ended" or code == "0":
+    if (st := await step_state(last.host, step))[0] != "ended" or st[1] == "0":
         return at
-    lines = stream.read_bytes().splitlines()
-    session = next((s for line in lines if isinstance(s := parse_json(line).get("session_id"), str)), None)
-    return at | {"step": None, "session": session}
+    sids = (s for x in stream.read_bytes().splitlines() if isinstance(s := parse_json(x).get("session_id"), str))
+    return at | {"step": None, "session": next(sids, None)}
 
 
 class Host:
@@ -1142,11 +1136,11 @@ class BoxHost(Host):
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         workspace = head.get("workspace")
-        if workspace and not any(r.workspace == workspace for r in state.live(Run)):
+        if workspace and not reduce.workspace_held(state, workspace):
             try:
                 await output(*remote("destroy", workspace))
             except RuntimeError:
-                if any(w["name"] == workspace for w in await box_workspaces()):
+                if any(w.get("name") == workspace for w in await box_workspaces()):
                     raise
         return {"host": head.get("host"), "workspace": workspace}
 
@@ -1275,8 +1269,11 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
 
 @executor("host.release")
 async def release(id: str, effect: Effect, state: State) -> Outcome:
-    stream, head = (p := Path(effect.data["stream"])), header(p)[0]
-    return "host.released", effect.data["release"], await host_driver(head).release(stream, head, state)
+    stream, head, rid = (p := Path(effect.data["stream"])), header(p)[0], effect.data["release"]
+    r = state.subjects.get(rid.removeprefix("release-"))
+    if isinstance(r, Run) and r.workspace and head.get("workspace") != r.workspace:
+        raise RuntimeError(f"release target mismatch: {head.get('workspace')!r} != {r.workspace!r}")
+    return "host.released", rid, await host_driver(head).release(stream, head, state)
 
 
 def read_pid(path: Path) -> int | None:
