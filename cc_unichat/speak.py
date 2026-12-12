@@ -8,7 +8,7 @@ from typing import Any
 from . import config, reduce
 from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Text
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Subject, Task, until
-from .reduce import HANDLERS, RULES, Result, addressed, advise, on, permalink, publish, returned, settle, withdraw
+from .reduce import HANDLERS, RULES, Result, addressed, on, permalink, publish, returned, settle, withdraw
 
 VOICE, ROLES = ("voice/rules.md", "voice/examples.md", "voice/gold.md"), ("owner", "side")
 WORDLESS, BARE_NUMBER = re.compile(r"\{([^{}|\s]+)\}"), re.compile(r"(?<![\w&/#])#\d+\b")
@@ -172,22 +172,10 @@ def failed(state: State, event: Event) -> Result:
     return state, [*effects, *more]
 
 
-@on("judge:post")
-def checked(state: State, event: Event) -> Result:
-    post = state.subjects.get(event.subject)
-    if isinstance(post, Post) and post.open and post.draft:
-        state, effects = released(state, event, post)
-        return advise(state, event), [*effects, Effect("judge", {"question": "advice", "about": post.id})]
-    return advise(state, event), []
-
-
-on("judge:advice")(lambda state, event: (advise(state, event), []))
-
-
 def released(state: State, event: Event, post: Post) -> Result:
     if "task" in post.doc:
         return reduce.schedule(state.put(replace(post, wait=None), Task(wait=OWNER, **post.doc["task"])), event)
-    state, effects = publish(state, event, replace(post, draft=False))
+    state, effects = publish(state, event, post)
     if isinstance(about := state[post.about], Decision):
         return state, effects
     if isinstance(about, Ask) and post.done:
