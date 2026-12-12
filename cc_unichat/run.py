@@ -741,7 +741,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         argv, lead = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
         trees = await checkouts(id) if not sprite and profile.get("checkout") and not gate.exists() else []
         if not sprite:
-            head = {"type": "ccu.start", "host": "local", "role": data["role"]}
+            head = {"type": "ccu.start", "host": "local"}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
             head |= {"base": codex.token_usage(HOME / "codex", fork)} if fork else {}
         elif found:
@@ -975,12 +975,9 @@ def ending(
 
 
 def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | None:
-    head, _, result, exited, _, paid, size, _ = info
+    _, _, result, exited, _, paid, size, _ = info
     if exited is None:
         return None
-    path = stream or (Path(run.stream) if run.stream else None)
-    if exited["code"] == 0 and (run.role == "review") != (head.get("role") == "review") and path and path.is_file():
-        result = inspect_stream(path, run.role)[2]
     out = ending(result, exited["code"], size, exited.get("why"), stream)
     return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
 
@@ -1278,10 +1275,19 @@ VERDICT = re.compile(
     r"|no\s+blockers(?!\s+yet))(?:$|[.:!,\-\u2013\u2014\s])|(?:(?:revised|final|updated|review)\s+)?"
     r"(?:verdict|decision|recommendation)\s*[:\-\u2013\u2014]|(?:(?:review|blocking)\s+)?(?:findings|block(?:ers?)?)\s*[:\-\u2013\u2014])"
 )
-POLL = re.compile(
-    r"(?i)\b(?:still\s+(?:waiting|running|in\s+progress|pending)|waiting\s+(?:for|on)|polling|wake\s+\d+|tbd|none\s+yet"
-    r"|not\s+(?:done|finished|ready)\s+yet|no\s+(?:output|results?)\s+yet|in\s+progress"
-    r"|(?:once|if|after|before)\s+(?:it|they|the\b|ci\b|tests?\b|checks?\b|builds?\b))\b"
+Q = r"(?:full|background|remaining)"
+R = rf"(?:the\s+)?(?:(?:{Q}\s+)?(?:suites?|tests?|ci|builds?|watchers?|results?|checks\b|pytest)|{Q}\s+(?:runs?|jobs?))"
+D = r"(?:(?:is|are|has|have)\s+)?(?:finish|complet|pass|exit|return|done|green|ready)"
+PENDING = re.compile(
+    rf"(?im)(?:\b(?:still\s+(?:waiting|running|in\s+progress)|polling|wake\s+\d+|tbd|none\s+yet|provisional|preliminary"
+    rf"|tentative|on\s+hold|not\s+(?:(?:done|finished|ready)\s+yet|(?:yet\s+)?final(?:ized)?)|running\s+in\s+the\s+background"
+    rf"|no\s+(?:output|results?|verdict)\s+yet|holding\s+(?:off|until)\b|(?:will|i'll)\s+(?:report\b|(?:update|confirm"
+    rf"|finalize)\b[^.\n]*\b(?:when|once|after|until)\b)|{R}\s+(?:(?:is|are|was)\s+)?(?:in\s+progress|kicked\s+off)\b"
+    rf"|(?:verdict|decision|recommendation)\s*(?:[:\-\u2013\u2014]\s*|(?:is|remains?)?\s+)(?:pending|held|withheld|deferred"
+    rf"|incomplete|open|in\s+progress)\b)|(?:^|(?:[:;,(\-\u2013\u2014]|still)\s*)pending\s*(?:$|[.,;!\-\u2013\u2014)]|(?:until|on|for)\b"
+    rf"|{R}(?:\s+(?:results?|output|completion))?\s*(?:$|[.,;!\-\u2013\u2014)]|(?:to|before)\b))"
+    rf"|(?:^|[;,\-\u2013\u2014]\s*)waiting\s*[.!)]?$|\bwaiting\s+(?:until\b|(?:for|on)\s+(?:it|them|{R}))|(?:^{R}|\b{Q}\s+\w+)\s+(?:is|are)\s+running\b"
+    rf"|^(?:approv\w*|verdict|decision|recommendation)\b[^\n]*\b(?:once|if|after|until)\s+(?:(?:it|they)\s+{D}|{R})|\buntil\s+{R}(?:\s+{D}|\s*(?:$|[.,;!\-\u2013\u2014)])))"
 )
 LIVE_TASK = frozenset("running in_progress pending started".split())
 
@@ -1292,21 +1298,19 @@ class ResultCollector:
         self.active, self.recovered, self.paid, self.tr = None, {}, {}, codex.Translator()
 
     def _bg_user(self, e: Mapping[str, Any]) -> bool:
-        if e.get("isMeta") or not isinstance(m := e.get("message"), Mapping):
-            return False
-        c, pfx = m.get("content"), ("<task-notification>", "<task-notification ")
+        c = None if e.get("isMeta") or not isinstance(m := e.get("message"), Mapping) else m.get("content")
         ok_l = isinstance(c, list) and all(isinstance(b, Mapping) and b.get("type") == "text" for b in c)
         raw = [c] if isinstance(c, str) else [b.get("text") for b in c] if ok_l else ()
         ts = [t for s in raw if isinstance(s, str) and (t := s.lstrip())]
-        tags = [t.startswith(pfx) and "</task-notification>" in t for t in ts]
-        return any(tags) and all(ok or t.startswith("<system-reminder>") for ok, t in zip(tags, ts))
+        bg = [t.startswith(("<task-notification>", "<task-notification ")) and "</task-notification>" in t for t in ts]
+        return any(bg) and all(ok or t.startswith("<system-reminder>") for ok, t in zip(bg, ts))
 
     def _close(self) -> None:
         row, self.active = self.active, None
-        if row and row[2] and row[1] <= 0 and row[3]:
+        if row and row[2] and not row[1] and row[3]:
             body = "\n\n".join(row[3].values())
-            lines = (ln.lstrip(" \t#*>`_~-").replace("*", "").replace("_", "").strip() for ln in body.splitlines())
-            if row[1] == -1 or any(VERDICT.match(s) and not s.endswith("?") and not POLL.search(s) for s in lines if s):
+            lines = [ln.lstrip(" \t#*>`_~-").replace("*", "").replace("_", "").strip() for ln in body.splitlines()]
+            if any(VERDICT.match(s) and not s.endswith("?") for s in lines) and not PENDING.search("\n".join(lines)):
                 self.recovered.pop(k := " ".join(body.split()), None)
                 self.recovered[k] = body
 
@@ -1317,18 +1321,17 @@ class ResultCollector:
             self.paid[m.get("id")] = cost(m)
         if kind == "ccu.start":
             local = host_driver(ev) is LOCAL_HOST and ev.get("host") == "local"
-            self.ok = local and (self.role or ev.get("role")) == "review" and not codex.is_codex(ev.get("model") or "")
+            self.ok = local and self.role == "review" and not codex.is_codex(ev.get("model") or "")
         elif kind == "thread.started":
             self.ok = False
         elif kind == "ccu.exit":
             self.exit_code = ev.get("code")
         elif kind == "result":
             self.last = ev
-            if self.ok:
-                self._close() if self.active and self.active[2] else setattr(self, "active", None)
-                ok = ev.get("subtype") == "success" and not ev.get("is_error") and "exit" not in ev
-                if ok and isinstance(r := ev.get("result"), str) and (clean := r.strip()):
-                    self.active = [None, -1, False, {"": clean}]
+            self._close()
+            ok = self.ok and ev.get("subtype") == "success" and not ev.get("is_error") and "exit" not in ev
+            if ok and isinstance(r := ev.get("result"), str) and (clean := r.strip()):
+                self.active = [None, 0, False, {"": clean}]
         elif self.ok and not (ev.get("parent_tool_use_id") or ev.get("isSidechain")):
             if kind == "assistant" and not ev.get("isMeta") and isinstance(m := ev.get("message"), Mapping):
                 mid = (0, x) if isinstance(x := m.get("id"), str) and x else (1, self.seq)
@@ -1352,23 +1355,20 @@ class ResultCollector:
                     if bad or ev.get("decision") == "block":
                         self.active = None
             elif kind == "user" and self.active:
-                if self._bg_user(ev):
-                    self.active[2] = True
-                elif not self.active[2]:
-                    self.active = None
+                self.active[2] = self.active[2] or self._bg_user(ev)
+                self.active = self.active if self.active[2] else None
         return ev
 
     def finish(self) -> Mapping[str, Any] | None:
-        last = self.last
-        ok = last and last.get("subtype") == "success" and not last.get("is_error") and "exit" not in last
+        ok = (r := self.last) and r.get("subtype") == "success" and not r.get("is_error") and "exit" not in r
         if not (self.ok and self.exit_code == 0 and self.recovered and ok):
-            return last
-        finals, raw = dict(self.recovered), last.get("result")
+            return r
+        finals, raw = dict(self.recovered), r.get("result")
         if isinstance(raw, str) and (clean := raw.strip()):
             finals.pop(k := " ".join(clean.split()), None)
             finals[k] = clean
         same = len(finals) == 1 and isinstance(raw, str) and " ".join(raw.split()) in finals
-        return last if same else dict(last) | {"result": "\n\n".join(finals.values())}
+        return r if same else dict(r) | {"result": "\n\n".join(finals.values())}
 
 
 def stream_result(events: Sequence[Mapping[str, Any]], *, role: str | None = None) -> Mapping[str, Any] | None:
@@ -1379,14 +1379,14 @@ def stream_result(events: Sequence[Mapping[str, Any]], *, role: str | None = Non
 
 
 async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Awaitable[None]]) -> Outcome:
-    loop, progress, held = asyncio.get_running_loop(), None, b""
+    loop, progress, held, got_res = asyncio.get_running_loop(), None, b"", False
     since, start, results = loop.time(), offset, ResultCollector(run.role)
     spool.seek(0)
     while (off := spool.tell()) < offset and (line := spool.readline(offset - off)):
         if not line.endswith(b"\n"):
             held = line
             break
-        results.feed(line)
+        got_res = results.feed(line).get("type") == "result"
     offset -= len(held)
     while True:
         *lines, held = (held + spool.read()).split(b"\n")
@@ -1396,9 +1396,9 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
                 res, paid = results.finish(), results.paid
                 out = ending(res, ev["code"], offset, ev.get("why"), Path(spool.name))
                 return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if res and paid else {})
-            progress = summary(ev) or progress
+            progress, got_res = summary(ev) or progress, ev.get("type") == "result"
         window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
-        due = None if results.last is not None or offset == start else since + window - loop.time()
+        due = None if got_res or offset == start else since + window - loop.time()
         try:
             if due is not None and due <= 0:
                 raise TimeoutError

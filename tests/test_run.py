@@ -5987,13 +5987,13 @@ async def test_local_review_recovery_boundaries_and_owner_projection(
     findings = "Reject.\n\n1. Finding one.\n2. Finding two.\n3. Finding three."
     ack = "Background watcher finished cleanly; the reject verdict and three findings above stand."
     expected = f"{findings}\n\n{ack}"
-    head = {"type": "ccu.start", "host": "local", "role": "review"}
+    head = {"type": "ccu.start", "host": "local"}
     path = write_spool(tmp_path, boundary, head, claude_lines(*review_bg_events(findings, ack, boundary=boundary)))
     review_run = Run(
         id="run-7", wait=Wait(deadline=1.0), role="review", about="task-7", lane="lane-a", stream=str(path)
     )
 
-    inspected = run.ended_from(review_run, run.inspect_stream(path), path)
+    inspected = run.ended_from(review_run, run.inspect_stream(path, review_run.role), path)
     assert inspected is not None
     kind, subject, data = inspected
     assert (kind, subject, data["outcome"], data["result"]) == ("run.ended", "run-7", "ok", expected)
@@ -6156,13 +6156,82 @@ async def test_local_review_recovery_boundaries_and_owner_projection(
             ],
             "Reject.\n\n1. Bug A.\n\nAuthoritative watcher acknowledgement.",
         ),
+        (
+            "completed_findings_about_pending_work",
+            [
+                asst(
+                    "m1",
+                    "Findings:\n1. Pending work is lost on restart.\n"
+                    "2. Pending writes stay blocked until the lease expires.",
+                    stop="end_turn",
+                ),
+                sys_notif("bg_1"),
+                asst("m2", "Watcher done; findings stand."),
+                claude_res("Watcher done; findings stand."),
+            ],
+            "Findings:\n1. Pending work is lost on restart.\n"
+            "2. Pending writes stay blocked until the lease expires.\n\nWatcher done; findings stand.",
+        ),
+        (
+            "completed_findings_pending_heading_and_result_row",
+            [
+                asst("m1", "Findings: pending work is lost on restart.", stop="end_turn"),
+                claude_res("Findings: pending work is lost on restart.", index=0),
+                sys_notif("bg_1"),
+                asst("m2", "Watcher done."),
+                claude_res("Watcher done.", index=1),
+            ],
+            "Findings: pending work is lost on restart.\n\nWatcher done.",
+        ),
+        (
+            "completed_reject_about_pending_checks_and_until",
+            [
+                asst(
+                    "m1",
+                    "Verdict: Reject.\n\n1. Pending checks in webhook payload are treated as passing.\n"
+                    "2. OB314 is still pending after merge and stays pending until a manual rebuild.",
+                    stop="end_turn",
+                ),
+                sys_notif("bg_1"),
+                asst("m2", "Watcher exited 0; verdict stands."),
+                claude_res("Watcher exited 0; verdict stands."),
+            ],
+            "Verdict: Reject.\n\n1. Pending checks in webhook payload are treated as passing.\n"
+            "2. OB314 is still pending after merge and stays pending until a manual rebuild.\n\n"
+            "Watcher exited 0; verdict stands.",
+        ),
+        (
+            "completed_approve_about_pending_work_and_until",
+            [
+                asst("m1", "Approve.\n\nPending work is preserved until cleanup completes.", stop="end_turn"),
+                sys_notif("bg_1"),
+                asst("m2", "Watcher done."),
+                claude_res("Watcher done."),
+            ],
+            "Approve.\n\nPending work is preserved until cleanup completes.\n\nWatcher done.",
+        ),
+        (
+            "completed_bullet_findings_about_pending_checks_and_waiting",
+            [
+                asst(
+                    "m1",
+                    "Reject.\n\n- Pending checks are dropped on replay.\n- Waiting on owner never resurfaces.",
+                    stop="end_turn",
+                ),
+                sys_notif("bg_1"),
+                asst("m2", "Watcher done."),
+                claude_res("Watcher done."),
+            ],
+            "Reject.\n\n- Pending checks are dropped on replay.\n- Waiting on owner never resurfaces.\n\nWatcher done.",
+        ),
     ],
 )
 def test_local_review_recovery_cases(tmp_path: Path, name: str, events: list[dict[str, Any]], expected: str) -> None:
-    head = {"type": "ccu.start", "host": "local", "role": "review"}
+    head = {"type": "ccu.start", "host": "local"}
     path = write_spool(tmp_path, name, head, claude_lines(*events, {"type": "ccu.exit", "code": 0}))
-    got = run.inspect_stream(path)[2]["result"]
+    got = run.inspect_stream(path, "review")[2]["result"]
     assert got == expected
+    assert run.stream_result([head, *events, {"type": "ccu.exit", "code": 0}], role="review")["result"] == expected
     assert "PROGRESS_" not in got and "PRIVATE" not in got and "TOOL_" not in got
 
 
@@ -6465,14 +6534,104 @@ def test_local_review_recovery_cases(tmp_path: Path, name: str, events: list[dic
             ],
             "Approve. Details verified.",
         ),
+        (
+            "rev129664_n1_kicked_off_with_result_and_notif",
+            [
+                asst("m1", "background suite kicked off, will report when finished", stop="end_turn"),
+                claude_res("background suite kicked off, will report when finished", index=0),
+                sys_notif("bg_1"),
+                asst("m2", "Approve. Full suite passed.", stop="end_turn"),
+                claude_res("Approve. Full suite passed.", index=1),
+            ],
+            "Approve. Full suite passed.",
+        ),
+        (
+            "rev129664_n2_five_waiting_rounds_with_result_and_notif",
+            [
+                *[
+                    ev
+                    for k in range(1, 6)
+                    for ev in (
+                        asst(f"w{k}", f"Suite {k} still running; waiting.", stop="end_turn"),
+                        claude_res(f"Suite {k} still running; waiting.", index=k - 1),
+                        sys_notif(f"bg_{k}"),
+                    )
+                ],
+                asst("m_final", "Reject.\n\n1. Real bug.", stop="end_turn"),
+                claude_res("Reject.\n\n1. Real bug.", index=5),
+            ],
+            "Reject.\n\n1. Real bug.",
+        ),
+        (
+            "rev129664_n3_findings_with_trailing_waiting_line",
+            [
+                asst("m1", "Findings:\n1. A leaks.\nStill waiting on the full suite.", stop="end_turn"),
+                sys_notif("bg_1"),
+                asst("m2", "Reject.\n\n1. A leaks.\n2. B crashes.", stop="end_turn"),
+                claude_res("Reject.\n\n1. A leaks.\n2. B crashes."),
+            ],
+            "Reject.\n\n1. A leaks.\n2. B crashes.",
+        ),
+        (
+            "rev129664_n3_findings_with_trailing_waiting_and_result_row",
+            [
+                asst("m1", "Findings:\n1. A leaks.\nStill waiting on the full suite.", stop="end_turn"),
+                claude_res("Findings:\n1. A leaks.\nStill waiting on the full suite.", index=0),
+                sys_notif("bg_1"),
+                asst("m2", "Reject.\n\n1. A leaks.\n2. B crashes.", stop="end_turn"),
+                claude_res("Reject.\n\n1. A leaks.\n2. B crashes.", index=1),
+            ],
+            "Reject.\n\n1. A leaks.\n2. B crashes.",
+        ),
+        (
+            "rev129664_n4_verdict_pending_full_suite",
+            [
+                asst("m1", "Verdict: pending the full suite.", stop="end_turn"),
+                sys_notif("bg_1"),
+                asst("m2", "Approve. Full suite green.", stop="end_turn"),
+                claude_res("Approve. Full suite green."),
+            ],
+            "Approve. Full suite green.",
+        ),
+        (
+            "rev129664_n4_verdict_pending_full_suite_with_result_row",
+            [
+                asst("m1", "Verdict: pending the full suite.", stop="end_turn"),
+                claude_res("Verdict: pending the full suite.", index=0),
+                sys_notif("bg_1"),
+                asst("m2", "Approve. Full suite green.", stop="end_turn"),
+                claude_res("Approve. Full suite green.", index=1),
+            ],
+            "Approve. Full suite green.",
+        ),
+        (
+            "provisional_until_body_and_heading_excluded",
+            [
+                asst("m1", "Verdict: pending until the full suite finishes.", stop="end_turn"),
+                claude_res("Verdict: pending until the full suite finishes.", index=0),
+                sys_notif("bg_1"),
+                asst("m2", "Findings:\n1. A leaks.\nNot final until the full suite finishes.", stop="end_turn"),
+                sys_notif("bg_2"),
+                asst("m3", "Findings:\n1. A leaks.\nHolding off until CI finishes.", stop="end_turn"),
+                sys_notif("bg_3"),
+                asst("m4", "Findings:\n1. A leaks.\nWaiting until the full suite finishes.", stop="end_turn"),
+                sys_notif("bg_4"),
+                asst("m5", "Approve until tests finish.", stop="end_turn"),
+                sys_notif("bg_5"),
+                asst("m6", "Reject.\n\n1. Confirmed failure.", stop="end_turn"),
+                claude_res("Reject.\n\n1. Confirmed failure.", index=1),
+            ],
+            "Reject.\n\n1. Confirmed failure.",
+        ),
     ],
 )
 def test_local_review_exclusions_preserve_authoritative_result(
     tmp_path: Path, name: str, events: list[dict[str, Any]], expected: str
 ) -> None:
-    head = {"type": "ccu.start", "host": "local", "role": "review"}
+    head = {"type": "ccu.start", "host": "local"}
     path = write_spool(tmp_path, name, head, claude_lines(*events, {"type": "ccu.exit", "code": 0}))
-    assert run.inspect_stream(path)[2]["result"] == expected
+    assert run.inspect_stream(path, "review")[2]["result"] == expected
+    assert run.stream_result([head, *events, {"type": "ccu.exit", "code": 0}], role="review")["result"] == expected
 
 
 @pytest.mark.parametrize(
@@ -6481,11 +6640,11 @@ def test_local_review_exclusions_preserve_authoritative_result(
 async def test_non_review_roles_preserved_byte_for_byte(tmp_path: Path, role: str) -> None:
     findings = "Reject.\n\n1. Blocker A."
     ack = "  Watcher finished;  exact spacing preserved.\n"
-    head = {"type": "ccu.start", "host": "local", "role": role}
+    head = {"type": "ccu.start", "host": "local"}
     path = write_spool(tmp_path, role, head, claude_lines(*review_bg_events(findings, ack, boundary="both")))
     other_run = Run(id=f"run-{role}", wait=Wait(deadline=1.0), role=role, about="task-1", stream=str(path))
-    assert run.inspect_stream(path)[2]["result"] == ack
-    ended = run.ended_from(other_run, run.inspect_stream(path), path)
+    assert run.inspect_stream(path, other_run.role)[2]["result"] == ack
+    ended = run.ended_from(other_run, run.inspect_stream(path, other_run.role), path)
     assert ended is not None and ended[2]["result"] == ack
 
     async def never() -> None:
@@ -6495,7 +6654,7 @@ async def test_non_review_roles_preserved_byte_for_byte(tmp_path: Path, role: st
         assert await run.appended(fh, other_run, 0, never) == ended
 
 
-def test_non_local_non_claude_failed_lost_and_legacy_role_scoping(tmp_path: Path) -> None:
+def test_non_local_non_claude_failed_lost_and_role_scoping(tmp_path: Path) -> None:
     findings, ack = "Reject.\n\n1. Blocker A.", "Watcher done."
     body = claude_lines(*review_bg_events(findings, ack, boundary="both"))
 
@@ -6503,19 +6662,19 @@ def test_non_local_non_claude_failed_lost_and_legacy_role_scoping(tmp_path: Path
     p_sprite = write_spool(
         tmp_path,
         "remote-review",
-        {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-1", "role": "review"},
+        {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-1"},
         body,
     )
     p_cursor = write_spool(
         tmp_path,
         "cursor-review",
-        {"type": "ccu.start", "driver": "cursor", "host": "cursor:bc-1", "agent_id": "bc-1", "role": "review"},
+        {"type": "ccu.start", "driver": "cursor", "host": "cursor:bc-1", "agent_id": "bc-1"},
         body,
     )
     p_codex = write_spool(
         tmp_path,
         "codex-review",
-        {"type": "ccu.start", "host": "local", "role": "review", "model": "gpt-6.3-astra"},
+        {"type": "ccu.start", "host": "local", "model": "gpt-6.3-astra"},
         claude_lines(
             {"type": "thread.started", "thread_id": "t-1"},
             {"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": findings}},
@@ -6529,39 +6688,42 @@ def test_non_local_non_claude_failed_lost_and_legacy_role_scoping(tmp_path: Path
     p_job = write_spool(
         tmp_path,
         "job",
-        {"type": "ccu.start", "host": "local", "role": "review"},
+        {"type": "ccu.start", "host": "local"},
         claude_lines(
             {"type": "job.out", "text": "line 1"},
             {"type": "result", "subtype": "success", "is_error": False, "result": job_tail, "exit": 0},
             {"type": "ccu.exit", "code": 0},
         ),
     )
-    assert run.inspect_stream(p_sprite)[2]["result"] == ack
-    assert run.inspect_stream(p_cursor)[2]["result"] == ack
-    assert run.inspect_stream(p_codex)[2]["result"] == "All done."
-    assert run.inspect_stream(p_job)[2]["result"] == job_tail and len(run.inspect_stream(p_job)[2]["result"]) == 32000
+    assert run.inspect_stream(p_sprite, "review")[2]["result"] == ack
+    assert run.inspect_stream(p_cursor, "review")[2]["result"] == ack
+    assert run.inspect_stream(p_codex, "review")[2]["result"] == "All done."
+    assert (
+        run.inspect_stream(p_job, "review")[2]["result"] == job_tail
+        and len(run.inspect_stream(p_job, "review")[2]["result"]) == 32000
+    )
 
     # Ordinary MAC and SPRITE fixtures stay untouched.
     p_mac = write_spool(
         tmp_path,
         "mac",
-        {"type": "ccu.start", "host": "local", "role": "review"},
+        {"type": "ccu.start", "host": "local"},
         MAC.read_bytes() + (run.EXIT + "0}\n").encode(),
     )
     p_spr = write_spool(
         tmp_path,
         "spr",
-        {"type": "ccu.start", "host": "local", "role": "review"},
+        {"type": "ccu.start", "host": "local"},
         SPRITE.read_bytes() + (run.EXIT + "0}\n").encode(),
     )
-    assert run.inspect_stream(p_mac)[2]["result"] == "done"
-    assert run.inspect_stream(p_spr)[2]["result"] == "finished"
+    assert run.inspect_stream(p_mac, "review")[2]["result"] == "done"
+    assert run.inspect_stream(p_spr, "review")[2]["result"] == "finished"
 
     # Failed result, non-zero exit code, and lost run never recover.
     p_fail = write_spool(
         tmp_path,
         "fail",
-        {"type": "ccu.start", "host": "local", "role": "review"},
+        {"type": "ccu.start", "host": "local"},
         claude_lines(
             asst("m1", findings),
             sys_notif("bg_1"),
@@ -6569,46 +6731,46 @@ def test_non_local_non_claude_failed_lost_and_legacy_role_scoping(tmp_path: Path
             {"type": "ccu.exit", "code": 1},
         ),
     )
-    fail_end = run.ended_from(
-        Run(id="run-13", wait=Wait(deadline=1.0), role="review", about="t", stream=str(p_fail)),
-        run.inspect_stream(p_fail),
-        p_fail,
-    )
+    fail_run = Run(id="run-13", wait=Wait(deadline=1.0), role="review", about="t", stream=str(p_fail))
+    fail_end = run.ended_from(fail_run, run.inspect_stream(p_fail, fail_run.role), p_fail)
     assert fail_end is not None and (fail_end[2]["outcome"], fail_end[2]["result"]) == ("failed", "API error 500")
 
     p_nz = write_spool(
         tmp_path,
         "nonzero",
-        {"type": "ccu.start", "host": "local", "role": "review"},
+        {"type": "ccu.start", "host": "local"},
         claude_lines(asst("m1", findings), sys_notif("bg_1"), claude_res(ack), {"type": "ccu.exit", "code": 1}),
     )
-    assert run.inspect_stream(p_nz)[2]["result"] == ack
+    assert run.inspect_stream(p_nz, "review")[2]["result"] == ack
 
     p_lost = write_spool(
         tmp_path,
         "lost",
-        {"type": "ccu.start", "host": "local", "role": "review"},
+        {"type": "ccu.start", "host": "local"},
         claude_lines(asst("m1", findings), {"type": "ccu.exit", "code": None, "why": "lost: process exited"}),
     )
-    lost_end = run.ended_from(
-        Run(id="run-14", wait=Wait(deadline=1.0), role="review", about="t", stream=str(p_lost)),
-        run.inspect_stream(p_lost),
-        p_lost,
-    )
+    lost_run = Run(id="run-14", wait=Wait(deadline=1.0), role="review", about="t", stream=str(p_lost))
+    lost_end = run.ended_from(lost_run, run.inspect_stream(p_lost, lost_run.role), p_lost)
     assert (
-        run.inspect_stream(p_lost)[2] is None
+        run.inspect_stream(p_lost, lost_run.role)[2] is None
         and lost_end is not None
         and (lost_end[2]["outcome"], lost_end[2]["result"]) == ("lost", "lost: process exited")
     )
 
-    # Legacy head without "role": inspect_stream alone stays raw; ended_from scopes strictly by run.role.
-    p_legacy = write_spool(tmp_path, "legacy", {"type": "ccu.start", "host": "local"}, body)
-    assert run.inspect_stream(p_legacy)[2]["result"] == ack
-    assert run.inspect_stream(p_legacy, role="review")[2]["result"] == f"{findings}\n\n{ack}"
-    rev_run = Run(id="run-15", wait=Wait(deadline=1.0), role="review", about="t", stream=str(p_legacy))
-    op_run = Run(id="run-16", wait=Wait(deadline=1.0), role="operator", about="t", stream=str(p_legacy))
-    assert run.ended_from(rev_run, run.inspect_stream(p_legacy), p_legacy)[2]["result"] == f"{findings}\n\n{ack}"
-    assert run.ended_from(op_run, run.inspect_stream(p_legacy), p_legacy)[2]["result"] == ack
+    # Scoping uses actual Run.role only, never a header role field, and ended_from never rereads the spool.
+    p_hdr_role = write_spool(tmp_path, "hdr-role", {"type": "ccu.start", "host": "local", "role": "review"}, body)
+    assert run.inspect_stream(p_hdr_role)[2]["result"] == ack
+    assert run.inspect_stream(p_hdr_role, "operator")[2]["result"] == ack
+    assert run.inspect_stream(p_hdr_role, "review")[2]["result"] == f"{findings}\n\n{ack}"
+
+    p_plain = write_spool(tmp_path, "plain", {"type": "ccu.start", "host": "local"}, body)
+    rev_run = Run(id="run-15", wait=Wait(deadline=1.0), role="review", about="t", stream=str(p_plain))
+    op_run = Run(id="run-16", wait=Wait(deadline=1.0), role="operator", about="t", stream=str(p_plain))
+    rev_info = run.inspect_stream(p_plain, rev_run.role)
+    op_info = run.inspect_stream(p_plain, op_run.role)
+    p_plain.unlink()
+    assert run.ended_from(rev_run, rev_info, p_plain)[2]["result"] == f"{findings}\n\n{ack}"
+    assert run.ended_from(op_run, op_info, p_plain)[2]["result"] == ack
 
 
 async def test_local_review_parity_across_offsets_restarts_and_large_streams(
@@ -6616,16 +6778,35 @@ async def test_local_review_parity_across_offsets_restarts_and_large_streams(
 ) -> None:
     monkeypatch.setattr(run, "ALIVE", 0.05)
     monkeypatch.setattr(run, "STEP", 0.05)
-    findings = "Reject.\n\n1. Finding one.\n2. Finding two.\n3. Finding three."
+    findings = "Reject.\n\n1. Pending work is lost on restart.\n2. Finding two.\n3. Finding three."
     ack = "Watcher exited 0; verdict unchanged."
-    events = review_bg_events(findings, ack, boundary="both")
-    head = (json.dumps({"type": "ccu.start", "host": "local", "role": "review"}) + "\n").encode()
+    events = [
+        asst("n1", "background suite kicked off, will report when finished", stop="end_turn"),
+        claude_res("background suite kicked off, will report when finished", index=0),
+        sys_notif("bg_n1"),
+        *[
+            ev
+            for k in range(1, 6)
+            for ev in (
+                asst(f"n2_{k}", f"Suite {k} still running; waiting.", stop="end_turn"),
+                claude_res(f"Suite {k} still running; waiting.", index=k),
+                sys_notif(f"bg_n2_{k}"),
+            )
+        ],
+        asst("n3", "Findings:\n1. A leaks.\nStill waiting on the full suite.", stop="end_turn"),
+        sys_notif("bg_n3"),
+        asst("n4", "Verdict: pending the full suite.", stop="end_turn"),
+        claude_res("Verdict: pending the full suite.", index=6),
+        sys_notif("bg_n4"),
+        *review_bg_events(findings, ack, boundary="both"),
+    ]
+    head = (json.dumps({"type": "ccu.start", "host": "local"}) + "\n").encode()
     raw_lines = [head, *((json.dumps(e) + "\n").encode() for e in events)]
     path = tmp_path / "spool.jsonl"
     path.write_bytes(b"".join(raw_lines))
 
     review_run = Run(id="run-11", wait=Wait(deadline=1.0), role="review", about="task-11", stream=str(path))
-    expected = run.ended_from(review_run, run.inspect_stream(path), path)
+    expected = run.ended_from(review_run, run.inspect_stream(path, review_run.role), path)
     assert expected is not None and expected[2]["result"] == f"{findings}\n\n{ack}"
 
     async def never() -> None:
@@ -6640,7 +6821,7 @@ async def test_local_review_parity_across_offsets_restarts_and_large_streams(
         offset += len(chunk)
 
     # Live follow pausing after findings, then daemon restart completing the run via follow() and check().
-    split_at = next(i for i, e in enumerate(events) if e.get("subtype") == "task_notification") + 1
+    split_at = len(raw_lines) - 3
     partial = tmp_path / "partial.jsonl"
     partial.write_bytes(b"".join(raw_lines[:split_at]))
     live_run = Run(id="run-12", wait=Wait(deadline=1.0), role="review", about="task-12", stream=str(partial))
@@ -6682,7 +6863,25 @@ async def test_local_review_parity_across_offsets_restarts_and_large_streams(
             )
         )
     big_run = Run(id="run-19", wait=Wait(deadline=1.0), role="review", about="task-19", stream=str(big))
-    big_ended = run.ended_from(big_run, run.inspect_stream(big), big)
+    big_ended = run.ended_from(big_run, run.inspect_stream(big, big_run.role), big)
     with big.open("rb") as fh:
         big_streamed = await run.appended(fh, big_run, 0, never)
     assert big_ended == big_streamed and big_ended[2]["result"] == f"{findings}\n\n{ack}"
+
+
+async def test_local_review_start_header_omits_redundant_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    (tmp_path / "runs").mkdir()
+    monkeypatch.setattr(run, "environment", lambda *a, **kw: asyncio.sleep(0, result={}))
+    monkeypatch.setattr(run, "command", lambda *a, **kw: (["true"], b""))
+    monkeypatch.setattr(run, "detach", lambda *a, **kw: 12345)
+    log, state = Log(tmp_path / "log.db"), State()
+    state, _ = log.append(state, 1.0, "owner.said", "C1/1.0", {"text": "review diff", "channel": "C1"})
+    state, _ = log.append(state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"})
+    state, outbox = log.append(state, 3.0, "task", "ask-1", {"brief": "review", "role": "review"})
+    log.db.close()
+    start_eff = next(eff for _, eff in outbox if eff.kind == "run.start" and eff.data["role"] == "review")
+    kind, _, data = await run.start("3.0", start_eff, state)
+    assert kind == "run.started"
+    head, _ = run.header(Path(data["stream"]))
+    assert head == {"type": "ccu.start", "host": "local"} and "role" not in head
