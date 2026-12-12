@@ -1922,8 +1922,9 @@ async def test_a_late_box_start_after_stop_releases_immediately_kills_attach_and
     assert await run.ours(late_info["pid"], Path(late_info["stream"]))
 
     server.submit("task.stopped", tid, {"why": "not needed"})
-    await until_true(lambda: not server.state[rid].open)
-    assert [e.data["outcome"] for e in kinds(server, "run.ended", rid)] == ["stopped"]
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert server.state[rid].open and kinds(server, "run.ended", rid) == []
     assert not any(c.startswith("destroy ") for c in (fakes / "cc-remote").read_text().splitlines())
 
     gate.set()
@@ -2072,10 +2073,11 @@ async def test_a_task_stopped_while_its_run_launches_stops_the_launched_process_
     server.submit("task.stopped", tid, {"why": "not needed"})
     for _ in range(5):
         await asyncio.sleep(0)
-    assert not server.state[rid].open and stops == [(rid, None)]
+    assert server.state[rid].open and stops == []
     gate.set()
     await settle(server)
-    assert stops == [(rid, None), (rid, 4)]
+    assert stops == [(rid, 4)]
+    assert not server.state[rid].open
     assert [e.data["outcome"] for e in kinds(server, "run.ended", rid)] == ["stopped"]
     assert server.state[rid].result == "stopped: not needed" and server.state[rid].stream is not None
 

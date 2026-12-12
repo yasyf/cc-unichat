@@ -505,7 +505,10 @@ def test_stopping_a_task_closes_it_and_emits_run_stop_only_for_its_live_runs() -
     story("task", "ask-1", brief="rename it")
     story("task", "ask-1", brief="keep going")
     story("task", "ask-3", brief="other lane work")
-    extra = Run(id="run-5b", wait=Wait(deadline=100.0), role="builder", about="task-5", lane="lane-a")
+    story("run.started", "run-5", host="m-1", workspace="w-5", stream="/s/5.jsonl", pid=7)
+    extra = Run(
+        id="run-5b", wait=Wait(deadline=100.0), role="builder", about="task-5", lane="lane-a", stream="/s/5b.jsonl"
+    )
     done = Run(id="run-5old", wait=None, role="builder", about="task-5", lane="lane-a", outcome="unstarted")
     story.state = story.state.put(extra, done)
 
@@ -520,6 +523,11 @@ def test_stopping_a_task_closes_it_and_emits_run_stop_only_for_its_live_runs() -
     assert story.state["task-6"].open and story.state["run-6"].open
     assert story.state["task-7"].open and story.state["run-7"].open
     assert story("task.stopped", "task-5", run="run-2", why="again") == []
+
+    # Stopping while launch is still in flight keeps the launch lease and emits no premature run.stop.
+    launch_deadline = story.state["run-6"].wait.deadline
+    assert [e for e in story("task.stopped", "task-6", run="run-2", why="early cancel") if e.kind == "run.stop"] == []
+    assert story.state["run-6"].open and story.state["run-6"].wait == Wait(deadline=launch_deadline)
 
 
 def test_a_stopped_task_that_had_not_started_never_starts() -> None:
@@ -569,14 +577,18 @@ def test_late_run_events_after_task_stopped_keep_stopped_outcome_and_release_hos
     assert [e for e in ended if e.kind == "run.start"] == []
     assert Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"}) in ended
 
-    story("task", "ask-1", brief="early stop")
+    story("task", "ask-1", brief="early stop held")
     tid, rid = f"task-{story.state.seq}", f"run-{story.state.seq}"
     story("task.stopped", tid, run="run-2", why="changed mind")
     assert story("run.held", rid, run=rid, role="builder", about=tid, lane="lane-a") == []
-    assert story.state[rid].held is None
-    late = story("run.started", rid, host="m-2", workspace="w-2", stream="/s/late.jsonl", pid=8)
-    assert late == [Effect("run.stop", {"run": rid})]
-    assert story.state[rid].stream == "/s/late.jsonl"
+    assert not story.state[rid].open and story.state[rid].outcome == "stopped" and story.state[rid].held is None
+
+    story("task", "ask-1", brief="early stop started")
+    tid2, rid2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("task.stopped", tid2, run="run-2", why="changed mind")
+    late = story("run.started", rid2, host="m-2", workspace="w-2", stream="/s/late.jsonl", pid=8)
+    assert late == [Effect("run.stop", {"run": rid2})]
+    assert story.state[rid2].open and story.state[rid2].stream == "/s/late.jsonl" and story.state[rid2].lapses == 1
 
 
 def test_replacing_a_decision_keeps_its_id_updates_its_doc_and_redraws_in_place() -> None:
