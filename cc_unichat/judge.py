@@ -194,12 +194,15 @@ def owner_lines(words: Mapping[str, str]) -> list[str]:
 
 
 ADVICE = Note(
-    "`post` has already gone to the owner and will not be rewritten, with any `visuals` or decision `card` with it."
-    " Weigh it against the owner's burden, given `wrote` (what it answers), `owner` (their standing words), `open`"
-    " (other decisions waiting on them) and `reports` (what runs reported): what they must read to act, what waits on"
-    " them, and where a picture, `compare` or interactive applet would carry the point better than words. Terms they"
-    " used or that a picture shows need no definition. Give one short note of forward guidance for later posts — empty"
-    " `quote` for the whole piece, or one exact sentence — or none if nothing should change next time."
+    "`post` has already gone to the owner (an async rewrite may still tighten it; this note will not), with any"
+    " `visuals` or decision `card`. Weigh it against the owner's burden, given `wrote`, `owner` (standing words),"
+    " `open` (other waiting decisions) and `reports`: what they must read to act, what waits on them, and where a"
+    " picture, `compare` or applet beats words. Skip defining terms they used or shown in a picture. Give one short"
+    " note of forward guidance for later posts (empty `quote` or one exact sentence), or none if nothing changes."
+)
+TASK_ADVICE = Note(
+    "`post` is a task brief for a worker, not a post. Flag any conflict with `wrote` (the ask) or `owner` (standing"
+    " brief/constraints) in one short note (empty `quote` or one exact sentence), or none if nothing conflicts."
 )
 
 
@@ -220,7 +223,7 @@ def advice(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Quest
         ask = owning(state, about.ask if isinstance(about, Task) else (card.ask if card and card.ask else about.about))
         drawn = about.brief if isinstance(about, Task) else about.doc
         told = {"post": drawn, "wrote": [ask.words] if ask else [], "owner": data.get("owner", [])}
-        return told | ({"card": card.doc} if card else {}), {"note": ADVICE}
+        return told | ({"card": card.doc} if card else {}), {"note": TASK_ADVICE if isinstance(about, Task) else ADVICE}
     ask = owning(state, about.about)
     wrote = [a.words for a in (ask, *unanswered(state, about)) if a]
     tasks = {t.id: t.brief for t in state.of(Task) if ask and t.ask == ask.id}

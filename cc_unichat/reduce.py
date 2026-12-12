@@ -86,7 +86,7 @@ def advise(state: State, event: Event) -> State:
     lane_id = getattr(sub, "lane", None) or (lane_of(state, sub.about) if hasattr(sub, "about") else None)
     if not event.data.get("note") or not lane_id or lane_id not in state.subjects:
         return state
-    return deliver(state, lane_id, event, wake=False)
+    return deliver(state, lane_id, event, wake=False, live=isinstance(sub, Task))
 
 
 def owning(state: State, id: str) -> Ask | None:

@@ -347,7 +347,8 @@ async def test_a_posts_advice_is_one_sonnet_note(monkeypatch: pytest.MonkeyPatch
     got = await answer("advice", lanes(), CALLS["advice"])
     want = "Keep the picture; cut the opening paragraph.\n“Fixed.”: Say which retry limit you picked."
     assert (got["note"], list(told[0])) == (want, ["note"])
-    assert "will not be rewritten" in judge.ADVICE.ask and "later posts" in judge.ADVICE.ask
+    assert "async rewrite may still tighten it" in judge.ADVICE.ask and "later posts" in judge.ADVICE.ask
+    assert "will not be rewritten" not in judge.ADVICE.ask
     assert "so a rewrite does not drop it" not in judge.ADVICE.ask
 
 
@@ -362,7 +363,8 @@ async def test_a_raw_url_rides_the_advice_note_and_a_page_is_advised_with_every_
     state = lanes().put(Post(id="post-9", wait=OWNER, about="ask-1", channel="C1", doc=raw, at=0.0))
     got = await answer("advice", state, {"about": "post-9"})
     assert got["note"] == "a raw URL: https://ci.example/b/9\na bare number: #12"
-    context, _ = QUESTIONS["advice"][0](lanes(), {"about": "page-dec-7"})
+    context, page_questions = QUESTIONS["advice"][0](lanes(), {"about": "page-dec-7"})
+    assert page_questions == {"note": judge.ADVICE}
     assert context["post"]["blocks"] == [
         {"kind": "custom", "html": "x" * 50_000},
         {"kind": "text", "text": "Monday is safer."},
@@ -1213,7 +1215,10 @@ def test_advice_on_a_task_draft_reads_it_against_every_line_of_the_owners_words(
 
     task_told, task_questions = build(lanes(), {"about": "task-4", "owner": lines})
     assert task_told == {"post": "retry uploads", "wrote": wrote, "owner": lines}
-    assert list(task_questions) == ["note"]
+    assert list(task_questions) == ["note"] and task_questions["note"] == judge.TASK_ADVICE
+    assert questions["note"] == judge.ADVICE
+    assert "later posts" not in judge.TASK_ADVICE.ask and "future posts" not in judge.TASK_ADVICE.ask
+    assert "already gone to the owner" not in judge.TASK_ADVICE.ask
     assert read(lanes(), {"about": "task-4", "owner": lines}, {"note": []}) == {"note": None}
 
 

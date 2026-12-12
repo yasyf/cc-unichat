@@ -227,7 +227,7 @@ def test_a_task_brief_starts_at_once_and_its_advice_follows() -> None:
     assert not [p for p in story.state.of(Post) if "task" in p.doc]
 
 
-def test_a_judge_note_never_holds_post_page_decision_or_task_and_is_held_for_future_turns() -> None:
+def test_a_judge_note_holds_writing_advice_for_future_turns_and_delivers_task_advice_live() -> None:
     story = routed()
     story("budget.configured", BUDGET, **DEFAULT)
     story.state = story.state.put(replace(story.state["lane-a"], context="o/docs:context/store-v2"))
@@ -267,15 +267,23 @@ def test_a_judge_note_never_holds_post_page_decision_or_task_and_is_held_for_fut
     assert story.state[dec_id].open and story.state[card_id].returned == ()
     assert dec_note in story.state["lane-a"].held and dec_note not in story.state["run-2"].inbox
 
-    # 4. Task
+    # 4. Task: constraint feedback stays timely in the live coordinator's inbox (as on main).
     task_eff = story("task", "ask-1", brief="Bypass CN057 in worker", role="research")
     task_id = f"task-{story.state.seq}"
     assert "run.start" in story.kinds(task_eff)
     assert Effect("judge", {"question": "advice", "about": task_id}) in task_eff
     story("judge.answered", task_id, question="advice", note="Contradicts CN057.")
     task_note = story.state.seq
-    assert story.state[task_id].open and task_note in story.state["lane-a"].held
-    assert task_note not in story.state["run-2"].inbox
+    assert story.state[task_id].open and task_note in story.state["run-2"].inbox
+    assert task_note not in story.state["lane-a"].held
+
+    # 5. Check-back task note also reaches a live coordinator immediately.
+    cb_eff = story("task", "ask-1", brief="Check PR #4", at=900.0)
+    cb_id = f"task-{story.state.seq}"
+    assert Effect("judge", {"question": "checkback_note", "about": cb_id}) in cb_eff
+    story("judge.answered", cb_id, question="checkback_note", note="PR merge already wakes you.")
+    cb_note = story.state.seq
+    assert cb_note in story.state["run-2"].inbox and cb_note not in story.state["lane-a"].held
 
     # Logged unknown legacy judge answers fold cleanly with zero defects.
     story("judge.answered", post_id, question="legacy_unknown", contradicts=["CN057"])
@@ -834,3 +842,252 @@ def test_failed_gemini_edit_on_already_sent_post_or_non_card_reply_never_wakes_o
         assert not story.state[pid].open and story.state[pid].ref == ref1 and story.state[pid].returned == ()
         assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
         assert story.state.defects == want_defects
+
+
+def test_idle_advice_and_budget_held_lane_keep_writing_forward_only_and_task_notes_timely() -> None:
+    # 1. Idle lane holds all advice (post, page, card, task, checkback) without waking, then drains once on next wake.
+    idle = routed()
+    idle("budget.configured", BUDGET, **DEFAULT)
+    idle.state = idle.state.put(replace(idle.state["lane-a"], context="o/docs:context/store-v2"))
+    idle("say", "ask-1", doc=said("Update."))
+    pid = f"post-{idle.state.seq}"
+    idle("page", "ask-1", title="Plan", blocks=[{"kind": "text", "text": "Body."}])
+    page_id = f"page-{idle.state.seq}"
+    idle("decide", "ask-1", doc=ASKED)
+    card_id = f"post-{idle.state.seq}"
+    idle("task", "ask-1", brief="Do work", role="research")
+    task_id = f"task-{idle.state.seq}"
+    idle("task", "ask-1", brief="Check PR", at=900.0)
+    cb_id = f"task-{idle.state.seq}"
+    idle("run.ended", "run-2", outcome="ok")
+    assert idle.state["lane-a"].run is None
+
+    notes: list[int] = []
+    for subj, q in (
+        (pid, "advice"),
+        (page_id, "advice"),
+        (card_id, "advice"),
+        (task_id, "advice"),
+        (cb_id, "checkback_note"),
+    ):
+        assert idle("judge.answered", subj, question=q, note=f"note for {subj}") == []
+        notes.append(idle.state.seq)
+    assert idle.state["lane-a"].run is None and idle.state["lane-a"].held == tuple(notes)
+    woke = idle("lane.asked", "lane-a", text="next ask")
+    assert [(e.data["role"], e.data["events"]) for e in woke if e.kind == "run.start"] == [
+        ("owner", [*notes, idle.state.seq])
+    ]
+    assert idle.state["lane-a"].held == ()
+
+    # 2. Lane whose active run is held on budget keeps writing advice in lane.held, delivers task advice to run.inbox,
+    # and queues publish failures in lane.pending without spawning a second run.
+    held = routed()
+    held("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 0.01}, meta=0.15, zone="UTC")
+    held.state = held.state.put(replace(held.state["lane-a"], context="o/docs:context/store-v2"))
+    held("say", "ask-1", doc=said("Sent earlier."))
+    sent_id = f"post-{held.state.seq}"
+    held("post.published", sent_id, ref="https://acme.slack.com/archives/C1/p1700000000000301")
+    held("task", "ask-1", brief="Worker task", role="research")
+    t_id = f"task-{held.state.seq}"
+    held("run.ended", "run-2", outcome="ok", dollars=0.05)
+    assert held.state["lane-a"].run is None
+
+    # Next wake is held on budget.
+    held("lane.asked", "lane-a", text="follow up")
+    held_run = held.state["lane-a"].run
+    assert held_run is not None and held.state[held_run].held is not None
+
+    assert held("judge.answered", sent_id, question="advice", note="Be briefer next time.") == []
+    writing_note = held.state.seq
+    assert writing_note in held.state["lane-a"].held and writing_note not in held.state[held_run].inbox
+
+    assert held("judge.answered", t_id, question="advice", note="Check CN057.") == []
+    task_note = held.state.seq
+    assert task_note in held.state[held_run].inbox and task_note not in held.state["lane-a"].held
+
+    # An unsent post failure while the lane run is held queues into pending without starting a duplicate run.
+    held("say", "ask-1", doc=said("Never delivered."))
+    bad_id = f"post-{held.state.seq}"
+    cant = {"kind": "publish", "error": "SlackRefused('channel_not_found')", "refused": {"post": bad_id}}
+    assert held("effect.failed", "9.0", **cant) == []
+    fail_seq = held.state.seq
+    assert held.state["lane-a"].run == held_run and held.state["lane-a"].pending == (fail_seq,)
+
+    # Raising the ceiling releases the held run (carrying task_note in inbox); ending it drains writing_note + fail_seq.
+    released = held("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 10.0}, meta=0.15, zone="UTC")
+    assert any(e.kind == "run.start" and e.data["run"] == held_run for e in released)
+    assert task_note in held.state[held_run].inbox
+    held("inbox.read", held_run, read=len(held.state[held_run].inbox))
+    next_turn = held("run.ended", held_run, outcome="ok")
+    assert [(e.data["role"], e.data["events"]) for e in next_turn if e.kind == "run.start"] == [
+        ("owner", [writing_note, fail_seq])
+    ]
+    assert held.state["lane-a"].held == () and held.state["lane-a"].pending == ()
+
+
+def test_async_gemini_edit_success_failure_unsent_recovery_and_decision_card_states() -> None:
+    orig, shorter = said("Long original update."), said("Short update.")
+    ref1 = "https://acme.slack.com/archives/C1/p1700000000000400"
+
+    # 1. Async Gemini edit succeeds in place without waking the lane.
+    ok = routed()
+    ok("say", "ask-1", doc=orig)
+    pid = f"post-{ok.state.seq}"
+    ok("post.published", pid, ref=ref1)
+    ok("run.ended", "run-2", outcome="ok")
+    assert ok("post.rewritten", pid, doc=shorter, was=orig) == [Effect("publish", {"post": pid})]
+    assert ok("post.published", pid, ref=ref1) == []
+    assert ok.state[pid].doc == shorter and not ok.state[pid].open and ok.state["lane-a"].run is None
+
+    # 2. Failed async Gemini edit on an already-sent --done post never reopens the closed ask or wakes the lane.
+    done = routed()
+    done("say", "ask-1", doc=orig, done=True)
+    done_pid = f"post-{done.state.seq}"
+    done("post.published", done_pid, ref=ref1)
+    done("run.ended", "run-2", outcome="ok")
+    assert not done.state["ask-1"].open and done.state["lane-a"].run is None
+    assert done("post.rewritten", done_pid, doc=shorter, was=orig) == [Effect("publish", {"post": done_pid})]
+    cant = {"kind": "publish", "error": "SlackRefused('cant_update')", "refused": {"post": done_pid}}
+    assert done("effect.failed", "9.0", **cant) == []
+    assert not done.state["ask-1"].open and done.state["lane-a"].run is None and done.state[done_pid].returned == ()
+
+    # 3. Unsent recovery (ref=None) wakes the lane and marks returned for say, decision card, and decision reply.
+    for kind in ("say", "decide", "decision_reply"):
+        for fail_mode in ("refused", "timed_out"):
+            s = routed()
+            if kind == "decide":
+                s("decide", "ask-1", doc=ASKED)
+            elif kind == "decision_reply":
+                s("decide", "ask-1", doc=ASKED)
+                dec_id = f"dec-{s.state.seq}"
+                s("post.published", f"post-{s.state.seq}", ref=ref1[:-3] + "200")
+                s("say", dec_id, doc=orig)
+            else:
+                s("say", "ask-1", doc=orig)
+            p_id = f"post-{s.state.seq}"
+            s("run.ended", "run-2", outcome="ok")
+            if fail_mode == "refused":
+                ev = {"kind": "publish", "error": "SlackRefused('invalid_blocks')", "refused": {"post": p_id}}
+                woke = s("effect.failed", "9.0", **ev)
+            else:
+                woke = []
+                while s.state[p_id].open:
+                    woke = s("deadline.fired", p_id, deadline=s.state[p_id].wait.deadline)
+            assert [e.kind for e in woke] == ["run.start"]
+            assert s.state[p_id].ref is None and not s.state[p_id].open and s.state[p_id].returned
+
+    # 4. Failed redraw on an already-answered or closed/withdrawn decision card never wakes the lane.
+    for close_mode in ("answered", "closed"):
+        for fail_mode in ("refused", "timed_out"):
+            s = routed()
+            s("decide", "ask-1", doc=ASKED)
+            dec_id, card_id = f"dec-{s.state.seq}", f"post-{s.state.seq}"
+            s("post.published", card_id, ref=ref1)
+            s("run.ended", "run-2", outcome="ok")
+            if close_mode == "answered":
+                woke = s("decision.answered", dec_id, answer="Wait for Friday")
+                for e in woke:
+                    if e.kind == "run.start":
+                        s("run.ended", e.data["run"], outcome="ok")
+            else:
+                s("say", "ask-1", doc=said("No longer needed."), withdraws=dec_id)
+                s("post.published", f"post-{s.state.seq}", ref=ref1[:-3] + "450")
+            assert not s.state[dec_id].open and s.state[card_id].open and s.state["lane-a"].run is None
+            if fail_mode == "refused":
+                ev = {"kind": "publish", "error": "SlackRefused('cant_update')", "refused": {"post": card_id}}
+                effects = s("effect.failed", "11.0", **ev)
+            else:
+                effects = []
+                while s.state[card_id].open:
+                    effects = s("deadline.fired", card_id, deadline=s.state[card_id].wait.deadline)
+            assert effects == []
+            assert not s.state[card_id].open and s.state[card_id].ref == ref1 and s.state[card_id].returned == ()
+            assert s.state["lane-a"].run is None and s.state["lane-a"].pending == ()
+
+
+def test_late_publish_successes_duplicate_failures_and_replay_with_canvas_history(tmp_path: Path) -> None:
+    ref1 = "https://acme.slack.com/archives/C1/p1700000000000500"
+    ref2 = "https://acme.slack.com/archives/C1/p1700000000000501"
+    orig, shorter = said("Long original update."), said("Short update.")
+
+    # 1. Duplicate effect.failed, late effect.failed after post.published, and stale deadline.fired never re-wake.
+    story = routed()
+    story("say", "ask-1", doc=orig)
+    unsent_id = f"post-{story.state.seq}"
+    story("run.ended", "run-2", outcome="ok")
+    bad = {"kind": "publish", "error": "SlackRefused('channel_not_found')", "refused": {"post": unsent_id}}
+    first = story("effect.failed", "9.0", **bad)
+    assert [e.kind for e in first] == ["run.start"]
+    story("run.ended", first[0].data["run"], outcome="ok")
+    # Duplicate refusal on already-closed unsent post records defect only, never waking lane-a a second time.
+    dup = story("effect.failed", "9.0", **bad)
+    assert not any(e.kind == "run.start" and e.data.get("lane") == "lane-a" for e in dup)
+    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+    assert story.state.defects["effect.failed:publish"] == 2
+    # Late post.published clears returned and sets ref; subsequent stale effect.failed never wakes lane-a.
+    assert story("post.published", unsent_id, ref=ref1) == []
+    assert story.state[unsent_id].ref == ref1 and story.state[unsent_id].returned == ()
+    late_fail = story("effect.failed", "9.1", **bad)
+    assert not any(e.kind == "run.start" and e.data.get("lane") == "lane-a" for e in late_fail)
+    assert (
+        story.state["lane-a"].run is None
+        and story.state[unsent_id].ref == ref1
+        and story.state[unsent_id].returned == ()
+    )
+    # Stale deadline.fired after post.published is a no-op.
+    assert story("deadline.fired", unsent_id, deadline=30.0) == []
+    assert story.state["lane-a"].run is None and "post.lost" not in story.state.defects
+
+    # 2. Replay (tail fold and full rebuild) preserves #186 canvas no-ops, advice routing, and publish paths.
+    db_path = tmp_path / "replay.db"
+    log, state = Log(db_path), State()
+    head_events = [
+        (0.0, "budget.configured", BUDGET, DEFAULT),
+        (1.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        (2.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (3.0, "lane.configured", "lane-a", {"context": "o/docs:context/store-v2"}),
+        (4.0, "canvas.drawn", "lane-a", {"digest": "legacy"}),
+        (5.0, "effect.failed", "4.0", {"kind": "canvas", "lane": "lane-a", "error": "OSError('gone')"}),
+        (6.0, "say", "ask-2", {"doc": orig}),
+        (7.0, "post.published", "post-7", {"ref": ref1}),
+        (8.0, "judge.answered", "post-7", {"question": "post", "note": "Keep it brief."}),
+        (9.0, "task", "ask-2", {"brief": "Verify constraint", "role": "research"}),
+        (10.0, "judge.answered", "task-10", {"question": "advice", "note": "Watch CN057."}),
+        (11.0, "post.rewritten", "post-7", {"doc": shorter, "was": orig}),
+        (
+            12.0,
+            "effect.failed",
+            "11.0",
+            {"kind": "publish", "error": "SlackRefused('cant_update')", "refused": {"post": "post-7"}},
+        ),
+    ]
+    for at, kind, subject, data in head_events:
+        state, _ = log.append(state, at, kind, subject, data)
+
+    # Append tail events directly to SQLite to exercise incremental saved-state tail replay.
+    tail_events = [
+        (13.0, "run.ended", "run-3", {"outcome": "ok"}),
+        (14.0, "decide", "ask-2", {"doc": ASKED}),
+        (15.0, "post.published", "post-15", {"ref": ref2}),
+        (16.0, "decide", "ask-2", {"doc": {**ASKED, "title": "Updated?"}, "replaces": "dec-15"}),
+        (
+            17.0,
+            "effect.failed",
+            "16.0",
+            {"kind": "publish", "error": "SlackRefused('invalid_blocks')", "refused": {"post": "post-15"}},
+        ),
+    ]
+    with log.db:
+        log.db.executemany(
+            "insert into events values(null,?,?,?,?)",
+            [(at, kind, subject, json.dumps(data)) for at, kind, subject, data in tail_events],
+        )
+    log.db.close()
+
+    replayed = Log(db_path).replay()
+    rebuilt = Log(db_path).replay(rebuild=True)
+    assert replayed == rebuilt
+    assert replayed["post-7"].doc == shorter and replayed["post-7"].ref == ref1 and replayed["post-7"].returned == ()
+    assert replayed["dec-15"].open and replayed["post-15"].ref == ref2 and replayed["post-15"].returned == ()
+    assert replayed["lane-a"].run is not None
+    assert replayed.defects == {"effect.failed:canvas": 1, "effect.failed:publish": 2}
