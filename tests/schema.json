@@ -700,6 +700,10 @@
       "default": true,
       "type": "str | None"
     },
+    "kinds": {
+      "default": true,
+      "type": "Mapping[str, Mapping[str, Any]]"
+    },
     "ledger": {
       "default": true,
       "type": "tuple[str, ...]"

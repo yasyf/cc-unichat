@@ -69,6 +69,7 @@ class Lane(Subject):
     parent: str | None = None
     canvas: str | None = None
     canvassing: bool = False
+    kinds: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)
