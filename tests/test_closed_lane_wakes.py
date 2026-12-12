@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from cc_unichat import doc, slack
@@ -9,9 +10,9 @@ from cc_unichat.context import Pending
 from cc_unichat.hosts import META
 from cc_unichat.log import Log
 from cc_unichat.meta import Defect
-from cc_unichat.model import OWNER, Ask, Post, Run, State, Task, Wait
+from cc_unichat.model import OWNER, Ask, Decision, Lane, Post, Run, State, Task, Wait, until
 from cc_unichat.pages import Page
-from cc_unichat.reduce import undo_until
+from cc_unichat.reduce import has_work, undo_until
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import ASKED, SAID, Story, routed
 from tests.test_slack import MERGE, ONE, actions
@@ -2296,6 +2297,505 @@ def test_review_124961_fixes_survive_sqlite_restart_and_full_replay(tmp_path: Pa
     at += 1.0
     state, ans_out = restarted_log.append(restarted, at, "decision.answered", dec1, {"answer": "a"})
     assert [e.data["lane"] for _, e in ans_out if e.kind == "run.start"] == ["lane-ctx"]
+
+    rebuilt = Log(db).replay(rebuild=True)
+    assert rebuilt == state and deadlines(rebuilt) == deadlines(state)
+
+
+def test_idle_quiet_updates_retained_for_next_turn_and_closed_explain_live_only() -> None:
+    # 1. Idle lane with owner-only wait AND a closed decision: quiet operator status + refused redraw + timed-out redraw
+    #    are all retained in lane.held without waking, closed-decision Explain stays live-only (not in held),
+    #    and the next natural turn delivers each retained event ONCE with no duplicate turn.
+    for kind in ("decision", "approval_change", "held_change"):
+        story, ask_id, _ = owner_wait_story(kind, running=False)
+        story("decide", ask_id, doc=ASKED)
+        closed_dec, closed_card = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+        story("post.published", closed_card, ref="https://acme.slack.com/archives/C1/p7770950")
+        story("decision.answered", closed_dec, answer="a")
+        story("post.published", closed_card, ref="https://acme.slack.com/archives/C1/p7770950", drawn="d:undo")
+        while story.state["lane-a"].run:
+            story("run.ended", story.state["lane-a"].run, outcome="ok")
+        assert story.state["lane-a"].run is None and not story.state[closed_dec].open
+        assert story.state["lane-a"].held == () and story.state["lane-a"].pending == ()
+
+        op_eff = story("say", ask_id, run=None, doc=SAID)
+        op_seq = story.state.seq
+        assert [e for e in op_eff if e.kind == "run.start"] == []
+        assert story.state["lane-a"].run is None and story.state["lane-a"].held == (op_seq,)
+
+        start_redraw(story, "post-rd-ref", "lane-a", "https://acme.slack.com/archives/C1/p7770951", "s1")
+        ref_eff = refuse_publish(story, "post-rd-ref", f"951.{kind}")
+        ref_seq = story.state.seq
+        assert [e for e in ref_eff if e.kind == "run.start"] == []
+        assert story.state["lane-a"].held == (op_seq, ref_seq)
+
+        start_redraw(story, "post-rd-to", ask_id, "https://acme.slack.com/archives/C1/p7770952", "s2")
+        to_eff = expire_publish(story, "post-rd-to")
+        to_seq = story.state.seq
+        assert [e for e in to_eff if e.kind == "run.start"] == []
+        assert story.state["lane-a"].held == (op_seq, ref_seq, to_seq)
+
+        # Closed-decision Explain on the idle lane is strictly live-only: no wake, NOT retained in held.
+        assert story("decision.explain", closed_dec) == []
+        ex_seq = story.state.seq
+        assert ex_seq not in story.state["lane-a"].held and story.state["lane-a"].pending == ()
+        assert story.state["lane-a"].run is None
+
+        # Next natural turn delivers all three retained quiet events ONCE (and not ex_seq) and clears held.
+        woke = story("lane.asked", "lane-a", text="next natural turn")
+        wake_seq = story.state.seq
+        starts = [e.data for e in woke if e.kind == "run.start"]
+        assert len(starts) == 1 and starts[0]["lane"] == "lane-a"
+        assert starts[0]["events"] == [op_seq, ref_seq, to_seq, wake_seq]
+        assert ex_seq not in starts[0]["events"]
+        assert story.state["lane-a"].held == () and story.state["lane-a"].pending == ()
+
+        # Ending that woken turn produces no duplicate turn and leaves held empty.
+        ended = story("run.ended", story.state["lane-a"].run, outcome="ok")
+        assert [e for e in ended if e.kind == "run.start"] == []
+        assert story.state["lane-a"].run is None and story.state["lane-a"].held == ()
+
+    # 2. Running coordinator (no other runnable work): quiet operator status + refused redraw + timed-out redraw
+    #    deliver to run.inbox; if read -> never re-delivered; if unread -> moved to held with NO duplicate turn
+    #    and delivered ONCE on the next natural turn.
+    for read_inbox in (True, False):
+        live, ask_l, _ = owner_wait_story("decision", running=True)
+        run1 = live.state["lane-a"].run
+        assert run1 is not None
+
+        live("say", ask_l, run=None, doc=SAID)
+        op_l = live.state.seq
+        start_redraw(live, "post-live-ref", "lane-a", "https://acme.slack.com/archives/C1/p7770953", "s3")
+        refuse_publish(live, "post-live-ref", f"953.{read_inbox}")
+        ref_l = live.state.seq
+        start_redraw(live, "post-live-to", ask_l, "https://acme.slack.com/archives/C1/p7770954", "s4")
+        expire_publish(live, "post-live-to")
+        to_l = live.state.seq
+
+        for s in (op_l, ref_l, to_l):
+            assert s in live.state[run1].inbox and s not in live.state[run1].wakes
+        assert live.state["lane-a"].pending == () and live.state["lane-a"].held == ()
+
+        if read_inbox:
+            live("inbox.read", run1, read=len(live.state[run1].inbox))
+        ended1 = live("run.ended", run1, outcome="ok")
+        assert [e for e in ended1 if e.kind == "run.start"] == []
+        assert live.state["lane-a"].run is None and live.state["lane-a"].pending == ()
+
+        expected_held = () if read_inbox else (op_l, ref_l, to_l)
+        assert live.state["lane-a"].held == expected_held
+
+        next_wake = live("lane.asked", "lane-a", text="next turn after live")
+        next_seq = live.state.seq
+        starts_next = [e.data for e in next_wake if e.kind == "run.start"]
+        assert len(starts_next) == 1 and starts_next[0]["events"] == [*expected_held, next_seq]
+        assert live.state["lane-a"].held == ()
+        assert [e for e in live("run.ended", live.state["lane-a"].run, outcome="ok") if e.kind == "run.start"] == []
+
+
+def test_future_checkback_task_and_ask_with_owner_waits_stay_quiet_until_deadline_and_preserve_actionable_wakes() -> (
+    None
+):
+    # 1. Future-only check-back Task (alone and combined with owner-only Decision, Approval-waiting Change,
+    #    and owner-held Change): NOT runnable until deadline; quiet operator say/redraws are retained in held,
+    #    repo-wide context failures skip it, and deadline.fired wakes once with all retained events.
+    story, ask_id, _ = owner_wait_story("approval_change", running=False, ctx="o/docs:context/p1")
+    story("decide", ask_id, doc=ASKED)
+    dec_card = f"post-{story.state.seq}"
+    story("post.published", dec_card, ref="https://acme.slack.com/archives/C1/p7770960")
+    story.state = story.state.put(
+        Change(
+            id="o/r#43",
+            wait=OWNER,
+            repo="o/r",
+            number=43,
+            ask=ask_id,
+            lane="lane-a",
+            head="3" * 40,
+            active=0.0,
+            tap={"seq": 1},
+        )
+    )
+    story("task", ask_id, brief="check back later", at=900.0)
+    cb_task = f"task-{story.state.seq}"
+    assert story.state[cb_task].wait == Wait(deadline=900.0)
+    assert not has_work(story.state, story.state["lane-a"])
+    assert not has_work(story.state, story.state[ask_id])
+    assert not has_work(story.state, story.state[cb_task])
+
+    # Quiet operator status and refused/timed-out redraws stay quiet and are retained in held.
+    assert [e for e in story("say", ask_id, run=None, doc=SAID) if e.kind == "run.start"] == []
+    op_seq = story.state.seq
+    start_redraw(story, "post-cb-ref", "lane-a", "https://acme.slack.com/archives/C1/p7770961", "cb1")
+    assert [e for e in refuse_publish(story, "post-cb-ref", "961.0") if e.kind == "run.start"] == []
+    ref_seq = story.state.seq
+    start_redraw(story, "post-cb-to", ask_id, "https://acme.slack.com/archives/C1/p7770962", "cb2")
+    assert [e for e in expire_publish(story, "post-cb-to") if e.kind == "run.start"] == []
+    to_seq = story.state.seq
+    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+    assert story.state["lane-a"].held == (op_seq, ref_seq, to_seq)
+
+    # Repo-wide context.failed and effect.failed(context.read) skip the check-back + owner-only idle lane.
+    story("context.merged", "o/docs", commit="cb0001", number=81)
+    op1 = f"ctx-op-{story.state.seq}"
+    assert [
+        e
+        for e in story(
+            "context.failed",
+            "o/docs",
+            op="context.read",
+            repo="o/docs",
+            commit="cb0001",
+            number=81,
+            op_id=op1,
+            error="timeout",
+        )
+        if e.kind == "run.start"
+    ] == []
+    assert story.state.defects.get("context.failed:context.read") == 1
+    story("context.merged", "o/docs", commit="cb0002", number=82)
+    op2_seq = story.state.seq
+    assert [
+        e for e in story("effect.failed", f"{op2_seq}.0", kind="context.read", error="boom") if e.kind == "run.start"
+    ] == []
+    assert story.state["lane-a"].run is None and story.state["lane-a"].held == (op_seq, ref_seq, to_seq)
+
+    # When the check-back deadline fires, the lane wakes ONCE with all retained held events and clears held.
+    story.at = 900.0
+    due_eff = story("deadline.fired", cb_task, deadline=900.0)
+    due_seq = story.state.seq
+    starts_due = [e.data for e in due_eff if e.kind == "run.start"]
+    assert len(starts_due) == 1 and starts_due[0]["lane"] == "lane-a"
+    assert starts_due[0]["events"] == [op_seq, ref_seq, to_seq, due_seq]
+    assert story.state[cb_task].outcome == "due" and not story.state[cb_task].open
+    assert story.state["lane-a"].held == () and story.state["lane-a"].pending == ()
+    assert [e for e in story("run.ended", story.state["lane-a"].run, outcome="ok") if e.kind == "run.start"] == []
+
+    # 2. Future-only check-back Ask (plus owner-only Decision): NOT runnable until deadline, retains quiet updates,
+    #    and wakes its own lane on deadline.fired preserving project/priorities.
+    ask_cb_story = closed_lane_story("lane-cb", ctx="o/docs:context/p1")
+    ask_cb_story.state = ask_cb_story.state.put(
+        Ask(
+            id="ask-future",
+            wait=Wait(deadline=1200.0),
+            words="check back ask",
+            source="ask-future",
+            lane="lane-cb",
+            project="proj-x",
+            priorities=("p0",),
+        ),
+        Decision(id="dec-future", wait=OWNER, ask="ask-future", lane="lane-cb", doc=ASKED),
+    )
+    assert not has_work(ask_cb_story.state, ask_cb_story.state["lane-cb"])
+    assert not has_work(ask_cb_story.state, ask_cb_story.state["ask-future"])
+    assert [e for e in ask_cb_story("say", "ask-future", run=None, doc=SAID) if e.kind == "run.start"] == []
+    cb_op_seq = ask_cb_story.state.seq
+    assert ask_cb_story.state["lane-cb"].held == (cb_op_seq,) and ask_cb_story.state["lane-cb"].run is None
+
+    ask_cb_story.at = 1200.0
+    ask_due = ask_cb_story("deadline.fired", "ask-future", deadline=1200.0)
+    ask_due_seq = ask_cb_story.state.seq
+    starts_ask = [e.data for e in ask_due if e.kind == "run.start"]
+    assert len(starts_ask) == 1 and starts_ask[0]["lane"] == "lane-cb"
+    assert starts_ask[0]["events"] == [cb_op_seq, ask_due_seq]
+    assert ask_cb_story.state["ask-future"].wait.deadline is None
+    assert ask_cb_story.state["lane-cb"].run in ask_cb_story.state["ask-future"].wait.until
+    assert ask_cb_story.state["ask-future"].project == "proj-x"
+    assert ask_cb_story.state["ask-future"].priorities == ("p0",)
+
+    # 3. Running coordinator with ONLY a future check-back Task + owner-only Decision delivers quiet notifications
+    #    to live run.inbox ONLY (no pending second turn when the run ends).
+    for read_inbox in (True, False):
+        live_cb, ask_lcb, _ = owner_wait_story("decision", running=True, ctx="o/docs:context/p1")
+        live_cb("task", ask_lcb, brief="future checkback", at=900.0)
+        run_lcb = live_cb.state["lane-a"].run
+        assert not has_work(live_cb.state, live_cb.state["lane-a"], run_lcb)
+        live_cb("say", ask_lcb, run=None, doc=SAID)
+        s_op = live_cb.state.seq
+        assert s_op in live_cb.state[run_lcb].inbox and s_op not in live_cb.state[run_lcb].wakes
+        assert live_cb.state["lane-a"].pending == ()
+        if read_inbox:
+            live_cb("inbox.read", run_lcb, read=len(live_cb.state[run_lcb].inbox))
+        assert [e for e in live_cb("run.ended", run_lcb, outcome="ok") if e.kind == "run.start"] == []
+        assert live_cb.state["lane-a"].held == (() if read_inbox else (s_op,))
+
+    # 4. Actionable wakes preserved: targeted context.failed AND targeted effect.failed(context.read) STILL wake
+    #    an idle check-back + owner-only lane.
+    for fail_kind in ("context.failed", "effect.failed"):
+        targ, ask_t, _ = owner_wait_story("decision", running=False, ctx="o/docs:context/p1")
+        targ("task", ask_t, brief="future checkback", at=900.0)
+        assert targ.state["lane-a"].run is None and not has_work(targ.state, targ.state["lane-a"])
+        if fail_kind == "context.failed":
+            woke_t = targ(
+                "context.failed",
+                "lane-a",
+                op="context.read",
+                repo="o/docs",
+                lane="lane-a",
+                commit="",
+                error="targeted failure",
+            )
+        else:
+            op_id = f"ctx-op-{targ.state.seq + 1}"
+            targ.state = targ.state.put(Pending(id=op_id, wait=None, op="context.read", repo="o/docs", lane="lane-a"))
+            woke_t = targ("effect.failed", f"{targ.state.seq + 1}.0", kind="context.read", error="targeted boom")
+        assert [e.data["lane"] for e in woke_t if e.kind == "run.start"] == ["lane-a"]
+
+    # 5. Actionable wakes preserved: multi-level nested closes (cross-lane grandchild -> child -> root AND same-lane
+    #    nested child close) STILL wake their parent lanes and deliver retained held events once, AND operator
+    #    closing a parent ask while its child ask on another lane has an active task STILL wakes the parent lane.
+    nested = Story()
+    nested("budget.configured", BUDGET, **DEFAULT)
+    nested("lane.configured", "lane-root", channel="C1")
+    nested("lane.asked", "lane-root", text="root drive")
+    a_root = f"ask-{nested.state.seq}"
+    nested("lane.asked", "lane-child", text="child slice", parent=a_root)
+    a_child = f"ask-{nested.state.seq}"
+    nested("lane.asked", "lane-gc", text="grandchild slice", parent=a_child)
+    a_gc = f"ask-{nested.state.seq}"
+    for lid in ("lane-root", "lane-child", "lane-gc"):
+        while nested.state[lid].run:
+            nested("run.ended", nested.state[lid].run, outcome="ok")
+    assert [e for e in nested("say", a_child, run=None, doc=SAID) if e.kind == "run.start"] == []
+    child_held = nested.state.seq
+    assert nested.state["lane-child"].held == (child_held,)
+
+    # Closing grandchild wakes lane-child with child_held delivered once.
+    nested("say", a_gc, doc=SAID, done=True)
+    woke_child = nested("post.published", f"post-{nested.state.seq}", ref="https://acme.slack.com/archives/C1/p7770965")
+    gc_pub = nested.state.seq
+    starts_c = [e.data for e in woke_child if e.kind == "run.start"]
+    assert len(starts_c) == 1 and starts_c[0]["lane"] == "lane-child"
+    assert starts_c[0]["events"] == [child_held, gc_pub]
+    nested("run.ended", nested.state["lane-child"].run, outcome="ok")
+
+    # Closing child wakes lane-root.
+    nested("say", a_child, doc=SAID, done=True)
+    woke_root = nested("post.published", f"post-{nested.state.seq}", ref="https://acme.slack.com/archives/C1/p7770966")
+    assert [e.data["lane"] for e in woke_root if e.kind == "run.start"] == ["lane-root"]
+
+    # Operator closing a parent ask while a child ask on another lane has an active task STILL wakes parent lane.
+    parent_act = Story()
+    parent_act("budget.configured", BUDGET, **DEFAULT)
+    parent_act("lane.configured", "lane-root", channel="C1")
+    parent_act("lane.asked", "lane-root", text="root drive")
+    p_a = f"ask-{parent_act.state.seq}"
+    parent_act("lane.asked", "lane-child", text="child slice", parent=p_a)
+    c_a = f"ask-{parent_act.state.seq}"
+    parent_act("task", c_a, brief="active child builder", role="builder")
+    for lid in ("lane-root", "lane-child"):
+        while parent_act.state[lid].run:
+            parent_act("run.ended", parent_act.state[lid].run, outcome="ok")
+    assert has_work(parent_act.state, parent_act.state["lane-root"])
+    woke_pa = parent_act("say", p_a, run=None, doc=SAID, done=True)
+    assert [e.data["lane"] for e in woke_pa if e.kind == "run.start"] == ["lane-root"]
+
+
+def test_has_work_linear_traversal_on_deep_nested_asks_dags_cycles_and_60k_subjects() -> None:
+    def chain_state(depth: int, filler: int, *, active_leaf: bool = False) -> State:
+        subs: list = [Lane(id="lane-a", wait=OWNER, channel="C1")]
+        for i in range(depth):
+            w = until(f"ask-{i + 1}") if i + 1 < depth else Wait(deadline=9999.0)
+            subs.append(
+                Ask(
+                    id=f"ask-{i}",
+                    wait=w,
+                    words=f"ask {i}",
+                    source=f"ask-{i}",
+                    lane="lane-a",
+                    parent=f"ask-{i - 1}" if i else None,
+                )
+            )
+        subs.append(
+            Task(
+                id="task-leaf",
+                wait=OWNER if active_leaf else Wait(deadline=9999.0),
+                ask=f"ask-{depth - 1}",
+                lane="lane-a",
+                brief="leaf",
+            )
+        )
+        for j in range(filler):
+            subs.append(Post(id=f"post-fill-{j}", wait=None, about="lane-a", channel="C1", doc={}, at=0.0))
+        return State().put(*subs)
+
+    # 1. Depth 14 (previously 16,383 calls) and depth 400 nested Ask chains with both parent and wait.until edges.
+    for depth in (14, 400):
+        idle_s = chain_state(depth, filler=0, active_leaf=False)
+        t0 = time.perf_counter()
+        assert has_work(idle_s, idle_s["ask-0"]) is False
+        assert has_work(idle_s, idle_s["lane-a"]) is False
+        assert time.perf_counter() - t0 < 0.25
+
+        act_s = chain_state(depth, filler=0, active_leaf=True)
+        t1 = time.perf_counter()
+        assert has_work(act_s, act_s["ask-0"]) is True
+        assert has_work(act_s, act_s["lane-a"]) is True
+        assert time.perf_counter() - t1 < 0.25
+
+    # 2. Diamond DAG (2^20 paths without shared visited) and cyclic Ask references terminate immediately.
+    dag_subs: list = [Lane(id="lane-dag", wait=OWNER, channel="C1")]
+    for level in range(20):
+        nxt = frozenset({f"a-{level + 1}-0", f"a-{level + 1}-1"}) if level < 19 else frozenset()
+        for side in (0, 1):
+            dag_subs.append(
+                Ask(
+                    id=f"a-{level}-{side}",
+                    wait=Wait(until=nxt) if nxt else OWNER,
+                    words="dag",
+                    source=f"a-{level}-{side}",
+                    lane="lane-dag",
+                    parent=f"a-{level - 1}-0" if level else None,
+                )
+            )
+    dag = State().put(*dag_subs)
+    t_dag = time.perf_counter()
+    assert has_work(dag, dag["a-0-0"]) is False
+    assert has_work(dag, dag["lane-dag"]) is False
+    assert time.perf_counter() - t_dag < 0.25
+
+    cyc = State().put(
+        Lane(id="lane-cyc", wait=OWNER, channel="C1"),
+        Ask(id="a-c0", wait=until("a-c1"), words="c0", source="a-c0", lane="lane-cyc", parent="a-c1"),
+        Ask(id="a-c1", wait=until("a-c0"), words="c1", source="a-c1", lane="lane-cyc", parent="a-c0"),
+    )
+    assert has_work(cyc, cyc["a-c0"]) is False
+    assert has_work(cyc, cyc["lane-cyc"]) is False
+
+    # 3. 60k subjects at depth 8 and depth 14: previously 584ms at depth 8 (and ~37s at depth 14); now linear ms.
+    big8 = chain_state(8, filler=60_000, active_leaf=False)
+    t8 = time.perf_counter()
+    assert has_work(big8, big8["ask-0"]) is False
+    assert has_work(big8, big8["lane-a"]) is False
+    dt8 = time.perf_counter() - t8
+
+    big14 = chain_state(14, filler=60_000, active_leaf=False)
+    t14 = time.perf_counter()
+    assert has_work(big14, big14["ask-0"]) is False
+    assert has_work(big14, big14["lane-a"]) is False
+    dt14 = time.perf_counter() - t14
+
+    assert dt8 < 0.25 and dt14 < 0.25
+
+    # Refused redraw on ask-0 in the 60k-subject depth-14 state stays quiet, retains in held, and runs in linear time.
+    story_big = Story()
+    story_big.state = big14
+    start_redraw(story_big, "post-big-rd", "ask-0", "https://acme.slack.com/archives/C1/p7770999", "big")
+    t_rd = time.perf_counter()
+    eff_big = refuse_publish(story_big, "post-big-rd", "999.0")
+    assert time.perf_counter() - t_rd < 0.5
+    assert [e for e in eff_big if e.kind == "run.start"] == []
+    assert story_big.state["lane-a"].run is None and story_big.state["lane-a"].held == (story_big.state.seq,)
+
+
+def test_review_128578_fixes_survive_sqlite_restart_and_full_replay(tmp_path: Path) -> None:
+    db = tmp_path / "log.db"
+    log = Log(db)
+    state, at = State(), 0.0
+
+    def step(ev_kind: str, subject: str, **data) -> list:
+        nonlocal state, at
+        at += 1.0
+        state, outbox = log.append(state, at, ev_kind, subject, data)
+        return [e for _, e in outbox]
+
+    step("budget.configured", BUDGET, **DEFAULT)
+    step("lane.configured", "lane-ctx", channel="C1", context="o/docs:context/p1")
+    step("context.indexed", "o/docs", commit="c1", base="context/p1", project="p1", records=[])
+    step("owner.said", LINK, text="ship it", channel="C1")
+    ask1 = f"ask-{state.seq}"
+    step("judge.answered", ask1, question="route", lane="lane-ctx", channel="C1")
+    run1 = state["lane-ctx"].run
+
+    # Add future check-back Task + owner-only Decision + closed Decision while run1 is running.
+    step("task", ask1, brief="check back at 200", at=200.0)
+    cb_task = f"task-{state.seq}"
+    step("decide", ask1, doc=ASKED)
+    open_dec, open_card = f"dec-{state.seq}", f"post-{state.seq}"
+    step("post.published", open_card, ref="https://acme.slack.com/archives/C1/p7771001")
+    step("decide", ask1, doc=ASKED)
+    closed_dec, closed_card = f"dec-{state.seq}", f"post-{state.seq}"
+    step("post.published", closed_card, ref="https://acme.slack.com/archives/C1/p7771002")
+    step("decision.answered", closed_dec, answer="a")
+    step("post.published", closed_card, ref="https://acme.slack.com/archives/C1/p7771002", drawn="d:undo")
+    step("inbox.read", run1, read=len(state[run1].inbox))
+
+    # Quiet operator say while run1 is running and unread -> run.ended moves it to held with no duplicate turn.
+    assert [e for e in step("say", ask1, run=None, doc=SAID) if e.kind == "run.start"] == []
+    live_op_seq = state.seq
+    step("post.published", f"post-{live_op_seq}", ref="https://acme.slack.com/archives/C1/p7771004")
+    assert live_op_seq in state[run1].inbox and live_op_seq not in state[run1].wakes
+    assert [e for e in step("run.ended", run1, outcome="ok") if e.kind == "run.start"] == []
+    assert state["lane-ctx"].run is None and state["lane-ctx"].pending == ()
+    assert state["lane-ctx"].held == (live_op_seq,)
+
+    # While idle (future check-back + owner-only Decision): another operator say and timed-out redraw are retained,
+    # closed-decision Explain stays live-only, and repo-wide context.failed skips the lane and tallies defect.
+    assert [e for e in step("say", ask1, run=None, doc=SAID) if e.kind == "run.start"] == []
+    idle_op_seq = state.seq
+    step("post.published", f"post-{idle_op_seq}", ref="https://acme.slack.com/archives/C1/p7771005")
+    step("say", ask1, doc={"blocks": [{"kind": "text", "text": "status"}]})
+    rd_post = f"post-{state.seq}"
+    step("post.published", rd_post, ref="https://acme.slack.com/archives/C1/p7771003")
+    step(
+        "post.rewritten",
+        rd_post,
+        doc={"blocks": [{"kind": "text", "text": "status v2"}]},
+        was={"blocks": [{"kind": "text", "text": "status"}]},
+    )
+    to_eff: list = []
+    while state[rd_post].open:
+        at = state[rd_post].wait.deadline - 1.0
+        to_eff = step("deadline.fired", rd_post, deadline=state[rd_post].wait.deadline)
+    to_seq = state.seq
+    assert [e for e in to_eff if e.kind == "run.start"] == []
+
+    assert step("decision.explain", closed_dec) == []
+    ex_seq = state.seq
+
+    step("context.merged", "o/docs", commit="dead8801", number=88)
+    cf_op = f"ctx-op-{state.seq}"
+    assert [
+        e
+        for e in step(
+            "context.failed",
+            "o/docs",
+            op="context.read",
+            repo="o/docs",
+            commit="dead8801",
+            number=88,
+            op_id=cf_op,
+            error="timeout",
+        )
+        if e.kind == "run.start"
+    ] == []
+    cf_seq = state.seq
+    assert state.defects["context.failed:context.read"] == 1
+    assert state["lane-ctx"].run is None and state["lane-ctx"].pending == ()
+    assert state["lane-ctx"].held == (live_op_seq, idle_op_seq, to_seq)
+    assert ex_seq not in state["lane-ctx"].held and cf_seq not in state["lane-ctx"].held
+
+    # Restart from SQLite saved state: exact state, held events, and deadlines preserved.
+    restarted_log = Log(db)
+    restarted = restarted_log.replay()
+    assert restarted == state and deadlines(restarted) == deadlines(state)
+    assert restarted["lane-ctx"].held == (live_op_seq, idle_op_seq, to_seq)
+
+    # Fire check-back deadline post-restart: wakes lane-ctx ONCE with all retained held events and clears held.
+    at = 200.0
+    state, due_out = restarted_log.append(restarted, at, "deadline.fired", cb_task, {"deadline": 200.0})
+    due_seq = state.seq
+    starts = [e.data for _, e in due_out if e.kind == "run.start"]
+    assert len(starts) == 1 and starts[0]["lane"] == "lane-ctx"
+    assert starts[0]["events"] == [live_op_seq, idle_op_seq, to_seq, due_seq]
+    assert state["lane-ctx"].held == () and state["lane-ctx"].pending == ()
+    assert state[open_dec].open
+
+    # Ending that turn produces no duplicate turn, and full replay from seq 0 matches live state identically.
+    at = 201.0
+    state, end_out = restarted_log.append(state, at, "run.ended", state["lane-ctx"].run, {"outcome": "ok"})
+    assert [e for _, e in end_out if e.kind == "run.start"] == []
+    assert state["lane-ctx"].run is None and state["lane-ctx"].held == ()
 
     rebuilt = Log(db).replay(rebuild=True)
     assert rebuilt == state and deadlines(rebuilt) == deadlines(state)
