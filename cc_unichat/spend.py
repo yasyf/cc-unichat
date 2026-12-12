@@ -246,11 +246,12 @@ def configured(state: State, event: Event) -> Result:
 def unlaunched(state: State, event: Event) -> Result:
     run, rel = state[event.subject], []
     if c := reduce.claimed_ws(run, event.data):
-        state, rel = reduce.release(state, event, f"{run.id}.{event.seq}", c[0], ws=c[1])
+        amb = str(event.data.get("ambiguous") or "")
+        state, rel = reduce.release(state, event, f"{run.id}.{event.seq}", c[0], ws=c[1], ambiguous=amb)
         state = state.put(run := replace(run, released=run.released | {c[1]}))
     if not run.open or run.held is not None or not state[run.about].open:
         return state, rel
-    held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace")}
+    held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace", "ambiguous")}
     return state.put(replace(run, held=held, started=None)), rel
 
 

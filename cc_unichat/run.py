@@ -18,7 +18,8 @@ import uuid
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
-from dataclasses import asdict
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from itertools import groupby
 from pathlib import Path
@@ -27,11 +28,11 @@ from typing import Any, BinaryIO
 import httpx
 
 from . import codex, config, context, effects, hosts, reduce, spend
-from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawned
-from .effects import HOME, Outcome, executor
+from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawned, tail
+from .effects import HOME, Outcome, Refused, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
-from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Release, Ruling, Run, State, Subject, Task
+from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Record, Release, Ruling, Run, State, Subject, Task
 from .pages import AskSummary, ask_status, ask_summaries, deliverable_items, runs_by, slotless
 from .speak import ROLES, flat, prefix, system, told
 
@@ -42,7 +43,13 @@ RENEWING: dict[str, asyncio.Task[None]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 RENEW, RENEW_TIMEOUT = PROFILES["hosts"]["renew_before"], 120.0
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
+CLAIM_TIMEOUT, CLAIM_MARGIN = 480.0, 30.0
+CLAIM_SH = 't="$0.$$"; echo $$ > "$t" && ln "$t" "$0" 2>/dev/null && rm -f "$t" || { rm -f "$t"; exit 97; }; exec "$@"'
 ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
+CLAIMING: dict[str, ClaimHandle] = {}
+CLAIM_LOCKS: dict[str, tuple[asyncio.Lock, int]] = {}
+CLAIM_GATE: ContextVar[tuple[Path, ClaimHandle] | None] = ContextVar("ccu_claim_gate", default=None)
+NOW: ContextVar[Callable[[], float] | None] = ContextVar("ccu_now", default=None)
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset({"tokens", "dollars", "session", "offset"})
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
@@ -516,7 +523,134 @@ async def refresh_remote_config(argv: Sequence[str] | None = None) -> None:
             print(f"{msg}: {type(error).__name__}: {error}", file=sys.stderr)
 
 
+@dataclass
+class ClaimHandle:
+    aborted: bool = False
+    proc: asyncio.subprocess.Process | None = None
+
+
+def now_for(run: Run) -> float:
+    return c() if (c := NOW.get()) else run.started if run.started is not None and run.started < 1e9 else time.time()
+
+
+def claim_deadline(run: Run, now: float) -> float:
+    end = now + CLAIM_TIMEOUT
+    s = run.started + CLAIM_TIMEOUT if run.started is not None else end
+    w = run.wait.deadline - CLAIM_MARGIN if run.wait and run.wait.deadline is not None else end
+    return min(end, s, w)
+
+
+def clear_claim(id: str) -> None:
+    base = HOME / "runs" / f"{id}.jsonl"
+    for suffix in (".claim", ".cpid"):
+        base.with_suffix(suffix).unlink(missing_ok=True)
+
+
+def abort_claim(run_id: str) -> asyncio.subprocess.Process | None:
+    if not (handle := CLAIMING.get(run_id)):
+        return None
+    handle.aborted = True
+    if handle.proc and handle.proc.returncode is None:
+        with suppress(ProcessLookupError):
+            os.killpg(handle.proc.pid, signal.SIGKILL)
+        return handle.proc
+    return None
+
+
+def check_claim(handle: ClaimHandle, deadline: float, me: Run, step: str) -> float:
+    if handle.aborted:
+        raise RuntimeError("claim aborted before pool claim")
+    if (remaining := deadline - now_for(me)) <= 0:
+        raise TimeoutError(f"pool claim deadline exceeded ({step})")
+    return remaining
+
+
+async def run_claim(pid_file: Path, handle: ClaimHandle, argv: Sequence[str]) -> bytes:
+    if handle.aborted:
+        raise RuntimeError("claim aborted")
+    pipe = asyncio.subprocess.PIPE
+    p = await asyncio.create_subprocess_exec(
+        "sh", "-c", CLAIM_SH, str(pid_file), *argv, stdout=pipe, stderr=pipe, start_new_session=True
+    )
+    handle.proc = p
+    try:
+        if handle.aborted:
+            raise RuntimeError("claim aborted")
+        out, err = await p.communicate()
+    except BaseException:
+        if p.returncode is None:
+            with suppress(ProcessLookupError):
+                os.killpg(p.pid, signal.SIGKILL)
+            await p.wait()
+        raise
+    if p.returncode == 97:
+        raise RuntimeError("duplicate claim refused")
+    if p.returncode:
+        raise RuntimeError(f"{' '.join(argv[:2])} exited {p.returncode}: {tail(out, err).strip()}")
+    return out
+
+
+async def kill_claim(pid_file: Path, step: str) -> bool:
+    with suppress(FileExistsError):
+        with pid_file.open("xb") as f:
+            f.write(b"0\n")
+        return True
+    if not (pid := read_pid(pid_file)) or pid <= 0 or not living(pid):
+        return True
+    code, shown = await spawned("ps", "-ww", "-o", "command=", "-p", str(pid))
+    if code or (step not in shown and str(pid_file) not in shown):
+        return True
+    for sig, tries in ((signal.SIGTERM, 10), (signal.SIGKILL, 20)):
+        with suppress(ProcessLookupError):
+            os.killpg(pid, sig)
+        for _ in range(tries):
+            if not living(pid):
+                with suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)
+                return True
+            await effects.wait(0.05)
+    return not living(pid)
+
+
+async def claim_probe(ws: str) -> bool | None:
+    try:
+        return await box_present(ws)
+    except Exception:
+        return None
+
+
+async def reconcile_claim(stream: Path, step: str, state: State, run: Run) -> tuple[str | None, str]:
+    claim_file = stream.with_suffix(".claim")
+    raw = parse_json(claim_file.read_bytes()) if claim_file.is_file() else {}
+    valid = raw.get("workspace") == step and raw.get("run") == run.id
+    dead = await kill_claim(stream.with_suffix(".cpid"), step)
+    if reduce.workspace_held(state, step):
+        return None, ""
+    if not dead:
+        return step, f"surviving pool claim for {step} could not be stopped"
+    if await claim_probe(step) is False:
+        return None, ""
+    if valid and raw.get("proven"):
+        return step, ""
+    why = "corrupt claim record" if not valid else "pre-claim status unavailable"
+    return step, f"cannot prove ownership of {step} ({why})"
+
+
+def claim_extra(ws: str | None, amb: str, stream: Path, ok: bool) -> dict[str, Any]:
+    return ({"stream": str(stream) if ok else "", "workspace": ws} if ws else {}) | ({"ambiguous": amb} if amb else {})
+
+
+async def pending_claim(head: Mapping[str, Any], stream: Path, step: str, state: State, me: Run) -> dict[str, Any]:
+    ws, _ = box_claim(head, state, me)
+    amb = ""
+    if ws is None and not head and stream.with_suffix(".claim").is_file():
+        ws, amb = await reconcile_claim(stream, step, state, me)
+    return claim_extra(ws, amb, stream, bool(head))
+
+
 async def output(*argv: str) -> bytes:
+    if gate := CLAIM_GATE.get():
+        return await run_claim(gate[0], gate[1], argv)
     code, said = await spawned(*argv)
     if code:
         raise RuntimeError(f"{' '.join(argv[:2])} exited {code}: {said.strip()}")
@@ -586,18 +720,39 @@ def box_claim(head: Mapping[str, Any], state: State, run: Run, found: Any = None
 
 
 @executor("run.start")
-async def start(id: str, effect: Effect, state: State) -> Outcome:
+async def start(id: str, effect: Effect, state: State) -> Outcome | None:
+    lock, count = CLAIM_LOCKS.get(id) or (asyncio.Lock(), 0)
+    CLAIM_LOCKS[id] = (lock, count + 1)
+    try:
+        async with lock:
+            return await start_once(id, effect, state)
+    finally:
+        lock, count = CLAIM_LOCKS.pop(id)
+        if count > 1:
+            CLAIM_LOCKS[id] = (lock, count - 1)
+
+
+async def start_once(id: str, effect: Effect, state: State) -> Outcome | None:
     data, stream, me = effect.data, HOME / "runs" / f"{id}.jsonl", state[effect.data["run"]]
     gate, head = stream.with_suffix(".pid"), header(stream)[0]
-    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, me, time.time()):
-        ws, _ = box_claim(head, state, me)
-        return "run.held", me.id, dict(data) | ({"stream": str(stream), "workspace": ws} if ws else {})
-    stream.parent.mkdir(parents=True, exist_ok=True)
+    claim_file, pid_file = stream.with_suffix(".claim"), stream.with_suffix(".cpid")
     is_job, step, had_head = me.role == JOB, "ccu-" + id.replace(".", "-"), bool(head)
+    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, me, time.time()):
+        return "run.held", me.id, dict(data) | await pending_claim(head, stream, step, state, me)
+    remote_box = hosts.host(me) in ("remote", BOX)
+    if not gate.exists() and remote_box and (not me.open or reduce.task_stopped(state, me)):
+        if extra := await pending_claim(head, stream, step, state, me):
+            return "run.ended", me.id, {"outcome": "unstarted", "result": "stopped before launch"} | extra
+        return ("run.ended", me.id, {"outcome": "stopped", **reduce.stopped_outcome(state, me)}) if me.open else None
+    stream.parent.mkdir(parents=True, exist_ok=True)
     profile = None if is_job else PROFILES["role"][me.role]
     read = 0 if is_job else len(me.inbox)
     bound = None if is_job else lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
     found: dict[str, Any] | None = None
+    claimed_attempt = False
+    handle = ClaimHandle()
+    if remote_box:
+        CLAIMING[me.id] = handle
     try:
         project_rules = await context.rules_for(bound.context) if bound and bound.context else ""
         if profile and profile["host"] == CURSOR:
@@ -689,12 +844,47 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
             head["step"] = found["step"] or step
         elif not had_head:
+            if claim_file.is_file():
+                claimed_attempt = True
+                raise RuntimeError(f"interrupted during pool claim for {step}")
+            deadline = claim_deadline(me, now_for(me))
+            check_claim(handle, deadline, me, step)
+            if reduce.workspace_held(state, step) or any(
+                reduce.release_ws(state, r) == step for r in state.live(Release)
+            ):
+                raise RuntimeError(f"claim refused: workspace {step} is already owned")
             await refresh_remote_config(claim := remote("pool", "claim", step))
-            c = json.loads(await output(*claim))
+            check_claim(handle, deadline, me, step)
+            if (pre := await claim_probe(step)) is True:
+                raise RuntimeError(f"claim refused: workspace {step} already exists")
+            remaining = check_claim(handle, deadline, me, step)
+            rec = {"workspace": step, "run": me.id, "at": now_for(me), "deadline": deadline, "proven": pre is False}
+            fd = os.open(claim_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, (json.dumps(rec) + "\n").encode())
+            except BaseException:
+                claim_file.unlink(missing_ok=True)
+                raise
+            finally:
+                os.close(fd)
+            claimed_attempt = True
+            token = CLAIM_GATE.set((pid_file, handle))
+            try:
+                raw = await asyncio.wait_for(output(*claim), remaining)
+            finally:
+                CLAIM_GATE.reset(token)
+            c = json.loads(raw)
             head = {"type": "ccu.start", "host": c["machine"], "workspace": c["workspace"], "step": step}
             head |= {"driver": BOX} if is_job else {}
+            claimed_attempt = False
+            if handle.aborted:
+                raise RuntimeError("claim aborted after pool claim")
+        if CLAIMING.get(me.id) is handle:
+            CLAIMING.pop(me.id, None)
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
+            if sprite and not found:
+                clear_claim(id)
         if is_job and sprite:
             if not gate.exists():
                 await keyed(head["host"], PROFILES["hosts"].get("box_keys"))
@@ -726,10 +916,16 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             for target in (r for r in REPOS.values() if r.clone):
                 await output("git", "-C", str(target.clone), "worktree", "prune")
         ws, reused = box_claim(head, state, me, found)
-        disk = header(stream)[0] if ws else {}
-        ok = host_driver(disk) is BOX_HOST and disk.get("workspace") == ws
+        amb = ""
+        if ws is None and not reused and claimed_attempt:
+            ws, amb = await reconcile_claim(stream, step, state, me)
+        disk = header(stream)[0] if ws and head else {}
+        ok = bool(head) and host_driver(disk) is BOX_HOST and disk.get("workspace") == ws
         out = {"outcome": "lost" if reused else "unstarted", "result": f"{type(error).__name__}: {error}"}
-        return "run.ended", me.id, out | ({"stream": str(stream) if ok else "", "workspace": ws} if ws else {})
+        return "run.ended", me.id, out | claim_extra(ws, amb, stream, ok)
+    finally:
+        if CLAIMING.get(me.id) is handle:
+            CLAIMING.pop(me.id, None)
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
     started = {"stream": str(stream), "pid": pid, "host": head["host"]} | ({} if is_job else {"read": read}) | extra
     return "run.started", data["run"], started
@@ -1003,7 +1199,8 @@ STEP_PROBE = (
 
 
 async def box_present(ws: str) -> bool:
-    return any(w.get("name") == ws for w in json.loads(await output(*remote("status")))["workspaces"] or [])
+    raw = await asyncio.wait_for(output(*remote("status")), STEP_PROBE_TIMEOUT)
+    return any(isinstance(w, Mapping) and w.get("name") == ws for w in json.loads(raw)["workspaces"] or [])
 
 
 async def step_state(box_host: str, step: str) -> tuple[str, str]:
@@ -1118,7 +1315,7 @@ class BoxHost(Host):
         workspace = head.get("workspace")
         if workspace and not reduce.workspace_held(state, workspace):
             try:
-                await output(*remote("destroy", workspace))
+                await asyncio.wait_for(output(*remote("destroy", workspace)), RENEW_TIMEOUT)
             except Exception as error:
                 with suppress(Exception):
                     if isinstance(error, RuntimeError) and not await box_present(workspace):
@@ -1253,6 +1450,8 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
 async def release(id: str, effect: Effect, state: State) -> Outcome:
     raw, rid = effect.data["stream"], effect.data["release"]
     rel, r = state.subjects.get(rid), state.subjects.get(rid.removeprefix("release-"))
+    if isinstance(rel, Release) and rel.wait == OWNER:
+        raise Refused(f"refusing ambiguous release {rid}: {rel.title or rel.workspace}")
     run_ws = r.workspace if isinstance(r, Run) else None
     want = (rel.workspace if isinstance(rel, Release) else None) or run_ws
     stream, head = (Path(raw), header(Path(raw))[0]) if raw else (Path(), {"workspace": want, "step": ""})
@@ -1303,6 +1502,9 @@ async def stop(id: str, effect: Effect, state: State) -> Outcome:
     run = state[effect.data["run"]]
     extra = reduce.stopped_outcome(state, run) or {"result": "stopped: no heartbeat through its checks"}
     if not run.stream:
+        if proc := abort_claim(run.id):
+            with suppress(ProcessLookupError):
+                await proc.wait()
         return "run.ended", run.id, {"outcome": "lost", **extra}
     stream, (head, _, found, *_) = (p := Path(run.stream)), inspect_stream(p)
     paid = await host_driver(head).stop(run, stream, head, state) or found

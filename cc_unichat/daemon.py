@@ -10,7 +10,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spend
+from . import changes, clock, context, doc, hosts, picture, prcard, reduce, run, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -163,7 +163,8 @@ def short_change(change: Change) -> dict[str, Any]:
 
 def release_match(state: State, id: str, effect: Effect, *, current: bool) -> Release | None:
     rel = state.subjects.get(effect.data["release"])
-    if not (isinstance(rel, Release) and rel.open and rel.stream == effect.data["stream"]):
+    ok = isinstance(rel, Release) and rel.open and rel.wait.deadline is not None and rel.stream == effect.data["stream"]
+    if not ok:
         return None
     head = id.partition(".")[0]
     return None if current and rel.seq and head.isdigit() and int(head) != rel.seq else rel
@@ -225,6 +226,13 @@ class Daemon:
         self.drift = drift
         before, at = self.state, self.now()
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
+        if (
+            kind == "deadline.fired"
+            and isinstance(was := before.subjects.get(subject), Run)
+            and was.open
+            and not self.state[subject].open
+        ):
+            run.abort_claim(subject)
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
         for id, effect in outbox:
@@ -260,12 +268,15 @@ class Daemon:
                 self.releasing[key] = (lock, count - 1)
 
     async def run_effect(self, id: str, effect: Effect, *, rel: Release | None = None) -> None:
+        token = run.NOW.set(self.now)
         try:
             outcome = await self.executors[effect.kind](id, effect, self.state)
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
+        finally:
+            run.NOW.reset(token)
         cur = None if rel is None else release_match(self.state, id, effect, current=False)
         stale = rel is not None and (
             cur is None or cur.workspace != rel.workspace or (cur.seq != rel.seq and cur.tries <= rel.tries)
@@ -273,11 +284,13 @@ class Daemon:
         closed = outcome is not None and outcome[0] == "run.ended" and not self.state[outcome[1]].open
         if stale or outcome is None or (closed and not reduce.claimed_ws(self.state[outcome[1]], outcome[2])):
             self.log.drop(id)
-            return
-        kind, subject, data = outcome
-        if kind == "run.ended" and self.state[subject].open:
-            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
-        self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
+        else:
+            kind, subject, data = outcome
+            if kind == "run.ended" and self.state[subject].open:
+                data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+            self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
+        if effect.kind == "run.start":
+            run.clear_claim(id)
 
     def arm(self) -> None:
         if self.timer:

@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import BOX, CURSOR, JOB, capped, holds, host, queued, running, seq
+from .hosts import BOX, CURSOR, JOB, META, capped, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -86,11 +86,23 @@ def release_ws(s: State, rel: model.Release) -> str | None:
     return rel.workspace or (r.workspace if isinstance(r, Run) else None)
 
 
-def release(state: State, event: Event, id: str, stream: str, tries: int = 0, ws: str | None = None) -> Result:
+def release(
+    state: State, event: Event, id: str, stream: str, tries: int = 0, ws: str | None = None, ambiguous: str = ""
+) -> Result:
     rid = id if id.startswith("release-") else f"release-{id}"
     dup = bool(ws) and any(release_ws(state, rel) == ws for rel in state.live(model.Release))
     if not tries and (rid in state.subjects or workspace_held(state, ws) or dup):
         return state, []
+    if ambiguous:
+        held = model.Release(
+            id=rid, wait=OWNER, title=ambiguous, stream=stream, tries=tries, workspace=ws, seq=event.seq
+        )
+        who = rid.removeprefix("release-")
+        lid = lane_of(state, who) or lane_of(state, who.partition(".")[0]) or META
+        msg = f"{rid} retained without destroy ({ws}): {ambiguous}"
+        return state.put(held).defect("host.unreleased"), [
+            Effect("operator.tell", {"about": rid, "lane": lid, "text": msg})
+        ]
     held = model.Release(
         id=rid, wait=Wait(deadline=event.at + RELEASE_LEASE), stream=stream, tries=tries, workspace=ws, seq=event.seq
     )
@@ -510,9 +522,12 @@ def claimed_ws(run: Run, data: Mapping[str, Any]) -> tuple[str, str] | None:
 
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data, claimed = event.data, claimed_ws(run, event.data)
+    amb = str(data.get("ambiguous") or "") if claimed else ""
     run = replace(run, stream=claimed[0], released=run.released | {claimed[1]}) if claimed else run
     if not run.open:
-        return release(state.put(run), event, run.id, claimed[0], ws=claimed[1]) if claimed else (state, [])
+        return (
+            release(state.put(run), event, run.id, claimed[0], ws=claimed[1], ambiguous=amb) if claimed else (state, [])
+        )
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
@@ -544,11 +559,11 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             state, more = schedule(state, event)
             busy = state[t.id].open or any(r.about == t.id and r.role != "judge" for r in state.live(Run))
             rel_ws = claimed[1] if claimed else run.workspace
-            targets = [(run, rel_ws)] if run.stream is not None and holds(run) and not kept else []
+            targets = [(run, rel_ws, amb)] if run.stream is not None and holds(run) and not kept else []
             if not busy and (ret := retained(state, t.id)) and ret.id != run.id and ret.workspace != rel_ws:
-                targets.append((ret, ret.workspace))
-            for x, xws in targets:
-                state, rel = release(state, event, x.id, x.stream, ws=xws)
+                targets.append((ret, ret.workspace, ""))
+            for x, xws, xamb in targets:
+                state, rel = release(state, event, x.id, x.stream, ws=xws, ambiguous=xamb)
                 effects += rel
             return state, [*effects, *more]
 
@@ -642,11 +657,17 @@ def started(state: State, event: Event) -> Result:
     return state.put(run), stop if stopped else [follow(run, 0)] if fresh else []
 
 
+def start_lease(r: Run, at: float) -> float:
+    if r.stream is None and host(r) in ("remote", BOX) and r.wait and r.wait.deadline is not None:
+        return min(r.wait.deadline, at + RUN_LEASE)
+    return at + RUN_LEASE
+
+
 @on("daemon.started")
 def daemon_started(state: State, event: Event) -> Result:
     live, d = [r for r in state.live(Run) if r.held is None and not task_stopped(state, r)], event.data
     filled, seen, has_seen = d.get("answered_at", {}), set(d.get("following", ())), "following" in d
-    updates: list[Subject] = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
+    updates: list[Subject] = [replace(r, lapses=0, wait=Wait(deadline=start_lease(r, event.at))) for r in live]
     updates += [replace(state[id], answered_at=at) for id, at in filled.items()]
     effects = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None]
     effects += [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen]
