@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -8,11 +9,11 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, drive, hosts, run, spend
+from cc_unichat import cli, drive, hosts, log, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import Ask, Decision, Effect, Run, State, Task, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story
 
@@ -851,3 +852,649 @@ async def test_disposable_offline_store_cli_check_start_revise_and_stop(
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def runs_for(state: State, task_id: str) -> list[Run]:
+    return [r for r in state.of(Run) if r.about == task_id and r.role != "judge"]
+
+
+def test_multihop_teardown_runs_once_on_success_failure_exhaustion_and_stop() -> None:
+    def multihop_defn() -> dict[str, Any]:
+        return {
+            "deliverable": "Multi-hop experiment with guaranteed teardown",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Provision sandbox and run exp",
+                    "criteria": ["Exp passes"],
+                    "checks": [{"id": "c1", "command": "pytest exp"}],
+                    "max_rework": 1,
+                    "resources": [{"kind": "cloud-vm", "name": "box-1"}],
+                    "teardown": {"item": "cleanup"},
+                },
+                {
+                    "id": "mid",
+                    "worker": "builder",
+                    "brief": "Analyze live sandbox output",
+                    "after": ["exp"],
+                    "criteria": ["Mid passes"],
+                    "checks": [{"id": "m1", "command": "pytest mid"}],
+                    "max_rework": 1,
+                },
+                {"id": "cleanup", "worker": "operator", "brief": "Destroy box-1", "after": ["mid"]},
+            ],
+        }
+
+    # 1. Direct exp failure: mid stays blocked forever, cleanup dispatches immediately and runs exactly once.
+    s_fail = setup_lane_story()
+    s_fail("drive.started", "lane-a", drive=multihop_defn())
+    n = s_fail.state.seq
+    exp, exp_c, mid, mid_c, td = (
+        f"task-{n}.exp",
+        f"task-{n}.exp.check.c1",
+        f"task-{n}.mid",
+        f"task-{n}.mid.check.m1",
+        f"task-{n}.cleanup",
+    )
+    eff = s_fail("run.ended", live_run(s_fail.state, exp), outcome="failed", result="vm crash")
+    assert s_fail.state[mid].open and hosts.blocked_by(s_fail.state, s_fail.state[mid]) == {exp_c: "failed"}
+    assert [e.data["about"] for e in eff if e.kind == "run.start" and e.data["role"] != "owner"] == [td]
+    assert dangling(s_fail.state) == [] and stalled(s_fail.state) == []
+    s_fail("run.ended", live_run(s_fail.state, td), outcome="ok", result="destroyed")
+    assert not s_fail.state[td].open and len(runs_for(s_fail.state, td)) == 1
+    assert dangling(s_fail.state) == [] and stalled(s_fail.state) == []
+
+    # 2. Check failure triggers rework (NO early teardown), exhaustion dispatches cleanup once.
+    s_exh = setup_lane_story()
+    s_exh("drive.started", "lane-a", drive=multihop_defn())
+    n = s_exh.state.seq
+    exp, exp_c, mid, td = f"task-{n}.exp", f"task-{n}.exp.check.c1", f"task-{n}.mid", f"task-{n}.cleanup"
+    s_exh("run.ended", live_run(s_exh.state, exp), outcome="ok", result="r0")
+    eff_rw = s_exh("run.ended", live_run(s_exh.state, exp_c), outcome="failed", result="r0 fail")
+    assert s_exh.state[exp].open and s_exh.state[exp].needs["reworks"] == 1
+    assert not runs_for(s_exh.state, td) and not any(e.data.get("about") == td for e in eff_rw)
+    assert dangling(s_exh.state) == [] and stalled(s_exh.state) == []
+    s_exh("run.ended", live_run(s_exh.state, exp), outcome="ok", result="r1")
+    eff_exh = s_exh("run.ended", live_run(s_exh.state, exp_c), outcome="failed", result="r1 fail")
+    assert s_exh.state[exp_c].outcome == "rejected" and s_exh.state[mid].open
+    assert any(e.kind == "run.start" and e.data["about"] == td for e in eff_exh)
+    s_exh("run.ended", live_run(s_exh.state, td), outcome="ok")
+    assert not s_exh.state[td].open and len(runs_for(s_exh.state, td)) == 1
+
+    # 3. Success path with mid rework: NO early teardown while mid rework remains; cleanup runs once after mid passes.
+    s_ok = setup_lane_story()
+    s_ok("drive.started", "lane-a", drive=multihop_defn())
+    n = s_ok.state.seq
+    exp, exp_c, mid, mid_c, td = (
+        f"task-{n}.exp",
+        f"task-{n}.exp.check.c1",
+        f"task-{n}.mid",
+        f"task-{n}.mid.check.m1",
+        f"task-{n}.cleanup",
+    )
+    s_ok("run.ended", live_run(s_ok.state, exp), outcome="ok")
+    s_ok("run.ended", live_run(s_ok.state, exp_c), outcome="ok")
+    s_ok("run.ended", live_run(s_ok.state, mid), outcome="ok")
+    eff_mrw = s_ok("run.ended", live_run(s_ok.state, mid_c), outcome="failed", result="mid retry")
+    assert s_ok.state[mid].open and s_ok.state[mid].needs["reworks"] == 1
+    assert not runs_for(s_ok.state, td) and not any(e.data.get("about") == td for e in eff_mrw)
+    s_ok("run.ended", live_run(s_ok.state, mid), outcome="ok")
+    eff_td = s_ok("run.ended", live_run(s_ok.state, mid_c), outcome="ok")
+    assert any(e.kind == "run.start" and e.data["about"] == td for e in eff_td)
+    s_ok("run.ended", live_run(s_ok.state, td), outcome="ok")
+    assert not s_ok.state[td].open and len(runs_for(s_ok.state, td)) == 1
+
+    # 4. Mid check exhaustion dispatches cleanup once.
+    s_mexh = setup_lane_story()
+    s_mexh("drive.started", "lane-a", drive=multihop_defn())
+    n = s_mexh.state.seq
+    exp, exp_c, mid, mid_c, td = (
+        f"task-{n}.exp",
+        f"task-{n}.exp.check.c1",
+        f"task-{n}.mid",
+        f"task-{n}.mid.check.m1",
+        f"task-{n}.cleanup",
+    )
+    s_mexh("run.ended", live_run(s_mexh.state, exp), outcome="ok")
+    s_mexh("run.ended", live_run(s_mexh.state, exp_c), outcome="ok")
+    s_mexh("run.ended", live_run(s_mexh.state, mid), outcome="ok")
+    s_mexh("run.ended", live_run(s_mexh.state, mid_c), outcome="failed")
+    assert not runs_for(s_mexh.state, td)
+    s_mexh("run.ended", live_run(s_mexh.state, mid), outcome="ok")
+    eff_md = s_mexh("run.ended", live_run(s_mexh.state, mid_c), outcome="failed")
+    assert s_mexh.state[mid_c].outcome == "rejected"
+    assert any(e.kind == "run.start" and e.data["about"] == td for e in eff_md)
+    s_mexh("run.ended", live_run(s_mexh.state, td), outcome="ok")
+    assert len(runs_for(s_mexh.state, td)) == 1
+
+    # 5. 3-hop chain exp -> mid1 -> mid2 -> cleanup on task.stopped(exp).
+    s_3 = setup_lane_story()
+    s_3(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Three-hop teardown",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid1", "worker": "builder", "brief": "M1", "after": ["exp"]},
+                {"id": "mid2", "worker": "builder", "brief": "M2", "after": ["mid1"]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid2"]},
+            ],
+        },
+    )
+    n = s_3.state.seq
+    exp, m1, m2, td = f"task-{n}.exp", f"task-{n}.mid1", f"task-{n}.mid2", f"task-{n}.cleanup"
+    eff_stop = s_3("task.stopped", exp, why="aborted")
+    assert s_3.state[m1].open and s_3.state[m2].open
+    assert any(e.kind == "run.start" and e.data["about"] == td for e in eff_stop)
+    s_3("run.ended", live_run(s_3.state, td), outcome="ok")
+    assert len(runs_for(s_3.state, td)) == 1
+    assert dangling(s_3.state) == [] and stalled(s_3.state) == []
+
+
+def test_multihop_teardown_waits_for_live_resource_users_and_yielded_runs() -> None:
+    # A. Diamond with failing unrelated branch into join: cleanup MUST wait until all live resource users finish.
+    story = setup_lane_story()
+    story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Diamond resource users",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "other", "worker": "builder", "brief": "Other"},
+                {"id": "u1", "worker": "builder", "brief": "User 1", "after": ["exp"]},
+                {"id": "u2", "worker": "builder", "brief": "User 2", "after": ["exp"]},
+                {"id": "join", "worker": "builder", "brief": "Join", "after": ["u1", "other"]},
+                {"id": "cleanup", "worker": "operator", "brief": "Cleanup", "after": ["join", "u2"]},
+            ],
+        },
+    )
+    n = story.state.seq
+    exp, other, u1, u2, join, td = (
+        f"task-{n}.exp",
+        f"task-{n}.other",
+        f"task-{n}.u1",
+        f"task-{n}.u2",
+        f"task-{n}.join",
+        f"task-{n}.cleanup",
+    )
+    story("run.ended", live_run(story.state, exp), outcome="ok")
+    assert live_run(story.state, u1) and live_run(story.state, u2)
+
+    # other fails -> join is now failed-blocked, but u1 and u2 are STILL RUNNING -> NO early teardown!
+    story("run.ended", live_run(story.state, other), outcome="failed")
+    assert hosts.failed_ancestor(story.state, story.state[join])
+    assert not runs_for(story.state, td) and story.state[td].open
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+    # u1 fails while u2 is STILL RUNNING -> still NO early teardown!
+    story("run.ended", live_run(story.state, u1), outcome="failed")
+    assert not runs_for(story.state, td) and story.state[td].open
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+    # u2 finishes -> NOW cleanup dispatches once!
+    eff = story("run.ended", live_run(story.state, u2), outcome="ok")
+    assert any(e.kind == "run.start" and e.data["about"] == td for e in eff)
+    story("run.ended", live_run(story.state, td), outcome="ok")
+    assert len(runs_for(story.state, td)) == 1
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+    # B. Live resource user yields to a job that fails BEFORE the yielded run ends -> NO early teardown until it ends.
+    s_y = setup_lane_story()
+    s_y(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Yielded resource user",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp"]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid"]},
+            ],
+        },
+    )
+    n = s_y.state.seq
+    exp, mid, td = f"task-{n}.exp", f"task-{n}.mid", f"task-{n}.cleanup"
+    ask = s_y.state[exp].ask
+    s_y("run.ended", live_run(s_y.state, exp), outcome="ok")
+    mid_run = live_run(s_y.state, mid)
+    s_y(
+        "task",
+        ask,
+        brief="subjob",
+        role=hosts.JOB,
+        run=mid_run,
+        needs={"command": "exit 1", "host": hosts.BOX, "yield": True},
+    )
+    job = f"task-{s_y.state.seq}"
+    s_y("run.ended", live_run(s_y.state, job), outcome="failed", result="boom")
+    # mid's run is still open -> cleanup MUST NOT start yet!
+    assert s_y.state[mid_run].open and not runs_for(s_y.state, td)
+    assert dangling(s_y.state) == [] and stalled(s_y.state) == []
+    # Once mid's yielded run ends, mid is blocked on failed job and cleanup dispatches once!
+    eff_end = s_y("run.ended", mid_run, outcome="ok", result="yielding")
+    assert any(e.kind == "run.start" and e.data["about"] == td for e in eff_end)
+    s_y("run.ended", live_run(s_y.state, td), outcome="ok")
+    assert len(runs_for(s_y.state, td)) == 1
+    assert dangling(s_y.state) == [] and stalled(s_y.state) == []
+
+
+def test_multihop_teardown_preserves_unrelated_prerequisites_and_handles_decision_withdraw_and_undo() -> None:
+    def with_prep_defn() -> dict[str, Any]:
+        return {
+            "deliverable": "Multi-hop teardown with unrelated prerequisite",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp"]},
+                {"id": "prep", "worker": "builder", "brief": "Unrelated prep"},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid", "prep"]},
+            ],
+        }
+
+    # A. Unrelated running prep delays cleanup when exp fails; prep ok dispatches cleanup once.
+    s1 = setup_lane_story()
+    s1("drive.started", "lane-a", drive=with_prep_defn())
+    n = s1.state.seq
+    exp, prep, td = f"task-{n}.exp", f"task-{n}.prep", f"task-{n}.cleanup"
+    s1("run.ended", live_run(s1.state, exp), outcome="failed")
+    assert not runs_for(s1.state, td)
+    assert hosts.blocked_by(s1.state, s1.state[td]) == {prep: "running"}
+    assert s1.state[td].wait == until(prep)
+    assert dangling(s1.state) == [] and stalled(s1.state) == []
+    eff = s1("run.ended", live_run(s1.state, prep), outcome="ok")
+    assert any(e.kind == "run.start" and e.data["about"] == td for e in eff)
+    s1("run.ended", live_run(s1.state, td), outcome="ok")
+    assert len(runs_for(s1.state, td)) == 1
+
+    # B. Unrelated failed prep still blocks cleanup (not bypassed by always_after, not falsely stalled).
+    s2 = setup_lane_story()
+    s2("drive.started", "lane-a", drive=with_prep_defn())
+    n = s2.state.seq
+    exp, prep, td = f"task-{n}.exp", f"task-{n}.prep", f"task-{n}.cleanup"
+    s2("run.ended", live_run(s2.state, exp), outcome="failed")
+    s2("run.ended", live_run(s2.state, prep), outcome="failed")
+    assert s2.state[td].open and not runs_for(s2.state, td)
+    assert hosts.blocked_by(s2.state, s2.state[td]) == {prep: "failed"}
+    assert s2.state[td].wait == OWNER
+    assert dangling(s2.state) == [] and stalled(s2.state) == []
+
+    # C. Unrelated decision prerequisite on cleanup is preserved.
+    s3 = setup_lane_story()
+    s3("lane.asked", "lane-a", text="Gate teardown")
+    ask_id = f"ask-{s3.state.seq}"
+    s3("run.ended", s3.state["lane-a"].run, outcome="ok")
+    s3("decide", ask_id, doc=ASKED)
+    dec_id = f"dec-{s3.state.seq}"
+    s3(
+        "drive.started",
+        ask_id,
+        drive={
+            "deliverable": "Decision-gated cleanup",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp"]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid", dec_id]},
+            ],
+        },
+    )
+    n = s3.state.seq
+    exp, td = f"task-{n}.exp", f"task-{n}.cleanup"
+    s3("run.ended", live_run(s3.state, exp), outcome="failed")
+    assert not runs_for(s3.state, td) and s3.state[td].wait == until(dec_id)
+    eff_ans = s3("decision.answered", dec_id, answer="Merge")
+    assert any(e.kind == "run.start" and e.data["about"] == td for e in eff_ans)
+    s3("run.ended", live_run(s3.state, td), outcome="ok")
+    assert len(runs_for(s3.state, td)) == 1
+    assert dangling(s3.state) == [] and stalled(s3.state) == []
+
+    # D. Withdrawing decision on intermediate mid after exp ok immediately dispatches cleanup once.
+    s4 = setup_lane_story()
+    s4("lane.asked", "lane-a", text="Gate mid")
+    ask_id = f"ask-{s4.state.seq}"
+    s4("run.ended", s4.state["lane-a"].run, outcome="ok")
+    s4("decide", ask_id, doc=ASKED)
+    dec_id = f"dec-{s4.state.seq}"
+    s4(
+        "drive.started",
+        ask_id,
+        drive={
+            "deliverable": "Decision-gated mid",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp", dec_id]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid"]},
+            ],
+        },
+    )
+    n = s4.state.seq
+    exp, td = f"task-{n}.exp", f"task-{n}.cleanup"
+    s4("run.ended", live_run(s4.state, exp), outcome="ok")
+    assert not runs_for(s4.state, td)
+    eff_wd = s4("say", ask_id, doc={"blocks": [{"kind": "text", "text": "Drop mid."}]}, withdraws=dec_id)
+    assert any(e.kind == "run.start" and e.data["about"] == td for e in eff_wd)
+    s4("run.ended", live_run(s4.state, td), outcome="ok")
+    assert len(runs_for(s4.state, td)) == 1
+    assert dangling(s4.state) == [] and stalled(s4.state) == []
+
+    # E. Completed cleanup is NEVER reopened when an intermediate decision is later undone or withdrawn.
+    s5 = setup_lane_story()
+    s5("lane.asked", "lane-a", text="Undo after teardown")
+    ask_id = f"ask-{s5.state.seq}"
+    s5("run.ended", s5.state["lane-a"].run, outcome="ok")
+    s5("decide", ask_id, doc=ASKED)
+    dec_id = f"dec-{s5.state.seq}"
+    s5(
+        "drive.started",
+        ask_id,
+        drive={
+            "deliverable": "No double teardown on undo",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp", dec_id]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid"]},
+            ],
+        },
+    )
+    n = s5.state.seq
+    exp, td = f"task-{n}.exp", f"task-{n}.cleanup"
+    s5("decision.answered", dec_id, answer="Merge")
+    s5("run.ended", live_run(s5.state, exp), outcome="failed")
+    s5("run.ended", live_run(s5.state, td), outcome="ok")
+    assert not s5.state[td].open and len(runs_for(s5.state, td)) == 1
+    eff_undo = s5("decision.undone", dec_id)
+    assert not s5.state[td].open and not any(e.data.get("about") == td for e in eff_undo)
+    assert len(runs_for(s5.state, td)) == 1
+    assert dangling(s5.state) == [] and stalled(s5.state) == []
+
+
+@pytest.mark.anyio
+async def test_multihop_teardown_exactly_once_across_restart_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(run, "SENT", {})
+    defn = {
+        "deliverable": "Restart-safe multi-hop teardown",
+        "items": [
+            {"id": "exp", "worker": "builder", "brief": "Exp", "resources": ["vm"], "teardown": {"item": "cleanup"}},
+            {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp"]},
+            {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid"]},
+            {"id": "busy", "worker": "builder", "brief": "Saturates cap"},
+        ],
+    }
+
+    async def run_restart_check(db_path: Path, *, finish_before_restart: bool) -> None:
+        ev_log, st = Log(db_path), State()
+        st, _ = ev_log.append(st, 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 2, "job_caps": 2})
+        st, _ = ev_log.append(st, 2.0, "lane.configured", "lane-a", {"channel": "C1"})
+        st, _ = ev_log.append(st, 3.0, "drive.started", "lane-a", {"drive": defn})
+        n = st.seq
+        exp, mid, td, busy = f"task-{n}.exp", f"task-{n}.mid", f"task-{n}.cleanup", f"task-{n}.busy"
+        st, _ = ev_log.append(st, 4.0, "run.ended", live_run(st, exp), {"outcome": "failed", "result": "crash"})
+        td_run = live_run(st, td)
+        assert st[mid].open and st[td_run].open
+        if finish_before_restart:
+            st, _ = ev_log.append(st, 5.0, "run.ended", td_run, {"outcome": "ok", "result": "cleaned"})
+        ev_log.db.execute("delete from outbox")
+        ev_log.db.close()
+
+        restarted_starts: list[str] = []
+
+        async def cap_start(id: str, effect: Effect, s: State) -> Outcome:
+            restarted_starts.append(effect.data["about"])
+            return "run.started", effect.data["run"], {"host": "sim", "stream": f"/s/{id}.jsonl"}
+
+        async def noop(id: str, effect: Effect, s: State) -> Outcome | None:
+            return None
+
+        execs = {"run.start": cap_start, "run.check": noop, "run.follow": noop, "host.release": noop, "title": noop}
+        d = Daemon(Log(db_path), execs, now=lambda: 10.0)
+        try:
+            d.started()
+            d.resume()
+            await asyncio.sleep(0.05)
+            assert restarted_starts == []
+            if not finish_before_restart:
+                d.submit("run.ended", td_run, {"outcome": "ok", "result": "cleaned after restart"})
+            d.submit("run.ended", live_run(d.state, busy), {"outcome": "ok"})
+            assert not d.state[td].open and len(runs_for(d.state, td)) == 1
+            assert dangling(d.state) == [] and stalled(d.state) == []
+            live_state = d.state
+        finally:
+            for t in list(d.running):
+                t.cancel()
+            if d.running:
+                await asyncio.gather(*list(d.running), return_exceptions=True)
+            if d.timer:
+                d.timer.cancel()
+            d.log.db.close()
+
+        # Saved state loads with zero refold and full rebuild from seq 0 matches identically.
+        with monkeypatch.context() as mp:
+            mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+            assert Log(db_path).replay() == live_state
+        assert Log(db_path).replay(rebuild=True) == live_state
+
+    await run_restart_check(tmp_path / "restart-inflight.db", finish_before_restart=False)
+    await run_restart_check(tmp_path / "restart-closed.db", finish_before_restart=True)
+
+    # C. Queued behind saturated pool: exp & busy start (caps=2), cap lowered to 1, exp fails -> cleanup waits on busy
+    # -> daemon restarts -> no early/duplicate start -> busy ends -> cleanup runs once!
+    q_db = tmp_path / "restart-queued.db"
+    q_log, q_st = Log(q_db), State()
+    q_st, _ = q_log.append(q_st, 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 2, "job_caps": 2})
+    q_st, _ = q_log.append(q_st, 2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    q_st, _ = q_log.append(q_st, 3.0, "drive.started", "lane-a", {"drive": defn})
+    qn = q_st.seq
+    q_exp, q_td, q_busy = f"task-{qn}.exp", f"task-{qn}.cleanup", f"task-{qn}.busy"
+    q_st, _ = q_log.append(q_st, 4.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 1, "job_caps": 1})
+    q_st, _ = q_log.append(q_st, 5.0, "run.ended", live_run(q_st, q_exp), {"outcome": "failed", "result": "crash"})
+    busy_run = live_run(q_st, q_busy)
+    assert q_st[q_td].open and q_st[q_td].wait == until(busy_run) and not runs_for(q_st, q_td)
+    assert dangling(q_st) == [] and stalled(q_st) == []
+    q_log.db.execute("delete from outbox")
+    q_log.db.close()
+
+    q_starts: list[str] = []
+
+    async def q_cap_start(id: str, effect: Effect, s: State) -> Outcome:
+        q_starts.append(effect.data["about"])
+        return "run.started", effect.data["run"], {"host": "sim", "stream": f"/s/{id}.jsonl"}
+
+    async def q_noop(id: str, effect: Effect, s: State) -> Outcome | None:
+        return None
+
+    q_execs = {
+        "run.start": q_cap_start,
+        "run.check": q_noop,
+        "run.follow": q_noop,
+        "host.release": q_noop,
+        "title": q_noop,
+    }
+    qd = Daemon(Log(q_db), q_execs, now=lambda: 10.0)
+    try:
+        qd.started()
+        qd.resume()
+        await asyncio.sleep(0.05)
+        assert q_starts == []
+        qd.submit("run.ended", busy_run, {"outcome": "ok"})
+        await asyncio.sleep(0.05)
+        assert q_starts == [q_td]
+        qd.submit("run.ended", live_run(qd.state, q_td), {"outcome": "ok"})
+        assert not qd.state[q_td].open and len(runs_for(qd.state, q_td)) == 1
+        assert dangling(qd.state) == [] and stalled(qd.state) == []
+        q_live = qd.state
+    finally:
+        for t in list(qd.running):
+            t.cancel()
+        if qd.running:
+            await asyncio.gather(*list(qd.running), return_exceptions=True)
+        if qd.timer:
+            qd.timer.cancel()
+        qd.log.db.close()
+    assert Log(q_db).replay(rebuild=True) == q_live
+
+
+def test_sim_grade_stalled_catches_stuck_teardown_and_unscheduled_task_without_false_positives() -> None:
+    # 1. Pre-fix Review 114357 #5 stuck state: exp failed, mid wait=OWNER, cleanup wait=until(mid) w/ always_after=[exp]
+    story = setup_lane_story()
+    story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Stalled false negative check",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp"]},
+                {"id": "mid2", "worker": "builder", "brief": "Mid2", "after": ["mid"]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid2"]},
+            ],
+        },
+    )
+    n = story.state.seq
+    exp, mid, mid2, td = f"task-{n}.exp", f"task-{n}.mid", f"task-{n}.mid2", f"task-{n}.cleanup"
+    story("run.ended", live_run(story.state, exp), outcome="failed")
+    # In the fixed state, cleanup is running and stalled() is [].
+    assert stalled(story.state) == []
+    # Reconstruct pre-fix 2-hop and 3-hop stuck states (always_after=[exp] only, cleanup waiting on failed-blocked mid):
+    td_run = live_run(story.state, td)
+    broken_2 = story.state.drop(td_run).put(
+        replace(story.state[td], wait=until(mid), needs={**story.state[td].needs, "always_after": [exp]})
+    )
+    broken_3 = story.state.drop(td_run).put(
+        replace(story.state[td], wait=until(mid2), needs={**story.state[td].needs, "always_after": [exp]})
+    )
+    assert stalled(broken_2) == [td] and stalled(broken_3) == [td]
+
+    # 2. Unscheduled runnable task sitting at wait=OWNER with no live run is caught by stalled().
+    unsched = story.state.drop(td_run).put(replace(story.state[td], wait=OWNER))
+    assert stalled(unsched) == [td]
+
+    # 3. No false positive when cleanup is blocked on an UNRELATED failed chain (other -> other2 -> cleanup).
+    s_unrel = setup_lane_story()
+    s_unrel(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Unrelated failed chain",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "other", "worker": "builder", "brief": "Other"},
+                {"id": "other2", "worker": "builder", "brief": "Other2", "after": ["other"]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["exp", "other2"]},
+            ],
+        },
+    )
+    n2 = s_unrel.state.seq
+    exp2, other, other2, td2 = f"task-{n2}.exp", f"task-{n2}.other", f"task-{n2}.other2", f"task-{n2}.cleanup"
+    s_unrel("run.ended", live_run(s_unrel.state, exp2), outcome="failed")
+    s_unrel("run.ended", live_run(s_unrel.state, other), outcome="failed")
+    assert s_unrel.state[td2].open and s_unrel.state[td2].wait == until(other2)
+    assert stalled(s_unrel.state) == []
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_property_multihop_teardown_never_stalls_and_runs_once(seed: int) -> None:
+    rng = Random(seed)
+    story = setup_lane_story(caps=2, job_caps=2)
+    story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Multi-hop property DAG",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "criteria": ["Pass"],
+                    "checks": [{"id": "c1", "command": "echo ok"}],
+                    "max_rework": 1,
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {
+                    "id": "mid",
+                    "worker": "builder",
+                    "brief": "Mid",
+                    "after": ["exp"],
+                    "criteria": ["Mid pass"],
+                    "checks": [{"id": "m1", "command": "echo mid"}],
+                    "max_rework": 1,
+                },
+                {"id": "other", "worker": "builder", "brief": "Other"},
+                {"id": "join", "worker": "builder", "brief": "Join", "after": ["exp", "other"]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid", "join"]},
+            ],
+        },
+    )
+    n = story.state.seq
+    td = f"task-{n}.cleanup"
+    for step_i in range(60):
+        live = [r for r in story.state.live(Run) if r.held is None]
+        if not live:
+            break
+        r = rng.choice(live)
+        out = "ok" if r.role == "owner" or r.about == td else rng.choice(["ok", "ok", "failed", "stopped"])
+        story("run.ended", r.id, outcome=out)
+        assert dangling(story.state) == [], (seed, step_i, r.id)
+        assert stalled(story.state) == [], (seed, step_i, r.id)
+    assert not story.state[td].open and story.state[td].outcome == "ok"
+    assert len(runs_for(story.state, td)) == 1
