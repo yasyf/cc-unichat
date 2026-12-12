@@ -1434,6 +1434,145 @@ async def test_a_local_job_filters_kept_secrets_from_its_environment(
     }
 
 
+def seed_public_and_private_repos(root: Path, base_env: dict[str, str]) -> tuple[Path, Path]:
+    def git(*argv: str) -> None:
+        subprocess.run(["git", *argv], cwd=root, env=base_env, check=True, capture_output=True)
+
+    public, seed, private = root / "public.git", root / "seed", root / "private"
+    git("init", "-q", "--bare", "-b", "main", str(public))
+    git("init", "-q", "-b", "main", str(seed))
+    git("-C", str(seed), "commit", "-q", "--allow-empty", "-m", "public-root")
+    git("-C", str(seed), "commit", "-q", "--allow-empty", "-m", "public-next")
+    git("-C", str(seed), "push", "-q", str(public), "main")
+    git("init", "-q", "-b", "main", str(private))
+    git("-C", str(private), "commit", "-q", "--allow-empty", "-m", "private-root")
+    return public, private
+
+
+@pytest.mark.parametrize("role", ["operator", "owner"])
+async def test_a_local_worker_guards_descendant_clones_and_retains_existing_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    user_home = tmp_path / "user-home"
+    user_home.mkdir()
+    monkeypatch.setattr(run, "HOME", tmp_path / "ccu's state")
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.autocrlf'='false'")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "user.name")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "Ada")
+    names = {f"GIT_{w}_{k}": "t" for w in ("AUTHOR", "COMMITTER") for k in ("NAME", "EMAIL")}
+    base = os.environ | names
+    public, private = seed_public_and_private_repos(tmp_path, base)
+    priv_cfg = (private / ".git" / "config").read_text()
+    priv_hooks = sorted(p.name for p in (private / ".git" / "hooks").iterdir())
+
+    env = (await environment("run-1", role)) | names
+
+    def git(*argv: str, with_env: dict[str, str] = env) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", *argv], cwd=tmp_path, env=with_env, capture_output=True, text=True)
+
+    assert git("clone", "-q", str(private), "desc-priv").returncode == 0
+    assert git("-C", "desc-priv", "remote", "set-url", "origin", str(public)).returncode == 0
+    assert git("-C", "desc-priv", "checkout", "-q", "-b", "leak").returncode == 0
+    assert git("-C", "desc-priv", "commit", "-q", "--allow-empty", "-m", "leak").returncode == 0
+    blocked = git("-C", "desc-priv", "push", "-q", "origin", "HEAD:leak")
+    assert blocked.returncode != 0 and "ccu: refusing to push" in blocked.stderr
+    assert git("-C", str(public), "rev-parse", "-q", "--verify", "leak", with_env=base).returncode != 0
+
+    assert git("-C", "desc-priv", "fetch", "-q", "origin").returncode == 0
+    assert (
+        git("-C", "desc-priv", "merge", "-q", "--allow-unrelated-histories", "-m", "m", "origin/main").returncode == 0
+    )
+    mixed = git("-C", "desc-priv", "push", "-q", "origin", "HEAD:mixed")
+    assert mixed.returncode != 0 and "ccu: refusing to push" in mixed.stderr
+    assert git("-C", str(public), "rev-parse", "-q", "--verify", "mixed", with_env=base).returncode != 0
+
+    assert git("clone", "-q", str(public), "desc-pub").returncode == 0
+    repo_hook = tmp_path / "desc-pub" / ".git" / "hooks" / "pre-push"
+    repo_hook.write_text('#!/bin/sh\nprintf "%s %s\\n" "$1" "$2" > "$PWD/.hook-ran"\ncat >> "$PWD/.hook-ran"\n')
+    repo_hook.chmod(0o755)
+    listed = git("-C", "desc-pub", "hook", "list", "--show-scope", "pre-push")
+    assert listed.returncode == 0 and "command\tccu-history" in listed.stdout and "hook from hookdir" in listed.stdout
+    assert git("-C", "desc-pub", "checkout", "-q", "-b", "feat").returncode == 0
+    assert git("-C", "desc-pub", "commit", "-q", "--allow-empty", "-m", "clean").returncode == 0
+    allowed = git("-C", "desc-pub", "push", "-q", "origin", "HEAD:feat")
+    assert allowed.returncode == 0
+    feat_sha = git("-C", str(public), "rev-parse", "-q", "--verify", "feat", with_env=base).stdout.strip()
+    assert feat_sha
+    hook_lines = (tmp_path / "desc-pub" / ".hook-ran").read_text().splitlines()
+    assert hook_lines[0] == f"origin {public}" and feat_sha in hook_lines[1]
+
+    alt_hooks = tmp_path / "alt-hooks"
+    alt_hooks.mkdir()
+    (alt_hooks / "pre-push").write_text('#!/bin/sh\necho alt-blocked > "$PWD/.alt-ran"\nexit 1\n')
+    (alt_hooks / "pre-push").chmod(0o755)
+    assert git("-C", "desc-pub", "config", "core.hooksPath", str(alt_hooks)).returncode == 0
+    assert git("-C", "desc-pub", "commit", "-q", "--allow-empty", "-m", "second").returncode == 0
+    rejected = git("-C", "desc-pub", "push", "-q", "origin", "HEAD:feat")
+    assert rejected.returncode != 0 and (tmp_path / "desc-pub" / ".alt-ran").read_text().strip() == "alt-blocked"
+    assert git("-C", str(public), "rev-parse", "-q", "--verify", "feat", with_env=base).stdout.strip() == feat_sha
+
+    assert list(user_home.iterdir()) == []
+    assert (private / ".git" / "config").read_text() == priv_cfg
+    assert sorted(p.name for p in (private / ".git" / "hooks").iterdir()) == priv_hooks
+    assert git("-C", "desc-pub", "config", "--get", "core.autocrlf").stdout.strip() == "false"
+    assert git("-C", "desc-pub", "config", "--get", "user.name").stdout.strip() == "Ada"
+    assert "refs/ccu/" not in git("-C", "desc-pub", "for-each-ref").stdout
+
+
+async def test_a_local_job_guards_descendant_clone_pushes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    user_home = tmp_path / "user-home"
+    user_home.mkdir()
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for who in ("AUTHOR", "COMMITTER"):
+        for what in ("NAME", "EMAIL"):
+            monkeypatch.setenv(f"GIT_{who}_{what}", "t")
+    public, private = seed_public_and_private_repos(tmp_path, dict(os.environ))
+    cmd = (
+        f"set -e; cd {shlex.quote(str(tmp_path))}; "
+        f"git clone -q {shlex.quote(str(private))} j-priv; "
+        f"git -C j-priv remote set-url origin {shlex.quote(str(public))}; "
+        "git -C j-priv checkout -q -b leak; "
+        "git -C j-priv commit -q --allow-empty -m leak; "
+        "if git -C j-priv push -q origin HEAD:leak 2>j-priv.err; then exit 99; fi; "
+        'grep -q "ccu: refusing to push" j-priv.err; '
+        f"git clone -q {shlex.quote(str(public))} j-pub; "
+        "printf '#!/bin/sh\\necho ran > \"$PWD/.hook\"\\n' > j-pub/.git/hooks/pre-push; "
+        "chmod +x j-pub/.git/hooks/pre-push; "
+        "git -C j-pub checkout -q -b clean; "
+        "git -C j-pub commit -q --allow-empty -m ok; "
+        "git -C j-pub push -q origin HEAD:clean"
+    )
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    task = Task(
+        id="task-1",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="local job push guard",
+        role=run.JOB,
+        needs={"command": cmd, "host": "local"},
+    )
+    started_run = Run(id="run-1", wait=OWNER, about="task-1", lane="lane-a", role=run.JOB)
+    state = State().put(lane, task, started_run)
+    effect = Effect("run.start", {"run": "run-1", "about": "task-1", "role": run.JOB, "lane": "lane-a"})
+    kind, subject, data = await run.start("1.0", effect, state)
+    assert (kind, subject) == ("run.started", "run-1") and data["host"] == "local"
+    running = state.put(replace(started_run, stream=data["stream"], pid=data["pid"], host="local"))
+    end_kind, end_subject, end_data = await run.follow(
+        "1.1", Effect("run.follow", {"run": "run-1", "stream": data["stream"], "offset": 0}), running
+    )
+    assert (end_kind, end_subject, end_data["outcome"]) == ("run.ended", "run-1", "ok")
+    assert subprocess.run(["git", "-C", str(public), "rev-parse", "-q", "--verify", "leak"]).returncode != 0
+    assert subprocess.run(["git", "-C", str(public), "rev-parse", "-q", "--verify", "clean"]).returncode == 0
+    assert (tmp_path / "j-pub" / ".hook").read_text().strip() == "ran"
+    assert list(user_home.iterdir()) == []
+
+
 @pytest.mark.parametrize(
     ("failure", "why"),
     [
