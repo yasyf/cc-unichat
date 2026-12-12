@@ -70,10 +70,15 @@ def start(ev: Event, role: str, about: str, lane: str | None, name: str | None =
     return run, Effect("run.start", {"run": run.id, "role": role, "about": about, "lane": lane, **kw})
 
 
-def retained(s: State, tid: str) -> Run | None:
-    rs = (r for r in s.of(Run) if r.about == tid and not r.open and r.stream and host(r) == "remote")
+def retained(s: State, tid: str, before: str | None = None) -> Run | None:
+    rs = [r for r in s.of(Run) if r.about == tid and not r.open and r.stream and r.workspace and host(r) == "remote"]
+    rs = [r for r in rs if r.id != before and seq(r.id) < seq(before)] if before and rs else rs
     r = max(rs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
-    return r if r and r.outcome == "lost" and r.workspace else None
+    return r if r and r.outcome == "lost" else None
+
+
+def same_retained(s: State, run: Run, ws: str | None) -> bool:
+    return bool(ws) and (ret := retained(s, run.about, run.id)) is not None and ret.workspace == ws
 
 
 def workspace_held(s: State, ws: str | None) -> bool:
@@ -501,15 +506,15 @@ def retried(state: State, event: Event, run: Run) -> State:
     return state
 
 
-def claimed_ws(run: Run, data: Mapping[str, Any]) -> tuple[str, str] | None:
+def claimed_ws(state: State, run: Run, data: Mapping[str, Any]) -> tuple[str, str] | None:
     stream, ws = data.get("stream"), data.get("workspace")
     ok = run.stream is None and host(run) in ("remote", BOX)
     fresh = isinstance(stream, str) and isinstance(ws, str) and bool(ws) and ws not in run.released
-    return (stream, ws) if ok and fresh else None
+    return (stream, ws) if ok and fresh and not same_retained(state, run, ws) else None
 
 
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
-    data, claimed = event.data, claimed_ws(run, event.data)
+    data, claimed = event.data, claimed_ws(state, run, event.data)
     run = replace(run, stream=claimed[0], released=run.released | {claimed[1]}) if claimed else run
     if not run.open:
         return release(state.put(run), event, run.id, claimed[0], ws=claimed[1]) if claimed else (state, [])
@@ -604,7 +609,7 @@ def fired(state: State, event: Event) -> Result:
                 return state, []
             return returned(state, event, subject, [f"it could not be delivered after {subject.tries} tries"])
         case model.Release():
-            state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
+            state = state.defect("host.unreleased") if subject.tries + 1 == RELEASE_TRIES else state
             return release(state, event, subject.id, subject.stream, subject.tries + 1, subject.workspace)
         case model.Undo():
             cards = [p for p in decision_cards(state.subjects, state[subject.decision]) if p.ref and not p.draft]
@@ -634,7 +639,7 @@ def started(state: State, event: Event) -> Result:
     ws = data.get("workspace")
     if run.open and ws and (stale := [r.id for r in state.live(model.Release) if release_ws(state, r) == ws]):
         state = state.drop(*stale)
-    can_rel = not run.open and holds(run) and not (ws and ws in run.released)
+    can_rel = not run.open and holds(run) and not (ws and (ws in run.released or same_retained(state, run, ws)))
     state, rel = release(state, event, run.id, data["stream"], ws=ws) if can_rel else (state, [])
     seen = frozenset() if run.open else run.released | ({ws} if ws else frozenset())
     run = replace(run, **kept, pid=data.get("pid"), wait=lease, read=max(run.read, data.get("read", 0)), released=seen)
