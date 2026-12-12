@@ -1786,15 +1786,16 @@ def test_say_about_a_decision_never_broadcasts_and_inflight_replace_preserves_ol
 
     first = story("decide", ask, doc={**ASKED, "title": "First replace?"}, replaces=dec_id)
     relocated = f"post-{story.state.seq}"
-    assert [e.data["post"] for e in first if e.kind == "publish"] == [relocated]
+    assert [e.data["post"] for e in first if e.kind == "publish"] == [relocated, old_card]
     reloc_post = story.state[relocated]
     assert reloc_post.to is None and reloc_post.broadcast is False and reloc_post.ref is None
-    assert not story.state[old_card].folded
+    assert not story.state[old_card].folded and story.state[old_card].doc["title"] == "First replace?"
 
     second = story("decide", ask, doc={**ASKED, "title": "Second replace?"}, replaces=dec_id)
-    assert [e.data["post"] for e in second if e.kind == "publish"] == [relocated]
+    assert [e.data["post"] for e in second if e.kind == "publish"] == [relocated, old_card]
     assert not story.state[old_card].folded and not story.state[note_id].folded
     assert story.state[relocated].doc["title"] == "Second replace?"
+    assert story.state[old_card].doc["title"] == "Second replace?"
     assert story.state[note_id].doc == said("Side note about the decision.")
 
     confirmed = story("post.published", relocated, ref="https://acme.slack.com/archives/C1/p1700000000000300")
