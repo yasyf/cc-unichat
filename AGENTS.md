@@ -14,8 +14,8 @@ It replaces three earlier versions (Go `lr`, Python `drive`, the lane supervisor
 | intake, reactions, loader line | which ask or lane a message belongs to | how to do the work and when to split it |
 | change state from webhooks | is this a status question | whether to ask the owner, and the story for it |
 | enqueue an approved, green change | | what to say and when, and whether a second reader's note on a sent post needs a follow-up |
-| redraw posts and pages on change | which queued tasks belong together | when a page would help, and its content |
-| host claim, release, keep-alive | is this alert relevant | fixes, reviews, conflict resolution |
+| redraw posts and pages on change | which earlier posts later ones cover | when a page would help, and its content |
+| host claim, release, keep-alive | does an updated pull request still carry approval | fixes, reviews, conflict resolution |
 | cost accounting | does a defect match a known one | |
 
 Jev is TypeSafe's small classifier (`spawnllm.decide_sync`): fast and nearly free, so it takes the small decisions a model would otherwise be woken for. Each question gets its own context builder that sends only the named fields it needs, never a truncated dump.
