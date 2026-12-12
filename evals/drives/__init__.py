@@ -38,6 +38,7 @@ from evals.drives.metrics import (
     SchedulerMetrics,
     TimeCostMetrics,
     score_trace,
+    validate_trace_input_digest,
 )
 from evals.drives.offline_driver import (
     OfflineRunResult,

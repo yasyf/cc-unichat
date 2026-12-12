@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from evals import run as eval_run
-from evals.drives.metrics import DriveMetrics, score_trace
+from evals.drives.metrics import DriveMetrics, score_trace, validate_trace_input_digest
 from evals.drives.schema import (
     MAX_MATCHED_JUDGE_CALLS,
     PRICED_PILOT_CASE_COUNT,
@@ -271,6 +271,18 @@ def render_coordinator_actions(case: DriveCase, events: Sequence[DriveEvent]) ->
     return "\n".join(lines).strip()
 
 
+def _validate_precomputed_metrics(trace: DriveTrace, metrics: DriveMetrics) -> None:
+    if (
+        metrics.trace_id != trace.trace_id
+        or metrics.case_id != trace.case_id
+        or metrics.order_id != trace.order_id
+    ):
+        raise ValueError(
+            f"precomputed metrics ({metrics.trace_id!r}, {metrics.case_id!r}, {metrics.order_id!r}) "
+            f"do not match trace ({trace.trace_id!r}, {trace.case_id!r}, {trace.order_id!r})"
+        )
+
+
 def render_anonymous_prompt(
     case: DriveCase,
     trace: DriveTrace,
@@ -278,6 +290,10 @@ def render_anonymous_prompt(
     blind_id: str,
     forbidden: Sequence[re.Pattern[str]],
 ) -> str:
+    validate_trace_input_digest(case, trace)
+    if errors := trace.validate():
+        raise ValueError(f"invalid trace {trace.trace_id!r}: {'; '.join(errors)}")
+    _validate_precomputed_metrics(trace, metrics)
     j = metrics.judgment
     s = metrics.scheduler
     good_lines = [f"{i + 1}. {item}" for i, item in enumerate(case.good)]
@@ -376,6 +392,14 @@ def build_blind_bundle(
         if case_order_cfg in seen_case_order_cfg:
             raise ValueError(f"duplicate (case, order, config) across repeats: {case_order_cfg}")
         seen_case_order_cfg.add(case_order_cfg)
+        case = cases_by_id.get(trace.case_id)
+        if case is None:
+            raise ValueError(f"trace {trace.trace_id!r} references unknown case_id {trace.case_id!r}")
+        validate_trace_input_digest(case, trace)
+        if errors := trace.validate():
+            raise ValueError(f"invalid trace {trace.trace_id!r}: {'; '.join(errors)}")
+        if metrics_by_trace is not None and trace.trace_id in metrics_by_trace:
+            _validate_precomputed_metrics(trace, metrics_by_trace[trace.trace_id])
 
     scored: dict[str, DriveMetrics] = {}
     for trace in traces:

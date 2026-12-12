@@ -1344,7 +1344,7 @@ def run_scripted_drive_offline(
         )
         if trace.input_digest != run_input_digest:
             trace = replace(trace, input_digest=run_input_digest)
-        metrics = score_trace(case, trace)
+        metrics = score_trace(case, trace, wave_mode=wave_mode)
         final_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
         realized_tuple = tuple(realized_order)
         if effective_wave_mode == "rank_running":

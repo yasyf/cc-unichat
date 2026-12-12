@@ -916,6 +916,15 @@ class DriveTrace:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> DriveTrace:
+        if "input_digest" not in raw:
+            raise ValueError(f"trace {raw.get('trace_id')!r} is missing input_digest")
+        raw_digest = raw["input_digest"]
+        if raw_digest is None:
+            input_digest = ""
+        elif not isinstance(raw_digest, str):
+            raise ValueError(f"trace {raw.get('trace_id')!r} has malformed input_digest {raw_digest!r}")
+        else:
+            input_digest = raw_digest
         return cls(
             trace_id=str(raw["trace_id"]),
             case_id=str(raw["case_id"]),
@@ -923,7 +932,7 @@ class DriveTrace:
             config=str(raw["config"]),
             model=str(raw["model"]),
             repeat=int(raw["repeat"]),
-            input_digest=str(raw["input_digest"]),
+            input_digest=input_digest,
             events=tuple(DriveEvent.from_dict(e) for e in raw.get("events") or ()),
             notes=tuple(str(n) for n in raw.get("notes") or ()),
         )
