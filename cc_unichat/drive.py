@@ -575,7 +575,7 @@ def sync_nodes(
         desired.append((f"{work.id}.review", rev["role"], f"Review {item} against criteria", None, rx | fx | wlim))
     wanted = {nid for nid, *_ in desired}
     for nid, role, brief, repo, ex in desired:
-        cur, ex = state.subjects.get(nid), ex | {"required_after": [prev]}
+        cur = state.subjects.get(nid)
         if not (isinstance(cur, Task) and cur.needs.get("fp") == ex["fp"] and cur.after == (prev,) and not dirty):
             dirty = True
             if isinstance(cur, Task):

@@ -385,16 +385,37 @@ def task(ask: str, brief: str, **kw: Any) -> None:
 @click.option("--priority", type=int, help="Scheduling priority within its generation (default 0; higher runs first).")
 @click.option("--after", multiple=True, metavar="TASK", help="Replace prerequisite task ids (repeatable).")
 @click.option("--clear-after", is_flag=True, help="Clear all prerequisite task ids.")
+@click.option(
+    "--replace-after",
+    multiple=True,
+    metavar="OLD=NEW",
+    help="Replace a terminal external prerequisite id (repeatable).",
+)
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def schedule(task: str, priority: int | None, after: tuple[str, ...], clear_after: bool, ledger: str | None) -> None:
+def schedule(
+    task: str,
+    priority: int | None,
+    after: tuple[str, ...],
+    clear_after: bool,
+    replace_after: tuple[str, ...],
+    ledger: str | None,
+) -> None:
     """Reprioritize or update dependencies of an open task without interrupting running work."""
-    if after and clear_after:
-        raise click.UsageError("--after and --clear-after cannot be combined")
-    data: dict[str, Any] = ({"priority": priority} if priority is not None else {}) | (
-        {"after": [] if clear_after else list(after)} if after or clear_after else {}
+    if clear_after and (after or replace_after):
+        raise click.UsageError("--clear-after cannot be combined with --after or --replace-after")
+    rep: dict[str, str] = {}
+    for spec in replace_after:
+        old, sep, new = spec.partition("=")
+        if not sep or not old or not new or "=" in new or old in rep:
+            raise click.UsageError(f"--replace-after expects distinct OLD=NEW ids, got {spec!r}")
+        rep[old] = new
+    data: dict[str, Any] = (
+        ({"priority": priority} if priority is not None else {})
+        | ({"after": [] if clear_after else list(after)} if after or clear_after else {})
+        | ({"replace_after": rep} if rep else {})
     )
     if not data:
-        raise click.UsageError("pass --priority, --after, or --clear-after")
+        raise click.UsageError("pass --priority, --after, --clear-after, or --replace-after")
     send("task.updated", task, **data, **({"ledger": ledger} if ledger is not None else {}))
 
 

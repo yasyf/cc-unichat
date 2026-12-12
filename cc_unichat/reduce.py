@@ -1025,10 +1025,51 @@ def item_gate(subjects: Mapping[str, Subject], task: Task) -> str | None:
 
 
 def mandatory_deps(task: Task) -> set[str]:
-    req = {
+    return {
         d for key in ("required_after", "always_after") for d in (task.needs.get(key) or ()) if isinstance(d, str) and d
     }
-    return req | (set(deps(task)) if task.needs.get("node") in ("check", "review") else set())
+
+
+def terminal_unsatisfied(subjects: Mapping[str, Subject], dep_id: str) -> bool:
+    match subjects.get(dep_id):
+        case Decision() as d:
+            return not d.open and (d.answer is None or d.closed is not None)
+        case Task() as t:
+            if not t.open and t.outcome != "ok":
+                return True
+            return isinstance(w := subjects.get(t.needs.get("work") or ""), Task) and not w.open and w.outcome != "ok"
+        case _:
+            return False
+
+
+def valid_replace_after(subjects: Mapping[str, Subject], target: Task, raw: Any) -> str | None:
+    if not isinstance(raw, Mapping) or not raw:
+        return "--replace-after expects a non-empty OLD=NEW mapping"
+    if not all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in raw.items()):
+        return "--replace-after expects task or decision ids"
+    if len(set(raw.values())) != len(raw):
+        return f"duplicate replacement targets for {target.id}"
+    req = {d for d in (target.needs.get("required_after") or ()) if isinstance(d, str) and d}
+    always = {d for d in (target.needs.get("always_after") or ()) if isinstance(d, str) and d}
+    cur, drive_id = set(deps(target)), target.needs.get("drive")
+    for old, new in raw.items():
+        if old not in req or old in always:
+            return f"cannot replace {old} on {target.id}: not a replaceable required dependency"
+        old_s = subjects.get(old)
+        if isinstance(old_s, Task) and drive_id is not None and old_s.needs.get("drive") == drive_id:
+            return f"cannot replace internal drive dependency {old} on {target.id}"
+        if not terminal_unsatisfied(subjects, old):
+            return f"cannot replace {old} on {target.id}: dependency is not terminal unsatisfied"
+        if new in cur:
+            return f"cannot replace {old} with existing dependency {new} on {target.id}"
+        if why := valid_deps(subjects, target.lane, [new], target.id):
+            return why
+        new_s = subjects.get(new)
+        if type(new_s) is not type(old_s):
+            return f"cannot replace {type(old_s).__name__.lower()} {old} with {type(new_s).__name__.lower()} {new}"
+        if terminal_unsatisfied(subjects, new):
+            return f"replacement {new} for {old} is already terminal unsatisfied"
+    return None
 
 
 def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, self_id: str | None = None) -> str | None:
@@ -1122,11 +1163,11 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
         return f"{subject} is already closed"
     if target.role == "parent" or target.wait.deadline is not None:
         return f"{subject} is not schedulable work"
-    if "priority" not in data and "after" not in data:
-        return "pass --priority, --after, or --clear-after"
+    if not any(k in data for k in ("priority", "after", "replace_after")):
+        return "pass --priority, --after, --clear-after, or --replace-after"
     if "priority" in data and (why := valid_priority(data["priority"])):
         return why
-    if "after" in data:
+    if "after" in data or "replace_after" in data:
         if target.needs.get("node") in ("check", "review"):
             return f"cannot change dependencies of generated {target.needs['node']} {subject}"
         if any(
@@ -1134,10 +1175,19 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
             for r in subjects.values()
         ):
             return f"cannot change dependencies of {subject} once a run exists"
-        if why := valid_deps(subjects, target.lane, data["after"], target.id):
-            return why
-        if missing := sorted(mandatory_deps(target) - set(data["after"])):
-            return f"cannot remove mandatory dependencies of {subject}: {', '.join(missing)}"
+        rep: Mapping[str, str] = {}
+        if "replace_after" in data:
+            if why := valid_replace_after(subjects, target, data["replace_after"]):
+                return why
+            rep = data["replace_after"]
+        if "after" in data:
+            if why := valid_deps(subjects, target.lane, data["after"], target.id):
+                return why
+            if kept := sorted(set(rep) & set(data["after"])):
+                return f"cannot keep replaced dependencies of {subject}: {', '.join(kept)}"
+            req = (mandatory_deps(target) - set(rep)) | set(rep.values())
+            if missing := sorted(req - set(data["after"])):
+                return f"cannot remove mandatory dependencies of {subject}: {', '.join(missing)}"
     return None
 
 
@@ -1187,6 +1237,11 @@ def update_task(state: State, event: Event) -> Result:
     fields: dict[str, Any] = {}
     if "priority" in data:
         fields["priority"] = data["priority"]
+    if rep := data.get("replace_after"):
+        req = list(dict.fromkeys(rep.get(d, d) for d in (task.needs.get("required_after") or ())))
+        fields["needs"] = {**task.needs, "required_after": req}
+        if "after" not in data:
+            fields["after"] = tuple(dict.fromkeys(rep.get(d, d) for d in deps(task)))
     if "after" in data:
         fields["after"] = tuple(dict.fromkeys(data["after"]))
     return schedule(state.put(replace(task, **fields)), event)
