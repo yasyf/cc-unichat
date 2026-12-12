@@ -2441,3 +2441,103 @@ def test_retained_release_guards_incorrect_non_remote_shared_late_starts_and_upg
     ]
     assert sl.state[f"release-{r_unheld}"].open and sl.state[r_unheld].workspace is None
     assert sl("run.started", r_unheld, host="m-1", workspace="w-free", stream="/s/late-3.jsonl", pid=10) == []
+
+
+def test_start_failure_hands_newly_claimed_workspace_to_release_and_handles_closed_races_and_guards() -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # 1. Open worker and box job start failure with positively identified (stream, workspace) hands off to Release.
+    for role, extra in (("builder", {}), ("job", {"needs": {"command": "pytest"}})):
+        s = routed()
+        s("task", "ask-1", brief=f"start fail {role}", role=role, **extra)
+        [r1] = [r for r in s.state.live(Run) if r.about == "task-3"]
+        effs = s(
+            "run.ended", r1.id, outcome="unstarted", result="RuntimeError: keys", stream="/s/1.jsonl", workspace="w-1"
+        )
+        assert releases(effs) == [Effect("host.release", {"release": f"release-{r1.id}", "stream": "/s/1.jsonl"})]
+        rel = s.state[f"release-{r1.id}"]
+        assert rel.open and rel.stream == "/s/1.jsonl" and rel.workspace == "w-1"
+        assert s.state[r1.id].stream == "/s/1.jsonl" and s.state[r1.id].workspace is None
+        # Retry via deadline.fired preserves Release.workspace.
+        s.at = rel.wait.deadline
+        assert releases(s("deadline.fired", rel.id, deadline=s.at)) == [
+            Effect("host.release", {"release": rel.id, "stream": "/s/1.jsonl"})
+        ]
+        assert s.state[rel.id].workspace == "w-1" and s.state[rel.id].tries == 1
+        # Duplicate run.ended is a no-op.
+        assert s("run.ended", r1.id, outcome="unstarted", stream="/s/1.jsonl", workspace="w-1") == []
+
+    # 2. Missing/invalid target or non-box role never creates an ownerless Release.
+    for bad in ({"stream": "/s/bad.jsonl"}, {"stream": "/s/bad.jsonl", "workspace": ""}, {"workspace": "w-1"}):
+        sb = routed()
+        sb("task", "ask-1", brief="bad target")
+        [r1] = [r for r in sb.state.live(Run) if r.about == "task-3"]
+        assert releases(sb("run.ended", r1.id, outcome="unstarted", **bad)) == []
+        assert not list(sb.state.of(Release)) and sb.state[r1.id].stream is None
+    for role, extra in (
+        ("operator", {}),
+        ("implement", {"repo": "o/r"}),
+        ("job", {"needs": {"command": "ls", "host": "local"}}),
+    ):
+        sn = routed()
+        sn("task", "ask-1", brief=f"non-box {role}", role=role, **extra)
+        [r1] = [r for r in sn.state.live(Run) if r.about == "task-3"]
+        assert releases(sn("run.ended", r1.id, outcome="unstarted", stream="/s/n.jsonl", workspace="w-1")) == []
+        assert not list(sn.state.of(Release)) and sn.state[r1.id].stream is None
+
+    # 3. Shared workspace owned by another live run or retrying task is spared.
+    sh = routed()
+    sh("task", "ask-1", brief="owner")
+    t_own = f"task-{sh.state.seq}"
+    [r_own] = [r for r in sh.state.live(Run) if r.about == t_own]
+    sh("run.started", r_own.id, host="m-1", workspace="w-shared", stream="/s/own.jsonl", pid=7)
+    sh("task", "ask-1", brief="contender")
+    t_other = f"task-{sh.state.seq}"
+    [r_other] = [r for r in sh.state.live(Run) if r.about == t_other]
+    assert releases(sh("run.ended", r_other.id, outcome="unstarted", stream="/s/o.jsonl", workspace="w-shared")) == []
+    assert not list(sh.state.of(Release))
+
+    # 4. Races against already-closed runs (timeout, stop, closed-with-spend) preserve outcome/spend and release once.
+    st = routed()
+    st("task", "ask-1", brief="timeout race")
+    st.at = RUN_LEASE
+    st("deadline.fired", "run-3", deadline=RUN_LEASE)
+    assert not st.state["run-3"].open and st.state["run-3"].outcome == "lost" and st.state["run-3"].stream is None
+    race_effs = st(
+        "run.ended", "run-3", outcome="unstarted", result="RuntimeError: late", stream="/s/3.jsonl", workspace="w-1"
+    )
+    assert race_effs == [Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})]
+    assert st.state["run-3"].outcome == "lost" and st.state["run-3"].result == "lost: run never started"
+    assert st.state["run-3"].workspace is None and st.state["release-run-3"].workspace == "w-1"
+    assert st("run.ended", "run-3", outcome="unstarted", stream="/s/3.jsonl", workspace="w-1") == []
+    assert st("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=9) == []
+
+    ss = routed()
+    ss("task", "ask-1", brief="stop race")
+    ss("task.stopped", "task-3", run="run-2", why="cancel")
+    ss("run.ended", "run-3", outcome="stopped", result="stopped: cancel")
+    stop_race = ss(
+        "run.ended", "run-3", outcome="unstarted", result="RuntimeError: late", stream="/s/s.jsonl", workspace="w-s"
+    )
+    assert stop_race == [Effect("host.release", {"release": "release-run-3", "stream": "/s/s.jsonl"})]
+    assert ss.state["run-3"].outcome == "stopped" and ss.state["run-3"].result == "stopped: cancel"
+    assert ss.state["run-3"].workspace is None and ss.state["release-run-3"].workspace == "w-s"
+
+    sp = routed()
+    sp("task", "ask-1", brief="spend race")
+    sp.at = 50.0
+    sp("run.ended", "run-3", outcome="ok", dollars=1.75, tokens={"claude/input": 100}, result="done")
+    spend_race = sp("run.ended", "run-3", outcome="unstarted", dollars=0.0, stream="/s/p.jsonl", workspace="w-p")
+    assert spend_race == [Effect("host.release", {"release": "release-run-3", "stream": "/s/p.jsonl"})]
+    assert sp.state["run-3"].outcome == "ok" and sp.state["run-3"].dollars == 1.75
+    assert sp.state["run-3"].tokens == {"claude/input": 100} and sp.state["run-3"].result == "done"
+    assert sp.state["run-3"].finished == 50.0 and sp.state["run-3"].workspace is None
+    # Already-streamed closed run ignores late run.ended completely.
+    sp2 = routed()
+    sp2("task", "ask-1", brief="streamed spend")
+    sp2("run.started", "run-3", host="m-1", workspace="w-ok", stream="/s/ok.jsonl", pid=7)
+    sp2("run.ended", "run-3", outcome="ok", dollars=2.0, tokens={"claude/input": 200})
+    sp2("host.released", "release-run-3", host="m-1", workspace="w-ok")
+    assert sp2("run.ended", "run-3", outcome="unstarted", stream="/s/late.jsonl", workspace="w-late") == []
+    assert sp2.state["run-3"].dollars == 2.0 and not list(sp2.state.of(Release))

@@ -2226,6 +2226,279 @@ async def test_release_rejects_mismatched_or_missing_stream_header_preserves_unk
         {"host": "m-1", "workspace": "w-1"},
     )
 
+    # Release.workspace enforces target validation even when Run.workspace is None (failed start or late start),
+    # rejects headers missing a BoxHost step, and rejects Release vs Run workspace disagreement.
+    monkeypatch.delenv("FAKE_DESTROY", raising=False)
+    monkeypatch.delenv("FAKE_RECORDED", raising=False)
+    (fakes / "cc-remote").unlink(missing_ok=True)
+    rel_only = Release(id="release-run-6", wait=Wait(deadline=120.0), stream=str(wrong), workspace="w-1")
+    no_ws_run = replace(owner_run, workspace=None)
+    with pytest.raises(RuntimeError, match="release target mismatch"):
+        await run.release(
+            "9.4",
+            Effect("host.release", {"release": "release-run-6", "stream": str(wrong)}),
+            State().put(rel_only, no_ws_run),
+        )
+    (nostep_dir := tmp_path / "nostep").mkdir()
+    nostep = spool(nostep_dir, {"type": "ccu.start", "host": "m-1", "workspace": "w-1"}, b"")
+    with pytest.raises(RuntimeError, match="release target mismatch"):
+        await run.release(
+            "9.5",
+            Effect("host.release", {"release": "release-run-6", "stream": str(nostep)}),
+            State().put(replace(rel_only, stream=str(nostep)), no_ws_run),
+        )
+    with pytest.raises(RuntimeError, match="release target mismatch"):
+        await run.release(
+            "9.6",
+            eff,
+            State().put(replace(rel_only, stream=str(good), workspace="w-1"), replace(good_run, workspace="w-2")),
+        )
+    assert not (fakes / "cc-remote").exists()
+
+
+@pytest.mark.parametrize(
+    ("role", "task_extra"),
+    [
+        pytest.param("builder", {}, id="worker"),
+        pytest.param("job", {"needs": {"command": "echo hi"}}, id="box-job"),
+    ],
+)
+async def test_start_failure_after_claim_hands_workspace_to_durable_release_across_restart_retry_and_confirm(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, role: str, task_extra: dict[str, Any]
+) -> None:
+    clock = [1000.0]
+    wrap_cc_remote(
+        fakes,
+        """  "pool claim")
+    if [ -f "$FAKE_LOG/claimed" ]; then echo "no warm workspace" >&2; exit 1; fi
+    : > "$FAKE_LOG/claimed"
+    echo '{"workspace": "w-1", "machine": "m-1", "allocation": "warm"}'
+    ;;
+  "keys push") echo "ssh unreachable" >&2; exit 1 ;;""",
+    )
+    monkeypatch.setenv("FAKE_DESTROY", "1")
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+
+    async def judge(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a"}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    async def stub_start(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    execs = {**EXECUTORS, "run.start": stub_start, "judge": judge, "react": noop, "publish": noop, "title": noop}
+    db_path = run.HOME / "log.db"
+    server = Daemon(Log(db_path), execs, now=lambda: clock[0])
+    server.submit("owner.said", "C1/1.0", {"text": "run it", "channel": "C1"})
+    await settle(server)
+    tid = f"task-{server.submit('task', 'ask-1', {'brief': 'fail setup', 'role': role, **task_extra}).seq}"
+    await settle(server)
+
+    # First run claimed w-1, wrote header, failed keys push, handed w-1 to durable Release; retry refused claim.
+    runs = sorted(
+        (r for r in server.state.of(Run) if r.about == tid and r.role != "judge"), key=lambda r: run.seq(r.id)
+    )
+    assert len(runs) == 2 and all(r.outcome == "unstarted" for r in runs)
+    r1, r2 = runs
+    assert r1.stream and run.header(Path(r1.stream))[0]["workspace"] == "w-1" and r1.workspace is None
+    assert r2.stream is None and r2.workspace is None
+    rel_id = f"release-{r1.id}"
+    assert server.state[rel_id].open and server.state[rel_id].workspace == "w-1"
+    assert not any(e.kind == "run.start" for _, e in server.log.pending())
+    assert "effect.failed:run.start" not in server.state.defects
+    assert "effect.failed:host.release" not in server.state.defects
+    calls = (fakes / "cc-remote").read_text().splitlines()
+    assert calls.count("destroy w-1 --config c.yaml") == 1
+    server.log.db.close()
+
+    # Restart + replay (both persisted state load and rebuild=True) preserve durable Release ownership.
+    rebuilt = Log(db_path).replay(rebuild=True)
+    assert rebuilt[rel_id].open and rebuilt[rel_id].workspace == "w-1"
+    second = Daemon(Log(db_path), execs, now=lambda: clock[0])
+    second.started()
+    second.resume()
+    await settle(second)
+    assert second.state[rel_id].open and second.state[rel_id].workspace == "w-1"
+
+    # First deadline retry still fails while provider reports w-1 present -> Release stays open with workspace.
+    clock[0] = second.state[rel_id].wait.deadline
+    second.drain()
+    await settle(second)
+    assert second.state[rel_id].open and second.state[rel_id].tries == 1 and second.state[rel_id].workspace == "w-1"
+    assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 2
+
+    # Next retry sees destroy error + provider confirms w-1 gone -> host.released drops Release cleanly.
+    monkeypatch.setenv("FAKE_RECORDED", "[]")
+    clock[0] = second.state[rel_id].wait.deadline
+    second.drain()
+    await settle(second)
+    assert rel_id not in second.state.subjects
+    assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 3
+    second.log.db.close()
+
+
+@pytest.mark.parametrize("race", ["stop-closed", "stop-open", "timeout-closed"])
+@pytest.mark.parametrize(
+    ("role", "task_extra"),
+    [
+        pytest.param("builder", {}, id="worker"),
+        pytest.param("job", {"needs": {"command": "echo hi"}}, id="box-job"),
+    ],
+)
+async def test_start_failure_racing_with_stop_or_timeout_preserves_outcome_and_releases_workspace(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, race: str, role: str, task_extra: dict[str, Any]
+) -> None:
+    clock = [1000.0]
+    wrap_cc_remote(fakes, '  "keys push") echo "ssh unreachable" >&2; exit 1 ;;')
+    failed_start, gate = asyncio.Event(), asyncio.Event()
+    stop_gate = asyncio.Event()
+
+    async def judge(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a"}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    first_run: list[str] = []
+
+    async def gated_start(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "owner"}
+        if first_run:
+            return "run.ended", effect.data["run"], {"outcome": "unstarted", "result": "skipped retry"}
+        first_run.append(effect.data["run"])
+        outcome = await EXECUTORS["run.start"](id, effect, state)
+        failed_start.set()
+        await gate.wait()
+        return outcome
+
+    async def gated_stop(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        if race == "stop-open":
+            await stop_gate.wait()
+        return await EXECUTORS["run.stop"](id, effect, state)
+
+    execs = {
+        **EXECUTORS,
+        "run.start": gated_start,
+        "run.stop": gated_stop,
+        "judge": judge,
+        "react": noop,
+        "publish": noop,
+        "title": noop,
+    }
+    server = Daemon(Log(run.HOME / "log.db"), execs, now=lambda: clock[0])
+    server.submit("owner.said", "C1/1.0", {"text": "run it", "channel": "C1"})
+    await settle(server)
+    tid = f"task-{server.submit('task', 'ask-1', {'brief': 'race', 'role': role, **task_extra}).seq}"
+    await asyncio.wait_for(failed_start.wait(), 5.0)
+    [rid] = first_run
+
+    if race == "stop-closed":
+        server.submit("task.stopped", tid, {"why": "cancel"})
+        await until_true(lambda: not server.state[rid].open)
+        expected_outcome, expected_result = "stopped", "stopped: cancel"
+    elif race == "stop-open":
+        server.submit("task.stopped", tid, {"why": "cancel"})
+        assert server.state[rid].open and not server.state[tid].open
+        expected_outcome, expected_result = "stopped", "stopped: cancel"
+    else:
+        clock[0] = server.state[rid].wait.deadline
+        server.drain()
+        assert not server.state[rid].open
+        expected_outcome, expected_result = "lost", "lost: run never started"
+
+    gate.set()
+    stop_gate.set()
+    await settle(server)
+    assert server.state[rid].outcome == expected_outcome and server.state[rid].result == expected_result
+    assert server.state[rid].workspace is None
+    assert f"release-{rid}" not in server.state.subjects
+    assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 1
+    assert not any(k.startswith(("effect.failed", "host.unreleased")) for k in server.state.defects)
+    server.log.db.close()
+
+
+async def test_start_failure_rejects_unwritten_or_mismatched_header_and_preserves_prior_workspace_reuse(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. Empty workspace or missing/mismatched header on disk hands off nothing (no ownerless/wrong-target Release).
+    wrap_cc_remote(
+        fakes,
+        """  "pool claim") echo '{"workspace": "", "machine": "m-1"}' ;;
+  "keys push") echo "ssh unreachable" >&2; exit 1 ;;""",
+    )
+    s_empty = routed()
+    s_empty("task", "ask-1", brief="empty ws")
+    eff = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    k, sub, data = await run.start("3.0", eff, s_empty.state)
+    assert (k, sub, data["outcome"]) == ("run.ended", "run-3", "unstarted")
+    assert "stream" not in data and "workspace" not in data
+
+    # Tampered/mismatched header on disk when setup fails hands off nothing.
+    wrap_cc_remote(fakes, '  "keys push") echo "ssh unreachable" >&2; exit 1 ;;')
+    stream_path = run.HOME / "runs" / "3.1.jsonl"
+    stream_path.parent.mkdir(parents=True, exist_ok=True)
+    orig_output = run.output
+
+    async def tamper_on_keys(*argv: str) -> bytes:
+        if "keys" in argv:
+            stream_path.write_text(
+                json.dumps({"type": "ccu.start", "host": "m-1", "workspace": "w-other", "step": "s"}) + "\n"
+            )
+            raise RuntimeError("keys failed")
+        return await orig_output(*argv)
+
+    monkeypatch.setattr(run, "output", tamper_on_keys)
+    k2, sub2, data2 = await run.start("3.1", eff, s_empty.state)
+    assert (k2, sub2, data2["outcome"]) == ("run.ended", "run-3", "unstarted")
+    assert "stream" not in data2 and "workspace" not in data2
+    monkeypatch.setattr(run, "output", orig_output)
+
+    # 2. Prior-workspace reuse (replayed header with kept=True) stays lost and never hands off as newly claimed.
+    s_keep = routed()
+    s_keep("task", "ask-1", brief="reuse")
+    prior_stream = spool(tmp_path, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-3-0"}, b"")
+    s_keep("run.started", "run-3", host="m-1", workspace="w-1", stream=str(prior_stream), pid=7)
+    s_keep.at = 10.0
+    s_keep("run.ended", "run-3", outcome="lost")
+    [retry_run] = [r for r in s_keep.state.live(Run) if r.about == "task-3"]
+    replay_stream = run.HOME / "runs" / "5.0.jsonl"
+    replay_stream.write_text(
+        json.dumps({"type": "ccu.start", "host": "m-1", "workspace": "w-1", "kept": True, "step": "ccu-3-0"}) + "\n"
+    )
+    eff_retry = Effect("run.start", {"run": retry_run.id, "role": "builder", "about": "task-3", "lane": "lane-a"})
+    kr, subr, datar = await run.start("5.0", eff_retry, s_keep.state)
+    assert (kr, subr, datar["outcome"]) == ("run.ended", retry_run.id, "lost")
+    assert "stream" not in datar and "workspace" not in datar
+
+    # 3. Replayed newly-claimed header (crash after header write, before run.ended) fails setup without re-claiming
+    # and still hands off (stream, workspace) for both worker and box job.
+    (fakes / "cc-remote").write_text("")
+    s_rep = routed()
+    s_rep("task", "ask-1", brief="replay job", role="job", needs={"command": "echo hi"})
+    [jrun] = [r for r in s_rep.state.live(Run) if r.about == "task-3"]
+    job_stream = run.HOME / "runs" / "7.0.jsonl"
+    job_head = {"type": "ccu.start", "driver": run.BOX, "host": "m-1", "workspace": "w-rep", "step": "ccu-7-0"}
+    job_stream.write_text(json.dumps(job_head) + "\n")
+    je = Effect("run.start", {"run": jrun.id, "role": "job", "about": "task-3", "lane": "lane-a"})
+    kj, subj, dataj = await run.start("7.0", je, s_rep.state)
+    assert (kj, subj, dataj["outcome"], dataj["stream"], dataj["workspace"]) == (
+        "run.ended",
+        jrun.id,
+        "unstarted",
+        str(job_stream),
+        "w-rep",
+    )
+    assert not any(c.startswith("pool claim") for c in (fakes / "cc-remote").read_text().splitlines())
+
 
 async def test_the_follower_reads_only_what_was_appended_each_time_it_is_woken(tmp_path: Path) -> None:
     body = MAC.read_bytes() + (run.EXIT + "0}\n").encode()

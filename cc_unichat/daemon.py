@@ -233,11 +233,12 @@ class Daemon:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
-        if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
+        closed = outcome is not None and outcome[0] == "run.ended" and not self.state[outcome[1]].open
+        if outcome is None or (closed and not (outcome[2].get("stream") and outcome[2].get("workspace"))):
             self.log.drop(id)
             return
         kind, subject, data = outcome
-        if kind == "run.ended":
+        if kind == "run.ended" and self.state[subject].open:
             data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 
