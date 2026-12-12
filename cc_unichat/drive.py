@@ -517,11 +517,15 @@ def drive_rule(
         return f"{subject} is already closed" if not target.open else f"{subject} has no lane yet"
     if not isinstance(target, Ask | Lane):
         return f"{subject} is not a lane or ask"
-    lid = target.id if isinstance(target, Lane) else target.lane
-    if lid and isinstance(ln := subjects.get(lid), Lane) and ln.stopped is not None:
-        return f"{lid} is stopped: {ln.stopped}"
+    if why := reduce.stopped_msg(subjects, subject):
+        return why
     try:
-        compile_drive(data.get("drive"), local=local, subjects=subjects, lane=lid)
+        compile_drive(
+            data.get("drive"),
+            local=local,
+            subjects=subjects,
+            lane=target.id if isinstance(target, Lane) else target.lane,
+        )
     except DriveError as err:
         return str(err)
     return None
@@ -530,8 +534,8 @@ def drive_rule(
 def kind_rule(subjects: Mapping[str, Subject], lane_id: str, data: Mapping[str, Any]) -> str | None:
     if not isinstance(ln := subjects.get(lane_id), Lane):
         return f"{lane_id} is not a lane"
-    if ln.stopped is not None:
-        return f"{lane_id} is stopped: {ln.stopped}"
+    if why := reduce.stopped_msg(subjects, lane_id):
+        return why
     if not is_name(name := data.get("name")):
         return f"invalid kind name {name!r}"
     if ex := sorted(set(data) - {"name", "replace", "run", "ledger", *KIND_KEYS}):

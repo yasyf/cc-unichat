@@ -145,8 +145,7 @@ def ask_row(
 def task_row(state: State, t: Task, runs: Sequence[Run], prior: Sequence[dict[str, Any]], at: float) -> dict[str, Any]:
     row = {f: getattr(t, f) for f in ("id", "brief", "ask", "lane", "rank", "open", "outcome", "role")}
     row |= {"title": pages.heading(t.title, t.brief), "runs": [r.id for r in runs]}
-    info = dict(zip(("status", "reason", "progress", "attempts"), pages.task_info(state, t, runs, prior, at)))
-    return row | info
+    return row | dict(zip(("status", "reason", "progress", "attempts"), pages.task_info(state, t, runs, prior, at)))
 
 
 def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Sequence[Post]]) -> dict[str, Any]:
