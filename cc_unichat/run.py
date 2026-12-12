@@ -36,6 +36,7 @@ from .pages import AskSummary, ask_status, ask_summaries, deliverable_items, run
 from .speak import ROLES, flat, prefix, system, told
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
+FOLLOW_BACKOFF, FOLLOW_MAX_WAIT, follow_wait = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0), 600.0, effects.wait
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
@@ -968,6 +969,8 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
     if done := ended_from(run, inspect_stream(path), path):
         return done
     paid = await cursor_paid(client, head, rid)
+    if done := ended_from(run, inspect_stream(path), path):
+        return done
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
     why = None if code is not None else (res or f"lost: cursor run {rid or aid} ended with status {status}")
     rec = {"type": "result", "subtype": "success" if code == 0 else "error", "is_error": code != 0}
@@ -1147,40 +1150,78 @@ class BoxHost(Host):
         return {"host": head.get("host"), "workspace": workspace}
 
 
+def cursor_retry_delay(err: BaseException, attempt: int) -> float | None:
+    if isinstance(err, httpx.HTTPStatusError):
+        if (code := err.response.status_code) not in (408, 429) and not 500 <= code < 600:
+            return None
+        ra = effects.retry_after(err.response.headers.get("retry-after"))
+        return None if ra is not None and ra > FOLLOW_MAX_WAIT else max(FOLLOW_BACKOFF[attempt], ra or 0.0)
+    return FOLLOW_BACKOFF[attempt] if isinstance(err, (httpx.TransportError, httpx.StreamError, TimeoutError)) else None
+
+
 class CursorHost(Host):
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         return await cursor_settle(cursor_client(), stream, info[0], run, progress=info[4], found=info[2])
 
     async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome:
         head, progress, last_id = info[0], info[4], info[7]
-        aid, client, saw, since = head["agent_id"], cursor_client(), False, (loop := asyncio.get_running_loop()).time()
-        try:
-            async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
-                while True:
-                    try:
-                        window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
-                        due = None if not saw else since + window - loop.time()
-                        if due is not None and due <= 0:
-                            raise TimeoutError
-                        eid, kind, data = await asyncio.wait_for(anext(it), due)
-                    except TimeoutError:
-                        step = {"progress": progress} if progress and progress != run.progress else {}
-                        return "run.alive", run.id, {"offset": stream.stat().st_size} | step
-                    except StopAsyncIteration:
-                        break
-                    entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
-                    with stream.open("a") as out:
-                        out.write(json.dumps(entry) + "\n")
-                    saw, progress = True, summary(entry) or progress
-                    if kind == "done":
-                        break
-                    if (kind == "status" and data.get("status") in TERMINAL) or kind in ("result", "error"):
-                        st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
-                        txt = (data.get("message") or data.get("code")) if kind == "error" else data.get("text")
-                        return await cursor_settle(client, stream, head, run, status=st, result=txt)
-        except httpx.HTTPError:
-            pass
-        return await cursor_settle(client, stream, head, run, progress=progress, offset=saw)
+        aid, client, saw, loop = head["agent_id"], cursor_client(), False, asyncio.get_running_loop()
+        since, waited, attempt, terminal = loop.time(), 0.0, 0, {}
+        while True:
+            err: BaseException | None = None
+            if not terminal:
+                opened = loop.time()
+                try:
+                    async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
+                        while True:
+                            try:
+                                window = min(STEP, ALIVE) if saw and progress and progress != run.progress else ALIVE
+                                if (due := opened + window - loop.time()) <= 0:
+                                    raise TimeoutError
+                                eid, kind, data = await asyncio.wait_for(anext(it), due)
+                            except TimeoutError:
+                                if not saw:
+                                    break
+                                step = {"progress": progress} if progress and progress != run.progress else {}
+                                return "run.alive", run.id, {"offset": stream.stat().st_size} | step
+                            except StopAsyncIteration:
+                                break
+                            entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
+                            with stream.open("a") as out:
+                                out.write(json.dumps(entry) + "\n")
+                            saw, progress, last_id = True, summary(entry) or progress, eid or last_id
+                            if kind == "done":
+                                break
+                            if (kind == "status" and data.get("status") in TERMINAL) or kind in ("result", "error"):
+                                st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
+                                txt = (data.get("message") or data.get("code")) if kind == "error" else data.get("text")
+                                terminal = {"status": st, "result": txt}
+                                break
+                except httpx.HTTPStatusError as e:
+                    code, ra = e.response.status_code, effects.retry_after(e.response.headers.get("retry-after"))
+                    if code != 404 and (code == 429 or ra is not None or cursor_retry_delay(e, 0) is None):
+                        err = e
+                except (httpx.TransportError, httpx.StreamError):
+                    pass
+            if done := ended_from(run, inspect_stream(stream), stream):
+                return done
+            if err is None:
+                kw = terminal or {"progress": progress, "offset": True}
+                try:
+                    outcome = await cursor_settle(client, stream, head, run, **kw)
+                except (httpx.HTTPError, TimeoutError) as e:
+                    err = e
+            elapsed = max(loop.time() - since, waited)
+            if err is None:
+                if outcome[0] == "run.ended" or saw or elapsed >= ALIVE or attempt >= len(FOLLOW_BACKOFF):
+                    return outcome
+                delay = min(FOLLOW_BACKOFF[attempt], ALIVE - elapsed)
+            elif attempt >= len(FOLLOW_BACKOFF) or (delay := cursor_retry_delay(err, attempt)) is None:
+                raise err
+            await follow_wait(delay)
+            waited, attempt = elapsed + delay, attempt + 1
+            if done := ended_from(run, inspect_stream(stream), stream):
+                return done
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         aid, client = head["agent_id"], cursor_client()

@@ -235,6 +235,11 @@ class Daemon:
         kind, subject, data = outcome
         if kind == "run.ended":
             data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+        elif kind == "run.alive" and "offset" not in data and effect.kind == "run.check":
+            run = self.state.subjects.get(subject)
+            live = isinstance(run, Run) and run.open and run.stream and not reduce.task_stopped(self.state, run)
+            if live and not any(e.kind == "run.follow" and e.data["run"] == subject for _, e in self.log.pending()):
+                data = {**data, "offset": p.stat().st_size if (p := Path(run.stream)).is_file() else 0}
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 
     def arm(self) -> None:
