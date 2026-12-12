@@ -507,7 +507,14 @@ def test_cli_dag_options_and_schedule_command(monkeypatch: pytest.MonkeyPatch) -
     r3 = runner.invoke(cli.main, ["schedule", "task-4", "--priority", "10", "--ledger", "boosted"])
     r4 = runner.invoke(cli.main, ["schedule", "task-4", "--after", "task-2", "--after", "task-5"])
     r5 = runner.invoke(cli.main, ["schedule", "task-4", "--clear-after"])
-    assert all(r.exit_code == 0 for r in (r1, r2, r3, r4, r5))
+    r6 = runner.invoke(
+        cli.main,
+        ["schedule", "task-4", "--replace-after", "dec-1=dec-2", "--replace-after", "task-3=task-9", "--priority", "4"],
+    )
+    r7 = runner.invoke(
+        cli.main, ["schedule", "task-4", "--replace-after", "dec-1=dec-2", "--after", "dec-2", "--after", "task-6"]
+    )
+    assert all(r.exit_code == 0 for r in (r1, r2, r3, r4, r5, r6, r7))
     assert sent == [
         ("task", "ask-1", {"brief": "Child", "role": "builder", "after": ["task-2", "task-3"], "priority": 5}),
         (
@@ -524,15 +531,34 @@ def test_cli_dag_options_and_schedule_command(monkeypatch: pytest.MonkeyPatch) -
         ("task.updated", "task-4", {"priority": 10, "ledger": "boosted"}),
         ("task.updated", "task-4", {"after": ["task-2", "task-5"]}),
         ("task.updated", "task-4", {"after": []}),
+        ("task.updated", "task-4", {"priority": 4, "replace_after": {"dec-1": "dec-2", "task-3": "task-9"}}),
+        ("task.updated", "task-4", {"after": ["dec-2", "task-6"], "replace_after": {"dec-1": "dec-2"}}),
     ]
 
     assert runner.invoke(cli.main, ["schedule", "task-4"]).exit_code == 2
     assert runner.invoke(cli.main, ["schedule", "task-4", "--after", "task-2", "--clear-after"]).exit_code == 2
+    assert (
+        runner.invoke(cli.main, ["schedule", "task-4", "--replace-after", "dec-1=dec-2", "--clear-after"]).exit_code
+        == 2
+    )
+    for bad in ("dec-1", "=dec-2", "dec-1=", "dec-1=dec-2=dec-3"):
+        assert runner.invoke(cli.main, ["schedule", "task-4", "--replace-after", bad]).exit_code == 2
+    assert (
+        runner.invoke(
+            cli.main, ["schedule", "task-4", "--replace-after", "dec-1=dec-2", "--replace-after", "dec-1=dec-3"]
+        ).exit_code
+        == 2
+    )
     assert runner.invoke(cli.main, ["task", "ask-1", "cb", "--at", "20m", "--after", "task-2"]).exit_code == 2
     assert runner.invoke(cli.main, ["task", "ask-1", "cb", "--at", "20m", "--priority", "0"]).exit_code == 2
 
     shown = cli.usage()
-    assert "ccu schedule TASK" in shown and "--after TASK" in shown and "--priority INT" in shown
+    assert (
+        "ccu schedule TASK" in shown
+        and "--after TASK" in shown
+        and "--replace-after OLD=NEW" in shown
+        and "--priority INT" in shown
+    )
 
 
 @pytest.mark.parametrize("seed", range(100))
