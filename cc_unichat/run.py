@@ -36,6 +36,7 @@ from .pages import AskSummary, ask_status, ask_summaries, deliverable_items, run
 from .speak import ROLES, flat, prefix, system, told
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
+FOLLOW_BACKOFF, follow_wait = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0), effects.wait
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
@@ -80,10 +81,9 @@ def ask_facts(state: State, ask: object) -> dict[str, Any]:
     if not (isinstance(ask, Ask) and (ask.source == ask.id or ask.source not in state.subjects)):
         return {}
     live = sorted(reduce.live_tasks(state, ask), key=lambda t: seq(t.id))
-    last: dict[str, Any] | None = None
-    if pub := [p for p in reduce.updates_for(state, ask) if p.ref]:
-        last = {"post": (p := pub[-1]).id, "at": spend.clock(state, p.at), "summary": flat(p.doc)[:200]}
-        last |= {"lands": spend.clock(state, p.lands)} if p.lands is not None else {}
+    p = next((p for p in reversed(reduce.updates_for(state, ask)) if p.ref), None)
+    last = {"post": p.id, "at": spend.clock(state, p.at), "summary": flat(p.doc)[:200]} if p else None
+    last = last | {"lands": spend.clock(state, p.lands)} if last and p.lands is not None else last
     return {"running": [task_row(state, t) for t in live], "last_told": last}
 
 
@@ -114,24 +114,18 @@ def subject_row(s: Subject) -> dict[str, Any]:
 
 
 def lineage_set(edges: Sequence[tuple[str, str]], *seeds: str) -> set[str]:
-    if not seeds:
-        return set()
-    up: dict[str, set[str]] = {}
-    down: dict[str, set[str]] = {}
-    for parent, child in edges:
-        up.setdefault(child, set()).add(parent)
-        down.setdefault(parent, set()).add(child)
-
-    def walk(adj: Mapping[str, set[str]]) -> set[str]:
+    def walk(rev: bool) -> set[str]:
+        adj: dict[str, set[str]] = {}
+        for parent, child in edges:
+            adj.setdefault(child if rev else parent, set()).add(parent if rev else child)
         found, todo = set(seeds), list(seeds)
         while todo:
-            for nxt in adj.get(todo.pop(), ()):
-                if nxt not in found:
-                    found.add(nxt)
-                    todo.append(nxt)
+            fresh = adj.get(todo.pop(), set()) - found
+            found |= fresh
+            todo.extend(fresh)
         return found
 
-    return walk(up) | walk(down)
+    return walk(True) | walk(False) if seeds else set()
 
 
 def ruling_scopes(state: State, subject: Subject, seen: set[str], lane: str | None) -> set[str]:
@@ -154,12 +148,13 @@ def projection(state: State, about: str) -> dict[str, Any]:
     subject = state[about]
     ids = [about, getattr(subject, "ask", None), getattr(subject, "lane", None)]
     line = [state[id] for id in dict.fromkeys(ids) if id in state.subjects]
-    seen, lane = {s.id for s in line}, next((s.id for s in line if isinstance(s, Lane)), None)
+    bound = next((s for s in line if isinstance(s, Lane)), None)
+    seen, lane = {s.id for s in line}, bound.id if bound else None
     work = [s for s in state.subjects.values() if s.open and lane and getattr(s, "lane", None) == lane]
     asks = {a.id for a in state.live(Ask) if a.lane == lane}
     all_tasks = [t for t in state.of(Task) if t.ask in asks and t.id not in seen]
     owners = [r for r in state.of(Run) if r.about == lane and r.role == "owner" and r.outcome == "ok"]
-    last = max(owners, key=lambda r: r.finished or 0.0) if owners else None
+    last = max(owners, key=lambda r: r.finished or 0.0, default=None)
     after = (last.started or 0.0) if last else 0.0
     live_tasks = {t.id for t in all_tasks if t.outcome != "stopped"}
     fresh = [r for r in state.of(Run) if r.about in live_tasks and r.role != "judge" and r.finished is not None]
@@ -176,9 +171,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
         {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
         | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
         | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
+        | ({"slots_all_busy": n} if (n := len(slotless(state, t))) else {})
         for t in tasks
     ]
-    told = [t | ({"slots_all_busy": n} if (n := len(slotless(state, s))) else {}) for t, s in zip(told, tasks)]
     slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"caps": lane_caps(state, subject)} if is_lane else {})
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
@@ -187,26 +182,21 @@ def projection(state: State, about: str) -> dict[str, Any]:
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
-    bound = state[lane] if lane and isinstance(state.subjects.get(lane), Lane) else None
     out |= {"ledger": list(recent)} if bound and (recent := bound.ledger[bound.briefed :]) else {}
     out |= {"brief": bound.brief} if bound and bound.brief else {}
     return out | ({"context": context.index_rows(state, bound.context)} if bound and bound.context else {})
 
 
 def normalized(proj: Mapping[str, Any]) -> dict[str, Any]:
-    raw: dict[str, Any] = json.loads(json.dumps(proj, default=sorted))
-    out: dict[str, Any] = {}
-    for key, value in raw.items():
-        if key == "returns":
-            continue
-        if key == "subject" and isinstance(value, dict):
-            out[key] = {k: v for k, v in value.items() if k not in LANE_QUIET}
-        elif id_list(value):
-            skip = RUN_QUIET if key == "runs" else ITEM_QUIET
-            out[key] = [{k: v for k, v in item.items() if k not in skip} for item in value]
-        else:
-            out[key] = value
-    return out
+    def scrub(k: str, v: Any) -> Any:
+        if k == "subject" and isinstance(v, dict):
+            return {f: x for f, x in v.items() if f not in LANE_QUIET}
+        if id_list(v):
+            skip = RUN_QUIET if k == "runs" else ITEM_QUIET
+            return [{f: x for f, x in item.items() if f not in skip} for item in v]
+        return v
+
+    return {k: scrub(k, v) for k, v in json.loads(json.dumps(proj, default=sorted)).items() if k != "returns"}
 
 
 def id_list(value: Any) -> bool:
@@ -230,8 +220,7 @@ def projection_diff(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict
             delta[key] = None if now is None else "changed"
             continue
         prev, kept = {item["id"]: item for item in was or []}, {item["id"] for item in now or []}
-        moved = [item for item in now or [] if prev.get(item["id"]) != item]
-        rows = [short_row(item) for item in moved]
+        rows = [short_row(item) for item in now or [] if prev.get(item["id"]) != item]
         delta[key] = rows + [{"id": id, "removed": True} for id in prev if id not in kept]
     return delta
 
@@ -261,7 +250,6 @@ def command(
         base = command("owner", None, local, model, project_rules, root=root)[0][:-1]
         return [*base, "-c", codex.gate(PROFILES["role"][role]["verbs"]), "--ephemeral", "fork", fork, "-"], b""
     session, profile = PROFILES["session"], PROFILES["role"][role]
-
     lead = system(role) if role in ROLES else f"{prefix()}\n\n{told(role)}"
     lead = f"{lead}\n\n{config.text('roles/running.md')}" if role == "owner" else lead
     verbs = profile.get("verbs", ["problem", "tell"])
@@ -277,8 +265,7 @@ def command(
         return codex.argv(picked, profile["effort"], rules, resume=resume, instructions=inst, config=cfg), b""
     excluded = [str(Path.home() / ".claude" / "CLAUDE.md"), str(HOME / "checkouts/**")]
     extra = {"claudeMdExcludes": excluded} if local else {}
-    tools = [",".join(names) for names in (session["disallowed"], session["denied"]) if names]
-    denied = [arg for names in tools for arg in ("--disallowedTools", names)]
+    denied = [a for ns in (session["disallowed"], session["denied"]) if ns for a in ("--disallowedTools", ",".join(ns))]
     argv = ["claude", "-p", *session["args"], *denied, "--model", profile["model"], "--effort", profile["effort"]]
     argv += ["--strict-mcp-config"] if profile.get("strict_mcp", True) else []
     if (role != "owner" or root) and (advisor := (model if model and role == "owner" else profile.get("advisor"))):
@@ -290,13 +277,9 @@ def command(
 
 
 async def remember_secrets(*, fresh: bool = False) -> list[str]:
-    missing: list[str] = []
-    for name in sorted(config.settings()["secrets"].keys() - config.kept()):
-        if value := await config.secret(name, fresh=fresh):
-            os.environ[name] = value
-        else:
-            missing.append(name)
-    return missing
+    vals = {n: await config.secret(n, fresh=fresh) for n in sorted(config.settings()["secrets"].keys() - config.kept())}
+    os.environ.update({n: v for n, v in vals.items() if v})
+    return [n for n, v in vals.items() if not v]
 
 
 async def inherited_env() -> dict[str, str]:
@@ -326,8 +309,7 @@ def returned(state: State, event: Event) -> dict[str, Any]:
     if isinstance(p := state.subjects.get(pid), Post) and (p.returned or event.kind == "deadline.fired" and not p.open):
         return {"returned": list(p.returned) or [f"it could not be updated after {p.tries} tries"], "doc": p.doc}
     if event.kind == "effect.failed":
-        op = state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
-        if isinstance(op, context.Pending):
+        if isinstance(op := state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}"), context.Pending):
             return {"context": asdict(op)}
     if event.kind == "run.alive" and isinstance(r := state.subjects.get(event.subject), Run) and r.warned:
         hours = round((event.at - r.started) / 3600, 1) if r.started is not None else 0.0
@@ -592,8 +574,7 @@ async def start_job(
         if kind == "local":
             trees: list[Path] = []
             if task.repo and not gate.exists():
-                target = REPOS.get(task.repo)
-                if not (target and target.clone):
+                if not ((target := REPOS.get(task.repo)) and target.clone):
                     raise RuntimeError(f"{task.repo} has no local clone configured for --host local")
                 trees = [await checkout(id, target.clone, target.name, ref)]
             elif ref and not task.repo:
@@ -681,27 +662,23 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             started = {"stream": str(stream), "pid": None, "host": head["host"], "model": head["model"], "read": read}
             return "run.started", data["run"], started
         sprite, step = profile["host"] == "remote", "ccu-" + id.replace(".", "-")
-        owner = data["role"] == "owner"
-        resuming = not sprite and profile.get("resume", True)
+        owner, resuming = data["role"] == "owner", not sprite and profile.get("resume", True)
         since = bound.curated if owner and bound else 0.0
         prior = warm_run(state, data["about"], time.time(), since=since) if resuming else None
         resume, events_only, changed = prior.session if prior else None, False, None
         if owner:
             current = projection(state, data["about"])
-            if prior is not None:
-                sent_run, sent = SENT.get(data["about"], (None, {}))
-                if sent_run == prior.id:
-                    changed, events_only = projection_diff(sent, current), True
-                else:
-                    resume = None
+            if prior and (sent := SENT.get(data["about"])) and sent[0] == prior.id:
+                changed, events_only = projection_diff(sent[1], current), True
+            else:
+                resume = None
             if not gate.exists():
                 SENT[data["about"]] = (data["run"], current)
         cold = owner and not events_only and bound and bound.context
         notes = await context.notes_for(bound.context, bound.id) if cold else None
         body = prompt(state, data, resumed=events_only, changed=changed, notes=notes)
         picked, root = bound.model if bound else None, not (bound and bound.parent)
-        had_head = bool(head)
-        found = await kept(state, data["about"]) if sprite and not had_head else None
+        found = await kept(state, data["about"]) if sprite and not head else None
         resume = found["session"] if found and not found["step"] else resume
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
         argv, lead = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
@@ -713,7 +690,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         elif found:
             head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
             head["step"] = found["step"] or step
-        elif not had_head:
+        elif not head:
             await refresh_remote_config(claim := remote("pool", "claim", step))
             c = json.loads(await output(*claim))
             head = {"type": "ccu.start", "host": c["machine"], "workspace": c["workspace"], "step": step}
@@ -732,9 +709,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
-        roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local = {} if sprite else await environment(data["run"], data["role"])
-        local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
+        local |= {v: str(t) for v, r in PROFILES["session"]["roots"].items() for t in trees if t.name == Path(r).name}
         pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees)
     except Exception as error:
         prior_ws = {
@@ -902,17 +878,13 @@ def cost(message: Mapping[str, Any]) -> tuple[float, dict[str, int]]:
 
 
 def spent(paid: Mapping[str, tuple[float, dict[str, int]]]) -> dict[str, Any]:
-    tokens: Counter[str] = Counter()
-    for _, counts in paid.values():
-        tokens.update(counts)
+    tokens = sum((Counter(counts) for _, counts in paid.values()), Counter())
     last = list(paid.values())[-1][1] if paid else {}
     ctx = sum(v for k, v in last.items() if not k.endswith("/output"))
     return {"dollars": sum(dollars for dollars, _ in paid.values()), "tokens": dict(tokens), "context": ctx}
 
 
 def silent(stream: Path) -> str | None:
-    """Why a fresh step that exited having written nothing past its head never ran: the last line its follower said.
-    A step on a kept box holds earlier work, so its silence is a loss, never a start to throw away."""
     first, _, rest = stream.read_bytes().partition(b"\n")
     if parse_json(first).get("kept") or any(parse_json(line).get("type") != "ccu.exit" for line in rest.splitlines()):
         return None
@@ -971,11 +943,10 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
             return "run.alive", run.id, out | ({"offset": path.stat().st_size} if kw.get("offset") else {})
     if done := ended_from(run, inspect_stream(path), path):
         return done
-    paid = await cursor_paid(client, head, rid)
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
     why = None if code is not None else (res or f"lost: cursor run {rid or aid} ended with status {status}")
     rec = {"type": "result", "subtype": "success" if code == 0 else "error", "is_error": code != 0}
-    rec |= {"result": res or why, "session_id": aid} | paid
+    rec |= {"result": res or why, "session_id": aid} | await cursor_paid(client, head, rid)
     exit_line = json.dumps({"type": "ccu.exit", "code": code, "why": why}) if why else EXIT + f"{json.dumps(code)}}}"
     with path.open("a") as out:
         out.write(json.dumps(rec) + "\n" + exit_line + "\n")
@@ -1023,10 +994,6 @@ async def box_workspaces() -> list[dict[str, Any]]:
     return json.loads(await output(*remote("status")))["workspaces"] or []
 
 
-def attach_argv(head: Mapping[str, Any], offset: int) -> list[str]:
-    return remote("step", "attach", head["host"], head["step"], "--offset", str(offset))
-
-
 async def step_state(box_host: str, step: str) -> tuple[str, str]:
     argv = [*remote("step", box_host), "--", "python3", "-c", STEP_PROBE, step]
     try:
@@ -1036,14 +1003,11 @@ async def step_state(box_host: str, step: str) -> tuple[str, str]:
     lines = [line.strip() for line in said.splitlines() if line.strip().startswith("ccu.step:")]
     if not lines:
         return "unknown", f"unexpected probe output: {said.strip()[:120] or 'empty'}"
-    _, kind, *rest = lines[-1].split(":", 2)
-    detail = rest[0] if rest else ""
+    _, kind, detail = (*lines[-1].split(":", 2), "")[:3]
     return (kind, detail) if kind in ("running", "ended") else ("unknown", detail or "unknown")
 
 
 async def kept(state: State, about: str) -> dict[str, Any] | None:
-    """Where a lost builder's work lives: its step, which `step --id` follows if it started and starts if it never did,
-    or, once that step ended unfinished, its session to resume on the same box."""
     ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
     last = max(ended, key=lambda r: r.finished, default=None)
     if not (last and last.outcome == "lost" and last.host and last.stream):
@@ -1092,18 +1056,18 @@ def pushed(host: str, said: bytes) -> None:
     KEYS[host] = max(expiry, time.time() + RENEW + 60)
 
 
-async def renewing(host: str) -> None:
-    try:
-        pushed(host, await asyncio.wait_for(output(*remote("keys", "push", host)), RENEW_TIMEOUT))
-    except Exception:
-        KEYS[host] = time.time() + RENEW + 60
-
-
 def renew(host: str | None) -> asyncio.Task[None] | None:
     if not host or host in RENEWING or KEYS.get(host, 0.0) - time.time() > RENEW:
         return None
     KEYS[host] = time.time() + RENEW + 60
-    task = RENEWING[host] = asyncio.create_task(renewing(host))
+
+    async def push() -> None:
+        try:
+            pushed(host, await asyncio.wait_for(output(*remote("keys", "push", host)), RENEW_TIMEOUT))
+        except Exception:
+            KEYS[host] = time.time() + RENEW + 60
+
+    task = RENEWING[host] = asyncio.create_task(push())
     task.add_done_callback(lambda t: RENEWING.pop(host, None) if RENEWING.get(host) is t else None)
     return task
 
@@ -1133,7 +1097,7 @@ class BoxHost(Host):
                     stream, run.id, result, why=f"lost: box {box_host} ({workspace or '?'}) is gone"
                 )
             gate.unlink(missing_ok=True)
-            argv = attach_argv(head, size - skip)
+            argv = remote("step", "attach", head["host"], head["step"], "--offset", str(size - skip))
             return "run.alive", run.id, {"pid": detach(argv, stream, b"", gate)} | step
 
         task = ATTACHING[run.id] = asyncio.create_task(reattach())
@@ -1151,40 +1115,78 @@ class BoxHost(Host):
         return {"host": head.get("host"), "workspace": workspace}
 
 
+def cursor_retry_delay(err: BaseException, attempt: int) -> float | None:
+    if isinstance(err, httpx.HTTPStatusError):
+        if (code := err.response.status_code) not in (408, 429) and not 500 <= code < 600:
+            return None
+        ra = effects.retry_after(err.response.headers.get("retry-after"))
+        return min(FOLLOW_BACKOFF[-1], max(FOLLOW_BACKOFF[attempt], ra or 0.0))
+    return FOLLOW_BACKOFF[attempt] if isinstance(err, (httpx.TransportError, httpx.StreamError, TimeoutError)) else None
+
+
 class CursorHost(Host):
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         return await cursor_settle(cursor_client(), stream, info[0], run, progress=info[4], found=info[2])
 
     async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome:
         head, progress, last_id = info[0], info[4], info[7]
-        aid, client, saw, since = head["agent_id"], cursor_client(), False, (loop := asyncio.get_running_loop()).time()
-        try:
-            async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
-                while True:
-                    try:
-                        window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
-                        due = None if not saw else since + window - loop.time()
-                        if due is not None and due <= 0:
-                            raise TimeoutError
-                        eid, kind, data = await asyncio.wait_for(anext(it), due)
-                    except TimeoutError:
-                        step = {"progress": progress} if progress and progress != run.progress else {}
-                        return "run.alive", run.id, {"offset": stream.stat().st_size} | step
-                    except StopAsyncIteration:
-                        break
-                    entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
-                    with stream.open("a") as out:
-                        out.write(json.dumps(entry) + "\n")
-                    saw, progress = True, summary(entry) or progress
-                    if kind == "done":
-                        break
-                    if (kind == "status" and data.get("status") in TERMINAL) or kind in ("result", "error"):
-                        st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
-                        txt = (data.get("message") or data.get("code")) if kind == "error" else data.get("text")
-                        return await cursor_settle(client, stream, head, run, status=st, result=txt)
-        except httpx.HTTPError:
-            pass
-        return await cursor_settle(client, stream, head, run, progress=progress, offset=saw)
+        aid, client, saw, loop = head["agent_id"], cursor_client(), False, asyncio.get_running_loop()
+        since, waited, attempt, terminal = loop.time(), 0.0, 0, {}
+        while True:
+            err: BaseException | None = None
+            if not terminal:
+                opened = loop.time()
+                try:
+                    async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
+                        while True:
+                            try:
+                                window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
+                                due = None if not saw else opened + window - loop.time()
+                                if due is not None and due <= 0:
+                                    raise TimeoutError
+                                eid, kind, data = await asyncio.wait_for(anext(it), due)
+                            except TimeoutError:
+                                if not saw:
+                                    break
+                                step = {"progress": progress} if progress and progress != run.progress else {}
+                                return "run.alive", run.id, {"offset": stream.stat().st_size} | step
+                            except StopAsyncIteration:
+                                break
+                            entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
+                            with stream.open("a") as out:
+                                out.write(json.dumps(entry) + "\n")
+                            saw, progress, last_id = True, summary(entry) or progress, eid or last_id
+                            if kind == "done":
+                                break
+                            if (kind == "status" and data.get("status") in TERMINAL) or kind in ("result", "error"):
+                                st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
+                                txt = (data.get("message") or data.get("code")) if kind == "error" else data.get("text")
+                                terminal = {"status": st, "result": txt}
+                                break
+                except httpx.HTTPStatusError as e:
+                    if (code := e.response.status_code) != 404 and (code == 429 or cursor_retry_delay(e, 0) is None):
+                        err = e
+                except (httpx.TransportError, httpx.StreamError):
+                    pass
+            if done := ended_from(run, inspect_stream(stream), stream):
+                return done
+            if err is None:
+                kw = terminal or {"progress": progress, "offset": True}
+                try:
+                    outcome = await cursor_settle(client, stream, head, run, **kw)
+                except (httpx.HTTPError, TimeoutError) as e:
+                    err = e
+            elapsed = max(loop.time() - since, waited)
+            if err is None:
+                if outcome[0] == "run.ended" or saw or elapsed >= ALIVE or attempt >= len(FOLLOW_BACKOFF):
+                    return outcome
+                delay = min(FOLLOW_BACKOFF[attempt], ALIVE - elapsed)
+            elif attempt >= len(FOLLOW_BACKOFF) or (delay := cursor_retry_delay(err, attempt)) is None:
+                raise err
+            await follow_wait(delay)
+            waited, attempt = elapsed + delay, attempt + 1
+            if done := ended_from(run, inspect_stream(stream), stream):
+                return done
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         aid, client = head["agent_id"], cursor_client()
@@ -1252,8 +1254,7 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
         for line in lines:
             offset += len(line) + 1
             event = tr.translate(parse_json(line))
-            if event.get("type") == "assistant" and event["message"].get("usage"):
-                paid[event["message"].get("id")] = cost(event["message"])
+            paid.update(paid_map([event]))
             match event.get("type"):
                 case "result":
                     result = event
@@ -1280,10 +1281,9 @@ async def release(id: str, effect: Effect, state: State) -> Outcome:
 
 
 def read_pid(path: Path) -> int | None:
-    try:
+    with suppress(OSError, ValueError):
         return int(path.read_text().strip())
-    except (OSError, ValueError):
-        return None
+    return None
 
 
 def living(pid: int | None) -> bool:
@@ -1292,10 +1292,9 @@ def living(pid: int | None) -> bool:
     try:
         return not os.waitpid(pid, os.WNOHANG)[0]
     except ChildProcessError:
-        try:
+        with suppress(ProcessLookupError, PermissionError):
             return os.kill(pid, 0) is None
-        except (ProcessLookupError, PermissionError):
-            return False
+        return False
 
 
 def inspect_stream(stream: Path) -> Spool:
@@ -1309,10 +1308,9 @@ def inspect_stream(stream: Path) -> Spool:
     rev = list(reversed(events))
     result = next((e for e in rev if e.get("type") == "result"), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
-    paid = paid_map(events)
     progress = next((s for s in map(summary, rev) if s), None)
     last_id = next((e["event_id"] for e in rev if e.get("event_id")), None)
-    return head, skip, result, exited, progress, paid, len(raw), last_id
+    return head, skip, result, exited, progress, paid_map(events), len(raw), last_id
 
 
 @executor("run.stop")
