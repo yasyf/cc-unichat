@@ -229,13 +229,19 @@ class Daemon:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
-        closed = outcome is not None and outcome[0] == "run.ended" and not self.state[outcome[1]].open
-        if outcome is None or (closed and not outcome[2].get("workspace")):
+        if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
+            paid = {k: outcome[2][k] for k in spend.USAGE_FIELDS if outcome[2].get(k) is not None}
+            add_u = spend.usage_update(self.state, run, paid, self.state.seq + 1, late=True) is not None
+            ws = {"stream": c[0], "workspace": c[1]} if (c := reduce.claimed_ws(run, outcome[2])) else {}
+            outcome = ("run.usage", run.id, (paid if add_u else {}) | ws) if add_u or ws else None
+        if outcome is None:
             self.log.drop(id)
             return
         kind, subject, data = outcome
-        if kind == "run.ended" and self.state[subject].open:
-            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+        if kind in ("run.alive", "run.ended"):
+            stopped = reduce.stopped_outcome(self.state, self.state[subject]) if kind == "run.ended" else {}
+            ver = {"usage_v": spend.USAGE_V} if any(k in data for k in ("dollars", "tokens", "usage_key")) else {}
+            data = {**data, **stopped, **ver}
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 
     def arm(self) -> None:

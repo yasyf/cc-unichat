@@ -34,7 +34,7 @@ def queued(state: State) -> list[Task]:
 
 
 def seq(id: str) -> int:
-    return int(id.split("-")[1].split(".")[0])
+    return int(n) if "-" in id and (n := id.split("-")[1].split(".")[0]).isdigit() else 0
 
 
 def pool_cap(state: State, task: Task, pool: str) -> int:
@@ -216,12 +216,15 @@ class CursorCloud:
             return a
         return (await self.call("GET", f"/v1/agents/{aid}/runs/{rid}")).json()
 
-    async def usage(self, aid: str, rid: str | None = None) -> tuple[dict[str, Any], float]:
+    async def usage(self, aid: str, rid: str | None = None) -> tuple[dict[str, Any], float, bool]:
         r = await self.call("GET", f"/v1/agents/{aid}/usage", ok=(404,), params={"runId": rid} if rid else None)
         b = {} if r.status_code == 404 else r.json()
-        row = b["runs"][0] if rid and b.get("runs") else {}
-        u, c = (row.get("usage") if row else b.get("totalUsage")) or {}, row.get("cost") or b.get("cost") or {}
-        return u, float(c.get("chargedCents", c.get("rawCostCents", 0.0))) / 100
+        runs = b["runs"] if rid and isinstance(b.get("runs"), list) and b["runs"] else None
+        row = next((x for x in runs if (x.get("id") or x.get("runId")) == rid), None) if runs else None
+        row = row or (runs[0] if runs and len(runs) == 1 and not (runs[0].get("id") or runs[0].get("runId")) else None)
+        src = row or {} if runs else {"usage": b.get("totalUsage"), "cost": b.get("cost")}
+        u, c = src.get("usage") or {}, src.get("cost") or {}
+        return u, float(c.get("chargedCents", c.get("rawCostCents", 0.0))) / 100, bool(runs)
 
     async def stream(self, aid: str, *, last_event_id: str | None = None) -> AsyncIterator[SSE]:
         hdrs = {"Authorization": f"Bearer {self.api_key}", "Accept": "text/event-stream"}
