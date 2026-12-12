@@ -9,11 +9,24 @@ from dataclasses import replace
 from typing import Any
 
 from . import hosts, reduce
+from .changes import Change
 from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, latest_run, parse_json, seq
 from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n```", re.S)
+CODE_ROLES = frozenset(("implement", "builder", "rote"))
+FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
+REV_EM = r"_\*\*|\*\*_|\*{1,3}|_{1,2}"
+REV_ITEM_RE = re.compile(
+    rf"^(?P<em1>{REV_EM})?(?P<k>repo|branch|head(?:[_ ]sha)?)"
+    rf"(?:(?P<em2>{REV_EM})\s*:\s*|\s*:\s*(?P<em3>{REV_EM})(?:\s+|(?=`))|\s*:\s*)"
+    rf"(?P<v>`[^\s`]+`|\S+)$",
+    re.I,
+)
+REV_SEP_RE = re.compile(r"\s*(?:[,;]\s*(?:and\s+)?|\s+and\s+)\s*", re.I)
+REV_PAREN_RE = re.compile(r"\s*\(\s*(?:and\s+)?([^()]+?)\s*\)$", re.I)
+PIN_KEYS = frozenset(("repo", "ref", "branch", "rev_error"))
 TASK_ROLES = frozenset(r for r in PROFILES["role"] if r not in ("owner", "side"))
 FORBIDDEN_REV = frozenset({"owner", "side", "parent", JOB})
 TOP_KEYS = frozenset("deliverable items kinds limits".split())
@@ -31,7 +44,8 @@ RESERVED_NEEDS = frozenset(
     "after always_after pool_limit command host ref yield for yielded_run follow fyi done cleanup_for unresolved "
     "external_cloud drive item node order round reworks max_rework block_successors gate children checks review "
     "criteria check_id work fp isolated fence_seq failures history advised verdict stale_upstreams kind kind_revision "
-    "spec overrides resources teardown produces card doc research verify limits agent_id steer dropped".split()
+    "spec overrides resources teardown produces card doc research verify limits agent_id steer dropped "
+    "pinned reported repo branch rev_error".split()
 )
 DEFAULT_REWORK, MAX_REWORK, DEAD = 2, 5, frozenset(("stopped", "failed", "rejected"))
 ARTIFACT_KEYS = frozenset("path ref uri digest content text data files format media_type".split())
@@ -51,6 +65,10 @@ class DriveError(ValueError):
     def __init__(self, issues: Sequence[tuple[str, str, str]]) -> None:
         self.issues = tuple(issues)
         super().__init__("drive preflight failed:\n" + "\n".join(f"- [{i}] ({c}): {m}" for i, c, m in self.issues))
+
+
+class RevisionError(ValueError):
+    """Raised when a code work item's pushed revision is missing, invalid, or unavailable."""
 
 
 def text(v: Any) -> str | None:
@@ -90,9 +108,159 @@ def ask_works(subjects: Mapping[str, Subject], ask_id: str) -> list[Task]:
     return sorted(ws, key=lambda t: (t.needs.get("order", 0), seq(t.id), t.id))
 
 
-def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
-    """Build isolated reviewer input: artifact, criteria, and check results only."""
+def validate_revision(
+    rp: str | None, raw_sha: str | None, br: str | None, work_id: str
+) -> tuple[dict[str, str] | None, str | None]:
+    if not raw_sha:
+        return None, f"missing pushed work revision (40-char head sha) for {work_id}"
+    if not FULL_SHA.fullmatch(raw_sha):
+        return None, f"invalid pushed work head sha {raw_sha!r} (expected 40-char hex)"
+    if not rp or not VALID_REPO.fullmatch(rp):
+        return None, f"missing or invalid pushed work repo {rp!r} for {work_id}"
+    if br is not None and (not VALID_REF.fullmatch(br) or ".." in br):
+        return None, f"invalid pushed work branch {br!r} for {work_id}"
+    return {"repo": rp, "sha": raw_sha.lower()} | ({"branch": br} if br else {}), None
+
+
+def strip_code(v: str) -> str:
+    return v[1:-1].strip() if len(v) > 2 and v[0] == v[-1] == "`" and "`" not in v[1:-1] else v
+
+
+def parse_rev_line(line: str) -> list[tuple[str, str]]:
+    s = re.sub(r"^[-*]\s+", "", line.strip())
+    if len(s) > 2 and (
+        (s[0] == s[-1] == "_" and not s.startswith("__") and not s.endswith("__"))
+        or (s[0] == s[-1] == "*" and not s.endswith("**") and (not s.startswith("**") or s.startswith("***")))
+    ):
+        s = s[1:-1].strip()
+    if s.endswith(("`.", ").")):
+        s = s[:-1]
+    parts = [s[: pm.start()], pm.group(1)] if (pm := REV_PAREN_RE.search(s)) else [s]
+    items: list[tuple[str, str]] = []
+    for raw_part in (p for part in parts for p in REV_SEP_RE.split(part)):
+        if not (m := REV_ITEM_RE.match(strip_code(raw_part))):
+            return []
+        if (m.group("em1") or "")[::-1] != (m.group("em2") or m.group("em3") or ""):
+            return []
+        k = m.group("k").lower()
+        items.append(("head" if k.startswith("head") else k, strip_code(m.group("v"))))
+    return items
+
+
+def parse_revision(raw: Any) -> tuple[dict[str, str], str | None]:
+    if not isinstance(raw, str):
+        return {}, None
+    found: dict[str, str] = {}
+    for line in raw.splitlines():
+        for k, val in parse_rev_line(line):
+            if (prev := found.get(k)) is not None and (prev.lower() != val.lower() if k != "branch" else prev != val):
+                return found, f"ambiguous pushed work {k}: {prev!r} vs {val!r}"
+            found[k] = val
+    return found, None
+
+
+def change_evidence(
+    state: State, work: Task, work_run: Run
+) -> tuple[list[tuple[str, dict[str, str]]] | None, str | None]:
+    rec = work.needs.get("reported")
+    if not (isinstance(rec, Mapping) and rec.get("run") == work_run.id and (raw := rec.get("changes"))):
+        return None, None
+    rows: list[tuple[str, dict[str, str]]] = []
+    for cid, info in sorted(raw.items()):
+        rh, rp, rb = str(info.get("head") or ""), str(info.get("repo") or ""), text(info.get("branch"))
+        if isinstance(chg := state.subjects.get(cid), Change) and chg.head.lower() == rh.lower():
+            rp, rb = chg.home or rp, rb or chg.branch
+        rev, err = validate_revision(rp, rh, rb, work.id)
+        if err or rev is None:
+            return None, err
+        rows.append((cid, rev))
+    return rows, None
+
+
+def revision_required(state: State, work: Task) -> tuple[bool, set[str]]:
+    check_repos = {t.repo for t in reduce.child_nodes(state, work) if t.needs.get("node") == "check" and t.repo}
+    return work.role == "implement" or bool(work.repo or check_repos), check_repos
+
+
+def resolve_revision(state: State, work: Task, work_run: Run) -> tuple[bool, dict[str, str] | None, str | None]:
+    if work.role not in CODE_ROLES:
+        return False, None, None
+    required, check_repos = revision_required(state, work)
+    found, err = parse_revision(work_run.result)
+    rows, chg_err = change_evidence(state, work, work_run) if not err else (None, None)
+    if err := err or chg_err:
+        return True, None, err
+    if not found and not rows:
+        msg = f"missing pushed work revision (40-char head sha) for {work.id} ({work_run.id})"
+        return (True, None, msg) if required else (False, None, None)
+    matched, branches = rows or [], set()
+    if rows:
+        if "head" in found:
+            if not FULL_SHA.fullmatch(found["head"]):
+                return True, None, f"invalid pushed work head sha {found['head']!r} (expected 40-char hex)"
+            matched = [(c, r) for c, r in rows if r["sha"] == found["head"].lower()]
+            if not matched:
+                return True, None, f"mismatched pushed work head for {work.id}: {found['head'].lower()}"
+        if "repo" in found and ("head" in found or len({(r["repo"].lower(), r["sha"]) for _, r in matched}) == 1):
+            matched = [(c, r) for c, r in matched if r["repo"].lower() == found["repo"].lower()]
+            if not matched:
+                return True, None, f"mismatched pushed work repo for {work.id}: {found['repo']}"
+        if len({(r["repo"].lower(), r["sha"]) for _, r in matched}) > 1:
+            prs = ", ".join(c for c, _ in matched)
+            return True, None, f"ambiguous pushed work revision for {work.id}: multiple PRs ({prs})"
+        branches = {r["branch"] for _, r in matched if "branch" in r}
+        if "branch" in found and branches and found["branch"] not in branches:
+            return True, None, f"mismatched pushed work branch for {work.id}: {found['branch']}"
+    default_repo = work.repo or (next(iter(check_repos)) if len(check_repos) == 1 else None)
+    rp = (matched[0][1]["repo"] if matched else None) or found.get("repo") or default_repo
+    br = found.get("branch") or (next(iter(branches)) if len(branches) == 1 else None)
+    return True, *validate_revision(rp, found.get("head") or (matched[0][1]["sha"] if matched else None), br, work.id)
+
+
+def apply_pin(task: Task, pin: Mapping[str, Any]) -> Task:
+    return replace(task, needs={k: v for k, v in task.needs.items() if k not in PIN_KEYS} | dict(pin))
+
+
+def freeze_revision(state: State, work: Task, work_run: Run) -> State:
+    """Freeze a completed work attempt's exact repo and 40-hex SHA onto its check and review children."""
+    req, rev, err = resolve_revision(state, work, work_run)
+    if not req:
+        return state
+    pin: dict[str, str] = (
+        {"rev_error": err or f"missing pushed work revision for {work.id}"}
+        if err or rev is None
+        else {"repo": rev["repo"], "ref": rev["sha"]} | ({"branch": rev["branch"]} if "branch" in rev else {})
+    )
+    wn = {k: v for k, v in work.needs.items() if k != "reported"} | {"pinned": pin}
+    return state.put(replace(work, needs=wn), *(apply_pin(c, pin) for c in reduce.child_nodes(state, work)))
+
+
+def work_revision(state: State, task: Task) -> tuple[bool, dict[str, str] | None, str | None]:
+    """Return the frozen revision pinned onto a check or review task on work completion."""
+    if task.needs.get("node") not in ("check", "review"):
+        return False, None, None
+    work = state.subjects.get(task.needs.get("work") or "")
+    if not isinstance(work, Task) or work.role not in CODE_ROLES:
+        return False, None, None
+    required, _ = revision_required(state, work)
+    if work.open or work.outcome != "ok":
+        return (required, None, f"missing completed work run for {work.id}") if required else (False, None, None)
+    if err := text(task.needs.get("rev_error")):
+        return True, None, err
+    raw_sha, rp, br = text(task.needs.get("ref")), text(task.needs.get("repo")), text(task.needs.get("branch"))
+    if rp is not None and raw_sha is not None:
+        return True, *validate_revision(rp, raw_sha, br, work.id)
+    if required or rp is not None or br is not None:
+        return True, None, f"missing pushed work revision (40-char head sha) for {work.id}"
+    return False, None, None
+
+
+def verifier_input(state: State, review_task: Task, *, revision: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Build isolated reviewer input: artifact, bound revision, criteria, and check results only."""
     wid = review_task.needs.get("work") or ""
+    req, rev, err = work_revision(state, review_task)
+    if req and (err or rev is None):
+        raise RevisionError(err or f"missing pushed work revision for {wid}")
     work, last = state.subjects.get(wid), latest_run(state, wid)
     raw: Any = last.result if last else None
     if isinstance(raw, str) and (parsed := parse_json(raw)):
@@ -111,7 +279,12 @@ def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
                 )
     fmt = {"passed": True, "criteria": {"<id>": {"passed": True, "evidence": "<concrete evidence>"}}}
     crit = walk(review_task.needs.get("criteria") or [], FORBIDDEN_VERIFIER)
-    return {"artifact": art, "criteria": crit, "verdict_format": fmt} | ({"checks": chks} if chks else {})
+    bound = (dict(rev or {}) | dict(revision or {})) or None
+    return (
+        {"artifact": art, "criteria": crit, "verdict_format": fmt}
+        | ({"revision": bound} if bound else {})
+        | ({"checks": chks} if chks else {})
+    )
 
 
 def evaluate_verdict(
@@ -494,6 +667,7 @@ def sync_nodes(
         state.subjects, work, sp, dict(limits), work_kids(work) if old_kids is None else old_kids
     )
     children = [nid for _, nid, *_ in steps]
+    pin = work.needs.get("pinned") if not work.open and work.outcome == "ok" else None
     for keep, nid, role, brief, repo, raw_ex in steps:
         ex = raw_ex | ({"fence_seq": event.seq} if fencing else {})
         cur = state.subjects.get(nid)
@@ -515,6 +689,8 @@ def sync_nodes(
             else:
                 nt = Task(id=nid, wait=w, role=role, repo=repo, brief=brief, after=(prev,), needs=base | ex, **base_kw)
                 state = state.put(nt)
+            if pin is not None:
+                state = state.put(apply_pin(state[nid], pin))
         prev = nid
     for dt in removed:
         if dt.open:

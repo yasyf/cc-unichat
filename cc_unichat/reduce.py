@@ -499,15 +499,26 @@ def fence_task(
     why: str | None = None,
     needs: Mapping[str, Any] = (),
 ) -> Result:
+    from . import drive
+
     live = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     held, active = [r.id for r in live if r.held is not None], [r for r in live if r.held is None]
     stopped = [replace(r, lapses=max(r.lapses, 1), wait=Wait(deadline=event.at + CHECK_LEASE)) for r in active]
+    node = task.needs.get("node")
+    skip: Collection[str] = (
+        ("pinned", "reported")
+        if close is None and node == "work"
+        else drive.PIN_KEYS
+        if close is None and node in ("check", "review") and ("repo" in task.needs or "rev_error" in task.needs)
+        else ()
+    )
     kw = (
         dict(wait=None, outcome=close, why=close if why is None else why)
         if close is not None
         else dict(wait=OWNER, outcome=None, why=None, after=task.after if after is None else after)
     )
-    nt = replace(task, needs={**task.needs, **dict(needs), "fence_seq": event.seq}, **kw)
+    kept = {k: v for k, v in task.needs.items() if k not in skip}
+    nt = replace(task, needs=kept | dict(needs) | {"fence_seq": event.seq}, **kw)
     state = state.drop(*held).put(nt, *stopped) if held else state.put(nt, *stopped)
     return state, [Effect("run.stop", {"run": r.id}) for r in active]
 
@@ -554,9 +565,14 @@ def rework_or_fail(
     reworks, cap = int(work.needs.get("reworks", 0)), int(work.needs.get("max_rework", 2))
     hist = [*(work.needs.get("history") or ()), {"round": reworks, "node": node.id, "failures": failures}]
     if reworkable and reworks < cap:
-        wn = {**work.needs, "reworks": reworks + 1, "failures": failures, "history": hist}
+        wn = {k: v for k, v in work.needs.items() if k not in ("pinned", "reported")} | {
+            "reworks": reworks + 1,
+            "failures": failures,
+            "history": hist,
+        }
         state, effects = state.put(replace(work, wait=OWNER, outcome=None, why=None, needs=wn)), []
-        for child in [node, *child_nodes(state, work, node.id)]:
+        nodes = child_nodes(state, work)
+        for child in nodes if any(c.id == node.id for c in nodes) else [*nodes, node]:
             state, more = fence_task(state, event, state[child.id])
             effects += more
         return sync_waits(state)[0], effects
@@ -590,6 +606,11 @@ def finish_task_run(
     ce: list[Effect] = []
     if outcome == "stopped" or (node == "work" and outcome != "ok"):
         state, ce = close_children(state, event, task, outcome, text or f"{node or 'task'} {task.id} {outcome}")
+    elif node == "work":
+        from . import drive
+
+        state = drive.freeze_revision(state, task, run)
+        task = state[task.id]
     state, more = complete_task(state, event, task, outcome, why=text if outcome == "stopped" else None)
     return state, [*ce, *more]
 
