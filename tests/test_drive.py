@@ -1437,3 +1437,520 @@ async def test_isolated_environment_strips_inherited_hook_ccu_and_credentials_wh
     for k in poisoned:
         assert k not in got["env"], f"{k} leaked into spawned isolated reviewer process"
     assert "branch: <branch>" in run.told("implement") and "head: <40-char sha>" in run.told("implement")
+
+
+@pytest.mark.anyio
+async def test_failed_remote_checkout_fails_closed_before_review_or_check_and_proves_actual_shell_behavior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    _, clone, shas = make_disposable_git_repo(
+        tmp_path,
+        "acme/app",
+        [
+            ("main", {"app.py": 'VALUE = "base"\n'}, "base commit"),
+            ("feat/work", {"app.py": 'VALUE = "work-v1"\n'}, "implement feature"),
+        ],
+    )
+    work_sha = shas["feat/work"]
+
+    # Create a baked checkout holding an unpushed local-only commit object.
+    box_home = tmp_path / "box-home"
+    baked = box_home / "app"
+    box_home.mkdir()
+    subprocess.run(["git", "clone", "-q", str(tmp_path / "remotes/acme/app.git"), str(baked)], check=True)
+    subprocess.run(["git", "-C", str(baked), "checkout", "-q", "-b", "local-only"], check=True)
+    (baked / "app.py").write_text('VALUE = "unpushed-baked"\n')
+    subprocess.run(["git", "-C", str(baked), "add", "app.py"], check=True)
+    subprocess.run(
+        ["git", "-C", str(baked), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "unpushed"],
+        check=True,
+    )
+    unpushed_sha = subprocess.check_output(["git", "-C", str(baked), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "-C", str(baked), "checkout", "-q", "main"], check=True)
+    subprocess.run(["git", "-C", str(baked), "remote", "set-url", "origin", "https://github.com/acme/app"], check=True)
+
+    capture, bin_dir = tmp_path / "remote-capture.json", tmp_path / "bin"
+    verdict = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "verified remote checkout"}}}
+    install_fake_claude(bin_dir, capture, verdict)
+
+    # Build a real isolated remote review task (builder has host="remote").
+    defn = {
+        "deliverable": "Remote isolated review",
+        "items": [
+            {
+                "id": "impl",
+                "worker": {"role": "implement", "repo": "acme/app"},
+                "brief": "Push work",
+                "criteria": [{"id": "c1", "text": "VALUE is work-v1"}],
+                "verify": {"role": "builder"},
+            }
+        ],
+    }
+    story = setup_lane_story()
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    w_id, rev_id = f"task-{s}.impl", f"task-{s}.impl.review"
+    story("run.ended", live_run(story.state, w_id), outcome="ok", result=f"branch: feat/work\nhead: {work_sha}\n")
+    rev_run = live_run(story.state, rev_id)
+
+    rev_argv, lead = run.command("builder", None, False, isolated=True)
+    body = run.prompt(story.state, {"run": rev_run, "about": rev_id, "role": "builder"})
+    stdin_bytes = lead + body
+
+    poisoned = {
+        "CCU_RUN": "run-parent",
+        "CCU_TOKEN": "dummy-ccu-token",
+        "HOOKS_CCU": "/usr/local/bin/ccu",
+        "CAPT_HOOK_PACKS": "cc-notes@cc-notes",
+        "CLAUDECODE": "1",
+        "CLAUDE_CODE_SESSION": "sess-parent",
+        "GITHUB_TOKEN": "dummy-gh-token",
+        "OPENAI_API_KEY": "dummy-openai-key",
+        "ANTHROPIC_API_KEY": "dummy-anthropic-key",
+        "DUMMY_SECRET": "dummy-cfg-secret",
+        "UNLISTED_VAR": "must-not-leak",
+        "IFS": ":",
+    }
+    monkeypatch.setitem(run.PROFILES, "secrets", {"DUMMY_SECRET": [sys.executable, "-c", "print('never')"]})
+    base_env = {
+        "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+        "HOME": str(box_home),
+        "TERM": "xterm-256color",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.{tmp_path / 'remotes'}/.insteadOf",
+        "GIT_CONFIG_VALUE_0": "https://github.com/",
+        **poisoned,
+    }
+
+    # 1. Fresh box checkout failure (unpushed SHA, missing repo) MUST fail closed before launching reviewer.
+    monkeypatch.setitem(run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": "", "box_repo": ""})
+    for repo_name, ref, sha in (
+        ("acme/app", "feat/work", unpushed_sha),
+        ("acme/app", unpushed_sha, unpushed_sha),
+        ("acme/missing", "main", work_sha),
+    ):
+        go = run.box_script(run.isolated_exec("builder"), ref=ref, repo=repo_name, sha=sha)
+        res = subprocess.run(
+            ["/bin/sh", "-c", go, "_", *rev_argv], input=stdin_bytes, env=base_env, capture_output=True
+        )
+        assert res.returncode != 0, (repo_name, ref, sha)
+        assert not capture.exists(), f"reviewer launched after failed remote checkout: {(repo_name, ref, sha)}"
+
+    # 2. Baked box_checkout ALREADY holding unpushed_sha MUST still fail closed (not accept local object!).
+    monkeypatch.setitem(
+        run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": "~/app", "box_repo": "acme/app"}
+    )
+    for ref in ("feat/work", None, unpushed_sha):
+        go = run.box_script(run.isolated_exec("builder"), ref=ref, repo="acme/app", sha=unpushed_sha)
+        res = subprocess.run(
+            ["/bin/sh", "-c", go, "_", *rev_argv], input=stdin_bytes, env=base_env, capture_output=True
+        )
+        assert res.returncode != 0, ref
+        assert not capture.exists(), f"reviewer launched on unpushed local object in baked checkout (ref={ref})"
+
+    # 3. Compound check commands (;, ||, newline) MUST NOT execute on failed checkout (both sha and ref-only).
+    monkeypatch.setitem(run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": "", "box_repo": ""})
+    for cmd in ("false; echo LEAKED", "false || echo LEAKED", "echo first\necho LEAKED"):
+        bad_sha = subprocess.run(
+            ["bash", "-lc", run.box_script(cmd, ref="feat/work", repo="acme/app", sha=unpushed_sha)],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert bad_sha.returncode != 0 and "LEAKED" not in bad_sha.stdout
+        bad_ref = subprocess.run(
+            ["bash", "-lc", run.box_script(cmd, ref="no-such-branch", repo="acme/app")],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert bad_ref.returncode != 0 and "LEAKED" not in bad_ref.stdout
+
+    # 4. Positive remote isolated review: actual /bin/sh checks out detached exact work_sha, scrubs env, and runs!
+    # Run twice to prove reusing ~/box/app cleans and succeeds cleanly.
+    go_ok = run.box_script(run.isolated_exec("builder"), ref="feat/work", repo="acme/app", sha=work_sha)
+    for attempt in range(2):
+        capture.unlink(missing_ok=True)
+        ok_res = subprocess.run(
+            ["/bin/sh", "-c", go_ok, "_", *rev_argv], input=stdin_bytes, env=base_env, capture_output=True
+        )
+        assert ok_res.returncode == 0, (attempt, ok_res.stderr.decode(errors="replace"))
+        assert capture.exists()
+        got = json.loads(capture.read_text())
+        assert got["head"] == work_sha and got["app"] == 'VALUE = "work-v1"\n'
+        assert got["system"] == run.VERIFY_RULES
+        assert json.loads(got["stdin"])["revision"] == {"repo": "acme/app", "sha": work_sha, "branch": "feat/work"}
+        for k in (*poisoned, "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"):
+            assert k not in got["env"], f"{k} leaked into remote reviewer env"
+        assert got["env"]["HOME"] == str(box_home) and got["env"]["TERM"] == "xterm-256color"
+
+    # 5. Remote text-only research (no repo checkout) runs cleanly via isolated_exec with allowlisted env!
+    capture.unlink(missing_ok=True)
+    res_txt = subprocess.run(
+        ["/bin/sh", "-c", run.isolated_exec("builder"), "_", *rev_argv],
+        input=lead + json.dumps({"artifact": {"content": "p99=9ms"}, "criteria": [], "verdict_format": {}}).encode(),
+        env=base_env,
+        capture_output=True,
+    )
+    assert res_txt.returncode == 0 and capture.exists()
+    got_txt = json.loads(capture.read_text())
+    for k in poisoned:
+        assert k not in got_txt["env"], f"{k} leaked into remote text-only reviewer env"
+    assert clone.is_dir()
+
+
+@pytest.mark.anyio
+async def test_shared_isolated_env_allowlist_matches_between_local_and_remote_reviewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setitem(
+        run.PROFILES,
+        "secrets",
+        {
+            "DUMMY_CFG_SECRET": [sys.executable, "-c", "print('never')"],
+            "DUMMY_KEPT_SECRET": {"command": [sys.executable, "-c", "print('never')"], "inherit": False},
+            "TZ": [sys.executable, "-c", "print('never')"],
+        },
+    )
+    monkeypatch.setitem(
+        run.PROFILES["role"],
+        "review",
+        run.PROFILES["role"]["review"] | {"env": {"HOOKS_LEAK": "no", "DUMMY_API_KEY": "no", "SAFE_FLAG": "1"}},
+    )
+    monkeypatch.setitem(
+        run.PROFILES["role"],
+        "builder",
+        run.PROFILES["role"]["builder"] | {"env": {"HOOKS_LEAK": "no", "DUMMY_API_KEY": "no", "SAFE_FLAG": "1"}},
+    )
+    monkeypatch.setattr(
+        run.config,
+        "secret",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("secret command must not run for isolated reviewer")),
+    )
+
+    poisoned = {
+        "CCU_RUN": "run-1",
+        "HOOKS_CCU": "/bin/ccu",
+        "CAPT_HOOK_PACKS": "pack",
+        "CLAUDECODE": "1",
+        "CLAUDE_CODE_SESSION": "sess-1",
+        "GITHUB_TOKEN": "ghp_dummy",
+        "GH_TOKEN": "gho_dummy",
+        "AWS_SECRET_ACCESS_KEY": "aws_dummy",
+        "SLACK_BOT_TOKEN": "xoxb_dummy",
+        "CURSOR_API_KEY": "cur_dummy",
+        "CEREBRAS_API_KEY": "cer_dummy",
+        "OPENAI_API_KEY": "oai_dummy",
+        "ANTHROPIC_API_KEY": "ant_dummy",
+        "GIT_ASKPASS": "/bin/false",
+        "SSH_AUTH_SOCK": "/tmp/fake.sock",
+        "DUMMY_CFG_SECRET": "cfg_dummy",
+        "DUMMY_KEPT_SECRET": "kept_dummy",
+        "TZ": "UTC",
+        "UNLISTED_RANDOM_VAR": "should_not_pass",
+        "DATABASE_URL": "postgres://dummy",
+    }
+    clean_os = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path / "u"),
+        "TERM": "xterm",
+        "LANG": "C.UTF-8",
+        **poisoned,
+    }
+    monkeypatch.setattr(os, "environ", dict(clean_os))
+
+    local_env = await run.environment("run-rev", "review", isolated=True)
+    probe = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            run.isolated_exec("builder"),
+            "_",
+            sys.executable,
+            "-c",
+            "import json, os; print(json.dumps(dict(os.environ)))",
+        ],
+        env=clean_os,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    remote_env = json.loads(probe.stdout)
+    # Python on Linux may synthesize LC_CTYPE when absent; exclude only that interpreter-added key from equality.
+    remote_keys = set(remote_env) - ({"LC_CTYPE"} if "LC_CTYPE" not in clean_os else set())
+    assert set(local_env) == remote_keys
+    for env in (local_env, remote_env):
+        for k in poisoned:
+            assert k not in env, f"{k} leaked into isolated env"
+        assert "HOOKS_LEAK" not in env and "DUMMY_API_KEY" not in env
+        assert env["SAFE_FLAG"] == "1" and env["HOME"] == str(tmp_path / "u") and env["TERM"] == "xterm"
+
+
+@pytest.mark.anyio
+async def test_reject_unsupported_cursor_reviewer_roles_in_state_aware_preflight_and_kind_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        run.PROFILES["role"],
+        "cloud_rev",
+        {"model": "gemini-4-neon", "effort": "high", "host": "cursor", "help": "custom cursor role"},
+    )
+
+    # 1. Direct drive definitions rejecting built-in ("implement") and custom Cursor reviewer roles.
+    bad_items = [
+        {
+            "id": "a",
+            "worker": "research",
+            "brief": "x",
+            "criteria": ["ok"],
+            "verify": True,
+            "reviewer_role": "implement",
+        },
+        {"id": "a", "worker": "research", "brief": "x", "criteria": ["ok"], "verify": "implement"},
+        {"id": "a", "worker": "research", "brief": "x", "criteria": ["ok"], "verify": {"role": "implement"}},
+        {"id": "a", "worker": "research", "brief": "x", "criteria": ["ok"], "verify": {"reviewer_role": "cloud_rev"}},
+        {
+            "id": "a",
+            "worker": "research",
+            "brief": "x",
+            "checks": {"deterministic": [], "judgment": ["ok"], "reviewer_role": "implement"},
+        },
+        {"id": "a", "worker": "research", "brief": "x", "reviewer_role": "cloud_rev"},
+    ]
+    for item in bad_items:
+        with pytest.raises(drive.DriveError, match="unsupported Cursor reviewer_role"):
+            drive.compile_drive({"deliverable": "Reject cursor reviewer", "items": [item]})
+
+    # Kind declaring Cursor reviewer_role rejected even if no item enables verify or item overrides it.
+    with pytest.raises(drive.DriveError, match="unsupported Cursor reviewer_role"):
+        drive.compile_drive(
+            {
+                "deliverable": "Reject cursor kind",
+                "kinds": {"k": {"worker": "research", "reviewer_role": "implement"}},
+                "items": [{"id": "a", "kind": "k", "brief": "x", "reviewer_role": "review", "verify": True}],
+            }
+        )
+
+    # 2. State-aware preflight in Daemon for drive.started and kind.defined!
+    import asyncio
+
+    db = tmp_path / "preflight.db"
+    d = Daemon(Log(db), {})
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+
+        # State-aware drive.started rejects referencing a lane kind whose stored spec uses a Cursor reviewer role.
+        lane_a = d.state["lane-a"]
+        bad_kind = {"name": "legacy_bad", "revision": 1, "fields": {"worker": "research", "verify": "implement"}}
+        d.state = d.state.put(type(lane_a)(**{**lane_a.__dict__, "kinds": {"legacy_bad": bad_kind}}))
+        ans_inherited = d.answer(
+            {
+                "kind": "drive.started",
+                "subject": "lane-a",
+                "data": {
+                    "drive": {
+                        "deliverable": "Inherited cursor kind",
+                        "items": [{"id": "x", "kind": "legacy_bad", "brief": "x"}],
+                    }
+                },
+            },
+            local=True,
+        )
+        assert "refused" in ans_inherited and "unsupported Cursor reviewer_role" in ans_inherited["refused"]
+        d.state = d.state.put(lane_a)
+
+        # Seed a valid drive with kind "work" (check-only) and one item overriding verify=True.
+        defn = {
+            "deliverable": "State-aware kind edits",
+            "kinds": {
+                "work": {"worker": "research", "criteria": ["c1"], "checks": [{"id": "c1", "command": "echo ok"}]}
+            },
+            "items": [
+                {"id": "i1", "kind": "work", "brief": "item with verify override", "verify": True},
+                {"id": "i2", "kind": "work", "brief": "item without verify"},
+            ],
+        }
+        assert "seq" in d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}}, local=True)
+
+        # Reject kind.defined setting reviewer_role="implement" (even without verify) or verify="cloud_rev".
+        for bad_edit in (
+            {"name": "work", "reviewer_role": "implement"},
+            {"name": "work", "verify": "implement"},
+            {"name": "work", "verify": {"role": "cloud_rev"}},
+            {"name": "newk", "worker": "research", "criteria": ["ok"], "verify": "implement"},
+        ):
+            ans = d.answer({"kind": "kind.defined", "subject": "lane-a", "data": bad_edit}, local=True)
+            assert "refused" in ans and "unsupported Cursor reviewer_role" in ans["refused"], (bad_edit, ans)
+
+        # Reject kind.defined adding verify=True when an existing work task has a legacy Cursor reviewer override!
+        work_task = next(t for t in d.state.of(Task) if t.needs.get("item") == "i2")
+        bad_legacy_needs = {**work_task.needs, "overrides": {"reviewer_role": "implement"}}
+        d.state = d.state.put(Task(**{**work_task.__dict__, "needs": bad_legacy_needs}))
+        ans_legacy = d.answer(
+            {"kind": "kind.defined", "subject": "lane-a", "data": {"name": "work", "verify": True}}, local=True
+        )
+        assert "refused" in ans_legacy and "unsupported Cursor reviewer_role" in ans_legacy["refused"]
+        # Restore i2 override, then verify remote kind.defined cannot add host="local" checks.
+        d.state = d.state.put(work_task)
+        ans_remote_local = d.answer(
+            {
+                "kind": "kind.defined",
+                "subject": "lane-a",
+                "data": {"name": "work", "checks": [{"id": "c1", "command": "echo ok", "host": "local"}]},
+            },
+            local=False,
+        )
+        assert "refused" in ans_remote_local and "invalid host" in ans_remote_local["refused"]
+
+        # Valid local ("review") and remote ("builder") reviewer roles still pass kind.defined!
+        for ok_role in ("review", "builder"):
+            ans_ok = d.answer(
+                {"kind": "kind.defined", "subject": "lane-a", "data": {"name": "work", "verify": ok_role}},
+                local=True,
+            )
+            assert "seq" in ans_ok, (ok_role, ans_ok)
+
+        # 3. Defense-in-depth runtime guard in run.start() fails closed without calling cursor_client or secrets.
+        monkeypatch.setattr(run, "HOME", tmp_path / "home")
+        monkeypatch.setattr(
+            run,
+            "cursor_client",
+            lambda: (_ for _ in ()).throw(AssertionError("cursor_client must not be invoked for isolated review")),
+        )
+        story = setup_lane_story()
+        story(
+            "drive.started",
+            "lane-a",
+            drive={
+                "deliverable": "Runtime guard",
+                "items": [{"id": "r1", "worker": "research", "brief": "x", "criteria": ["ok"], "verify": True}],
+            },
+        )
+        s = story.state.seq
+        w_id, rev_id = f"task-{s}.r1", f"task-{s}.r1.review"
+        story("run.ended", live_run(story.state, w_id), outcome="ok", result='{"content": "ok"}')
+        rev_run = live_run(story.state, rev_id)
+        rev_eff = Effect("run.start", {"run": rev_run, "about": rev_id, "role": "implement", "lane": "lane-a"})
+        rk, _, rdata = await run.start("rt-cursor", rev_eff, story.state)
+        assert (
+            rk == "run.ended" and rdata["outcome"] == "failed" and "unsupported Cursor reviewer_role" in rdata["result"]
+        )
+    finally:
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_checkout_requires_exact_pushed_sha_not_local_object_or_tag_and_keeps_clone_non_shallow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    bare, clone, shas = make_disposable_git_repo(
+        tmp_path,
+        "acme/app",
+        [
+            ("main", {"app.py": 'VALUE = "base"\n'}, "base"),
+            ("feat/work", {"app.py": 'VALUE = "anc"\n'}, "ancestor"),
+        ],
+    )
+    anc_sha = shas["feat/work"]
+    push = tmp_path / "push-app"
+    (push / "app.py").write_text('VALUE = "tip"\n')
+    subprocess.run(["git", "-C", str(push), "add", "app.py"], check=True)
+    subprocess.run(
+        ["git", "-C", str(push), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "tip"],
+        check=True,
+    )
+    tip_sha = subprocess.check_output(["git", "-C", str(push), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "-C", str(push), "push", "-q", "origin", "feat/work"], check=True)
+    subprocess.run(
+        ["git", "-C", str(push), "-c", "user.name=t", "-c", "user.email=t@t", "tag", "-a", "v1", "-m", "rel"],
+        check=True,
+    )
+    tag_sha = subprocess.check_output(["git", "-C", str(push), "rev-parse", "v1"], text=True).strip()
+    assert tag_sha != tip_sha
+    subprocess.run(["git", "-C", str(push), "push", "-q", "origin", "v1"], check=True)
+
+    # Create an unpushed local-only commit inside clone.
+    subprocess.run(["git", "-C", str(clone), "checkout", "-q", "-b", "local-only"], check=True)
+    (clone / "app.py").write_text('VALUE = "unpushed"\n')
+    subprocess.run(["git", "-C", str(clone), "add", "app.py"], check=True)
+    subprocess.run(
+        ["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "unpushed"],
+        check=True,
+    )
+    unpushed_sha = subprocess.check_output(["git", "-C", str(clone), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "-C", str(clone), "checkout", "-q", "main"], check=True)
+
+    # Pushed non-tip ancestor checks out exact detached anc_sha (not tip_sha!) and keeps clone non-shallow.
+    tree = await run.checkout("anc-ok", clone, "acme/app", "feat/work", sha=anc_sha)
+    assert subprocess.check_output(["git", "-C", str(tree), "rev-parse", "HEAD"], text=True).strip() == anc_sha
+    assert (tree / "app.py").read_text() == 'VALUE = "anc"\n'
+    assert (
+        subprocess.check_output(["git", "-C", str(clone), "rev-parse", "--is-shallow-repository"], text=True).strip()
+        == "false"
+    )
+    subprocess.run(["git", "-C", str(clone), "worktree", "remove", "--force", str(tree)], check=True)
+
+    # Pushed commit with ref=None works even when already present locally in clone.
+    tree2 = await run.checkout("anc-noref", clone, "acme/app", None, sha=anc_sha)
+    assert subprocess.check_output(["git", "-C", str(tree2), "rev-parse", "HEAD"], text=True).strip() == anc_sha
+    subprocess.run(["git", "-C", str(clone), "worktree", "remove", "--force", str(tree2)], check=True)
+
+    # Unpushed local-only commit MUST fail (with ref=None, ref="feat/work", and ref=unpushed_sha), and tag SHA fails!
+    for ref, sha in (
+        (None, unpushed_sha),
+        ("feat/work", unpushed_sha),
+        (unpushed_sha, unpushed_sha),
+        ("v1", tag_sha),
+    ):
+        with pytest.raises(drive.RevisionError):
+            await run.checkout("must-fail", clone, "acme/app", ref, sha=sha)
+
+    # Zero leftover worktrees and clone remains non-shallow.
+    assert len(subprocess.check_output(["git", "-C", str(clone), "worktree", "list"], text=True).splitlines()) == 1
+    assert (
+        subprocess.check_output(["git", "-C", str(clone), "rev-parse", "--is-shallow-repository"], text=True).strip()
+        == "false"
+    )
+    assert bare.is_dir()
+
+    # Confirm work_revision interface stays stable: (bool, dict[str, str] | None, str | None).
+    story = setup_lane_story()
+    story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Interface check",
+            "items": [
+                {"id": "r1", "worker": "research", "brief": "text only", "criteria": ["ok"], "verify": True},
+                {
+                    "id": "i1",
+                    "worker": {"role": "implement", "repo": "acme/app"},
+                    "brief": "code",
+                    "criteria": ["ok"],
+                    "verify": True,
+                },
+            ],
+        },
+    )
+    s = story.state.seq
+    assert drive.work_revision(story.state, story.state[f"task-{s}.r1.review"]) == (False, None, None)
+    req, rev, err = drive.work_revision(story.state, story.state[f"task-{s}.i1.review"])
+    assert req is True and rev is None and isinstance(err, str)
+    story(
+        "run.ended", live_run(story.state, f"task-{s}.i1"), outcome="ok", result=f"branch: feat/work\nhead: {tip_sha}\n"
+    )
+    assert drive.work_revision(story.state, story.state[f"task-{s}.i1.review"]) == (
+        True,
+        {"repo": "acme/app", "sha": tip_sha, "branch": "feat/work"},
+        None,
+    )

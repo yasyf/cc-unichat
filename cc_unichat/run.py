@@ -499,7 +499,7 @@ def box_script(command: str, ref: str | None = None, repo: str | None = None, *,
     if sha is not None:
         qsha = shlex.quote(sha)
         direct = f'git fetch -q --depth 1 origin {qsha} && [ "$(git rev-parse FETCH_HEAD^{{commit}})" = {qsha} ]'
-        if ref:
+        if ref and not drive.FULL_SHA.fullmatch(ref):
             fb = f"git fetch -q origin {shlex.quote(ref)} && git merge-base --is-ancestor {qsha}^{{commit}} FETCH_HEAD"
             got = f"{{ {{ {direct}; }} || {{ {fb}; }}; }}"
         else:
@@ -637,7 +637,7 @@ async def fetch_sha(clone: Path, name: str, sha: str, ref: str | None = None) ->
         return await spawned("git", "-C", str(clone), *a)
 
     ok = False
-    if ref:
+    if ref and not drive.FULL_SHA.fullmatch(ref):
         with suppress(RuntimeError):
             tip = await context.fetch(clone, ref, track=False)
             ok = tip == sha or not (await git("merge-base", "--is-ancestor", f"{sha}^{{commit}}", tip))[0]
