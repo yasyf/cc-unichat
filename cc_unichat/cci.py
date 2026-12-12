@@ -58,12 +58,11 @@ def take(daemon: Daemon, record: Mapping[str, Any]) -> None:
             raise TypeError("ccu record to must be a list")
         daemon.submit("cci.record", "cci:ccu", data)
     elif record.get("drive") == "context" or record.get("kind") in ("context", "ccu.context"):
-        body = record["body"]
+        body, path = record["body"], (record.get("refs") or {}).get("path") or ""
         if isinstance(body, Mapping):
-            text = body["text"] if "text" in body else body["body"]
-            raw_name = body.get("name") or (record.get("refs") or {}).get("path") or ""
+            text, raw_name = body["text"] if "text" in body else body["body"], body.get("name") or path
         elif isinstance(body, str):
-            text, raw_name = body, (record.get("refs") or {}).get("path") or ""
+            text, raw_name = body, path
         else:
             raise TypeError(f"unsupported ccu.context body: {type(body).__name__}")
         if not isinstance(text, str) or not text.strip():
