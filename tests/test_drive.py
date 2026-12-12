@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -12,7 +13,7 @@ from cc_unichat import cli, drive, hosts, reduce, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import Ask, Decision, Effect, Run, State, Task, until
+from cc_unichat.model import Ask, Decision, Effect, Event, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story
 
@@ -662,6 +663,8 @@ def test_regression_6_revision_invalidates_changed_nodes_durably_without_resetti
 
     step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
     step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    step(2.5, "decide", "lane-a", {"doc": ASKED})
+    dec_id = f"dec-{state.seq}"
     defn = {
         "deliverable": "Kind revision invalidation",
         "kinds": {
@@ -682,7 +685,7 @@ def test_regression_6_revision_invalidates_changed_nodes_durably_without_resetti
             {"id": "r_inh", "kind": "research", "brief": "Inherits research kind"},
             {"id": "r_over", "kind": "research", "brief": "Overrides criteria", "criteria": ["Custom criterion"]},
             {"id": "sib", "kind": "sibling", "brief": "Independent sibling"},
-            {"id": "down", "worker": "builder", "brief": "Downstream of r_inh", "after": ["r_inh"]},
+            {"id": "down", "worker": "builder", "brief": "Downstream of r_inh", "after": ["r_inh", dec_id]},
         ],
     }
     step(3.0, "drive.started", "lane-a", {"drive": defn})
@@ -693,36 +696,42 @@ def test_regression_6_revision_invalidates_changed_nodes_durably_without_resetti
     down = f"task-{s}.down"
 
     ok_v = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "verified v1 evidence"}}}
-    # Complete all 3 items cleanly so `down` is running!
+    # Complete all 3 items cleanly while `down` waits on open `dec_id` (active drive, non-running descendant).
     for w, c, rv in ((r_inh, r_inh_c, r_inh_rev), (r_over, r_over_c, r_over_rev), (sib, sib_c, sib_rev)):
         step(10.0, "run.ended", live_run(state, w), {"outcome": "ok", "result": f"artifact {w}"})
         step(11.0, "run.ended", live_run(state, c), {"outcome": "ok", "result": "check ok"})
         step(12.0, "run.ended", live_run(state, rv), {"outcome": "ok", "verdict": ok_v})
-    down_run = live_run(state, down)
-    assert state[down_run].open and state[r_inh_rev].outcome == "ok" and state[sib_rev].outcome == "ok"
+    assert state[down].open and state[down].wait == until(dec_id)
+    assert state[r_inh_rev].outcome == "ok" and state[sib_rev].outcome == "ok"
 
     # Revise ONLY `research` criteria -> ONLY r_inh.review resets (its work + check c1 stay ok!);
-    # r_over (overrode criteria) and independent sibling `sib` are UNTOUCHED; running `down` is FENCED!
+    # r_over (overrode criteria) and independent sibling `sib` are UNTOUCHED; open `down` waits on r_inh_rev + dec_id!
     _, rev_effs = step(20.0, "kind.defined", "lane-a", {"name": "research", "criteria": ["V2 stricter criterion"]})
     assert state["lane-a"].kinds["research"]["revision"] == 2
     assert not state[r_inh].open and state[r_inh].outcome == "ok"
     assert not state[r_inh_c].open and state[r_inh_c].outcome == "ok"
     assert state[r_inh_rev].open and state[r_inh_rev].needs["criteria"][0]["text"] == "V2 stricter criterion"
     assert any(e.kind == "run.start" and e.data["about"] == r_inh_rev for e in rev_effs)
+    assert not any(e.kind == "run.stop" for e in rev_effs)
     # r_over and sib were NOT reset!
     assert not state[r_over_rev].open and state[r_over_rev].outcome == "ok"
     assert not state[sib_rev].open and state[sib_rev].outcome == "ok"
-    # Running downstream `down` was fenced and waits on r_inh_rev!
-    assert Effect("run.stop", {"run": down_run}) in rev_effs
-    assert state[down].open and state[down].wait == until(r_inh_rev)
+    assert state[down].open and state[down].wait == until(r_inh_rev, dec_id)
     assert dangling(state) == [] and stalled(state) == []
 
-    # Stale completion from fenced down_run is ignored; re-passing r_inh_rev restarts down cleanly!
-    step(21.0, "run.ended", down_run, {"outcome": "ok", "result": "stale down"})
-    assert state[down].open
-    _, pass_effs = step(22.0, "run.ended", live_run(state, r_inh_rev), {"outcome": "ok", "verdict": ok_v})
-    assert state[r_inh_rev].outcome == "ok"
-    assert any(e.kind == "run.start" and e.data["about"] == down for e in pass_effs)
+    # Re-passing r_inh_rev + answering dec_id starts down cleanly; revising while down is running is REFUSED!
+    step(22.0, "run.ended", live_run(state, r_inh_rev), {"outcome": "ok", "verdict": ok_v})
+    assert state[r_inh_rev].outcome == "ok" and state[down].wait == until(dec_id)
+    _, ans_effs = step(23.0, "decision.answered", dec_id, {"answer": "a"})
+    assert any(e.kind == "run.start" and e.data["about"] == down for e in ans_effs)
+    down_run = live_run(state, down)
+    why = drive.kind_rule(state.subjects, "lane-a", {"name": "research", "criteria": ["V3 while running"]})
+    assert why is not None and down in why
+    before = state.subjects
+    _, blocked_effs = step(24.0, "kind.defined", "lane-a", {"name": "research", "criteria": ["V3 while running"]})
+    assert blocked_effs == [] and state[down_run].open
+    assert {k: v for k, v in state.subjects.items() if not k.startswith("defect-")} == before
+    assert state.defects == {"kind.defined:PermissionError": 1}
 
     # Full replay from seq 0 reproduces identical State!
     replayed = Log(db).replay(rebuild=True)
@@ -1413,8 +1422,10 @@ def test_restored_unchanged_superseded_check_reruns_and_superseded_stays_dead(
 
     step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
     step("lane.configured", "lane-a", {"channel": "C1"})
+    step("decide", "lane-a", {"doc": ASKED})
+    dec_a = f"dec-{state.seq}"
 
-    # Part A: Round 0 — c1 passes, gets removed (superseded), then restored UNCHANGED -> MUST rerun!
+    # Part A: Round 0 in active drive — c1 passes, gets removed (superseded), then restored UNCHANGED -> MUST rerun!
     defn_a = {
         "deliverable": "Restored unchanged check must rerun in round 0",
         "kinds": {
@@ -1429,6 +1440,7 @@ def test_restored_unchanged_superseded_check_reruns_and_superseded_stays_dead(
         "items": [
             {"id": "work", "kind": "k1", "brief": "Do work"},
             {"id": "down", "worker": "research", "brief": "Use work", "after": ["work"]},
+            {"id": "tail", "worker": "research", "brief": "Finalize", "after": ["down", dec_a]},
         ],
     }
     step("drive.started", "lane-a", {"drive": defn_a})
@@ -1465,7 +1477,9 @@ def test_restored_unchanged_superseded_check_reruns_and_superseded_stays_dead(
     ]
     assert "OLD_C1_RUN" not in json.dumps(p_down) and "MID_C2_RUN" not in json.dumps(p_down)
 
-    # Part B: Rework round 1 — restore UNCHANGED c1 while c2 is running round 1 -> fences c2, runs c1 then c2!
+    # Part B: Rework round 1 — c1 removed, c2 reworks, restore UNCHANGED c1 in current round 1 -> c1 runs, then c2 runs!
+    step("decide", "lane-a", {"doc": ASKED})
+    dec_b = f"dec-{state.seq}"
     defn_b = {
         "deliverable": "Restored unchanged check reruns in rework round 1",
         "kinds": {
@@ -1480,7 +1494,7 @@ def test_restored_unchanged_superseded_check_reruns_and_superseded_stays_dead(
         },
         "items": [
             {"id": "work", "kind": "k2", "brief": "Work B"},
-            {"id": "down", "worker": "research", "brief": "Down B", "after": ["work"]},
+            {"id": "down", "worker": "research", "brief": "Down B", "after": ["work", dec_b]},
         ],
     }
     step("drive.started", "lane-a", {"drive": defn_b})
@@ -1489,32 +1503,38 @@ def test_restored_unchanged_superseded_check_reruns_and_superseded_stays_dead(
     step("kind.defined", "lane-a", {"name": "k2", "checks": [{"id": "c2", "command": "echo c2"}]})
     step("run.ended", live_run(state, wb), {"outcome": "ok", "result": "B_R0"})
     step("run.ended", live_run(state, c2b), {"outcome": "failed", "result": "B_R0_FAIL"})
-    step("run.ended", live_run(state, wb), {"outcome": "ok", "result": "B_R1"})
-    c2b_fenced_run = live_run(state, c2b)
+    assert state[wb].open and state[wb].needs["round"] == 1 and state[c1b].outcome == "superseded"
 
     eff_b = step(
         "kind.defined",
         "lane-a",
         {"name": "k2", "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}]},
     )
-    assert Effect("run.stop", {"run": c2b_fenced_run}) in eff_b
-    assert state[c1b].open and state[c1b].needs["round"] == 1
-    assert [e.data["about"] for e in eff_b if e.kind == "run.start"] == [c1b]
-    # Racing stale completion from fenced c2 run is ignored!
-    step("run.ended", c2b_fenced_run, {"outcome": "ok", "result": "STALE_C2"})
-    assert state[c2b].open and state[downb].open
+    assert not any(e.kind == "run.stop" for e in eff_b)
+    assert state[c1b].open and state[c1b].needs["round"] == 1 and state[c1b].after == (wb,)
+    assert state[c2b].open and state[c2b].needs["round"] == 1 and state[c2b].after == (c1b,)
 
+    e_wb = step("run.ended", live_run(state, wb), {"outcome": "ok", "result": "B_R1"})
+    assert [e.data["about"] for e in e_wb if e.kind == "run.start"] == [c1b]
     e_c1b = step("run.ended", live_run(state, c1b), {"outcome": "ok", "result": "B_R1_C1_OK"})
     assert hosts.dep_state(state, c1b) == "ready"
     assert [e.data["about"] for e in e_c1b if e.kind == "run.start"] == [c2b]
-    e_c2b = step("run.ended", live_run(state, c2b), {"outcome": "ok", "result": "B_R1_C2_OK"})
-    assert [e.data["about"] for e in e_c2b if e.kind == "run.start"] == [downb]
+    step("run.ended", live_run(state, c2b), {"outcome": "ok", "result": "B_R1_C2_OK"})
+    assert state[c2b].outcome == "ok" and state[downb].wait == until(dec_b)
 
-    # Part C: Removing c2 then changing c1 (or removing all checks) NEVER resurrects superseded checks!
+    # Part C: Removing c2 then changing c1 (or removing all checks once idle) NEVER resurrects superseded checks!
     step("kind.defined", "lane-a", {"name": "k2", "checks": [{"id": "c1", "command": "echo c1"}]})
     assert state[c2b].outcome == "superseded"
     step("kind.defined", "lane-a", {"name": "k2", "checks": [{"id": "c1", "command": "echo c1-v2"}]})
     assert not state[c2b].open and state[c2b].outcome == "superseded"
+    # Removing c1 while c1 is running is refused (never interrupt changed/removed running check).
+    before_running = state.subjects
+    why_run = drive.kind_rule(state.subjects, "lane-a", {"name": "k2", "checks": []})
+    assert why_run is not None and c1b in why_run
+    assert step("kind.defined", "lane-a", {"name": "k2", "checks": []}) == []
+    assert {k: v for k, v in state.subjects.items() if not k.startswith("defect-")} == before_running
+    # Once c1 finishes, removing all checks succeeds without reviving superseded c2!
+    step("run.ended", live_run(state, c1b), {"outcome": "ok", "result": "B_R1_C1_V2_OK"})
     step("kind.defined", "lane-a", {"name": "k2", "checks": []})
     assert not state[c1b].open and state[c1b].outcome == "superseded"
     assert not state[c2b].open and state[c2b].outcome == "superseded"
@@ -1539,8 +1559,10 @@ def test_adding_check_after_downstream_finished_invalidates_transitively_and_fen
 
     step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
     step("lane.configured", "lane-a", {"channel": "C1"})
+    step("decide", "lane-a", {"doc": ASKED})
+    dec_id = f"dec-{state.seq}"
     defn = {
-        "deliverable": "Transitive downstream invalidation with live resources and sibling isolation",
+        "deliverable": "Refuse unsafe check addition when teardown finished or descendant is running",
         "kinds": {
             "upstream": {
                 "worker": "builder",
@@ -1573,7 +1595,7 @@ def test_adding_check_after_downstream_finished_invalidates_transitively_and_fen
                 "checks": [{"id": "d1", "command": "echo d1"}],
             },
             {"id": "down2", "worker": "builder", "brief": "Downstream 2", "after": ["down1"]},
-            {"id": "down3", "worker": "research", "brief": "Downstream 3", "after": ["down2"]},
+            {"id": "down3", "worker": "research", "brief": "Downstream 3", "after": ["down2", dec_id]},
             {"id": "td", "worker": "operator", "brief": "Teardown vm-1", "after": ["up"]},
             {"id": "over_down", "worker": "research", "brief": "After override", "after": ["up_over"]},
             {"id": "sib", "kind": "sibling", "brief": "Independent sibling"},
@@ -1588,23 +1610,138 @@ def test_adding_check_after_downstream_finished_invalidates_transitively_and_fen
     up_over, ov_c1, over_down = f"task-{s}.up_over", f"task-{s}.up_over.check.ov1", f"task-{s}.over_down"
     sib, sib_c1, sib_down = f"task-{s}.sib", f"task-{s}.sib.check.s1", f"task-{s}.sib_down"
 
-    # Complete unaffected siblings + overriding branch first.
     for w_i, c_i, d_i in ((up_over, ov_c1, over_down), (sib, sib_c1, sib_down)):
         step("run.ended", live_run(state, w_i), {"outcome": "ok", "result": f"{w_i}_OK"})
         step("run.ended", live_run(state, c_i), {"outcome": "ok", "result": f"{c_i}_OK"})
         step("run.ended", live_run(state, d_i), {"outcome": "ok", "result": f"{d_i}_OK"})
 
-    # Complete up -> c1 -> down1 -> d1 + td, leaving down2 RUNNING on a live remote workspace and down3 queued!
+    # Complete up -> c1 -> td (destroys vm-1) and down1 -> d1, leaving down2 RUNNING on box-1/ws-down2!
     step("run.ended", live_run(state, up), {"outcome": "ok", "result": "UP_WORK"})
     step("run.ended", live_run(state, up_c1), {"outcome": "ok", "result": "C1_OK"})
-    step("run.ended", live_run(state, td), {"outcome": "ok", "result": "TD_OLD"})
-    step("run.ended", live_run(state, down1), {"outcome": "ok", "result": "DOWN1_STALE"})
-    step("run.ended", live_run(state, down1_c1), {"outcome": "ok", "result": "D1_STALE"})
+    step("run.ended", live_run(state, td), {"outcome": "ok", "result": "TD_DESTROYED_VM1"})
+    step("run.ended", live_run(state, down1), {"outcome": "ok", "result": "DOWN1_OK"})
+    step("run.ended", live_run(state, down1_c1), {"outcome": "ok", "result": "D1_OK"})
     down2_run = live_run(state, down2)
     step("run.started", down2_run, {"host": "box-1", "workspace": "ws-down2", "stream": "stream-down2"})
-    assert state[down2_run].open and state[down3].open and state[down3].wait == until(down2)
+    assert state[down2_run].open and state[down3].open and state[down3].wait == until(down2, dec_id)
 
-    # Add check c2 to upstream AFTER down1 & td finished -> MUST invalidate transitively & fence down2/down3!
+    payload = {
+        "name": "upstream",
+        "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}],
+    }
+    # 1. While down2 is running, kind.defined MUST refuse naming down2 — zero effects, zero mutation!
+    why_live = drive.kind_rule(state.subjects, "lane-a", payload)
+    assert why_live is not None and down2 in why_live
+    ev_live = Event(state.seq + 1, at + 1.0, "kind.defined", "lane-a", payload)
+    with pytest.raises(PermissionError, match=re.escape(why_live)):
+        reduce.applied(state, ev_live)
+    with pytest.raises(PermissionError, match=re.escape(why_live)):
+        drive.define_kind(state, ev_live)
+    red_live, eff_live = reduce.reduce(state, ev_live)
+    assert eff_live == []
+    assert {k: v for k, v in red_live.subjects.items() if not k.startswith("defect-")} == state.subjects
+    assert up_c2 not in red_live.subjects and red_live["lane-a"].kinds["upstream"]["revision"] == 1
+    assert state[down2_run].open and not hosts.run_fenced(state, state[down2_run])
+    assert not state[td].open and state[td].outcome == "ok"
+
+    # 2. Even after down2 finishes (no live descendant left, drive still active on down3/dec_id),
+    # finished teardown td MUST STILL block kind.defined so vm-1 is never destroyed twice!
+    step("run.ended", down2_run, {"outcome": "ok", "result": "DOWN2_OK"})
+    assert not state[down2].open and state[down3].open and state[down3].wait == until(dec_id)
+    why_td = drive.kind_rule(state.subjects, "lane-a", payload)
+    assert why_td is not None and td in why_td and "teardown" in why_td
+    before_td = state.subjects
+    assert step("kind.defined", "lane-a", payload) == []
+    assert {k: v for k, v in state.subjects.items() if not k.startswith("defect-")} == before_td
+    assert up_c2 not in state.subjects and state["lane-a"].kinds["upstream"]["revision"] == 1
+    assert not state[td].open and state[td].outcome == "ok"
+    assert len([r for r in state.of(Run) if r.about == td and r.role != "judge"]) == 1
+    for tid in (up_over, ov_c1, over_down, sib, sib_c1, sib_down):
+        assert not state[tid].open and state[tid].outcome == "ok" and hosts.latest_run(state, tid) is not None
+
+    assert dangling(state) == [] and stalled(state) == []
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+
+def test_adding_check_safely_invalidates_outdated_successful_results_in_active_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "log.db"
+    log, state, at = Log(db), State(), 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    step("decide", "lane-a", {"doc": ASKED})
+    dec_id = f"dec-{state.seq}"
+    defn = {
+        "deliverable": "Safe transitive invalidation of outdated successful results in active drive",
+        "kinds": {
+            "upstream": {
+                "worker": "builder",
+                "checks": [{"id": "c1", "command": "echo c1"}],
+            },
+            "sibling": {
+                "worker": "builder",
+                "checks": [{"id": "s1", "command": "echo s1"}],
+            },
+        },
+        "items": [
+            {
+                "id": "up",
+                "kind": "upstream",
+                "brief": "Upstream work",
+                "resources": ["vm-1"],
+                "teardown": {"item": "td"},
+            },
+            {
+                "id": "up_over",
+                "kind": "upstream",
+                "brief": "Overrides checks",
+                "checks": [{"id": "ov1", "command": "echo ov1"}],
+            },
+            {
+                "id": "down1",
+                "worker": "builder",
+                "brief": "Downstream 1",
+                "after": ["up"],
+                "checks": [{"id": "d1", "command": "echo d1"}],
+            },
+            {"id": "down2", "worker": "builder", "brief": "Downstream 2", "after": ["down1", dec_id]},
+            {"id": "down3", "worker": "research", "brief": "Downstream 3", "after": ["down2"]},
+            {"id": "td", "worker": "operator", "brief": "Teardown vm-1", "after": ["up", "down3"]},
+            {"id": "over_down", "worker": "research", "brief": "After override", "after": ["up_over"]},
+            {"id": "sib", "kind": "sibling", "brief": "Independent sibling"},
+            {"id": "sib_down", "worker": "research", "brief": "After sibling", "after": ["sib"]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    up, up_c1, up_c2 = f"task-{s}.up", f"task-{s}.up.check.c1", f"task-{s}.up.check.c2"
+    down1, down1_c1 = f"task-{s}.down1", f"task-{s}.down1.check.d1"
+    down2, down3, td = f"task-{s}.down2", f"task-{s}.down3", f"task-{s}.td"
+    up_over, ov_c1, over_down = f"task-{s}.up_over", f"task-{s}.up_over.check.ov1", f"task-{s}.over_down"
+    sib, sib_c1, sib_down = f"task-{s}.sib", f"task-{s}.sib.check.s1", f"task-{s}.sib_down"
+
+    for w_i, c_i, d_i in ((up_over, ov_c1, over_down), (sib, sib_c1, sib_down)):
+        step("run.ended", live_run(state, w_i), {"outcome": "ok", "result": f"{w_i}_OK"})
+        step("run.ended", live_run(state, c_i), {"outcome": "ok", "result": f"{c_i}_OK"})
+        step("run.ended", live_run(state, d_i), {"outcome": "ok", "result": f"{d_i}_OK"})
+
+    # Complete up -> c1 -> down1 -> d1 while down2, down3, and td are still open & not running!
+    step("run.ended", live_run(state, up), {"outcome": "ok", "result": "UP_WORK"})
+    step("run.ended", live_run(state, up_c1), {"outcome": "ok", "result": "C1_OK"})
+    step("run.ended", live_run(state, down1), {"outcome": "ok", "result": "DOWN1_STALE"})
+    step("run.ended", live_run(state, down1_c1), {"outcome": "ok", "result": "D1_STALE"})
+    assert state[down2].open and state[down2].wait == until(dec_id) and state[td].open
+
     eff_add = step(
         "kind.defined",
         "lane-a",
@@ -1613,51 +1750,31 @@ def test_adding_check_after_downstream_finished_invalidates_transitively_and_fen
             "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}],
         },
     )
-    # Unchanged c1 stays closed ok; new c2 starts immediately; no stale_upstreams written anywhere.
+    assert not any(e.kind == "run.stop" for e in eff_add)
     assert not state[up_c1].open and state[up_c1].outcome == "ok"
     assert state[up_c2].open and state[up_c2].after == (up_c1,)
     assert [e.data["about"] for e in eff_add if e.kind == "run.start"] == [up_c2]
     assert all("stale_upstreams" not in t.needs for t in state.of(Task))
 
-    # Affected results invalidated transitively; open descendants fenced and waiting on the new gate chain!
     for tid in (down1, down1_c1, down2, down3, td):
         assert state[tid].open, tid
     assert state[down1].after == (up_c2,) and state[down1].wait == until(up_c2)
     assert state[down1_c1].wait == until(down1)
-    assert state[down2].wait == until(down1_c1) and state[down3].wait == until(down2)
-    assert state[td].after == (up_c2,) and state[td].needs["always_after"] == [up_c2] and state[td].wait == until(up_c2)
+    assert state[down2].wait == until(down1_c1, dec_id) and state[down3].wait == until(down2)
+    assert state[td].after == (up_c2, down3) and state[td].needs["always_after"] == [up_c2]
     assert hosts.latest_run(state, down1) is None and hosts.latest_run(state, down1_c1) is None
     assert hosts.dep_evidence(state, state[down2]) == []
-    assert Effect("run.stop", {"run": down2_run}) in eff_add and hosts.run_fenced(state, state[down2_run])
 
-    # Live remote workspace on fenced down2_run stays tracked until released!
-    res_stopping = reduce.lane_resources(state, "lane-a")
-    ws_row = next(r for r in res_stopping["resources"] if r["id"] == "ws-down2")
-    assert ws_row["recorded_state"] == "stopping" and "ws-down2" in res_stopping["unresolved"]
-
-    # Sibling and overriding branches stay completely untouched!
     for tid in (up_over, ov_c1, over_down, sib, sib_c1, sib_down):
         assert not state[tid].open and state[tid].outcome == "ok" and hosts.latest_run(state, tid) is not None
 
-    # Racing stale completion from fenced down2_run is ignored for task state AND releases its workspace!
-    eff_stale = step("run.ended", down2_run, {"outcome": "ok", "result": "STALE_DOWN2"})
-    assert state[down2].open and state[down3].open
-    assert not any(e.kind == "run.start" and e.data["about"] == down3 for e in eff_stale)
-    assert Effect("host.release", {"release": f"release-{down2_run}", "stream": "stream-down2"}) in eff_stale
-    step("host.released", f"release-{down2_run}", {"shared": False})
-    res_released = reduce.lane_resources(state, "lane-a")
-    ws_done = next(r for r in res_released["resources"] if r["id"] == "ws-down2")
-    assert ws_done["recorded_state"] == "released_recorded" and ws_done["verified_absent"] is True
-
-    # Only after new gate c2 passes do down1 and td run, then d1 -> down2 -> down3 with fresh evidence only!
     e_c2 = step("run.ended", live_run(state, up_c2), {"outcome": "ok", "result": "C2_FRESH"})
-    assert sorted(e.data["about"] for e in e_c2 if e.kind == "run.start") == sorted([down1, td])
-    assert state[down2].open and state[down3].open
-
+    assert [e.data["about"] for e in e_c2 if e.kind == "run.start"] == [down1]
     e_d1w = step("run.ended", live_run(state, down1), {"outcome": "ok", "result": "DOWN1_FRESH"})
     assert [e.data["about"] for e in e_d1w if e.kind == "run.start"] == [down1_c1]
-    e_d1c = step("run.ended", live_run(state, down1_c1), {"outcome": "ok", "result": "D1_FRESH"})
-    assert [e.data["about"] for e in e_d1c if e.kind == "run.start"] == [down2]
+    step("run.ended", live_run(state, down1_c1), {"outcome": "ok", "result": "D1_FRESH"})
+    e_ans = step("decision.answered", dec_id, {"answer": "a"})
+    assert any(e.kind == "run.start" and e.data["about"] == down2 for e in e_ans)
     p_d2 = prompt_json(state, down2)
     assert p_d2["projection"]["evidence"][0]["result"] == "DOWN1_FRESH"
     assert p_d2["projection"]["evidence"][0]["checks"][0]["result"] == "D1_FRESH"
@@ -1665,9 +1782,10 @@ def test_adding_check_after_downstream_finished_invalidates_transitively_and_fen
 
     e_d2 = step("run.ended", live_run(state, down2), {"outcome": "ok", "result": "DOWN2_FRESH"})
     assert [e.data["about"] for e in e_d2 if e.kind == "run.start"] == [down3]
-    p_d3 = prompt_json(state, down3)
-    assert p_d3["projection"]["evidence"][0]["result"] == "DOWN2_FRESH"
-    assert "STALE_DOWN2" not in json.dumps(p_d3)
+    e_d3 = step("run.ended", live_run(state, down3), {"outcome": "ok", "result": "DOWN3_FRESH"})
+    assert [e.data["about"] for e in e_d3 if e.kind == "run.start"] == [td]
+    step("run.ended", live_run(state, td), {"outcome": "ok", "result": "TD_ONCE"})
+    assert len([r for r in state.of(Run) if r.about == td and r.role != "judge"]) == 1
 
     assert dangling(state) == [] and stalled(state) == []
     assert Log(db).replay(rebuild=True) == state
@@ -1686,6 +1804,8 @@ def test_same_kind_chained_items_repoint_and_invalidate_transitively(tmp_path: P
 
     step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
     step("lane.configured", "lane-a", {"channel": "C1"})
+    step("decide", "lane-a", {"doc": ASKED})
+    dec_id = f"dec-{state.seq}"
     defn = {
         "deliverable": "Chained items sharing one kind repoint cleanly on kind revision",
         "kinds": {"k": {"worker": "builder", "checks": [{"id": "c1", "command": "echo c1"}]}},
@@ -1693,16 +1813,18 @@ def test_same_kind_chained_items_repoint_and_invalidate_transitively(tmp_path: P
             {"id": "a", "kind": "k", "brief": "Step A"},
             {"id": "b", "kind": "k", "brief": "Step B", "after": ["a"]},
             {"id": "c", "worker": "research", "brief": "Step C", "after": ["b"]},
+            {"id": "d", "worker": "research", "brief": "Step D", "after": ["c", dec_id]},
         ],
     }
     step("drive.started", "lane-a", {"drive": defn})
     s = state.seq
     a, a1, a2 = f"task-{s}.a", f"task-{s}.a.check.c1", f"task-{s}.a.check.c2"
     b, b1, b2 = f"task-{s}.b", f"task-{s}.b.check.c1", f"task-{s}.b.check.c2"
-    c = f"task-{s}.c"
+    c, d = f"task-{s}.c", f"task-{s}.d"
 
     for tid in (a, a1, b, b1, c):
         step("run.ended", live_run(state, tid), {"outcome": "ok", "result": f"{tid}_v1"})
+    assert state[d].open and state[d].wait == until(dec_id)
 
     eff = step(
         "kind.defined",
@@ -1712,14 +1834,726 @@ def test_same_kind_chained_items_repoint_and_invalidate_transitively(tmp_path: P
     assert not state[a1].open and state[a1].outcome == "ok"
     assert state[b].after == (a2,) and state[c].after == (b2,)
     assert [e.data["about"] for e in eff if e.kind == "run.start"] == [a2]
-    for tid in (a2, b, b1, b2, c):
+    for tid in (a2, b, b1, b2, c, d):
         assert state[tid].open, tid
 
     for tid, nxt in ((a2, b), (b, b1), (b1, b2), (b2, c)):
         ev_next = step("run.ended", live_run(state, tid), {"outcome": "ok", "result": f"{tid}_v2"})
         assert [e.data["about"] for e in ev_next if e.kind == "run.start"] == [nxt]
     step("run.ended", live_run(state, c), {"outcome": "ok", "result": "c_v2"})
+    step("decision.answered", dec_id, {"answer": "a"})
+    step("run.ended", live_run(state, d), {"outcome": "ok", "result": "d_v2"})
+
+    # Once the drive finishes completely, revising kind k is refused atomically!
+    before_done = state.subjects
+    payload = {"name": "k", "checks": [{"id": "c1", "command": "echo c1"}]}
+    why_done = drive.kind_rule(state.subjects, "lane-a", payload)
+    assert why_done is not None and a in why_done and "finished drive" in why_done
+    assert step("kind.defined", "lane-a", payload) == []
+    assert {k: v for k, v in state.subjects.items() if not k.startswith("defect-")} == before_done
 
     assert dangling(state) == [] and stalled(state) == []
     assert Log(db).replay(rebuild=True) == state
     log.db.close()
+
+
+def assert_kind_refused(daemon: Daemon, lane_id: str, payload: dict[str, Any], *needles: str) -> str:
+    before = daemon.state
+    pending_before = daemon.log.pending()
+    why = drive.kind_rule(before.subjects, lane_id, payload)
+    assert why is not None
+    for needle in needles:
+        assert needle in why, (needle, why)
+    ev = Event(before.seq + 1, 999.0, "kind.defined", lane_id, payload)
+    with pytest.raises(PermissionError, match=re.escape(why)):
+        reduce.applied(before, ev)
+    with pytest.raises(PermissionError, match=re.escape(why)):
+        drive.define_kind(before, ev)
+    assert daemon.answer({"kind": "kind.defined", "subject": lane_id, "data": payload}) == {"refused": why}
+    assert daemon.state == before
+    assert daemon.log.pending() == pending_before
+    reduced, effs = reduce.reduce(before, ev)
+    assert effs == []
+    assert {k: v for k, v in reduced.subjects.items() if not k.startswith("defect-")} == before.subjects
+    assert (
+        reduced.defects.get("kind.defined:PermissionError", 0)
+        == before.defects.get("kind.defined:PermissionError", 0) + 1
+    )
+    return why
+
+
+async def make_daemon(tmp_path: Path, name: str) -> Daemon:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell host.release".split(), noop)
+    d = Daemon(Log(tmp_path / f"{name}.db"), execs, now=lambda: 100.0)
+    d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    d.submit("lane.configured", "lane-a", {"channel": "C1"})
+    return d
+
+
+async def close_daemon(d: Daemon) -> None:
+    import asyncio
+
+    for t in list(d.running):
+        t.cancel()
+    if d.running:
+        await asyncio.gather(*list(d.running), return_exceptions=True)
+    if d.timer:
+        d.timer.cancel()
+    d.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_case_1_finished_teardown_never_destroys_vm1_twice(tmp_path: Path) -> None:
+    d = await make_daemon(tmp_path, "case1")
+    try:
+        d.submit("decide", "lane-a", {"doc": ASKED})
+        dec_id = f"dec-{d.state.seq}"
+        defn = {
+            "deliverable": "Case 1 finished teardown guard",
+            "kinds": {
+                "upstream": {"worker": "builder", "checks": [{"id": "c1", "command": "echo c1"}]},
+                "td_kind": {"worker": "operator", "criteria": ["vm-1 destroyed"], "verify": True},
+            },
+            "items": [
+                {
+                    "id": "up",
+                    "kind": "upstream",
+                    "brief": "Launch vm-1",
+                    "resources": ["vm-1"],
+                    "teardown": {"item": "td"},
+                },
+                {"id": "td", "kind": "td_kind", "brief": "Destroy vm-1", "after": ["up"]},
+                {"id": "hold", "worker": "research", "brief": "Wait on decision", "after": [dec_id]},
+            ],
+        }
+        s = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})["seq"]
+        up, up_c1, td, td_rev = (
+            f"task-{s}.up",
+            f"task-{s}.up.check.c1",
+            f"task-{s}.td",
+            f"task-{s}.td.review",
+        )
+        ok_v = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "vm-1 confirmed destroyed"}}}
+        d.submit("run.ended", live_run(d.state, up), {"outcome": "ok", "result": "vm-1 up"})
+        d.submit("run.ended", live_run(d.state, up_c1), {"outcome": "ok", "result": "c1 ok"})
+        d.submit("run.ended", live_run(d.state, td), {"outcome": "ok", "result": "destroyed vm-1"})
+        d.submit("run.ended", live_run(d.state, td_rev), {"outcome": "ok", "verdict": ok_v})
+
+        # Editing upstream kind would reopen finished td -> refused naming td!
+        assert_kind_refused(
+            d,
+            "lane-a",
+            {"name": "upstream", "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}]},
+            td,
+            "teardown",
+        )
+        # Editing teardown kind itself after td finished -> also refused naming td!
+        assert_kind_refused(
+            d,
+            "lane-a",
+            {"name": "td_kind", "criteria": ["vm-1 destroyed and verified twice"]},
+            td,
+            "teardown",
+        )
+        assert not d.state[td].open and d.state[td].outcome == "ok"
+        assert len([r for r in d.state.of(Run) if r.about == td and r.role != "judge"]) == 1
+        assert Log(tmp_path / "case1.db").replay(rebuild=True) == d.state
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await close_daemon(d)
+
+
+@pytest.mark.anyio
+async def test_case_2_stopped_descendant_stays_stopped(tmp_path: Path) -> None:
+    d = await make_daemon(tmp_path, "case2")
+    try:
+        d.submit("decide", "lane-a", {"doc": ASKED})
+        dec_id = f"dec-{d.state.seq}"
+        defn = {
+            "deliverable": "Case 2 stopped descendant guard",
+            "kinds": {"k": {"worker": "builder", "checks": [{"id": "c1", "command": "echo c1"}]}},
+            "items": [
+                {"id": "up", "kind": "k", "brief": "Upstream"},
+                {"id": "mid", "worker": "builder", "brief": "Middle", "after": ["up"]},
+                {"id": "leaf", "worker": "research", "brief": "Leaf", "after": ["mid"]},
+                {"id": "keep", "worker": "research", "brief": "Active sibling", "after": [dec_id]},
+            ],
+        }
+        s = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})["seq"]
+        up, up_c1, mid, leaf = f"task-{s}.up", f"task-{s}.up.check.c1", f"task-{s}.mid", f"task-{s}.leaf"
+        d.submit("run.ended", live_run(d.state, up), {"outcome": "ok", "result": "up ok"})
+        d.submit("run.ended", live_run(d.state, up_c1), {"outcome": "ok", "result": "c1 ok"})
+        d.submit("run.ended", live_run(d.state, mid), {"outcome": "ok", "result": "mid ok"})
+        d.submit("task.stopped", leaf, {"why": "operator cancelled leaf"})
+        d.submit("run.ended", next(r.id for r in d.state.live(Run) if r.about == leaf), {"outcome": "stopped"})
+        assert not d.state[leaf].open and d.state[leaf].outcome == "stopped"
+
+        # Transitive stopped descendant `leaf` blocks editing `k` atomically!
+        assert_kind_refused(
+            d,
+            "lane-a",
+            {"name": "k", "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}]},
+            leaf,
+            "stopped",
+        )
+        assert not d.state[leaf].open and d.state[leaf].outcome == "stopped"
+        assert Log(tmp_path / "case2.db").replay(rebuild=True) == d.state
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await close_daemon(d)
+
+
+@pytest.mark.anyio
+async def test_case_3_rejected_downstream_gate_max_rework_0_cannot_reopen(tmp_path: Path) -> None:
+    d = await make_daemon(tmp_path, "case3")
+    try:
+        defn = {
+            "deliverable": "Case 3 rejected downstream gate max_rework=0",
+            "kinds": {"k": {"worker": "builder", "checks": [{"id": "c1", "command": "echo c1"}]}},
+            "items": [
+                {"id": "up", "kind": "k", "brief": "Upstream"},
+                {
+                    "id": "down",
+                    "worker": "builder",
+                    "brief": "Downstream with zero rework",
+                    "after": ["up"],
+                    "checks": [{"id": "d1", "command": "pytest"}],
+                    "max_rework": 0,
+                },
+                {"id": "after_down", "worker": "research", "brief": "Blocked consumer", "after": ["down"]},
+            ],
+        }
+        s = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})["seq"]
+        up, up_c1 = f"task-{s}.up", f"task-{s}.up.check.c1"
+        down, down_d1 = f"task-{s}.down", f"task-{s}.down.check.d1"
+        d.submit("run.ended", live_run(d.state, up), {"outcome": "ok", "result": "up ok"})
+        d.submit("run.ended", live_run(d.state, up_c1), {"outcome": "ok", "result": "c1 ok"})
+        d.submit("run.ended", live_run(d.state, down), {"outcome": "ok", "result": "down ok"})
+        d.submit("run.ended", live_run(d.state, down_d1), {"outcome": "failed", "result": "test failed"})
+        assert not d.state[down_d1].open and d.state[down_d1].outcome == "rejected"
+
+        assert_kind_refused(
+            d,
+            "lane-a",
+            {"name": "k", "checks": [{"id": "c1", "command": "echo c1-v2"}]},
+            down_d1,
+            "rejected",
+        )
+        assert not d.state[down_d1].open and d.state[down_d1].outcome == "rejected"
+        assert Log(tmp_path / "case3.db").replay(rebuild=True) == d.state
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await close_daemon(d)
+
+    # Also verify rejected downstream review gate (max_rework=0) cannot reopen!
+    d2 = await make_daemon(tmp_path, "case3_rev")
+    try:
+        defn_rev = {
+            "deliverable": "Case 3 rejected downstream review gate",
+            "kinds": {"k": {"worker": "builder", "checks": [{"id": "c1", "command": "echo c1"}]}},
+            "items": [
+                {"id": "up", "kind": "k", "brief": "Upstream"},
+                {
+                    "id": "down",
+                    "worker": "builder",
+                    "brief": "Reviewed downstream",
+                    "after": ["up"],
+                    "criteria": [{"id": "crit", "text": "Passes review"}],
+                    "verify": True,
+                    "max_rework": 0,
+                },
+                {"id": "after_down", "worker": "research", "brief": "Blocked consumer", "after": ["down"]},
+            ],
+        }
+        s = d2.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn_rev}})["seq"]
+        up, up_c1 = f"task-{s}.up", f"task-{s}.up.check.c1"
+        down, down_rev = f"task-{s}.down", f"task-{s}.down.review"
+        d2.submit("run.ended", live_run(d2.state, up), {"outcome": "ok", "result": "up ok"})
+        d2.submit("run.ended", live_run(d2.state, up_c1), {"outcome": "ok", "result": "c1 ok"})
+        d2.submit("run.ended", live_run(d2.state, down), {"outcome": "ok", "result": "down ok"})
+        bad_v = {"passed": False, "criteria": {"crit": {"passed": False, "evidence": "missing proof"}}}
+        d2.submit("run.ended", live_run(d2.state, down_rev), {"outcome": "ok", "verdict": bad_v})
+        assert not d2.state[down_rev].open and d2.state[down_rev].outcome == "rejected"
+        assert_kind_refused(
+            d2,
+            "lane-a",
+            {"name": "k", "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}]},
+            down_rev,
+            "rejected",
+        )
+        assert not d2.state[down_rev].open and d2.state[down_rev].outcome == "rejected"
+        assert Log(tmp_path / "case3_rev.db").replay(rebuild=True) == d2.state
+        assert dangling(d2.state) == [] and stalled(d2.state) == []
+    finally:
+        await close_daemon(d2)
+
+
+@pytest.mark.anyio
+async def test_case_4_shared_kind_edit_never_reopens_another_finished_drive_or_teardown(tmp_path: Path) -> None:
+    # 4a: Task-finished Drive 1 (open ask) + active Drive 2 sharing kind `shared` -> refused atomically!
+    d = await make_daemon(tmp_path, "case4a")
+    try:
+        defn1 = {
+            "deliverable": "Finished drive 1",
+            "kinds": {"shared": {"worker": "builder", "checks": [{"id": "c1", "command": "echo c1"}]}},
+            "items": [
+                {"id": "a", "kind": "shared", "brief": "Drive 1 work"},
+                {"id": "done", "worker": "research", "brief": "Drive 1 done", "after": ["a"]},
+            ],
+        }
+        s1 = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn1}})["seq"]
+        a1, a1_c1, done1 = f"task-{s1}.a", f"task-{s1}.a.check.c1", f"task-{s1}.done"
+        for tid in (a1, a1_c1, done1):
+            d.submit("run.ended", live_run(d.state, tid), {"outcome": "ok", "result": f"{tid}_ok"})
+
+        defn2 = {
+            "deliverable": "Active drive 2 sharing kind",
+            "items": [{"id": "b", "kind": "shared", "brief": "Drive 2 work"}],
+        }
+        s2 = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn2}})["seq"]
+        b2 = f"task-{s2}.b"
+        assert d.state[b2].open
+
+        assert_kind_refused(
+            d,
+            "lane-a",
+            {"name": "shared", "checks": [{"id": "c1", "command": "echo c1-v2"}]},
+            a1,
+            "finished drive",
+        )
+        # 4b: Closed-ask Drive 1 + active Drive 2 -> refused naming closed ask!
+        ask1 = f"ask-{s1}"
+        d.submit("say", ask1, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
+        post1 = f"post-{d.state.seq}"
+        d.submit("post.published", post1, {"ref": "https://acme.slack.com/archives/C1/p1"})
+        assert not d.state[ask1].open
+        assert_kind_refused(
+            d,
+            "lane-a",
+            {"name": "shared", "checks": [{"id": "c1", "command": "echo c1-v2"}]},
+            a1,
+            ask1,
+        )
+        assert not d.state[a1_c1].open and not d.state[done1].open
+        assert d.state[b2].open and d.state["lane-a"].kinds["shared"]["revision"] == 1
+        assert Log(tmp_path / "case4a.db").replay(rebuild=True) == d.state
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await close_daemon(d)
+
+    # 4c: Active Drive 1 with finished teardown `td1` + active Drive 2 sharing kind -> refused naming `td1`!
+    d2 = await make_daemon(tmp_path, "case4c")
+    try:
+        d2.submit("decide", "lane-a", {"doc": ASKED})
+        dec_id = f"dec-{d2.state.seq}"
+        defn_td = {
+            "deliverable": "Drive 1 active with finished teardown",
+            "kinds": {"shared": {"worker": "builder", "checks": [{"id": "c1", "command": "echo c1"}]}},
+            "items": [
+                {
+                    "id": "a",
+                    "kind": "shared",
+                    "brief": "Launch vm-1",
+                    "resources": ["vm-1"],
+                    "teardown": {"item": "td1"},
+                },
+                {"id": "td1", "worker": "operator", "brief": "Destroy vm-1", "after": ["a"]},
+                {"id": "hold", "worker": "research", "brief": "Stay active", "after": [dec_id]},
+            ],
+        }
+        s1 = d2.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn_td}})["seq"]
+        a1, a1_c1, td1 = f"task-{s1}.a", f"task-{s1}.a.check.c1", f"task-{s1}.td1"
+        for tid in (a1, a1_c1, td1):
+            d2.submit("run.ended", live_run(d2.state, tid), {"outcome": "ok", "result": f"{tid}_ok"})
+        defn_d2 = {
+            "deliverable": "Drive 2 active",
+            "items": [{"id": "b", "kind": "shared", "brief": "Drive 2 work"}],
+        }
+        d2.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn_d2}})
+        assert_kind_refused(
+            d2,
+            "lane-a",
+            {"name": "shared", "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}]},
+            td1,
+            "teardown",
+        )
+        assert Log(tmp_path / "case4c.db").replay(rebuild=True) == d2.state
+    finally:
+        await close_daemon(d2)
+
+    # 4d: Positive — finished Drive 1 that OVERRODE checks does NOT block editing shared kind for active Drive 2!
+    d3 = await make_daemon(tmp_path, "case4d")
+    try:
+        defn_ov = {
+            "deliverable": "Finished drive with overridden checks",
+            "kinds": {"shared": {"worker": "builder", "checks": [{"id": "c1", "command": "echo c1"}]}},
+            "items": [
+                {
+                    "id": "a",
+                    "kind": "shared",
+                    "brief": "Custom checks",
+                    "checks": [{"id": "custom", "command": "echo custom"}],
+                }
+            ],
+        }
+        s1 = d3.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn_ov}})["seq"]
+        a1, a1_ov = f"task-{s1}.a", f"task-{s1}.a.check.custom"
+        d3.submit("run.ended", live_run(d3.state, a1), {"outcome": "ok", "result": "ok"})
+        d3.submit("run.ended", live_run(d3.state, a1_ov), {"outcome": "ok", "result": "ok"})
+
+        defn_d2 = {
+            "deliverable": "Active drive 2 inheriting checks",
+            "items": [{"id": "b", "kind": "shared", "brief": "Drive 2 work"}],
+        }
+        s2 = d3.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn_d2}})["seq"]
+        b2_c1 = f"task-{s2}.b.check.c1"
+        ok = d3.answer(
+            {
+                "kind": "kind.defined",
+                "subject": "lane-a",
+                "data": {"name": "shared", "checks": [{"id": "c1", "command": "echo c1-v2"}]},
+            }
+        )
+        assert "seq" in ok and ok["revision"] == 2
+        assert d3.state[b2_c1].needs["command"] == "echo c1-v2"
+        assert not d3.state[a1].open and not d3.state[a1_ov].open and d3.state[a1_ov].outcome == "ok"
+        assert Log(tmp_path / "case4d.db").replay(rebuild=True) == d3.state
+    finally:
+        await close_daemon(d3)
+
+
+@pytest.mark.anyio
+async def test_cases_5_6_stopped_item_check_edits_never_revive_checks_or_strand_ask(tmp_path: Path) -> None:
+    d = await make_daemon(tmp_path, "case56")
+    try:
+        defn = {
+            "deliverable": "Cases 5-6 stopped item check lifecycle",
+            "kinds": {
+                "k1": {
+                    "worker": "builder",
+                    "checks": [
+                        {"id": "c1", "command": "echo c1"},
+                        {"id": "c2", "command": "echo c2"},
+                    ],
+                },
+                "k2": {
+                    "worker": "builder",
+                    "checks": [
+                        {"id": "c1", "command": "echo c1"},
+                        {"id": "c2", "command": "echo c2"},
+                    ],
+                },
+                "k3": {
+                    "worker": "builder",
+                    "checks": [{"id": "c1", "command": "echo c1"}],
+                },
+            },
+            "items": [
+                {"id": "w1", "kind": "k1", "brief": "Stopped before edits"},
+                {"id": "w2", "kind": "k2", "brief": "c1 removed then stopped"},
+                {"id": "w3", "kind": "k3", "brief": "Work ok, check c1 stopped"},
+                {"id": "live", "worker": "builder", "brief": "Keeps drive active"},
+            ],
+        }
+        started = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        s, ask_id = started["seq"], started["ask"]
+        w1, w1_c1, w1_c2 = f"task-{s}.w1", f"task-{s}.w1.check.c1", f"task-{s}.w1.check.c2"
+        w2, w2_c1, w2_c2 = f"task-{s}.w2", f"task-{s}.w2.check.c1", f"task-{s}.w2.check.c2"
+        w3, w3_c1 = f"task-{s}.w3", f"task-{s}.w3.check.c1"
+        live = f"task-{s}.live"
+
+        # Stop w1 cleanly (drive stays active via `live`).
+        d.submit("task.stopped", w1, {"why": "stop w1"})
+        d.submit("run.ended", next(r.id for r in d.state.live(Run) if r.about == w1), {"outcome": "stopped"})
+        assert (
+            d.state[w1].outcome == "stopped"
+            and d.state[w1_c1].outcome == "stopped"
+            and d.state[w1_c2].outcome == "stopped"
+        )
+
+        # Case 5a: Removing c1 on stopped w1 is refused; identical checks is a clean no-op!
+        assert_kind_refused(d, "lane-a", {"name": "k1", "checks": [{"id": "c2", "command": "echo c2"}]}, w1, "stopped")
+        noop = d.answer(
+            {
+                "kind": "kind.defined",
+                "subject": "lane-a",
+                "data": {
+                    "name": "k1",
+                    "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}],
+                },
+            }
+        )
+        assert "seq" in noop and noop["revision"] == 1
+        assert not d.state[w1_c1].open and not d.state[w1_c2].open
+
+        # Case 6: Changing command on stopped w1 is refused!
+        assert_kind_refused(
+            d,
+            "lane-a",
+            {"name": "k1", "checks": [{"id": "c1", "command": "echo c1-v2"}, {"id": "c2", "command": "echo c2"}]},
+            w1,
+            "stopped",
+        )
+
+        # Case 5b: Remove c1 while w2 is active -> stop w2 -> restore identical [c1, c2] MUST be refused!
+        ok_rm = d.answer(
+            {
+                "kind": "kind.defined",
+                "subject": "lane-a",
+                "data": {"name": "k2", "checks": [{"id": "c2", "command": "echo c2"}]},
+            }
+        )
+        assert "seq" in ok_rm and d.state[w2_c1].outcome == "superseded"
+        d.submit("task.stopped", w2, {"why": "stop w2"})
+        d.submit("run.ended", next(r.id for r in d.state.live(Run) if r.about == w2), {"outcome": "stopped"})
+        assert_kind_refused(
+            d,
+            "lane-a",
+            {"name": "k2", "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}]},
+            w2,
+            "stopped",
+        )
+        assert d.state[w2_c1].outcome == "superseded" and d.state[w2_c2].outcome == "stopped"
+
+        # Case 5c: Work w3 finished ok, check w3_c1 was stopped -> changing, removing, or adding checks all refused!
+        d.submit("run.ended", live_run(d.state, w3), {"outcome": "ok", "result": "w3 ok"})
+        d.submit("task.stopped", w3_c1, {"why": "stop check"})
+        d.submit("run.ended", next(r.id for r in d.state.live(Run) if r.about == w3_c1), {"outcome": "stopped"})
+        for bad_checks in (
+            [{"id": "c1", "command": "echo c1-v2"}],
+            [],
+            [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}],
+        ):
+            assert_kind_refused(d, "lane-a", {"name": "k3", "checks": bad_checks}, w3_c1, "stopped")
+
+        # Finish `live` -> ZERO open tasks under ask_id (ask is NOT stranded on any revived check!).
+        d.submit("run.ended", live_run(d.state, live), {"outcome": "ok", "result": "live ok"})
+        assert [t.id for t in d.state.live(Task) if t.ask == ask_id] == []
+        assert reduce.waiting(d.state, d.state[ask_id]) == set()
+        assert Log(tmp_path / "case56.db").replay(rebuild=True) == d.state
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await close_daemon(d)
+
+
+@pytest.mark.anyio
+async def test_case_7_never_interrupt_live_descendant_running_destroy_or_changed_running_check(tmp_path: Path) -> None:
+    d = await make_daemon(tmp_path, "case7")
+    try:
+        defn = {
+            "deliverable": "Case 7 non-interrupting check edits",
+            "kinds": {
+                "k": {
+                    "worker": "builder",
+                    "checks": [
+                        {"id": "c1", "command": "echo c1"},
+                        {"id": "c2", "command": "echo c2"},
+                    ],
+                },
+            },
+            "items": [
+                {
+                    "id": "up",
+                    "kind": "k",
+                    "brief": "Upstream with vm-1",
+                    "resources": ["vm-1"],
+                    "teardown": {"item": "td"},
+                },
+                {"id": "td", "worker": "operator", "brief": "Destroy vm-1", "after": ["up"]},
+                {"id": "down", "worker": "research", "brief": "Downstream", "after": ["up"]},
+            ],
+        }
+        s = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})["seq"]
+        up, c1, c2, td, down = (
+            f"task-{s}.up",
+            f"task-{s}.up.check.c1",
+            f"task-{s}.up.check.c2",
+            f"task-{s}.td",
+            f"task-{s}.down",
+        )
+        d.submit("run.ended", live_run(d.state, up), {"outcome": "ok", "result": "up ok"})
+        c1_run = live_run(d.state, c1)
+        assert d.state[c1_run].open
+
+        # 7a: Changed or removed running check c1 -> REFUSED naming c1!
+        assert_kind_refused(
+            d,
+            "lane-a",
+            {"name": "k", "checks": [{"id": "c1", "command": "echo c1-v2"}, {"id": "c2", "command": "echo c2"}]},
+            c1,
+            "running",
+        )
+        assert_kind_refused(d, "lane-a", {"name": "k", "checks": [{"id": "c2", "command": "echo c2"}]}, c1, "running")
+        assert d.state[c1_run].open
+
+        # 7b: Positive — editing LATER check c2 while UNCHANGED c1 is running IS ALLOWED without interrupting c1!
+        ok_c2 = d.answer(
+            {
+                "kind": "kind.defined",
+                "subject": "lane-a",
+                "data": {
+                    "name": "k",
+                    "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2-v2"}],
+                },
+            }
+        )
+        assert "seq" in ok_c2 and d.state[c1_run].open and d.state[c2].needs["command"] == "echo c2-v2"
+
+        # Finish c1 -> c2 starts running -> restoring/inserting c0 before running c2 MUST be refused naming c2!
+        d.submit("run.ended", c1_run, {"outcome": "ok", "result": "c1 ok"})
+        c2_run = live_run(d.state, c2)
+        assert_kind_refused(
+            d,
+            "lane-a",
+            {
+                "name": "k",
+                "checks": [
+                    {"id": "c1", "command": "echo c1"},
+                    {"id": "c0", "command": "echo c0"},
+                    {"id": "c2", "command": "echo c2-v2"},
+                ],
+            },
+            c2,
+            "running",
+        )
+
+        # Finish c2 -> BOTH `td` (running destroy!) and `down` (live descendant!) start running!
+        d.submit("run.ended", c2_run, {"outcome": "ok", "result": "c2 ok"})
+        td_run, down_run = live_run(d.state, td), live_run(d.state, down)
+        payload_add = {
+            "name": "k",
+            "checks": [
+                {"id": "c1", "command": "echo c1"},
+                {"id": "c2", "command": "echo c2-v2"},
+                {"id": "c3", "command": "echo c3"},
+            ],
+        }
+        # 7c: Live descendant `down` blocks kind.defined; once `down` ends, running destroy `td` still blocks!
+        assert_kind_refused(d, "lane-a", payload_add, down, "running")
+        assert d.state[td_run].open and d.state[down_run].open
+
+        d.submit("run.ended", down_run, {"outcome": "ok", "result": "down ok"})
+        assert_kind_refused(d, "lane-a", payload_add, td, "teardown", "running")
+        assert d.state[td_run].open
+
+        assert Log(tmp_path / "case7.db").replay(rebuild=True) == d.state
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await close_daemon(d)
+
+    # 7d: Chained same-kind `a -> b -> b.check.c1`: adding `c2` while `b.check.c1` runs MUST refuse (fenced via `a`)!
+    d2 = await make_daemon(tmp_path, "case7_chain")
+    try:
+        defn_chain = {
+            "deliverable": "Chained same-kind running check protection",
+            "kinds": {"k": {"worker": "builder", "checks": [{"id": "c1", "command": "echo c1"}]}},
+            "items": [
+                {"id": "a", "kind": "k", "brief": "A"},
+                {"id": "b", "kind": "k", "brief": "B", "after": ["a"]},
+            ],
+        }
+        s = d2.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn_chain}})["seq"]
+        a, a1, b, b1 = f"task-{s}.a", f"task-{s}.a.check.c1", f"task-{s}.b", f"task-{s}.b.check.c1"
+        for tid in (a, a1, b):
+            d2.submit("run.ended", live_run(d2.state, tid), {"outcome": "ok", "result": f"{tid}_ok"})
+        b1_run = live_run(d2.state, b1)
+        assert_kind_refused(
+            d2,
+            "lane-a",
+            {"name": "k", "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}]},
+            b1,
+            "running",
+        )
+        assert d2.state[b1_run].open
+        assert Log(tmp_path / "case7_chain.db").replay(rebuild=True) == d2.state
+    finally:
+        await close_daemon(d2)
+
+
+def test_internal_fencing_preserves_stale_workspace_release_withdraw_and_undo(tmp_path: Path) -> None:
+    db = tmp_path / "internal_fence.db"
+    log, state, at = Log(db), State(), 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    step("decide", "lane-a", {"doc": ASKED})
+    dec1 = f"dec-{state.seq}"
+    step("decide", "lane-a", {"doc": ASKED})
+    dec2 = f"dec-{state.seq}"
+
+    defn = {
+        "deliverable": "Internal undo and withdraw fencing with stale workspace release",
+        "items": [
+            {"id": "u1", "worker": "builder", "brief": "After dec1", "after": [dec1]},
+            {"id": "u2", "worker": "research", "brief": "After u1", "after": ["u1"]},
+            {"id": "w1", "worker": "builder", "brief": "After dec2", "after": [dec2]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    u1, u2, w1 = f"task-{s}.u1", f"task-{s}.u2", f"task-{s}.w1"
+
+    # Answer dec1 -> u1 starts on live remote workspace ws-u1.
+    step("decision.answered", dec1, {"answer": "a"})
+    u1_run = live_run(state, u1)
+    step("run.started", u1_run, {"host": "box-1", "workspace": "ws-u1", "stream": "stream-u1"})
+
+    # Internal undo fencing stops live u1_run, tracks ws-u1 as stopping, ignores stale completion & releases ws-u1!
+    eff_undo = step("decision.undone", dec1, {})
+    assert Effect("run.stop", {"run": u1_run}) in eff_undo and hosts.run_fenced(state, state[u1_run])
+    res_stopping = reduce.lane_resources(state, "lane-a")
+    ws_row = next(r for r in res_stopping["resources"] if r["id"] == "ws-u1")
+    assert ws_row["recorded_state"] == "stopping" and "ws-u1" in res_stopping["unresolved"]
+
+    eff_stale = step("run.ended", u1_run, {"outcome": "ok", "result": "STALE_U1"})
+    assert state[u1].open and state[u2].open
+    assert not any(e.kind == "run.start" and e.data["about"] == u2 for e in eff_stale)
+    assert Effect("host.release", {"release": f"release-{u1_run}", "stream": "stream-u1"}) in eff_stale
+    step("host.released", f"release-{u1_run}", {"shared": False})
+    ws_done = next(r for r in reduce.lane_resources(state, "lane-a")["resources"] if r["id"] == "ws-u1")
+    assert ws_done["recorded_state"] == "released_recorded" and ws_done["verified_absent"] is True
+
+    # Internal withdraw fencing still fences running dependent of dec2!
+    step("decision.answered", dec2, {"answer": "b"})
+    w1_run = live_run(state, w1)
+    state, eff_wd = reduce.withdraw(state, Event(state.seq + 1, at + 1.0, "say", "lane-a", {}), dec2, "withdrawn")
+    assert Effect("run.stop", {"run": w1_run}) in eff_wd and hosts.run_fenced(state, state[w1_run])
+    assert dangling(state) == [] and stalled(state) == []
+    log.db.close()
+
+
+def test_preflight_edits_reusable_guard_for_compiler() -> None:
+    story = setup_lane_story()
+    story("decide", "lane-a", doc=ASKED)
+    dec_id = f"dec-{story.state.seq}"
+    defn = {
+        "deliverable": "Direct compiler guard check",
+        "kinds": {"k": {"worker": "builder", "checks": [{"id": "c1", "command": "echo c1"}]}},
+        "items": [
+            {"id": "up", "kind": "k", "brief": "Up"},
+            {"id": "down", "worker": "research", "brief": "Down", "after": ["up", dec_id]},
+        ],
+    }
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    up, up_c1 = f"task-{s}.up", f"task-{s}.up.check.c1"
+    story("run.ended", live_run(story.state, up), outcome="ok", result="ok")
+
+    # c1 is running -> changing c1 refused by preflight_edits directly; adding c2 after unchanged c1 allowed!
+    _, c1_v2, _ = drive.resolve_checks({"checks": [{"id": "c1", "command": "echo v2"}]}, up, lambda *_: True)
+    why = drive.preflight_edits(story.state.subjects, "lane-a", [(story.state[up], c1_v2, None)])
+    assert why is not None and up_c1 in why and "running" in why
+
+    _, c1_c2, _ = drive.resolve_checks(
+        {"checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}]}, up, lambda *_: True
+    )
+    assert drive.preflight_edits(story.state.subjects, "lane-a", [(story.state[up], c1_c2, None)]) is None
