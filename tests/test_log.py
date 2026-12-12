@@ -1463,3 +1463,95 @@ def test_old_release_rows_without_workspace_load_with_none_and_refresh_schema(
         refreshed = json.loads(reopened.db.execute("select value from state where key = 'schema'").fetchone()[0])
         assert refreshed["Release"]["workspace"] == "str | None"
         reopened.db.close()
+
+
+def test_old_run_rows_without_usage_fields_load_cleanly_and_deduplicate_resumed_and_mixed_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "old-run-usage-fields.db"
+    events, state = Log(db_path), State()
+    state, _ = events.append(state, 1.0, "owner.said", "C1/1.0", {"text": "work", "channel": "C1"})
+    state, _ = events.append(
+        state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    state, _ = events.append(
+        state,
+        3.0,
+        "run.ended",
+        "run-2",
+        {"outcome": "ok", "dollars": 1.0, "tokens": {"opus/input": 100}, "session": "s-old"},
+    )
+    # Legacy mixed Cursor setup: run-a stopped $0, run-b settled cumulative $5 on bc-old.
+    state, _ = events.append(state, 4.0, "task", "ask-1", {"brief": "old a", "role": "implement", "repo": "o/r"})
+    run_a = next(r.id for r in state.live(Run) if r.role == "implement")
+    state, _ = events.append(state, 5.0, "run.ended", run_a, {"outcome": "stopped"})
+    state, _ = events.append(state, 6.0, "task", "ask-1", {"brief": "old b", "role": "implement", "repo": "o/r"})
+    run_b = next(r.id for r in state.live(Run) if r.role == "implement")
+    state, _ = events.append(
+        state,
+        7.0,
+        "run.ended",
+        run_b,
+        {"outcome": "ok", "dollars": 5.0, "tokens": {"gem/input": 500}, "session": "bc-old"},
+    )
+    raw_schema = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    for field_name in ("usage_key", "usage_cum", "admitted"):
+        raw_schema["Run"].pop(field_name)
+    events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(raw_schema),))
+    for rid in ("run-2", run_a, run_b):
+        raw_run = json.loads(events.db.execute("select data from subjects where id = ?", (rid,)).fetchone()[0])
+        for field_name in ("usage_key", "usage_cum", "admitted"):
+            raw_run.pop(field_name, None)
+        events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_run), rid))
+    events.db.close()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        reopened = Log(db_path)
+        loaded = reopened.replay()
+        assert loaded["run-2"].session == "s-old" and loaded["run-2"].usage_key is None
+        assert loaded[run_b].usage_cum is None and loaded[run_b].admitted is None
+        reopened.db.close()
+
+    live = Log(db_path)
+    # Resumed cumulative spend on s-old deduplicates cleanly against legacy run-2.
+    state, _ = live.append(loaded, 8.0, "owner.said", "C1/2.0", {"text": "more", "channel": "C1"})
+    state, _ = live.append(
+        state, 9.0, "judge.answered", f"ask-{state.seq}", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    owner_run = next(r.id for r in state.live(Run) if r.role == "owner")
+    state, _ = live.append(
+        state,
+        10.0,
+        "run.ended",
+        owner_run,
+        {"outcome": "ok", "dollars": 1.75, "tokens": {"opus/input": 175}, "session": "s-old"},
+    )
+    assert state[owner_run].dollars == pytest.approx(0.75) and state[owner_run].tokens == {"opus/input": 75}
+
+    # Late per-run $3 on legacy run_a is suppressed by legacy cumulative run_b ($5); new later run_c ($0.60) counts.
+    state, _ = live.append(
+        state,
+        11.0,
+        "run.usage",
+        run_a,
+        {"dollars": 3.0, "tokens": {"gem/input": 300}, "session": "bc-old", "usage_key": "bc-old:cr-a"},
+    )
+    assert state[run_a].dollars == 0.0 and state[run_a].tokens == {}
+    state, _ = live.append(state, 12.0, "task", "ask-1", {"brief": "new c", "role": "implement", "repo": "o/r"})
+    run_c = next(r.id for r in state.live(Run) if r.role == "implement")
+    state, _ = live.append(
+        state,
+        13.0,
+        "run.ended",
+        run_c,
+        {
+            "outcome": "ok",
+            "dollars": 0.60,
+            "tokens": {"gem/input": 60},
+            "session": "bc-old",
+            "usage_key": "bc-old:cr-c",
+        },
+    )
+    assert state[run_c].dollars == pytest.approx(0.60) and state[run_c].tokens == {"gem/input": 60}
+    live.db.close()

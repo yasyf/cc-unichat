@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from cc_unichat import judge, run
-from cc_unichat.hosts import CAPS, LOCAL, META, local, queued
+from cc_unichat.hosts import CAPS, LOCAL, META, local, queued, seq
 from cc_unichat.model import OWNER, Ask, Effect, Lane, Run, State, Task, until
 from cc_unichat.spend import (
     BUDGET,
@@ -543,3 +543,265 @@ def test_lane_caps_give_each_lane_its_own_cap_so_lane_meta_runs_independently() 
     assert [e.data["about"] for e in effects if e.kind == "run.start" and e.data["lane"] == META] == ["task-91"]
     assert sorted(t.id for t in queued(story.state) if t.lane == META and t.ask == "ask-2") == ["task-92"]
     assert len([t for t in queued(story.state) if t.lane == "lane-1"]) == 1
+
+
+def _lose_by_deadline(story: Story, run_id: str) -> None:
+    while story.state[run_id].open:
+        story.at = story.state[run_id].wait.deadline
+        story("deadline.fired", run_id, deadline=story.at)
+
+
+def test_run_usage_reconciles_partial_heartbeat_and_independent_deltas_without_backfill(tmp_path: Path) -> None:
+    from cc_unichat.log import Log
+
+    story = Story()
+    day1 = datetime(2026, 11, 17, 23, 0, tzinfo=ZoneInfo(NY)).timestamp()
+    day2 = datetime(2026, 11, 18, 0, 5, tzinfo=ZoneInfo(NY)).timestamp()
+    story.at = day1
+    story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(story, 1)
+    story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="local")
+    # Open run ignores run.usage.
+    assert story("run.usage", "run-3", dollars=0.5, tokens={"opus/input": 50}) == []
+    assert story.state["run-3"].dollars == 0.0 and story.state["run-3"].tokens == {}
+
+    # Partial heartbeat $0.30, real deadline loss clears session, final $1.40 on day 2 reaches $1.40 on day 1.
+    story("run.alive", "run-3", offset=1, dollars=0.30, tokens={"opus/input": 30, "opus/output": 10}, session="s-p")
+    _lose_by_deadline(story, "run-3")
+    finished = story.state["run-3"].finished
+    assert finished is not None and story.state["run-3"].outcome == "lost"
+    assert story.state["run-3"].session is None and story.state["run-3"].usage_key == "s-p"
+    assert story.state["run-3"].dollars == pytest.approx(0.30)
+    assert run.warm(story.state, "lane-1", story.at) is None
+
+    story.at = day2
+    assert story("run.usage", "run-3", dollars=0.20, tokens={"opus/input": 20}, session="s-p") == []
+    assert story.state["run-3"].dollars == pytest.approx(0.30)
+    assert (
+        story(
+            "run.usage",
+            "run-3",
+            dollars=1.40,
+            tokens={"opus/input": 140, "opus/output": 5},
+            session="s-p",
+            model="opus",
+        )
+        == []
+    )
+    got = story.state["run-3"]
+    assert not got.open and got.outcome == "lost" and got.finished == finished and got.model == "opus"
+    assert got.session is None and got.usage_key == "s-p" and run.warm(story.state, "lane-1", story.at) is None
+    assert got.dollars == pytest.approx(1.40) and got.tokens == {"opus/input": 140, "opus/output": 10}
+    assert summary(story.state, day1)["ceilings"]["other"] == pytest.approx([1.40, 1.0])
+    assert summary(story.state, day2)["dollars"] == 0.0
+
+    # Independent per-key positive deltas: higher output/cache_read without changing dollars, then repeated idempotent.
+    story("run.usage", "run-3", dollars=1.40, tokens={"opus/input": 120, "opus/output": 25, "opus/cache_read": 500})
+    assert story.state["run-3"].dollars == pytest.approx(1.40)
+    assert story.state["run-3"].tokens == {"opus/input": 140, "opus/output": 25, "opus/cache_read": 500}
+    story("run.usage", "run-3", dollars=1.40, tokens={"opus/input": 140, "opus/output": 25, "opus/cache_read": 500})
+    assert story.state["run-3"].dollars == pytest.approx(1.40)
+    assert story.state["run-3"].tokens == {"opus/input": 140, "opus/output": 25, "opus/cache_read": 500}
+
+    # Historical logs without run.usage (even with stale run.alive/run.ended after close) never backfill on rebuild.
+    log = Log(tmp_path / "hist.db")
+    st = State()
+    for at, kind, sub, data in (
+        (0.0, "owner.said", "C1/1.0", {"text": "work", "channel": "C1"}),
+        (1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-1", "channel": "C1"}),
+        (2.0, "run.ended", "run-2", {"outcome": "lost"}),
+        (3.0, "run.alive", "run-2", {"dollars": 2.5, "tokens": {"opus/input": 250}}),
+        (4.0, "run.ended", "run-2", {"outcome": "lost", "dollars": 3.0, "tokens": {"opus/input": 300}}),
+    ):
+        st, _ = log.append(st, at, kind, sub, data)
+    for rebuild in (False, True):
+        replayed = log.replay(rebuild=rebuild)
+        assert replayed["run-2"].dollars == 0.0 and replayed["run-2"].tokens == {}
+    log.db.close()
+
+
+@pytest.mark.parametrize("late_first", [False, True])
+def test_real_loss_path_clearing_session_reconciles_resumer_before_and_after_late_report(
+    tmp_path: Path, late_first: bool
+) -> None:
+    from cc_unichat.log import Log
+
+    db = tmp_path / f"loss-{'late' if late_first else 'resumer'}.db"
+    log, st, now = Log(db), State(), 100.0
+
+    def step(kind: str, sub: str, data: dict[str, object]) -> None:
+        nonlocal st
+        st, _ = log.append(st, now, kind, sub, data)
+
+    step("owner.said", "C1/1.0", {"text": "work", "channel": "C1"})
+    step("judge.answered", "ask-1", {"question": "route", "lane": "lane-1", "channel": "C1"})
+    step("run.ended", "run-2", {"outcome": "ok"})
+    step("task", "ask-1", {"brief": "work"})
+    run_a = next(r.id for r in st.live(Run) if r.role == "builder")
+    step("run.started", run_a, {"stream": "/s/a.jsonl", "pid": 11, "host": "m-1", "workspace": "w-1"})
+    step("run.alive", run_a, {"offset": 5, "dollars": 0.30, "tokens": {"opus/input": 30}, "session": "s-1"})
+    while st[run_a].open:
+        now = st[run_a].wait.deadline
+        step("deadline.fired", run_a, {"deadline": now})
+
+    # Real loss path clears session without reviving it, while preserving accounting identity.
+    assert st[run_a].outcome == "lost" and st[run_a].session is None and st[run_a].usage_key == "s-1"
+    assert st[run_a].dollars == pytest.approx(0.30) and st[run_a].tokens == {"opus/input": 30}
+    assert run.warm(st, st[run_a].about, now) is None
+
+    run_b = next(r.id for r in st.live(Run) if r.about == st[run_a].about)
+    assert run_b != run_a
+    late = {"dollars": 1.40, "tokens": {"opus/input": 140}, "session": "s-1"}
+    resumed = {"outcome": "ok", "dollars": 2.00, "tokens": {"opus/input": 200}, "session": "s-1"}
+    if late_first:
+        step("run.usage", run_a, late)
+        assert st[run_a].dollars == pytest.approx(1.40) and st[run_a].tokens == {"opus/input": 140}
+        assert st[run_a].session is None and run.warm(st, st[run_a].about, now) is None
+        step("run.ended", run_b, resumed)
+        assert st[run_b].dollars == pytest.approx(0.60) and st[run_b].tokens == {"opus/input": 60}
+    else:
+        step("run.ended", run_b, resumed)
+        assert st[run_b].dollars == pytest.approx(1.70) and st[run_b].tokens == {"opus/input": 170}
+        step("run.usage", run_a, late)
+        assert st[run_a].dollars == pytest.approx(0.30) and st[run_a].tokens == {"opus/input": 30}
+
+    log.db.close()
+    for rebuild in (False, True):
+        reopened = Log(db)
+        try:
+            got = reopened.replay(rebuild=rebuild)
+            assert got[run_a].session is None and got[run_a].outcome == "lost"
+            shown = summary(got, now)
+            assert shown["dollars"] == pytest.approx(2.00) and shown["tokens"] == {"input": 200}
+        finally:
+            reopened.db.close()
+
+
+def test_late_usage_with_concurrent_open_resumer_and_independent_token_only_delta() -> None:
+    # Open resumer with live $0.50 does not suppress late A reaching $1.40; once resumer ends at $2.00, total is $2.00.
+    story = Story()
+    lane(story, 1)
+    story("run.ended", "run-2", outcome="ok")
+    story("task", "ask-1", brief="a")
+    run_a = next(r.id for r in story.state.live(Run) if r.role == "builder")
+    story("run.started", run_a, stream="/s/a.jsonl", pid=11, host="m-1", workspace="w-1")
+    story("run.alive", run_a, offset=5, dollars=0.30, tokens={"opus/input": 30}, session="s-open")
+    _lose_by_deadline(story, run_a)
+    run_b = next(r.id for r in story.state.live(Run) if r.about == story.state[run_a].about)
+    story("run.alive", run_b, offset=5, dollars=0.50, tokens={"opus/input": 50}, session="s-open")
+    story("run.usage", run_a, dollars=1.40, tokens={"opus/input": 140}, session="s-open")
+    assert story.state[run_a].dollars == pytest.approx(1.40) and story.state[run_a].tokens == {"opus/input": 140}
+    story("run.ended", run_b, outcome="ok", dollars=2.00, tokens={"opus/input": 200}, session="s-open")
+    assert story.state[run_b].dollars == pytest.approx(0.60) and story.state[run_b].tokens == {"opus/input": 60}
+    assert summary(story.state, story.at)["dollars"] == pytest.approx(2.00)
+
+    # Resumer booked dollars only: late A adds 0 dollars (total $2.00) and records uncounted tokens once.
+    no_tok = Story()
+    lane(no_tok, 1)
+    no_tok("run.ended", "run-2", outcome="ok")
+    no_tok("task", "ask-1", brief="a")
+    a2 = next(r.id for r in no_tok.state.live(Run) if r.role == "builder")
+    no_tok("run.ended", a2, outcome="lost")
+    b2 = next(r.id for r in no_tok.state.live(Run) if r.about == no_tok.state[a2].about)
+    no_tok("run.ended", b2, outcome="ok", dollars=2.0, session="s-2")
+    no_tok("run.usage", a2, dollars=1.4, tokens={"opus/input": 140}, session="s-2")
+    assert no_tok.state[a2].dollars == 0.0 and no_tok.state[a2].tokens == {"opus/input": 140}
+    assert summary(no_tok.state, 0.0)["dollars"] == pytest.approx(2.0)
+    no_tok("run.usage", a2, dollars=1.4, tokens={"opus/input": 140}, session="s-2")
+    assert no_tok.state[a2].dollars == 0.0 and no_tok.state[a2].tokens == {"opus/input": 140}
+
+
+def test_mixed_cumulative_and_per_run_usage_with_held_run_and_token_only_cumulative_delta(tmp_path: Path) -> None:
+    from cc_unichat.log import Log
+
+    # Held run admitted in the same event as an earlier run's cumulative settlement is not covered by it.
+    story = Story()
+    story("budget.configured", BUDGET, ceilings={"0": 10.0, "1": 10.0, "2": 10.0}, meta=0.15, zone=NY, caps=1)
+    lane(story, 1)
+    story("run.ended", "run-3", outcome="ok")
+    story("task", "ask-2", brief="first", role="implement", repo="o/r")
+    run_a = next(r.id for r in story.state.live(Run) if r.role == "implement")
+    story("task", "ask-2", brief="held", role="implement", repo="o/r")
+    task_b = max((t.id for t in story.state.live(Task) if t.role == "implement"), key=seq)
+    run_b = f"run-{story.state.seq}"
+    story.state = story.state.put(Run(id=run_b, wait=OWNER, role="implement", about=task_b, lane="lane-1"))
+    story("run.held", run_b, run=run_b, role="implement", about=task_b, lane="lane-1")
+    assert story.state[run_b].held is not None and story.state[run_b].admitted is None
+    story("run.ended", run_a, outcome="ok", dollars=1.00, tokens={"gem/input": 100}, session="bc-held")
+    assert story.state[run_b].held is None and story.state[run_b].admitted == story.state.seq
+    assert story.state[run_a].usage_cum["seq"] == story.state[run_b].admitted
+    story(
+        "run.ended",
+        run_b,
+        outcome="ok",
+        dollars=0.60,
+        tokens={"gem/input": 60},
+        session="bc-held",
+        usage_key="bc-held:cr-2",
+    )
+    assert story.state[run_b].dollars == pytest.approx(0.60) and story.state[run_b].tokens == {"gem/input": 60}
+    assert summary(story.state, story.at)["dollars"] == pytest.approx(1.60)
+
+    # Token-only cumulative delta on A does not eat B's later per-run dollars/input, while deduplicating output tokens.
+    db = tmp_path / "mixed-tok.db"
+    log, st, now = Log(db), State(), 100.0
+
+    def step(kind: str, sub: str, data: dict[str, object]) -> None:
+        nonlocal st
+        st, _ = log.append(st, now, kind, sub, data)
+
+    step("owner.said", "C1/1.0", {"text": "work", "channel": "C1"})
+    step("judge.answered", "ask-1", {"question": "route", "lane": "lane-1", "channel": "C1"})
+    step("run.ended", "run-2", {"outcome": "ok"})
+    step("task", "ask-1", {"brief": "a", "role": "implement", "repo": "o/r"})
+    ra = next(r.id for r in st.live(Run) if r.role == "implement")
+    step(
+        "run.ended",
+        ra,
+        {
+            "outcome": "ok",
+            "dollars": 1.00,
+            "tokens": {"gem/input": 100, "gem/output": 20},
+            "session": "bc-t",
+            "usage_key": "bc-t:cr-1",
+        },
+    )
+    step("task", "ask-1", {"brief": "b", "role": "implement", "repo": "o/r"})
+    rb = next(r.id for r in st.live(Run) if r.role == "implement")
+    step(
+        "run.ended",
+        rb,
+        {
+            "outcome": "ok",
+            "dollars": 0.60,
+            "tokens": {"gem/input": 60, "gem/output": 10},
+            "session": "bc-t",
+            "usage_key": "bc-t:cr-2",
+        },
+    )
+    # Cumulative report on A adds +0 dollars and +15 output tokens (no usage_key -> cumulative scope bc-t).
+    step("run.usage", ra, {"dollars": 1.60, "tokens": {"gem/input": 160, "gem/output": 45}, "session": "bc-t"})
+    assert st[ra].dollars == pytest.approx(1.00) and st[ra].tokens == {"gem/input": 100, "gem/output": 35}
+    # Later B per-run adds +$0.30 and +30 input, without double-counting the +15 output already absorbed by A.
+    step(
+        "run.usage",
+        rb,
+        {
+            "dollars": 0.90,
+            "tokens": {"gem/input": 90, "gem/output": 25},
+            "session": "bc-t",
+            "usage_key": "bc-t:cr-2",
+        },
+    )
+    assert st[rb].dollars == pytest.approx(0.90) and st[rb].tokens == {"gem/input": 90, "gem/output": 10}
+    assert summary(st, now)["dollars"] == pytest.approx(1.90)
+    assert summary(st, now)["tokens"] == {"input": 190, "output": 45}
+    log.db.close()
+    for rebuild in (False, True):
+        reopened = Log(db)
+        try:
+            got = reopened.replay(rebuild=rebuild)
+            assert summary(got, now)["dollars"] == pytest.approx(1.90)
+            assert summary(got, now)["tokens"] == {"input": 190, "output": 45}
+        finally:
+            reopened.db.close()
