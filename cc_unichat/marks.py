@@ -14,6 +14,8 @@ def mark(state: State, ask: Ask | None) -> str | None:
     if ask is None or ask.deleted or ask.source in state.subjects:
         return None
     if not ask.open:
+        if ask.stopped is not None:
+            return None
         posted = any(p.about == ask.id and p.done and p.ref for p in state.of(Post))
         decided = isinstance(card := state.subjects.get(ask.about or ""), Decision) and card.answer is not None
         return "white_check_mark" if posted or decided else None

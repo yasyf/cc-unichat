@@ -12,12 +12,12 @@ from typing import Any
 import httpx
 
 from . import config
-from .model import Lane, Run, State, Task
+from .model import Lane, Release, Run, State, Task
 
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
 LOCAL, BOXES = PROFILES["hosts"]["local"], PROFILES["hosts"]["boxes"]
-META, CURSOR, CURSOR_API, JOB, BOX = "lane-meta", "cursor", "https://api.cursor.com", "job", "box"
+META, CURSOR, CURSOR_API, JOB, BOX, RELEASE_TRIES = "lane-meta", "cursor", "https://api.cursor.com", "job", "box", 3
 TERMINAL = frozenset({"FINISHED", "ERROR", "CANCELLED", "EXPIRED", "ARCHIVED"})
 CURSOR_OWNERS = frozenset(o.lower() for o in PROFILES["hosts"].get("cursor_owners", ()))
 CURSOR_ENVS: dict[str, dict[str, str]] = {}
@@ -27,9 +27,34 @@ VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
 SSE = tuple[str | None, str, dict[str, Any]]
 
 
+def lane_of_run(state: State, run: Run) -> str | None:
+    sub = None if run.lane else state.subjects.get(run.about)
+    return run.lane or (sub.id if isinstance(sub, Lane) else getattr(sub, "lane", None))
+
+
+def cleanup_blockers(state: State, lane_id: str) -> set[str]:
+    runs = {r.id for r in state.live(Run) if r.role != "judge" and lane_of_run(state, r) == lane_id}
+    rels = {
+        rel.id
+        for rel in state.live(Release)
+        if rel.tries < RELEASE_TRIES
+        and isinstance(r := state.subjects.get(rel.id.removeprefix("release-")), Run)
+        and lane_of_run(state, r) == lane_id
+    }
+    return runs | rels
+
+
 def queued(state: State) -> list[Task]:
-    busy = {run.about for run in state.live(Run)}
-    waiting = [t for t in state.live(Task) if t.wait.deadline is None and t.role != "parent" and t.id not in busy]
+    busy, stopped = {run.about for run in state.live(Run)}, {ln.id for ln in state.of(Lane) if ln.stopped is not None}
+    waiting = [
+        t
+        for t in state.live(Task)
+        if t.wait.deadline is None
+        and t.role != "parent"
+        and t.id not in busy
+        and t.lane not in stopped
+        and not ((cf := t.needs.get("cleanup_for")) and cleanup_blockers(state, cf))
+    ]
     return sorted(waiting, key=lambda task: (task.rank, task.lane == META, seq(task.id)))
 
 

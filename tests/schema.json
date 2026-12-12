@@ -114,6 +114,10 @@
       "default": true,
       "type": "str | None"
     },
+    "stopped": {
+      "default": true,
+      "type": "str | None"
+    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -650,6 +654,10 @@
       "default": false,
       "type": "str"
     },
+    "cleanup_owner": {
+      "default": true,
+      "type": "str | None"
+    },
     "context": {
       "default": true,
       "type": "str | None"
@@ -693,6 +701,14 @@
     "run": {
       "default": true,
       "type": "str | None"
+    },
+    "stopped": {
+      "default": true,
+      "type": "str | None"
+    },
+    "stopped_at": {
+      "default": true,
+      "type": "float | None"
     },
     "title": {
       "default": true,
@@ -1103,6 +1119,10 @@
     "wait": {
       "default": false,
       "type": "Wait | None"
+    },
+    "workspace": {
+      "default": true,
+      "type": "str | None"
     }
   },
   "Ruling": {
@@ -1211,6 +1231,10 @@
     "read": {
       "default": true,
       "type": "int"
+    },
+    "released": {
+      "default": true,
+      "type": "bool | None"
     },
     "result": {
       "default": true,

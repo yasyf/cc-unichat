@@ -31,7 +31,7 @@ from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawn
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
-from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task
+from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Release, Ruling, Run, State, Subject, Task
 from .pages import AskSummary, ask_status, ask_summaries, deliverable_items, runs_by, slotless
 from .speak import ROLES, flat, prefix, system, told
 
@@ -184,6 +184,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     out |= ({"earlier_runs": earlier} if tries else {}) | {"rulings": [asdict(r) for r in applying]}
+    if isinstance(subject, Task) and (cf := subject.needs.get("cleanup_for")):
+        out["cleanup_runs"] = reduce.cleanup_runs(state, cf)
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
@@ -625,8 +627,17 @@ async def start_job(
 @executor("run.start")
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
-    gate, head = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}
-    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, state[data["run"]], time.time()):
+    gate, head, cur = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}, state[data["run"]]
+    if not gate.exists() and not head.get("agent_id") and (not cur.open or reduce.task_stopped(state, cur)):
+        extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
+        ws = head.get("workspace")
+        held = ws and any(
+            r.id != data["run"] and r.workspace == ws and (r.open or r.about == data["about"]) for r in state.of(Run)
+        )
+        ok = isinstance(ws, str) and bool(ws) and not (head.get("kept") or held) and host_driver(head) is BOX_HOST
+        claimed = {"stream": str(stream), "workspace": ws} | ({"host": head["host"]} if head.get("host") else {})
+        return "run.ended", data["run"], extra | (claimed if ok else {})
+    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, cur, time.time()):
         return "run.held", data["run"], dict(data)
     stream.parent.mkdir(parents=True, exist_ok=True)
     if data["role"] == JOB:
@@ -1142,13 +1153,14 @@ class BoxHost(Host):
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         workspace = head.get("workspace")
-        if workspace and not any(r.workspace == workspace for r in state.live(Run)):
+        shared = bool(workspace and any(r.workspace == workspace for r in state.live(Run)))
+        if workspace and not shared:
             try:
                 await output(*remote("destroy", workspace))
             except RuntimeError:
                 if any(w["name"] == workspace for w in await box_workspaces()):
                     raise
-        return {"host": head.get("host"), "workspace": workspace}
+        return {"host": head.get("host"), "workspace": workspace} | ({"shared": True} if shared else {})
 
 
 class CursorHost(Host):
@@ -1198,9 +1210,10 @@ class CursorHost(Host):
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         aid, host_name = head["agent_id"], head["host"]
-        if not any(r.host == host_name for r in state.live(Run)):
+        shared = any(r.host == host_name for r in state.live(Run))
+        if not shared:
             await cursor_client().archive(aid)
-        return {"host": host_name, "workspace": aid}
+        return {"host": host_name, "workspace": aid} | ({"shared": True} if shared else {})
 
 
 LOCAL_HOST, BOX_HOST, CURSOR_HOST = Host(), BoxHost(), CursorHost()
@@ -1275,8 +1288,13 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
 
 @executor("host.release")
 async def release(id: str, effect: Effect, state: State) -> Outcome:
-    stream, head = (p := Path(effect.data["stream"])), header(p)[0]
-    return "host.released", effect.data["release"], await host_driver(head).release(stream, head, state)
+    stream, head, rid = (p := Path(effect.data["stream"])), header(p)[0], effect.data["release"]
+    rel, r = state.subjects.get(rid), state.subjects.get(rid.removeprefix("release-"))
+    run_ws = r.workspace if isinstance(r, Run) else None
+    want = (rel.workspace if isinstance(rel, Release) else None) or run_ws
+    if want and (head.get("workspace") != want or (run_ws and run_ws != want) or host_driver(head) is not BOX_HOST):
+        raise RuntimeError(f"release target mismatch: {head.get('workspace')!r} != {want!r}")
+    return "host.released", rid, await host_driver(head).release(stream, head, state)
 
 
 def read_pid(path: Path) -> int | None:

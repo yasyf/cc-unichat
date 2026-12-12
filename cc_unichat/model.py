@@ -69,6 +69,9 @@ class Lane(Subject):
     parent: str | None = None
     canvas: str | None = None
     canvassing: bool = False
+    stopped: str | None = None
+    stopped_at: float | None = None
+    cleanup_owner: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -86,6 +89,7 @@ class Ask(Subject):
     brief: str | None = None
     deliverable: str = ""
     doing: str = ""
+    stopped: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -172,12 +176,14 @@ class Run(Subject):
     read: int = 0
     wakes: frozenset[int] = frozenset()
     warned: bool = False
+    released: bool | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
 class Release(Subject):
     stream: str
     tries: int = 0
+    workspace: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import LOCAL, META, PROFILES, capped, holds, local, queued, running, seq
+from .hosts import LOCAL, META, PROFILES, capped, holds, lane_of_run, local, queued, running, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -183,6 +183,11 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
         return state, effects
     stopping, released = set(), []
     for run in sorted(held, key=lambda r: (rank(state, r), lane_of(state, r.id) == META, seq(r.id))):
+        if reduce.lane_stopped(state, lid := lane_of_run(state, run)):
+            why = state[lid].stopped
+            done = replace(run, wait=None, held=None, outcome="stopped", result=f"stopped: {why}", finished=event.at)
+            state, stopping = state.put(done), stopping | {run.id}
+            continue
         if (why := stopped(state, run, event.at)) is None:
             if run.role == "judge":
                 about, state = state.subjects.get(run.about), state.drop(run.id)
@@ -242,9 +247,10 @@ def configured(state: State, event: Event) -> Result:
 
 @on("run.held")
 def unlaunched(state: State, event: Event) -> Result:
-    if not (run := state[event.subject]).open or run.held is not None or not state[run.about].open:
+    r = state[event.subject]
+    if not r.open or r.held is not None or not state[r.about].open or reduce.lane_stopped(state, lane_of_run(state, r)):
         return state, []
-    return state.put(replace(run, held=dict(event.data), started=None)), []
+    return state.put(replace(r, held=dict(event.data), started=None)), []
 
 
 AFTER.extend([record, gate])
