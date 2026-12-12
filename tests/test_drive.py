@@ -1055,3 +1055,75 @@ def test_deterministic_generation_priority_order_preserved_in_spend_admission() 
     eff_hi_end = story("run.ended", live_run(story.state, t_hi), outcome="ok")
     assert [e.data["about"] for e in eff_hi_end if e.kind == "run.start" and e.data["role"] != "owner"] == [t_z]
     assert dangling(story.state) == [] and stalled(story.state) == []
+
+
+def test_revised_kind_new_check_retains_drive_limit_with_two_drives_unrelated_work_and_replay(tmp_path: Path) -> None:
+    db = tmp_path / "rev_limit.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> tuple[State, list[Effect]]:
+        nonlocal state
+        state, out = log.append(state, at, kind, subject, data)
+        return state, [e for _, e in out]
+
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 4})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    step(3.0, "lane.configured", "lane-b", {"channel": "C2"})
+    step(4.0, "lane.asked", "lane-b", {"text": "unrelated lane-b job"})
+    ask_b = f"ask-{state.seq}"
+    step(5.0, "run.ended", state["lane-b"].run, {"outcome": "ok"})
+    step(6.0, "task", ask_b, {"brief": "lane-b job", "role": hosts.JOB, "needs": {"command": "echo b"}})
+    rb_job = live_run(state, f"task-{state.seq}")
+
+    # Drive 1 on lane-a: kind `research` initially has verify=True and NO checks, with limits={workers: 2, jobs: 1}.
+    d1 = {
+        "deliverable": "Drive 1 revised kind check limit",
+        "limits": {"workers": 2, "jobs": 1},
+        "kinds": {"research": {"worker": "research", "criteria": ["Measured"], "verify": True}},
+        "items": [
+            {"id": "r1", "kind": "research", "brief": "item 1"},
+            {"id": "r2", "kind": "research", "brief": "item 2"},
+        ],
+    }
+    step(7.0, "drive.started", "lane-a", {"drive": d1})
+    s1 = state.seq
+    r1, r2 = f"task-{s1}.r1", f"task-{s1}.r2"
+    step(8.0, "run.ended", live_run(state, r1), {"outcome": "ok", "result": "res 1"})
+    step(9.0, "run.ended", live_run(state, r2), {"outcome": "ok", "result": "res 2"})
+
+    # Drive 2 on lane-a runs its own job (2/4 global jobs now in use: rb_job + d2_j1).
+    d2 = {
+        "deliverable": "Drive 2 concurrent job",
+        "limits": {"workers": 2, "jobs": 1},
+        "items": [{"id": "j1", "worker": "job", "brief": "d2 job", "command": "echo d2"}],
+    }
+    step(10.0, "drive.started", "lane-a", {"drive": d2})
+    d2_j1 = f"task-{state.seq}.j1"
+    assert live_run(state, d2_j1)
+
+    # Revise `research` to add a brand-new check `c_new`: both new checks retain Drive 1's jobs limit (1).
+    # Unrelated lane-b + Drive 2 jobs must not block r1.check.c_new, while Drive 1's limit=1 holds r2.check.c_new.
+    _, eff_rev = step(
+        11.0,
+        "kind.defined",
+        "lane-a",
+        {"name": "research", "checks": [{"id": "c_new", "command": "pytest -q"}]},
+    )
+    c1, c2 = f"{r1}.check.c_new", f"{r2}.check.c_new"
+    assert state[c1].needs["pool_limit"] == 1 and state[c1].needs["drive"] == s1
+    assert state[c2].needs["pool_limit"] == 1 and state[c2].needs["drive"] == s1
+    assert [e.data["about"] for e in eff_rev if e.kind == "run.start" and e.data["role"] == hosts.JOB] == [c1]
+    rc1 = live_run(state, c1)
+    assert state[c2].wait == until(rc1)
+    assert [r.id for r in pages.slotless(state, state[c2])] == [rc1]
+    assert dangling(state) == [] and stalled(state) == []
+
+    # Completing c1 immediately admits c2 while unrelated lane-b job and Drive 2's job are still running.
+    _, eff_c1 = step(12.0, "run.ended", rc1, {"outcome": "ok", "result": "green"})
+    assert [e.data["about"] for e in eff_c1 if e.kind == "run.start" and e.data["role"] == hosts.JOB] == [c2]
+    assert state[rb_job].open and state[live_run(state, d2_j1)].open
+    assert dangling(state) == [] and stalled(state) == []
+
+    # Full replay from seq 0 reproduces identical State.
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()

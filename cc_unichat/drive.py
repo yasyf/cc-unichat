@@ -473,6 +473,7 @@ def compile_drive(
             produces=canonical(prod) if prod is not None else None,
             criteria=crit or None,
             pool_limit=limits.get("jobs" if role == JOB else "workers"),
+            limits={k: limits[k] for k in ("jobs", "workers") if k in limits} or None,
             resources=raw_res,
             teardown=eff.get("teardown"),
             card=True if is_card else None,
@@ -549,7 +550,12 @@ def sync_nodes(
     effects, item, dirty, prev = [], work.needs["item"], False, work.id
     base = {k: work.needs.get(k, 0) for k in ("drive", "item", "round", "order")} | {"work": work.id}
     fx = {"fence_seq": event.seq} if fencing else {}
-    jlim, wlim = ({"pool_limit": limits[s]} if s in limits else {} for s in ("jobs", "workers"))
+    lims = dict(limits or work.needs.get("limits") or {})
+    if not lims:
+        for tid in (work.id, *(work.needs.get("checks") or ()), *([r] if (r := work.needs.get("review")) else ())):
+            if isinstance(t := state.subjects.get(tid), Task) and (v := t.needs.get("pool_limit")) is not None:
+                lims.setdefault("jobs" if t.role == JOB else "workers", int(v))
+    jlim, wlim = ({"pool_limit": lims[s]} if s in lims else {} for s in ("jobs", "workers"))
     desired = [
         (
             f"{work.id}.check.{c['id']}",
