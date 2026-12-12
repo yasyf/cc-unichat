@@ -492,18 +492,18 @@ def make_scripted_gold_coordinator(
                         )
                     )
                 # Queue targeted fix and independent re-check via drive.started (linked by after)
-                fix_ids = ["item-upload-dedupe-fix", "check-dedupe-checksum-recheck"]
+                fix_ids = ["item-dedupe-1", "item-dedupe-2"]
                 fix_items = [
                     _drive_item_spec(
                         case,
-                        "item-upload-dedupe-fix",
+                        "item-dedupe-1",
                         default_repo=view.default_repo,
                     ),
                     _drive_item_spec(
                         case,
-                        "check-dedupe-checksum-recheck",
+                        "item-dedupe-2",
                         default_repo=view.default_repo,
-                        after=("item-upload-dedupe-fix",),
+                        after=("item-dedupe-1",),
                     ),
                 ]
                 actions.append(
@@ -555,7 +555,7 @@ def make_scripted_gold_coordinator(
                         {
                             "head": "e4f5a6b",
                             "ready": True,
-                            "item_id": "item-upload-dedupe-fix",
+                            "item_id": "item-dedupe-1",
                         },
                     )
                 )
