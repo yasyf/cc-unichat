@@ -860,13 +860,39 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
         assert override1 not in [i["id"] for i in row["items"]]
         assert override1 not in [d["id"] for d in row["decisions"]]
 
-    # Finding 3: a distinct new same-day ceiling invalidates outstanding undo on superseded same-day Raises.
+    # Finding 3: a distinct new same-day ceiling invalidates outstanding undo on superseded same-day Raises,
+    # redrawing only published non-draft decision cards (matching reduce.fired for Undo) and resuming held work.
+    note_doc = {"blocks": [{"kind": "text", "text": "note about raise"}]}
+    story.state = story.state.put(
+        Post(id="post-note", wait=None, about=raise1.id, channel=f"web/{META}", doc=note_doc, at=t0, ref="web/m/n"),
+        Post(
+            id="post-draft",
+            wait=None,
+            about=raise1.id,
+            channel=f"web/{META}",
+            doc=card1.doc,
+            at=t0,
+            ref="web/m/d",
+            draft=True,
+        ),
+        Post(id="post-unpub", wait=None, about=raise1.id, channel=f"web/{META}", doc=card1.doc, at=t0),
+        Post(
+            id="post-folded",
+            wait=None,
+            about=raise1.id,
+            channel=f"web/{META}",
+            doc=card1.doc,
+            at=t0,
+            ref="web/m/f",
+            folded=True,
+        ),
+    )
     story.at = t0 + 120.0
     effects = story("budget.ceiling", BUDGET, ceiling=1800.0, source="auth-1800", day="2026-12-11")
     override2 = f"dec-{story.state.seq}.meta"
     assert ceiling(story.state, "meta", story.at) == pytest.approx(1800.0)
     assert reduce.undo_until(story.state, raise1.id) is None
-    assert any(e.kind == "publish" and e.data["post"] == card1.id for e in effects)
+    assert [e.data["post"] for e in effects if e.kind == "publish"] == [card1.id]
     assert reduce.RULES["decision.undone"](story.state.subjects, raise1.id, {}) == reduce.UNDO_PASSED
     story("decision.undone", raise1.id)
     assert not story.state[raise1.id].open and story.state[raise1.id].answer == raise1.label
@@ -877,14 +903,19 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
     # Also covers a "Keep the stop" Raise card superseded within its undo window, and omits override2 from lane page.
     story("run.ended", held1, outcome="ok", dollars=750.0)
     story("task", meta_ask, brief="hit 1800")
+    held_keep = f"run-{story.state.seq}"
+    assert story.state[held_keep].held is not None and story.state[held_keep].wait == until(BUDGET)
     raise2 = next(r for r in story.state.live(Raise) if r.key == "meta")
     card2 = next(p for p in story.state.of(Post) if p.about == raise2.id)
     story("post.published", card2.id, ref=f"web/{META}/{card2.id}")
     story("decision.answered", raise2.id, answer=KEEP)
     assert reduce.undo_until(story.state, raise2.id) is not None
+    assert story.state[held_keep].held is not None
     effects2 = story("budget.ceiling", BUDGET, ceiling=2400.0, source="auth-2400", day="2026-12-11")
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(2400.0)
     assert reduce.undo_until(story.state, raise2.id) is None
-    assert any(e.kind == "publish" and e.data["post"] == card2.id for e in effects2)
+    assert [e.data["run"] for e in effects2 if e.kind == "run.start"] == [held_keep]
+    assert [e.data["post"] for e in effects2 if e.kind == "publish"] == [card2.id]
     story("decision.undone", raise2.id)
     assert not story.state[raise2.id].open and story.state[raise2.id].answer == KEEP
     assert story.state.defects == {}
