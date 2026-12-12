@@ -921,7 +921,7 @@ def run_scripted_drive_offline(
             nonlocal state
             cursor = at
             while (
-                isinstance(lane := state.subjects.get(case.lane), object)
+                (lane := state.subjects.get(case.lane)) is not None
                 and isinstance(rid := getattr(lane, "run", None), str)
                 and isinstance(run_subj := state.subjects.get(rid), Run)
                 and run_subj.open
@@ -1125,21 +1125,24 @@ def run_scripted_drive_offline(
                 )
 
             # Deliver all owner_messages via real owner.said events (incl. mid-drive corrections and scoped holds)
+            ev_t = t + 0.06
             for idx_m, msg in enumerate(wake.owner_messages, start=1):
                 if getattr(state.subjects.get(case.lane), "run", None) is not None:
-                    close_owner_run(t + 0.02 * idx_m - 0.005, wake.id)
+                    close_owner_run(ev_t, wake.id)
+                    ev_t += 0.05
                 msg_id = str(msg.get("id") or f"{case.ask_id}-{wake.id}-msg-{idx_m}")
                 msg_text = str(msg.get("text") or "")
                 append_event(
-                    t + 0.02 * idx_m,
+                    ev_t,
                     wake.id,
                     "owner.said",
                     msg_id,
                     {"text": msg_text, "about": ask_id, "channel": f"web/{case.lane}"},
                 )
+                ev_t += 0.06
 
             # Deliver owner answers with actual verbatim ruling words
-            for idx_a, ans in enumerate(wake.owner_answers, start=1):
+            for ans in wake.owner_answers:
                 case_did = str(ans.get("decision_id") or "")
                 rdid = decision_runtime_ids.get(case_did)
                 if rdid and isinstance(state.subjects.get(rdid), Decision) and state[rdid].open:
@@ -1153,17 +1156,18 @@ def run_scripted_drive_offline(
                     if ruling_words:
                         ans_payload["words"] = ruling_words
                     append_event(
-                        t + 0.1 * idx_a,
+                        ev_t,
                         wake.id,
                         "decision.answered",
                         rdid,
                         ans_payload,
                     )
                     answered_decisions.add(case_did)
+                    ev_t += 0.1
 
             completed_this_wake: list[CannedOutcome] = []
             if wake.index >= 2:
-                completed_this_wake.extend(inject_wave(t + 1.0, wake, eligible_running))
+                completed_this_wake.extend(inject_wave(max(t + 1.0, ev_t + 0.2), wake, eligible_running))
 
             wake_log_events = [
                 ev
