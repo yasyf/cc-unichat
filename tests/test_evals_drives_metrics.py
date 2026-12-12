@@ -768,6 +768,10 @@ def test_missing_wall_tokens_empty_trace_unknown_and_reuse_true_zero_extra() -> 
     assert known_over.should_stop is True
     assert known_over.reasons == ("max_wall_seconds", "unknown_wall_seconds")
 
+    for bad_wall in (float("nan"), float("inf"), -1.0):
+        with pytest.raises(ValueError, match="wall_seconds"):
+            check_run_stop(case, wake_count=1, wall_seconds=bad_wall)
+
     # Empty trace AND trace with wake.started only must keep all totals & incremental metrics unknown (never 0)
     empty_trace = DriveTrace(
         trace_id="tq-empty",

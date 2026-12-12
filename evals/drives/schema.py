@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 import tomllib
 from collections.abc import Iterable, Mapping, Sequence
@@ -1034,10 +1035,14 @@ def check_run_stop(
     """Evaluate per-run stop bounds: stop at twice gold wake count, 45 min wall time, or unknown wall time."""
     if isinstance(wake_count, bool) or wake_count < 0:
         raise ValueError(f"wake_count must be >= 0, got {wake_count!r}")
-    if isinstance(wall_seconds, bool) or (wall_seconds is not None and wall_seconds < 0):
-        raise ValueError(f"wall_seconds must be >= 0 or None, got {wall_seconds!r}")
-    if isinstance(known_wall_seconds, bool) or (known_wall_seconds is not None and known_wall_seconds < 0):
-        raise ValueError(f"known_wall_seconds must be >= 0 or None, got {known_wall_seconds!r}")
+    if isinstance(wall_seconds, bool) or (
+        wall_seconds is not None and (not math.isfinite(wall_seconds) or wall_seconds < 0)
+    ):
+        raise ValueError(f"wall_seconds must be finite >= 0 or None, got {wall_seconds!r}")
+    if isinstance(known_wall_seconds, bool) or (
+        known_wall_seconds is not None and (not math.isfinite(known_wall_seconds) or known_wall_seconds < 0)
+    ):
+        raise ValueError(f"known_wall_seconds must be finite >= 0 or None, got {known_wall_seconds!r}")
     gold_wakes = case.gold_wake_count
     max_wakes = case.max_wakes
     reasons: list[str] = []

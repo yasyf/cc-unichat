@@ -16,6 +16,7 @@ import copy
 import hashlib
 import inspect
 import json
+import math
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import MISSING, asdict, dataclass, fields
@@ -49,8 +50,8 @@ def _check_num(name: str, val: Any, *, integer: bool = False) -> int | float | N
     if isinstance(val, bool) or not isinstance(val, int if integer else (int, float)):
         raise ValueError(f"{name} must be {'int' if integer else 'number'} or None, got {val!r}")
     out = int(val) if integer else float(val)
-    if out < 0:
-        raise ValueError(f"{name} must be >= 0, got {out!r}")
+    if not math.isfinite(out) or out < 0:
+        raise ValueError(f"{name} must be finite and >= 0, got {out!r}")
     return out
 
 
