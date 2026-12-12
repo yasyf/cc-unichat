@@ -14,8 +14,8 @@ from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spen
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
-from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
-from .run import ask_facts
+from .model import Ask, Decision, Effect, Event, Lane, Release, Run, State, Task
+from .run import ask_facts, header
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
@@ -161,6 +161,22 @@ def short_change(change: Change) -> dict[str, Any]:
     }
 
 
+def release_match(state: State, id: str, effect: Effect, *, current: bool) -> Release | None:
+    rel = state.subjects.get(effect.data["release"])
+    if not (isinstance(rel, Release) and rel.open and rel.stream == effect.data["stream"]):
+        return None
+    head = id.partition(".")[0]
+    return None if current and rel.seq and head.isdigit() and int(head) != rel.seq else rel
+
+
+def release_key(state: State, rel: Release, effect: Effect) -> str:
+    ws = reduce.release_ws(state, rel)
+    if not ws and (raw := effect.data.get("stream")):
+        head = header(Path(raw))[0]
+        ws = head.get("workspace") or head.get("agent_id")
+    return f"ws:{ws}" if ws else f"rel:{rel.id}"
+
+
 class Daemon:
     def __init__(
         self,
@@ -176,6 +192,7 @@ class Daemon:
         self.state = State() if defer else replay(log)
         self.timer: asyncio.TimerHandle | None = None
         self.running: set[asyncio.Task[None]] = set()
+        self.releasing: dict[str, tuple[asyncio.Lock, int]] = {}
         self.watchers: list[Watcher] = []
         self.drift = now() - time.monotonic()
 
@@ -223,14 +240,38 @@ class Daemon:
         task.add_done_callback(self.running.discard)
 
     async def execute(self, id: str, effect: Effect) -> None:
+        if effect.kind != "host.release":
+            return await self.run_effect(id, effect)
+        if (rel := release_match(self.state, id, effect, current=True)) is None:
+            self.log.drop(id)
+            return
+        key = release_key(self.state, rel, effect)
+        lock, count = self.releasing.get(key) or (asyncio.Lock(), 0)
+        self.releasing[key] = (lock, count + 1)
+        try:
+            async with lock:
+                if (rel := release_match(self.state, id, effect, current=True)) is None:
+                    self.log.drop(id)
+                    return
+                await self.run_effect(id, effect, rel=rel)
+        finally:
+            lock, count = self.releasing.pop(key)
+            if count > 1:
+                self.releasing[key] = (lock, count - 1)
+
+    async def run_effect(self, id: str, effect: Effect, *, rel: Release | None = None) -> None:
         try:
             outcome = await self.executors[effect.kind](id, effect, self.state)
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
+        cur = None if rel is None else release_match(self.state, id, effect, current=False)
+        stale = rel is not None and (
+            cur is None or cur.workspace != rel.workspace or (cur.seq != rel.seq and cur.tries <= rel.tries)
+        )
         closed = outcome is not None and outcome[0] == "run.ended" and not self.state[outcome[1]].open
-        if outcome is None or (closed and not outcome[2].get("workspace")):
+        if stale or outcome is None or (closed and not reduce.claimed_ws(self.state[outcome[1]], outcome[2])):
             self.log.drop(id)
             return
         kind, subject, data = outcome

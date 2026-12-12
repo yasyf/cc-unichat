@@ -1274,3 +1274,151 @@ async def test_a_non_refusal_publish_failure_in_daemon_wakes_only_the_originatin
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def test_daemon_release_currency_serialization_and_stale_receipt_guards(tmp_path: Path) -> None:
+    from cc_unichat.model import Release
+
+    # 1. Concurrent dispatch: retry queues behind in-flight first attempt; succeeds once on success, retries on failure,
+    # and different workspaces run concurrently without blocking each other.
+    for first_fails in (False, True):
+        sub = tmp_path / f"conc-{first_fails}"
+        sub.mkdir()
+        fakes = Fakes()
+        fakes.now = 1000.0
+        calls: list[tuple[str, str]] = []
+        w1_entered, w1_gate, w2_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def release_exec(id: str, effect: Effect, state: State) -> Outcome:
+            rid = effect.data["release"]
+            calls.append((id, rid))
+            rel = state.subjects.get(rid)
+            ws = rel.workspace if isinstance(rel, Release) else None
+            if ws == "w-1" and len([c for c in calls if c[1] == rid]) == 1:
+                w1_entered.set()
+                await w1_gate.wait()
+                if first_fails:
+                    raise RuntimeError("destroy w-1: transient failure")
+            if ws == "w-2":
+                w2_done.set()
+            return "host.released", rid, {"host": "m-1", "workspace": ws}
+
+        async def noop(id: str, effect: Effect, state: State) -> None:
+            return None
+
+        daemon = fakes.daemon(sub, **{"run.start": noop, "run.follow": noop, "host.release": release_exec})
+        try:
+            daemon.submit("owner.said", "C1/1.0", {"text": "ship", "channel": "C1"})
+            await settle(daemon)
+            daemon.submit("task", "ask-1", {"brief": "work 1"})
+            r1 = next(r.id for r in daemon.state.live(Run) if r.role == "builder")
+            daemon.submit("run.started", r1, {"host": "m-1", "workspace": "w-1", "stream": "/s/1.jsonl", "pid": 7})
+            daemon.submit("task", "ask-1", {"brief": "work 2"})
+            r2 = next(r.id for r in daemon.state.live(Run) if r.role == "builder" and r.id != r1)
+            daemon.submit("run.started", r2, {"host": "m-2", "workspace": "w-2", "stream": "/s/2.jsonl", "pid": 8})
+            await settle(daemon)
+
+            daemon.submit("run.ended", r1, {"outcome": "ok"})
+            await asyncio.wait_for(w1_entered.wait(), 5.0)
+            # While w-1 release is blocked, deadline retries r1 AND w-2 finishes independently without blocking on w-1.
+            fakes.now = daemon.state[f"release-{r1}"].wait.deadline
+            daemon.drain()
+            daemon.submit("run.ended", r2, {"outcome": "ok"})
+            await asyncio.wait_for(w2_done.wait(), 5.0)
+            assert [c[1] for c in calls].count(f"release-{r1}") == 1
+            assert [c[1] for c in calls].count(f"release-{r2}") == 1
+
+            w1_gate.set()
+            await settle(daemon)
+            r1_calls = [c for c in calls if c[1] == f"release-{r1}"]
+            r1_events = [e for e in daemon.log.events() if e.kind == "host.released" and e.subject == f"release-{r1}"]
+            assert len(r1_calls) == (2 if first_fails else 1)
+            assert len(r1_events) == 1
+            assert f"release-{r1}" not in daemon.state.subjects and f"release-{r2}" not in daemon.state.subjects
+            assert daemon.log.pending() == []
+            assert daemon.releasing == {}
+        finally:
+            if daemon.timer:
+                daemon.timer.cancel()
+            daemon.log.db.close()
+
+    # 2. Stale shared:true receipt returning mid-flight after ownership transfer is dropped without logging,
+    # and stale outbox retry with superseded seq is dropped before calling executor on restart.
+    sub2 = tmp_path / "stale-shared"
+    sub2.mkdir()
+    fakes2 = Fakes()
+    fakes2.now = 1000.0
+    entered, release_gate = asyncio.Event(), asyncio.Event()
+    called: list[str] = []
+
+    async def shared_exec(id: str, effect: Effect, state: State) -> Outcome:
+        called.append(id)
+        entered.set()
+        await release_gate.wait()
+        return "host.released", effect.data["release"], {"host": "m-1", "workspace": "w-1", "shared": True}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    daemon2 = fakes2.daemon(sub2, **{"run.start": noop, "run.follow": noop, "host.release": shared_exec})
+    try:
+        daemon2.submit("owner.said", "C1/1.0", {"text": "ship", "channel": "C1"})
+        await settle(daemon2)
+        daemon2.submit("task", "ask-1", {"brief": "first"})
+        r1 = next(r.id for r in daemon2.state.live(Run) if r.role == "builder")
+        daemon2.submit("run.started", r1, {"host": "m-1", "workspace": "w-1", "stream": "/s/1.jsonl", "pid": 7})
+        daemon2.submit("task", "ask-1", {"brief": "second"})
+        r2 = next(r.id for r in daemon2.state.live(Run) if r.role == "builder" and r.id != r1)
+        await settle(daemon2)
+
+        daemon2.submit("run.ended", r1, {"outcome": "ok"})
+        await asyncio.wait_for(entered.wait(), 5.0)
+        # Ownership transfers to live r2 while r1's release executor is mid-flight returning shared=True.
+        daemon2.submit("run.started", r2, {"host": "m-1", "workspace": "w-1", "stream": "/s/2.jsonl", "pid": 8})
+        assert f"release-{r1}" not in daemon2.state.subjects
+        release_gate.set()
+        await settle(daemon2)
+        assert [e for e in daemon2.log.events() if e.kind == "host.released"] == []
+        assert daemon2.log.pending() == []
+    finally:
+        if daemon2.timer:
+            daemon2.timer.cancel()
+        daemon2.log.db.close()
+
+    # Restart with both superseded seq (S1.0) and current seq (S2.0) in outbox: only S2.0 executes.
+    sub3 = tmp_path / "superseded"
+    sub3.mkdir()
+    log3 = Log(sub3 / "log.db")
+    st, _ = log3.append(State(), 1000.0, "owner.said", "C1/1.0", {"text": "ship", "channel": "C1"})
+    st, _ = log3.append(st, 1001.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    st, _ = log3.append(st, 1002.0, "task", "ask-1", {"brief": "work"})
+    r3 = next(r.id for r in st.live(Run) if r.role == "builder")
+    st, _ = log3.append(st, 1003.0, "run.started", r3, {"host": "m-1", "workspace": "w-1", "stream": "/s/3.jsonl"})
+    st, out1 = log3.append(st, 1004.0, "run.ended", r3, {"outcome": "ok"})
+    s1_id = next(i for i, e in out1 if e.kind == "host.release")
+    dl = st[f"release-{r3}"].wait.deadline
+    st, out2 = log3.append(st, dl, "deadline.fired", f"release-{r3}", {"deadline": dl})
+    s2_id = next(i for i, e in out2 if e.kind == "host.release")
+    for oid, oe in log3.pending():
+        if oe.kind != "host.release":
+            log3.drop(oid)
+    log3.db.close()
+
+    seen: list[str] = []
+
+    async def track(id: str, effect: Effect, state: State) -> Outcome:
+        seen.append(id)
+        return "host.released", effect.data["release"], {"host": "m-1", "workspace": "w-1"}
+
+    fakes3 = Fakes()
+    fakes3.now = dl + 1.0
+    daemon3 = fakes3.daemon(sub3, **{"host.release": track})
+    try:
+        daemon3.resume()
+        await settle(daemon3)
+        assert seen == [s2_id] and s1_id not in seen
+        assert f"release-{r3}" not in daemon3.state.subjects and daemon3.log.pending() == []
+    finally:
+        if daemon3.timer:
+            daemon3.timer.cancel()
+        daemon3.log.db.close()

@@ -2898,6 +2898,187 @@ async def test_crash_after_header_before_detach_spend_gate_preserves_ownership_w
         assert "stream" not in dh and "workspace" not in dh
 
 
+async def test_release_execution_guards_stale_retries_overlapping_claims_new_lifetimes_and_headerless_replay(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wrap_cc_remote(fakes, "")
+    stream = spool(tmp_path, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-3-0"}, b"")
+    (new_dir := tmp_path / "new").mkdir()
+    stream_new = spool(new_dir, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-9-0"}, b"")
+
+    async def judge(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"], "lane": "lane-a"}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    execs = {
+        **EXECUTORS,
+        "judge": judge,
+        "react": noop,
+        "publish": noop,
+        "title": noop,
+        "run.start": noop,
+        "run.follow": noop,
+    }
+
+    # 1. Stale pending retry left in outbox after earlier success (streamed, headerless, reverse order, and while new
+    # run holds w-1) never destroys twice, never raises target mismatch, and never logs a stale second host.released.
+    for mode in ("streamed-retry-left", "headerless-retry-left", "reverse-initial-left", "held-by-new-run"):
+        (fakes / "cc-remote").write_text("")
+        db = tmp_path / f"{mode}.db"
+        lg = Log(db)
+        st, _ = lg.append(State(), 1000.0, "owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+        st, _ = lg.append(
+            st, 1001.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}
+        )
+        st, _ = lg.append(st, 1002.0, "task", "ask-1", {"brief": mode})
+        r1 = next(r.id for r in st.live(Run) if r.role == "builder")
+        if mode == "headerless-retry-left":
+            st, out1 = lg.append(
+                st, 1003.0, "run.ended", r1, {"outcome": "unstarted", "stream": "", "workspace": "w-1"}
+            )
+        else:
+            st, _ = lg.append(
+                st, 1003.0, "run.started", r1, {"host": "m-1", "workspace": "w-1", "stream": str(stream), "pid": 7}
+            )
+            st, out1 = lg.append(st, 1004.0, "run.ended", r1, {"outcome": "ok"})
+        s1_id = next(i for i, e in out1 if e.kind == "host.release")
+        dl = st[f"release-{r1}"].wait.deadline
+        st, out2 = lg.append(st, dl, "deadline.fired", f"release-{r1}", {"deadline": dl})
+        s2_id = next(i for i, e in out2 if e.kind == "host.release")
+        winner = s2_id if mode == "reverse-initial-left" else s1_id
+        st, _ = lg.append(
+            st, dl + 1.0, "host.released", f"release-{r1}", {"host": "m-1", "workspace": "w-1"}, done=winner
+        )
+        r_new = None
+        if mode == "held-by-new-run":
+            st, _ = lg.append(st, dl + 2.0, "task", "ask-1", {"brief": "new life"})
+            r_new = next(r.id for r in st.live(Run) if r.role == "builder" and r.id != r1)
+            st, _ = lg.append(
+                st,
+                dl + 3.0,
+                "run.started",
+                r_new,
+                {"host": "m-1", "workspace": "w-1", "stream": str(stream_new), "pid": 9},
+            )
+        for oid, oe in lg.pending():
+            if oe.kind != "host.release":
+                lg.drop(oid)
+        lg.db.close()
+
+        restarted = Daemon(Log(db), execs, now=lambda: dl + 5.0)
+        try:
+            restarted.resume()
+            await settle(restarted)
+            assert (fakes / "cc-remote").read_text().splitlines() == []
+            assert len([e for e in restarted.log.events() if e.kind == "host.released"]) == 1
+            assert not [e for e in restarted.log.events() if e.kind == "effect.failed"]
+            assert restarted.log.pending() == []
+            if r_new is not None:
+                restarted.submit("run.ended", r_new, {"outcome": "ok"})
+                await settle(restarted)
+                assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
+                assert len([e for e in restarted.log.events() if e.kind == "host.released"]) == 2
+        finally:
+            if restarted.timer:
+                restarted.timer.cancel()
+            restarted.log.db.close()
+
+    # 2. Overlapping release-{run} and release-{run}.{seq} in either order destroy once (live events + upgraded pair),
+    # and legitimate new lifetime after unhold destroys recycled w-1 once.
+    for order in ("held-then-ended", "ended-then-held", "pair-run-first", "pair-seq-first"):
+        (fakes / "cc-remote").write_text("")
+        db = tmp_path / f"{order}.db"
+        d = Daemon(Log(db), execs, now=lambda: 1000.0)
+        try:
+            d.submit(
+                "budget.configured",
+                spend.BUDGET,
+                {"ceilings": {"0": 3.0, "1": 2.0, "2": 1.0}, "meta": 0.15, "zone": spend.DEFAULT["zone"]},
+            )
+            d.submit("owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+            await settle(d)
+            d.submit("task", "ask-2", {"brief": order})
+            await settle(d)
+            r1 = next(r.id for r in d.state.live(Run) if r.role == "builder")
+            t1 = d.state[r1].about
+            d.submit("run.ended", "run-3", {"outcome": "ok", "dollars": 1.0})
+            base = {"run": r1, "role": "builder", "about": t1, "lane": "lane-a"}
+            if order == "held-then-ended":
+                d.submit("run.held", r1, {**base, "stream": str(stream), "workspace": "w-1"})
+                await settle(d)
+                d.submit("run.ended", r1, {"outcome": "unstarted", "stream": "", "workspace": "w-1"})
+                await settle(d)
+            elif order == "ended-then-held":
+                d.submit("run.ended", r1, {"outcome": "unstarted", "stream": str(stream), "workspace": "w-1"})
+                await settle(d)
+                d.submit("run.held", r1, {**base, "stream": str(stream), "workspace": "w-1"})
+                await settle(d)
+            else:
+                rel_a = Release(
+                    id=f"release-{r1}", wait=Wait(deadline=1120.0), stream=str(stream), workspace="w-1", seq=0
+                )
+                rel_b = Release(
+                    id=f"release-{r1}.10", wait=Wait(deadline=1120.0), stream=str(stream), workspace="w-1", seq=0
+                )
+                d.state = d.state.put(rel_a, rel_b)
+                pair = [("9.0", rel_a.id), ("9.1", rel_b.id)]
+                if order == "pair-seq-first":
+                    pair.reverse()
+                for eid, rid_target in pair:
+                    d.spawn(eid, Effect("host.release", {"release": rid_target, "stream": str(stream)}))
+                await settle(d)
+            assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
+            assert len([e for e in d.log.events() if e.kind == "host.released"]) == 1
+            assert not list(d.state.of(Release))
+        finally:
+            if d.timer:
+                d.timer.cancel()
+            d.log.db.close()
+
+    # 3. Held w-1 released -> unheld -> recycled w-1 runs & completes -> destroys new w-1 once + replay matches rebuild.
+    (fakes / "cc-remote").write_text("")
+    db_life = tmp_path / "new-lifetime.db"
+    dl_server = Daemon(Log(db_life), execs, now=lambda: 1000.0)
+    try:
+        dl_server.submit(
+            "budget.configured",
+            spend.BUDGET,
+            {"ceilings": {"0": 3.0, "1": 2.0, "2": 1.0}, "meta": 0.15, "zone": spend.DEFAULT["zone"]},
+        )
+        dl_server.submit("owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+        await settle(dl_server)
+        dl_server.submit("task", "ask-2", {"brief": "recycled w-1"})
+        await settle(dl_server)
+        r1 = next(r.id for r in dl_server.state.live(Run) if r.role == "builder")
+        t1 = dl_server.state[r1].about
+        dl_server.submit("run.ended", "run-3", {"outcome": "ok", "dollars": 1.0})
+        base = {"run": r1, "role": "builder", "about": t1, "lane": "lane-a"}
+        dl_server.submit("run.held", r1, {**base, "stream": str(stream), "workspace": "w-1"})
+        await settle(dl_server)
+        assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
+        dl_server.submit(
+            "budget.configured",
+            spend.BUDGET,
+            {"ceilings": {"0": 3.0, "1": 2.0, "2": 10.0}, "meta": 0.15, "zone": spend.DEFAULT["zone"]},
+        )
+        await settle(dl_server)
+        dl_server.submit("run.started", r1, {"host": "m-1", "workspace": "w-1", "stream": str(stream_new), "pid": 8})
+        dl_server.submit("run.ended", r1, {"outcome": "ok"})
+        await settle(dl_server)
+        assert (fakes / "cc-remote").read_text().splitlines() == [
+            "destroy w-1 --config c.yaml",
+            "destroy w-1 --config c.yaml",
+        ]
+        assert not list(dl_server.state.of(Release))
+        assert dl_server.log.replay(rebuild=True) == dl_server.state
+    finally:
+        if dl_server.timer:
+            dl_server.timer.cancel()
+        dl_server.log.db.close()
+
+
 async def test_the_follower_reads_only_what_was_appended_each_time_it_is_woken(tmp_path: Path) -> None:
     body = MAC.read_bytes() + (run.EXIT + "0}\n").encode()
     path = tmp_path / "spool.jsonl"
