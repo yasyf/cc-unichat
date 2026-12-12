@@ -893,8 +893,9 @@ def test_options_block_with_reason_validates_and_missing_cc_ui_fails_cleanly(
 
 def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_cc_ui() -> None:
     installed_pkg = json.loads((pages.MODULES / "cc-ui/package.json").read_text())
-    pinned = json.loads((pages.SITE / "package.json").read_text())["dependencies"]["cc-ui"].rpartition("#v")[2]
-    assert installed_pkg["version"] == pinned == "0.4.6"
+    dep = json.loads((pages.SITE / "package.json").read_text())["dependencies"]["cc-ui"]
+    assert dep == "github:yasyf/cc-ui#feeafece7d8b63a7ccdc2f19c5d3fa0211c2376d"
+    assert installed_pkg["version"] == "0.4.7" and pages.installed()
     arch_doc = {
         "arch": 1,
         "name": "handover",
@@ -1043,6 +1044,29 @@ async def test_install_renames_atomically_and_replaces_older_versions(
     assert pages.installed()
     assert not (site / "node_modules").exists()
     assert [p.name for p in modules.parent.iterdir() if p.name.startswith(".install-")] == []
+
+    sha1 = "github:yasyf/cc-ui#feeafece7d8b63a7ccdc2f19c5d3fa0211c2376d"
+    sha2 = "github:yasyf/cc-ui#8dc1fb6400000000000000000000000000000000"
+    (site / "package.json").write_text(json.dumps({"dependencies": {"cc-ui": sha1}}))
+    assert not pages.installed()
+    installs = 0
+
+    async def sha_bun(cmd: list[str], *, cwd: Path, stdout: Any = None) -> None:
+        nonlocal installs
+        installs += 1
+        ui = cwd / "node_modules/cc-ui"
+        ui.mkdir(parents=True)
+        (ui / "package.json").write_text(json.dumps({"version": "0.4.7"}))
+
+    monkeypatch.setattr(pages.anyio, "run_process", sha_bun)
+    await pages.install()
+    assert installs == 1 and pages.installed()
+    await pages.install()
+    assert installs == 1
+    (site / "package.json").write_text(json.dumps({"dependencies": {"cc-ui": sha2}}))
+    assert not pages.installed()
+    await pages.install()
+    assert installs == 2 and pages.installed()
 
 
 def test_a_decision_page_draws_its_card_first_whether_empty_or_redrawn_about_its_lane() -> None:
