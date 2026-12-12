@@ -411,6 +411,14 @@ def stop_lane(lane: str, why: str, owner: str | None) -> None:
     send("lane.stopped", lane, why=why, **({"owner": owner} if owner is not None else {}))
 
 
+@main.group()
+def drive() -> None:
+    """Manage a drive lane."""
+
+
+drive.add_command(stop_lane, "stop")
+
+
 @main.command()
 @click.argument("task")
 @click.argument("answer")

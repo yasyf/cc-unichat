@@ -130,11 +130,14 @@ async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
     return found
 
 
-def mail(ev: Event) -> dict[str, str]:
+def mail(ev: Event, state: State | None = None) -> dict[str, str]:
     d, body = ev.data, str(ev.data["text"] if ev.data.get("text") is not None else ev.data.get("note", ""))
     if ev.kind in ("change.read", "github"):
         pr = ev.subject if ev.kind == "change.read" else f"{ev.subject}#{d['numbers'][0]}"
         return {"kind": "change", "text": f"{pr} {'closed' if d.get('gone') else d['state']}"}
+    if ev.kind in ("run.ended", "deadline.fired") and state is not None:
+        if isinstance(r := state.subjects.get(ev.subject), Run) and reduce.uncertain_stop(r):
+            return {"kind": ev.kind, "text": f"{r.id} pid={r.pid} {r.outcome}: {r.result}"}
     k = f" ({d['kind']})" if d.get("kind") else ""
     return {"kind": ev.kind, "text": f"{d.get('lane') or 'unknown'}{k}: {body}" if ev.kind == "cci.record" else body}
 
@@ -324,7 +327,7 @@ class Daemon:
         if kind == "inbox":
             if fresh := (run := self.state[subject]).inbox[run.read :]:
                 self.submit("inbox.read", subject, {"read": len(run.inbox)})
-            return {"items": [mail(e) for e in self.log.events(list(fresh))]}
+            return {"items": [mail(e, self.state) for e in self.log.events(list(fresh))]}
         if kind == "spend":
             return spend.summary(self.state, self.now())
         if kind == "log":  # read-only, so a remote run reads the log its brief names as this Mac does

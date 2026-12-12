@@ -337,7 +337,11 @@ def returned(state: State, event: Event) -> dict[str, Any]:
     if event.kind == "deadline.fired" and isinstance(task := state.subjects.get(event.subject), Task):
         return {"task": task.id, "brief": task.brief}
     if event.kind in ("run.ended", "deadline.fired") and isinstance(r := state.subjects.get(event.subject), Run):
-        if r.open or not isinstance(task := state.subjects.get(r.about), Task):
+        if r.open:
+            return {}
+        if reduce.uncertain_stop(r):
+            return {"run": r.id, "pid": r.pid, "outcome": r.outcome, "result": r.result}
+        if not isinstance(task := state.subjects.get(r.about), Task):
             return {}
         runs, named = {x.id for x in state.of(Run) if x.about == task.id}, set(CHANGE_ID.findall(task.brief))
         live_for = {f"{c.home or c.repo}#{c.number}" for c in state.live(Change)}

@@ -408,6 +408,10 @@ def stopped_outcome(state: State, run: Run) -> dict[str, str]:
     return {}
 
 
+def uncertain_stop(run: Run) -> bool:
+    return run.outcome == "lost" and host(run) == "local" and "stop did not finish" in (run.result or "")
+
+
 def task_eta(needs: Mapping[str, Any]) -> float | None:
     return float(eta) if isinstance(eta := needs.get("eta"), int | float) and not isinstance(eta, bool) else None
 
@@ -543,7 +547,10 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
         case "side":
             ask = state[run.about]
             if lane_stopped(state, run.lane):
-                return (state.put(replace(ask, front=None)) if ask.front == run.id else state), []
+                state = state.put(replace(ask, front=None)) if ask.front == run.id else state
+                if uncertain_stop(run) and not cleanup_waiting(state, run.lane):
+                    return notify_cleanup(state, event, run.lane)
+                return state, []
             done = {p.id for p in state.live(Post) if p.about == ask.id and p.done}
             if ask.open and not done:
                 return reopen(state, event, ask)
@@ -552,6 +559,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
         case "owner":
             state = state.put(replace(state[run.lane], run=None))
             if lane_stopped(state, run.lane):
+                if uncertain_stop(run) and not cleanup_waiting(state, run.lane):
+                    return notify_cleanup(state, event, run.lane)
                 return state, []
             for s in (s for s in run.inbox[run.read :] if s in run.wakes or f"ask-{s}" not in state.subjects):
                 state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
@@ -567,13 +576,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 if not retry and not ((c := state.subjects.get(t.needs.get("follow"))) and c.open):
                     rest = outcome == "ok" and t.needs.get("batch") and any(x.ask == t.ask for x in state.live(Task))
                     state, effects = settle(deliver(state, t.lane, event, t.ask, wake=not rest), t.lane, event)
-            if (
-                lane_stopped(state, lid)
-                and outcome == "lost"
-                and host(run) == "local"
-                and "stop did not finish" in (text or "")
-                and not cleanup_waiting(state, lid)
-            ):
+            if lane_stopped(state, lid) and uncertain_stop(run) and not cleanup_waiting(state, lid):
                 state, told = notify_cleanup(state, event, lid)
                 effects += told
             keep_ws = kept and not lane_stopped(state, lid)
@@ -1117,11 +1120,11 @@ def cleanup_runs(state: State, lane_id: str) -> list[dict[str, Any]]:
             or r.workspace is not None
             or prim is not None
             or is_cur
-            or r.pid is not None
-            or ((r.host is not None or r.released is not None) and not extra and not r.claims)
+            or uncertain_stop(r)
+            or (r.released is not None and not extra and not r.claims)
         )
         ws = r.workspace or (prim.workspace if prim else None)
-        base = {"id": r.id, "role": r.role, "outcome": r.outcome}
+        base = {"id": r.id, "role": r.role, "outcome": r.outcome, "result": r.result}
         if has_main:
             st: bool | str | None = ("failed" if prim.tries >= RELEASE_TRIES else "releasing") if prim else r.released
             tail = {"workspace": ws} if ws else {"agent": h.removeprefix(f"{CURSOR}:")} if is_cur else {}
@@ -1162,7 +1165,7 @@ def ensure_lane(state: State, lane_id: str) -> State:
 
 def notify_cleanup(state: State, event: Event, lane_id: str) -> Result:
     owner = cleanup_target(state, lane_id, state[lane_id].cleanup_owner)
-    return settle(deliver(ensure_lane(state, owner), owner, event), owner, event)
+    return settle(deliver(ensure_lane(state, owner), owner, event, live=True), owner, event)
 
 
 def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: str) -> Result:
