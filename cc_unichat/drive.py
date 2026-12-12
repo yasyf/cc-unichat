@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import Any
 
 from . import doc, reduce
-from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, deps, latest_run, seq
+from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, deps, item_results, seq
 from .model import OWNER, Ask, Event, Lane, State, Subject, Task, until
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -72,9 +72,8 @@ def scrub(v: Any) -> Any:
 
 def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
     """Build isolated reviewer input: artifact, criteria, and check results only."""
-    wid = review_task.needs.get("work") or ""
-    work, last = state.subjects.get(wid), latest_run(state, wid)
-    raw = last.result if last else None
+    work, last, rows, _ = item_results(state, review_task) or (None, None, [], 0)
+    raw = last.result if last and last.outcome == "ok" and work and work.outcome == "ok" else None
     if isinstance(raw, str):
         try:
             raw = p if isinstance(p := json.loads(raw), Mapping) else raw
@@ -83,13 +82,9 @@ def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
     kept = {str(k): scrub(v) for k, v in raw.items() if str(k) in ARTIFACT_KEYS} if isinstance(raw, Mapping) else None
     art = (kept or scrub(raw)) if isinstance(raw, Mapping) else raw
     chks = [
-        {
-            "id": c.needs.get("check_id", c.id),
-            "outcome": c.outcome,
-            "result": r.result if (r := latest_run(state, i)) else c.why,
-        }
-        for i in ((work.needs.get("checks") or ()) if isinstance(work, Task) else ())
-        if isinstance(c := state.subjects.get(i), Task)
+        {"id": c["id"], "outcome": c["outcome"], "result": c["result"]}
+        | ({"advised": True} if c.get("advised") else {})
+        for c in rows
     ]
     fmt = {"passed": True, "criteria": {"<id>": {"passed": True, "evidence": "<concrete evidence>"}}}
     crit = scrub(canonical(review_task.needs.get("criteria") or []))

@@ -561,7 +561,8 @@ def rework_or_fail(
             )
         return sync_waits(state)[0], effects
     if not work.needs.get("block_successors", True):
-        return complete_task(state, event, replace(node, needs={**node.needs, "advised": failures}), "ok")
+        out = "failed" if node.needs.get("node") == "check" else "rejected"
+        return complete_task(state, event, replace(node, needs={**node.needs, "advised": failures}), out, why=reason)
     state, ce = close_item_nodes(state, event, node, "rejected", reason)
     state, more = complete_task(state, event, node, "rejected", why=reason, wake=True)
     return state, [*ce, *more]
@@ -641,7 +642,9 @@ def complete_task(
 ) -> Result:
     closed = replace(task, wait=None, outcome=outcome, **({"why": why} if why is not None else {}))
     state, _ = sync_waits(state.put(closed))
-    has_down = outcome == "ok" and any(task.id in deps(t) for t in state.live(Task))
+    has_down = (outcome == "ok" or bool(task.needs.get("advised"))) and any(
+        task.id in deps(t) for t in state.live(Task)
+    )
     yield_for = state.subjects.get(task.needs.get("for") or "")
     quiet_yield = isinstance(yield_for, Task) and yield_for.open and outcome == "ok"
     if (caller := state.subjects.get(task.needs.get("follow") or "")) and caller.open:
@@ -678,8 +681,19 @@ def retried(state: State, event: Event, run: Run) -> State:
 
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data = event.data
-    run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
+    t = state.subjects.get(run.about)
+    infra_rev = (
+        outcome == "failed"
+        and isinstance(t, Task)
+        and t.open
+        and not run_fenced(state, run)
+        and t.needs.get("node") == "review"
+        and run.role == t.role
+        and not data.get("verdict")
+    )
+    outcome = "lost" if infra_rev else outcome
+    run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
     state = state.put(replace(run, finished=event.at, context=data.get("context", run.context)))
     match run.role:
@@ -713,7 +727,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                         outcome
                     )
                     lost = outcome == "lost"
-                    kept = lost and host(run) == "remote"
+                    kept = lost and host(run) == "remote" and not infra_rev
                     state = state.defect(f"host.lost:{host(run)}") if lost else state
                     if tried == 1 and (outcome == "unstarted" or lost):
                         state = state.put(replace(task, wait=OWNER))
