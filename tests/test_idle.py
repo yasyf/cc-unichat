@@ -13,7 +13,7 @@ from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Effect, Lane, Record, Run, State, Task, Wait, until
-from cc_unichat.pages import IDLE_GRACE, Idle, ask_activity
+from cc_unichat.pages import IDLE_GRACE, Idle, ask_activity, idle_entries
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.cases import QUESTION
 from tests.test_reduce import SAID, Story
@@ -538,3 +538,24 @@ def test_idle_reuses_graph_state_for_blocked_and_unverified_dependencies() -> No
     st2, _, waits2 = ask_activity(s2.state, s2.state[ask2], at=50.0)
     assert st2 == "idle" and any(dec2 in w for w in waits2)
     assert isinstance(s2.state.subjects.get(f"idle-{ask2}"), Idle)
+
+
+def test_idle_entries_handles_nonnumeric_ask_id_at_daemon_started(tmp_path: Path) -> None:
+    log = Log(tmp_path / "nonnum.db")
+    try:
+        state = State().put(
+            Lane(id="lane-a", wait=OWNER, channel="web/lane-a"),
+            Ask(
+                id="ask-custom",
+                wait=OWNER,
+                words="finish migration",
+                source="ask-custom",
+                lane="lane-a",
+                deliverable="Ship it",
+            ),
+        )
+        state, _ = log.append(state, 100.0, "daemon.started", "daemon", {"following": []})
+        assert isinstance(state.subjects.get("idle-ask-custom"), Idle)
+        assert [a.id for a, *_ in idle_entries(state, 100.0)] == ["ask-custom"]
+    finally:
+        log.db.close()
