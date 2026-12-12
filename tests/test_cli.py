@@ -1750,6 +1750,31 @@ async def test_cli_spend_meta_applies_live_records_audit_and_refuses_non_operato
             logged_rows = [json.loads(line) for line in audit.output.splitlines()]
             assert len(logged_rows) == 1 and logged_rows[0]["data"]["source"] == "owner-card-4be6ff0"
 
+            # Retrying the same latest dated base (even after a subsequent owner raise) is refused without logging.
+            retry_same = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["spend", "meta", "1300", "--source", "owner-card-4be6ff0", "--day", "2026-12-11"],
+                env={},
+            )
+            assert retry_same.exit_code == 1 and "already $1,300.00" in retry_same.output
+            daemon.submit("run.ended", work1_run, {"outcome": "ok", "dollars": 0.0})
+            daemon.submit("task", meta_ask, {"brief": "work 2"})
+            daemon.submit("run.ended", f"run-{daemon.state.seq}", {"outcome": "ok", "dollars": 775.0})
+            daemon.submit("task", meta_ask, {"brief": "work 3"})
+            next_raise = next(r for r in daemon.state.live(spend.Raise) if r.key == "meta")
+            daemon.submit("decision.answered", next_raise.id, {"answer": next_raise.label})
+            assert spend.ceiling(daemon.state, "meta", now[0]) == pytest.approx(1825.0)
+            retry_after_raise = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["spend", "meta", "1300", "--source", "owner-card-4be6ff0", "--day", "2026-12-11"],
+                env={},
+            )
+            assert retry_after_raise.exit_code == 1 and "already $1,300.00" in retry_after_raise.output
+            assert spend.ceiling(daemon.state, "meta", now[0]) == pytest.approx(1825.0)
+            assert len([e for e in daemon.log.events() if e.kind == "budget.ceiling"]) == 1
+
             # Next day at 00:01 Pacific: ceiling reverts to 525; omitting --day or passing stale --day has no effect.
             now[0] = datetime(2026, 12, 12, 0, 1, tzinfo=ZoneInfo(la)).timestamp()
             next_spend = await asyncio.to_thread(CliRunner().invoke, cli.main, ["spend", "--json"])

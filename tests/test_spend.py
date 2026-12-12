@@ -10,7 +10,7 @@ import pytest
 
 from cc_unichat import judge, run
 from cc_unichat.hosts import CAPS, LOCAL, META, local, queued
-from cc_unichat.model import OWNER, Ask, Effect, Lane, Run, State, Task, until
+from cc_unichat.model import OWNER, Ask, Effect, Lane, Post, Run, State, Task, until
 from cc_unichat.spend import (
     BUDGET,
     DEFAULT,
@@ -794,7 +794,101 @@ def test_day_scoped_meta_ceiling_follows_dst_boundaries_and_validates_inputs() -
         {"ceiling": 1300, "source": "a", "day": "2026-03-08", "run": "run-1"},
     ):
         assert ceiling_refusal(spring.state, BUDGET, bad, spring.at) is not None, bad
-    ok = {"ceiling": 1300, "source": "a", "day": "2026-03-08"}
+    assert ceiling_refusal(spring.state, BUDGET, {"ceiling": 1300, "source": "a", "day": "2026-03-08"}, spring.at)
+    ok = {"ceiling": 1400, "source": "a", "day": "2026-03-08"}
     assert ceiling_refusal(spring.state, BUDGET, ok, spring.at, local=False) is not None
     assert ceiling_refusal(spring.state, META, ok, spring.at) is not None
     assert ceiling_refusal(spring.state, BUDGET, ok, spring.at) is None
+
+
+def test_day_scoped_meta_ceiling_review_regressions() -> None:
+    from cc_unichat import pages, reduce, web
+
+    la = "America/Los_Angeles"
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    t0 = datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo(la)).timestamp()
+    story = Story()
+    story.at = t0
+    story("budget.configured", BUDGET, **cfg)
+    story(
+        "page",
+        META,
+        page=f"page-{META}",
+        title="Meta",
+        blocks=[
+            {"kind": "cards", "scope": f"lane:{META}"},
+            {"kind": "waits", "scope": f"lane:{META}"},
+        ],
+    )
+    story("lane.asked", META, text="meta work")
+    meta_ask = f"ask-{story.state.seq}"
+    owner_run = story.state[META].run
+    assert owner_run is not None
+
+    # Set today's dated base to $1050, spend $1050, then let owner raise it to $1575 via Raise card.
+    story("budget.ceiling", BUDGET, ceiling=1050.0, source="auth-1050", day="2026-12-11")
+    override1 = f"dec-{story.state.seq}.meta"
+    story("run.ended", owner_run, outcome="ok", dollars=1050.0)
+    story("task", meta_ask, brief="work at 1050")
+    held1 = f"run-{story.state.seq}"
+    raise1 = next(r for r in story.state.live(Raise) if r.key == "meta")
+    card1 = next(p for p in story.state.of(Post) if p.about == raise1.id)
+    story("post.published", card1.id, ref=f"web/{META}/{card1.id}")
+    story("decision.answered", raise1.id, answer=raise1.label)
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(1575.0)
+    assert reduce.undo_until(story.state, raise1.id) is not None
+
+    # Finding 1: repeating same latest dated base $1050 after owner raised it to $1575 is refused and ignored.
+    repeat_data = {"ceiling": 1050.0, "source": "auth-1050-retry", "day": "2026-12-11"}
+    assert ceiling_refusal(story.state, BUDGET, repeat_data, story.at) is not None
+    story("budget.ceiling", BUDGET, **repeat_data)
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(1575.0)
+    assert reduce.undo_until(story.state, raise1.id) is not None
+    story("task", meta_ask, brief="still under 1575")
+    assert [r for r in story.state.live(Raise) if r.key == "meta"] == []
+
+    # Finding 2: synthetic closed Raises with empty label are omitted from lane page rows as well as queue.
+    page_view = pages.view(story.state, f"page-{META}", story.at)
+    for bid, row in page_view["rows"].items():
+        assert override1 not in [i["id"] for i in row["items"]]
+        assert override1 not in [d["id"] for d in row["decisions"]]
+        if bid in ("b0", "b1"):
+            assert raise1.id in [d["id"] for d in row["decisions"]]
+    dash = web.project(story.state, story.at)
+    assert override1 not in dash["decisions"] and all(q["id"] != override1 for q in dash["queue"])
+    for row in dash["pages"][f"page-{META}"]["rows"].values():
+        assert override1 not in [i["id"] for i in row["items"]]
+        assert override1 not in [d["id"] for d in row["decisions"]]
+
+    # Finding 3: a distinct new same-day ceiling invalidates outstanding undo on superseded same-day Raises.
+    story.at = t0 + 120.0
+    effects = story("budget.ceiling", BUDGET, ceiling=1800.0, source="auth-1800", day="2026-12-11")
+    override2 = f"dec-{story.state.seq}.meta"
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(1800.0)
+    assert reduce.undo_until(story.state, raise1.id) is None
+    assert any(e.kind == "publish" and e.data["post"] == card1.id for e in effects)
+    assert reduce.RULES["decision.undone"](story.state.subjects, raise1.id, {}) == reduce.UNDO_PASSED
+    story("decision.undone", raise1.id)
+    assert not story.state[raise1.id].open and story.state[raise1.id].answer == raise1.label
+    assert story.state.defects == {}
+    story("daemon.started", "daemon")
+    assert reduce.undo_until(story.state, raise1.id) is None
+
+    # Also covers a "Keep the stop" Raise card superseded within its undo window, and omits override2 from lane page.
+    story("run.ended", held1, outcome="ok", dollars=750.0)
+    story("task", meta_ask, brief="hit 1800")
+    raise2 = next(r for r in story.state.live(Raise) if r.key == "meta")
+    card2 = next(p for p in story.state.of(Post) if p.about == raise2.id)
+    story("post.published", card2.id, ref=f"web/{META}/{card2.id}")
+    story("decision.answered", raise2.id, answer=KEEP)
+    assert reduce.undo_until(story.state, raise2.id) is not None
+    effects2 = story("budget.ceiling", BUDGET, ceiling=2400.0, source="auth-2400", day="2026-12-11")
+    assert reduce.undo_until(story.state, raise2.id) is None
+    assert any(e.kind == "publish" and e.data["post"] == card2.id for e in effects2)
+    story("decision.undone", raise2.id)
+    assert not story.state[raise2.id].open and story.state[raise2.id].answer == KEEP
+    assert story.state.defects == {}
+    page_view2 = pages.view(story.state, f"page-{META}", story.at)
+    for row in page_view2["rows"].values():
+        assert not ({override1, override2} & {i["id"] for i in row["items"]})
+        assert not ({override1, override2} & {d["id"] for d in row["decisions"]})
