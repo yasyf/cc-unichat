@@ -519,8 +519,10 @@ def fence_dependents(state: State, event: Event, roots: Collection[str], *, reop
             by_dep[d].append(t.id)
     effects: list[Effect] = []
     for tid in sorted(reachable(roots, by_dep.__getitem__) - set(roots), key=lambda i: (seq(i), i)):
-        if reopen or (cur := state[tid]).open:
-            state, more = fence_task(state, event, state[tid])
+        if lane_stopped(state, (cur := state[tid]).lane):
+            continue
+        if reopen or cur.open:
+            state, more = fence_task(state, event, cur)
             effects += more
         else:
             stale = dict(cur.needs.get("stale_upstreams") or {}) | dict.fromkeys(roots, event.seq)
@@ -1428,9 +1430,65 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
     }
 
 
+def unresolved_teardowns(state: State, lane_id: str) -> list[str]:
+    tasks = list(state.of(Task))
+    started = {
+        r.about
+        for r in state.of(Run)
+        if r.role != "judge"
+        and (
+            (r.open and r.held is None)
+            or any(x is not None for x in (r.stream, r.host, r.started))
+            or r.lapses > 0
+            or r.outcome not in (None, "unstarted", "stopped")
+        )
+    }
+    by_item = {
+        (t.ask, t.needs.get("item")): t.id
+        for t in tasks
+        if t.needs.get("node") == "work" and not t.needs.get("dropped")
+    }
+    by_handoff = {h: t.id for t in tasks if isinstance(h := t.needs.get("handoff"), str) and h}
+    found, resolved, held = set(), set(), set()
+    for t in tasks:
+        ho = t.needs.get("cleanup_handoff") or t.needs.get("handoff_of") or by_handoff.get(t.id)
+        nodes = (t.id, *(t.needs.get("children") or ()))
+        if all(isinstance(n := state.subjects.get(i), Task) and not n.open and n.outcome == "ok" for i in nodes):
+            resolved.add(t.id)
+        if not t.open and t.outcome == "ok":
+            if isinstance(ho, str):
+                resolved.add(ho)
+            if t.needs.get("cleanup_for"):
+                resolved.update(t.needs.get("unresolved") or ())
+        elif t.open and not lane_stopped(state, t.lane):
+            held.update((t.id, *((w,) if isinstance(w := t.needs.get("work"), str) else ())))
+            if isinstance(ho, str):
+                held.add(ho)
+            if (cf := t.needs.get("cleanup_for")) and cf != lane_id:
+                held.update(t.needs.get("unresolved") or ())
+        if t.lane != lane_id or t.needs.get("dropped"):
+            continue
+        if isinstance(item := t.needs.get("teardown"), str) and item and (t.outcome == "ok" or t.id in started):
+            direct = state.subjects.get(item)
+            ok_dir = isinstance(direct, Task) and direct.ask == t.ask and not direct.needs.get("dropped")
+            if td_id := item if ok_dir else by_item.get((t.ask, item)):
+                found.add(td_id)
+        if isinstance(ho, str):
+            found.add(ho)
+    return sorted(found - resolved - held, key=lambda i: (seq(i), i))
+
+
+def cleanup_unresolved(state: State, lane_id: str) -> tuple[list[str], bool]:
+    unres = list(dict.fromkeys([*lane_resources(state, lane_id)["unresolved"], *unresolved_teardowns(state, lane_id)]))
+    done = [t for t in state.of(Task) if not t.open and t.outcome == "ok" and t.needs.get("cleanup_for") == lane_id]
+    if not done:
+        return unres, False
+    covered = {u for t in done for u in (t.needs.get("unresolved") or ())}
+    rem = [u for u in unres if u not in covered]
+    return rem, not rem
+
+
 def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: str | None) -> Result:
-    unres = lane_resources(state, lane_id)["unresolved"]
-    note = f"Cleanup for stopped {lane_id} ({why}): unresolved={unres}, external_cloud=unknown."
     effects: list[Effect] = []
     for old in [t for t in state.live(Task) if t.needs.get("cleanup_for") == lane_id and t.lane != owner]:
         why_re = f"reassigned to {owner or 'operator'}"
@@ -1439,17 +1497,24 @@ def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: st
             state = state.put(replace(oa, wait=None, stopped=why_re))
         state, sw = settle(state, old.lane, event)
         effects += [*more, *sw]
+    unres, resolved = cleanup_unresolved(state, lane_id)
+    if resolved:
+        return state, effects
+    note = f"Cleanup for stopped {lane_id} ({why}): unresolved={unres}, external_cloud=unknown."
     if owner and isinstance(ln := state.subjects.get(owner), Lane) and ln.stopped is None:
-        aid, tid = f"ask-cleanup-{lane_id}.{owner}", f"task-cleanup-{lane_id}.{owner}"
+        aid, base_tid = f"ask-cleanup-{lane_id}.{owner}", f"task-cleanup-{lane_id}.{owner}"
         ask = state.subjects.get(aid) or Ask(
             id=aid, wait=OWNER, words=f"Verify cleanup for {lane_id}", source=aid, lane=owner
         )
         ask = replace(ask, wait=OWNER, stopped=None) if not ask.open else ask
         needs = {"cleanup_for": lane_id, "unresolved": unres, "external_cloud": "unknown"}
-        cur = state.subjects.get(tid)
+        cur = next((t for t in state.live(Task) if t.needs.get("cleanup_for") == lane_id and t.lane == owner), None)
+        if cur is not None and cur.brief == note and cur.needs == {**cur.needs, **needs} and state[cur.ask].open:
+            return state, effects
+        tid = cur.id if cur is not None else (f"{base_tid}.{event.seq}" if base_tid in state.subjects else base_tid)
         task = (
             replace(cur, brief=note, needs={**cur.needs, **needs})
-            if isinstance(cur, Task) and cur.open
+            if cur is not None
             else Task(id=tid, wait=OWNER, ask=aid, lane=owner, rank=ln.rank, role="operator", brief=note, needs=needs)
         )
         state, sched = schedule(state.put(ask, task), event)
@@ -1507,10 +1572,18 @@ def stop_lane(state: State, event: Event) -> Result:
         effects += more
     state, clean_eff = assign_cleanup(state, event, lane_id, why, eff_owner)
     effects += clean_eff
-    deps_ln = [
-        ln for ln in state.of(Lane) if ln.id != lane_id and ln.stopped is not None and ln.cleanup_owner == lane_id
-    ]
+    carried = {
+        t.needs["cleanup_for"]
+        for t in state.of(Task)
+        if t.lane == lane_id and t.needs.get("cleanup_for") and t.needs.get("unresolved")
+    }
+    deps_ln = sorted(
+        (ln for ln in state.of(Lane) if ln.id != lane_id and ln.stopped is not None and ln.cleanup_owner == lane_id),
+        key=lambda ln: (ln.id not in carried, ln.id),
+    )
     for dep in deps_ln:
+        if cleanup_unresolved(state, dep.id)[1]:
+            continue
         nxt = surviving_owner(state, dep.id, owner)
         state = state.put(replace(dep, cleanup_owner=nxt))
         tail = f"reassigned to {nxt}." if nxt else "reassignment required."
