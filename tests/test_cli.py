@@ -1463,8 +1463,10 @@ async def test_cli_spend_meta_applies_live_records_audit_and_refuses_non_operato
     assert owner_run is not None
     daemon.submit("run.ended", owner_run, {"outcome": "ok", "dollars": 525.0})
     daemon.submit("task", meta_ask, {"brief": "work 1"})
+    work1_run = f"run-{daemon.state.seq}"
     raised = next(r for r in daemon.state.of(spend.Raise) if r.key == "meta")
     daemon.submit("decision.answered", raised.id, {"answer": raised.label})
+    daemon.submit("run.ended", work1_run, {"outcome": "ok", "dollars": 0.0})
     assert spend.ceiling(daemon.state, "meta", now[0]) == pytest.approx(1050.0)
 
     # Speaking roles' usage block stays unchanged (spend meta is a local operator verb, not a lane tool).
@@ -1472,26 +1474,38 @@ async def test_cli_spend_meta_applies_live_records_audit_and_refuses_non_operato
 
     try:
         async with await daemon.listen(tmp_path / "ccu.sock"):
-            # Missing --source fails at CLI layer.
-            no_src = await asyncio.to_thread(CliRunner().invoke, cli.main, ["spend", "meta", "1300"])
+            # Missing --source or --day fails at CLI layer.
+            no_src = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["spend", "meta", "1300", "--day", "2026-12-11"]
+            )
+            no_day = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["spend", "meta", "1300", "--source", "auth"]
+            )
             assert no_src.exit_code == 2 and "--source" in no_src.output
+            assert no_day.exit_code == 2 and "--day" in no_day.output
 
             # Any lane run (CCU_RUN set) or remote HTTP caller (local=False) is refused.
             as_lane = await asyncio.to_thread(
                 CliRunner().invoke,
                 cli.main,
-                ["spend", "meta", "1300", "--source", "auth"],
+                ["spend", "meta", "1300", "--source", "auth", "--day", "2026-12-11"],
                 env={"CCU_RUN": owner_run},
             )
             assert as_lane.exit_code == 1 and "local operator" in as_lane.output
             remote_req = {
                 "kind": "budget.ceiling",
                 "subject": spend.BUDGET,
-                "data": {"run": None, "ceiling": 1300.0, "source": "auth"},
+                "data": {"run": None, "ceiling": 1300.0, "source": "auth", "day": "2026-12-11"},
             }
             assert "local operator" in daemon.answer(remote_req, local=False)["refused"]
+            wrong_sub = {
+                "kind": "budget.ceiling",
+                "subject": "lane-meta",
+                "data": {"run": None, "ceiling": 1300.0, "source": "auth", "day": "2026-12-11"},
+            }
+            assert "expected subject budget" in daemon.answer(wrong_sub, local=True)["refused"]
 
-            # Stale day and over-rank-ceiling calls are refused without tallying defects or writing audit events.
+            # Stale day, missing day over RPC, and over-rank-ceiling calls are refused without defects or audit events.
             stale = await asyncio.to_thread(
                 CliRunner().invoke,
                 cli.main,
@@ -1501,15 +1515,32 @@ async def test_cli_spend_meta_applies_live_records_audit_and_refuses_non_operato
             too_high = await asyncio.to_thread(
                 CliRunner().invoke,
                 cli.main,
-                ["spend", "meta", "3501", "--source", "auth"],
+                ["spend", "meta", "3501", "--source", "auth", "--day", "2026-12-11"],
                 env={},
             )
-            assert stale.exit_code == 1 and "not today" in stale.output
+            rpc_no_day = {
+                "kind": "budget.ceiling",
+                "subject": spend.BUDGET,
+                "data": {"run": None, "ceiling": 1300.0, "source": "auth"},
+            }
+            assert stale.exit_code == 1 and "day must be today" in stale.output
             assert too_high.exit_code == 1 and "exceeds rank 2 ceiling" in too_high.output
+            assert "day must be today" in daemon.answer(rpc_no_day, local=True)["refused"]
             assert daemon.state.defects == {}
             assert not [e for e in daemon.log.events() if e.kind == "budget.ceiling"]
 
-            # Local operator applies 1300 today: live without TOML edit or restart.
+            # At 23:59 PST (already Dec 12 in UTC), UTC date is refused and Pacific date applies.
+            now[0] = datetime(2026, 12, 11, 23, 59, tzinfo=ZoneInfo(la)).timestamp()
+            utc_day = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["spend", "meta", "1300", "--source", "owner-card-4be6ff0", "--day", "2026-12-12"],
+                env={},
+            )
+            assert utc_day.exit_code == 1 and "day must be today" in utc_day.output
+            assert spend.ceiling(daemon.state, "meta", now[0]) == pytest.approx(1050.0)
+
+            # Local operator applies 1300 today with explicit Pacific --day: live without TOML edit or restart.
             applied = await asyncio.to_thread(
                 CliRunner().invoke,
                 cli.main,
@@ -1537,21 +1568,32 @@ async def test_cli_spend_meta_applies_live_records_audit_and_refuses_non_operato
             logged_rows = [json.loads(line) for line in audit.output.splitlines()]
             assert len(logged_rows) == 1 and logged_rows[0]["data"]["source"] == "owner-card-4be6ff0"
 
-            # Next day at midnight Pacific: ceiling reverts to 525, stale --day is refused, audit log persists.
-            now[0] = datetime(2026, 12, 12, 0, 0, tzinfo=ZoneInfo(la)).timestamp()
+            # Next day at 00:01 Pacific: ceiling reverts to 525; omitting --day or passing stale --day has no effect.
+            now[0] = datetime(2026, 12, 12, 0, 1, tzinfo=ZoneInfo(la)).timestamp()
             next_spend = await asyncio.to_thread(CliRunner().invoke, cli.main, ["spend", "--json"])
             assert json.loads(next_spend.output)["ceilings"]["meta"] == pytest.approx([0.0, 525.0])
+            omit_at_0001 = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["spend", "meta", "1300", "--source", "owner-card-4be6ff0"],
+                env={},
+            )
+            assert omit_at_0001.exit_code == 2 and "--day" in omit_at_0001.output
+            assert "day must be today" in daemon.answer(rpc_no_day, local=True)["refused"]
             late_apply = await asyncio.to_thread(
                 CliRunner().invoke,
                 cli.main,
                 ["spend", "meta", "1300", "--source", "owner-card-4be6ff0", "--day", "2026-12-11"],
                 env={},
             )
-            assert late_apply.exit_code == 1 and "not today" in late_apply.output
+            assert late_apply.exit_code == 1 and "day must be today" in late_apply.output
+            still_base = await asyncio.to_thread(CliRunner().invoke, cli.main, ["spend", "--json"])
+            assert json.loads(still_base.output)["ceilings"]["meta"] == pytest.approx([0.0, 525.0])
             audit_after = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["log", "budget", "--kind", "budget.ceiling"]
             )
             assert len(audit_after.output.splitlines()) == 1
+            assert daemon.state.defects == {}
     finally:
         if daemon.timer:
             daemon.timer.cancel()

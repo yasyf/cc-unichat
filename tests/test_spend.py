@@ -584,7 +584,7 @@ def test_day_scoped_meta_ceiling_replaces_525_plus_525_with_1300_today_and_retur
     assert story.state[held2].held is not None and story.state[held2].wait == until(BUDGET)
 
     story.at = datetime(2026, 12, 11, 15, 2, tzinfo=ZoneInfo(la)).timestamp()
-    effects = story("budget.ceiling", BUDGET, ceiling=1300.0, source="owner-note-4be6ff0")
+    effects = story("budget.ceiling", BUDGET, ceiling=1300.0, source="owner-note-4be6ff0", day="2026-12-11")
     assert [e.data["run"] for e in effects if e.kind == "run.start"] == [held2]
     assert ceiling(story.state, "meta", story.at) == pytest.approx(1300.0)
     assert ceiling(story.state, "2", story.at) == pytest.approx(3500.0)
@@ -601,7 +601,7 @@ def test_day_scoped_meta_ceiling_replaces_525_plus_525_with_1300_today_and_retur
     story("budget.ceiling", BUDGET, ceiling=1300.0, source="owner-note-4be6ff0", day="2026-12-11")
     assert ceiling(story.state, "meta", story.at) == pytest.approx(1300.0)
 
-    # Same-day daemon restart (budget.configured with original TOML meta=0.15) preserves today's 1300.
+    # Same-day daemon restart (budget.configured with original TOML meta=0.15) preserves today's 1300 and cutoff.
     story.at = datetime(2026, 12, 11, 18, 0, tzinfo=ZoneInfo(la)).timestamp()
     story("budget.configured", BUDGET, **cfg)
     assert ceiling(story.state, "meta", story.at) == pytest.approx(1300.0)
@@ -611,29 +611,49 @@ def test_day_scoped_meta_ceiling_replaces_525_plus_525_with_1300_today_and_retur
     assert today(late_pst, "UTC") == "2026-12-12" and today(late_pst, la) == "2026-12-11"
     assert ceiling(story.state, "meta", late_pst) == pytest.approx(1300.0)
 
-    # Hit 1300 and hold a run until midnight Pacific.
+    # Hit 1300 after a prior answered Raise card: a new Raise card opens for 1300, without duplicate cards.
     story.at = late_pst
     story("run.ended", held2, outcome="ok", dollars=250.0)
     story("task", meta_ask, brief="meta task 3")
     held3 = f"run-{story.state.seq}"
     assert story.state[held3].held is not None and story.state[held3].wait == until(BUDGET)
+    live_raises = [r for r in story.state.live(Raise) if r.key == "meta" and r.day == "2026-12-11"]
+    assert len(live_raises) == 1 and live_raises[0].id != raised.id
+    assert "$1,300.00 ceiling" in live_raises[0].doc["blocks"][0]["happened"]
 
-    # At midnight Pacific (Dec 12 00:00 PST), expires back to original 525 baseline and wakes held run.
+    # Another held run before and after a same-day restart does not open a duplicate Raise card.
+    story("task", meta_ask, brief="meta task 3b")
+    story("budget.configured", BUDGET, **cfg)
+    story("task", meta_ask, brief="meta task 3c")
+    after_raises = [r for r in story.state.of(Raise) if r.key == "meta" and r.day == "2026-12-11"]
+    assert [r.id for r in after_raises] == [raised.id, live_raises[0].id]
+
+    # Answering the new card with Keep the stop also suppresses duplicates for the rest of today.
+    story("decision.answered", live_raises[0].id, answer=KEEP)
+    story("task", meta_ask, brief="meta task 3d")
+    assert [r.id for r in story.state.of(Raise) if r.key == "meta" and r.day == "2026-12-11"] == [
+        raised.id,
+        live_raises[0].id,
+    ]
+
+    # At midnight Pacific (Dec 12 00:00 PST), expires back to original 525 baseline and wakes held runs.
     midnight = bounds(t0, la)[1]
     assert midnight == datetime(2026, 12, 12, 0, 0, tzinfo=ZoneInfo(la)).timestamp()
     assert ceiling(story.state, "meta", midnight) == pytest.approx(525.0)
     story.at = midnight
     effects = story("deadline.fired", BUDGET, deadline=midnight)
-    assert [e.data["run"] for e in effects if e.kind == "run.start"] == [held3]
+    assert held3 in [e.data["run"] for e in effects if e.kind == "run.start"]
     assert story.state[BUDGET].meta_day is None
     assert ceiling(story.state, "meta", midnight) == pytest.approx(525.0)
     assert story.state[BUDGET].wait.deadline == bounds(midnight, la)[1]
     assert story.state.defects == {}
 
-    # Spending 525 on Dec 12 stops meta again at the original 525 ceiling.
+    # Spending 525 on Dec 12 stops meta again at the original 525 ceiling and opens a Dec 12 Raise card.
     story("run.ended", held3, outcome="ok", dollars=525.0)
     story("task", meta_ask, brief="meta task 4")
     assert story.state[f"run-{story.state.seq}"].held is not None
+    dec12_raises = [r for r in story.state.live(Raise) if r.key == "meta" and r.day == "2026-12-12"]
+    assert len(dec12_raises) == 1
 
 
 def test_day_scoped_meta_ceiling_withdraws_open_raise_allows_later_raise_and_respects_rank_ceiling() -> None:
@@ -651,20 +671,28 @@ def test_day_scoped_meta_ceiling_withdraws_open_raise_allows_later_raise_and_res
     assert open_raise.open
 
     # Applying 1300 withdraws the open Raise card (avoiding stale tap / double counting) and starts held1.
-    effects = story("budget.ceiling", BUDGET, ceiling=1300.0, source="owner-approval-2")
+    effects = story("budget.ceiling", BUDGET, ceiling=1300.0, source="owner-approval-2", day="2026-12-11")
     assert not story.state[open_raise.id].open and story.state[open_raise.id].closed == "superseded"
     assert [e.data["run"] for e in effects if e.kind == "run.start"] == [held1]
     assert ceiling(story.state, "meta", story.at) == pytest.approx(1300.0)
 
-    # Hitting 1300 later today opens a fresh Raise card whose answer adds on top of 1300.
+    # Same-day restart preserves the dated limit cutoff.
+    story("budget.configured", BUDGET, **cfg)
+
+    # Hitting 1300 later today opens one fresh Raise card (no duplicates), whose answer adds on top of 1300.
     story("run.ended", held1, outcome="ok", dollars=775.0)
     story("task", meta_ask, brief="second held")
     held2 = f"run-{story.state.seq}"
     assert story.state[held2].held is not None
-    later_raise = next(r for r in story.state.live(Raise) if r.key == "meta")
-    assert later_raise.id != open_raise.id
+    story("task", meta_ask, brief="third held")
+    held3 = f"run-{story.state.seq}"
+    assert story.state[held3].held is not None
+    live_raises = [r for r in story.state.live(Raise) if r.key == "meta"]
+    assert len(live_raises) == 1 and live_raises[0].id != open_raise.id
+    later_raise = live_raises[0]
     effects = story("decision.answered", later_raise.id, answer=later_raise.label)
-    assert held2 in [e.data["run"] for e in effects if e.kind == "run.start"]
+    started = [e.data["run"] for e in effects if e.kind == "run.start"]
+    assert held2 in started and held3 in started
     assert ceiling(story.state, "meta", story.at) == pytest.approx(1825.0)
 
     # Next day still returns to original 525.
@@ -675,8 +703,8 @@ def test_day_scoped_meta_ceiling_withdraws_open_raise_allows_later_raise_and_res
     story2 = Story()
     story2.at = datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo(la)).timestamp()
     story2("budget.configured", BUDGET, **cfg)
-    assert ceiling_refusal(story2.state, {"ceiling": 3501.0, "source": "auth"}, story2.at) is not None
-    story2("budget.ceiling", BUDGET, ceiling=1300.0, source="auth")
+    assert ceiling_refusal(story2.state, {"ceiling": 3501.0, "source": "auth", "day": "2026-12-11"}, story2.at)
+    story2("budget.ceiling", BUDGET, ceiling=1300.0, source="auth", day="2026-12-11")
     lane(story2, 1)
     story2("run.ended", story2.state["lane-1"].run, outcome="ok", dollars=2500.0)
     story2("lane.asked", META, text="meta work")
@@ -691,7 +719,7 @@ def test_day_scoped_meta_ceiling_withdraws_open_raise_allows_later_raise_and_res
     r2 = next(r for r in story2.state.live(Raise) if r.key == "2")
     story2("decision.answered", r2.id, answer=r2.label)
     assert ceiling(story2.state, "2", story2.at) == pytest.approx(7000.0)
-    story2("budget.ceiling", BUDGET, ceiling=4000.0, source="auth-big")
+    story2("budget.ceiling", BUDGET, ceiling=4000.0, source="auth-big", day="2026-12-11")
     assert ceiling(story2.state, "meta", story2.at) == pytest.approx(4000.0)
     story2("decision.undone", r2.id)
     assert ceiling(story2.state, "2", story2.at) == pytest.approx(3500.0)
@@ -706,7 +734,7 @@ def test_day_scoped_meta_ceiling_follows_dst_boundaries_and_validates_inputs() -
     fall = Story()
     fall.at = datetime(2026, 11, 1, 12, 0, tzinfo=ZoneInfo(la)).timestamp()
     fall("budget.configured", BUDGET, **cfg)
-    fall("budget.ceiling", BUDGET, ceiling=1300.0, source="auth-dst")
+    fall("budget.ceiling", BUDGET, ceiling=1300.0, source="auth-dst", day="2026-11-01")
     late_fall = datetime(2026, 11, 1, 23, 30, tzinfo=ZoneInfo(la)).timestamp()
     next_fall = datetime(2026, 11, 2, 0, 0, tzinfo=ZoneInfo(la)).timestamp()
     assert bounds(fall.at, la)[1] - bounds(fall.at, la)[0] == 25 * 3600
@@ -717,26 +745,35 @@ def test_day_scoped_meta_ceiling_follows_dst_boundaries_and_validates_inputs() -
     spring = Story()
     spring.at = datetime(2026, 3, 8, 12, 0, tzinfo=ZoneInfo(la)).timestamp()
     spring("budget.configured", BUDGET, **cfg)
-    spring("budget.ceiling", BUDGET, ceiling=1300.0, source="auth-dst")
+    spring("budget.ceiling", BUDGET, ceiling=1300.0, source="auth-dst", day="2026-03-08")
     next_spring = datetime(2026, 3, 9, 0, 0, tzinfo=ZoneInfo(la)).timestamp()
     assert bounds(spring.at, la)[1] - bounds(spring.at, la)[0] == 23 * 3600
     assert ceiling(spring.state, "meta", next_spring - 1.0) == pytest.approx(1300.0)
     assert ceiling(spring.state, "meta", next_spring) == pytest.approx(525.0)
 
-    # Input validation refusals.
+    # Omitting day or passing stale day at 00:01 next day is rejected and leaves today's baseline untouched.
+    at_0001 = datetime(2026, 3, 9, 0, 1, tzinfo=ZoneInfo(la)).timestamp()
+    assert ceiling_refusal(spring.state, {"ceiling": 1300, "source": "a"}, at_0001) is not None
+    assert ceiling_refusal(spring.state, {"ceiling": 1300, "source": "a", "day": "2026-03-08"}, at_0001) is not None
+    assert ceiling(spring.state, "meta", at_0001) == pytest.approx(525.0)
+
+    # Input validation refusals (including omitted day).
     for bad in (
-        {"ceiling": 0, "source": "a"},
-        {"ceiling": -50, "source": "a"},
-        {"ceiling": float("inf"), "source": "a"},
-        {"ceiling": float("nan"), "source": "a"},
-        {"ceiling": True, "source": "a"},
-        {"ceiling": "1300", "source": "a"},
-        {"ceiling": 1300, "source": ""},
-        {"ceiling": 1300, "source": "   "},
+        {"ceiling": 0, "source": "a", "day": "2026-03-08"},
+        {"ceiling": -50, "source": "a", "day": "2026-03-08"},
+        {"ceiling": float("inf"), "source": "a", "day": "2026-03-08"},
+        {"ceiling": float("nan"), "source": "a", "day": "2026-03-08"},
+        {"ceiling": True, "source": "a", "day": "2026-03-08"},
+        {"ceiling": "1300", "source": "a", "day": "2026-03-08"},
+        {"ceiling": 1300, "source": "", "day": "2026-03-08"},
+        {"ceiling": 1300, "source": "   ", "day": "2026-03-08"},
+        {"ceiling": 1300, "source": "a"},
+        {"ceiling": 1300, "source": "a", "day": None},
+        {"ceiling": 1300, "source": "a", "day": ""},
         {"ceiling": 1300, "source": "a", "day": "2026-03-07"},
         {"ceiling": 1300, "source": "a", "day": "2026-03-09"},
         {"ceiling": 1300, "source": "a", "day": "bad-day"},
-        {"ceiling": 3501, "source": "a"},
+        {"ceiling": 3501, "source": "a", "day": "2026-03-08"},
     ):
         assert ceiling_refusal(spring.state, bad, spring.at) is not None, bad
     assert ceiling_refusal(spring.state, {"ceiling": 1300, "source": "a", "day": "2026-03-08"}, spring.at) is None
