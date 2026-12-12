@@ -376,12 +376,13 @@ def link(state: State, event: Event, page: Page, id: str | None = None) -> Post:
 
 @on("page")
 def made(state: State, event: Event) -> Result:
-    data, id, about = event.data, event.data.get("page") or f"page-{event.seq}", state[event.subject].id
-    old, head = state.subjects.get(id), {k: data[k] for k in ("summary", "glance") if data.get(k)} or None
-    page = Page(id=id, wait=None, about=about, lane=lane_of(state, about), title=data["title"], at=event.at, head=head)
-    state = state.put(replace(page, blocks=tuple(data["blocks"]), post=old.post if isinstance(old, Page) else None))
-    state, effects = publish(state, event, link(state, event, page)) if old is None else redraw(state, event, id)
-    rw = [] if id.startswith("page-dec-") else [Effect("rewrite", {"post": id, "doc": state[id].doc})]
+    d, id, about = event.data, event.data.get("page") or f"page-{event.seq}", state[event.subject].id
+    o, head = state.subjects.get(id), {k: d[k] for k in ("summary", "glance") if d.get(k)} or None
+    p = Page(id=id, wait=None, about=about, lane=lane_of(state, about), title=d["title"], at=event.at, head=head)
+    state = state.put(p := replace(p, blocks=(bs := tuple(d["blocks"])), post=o.post if isinstance(o, Page) else None))
+    state, effects = publish(state, event, link(state, event, p)) if o is None else redraw(state, event, id)
+    trim = isinstance(o, Page) and 0 < len(bs) < len(o.blocks) and (it := iter(o.blocks)) and all(b in it for b in bs)
+    rw = [] if id.startswith("page-dec-") or trim else [Effect("rewrite", {"post": id, "doc": p.doc})]
     return state, [*effects, Effect("judge", {"question": "advice", "about": id}), *rw]
 
 

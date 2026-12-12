@@ -1873,3 +1873,232 @@ def test_pages_check_reports_field_and_exact_bounds_under_at_and_over_limits() -
     with pytest.raises(DocError) as exc:
         pages.check({"title": "Widget", "blocks": [{"kind": "custom", "html": "<div/>", "code": "x", "height": 2401}]})
     assert str(exc.value) == "page['blocks'][0]['height']: 2401 is greater than the maximum of 2400"
+
+
+def test_trimming_a_page_to_unchanged_blocks_in_order_skips_rewrite_and_blocks_stale_rewrites() -> None:
+    story = asked()
+    a = {"kind": "text", "title": "Benchmarks", "text": "Measured p99 = 14.2 ms across 10k queries."}
+    b = {"kind": "text", "title": "Unruled draft", "text": "Unruled exploratory notes to remove."}
+    c = {"kind": "table", "title": "Parquet scan", "columns": ["Engine", "ms"], "rows": [["DuckDB", "14.2"]]}
+    d = {"kind": "cards", "items": ["dec-4"]}
+    orig = {
+        "title": "Mixed drive page",
+        "summary": "Includes unruled draft and measured results.",
+        "glance": {"tone": "warn", "status": "Needs trim", "next": "Drop unruled blocks"},
+        "blocks": [a, b, c, d],
+    }
+    first_eff = story("page", "ask-1", **orig)
+    page_id = f"page-{story.state.seq}"
+    assert Effect("rewrite", {"post": page_id, "doc": orig}) in first_eff
+    [linked] = [p for p in story.state.of(Post) if p.about == page_id]
+    story("post.published", linked.id, ref="https://acme.slack.com/archives/C1/p1")
+
+    trimmed = {
+        "title": "Retained evidence",
+        "summary": "Only ruled evidence retained.",
+        "glance": {"tone": "ok", "status": "Trimmed", "next": "None"},
+        "blocks": [a, c, d],
+    }
+    trim_eff = story("page", "ask-1", page=page_id, **trimmed)
+    assert trim_eff == [
+        Effect("publish", {"post": linked.id}),
+        Effect("judge", {"question": "advice", "about": page_id}),
+    ]
+    assert story.state[page_id].doc == trimmed
+    view = pages.view(story.state, page_id, 0.0)
+    assert (view["title"], view["summary"], view["glance"]) == (
+        "Retained evidence",
+        "Only ruled evidence retained.",
+        trimmed["glance"],
+    )
+    assert [{k: v for k, v in blk.items() if k != "id"} for blk in view["blocks"]] == [a, c, d]
+
+    # A pending older async rewrite carrying was=orig must not overwrite the trimmed page.
+    stale_doc = {
+        **orig,
+        "title": "Short mixed page",
+        "blocks": [{"kind": "text", "text": "Shortened summary losing numbers."}, b, c, d],
+    }
+    assert story("post.rewritten", page_id, doc=stale_doc, was=orig) == []
+    assert story.state[page_id].doc == trimmed
+    assert story.state.defects == {}
+
+    # A second pure trim that also drops summary/glance continues to skip automatic rewrite.
+    second_trim = {"title": "Final evidence", "blocks": [a, d]}
+    second_eff = story("page", "ask-1", page=page_id, **second_trim)
+    assert "rewrite" not in story.kinds(second_eff)
+    assert story.state[page_id].doc == second_trim
+    assert story.state[page_id].head is None
+
+
+@pytest.mark.parametrize(
+    ("orig_blocks", "new_blocks", "expect_rewrite"),
+    [
+        pytest.param(
+            [{"kind": "text", "text": "A"}, {"kind": "text", "text": "B"}, {"kind": "text", "text": "C"}],
+            [{"kind": "text", "text": "A"}, {"kind": "text", "text": "A"}],
+            True,
+            id="duplicate-exceeds-original-count",
+        ),
+        pytest.param(
+            [
+                {"kind": "text", "text": "A"},
+                {"kind": "text", "text": "B"},
+                {"kind": "text", "text": "A"},
+                {"kind": "text", "text": "C"},
+            ],
+            [{"kind": "text", "text": "A"}, {"kind": "text", "text": "A"}],
+            False,
+            id="existing-duplicates-kept-in-order",
+        ),
+        pytest.param(
+            [
+                {"kind": "text", "text": "A"},
+                {"kind": "text", "text": "B"},
+                {"kind": "text", "text": "A"},
+                {"kind": "text", "text": "C"},
+            ],
+            [{"kind": "text", "text": "A"}, {"kind": "text", "text": "A"}, {"kind": "text", "text": "A"}],
+            True,
+            id="duplicate-exceeds-existing-two",
+        ),
+        pytest.param(
+            [
+                {"kind": "text", "text": "A"},
+                {"kind": "text", "text": "A"},
+                {"kind": "text", "text": "B"},
+                {"kind": "text", "text": "C"},
+            ],
+            [{"kind": "text", "text": "B"}, {"kind": "text", "text": "A"}],
+            True,
+            id="duplicates-out-of-order",
+        ),
+        pytest.param(
+            [{"kind": "text", "text": "A"}, {"kind": "text", "text": "B"}, {"kind": "text", "text": "A"}],
+            [{"kind": "text", "text": "B"}, {"kind": "text", "text": "A"}],
+            False,
+            id="suffix-with-duplicate-kept-in-order",
+        ),
+        pytest.param(
+            [{"kind": "text", "text": "A"}, {"kind": "text", "text": "B"}, {"kind": "text", "text": "C"}],
+            [{"kind": "text", "text": "A"}, {"kind": "text", "text": "C edited"}],
+            True,
+            id="edited-survivor-block",
+        ),
+        pytest.param(
+            [
+                {"kind": "text", "text": "A"},
+                {"kind": "text", "text": "B"},
+                {"kind": "text", "text": "C"},
+                {"kind": "text", "text": "D"},
+            ],
+            [{"kind": "text", "text": "A"}, {"kind": "text", "text": "E new"}],
+            True,
+            id="removed-blocks-with-new-block",
+        ),
+        pytest.param(
+            [{"kind": "text", "text": "A"}, {"kind": "text", "text": "B"}, {"kind": "text", "text": "C"}],
+            [{"kind": "text", "text": "C"}, {"kind": "text", "text": "A"}],
+            True,
+            id="reordered-survivors",
+        ),
+        pytest.param(
+            [{"kind": "text", "text": "A"}, {"kind": "text", "text": "B"}, {"kind": "text", "text": "C"}],
+            [{"kind": "text", "text": "A"}, {"kind": "text", "text": "B"}, {"kind": "text", "text": "C"}],
+            True,
+            id="same-blocks-title-only-edit",
+        ),
+    ],
+)
+def test_page_edit_rewrite_gating_handles_duplicates_edits_reorders_and_new_blocks(
+    orig_blocks: list[dict[str, Any]], new_blocks: list[dict[str, Any]], expect_rewrite: bool
+) -> None:
+    story = asked()
+    orig = {"title": "Original", "summary": "Long summary.", "blocks": orig_blocks}
+    first_eff = story("page", "ask-1", **orig)
+    page_id = f"page-{story.state.seq}"
+    assert Effect("rewrite", {"post": page_id, "doc": orig}) in first_eff
+
+    revised = {"title": "Revised", "summary": "New summary.", "blocks": new_blocks}
+    effects = story("page", "ask-1", page=page_id, **revised)
+    rewrites = [e for e in effects if e.kind == "rewrite"]
+    if expect_rewrite:
+        assert rewrites == [Effect("rewrite", {"post": page_id, "doc": revised})]
+    else:
+        assert rewrites == []
+    assert story.state[page_id].doc == revised
+
+
+def test_new_page_decision_page_and_edited_restyling_keep_ordinary_behavior() -> None:
+    story = asked()
+    fresh = {"title": "Fresh page", "blocks": [{"kind": "text", "text": "Brand new content."}]}
+    fresh_eff = story("page", "ask-1", **fresh)
+    fresh_id = f"page-{story.state.seq}"
+    assert Effect("rewrite", {"post": fresh_id, "doc": fresh}) in fresh_eff
+
+    # Decision page never queues rewrite on initial write, edit, or trim.
+    dec_first = {
+        "title": "Decision story",
+        "blocks": [{"kind": "text", "text": "First."}, {"kind": "text", "text": "Second."}],
+    }
+    assert "rewrite" not in story.kinds(story("page", "lane-a", page="page-dec-4", **dec_first))
+    assert "rewrite" not in story.kinds(
+        story("page", "lane-a", page="page-dec-4", title="Trimmed decision", blocks=[dec_first["blocks"][0]])
+    )
+
+    # After a trim, a later content edit still gets restyled normally via post.rewritten.
+    lane_orig = {
+        "title": "Lane page",
+        "blocks": [{"kind": "text", "text": "Keep me."}, {"kind": "text", "text": "Drop me."}],
+    }
+    assert Effect("rewrite", {"post": "page-lane-a", "doc": lane_orig}) in story(
+        "page", "lane-a", page="page-lane-a", **lane_orig
+    )
+    lane_trim = {"title": "Lane trimmed", "blocks": [lane_orig["blocks"][0]]}
+    assert "rewrite" not in story.kinds(story("page", "lane-a", page="page-lane-a", **lane_trim))
+    lane_edit = {"title": "Lane edited", "blocks": [{"kind": "text", "text": "Updated long prose."}]}
+    edit_eff = story("page", "lane-a", page="page-lane-a", **lane_edit)
+    assert Effect("rewrite", {"post": "page-lane-a", "doc": lane_edit}) in edit_eff
+    restyled = {"title": "Lane short", "blocks": [{"kind": "text", "text": "Short prose."}]}
+    story("post.rewritten", "page-lane-a", doc=restyled, was=lane_edit)
+    assert story.state["page-lane-a"].doc == restyled
+
+
+def test_trimming_a_stopped_lanes_page_preserves_blocks_without_waking_the_lane() -> None:
+    a = {"kind": "text", "title": "Ruled evidence", "text": "Keep verbatim: 42.7 ms."}
+    b = {"kind": "text", "title": "Unruled", "text": "Remove this section."}
+    c = {"kind": "table", "title": "Results", "columns": ["Run", "Value"], "rows": [["1", "42.7 ms"]]}
+    initial = State().put(
+        Lane(id="lane-stopped", wait=None, channel="C9"),
+        pages.Page(
+            id="page-lane-stopped",
+            wait=None,
+            about="lane-stopped",
+            lane="lane-stopped",
+            title="Stopped drive",
+            at=1.0,
+            blocks=(a, b, c),
+            head={"summary": "Old summary.", "glance": {"tone": "warn", "status": "Mixed", "next": "Trim"}},
+        ),
+    )
+    story = Story()
+    story.state = initial
+    trimmed = {
+        "title": "Stopped drive (trimmed)",
+        "summary": "Only ruled evidence kept.",
+        "glance": {"tone": "ok", "status": "Stopped", "next": "None"},
+        "blocks": [a, c],
+    }
+    effects = story("page", "lane-stopped", page="page-lane-stopped", **trimmed)
+    assert effects == [Effect("judge", {"question": "advice", "about": "page-lane-stopped"})]
+    assert story.state["page-lane-stopped"].doc == trimmed
+    lane = story.state["lane-stopped"]
+    assert (lane.open, lane.wait, lane.run, lane.pending, lane.held) == (False, None, None, (), ())
+
+    no_note = story("judge.answered", "page-lane-stopped", question="advice", note=None)
+    with_note = story("judge.answered", "page-lane-stopped", question="advice", note="Note for later.")
+    assert "run.start" not in story.kinds(no_note) and "rewrite" not in story.kinds(no_note)
+    assert "run.start" not in story.kinds(with_note) and "rewrite" not in story.kinds(with_note)
+    lane = story.state["lane-stopped"]
+    assert (lane.open, lane.wait, lane.run, lane.pending) == (False, None, None, ())
+    assert lane.held == (story.state.seq,)
