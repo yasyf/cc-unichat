@@ -154,7 +154,9 @@ def route(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
         q = doc.title or (f"Merge “{state[card.change].title}”?" if isinstance(card, Approval) else "")
         opts = [o.label for o in doc.options.options] if doc.options else []
         return {"message": msg.words, "card": {"question": q, "options": opts}}, {"answers": ANSWERS}
-    lanes = {MAIN: Lane(id=MAIN, wait=OWNER, channel=dashboard(MAIN))} | {ln.id: ln for ln in state.of(Lane)}
+    lanes = {MAIN: Lane(id=MAIN, wait=OWNER, channel=dashboard(MAIN))} | {
+        ln.id: ln for ln in state.of(Lane) if ln.stopped is None
+    }
     live = [a for a in state.live(Ask) if a.id != msg.id]
     asks = {id: [a.title or a.words for a in live if id in (a.lane, a.project)][-ROUTE_ASKS:] for id in lanes}
     kinds = {k: "priority" if ln.rank < 2 else "project" for k, ln in lanes.items()}

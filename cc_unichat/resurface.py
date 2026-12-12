@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from .hosts import PROFILES
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Wait
-from .reduce import AFTER, WAKE, Result, is_card, is_root, owning, post_key, publish
+from .reduce import AFTER, WAKE, Result, is_card, is_root, lane_stopped, owning, post_key, publish
 from .spend import clock
 from .web import blocking, holders, rank
 
@@ -27,6 +27,8 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
 
 
 def resurface(state: State, event: Event, decision: Decision) -> Result:
+    if lane_stopped(state, decision.lane):
+        return state, []
     state = state.put(due(state, event, decision))
     posts = [p for p in state.of(Post) if p.about == decision.id and not p.draft and is_card(p, decision)]
     shown = [p for p in posts if p.ref and not p.where.startswith(WEB)]
