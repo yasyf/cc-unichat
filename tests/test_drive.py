@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, drive, hosts, run, spend
+from cc_unichat import cli, drive, hosts, reduce, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
@@ -1299,4 +1299,427 @@ def test_stop_exhaustion_and_host_loss_never_leak_failed_or_negative_evidence(
 
     assert Log(db).replay(rebuild=True) == state
     assert dangling(state) == [] and stalled(state) == []
+    log.db.close()
+
+
+def test_restored_changed_check_after_rework_round_1_runs_c2_without_stale_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "log.db"
+    log, state, at = Log(db), State(), 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    defn = {
+        "deliverable": "Restore changed check after rework into round 1",
+        "kinds": {
+            "impl": {
+                "worker": "builder",
+                "criteria": [{"id": "crit", "text": "Both checks and review green"}],
+                "checks": [
+                    {"id": "c1", "command": "echo c1-v1"},
+                    {"id": "c2", "command": "echo c2"},
+                ],
+                "verify": True,
+                "max_rework": 2,
+            },
+            "other": {
+                "worker": "builder",
+                "checks": [{"id": "s1", "command": "echo sib"}],
+            },
+        },
+        "items": [
+            {"id": "impl", "kind": "impl", "brief": "Build feature"},
+            {"id": "down", "worker": "research", "brief": "Consume verified feature", "after": ["impl"]},
+            {"id": "sib", "kind": "other", "brief": "Independent sibling"},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    w, c1, c2, rev = f"task-{s}.impl", f"task-{s}.impl.check.c1", f"task-{s}.impl.check.c2", f"task-{s}.impl.review"
+    down, sib, sib_c1 = f"task-{s}.down", f"task-{s}.sib", f"task-{s}.sib.check.s1"
+
+    # Complete sibling independently so we verify sibling isolation throughout.
+    step("run.ended", live_run(state, sib), {"outcome": "ok", "result": "SIB_OK"})
+    step("run.ended", live_run(state, sib_c1), {"outcome": "ok", "result": "SIB_C1_OK"})
+
+    # 1. Remove c1 before work finishes -> c1 is superseded at round 0, c2 follows work, no dangling ask waits.
+    step("kind.defined", "lane-a", {"name": "impl", "checks": [{"id": "c2", "command": "echo c2"}]})
+    assert state[c1].outcome == "superseded" and state[c1].needs["round"] == 0
+    assert state[c2].after == (w,) and state[w].needs["checks"] == [c2]
+    assert dangling(state) == [] and stalled(state) == []
+
+    # 2. Round 0 work ok -> c2 runs and fails -> rework into round 1 (c1 stayed superseded at round 0).
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "R0_WORK"})
+    step("run.ended", live_run(state, c2), {"outcome": "failed", "result": "R0_C2_FAIL"})
+    assert state[w].open and state[w].needs["round"] == 1 and state[c2].needs["round"] == 1
+    assert state[rev].needs["round"] == 1 and state[c1].needs["round"] == 0
+
+    # 3. Restore CHANGED c1 while work is in round 1 -> c1 reopens synced to round 1, c2 waits on c1.
+    step(
+        "kind.defined",
+        "lane-a",
+        {"name": "impl", "checks": [{"id": "c1", "command": "echo c1-v2"}, {"id": "c2", "command": "echo c2"}]},
+    )
+    assert state[c1].open and state[c1].needs["round"] == 1 and state[c1].needs["command"] == "echo c1-v2"
+    assert state[c1].after == (w,) and state[c2].after == (c1,) and state[w].needs["checks"] == [c1, c2]
+    assert not state[sib].open and not state[sib_c1].open
+
+    # 4. Round 1 work finishes -> c1 starts -> c1 passes -> c2 MUST start (not wait stale!).
+    e_w1 = step("run.ended", live_run(state, w), {"outcome": "ok", "result": "R1_WORK"})
+    assert [e.data["about"] for e in e_w1 if e.kind == "run.start"] == [c1]
+    e_c1 = step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "R1_C1_V2_OK"})
+    assert hosts.dep_state(state, c1) == "ready"
+    assert [e.data["about"] for e in e_c1 if e.kind == "run.start"] == [c2]
+
+    # 5. c2 passes -> review gets round-1 c1+c2 -> review passes -> down gets verified round-1 evidence!
+    e_c2 = step("run.ended", live_run(state, c2), {"outcome": "ok", "result": "R1_C2_OK"})
+    assert [e.data["about"] for e in e_c2 if e.kind == "run.start"] == [rev]
+    p_rev = prompt_json(state, rev)
+    assert [(c["id"], c["result"]) for c in p_rev["checks"]] == [("c1", "R1_C1_V2_OK"), ("c2", "R1_C2_OK")]
+    verdict = {"passed": True, "criteria": {"crit": {"passed": True, "evidence": "round 1 checks passed"}}}
+    e_rev = step("run.ended", live_run(state, rev), {"outcome": "ok", "verdict": verdict})
+    assert [e.data["about"] for e in e_rev if e.kind == "run.start"] == [down]
+    p_down = prompt_json(state, down)
+    ev = p_down["projection"]["evidence"]
+    assert ev[0]["result"] == "R1_WORK"
+    assert [(c["id"], c["result"]) for c in ev[0]["checks"]] == [("c1", "R1_C1_V2_OK"), ("c2", "R1_C2_OK")]
+    assert "R0_" not in json.dumps(p_down)
+    assert not state[sib_c1].open and state[sib_c1].outcome == "ok"
+    assert dangling(state) == [] and stalled(state) == []
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+
+def test_restored_unchanged_superseded_check_reruns_and_superseded_stays_dead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "log.db"
+    log, state, at = Log(db), State(), 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+
+    # Part A: Round 0 — c1 passes, gets removed (superseded), then restored UNCHANGED -> MUST rerun!
+    defn_a = {
+        "deliverable": "Restored unchanged check must rerun in round 0",
+        "kinds": {
+            "k1": {
+                "worker": "builder",
+                "checks": [
+                    {"id": "c1", "command": "echo same-c1"},
+                    {"id": "c2", "command": "echo same-c2"},
+                ],
+            }
+        },
+        "items": [
+            {"id": "work", "kind": "k1", "brief": "Do work"},
+            {"id": "down", "worker": "research", "brief": "Use work", "after": ["work"]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn_a})
+    s = state.seq
+    w, c1, c2, down = f"task-{s}.work", f"task-{s}.work.check.c1", f"task-{s}.work.check.c2", f"task-{s}.down"
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "WORK_OK"})
+    step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "OLD_C1_RUN"})
+    step("run.ended", live_run(state, c2), {"outcome": "ok", "result": "OLD_C2_RUN"})
+    step("run.ended", live_run(state, down), {"outcome": "ok", "result": "OLD_DOWN_RUN"})
+
+    step("kind.defined", "lane-a", {"name": "k1", "checks": [{"id": "c2", "command": "echo same-c2"}]})
+    assert state[c1].outcome == "superseded" and state[c2].open and state[down].open
+    step("run.ended", live_run(state, c2), {"outcome": "ok", "result": "MID_C2_RUN"})
+    step("run.ended", live_run(state, down), {"outcome": "ok", "result": "MID_DOWN_RUN"})
+
+    # Restore c1 with the EXACT SAME command/fp -> c1 MUST reopen and rerun (old run is fenced)!
+    eff_restore = step(
+        "kind.defined",
+        "lane-a",
+        {"name": "k1", "checks": [{"id": "c1", "command": "echo same-c1"}, {"id": "c2", "command": "echo same-c2"}]},
+    )
+    assert state[c1].open and state[c2].open and state[down].open
+    assert hosts.latest_run(state, c1) is None and hosts.latest_run(state, down) is None
+    assert [e.data["about"] for e in eff_restore if e.kind == "run.start"] == [c1]
+
+    e_c1 = step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "FRESH_C1_RUN"})
+    assert [e.data["about"] for e in e_c1 if e.kind == "run.start"] == [c2]
+    e_c2 = step("run.ended", live_run(state, c2), {"outcome": "ok", "result": "FRESH_C2_RUN"})
+    assert [e.data["about"] for e in e_c2 if e.kind == "run.start"] == [down]
+    p_down = prompt_json(state, down)
+    assert [(c["id"], c["result"]) for c in p_down["projection"]["evidence"][0]["checks"]] == [
+        ("c1", "FRESH_C1_RUN"),
+        ("c2", "FRESH_C2_RUN"),
+    ]
+    assert "OLD_C1_RUN" not in json.dumps(p_down) and "MID_C2_RUN" not in json.dumps(p_down)
+
+    # Part B: Rework round 1 — restore UNCHANGED c1 while c2 is running round 1 -> fences c2, runs c1 then c2!
+    defn_b = {
+        "deliverable": "Restored unchanged check reruns in rework round 1",
+        "kinds": {
+            "k2": {
+                "worker": "builder",
+                "checks": [
+                    {"id": "c1", "command": "echo c1"},
+                    {"id": "c2", "command": "echo c2"},
+                ],
+                "max_rework": 2,
+            }
+        },
+        "items": [
+            {"id": "work", "kind": "k2", "brief": "Work B"},
+            {"id": "down", "worker": "research", "brief": "Down B", "after": ["work"]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn_b})
+    s2 = state.seq
+    wb, c1b, c2b, downb = f"task-{s2}.work", f"task-{s2}.work.check.c1", f"task-{s2}.work.check.c2", f"task-{s2}.down"
+    step("kind.defined", "lane-a", {"name": "k2", "checks": [{"id": "c2", "command": "echo c2"}]})
+    step("run.ended", live_run(state, wb), {"outcome": "ok", "result": "B_R0"})
+    step("run.ended", live_run(state, c2b), {"outcome": "failed", "result": "B_R0_FAIL"})
+    step("run.ended", live_run(state, wb), {"outcome": "ok", "result": "B_R1"})
+    c2b_fenced_run = live_run(state, c2b)
+
+    eff_b = step(
+        "kind.defined",
+        "lane-a",
+        {"name": "k2", "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}]},
+    )
+    assert Effect("run.stop", {"run": c2b_fenced_run}) in eff_b
+    assert state[c1b].open and state[c1b].needs["round"] == 1
+    assert [e.data["about"] for e in eff_b if e.kind == "run.start"] == [c1b]
+    # Racing stale completion from fenced c2 run is ignored!
+    step("run.ended", c2b_fenced_run, {"outcome": "ok", "result": "STALE_C2"})
+    assert state[c2b].open and state[downb].open
+
+    e_c1b = step("run.ended", live_run(state, c1b), {"outcome": "ok", "result": "B_R1_C1_OK"})
+    assert hosts.dep_state(state, c1b) == "ready"
+    assert [e.data["about"] for e in e_c1b if e.kind == "run.start"] == [c2b]
+    e_c2b = step("run.ended", live_run(state, c2b), {"outcome": "ok", "result": "B_R1_C2_OK"})
+    assert [e.data["about"] for e in e_c2b if e.kind == "run.start"] == [downb]
+
+    # Part C: Removing c2 then changing c1 (or removing all checks) NEVER resurrects superseded checks!
+    step("kind.defined", "lane-a", {"name": "k2", "checks": [{"id": "c1", "command": "echo c1"}]})
+    assert state[c2b].outcome == "superseded"
+    step("kind.defined", "lane-a", {"name": "k2", "checks": [{"id": "c1", "command": "echo c1-v2"}]})
+    assert not state[c2b].open and state[c2b].outcome == "superseded"
+    step("kind.defined", "lane-a", {"name": "k2", "checks": []})
+    assert not state[c1b].open and state[c1b].outcome == "superseded"
+    assert not state[c2b].open and state[c2b].outcome == "superseded"
+
+    assert dangling(state) == [] and stalled(state) == []
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+
+def test_adding_check_after_downstream_finished_invalidates_transitively_and_fences_open_descendants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "log.db"
+    log, state, at = Log(db), State(), 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    defn = {
+        "deliverable": "Transitive downstream invalidation with live resources and sibling isolation",
+        "kinds": {
+            "upstream": {
+                "worker": "builder",
+                "checks": [{"id": "c1", "command": "echo c1"}],
+            },
+            "sibling": {
+                "worker": "builder",
+                "checks": [{"id": "s1", "command": "echo s1"}],
+            },
+        },
+        "items": [
+            {
+                "id": "up",
+                "kind": "upstream",
+                "brief": "Upstream work",
+                "resources": ["vm-1"],
+                "teardown": {"item": "td"},
+            },
+            {
+                "id": "up_over",
+                "kind": "upstream",
+                "brief": "Overrides checks",
+                "checks": [{"id": "ov1", "command": "echo ov1"}],
+            },
+            {
+                "id": "down1",
+                "worker": "builder",
+                "brief": "Downstream 1",
+                "after": ["up"],
+                "checks": [{"id": "d1", "command": "echo d1"}],
+            },
+            {"id": "down2", "worker": "builder", "brief": "Downstream 2", "after": ["down1"]},
+            {"id": "down3", "worker": "research", "brief": "Downstream 3", "after": ["down2"]},
+            {"id": "td", "worker": "operator", "brief": "Teardown vm-1", "after": ["up"]},
+            {"id": "over_down", "worker": "research", "brief": "After override", "after": ["up_over"]},
+            {"id": "sib", "kind": "sibling", "brief": "Independent sibling"},
+            {"id": "sib_down", "worker": "research", "brief": "After sibling", "after": ["sib"]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    up, up_c1, up_c2 = f"task-{s}.up", f"task-{s}.up.check.c1", f"task-{s}.up.check.c2"
+    down1, down1_c1 = f"task-{s}.down1", f"task-{s}.down1.check.d1"
+    down2, down3, td = f"task-{s}.down2", f"task-{s}.down3", f"task-{s}.td"
+    up_over, ov_c1, over_down = f"task-{s}.up_over", f"task-{s}.up_over.check.ov1", f"task-{s}.over_down"
+    sib, sib_c1, sib_down = f"task-{s}.sib", f"task-{s}.sib.check.s1", f"task-{s}.sib_down"
+
+    # Complete unaffected siblings + overriding branch first.
+    for w_i, c_i, d_i in ((up_over, ov_c1, over_down), (sib, sib_c1, sib_down)):
+        step("run.ended", live_run(state, w_i), {"outcome": "ok", "result": f"{w_i}_OK"})
+        step("run.ended", live_run(state, c_i), {"outcome": "ok", "result": f"{c_i}_OK"})
+        step("run.ended", live_run(state, d_i), {"outcome": "ok", "result": f"{d_i}_OK"})
+
+    # Complete up -> c1 -> down1 -> d1 + td, leaving down2 RUNNING on a live remote workspace and down3 queued!
+    step("run.ended", live_run(state, up), {"outcome": "ok", "result": "UP_WORK"})
+    step("run.ended", live_run(state, up_c1), {"outcome": "ok", "result": "C1_OK"})
+    step("run.ended", live_run(state, td), {"outcome": "ok", "result": "TD_OLD"})
+    step("run.ended", live_run(state, down1), {"outcome": "ok", "result": "DOWN1_STALE"})
+    step("run.ended", live_run(state, down1_c1), {"outcome": "ok", "result": "D1_STALE"})
+    down2_run = live_run(state, down2)
+    step("run.started", down2_run, {"host": "box-1", "workspace": "ws-down2", "stream": "stream-down2"})
+    assert state[down2_run].open and state[down3].open and state[down3].wait == until(down2)
+
+    # Add check c2 to upstream AFTER down1 & td finished -> MUST invalidate transitively & fence down2/down3!
+    eff_add = step(
+        "kind.defined",
+        "lane-a",
+        {
+            "name": "upstream",
+            "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}],
+        },
+    )
+    # Unchanged c1 stays closed ok; new c2 starts immediately; no stale_upstreams written anywhere.
+    assert not state[up_c1].open and state[up_c1].outcome == "ok"
+    assert state[up_c2].open and state[up_c2].after == (up_c1,)
+    assert [e.data["about"] for e in eff_add if e.kind == "run.start"] == [up_c2]
+    assert all("stale_upstreams" not in t.needs for t in state.of(Task))
+
+    # Affected results invalidated transitively; open descendants fenced and waiting on the new gate chain!
+    for tid in (down1, down1_c1, down2, down3, td):
+        assert state[tid].open, tid
+    assert state[down1].after == (up_c2,) and state[down1].wait == until(up_c2)
+    assert state[down1_c1].wait == until(down1)
+    assert state[down2].wait == until(down1_c1) and state[down3].wait == until(down2)
+    assert state[td].after == (up_c2,) and state[td].needs["always_after"] == [up_c2] and state[td].wait == until(up_c2)
+    assert hosts.latest_run(state, down1) is None and hosts.latest_run(state, down1_c1) is None
+    assert hosts.dep_evidence(state, state[down2]) == []
+    assert Effect("run.stop", {"run": down2_run}) in eff_add and hosts.run_fenced(state, state[down2_run])
+
+    # Live remote workspace on fenced down2_run stays tracked until released!
+    res_stopping = reduce.lane_resources(state, "lane-a")
+    ws_row = next(r for r in res_stopping["resources"] if r["id"] == "ws-down2")
+    assert ws_row["recorded_state"] == "stopping" and "ws-down2" in res_stopping["unresolved"]
+
+    # Sibling and overriding branches stay completely untouched!
+    for tid in (up_over, ov_c1, over_down, sib, sib_c1, sib_down):
+        assert not state[tid].open and state[tid].outcome == "ok" and hosts.latest_run(state, tid) is not None
+
+    # Racing stale completion from fenced down2_run is ignored for task state AND releases its workspace!
+    eff_stale = step("run.ended", down2_run, {"outcome": "ok", "result": "STALE_DOWN2"})
+    assert state[down2].open and state[down3].open
+    assert not any(e.kind == "run.start" and e.data["about"] == down3 for e in eff_stale)
+    assert Effect("host.release", {"release": f"release-{down2_run}", "stream": "stream-down2"}) in eff_stale
+    step("host.released", f"release-{down2_run}", {"shared": False})
+    res_released = reduce.lane_resources(state, "lane-a")
+    ws_done = next(r for r in res_released["resources"] if r["id"] == "ws-down2")
+    assert ws_done["recorded_state"] == "released_recorded" and ws_done["verified_absent"] is True
+
+    # Only after new gate c2 passes do down1 and td run, then d1 -> down2 -> down3 with fresh evidence only!
+    e_c2 = step("run.ended", live_run(state, up_c2), {"outcome": "ok", "result": "C2_FRESH"})
+    assert sorted(e.data["about"] for e in e_c2 if e.kind == "run.start") == sorted([down1, td])
+    assert state[down2].open and state[down3].open
+
+    e_d1w = step("run.ended", live_run(state, down1), {"outcome": "ok", "result": "DOWN1_FRESH"})
+    assert [e.data["about"] for e in e_d1w if e.kind == "run.start"] == [down1_c1]
+    e_d1c = step("run.ended", live_run(state, down1_c1), {"outcome": "ok", "result": "D1_FRESH"})
+    assert [e.data["about"] for e in e_d1c if e.kind == "run.start"] == [down2]
+    p_d2 = prompt_json(state, down2)
+    assert p_d2["projection"]["evidence"][0]["result"] == "DOWN1_FRESH"
+    assert p_d2["projection"]["evidence"][0]["checks"][0]["result"] == "D1_FRESH"
+    assert "DOWN1_STALE" not in json.dumps(p_d2) and "D1_STALE" not in json.dumps(p_d2)
+
+    e_d2 = step("run.ended", live_run(state, down2), {"outcome": "ok", "result": "DOWN2_FRESH"})
+    assert [e.data["about"] for e in e_d2 if e.kind == "run.start"] == [down3]
+    p_d3 = prompt_json(state, down3)
+    assert p_d3["projection"]["evidence"][0]["result"] == "DOWN2_FRESH"
+    assert "STALE_DOWN2" not in json.dumps(p_d3)
+
+    assert dangling(state) == [] and stalled(state) == []
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+
+def test_same_kind_chained_items_repoint_and_invalidate_transitively(tmp_path: Path) -> None:
+    db = tmp_path / "log.db"
+    log, state, at = Log(db), State(), 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    defn = {
+        "deliverable": "Chained items sharing one kind repoint cleanly on kind revision",
+        "kinds": {"k": {"worker": "builder", "checks": [{"id": "c1", "command": "echo c1"}]}},
+        "items": [
+            {"id": "a", "kind": "k", "brief": "Step A"},
+            {"id": "b", "kind": "k", "brief": "Step B", "after": ["a"]},
+            {"id": "c", "worker": "research", "brief": "Step C", "after": ["b"]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    a, a1, a2 = f"task-{s}.a", f"task-{s}.a.check.c1", f"task-{s}.a.check.c2"
+    b, b1, b2 = f"task-{s}.b", f"task-{s}.b.check.c1", f"task-{s}.b.check.c2"
+    c = f"task-{s}.c"
+
+    for tid in (a, a1, b, b1, c):
+        step("run.ended", live_run(state, tid), {"outcome": "ok", "result": f"{tid}_v1"})
+
+    eff = step(
+        "kind.defined",
+        "lane-a",
+        {"name": "k", "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}]},
+    )
+    assert not state[a1].open and state[a1].outcome == "ok"
+    assert state[b].after == (a2,) and state[c].after == (b2,)
+    assert [e.data["about"] for e in eff if e.kind == "run.start"] == [a2]
+    for tid in (a2, b, b1, b2, c):
+        assert state[tid].open, tid
+
+    for tid, nxt in ((a2, b), (b, b1), (b1, b2), (b2, c)):
+        ev_next = step("run.ended", live_run(state, tid), {"outcome": "ok", "result": f"{tid}_v2"})
+        assert [e.data["about"] for e in ev_next if e.kind == "run.start"] == [nxt]
+    step("run.ended", live_run(state, c), {"outcome": "ok", "result": "c_v2"})
+
+    assert dangling(state) == [] and stalled(state) == []
+    assert Log(db).replay(rebuild=True) == state
     log.db.close()
