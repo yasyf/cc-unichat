@@ -372,10 +372,8 @@ def returned(state: State, event: Event) -> dict[str, Any]:
         ]
         log = Path(r.stream).with_suffix(".log") if r.stream and r.outcome != "ok" and not r.result else None
         lines = log.read_text().strip().splitlines() if not task.why and log and log.is_file() else ()
-        extra = ({"changes": changes} if changes else {}) | (
-            {"why": task.why or lines[-1]} if task.why or lines else {}
-        )
-        return {"task": task.id, "outcome": task.outcome} | extra
+        why = {"why": task.why or lines[-1]} if task.why or lines else {}
+        return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why
     return {}
 
 
