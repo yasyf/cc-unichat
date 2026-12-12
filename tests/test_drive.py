@@ -2061,3 +2061,578 @@ async def test_replace_after_multiple_waits_invalid_and_cyclic_refusals_and_pres
         assert Log(db).replay() == saved_state
     assert Log(db).replay(rebuild=True) == saved_state
     assert dangling(saved_state) == [] and stalled(saved_state) == []
+
+
+@pytest.mark.anyio
+async def test_replace_after_refuses_started_or_closed_downstream_teardown_and_allows_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    db = tmp_path / "replace_teardown.db"
+
+    async def close_daemon(dm: Daemon) -> None:
+        for t in list(dm.running):
+            t.cancel()
+        if dm.running:
+            await asyncio.gather(*list(dm.running), return_exceptions=True)
+        if dm.timer:
+            dm.timer.cancel()
+        dm.log.db.close()
+
+    def withdraw_dec(dm: Daemon, ask: str, dec_id: str) -> None:
+        rep = dm.answer(
+            {
+                "kind": "say",
+                "subject": ask,
+                "data": {
+                    "doc": {"title": f"Withdraw {dec_id}", "blocks": [{"kind": "text", "text": "Superseded."}]},
+                    "withdraws": dec_id,
+                },
+            }
+        )
+        assert "seq" in rep, rep
+
+    def live_task_run(state: State, tid: str) -> str | None:
+        return next((r.id for r in state.live(Run) if r.about == tid and r.held is None and r.role != "judge"), None)
+
+    def task_runs(state: State, tid: str) -> list[Run]:
+        return [r for r in state.of(Run) if r.about == tid and r.role != "judge" and r.held is None]
+
+    def rep_upd(dm: Daemon, subj: str, **data: Any) -> dict[str, Any]:
+        return dm.answer({"kind": "task.updated", "subject": subj, "data": data})
+
+    d = Daemon(Log(db), {}, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 12, "job_caps": 6})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.asked", "lane-a", {"text": "Teardown replacement safety"})
+        ext_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+
+        # External prerequisites for each branch.
+        d.submit("task", ext_ask, {"brief": "Fail direct", "role": "builder"})
+        ext_dir = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Fail transitive", "role": "builder"})
+        ext_tr = f"task-{d.state.seq}"
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_tr = f"dec-{d.state.seq}"
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_safe = f"dec-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Retry candidate", "role": "builder"})
+        retry_ok = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Unrelated task to trigger schedule", "role": "builder"})
+        nudge = f"task-{d.state.seq}"
+
+        # Drive 1: direct creator -> td; transitive gated -> creator -> td; withdrawn dec -> gated -> td.
+        defn = {
+            "deliverable": "Refuse replacement once downstream cleanup starts or closes",
+            "items": [
+                {
+                    "id": "dir_c",
+                    "worker": "builder",
+                    "brief": "Direct resource creator",
+                    "after": [ext_dir],
+                    "resources": ["vm-direct"],
+                    "teardown": {"item": "dir_td"},
+                },
+                {"id": "dir_td", "worker": "operator", "brief": "Direct teardown", "after": ["dir_c"]},
+                {
+                    "id": "tr_entry",
+                    "worker": "builder",
+                    "brief": "Transitive gated entry",
+                    "after": [ext_tr],
+                    "criteria": ["Pass"],
+                    "checks": [{"id": "c1", "command": "echo c1"}],
+                    "verify": True,
+                },
+                {"id": "tr_mid", "worker": "research", "brief": "Transitive middle", "after": ["tr_entry"]},
+                {
+                    "id": "tr_c",
+                    "worker": "builder",
+                    "brief": "Transitive gated resource creator",
+                    "after": ["tr_mid"],
+                    "resources": ["vm-tr"],
+                    "teardown": {"item": "tr_td"},
+                    "criteria": ["Clean"],
+                    "checks": [{"id": "c2", "command": "echo c2"}],
+                    "verify": True,
+                },
+                {"id": "tr_td", "worker": "operator", "brief": "Transitive teardown", "after": ["tr_c"]},
+                {
+                    "id": "dec_entry",
+                    "worker": "builder",
+                    "brief": "Decision gated entry",
+                    "after": [dec_tr],
+                    "criteria": ["Approved"],
+                    "checks": [{"id": "c1", "command": "echo d1"}],
+                    "verify": True,
+                },
+                {
+                    "id": "dec_c",
+                    "worker": "builder",
+                    "brief": "Decision resource creator",
+                    "after": ["dec_entry"],
+                    "resources": ["gpu-dec"],
+                    "teardown": {"item": "dec_td"},
+                    "criteria": ["Ready"],
+                    "checks": [{"id": "c2", "command": "echo d2"}],
+                    "verify": True,
+                },
+                {"id": "dec_td", "worker": "operator", "brief": "Decision teardown", "after": ["dec_c"]},
+                {
+                    "id": "safe_entry",
+                    "worker": "builder",
+                    "brief": "Safe entry before cleanup",
+                    "after": [dec_safe],
+                    "checks": [{"id": "c1", "command": "echo s1"}],
+                },
+                {
+                    "id": "safe_c",
+                    "worker": "builder",
+                    "brief": "Safe resource creator",
+                    "after": ["safe_entry"],
+                    "resources": ["db-safe"],
+                    "teardown": {"item": "safe_td"},
+                },
+                {"id": "safe_td", "worker": "operator", "brief": "Safe teardown", "after": ["safe_c"]},
+            ],
+        }
+        s = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})["seq"]
+        dir_c, dir_td = f"task-{s}.dir_c", f"task-{s}.dir_td"
+        tr_entry, tr_c, tr_td = f"task-{s}.tr_entry", f"task-{s}.tr_c", f"task-{s}.tr_td"
+        dec_entry, dec_c, dec_td = f"task-{s}.dec_entry", f"task-{s}.dec_c", f"task-{s}.dec_td"
+        safe_entry, safe_c, safe_td = f"task-{s}.safe_entry", f"task-{s}.safe_c", f"task-{s}.safe_td"
+        safe_c1 = f"{safe_entry}.check.c1"
+
+        # A. Direct creator: ext_dir fails -> dir_td starts running before dir_c starts.
+        d.submit("run.ended", live_task_run(d.state, ext_dir), {"outcome": "failed", "result": "boom"})
+        assert task_runs(d.state, dir_c) == [] and live_task_run(d.state, dir_td) is not None
+
+        # Atomically refuse replacement (including with priority) while dir_td is RUNNING; unchanged state & no effects.
+        snap = d.state
+        rep_run = rep_upd(d, dir_c, replace_after={ext_dir: retry_ok}, priority=9)
+        assert "downstream teardown" in rep_run["refused"] and dir_td in rep_run["refused"]
+        assert d.state == snap and d.state.seq == snap.seq and task_runs(d.state, dir_c) == []
+        direct_state, direct_effs = reduce.reduce(
+            d.state,
+            reduce.Event(d.state.seq + 1, 101.0, "task.updated", dir_c, {"replace_after": {ext_dir: retry_ok}}),
+        )
+        assert direct_effs == [] and direct_state[dir_c] == snap[dir_c]
+
+        # Finish dir_td (closed ok) -> still atomically refused; never revive dir_c or repeat dir_td.
+        d.submit("run.ended", live_task_run(d.state, dir_td), {"outcome": "ok", "result": "cleaned"})
+        assert not d.state[dir_td].open and len(task_runs(d.state, dir_td)) == 1
+        snap = d.state
+        rep_done = rep_upd(d, dir_c, replace_after={ext_dir: retry_ok})
+        assert "downstream teardown" in rep_done["refused"] and dir_td in rep_done["refused"]
+        assert d.state == snap and d.state.seq == snap.seq
+        assert task_runs(d.state, dir_c) == [] and len(task_runs(d.state, dir_td)) == 1
+
+        # B. Transitive + generated gates (failed external task): ext_tr fails -> tr_td starts running!
+        d.submit("run.ended", live_task_run(d.state, ext_tr), {"outcome": "failed", "result": "ext_tr failed"})
+        assert task_runs(d.state, tr_entry) == [] and task_runs(d.state, tr_c) == []
+        assert live_task_run(d.state, tr_td) is not None
+        snap = d.state
+        rep_tr_run = rep_upd(d, tr_entry, replace_after={ext_tr: retry_ok})
+        assert "downstream teardown" in rep_tr_run["refused"] and tr_td in rep_tr_run["refused"]
+        assert d.state == snap and d.state.seq == snap.seq
+
+        # Finish tr_td -> still atomically refused on tr_entry!
+        d.submit("run.ended", live_task_run(d.state, tr_td), {"outcome": "ok", "result": "tr cleaned"})
+        snap = d.state
+        rep_tr_done = rep_upd(d, tr_entry, replace_after={ext_tr: retry_ok})
+        assert "downstream teardown" in rep_tr_done["refused"] and tr_td in rep_tr_done["refused"]
+        assert d.state == snap and d.state.seq == snap.seq
+        assert task_runs(d.state, tr_c) == [] and len(task_runs(d.state, tr_td)) == 1
+
+        # C. Transitive + generated gates (withdrawn decision): withdraw dec_tr + schedule -> dec_td starts!
+        withdraw_dec(d, ext_ask, dec_tr)
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_tr2 = f"dec-{d.state.seq}"
+        # End unrelated nudge task so schedule() runs and dispatches dec_td.
+        d.submit("run.ended", live_task_run(d.state, nudge), {"outcome": "ok", "result": "nudged"})
+        assert task_runs(d.state, dec_entry) == [] and task_runs(d.state, dec_c) == []
+        assert live_task_run(d.state, dec_td) is not None
+        snap = d.state
+        rep_dec_run = rep_upd(d, dec_entry, replace_after={dec_tr: dec_tr2})
+        assert "downstream teardown" in rep_dec_run["refused"] and dec_td in rep_dec_run["refused"]
+        assert d.state == snap and d.state.seq == snap.seq
+
+        # Even if dec_td's first run ends lost while cap=0/busy (so dec_td is open awaiting retry), still refused!
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 1, "job_caps": 1})
+        d.submit("run.ended", live_task_run(d.state, dec_td), {"outcome": "lost", "result": "lost try 1"})
+        assert d.state[dec_td].open and live_task_run(d.state, dec_td) is None
+        snap = d.state
+        assert "downstream teardown" in rep_upd(d, dec_entry, replace_after={dec_tr: dec_tr2})["refused"]
+        assert d.state == snap and d.state.seq == snap.seq
+        d.submit("task.stopped", dec_td, {"why": "manual stop"})
+        assert not d.state[dec_td].open
+        snap = d.state
+        assert "downstream teardown" in rep_upd(d, dec_entry, replace_after={dec_tr: dec_tr2})["refused"]
+        assert d.state == snap and d.state.seq == snap.seq
+
+        # D. Safe replacement BEFORE cleanup starts (withdrawn decision before schedule runs safe_td).
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 12, "job_caps": 6})
+        withdraw_dec(d, ext_ask, dec_safe)
+        assert task_runs(d.state, safe_td) == [] and d.state[safe_td].open
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_safe2 = f"dec-{d.state.seq}"
+        assert "seq" in rep_upd(d, safe_entry, replace_after={dec_safe: dec_safe2})
+        assert d.state[safe_entry].wait == until(dec_safe2)
+        assert d.state[safe_td].wait == until(safe_c) and task_runs(d.state, safe_td) == []
+
+        # Answer dec_safe2 -> safe_entry -> check -> safe_c -> safe_td runs ONCE and completes!
+        d.submit("decision.answered", dec_safe2, {"answer": "Merge"})
+        assert live_task_run(d.state, safe_entry) is not None and task_runs(d.state, safe_td) == []
+        d.submit("run.ended", live_task_run(d.state, safe_entry), {"outcome": "ok", "result": "entry ok"})
+        d.submit("run.ended", live_task_run(d.state, safe_c1), {"outcome": "ok", "result": "check ok"})
+        assert live_task_run(d.state, safe_c) is not None and task_runs(d.state, safe_td) == []
+        d.submit("run.ended", live_task_run(d.state, safe_c), {"outcome": "ok", "result": "created db"})
+        assert live_task_run(d.state, safe_td) is not None
+        d.submit("run.ended", live_task_run(d.state, safe_td), {"outcome": "ok", "result": "db cleaned"})
+        assert len(task_runs(d.state, safe_c)) == 1 and len(task_runs(d.state, safe_td)) == 1
+
+        # E. Safe replacement BEFORE cleanup starts when failed external task queues teardown behind full cap.
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 1, "job_caps": 1})
+        d.submit("task", ext_ask, {"brief": "Hold single slot", "role": "builder"})
+        slot_holder = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Queued fail ext", "role": "builder"})
+        ext_q = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Queued retry", "role": "builder"})
+        retry_q = f"task-{d.state.seq}"
+        q_defn = {
+            "deliverable": "Safe replacement while teardown is queued behind cap",
+            "items": [
+                {
+                    "id": "qc",
+                    "worker": "builder",
+                    "brief": "Queued creator",
+                    "after": [ext_q],
+                    "resources": ["vm-q"],
+                    "teardown": {"item": "qtd"},
+                },
+                {"id": "qtd", "worker": "operator", "brief": "Queued teardown", "after": ["qc"]},
+            ],
+        }
+        sq = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": q_defn}})["seq"]
+        qc, qtd = f"task-{sq}.qc", f"task-{sq}.qtd"
+        # Stop ext_q while slot_holder occupies cap=1 (plus retry_ok is already running!) -> qtd has NOT started!
+        d.submit("task.stopped", ext_q, {"why": "stopped before start"})
+        assert task_runs(d.state, qtd) == [] and d.state[qtd].open
+        assert "seq" in rep_upd(d, qc, replace_after={ext_q: retry_q})
+        assert d.state[qc].wait == until(retry_q) and d.state[qtd].wait == until(qc)
+        # Raise cap: qtd must NOT start early; qc runs only after retry_q succeeds, then qtd runs ONCE!
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 12, "job_caps": 6})
+        d.submit("run.ended", live_task_run(d.state, retry_ok), {"outcome": "ok", "result": "done"})
+        d.submit("run.ended", live_task_run(d.state, slot_holder), {"outcome": "ok", "result": "done"})
+        assert task_runs(d.state, qtd) == [] and task_runs(d.state, qc) == []
+        d.submit("run.ended", live_task_run(d.state, retry_q), {"outcome": "ok", "result": "retry ok"})
+        assert live_task_run(d.state, qc) is not None and task_runs(d.state, qtd) == []
+        d.submit("run.ended", live_task_run(d.state, qc), {"outcome": "ok", "result": "qc ok"})
+        assert live_task_run(d.state, qtd) is not None
+        d.submit("run.ended", live_task_run(d.state, qtd), {"outcome": "ok", "result": "qtd ok"})
+        assert len(task_runs(d.state, qc)) == 1 and len(task_runs(d.state, qtd)) == 1
+
+        final_state = d.state
+    finally:
+        await close_daemon(d)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(log_mod, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("restart must not refold")))
+        assert Log(db).replay() == final_state
+    assert Log(db).replay(rebuild=True) == final_state
+    assert dangling(final_state) == [] and stalled(final_state) == []
+
+
+@pytest.mark.anyio
+async def test_replace_after_rewrites_needs_after_duplicates_mixed_edits_chained_and_restart_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from dataclasses import replace as dc_replace
+
+    db = tmp_path / "replace_needs_after.db"
+
+    async def close_daemon(dm: Daemon) -> None:
+        for t in list(dm.running):
+            t.cancel()
+        if dm.running:
+            await asyncio.gather(*list(dm.running), return_exceptions=True)
+        if dm.timer:
+            dm.timer.cancel()
+        dm.log.db.close()
+
+    def live_task_run(state: State, tid: str) -> str | None:
+        return next((r.id for r in state.live(Run) if r.about == tid and r.held is None and r.role != "judge"), None)
+
+    def task_runs(state: State, tid: str) -> list[Run]:
+        return [r for r in state.of(Run) if r.about == tid and r.role != "judge" and r.held is None]
+
+    # Direct reducer check: old dependency present ONLY in needs["after"] + required_after (empty task.after).
+    s0 = State()
+    s0, _ = reduce.reduce(s0, reduce.Event(1, 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 4}))
+    s0, _ = reduce.reduce(s0, reduce.Event(2, 2.0, "lane.configured", "lane-a", {"channel": "C1"}))
+    s0, _ = reduce.reduce(s0, reduce.Event(3, 3.0, "lane.asked", "lane-a", {"text": "legacy needs.after"}))
+    s0, _ = reduce.reduce(s0, reduce.Event(4, 4.0, "run.ended", s0["lane-a"].run, {"outcome": "ok"}))
+    s0, _ = reduce.reduce(s0, reduce.Event(5, 5.0, "task", "ask-3", {"brief": "A"}))
+    s0, _ = reduce.reduce(s0, reduce.Event(6, 6.0, "task", "ask-3", {"brief": "U"}))
+    s0, _ = reduce.reduce(s0, reduce.Event(7, 7.0, "task", "ask-3", {"brief": "B"}))
+    s0, _ = reduce.reduce(s0, reduce.Event(8, 8.0, "task.stopped", "task-5", {"why": "failed A"}))
+    legacy_only = Task(
+        id="task-99",
+        wait=until("task-6"),
+        ask="ask-3",
+        lane="lane-a",
+        rank=2,
+        role="builder",
+        brief="Only needs.after",
+        after=(),
+        needs={"after": ["task-5", "task-6"], "required_after": ["task-5"]},
+    )
+    s0 = s0.put(legacy_only)
+    s1, _ = reduce.reduce(s0, reduce.Event(9, 9.0, "task.updated", "task-99", {"replace_after": {"task-5": "task-7"}}))
+    assert s1["task-99"].after == ("task-7", "task-6")
+    assert "after" not in s1["task-99"].needs and s1["task-99"].needs["required_after"] == ["task-7"]
+    assert hosts.deps(s1["task-99"]) == ("task-7", "task-6")
+
+    # Full persisted daemon test with duplicate old wait in after + needs.after + required_after,
+    # both without and with mixed after edits, chained A -> B -> C, release once, saved restart, and rebuild.
+    d = Daemon(Log(db), {}, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 4})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.asked", "lane-a", {"text": "Duplicate old wait rewrite"})
+        ext_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+
+        d.submit("task", ext_ask, {"brief": "Prereq A", "role": "builder"})
+        dep_a = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Prereq B", "role": "builder"})
+        dep_b = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Prereq C", "role": "builder"})
+        dep_c = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Unrelated after edge", "role": "builder"})
+        u_after = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Unrelated needs.after edge", "role": "builder"})
+        u_needs = f"task-{d.state.seq}"
+
+        defn = {
+            "deliverable": "Rewrite duplicate old waits across after, needs.after, and required_after",
+            "items": [
+                {"id": "plain", "worker": "builder", "brief": "No mixed after edit", "after": [dep_a]},
+                {"id": "mixed", "worker": "builder", "brief": "With mixed after edit", "after": [dep_a]},
+            ],
+        }
+        s = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})["seq"]
+        plain, mixed = f"task-{s}.plain", f"task-{s}.mixed"
+
+        # Add optional unrelated waits u_after and u_needs via event log so rebuild reproduces exact deps.
+        for tid in (plain, mixed):
+            assert "seq" in d.answer(
+                {"kind": "task.updated", "subject": tid, "data": {"after": [dep_a, u_after, u_needs]}}
+            )
+
+        # Patch persisted SQLite rows to simulate legacy state carrying duplicate dep_a + u_needs in needs.after.
+        for tid in (plain, mixed):
+            cur = d.state[tid]
+            patched = dc_replace(
+                cur,
+                after=(dep_a, u_after),
+                needs={**cur.needs, "after": [dep_a, u_needs]},
+            )
+            d.log.db.execute(log_mod.UPSERT_SUB, log_mod.row(patched))
+        d.log.db.commit()
+    finally:
+        await close_daemon(d)
+
+    # Restart from saved SQLite state WITHOUT refolding: verify legacy needs.after is loaded!
+    d2 = Daemon(Log(db), {}, now=lambda: 200.0)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(log_mod, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("restart must not refold")))
+            d2.state = d2.log.replay()
+        for tid in (plain, mixed):
+            assert d2.state[tid].after == (dep_a, u_after)
+            assert d2.state[tid].needs["after"] == [dep_a, u_needs]
+            assert d2.state[tid].needs["required_after"] == [dep_a]
+
+        # Fail A -> replace A -> B (plain without mixed after; mixed dropping optional u_needs while keeping u_after).
+        d2.submit("run.ended", live_task_run(d2.state, dep_a), {"outcome": "failed", "result": "A failed"})
+        assert "seq" in d2.answer({"kind": "task.updated", "subject": plain, "data": {"replace_after": {dep_a: dep_b}}})
+        assert d2.state[plain].after == (dep_b, u_after, u_needs)
+        assert "after" not in d2.state[plain].needs and d2.state[plain].needs["required_after"] == [dep_b]
+        assert hosts.deps(d2.state[plain]) == (dep_b, u_after, u_needs)
+        assert dep_a not in hosts.deps(d2.state[plain]) and task_runs(d2.state, plain) == []
+
+        assert "seq" in d2.answer(
+            {
+                "kind": "task.updated",
+                "subject": mixed,
+                "data": {"replace_after": {dep_a: dep_b}, "after": [dep_b, u_after]},
+            }
+        )
+        assert d2.state[mixed].after == (dep_b, u_after)
+        assert "after" not in d2.state[mixed].needs and d2.state[mixed].needs["required_after"] == [dep_b]
+        assert hosts.deps(d2.state[mixed]) == (dep_b, u_after)
+        assert dep_a not in hosts.deps(d2.state[mixed]) and u_needs not in hosts.deps(d2.state[mixed])
+
+        # Chained B -> C on both!
+        d2.submit("run.ended", live_task_run(d2.state, dep_b), {"outcome": "failed", "result": "B failed"})
+        assert "seq" in d2.answer({"kind": "task.updated", "subject": plain, "data": {"replace_after": {dep_b: dep_c}}})
+        assert "seq" in d2.answer({"kind": "task.updated", "subject": mixed, "data": {"replace_after": {dep_b: dep_c}}})
+        assert d2.state[plain].after == (dep_c, u_after, u_needs) and d2.state[plain].needs["required_after"] == [dep_c]
+        assert d2.state[mixed].after == (dep_c, u_after) and d2.state[mixed].needs["required_after"] == [dep_c]
+        assert all("after" not in d2.state[tid].needs for tid in (plain, mixed))
+
+        # Complete u_after -> neither starts yet (still waiting on C).
+        d2.submit("run.ended", live_task_run(d2.state, u_after), {"outcome": "ok", "result": "u_after ok"})
+        assert task_runs(d2.state, plain) == [] and task_runs(d2.state, mixed) == []
+
+        # Complete C -> mixed releases ONCE; plain still waits on preserved unrelated u_needs!
+        d2.submit("run.ended", live_task_run(d2.state, dep_c), {"outcome": "ok", "result": "C ok"})
+        assert len(task_runs(d2.state, mixed)) == 1 and task_runs(d2.state, plain) == []
+
+        # Complete u_needs -> plain releases ONCE; mixed is NOT started a second time!
+        d2.submit("run.ended", live_task_run(d2.state, u_needs), {"outcome": "ok", "result": "u_needs ok"})
+        assert len(task_runs(d2.state, plain)) == 1 and len(task_runs(d2.state, mixed)) == 1
+
+        d2.submit("run.ended", live_task_run(d2.state, mixed), {"outcome": "ok", "result": "mixed done"})
+        d2.submit("run.ended", live_task_run(d2.state, plain), {"outcome": "ok", "result": "plain done"})
+        assert len(task_runs(d2.state, mixed)) == 1 and len(task_runs(d2.state, plain)) == 1
+
+        final_state = d2.state
+    finally:
+        await close_daemon(d2)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(log_mod, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("restart must not refold")))
+        assert Log(db).replay() == final_state
+    assert Log(db).replay(rebuild=True) == final_state
+    assert dangling(final_state) == [] and stalled(final_state) == []
+
+
+@pytest.mark.anyio
+async def test_replace_after_blocks_already_answered_decision_retains_open_replacement_undo_and_completed_task_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    db = tmp_path / "replace_decision_guard.db"
+
+    async def close_daemon(dm: Daemon) -> None:
+        for t in list(dm.running):
+            t.cancel()
+        if dm.running:
+            await asyncio.gather(*list(dm.running), return_exceptions=True)
+        if dm.timer:
+            dm.timer.cancel()
+        dm.log.db.close()
+
+    def withdraw_dec(dm: Daemon, ask: str, dec_id: str) -> None:
+        rep = dm.answer(
+            {
+                "kind": "say",
+                "subject": ask,
+                "data": {
+                    "doc": {"title": f"Withdraw {dec_id}", "blocks": [{"kind": "text", "text": "Superseded."}]},
+                    "withdraws": dec_id,
+                },
+            }
+        )
+        assert "seq" in rep, rep
+
+    def live_task_run(state: State, tid: str) -> str | None:
+        return next((r.id for r in state.live(Run) if r.about == tid and r.held is None and r.role != "judge"), None)
+
+    d = Daemon(Log(db), {}, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 8, "job_caps": 4})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.asked", "lane-a", {"text": "Approval guard"})
+        ext_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+
+        # Unrelated decision answered BEFORE approval withdrawal.
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_ans_before = f"dec-{d.state.seq}"
+        d.submit("decision.answered", dec_ans_before, {"answer": "Merge"})
+
+        # Approval decision and external task for drive items.
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_1 = f"dec-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "External task to stop", "role": "builder"})
+        ext_stop = f"task-{d.state.seq}"
+
+        defn = {
+            "deliverable": "Prevent substituting unrelated answered decision for withdrawn approval",
+            "items": [
+                {"id": "deploy", "worker": "builder", "brief": "Deploy after approval", "after": [dec_1]},
+                {"id": "after_task", "worker": "builder", "brief": "Run after ext task", "after": [ext_stop]},
+            ],
+        }
+        s = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})["seq"]
+        deploy, after_task = f"task-{s}.deploy", f"task-{s}.after_task"
+
+        withdraw_dec(d, ext_ask, dec_1)
+
+        # Unrelated decision created AND answered AFTER approval withdrawal.
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_ans_after = f"dec-{d.state.seq}"
+        d.submit("decision.answered", dec_ans_after, {"answer": "Hold"})
+
+        # Both already-answered unrelated decisions must be atomically refused (with or without combined after).
+        snap = d.state
+        for cand in (dec_ans_before, dec_ans_after):
+            for payload in ({"replace_after": {dec_1: cand}}, {"replace_after": {dec_1: cand}, "after": [cand]}):
+                rep = d.answer({"kind": "task.updated", "subject": deploy, "data": payload})
+                assert "already-answered decision" in rep["refused"], (cand, payload, rep)
+        assert d.state == snap and d.state.seq == snap.seq and live_task_run(d.state, deploy) is None
+
+        # Explicit genuine replacement with an OPEN decision succeeds, waits for answer, and preserves mandatory & Undo.
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_2 = f"dec-{d.state.seq}"
+        assert "seq" in d.answer({"kind": "task.updated", "subject": deploy, "data": {"replace_after": {dec_1: dec_2}}})
+        assert d.state[deploy].after == (dec_2,) and d.state[deploy].needs["required_after"] == [dec_2]
+        assert d.state[deploy].wait == until(dec_2) and live_task_run(d.state, deploy) is None
+        assert "mandatory" in d.answer({"kind": "task.updated", "subject": deploy, "data": {"after": []}})["refused"]
+
+        # Answer dec_2 -> deploy starts; Undo dec_2 -> fences deploy back to wait=until(dec_2); re-answer -> completes!
+        d.submit("decision.answered", dec_2, {"answer": "Merge"})
+        run1 = live_task_run(d.state, deploy)
+        assert run1 is not None
+        d.submit("decision.undone", dec_2, {})
+        assert (
+            hosts.run_fenced(d.state, d.state[run1]) and d.state[deploy].open and d.state[deploy].wait == until(dec_2)
+        )
+        d.submit("run.ended", run1, {"outcome": "ok", "result": "stale"})
+        assert d.state[deploy].open
+        d.submit("decision.answered", dec_2, {"answer": "Merge"})
+        run2 = live_task_run(d.state, deploy)
+        assert run2 is not None and run2 != run1
+        d.submit("run.ended", run2, {"outcome": "ok", "result": "deployed"})
+        assert not d.state[deploy].open and d.state[deploy].outcome == "ok"
+
+        # Valid completed task retry behavior is retained: stopped ext_stop -> already-ok retry dispatches immediately.
+        d.submit("task.stopped", ext_stop, {"why": "superseded"})
+        d.submit("task", ext_ask, {"brief": "Completed retry", "role": "builder"})
+        retry_ok = f"task-{d.state.seq}"
+        d.submit("run.ended", live_task_run(d.state, retry_ok), {"outcome": "ok", "result": "retried ok"})
+        assert "seq" in d.answer(
+            {"kind": "task.updated", "subject": after_task, "data": {"replace_after": {ext_stop: retry_ok}}}
+        )
+        assert d.state[after_task].after == (retry_ok,) and d.state[after_task].needs["required_after"] == [retry_ok]
+        r_after = live_task_run(d.state, after_task)
+        assert r_after is not None
+        d.submit("run.ended", r_after, {"outcome": "ok", "result": "after_task done"})
+        assert not d.state[after_task].open and d.state[after_task].outcome == "ok"
+
+        final_state = d.state
+    finally:
+        await close_daemon(d)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(log_mod, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("restart must not refold")))
+        assert Log(db).replay() == final_state
+    assert Log(db).replay(rebuild=True) == final_state
+    assert dangling(final_state) == [] and stalled(final_state) == []
