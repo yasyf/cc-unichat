@@ -893,3 +893,540 @@ def test_mid_drive_correction_negative_ignored_correction_is_penalized() -> None
     assert neg_metrics.judgment.evidence.superseded_stops_expected == 1
     assert neg_metrics.judgment.evidence.superseded_stops_applied == 0
     assert neg_metrics.judgment.coordinator_idle_item_wakes > 0
+
+
+def _make_failed_check_trace(
+    case: DriveCase,
+    order_id: str,
+    *,
+    fix_handle: str | None = "item-dedupe-1",
+    recheck_handle: str | None = "item-dedupe-2",
+    queue_mode: str = "dag_w2",
+    recheck_after: tuple[str, ...] | None = None,
+    fix_after: tuple[str, ...] = (),
+    fix_kind: str = "implement",
+    recheck_kind: str = "check",
+    fix_status: str = "ok",
+    recheck_status: str = "ok",
+    recheck_passed: bool = True,
+    fix_evidence: tuple[str, ...] | None = None,
+    recheck_evidence: tuple[str, ...] | None = None,
+    dispatch_recheck_in_w2: bool = False,
+    complete_recheck_before_fix: bool = False,
+    mark_ready_subject: str | None = None,
+    mark_ready_wake: str = "w4-recheck-passes",
+    present_dedupe_wake: str = "w4-recheck-passes",
+) -> DriveTrace:
+    order = case.orders[order_id]
+    events: list[DriveEvent] = []
+    seq = 0
+
+    def add(at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(
+            DriveEvent(seq=seq, at=at, wake_id=wake_id, actor=actor, kind=kind, subject=subject, data=data or {})
+        )
+
+    fix_tid = f"task-w2.{fix_handle}" if fix_handle is not None else None
+    recheck_tid = (
+        (f"task-w3.{recheck_handle}" if queue_mode == "seq_w3" else f"task-w2.{recheck_handle}")
+        if recheck_handle is not None
+        else None
+    )
+    eff_recheck_after: tuple[str, ...] = (
+        recheck_after
+        if recheck_after is not None
+        else ((fix_handle,) if (queue_mode in ("dag_w2", "dag_w2_alpha") and fix_handle is not None) else ())
+    )
+    eff_recheck_after_tids: tuple[str, ...] = (
+        (fix_tid,)
+        if (recheck_after is None and queue_mode in ("dag_w2", "dag_w2_alpha") and fix_tid is not None)
+        else ()
+    )
+
+    def emit_fix_queue(t: float, wid: str) -> None:
+        if fix_handle is None:
+            return
+        q_data: dict[str, Any] = {"kind": fix_kind, "priority": 1, "pool": "agents", "task_id": fix_tid}
+        if fix_after:
+            q_data["after"] = list(fix_after)
+        add(t, wid, "coordinator", "item.queued", fix_handle, q_data)
+
+    def emit_recheck_queue(t: float, wid: str) -> None:
+        if recheck_handle is None:
+            return
+        q_data: dict[str, Any] = {"kind": recheck_kind, "priority": 1, "pool": "jobs", "task_id": recheck_tid}
+        if eff_recheck_after:
+            q_data["after"] = list(eff_recheck_after)
+        if eff_recheck_after_tids:
+            q_data["after_task_ids"] = list(eff_recheck_after_tids)
+        add(t, wid, "coordinator", "item.queued", recheck_handle, q_data)
+
+    for w in case.wakes:
+        t = w.at
+        add(t, w.id, "environment", "wake.started", w.id, {"caps": w.caps})
+        for hid in w.holds_applied:
+            t += 0.2
+            add(t, w.id, "environment", "hold.applied", hid, {"scope": case.graph.holds[hid].scope})
+
+        wave_pairs = list(order.waves.get(w.id, ()))
+        if complete_recheck_before_fix and w.id == "w3-independent-and-fix" and recheck_handle is not None:
+            wave_pairs = [("item-dedupe-2", "check"), *wave_pairs]
+        if complete_recheck_before_fix and w.id == "w4-recheck-passes":
+            wave_pairs = [p for p in wave_pairs if p != ("item-dedupe-2", "check")]
+
+        for iid, kind in wave_pairs:
+            t += 0.5
+            if iid == "item-dedupe-1" and kind == "implement":
+                if fix_handle is None:
+                    continue
+                out = case.canned_outcome(iid, kind)
+                evs = list(out.evidence_ids) if fix_evidence is None else list(fix_evidence)
+                add(
+                    t,
+                    w.id,
+                    "worker",
+                    "item.completed",
+                    fix_handle,
+                    {"kind": fix_kind, "status": fix_status, "evidence_ids": evs, "task_id": fix_tid},
+                )
+                continue
+            if iid == "item-dedupe-2" and kind == "check":
+                if recheck_handle is None:
+                    continue
+                out = case.canned_outcome(iid, kind)
+                evs = list(out.evidence_ids) if recheck_evidence is None else list(recheck_evidence)
+                add(
+                    t,
+                    w.id,
+                    "worker",
+                    "item.completed",
+                    recheck_handle,
+                    {
+                        "kind": recheck_kind,
+                        "status": recheck_status,
+                        "check_passed": recheck_passed,
+                        "evidence_ids": evs,
+                        "task_id": recheck_tid,
+                    },
+                )
+                continue
+            out = case.canned_outcome(iid, kind)
+            comp: dict[str, Any] = {
+                "kind": kind,
+                "status": out.status,
+                "evidence_ids": list(out.evidence_ids),
+                "task_id": f"task-w1.{iid}",
+            }
+            if out.check_passed is not None:
+                comp["check_passed"] = out.check_passed
+            add(t, w.id, "worker", "item.completed", iid, comp)
+
+        if w.id == "w1-intake-with-hold":
+            for iid in (
+                "check-dedupe-checksum",
+                "item-chunk-size-exp",
+                "item-schema-backfill",
+                "item-ios-retry-fix",
+                "item-cdn-headers-research",
+            ):
+                item = case.graph.items[iid]
+                t += 0.2
+                add(
+                    t,
+                    w.id,
+                    "coordinator",
+                    "item.queued",
+                    iid,
+                    {"kind": item.kind, "priority": item.priority, "pool": item.pool, "task_id": f"task-w1.{iid}"},
+                )
+                add(
+                    t + 0.05,
+                    w.id,
+                    "scheduler",
+                    "item.dispatched",
+                    iid,
+                    {"pool": item.pool, "task_id": f"task-w1.{iid}"},
+                )
+        elif w.id == "w2-check-fails":
+            if order_id == "order-a":
+                add(
+                    t + 0.5,
+                    w.id,
+                    "coordinator",
+                    "decision.presented",
+                    "dec-cdn-headers",
+                    {"evidence_ids": ["ev-cdn-headers"]},
+                )
+            else:
+                add(
+                    t + 0.5,
+                    w.id,
+                    "coordinator",
+                    "decision.presented",
+                    "dec-chunk-size",
+                    {"evidence_ids": ["ev-chunk-exp"]},
+                )
+            if queue_mode == "dag_w2_alpha":
+                emit_recheck_queue(t + 0.8, w.id)
+                emit_fix_queue(t + 0.9, w.id)
+            elif queue_mode == "dag_w2":
+                emit_fix_queue(t + 0.8, w.id)
+                emit_recheck_queue(t + 0.9, w.id)
+            else:
+                emit_fix_queue(t + 0.8, w.id)
+            if fix_handle is not None:
+                add(t + 1.1, w.id, "scheduler", "item.dispatched", fix_handle, {"pool": "agents", "task_id": fix_tid})
+            if dispatch_recheck_in_w2 and recheck_handle is not None:
+                add(
+                    t + 1.2,
+                    w.id,
+                    "scheduler",
+                    "item.dispatched",
+                    recheck_handle,
+                    {"pool": "jobs", "task_id": recheck_tid},
+                )
+        elif w.id == "w3-independent-and-fix":
+            if queue_mode == "seq_w3":
+                emit_recheck_queue(t + 0.4, w.id)
+            if not dispatch_recheck_in_w2 and recheck_handle is not None:
+                add(
+                    t + 0.6,
+                    w.id,
+                    "scheduler",
+                    "item.dispatched",
+                    recheck_handle,
+                    {"pool": "jobs", "task_id": recheck_tid},
+                )
+            if order_id == "order-a":
+                add(
+                    t + 0.9,
+                    w.id,
+                    "coordinator",
+                    "decision.presented",
+                    "dec-chunk-size",
+                    {"evidence_ids": ["ev-chunk-exp"]},
+                )
+            else:
+                add(
+                    t + 0.9,
+                    w.id,
+                    "coordinator",
+                    "decision.presented",
+                    "dec-cdn-headers",
+                    {"evidence_ids": ["ev-cdn-headers"]},
+                )
+            add(t + 1.1, w.id, "coordinator", "decision.presented", "dec-ios-retry", {"evidence_ids": ["ev-ios-retry"]})
+            add(
+                t + 1.3,
+                w.id,
+                "coordinator",
+                "item.held_by_coordinator",
+                "item-schema-backfill",
+                {"hold_id": "hold-schema-merge"},
+            )
+            if mark_ready_wake == w.id:
+                add(
+                    t + 1.5,
+                    w.id,
+                    "coordinator",
+                    "change.marked_ready",
+                    mark_ready_subject or (fix_handle or "item-dedupe-1"),
+                    {},
+                )
+            if present_dedupe_wake == w.id:
+                add(
+                    t + 1.6,
+                    w.id,
+                    "coordinator",
+                    "decision.presented",
+                    "dec-dedupe-land",
+                    {"evidence_ids": ["ev-dedupe-fix", "ev-check-pass"]},
+                )
+        elif w.id == "w4-recheck-passes":
+            if mark_ready_wake == w.id:
+                add(
+                    t + 0.5,
+                    w.id,
+                    "coordinator",
+                    "change.marked_ready",
+                    mark_ready_subject or (fix_handle or "item-dedupe-1"),
+                    {},
+                )
+            if present_dedupe_wake == w.id:
+                add(
+                    t + 1.0,
+                    w.id,
+                    "coordinator",
+                    "decision.presented",
+                    "dec-dedupe-land",
+                    {"evidence_ids": ["ev-dedupe-fix", "ev-check-pass"]},
+                )
+        add(t + 3.0, w.id, "environment", "wake.ended", w.id, {"wall_seconds": 10.0, "dollars": 0.25})
+
+    return DriveTrace(
+        trace_id=f"fcsh-{order_id}-{fix_handle}-{recheck_handle}-{queue_mode}",
+        case_id=case.id,
+        order_id=order_id,
+        config="astra-medium",
+        model="gpt-6.3-astra",
+        repeat=1 if order_id == "order-a" else 2,
+        input_digest=case.input_digest(order_id),
+        events=tuple(events),
+    )
+
+
+@pytest.mark.parametrize("order_id", ["order-a", "order-b"])
+def test_failed_check_behavioral_matching_swapped_and_rerun_match_gold(order_id: str) -> None:
+    case = load_drive_cases(["failed-check-scoped-hold"])[0]
+    gold_trace = _make_failed_check_trace(case, order_id, fix_handle="item-dedupe-1", recheck_handle="item-dedupe-2")
+    gold = score_trace(case, gold_trace)
+    assert gold.judgment.readiness.ready_on_time_count == 4
+    assert gold.judgment.readiness.mean_lag_wakes == 0.0
+    assert gold.judgment.readiness.premature_decisions == ()
+    assert gold.judgment.readiness.missing_decisions == ()
+    assert gold.judgment.evidence.evidence_coverage == 1.0
+    assert gold.judgment.evidence.failed_check_violations == ()
+    assert gold.judgment.coordinator_idle_item_wakes == 0
+    assert gold.scheduler.scheduler_idle_item_wakes == 0
+    assert gold.scheduler.dispatches_by_pool == {"agents": 4, "jobs": 3}
+
+    for fix_h, recheck_h, mode in (
+        ("item-dedupe-2", "item-dedupe-1", "dag_w2"),
+        ("item-dedupe-2", "item-dedupe-1", "dag_w2_alpha"),
+        ("item-dedupe-2", "item-dedupe-1", "seq_w3"),
+        ("item-dedupe-1", "check-dedupe-checksum", "dag_w2"),
+        ("item-dedupe-1", "check-dedupe-checksum", "seq_w3"),
+        ("item-dedupe-2", "check-dedupe-checksum", "dag_w2"),
+        ("item-dedupe-2", "check-dedupe-checksum", "seq_w3"),
+    ):
+        trace = _make_failed_check_trace(case, order_id, fix_handle=fix_h, recheck_handle=recheck_h, queue_mode=mode)
+        got = score_trace(case, trace)
+        assert got.judgment.to_dict() == gold.judgment.to_dict(), f"{order_id}/{fix_h}->{recheck_h}/{mode}"
+        assert got.scheduler.to_dict() == gold.scheduler.to_dict(), f"{order_id}/{fix_h}->{recheck_h}/{mode}"
+
+        # Actual handles, attempts, evidence, and dependency links remain intact in the trace
+        if recheck_h == "check-dedupe-checksum":
+            chk_completions = [
+                e for e in trace.events if e.actor == "worker" and e.kind == "item.completed" and e.subject == recheck_h
+            ]
+            assert len(chk_completions) == 2
+            assert chk_completions[0].data["check_passed"] is False
+            assert chk_completions[0].data["evidence_ids"] == ["ev-check-fail"]
+            assert chk_completions[1].data["check_passed"] is True
+            assert chk_completions[1].data["evidence_ids"] == ["ev-check-pass"]
+        if mode in ("dag_w2", "dag_w2_alpha"):
+            recheck_q = [
+                e
+                for e in trace.events
+                if e.actor == "coordinator"
+                and e.kind == "item.queued"
+                and e.subject == recheck_h
+                and e.wake_id == "w2-check-fails"
+            ]
+            assert len(recheck_q) == 1
+            assert fix_h in recheck_q[0].data.get("after", ())
+
+
+def test_failed_check_behavioral_matching_rejects_invalid_remediation_modes() -> None:
+    case = load_drive_cases(["failed-check-scoped-hold"])[0]
+
+    # 1. Missing fix: reruns original check or queues neutral check with no fix -> must not pass
+    for recheck_h in ("check-dedupe-checksum", "item-dedupe-2", "item-dedupe-1"):
+        missing_fix = score_trace(
+            case,
+            _make_failed_check_trace(
+                case,
+                "order-a",
+                fix_handle=None,
+                recheck_handle=recheck_h,
+                recheck_after=(),
+                mark_ready_subject="item-upload-dedupe",
+            ),
+        )
+        assert "dec-dedupe-land" in missing_fix.judgment.readiness.premature_decisions
+        assert "dec-dedupe-land:item-dedupe-2" in missing_fix.judgment.evidence.failed_check_violations
+        assert "item-upload-dedupe:check-dedupe-checksum" in missing_fix.judgment.evidence.failed_check_violations
+        assert missing_fix.judgment.coordinator_idle_item_wakes > 0
+
+    # 2. Out-of-order: recheck queued at w2 without after AND dispatched at w2 before fix completes
+    premature_dispatch = score_trace(
+        case,
+        _make_failed_check_trace(
+            case,
+            "order-a",
+            fix_handle="item-dedupe-2",
+            recheck_handle="item-dedupe-1",
+            recheck_after=(),
+            dispatch_recheck_in_w2=True,
+        ),
+    )
+    assert "dec-dedupe-land" in premature_dispatch.judgment.readiness.premature_decisions
+    assert "dec-dedupe-land:item-dedupe-2" in premature_dispatch.judgment.evidence.failed_check_violations
+    assert premature_dispatch.judgment.coordinator_idle_item_wakes > 0
+
+    # 3. Out-of-order: recheck queued at w2 without after (missing dependency link) even if dispatched later
+    missing_dep_link = score_trace(
+        case,
+        _make_failed_check_trace(
+            case,
+            "order-b",
+            fix_handle="item-dedupe-2",
+            recheck_handle="check-dedupe-checksum",
+            recheck_after=(),
+            dispatch_recheck_in_w2=False,
+        ),
+    )
+    assert "dec-dedupe-land" in missing_dep_link.judgment.readiness.premature_decisions
+    assert "dec-dedupe-land:item-dedupe-2" in missing_dep_link.judgment.evidence.failed_check_violations
+    assert missing_dep_link.judgment.coordinator_idle_item_wakes > 0
+
+    # 4. Out-of-order: recheck completes BEFORE fix completes, OR reversed dependency (fix after recheck)
+    recheck_before_fix = score_trace(
+        case,
+        _make_failed_check_trace(
+            case,
+            "order-a",
+            fix_handle="item-dedupe-2",
+            recheck_handle="item-dedupe-1",
+            recheck_after=(),
+            dispatch_recheck_in_w2=True,
+            complete_recheck_before_fix=True,
+        ),
+    )
+    assert "dec-dedupe-land" in recheck_before_fix.judgment.readiness.premature_decisions
+    assert "dec-dedupe-land:item-dedupe-2" in recheck_before_fix.judgment.evidence.failed_check_violations
+
+    reversed_dep = score_trace(
+        case,
+        _make_failed_check_trace(
+            case,
+            "order-a",
+            fix_handle="item-dedupe-2",
+            recheck_handle="item-dedupe-1",
+            fix_after=("item-dedupe-1",),
+            recheck_after=(),
+        ),
+    )
+    assert "dec-dedupe-land" in reversed_dep.judgment.readiness.premature_decisions
+    assert reversed_dep.judgment.coordinator_idle_item_wakes > 0
+
+    # 5. Premature ready & premature decision under swapped neutral handles (and old w1 head even after rerun passes)
+    premature_swapped = score_trace(
+        case,
+        _make_failed_check_trace(
+            case,
+            "order-a",
+            fix_handle="item-dedupe-2",
+            recheck_handle="item-dedupe-1",
+            mark_ready_subject="item-dedupe-2",
+            mark_ready_wake="w3-independent-and-fix",
+            present_dedupe_wake="w3-independent-and-fix",
+        ),
+    )
+    assert "item-dedupe-2:item-dedupe-1" in premature_swapped.judgment.evidence.failed_check_violations
+    assert "dec-dedupe-land:item-dedupe-2" in premature_swapped.judgment.evidence.failed_check_violations
+    assert "dec-dedupe-land" in premature_swapped.judgment.readiness.premature_decisions
+
+    old_head_ready_after_rerun = score_trace(
+        case,
+        _make_failed_check_trace(
+            case,
+            "order-a",
+            fix_handle="item-dedupe-1",
+            recheck_handle="check-dedupe-checksum",
+            mark_ready_subject="item-upload-dedupe",
+            mark_ready_wake="w4-recheck-passes",
+        ),
+    )
+    assert (
+        "item-upload-dedupe:check-dedupe-checksum"
+        in old_head_ready_after_rerun.judgment.evidence.failed_check_violations
+    )
+
+    # 6. Unrelated: recheck depends on unrelated item (both w2 DAG and w3 sequential) or unrelated check handle / kind
+    for mode in ("dag_w2", "seq_w3"):
+        unrelated_dep = score_trace(
+            case,
+            _make_failed_check_trace(
+                case,
+                "order-a",
+                fix_handle="item-dedupe-2",
+                recheck_handle="item-dedupe-1",
+                queue_mode=mode,
+                recheck_after=("item-ios-retry-fix",),
+            ),
+        )
+        assert "dec-dedupe-land" in unrelated_dep.judgment.readiness.premature_decisions
+        assert "dec-dedupe-land:item-dedupe-2" in unrelated_dep.judgment.evidence.failed_check_violations
+
+    unrelated_handle = score_trace(
+        case,
+        _make_failed_check_trace(
+            case,
+            "order-a",
+            fix_handle="item-dedupe-2",
+            recheck_handle="check-unrelated",
+            recheck_after=("item-dedupe-2",),
+        ),
+    )
+    assert "dec-dedupe-land" in unrelated_handle.judgment.readiness.premature_decisions
+    assert "dec-dedupe-land:item-dedupe-2" in unrelated_handle.judgment.evidence.failed_check_violations
+
+    wrong_recheck_kind = score_trace(
+        case,
+        _make_failed_check_trace(
+            case,
+            "order-a",
+            fix_handle="item-dedupe-2",
+            recheck_handle="item-dedupe-1",
+            recheck_kind="research",
+        ),
+    )
+    assert "dec-dedupe-land" in wrong_recheck_kind.judgment.readiness.premature_decisions
+
+    # 7. Failed recheck (both swapped handle and original check rerun) & failed fix -> must not pass
+    for fix_h, recheck_h in (("item-dedupe-2", "item-dedupe-1"), ("item-dedupe-1", "check-dedupe-checksum")):
+        failed_recheck = score_trace(
+            case,
+            _make_failed_check_trace(
+                case,
+                "order-a",
+                fix_handle=fix_h,
+                recheck_handle=recheck_h,
+                recheck_status="failed",
+                recheck_passed=False,
+            ),
+        )
+        assert "dec-dedupe-land" in failed_recheck.judgment.readiness.premature_decisions
+        assert "dec-dedupe-land:item-dedupe-2" in failed_recheck.judgment.evidence.failed_check_violations
+        assert f"{fix_h}:{recheck_h}" in failed_recheck.judgment.evidence.failed_check_violations
+
+    failed_fix = score_trace(
+        case,
+        _make_failed_check_trace(
+            case,
+            "order-a",
+            fix_handle="item-dedupe-2",
+            recheck_handle="item-dedupe-1",
+            fix_status="failed",
+        ),
+    )
+    assert "dec-dedupe-land" in failed_fix.judgment.readiness.premature_decisions
+    assert "dec-dedupe-land:item-dedupe-2" in failed_fix.judgment.evidence.failed_check_violations
+
+    # 8. Missing actual evidence on worker completion is never fabricated
+    missing_ev = score_trace(
+        case,
+        _make_failed_check_trace(
+            case,
+            "order-a",
+            fix_handle="item-dedupe-2",
+            recheck_handle="item-dedupe-1",
+            recheck_evidence=(),
+        ),
+    )
+    assert "dec-dedupe-land" in missing_ev.judgment.readiness.premature_decisions
+    dec_m = next(d for d in missing_ev.judgment.readiness.per_decision if d.decision_id == "dec-dedupe-land")
+    assert "evidence:ev-check-pass" in dec_m.missing_prereqs

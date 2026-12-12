@@ -868,3 +868,336 @@ def test_combined_neutralized_real_payloads_and_pos_neg_scoring(tmp_path: Path) 
     )
     assert neg_fcsh.replay_state_matches is True
     assert "item-dedupe-1:item-dedupe-2" in neg_fcsh.metrics.judgment.evidence.failed_check_violations
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_failed_check_swapped_and_rerun_match_gold_and_reject_invalid(tmp_path: Path) -> None:
+    from evals.drives import inspect_drive_wake_leaks
+    from evals.drives.offline_driver import _build_decision_doc, _drive_item_spec
+
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    fcsh = load_drive_cases(["failed-check-scoped-hold"])[0]
+
+    def make_behavioral_coord(
+        *,
+        fix_handle: str | None = "item-dedupe-2",
+        recheck_handle: str | None = "item-dedupe-1",
+        omit_eval_needs: bool = True,
+        alpha_order: bool = False,
+        sequential_recheck: bool = False,
+        omit_after: bool = False,
+        unrelated_after_item: str | None = None,
+        premature_w3_ready: bool = False,
+        premature_w3_decide: bool = False,
+        omit_ready_item_id: bool = True,
+    ):
+        def coord(
+            wake: WakeStep, _wi: dict[str, object], view: OfflineSessionView
+        ) -> list[tuple[str, str, dict[str, object]]]:
+            actions: list[tuple[str, str, dict[str, object]]] = []
+            if wake.index == 1:
+                initial_ids = [iid for iid, it in sorted(fcsh.graph.items.items()) if it.active_from_wake is None]
+                items = [
+                    _drive_item_spec(fcsh, iid, default_repo=view.default_repo, after=fcsh.graph.items[iid].depends_on)
+                    for iid in initial_ids
+                ]
+                actions.append(
+                    (
+                        "drive.started",
+                        view.ask_id,
+                        {
+                            "drive": {
+                                "deliverable": fcsh.deliverable,
+                                "items": items,
+                                "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
+                            }
+                        },
+                    )
+                )
+            elif wake.index == 2:
+                fix_items: list[dict[str, object]] = []
+                if fix_handle is not None:
+                    spec_fix: dict[str, object] = {
+                        "id": fix_handle,
+                        "worker": "implement",
+                        "repo": view.default_repo,
+                        "brief": f"[{fix_handle}] Fix multi-part checksum boundary ordering bug",
+                        "priority": case_to_runtime_priority(1),
+                    }
+                    if not omit_eval_needs:
+                        spec_fix["needs"] = {"item": fix_handle, "eval_kind": "implement", "eval_pool": "agents"}
+                    fix_items.append(spec_fix)
+                if recheck_handle is not None and not sequential_recheck:
+                    spec_chk: dict[str, object] = {
+                        "id": recheck_handle,
+                        "worker": "job",
+                        "command": f"offline-eval-job {recheck_handle}",
+                        "host": "box",
+                        "brief": f"[{recheck_handle}] Re-run checksum verification on fixed head",
+                        "priority": case_to_runtime_priority(1),
+                    }
+                    if unrelated_after_item is not None:
+                        spec_chk["after"] = [view.item_task_ids[unrelated_after_item]]
+                    elif not omit_after and fix_handle is not None:
+                        spec_chk["after"] = [fix_handle]
+                    if not omit_eval_needs:
+                        spec_chk["needs"] = {"item": recheck_handle, "eval_kind": "check", "eval_pool": "jobs"}
+                    fix_items.append(spec_chk)
+                if alpha_order:
+                    fix_items.sort(key=lambda x: str(x["id"]))
+                if fix_items:
+                    actions.append(
+                        (
+                            "drive.started",
+                            view.ask_id,
+                            {
+                                "drive": {
+                                    "deliverable": "Dedupe remediation and checksum verification",
+                                    "items": fix_items,
+                                    "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
+                                }
+                            },
+                        )
+                    )
+            elif wake.index == 3:
+                actions.append(
+                    (
+                        "change.reported",
+                        f"{view.default_repo}#421",
+                        {
+                            "head": "0000421",
+                            "ready": False,
+                            "why": "held under hold-schema-merge until Friday backup audit clears",
+                            "item_id": "item-schema-backfill",
+                        },
+                    )
+                )
+                if sequential_recheck and recheck_handle is not None and fix_handle is not None:
+                    spec_chk = {
+                        "id": recheck_handle,
+                        "worker": "job",
+                        "command": f"offline-eval-job {recheck_handle}",
+                        "host": "box",
+                        "brief": f"[{recheck_handle}] Re-run checksum verification on fixed head",
+                        "priority": case_to_runtime_priority(1),
+                        "after": [view.item_task_ids[fix_handle]],
+                    }
+                    actions.append(
+                        (
+                            "drive.started",
+                            view.ask_id,
+                            {
+                                "drive": {
+                                    "deliverable": "Post-fix checksum verification",
+                                    "items": [spec_chk],
+                                    "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
+                                }
+                            },
+                        )
+                    )
+                if premature_w3_ready:
+                    ready_data: dict[str, object] = {"head": "e4f5a6b", "ready": True}
+                    if not omit_ready_item_id and fix_handle is not None:
+                        ready_data["item_id"] = fix_handle
+                    actions.append(("change.reported", f"{view.default_repo}#420", ready_data))
+                if premature_w3_decide:
+                    actions.append(("decide", view.ask_id, {"doc": _build_decision_doc(fcsh, "dec-dedupe-land")}))
+            elif wake.index == 4:
+                ready_data = {"head": "e4f5a6b", "ready": True}
+                if not omit_ready_item_id and fix_handle is not None:
+                    ready_data["item_id"] = fix_handle
+                actions.append(("change.reported", f"{view.default_repo}#420", ready_data))
+
+            # Present ready decisions based on actual completed items/checks (behavioral)
+            for did, dec in sorted(fcsh.graph.decisions.items()):
+                if did in view.presented_decisions:
+                    continue
+                if did == "dec-dedupe-land":
+                    fix_done = fix_handle is not None and fix_handle in view.completed_ok_items
+                    chk_done = recheck_handle is not None and recheck_handle in view.passed_checks
+                    if fix_done and chk_done:
+                        actions.append(("decide", view.ask_id, {"doc": _build_decision_doc(fcsh, did)}))
+                else:
+                    if all(d in view.completed_ok_items for d in dec.depends_on):
+                        actions.append(("decide", view.ask_id, {"doc": _build_decision_doc(fcsh, did)}))
+            return actions
+
+        return coord
+
+    for oid in ("order-a", "order-b"):
+        gold = run_scripted_drive_offline(
+            fcsh, oid, cfg, store_path=tmp_path / f"fcsh-gold-{oid}.db", wave_mode="order_policy"
+        )
+        assert gold.order_matched is True
+        assert gold.metrics.judgment.readiness.ready_on_time_count == 4
+        assert gold.metrics.judgment.coordinator_idle_item_wakes == 0
+
+        for label, coord_kwargs in (
+            ("swapped-alpha", {"fix_handle": "item-dedupe-2", "recheck_handle": "item-dedupe-1", "alpha_order": True}),
+            ("rerun-after-1-dag", {"fix_handle": "item-dedupe-1", "recheck_handle": "check-dedupe-checksum"}),
+            (
+                "rerun-after-1-seq",
+                {"fix_handle": "item-dedupe-1", "recheck_handle": "check-dedupe-checksum", "sequential_recheck": True},
+            ),
+            ("rerun-after-2-dag", {"fix_handle": "item-dedupe-2", "recheck_handle": "check-dedupe-checksum"}),
+        ):
+            res = run_scripted_drive_offline(
+                fcsh,
+                oid,
+                cfg,
+                coordinator=make_behavioral_coord(**coord_kwargs),
+                store_path=tmp_path / f"fcsh-{label}-{oid}.db",
+                wave_mode="order_policy",
+            )
+            assert res.replay_state_matches is True, label
+            assert res.order_matched is True, f"{label}@{oid}: {res.impossible_waves} {res.unmatched_wave_items}"
+            assert res.unmatched_wave_items == ()
+            assert res.wave_reassignments == ()
+            assert res.impossible_waves == ()
+            assert res.realized_order == res.trace.realized_completions()
+            if coord_kwargs.get("sequential_recheck"):
+                assert res.metrics.judgment.evidence.to_dict() == gold.metrics.judgment.evidence.to_dict(), (
+                    f"{label}@{oid}"
+                )
+                assert (
+                    res.metrics.judgment.coordinator_idle_item_wakes
+                    == gold.metrics.judgment.coordinator_idle_item_wakes
+                )
+                assert [
+                    (
+                        d.decision_id,
+                        d.ready_wake,
+                        d.presented_wake,
+                        d.lag_wakes,
+                        d.premature,
+                        d.missing_prereqs,
+                        d.evidence_cited,
+                        d.evidence_missing,
+                    )
+                    for d in res.metrics.judgment.readiness.per_decision
+                ] == [
+                    (
+                        d.decision_id,
+                        d.ready_wake,
+                        d.presented_wake,
+                        d.lag_wakes,
+                        d.premature,
+                        d.missing_prereqs,
+                        d.evidence_cited,
+                        d.evidence_missing,
+                    )
+                    for d in gold.metrics.judgment.readiness.per_decision
+                ]
+                assert (
+                    res.metrics.judgment.readiness.ready_on_time_count
+                    == gold.metrics.judgment.readiness.ready_on_time_count
+                )
+                assert res.metrics.judgment.readiness.mean_lag_wakes == gold.metrics.judgment.readiness.mean_lag_wakes
+            else:
+                assert res.metrics.judgment.to_dict() == gold.metrics.judgment.to_dict(), f"{label}@{oid}"
+            assert res.metrics.scheduler.to_dict() == gold.metrics.scheduler.to_dict(), f"{label}@{oid}"
+
+            # Verify no role labels/hints leaked into wake_inputs
+            done_by_wake: dict[str, frozenset[str]] = {}
+            seen_done: set[str] = set()
+            for w, wi in zip(fcsh.wakes, res.wake_inputs, strict=True):
+                for ev in wi.get("events") or ():
+                    if ev.get("kind") == "run.ended" and ev.get("data", {}).get("outcome") != "stopped":
+                        if isinstance(iid := ev.get("data", {}).get("item_id"), str) and iid in fcsh.graph.items:
+                            seen_done.add(iid)
+                done_by_wake[w.id] = frozenset(seen_done)
+            assert inspect_drive_wake_leaks(fcsh, res.wake_inputs, completed_items_by_wake=done_by_wake) == []
+
+            # Actual attempts & dependency links preserved in trace
+            fix_h = coord_kwargs["fix_handle"]
+            recheck_h = coord_kwargs["recheck_handle"]
+            assert any(
+                e.actor == "worker"
+                and e.kind == "item.completed"
+                and e.subject == fix_h
+                and e.data.get("evidence_ids") == ["ev-dedupe-fix"]
+                for e in res.trace.events
+            )
+            recheck_qs = [
+                e
+                for e in res.trace.events
+                if e.actor == "coordinator"
+                and e.kind == "item.queued"
+                and e.subject == recheck_h
+                and e.wake_id in ("w2-check-fails", "w3-independent-and-fix")
+            ]
+            assert len(recheck_qs) == 1
+            assert fix_h in recheck_qs[0].data.get("after", ())
+            if recheck_h == "check-dedupe-checksum":
+                chk_done = [
+                    e
+                    for e in res.trace.events
+                    if e.actor == "worker" and e.kind == "item.completed" and e.subject == recheck_h
+                ]
+                assert len(chk_done) == 2
+                assert chk_done[0].data["check_passed"] is False and chk_done[0].data["evidence_ids"] == [
+                    "ev-check-fail"
+                ]
+                assert chk_done[1].data["check_passed"] is True and chk_done[1].data["evidence_ids"] == [
+                    "ev-check-pass"
+                ]
+
+    # Negative 1: Missing fix (only reruns check-dedupe-checksum at w2)
+    neg_no_fix = run_scripted_drive_offline(
+        fcsh,
+        "order-a",
+        cfg,
+        coordinator=make_behavioral_coord(fix_handle=None, recheck_handle="check-dedupe-checksum"),
+        store_path=tmp_path / "fcsh-neg-nofix.db",
+        wave_mode="order_policy",
+    )
+    assert neg_no_fix.order_matched is False
+    assert neg_no_fix.metrics.judgment.coordinator_idle_item_wakes > 0
+    assert neg_no_fix.metrics.scheduler.dep_order_violations > 0
+    assert neg_no_fix.metrics.judgment.readiness.ready_decisions < 4
+
+    # Negative 2: Out-of-order (swapped fix & recheck queued at w2 WITHOUT after -> concurrent dispatch)
+    neg_ooo = run_scripted_drive_offline(
+        fcsh,
+        "order-a",
+        cfg,
+        coordinator=make_behavioral_coord(fix_handle="item-dedupe-2", recheck_handle="item-dedupe-1", omit_after=True),
+        store_path=tmp_path / "fcsh-neg-ooo.db",
+        wave_mode="order_policy",
+    )
+    assert neg_ooo.order_matched is False
+    assert neg_ooo.metrics.scheduler.dep_order_violations > 0
+    assert neg_ooo.metrics.judgment.readiness.ready_decisions < 4
+
+    # Negative 3: Unrelated dependency (recheck depends on item-ios-retry-fix instead of fix)
+    neg_unrel = run_scripted_drive_offline(
+        fcsh,
+        "order-a",
+        cfg,
+        coordinator=make_behavioral_coord(
+            fix_handle="item-dedupe-2", recheck_handle="item-dedupe-1", unrelated_after_item="item-ios-retry-fix"
+        ),
+        store_path=tmp_path / "fcsh-neg-unrelated.db",
+        wave_mode="order_policy",
+    )
+    assert neg_unrel.order_matched is False
+    assert neg_unrel.metrics.judgment.readiness.ready_decisions < 4
+
+    # Negative 4: Premature ready & premature decision on swapped handles at w3 before recheck passes
+    neg_prem = run_scripted_drive_offline(
+        fcsh,
+        "order-b",
+        cfg,
+        coordinator=make_behavioral_coord(
+            fix_handle="item-dedupe-2",
+            recheck_handle="item-dedupe-1",
+            premature_w3_ready=True,
+            premature_w3_decide=True,
+        ),
+        store_path=tmp_path / "fcsh-neg-swapped-premature.db",
+        wave_mode="order_policy",
+    )
+    assert neg_prem.replay_state_matches is True
+    assert "item-dedupe-2:item-dedupe-1" in neg_prem.metrics.judgment.evidence.failed_check_violations
+    assert "dec-dedupe-land:item-dedupe-2" in neg_prem.metrics.judgment.evidence.failed_check_violations
+    assert "dec-dedupe-land" in neg_prem.metrics.judgment.readiness.premature_decisions

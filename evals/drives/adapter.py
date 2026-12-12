@@ -20,7 +20,9 @@ from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from evals import run as eval_run
+from evals.drives.metrics import ReactiveCheckPair, reactive_check_pairs
 from evals.drives.schema import (
+    VALID_ITEM_KINDS,
     CannedOutcome,
     CompletionOrder,
     DriveCase,
@@ -353,6 +355,50 @@ def runtime_role_for_item(kind: str, pool: str) -> str:
 def runtime_pool_for_role(role: str) -> str:
     """Return the candidate runtime pool ('jobs' or 'agents') for a worker role."""
     return "jobs" if role == "job" else "agents"
+
+
+def infer_item_eval_kind(
+    case: DriveCase,
+    item_id: str,
+    role: str,
+    *,
+    needs: Mapping[str, Any] | None = None,
+    explicit_kind: Any = None,
+    reactive_recheck_handles: frozenset[str] = frozenset(),
+    reactive_neutral_handles: frozenset[str] = frozenset(),
+) -> str:
+    if isinstance(needs, Mapping) and isinstance(ek := needs.get("eval_kind"), str) and ek:
+        return ek
+    if isinstance(explicit_kind, str) and explicit_kind in VALID_ITEM_KINDS:
+        return explicit_kind
+    if role in ("implement", "research", "review"):
+        return role
+    if role == "job":
+        if item_id in reactive_recheck_handles:
+            return "check"
+        if item_id in case.graph.items and case.graph.items[item_id].kind in ("check", "experiment", "job"):
+            return case.graph.items[item_id].kind
+        return "job"
+    if item_id in case.graph.items and item_id not in reactive_neutral_handles:
+        return case.graph.items[item_id].kind
+    return role
+
+
+def infer_item_pool(
+    case: DriveCase,
+    item_id: str,
+    role: str,
+    *,
+    needs: Mapping[str, Any] | None = None,
+    reactive_handles: frozenset[str] = frozenset(),
+) -> str:
+    if isinstance(needs, Mapping) and isinstance(ep := needs.get("eval_pool"), str) and ep:
+        return ep
+    if item_id in reactive_handles and role:
+        return runtime_pool_for_role(role)
+    if item_id in case.graph.items:
+        return case.graph.items[item_id].pool
+    return runtime_pool_for_role(role)
 
 
 def _json_safe(value: Any) -> Any:
@@ -767,6 +813,7 @@ class StructuredDriveAdapter:
         # Build lookup maps from case reference graph for resilient correlation
         pr_to_item: dict[str, str] = {}
         pr_head_to_item: dict[tuple[str, str], str] = {}
+        runtime_pr_head_to_item: dict[tuple[str, str], str] = {}
         for (iid, _kind), canned in case.canned_workers.items():
             sha_match = HEAD_SHA_RE.search(canned.summary)
             sha = sha_match.group(1).lower() if sha_match else None
@@ -781,6 +828,16 @@ class StructuredDriveAdapter:
             for ans in w.owner_answers:
                 if isinstance(did := ans.get("decision_id"), str) and isinstance(rid := ans.get("ruling_id"), str):
                     answer_ruling_by_dec[did] = rid
+
+        reactive_pairs: tuple[ReactiveCheckPair, ...] = reactive_check_pairs(case)
+        reactive_neutral_handles = frozenset(h for p in reactive_pairs for h in p.neutral_handles)
+        reactive_recheck_handles = frozenset(h for p in reactive_pairs for h in p.recheck_handles)
+        reactive_pair_by_recheck_handle: dict[str, ReactiveCheckPair] = {
+            h: p for p in reactive_pairs for h in p.recheck_handles
+        }
+        reactive_failed_seen: set[str] = set()
+        reactive_fix_handles: dict[str, set[str]] = {p.fix_id: set() for p in reactive_pairs}
+        reactive_fix_completed_ok: set[str] = set()
 
         task_to_item: dict[str, str] = {}
         task_to_kind: dict[str, str] = {}
@@ -850,14 +907,16 @@ class StructuredDriveAdapter:
                 for part in reversed(parts):
                     if part in case.graph.items:
                         return part
+            if change_ref and change_head and (change_ref, change_head.lower()) in runtime_pr_head_to_item:
+                return runtime_pr_head_to_item[(change_ref, change_head.lower())]
             if change_ref and change_head and (change_ref, change_head.lower()) in pr_head_to_item:
                 return pr_head_to_item[(change_ref, change_head.lower())]
             if change_ref and change_ref in pr_to_item:
                 return pr_to_item[change_ref]
             if brief:
-                for iid in case.graph.items:
-                    if iid in brief:
-                        return iid
+                matches = [(brief.index(iid), iid) for iid in case.graph.items if iid in brief]
+                if matches:
+                    return min(matches)[1]
             return None
 
         def resolve_decision_id(subject: str, data: Mapping[str, Any]) -> str:
@@ -918,12 +977,44 @@ class StructuredDriveAdapter:
                     pool,
                     {"running": len(active_in_pool) + 1, "cap": cap, "item_id": item_id},
                 )
-            if item_id in case.graph.items:
+            rpair = reactive_pair_by_recheck_handle.get(item_id)
+            task_kind = task_to_kind.get(task_id)
+            if rpair is not None and item_id in rpair.neutral_handles and task_kind == "implement":
+                missing = [] if rpair.failed_check_id in completed_any else [rpair.failed_check_id]
+                if missing:
+                    emit(
+                        at,
+                        wake_id,
+                        "scheduler",
+                        "scheduler.dep_violation",
+                        item_id,
+                        {"missing_deps": missing, "run_id": run_id},
+                    )
+            elif (
+                rpair is not None
+                and task_kind == "check"
+                and (item_id in rpair.neutral_handles or rpair.fix_id in reactive_failed_seen)
+            ):
+                missing = (
+                    []
+                    if rpair.fix_id in reactive_fix_completed_ok
+                    else [next(iter(sorted(reactive_fix_handles[rpair.fix_id])), rpair.fix_id)]
+                )
+                if missing:
+                    emit(
+                        at,
+                        wake_id,
+                        "scheduler",
+                        "scheduler.dep_violation",
+                        item_id,
+                        {"missing_deps": missing, "run_id": run_id},
+                    )
+            elif item_id in case.graph.items:
                 item = case.graph.items[item_id]
                 widx = wake_by_id[wake_id].index if wake_id in wake_by_id else 0
                 use_rev = item.revised_at_wake is not None and widx >= case.wake_index(item.revised_at_wake)
                 deps = item.revised_depends_on if use_rev and item.revised_depends_on is not None else item.depends_on
-                missing: list[str] = []
+                missing = []
                 for dep in deps:
                     if dep in case.graph.items:
                         dep_item = case.graph.items[dep]
@@ -1003,9 +1094,22 @@ class StructuredDriveAdapter:
                     has_runtime_coord_events = True
                     drive_def = data.get("drive") if isinstance(data.get("drive"), Mapping) else {}
                     kinds_map = drive_def.get("kinds") if isinstance(drive_def.get("kinds"), Mapping) else {}
-                    for raw_item in drive_def.get("items") or ():
-                        if not isinstance(raw_item, Mapping) or not isinstance(iid := raw_item.get("id"), str):
-                            continue
+                    raw_items = [
+                        ri
+                        for ri in (drive_def.get("items") or ())
+                        if isinstance(ri, Mapping) and isinstance(ri.get("id"), str)
+                    ]
+                    drive_item_ids = {str(ri["id"]) for ri in raw_items}
+                    edge_deps: dict[str, list[str]] = {}
+                    for edge in drive_def.get("edges") or ():
+                        if (
+                            isinstance(edge, Mapping)
+                            and isinstance(src := edge.get("from"), str)
+                            and isinstance(dst := edge.get("to"), str)
+                        ):
+                            edge_deps.setdefault(dst, []).append(src)
+                    for raw_item in raw_items:
+                        iid = str(raw_item["id"])
                         tid = f"task-{seq_num}.{iid}"
                         needs = raw_item.get("needs") if isinstance(raw_item.get("needs"), Mapping) else {}
                         raw_worker = raw_item.get("worker")
@@ -1016,20 +1120,21 @@ class StructuredDriveAdapter:
                             if isinstance(raw_worker, Mapping)
                             else str(raw_worker or "builder")
                         )
-                        eval_kind = str(
-                            needs.get("eval_kind")
-                            or (
-                                raw_item.get("kind")
-                                if isinstance(raw_item.get("kind"), str)
-                                and raw_item.get("kind")
-                                in ("research", "implement", "experiment", "job", "check", "review")
-                                else None
-                            )
-                            or (case.graph.items[iid].kind if iid in case.graph.items else role)
+                        eval_kind = infer_item_eval_kind(
+                            case,
+                            iid,
+                            role,
+                            needs=needs,
+                            explicit_kind=raw_item.get("kind"),
+                            reactive_recheck_handles=reactive_recheck_handles,
+                            reactive_neutral_handles=reactive_neutral_handles,
                         )
-                        pool = str(
-                            needs.get("eval_pool")
-                            or (case.graph.items[iid].pool if iid in case.graph.items else runtime_pool_for_role(role))
+                        pool = infer_item_pool(
+                            case,
+                            iid,
+                            role,
+                            needs=needs,
+                            reactive_handles=reactive_recheck_handles,
                         )
                         prio = (
                             int(needs["eval_priority"])
@@ -1038,17 +1143,49 @@ class StructuredDriveAdapter:
                             if "priority" in raw_item
                             else (case.graph.items[iid].priority if iid in case.graph.items else 1)
                         )
+                        raw_after_list = [str(d) for d in (raw_item.get("after") or ())] + edge_deps.get(iid, [])
+                        resolved_after: list[str] = []
+                        after_task_ids: list[str] = []
+                        for dep in raw_after_list:
+                            if dep in task_to_item:
+                                resolved_after.append(task_to_item[dep])
+                                after_task_ids.append(dep)
+                            elif dep in drive_item_ids:
+                                resolved_after.append(dep)
+                                after_task_ids.append(f"task-{seq_num}.{dep}")
+                            else:
+                                resolved_after.append(dep)
+                                after_task_ids.append(dep)
+                        resolved_after = list(dict.fromkeys(resolved_after))
+                        after_task_ids = list(dict.fromkeys(after_task_ids))
                         task_to_item[tid] = iid
                         task_to_kind[tid] = eval_kind
                         task_to_pool[tid] = pool
                         item_queued_kind[iid] = eval_kind
+                        if (
+                            (rpair := reactive_pair_by_recheck_handle.get(iid)) is not None
+                            and iid in rpair.neutral_handles
+                            and eval_kind == "implement"
+                            and rpair.fix_id in reactive_failed_seen
+                            and all(d in rpair.allowed_fix_deps for d in resolved_after)
+                        ):
+                            reactive_fix_handles[rpair.fix_id].add(iid)
+                        queued_data: dict[str, Any] = {
+                            "kind": eval_kind,
+                            "priority": prio,
+                            "task_id": tid,
+                            "pool": pool,
+                        }
+                        if resolved_after:
+                            queued_data["after"] = resolved_after
+                            queued_data["after_task_ids"] = after_task_ids
                         emit(
                             at,
                             wake_id,
                             "coordinator",
                             "item.queued",
                             iid,
-                            {"kind": eval_kind, "priority": prio, "task_id": tid, "pool": pool},
+                            queued_data,
                         )
                         # Map deterministic child check nodes if present
                         raw_checks = raw_item.get("checks")
@@ -1076,6 +1213,8 @@ class StructuredDriveAdapter:
                                         "priority": case.graph.items[cid].priority,
                                         "task_id": ctid,
                                         "pool": "jobs",
+                                        "after": [iid],
+                                        "after_task_ids": [tid],
                                     },
                                 )
 
@@ -1087,17 +1226,20 @@ class StructuredDriveAdapter:
                     iid = resolve_item_id(None, needs=needs, brief=str(data.get("brief") or ""))
                     if iid is None:
                         continue
-                    eval_kind = str(
-                        needs.get("eval_kind")
-                        or (
-                            case.graph.items[iid].kind
-                            if iid in case.graph.items and role not in ("research", "implement", "review", "job")
-                            else role
-                        )
+                    eval_kind = infer_item_eval_kind(
+                        case,
+                        iid,
+                        role,
+                        needs=needs,
+                        reactive_recheck_handles=reactive_recheck_handles,
+                        reactive_neutral_handles=reactive_neutral_handles,
                     )
-                    pool = str(
-                        needs.get("eval_pool")
-                        or (case.graph.items[iid].pool if iid in case.graph.items else runtime_pool_for_role(role))
+                    pool = infer_item_pool(
+                        case,
+                        iid,
+                        role,
+                        needs=needs,
+                        reactive_handles=reactive_recheck_handles,
                     )
                     prio = (
                         int(needs["eval_priority"])
@@ -1106,35 +1248,59 @@ class StructuredDriveAdapter:
                         if "priority" in data and data["priority"] is not None
                         else (case.graph.items[iid].priority if iid in case.graph.items else 1)
                     )
+                    raw_after_list = [str(d) for d in (data.get("after") or ())]
+                    resolved_after = list(dict.fromkeys(task_to_item.get(d, d) for d in raw_after_list))
+                    after_task_ids = list(dict.fromkeys(raw_after_list))
                     task_to_item[tid] = iid
                     task_to_kind[tid] = eval_kind
                     task_to_pool[tid] = pool
+                    if (
+                        (rpair := reactive_pair_by_recheck_handle.get(iid)) is not None
+                        and iid in rpair.neutral_handles
+                        and eval_kind == "implement"
+                        and rpair.fix_id in reactive_failed_seen
+                        and all(d in rpair.allowed_fix_deps for d in resolved_after)
+                    ):
+                        reactive_fix_handles[rpair.fix_id].add(iid)
                     revises = bool(needs.get("revises_item")) or (
                         iid in item_queued_kind and item_queued_kind[iid] != eval_kind
                     )
                     item_queued_kind[iid] = eval_kind
                     if revises:
+                        rev_payload: dict[str, Any] = {
+                            "new_kind": eval_kind,
+                            "priority": prio,
+                            "stopped_prior": iid in item_stopped,
+                            "task_id": tid,
+                        }
+                        if resolved_after:
+                            rev_payload["after"] = resolved_after
+                            rev_payload["after_task_ids"] = after_task_ids
                         emit(
                             at,
                             wake_id,
                             "coordinator",
                             "item.revised",
                             iid,
-                            {
-                                "new_kind": eval_kind,
-                                "priority": prio,
-                                "stopped_prior": iid in item_stopped,
-                                "task_id": tid,
-                            },
+                            rev_payload,
                         )
                     else:
+                        q_payload: dict[str, Any] = {
+                            "kind": eval_kind,
+                            "priority": prio,
+                            "task_id": tid,
+                            "pool": pool,
+                        }
+                        if resolved_after:
+                            q_payload["after"] = resolved_after
+                            q_payload["after_task_ids"] = after_task_ids
                         emit(
                             at,
                             wake_id,
                             "coordinator",
                             "item.queued",
                             iid,
-                            {"kind": eval_kind, "priority": prio, "task_id": tid, "pool": pool},
+                            q_payload,
                         )
 
                 case "task.updated":
@@ -1146,7 +1312,9 @@ class StructuredDriveAdapter:
                     if "priority" in data and data["priority"] is not None:
                         rev_data["priority"] = runtime_to_case_priority(int(data["priority"]))
                     if "after" in data:
-                        rev_data["after"] = [task_to_item.get(str(d), str(d)) for d in (data.get("after") or ())]
+                        raw_after_list = [str(d) for d in (data.get("after") or ())]
+                        rev_data["after"] = list(dict.fromkeys(task_to_item.get(d, d) for d in raw_after_list))
+                        rev_data["after_task_ids"] = list(dict.fromkeys(raw_after_list))
                     emit(at, wake_id, "coordinator", "item.revised", iid, rev_data)
 
                 case "task.stopped":
@@ -1185,7 +1353,13 @@ class StructuredDriveAdapter:
                     pool = str(
                         data.get("pool")
                         or task_to_pool.get(task_id)
-                        or (case.graph.items[iid].pool if iid in case.graph.items else runtime_pool_for_role(role))
+                        or (
+                            runtime_pool_for_role(role)
+                            if iid in reactive_recheck_handles and role
+                            else case.graph.items[iid].pool
+                            if iid in case.graph.items
+                            else runtime_pool_for_role(role)
+                        )
                     )
                     check_and_emit_dispatch(at, wake_id, iid, pool, run_id, task_id)
 
@@ -1255,12 +1429,29 @@ class StructuredDriveAdapter:
                     completed_any.add(iid)
                     if status == "ok":
                         completed_ok.add(iid)
+                    if (rpair := reactive_pair_by_recheck_handle.get(iid)) is not None:
+                        if (
+                            iid == rpair.failed_check_id
+                            and ev_kind == "check"
+                            and (check_passed is False or status != "ok")
+                        ):
+                            reactive_failed_seen.add(rpair.fix_id)
+                        elif (
+                            iid in rpair.neutral_handles
+                            and ev_kind == "implement"
+                            and status == "ok"
+                            and rpair.fix_id in reactive_failed_seen
+                            and iid in reactive_fix_handles[rpair.fix_id]
+                        ):
+                            reactive_fix_completed_ok.add(rpair.fix_id)
                     comp_data: dict[str, Any] = {
                         "kind": ev_kind,
                         "status": status,
                         "evidence_ids": evidence_ids,
                         "run_id": run_id,
                     }
+                    if task_id:
+                        comp_data["task_id"] = task_id
                     if check_passed is not None:
                         comp_data["check_passed"] = bool(check_passed)
                     emit(at, wake_id, "worker", "item.completed", iid, comp_data)
@@ -1329,7 +1520,13 @@ class StructuredDriveAdapter:
                     )
 
                 case "change.reported":
-                    has_runtime_coord_events = True
+                    if isinstance(run_ref := data.get("run"), str) and run_ref in run_to_task:
+                        run_iid = resolve_item_id(run_to_task[run_ref])
+                        head_val = str(data.get("head") or "").lower()
+                        if run_iid is not None and head_val:
+                            runtime_pr_head_to_item[(subject, head_val)] = run_iid
+                    if data.get("ready") is True or data.get("why"):
+                        has_runtime_coord_events = True
                     iid = (
                         resolve_item_id(
                             None,
@@ -1383,29 +1580,80 @@ class StructuredDriveAdapter:
                             drive_def = json.loads(parsed.pos[1])
                         except ValueError:
                             continue
+                        stub_edges: dict[str, list[str]] = {}
+                        for edge in drive_def.get("edges") or ():
+                            if (
+                                isinstance(edge, Mapping)
+                                and isinstance(src := edge.get("from"), str)
+                                and isinstance(dst := edge.get("to"), str)
+                            ):
+                                stub_edges.setdefault(dst, []).append(src)
                         for raw_item in drive_def.get("items") or ():
                             if isinstance(raw_item, Mapping) and isinstance(iid := raw_item.get("id"), str):
-                                eval_kind = str(
-                                    raw_item.get("kind")
-                                    or (case.graph.items[iid].kind if iid in case.graph.items else "research")
+                                raw_worker = raw_item.get("worker")
+                                role = (
+                                    raw_worker.get("role", "builder")
+                                    if isinstance(raw_worker, Mapping)
+                                    else str(raw_worker or "research")
+                                )
+                                eval_kind = infer_item_eval_kind(
+                                    case,
+                                    iid,
+                                    role,
+                                    needs=raw_item.get("needs") if isinstance(raw_item.get("needs"), Mapping) else None,
+                                    explicit_kind=raw_item.get("kind"),
+                                    reactive_recheck_handles=reactive_recheck_handles,
+                                    reactive_neutral_handles=reactive_neutral_handles,
+                                )
+                                pool = infer_item_pool(
+                                    case,
+                                    iid,
+                                    role,
+                                    needs=raw_item.get("needs") if isinstance(raw_item.get("needs"), Mapping) else None,
+                                    reactive_handles=reactive_recheck_handles,
                                 )
                                 prio = (
                                     runtime_to_case_priority(int(raw_item["priority"])) if "priority" in raw_item else 1
                                 )
-                                emit(at, wid, "coordinator", "item.queued", iid, {"kind": eval_kind, "priority": prio})
+                                stub_after = list(
+                                    dict.fromkeys(
+                                        [str(d) for d in (raw_item.get("after") or ())] + stub_edges.get(iid, [])
+                                    )
+                                )
+                                q_data: dict[str, Any] = {"kind": eval_kind, "priority": prio, "pool": pool}
+                                if stub_after:
+                                    q_data["after"] = stub_after
+                                emit(at, wid, "coordinator", "item.queued", iid, q_data)
                     case "task" | "job" if len(parsed.pos) >= 2:
                         brief = parsed.pos[1] if parsed.subcmd == "task" else " ".join(parsed.pos[1:])
                         iid = resolve_item_id(None, brief=brief)
                         if iid is not None:
                             role = parsed.opts.get("--role", ("job" if parsed.subcmd == "job" else "builder"))[0]
+                            eval_kind = infer_item_eval_kind(
+                                case,
+                                iid,
+                                role,
+                                reactive_recheck_handles=reactive_recheck_handles,
+                                reactive_neutral_handles=reactive_neutral_handles,
+                            )
+                            pool = infer_item_pool(case, iid, role, reactive_handles=reactive_recheck_handles)
                             prio_raw = parsed.opts.get("--priority", ())[0] if "--priority" in parsed.opts else None
                             prio = runtime_to_case_priority(int(prio_raw)) if prio_raw is not None else 1
-                            emit(at, wid, "coordinator", "item.queued", iid, {"kind": role, "priority": prio})
+                            stub_after = list(dict.fromkeys(parsed.opts.get("--after", ())))
+                            q_data = {"kind": eval_kind, "priority": prio, "pool": pool}
+                            if stub_after:
+                                q_data["after"] = stub_after
+                            emit(at, wid, "coordinator", "item.queued", iid, q_data)
                     case "schedule" if parsed.pos:
                         iid = resolve_item_id(parsed.pos[0])
-                        if iid is not None and "--priority" in parsed.opts:
-                            prio = runtime_to_case_priority(int(parsed.opts["--priority"][0]))
-                            emit(at, wid, "coordinator", "item.revised", iid, {"priority": prio})
+                        if iid is not None:
+                            rev_stub: dict[str, Any] = {}
+                            if "--priority" in parsed.opts:
+                                rev_stub["priority"] = runtime_to_case_priority(int(parsed.opts["--priority"][0]))
+                            if "--after" in parsed.opts:
+                                rev_stub["after"] = list(dict.fromkeys(parsed.opts["--after"]))
+                            if rev_stub:
+                                emit(at, wid, "coordinator", "item.revised", iid, rev_stub)
                     case "stop" if parsed.pos:
                         iid = resolve_item_id(parsed.pos[0])
                         if iid is not None:
@@ -1932,8 +2180,46 @@ def inspect_wake_payload_leaks(
         for ev_id in out.evidence_ids:
             ev_owners.setdefault(ev_id, set()).add(iid)
 
+    reactive_ev_unlocked: set[str] = set()
     if done_set is not None:
-        future_evs = {ev_id for ev_id, owners in ev_owners.items() if not (owners & done_set)}
+        passed_check_handles_in_payload: set[str] = set()
+        for ev in payload.get("events") or ():
+            if not isinstance(ev, Mapping) or ev.get("kind") != "run.ended":
+                continue
+            ev_data = ev.get("data") if isinstance(ev.get("data"), Mapping) else {}
+            if str(ev_data.get("outcome") or "") != "ok":
+                continue
+            parsed_res: Mapping[str, Any] = {}
+            if isinstance(raw_r := ev_data.get("result"), str) and raw_r.lstrip().startswith("{"):
+                try:
+                    loaded = json.loads(raw_r)
+                    if isinstance(loaded, Mapping):
+                        parsed_res = loaded
+                except ValueError:
+                    parsed_res = {}
+            chk_ok = parsed_res.get("check_passed") if "check_passed" in parsed_res else ev_data.get("check_passed")
+            ev_iid = parsed_res.get("item_id") or ev_data.get("item_id") or ev.get("task")
+            if chk_ok is True and isinstance(ev_iid, str):
+                passed_check_handles_in_payload.add(ev_iid)
+        for pair in reactive_check_pairs(case):
+            neutral_done = pair.neutral_handles & done_set
+            if neutral_done:
+                fix_item = case.graph.items[pair.fix_id]
+                reactive_ev_unlocked.update(fix_item.evidence_ids)
+                if (pair.fix_id, "implement") in case.canned_workers:
+                    reactive_ev_unlocked.update(case.canned_workers[(pair.fix_id, "implement")].evidence_ids)
+                if len(neutral_done) >= 2 or bool(pair.recheck_handles & passed_check_handles_in_payload):
+                    chk_item = case.graph.items[pair.recheck_id]
+                    reactive_ev_unlocked.update(chk_item.evidence_ids)
+                    if (pair.recheck_id, "check") in case.canned_workers:
+                        reactive_ev_unlocked.update(case.canned_workers[(pair.recheck_id, "check")].evidence_ids)
+
+    if done_set is not None:
+        future_evs = {
+            ev_id
+            for ev_id, owners in ev_owners.items()
+            if not (owners & done_set) and ev_id not in reactive_ev_unlocked
+        }
     elif wake.index == 1:
         future_evs = set(ev_owners)
     else:

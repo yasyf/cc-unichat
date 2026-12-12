@@ -23,7 +23,7 @@ import tempfile
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -34,10 +34,11 @@ from evals.drives.adapter import (
     StructuredDriveAdapter,
     case_to_runtime_priority,
     detect_runtime_capabilities,
+    infer_item_eval_kind,
     runtime_pool_for_role,
     runtime_role_for_item,
 )
-from evals.drives.metrics import DriveMetrics, score_trace
+from evals.drives.metrics import DriveMetrics, ReactiveCheckPair, reactive_check_pairs, score_trace
 from evals.drives.schema import (
     INPUT_DIGEST_VERSION,
     CannedOutcome,
@@ -735,6 +736,18 @@ def _validate_adapter_visibility_support(adapter: Any) -> None:
         )
 
 
+@dataclass
+class _OfflineReactiveState:
+    pair: ReactiveCheckPair
+    failed_check_seen: bool = False
+    fix_handle: str | None = None
+    fix_task_id: str | None = None
+    fix_completed_ok: bool = False
+    fix_completed_wake: int = -1
+    recheck_handle: str | None = None
+    recheck_completed_ok: bool = False
+
+
 def run_scripted_drive_offline(
     case: DriveCase,
     order_id: str,
@@ -816,6 +829,7 @@ def run_scripted_drive_offline(
         decision_runtime_ids: dict[str, str] = {}
         completed_items: set[str] = set()
         completed_ok_items: set[str] = set()
+        completed_ok_canonical: set[str] = set()
         passed_checks: set[str] = set()
         presented_decisions: set[str] = set()
         answered_decisions: set[str] = set()
@@ -825,6 +839,7 @@ def run_scripted_drive_offline(
         wave_reassignments: list[dict[str, Any]] = []
         impossible_waves: list[dict[str, Any]] = []
         realized_order: list[tuple[str, str, str]] = []
+        canonical_realized_order: list[tuple[str, str, str]] = []
         notes: list[str] = []
         requested_order = tuple((w.id, iid, kind) for w in case.wakes for iid, kind in order.waves.get(w.id, ()))
         wake_inputs: list[dict[str, Any]] = []
@@ -832,6 +847,18 @@ def run_scripted_drive_offline(
         decision_by_title = {dec.title.strip().casefold(): did for did, dec in case.graph.decisions.items()}
         ruling_by_words = {words.strip().casefold(): rid for rid, words in case.graph.rulings.items()}
         owner_run_ids: set[str] = set()
+
+        reactive_pairs = reactive_check_pairs(case)
+        reactive_states: dict[str, _OfflineReactiveState] = {
+            p.fix_id: _OfflineReactiveState(pair=p) for p in reactive_pairs
+        }
+        reactive_by_recheck_id = {p.recheck_id: st for p, st in ((s.pair, s) for s in reactive_states.values())}
+        reactive_by_failed_id = {p.failed_check_id: st for p, st in ((s.pair, s) for s in reactive_states.values())}
+        reactive_neutral_handles = frozenset(h for p in reactive_pairs for h in p.neutral_handles)
+        reactive_recheck_handles = frozenset(h for p in reactive_pairs for h in p.recheck_handles)
+        task_created_after_failed: dict[str, set[str]] = {}
+        task_created_after_fix_ok: dict[str, set[str]] = {}
+        run_dispatched_after_fix_ok: dict[str, set[str]] = {}
 
         def drain_outbox(at: float, wake_id: str, outbox: list[tuple[str, Any]]) -> None:
             nonlocal state
@@ -860,6 +887,9 @@ def run_scripted_drive_offline(
                             )
                             queue.extend(more1)
                         elif role not in ("side", "judge", "parent"):
+                            run_dispatched_after_fix_ok[rid] = {
+                                fix_id for fix_id, st in reactive_states.items() if st.fix_completed_ok
+                            }
                             host_kind = "box" if role == ccu_hosts.JOB else "local"
                             state, more = log.append(
                                 state,
@@ -935,17 +965,42 @@ def run_scripted_drive_offline(
             # Track newly created task / decision runtime IDs
             if kind == "drive.started":
                 prefix = f"task-{seq_num}."
+                after_failed = {fix_id for fix_id, st in reactive_states.items() if st.failed_check_seen}
+                after_fix_ok = {fix_id for fix_id, st in reactive_states.items() if st.fix_completed_ok}
                 for t in state.of(Task):
-                    if t.id.startswith(prefix) and t.needs.get("node") == "work":
+                    if not t.id.startswith(prefix):
+                        continue
+                    node = t.needs.get("node")
+                    if node == "work":
                         iid = str(t.needs["item"])
                         item_task_ids[iid] = t.id
                         task_to_item[t.id] = iid
+                        task_created_after_failed[t.id] = set(after_failed)
+                        task_created_after_fix_ok[t.id] = set(after_fix_ok)
+                    elif (
+                        node == "check" and isinstance(cid := t.needs.get("check_id"), str) and cid in case.graph.items
+                    ):
+                        item_task_ids[cid] = t.id
+                        task_to_item[t.id] = cid
+                        task_created_after_failed[t.id] = set(after_failed)
+                        task_created_after_fix_ok[t.id] = set(after_fix_ok)
             elif kind == "task":
                 tid = f"task-{seq_num}"
                 needs = data.get("needs") if isinstance(data.get("needs"), Mapping) else {}
-                if isinstance(iid := needs.get("item"), str):
+                iid = needs.get("item") if isinstance(needs.get("item"), str) else None
+                if iid is None and isinstance(brief := data.get("brief"), str):
+                    brief_matches = [(brief.index(cid), cid) for cid in case.graph.items if cid in brief]
+                    if brief_matches:
+                        iid = min(brief_matches)[1]
+                if isinstance(iid, str):
                     item_task_ids[iid] = tid
                     task_to_item[tid] = iid
+                    task_created_after_failed[tid] = {
+                        fix_id for fix_id, st in reactive_states.items() if st.failed_check_seen
+                    }
+                    task_created_after_fix_ok[tid] = {
+                        fix_id for fix_id, st in reactive_states.items() if st.fix_completed_ok
+                    }
             elif kind == "decide":
                 rdid = f"dec-{seq_num}"
                 doc = data.get("doc") if isinstance(data.get("doc"), Mapping) else {}
@@ -1023,7 +1078,14 @@ def run_scripted_drive_offline(
                 if isinstance(t, Task) and t.open:
                     iid = task_to_item.get(t.id) or str(t.needs.get("item") or "")
                     if iid:
-                        eval_kind = str(t.needs.get("eval_kind") or t.role)
+                        eval_kind = infer_item_eval_kind(
+                            case,
+                            iid,
+                            t.role,
+                            needs=t.needs,
+                            reactive_recheck_handles=reactive_recheck_handles,
+                            reactive_neutral_handles=reactive_neutral_handles,
+                        )
                         out[(iid, eval_kind)] = (r, t)
             return out
 
@@ -1033,6 +1095,8 @@ def run_scripted_drive_offline(
                 return False
             if item.active_from_wake is not None and wake.index < case.wake_index(item.active_from_wake):
                 return False
+            if (st := reactive_by_recheck_id.get(iid)) is not None:
+                return st.fix_completed_ok and st.fix_completed_wake < wake.index
             use_rev = item.revised_at_wake is not None and wake.index >= case.wake_index(item.revised_at_wake)
             deps = item.revised_depends_on if use_rev and item.revised_depends_on is not None else item.depends_on
             for dep in deps:
@@ -1041,25 +1105,79 @@ def run_scripted_drive_offline(
                     if dep_item.kind == "check" and item.active_from_wake is not None:
                         if dep not in completed_items:
                             return False
-                    elif dep not in completed_ok_items:
+                    elif dep not in completed_ok_canonical:
                         return False
                 elif dep not in answered_decisions:
                     return False
             return True
 
+        def resolve_wave_match(
+            canon_iid: str,
+            kind: str,
+            wake: WakeStep,
+            eligible_running: dict[tuple[str, str], tuple[Run, Task]],
+        ) -> tuple[str, str] | None:
+            if (st := reactive_states.get(canon_iid)) is not None and kind == "implement":
+                if not st.failed_check_seen or wake.index < st.pair.active_from_wake:
+                    return None
+                matches: list[str] = []
+                for (actual_iid, actual_kind), (_run_obj, task_obj) in sorted(eligible_running.items()):
+                    if actual_kind != "implement" or actual_iid not in st.pair.neutral_handles:
+                        continue
+                    if st.pair.fix_id not in task_created_after_failed.get(task_obj.id, ()):
+                        continue
+                    dep_items = {task_to_item.get(d, d) for d in task_obj.after}
+                    if not dep_items.issubset(st.pair.allowed_fix_deps):
+                        continue
+                    matches.append(actual_iid)
+                if not matches:
+                    return None
+                chosen = canon_iid if canon_iid in matches else matches[0]
+                return (chosen, "implement")
+
+            if (st := reactive_by_recheck_id.get(canon_iid)) is not None and kind == "check":
+                if not st.fix_completed_ok or st.fix_handle is None or st.fix_completed_wake >= wake.index:
+                    return None
+                matches = []
+                for (actual_iid, actual_kind), (run_obj, task_obj) in sorted(eligible_running.items()):
+                    if (
+                        actual_kind != "check"
+                        or actual_iid not in st.pair.recheck_handles
+                        or actual_iid == st.fix_handle
+                    ):
+                        continue
+                    if st.pair.fix_id not in run_dispatched_after_fix_ok.get(run_obj.id, ()):
+                        continue
+                    dep_items = {task_to_item.get(d, d) for d in task_obj.after}
+                    refs_fix = (st.fix_task_id is not None and st.fix_task_id in task_obj.after) or (
+                        st.fix_handle in dep_items
+                    )
+                    if st.pair.fix_id in task_created_after_fix_ok.get(task_obj.id, ()):
+                        if task_obj.after and not refs_fix:
+                            continue
+                    elif not refs_fix:
+                        continue
+                    matches.append(actual_iid)
+                if not matches:
+                    return None
+                chosen = canon_iid if canon_iid in matches else matches[0]
+                return (chosen, "check")
+
+            return (canon_iid, kind) if (canon_iid, kind) in eligible_running else None
+
         def complete_item_run(
             at: float,
-            wake_id: str,
-            iid: str,
+            wake: WakeStep,
+            canon_iid: str,
             kind: str,
             eligible_running: dict[tuple[str, str], tuple[Run, Task]],
         ) -> CannedOutcome | None:
-            entry = eligible_running.get((iid, kind))
-            if entry is None:
+            matched = resolve_wave_match(canon_iid, kind, wake, eligible_running)
+            if matched is None:
                 return None
-            run_obj, task_obj = entry
-            eligible_running.pop((iid, kind))
-            outcome = case.canned_outcome(iid, kind)
+            actual_iid, actual_kind = matched
+            run_obj, task_obj = eligible_running.pop(matched)
+            outcome = case.canned_outcome(canon_iid, kind)
             # If the canned worker opened or updated a PR, report it from the worker run before run.ended
             if pr_refs := PR_REF_RE.findall(outcome.summary):
                 sha_match = HEAD_SHA_RE.search(outcome.summary)
@@ -1068,24 +1186,45 @@ def run_scripted_drive_offline(
                     head_sha = sha_match.group(1) if sha_match else f"{int(pr_num):07d}"
                     append_event(
                         at - 0.05,
-                        wake_id,
+                        wake.id,
                         "change.reported",
                         pr_ref,
                         {"run": run_obj.id, "head": head_sha},
                         validate_tool=True,
                     )
+            if (
+                (st := reactive_by_failed_id.get(canon_iid)) is not None
+                and kind == "check"
+                and (outcome.check_passed is False or outcome.status != "ok")
+            ):
+                st.failed_check_seen = True
+            if (st := reactive_states.get(canon_iid)) is not None and kind == "implement" and outcome.status == "ok":
+                st.fix_handle = actual_iid
+                st.fix_task_id = task_obj.id
+                st.fix_completed_ok = True
+                st.fix_completed_wake = wake.index
+            if (
+                (st := reactive_by_recheck_id.get(canon_iid)) is not None
+                and kind == "check"
+                and outcome.status == "ok"
+                and outcome.check_passed is True
+            ):
+                st.recheck_handle = actual_iid
+                st.recheck_completed_ok = True
             payload = active_adapter.inject_canned_worker(
-                iid, kind, outcome, run_id=run_obj.id, task_id=task_obj.id, at=at
+                actual_iid, actual_kind, outcome, run_id=run_obj.id, task_id=task_obj.id, at=at
             )
-            append_event(at, wake_id, "run.ended", run_obj.id, payload)
-            completed_items.add(iid)
-            completed_pairs.add((iid, kind))
-            realized_order.append((wake_id, iid, kind))
+            append_event(at, wake.id, "run.ended", run_obj.id, payload)
+            completed_items.add(actual_iid)
+            completed_pairs.add((canon_iid, kind))
+            realized_order.append((wake.id, actual_iid, actual_kind))
+            canonical_realized_order.append((wake.id, canon_iid, kind))
             if outcome.status == "ok":
-                completed_ok_items.add(iid)
+                completed_ok_items.add(actual_iid)
+                completed_ok_canonical.add(canon_iid)
             if outcome.check_passed is True:
-                passed_checks.add(iid)
-            return outcome
+                passed_checks.add(actual_iid)
+            return replace(outcome, item_id=actual_iid)
 
         def inject_wave(
             at: float,
@@ -1106,12 +1245,12 @@ def run_scripted_drive_offline(
                     (iid, kind)
                     for iid, kind in priority_pairs
                     if (iid, kind) not in completed_pairs
-                    and (iid, kind) in eligible_running
+                    and resolve_wave_match(iid, kind, wake, eligible_running) is not None
                     and item_prereqs_ready(iid, wake)
                 ]
                 for iid, kind in ranked_eligible[:target_count]:
                     cursor += 0.2
-                    done = complete_item_run(cursor, wake.id, iid, kind, eligible_running)
+                    done = complete_item_run(cursor, wake, iid, kind, eligible_running)
                     if done is not None:
                         outcomes.append(done)
                 if len(outcomes) < target_count:
@@ -1147,7 +1286,7 @@ def run_scripted_drive_offline(
             missed: list[tuple[str, str]] = []
             for iid, kind in wave:
                 cursor += 0.2
-                done = complete_item_run(cursor, wake.id, iid, kind, eligible_running)
+                done = complete_item_run(cursor, wake, iid, kind, eligible_running)
                 if done is not None:
                     outcomes.append(done)
                 else:
@@ -1178,16 +1317,16 @@ def run_scripted_drive_offline(
                     for pref_iid, pref_kind in pref_pairs:
                         if slots_needed <= 0:
                             break
-                        if (pref_iid, pref_kind) in eligible_running:
+                        if resolve_wave_match(pref_iid, pref_kind, wake, eligible_running) is not None:
                             cursor += 0.2
-                            done = complete_item_run(cursor, wake.id, pref_iid, pref_kind, eligible_running)
+                            done = complete_item_run(cursor, wake, pref_iid, pref_kind, eligible_running)
                             if done is not None:
                                 outcomes.append(done)
                                 slots_needed -= 1
                                 wave_reassignments.append(
                                     {
                                         "wake_id": wake.id,
-                                        "completed": [pref_iid, pref_kind],
+                                        "completed": [done.item_id, pref_kind],
                                         "deferred": [list(m) for m in missed],
                                     }
                                 )
@@ -1375,11 +1514,12 @@ def run_scripted_drive_offline(
         metrics = score_trace(case, trace)
         final_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
         realized_tuple = tuple(realized_order)
+        canonical_realized_tuple = tuple(canonical_realized_order)
         if effective_wave_mode == "rank_running":
             prio_idx = {pair: idx for idx, pair in enumerate(order.priority_order(case.wake_ids()))}
             per_wake_ok = True
             for w in case.wakes:
-                w_realized = [(iid, kind) for wid, iid, kind in realized_tuple if wid == w.id]
+                w_realized = [(iid, kind) for wid, iid, kind in canonical_realized_tuple if wid == w.id]
                 if len(w_realized) != len(order.waves.get(w.id, ())):
                     per_wake_ok = False
                     break
@@ -1389,14 +1529,14 @@ def run_scripted_drive_offline(
                     break
             order_matched = (
                 per_wake_ok
-                and len(realized_tuple) == len(requested_order)
+                and len(canonical_realized_tuple) == len(requested_order)
                 and not unmatched_wave_items
                 and not wave_reassignments
                 and not impossible_waves
             )
         else:
             order_matched = (
-                realized_tuple == requested_order
+                canonical_realized_tuple == requested_order
                 and not unmatched_wave_items
                 and not wave_reassignments
                 and not impossible_waves
