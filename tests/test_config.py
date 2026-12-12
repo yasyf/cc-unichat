@@ -626,3 +626,204 @@ def test_picture_named_invalidates_when_site_package_pin_changes(
     before = picture.named("arch", "{}", {})
     (site / "package.json").write_text('{"dependencies":{"cc-ui":"github:yasyf/cc-ui#v0.4.6"}}\n')
     assert picture.named("arch", "{}", {}) != before
+
+
+async def test_arch_picture_renders_all_story_blocks_with_and_without_start_story_or_path(
+    tmp_path: Path, layers: tuple[Path, Path], drawn: list[str]
+) -> None:
+    import re
+
+    pics = tmp_path / "pictures"
+    base = {
+        "arch": 1,
+        "name": "writer-placement",
+        "title": "Each physical database names its writer",
+        "nodes": [
+            {"id": "caller", "kind": "app", "name": "Caller", "role": "a client app"},
+            {"id": "w1", "kind": "service", "name": "Writer", "role": "named for each physical database"},
+            {"id": "phys-base", "kind": "store", "medium": "pages", "name": "Base DB", "role": "customers"},
+            {"id": "phys-split", "kind": "store", "medium": "pages", "name": "Split DB", "role": "orders"},
+            {"id": "w2", "kind": "service", "name": "Other writer", "role": "only if moved", "status": "planned"},
+        ],
+        "edges": [
+            {"from": "caller", "to": "w1", "label": "write"},
+            {"from": "w1", "to": "phys-base", "label": "writer of"},
+            {"from": "w1", "to": "phys-split", "label": "writer of"},
+            {"from": "w2", "to": "phys-split", "label": "if moved"},
+        ],
+        "stories": [
+            {
+                "id": "placed",
+                "label": "As placed",
+                "tone": "ok",
+                "steps": [
+                    {"from": "caller", "to": "w1", "say": "Write reaches logical db writer"},
+                    {"from": "w1", "to": "phys-split", "say": "Split starts on the same writer"},
+                ],
+            },
+            {
+                "id": "moved",
+                "label": "If orders moves later",
+                "tone": "pending",
+                "steps": [
+                    {"from": "w2", "to": "phys-split", "say": "Orders moves to another writer"},
+                    {"from": "w2", "to": "phys-split", "mark": "risk", "say": "Two-writer commit is open"},
+                ],
+            },
+        ],
+    }
+
+    def readout(dom: str) -> str:
+        match = re.search(r'<div class="smap-readout"[^>]*>.*?</div>(?=\s*</div>)', dom, re.S)
+        assert match is not None
+        return match.group(0)
+
+    out_stories = await picture.draw("arch", json.dumps(base), pics)
+    assert out_stories.is_file() and png_box(out_stories) == drawn_box(drawn[0])
+    ro_stories = readout(drawn[0])
+    assert 'data-story="placed"' in ro_stories and 'data-story="moved"' in ro_stories
+    assert 'class="smap-story-dot ok"' in ro_stories and 'class="smap-story-dot pending"' in ro_stories
+    assert "Write reaches logical db writer" in ro_stories and "Two-writer commit is open" in ro_stories
+    assert '<li class="risk">' in ro_stories
+
+    out_start = await picture.draw("arch", json.dumps(base | {"start": {"story": "placed"}}), pics)
+    assert out_start.is_file() and png_box(out_start) == drawn_box(drawn[1])
+    ro_start = readout(drawn[1])
+    assert ro_start.count("Write reaches logical db writer") == 1
+    assert 'data-story="placed"' not in ro_start and 'data-story="moved"' in ro_start
+    assert "Two-writer commit is open" in ro_start
+
+    with_path = base | {
+        "path": {
+            "title": "Normal write",
+            "steps": [{"from": "caller", "to": "w1", "say": "Send write"}],
+        }
+    }
+    out_both = await picture.draw("arch", json.dumps(with_path), pics)
+    assert out_both.is_file() and png_box(out_both) == drawn_box(drawn[2])
+    ro_both = readout(drawn[2])
+    assert 'class="smap-pathline"' in ro_both and "Normal write" in ro_both
+    assert 'data-story="placed"' in ro_both and 'data-story="moved"' in ro_both
+
+
+async def test_dashboard_kit_pages_render_unclipped_past_720px_on_short_and_long_layouts(
+    tmp_path: Path, drawn: list[str]
+) -> None:
+    from cc_unichat import web
+    from cc_unichat.daemon import Daemon
+    from cc_unichat.log import Log
+    from cc_unichat.model import Event, State
+    from cc_unichat.reduce import reduce
+    from cc_unichat.spend import BUDGET, DEFAULT
+
+    short_dec = {
+        "title": "Enable verbose logging on staging?",
+        "blocks": [
+            {"kind": "story", "happened": "Two retries failed without traces.", "matters": "Isolates the timeout."},
+            {
+                "kind": "options",
+                "recommended": "Enable",
+                "options": [{"label": "Enable", "detail": "Debug logs"}, {"label": "Keep off", "detail": "No change"}],
+            },
+        ],
+    }
+    (short_dir := tmp_path / "short").mkdir()
+    short_png = await live.shot(short_dec, short_dir, "page-dec-3")
+    short_w, short_h = png_box(short_png)
+    assert short_w == 1280 and 720 <= short_h < 1200
+
+    arch_doc = {
+        "arch": 1,
+        "name": "handover",
+        "title": "Dual-write during handover",
+        "nodes": [
+            {"id": "api", "kind": "service", "name": "API", "role": "handles writes"},
+            {
+                "id": "old",
+                "kind": "store",
+                "medium": "disk",
+                "name": "Old queue",
+                "role": "retiring",
+                "status": "retired",
+            },
+            {"id": "new", "kind": "store", "medium": "disk", "name": "New queue", "role": "target"},
+        ],
+        "edges": [{"from": "api", "to": "old", "label": "writes"}, {"from": "api", "to": "new", "label": "writes"}],
+    }
+    long_dec = {
+        "title": "How should claims move to the new queue during the handover?",
+        "blocks": [
+            {
+                "kind": "story",
+                "happened": "The new claims queue is built and green on staging.",
+                "matters": "Handover opens Thursday; picking today unblocks both builders.",
+                "rulings": ["no customer-visible downtime"],
+            },
+            {
+                "kind": "table",
+                "columns": ["Dimension", "Copy once", "Dual-write"],
+                "rows": [[f"Metric {i}", f"Old {i}", f"New {i}"] for i in range(1, 8)],
+            },
+            {"kind": "visual", "visual": "arch", "caption": "Dual-write path", "source": json.dumps(arch_doc)},
+            {"kind": "text", "text": "\n\n".join(f"Paragraph {i}: Parity check notes." for i in range(1, 10))},
+            {
+                "kind": "options",
+                "recommended": "Dual-write",
+                "options": [{"label": "Copy once", "cost": "4m downtime"}, {"label": "Dual-write", "cost": "2 days"}],
+            },
+        ],
+    }
+    (long_dir := tmp_path / "long").mkdir()
+    long_png = await live.shot(long_dec, long_dir, "page-dec-3")
+    long_w, long_h = png_box(long_png)
+    assert long_w == 1280 and long_h > 1500 and long_h > short_h
+
+    state, at = State(), 1797030000.0
+    events = [
+        ("budget.configured", BUDGET, dict(DEFAULT)),
+        ("owner.said", "sim/1", {"text": "audit cost and rollout", "channel": "C1"}),
+        ("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (
+            "page",
+            "ask-2",
+            {
+                "title": "Long custom kit page",
+                "blocks": [
+                    {"kind": "text", "text": "\n\n".join(f"Section {i}: Rollout notes." for i in range(1, 18))},
+                    {"kind": "cost"},
+                ],
+            },
+        ),
+    ]
+    for seq, (kind, subject, data) in enumerate(events, 1):
+        state, _ = reduce(state, Event(seq, at, kind, subject, data))
+    daemon = Daemon(Log(tmp_path / "kit.db"), {})
+    daemon.state = state
+    base = (await web.Web(daemon).listen(0))[0]
+
+    def full_box(dom: str) -> tuple[int, int]:
+        m = (d := picture.DRAWN.search(dom)) and picture.SIZE.fullmatch(d[1])
+        return (int(m[1]), int(m[2])) if m else (1280, 720)
+
+    _, kit_png = await picture.capture(
+        f"{base}#/page/page-4", tmp_path / "kit-desk", size=(1280, 720), wait=live.READY, clip=full_box
+    )
+    kit_w, kit_h = struct.unpack(">II", kit_png[16:24])
+    assert kit_w == 1280 and kit_h > 900
+    import zlib
+
+    idat_parts, pos = [], 8
+    while pos + 8 <= len(kit_png):
+        clen = struct.unpack(">I", kit_png[pos : pos + 4])[0]
+        if kit_png[pos + 4 : pos + 8] == b"IDAT":
+            idat_parts.append(kit_png[pos + 8 : pos + 8 + clen])
+        pos += 12 + clen
+    raw = zlib.decompress(b"".join(idat_parts))
+    below_fold = raw[720 * (len(raw) // kit_h) :]
+    assert len(set(below_fold)) > 16
+
+    _, mob_png = await picture.capture(
+        f"{base}#/page/page-4", tmp_path / "kit-mob", size=(390, 720), wait=live.READY, clip=full_box
+    )
+    mob_w, mob_h = struct.unpack(">II", mob_png[16:24])
+    assert mob_w == 390 and mob_h > 1000
