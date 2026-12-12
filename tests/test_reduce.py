@@ -2076,6 +2076,7 @@ def test_place_never_picks_folded_roots_for_decision_updates_while_preserving_ex
 
     # 3. Explicit valid thread destinations are preserved.
     assert place(story.state, dec2, to=explicit_url) == explicit_url
+    assert place(story.state, dec2, to=r1_url) == r1_url
     story("say", dec2, doc=said("Pinned to explicit thread."), to=explicit_url)
     assert story.state[f"post-{story.state.seq}"].to == explicit_url
     story("say", dec2, doc=said("Pinned to explicit post."), to=r_lane)

@@ -55,8 +55,10 @@ def known_cover(state: State, post: Post, explicit: Mapping[str, str] | None = N
     if explicit and post.id in explicit:
         return reduce.valid_cover(state, post, explicit[post.id])
     sup = sorted((p for p in state.of(Post) if p.supersedes == post.id and not p.gone), key=post_key, reverse=True)
-    vc, fc = reduce.valid_cover, reduce.follow_cover
-    return next((f for c in (*(p.id for p in sup), post.cover) if (f := vc(state, post, fc(state, post.id, c)))), None)
+    for c in (*(p.id for p in sup), post.cover):
+        if found := reduce.valid_cover(state, post, reduce.follow_cover(state, post.id, c)):
+            return found
+    return None
 
 
 def refused(subjects: Mapping[str, Subject], lane: str, data: Mapping[str, Any]) -> str | None:
@@ -73,6 +75,9 @@ def refused(subjects: Mapping[str, Subject], lane: str, data: Mapping[str, Any])
         if id in fold and (why := fold_blocked(subjects, post, fold)):
             return why
     return None
+
+
+RULES["curated"] = refused
 
 
 @on("curated")
@@ -113,12 +118,18 @@ def wake(state: State, event: Event, cur: Curation) -> Result:
     return state, [Effect("judge", {"question": "curate", "about": cur.id, "thread": key}) for key in places]
 
 
+AFTER.append(armed)
+WAKE[Curation] = wake
+
+
 def picked(state: State, data: Mapping[str, Any], answers: Mapping[str, bool | str]) -> dict[str, Any]:
-    ps = {p.id: p for p in shown(state, state[data["about"]].lane) if post_place(p) == data["thread"]}
-    vc, fc, s = reduce.valid_cover, reduce.follow_cover, state.subjects
-    ok = {i for i, p in ps.items() if not (p.kept or fold_blocked(s, p))}
-    raw = {i: g for i, g in answers.items() if i in ok and isinstance(g, str) and g in ps}
-    covers = {i: c for i in ps if i in raw and (c := vc(state, ps[i], fc(state, i, raw[i], raw)))}
+    posts = {p.id: p for p in shown(state, state[data["about"]].lane) if post_place(p) == data["thread"]}
+    ok = {i for i, p in posts.items() if not (p.kept or fold_blocked(state.subjects, p))}
+    raw = {i: g for i, g in answers.items() if i in ok and isinstance(g, str) and g in posts}
+    covers = {}
+    for id in (i for i in posts if i in raw):
+        if c := reduce.valid_cover(state, posts[id], reduce.follow_cover(state, id, raw[id], raw)):
+            covers[id] = c
     return {"fold": list(covers), "covers": covers}
 
 
@@ -152,7 +163,3 @@ def judged(state: State, event: Event) -> Result:
     cur, s = state[event.subject], state.subjects
     fold = tuple(i for i in event.data.get("fold", ()) if not (refused(s, cur.lane, {"fold": [i]}) or state[i].kept))
     return reduce.tidy(state.put(replace(cur, wait=None)), event, fold, event.data.get("covers"))
-
-
-RULES["curated"], WAKE[Curation] = refused, wake
-AFTER.append(armed)
