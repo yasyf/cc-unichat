@@ -724,6 +724,10 @@
       "default": true,
       "type": "Mapping[str, Any] | None"
     },
+    "edit": {
+      "default": true,
+      "type": "int"
+    },
     "head": {
       "default": true,
       "type": "Mapping[str, Any] | None"
