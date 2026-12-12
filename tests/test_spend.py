@@ -1405,7 +1405,8 @@ def test_meta_raise_spend_changing_before_tap_and_unrelated_constraints() -> Non
     assert held_d in [e.data["run"] for e in fxd if e.kind == "run.start"]
     assert [r for r in down.state.live(Raise) if r.key == "meta"] == []
 
-    # 3) Product spend hits rank-2 ($3,500) before meta tap: no meta or rank-2 card opens from meta tap.
+    # 3) Product spend hits rank-2 ($3,500) before meta tap: tapping meta Raise opens ONE product ("2") card
+    #    whose copy does NOT promise runs start (meta $925 <= $1,400 still blocks), then raising "2" opens meta.
     r2_hit = Story()
     r2_hit.at = t0
     r2_hit("budget.configured", BUDGET, **cfg)
@@ -1423,7 +1424,16 @@ def test_meta_raise_spend_changing_before_tap_and_unrelated_constraints() -> Non
     assert ceiling(r2_hit.state, "meta", r2_hit.at) == pytest.approx(925.0)
     assert r2_hit.state[held_r2].held is not None
     assert [r for r in r2_hit.state.live(Raise) if r.key == "meta"] == []
-    assert [r for r in r2_hit.state.live(Raise) if r.key == "2"] == []
+    r2_cards = [r for r in r2_hit.state.live(Raise) if r.key == "2"]
+    assert len(r2_cards) == 1 and "start now" not in _raise_detail(r2_cards[0]).lower()
+    r2_hit("decision.answered", r2_cards[0].id, answer=r2_cards[0].label)
+    assert ceiling(r2_hit.state, "2", r2_hit.at) == pytest.approx(7000.0)
+    assert r2_hit.state[held_r2].held is not None
+    meta_next = [r for r in r2_hit.state.live(Raise) if r.key == "meta"]
+    assert len(meta_next) == 1 and _raise_detail(meta_next[0]) == "Waiting runs start now."
+    fx_done = r2_hit("decision.answered", meta_next[0].id, answer=meta_next[0].label)
+    assert held_r2 in [e.data["run"] for e in fx_done if e.kind == "run.start"]
+    assert list(r2_hit.state.live(Raise)) == []
 
     # 4) Rank-2 blocked first -> approving rank-2 reveals sole meta block -> opens ONE meta card; rank-0 raise does not.
     r2_first = Story()
@@ -1564,12 +1574,225 @@ def test_meta_raise_undo_withdraws_followup_refreshes_copy_and_cannot_reverse_lo
     assert reduce.RULES["decision.undone"](story.state.subjects, r3.id, {}) == reduce.UNDO_PASSED
     story("decision.undone", r3.id)
     assert ceiling(story.state, "meta", story.at) == pytest.approx(300.0)
-    # Midnight Pacific resets ceiling to $525 and stale prior-day tap does not affect next day.
+    # Midnight Pacific resets ceiling to $525, expires stale card, opens current-day card for ongoing spend,
+    # and stale prior-day tap does not affect next day.
     midnight = bounds(t0, la)[1]
     stale_card = next(r for r in story.state.live(Raise) if r.key == "meta")
     story.at = midnight
     story("deadline.fired", BUDGET, deadline=midnight)
+    assert not story.state[stale_card.id].open and story.state[stale_card.id].closed == "expired"
     assert ceiling(story.state, "meta", midnight) == pytest.approx(525.0)
+    dec12 = [r for r in story.state.live(Raise) if r.key == "meta" and r.day == "2026-12-12"]
+    assert len(dec12) == 1 and "start now" not in _raise_detail(dec12[0]).lower()
     story("decision.answered", stale_card.id, answer=stale_card.label)
     assert ceiling(story.state, "meta", midnight) == pytest.approx(525.0)
     assert story.state.defects == {}
+
+
+def test_review_125436_setting_meta_or_tapping_raise_when_product_hits_ceiling_never_strands_work() -> None:
+    la = "America/Los_Angeles"
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    t0 = datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo(la)).timestamp()
+
+    # 1) $1400 meta spent, $400 meta ceiling, open meta card; product reaches $3500.
+    #    Setting meta to $300 supersedes meta card and opens ONE product ("2") card that does NOT promise start.
+    s = Story()
+    s.at = t0
+    s("budget.configured", BUDGET, **cfg)
+    lane(s, 1)
+    s("lane.asked", META, text="meta work")
+    ask = f"ask-{s.state.seq}"
+    s("run.alive", s.state[META].run, progress="busy", dollars=1400.0)
+    s("task", ask, brief="held meta work")
+    held = f"run-{s.state.seq}"
+    s("budget.ceiling", BUDGET, ceiling=400.0, source="auth-400", day="2026-12-11")
+    cm = next(r for r in s.state.live(Raise) if r.key == "meta")
+    s("run.alive", s.state["lane-1"].run, progress="prod busy", dollars=2100.0)
+    assert [r.id for r in s.state.live(Raise)] == [cm.id]
+
+    fx300 = s("budget.ceiling", BUDGET, ceiling=300.0, source="auth-300", day="2026-12-11")
+    assert not s.state[cm.id].open and s.state[cm.id].closed == "superseded"
+    assert s.state[held].held is not None and s.state[held].wait == until(BUDGET)
+    assert [r for r in s.state.live(Raise) if r.key == "meta"] == []
+    r2_live = [r for r in s.state.live(Raise) if r.key == "2"]
+    assert len(r2_live) == 1
+    assert "start now" not in _raise_detail(r2_live[0]).lower() and "$7,000.00" in _raise_detail(r2_live[0])
+    assert any(e.kind == "publish" and s.state[e.data["post"]].about == r2_live[0].id for e in fx300)
+
+    # Raising rank-2 -> $7000 reveals meta ($300 vs $1400) -> ONE meta card (+$1050 -> $1350, still waits!).
+    s("decision.answered", r2_live[0].id, answer=r2_live[0].label)
+    m1 = [r for r in s.state.live(Raise) if r.key == "meta"]
+    assert len(m1) == 1 and m1[0].amount == pytest.approx(1050.0)
+    assert "start now" not in _raise_detail(m1[0]).lower() and "$1,350.00" in _raise_detail(m1[0])
+
+    # Undoing rank-2 withdraws the stale $1050 meta card and restores rank-2 as sole open card (not promising start).
+    s("decision.undone", r2_live[0].id)
+    assert not s.state[m1[0].id].open and s.state[m1[0].id].closed == "superseded"
+    assert [r.id for r in s.state.live(Raise)] == [r2_live[0].id]
+    assert "start now" not in _raise_detail(s.state[r2_live[0].id]).lower()
+
+    # Re-approve rank-2 -> meta +$1050 ($1350) -> meta +$1050 ($2400 > $1400) releases held work.
+    s("decision.answered", r2_live[0].id, answer=r2_live[0].label)
+    m2 = next(r for r in s.state.live(Raise) if r.key == "meta")
+    assert "start now" not in _raise_detail(m2).lower()
+    s("decision.answered", m2.id, answer=m2.label)
+    m3 = next(r for r in s.state.live(Raise) if r.key == "meta")
+    assert _raise_detail(m3) == "Waiting runs start now."
+    fx_go = s("decision.answered", m3.id, answer=m3.label)
+    assert held in [e.data["run"] for e in fx_go if e.kind == "run.start"]
+    assert list(s.state.live(Raise)) == []
+
+    # 2) Lowering meta while a rank-2 card is open and promising "Waiting runs start now." refreshes it in place.
+    s2 = Story()
+    s2.at = t0
+    s2("budget.configured", BUDGET, **cfg)
+    lane(s2, 1)
+    s2("lane.asked", META, text="refresh copy")
+    ask2 = f"ask-{s2.state.seq}"
+    s2("budget.ceiling", BUDGET, ceiling=1000.0, source="auth-1000", day="2026-12-11")
+    s2("run.alive", s2.state[META].run, progress="busy", dollars=600.0)
+    s2("run.alive", s2.state["lane-1"].run, progress="prod busy", dollars=2900.0)
+    s2("task", ask2, brief="held on rank 2")
+    r2_card = next(r for r in s2.state.live(Raise) if r.key == "2")
+    assert _raise_detail(r2_card) == "Waiting runs start now."
+    s2("budget.ceiling", BUDGET, ceiling=300.0, source="auth-300", day="2026-12-11")
+    assert [r.id for r in s2.state.live(Raise)] == [r2_card.id]
+    assert "start now" not in _raise_detail(s2.state[r2_card.id]).lower()
+
+    # 3) Keep the stop on rank-2 is still respected when meta ceiling is later lowered.
+    s2("decision.answered", r2_card.id, answer=KEEP)
+    s2("budget.ceiling", BUDGET, ceiling=200.0, source="auth-200", day="2026-12-11")
+    assert list(s2.state.live(Raise)) == []
+
+    # 4) Lowering rank-2 ceiling via budget.configured supersedes stale card and opens ONE fresh card.
+    s3 = Story()
+    s3.at = t0
+    s3("budget.configured", BUDGET, **cfg)
+    lane(s3, 1)
+    s3("run.alive", s3.state["lane-1"].run, progress="busy", dollars=3500.0)
+    s3("task", "ask-2", brief="held on prod")
+    c_old = next(r for r in s3.state.live(Raise) if r.key == "2")
+    s3("budget.configured", BUDGET, ceilings={"0": 5000.0, "1": 3000.0, "2": 1000.0}, meta=0.15, zone=la)
+    assert not s3.state[c_old.id].open and s3.state[c_old.id].closed == "superseded"
+    c_new = [r for r in s3.state.live(Raise) if r.key == "2"]
+    assert len(c_new) == 1 and "$1,000.00 ceiling" in c_new[0].doc["blocks"][0]["happened"]
+    assert "start now" not in _raise_detail(c_new[0]).lower()
+
+
+def test_pacific_day_rollover_expires_stale_cards_preserves_ongoing_action_and_never_reallocates_history() -> None:
+    from cc_unichat import reduce
+
+    la = "America/Los_Angeles"
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    t0 = datetime(2026, 12, 11, 23, 55, tzinfo=ZoneInfo(la)).timestamp()
+    midnight = bounds(t0, la)[1]
+
+    # Case A: Finished prior-day spend stays on Dec 11 (no reallocation); midnight expires card and starts held work.
+    fin = Story()
+    fin.at = t0
+    fin("budget.configured", BUDGET, **cfg)
+    fin("lane.asked", META, text="finished yesterday")
+    ask_a = f"ask-{fin.state.seq}"
+    fin("run.ended", fin.state[META].run, outcome="ok", dollars=1400.0)
+    fin("task", ask_a, brief="wait for midnight")
+    held_a = f"run-{fin.state.seq}"
+    old_a = next(r for r in fin.state.live(Raise) if r.key == "meta")
+    fin.at = midnight
+    fx_a = fin("deadline.fired", BUDGET, deadline=midnight)
+    assert not fin.state[old_a.id].open and fin.state[old_a.id].closed == "expired"
+    assert held_a in [e.data["run"] for e in fx_a if e.kind == "run.start"]
+    assert list(fin.state.live(Raise)) == []
+    assert summary(fin.state, midnight)["ceilings"]["meta"] == pytest.approx([0.0, 525.0])
+
+    # Case B: Ongoing live spend ($1400) + Keep the stop on Dec 11 -> midnight opens ONE fresh Dec-12 card.
+    kept = Story()
+    kept.at = t0
+    kept("budget.configured", BUDGET, **cfg)
+    kept("lane.asked", META, text="ongoing live spend")
+    ask_b = f"ask-{kept.state.seq}"
+    kept("run.alive", kept.state[META].run, progress="still running", dollars=1400.0)
+    kept("task", ask_b, brief="waiting across midnight")
+    held_b = f"run-{kept.state.seq}"
+    old_b = next(r for r in kept.state.live(Raise) if r.key == "meta")
+    kept("decision.answered", old_b.id, answer=KEEP)
+    assert reduce.undo_until(kept.state, old_b.id) is not None
+    kept.at = midnight
+    kept("deadline.fired", BUDGET, deadline=midnight)
+    assert reduce.undo_until(kept.state, old_b.id) is None
+    assert kept.state[held_b].held is not None
+    dec12_b = [r for r in kept.state.live(Raise) if r.key == "meta" and r.day == "2026-12-12"]
+    assert len(dec12_b) == 1 and "start now" not in _raise_detail(dec12_b[0]).lower()
+    # Prior-day Undo cannot reopen old_b on Dec 12.
+    kept("decision.undone", old_b.id)
+    assert not kept.state[old_b.id].open
+
+    # Case C: Late tap on prior-day card right after midnight (before deadline.fired) expires it with $0 granted
+    #         and opens current-day card if ongoing spend still blocks.
+    late = Story()
+    late.at = t0
+    late("budget.configured", BUDGET, **cfg)
+    late("lane.asked", META, text="late tap")
+    ask_c = f"ask-{late.state.seq}"
+    late("run.alive", late.state[META].run, progress="still running", dollars=600.0)
+    late("task", ask_c, brief="waiting")
+    old_c = next(r for r in late.state.live(Raise) if r.key == "meta")
+    late.at = midnight + 5.0
+    late("decision.answered", old_c.id, answer=old_c.label)
+    assert not late.state[old_c.id].open and late.state[old_c.id].closed == "expired"
+    assert ceiling(late.state, "meta", late.at) == pytest.approx(525.0)
+    dec12_c = [r for r in late.state.live(Raise) if r.key == "meta" and r.day == "2026-12-12"]
+    assert len(dec12_c) == 1 and _raise_detail(dec12_c[0]) == "Waiting runs start now."
+
+    # Case D: Idle open prior-day card (no held work) still expires at midnight.
+    idle = Story()
+    idle.at = t0
+    idle("budget.configured", BUDGET, **cfg)
+    idle("lane.asked", META, text="cancelled before midnight")
+    ask_d = f"ask-{idle.state.seq}"
+    idle("run.ended", idle.state[META].run, outcome="ok", dollars=600.0)
+    idle("task", ask_d, brief="stop me")
+    task_d = f"task-{idle.state.seq}"
+    old_d = next(r for r in idle.state.live(Raise) if r.key == "meta")
+    idle("task.stopped", task_d, why="no longer needed")
+    idle.at = midnight
+    idle("deadline.fired", BUDGET, deadline=midnight)
+    assert not idle.state[old_d.id].open and idle.state[old_d.id].closed == "expired"
+    assert list(idle.state.live(Raise)) == []
+
+
+def test_non_option_replies_on_raise_card_grant_no_money_and_preserve_action() -> None:
+    la = "America/Los_Angeles"
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    t0 = datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo(la)).timestamp()
+    s = Story()
+    s.at = t0
+    s("budget.configured", BUDGET, **cfg)
+    s("lane.asked", META, text="meta thread test")
+    ask = f"ask-{s.state.seq}"
+    s("run.alive", s.state[META].run, progress="busy", dollars=600.0)
+    s("task", ask, brief="queued work")
+    held = f"run-{s.state.seq}"
+    card = next(r for r in s.state.live(Raise) if r.key == "meta")
+    post = next(p for p in s.state.of(Post) if p.about == card.id)
+    s("post.published", post.id, ref="https://t.slack.com/archives/C1/p1000000000000001")
+
+    # Non-option thread reply ("yes, raise it") classified answers=True by judge must NOT grant money or close card.
+    s("owner.said", "C1/1000.2", text="yes, raise it", channel="C1", thread="1000000000.000001")
+    reply_ask = f"ask-{s.state.seq}"
+    s("judge.answered", reply_ask, question="route", answers=True, status=False, channel="C1")
+    assert s.state[card.id].open and s.state[card.id].answer is None
+    assert ceiling(s.state, "meta", s.at) == pytest.approx(525.0)
+    assert s.state[held].held is not None
+    assert s.state[reply_ask].lane == META
+    assert [r.id for r in s.state.live(Raise) if r.key == "meta"] == [card.id]
+
+    # Malformed direct decision.answered strings also grant nothing and keep card open.
+    for bad in ("yes, raise it", "raise it by 525", "Raise $, today", ""):
+        s("decision.answered", card.id, answer=bad)
+        assert s.state[card.id].open and s.state[card.id].answer is None
+        assert ceiling(s.state, "meta", s.at) == pytest.approx(525.0)
+
+    # Actual option tap still works cleanly afterward and starts held work.
+    fx = s("decision.answered", card.id, answer=card.label)
+    assert not s.state[card.id].open and ceiling(s.state, "meta", s.at) == pytest.approx(1050.0)
+    assert held in [e.data["run"] for e in fx if e.kind == "run.start"]
