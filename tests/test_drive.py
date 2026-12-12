@@ -6,6 +6,7 @@ import select
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -13,8 +14,8 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, drive, hosts, run, spend
-from cc_unichat.changes import REPOS, Repo
+from cc_unichat import cli, drive, hosts, reduce, run, spend
+from cc_unichat.changes import REPOS, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
@@ -1864,3 +1865,276 @@ def test_webhook_before_report_same_head_multiple_prs_and_rejects_bad_evidence()
     open_other_pr(s_ot, "acme/app#7", sha1)
     s_ot("run.ended", live_run(s_ot.state, w), outcome="ok", result="Done")
     assert drive.work_revision(s_ot.state, s_ot.state[c])[1] is None
+
+
+def test_deferred_closed_pr_reads_supply_latest_revision_across_orders_boundaries_and_replay(
+    tmp_path: Path,
+) -> None:
+    sha0, sha_a, sha_b, sha_ext = "0" * 40, "a" * 40, "b" * 40, "e" * 40
+    defn = {
+        "deliverable": "Deferred closed-PR revision evidence",
+        "items": [
+            {
+                "id": "w",
+                "worker": {"role": "builder", "repo": "acme/app"},
+                "brief": "Update reused PR #7",
+                "criteria": [{"id": "c1", "text": "Verified"}],
+                "checks": [{"id": "u", "command": "echo ok", "host": "local"}],
+                "verify": True,
+                "max_rework": 0,
+            }
+        ],
+    }
+
+    def read_payload(
+        report: dict[str, Any],
+        *,
+        head: str | None = None,
+        node: str = "PR_new",
+        state: str = "open",
+        branch: str = "feat/new",
+        home: str = "acme/app",
+        gone: bool = False,
+    ) -> dict[str, Any]:
+        if gone:
+            return {"asked": report["head"], "head": report["head"], "gone": True, "report": report}
+        h = head or report["head"]
+        return {
+            "asked": report["head"],
+            "head": h,
+            "title": "Reused PR #7",
+            "body": "",
+            "state": state,
+            "base": "main",
+            "branch": branch,
+            "files": ["app.py"],
+            "comments": [],
+            "checks": {"ci": "success"},
+            "node": node,
+            "home": home,
+            "report": report,
+        }
+
+    def setup_closed_pr(
+        *,
+        old_status: str = "merged",
+        old_home: str = "acme/app-archived",
+        old_node: str = "PR_old",
+        db: Path | None = None,
+    ) -> tuple[Any, Callable[[], State], str, str, str, str, str]:
+        if db is not None:
+            log, state, at = Log(db), State(), 100.0
+
+            def emit(kind: str, subject: str, **data: Any) -> list[Effect]:
+                nonlocal state, at
+                at += 1.0
+                state, out = log.append(state, at, kind, subject, data)
+                return [e for _, e in out]
+
+            def get_state() -> State:
+                return state
+
+            emit("budget.configured", spend.BUDGET, **(spend.DEFAULT | {"caps": 10, "job_caps": 10}))
+            emit("lane.configured", "lane-a", channel="C1")
+        else:
+            story = setup_lane_story()
+            emit = story
+
+            def get_state() -> State:
+                return story.state
+
+        emit("lane.asked", "lane-a", text="old work")
+        old_ask = f"ask-{get_state().seq}"
+        if get_state()["lane-a"].run:
+            emit("run.ended", get_state()["lane-a"].run, outcome="ok")
+        emit("task", old_ask, brief="old PR task")
+        old_run = f"run-{get_state().seq}"
+        emit("change.reported", "acme/app#7", run=old_run, head=sha0)
+        if old_node:
+            emit(
+                "change.read",
+                "acme/app#7",
+                asked=sha0,
+                head=sha0,
+                title="Old PR #7",
+                body="",
+                state="open",
+                base="main",
+                branch="old/branch",
+                files=["old.py"],
+                comments=[],
+                checks={"ci": "success"},
+                node=old_node,
+                home=old_home,
+            )
+        emit(
+            "github",
+            old_home if old_node else "acme/app",
+            guid="g-close-old",
+            event="pull_request",
+            action="closed",
+            state=old_status,
+            numbers=[7],
+            head=sha0,
+        )
+        assert not get_state()["acme/app#7"].open
+        emit("drive.started", "lane-a", drive=defn)
+        s = get_state().seq
+        w, c, r = f"task-{s}.w", f"task-{s}.w.check.u", f"task-{s}.w.review"
+        return emit, get_state, w, c, r, live_run(get_state(), w), old_run
+
+    # 1. Single valid report requiring deferred read supplies evidence BEFORE completion even when read arrives later,
+    #    using the reported repo (not old renamed home/branch), preserving merge gating and replay determinism.
+    for old_status in ("merged", "closed"):
+        db = tmp_path / f"single-{old_status}.db"
+        emit, get_state, w, c, r, w_run, _ = setup_closed_pr(old_status=old_status, db=db)
+        eff = emit("change.reported", "acme/app#7", run=w_run, head=sha_a)
+        [read_eff] = [e for e in eff if e.kind == "change.read"]
+        assert read_eff.data["report"]["head"] == sha_a
+        emit("run.ended", w_run, outcome="ok", result="Opened reused PR #7")
+        want_pre = {"repo": "acme/app", "sha": sha_a}
+        assert drive.work_revision(get_state(), get_state()[c]) == (True, want_pre, None)
+        assert drive.work_revision(get_state(), get_state()[r]) == (True, want_pre, None)
+        pin_before = dict(get_state()[w].needs["pinned"])
+
+        # Deferred read arrives AFTER run completion: creates new Change without mutating immutable pins.
+        emit("change.read", "acme/app#7", **read_payload(read_eff.data["report"], branch="feat/a"))
+        new = next(ch for ch in get_state().of(Change) if ch.id != "acme/app#7")
+        assert (new.open, new.run, new.head, new.repo, new.approved, new.marked, new.queued) == (
+            True,
+            w_run,
+            sha_a,
+            "acme/app",
+            None,
+            None,
+            None,
+        )
+        assert get_state()[w].needs["pinned"] == pin_before
+        assert drive.work_revision(get_state(), get_state()[c]) == (True, want_pre, None)
+        assert Log(db).replay() == get_state() and Log(db).replay(rebuild=True) == get_state()
+
+    # 2. Report A then B: test BOTH read orders (B then A, A then B) across ALL completion boundaries!
+    cases = [
+        ("B_then_A_before_end", ["read_b", "read_a", "end"], True),
+        ("A_then_B_before_end", ["read_a", "read_b", "end"], True),
+        ("A_then_end_then_B", ["read_a", "end", "read_b"], False),
+        ("B_then_end_then_A", ["read_b", "end", "read_a"], True),
+        ("end_then_B_then_A", ["end", "read_b", "read_a"], False),
+        ("end_then_A_then_B", ["end", "read_a", "read_b"], False),
+    ]
+    for name, schedule, expects_branch in cases:
+        db = tmp_path / f"order-{name}.db"
+        emit, get_state, w, c, r, w_run, _ = setup_closed_pr(db=db)
+        [eff_a] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_a) if e.kind == "change.read"]
+        [eff_b] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_b) if e.kind == "change.read"]
+        pin_at_end: dict[str, Any] | None = None
+        for step_name in schedule:
+            if step_name == "read_a":
+                emit("change.read", "acme/app#7", **read_payload(eff_a.data["report"], branch="feat/a"))
+            elif step_name == "read_b":
+                emit("change.read", "acme/app#7", **read_payload(eff_b.data["report"], branch="feat/b"))
+            else:
+                emit("run.ended", w_run, outcome="ok", result="Updated PR #7 to B")
+                pin_at_end = dict(get_state()[w].needs["pinned"])
+        want = {"repo": "acme/app", "sha": sha_b} | ({"branch": "feat/b"} if expects_branch else {})
+        assert drive.work_revision(get_state(), get_state()[c]) == (True, want, None), name
+        assert drive.work_revision(get_state(), get_state()[r]) == (True, want, None), name
+        assert get_state()[w].needs["pinned"] == pin_at_end, name
+        new = next(ch for ch in get_state().of(Change) if ch.id != "acme/app#7")
+        assert (new.open, new.head, new.run) == (True, sha_b, w_run), name
+        assert Log(db).replay() == get_state() and Log(db).replay(rebuild=True) == get_state(), name
+
+    # 3. Deferred read rejections before completion clear unconfirmed evidence; external push on new PR preserves it.
+    for kind in ("gone", "old_node_same_head", "old_node_diff_head", "legacy_non_open", "hold_refusal"):
+        emit, get_state, w, c, _, w_run, _ = setup_closed_pr(old_node="" if kind == "legacy_non_open" else "PR_old")
+        if kind == "hold_refusal":
+            emit("task", get_state()[w].ask, brief="holder")
+            holder_run = f"run-{get_state().seq}"
+            h_effs = emit("change.reported", "acme/app#7", run=holder_run, head=sha_a, ready=False, why="hold")
+            [heff] = [e for e in h_effs if e.kind == "change.read"]
+            w_effs = emit("change.reported", "acme/app#7", run=w_run, head=sha_b, ready=True)
+            [weff] = [e for e in w_effs if e.kind == "change.read"]
+            emit("change.read", "acme/app#7", **read_payload(heff.data["report"]))
+            emit("change.read", "acme/app#7", **read_payload(weff.data["report"]))
+        else:
+            w_effs = emit("change.reported", "acme/app#7", run=w_run, head=sha_a)
+            [weff] = [e for e in w_effs if e.kind == "change.read"]
+            rep = weff.data["report"]
+            if kind == "gone":
+                emit("change.read", "acme/app#7", **read_payload(rep, gone=True))
+            elif kind == "old_node_same_head":
+                emit("change.read", "acme/app#7", **read_payload(rep, node="PR_old", head=sha_a))
+            elif kind == "old_node_diff_head":
+                emit("change.read", "acme/app#7", **read_payload(rep, node="PR_old", head=sha0))
+            else:
+                emit("change.read", "acme/app#7", **read_payload(rep, node="PR_legacy", state="merged", head=sha_a))
+        emit("run.ended", w_run, outcome="ok", result="Done")
+        assert drive.work_revision(get_state(), get_state()[c])[1] is None, kind
+
+    # External push moving a brand-new PR ahead of reported sha_a before read must NOT drop sha_a.
+    emit, get_state, w, c, _, w_run, _ = setup_closed_pr()
+    [weff] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_a) if e.kind == "change.read"]
+    emit("change.read", "acme/app#7", **read_payload(weff.data["report"], head=sha_ext, node="PR_new", state="open"))
+    emit("run.ended", w_run, outcome="ok", result="Reported sha_a before external push")
+    assert drive.work_revision(get_state(), get_state()[c]) == (True, {"repo": "acme/app", "sha": sha_a}, None)
+
+    # 4. Isolation: stopped task, stopped lane, fenced run, lost attempt, and other-run ownership.
+    # 4a: Stopped lane and stopped task ignore late deferred reports and reads.
+    emit, get_state, w, _, _, w_run, _ = setup_closed_pr()
+    emit("lane.stopped", "lane-a", why="stop lane")
+    emit("change.reported", "acme/app#7", run=w_run, head=sha_a)
+    assert "reported" not in get_state()[w].needs
+
+    emit, get_state, w, _, _, w_run, _ = setup_closed_pr()
+    emit("task.stopped", w, why="stop task")
+    emit("change.reported", "acme/app#7", run=w_run, head=sha_a)
+    assert "reported" not in get_state()[w].needs
+
+    # 4b: Fenced run ignores deferred report and late read.
+    emit, get_state, w, _, _, w_run, _ = setup_closed_pr()
+    [eff_f] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_a) if e.kind == "change.read"]
+    st_f, _ = reduce.fence_task(get_state(), reduce.Event(get_state().seq + 1, 999.0, "test", w, {}), get_state()[w])
+    assert "reported" not in st_f[w].needs
+    ev_rep = reduce.Event(st_f.seq + 1, 1000.0, "change.reported", "acme/app#7", {"run": w_run, "head": sha_b})
+    st_f, _ = reduce.applied(st_f, ev_rep)
+    assert "reported" not in st_f[w].needs
+    ev_rd = reduce.Event(st_f.seq + 1, 1001.0, "change.read", "acme/app#7", read_payload(eff_f.data["report"]))
+    st_f, _ = reduce.applied(st_f, ev_rd)
+    assert "reported" not in st_f[w].needs
+
+    # 4c: Lost attempt's late deferred read cannot satisfy or overwrite the retry attempt.
+    emit, get_state, w, c, _, w_run0, _ = setup_closed_pr()
+    [eff_lost] = [e for e in emit("change.reported", "acme/app#7", run=w_run0, head=sha_a) if e.kind == "change.read"]
+    emit("run.ended", w_run0, outcome="lost", result="lost host")
+    w_run1 = live_run(get_state(), w)
+    assert w_run1 != w_run0
+    emit("change.read", "acme/app#7", **read_payload(eff_lost.data["report"]))
+    emit("run.ended", w_run1, outcome="ok", result="Finished without reporting")
+    assert drive.work_revision(get_state(), get_state()[c])[1] is None
+
+    # 4d: Other run owns reopened Change.run; current worker reporting preserves Change.run and freezes its head.
+    emit, get_state, w, c, _, w_run, _ = setup_closed_pr()
+    emit("task", get_state()[w].ask, brief="peer opener")
+    peer_run = f"run-{get_state().seq}"
+    [peff] = [e for e in emit("change.reported", "acme/app#7", run=peer_run, head=sha_a) if e.kind == "change.read"]
+    emit("change.read", "acme/app#7", **read_payload(peff.data["report"], branch="feat/peer"))
+    new = next(ch for ch in get_state().of(Change) if ch.id != "acme/app#7")
+    assert new.run == peer_run and "reported" not in get_state()[w].needs
+    emit("change.reported", "acme/app#7", run=w_run, head=sha_b)
+    assert get_state()[new.id].run == peer_run and get_state()[new.id].head == sha_b
+    emit("run.ended", w_run, outcome="ok", result="Updated peer PR")
+    assert drive.work_revision(get_state(), get_state()[c]) == (
+        True,
+        {"repo": "acme/app", "sha": sha_b, "branch": "feat/peer"},
+        None,
+    )
+
+    # 4e: Deferred closed-PR report plus a different open PR at another head stays ambiguous; gone drops only itself.
+    emit, get_state, w, c, _, w_run, _ = setup_closed_pr()
+    [deff] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_a) if e.kind == "change.read"]
+    emit("change.reported", "acme/app#8", run=w_run, head=sha_b)
+    assert set(get_state()[w].needs["reported"]["changes"]) == {"acme/app#7", "acme/app#8"}
+    emit("change.read", "acme/app#7", **read_payload(deff.data["report"], gone=True))
+    assert set(get_state()[w].needs["reported"]["changes"]) == {"acme/app#8"}
+    emit("run.ended", w_run, outcome="ok", result="Kept #8 after #7 gone")
+    assert drive.work_revision(get_state(), get_state()[c]) == (True, {"repo": "acme/app", "sha": sha_b}, None)

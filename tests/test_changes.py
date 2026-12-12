@@ -2859,3 +2859,19 @@ def test_reporting_new_head_on_ordinary_pr_does_not_reassign_change_run() -> Non
     assert story.state[other_run].open
     story("change.reported", PR, run=other_run, head=H2)
     assert story.state[PR].head == H2 and story.state[PR].run == "run-3"
+
+
+@pytest.mark.anyio
+async def test_repo_lookup_does_not_case_fold_merge_classification(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(changes, "REPOS", {"o/r": Repo("o/r", {"class": "auto"})})
+    assert changes.repo("o/r").config == {"class": "auto"}
+    assert changes.repo("O/R").config == {}
+
+    story = Story()
+    story("owner.said", "C1/1.0", text="work", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("task", "ask-1", brief="open")
+    story("change.reported", "O/R#7", run="run-3", head=H1)
+    read(story, H1, "O/R#7", checks={"ci": "success"})
+    _, _, graded = await changes.grading("1.0", Effect("change.grade", {"change": "O/R#7", "head": H1}), story.state)
+    assert graded["kind"] is None and graded["verdict"] == "green"
