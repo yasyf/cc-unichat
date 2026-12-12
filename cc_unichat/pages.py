@@ -864,7 +864,7 @@ def idle_entries(state: State, at: float = 0.0) -> list[tuple[Ask, str, list[str
     has_goal = {a.lane for a in live if goals[a.id]}
     targets = [
         (a, goals[a.id])
-        for a in sorted(live, key=lambda a: seq(a.id))
+        for a in sorted(live, key=lambda a: (seq(a.id), a.id))
         if goals[a.id] or (recs.get(a.lane) and a.parent is None and a.lane not in has_goal)
     ]
     pre = (live_by(state)[0], runs_by(state), posts_by(state), recs) if targets else None
