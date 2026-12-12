@@ -1274,3 +1274,67 @@ async def test_a_non_refusal_publish_failure_in_daemon_wakes_only_the_originatin
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def test_daemon_answer_uses_one_timestamp_across_pacific_midnight_and_refuses_empty_kind(tmp_path: Path) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from cc_unichat import spend
+
+    la = "America/Los_Angeles"
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    before_midnight = datetime(2026, 12, 11, 23, 59, 59, 900_000, tzinfo=ZoneInfo(la)).timestamp()
+    after_midnight = datetime(2026, 12, 12, 0, 0, 0, 100_000, tzinfo=ZoneInfo(la)).timestamp()
+    times = [before_midnight]
+    idx = [0]
+
+    def ticking() -> float:
+        i = idx[0]
+        idx[0] = min(i + 1, len(times) - 1)
+        return times[i]
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return None
+
+    daemon = Daemon(Log(tmp_path / "midnight.db"), {"run.start": noop, "publish": noop}, now=ticking)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, cfg)
+        # Empty-kind request must stay refused (refusal("") is not None) without logging an event.
+        seq_before = daemon.state.seq
+        assert daemon.answer({"kind": "", "subject": "", "data": {}}, local=True) == {"refused": ""}
+        assert daemon.state.seq == seq_before
+
+        # Next answer() ticks: drain() sees before_midnight, answer() captures at=before_midnight,
+        # and any subsequent now() call would return after_midnight. Refusal and logged event must share at.
+        req = {
+            "kind": "budget.ceiling",
+            "subject": spend.BUDGET,
+            "data": {"ceiling": 1300.0, "source": "auth-midnight", "day": "2026-12-11"},
+        }
+        # Set clock sequence explicitly for this answer(): [drain -> before, at -> before, any later call -> after].
+        times[:] = [before_midnight, before_midnight, after_midnight]
+        idx[0] = 0
+        reply = daemon.answer(req, local=True)
+        assert "seq" in reply, reply
+        logged = daemon.log.events([reply["seq"]])[0]
+        assert logged.at == before_midnight
+        assert spend.ceiling(daemon.state, "meta", before_midnight) == pytest.approx(1300.0)
+        assert f"dec-{reply['seq']}.meta" in daemon.state.subjects
+        assert daemon.state.defects == {}
+
+        # Once at is after_midnight, day="2026-12-11" is refused with no budget.ceiling event logged.
+        times[:] = [after_midnight]
+        idx[0] = 0
+        req2 = {
+            "kind": "budget.ceiling",
+            "subject": spend.BUDGET,
+            "data": {"ceiling": 1400.0, "source": "auth-after", "day": "2026-12-11"},
+        }
+        refused = daemon.answer(req2, local=True)
+        assert "day must be today" in refused["refused"]
+        assert len([e for e in daemon.log.events() if e.kind == "budget.ceiling"]) == 1
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()

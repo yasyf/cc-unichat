@@ -794,11 +794,25 @@ def test_day_scoped_meta_ceiling_follows_dst_boundaries_and_validates_inputs() -
         {"ceiling": 1300, "source": "a", "day": "2026-03-08", "run": "run-1"},
     ):
         assert ceiling_refusal(spring.state, BUDGET, bad, spring.at) is not None, bad
-    assert ceiling_refusal(spring.state, BUDGET, {"ceiling": 1300, "source": "a", "day": "2026-03-08"}, spring.at)
+    # Repeating or reusing an already-applied source on the same Pacific day is refused; a new source is allowed.
+    for reused in (
+        {"ceiling": 1300, "source": "auth-dst", "day": "2026-03-08"},
+        {"ceiling": " 1300", "source": "auth-dst", "day": "2026-03-08"},
+        {"ceiling": 1300, "source": "  auth-dst  ", "day": "2026-03-08"},
+        {"ceiling": 1400, "source": "auth-dst", "day": "2026-03-08"},
+    ):
+        assert ceiling_refusal(spring.state, BUDGET, reused, spring.at) is not None, reused
+    same_amt_new_src = {"ceiling": 1300, "source": "a", "day": "2026-03-08"}
+    assert ceiling_refusal(spring.state, BUDGET, same_amt_new_src, spring.at) is None
     ok = {"ceiling": 1400, "source": "a", "day": "2026-03-08"}
     assert ceiling_refusal(spring.state, BUDGET, ok, spring.at, local=False) is not None
     assert ceiling_refusal(spring.state, META, ok, spring.at) is not None
     assert ceiling_refusal(spring.state, BUDGET, ok, spring.at) is None
+    # The same source name is allowed on the next Pacific day because repeat detection is per Pacific day.
+    assert (
+        ceiling_refusal(spring.state, BUDGET, {"ceiling": 1300, "source": "auth-dst", "day": "2026-03-09"}, at_0001)
+        is None
+    )
 
 
 def test_day_scoped_meta_ceiling_review_regressions() -> None:
@@ -838,16 +852,19 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
     assert ceiling(story.state, "meta", story.at) == pytest.approx(1575.0)
     assert reduce.undo_until(story.state, raise1.id) is not None
 
-    # Finding 1: repeating same latest dated base $1050 after owner raised it to $1575 is refused and ignored.
+    # Finding 2: retrying the original authorization source after owner raised it to $1575 is refused and ignored,
+    # preserving both the grant and Undo; conflicting reuse is also refused; a genuinely new source at $1050 applies.
     from cc_unichat import daemon
 
-    repeat_data = {"ceiling": 1050.0, "source": "auth-1050-retry", "day": "2026-12-11"}
-    assert ceiling_refusal(story.state, BUDGET, repeat_data, story.at) is not None
-    req = {"kind": "budget.ceiling", "subject": BUDGET, "data": repeat_data}
-    assert daemon.refusal(story.state, req, local=True, at=story.at) is not None
-    story("budget.ceiling", BUDGET, **repeat_data)
-    assert ceiling(story.state, "meta", story.at) == pytest.approx(1575.0)
-    assert reduce.undo_until(story.state, raise1.id) is not None
+    repeat_data = {"ceiling": 1050.0, "source": "auth-1050", "day": "2026-12-11"}
+    conflict_data = {"ceiling": 1800.0, "source": "auth-1050", "day": "2026-12-11"}
+    for bad_reuse in (repeat_data, conflict_data):
+        assert ceiling_refusal(story.state, BUDGET, bad_reuse, story.at) is not None
+        req = {"kind": "budget.ceiling", "subject": BUDGET, "data": bad_reuse}
+        assert daemon.refusal(story.state, req, local=True, at=story.at) is not None
+        story("budget.ceiling", BUDGET, **bad_reuse)
+        assert ceiling(story.state, "meta", story.at) == pytest.approx(1575.0)
+        assert reduce.undo_until(story.state, raise1.id) is not None
     story("task", meta_ask, brief="still under 1575")
     assert [r for r in story.state.live(Raise) if r.key == "meta"] == []
 
@@ -938,3 +955,219 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
     story("task", meta_ask, brief="held at 400")
     held_low = story.state[f"run-{story.state.seq}"]
     assert held_low.held is not None and held_low.wait == until(BUDGET)
+
+
+def test_meta_ceiling_keeps_one_actionable_raise_card_when_still_blocked_and_none_otherwise() -> None:
+    from cc_unichat import pages, web
+
+    la = "America/Los_Angeles"
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    t0 = datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo(la)).timestamp()
+
+    # Case 1: $600 spent against $525, held work with Raise card, lower to $400 -> still held with ONE fresh Raise card.
+    story = Story()
+    story.at = t0
+    story("budget.configured", BUDGET, **cfg)
+    story(
+        "page",
+        META,
+        page=f"page-{META}",
+        title="Meta",
+        blocks=[{"kind": "cards", "scope": f"lane:{META}"}, {"kind": "waits", "scope": f"lane:{META}"}],
+    )
+    story("lane.asked", META, text="meta work")
+    meta_ask = f"ask-{story.state.seq}"
+    story("run.ended", story.state[META].run, outcome="ok", dollars=600.0)
+    story("task", meta_ask, brief="held 1")
+    held1 = f"run-{story.state.seq}"
+    story("task", meta_ask, brief="held 2")
+    held2 = f"run-{story.state.seq}"
+    orig_raise = next(r for r in story.state.live(Raise) if r.key == "meta")
+    orig_card = next(p for p in story.state.of(Post) if p.about == orig_raise.id)
+    story("post.published", orig_card.id, ref=f"web/{META}/{orig_card.id}")
+
+    effects = story("budget.ceiling", BUDGET, ceiling=400.0, source="auth-400", day="2026-12-11")
+    base400 = f"dec-{story.state.seq}.meta"
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(400.0)
+    assert story.state[held1].held is not None and story.state[held1].wait == until(BUDGET)
+    assert story.state[held2].held is not None and story.state[held2].wait == until(BUDGET)
+    assert not story.state[orig_raise.id].open and story.state[orig_raise.id].closed == "superseded"
+    live_raises = [r for r in story.state.live(Raise) if r.key == "meta" and r.day == "2026-12-11"]
+    assert len(live_raises) == 1
+    card400 = live_raises[0]
+    assert card400.id != orig_raise.id and card400.label == "Raise $525 today"
+    assert "$600.00 today against its $400.00 ceiling" in card400.doc["blocks"][0]["happened"]
+    assert any(e.kind == "publish" and story.state[e.data["post"]].about == card400.id for e in effects)
+    view = web.project(story.state, story.at)
+    assert card400.id in view["decisions"] and any(q["id"] == card400.id for q in view["queue"])
+    assert base400 not in view["decisions"] and all(q["id"] != base400 for q in view["queue"])
+    page_view = pages.view(story.state, f"page-{META}", story.at)
+    for bid, row in page_view["rows"].items():
+        assert base400 not in [i["id"] for i in row["items"]]
+        assert base400 not in [d["id"] for d in row["decisions"]]
+        if bid in ("b0", "b1"):
+            assert card400.id in [d["id"] for d in row["decisions"]]
+
+    # Subsequent fresh run and same-day restart do not open duplicate cards.
+    story("task", meta_ask, brief="held 3")
+    story("budget.configured", BUDGET, **cfg)
+    assert [r.id for r in story.state.live(Raise) if r.key == "meta"] == [card400.id]
+
+    # Lowering again supersedes the $400 card and opens exactly one $300 card; answering it resumes held work.
+    story("budget.ceiling", BUDGET, ceiling=300.0, source="auth-300", day="2026-12-11")
+    assert not story.state[card400.id].open and story.state[card400.id].closed == "superseded"
+    live_after_300 = [r for r in story.state.live(Raise) if r.key == "meta"]
+    assert len(live_after_300) == 1 and "$300.00 ceiling" in live_after_300[0].doc["blocks"][0]["happened"]
+    resumed = story("decision.answered", live_after_300[0].id, answer=live_after_300[0].label)
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(825.0)
+    started = [e.data["run"] for e in resumed if e.kind == "run.start"]
+    assert held1 in started and held2 in started
+
+    # Case 2: $1400 spent against $525 with held work, then set $1300 -> still held with ONE actionable Raise card.
+    story2 = Story()
+    story2.at = t0
+    story2("budget.configured", BUDGET, **cfg)
+    story2("lane.asked", META, text="meta big spend")
+    ask2 = f"ask-{story2.state.seq}"
+    story2("run.ended", story2.state[META].run, outcome="ok", dollars=1400.0)
+    story2("task", ask2, brief="waiting at 1400")
+    held1400 = f"run-{story2.state.seq}"
+    old_r = next(r for r in story2.state.live(Raise) if r.key == "meta")
+    story2("budget.ceiling", BUDGET, ceiling=1300.0, source="auth-1300", day="2026-12-11")
+    assert not story2.state[old_r.id].open and story2.state[old_r.id].closed == "superseded"
+    assert story2.state[held1400].held is not None and story2.state[held1400].wait == until(BUDGET)
+    live1300 = [r for r in story2.state.live(Raise) if r.key == "meta"]
+    assert len(live1300) == 1
+    assert "$1,400.00 today against its $1,300.00 ceiling" in live1300[0].doc["blocks"][0]["happened"]
+    ans1300 = story2("decision.answered", live1300[0].id, answer=live1300[0].label)
+    assert ceiling(story2.state, "meta", story2.at) == pytest.approx(1825.0)
+    assert held1400 in [e.data["run"] for e in ans1300 if e.kind == "run.start"]
+
+    # Case 3: No needless card when released, when no work is held, or when blocked only for slot/rank-2 reasons.
+    # 3a: Released when raised above spend.
+    story3 = Story()
+    story3.at = t0
+    story3("budget.configured", BUDGET, **cfg)
+    story3("lane.asked", META, text="meta release")
+    ask3 = f"ask-{story3.state.seq}"
+    story3("run.ended", story3.state[META].run, outcome="ok", dollars=600.0)
+    story3("task", ask3, brief="released task")
+    held3 = f"run-{story3.state.seq}"
+    assert len(list(story3.state.live(Raise))) == 1
+    rel_fx = story3("budget.ceiling", BUDGET, ceiling=1000.0, source="auth-1000", day="2026-12-11")
+    assert held3 in [e.data["run"] for e in rel_fx if e.kind == "run.start"]
+    assert [r for r in story3.state.live(Raise) if r.key == "meta"] == []
+
+    # 3b: No held work -> lowering below spend opens no needless card.
+    story3("run.ended", held3, outcome="ok", dollars=0.0)
+    story3("budget.ceiling", BUDGET, ceiling=400.0, source="auth-400-idle", day="2026-12-11")
+    assert [r for r in story3.state.live(Raise) if r.key == "meta"] == []
+
+    # 3c: Held ONLY for local slot cap (under meta ceiling) -> lowering while still under spend opens no card.
+    story4 = Story()
+    story4.at = t0
+    story4("budget.configured", BUDGET, **cfg)
+    story4("lane.asked", META, text="slot check")
+    ask4 = f"ask-{story4.state.seq}"
+    story4("run.ended", story4.state[META].run, outcome="ok", dollars=300.0)
+    for i in range(1, LOCAL + 1):
+        lane(story4, i)
+    story4("task", ask4, brief="local slot held", role="research")
+    slot_held = f"run-{story4.state.seq}"
+    assert story4.state[slot_held].held is not None and story4.state[slot_held].wait != until(BUDGET)
+    story4("budget.ceiling", BUDGET, ceiling=400.0, source="auth-still-under", day="2026-12-11")
+    assert story4.state[slot_held].held is not None and story4.state[slot_held].wait != until(BUDGET)
+    assert [r for r in story4.state.live(Raise) if r.key == "meta"] == []
+    # Lowering below $300 switches the slot-held run to a meta-spend block -> opens ONE Raise card.
+    story4("budget.ceiling", BUDGET, ceiling=200.0, source="auth-now-over", day="2026-12-11")
+    assert story4.state[slot_held].held is not None and story4.state[slot_held].wait == until(BUDGET)
+    assert len([r for r in story4.state.live(Raise) if r.key == "meta"]) == 1
+
+    # 3d: Held for rank-2 spend ($3500 >= $3500), even when meta is also over -> no needless meta Raise card.
+    story5 = Story()
+    story5.at = t0
+    story5("budget.configured", BUDGET, **cfg)
+    lane(story5, 1)
+    story5("run.ended", story5.state["lane-1"].run, outcome="ok", dollars=2100.0)
+    story5("lane.asked", META, text="rank 2 blocked")
+    ask5 = f"ask-{story5.state.seq}"
+    story5("run.ended", story5.state[META].run, outcome="ok", dollars=1400.0)
+    story5("task", ask5, brief="blocked on rank 2")
+    held_r2 = f"run-{story5.state.seq}"
+    assert story5.state[held_r2].held is not None and story5.state[held_r2].wait == until(BUDGET)
+    assert [r.key for r in story5.state.live(Raise)] == ["2"]
+    story5("budget.ceiling", BUDGET, ceiling=1300.0, source="auth-r2-blocked", day="2026-12-11")
+    assert [r.key for r in story5.state.live(Raise)] == ["2"]
+
+
+def test_meta_ceiling_repeat_detection_keys_on_source_across_day_and_handles_conflicts() -> None:
+    from cc_unichat import daemon, reduce
+
+    la = "America/Los_Angeles"
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    t0 = datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo(la)).timestamp()
+    story = Story()
+    story.at = t0
+    story("budget.configured", BUDGET, **cfg)
+    story("lane.asked", META, text="source dedup")
+    meta_ask = f"ask-{story.state.seq}"
+    owner_run = story.state[META].run
+    assert owner_run is not None
+
+    # A $1300 then B $400 then retry A must be refused and ignored (must NOT undo B).
+    story("budget.ceiling", BUDGET, ceiling=1300.0, source="auth-A", day="2026-12-11")
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(1300.0)
+    story("budget.ceiling", BUDGET, ceiling=400.0, source="auth-B", day="2026-12-11")
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(400.0)
+
+    retry_a = {"ceiling": 1300.0, "source": "auth-A", "day": "2026-12-11"}
+    conflict_a = {"ceiling": 900.0, "source": "auth-A", "day": "2026-12-11"}
+    conflict_b = {"ceiling": 1300.0, "source": "auth-B", "day": "2026-12-11"}
+    for bad in (retry_a, conflict_a, conflict_b):
+        assert ceiling_refusal(story.state, BUDGET, bad, story.at) is not None
+        assert (
+            daemon.refusal(
+                story.state, {"kind": "budget.ceiling", "subject": BUDGET, "data": bad}, local=True, at=story.at
+            )
+            is not None
+        )
+        before_count = len([r for r in story.state.of(Raise) if not r.label])
+        story("budget.ceiling", BUDGET, **bad)
+        assert ceiling(story.state, "meta", story.at) == pytest.approx(400.0)
+        assert len([r for r in story.state.of(Raise) if not r.label]) == before_count
+
+    # Base $2400 (auth-C) then answered Raise to $2925:
+    # - retry original source (auth-C) preserves $2925 grant and Undo
+    # - genuinely new authorization (auth-D) back to $2400 applies and invalidates prior Undo.
+    story("budget.ceiling", BUDGET, ceiling=2400.0, source="auth-C", day="2026-12-11")
+    story("run.ended", owner_run, outcome="ok", dollars=2400.0)
+    story("task", meta_ask, brief="hit 2400")
+    raise_c = next(r for r in story.state.live(Raise) if r.key == "meta")
+    card_c = next(p for p in story.state.of(Post) if p.about == raise_c.id)
+    story("post.published", card_c.id, ref=f"web/{META}/{card_c.id}")
+    story("decision.answered", raise_c.id, answer=raise_c.label)
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(2925.0)
+    assert reduce.undo_until(story.state, raise_c.id) is not None
+
+    retry_c = {"ceiling": 2400.0, "source": "auth-C", "day": "2026-12-11"}
+    assert ceiling_refusal(story.state, BUDGET, retry_c, story.at) is not None
+    story("budget.ceiling", BUDGET, **retry_c)
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(2925.0)
+    assert reduce.undo_until(story.state, raise_c.id) is not None
+
+    new_2400 = {"ceiling": 2400.0, "source": "auth-D", "day": "2026-12-11"}
+    assert ceiling_refusal(story.state, BUDGET, new_2400, story.at) is None
+    assert (
+        daemon.refusal(
+            story.state, {"kind": "budget.ceiling", "subject": BUDGET, "data": new_2400}, local=True, at=story.at
+        )
+        is None
+    )
+    fx = story("budget.ceiling", BUDGET, **new_2400)
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(2400.0)
+    assert reduce.undo_until(story.state, raise_c.id) is None
+    assert [e.data["post"] for e in fx if e.kind == "publish"] == [card_c.id]
+    assert reduce.RULES["decision.undone"](story.state.subjects, raise_c.id, {}) == reduce.UNDO_PASSED
+    story("decision.undone", raise_c.id)
+    assert not story.state[raise_c.id].open and story.state[raise_c.id].answer == raise_c.label
+    assert story.state.defects == {}
