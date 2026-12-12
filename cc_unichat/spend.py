@@ -279,7 +279,8 @@ def meta_ceiling(state: State, event: Event) -> Result:
             state, more = reduce.withdraw(state, event, r.id, "superseded")
             effects += more
         elif (u := state.subjects.get(f"undo-{r.id}")) and u.open:
-            state, more = reduce.sync_posts(state.put(replace(u, wait=None)), event, reduce.live_cards(state, r.id))
+            cards = [p for p in reduce.decision_cards(state.subjects, r) if p.ref and not p.draft]
+            state, more = reduce.sync_posts(state.put(replace(u, wait=None)), event, cards)
             effects += more
     return state, effects
 
