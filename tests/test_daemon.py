@@ -744,6 +744,58 @@ async def test_execute_reclassifies_lost_on_stopped_task_and_drops_second_run_en
     daemon.log.db.close()
 
 
+async def test_execute_records_late_usage_once_for_closed_run_without_duplicating_run_ended(tmp_path: Path) -> None:
+    fakes = Fakes()
+    replies = iter(
+        [
+            {"outcome": "lost", "result": "lost: empty", "dollars": 0.0, "tokens": {"opus/input": 0}},
+            {"outcome": "stopped", "result": "stopped: late", "dollars": 0.45, "tokens": {"opus/input": 500}},
+            {"outcome": "stopped", "result": "stopped: retry", "dollars": 0.99, "tokens": {"opus/input": 999}},
+        ]
+    )
+
+    async def start_run(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "ready"}
+        return None
+
+    async def stop_run(id: str, effect: Effect, state: State) -> Outcome:
+        return "run.ended", effect.data["run"], next(replies)
+
+    daemon = fakes.daemon(tmp_path, **{"run.start": start_run, "run.stop": stop_run})
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "work", "role": "operator"})
+    await settle(daemon)
+    run_id = next(r.id for r in daemon.state.of(Run) if r.role == "operator")
+    deadline = daemon.state[run_id].wait.deadline
+    assert deadline is not None
+    daemon.submit("deadline.fired", run_id, {"deadline": deadline})
+    await settle(daemon)
+    assert (
+        not daemon.state[run_id].open and daemon.state[run_id].outcome == "lost" and daemon.state[run_id].dollars == 0.0
+    )
+
+    # Zero-usage late run.ended does not emit run.usage or invent spend.
+    await daemon.execute("late.0", Effect("run.stop", {"run": run_id}))
+    assert [e.kind for e in daemon.log.events() if e.subject == run_id] == ["deadline.fired"]
+    assert daemon.state[run_id].dollars == 0.0 and daemon.state[run_id].tokens == {}
+
+    # First paid late run.ended records actuals once via run.usage without reopening or duplicating run.ended.
+    await daemon.execute("late.1", Effect("run.stop", {"run": run_id}))
+    assert [e.kind for e in daemon.log.events() if e.subject == run_id] == ["deadline.fired", "run.usage"]
+    assert not daemon.state[run_id].open and daemon.state[run_id].outcome == "lost"
+    assert daemon.state[run_id].dollars == pytest.approx(0.45) and daemon.state[run_id].tokens == {"opus/input": 500}
+
+    # Repeated late callback does not recharge or append another event.
+    await daemon.execute("late.2", Effect("run.stop", {"run": run_id}))
+    assert [e.kind for e in daemon.log.events() if e.subject == run_id] == ["deadline.fired", "run.usage"]
+    assert daemon.state[run_id].dollars == pytest.approx(0.45) and daemon.state[run_id].tokens == {"opus/input": 500}
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
+
+
 async def test_say_and_decide_refuse_invalid_visuals_without_appending_an_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

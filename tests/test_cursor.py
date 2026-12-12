@@ -1533,3 +1533,140 @@ async def test_cursor_follow_emits_alive_on_step_change_with_step_floor_and_keep
     task2.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task2
+
+
+@pytest.mark.anyio
+async def test_late_cursor_stop_records_paid_usage_once_across_repeated_callbacks_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_started, allow_create = asyncio.Event(), asyncio.Event()
+    usage_reply: dict[str, Any] = {
+        "runs": [
+            {
+                "usage": {"inputTokens": 314_169, "outputTokens": 94_251, "cacheReadTokens": 8_325_621},
+                "cost": {"chargedCents": 578.86},
+            }
+        ]
+    }
+    archived: list[str] = []
+    now = [1000.0]
+
+    class GatedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, req: httpx.Request) -> httpx.Response:
+            match (req.method, req.url.path):
+                case ("POST", "/v1/agents"):
+                    create_started.set()
+                    await allow_create.wait()
+                    return httpx.Response(201, json={"agent": {"id": "bc-late"}, "run": {"id": "cr-late"}})
+                case ("POST", "/v1/agents/bc-late/runs/cr-late/cancel"):
+                    return httpx.Response(200, json={"status": "CANCELLED"})
+                case ("GET", "/v1/agents/bc-late/usage"):
+                    return httpx.Response(200, json=usage_reply)
+                case ("POST", "/v1/agents/bc-late/archive"):
+                    archived.append(req.url.path)
+                    return httpx.Response(200, json={"status": "ARCHIVED"})
+            raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(changes, "REPOS", {"o/r": changes.Repo("o/r", config={"cursor_env": "env-1"})})
+    monkeypatch.setattr(run, "cursor_client", lambda: CursorCloud("test-key", transport=GatedTransport()))
+
+    async def no_secrets(*, fresh: bool = False) -> list[str]:
+        return []
+
+    monkeypatch.setattr(run, "remember_secrets", no_secrets)
+    home = tmp_path / "home"
+    home.mkdir()
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    db = home / "log.db"
+    daemon = Daemon(Log(db), executors, now=lambda: now[0])
+    daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "fix it", "role": "implement", "repo": "o/r"})
+    await create_started.wait()
+    run_id = next(r.id for r in daemon.state.of(Run) if r.role == "implement")
+    task_id = daemon.state[run_id].about
+
+    now[0] = 1010.0
+    daemon.submit("task.stopped", task_id, {"why": "superseded"})
+    for _ in range(10):
+        await asyncio.sleep(0)
+    closed_before = daemon.state[run_id]
+    assert not closed_before.open and closed_before.outcome == "stopped" and closed_before.dollars == 0.0
+    finished_at = closed_before.finished
+
+    now[0] = 1020.0
+    allow_create.set()
+    await settle(daemon)
+
+    got = daemon.state[run_id]
+    expected_tokens = {
+        "gemini-4-neon/input": 314_169,
+        "gemini-4-neon/output": 94_251,
+        "gemini-4-neon/cache_read": 8_325_621,
+        "gemini-4-neon/cache_write": 0,
+    }
+    assert not got.open and got.wait is None and got.outcome == "stopped" and got.result == "stopped: superseded"
+    assert got.finished == finished_at
+    assert got.dollars == pytest.approx(5.7886) and got.tokens == expected_tokens
+    assert [e.kind for e in daemon.log.events() if e.subject == run_id] == ["run.ended", "run.started", "run.usage"]
+    summary = spend.summary(daemon.state, now[0])
+    assert summary["dollars"] == pytest.approx(5.7886)
+    assert summary["by"]["lane"]["lane-a"] == pytest.approx(5.7886)
+    assert summary["by"]["model"]["gemini-4-neon"] == pytest.approx(5.7886)
+    snap = web.project(daemon.state, now[0])
+    assert snap["cost"]["dollars"] == pytest.approx(5.7886)
+    hist = [m for m in web.history(daemon.log.events(), daemon.state) if m["subject"] == run_id]
+    assert len(hist) == 1 and hist[0]["dollars"] == pytest.approx(5.7886)
+
+    # Cleanup ordering is preserved: archive waits for RELEASE_LEASE and is not run early.
+    release = daemon.state[f"release-{run_id}"]
+    assert release.open and release.wait.deadline == 1020.0 + RELEASE_LEASE and archived == []
+
+    # A repeated late stop callback (even with different reported usage) does not duplicate or recharge.
+    usage_reply["runs"] = [{"usage": {"inputTokens": 999_999}, "cost": {"chargedCents": 999.0}}]
+    await daemon.execute("dup.0", Effect("run.stop", {"run": run_id}))
+    assert [e.kind for e in daemon.log.events() if e.subject == run_id] == ["run.ended", "run.started", "run.usage"]
+    assert daemon.state[run_id].dollars == pytest.approx(5.7886)
+    assert daemon.state[run_id].tokens == expected_tokens
+
+    # Releasing after RELEASE_LEASE archives the agent as usual.
+    now[0] = release.wait.deadline
+    daemon.submit("deadline.fired", release.id, {"deadline": release.wait.deadline})
+    await settle(daemon)
+    assert archived == ["/v1/agents/bc-late/archive"]
+    assert daemon.log.pending() == []
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
+
+    # Both persisted replay and full rebuild from seq 0 preserve the single recorded usage.
+    for rebuild in (False, True):
+        replayed = Log(db)
+        try:
+            st = replayed.replay(rebuild=rebuild)
+            assert not st[run_id].open and st[run_id].outcome == "stopped" and st[run_id].finished == finished_at
+            assert st[run_id].dollars == pytest.approx(5.7886) and st[run_id].tokens == expected_tokens
+        finally:
+            replayed.db.close()

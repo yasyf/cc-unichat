@@ -543,3 +543,57 @@ def test_lane_caps_give_each_lane_its_own_cap_so_lane_meta_runs_independently() 
     assert [e.data["about"] for e in effects if e.kind == "run.start" and e.data["lane"] == META] == ["task-91"]
     assert sorted(t.id for t in queued(story.state) if t.lane == META and t.ask == "ask-2") == ["task-92"]
     assert len([t for t in queued(story.state) if t.lane == "lane-1"]) == 1
+
+
+def test_run_usage_records_missing_actuals_once_and_does_not_backfill_history(tmp_path: Path) -> None:
+    from cc_unichat.log import Log
+
+    story = Story()
+    story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(story, 1)
+    # Open run ignores run.usage.
+    assert story("run.usage", "run-3", dollars=0.5, tokens={"opus/input": 50}) == []
+    assert story.state["run-3"].dollars == 0.0 and story.state["run-3"].tokens == {}
+
+    # Close run-3 with zero actuals, then record late usage once.
+    story("run.ended", "run-3", outcome="lost")
+    finished = story.state["run-3"].finished
+    assert story("run.usage", "run-3", dollars=0.0, tokens={"opus/input": 0}) == []
+    assert story.state["run-3"].dollars == 0.0 and story.state["run-3"].tokens == {}
+    assert story("run.usage", "run-3", dollars=1.25, tokens={"opus/input": 100}, model="opus") == []
+    got = story.state["run-3"]
+    assert not got.open and got.outcome == "lost" and got.finished == finished and got.model == "opus"
+    assert got.dollars == pytest.approx(1.25) and got.tokens == {"opus/input": 100}
+    assert summary(story.state, 0.0)["ceilings"]["other"] == pytest.approx([1.25, 1.0])
+
+    # Repeated run.usage does not overwrite or double-charge.
+    assert story("run.usage", "run-3", dollars=9.99, tokens={"opus/input": 999}) == []
+    assert story.state["run-3"].dollars == pytest.approx(1.25) and story.state["run-3"].tokens == {"opus/input": 100}
+
+    # Session subtraction applies to run.usage and prevents a later resumed run from double-charging.
+    s2 = Story()
+    lane(s2, 1)
+    s2("run.ended", "run-2", outcome="ok", dollars=1.0, tokens={"opus/input": 100}, session="s-1")
+    s2("task", "ask-1", brief="a")
+    s2("run.ended", "run-4", outcome="lost")
+    s2("run.usage", "run-4", dollars=1.4, tokens={"opus/input": 140}, session="s-1")
+    assert s2.state["run-4"].dollars == pytest.approx(0.4) and s2.state["run-4"].tokens == {"opus/input": 40}
+    assert s2.state["run-4"].session == "s-1"
+    s2("task", "ask-1", brief="b")
+    s2("run.ended", "run-7", outcome="ok", dollars=2.0, tokens={"opus/input": 200}, session="s-1")
+    assert s2.state["run-7"].dollars == pytest.approx(0.6) and s2.state["run-7"].tokens == {"opus/input": 60}
+
+    # Historical logs without run.usage (even with stale run.alive/run.ended after close) never backfill on replay.
+    log = Log(tmp_path / "hist.db")
+    st = State()
+    for at, kind, sub, data in (
+        (0.0, "owner.said", "C1/1.0", {"text": "work", "channel": "C1"}),
+        (1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-1", "channel": "C1"}),
+        (2.0, "run.ended", "run-2", {"outcome": "lost"}),
+        (3.0, "run.alive", "run-2", {"dollars": 2.5, "tokens": {"opus/input": 250}}),
+        (4.0, "run.ended", "run-2", {"outcome": "lost", "dollars": 3.0, "tokens": {"opus/input": 300}}),
+    ):
+        st, _ = log.append(st, at, kind, sub, data)
+    rebuilt = log.replay(rebuild=True)
+    log.db.close()
+    assert rebuilt["run-2"].dollars == 0.0 and rebuilt["run-2"].tokens == {}

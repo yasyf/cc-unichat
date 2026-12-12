@@ -5,6 +5,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from dataclasses import asdict
 from itertools import takewhile
 from pathlib import Path
@@ -157,12 +158,8 @@ def short_comment(text: str) -> str:
 
 
 def short_change(change: Change) -> dict[str, Any]:
-    prs = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs]
-    return asdict(change) | {
-        "prs": prs,
-        "comments": [short_comment(c) for c in change.comments],
-        "heard": len(change.heard),
-    }
+    prs, notes = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs], [short_comment(c) for c in change.comments]
+    return asdict(change) | {"prs": prs, "comments": notes, "heard": len(change.heard)}
 
 
 class Daemon:
@@ -185,11 +182,8 @@ class Daemon:
 
     async def replay(self) -> State:
         def fold() -> State:
-            copy = Log(self.log.path)
-            try:
+            with closing((copy := Log(self.log.path)).db):
                 return self._replay(copy)
-            finally:
-                copy.db.close()
 
         return await asyncio.to_thread(fold)
 
@@ -233,7 +227,9 @@ class Daemon:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
-        if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
+        if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
+            outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
+        if outcome is None:
             self.log.drop(id)
             return
         kind, subject, data = outcome
@@ -273,15 +269,8 @@ class Daemon:
         answered_at = self.log.last_at("decision.answered", missing)
         extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
-        if stale := {
-            id
-            for id, e in pending
-            if e.kind == "run.stop"
-            and isinstance(r := state.subjects.get(e.data["run"]), Run)
-            and r.open
-            and r.lapses == 0
-            and not reduce.task_stopped(state, r)
-        }:
+        runs = {r.id for r in state.live(Run) if not r.lapses and not reduce.task_stopped(state, r)}
+        if stale := {id for id, e in pending if e.kind == "run.stop" and e.data["run"] in runs}:
             self.log.drop(*stale)
             for task in [t for t in self.running if t.get_name() in stale]:
                 self.running.discard(task)
