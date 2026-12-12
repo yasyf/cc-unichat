@@ -4,8 +4,8 @@ from dataclasses import replace
 
 from . import reduce
 from .hosts import PROFILES
-from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Wait
-from .reduce import AFTER, WAKE, Result, is_card, is_root, owning, post_key, publish
+from .model import WEB, Ask, Decision, Effect, Event, Post, State, Wait
+from .reduce import AFTER, WAKE, Result, is_card, is_root, owning, post_key
 from .spend import clock
 from .web import blocking, holders, rank
 
@@ -30,21 +30,22 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
 def resurface(state: State, event: Event, decision: Decision) -> Result:
     state = state.put(due(state, event, decision))
     posts = [p for p in state.of(Post) if p.about == decision.id and not p.draft and is_card(p, decision)]
-    shown = [p for p in posts if p.ref and reduce.post_channel(p) != WEB]
-    if not (live := [p for p in shown if not p.gone]):
+    shown = [p for p in posts if p.ref]
+    live = [p for p in shown if not p.gone]
+    slack_shown = [p for p in shown if reduce.post_channel(p) != WEB]
+    slack_live = [p for p in slack_shown if not p.gone]
+    ch = reduce.decision_channel(state.subjects, decision)
+    if not live or (ch == WEB and not slack_live):
         return state, []
-    asked = clock(state, min(p.at for p in shown), "%a %-I:%M %p")
+    last = max(slack_live, key=lambda p: (not p.folded, p.at, post_key(p))) if slack_live else None
+    ch = reduce.post_channel(last) if ch == WEB and last is not None else ch
+    asked = clock(state, min(p.at for p in (slack_shown if slack_live else shown)), "%a %-I:%M %p")
     held = "; ".join(f"“{ask.words}”" for ask in waiting(state, decision))
     line = f"Still waiting on you, first asked {asked}" + (f". It holds up {held}." if held else ".")
     doc = {**decision.doc, "blocks": [*decision.doc["blocks"], {"kind": "status", "state": "waiting", "text": line}]}
-    last = max(live, key=lambda p: (not p.folded, p.at, post_key(p)))
-    ch = reduce.post_channel(last) if (ch := reduce.decision_channel(state.subjects, decision)) == WEB else ch
     keep = reduce.root_card(state.subjects, decision, ch)
-    keep = keep or (last if last.folded and is_root(last) and reduce.post_channel(last) == ch else None)
-    if keep is not None:
-        return publish(state, event, replace(keep, doc=doc, folded=False, cover=None, tries=1, returned=()))
-    nid = f"post-{event.seq}.{decision.id}"
-    return publish(state, event, Post(id=nid, wait=OWNER, about=decision.id, channel=ch, doc=doc, at=event.at))
+    keep = keep or (last if last and last.folded and is_root(last) and reduce.post_channel(last) == ch else None)
+    return reduce.post_root(state, event, decision, ch, doc, f"post-{event.seq}.{decision.id}", keep)
 
 
 AFTER.append(armed)
