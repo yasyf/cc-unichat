@@ -1318,10 +1318,6 @@
     }
   },
   "Task": {
-    "acceptance": {
-      "default": true,
-      "type": "tuple[str, ...]"
-    },
     "advances": {
       "default": true,
       "type": "str"
@@ -1338,21 +1334,9 @@
       "default": false,
       "type": "str"
     },
-    "checks": {
-      "default": true,
-      "type": "tuple[Mapping[str, Any], ...]"
-    },
-    "deliverable": {
-      "default": true,
-      "type": "str"
-    },
     "effort": {
       "default": true,
       "type": "str | None"
-    },
-    "evidence": {
-      "default": true,
-      "type": "Mapping[str, Mapping[str, Any]]"
     },
     "group": {
       "default": true,

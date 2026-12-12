@@ -44,7 +44,7 @@ def test_more_than_ten_roots_fan_out_fan_in_deeper_generation_and_no_barrier_ref
     roots: list[str] = []
     started: list[str] = []
     for i in range(14):
-        effs = story("task", "ask-3", brief=f"root {i}", role="builder", needs={"batch": True})
+        effs = story("task", "ask-3", brief=f"root {i}", role="builder")
         roots.append(f"task-{story.state.seq}")
         started += started_about(effs, role="builder")
 
@@ -54,13 +54,13 @@ def test_more_than_ten_roots_fan_out_fan_in_deeper_generation_and_no_barrier_ref
     assert lane_caps(story.state, story.state["lane-a"])["agents"] == {"in_use": 10, "cap": 10, "scope": "lane"}
 
     # Fan-out children (gen 1) from root 0, a grandchild (gen 2), and a mixed-depth fan-in join (gen 2).
-    story("task", "ask-3", brief="child 1", role="builder", after=[roots[0]], needs={"batch": True})
+    story("task", "ask-3", brief="child 1", role="builder", after=[roots[0]])
     c1 = f"task-{story.state.seq}"
-    story("task", "ask-3", brief="child 2", role="builder", after=[roots[0]], needs={"batch": True})
+    story("task", "ask-3", brief="child 2", role="builder", after=[roots[0]])
     c2 = f"task-{story.state.seq}"
-    story("task", "ask-3", brief="grandchild", role="builder", after=[c1], needs={"batch": True})
+    story("task", "ask-3", brief="grandchild", role="builder", after=[c1])
     g1 = f"task-{story.state.seq}"
-    story("task", "ask-3", brief="fan-in join", role="builder", after=[roots[1], c1], needs={"batch": True})
+    story("task", "ask-3", brief="fan-in join", role="builder", after=[roots[1], c1])
     join = f"task-{story.state.seq}"
 
     gens = hosts.generations(story.state)
@@ -130,9 +130,9 @@ def test_reprioritization_changes_next_admission_without_interrupting_running_wo
     local_story = dag_story(caps=6, job_caps=2)
     loc: list[str] = []
     for i in range(4):
-        local_story("task", "ask-3", brief=f"local {i}", role="research", needs={"batch": True})
+        local_story("task", "ask-3", brief=f"local {i}", role="research")
         loc.append(f"task-{local_story.state.seq}")
-    local_story("task", "ask-3", brief="local child", role="research", after=[loc[0]], needs={"batch": True})
+    local_story("task", "ask-3", brief="local child", role="research", after=[loc[0]])
     loc_child = f"task-{local_story.state.seq}"
 
     running_loc = [r for r in local_story.state.live(Run) if r.role == "research" and r.held is None]
@@ -163,7 +163,7 @@ def test_saturated_agent_pool_runs_spikes_whose_results_queue_agent_successors_a
     # Saturate lane agent pool (cap 2 from repo_caps) and queue two gen-0 agent roots behind them.
     agents: list[str] = []
     for i in range(4):
-        story("task", "ask-3", brief=f"agent {i}", role="builder", repo="o/low", needs={"batch": True})
+        story("task", "ask-3", brief=f"agent {i}", role="builder", repo="o/low")
         agents.append(f"task-{story.state.seq}")
     assert [t.id for t in queued(story.state)] == agents[2:]
 
@@ -177,7 +177,7 @@ def test_saturated_agent_pool_runs_spikes_whose_results_queue_agent_successors_a
             brief=f"spike {i}",
             role=JOB,
             repo="o/low",
-            needs={"command": f"bench {i}", "host": BOX, "batch": True},
+            needs={"command": f"bench {i}", "host": BOX},
         )
         spikes.append(f"task-{story.state.seq}")
         started_jobs += started_about(effs, role=JOB)
@@ -186,9 +186,7 @@ def test_saturated_agent_pool_runs_spikes_whose_results_queue_agent_successors_a
     assert lane_caps(story.state, story.state["lane-a"])["jobs"]["in_use"] == 3
 
     # Agent successors depending on spikes stay blocked without occupying agent or job slots.
-    story(
-        "task", "ask-3", brief="analyze spike 0", role="builder", repo="o/low", after=[spikes[0]], needs={"batch": True}
-    )
+    story("task", "ask-3", brief="analyze spike 0", role="builder", repo="o/low", after=[spikes[0]])
     succ_0 = f"task-{story.state.seq}"
     story("task", "ask-3", brief="combine 0+1", role="builder", repo="o/low", after=[spikes[0], spikes[1]])
     succ_01 = f"task-{story.state.seq}"
@@ -210,7 +208,7 @@ def test_saturated_agent_pool_runs_spikes_whose_results_queue_agent_successors_a
         role=JOB,
         repo="o/low",
         after=[agents[0]],
-        needs={"command": "bench after", "host": BOX, "batch": True},
+        needs={"command": "bench after", "host": BOX},
     )
     post_job = f"task-{story.state.seq}"
     story("run.ended", live_run(story.state, spikes[2]), outcome="ok")
@@ -390,18 +388,18 @@ async def test_restart_and_full_replay_preserve_exact_deterministic_admission_or
     # 4 roots + 1 spike + 1 child of root 0 + 1 agent successor of spike.
     roots = []
     for i in range(4):
-        step(5.0 + i, "task", "ask-2", {"brief": f"r{i}", "role": "builder", "needs": {"batch": True}})
+        step(5.0 + i, "task", "ask-2", {"brief": f"r{i}", "role": "builder"})
         roots.append(f"task-{state.seq}")
     step(
         10.0,
         "task",
         "ask-2",
-        {"brief": "spike", "role": JOB, "needs": {"command": "echo 1", "host": BOX, "batch": True}},
+        {"brief": "spike", "role": JOB, "needs": {"command": "echo 1", "host": BOX}},
     )
     spike = f"task-{state.seq}"
-    step(11.0, "task", "ask-2", {"brief": "child-r0", "role": "builder", "after": [roots[0]], "needs": {"batch": True}})
+    step(11.0, "task", "ask-2", {"brief": "child-r0", "role": "builder", "after": [roots[0]]})
     child_r0 = f"task-{state.seq}"
-    step(12.0, "task", "ask-2", {"brief": "after-spike", "role": "builder", "after": [spike], "needs": {"batch": True}})
+    step(12.0, "task", "ask-2", {"brief": "after-spike", "role": "builder", "after": [spike]})
     after_spike = f"task-{state.seq}"
     step(13.0, "task.updated", roots[3], {"priority": 9})
 

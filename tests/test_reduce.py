@@ -856,25 +856,6 @@ def test_quiet_option_tap_redraws_without_waking_and_normal_tap_still_wakes() ->
     assert "run.start" in story_loud.kinds(loud_effects)
 
 
-def test_batched_tasks_wake_owner_only_on_last_ok_or_any_failure() -> None:
-    story = routed()
-    story("task", "ask-1", brief="first", role="research", needs={"batch": True})
-    story("task", "ask-1", brief="second", role="research", needs={"batch": True})
-    story("run.ended", "run-2", outcome="ok")
-    mid = story("run.ended", "run-3", outcome="ok")
-    assert "run.start" not in story.kinds(mid)
-    assert story.state["lane-a"].run is None and story.state["ask-1"].open
-    end = story("run.ended", "run-4", outcome="ok")
-    assert "run.start" in story.kinds(end)
-
-    fail_story = routed()
-    fail_story("task", "ask-1", brief="first", role="research", needs={"batch": True})
-    fail_story("task", "ask-1", brief="second", role="research", needs={"batch": True})
-    fail_story("run.ended", "run-2", outcome="ok")
-    failed = fail_story("run.ended", "run-3", outcome="error")
-    assert "run.start" in fail_story.kinds(failed)
-
-
 def test_lane_asked_opens_an_ask_and_wakes_the_lane() -> None:
     story = Story()
     story("lane.configured", "lane-a", model="opus")
@@ -891,20 +872,19 @@ def test_held_events_ride_next_owner_wake(tmp_path: Path) -> None:
         ("budget.configured", BUDGET, DEFAULT),
         ("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
         ("judge.answered", "ask-2", {"question": "route", "lane": "lane-a"}),
-        ("task", "ask-2", {"brief": "first", "role": "research", "needs": {"batch": True}}),
-        ("task", "ask-2", {"brief": "second", "role": "research", "needs": {"batch": True}}),
+        ("task", "ask-2", {"brief": "first", "role": "research"}),
         ("decide", "ask-2", {"doc": quiet_doc}),
         ("run.ended", "run-3", {"outcome": "ok"}),
-        ("run.ended", "run-4", {"outcome": "ok"}),
-        ("decision.answered", "dec-6", {"answer": "Keep waiting"}),
+        ("tell", "run-4", {"text": "interim note"}),
+        ("decision.answered", "dec-5", {"answer": "Keep waiting"}),
     ):
         state, _ = log.append(state, 1.0, kind, subject, data)
-    assert state["lane-a"].held == (8, 9) and state["lane-a"].run is None
+    assert state["lane-a"].held == (7, 8) and state["lane-a"].run is None
     replayed = log.replay()
-    assert replayed["lane-a"].held == (8, 9) and replayed.defects == {}
-    state, outbox = log.append(state, 2.0, "run.ended", "run-5", {"outcome": "ok"})
+    assert replayed["lane-a"].held == (7, 8) and replayed.defects == {}
+    state, outbox = log.append(state, 2.0, "run.ended", "run-4", {"outcome": "ok"})
     [turn] = [effect for _, effect in outbox if effect.kind == "run.start"]
-    assert turn.data["events"] == [8, 9, 10] and state["lane-a"].held == ()
+    assert turn.data["events"] == [7, 8, 9] and state["lane-a"].held == ()
 
 
 def test_lane_configured_brief_and_fresh_sets_curated_only_on_fresh() -> None:
