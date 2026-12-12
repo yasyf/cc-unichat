@@ -29,6 +29,7 @@ from evals.drives.schema import (
     DriveCase,
     DriveEvent,
     DriveTrace,
+    evaluate_matched_eligibility,
     order_for_repeat,
 )
 
@@ -183,6 +184,11 @@ class BlindBundle:
 
     packets_by_judge: dict[str, tuple[AnonymousJudgePacket, ...]]
     blind_key: BlindKey
+    eligible_cases: tuple[str, ...] = ()
+    completed_groups: tuple[str, ...] = ()
+    scored_groups: tuple[str, ...] = ()
+    ineligible_cases: tuple[str, ...] = ()
+    excluded_trace_ids: tuple[str, ...] = ()
 
 
 def build_forbidden_regexes(
@@ -331,12 +337,14 @@ def build_blind_bundle(
     seed: str = "drives-v1",
     prices: Mapping[str, eval_run.Price] | None = None,
     models_file: Path = eval_run.MODELS_FILE,
+    required_configs: Sequence[str] = TARGET_CONFIGS,
 ) -> BlindBundle:
     """Build strictly anonymized evaluation packets for two independent judges plus a sealed key.
 
-    Each judge receives independent opaque candidate IDs and an independently permuted
-    presentation order. Latency and cost figures are excluded from judge prompts to prevent
-    fingerprinting. Raises ``ValueError`` if any identity token leaks into any packet.
+    Only fully matched cases with both repeats (repeat 1 ``order-a`` and repeat 2 ``order-b``)
+    and all required arms/configs qualify for judge packets; partial traces and single-repeat
+    groups produce zero judge packets while completed groups stay visible separately.
+    Raises ``ValueError`` on protocol violations or identity leaks.
     """
     if len(judge_slots) != 2 or judge_slots[0] == judge_slots[1]:
         raise ValueError(f"need two distinct independent judge slots, got {judge_slots!r}")
@@ -361,6 +369,14 @@ def build_blind_bundle(
                 f"trace {trace.trace_id!r} pairs repeat={trace.repeat} with {trace.order_id!r}; "
                 f"repeat {trace.repeat} must use {expected_order!r} (no repeat/order cross-product)"
             )
+        if trace.case_id not in cases_by_id:
+            raise ValueError(f"trace {trace.trace_id!r} references unknown case {trace.case_id!r}")
+        expected_digest = cases_by_id[trace.case_id].input_digest(trace.order_id)
+        if trace.input_digest != expected_digest:
+            raise ValueError(
+                f"trace {trace.trace_id!r} input_digest {trace.input_digest!r} does not match "
+                f"canonical digest {expected_digest!r} for ({trace.case_id!r}, {trace.order_id!r})"
+            )
         if trace.trace_id in seen_trace_ids:
             raise ValueError(f"duplicate trace_id in blind bundle (double counting): {trace.trace_id!r}")
         seen_trace_ids.add(trace.trace_id)
@@ -373,8 +389,27 @@ def build_blind_bundle(
             raise ValueError(f"duplicate (case, order, config) across repeats: {case_order_cfg}")
         seen_case_order_cfg.add(case_order_cfg)
 
+    eligibility = evaluate_matched_eligibility(
+        ((t.case_id, t.order_id, t.repeat, t.config) for t in traces),
+        expected_members=required_configs,
+    )
+    eligible_case_set = frozenset(eligibility.eligible_cases)
+    eligible_traces = [t for t in traces if t.case_id in eligible_case_set]
+    excluded_trace_ids = tuple(t.trace_id for t in traces if t.case_id not in eligible_case_set)
+
+    if not eligible_traces:
+        return BlindBundle(
+            packets_by_judge={slot: () for slot in judge_slots},
+            blind_key=BlindKey(seed=seed, judge_slots=judge_slots, entries=()),
+            eligible_cases=eligibility.eligible_cases,
+            completed_groups=eligibility.completed_groups,
+            scored_groups=eligibility.scored_groups,
+            ineligible_cases=eligibility.ineligible_cases,
+            excluded_trace_ids=excluded_trace_ids,
+        )
+
     scored: dict[str, DriveMetrics] = {}
-    for trace in traces:
+    for trace in eligible_traces:
         case = cases_by_id[trace.case_id]
         scored[trace.trace_id] = (
             metrics_by_trace[trace.trace_id]
@@ -383,7 +418,7 @@ def build_blind_bundle(
         )
 
     extra_tokens = {
-        tok for trace in traces for tok in (trace.trace_id, trace.config, trace.model)
+        tok for trace in eligible_traces for tok in (trace.trace_id, trace.config, trace.model)
     }
     forbidden = build_forbidden_regexes(extra_tokens, models_file=models_file)
 
@@ -392,7 +427,7 @@ def build_blind_bundle(
 
     for slot in judge_slots:
         rng = random.Random(f"{seed}:{slot}")
-        ordered_traces = list(traces)
+        ordered_traces = list(eligible_traces)
         rng.shuffle(ordered_traces)
         slot_packets: list[AnonymousJudgePacket] = []
 
@@ -433,6 +468,11 @@ def build_blind_bundle(
     return BlindBundle(
         packets_by_judge=packets_by_judge,
         blind_key=BlindKey(seed=seed, judge_slots=judge_slots, entries=tuple(key_entries)),
+        eligible_cases=eligibility.eligible_cases,
+        completed_groups=eligibility.completed_groups,
+        scored_groups=eligibility.scored_groups,
+        ineligible_cases=eligibility.ineligible_cases,
+        excluded_trace_ids=excluded_trace_ids,
     )
 
 
@@ -459,15 +499,13 @@ def unseal_and_compare(
 ) -> dict[str, Any]:
     """Unseal verdicts from two independent judges and evaluate the post-repeat-2 pairwise stop rule.
 
-    Only after BOTH repeats (repeat 1 ``order-a`` and repeat 2 ``order-b``) complete across both
-    judges does each model pair compare its per-scenario mean gap against
-    ``2 * (judge_abs_disagreement + run_spread)``. Pairs within noise report ``"undecided"``
-    with no automatic third repeat. Reuses ``evals.run.validate_verdict`` and
-    ``evals.run.compute_agreement``.
+    Uses shared matched eligibility: only fully matched cases with BOTH repeats (repeat 1
+    ``order-a`` and repeat 2 ``order-b``), all required configs, and both independent judges
+    qualify for scoring. Partial traces produce zero scores while completed groups stay visible
+    separately. Pairs within noise report ``"undecided"`` with no automatic third repeat.
     """
     judge_a, judge_b = blind_key.judge_slots
-    judgings: dict[str, dict[str, Any]] = {}
-    cell_cases_set: set[str] = set()
+    raw_judgings: dict[str, dict[str, dict[str, Any]]] = {}
     verdict_scores: dict[tuple[str, str, int, str], float] = {}
     total_judge_calls = 0
 
@@ -498,7 +536,6 @@ def unseal_and_compare(
                 {"good": list(case.good), "bad": list(case.bad)},
             )
             cell_case = f"{entry.case_id}@{entry.order_id}"
-            cell_cases_set.add(cell_case)
             key = eval_run.run_key(cell_case, entry.config, entry.repeat)
             if key in runs_map:
                 raise ValueError(f"duplicate verdict for ({slot}, {key}) (double counting)")
@@ -513,15 +550,38 @@ def unseal_and_compare(
                 **validated,
             }
             verdict_scores[(entry.case_id, entry.config, entry.repeat, slot)] = float(validated["score"])
-        judgings[slot] = {"judge": slot, "runs": runs_map}
+        raw_judgings[slot] = runs_map
+
+    dual_judged_cells = [
+        (cid, order_for_repeat(rep), rep, cfg)
+        for (cid, cfg, rep) in sorted({(c, k, r) for (c, k, r, _s) in verdict_scores})
+        if (cid, cfg, rep, judge_a) in verdict_scores and (cid, cfg, rep, judge_b) in verdict_scores
+    ]
+    eligibility = evaluate_matched_eligibility(dual_judged_cells, expected_members=configs_order)
+    eligible_cases = list(eligibility.eligible_cases)
+    eligible_case_set = frozenset(eligible_cases)
+
+    all_cases_present = sorted(
+        {e.case_id for e in blind_key.entries}
+        | {cid for (cid, _, _, _) in verdict_scores}
+    )
+    ineligible_cases = [cid for cid in all_cases_present if cid not in eligible_case_set]
+
+    judgings: dict[str, dict[str, Any]] = {}
+    cell_cases_set: set[str] = set()
+    scored_judge_calls = 0
+    for slot in blind_key.judge_slots:
+        filtered = {
+            k: v
+            for k, v in raw_judgings[slot].items()
+            if v["case_id"] in eligible_case_set
+        }
+        scored_judge_calls += len(filtered)
+        cell_cases_set.update(v["case"] for v in filtered.values())
+        judgings[slot] = {"judge": slot, "runs": filtered}
 
     cell_cases = sorted(cell_cases_set)
-    agreement = eval_run.compute_agreement(judgings, list(configs_order), cell_cases)
-
-    cases_present = sorted(
-        {e.case_id for e in blind_key.entries}
-        | {v["case_id"] for jdata in judgings.values() for v in jdata["runs"].values()}
-    )
+    agreement = eval_run.compute_agreement(judgings, list(configs_order), cell_cases) if cell_cases else []
 
     config_scores: dict[str, dict[str, Any]] = {}
     for cfg in configs_order:
@@ -537,22 +597,17 @@ def unseal_and_compare(
             "n_verdicts": len(scores),
         }
 
-    both_repeats_complete = bool(cases_present) and all(
-        (cid, cfg, rep, slot) in verdict_scores
-        for cid in cases_present
-        for cfg in configs_order
-        for rep in (1, 2)
-        for slot in (judge_a, judge_b)
+    both_repeats_complete = bool(eligible_cases)
+    full_pilot_complete = (
+        both_repeats_complete and len(eligible_cases) == PRICED_PILOT_CASE_COUNT and not ineligible_cases
     )
-    full_pilot_complete = both_repeats_complete and len(cases_present) == PRICED_PILOT_CASE_COUNT
 
     all_run_spreads: list[float] = []
-    for cid in cases_present:
+    for cid in eligible_cases:
         for cfg in configs_order:
-            if all((cid, cfg, rep, slot) in verdict_scores for rep in (1, 2) for slot in (judge_a, judge_b)):
-                r1 = (verdict_scores[(cid, cfg, 1, judge_a)] + verdict_scores[(cid, cfg, 1, judge_b)]) / 2.0
-                r2 = (verdict_scores[(cid, cfg, 2, judge_a)] + verdict_scores[(cid, cfg, 2, judge_b)]) / 2.0
-                all_run_spreads.append(abs(r1 - r2))
+            r1 = (verdict_scores[(cid, cfg, 1, judge_a)] + verdict_scores[(cid, cfg, 1, judge_b)]) / 2.0
+            r2 = (verdict_scores[(cid, cfg, 2, judge_a)] + verdict_scores[(cid, cfg, 2, judge_b)]) / 2.0
+            all_run_spreads.append(abs(r1 - r2))
 
     overall_judge_abs_disagreement = agreement[0]["mean_abs_score_diff"] if agreement else None
     overall_run_spread = round(statistics.fmean(all_run_spreads), 4) if all_run_spreads else None
@@ -590,7 +645,7 @@ def unseal_and_compare(
             pair_judge_deltas: list[float] = []
             pair_run_spreads: list[float] = []
 
-            for cid in cases_present:
+            for cid in eligible_cases:
                 r1_a = (verdict_scores[(cid, cfg_a, 1, judge_a)] + verdict_scores[(cid, cfg_a, 1, judge_b)]) / 2.0
                 r2_a = (verdict_scores[(cid, cfg_a, 2, judge_a)] + verdict_scores[(cid, cfg_a, 2, judge_b)]) / 2.0
                 mean_a = (r1_a + r2_a) / 2.0
@@ -663,9 +718,15 @@ def unseal_and_compare(
 
     return {
         "configs": list(configs_order),
-        "cases": cases_present,
+        "cases": eligible_cases,
+        "eligible_cases": eligible_cases,
+        "ineligible_cases": ineligible_cases,
+        "completed_groups": list(eligibility.completed_groups),
+        "scored_groups": list(eligibility.scored_groups),
         "cell_cases": cell_cases,
         "judge_calls": total_judge_calls,
+        "scored_judge_calls": scored_judge_calls,
+        "excluded_judge_calls": total_judge_calls - scored_judge_calls,
         "judges_per_scored_run": REQUIRED_JUDGES_PER_SCORED_RUN,
         "both_repeats_complete": both_repeats_complete,
         "full_pilot_complete": full_pilot_complete,

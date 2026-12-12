@@ -2722,10 +2722,31 @@ def cmd_drives_blind(args: argparse.Namespace) -> int:
                 traces.extend(drives.DriveTrace.from_dict(item) for item in loaded)
             else:
                 traces.append(drives.DriveTrace.from_dict(loaded))
+    required_configs = (
+        tuple(c.strip() for c in args.configs.split(",") if c.strip())
+        if getattr(args, "configs", None)
+        else drives.TARGET_CONFIGS
+    )
     cases_by_id = {c.id: c for c in drives.load_drive_cases()}
-    bundle = drives.build_blind_bundle(cases_by_id, traces, seed=args.seed)
+    bundle = drives.build_blind_bundle(
+        cases_by_id,
+        traces,
+        seed=args.seed,
+        required_configs=required_configs,
+    )
     written = drives.write_blind_bundle(bundle, Path(args.out))
-    print(json.dumps({k: str(v) for k, v in written.items()}, indent=2, ensure_ascii=False))
+    payload: dict[str, Any] = {k: str(v) for k, v in written.items()}
+    payload.update(
+        {
+            "eligible_cases": list(bundle.eligible_cases),
+            "completed_groups": list(bundle.completed_groups),
+            "scored_groups": list(bundle.scored_groups),
+            "ineligible_cases": list(bundle.ineligible_cases),
+            "excluded_trace_ids": list(bundle.excluded_trace_ids),
+            "packet_counts": {slot: len(pkts) for slot, pkts in bundle.packets_by_judge.items()},
+        }
+    )
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -2872,6 +2893,7 @@ def build_parser() -> argparse.ArgumentParser:
     db_p.add_argument("traces", nargs="+", help="Paths to trace JSON files or directories.")
     db_p.add_argument("--out", required=True, help="Output directory for anonymous packets and sealed key.")
     db_p.add_argument("--seed", default="drives-v1", help="Deterministic blinding seed.")
+    db_p.add_argument("--configs", help="Optional comma-separated required config names.")
     db_p.set_defaults(func=cmd_drives_blind)
 
     dseams_p = drives_sub.add_parser("seams", help="List remaining runtime adapter seams before live execution.")

@@ -1030,6 +1030,88 @@ class MatchRunSpec:
         }
 
 
+def matched_group_id(case_id: str, order_id: str, repeat: int) -> str:
+    """Return the canonical matched group ID ``'{case_id}@{order_id}:r{repeat}'``."""
+    return f"{case_id}@{order_id}:r{repeat}"
+
+
+def parse_group_id(group_id: str) -> tuple[str, str, int] | None:
+    """Parse canonical matched group ID ``'{case_id}@{order_id}:r{repeat}'``."""
+    case_part, sep_at, rest = group_id.partition("@")
+    if not sep_at or not case_part:
+        return None
+    order_part, sep_r, rep_part = rest.rpartition(":r")
+    if not sep_r or not order_part or not rep_part.isdigit():
+        return None
+    return case_part, order_part, int(rep_part)
+
+
+@dataclass(frozen=True, slots=True)
+class MatchedEligibility:
+    """Shared eligibility audit for completed matched groups and two-repeat eligible cases."""
+
+    completed_groups: tuple[str, ...]
+    eligible_cases: tuple[str, ...]
+    scored_groups: tuple[str, ...]
+    ineligible_cases: tuple[str, ...]
+    incomplete_groups: tuple[str, ...]
+
+
+def evaluate_matched_eligibility(
+    completed_cells: Iterable[tuple[str, str, int, str]],
+    *,
+    expected_members: Sequence[str],
+    required_orders: Sequence[str] = REQUIRED_ORDERS,
+    group_order: Sequence[str] = (),
+) -> MatchedEligibility:
+    """Evaluate matched-group completion and two-repeat case eligibility shared by budget and blind paths."""
+    expected = tuple(expected_members)
+    if not expected or len(set(expected)) != len(expected):
+        raise ValueError(f"expected_members must be non-empty and distinct, got {list(expected)}")
+    orders = tuple(required_orders)
+    if not orders or len(set(orders)) != len(orders):
+        raise ValueError(f"required_orders must be non-empty and distinct, got {list(orders)}")
+
+    expected_set = frozenset(expected)
+    required_pairs = tuple((rep, oid) for rep, oid in enumerate(orders, start=1))
+    members_by_group: dict[tuple[str, str, int], set[str]] = {}
+    seen_cases: set[str] = set()
+    for cid, oid, rep, member in completed_cells:
+        seen_cases.add(cid)
+        members_by_group.setdefault((cid, oid, rep), set()).add(member)
+
+    completed_keys: set[tuple[str, str, int]] = set()
+    incomplete_keys: set[tuple[str, str, int]] = set()
+    for key, members in members_by_group.items():
+        _cid, oid, rep = key
+        valid_pair = 1 <= rep <= len(orders) and oid == orders[rep - 1]
+        if valid_pair and members == expected_set:
+            completed_keys.add(key)
+        else:
+            incomplete_keys.add(key)
+
+    eligible_cases = tuple(
+        cid for cid in sorted(seen_cases) if all((cid, oid, rep) in completed_keys for rep, oid in required_pairs)
+    )
+    eligible_set = frozenset(eligible_cases)
+    ineligible_cases = tuple(cid for cid in sorted(seen_cases) if cid not in eligible_set)
+    scored_keys = {(cid, oid, rep) for cid in eligible_cases for rep, oid in required_pairs}
+
+    def _order_ids(keys: set[tuple[str, str, int]]) -> tuple[str, ...]:
+        ids = {matched_group_id(cid, oid, rep) for cid, oid, rep in keys}
+        ordered = [gid for gid in group_order if gid in ids]
+        ordered.extend(sorted(ids - set(ordered)))
+        return tuple(ordered)
+
+    return MatchedEligibility(
+        completed_groups=_order_ids(completed_keys),
+        eligible_cases=eligible_cases,
+        scored_groups=_order_ids(scored_keys),
+        ineligible_cases=ineligible_cases,
+        incomplete_groups=_order_ids(incomplete_keys),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class MatchedGroup:
     """One atomic fair matched group covering every planned arm on the same (case, order, repeat)."""
@@ -1042,7 +1124,7 @@ class MatchedGroup:
 
     @property
     def group_id(self) -> str:
-        return f"{self.case_id}@{self.order_id}:r{self.repeat}"
+        return matched_group_id(self.case_id, self.order_id, self.repeat)
 
     @property
     def arm_keys(self) -> tuple[str, ...]:

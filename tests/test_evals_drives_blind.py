@@ -12,6 +12,7 @@ import pytest
 from evals.drives import (
     TARGET_CONFIGS,
     BlindKey,
+    BlindKeyEntry,
     DriveCase,
     DriveEvent,
     DriveTrace,
@@ -146,28 +147,36 @@ def test_blind_bundle_scrubs_identities_separates_scheduler_and_uses_independent
     traces = [
         synthetic_trace_for_config(
             case,
-            "order-b",
+            oid,
             cfg,
             by_cfg[cfg].config.model,
             leak_text=f"note from {cfg} ({by_cfg[cfg].arm} / {by_cfg[cfg].config.model})",
-            repeat=2,
+            repeat=rep,
         )
+        for rep, oid in ((1, "order-a"), (2, "order-b"))
         for cfg in TARGET_CONFIGS
     ]
 
     bundle = build_blind_bundle(cases_by_id, traces, seed="test-blind-seed")
     assert tuple(bundle.packets_by_judge.keys()) == ("judge-a", "judge-b")
+    assert bundle.eligible_cases == ("shared-ruling",)
+    assert bundle.completed_groups == ("shared-ruling@order-a:r1", "shared-ruling@order-b:r2")
+    assert bundle.scored_groups == ("shared-ruling@order-a:r1", "shared-ruling@order-b:r2")
+    assert bundle.ineligible_cases == ()
+    assert bundle.excluded_trace_ids == ()
 
     ids_a = {p.blind_id for p in bundle.packets_by_judge["judge-a"]}
     ids_b = {p.blind_id for p in bundle.packets_by_judge["judge-b"]}
-    assert len(ids_a) == 4
-    assert len(ids_b) == 4
+    assert len(ids_a) == 8
+    assert len(ids_b) == 8
     assert ids_a.isdisjoint(ids_b)
 
     # Same-model arms (astra-medium vs astra-high) receive distinct opaque blind IDs with no arm metadata exposed
-    a_entries = {e.config: e for e in bundle.blind_key.entries if e.judge_slot == "judge-a"}
-    assert a_entries["astra-medium"].model == a_entries["astra-high"].model == "gpt-6.3-astra"
-    assert a_entries["astra-medium"].blind_id != a_entries["astra-high"].blind_id
+    a_entries = {
+        (e.config, e.repeat): e for e in bundle.blind_key.entries if e.judge_slot == "judge-a"
+    }
+    assert a_entries[("astra-medium", 2)].model == a_entries[("astra-high", 2)].model == "gpt-6.3-astra"
+    assert a_entries[("astra-medium", 2)].blind_id != a_entries[("astra-high", 2)].blind_id
 
     forbidden = build_forbidden_regexes([t.trace_id for t in traces])
     written = write_blind_bundle(bundle, tmp_path)
@@ -213,30 +222,64 @@ def test_unseal_blocks_premature_stopping_after_repeat_1_or_single_judge() -> No
     resolved = resolve_target_configs(TARGET_CONFIGS)
     model_by_cfg = {t.config.name: t.config.model for t in resolved}
 
-    # Only repeat 1 (order-a, 4 cases x 4 arms = 16 traces -> 32 judge calls) even with huge gap & 0 noise
+    # Only repeat 1 (order-a, 4 cases x 4 arms = 16 traces): completed groups stay visible, ZERO judge packets emitted
     rep1_traces = [
         synthetic_trace_for_config(case, "order-a", cfg, model_by_cfg[cfg], repeat=1)
         for case in cases
         for cfg in TARGET_CONFIGS
     ]
-    bundle = build_blind_bundle(cases_by_id, rep1_traces, seed="rep1-only-seed")
-    scores = {"astra-medium": 10, "astra-high": 7, "fable-high": 2, "carbon-xhigh": 1}
-    verdicts: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
-    for entry in bundle.blind_key.entries:
-        verdicts[entry.judge_slot][entry.blind_id] = make_verdict(cases_by_id[entry.case_id], scores[entry.config])
+    rep1_bundle = build_blind_bundle(cases_by_id, rep1_traces, seed="rep1-only-seed")
+    assert rep1_bundle.eligible_cases == ()
+    assert rep1_bundle.scored_groups == ()
+    assert len(rep1_bundle.completed_groups) == 4
+    assert len(rep1_bundle.excluded_trace_ids) == 16
+    assert rep1_bundle.packets_by_judge == {"judge-a": (), "judge-b": ()}
+    assert rep1_bundle.blind_key.entries == ()
 
-    compared = unseal_and_compare(bundle.blind_key, verdicts, cases_by_id, TARGET_CONFIGS)
+    # Even if repeat-1-only verdicts are fed directly to unseal_and_compare, partial traces produce ZERO scores
+    scores = {"astra-medium": 10, "astra-high": 7, "fable-high": 2, "carbon-xhigh": 1}
+    manual_entries: list[BlindKeyEntry] = []
+    manual_verdicts: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
+    for idx, trace in enumerate(rep1_traces, start=1):
+        for slot in ("judge-a", "judge-b"):
+            bid = f"{slot}-r1-{idx}"
+            manual_entries.append(
+                BlindKeyEntry(
+                    judge_slot=slot,
+                    blind_id=bid,
+                    presentation_index=idx,
+                    trace_id=trace.trace_id,
+                    case_id=trace.case_id,
+                    order_id=trace.order_id,
+                    config=trace.config,
+                    model=trace.model,
+                    repeat=trace.repeat,
+                )
+            )
+            manual_verdicts[slot][bid] = make_verdict(cases_by_id[trace.case_id], scores[trace.config])
+    manual_key = BlindKey(seed="manual-r1", judge_slots=("judge-a", "judge-b"), entries=tuple(manual_entries))
+
+    compared = unseal_and_compare(manual_key, manual_verdicts, cases_by_id, TARGET_CONFIGS)
     assert compared["judge_calls"] == 32
+    assert compared["scored_judge_calls"] == 0
+    assert compared["excluded_judge_calls"] == 32
+    assert compared["eligible_cases"] == []
+    assert len(compared["completed_groups"]) == 4
+    assert compared["scored_groups"] == []
     assert compared["both_repeats_complete"] is False
     assert compared["full_pilot_complete"] is False
     assert compared["premature_stop_blocked"] is True
     assert compared["automatic_third_repeat"] is False
     assert compared["status"] == "incomplete"
     assert compared["winner"] is None
+    assert all(
+        compared["config_scores"][cfg] == {"mean_score": None, "median_score": None, "n_verdicts": 0}
+        for cfg in TARGET_CONFIGS
+    )
     assert len(compared["pairwise"]) == 6
     assert all(p["status"] == "incomplete" and p["winner"] is None for p in compared["pairwise"])
 
-    # Both repeats on all 4 cases (32 traces -> 64 judgments) with only judge-a must also block premature decisions
+    # Both repeats on all 4 cases (32 traces -> 64 judgments) with only judge-a must also produce ZERO scores
     all_traces = [
         synthetic_trace_for_config(case, oid, cfg, model_by_cfg[cfg], repeat=rep)
         for rep, oid in ((1, "order-a"), (2, "order-b"))
@@ -250,10 +293,38 @@ def test_unseal_blocks_premature_stopping_after_repeat_1_or_single_judge() -> No
             judge_a_only["judge-a"][entry.blind_id] = make_verdict(cases_by_id[entry.case_id], scores[entry.config])
     single_judge = unseal_and_compare(full_bundle.blind_key, judge_a_only, cases_by_id, TARGET_CONFIGS)
     assert single_judge["judge_calls"] == 32
+    assert single_judge["scored_judge_calls"] == 0
     assert single_judge["both_repeats_complete"] is False
     assert single_judge["premature_stop_blocked"] is True
     assert single_judge["status"] == "incomplete"
     assert single_judge["winner"] is None
+    assert all(single_judge["config_scores"][cfg]["n_verdicts"] == 0 for cfg in TARGET_CONFIGS)
+
+    # Mixed pilot: case 0 has both repeats (eligible), case 1 has repeat 1 only, case 2 has 2/4 arms (partial)
+    mixed_traces = [
+        *[
+            synthetic_trace_for_config(cases[0], oid, cfg, model_by_cfg[cfg], repeat=rep)
+            for rep, oid in ((1, "order-a"), (2, "order-b"))
+            for cfg in TARGET_CONFIGS
+        ],
+        *[synthetic_trace_for_config(cases[1], "order-a", cfg, model_by_cfg[cfg], repeat=1) for cfg in TARGET_CONFIGS],
+        *[
+            synthetic_trace_for_config(cases[2], "order-a", cfg, model_by_cfg[cfg], repeat=1)
+            for cfg in TARGET_CONFIGS[:2]
+        ],
+    ]
+    mixed_bundle = build_blind_bundle(cases_by_id, mixed_traces, seed="mixed-seed")
+    assert mixed_bundle.eligible_cases == (cases[0].id,)
+    assert mixed_bundle.completed_groups == (
+        f"{cases[0].id}@order-a:r1",
+        f"{cases[0].id}@order-b:r2",
+        f"{cases[1].id}@order-a:r1",
+    )
+    assert mixed_bundle.scored_groups == (f"{cases[0].id}@order-a:r1", f"{cases[0].id}@order-b:r2")
+    assert mixed_bundle.ineligible_cases == (cases[1].id, cases[2].id)
+    assert len(mixed_bundle.packets_by_judge["judge-a"]) == 8
+    assert len(mixed_bundle.packets_by_judge["judge-b"]) == 8
+    assert len(mixed_bundle.excluded_trace_ids) == 6
 
 
 def test_unseal_and_compare_applies_post_repeat_2_pairwise_noise_threshold_and_undecided() -> None:
@@ -449,14 +520,34 @@ def test_blind_bundle_rejects_duplicate_cells_and_smoke_traces() -> None:
     with pytest.raises(ValueError, match="no automatic third repeat"):
         build_blind_bundle(cases_by_id, [third_repeat])
 
-    # Verify unseal_and_compare rejects duplicate verdicts for the same (case, order, config, repeat)
+    tampered_digest = replace(t1, input_digest="tampered-digest")
+    with pytest.raises(ValueError, match="input_digest"):
+        build_blind_bundle(cases_by_id, [tampered_digest])
+
+    # Partial single trace produces ZERO judge packets (no judge calls for partial traces)
     single_bundle = build_blind_bundle(cases_by_id, [t1], seed="dup-verdict-seed")
-    orig_entries = single_bundle.blind_key.entries
-    dup_entry = replace(orig_entries[0], blind_id="cand-duplicate")
+    assert single_bundle.eligible_cases == ()
+    assert single_bundle.packets_by_judge == {"judge-a": (), "judge-b": ()}
+    assert single_bundle.blind_key.entries == ()
+    assert single_bundle.excluded_trace_ids == (t1.trace_id,)
+
+    # Verify unseal_and_compare rejects duplicate verdicts for the same (case, order, config, repeat)
+    base_entry = BlindKeyEntry(
+        judge_slot="judge-a",
+        blind_id="cand-orig",
+        presentation_index=1,
+        trace_id=t1.trace_id,
+        case_id=t1.case_id,
+        order_id=t1.order_id,
+        config=t1.config,
+        model=t1.model,
+        repeat=t1.repeat,
+    )
+    dup_entry = replace(base_entry, blind_id="cand-duplicate")
     tampered_key = BlindKey(
-        seed=single_bundle.blind_key.seed,
-        judge_slots=single_bundle.blind_key.judge_slots,
-        entries=(*orig_entries, dup_entry),
+        seed="dup-verdict-seed",
+        judge_slots=("judge-a", "judge-b"),
+        entries=(base_entry, dup_entry),
     )
     sample_verdict = {
         "good": [{"item": g, "verdict": "met"} for g in case.good],
@@ -467,20 +558,20 @@ def test_blind_bundle_rejects_duplicate_cells_and_smoke_traces() -> None:
     with pytest.raises(ValueError, match="duplicate verdict"):
         unseal_and_compare(
             tampered_key,
-            {"judge-a": {orig_entries[0].blind_id: sample_verdict, "cand-duplicate": sample_verdict}, "judge-b": {}},
+            {"judge-a": {base_entry.blind_id: sample_verdict, "cand-duplicate": sample_verdict}, "judge-b": {}},
             cases_by_id,
             TARGET_CONFIGS,
         )
 
     # Verify unseal_and_compare also rejects smoke (repeat=0), third repeat (repeat=3), and wrong order pairing
     for bad_entry, pattern in (
-        (replace(orig_entries[0], blind_id="cand-smoke", repeat=0), "smoke/non-pilot"),
-        (replace(orig_entries[0], blind_id="cand-rep3", repeat=3), "no automatic third repeat"),
-        (replace(orig_entries[0], blind_id="cand-wrong-ord", repeat=1, order_id="order-b"), "must use 'order-a'"),
+        (replace(base_entry, blind_id="cand-smoke", repeat=0), "smoke/non-pilot"),
+        (replace(base_entry, blind_id="cand-rep3", repeat=3), "no automatic third repeat"),
+        (replace(base_entry, blind_id="cand-wrong-ord", repeat=1, order_id="order-b"), "must use 'order-a'"),
     ):
         bad_key = BlindKey(
-            seed=single_bundle.blind_key.seed,
-            judge_slots=single_bundle.blind_key.judge_slots,
+            seed="dup-verdict-seed",
+            judge_slots=("judge-a", "judge-b"),
             entries=(bad_entry,),
         )
         with pytest.raises(ValueError, match=pattern):
@@ -681,19 +772,35 @@ def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
     case = load_drive_cases(["shared-ruling"])[0]
     resolved = resolve_target_configs(TARGET_CONFIGS)
     model_by_cfg = {t.config.name: t.config.model for t in resolved}
-    trace_paths: list[str] = []
-    for cfg in TARGET_CONFIGS:
-        trace = synthetic_trace_for_config(case, "order-a", cfg, model_by_cfg[cfg])
-        p = tmp_path / f"{cfg}.json"
-        p.write_text(json.dumps(trace.to_dict(), indent=2), encoding="utf-8")
-        trace_paths.append(str(p))
+    r1_paths: list[str] = []
+    both_paths: list[str] = []
+    for rep, oid in ((1, "order-a"), (2, "order-b")):
+        for cfg in TARGET_CONFIGS:
+            trace = synthetic_trace_for_config(case, oid, cfg, model_by_cfg[cfg], repeat=rep)
+            p = tmp_path / f"{cfg}-r{rep}.json"
+            p.write_text(json.dumps(trace.to_dict(), indent=2), encoding="utf-8")
+            both_paths.append(str(p))
+            if rep == 1:
+                r1_paths.append(str(p))
 
-    _, scored = run_cli("score", trace_paths[0])
+    _, scored = run_cli("score", r1_paths[0])
     assert scored["judgment"]["readiness"]["total_decisions"] == 5
     assert "scheduler" in scored and "cost_time" in scored
 
+    # Repeat-1-only traces produce ZERO judge packets while keeping completed_groups visible separately
+    partial_out = tmp_path / "blind-partial"
+    _, partial_written = run_cli("blind", *r1_paths, "--out", str(partial_out))
+    assert partial_written["eligible_cases"] == []
+    assert partial_written["completed_groups"] == ["shared-ruling@order-a:r1"]
+    assert partial_written["scored_groups"] == []
+    assert partial_written["packet_counts"] == {"judge-a": 0, "judge-b": 0}
+
+    # Both repeats produce 8 packets per judge (16 judge calls)
     blind_out = tmp_path / "blind"
-    _, written = run_cli("blind", *trace_paths, "--out", str(blind_out))
+    _, written = run_cli("blind", *both_paths, "--out", str(blind_out))
     assert Path(written["judge-a"]).is_file()
     assert Path(written["judge-b"]).is_file()
     assert Path(written["blind_key"]).is_file()
+    assert written["eligible_cases"] == ["shared-ruling"]
+    assert written["scored_groups"] == ["shared-ruling@order-a:r1", "shared-ruling@order-b:r2"]
+    assert written["packet_counts"] == {"judge-a": 8, "judge-b": 8}
