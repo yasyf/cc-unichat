@@ -256,4 +256,4 @@ def deleted(state: State, event: Event) -> Result:
 
 @on("decision.explain")
 def explain(state: State, event: Event) -> Result:
-    return told(state, (decision := state[event.subject]).lane, event, decision.ask)
+    return told(state, d.lane, event, d.ask) if (d := state[event.subject]).open else (state, [])

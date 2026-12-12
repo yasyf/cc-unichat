@@ -304,8 +304,11 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str,
 
 
 def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
-    state = state.put(replace(post, wait=None, returned=tuple(why) if not post.ref else post.returned))
     ask, lane = owning(state, post.about), lane_of(state, post.about)
+    work = any(type(state[i]) is not Post for i in lane_work(state)[2].get(lane, ())) if lane and post.ref else False
+    if post.folded or post.gone or (post.ref and not (lane in state.subjects and (state[lane].run or work))):
+        return state.put(replace(post, wait=None)), []
+    state = state.put(replace(post, wait=None, returned=tuple(why) if not post.ref else post.returned))
     if ask and ask.lane in state.subjects and (ask.open or (post.done and not post.ref)):
         return reopen(state, event, ask)
     return settle(deliver(state, lane, event), lane, event) if lane and lane in state.subjects else (state, [])
@@ -565,10 +568,8 @@ def fired(state: State, event: Event) -> Result:
         case Post() if subject.draft or subject.tries < PUBLISH_TRIES:
             return publish(state, event, replace(subject, draft=False, tries=subject.tries + 1))
         case Post():
-            state, about = state.put(replace(subject, wait=None)).defect("post.lost"), state[subject.about]
-            if subject.folded or subject.gone or (subject.ref and not about.open):
-                return state, []
-            return returned(state, event, subject, [f"it could not be delivered after {subject.tries} tries"])
+            why = f"it could not be delivered after {subject.tries} tries"
+            return returned(state.defect("post.lost"), event, subject, [why])
         case model.Release():
             state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
             return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
