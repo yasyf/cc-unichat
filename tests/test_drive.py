@@ -364,16 +364,36 @@ async def test_daemon_check_dry_run_stateful_refs_json_file_or_stdin_only(
             r_inline = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["drive", "check", "lane-a", json.dumps(defn)]
             )
-            assert r_inline.exit_code == 2 and "JSON file path or '-'" in r_inline.output
+            assert r_inline.exit_code == 2 and "DEFINITION" in r_inline.output
+            r_dir = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "check", "lane-a", str(tmp_path)])
+            assert r_dir.exit_code == 2 and "DEFINITION" in r_dir.output
+            r_bad_stdin = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["drive", "check", "lane-a", "-"], input="{not json"
+            )
+            assert r_bad_stdin.exit_code == 2 and "DEFINITION" in r_bad_stdin.output
             r_toml = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "check", "lane-a", str(tpath)])
             assert r_toml.exit_code == 2
 
             assert daemon.state.seq == seq_before and len(daemon.log.events()) == events_before
 
-            r_start = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "start", "lane-a", str(jpath)])
+            r_start = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["drive", "start", "lane-a", "-"], input=json.dumps(defn)
+            )
             assert r_start.exit_code == 0, r_start.output
             out = json.loads(r_start.output)
             assert set(out["tasks"]) == {"k1", "jroot", "after_ext"}
+            r_rev_bad = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["drive", "revise", "lane-a", "-"], input="not json"
+            )
+            assert r_rev_bad.exit_code == 2 and "SPEC" in r_rev_bad.output
+            r_rev_stdin = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["drive", "revise", "lane-a", "-"],
+                input=json.dumps({"items": [{"id": "k1", "priority": 3}]}),
+            )
+            assert r_rev_stdin.exit_code == 0, r_rev_stdin.output
+            assert daemon.state[out["tasks"]["k1"]].priority == 3
             r_dup_lane = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "start", "lane-a", str(jpath)])
             assert r_dup_lane.exit_code == 1 and "already has an active drive" in r_dup_lane.output
             r_dup_ask = await asyncio.to_thread(

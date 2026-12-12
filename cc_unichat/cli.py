@@ -550,19 +550,9 @@ def check(kind: str, doc: str) -> None:
     click.echo(json.dumps({"ok": True, "kind": kind}))
 
 
-def load_json(raw: str, hint: str = "DEFINITION") -> Any:
-    if raw == "-":
-        txt = click.open_file("-").read()
-    else:
-        try:
-            ok = (path := Path(raw)).is_file()
-        except OSError:
-            ok = False
-        if not ok:
-            raise click.BadParameter(f"expected JSON file path or '-': {raw}", param_hint=hint)
-        txt = path.read_text()
+def load_json(stream: IO[str], hint: str = "DEFINITION") -> Any:
     try:
-        return json.loads(txt)
+        return json.load(stream)
     except ValueError as err:
         raise click.BadParameter(str(err), param_hint=hint) from None
 
@@ -574,26 +564,26 @@ def drive_group() -> None:
 
 @drive_group.command(name="check")
 @click.argument("target")
-@click.argument("definition")
-def drive_check(target: str, definition: str) -> None:
+@click.argument("definition", type=click.File())
+def drive_check(target: str, definition: IO[str]) -> None:
     """Dry-run drive start for DEFINITION (JSON file or `-`) against TARGET with no side effects."""
     click.echo(rpc("drive.check", target, drive=load_json(definition))["text"])
 
 
 @drive_group.command(name="start")
 @click.argument("target")
-@click.argument("definition")
+@click.argument("definition", type=click.File())
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def drive_start(target: str, definition: str, ledger: str | None) -> None:
+def drive_start(target: str, definition: IO[str], ledger: str | None) -> None:
     """Compile DEFINITION (JSON file or `-`) on the daemon and atomically dispatch its tasks on TARGET."""
     send("drive.started", target, drive=load_json(definition), **({"ledger": ledger} if ledger is not None else {}))
 
 
 @drive_group.command(name="revise")
 @click.argument("target")
-@click.argument("spec")
+@click.argument("spec", type=click.File())
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def drive_revise(target: str, spec: str, ledger: str | None) -> None:
+def drive_revise(target: str, spec: IO[str], ledger: str | None) -> None:
     """Apply partial drive revision SPEC (JSON file or `-`) to TARGET without disturbing active work."""
     send("drive.revised", target, revise=load_json(spec, "SPEC"), **({"ledger": ledger} if ledger is not None else {}))
 
