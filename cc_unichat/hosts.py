@@ -166,13 +166,22 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
     for d in deps(task):
         match state.subjects.get(d):
             case Task(wait=None) as dep:
-                last = latest_run(state, dep.id)
-                row = {"id": dep.id, "kind": "task", "role": dep.role, "title": dep.title or dep.brief[:160]}
-                extra = {
-                    "outcome": dep.outcome,
+                wid = dep.needs.get("work") if dep.needs.get("node") in ("check", "review") else None
+                src = w if isinstance(w := state.subjects.get(wid or ""), Task) else dep
+                last = latest_run(state, src.id)
+                row = {"id": src.id, "kind": "task", "role": src.role, "title": src.title or src.brief[:160]}
+                extra: dict[str, Any] = {
+                    "outcome": src.outcome,
                     "run": last.id if last else None,
-                    "result": last.result if last else dep.why,
+                    "result": last.result if last else src.why,
                 }
+                if src.id != dep.id:
+                    glast = latest_run(state, dep.id)
+                    extra |= {
+                        "gate": dep.id,
+                        "gate_outcome": dep.outcome,
+                        "gate_result": glast.result if glast else dep.why,
+                    }
                 rows.append(row | extra)
             case Decision(wait=None, answer=str() as ans, closed=None) as dec:
                 row = {"id": dec.id, "kind": "decision", "title": dec.title or dec.doc.get("title")}
