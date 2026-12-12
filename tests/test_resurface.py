@@ -885,14 +885,24 @@ def test_cross_lane_mentions_promote_only_to_decision_lanes_current_slack_root_a
         assert story("post.published", mention_c3, ref="https://acme.slack.com/archives/C3/p1700000000000410") == []
         assert f"{mention_c3}.dec-3" not in story.state.subjects
 
-        # Receipts from elsewhere (C2, C3, or mismatched permalink on a C1 post) cannot fold C1 or web.
+        # Receipts from elsewhere (C2, C3, or mismatched permalink on a C1 post) fold immediately and never fold C1/web.
         rogue_c2 = Post(id="post-800", wait=OWNER, about="dec-3", channel="C2", doc=ASKED, at=5.0)
         rogue_c3 = Post(id="post-801", wait=OWNER, about="dec-3", channel="C3", doc=ASKED, at=6.0)
         mismatched = Post(id="post-802", wait=OWNER, about="dec-3", channel="C1", doc=ASKED, at=7.0)
         story.state = story.state.put(rogue_c2, rogue_c3, mismatched)
-        assert story("post.published", rogue_c2.id, ref="https://acme.slack.com/archives/C2/p1700000000000800") == []
-        assert story("post.published", rogue_c3.id, ref="https://acme.slack.com/archives/C3/p1700000000000801") == []
-        assert story("post.published", mismatched.id, ref="https://acme.slack.com/archives/C2/p1700000000000802") == []
+        assert story("post.published", rogue_c2.id, ref="https://acme.slack.com/archives/C2/p1700000000000800") == [
+            Effect("publish", {"post": rogue_c2.id})
+        ]
+        assert story("post.published", rogue_c3.id, ref="https://acme.slack.com/archives/C3/p1700000000000801") == [
+            Effect("publish", {"post": rogue_c3.id})
+        ]
+        assert story("post.published", mismatched.id, ref="https://acme.slack.com/archives/C2/p1700000000000802") == [
+            Effect("publish", {"post": mismatched.id})
+        ]
+        assert all(
+            story.state[pid].folded and not has_buttons(story.state[pid], story.state)
+            for pid in (rogue_c2.id, rogue_c3.id, mismatched.id)
+        )
         assert not story.state["post-3"].folded and has_buttons(story.state["post-3"], story.state)
         assert reduce.valid_cover(story.state, story.state["post-3"], rogue_c2.id) is None
         assert reduce.valid_cover(story.state, story.state["post-3"], rogue_c3.id) is None
@@ -961,12 +971,21 @@ def test_c1_c2_c1_late_c2_confirmation_cannot_retire_delivered_c1_while_fresh_c1
         c1_fresh = next(e.data["post"] for e in m_c1 if e.kind == "publish")
         assert story.state[c2_id].channel == "C2" and story.state[c1_fresh].channel == "C1"
 
-        # Late C2 confirmation arrives after lane returned to C1: cannot retire delivered C1 or fresh pending C1.
+        # Late C2 confirmation arrives after lane returned to C1: immediately folds C2 without displacing C1.
         c2_ref = "https://acme.slack.com/archives/C2/p1700000000000500"
-        assert story("post.published", c2_id, ref=c2_ref, drawn="c2-late") == []
+        assert story("post.published", c2_id, ref=c2_ref, drawn="c2-late") == [Effect("publish", {"post": c2_id})]
+        assert story.state[c2_id].folded is True and story.state[c2_id].cover == "post-3"
+        assert not has_buttons(story.state[c2_id], story.state)
         assert not story.state["post-3"].folded and has_buttons(story.state["post-3"], story.state)
         assert story.state[c1_fresh].open and not story.state[c1_fresh].folded
         assert reduce.valid_cover(story.state, story.state["post-3"], c2_id) is None
+        if not threaded:
+            assert reduce.valid_cover(story.state, story.state[c2_id], "post-3") == "post-3"
+            drawn_late_c2 = asyncio.run(slack.Slack(unused, Path()).draw(story.state[c2_id], story.state))
+            assert drawn_late_c2.blocks[0]["elements"][0]["elements"][-2:] == [
+                {"type": "text", "text": "Folded: "},
+                {"type": "link", "url": c1_ref, "text": "a later post covers it"},
+            ]
         assert reduce.active_card(story.state.subjects, story.state["dec-3"]) == story.state["post-3"]
 
         # Once fresh C1 confirms, it retires both delivered C1 and late C2 with valid covers to fresh C1.
