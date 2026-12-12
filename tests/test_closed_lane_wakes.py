@@ -233,7 +233,34 @@ def test_refused_and_timed_out_publish_suppress_empty_wakes_and_preserve_actiona
     assert [e.data["lane"] for e in woke_lane if e.kind == "run.start"] == ["lane-a"]
     assert lane_new.state[new_lane_post].returned
 
-    # 4. Non-done unpublished post on an already-closed ask failing with Refused must not wake the closed lane.
+    # 4a. Refused never-published correction about an old closed ask while ANOTHER ask is open MUST return to the lane.
+    corr = routed()
+    corr("say", "ask-1", doc=SAID, done=True)
+    corr("post.published", f"post-{corr.state.seq}", ref=CARD)
+    corr("run.ended", "run-2", outcome="ok")
+    assert not corr.state["ask-1"].open and not corr.state["lane-a"].open
+    corr("owner.said", "https://acme.slack.com/archives/C1/p2000000", text="follow-up", channel="C1")
+    ask2 = f"ask-{corr.state.seq}"
+    corr("judge.answered", ask2, question="route", lane="lane-a", channel="C1")
+    corr("say", ask2, doc={"blocks": [{"kind": "text", "text": "on it"}]})
+    corr("post.published", f"post-{corr.state.seq}", ref="https://acme.slack.com/archives/C1/p2000001")
+    corr("run.ended", corr.state["lane-a"].run, outcome="ok")
+    assert not corr.state["ask-1"].open and corr.state[ask2].open and corr.state["lane-a"].run is None
+    corr("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "correction for closed ask"}]})
+    corr_post = f"post-{corr.state.seq}"
+    assert corr.state[corr_post].open and corr.state[corr_post].ref is None
+    woke_corr = corr(
+        "effect.failed",
+        "99.1a",
+        kind="publish",
+        error="SlackRefused('invalid_blocks')",
+        refused={"post": corr_post},
+    )
+    assert [e.data["lane"] for e in woke_corr if e.kind == "run.start"] == ["lane-a"]
+    assert corr.state[corr_post].returned and not corr.state[corr_post].open
+    assert not corr.state["ask-1"].open and corr.state[ask2].open
+
+    # 4b. Undelivered non-done post (ref is None) on a closed ask still returns to its lane even with no other ask.
     story2 = routed()
     story2("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "wip"}]})
     wip_post = f"post-{story2.state.seq}"
@@ -241,15 +268,42 @@ def test_refused_and_timed_out_publish_suppress_empty_wakes_and_preserve_actiona
     story2("post.published", f"post-{story2.state.seq}", ref=CARD)
     story2("run.ended", "run-2", outcome="ok")
     assert not story2.state["ask-1"].open and story2.state[wip_post].open and story2.state[wip_post].ref is None
-    quiet_ref = story2(
+    woke_wip = story2(
         "effect.failed",
         "99.1",
         kind="publish",
         error="SlackRefused('channel_not_found')",
         refused={"post": wip_post},
     )
-    assert [e for e in quiet_ref if e.kind == "run.start"] == []
-    assert not story2.state[wip_post].open and not story2.state["ask-1"].open and story2.state["lane-a"].run is None
+    assert [e.data["lane"] for e in woke_wip if e.kind == "run.start"] == ["lane-a"]
+    assert not story2.state[wip_post].open and story2.state[wip_post].returned and not story2.state["ask-1"].open
+
+    # 4c. Refused stale redraw of an already-published post on a closed ask with no other lane work stays quiet.
+    stale_redraw = routed()
+    orig = {"blocks": [{"kind": "text", "text": "original update"}]}
+    stale_redraw("say", "ask-1", doc=orig)
+    redraw_post = f"post-{stale_redraw.state.seq}"
+    stale_redraw("post.published", redraw_post, ref="https://acme.slack.com/archives/C1/p6660000")
+    stale_redraw("say", "ask-1", doc=SAID, done=True)
+    stale_redraw("post.published", f"post-{stale_redraw.state.seq}", ref=CARD)
+    stale_redraw("run.ended", "run-2", outcome="ok")
+    assert not stale_redraw.state["ask-1"].open and not stale_redraw.state["lane-a"].open
+    stale_redraw(
+        "post.rewritten",
+        redraw_post,
+        doc={"blocks": [{"kind": "text", "text": "shorter update"}]},
+        was=orig,
+    )
+    quiet_redraw = stale_redraw(
+        "effect.failed",
+        "99.1b",
+        kind="publish",
+        error="SlackRefused('message_not_found')",
+        refused={"post": redraw_post},
+    )
+    assert [e for e in quiet_redraw if e.kind == "run.start"] == []
+    assert not stale_redraw.state[redraw_post].open and stale_redraw.state[redraw_post].returned == ()
+    assert stale_redraw.state["lane-a"].run is None and not stale_redraw.state["lane-a"].open
 
     # 5. Undelivered final answer (post.done=True, post.ref is None) MUST reopen its ask and wake the lane.
     story3 = routed()
@@ -340,21 +394,61 @@ def test_refused_and_timed_out_publish_suppress_empty_wakes_and_preserve_actiona
     assert lost_story.state["lane-a"].run is None and not lost_story.state["lane-a"].open
 
 
-def test_owner_turn_failed_after_closing_ask_never_retries_closed_lane_while_open_ask_still_retries() -> None:
-    story = routed()
-    story("say", "ask-1", doc=SAID, done=True)
-    story("post.published", f"post-{story.state.seq}", ref=CARD)
-    assert not story.state["ask-1"].open
-    effects = story("run.ended", "run-2", outcome="failed")
-    assert [e for e in effects if e.kind == "run.start"] == []
-    assert story.state["lane-a"].run is None and not story.state["lane-a"].open
+def test_failed_owner_turn_on_closed_ask_retries_once_then_records_turn_failed() -> None:
+    # 1. owner.edited changes a closed ask -> awakened turn fails -> retries once, then records turn.failed.
+    edited = closed_lane_story("lane-a")
+    closed_ask = next(a.id for a in edited.state.of(Ask) if a.lane == "lane-a")
+    assert not edited.state[closed_ask].open and not edited.state["lane-a"].open
+    woke = edited("owner.edited", LINK, text="do the work with flag off")
+    [first] = [e.data["run"] for e in woke if e.kind == "run.start"]
+    assert edited.state[first].asks == frozenset({closed_ask})
 
+    retried_eff = edited("run.ended", first, outcome="failed")
+    [second] = [e.data["run"] for e in retried_eff if e.kind == "run.start"]
+    assert edited.state[second].asks == frozenset({closed_ask}) and edited.state.defects == {}
+
+    exhausted = edited("run.ended", second, outcome="failed")
+    assert [e for e in exhausted if e.kind == "run.start"] == []
+    assert edited.state.defects == {"turn.failed": 1} and edited.state["lane-a"].run is None
+
+    # 2. Late builder reports teardown needed after ask closed -> awakened turn fails -> retries once, then turn.failed.
+    late = routed()
+    late("task", "ask-1", brief="provision and test", role="builder")
+    builder_run = next(r.id for r in late.state.live(Run) if r.role == "builder")
+    late("say", "ask-1", doc=SAID, done=True)
+    late("post.published", f"post-{late.state.seq}", ref=CARD)
+    late("run.ended", "run-2", outcome="ok")
+    assert not late.state["ask-1"].open and late.state["lane-a"].run is None
+
+    woke_late = late("run.ended", builder_run, outcome="failed", result="teardown needed")
+    [late_first] = [e.data["run"] for e in woke_late if e.kind == "run.start"]
+    assert late.state[late_first].asks == frozenset({"ask-1"})
+
+    late_retry = late("run.ended", late_first, outcome="failed")
+    [late_second] = [e.data["run"] for e in late_retry if e.kind == "run.start"]
+    assert late.state[late_second].asks == frozenset({"ask-1"}) and late.state.defects == {}
+
+    late_exhausted = late("run.ended", late_second, outcome="failed")
+    assert [e for e in late_exhausted if e.kind == "run.start"] == []
+    assert late.state.defects == {"turn.failed": 1} and late.state["lane-a"].run is None
+
+    # 3. Successful turn on a closed ask stays quiet (no retry, no owner.unanswered).
+    ok_closed = closed_lane_story("lane-a")
+    woke_ok = ok_closed("owner.edited", LINK, text="clarified after close")
+    [ok_run] = [e.data["run"] for e in woke_ok if e.kind == "run.start"]
+    assert ok_closed("run.ended", ok_run, outcome="ok") == []
+    assert ok_closed.state.defects == {} and ok_closed.state["lane-a"].run is None
+
+    # 4. Open ask failure still retries once then records turn.failed.
     story2 = routed()
     retried = story2("run.ended", "run-2", outcome="failed")
-    assert [e.data["lane"] for e in retried if e.kind == "run.start"] == ["lane-a"]
+    [retry_run] = [e.data["run"] for e in retried if e.kind == "run.start"]
+    assert story2.state[retry_run].lane == "lane-a" and story2.state.defects == {}
+    assert story2("run.ended", retry_run, outcome="failed") == []
+    assert story2.state.defects == {"turn.failed": 1}
 
 
-def test_closed_parent_ask_ignores_child_close_while_open_parent_ask_wakes() -> None:
+def test_child_close_notifies_parent_lane_after_parent_ask_closed_and_when_open() -> None:
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
     story("lane.configured", "lane-root", channel="C1")
@@ -367,11 +461,12 @@ def test_closed_parent_ask_ignores_child_close_while_open_parent_ask_wakes() -> 
     story("run.ended", story.state["lane-root"].run, outcome="ok")
     assert not story.state[parent_ask].open and not story.state["lane-root"].open
 
+    # Closing a child ask still notifies and wakes its parent lane even after the parent ask closed.
     story("say", child_ask, doc=SAID, done=True)
     done_effects = story("post.published", f"post-{story.state.seq}", ref="https://acme.slack.com/archives/C1/p2")
     assert not story.state[child_ask].open
-    assert [e for e in done_effects if e.kind == "run.start" and e.data["lane"] == "lane-root"] == []
-    assert story.state["lane-root"].run is None and not story.state["lane-root"].open
+    assert [e.data["lane"] for e in done_effects if e.kind == "run.start"] == ["lane-root"]
+    assert story.state["lane-root"].run is not None
 
     # When the parent ask is still open, closing its child ask still wakes the parent lane.
     open_parent = Story()
