@@ -347,7 +347,7 @@ def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
         if s.open and isinstance(s, Ask):
             asks.append(s.id)
             raw[s.id] += [t for i in s.wait.until if (t := state.subjects.get(i)) and t.open and not isinstance(t, Run)]
-        if isinstance(s, Post) and not s.returned:
+        if isinstance(s, Post) and not (s.returned or s.gone):
             cur = getattr(state.subjects.get(s.about), "ask", None) or s.about
             while cur and cur not in heard:
                 heard.add(cur)
@@ -400,7 +400,8 @@ def told(state: State, ask: Ask) -> list[Post]:
 
 def unanswered(state: State, post: Post) -> list[Ask]:
     told = {getattr(s, k, None) for s in state.subjects.values() for k in ("ask", "parent")}
-    at, told = permalink(post.to or post.ref, True), told | {p.about for p in state.of(Post) if not p.returned}
+    told |= {p.about for p in state.of(Post) if not (p.returned or p.gone)}
+    at = permalink(post.to or post.ref, True)
     return [a for a in state.live(Ask) if a.id not in told and permalink(a.source) and permalink(a.source, True) == at]
 
 
@@ -877,6 +878,9 @@ def published(state: State, event: Event) -> Result:
     state, effects = state.put(post), []
     for _ in event.data.get("undrawn", ()):
         state = state.defect("picture.failed")
+    if post.removed:
+        gone = replace(post, ref=None, drawn=None)
+        return (state.put(gone), []) if post.where.startswith(WEB) else publish(state, event, replace(post, tries=1))
     about, is_dec = state[post.about], isinstance(state[post.about], Decision)
     withdrawn, no_undo = is_dec and about.closed is not None, is_dec and undo_until(state, about.id) is None
     stale = no_undo and (post.drawn or "").endswith(":undo")
@@ -920,10 +924,15 @@ def published(state: State, event: Event) -> Result:
     return state, effects
 
 
+@on("post.retracted")
+def retracted(state: State, event: Event) -> Result:
+    p = state.subjects.get(event.subject)
+    ok = isinstance(p, Post) and p.removed and p.open and event.data.get("ref") == p.ref
+    return (state.put(replace(p, wait=None, ref=None, drawn=None, returned=())), []) if ok else (state, [])
+
+
 HANDLERS["host.released"] = lambda s, e: (s.drop(e.subject), [])
-HANDLERS |= dict.fromkeys(
-    ("transport.heard", "reacted", "post.retracted", "person.said", "owner.reacted"), lambda s, e: (s, [])
-)
+HANDLERS |= dict.fromkeys(("transport.heard", "reacted", "person.said", "owner.reacted"), lambda s, e: (s, []))
 
 
 @on("effect.failed")

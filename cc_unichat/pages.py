@@ -18,12 +18,12 @@ import anyio
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
-from . import context, doc, prcard
+from . import context, doc, prcard, reduce
 from .changes import APPROVE, HOLD, Approval, Change
 from .doc import CTRL, REF, clean_title, usable_title
 from .effects import HOME
 from .hosts import META, local, running, seq
-from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task
+from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task, until
 from .picture import MODULES, SITE
 from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, undo_until, unheard
 from .spend import BUDGET, answered_card, clock, lane_of, summary
@@ -48,6 +48,7 @@ class Page(Subject):
     blocks: tuple[Mapping[str, Any], ...] = ()
     post: str | None = None
     head: Mapping[str, Any] | None = None
+    gone: bool = False
 
     @property
     def doc(self) -> dict[str, Any]:
@@ -393,14 +394,70 @@ NO_PAGE = (
 RULES["page"] = lambda s, _, d: (
     f"{id} {NO_PAGE}"
     if (id := d.get("page"))
-    and not (isinstance(s.get(id), Page) or id[:5] == "page-" and isinstance(s.get(id[5:]), Lane))
+    and not (isinstance(p := s.get(id), Page) and not p.gone or id[:5] == "page-" and isinstance(s.get(id[5:]), Lane))
     else None
 )
 
 
+def remove_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    target, vals = subjects.get(subject), subjects.values()
+    if not isinstance(target, Post | Page) or (isinstance(target, Post) and "task" in target.doc):
+        return f"{subject} is not a post or page"
+    run = subjects.get(data["run"]) if data.get("run") else None
+    if data.get("run") and (getattr(run, "lane", None) or "") != lane_of(State(subjects=subjects), subject):
+        return f"{subject} is outside this run's lane"
+    live = [s for s in vals if isinstance(s, Post) and not s.gone]
+    shown = [p for p in live if p.ref or p.open]
+    if isinstance(target, Page):
+        owner = subjects.get(subject.removeprefix("page-")) if subject.startswith("page-") else None
+        if isinstance(owner, Lane):
+            return f"{subject} is a lane page; edit it selectively with ccu page {owner.id} DOC --page {subject}"
+        for dec in (owner, subjects.get(target.about)):
+            if isinstance(dec, Decision) and (dec.open or dec.answer is not None):
+                return f"{subject} is the page for {dec.id}"
+        linked = sorted(
+            p.id
+            for p in shown
+            if p.about == subject or subject in context.cited(p.doc if not p.ref else {**p.doc, "thread": None})
+        )
+        return f"{subject} is still linked by {', '.join(linked)}; remove them first" if linked else None
+    dec = subjects.get(target.about)
+    if isinstance(dec, Decision) and (dec.open or dec.answer is not None) and reduce.is_card(target, dec):
+        return f"{subject} is the card for {dec.id}"
+    if covered := sorted(p.id for p in live if p.folded and p.cover == subject):
+        return f"{subject} is the cover for folded {', '.join(covered)}; remove or unfold them first"
+    if reduce.is_root(target) and (key := reduce.thread_key(target)):
+        pm, ref, tk = reduce.permalink, reduce.permalink(target.ref), reduce.thread_key
+        subs = any(p.id != subject and not reduce.is_root(p) and tk(p) == key for p in shown)
+        asks = any(
+            isinstance(s, Ask) and not s.deleted and pm(s.source, True) == key and pm(s.source) != ref for s in vals
+        )
+        if subs or asks:
+            return f"{subject} starts a thread with retained messages"
+    return None
+
+
+RULES["removed"] = remove_rule
+
+
+@on("removed")
+def removed(state: State, event: Event) -> Result:
+    if isinstance(target := state[event.subject], Page):
+        return (state if target.gone else state.put(replace(target, gone=True))), []
+    gone = replace(target, gone=True, removed=True, folded=False, cover=None, kept=False, draft=False, done=False)
+    state = state.put(gone)
+    if isinstance(ask := state.subjects.get(gone.about), Ask) and ask.open and gone.id in ask.wait.until:
+        run = getattr(state.subjects.get(ask.lane or ""), "run", None)
+        waits = reduce.waiting(state, ask) | ({run} if run else set())
+        state = state.put(replace(ask, wait=until(*waits) if waits else OWNER))
+    if not gone.ref or gone.where.startswith(WEB):
+        return state.put(replace(gone, wait=None, ref=None, drawn=None, returned=())), []
+    return (state, []) if target.removed and target.open else publish(state, event, replace(gone, tries=1, returned=()))
+
+
 @on("post.rewritten")
 def rewritten(state: State, event: Event) -> Result:
-    if not isinstance(p := state.subjects.get(event.subject), Page):
+    if not isinstance(p := state.subjects.get(event.subject), Page) or p.gone:
         return core["post.rewritten"](state, event)
     n, w = event.data.get("doc"), event.data.get("was")
     if p.doc != w or not (isinstance(n, Mapping) and set(n) == set(w) and isinstance(bs := n["blocks"], list | tuple)):
@@ -736,7 +793,7 @@ def closed_line(
 def withdrawn(state: State, page: Page, posts: Mapping[str, Sequence[Post]] | None = None) -> bool:
     dec = page.id.startswith("page-dec-")
     s = state.subjects.get(page.id.removeprefix("page-") if dec else page.about)
-    return rejected(state, s, posts) if isinstance(s, Decision) else dec
+    return page.gone or (rejected(state, s, posts) if isinstance(s, Decision) else dec)
 
 
 def listed(state: State, at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None) -> list[dict[str, Any]]:

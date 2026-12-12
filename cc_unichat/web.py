@@ -71,7 +71,8 @@ def said(state: State, event: Event) -> Result:
 @executor("publish")
 async def published(id: str, effect: Effect, state: State) -> Outcome:
     if (p := state[effect.data["post"]]).where.startswith(WEB):
-        return "post.published", p.id, {"ref": p.where, "drawn": digest(p.doc)}
+        data = {} if p.removed else {"ref": p.where, "drawn": digest(p.doc)}
+        return ("post.retracted" if p.removed else "post.published"), p.id, data
     return await core_publish(id, effect, state)
 
 
@@ -182,8 +183,9 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
         kept, _ = pages.units(state, [t.id for t in state.of(Task) if t.ask == id])
         posts = pages.posts_by(state)
         summary = pages.ask_summaries(state, pages.runs_by(state), at, posts).get(id) if s.open else None
-        ps = [{"id": p.id, "doc": p.doc, "at": p.at} for p in posts[id] if p.ref]
-        pgs, cs = [p for p in state.of(pages.Page) if p.about == id], [c for c in state.of(Change) if c.ask == id]
+        ps = [{"id": p.id, "doc": p.doc, "at": p.at} for p in posts[id] if p.ref and not p.gone]
+        pgs = [p for p in state.of(pages.Page) if p.about == id and not p.gone]
+        cs = [c for c in state.of(Change) if c.ask == id]
         ds = [d for d in state.of(Decision) if d.ask == id and not pages.rejected(state, d, posts)]
         return {"kind": "ask"} | ask_row(
             state, s, summary, holders(state), lane_names(state), ps, pgs, [state[i] for i in kept], cs, ds
@@ -227,7 +229,7 @@ def project(state: State, at: float) -> dict[str, Any]:
         if (d.open or d.ask in asked or undo_until(state, d.id) is not None) and not pages.rejected(state, d, all_posts)
     ]
     posts_by, since_by, docs = defaultdict(list), {}, [d.doc for d in decisions]
-    for p in state.of(Post):
+    for p in (p for p in state.of(Post) if not p.gone):
         if p.about in asked:
             docs.append(p.doc)
             if p.ref:
@@ -325,7 +327,7 @@ def project(state: State, at: float) -> dict[str, Any]:
     out["zone"] = zone
     pre = (runs_by, sums, made_by, all_posts)
     out["pages"] = {id: pages.view(state, id, at, pre) for id in [pages.COST, *(p.id for p in shown_pages)]}
-    cited = targets | {t for p in all_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
+    cited = targets | {t for p in all_pages if not p.gone for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
     out["citations"] = {t: citation(state, s) for t in cited if isinstance(s := state.subjects.get(t), Ruling | Record)}
     return out | {"links": {t: href(state, t) for t in targets if t in state.subjects}}
 
@@ -416,12 +418,12 @@ def options(decision: Decision) -> list[str]:
 def href(state: State, target: str) -> str:
     """Where a reference opens on the dashboard: the exact view of the subject, never Slack."""
     if isinstance(s := state.subjects.get(target), Post):
-        return href(state, s.about)
+        return "" if s.gone else href(state, s.about)
     if isinstance(s, Decision) or (isinstance(s, Change) and s.approval and state[s.approval].open):
         return f"#/queue/{s.id if isinstance(s, Decision) else s.approval}"
     if isinstance(s, Lane):
         return f"#/{'priority' if s.rank < 2 else 'lane'}/{s.id}"
-    return f"#/page/{s.id}" if isinstance(s, pages.Page) else f"#/item/{s.id}" if isinstance(s, Subject) else ""
+    return ("" if s.gone else f"#/page/{s.id}") if isinstance(s, pages.Page) else f"#/item/{s.id}" if s else ""
 
 
 def news(before: State, after: State) -> list[dict[str, str]]:
@@ -437,7 +439,7 @@ def news(before: State, after: State) -> list[dict[str, str]]:
     ]
     for p in after.of(Post):
         was = before.subjects.get(p.id)
-        if p.ref and not (was and was.ref) and isinstance(asked := after.subjects.get(p.about), Ask):
+        if p.ref and not p.gone and not (was and was.ref) and isinstance(asked := after.subjects.get(p.about), Ask):
             body = title(p.doc) or pages.ask_heading(after, asked, 72)
             told.append({"title": "Reply", "body": body, "href": href(after, asked.id)})
     return told

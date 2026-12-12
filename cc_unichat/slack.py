@@ -20,7 +20,7 @@ from .reduce import AFTER, Result, active_card, lane_of, on, owning, publish, un
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
 INFO, NEEDS = "ℹ️", "🙋"
-TRANSPORT_VERBS = {"send", "reply", "edit", "react", "status", "channel-create", "hear", "canvas"}
+TRANSPORT_VERBS = {"send", "reply", "edit", "delete", "react", "status", "channel-create", "hear", "canvas"}
 MARKS = {"working": "🚧", "waiting": "⏳", "blocked": "⛔", "failed": "❌", "done": "✅"}
 LANDED = {"MERGED": "🟣 Merged", "CLOSED": "⚪ Closed without merging", "OPEN": "Open"}
 TAPPED = {"Merge": "Approved", "Hold": "Held"}
@@ -98,6 +98,10 @@ class Slack:
     pictures: Path
 
     async def publish(self, post: Post, state: State, force: bool = False) -> Outcome:
+        if post.removed:
+            if post.ref:
+                await ignoring_gone(self.run, "delete", "--url", post.ref)
+            return "post.retracted", post.id, {"ref": post.ref} if post.ref else {}
         drawn = await self.draw(post, state)
         body = ["--text", drawn.text, "--blocks", json.dumps(drawn.blocks)]
         extra = {"undrawn": list(drawn.undrawn)} if drawn.undrawn else {}
@@ -111,7 +115,7 @@ class Slack:
         return "post.published", post.id, {"ref": sent["permalink"], "drawn": drawn.digest} | extra
 
     async def draw(self, post: Post, state: State) -> Drawn:
-        doc, about = Doc.of(post.doc), state[post.about]
+        doc, about, get = Doc.of(post.doc), state[post.about], state.subjects.get
         dec = about if isinstance(about, Decision) else None
         answer = pages.answer_label(dec) if dec and dec.answer is not None else None
         decision, closed = (dec.id, dec.closed) if dec else (None, None)
@@ -135,7 +139,7 @@ class Slack:
         named = [*open, *([paged] if isinstance(state.subjects.get(paged), Decision) and state[paged].open else [])]
         ws = ((t, Doc.of(state[t].doc).options) for t in dict.fromkeys(named) if t != decision)
         waiting = {t: (state[t].doc.get("title", ""), o) for t, o in ws if o}
-        pgs = ((id, pages.url(id)) for id in (post.about, *doc.refs) if isinstance(state.subjects.get(id), pages.Page))
+        pgs = ((i, pages.url(i)) for i in (post.about, *doc.refs) if isinstance(p := get(i), pages.Page) and not p.gone)
         page, ask = next(pgs, None), owning(state, paged or post.about)
         view = View(decision, answer, links(doc, state), rendered, cards, pictures, "", needs, asked, waiting, page)
         view = replace(view, status=not post.folded and (ask is None or ask.open))
@@ -179,14 +183,18 @@ async def channel_created(id: str, effect: Effect, state: State) -> Outcome:
     return "lane.configured", effect.data["lane"], {"channel": made["channel"]}
 
 
-@executor("react")
-async def reacted(id: str, effect: Effect, state: State) -> Outcome:
-    removes = ["--remove"] if effect.data.get("remove") else []
+async def ignoring_gone(run: Run, *args: str) -> None:
     try:
-        await cc_slack("react", "--url", effect.data["ref"], "--name", effect.data["emoji"], *removes)
+        await run(*args)
     except SlackError as error:
         if GONE not in str(error):
             raise
+
+
+@executor("react")
+async def reacted(id: str, effect: Effect, state: State) -> Outcome:
+    removes = ["--remove"] if effect.data.get("remove") else []
+    await ignoring_gone(cc_slack, "react", "--url", effect.data["ref"], "--name", effect.data["emoji"], *removes)
     return "reacted", effect.data["ref"], {"emoji": effect.data["emoji"]}
 
 
@@ -337,7 +345,7 @@ def resolved(target: str, state: State) -> str:
             return card.ref if (card := active_card(state.subjects, dec)) else ""
         case Post(ref=str(ref), gone=False):
             return ref
-        case pages.Page(id=id):
+        case pages.Page(id=id, gone=False):
             return pages.url(id)
     return ""
 
