@@ -561,7 +561,7 @@ def test_p1_upstream_undo_after_card_answered_invalidates_descendants_preserves_
     doc_v1 = valid_card_doc("Engine for workload V1?")
     doc_v2 = valid_card_doc("Engine for workload V2?", recommended="Engine B", reason="V2 writes favor B")
 
-    # Initial flow: dec_up answered -> r1 -> pick -> review -> card posts dec_1 -> owner answers dec_1 -> impl1 running!
+    # Initial flow: dec_up answered -> r1 -> pick -> review -> dec_1 -> owner answers dec_1 -> impl1 & impl_dec run!
     step(10.0, "decision.answered", dec_up, {"answer": "Engine A"})
     step(11.0, "run.ended", live_run(state, r1), {"outcome": "ok", "result": "V1 facts"})
     step(12.0, "run.ended", live_run(state, pick), {"outcome": "ok", "result": json.dumps(doc_v1)})
@@ -569,72 +569,149 @@ def test_p1_upstream_undo_after_card_answered_invalidates_descendants_preserves_
     p1 = next(e for e in eff_p1 if e.kind == "card.post")
     step(14.0, "decide", ask_up, {"doc": doc_v1, "card": card_id, "attempt": p1.data["attempt"]})
     dec_1 = f"dec-{state.seq}"
-    step(15.0, "decision.answered", dec_1, {"answer": "Engine A"})
-    impl1_run1 = live_run(state, impl1)
 
-    # Undo upstream dec_up WHILE impl1 is running -> invalidates r1, pick, pick_rev, card, impl1, impl2!
+    # Direct decision-id consumer AND its descendant alongside card-child successor impl1 -> impl2.
+    step(14.5, "task", ask_up, {"brief": "Direct consumer of dec_1", "role": "builder", "after": [dec_1]})
+    impl_dec = f"task-{state.seq}"
+    step(14.6, "task", ask_up, {"brief": "Descendant of direct consumer", "role": "research", "after": [impl_dec]})
+    desc_dec = f"task-{state.seq}"
+    assert state[impl_dec].wait == until(dec_1) and state[desc_dec].wait == until(impl_dec)
+
+    step(15.0, "decision.answered", dec_1, {"answer": "Engine A"})
+    impl1_run1, impl_dec_run1 = live_run(state, impl1), live_run(state, impl_dec)
+
+    # Undo upstream dec_up while impl1 & impl_dec run -> fences BOTH card-child and direct decision-id consumers!
     eff_undo1 = step(20.0, "decision.undone", dec_up, {})
     assert Effect("run.stop", {"run": impl1_run1}) in eff_undo1
-    assert all(state[tid].open for tid in (r1, pick, pick_rev, card_id, impl1, impl2))
+    assert Effect("run.stop", {"run": impl_dec_run1}) in eff_undo1
+    assert all(state[tid].open for tid in (r1, pick, pick_rev, card_id, impl1, impl2, impl_dec, desc_dec))
     assert "card_doc" not in state[pick].needs
     assert state[dec_1].doc == doc_v1 and state[dec_1].answer == "Engine A" and state[dec_1].closed is None
-    assert hosts.run_fenced(state, state[impl1_run1])
+    assert state[impl1].wait == until(card_id) and state[impl_dec].wait == until(card_id)
+    assert hosts.run_fenced(state, state[impl1_run1]) and hosts.run_fenced(state, state[impl_dec_run1])
     assert dangling(state) == [] and stalled(state) == []
 
-    # Stale completion from fenced impl1_run1 is ignored!
+    # Stale completions from fenced impl1_run1 and impl_dec_run1 are ignored!
     step(21.0, "run.ended", impl1_run1, {"outcome": "ok", "result": "STALE"})
-    assert state[impl1].open and state[impl2].open
+    step(21.5, "run.ended", impl_dec_run1, {"outcome": "ok", "result": "STALE DIRECT"})
+    assert all(state[tid].open for tid in (impl1, impl2, impl_dec, desc_dec))
 
-    # Subcase A: Re-answer dec_up -> SAME evidence -> identical doc_v1 -> NO new question, existing dec_1 answer reused!
+    # Subcase A1: Re-answer dec_up A -> SAME evidence ("V1 facts") with incidental retry metadata (new runs, titled,
+    # judge:picks, rework) -> identical doc_v1 -> NO new question, existing dec_1 answer reused for BOTH consumers!
+    step(29.0, "titled", r1, {"title": "Async titled research", "digest": "deadbeef"})
     step(30.0, "decision.answered", dec_up, {"answer": "Engine A"})
-    step(31.0, "run.ended", live_run(state, r1), {"outcome": "ok", "result": "V1 facts unchanged"})
+    step(30.5, "judge:picks", dec_up, {"answer": "Engine A", "picked": ["Engine A"]})
+    step(31.0, "run.ended", live_run(state, r1), {"outcome": "ok", "result": "V1 facts"})
+    # Even after a rework round on pick (incidental retry metadata), identical doc + identical upstream reuses dec_1.
+    step(31.5, "run.ended", live_run(state, pick), {"outcome": "ok", "result": "not json yet"})
+    assert state[pick].open and state[pick].needs["reworks"] == 1
+    assert state[impl1].wait == until(card_id) and state[impl_dec].wait == until(card_id)
     step(32.0, "run.ended", live_run(state, pick), {"outcome": "ok", "result": json.dumps(doc_v1)})
     eff_same = step(33.0, "run.ended", live_run(state, pick_rev), {"outcome": "ok", "verdict": ok_v})
     assert not any(e.kind == "card.post" for e in eff_same)
     assert len([d for d in state.of(Decision) if d.id != dec_up]) == 1
     assert not state[card_id].open and state[card_id].outcome == "ok"
     assert any(e.kind == "run.start" and e.data["about"] == impl1 for e in eff_same)
+    assert any(e.kind == "run.start" and e.data["about"] == impl_dec for e in eff_same)
 
-    # Complete BOTH impl1 and impl2 so descendants are closed "ok".
+    # Complete impl1 & impl_dec so their descendants impl2 & desc_dec are RUNNING!
     step(34.0, "run.ended", live_run(state, impl1), {"outcome": "ok", "result": "V1 build"})
-    step(35.0, "run.ended", live_run(state, impl2), {"outcome": "ok", "result": "V1 verified"})
-    assert state[impl1].outcome == "ok" and state[impl2].outcome == "ok"
+    step(34.5, "run.ended", live_run(state, impl_dec), {"outcome": "ok", "result": "V1 direct build"})
+    impl2_run1, desc_dec_run1 = live_run(state, impl2), live_run(state, desc_dec)
 
-    # Subcase B: Undo dec_up AFTER impl1 & impl2 finished -> re-answer -> CHANGED evidence -> materially changed doc_v2!
-    step(40.0, "decision.undone", dec_up, {})
-    assert all(state[tid].open for tid in (r1, pick, pick_rev, card_id, impl1, impl2))
-    step(41.0, "decision.answered", dec_up, {"answer": "Engine B"})
-    step(42.0, "run.ended", live_run(state, r1), {"outcome": "ok", "result": "V2 write-heavy facts"})
-    step(43.0, "run.ended", live_run(state, pick), {"outcome": "ok", "result": json.dumps(doc_v2)})
-    eff_p2 = step(44.0, "run.ended", live_run(state, pick_rev), {"outcome": "ok", "verdict": ok_v})
-    p2 = next(e for e in eff_p2 if e.kind == "card.post")
-    # Must NOT overwrite dec_1 (no replaces!) and must NOT silently discard doc_v2!
-    assert "replaces" not in p2.data and p2.data["doc"] == doc_v2
+    # Subcase A2: Upstream Undo while descendants impl2 & desc_dec are RUNNING -> upstream answer A -> B with SAME
+    # research ("V1 facts") and IDENTICAL card doc_v1 -> MUST require fresh decision dec_2, NOT reuse dec_1!
+    eff_undo2 = step(36.0, "decision.undone", dec_up, {})
+    assert Effect("run.stop", {"run": impl2_run1}) in eff_undo2
+    assert Effect("run.stop", {"run": desc_dec_run1}) in eff_undo2
+    assert all(state[tid].open for tid in (r1, pick, pick_rev, card_id, impl1, impl2, impl_dec, desc_dec))
+    step(36.2, "run.ended", impl2_run1, {"outcome": "ok", "result": "STALE DESC"})
+    step(36.3, "run.ended", desc_dec_run1, {"outcome": "ok", "result": "STALE DIRECT DESC"})
+    assert state[impl2].open and state[desc_dec].open
 
-    step(45.0, "decide", ask_up, {"doc": doc_v2, "card": card_id, "attempt": p2.data["attempt"]})
+    step(37.0, "decision.answered", dec_up, {"answer": "Engine B"})
+    step(37.2, "run.ended", live_run(state, r1), {"outcome": "ok", "result": "V1 facts"})
+    step(37.4, "run.ended", live_run(state, pick), {"outcome": "ok", "result": json.dumps(doc_v1)})
+    eff_ab = step(37.6, "run.ended", live_run(state, pick_rev), {"outcome": "ok", "verdict": ok_v})
+    p_ab = next(e for e in eff_ab if e.kind == "card.post")
+    assert "replaces" not in p_ab.data and p_ab.data["doc"] == doc_v1
+    assert state[impl1].wait == until(card_id) and state[impl_dec].wait == until(card_id)
+    step(37.8, "decide", ask_up, {"doc": doc_v1, "card": card_id, "attempt": p_ab.data["attempt"]})
     dec_2 = f"dec-{state.seq}"
-    assert dec_2 != dec_1
-    # Prior ruling & answer history preserved intact!
+    assert dec_2 != dec_1 and state[dec_1].answer == "Engine A" and state[dec_1].doc == doc_v1
+    assert state[impl1].wait == until(dec_2) and state[impl_dec].wait == until(dec_2)
+    assert hosts.blocked_by(state, state[impl1]) == {dec_2: "open"}
+    assert hosts.blocked_by(state, state[impl_dec]) == {dec_2: "open"}
+    step(38.0, "decision.answered", dec_2, {"answer": "Engine B"})
+    assert hosts.dep_evidence(state, state[impl_dec])[0]["id"] == dec_2
+    assert hosts.dep_evidence(state, state[impl_dec])[0]["answer"] == "Engine B"
+    step(38.2, "run.ended", live_run(state, impl1), {"outcome": "ok", "result": "AB build"})
+    step(38.3, "run.ended", live_run(state, impl_dec), {"outcome": "ok", "result": "AB direct"})
+    step(38.4, "run.ended", live_run(state, impl2), {"outcome": "ok", "result": "AB verified"})
+    step(38.5, "run.ended", live_run(state, desc_dec), {"outcome": "ok", "result": "AB direct verified"})
+
+    # Subcase A3: Same upstream answer ("Engine B"), CHANGED research ("V2 write-heavy facts"), IDENTICAL card doc_v1
+    # -> MUST require fresh decision dec_3, NOT reuse dec_2!
+    step(39.0, "decision.undone", dec_up, {})
+    step(39.1, "decision.answered", dec_up, {"answer": "Engine B"})
+    step(39.2, "run.ended", live_run(state, r1), {"outcome": "ok", "result": "V2 write-heavy facts"})
+    step(39.3, "run.ended", live_run(state, pick), {"outcome": "ok", "result": json.dumps(doc_v1)})
+    eff_res = step(39.4, "run.ended", live_run(state, pick_rev), {"outcome": "ok", "verdict": ok_v})
+    p_res = next(e for e in eff_res if e.kind == "card.post")
+    assert "replaces" not in p_res.data and p_res.data["doc"] == doc_v1
+    step(39.5, "decide", ask_up, {"doc": doc_v1, "card": card_id, "attempt": p_res.data["attempt"]})
+    dec_3 = f"dec-{state.seq}"
+    assert dec_3 not in (dec_1, dec_2)
+    assert state[impl1].wait == until(dec_3) and state[impl_dec].wait == until(dec_3)
+    step(39.6, "decision.answered", dec_3, {"answer": "Engine B"})
+    step(39.7, "run.ended", live_run(state, impl1), {"outcome": "ok", "result": "V2r build"})
+    step(39.8, "run.ended", live_run(state, impl_dec), {"outcome": "ok", "result": "V2r direct"})
+    step(39.9, "run.ended", live_run(state, impl2), {"outcome": "ok", "result": "V2r verified"})
+    step(39.95, "run.ended", live_run(state, desc_dec), {"outcome": "ok", "result": "V2r direct verified"})
+
+    # Subcase B: Undo dec_up after descendants finish -> re-answer -> CHANGED evidence + materially changed doc_v2!
+    step(40.0, "decision.undone", dec_up, {})
+    assert all(state[tid].open for tid in (r1, pick, pick_rev, card_id, impl1, impl2, impl_dec, desc_dec))
+    step(41.0, "decision.answered", dec_up, {"answer": "Engine B"})
+    step(42.0, "run.ended", live_run(state, r1), {"outcome": "ok", "result": "V3 write-heavy facts"})
+    step(43.0, "run.ended", live_run(state, pick), {"outcome": "ok", "result": json.dumps(doc_v2)})
+    eff_p4 = step(44.0, "run.ended", live_run(state, pick_rev), {"outcome": "ok", "verdict": ok_v})
+    p4 = next(e for e in eff_p4 if e.kind == "card.post")
+    # Must NOT overwrite prior decisions (no replaces!) and must NOT silently discard doc_v2!
+    assert "replaces" not in p4.data and p4.data["doc"] == doc_v2
+
+    step(45.0, "decide", ask_up, {"doc": doc_v2, "card": card_id, "attempt": p4.data["attempt"]})
+    dec_4 = f"dec-{state.seq}"
+    assert dec_4 not in (dec_1, dec_2, dec_3)
+    # Prior rulings & answer history preserved intact!
     assert state[dec_1].doc == doc_v1 and state[dec_1].answer == "Engine A" and state[dec_1].closed is None
+    assert state[dec_2].doc == doc_v1 and state[dec_2].answer == "Engine B" and state[dec_2].closed is None
+    assert state[dec_3].doc == doc_v1 and state[dec_3].answer == "Engine B" and state[dec_3].closed is None
     assert state[f"page-{dec_1}"].title == "Engine for workload V1?"
     assert (
-        state[dec_2].open and state[dec_2].doc == doc_v2 and state[f"page-{dec_2}"].title == "Engine for workload V2?"
+        state[dec_4].open and state[dec_4].doc == doc_v2 and state[f"page-{dec_4}"].title == "Engine for workload V2?"
     )
-    assert state[card_id].needs["decision"] == dec_2
-    assert state[card_id].needs["decisions"] == [dec_1, dec_2]
+    assert state[card_id].needs["decision"] == dec_4
+    assert state[card_id].needs["decisions"] == [dec_1, dec_2, dec_3, dec_4]
 
-    # impl1 stays linked to card_id and waits on NEW dec_2 (does not run before dec_2 is answered)!
-    assert state[impl1].after == (card_id,) and state[impl1].wait == until(dec_2)
-    assert hosts.blocked_by(state, state[impl1]) == {dec_2: "open"}
+    # BOTH impl1 and impl_dec wait on NEW dec_4 (neither runs before dec_4 is answered)!
+    assert state[impl1].after == (card_id,) and state[impl1].wait == until(dec_4)
+    assert state[impl_dec].after == (dec_1,) and state[impl_dec].wait == until(dec_4)
+    assert hosts.blocked_by(state, state[impl1]) == {dec_4: "open"}
+    assert hosts.blocked_by(state, state[impl_dec]) == {dec_4: "open"}
 
-    step(46.0, "decision.answered", dec_2, {"answer": "Engine B"})
-    impl1_v2 = live_run(state, impl1)
-    assert hosts.dep_evidence(state, state[impl1]) == [
-        {"id": dec_2, "kind": "decision", "title": "Engine for workload V2?", "answer": "Engine B", "picked": []}
+    step(46.0, "decision.answered", dec_4, {"answer": "Engine B"})
+    impl1_v2, impl_dec_v2 = live_run(state, impl1), live_run(state, impl_dec)
+    expected_ev = [
+        {"id": dec_4, "kind": "decision", "title": "Engine for workload V2?", "answer": "Engine B", "picked": []}
     ]
+    assert hosts.dep_evidence(state, state[impl1]) == expected_ev
+    assert hosts.dep_evidence(state, state[impl_dec]) == expected_ev
     step(47.0, "run.ended", impl1_v2, {"outcome": "ok", "result": "V2 build"})
+    step(47.5, "run.ended", impl_dec_v2, {"outcome": "ok", "result": "V2 direct build"})
     step(48.0, "run.ended", live_run(state, impl2), {"outcome": "ok", "result": "V2 verified"})
-    assert state[impl2].outcome == "ok" and state.defects == {}
+    step(48.5, "run.ended", live_run(state, desc_dec), {"outcome": "ok", "result": "V2 direct verified"})
+    assert state[impl2].outcome == "ok" and state[desc_dec].outcome == "ok" and state.defects == {}
     assert dangling(state) == [] and stalled(state) == []
     assert Log(db).replay(rebuild=True) == state
     log.db.close()
@@ -673,6 +750,7 @@ def test_p1_required_waits_protected_and_withdrawal_allows_explicit_revision_not
                 "resources": ["sandbox"],
                 "teardown": {"item": "td"},
             },
+            {"id": "pick2", "kind": "ck", "brief": "Sibling card of same kind", "after": ["opt"]},
             {"id": "td", "worker": "operator", "brief": "Cleanup", "after": ["pick"]},
             {"id": "impl", "worker": "builder", "brief": "Successor", "after": ["pick"]},
         ],
@@ -680,7 +758,7 @@ def test_p1_required_waits_protected_and_withdrawal_allows_explicit_revision_not
     step(3.0, "drive.started", "lane-a", {"drive": defn})
     s = state.seq
     ask_id = f"ask-{s}"
-    r1, opt, pick = f"task-{s}.r1", f"task-{s}.opt", f"task-{s}.pick"
+    r1, opt, pick, pick2 = f"task-{s}.r1", f"task-{s}.opt", f"task-{s}.pick", f"task-{s}.pick2"
     pick_chk, pick_rev, card_id = f"{pick}.check.c1", f"{pick}.review", f"{pick}.card"
     td, impl = f"task-{s}.td", f"task-{s}.impl"
     ok_v = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "verified evidence"}}}
@@ -715,6 +793,10 @@ def test_p1_required_waits_protected_and_withdrawal_allows_explicit_revision_not
     step(10.0, "decide", ask_id, {"doc": valid_card_doc("Card V1?"), "card": card_id, "attempt": p1.data["attempt"]})
     dec_1 = f"dec-{state.seq}"
 
+    # Add a direct decision-id consumer alongside impl.
+    step(10.5, "task", ask_id, {"brief": "Direct consumer", "role": "builder", "after": [dec_1]})
+    impl_dec = f"task-{state.seq}"
+
     # Required wait on card_id is STILL protected while dec_1 is open, AND while dec_1 is answered!
     assert (
         daemon_mod.refusal(state, {"kind": "task.updated", "subject": impl, "data": {"after": []}}, local=True)
@@ -722,6 +804,7 @@ def test_p1_required_waits_protected_and_withdrawal_allows_explicit_revision_not
     )
     step(11.0, "task.updated", impl, {"after": [card_id, opt]})  # hold impl on opt too so it stays queued after answer
     step(12.0, "decision.answered", dec_1, {"answer": "Engine A"})
+    impl_dec_run = live_run(state, impl_dec)
     assert (
         daemon_mod.refusal(state, {"kind": "task.updated", "subject": impl, "data": {"after": [opt]}}, local=True)
         is not None
@@ -729,7 +812,7 @@ def test_p1_required_waits_protected_and_withdrawal_allows_explicit_revision_not
     step(13.0, "task.updated", impl, {"after": [card_id]})  # dropping optional opt succeeds -> impl starts!
     impl_run = live_run(state, impl)
 
-    # 2. Withdraw dec_1 while impl is running -> fences impl, blocks on withdrawn, NO auto-repost!
+    # 2. Withdraw dec_1 while impl & impl_dec are running -> fences BOTH, blocks on withdrawn, NO auto-repost!
     eff_wd = step(
         14.0,
         "say",
@@ -740,37 +823,82 @@ def test_p1_required_waits_protected_and_withdrawal_allows_explicit_revision_not
         },
     )
     assert Effect("run.stop", {"run": impl_run}) in eff_wd
+    assert Effect("run.stop", {"run": impl_dec_run}) in eff_wd
     assert not any(e.kind == "card.post" for e in eff_wd)
     assert not state[card_id].open and state[card_id].needs["decision"] == dec_1
     assert hosts.blocked_by(state, state[impl]) == {dec_1: "withdrawn"}
+    assert hosts.blocked_by(state, state[impl_dec]) == {dec_1: "withdrawn"}
 
-    # 3. Explicit revision via kind.defined reopens checks/review/card for clean recovery (NEW dec_2, keeps dec_1).
-    step(15.0, "kind.defined", "lane-a", {"name": "ck", "produces": "revised-card"})
-    assert state[card_id].open and state[pick_chk].open and state[pick_rev].open
-    step(15.5, "run.ended", live_run(state, pick_chk), {"outcome": "ok", "result": "ok"})
-    eff_p2 = step(15.8, "run.ended", live_run(state, pick_rev), {"outcome": "ok", "verdict": ok_v})
-    p2 = next(e for e in eff_p2 if e.kind == "card.post")
-    assert "replaces" not in p2.data
-    step(16.0, "decide", ask_id, {"doc": valid_card_doc("Card V1?"), "card": card_id, "attempt": p2.data["attempt"]})
-    dec_2 = f"dec-{state.seq}"
-    assert dec_2 != dec_1 and state[card_id].needs["decisions"] == [dec_1, dec_2]
-    assert state[impl].after == (card_id,) and state[impl].wait == until(dec_2)
+    # 3. Withdrawn card MUST stay withdrawn on unrelated kind edits (max_rework, block_successors, criteria, checks,
+    #    card: False) — NO auto-repost and NO approval bypass! Sibling non-withdrawn pick2 still updates normally.
+    for edit in (
+        {"name": "ck", "max_rework": 4},
+        {"name": "ck", "block_successors": False},
+        {"name": "ck", "criteria": ["V2 stricter criterion"]},
+        {"name": "ck", "checks": [{"id": "c2", "command": "echo ok"}]},
+        {"name": "ck", "card": False},
+    ):
+        eff_k = step(15.0, "kind.defined", "lane-a", edit)
+        assert not any(e.kind == "card.post" for e in eff_k)
+        assert not any(e.kind == "run.start" and e.data["about"] in (pick, impl, impl_dec) for e in eff_k)
+        assert not state[card_id].open and state[card_id].needs["decision"] == dec_1
+        assert hosts.blocked_by(state, state[impl]) == {dec_1: "withdrawn"}
+        assert hosts.blocked_by(state, state[impl_dec]) == {dec_1: "withdrawn"}
+    # Non-withdrawn sibling pick2 received the kind updates cleanly.
+    assert state[pick2].needs["children"] == [f"{pick2}.check.c2", f"{pick2}.review"]
+    # Teardown td's always_after wait remains protected!
+    assert daemon_mod.refusal(state, {"kind": "task.updated", "subject": td, "data": {"after": []}}, local=True)
 
-    # 4. Withdrawing dec_2 also permits explicit rewiring via task.updated (for items without a kind)!
-    step(
-        17.0,
-        "say",
-        ask_id,
-        {"doc": {"title": "Drop", "blocks": [{"kind": "text", "text": "Withdrawing dec_2."}]}, "withdraws": dec_2},
-    )
-    assert hosts.blocked_by(state, state[impl]) == {dec_2: "withdrawn"}
+    # 4. ONLY explicit replacement restores the approval path:
+    #    (a) explicit replacement decision + task.updated for impl_dec
+    step(16.0, "decide", ask_id, {"doc": valid_card_doc("Explicit replacement?")})
+    dec_rep = f"dec-{state.seq}"
     assert (
-        daemon_mod.refusal(state, {"kind": "task.updated", "subject": impl, "data": {"after": []}}, local=True) is None
+        daemon_mod.refusal(
+            state, {"kind": "task.updated", "subject": impl_dec, "data": {"after": [dec_rep]}}, local=True
+        )
+        is None
     )
-    eff_rewire = step(18.0, "task.updated", impl, {"after": []})
-    assert any(e.kind == "run.start" and e.data["about"] == impl for e in eff_rewire)
+    eff_rep1 = step(16.5, "task.updated", impl_dec, {"after": [dec_rep]})
+    assert not any(e.kind == "run.start" and e.data["about"] == impl_dec for e in eff_rep1)
+    assert state[impl_dec].wait == until(dec_rep)
+    assert daemon_mod.refusal(state, {"kind": "task.updated", "subject": impl_dec, "data": {"after": []}}, local=True)
+    step(17.0, "decision.answered", dec_rep, {"answer": "Engine B"})
+    assert live_run(state, impl_dec)
+    assert hosts.dep_evidence(state, state[impl_dec])[0]["id"] == dec_rep
 
-    # Required waits survive SQLite replay!
+    #    (b) explicit replacement card item (after-only drive) + task.updated for impl
+    rep_drive = {
+        "deliverable": "Explicit replacement card item",
+        "items": [
+            {"id": "pick_rep", "worker": "review", "card": True, "brief": "Replacement card", "after": [r1]},
+        ],
+    }
+    step(18.0, "drive.started", ask_id, {"drive": rep_drive})
+    s_rep = state.seq
+    pick_rep, pick_rep_card = f"task-{s_rep}.pick_rep", f"task-{s_rep}.pick_rep.card"
+    step(18.2, "task.updated", impl, {"after": [pick_rep_card]})
+    assert state[impl].wait == until(pick_rep_card)
+    eff_rp = step(
+        18.4,
+        "run.ended",
+        live_run(state, pick_rep),
+        {"outcome": "ok", "result": json.dumps(valid_card_doc("Card V2?"))},
+    )
+    p_rep = next(e for e in eff_rp if e.kind == "card.post")
+    step(
+        18.6,
+        "decide",
+        ask_id,
+        {"doc": valid_card_doc("Card V2?"), "card": pick_rep_card, "attempt": p_rep.data["attempt"]},
+    )
+    dec_rep2 = f"dec-{state.seq}"
+    assert state[impl].wait == until(dec_rep2)
+    eff_ans2 = step(19.0, "decision.answered", dec_rep2, {"answer": "Engine B"})
+    assert any(e.kind == "run.start" and e.data["about"] == impl for e in eff_ans2)
+    assert hosts.dep_evidence(state, state[impl])[0]["id"] == dec_rep2
+
+    # Required waits & withdrawal invariants survive SQLite replay!
     assert Log(db).replay(rebuild=True) == state
     assert dangling(state) == [] and stalled(state) == []
     log.db.close()
@@ -1398,3 +1526,296 @@ def test_property_card_drive_invariants(seed: int) -> None:
             active_dec = story.state[cur_c.needs["decision"]]
             assert not cur_c.open and cur_c.outcome == "ok"
             assert not active_dec.open and active_dec.answer is not None and active_dec.closed is None
+
+
+@pytest.mark.anyio
+async def test_review121984_restart_races_teardown_and_replacement(tmp_path: Path) -> None:
+    stopped: list[str] = []
+
+    async def fake_start(id: str, effect: Effect, state: State) -> Outcome:
+        return "run.started", effect.data["run"], {"host": "sim"}
+
+    async def fake_stop(id: str, effect: Effect, state: State) -> Outcome | None:
+        stopped.append(effect.data["run"])
+        return None
+
+    async def fake_publish(id: str, effect: Effect, state: State) -> Outcome:
+        return (
+            "post.published",
+            effect.data["post"],
+            {"ref": f"https://acme.slack.com/archives/C1/p{effect.data['post']}"},
+        )
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = {
+        "run.start": fake_start,
+        "run.stop": fake_stop,
+        "card.post": drive.post_card,
+        "publish": fake_publish,
+        "rewrite": noop,
+        "canvas": noop,
+        "judge": noop,
+        "title": noop,
+        "operator.tell": noop,
+    }
+    now_t = [1000.0]
+    db = tmp_path / "r121984.db"
+    doc_v1 = valid_card_doc("Pick engine?")
+    ok_v = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "verified evidence"}}}
+
+    # 1. Restart across upstream Undo with direct decision-id consumer, running descendant, teardown & stale replies.
+    d1 = Daemon(Log(db), execs, now=lambda: now_t[0])
+    try:
+        d1.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d1.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d1.submit("lane.asked", "lane-a", {"text": "Choose workload"})
+        ask_id = f"ask-{d1.state.seq}"
+        await settle_daemon(d1)
+        d1.submit("run.ended", d1.state["lane-a"].run, {"outcome": "ok"})
+        await settle_daemon(d1)
+        d1.submit("decide", ask_id, {"doc": valid_card_doc("Workload?")})
+        dec_up = f"dec-{d1.state.seq}"
+        await settle_daemon(d1)
+
+        defn = {
+            "deliverable": "After-only drive with teardown and card",
+            "kinds": {"ck": {"worker": "review", "card": True, "criteria": ["Grounded"], "verify": True}},
+            "items": [
+                {"id": "r1", "worker": "research", "brief": "Research", "after": [dec_up]},
+                {
+                    "id": "pick",
+                    "kind": "ck",
+                    "brief": "Author card",
+                    "after": ["r1"],
+                    "max_rework": 0,
+                    "resources": ["sandbox"],
+                    "teardown": {"item": "td"},
+                },
+                {"id": "td", "worker": "operator", "brief": "Cleanup", "after": ["pick"]},
+                {"id": "impl", "worker": "builder", "brief": "Card successor", "after": ["pick"]},
+            ],
+        }
+        s = d1.answer({"kind": "drive.started", "subject": ask_id, "data": {"drive": defn}})["seq"]
+        r1, pick, pick_rev = f"task-{s}.r1", f"task-{s}.pick", f"task-{s}.pick.review"
+        card_id, td, impl = f"{pick}.card", f"task-{s}.td", f"task-{s}.impl"
+        await settle_daemon(d1)
+
+        d1.submit("decision.answered", dec_up, {"answer": "Engine A"})
+        await settle_daemon(d1)
+        d1.submit("run.ended", live_run(d1.state, r1), {"outcome": "ok", "result": "research v1"})
+        await settle_daemon(d1)
+        d1.submit("run.ended", live_run(d1.state, pick), {"outcome": "ok", "result": json.dumps(doc_v1)})
+        await settle_daemon(d1)
+        d1.submit("run.ended", live_run(d1.state, pick_rev), {"outcome": "ok", "verdict": ok_v})
+        await settle_daemon(d1)
+        dec_1 = d1.state[card_id].needs["decision"]
+
+        # Teardown td runs on card close before owner answers; add direct decision-id consumer + descendant.
+        d1.submit("run.ended", live_run(d1.state, td), {"outcome": "ok", "result": "sandbox released"})
+        await settle_daemon(d1)
+        t_dec = d1.answer(
+            {"kind": "task", "subject": ask_id, "data": {"brief": "Direct", "role": "builder", "after": [dec_1]}}
+        )
+        impl_dec = f"task-{t_dec['seq']}"
+        t_desc = d1.answer(
+            {"kind": "task", "subject": ask_id, "data": {"brief": "Desc", "role": "research", "after": [impl_dec]}}
+        )
+        desc_dec = f"task-{t_desc['seq']}"
+        await settle_daemon(d1)
+
+        # Race: Undo dec_up while dec_1 is still OPEN -> owner answers dec_1 while pick.card is open -> MUST stay gated!
+        now_t[0] = 1020.0
+        d1.submit("decision.undone", dec_up, {})
+        await settle_daemon(d1)
+        assert (
+            d1.state[card_id].open
+            and d1.state[impl].wait == until(card_id)
+            and d1.state[impl_dec].wait == until(card_id)
+        )
+        d1.submit("decision.answered", dec_1, {"answer": "Engine A"})
+        await settle_daemon(d1)
+        assert d1.state[impl].wait == until(card_id) and d1.state[impl_dec].wait == until(card_id)
+        assert not any(r.about in (impl, impl_dec) for r in d1.state.live(Run))
+    finally:
+        await close_daemon(d1)
+
+    # Restart daemon mid-undo and complete with upstream A -> B and IDENTICAL card doc_v1!
+    now_t[0] = 1050.0
+    d2 = Daemon(Log(db), execs, now=lambda: now_t[0])
+    try:
+        d2.started()
+        d2.resume()
+        await settle_daemon(d2)
+        assert d2.state[impl].wait == until(card_id) and d2.state[impl_dec].wait == until(card_id)
+
+        d2.submit("decision.answered", dec_up, {"answer": "Engine B"})
+        await settle_daemon(d2)
+        d2.submit("run.ended", live_run(d2.state, r1), {"outcome": "ok", "result": "research v1"})
+        await settle_daemon(d2)
+        d2.submit("run.ended", live_run(d2.state, pick), {"outcome": "ok", "result": json.dumps(doc_v1)})
+        await settle_daemon(d2)
+        d2.submit("run.ended", live_run(d2.state, pick_rev), {"outcome": "ok", "verdict": ok_v})
+        await settle_daemon(d2)
+        dec_2 = d2.state[card_id].needs["decision"]
+        assert dec_2 != dec_1
+        assert d2.state[dec_1].answer == "Engine A" and d2.state[dec_1].doc == doc_v1
+        assert d2.state[impl].wait == until(dec_2) and d2.state[impl_dec].wait == until(dec_2)
+
+        # Answer dec_2 -> impl & impl_dec run -> complete impl_dec so desc_dec is RUNNING -> undo dec_2 fences desc_dec!
+        d2.submit("decision.answered", dec_2, {"answer": "Engine B"})
+        await settle_daemon(d2)
+        d2.submit("run.ended", live_run(d2.state, impl_dec), {"outcome": "ok", "result": "direct done"})
+        await settle_daemon(d2)
+        desc_run = live_run(d2.state, desc_dec)
+        now_t[0] = 1080.0
+        d2.submit("decision.undone", dec_2, {})
+        await settle_daemon(d2)
+        assert desc_run in stopped
+        assert d2.state[impl_dec].open and d2.state[desc_dec].open and d2.state[impl_dec].wait == until(dec_2)
+        d2.submit("run.ended", desc_run, {"outcome": "ok", "result": "STALE"})
+        await settle_daemon(d2)
+        assert d2.state[desc_dec].open
+
+        # Withdraw dec_2 -> stays withdrawn across restart & kind edits (incl max_rework) until explicit replacement!
+        d2.submit(
+            "say",
+            ask_id,
+            {"doc": {"title": "Cancel", "blocks": [{"kind": "text", "text": "Withdrawn."}]}, "withdraws": dec_2},
+        )
+        await settle_daemon(d2)
+        assert hosts.blocked_by(d2.state, d2.state[impl]) == {dec_2: "withdrawn"}
+        assert hosts.blocked_by(d2.state, d2.state[impl_dec]) == {dec_2: "withdrawn"}
+    finally:
+        await close_daemon(d2)
+
+    now_t[0] = 1110.0
+    d3 = Daemon(Log(db), execs, now=lambda: now_t[0])
+    try:
+        d3.started()
+        d3.resume()
+        await settle_daemon(d3)
+        for edit in (
+            {"name": "ck", "max_rework": 3},
+            {"name": "ck", "criteria": ["V2"]},
+            {"name": "ck", "card": False},
+        ):
+            d3.answer({"kind": "kind.defined", "subject": "lane-a", "data": edit})
+            await settle_daemon(d3)
+            assert not d3.state[card_id].open and d3.state[card_id].needs["decision"] == dec_2
+            assert hosts.blocked_by(d3.state, d3.state[impl]) == {dec_2: "withdrawn"}
+            assert hosts.blocked_by(d3.state, d3.state[impl_dec]) == {dec_2: "withdrawn"}
+
+        # Explicit replacement restores approval path for both impl and impl_dec.
+        d3.submit("decide", ask_id, {"doc": valid_card_doc("Final pick?")})
+        dec_rep = f"dec-{d3.state.seq}"
+        await settle_daemon(d3)
+        d3.answer({"kind": "task.updated", "subject": impl, "data": {"after": [dec_rep]}})
+        d3.answer({"kind": "task.updated", "subject": impl_dec, "data": {"after": [dec_rep]}})
+        await settle_daemon(d3)
+        assert d3.state[impl].wait == until(dec_rep) and d3.state[impl_dec].wait == until(dec_rep)
+        d3.submit("decision.answered", dec_rep, {"answer": "Engine B"})
+        await settle_daemon(d3)
+        assert live_run(d3.state, impl) and live_run(d3.state, impl_dec)
+        assert d3.state.defects == {}
+        assert dangling(d3.state) == [] and stalled(d3.state) == []
+        assert Log(db).replay(rebuild=True) == d3.state
+    finally:
+        await close_daemon(d3)
+
+    # 2. Failed replacement after upstream Undo runs teardown & blocks BOTH impl and direct dec_1 consumer!
+    story = setup_lane_story()
+    story("lane.asked", "lane-a", text="Scope")
+    ask2 = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
+    story("decide", ask2, doc=valid_card_doc("Scope?"))
+    du2 = f"dec-{story.state.seq}"
+    story("decision.answered", du2, answer="Engine A")
+    defn2 = {
+        "deliverable": "Failed replacement teardown check",
+        "items": [
+            {"id": "r1", "worker": "research", "brief": "Research", "after": [du2]},
+            {
+                "id": "pick",
+                "worker": "review",
+                "card": True,
+                "brief": "Card",
+                "after": ["r1"],
+                "max_rework": 0,
+                "resources": ["sandbox"],
+                "teardown": {"item": "td"},
+            },
+            {"id": "td", "worker": "operator", "brief": "Cleanup", "after": ["pick"]},
+            {"id": "impl", "worker": "builder", "brief": "Successor", "after": ["pick"]},
+        ],
+    }
+    story("drive.started", ask2, drive=defn2)
+    s2 = story.state.seq
+    r2, p2, c2, td2, im2 = (
+        f"task-{s2}.r1",
+        f"task-{s2}.pick",
+        f"task-{s2}.pick.card",
+        f"task-{s2}.td",
+        f"task-{s2}.impl",
+    )
+    story("run.ended", live_run(story.state, r2), outcome="ok", result="v1")
+    eff_c2 = story("run.ended", live_run(story.state, p2), outcome="ok", result=json.dumps(doc_v1))
+    att2 = next(e for e in eff_c2 if e.kind == "card.post").data["attempt"]
+    story("decide", ask2, doc=doc_v1, card=c2, attempt=att2)
+    d2_1 = story.state[c2].needs["decision"]
+    story("run.ended", live_run(story.state, td2), outcome="ok", result="cleaned")
+    story("task", ask2, brief="Direct", role="builder", after=[d2_1])
+    im2_dec = f"task-{story.state.seq}"
+    story("decision.answered", d2_1, answer="Engine A")
+
+    # Undo du2 -> re-answer B -> pick fails -> td2 re-runs teardown, BOTH im2 & im2_dec stay blocked on rejected c2!
+    story("decision.undone", du2)
+    story("decision.answered", du2, answer="Engine B")
+    story("run.ended", live_run(story.state, r2), outcome="ok", result="v2")
+    eff_fail = story("run.ended", live_run(story.state, p2), outcome="ok", result="not json")
+    assert story.state[c2].outcome == "rejected"
+    assert any(e.kind == "run.start" and e.data["about"] == td2 for e in eff_fail)
+    assert hosts.blocked_by(story.state, story.state[im2]) == {c2: "rejected"}
+    assert hosts.blocked_by(story.state, story.state[im2_dec]) == {c2: "rejected"}
+    assert not any(e.kind == "run.start" and e.data["about"] in (im2, im2_dec) for e in eff_fail)
+
+    # 3. In-flight card.post(replaces=open_dec) answered while evidence changed with IDENTICAL doc -> fresh decision!
+    story2 = setup_lane_story()
+    story2("lane.asked", "lane-a", text="Race")
+    ask3 = f"ask-{story2.state.seq}"
+    story2("run.ended", story2.state["lane-a"].run, outcome="ok")
+    story2("decide", ask3, doc=valid_card_doc("Up?"))
+    du3 = f"dec-{story2.state.seq}"
+    story2("decision.answered", du3, answer="Engine A")
+    story2(
+        "drive.started",
+        ask3,
+        drive={
+            "deliverable": "In-flight answer race with changed evidence and identical doc",
+            "items": [
+                {"id": "r1", "worker": "research", "brief": "Research", "after": [du3]},
+                {"id": "pick", "worker": "review", "card": True, "brief": "Card", "after": ["r1"]},
+                {"id": "impl", "worker": "builder", "brief": "Successor", "after": ["pick"]},
+            ],
+        },
+    )
+    s3 = story2.state.seq
+    r3, p3, c3, im3 = f"task-{s3}.r1", f"task-{s3}.pick", f"task-{s3}.pick.card", f"task-{s3}.impl"
+    story2("run.ended", live_run(story2.state, r3), outcome="ok", result="v1")
+    e_a = story2("run.ended", live_run(story2.state, p3), outcome="ok", result=json.dumps(doc_v1))
+    story2("decide", ask3, doc=doc_v1, card=c3, attempt=next(e for e in e_a if e.kind == "card.post").data["attempt"])
+    d3_1 = story2.state[c3].needs["decision"]
+    story2("decision.undone", du3)
+    story2("decision.answered", du3, answer="Engine B")
+    story2("run.ended", live_run(story2.state, r3), outcome="ok", result="v1")
+    e_b = story2("run.ended", live_run(story2.state, p3), outcome="ok", result=json.dumps(doc_v1))
+    p_b = next(e for e in e_b if e.kind == "card.post")
+    assert p_b.data["replaces"] == d3_1
+    # Owner answers d3_1 while card.post(replaces=d3_1) is in flight -> decide MUST mint fresh d3_2, not reuse d3_1!
+    story2("decision.answered", d3_1, answer="Engine A")
+    story2("decide", ask3, doc=doc_v1, card=c3, attempt=p_b.data["attempt"], replaces=d3_1)
+    d3_2 = story2.state[c3].needs["decision"]
+    assert d3_2 != d3_1 and story2.state[d3_2].open and story2.state[im3].wait == until(d3_2)
+    assert story2.state[d3_1].answer == "Engine A" and story2.state[d3_1].doc == doc_v1
+    assert dangling(story2.state) == [] and stalled(story2.state) == []
