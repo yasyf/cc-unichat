@@ -9,7 +9,8 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, drive, hosts, pages, run, spend
+from cc_unichat import cli, drive, hosts, pages, reduce, run, spend
+from cc_unichat import log as log_mod
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
@@ -2136,3 +2137,817 @@ async def test_review_118032_malformed_kind_list_readable_refusal_and_invalid_la
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def _close_daemon(dm: Daemon) -> None:
+    for t in list(dm.running):
+        t.cancel()
+    if dm.running:
+        await asyncio.gather(*list(dm.running), return_exceptions=True)
+    if dm.timer:
+        dm.timer.cancel()
+    dm.log.db.close()
+
+
+def _withdraw(dm: Daemon, ask: str, dec_id: str) -> None:
+    rep = dm.answer(
+        {
+            "kind": "say",
+            "subject": ask,
+            "data": {
+                "doc": {"title": f"Withdraw {dec_id}", "blocks": [{"kind": "text", "text": "Drop."}]},
+                "withdraws": dec_id,
+            },
+        }
+    )
+    assert "seq" in rep, rep
+
+
+def _task_runs(state: State, tid: str) -> list[Run]:
+    return [r for r in state.of(Run) if r.about == tid and r.role != "judge" and r.held is None]
+
+
+def _assert_restart_rebuild(db: Path, expected: State, monkeypatch: pytest.MonkeyPatch) -> None:
+    with monkeypatch.context() as mp:
+        mp.setattr(log_mod, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("restart must not refold")))
+        assert Log(db).replay() == expected
+    assert Log(db).replay(rebuild=True) == expected
+    assert dangling(expected) == [] and stalled(expected) == []
+
+
+@pytest.mark.anyio
+async def test_optional_waits_on_generated_children_and_required_waits_protections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "opt_waits.db"
+    d = Daemon(Log(db), {}, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.asked", "lane-a", {"text": "External decision"})
+        ext_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_ext = f"dec-{d.state.seq}"
+
+        defn = {
+            "deliverable": "Optional waits on children with unified required_waits",
+            "items": [
+                {"id": "r1", "worker": "research", "brief": "Research"},
+                {"id": "opt", "worker": "builder", "brief": "Optional sibling"},
+                {"id": "other", "worker": "builder", "brief": "Unrelated sibling"},
+                {
+                    "id": "pick",
+                    "worker": "builder",
+                    "brief": "Gated resource creator",
+                    "after": ["r1"],
+                    "criteria": [{"text": "Grounded"}],
+                    "checks": [{"id": "c1", "command": "echo 1"}, {"id": "c2", "command": "echo 2"}],
+                    "verify": True,
+                    "resources": ["sandbox"],
+                    "teardown": "td",
+                },
+                {"id": "td", "worker": "operator", "brief": "Cleanup", "after": ["pick"]},
+            ],
+        }
+        started = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        assert "seq" in started, started
+        s, ask_id = started["seq"], started["ask"]
+        r1, opt, pick = f"task-{s}.r1", f"task-{s}.opt", f"task-{s}.pick"
+        c1, c2, rev, td = f"{pick}.check.c1", f"{pick}.check.c2", f"{pick}.review", f"task-{s}.td"
+        ok_v = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "verified evidence"}}}
+
+        def upd(subj: str, after: list[str]) -> dict[str, Any]:
+            return d.answer({"kind": "task.updated", "subject": subj, "data": {"after": after}})
+
+        # 1. No new CLI edit surface; generated children allow optional waits while protecting chain links.
+        assert {p.name for p in cli.schedule.params} == {"task", "priority", "after", "clear_after", "ledger"}
+        for child, prev in ((c1, pick), (c2, c1), (rev, c2)):
+            assert "required wait" in upd(child, [])["refused"]
+            assert "required wait" in upd(child, [opt])["refused"]
+            assert "seq" in upd(child, [prev, opt])
+            assert d.state[child].after == (prev, opt)
+            assert hosts.required_waits(d.state.subjects, d.state[child]) == {prev}
+            assert "required wait" in upd(child, [opt])["refused"]
+            assert "seq" in upd(child, [prev])
+            assert d.state[child].after == (prev,)
+
+        def fake_send(kind: str, subject: str, **data: Any) -> None:
+            rep = d.answer({"kind": kind, "subject": subject, "data": data})
+            if "refused" in rep:
+                raise SystemExit(rep["refused"])
+
+        monkeypatch.setattr(cli, "send", fake_send)
+        runner = CliRunner()
+        assert runner.invoke(cli.schedule, [rev, "--clear-after"]).exit_code != 0
+        assert runner.invoke(cli.schedule, [rev, "--after", c2, "--after", opt]).exit_code == 0
+        assert d.state[rev].after == (c2, opt)
+        assert runner.invoke(cli.schedule, [rev, "--after", c2]).exit_code == 0
+        assert d.state[rev].after == (c2,)
+
+        # 2. Optional waits on children survive unrelated drive.revised and SQLite restart without refold.
+        assert "seq" in upd(c1, [pick, opt]) and "seq" in upd(rev, [c2, opt])
+        assert "seq" in d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "other", "priority": 3}]}},
+            }
+        )
+        assert d.state[c1].after == (pick, opt) and d.state[rev].after == (c2, opt)
+        mid = d.state
+    finally:
+        await _close_daemon(d)
+
+    _assert_restart_rebuild(db, mid, monkeypatch)
+
+    d2 = Daemon(Log(db), {}, now=lambda: 120.0)
+    try:
+        d2.state = d2.log.replay()
+
+        def upd2(subj: str, after: list[str]) -> dict[str, Any]:
+            return d2.answer({"kind": "task.updated", "subject": subj, "data": {"after": after}})
+
+        assert hosts.required_waits(d2.state.subjects, d2.state[c1]) == {pick}
+        assert hosts.required_waits(d2.state.subjects, d2.state[rev]) == {c2}
+        assert "required wait" in upd2(c1, [opt])["refused"]
+        assert "required wait" in upd2(rev, [opt])["refused"]
+        assert "seq" in upd2(c1, [pick]) and "seq" in upd2(rev, [c2])
+
+        # 3. Teardown always_after stays required while optional wait on td is removable; permission != cleanup.
+        assert "seq" in upd2(td, [rev, opt])
+        assert hosts.required_waits(d2.state.subjects, d2.state[td]) == {rev}
+        assert "required wait" in upd2(td, [opt])["refused"]
+        assert "seq" in upd2(td, [rev])
+
+        # 4. Approval on generated child stays required when open, answered, and withdrawn (must replace with open).
+        assert "seq" in upd2(rev, [c2, dec_ext, opt])
+        assert hosts.required_waits(d2.state.subjects, d2.state[rev]) == {c2, dec_ext}
+        assert "required wait" in upd2(rev, [c2, opt])["refused"]
+        assert "seq" in upd2(rev, [c2, dec_ext])
+        _withdraw(d2, ext_ask, dec_ext)
+        assert "required wait" in upd2(rev, [c2])["refused"]
+        assert "closed without an answer" in upd2(td, [rev, dec_ext])["refused"]
+        d2.submit("decide", ext_ask, {"doc": ASKED})
+        dec_ext2 = f"dec-{d2.state.seq}"
+        assert "seq" in upd2(rev, [c2, dec_ext2])
+        d2.submit("decision.answered", dec_ext2, {"answer": "Merge"})
+        assert "required wait" in upd2(rev, [c2])["refused"]
+
+        # 5. Yield jobs stay required on both work tasks and review children while optional waits remain removable.
+        r1_run = live_run(d2.state, r1)
+        y1_rep = d2.answer(
+            {
+                "kind": "task",
+                "subject": ask_id,
+                "data": {
+                    "brief": "Helper y1",
+                    "role": "job",
+                    "run": r1_run,
+                    "needs": {"command": "echo 1", "host": "box", "yield": True},
+                },
+            }
+        )
+        y1 = f"task-{y1_rep['seq']}"
+        d2.submit("run.ended", r1_run, {"outcome": "ok", "result": "yielding"})
+        assert "seq" in upd2(r1, [y1, opt])
+        assert "required wait" in upd2(r1, [opt])["refused"]
+        assert "seq" in upd2(r1, [y1])
+        d2.submit("run.ended", live_run(d2.state, y1), {"outcome": "ok", "result": "y1 ok"})
+        d2.submit("run.ended", live_run(d2.state, r1), {"outcome": "ok", "result": "r1 ok"})
+        d2.submit("run.ended", live_run(d2.state, pick), {"outcome": "ok", "result": "pick ok"})
+
+        # Running check refuses dep edits.
+        assert "once a run exists" in upd2(c1, [pick, opt])["refused"]
+        d2.submit("run.ended", live_run(d2.state, c1), {"outcome": "ok", "result": "c1 ok"})
+        d2.submit("run.ended", live_run(d2.state, c2), {"outcome": "ok", "result": "c2 ok"})
+
+        rev_run = live_run(d2.state, rev)
+        assert "once a run exists" in upd2(rev, [c2, dec_ext2, opt])["refused"]
+        yr_rep = d2.answer(
+            {
+                "kind": "task",
+                "subject": ask_id,
+                "data": {
+                    "brief": "Helper yr",
+                    "role": "job",
+                    "run": rev_run,
+                    "needs": {"command": "echo r", "host": "box", "yield": True},
+                },
+            }
+        )
+        yr = f"task-{yr_rep['seq']}"
+        d2.submit("run.ended", rev_run, {"outcome": "ok", "result": "yielding review"})
+        assert hosts.required_waits(d2.state.subjects, d2.state[rev]) == {c2, dec_ext2, yr}
+        assert "seq" in upd2(rev, [c2, dec_ext2, yr, opt])
+        assert "required wait" in upd2(rev, [c2, dec_ext2, opt])["refused"]
+        assert "required wait" in upd2(rev, [dec_ext2, yr, opt])["refused"]
+        assert "seq" in upd2(rev, [c2, dec_ext2, yr])
+        d2.submit("run.ended", live_run(d2.state, yr), {"outcome": "ok", "result": "yr ok"})
+        d2.submit("run.ended", live_run(d2.state, rev), {"outcome": "ok", "verdict": ok_v})
+        d2.submit("run.ended", live_run(d2.state, td), {"outcome": "ok", "result": "td ok"})
+
+        # 6. Orphaned generated child conservatively protects all deps.
+        orphan = Task(
+            id="task-999.orphan.check.x",
+            wait=until(opt),
+            ask=ask_id,
+            lane="lane-a",
+            brief="Orphan check",
+            after=(pick, opt),
+            needs={"node": "check", "work": "missing-work"},
+        )
+        assert hosts.required_waits(d2.state.subjects | {orphan.id: orphan}, orphan) == {pick, opt}
+        final_state = d2.state
+    finally:
+        await _close_daemon(d2)
+
+    _assert_restart_rebuild(db, final_state, monkeypatch)
+
+
+@pytest.mark.anyio
+async def test_safe_explicit_replacement_guards_bypass_cycles_retries_and_undo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "replace_guards.db"
+    d = Daemon(Log(db), {}, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 12, "job_caps": 4})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.configured", "lane-b", {"channel": "C2"})
+        d.submit("lane.asked", "lane-a", {"text": "Main"})
+        ext_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        d.submit("lane.asked", "lane-b", {"text": "Other"})
+        other_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-b"].run, {"outcome": "ok"})
+
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_ans_before = f"dec-{d.state.seq}"
+        d.submit("decision.answered", dec_ans_before, {"answer": "Merge"})
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_1 = f"dec-{d.state.seq}"
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_a = f"dec-{d.state.seq}"
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_b = f"dec-{d.state.seq}"
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_dead = f"dec-{d.state.seq}"
+        _withdraw(d, ext_ask, dec_dead)
+        d.submit("decide", other_ask, {"doc": ASKED})
+        dec_other = f"dec-{d.state.seq}"
+
+        d.submit("task", ext_ask, {"brief": "Stop ext", "role": "builder"})
+        ext_stop = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Fail ext", "role": "builder"})
+        ext_fail = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Dead cand", "role": "builder"})
+        ext_dead = f"task-{d.state.seq}"
+        d.submit("run.ended", live_run(d.state, ext_dead), {"outcome": "failed", "result": "dead"})
+        d.submit("task", ext_ask, {"brief": "Opt wait", "role": "builder"})
+        opt_w = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Check-back", "at": 999.0})
+        cb_t = f"task-{d.state.seq}"
+        d.submit("task", other_ask, {"brief": "Other lane", "role": "builder"})
+        task_other = f"task-{d.state.seq}"
+
+        d_ext = {
+            "deliverable": "External gated item",
+            "items": [
+                {"id": "g", "worker": "builder", "brief": "Gated", "checks": [{"id": "c1", "command": "echo 1"}]}
+            ],
+        }
+        d.submit("lane.asked", "lane-a", {"text": "Ext drive"})
+        ext_d_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        se = d.answer({"kind": "drive.started", "subject": ext_d_ask, "data": {"drive": d_ext}})["seq"]
+        ext_gated_work = f"task-{se}.g"
+
+        defn = {
+            "deliverable": "Replacement safeguards",
+            "items": [
+                {"id": "deploy", "worker": "builder", "brief": "Deploy", "after": [dec_1]},
+                {"id": "rev_dep", "worker": "builder", "brief": "Revise deploy", "after": [dec_1]},
+                {"id": "after_task", "worker": "builder", "brief": "After ext", "after": [ext_stop]},
+                {"id": "int_a", "worker": "builder", "brief": "Internal gate"},
+                {"id": "multi", "worker": "builder", "brief": "Multi", "after": ["int_a", dec_a, dec_b, ext_fail]},
+                {"id": "down", "worker": "research", "brief": "Down", "after": ["multi"]},
+                {"id": "grand", "worker": "research", "brief": "Grand", "after": ["down"]},
+                {
+                    "id": "gated_m",
+                    "worker": "builder",
+                    "brief": "Gated m",
+                    "after": [ext_fail],
+                    "checks": [{"id": "c1", "command": "echo g"}],
+                },
+                {"id": "gated_down", "worker": "research", "brief": "After gated", "after": ["gated_m"]},
+                {"id": "cyc_a", "worker": "builder", "brief": "Cycle A", "after": [opt_w]},
+                {"id": "cyc_b", "worker": "builder", "brief": "Cycle B", "after": [opt_w]},
+            ],
+        }
+        d.submit("lane.asked", "lane-a", {"text": "Main drive"})
+        main_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        started = d.answer({"kind": "drive.started", "subject": main_ask, "data": {"drive": defn}})
+        s, ask_id = started["seq"], started["ask"]
+        deploy, rev_dep, after_task = f"task-{s}.deploy", f"task-{s}.rev_dep", f"task-{s}.after_task"
+        int_a, multi, down, grand = f"task-{s}.int_a", f"task-{s}.multi", f"task-{s}.down", f"task-{s}.grand"
+        gated_m, gated_down = f"task-{s}.gated_m", f"task-{s}.gated_down"
+        cyc_a, cyc_b = f"task-{s}.cyc_a", f"task-{s}.cyc_b"
+
+        def upd(subj: str, after: list[str]) -> dict[str, Any]:
+            return d.answer({"kind": "task.updated", "subject": subj, "data": {"after": after}})
+
+        def rev(patch: dict[str, Any]) -> dict[str, Any]:
+            return d.answer({"kind": "drive.revised", "subject": ask_id, "data": {"revise": patch}})
+
+        # Add optional opt_w onto multi and cyc_a->cyc_b for cross-surface cycle check.
+        assert "seq" in upd(multi, [int_a, dec_a, dec_b, ext_fail, opt_w])
+        assert "seq" in upd(cyc_a, [opt_w, cyc_b])
+        assert "cycle" in rev({"items": [{"id": "cyc_b", "after": [opt_w, "cyc_a"]}]})["refused"]
+
+        # Withdraw dec_1, dec_a, dec_b; create unrelated decision answered AFTER withdrawal; fail int_a & ext_fail.
+        _withdraw(d, ext_ask, dec_1)
+        _withdraw(d, ext_ask, dec_a)
+        _withdraw(d, ext_ask, dec_b)
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_ans_after = f"dec-{d.state.seq}"
+        d.submit("decision.answered", dec_ans_after, {"answer": "Hold"})
+        d.submit("run.ended", live_run(d.state, int_a), {"outcome": "failed", "result": "int fail"})
+        d.submit("run.ended", live_run(d.state, ext_fail), {"outcome": "failed", "result": "ext fail"})
+        d.submit("task", ext_ask, {"brief": "Retry A", "role": "builder"})
+        retry_a = f"task-{d.state.seq}"
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_2 = f"dec-{d.state.seq}"
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_n1 = f"dec-{d.state.seq}"
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_n2 = f"dec-{d.state.seq}"
+
+        # Refuse bypass via already-answered decisions (before/after), empty drop, type mismatch, internal dep, cycles.
+        snap = d.state
+        for cand in (dec_ans_before, dec_ans_after):
+            assert "already-answered decision" in upd(deploy, [cand])["refused"]
+            assert "already-answered decision" in rev({"items": [{"id": "rev_dep", "after": [cand]}]})["refused"]
+        assert "required wait" in upd(deploy, [])["refused"]
+        assert "required wait" in rev({"items": [{"id": "rev_dep", "after": []}]})["refused"]
+        assert "required wait" in rev({"items": [{"id": "rev_dep", "after": None}]})["refused"]
+        for bad, why in (
+            ([retry_a], "open decision"),
+            ([dec_dead], "closed without an answer"),
+            ([dec_other], "outside lane-a"),
+        ):
+            assert why in upd(deploy, bad)["refused"], (bad, why)
+        for subj, bad, why in (
+            (multi, [retry_a, dec_a, dec_b, ext_fail], "internal drive"),
+            (multi, [int_a, dec_n1, ext_fail], "open decision"),
+            (multi, [int_a, dec_n1, dec_n1, ext_fail], "open decision"),
+            (multi, [int_a, dec_a, dec_b, opt_w], "valid task"),
+            (gated_m, [dec_2], "valid task"),
+            (gated_m, [ext_dead], "terminal unsatisfied"),
+            (gated_m, [task_other], "outside lane-a"),
+            (gated_m, [cb_t], "not schedulable"),
+            (gated_m, [ext_gated_work], "gated by"),
+            (gated_m, [gated_m], "cyclic"),
+            (gated_m, [gated_down], "cyclic"),
+            (multi, [int_a, dec_a, dec_b, down], "cyclic"),
+            (multi, [int_a, dec_a, dec_b, grand], "cyclic"),
+        ):
+            assert why in upd(subj, bad)["refused"], (subj, bad, why)
+        assert d.state == snap and d.state.seq == snap.seq
+
+        # Two-step bypass attempt (keep withdrawn dec_1 + add answered dec_ans_before, then drop dec_1) is refused!
+        assert "seq" in upd(deploy, [dec_1, dec_ans_before])
+        assert "open decision" in upd(deploy, [dec_ans_before])["refused"]
+
+        # Safe explicit replacement with OPEN decision (both task.updated and drive.revised), plus Undo fencing!
+        assert "seq" in upd(deploy, [dec_2, dec_ans_before])
+        assert d.state[deploy].wait == until(dec_2) and _task_runs(d.state, deploy) == []
+        assert "required wait" in upd(deploy, [dec_ans_before])["refused"]
+        assert "not terminal unsatisfied" in upd(deploy, [dec_n1, dec_ans_before])["refused"]
+        assert "seq" in rev({"items": [{"id": "rev_dep", "after": [dec_2]}]})
+        assert d.state[rev_dep].after == (dec_2,) and d.state[rev_dep].wait == until(dec_2)
+
+        d.submit("decision.answered", dec_2, {"answer": "Merge"})
+        run1 = live_run(d.state, deploy)
+        d.submit("decision.undone", dec_2, {})
+        assert (
+            hosts.run_fenced(d.state, d.state[run1]) and d.state[deploy].open and d.state[deploy].wait == until(dec_2)
+        )
+        d.submit("run.ended", run1, {"outcome": "ok", "result": "stale"})
+        assert d.state[deploy].open
+        d.submit("decision.answered", dec_2, {"answer": "Merge"})
+        run2 = live_run(d.state, deploy)
+        assert run2 != run1
+        d.submit("run.ended", run2, {"outcome": "ok", "result": "deployed"})
+        assert not d.state[deploy].open and d.state[deploy].outcome == "ok"
+
+        # Partial replacement (dec_a -> dec_n1 while keeping dec_b), then multi-replace + drop optional opt_w!
+        assert "seq" in upd(multi, [int_a, dec_n1, dec_b, ext_fail, opt_w])
+        assert d.state[multi].after == (int_a, dec_n1, dec_b, ext_fail, opt_w)
+        assert "seq" in upd(multi, [int_a, dec_n1, dec_n2, retry_a])
+        assert d.state[multi].after == (int_a, dec_n1, dec_n2, retry_a) and opt_w not in d.state[multi].after
+
+        # Completed task retry replacing stopped external task dispatches immediately!
+        d.submit("task.stopped", ext_stop, {"why": "superseded"})
+        d.submit("task", ext_ask, {"brief": "Completed retry", "role": "builder"})
+        retry_ok = f"task-{d.state.seq}"
+        d.submit("run.ended", live_run(d.state, retry_ok), {"outcome": "ok", "result": "ok"})
+        assert "seq" in upd(after_task, [retry_ok])
+        r_after = live_run(d.state, after_task)
+        d.submit("run.ended", r_after, {"outcome": "ok", "result": "done"})
+        assert not d.state[after_task].open and d.state[after_task].outcome == "ok"
+        final_state = d.state
+    finally:
+        await _close_daemon(d)
+
+    _assert_restart_rebuild(db, final_state, monkeypatch)
+
+
+@pytest.mark.anyio
+async def test_refuse_edits_after_affected_teardown_starts_or_closes_and_allow_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "replace_teardown.db"
+    d = Daemon(Log(db), {}, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 12, "job_caps": 6})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.asked", "lane-a", {"text": "Teardown guard"})
+        ext_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+
+        d.submit("task", ext_ask, {"brief": "Fail dir", "role": "builder"})
+        ext_dir = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Fail tr", "role": "builder"})
+        ext_tr = f"task-{d.state.seq}"
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_tr = f"dec-{d.state.seq}"
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_safe = f"dec-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Retry ok", "role": "builder"})
+        retry_ok = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Nudge", "role": "builder"})
+        nudge = f"task-{d.state.seq}"
+
+        defn = {
+            "deliverable": "Refuse edits after affected teardown starts or closes",
+            "items": [
+                {
+                    "id": "dir_c",
+                    "worker": "builder",
+                    "brief": "Direct",
+                    "after": [ext_dir],
+                    "resources": ["vm"],
+                    "teardown": "dir_td",
+                },
+                {"id": "dir_td", "worker": "operator", "brief": "Direct td", "after": ["dir_c"]},
+                {
+                    "id": "tr_entry",
+                    "worker": "builder",
+                    "brief": "Transitive entry",
+                    "after": [ext_tr],
+                    "checks": [{"id": "c1", "command": "echo c1"}],
+                    "verify": True,
+                },
+                {"id": "tr_mid", "worker": "research", "brief": "Mid", "after": ["tr_entry"]},
+                {
+                    "id": "tr_c",
+                    "worker": "builder",
+                    "brief": "Transitive creator",
+                    "after": ["tr_mid"],
+                    "resources": ["vm-t"],
+                    "teardown": "tr_td",
+                    "checks": [{"id": "c2", "command": "echo c2"}],
+                    "verify": True,
+                },
+                {"id": "tr_td", "worker": "operator", "brief": "Transitive td", "after": ["tr_c"]},
+                {
+                    "id": "dec_entry",
+                    "worker": "builder",
+                    "brief": "Dec entry",
+                    "after": [dec_tr],
+                    "checks": [{"id": "c1", "command": "echo d1"}],
+                },
+                {
+                    "id": "dec_c",
+                    "worker": "builder",
+                    "brief": "Dec creator",
+                    "after": ["dec_entry"],
+                    "resources": ["gpu"],
+                    "teardown": "dec_td",
+                },
+                {"id": "dec_td", "worker": "operator", "brief": "Dec td", "after": ["dec_c"]},
+                {
+                    "id": "safe_entry",
+                    "worker": "builder",
+                    "brief": "Safe entry",
+                    "after": [dec_safe],
+                    "checks": [{"id": "c1", "command": "echo s1"}],
+                },
+                {
+                    "id": "safe_c",
+                    "worker": "builder",
+                    "brief": "Safe creator",
+                    "after": ["safe_entry"],
+                    "resources": ["db"],
+                    "teardown": "safe_td",
+                },
+                {"id": "safe_td", "worker": "operator", "brief": "Safe td", "after": ["safe_c"]},
+            ],
+        }
+        started = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        s, ask_id = started["seq"], started["ask"]
+        dir_c, dir_td = f"task-{s}.dir_c", f"task-{s}.dir_td"
+        tr_entry, tr_mid, tr_c, tr_td = f"task-{s}.tr_entry", f"task-{s}.tr_mid", f"task-{s}.tr_c", f"task-{s}.tr_td"
+        dec_entry, dec_td = f"task-{s}.dec_entry", f"task-{s}.dec_td"
+        safe_entry, safe_c1 = f"task-{s}.safe_entry", f"task-{s}.safe_entry.check.c1"
+        safe_c, safe_td = f"task-{s}.safe_c", f"task-{s}.safe_td"
+
+        def assert_td_refused(tid: str, iid: str, after: list[str], td_id: str) -> None:
+            snap = d.state
+            r1 = d.answer({"kind": "task.updated", "subject": tid, "data": {"after": after, "priority": 9}})
+            r2 = d.answer(
+                {
+                    "kind": "drive.revised",
+                    "subject": ask_id,
+                    "data": {"revise": {"items": [{"id": iid, "after": after}]}},
+                }
+            )
+            assert "downstream teardown" in r1["refused"] and td_id in r1["refused"]
+            assert "downstream teardown" in r2["refused"] and td_id in r2["refused"]
+            assert d.state == snap and d.state.seq == snap.seq
+            s_dir, effs = reduce.reduce(
+                d.state, reduce.Event(d.state.seq + 1, 101.0, "task.updated", tid, {"after": after})
+            )
+            assert effs == [] and s_dir[tid] == snap[tid]
+
+        # A. Direct creator: running and closed teardown both refused atomically with zero effects.
+        d.submit("run.ended", live_run(d.state, ext_dir), {"outcome": "failed", "result": "boom"})
+        assert _task_runs(d.state, dir_c) == [] and live_run(d.state, dir_td)
+        assert_td_refused(dir_c, "dir_c", [retry_ok], dir_td)
+        d.submit("run.ended", live_run(d.state, dir_td), {"outcome": "ok", "result": "cleaned"})
+        assert_td_refused(dir_c, "dir_c", [retry_ok], dir_td)
+        assert _task_runs(d.state, dir_c) == [] and len(_task_runs(d.state, dir_td)) == 1
+
+        # B. Transitive + generated gates: running and closed teardown refuse entry, mid, and creator.
+        d.submit("run.ended", live_run(d.state, ext_tr), {"outcome": "failed", "result": "tr fail"})
+        assert live_run(d.state, tr_td)
+        assert_td_refused(tr_entry, "tr_entry", [retry_ok], tr_td)
+        assert_td_refused(tr_mid, "tr_mid", [], tr_td)
+        assert_td_refused(tr_c, "tr_c", [], tr_td)
+        d.submit("run.ended", live_run(d.state, tr_td), {"outcome": "ok", "result": "tr cleaned"})
+        assert_td_refused(tr_entry, "tr_entry", [retry_ok], tr_td)
+        assert _task_runs(d.state, tr_c) == [] and len(_task_runs(d.state, tr_td)) == 1
+
+        # C. Withdrawn decision -> teardown starts -> retry after lost -> stopped: all refused!
+        _withdraw(d, ext_ask, dec_tr)
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_tr2 = f"dec-{d.state.seq}"
+        d.submit("run.ended", live_run(d.state, nudge), {"outcome": "ok", "result": "nudged"})
+        assert live_run(d.state, dec_td)
+        assert_td_refused(dec_entry, "dec_entry", [dec_tr2], dec_td)
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 1, "job_caps": 1})
+        d.submit("run.ended", live_run(d.state, dec_td), {"outcome": "lost", "result": "lost try 1"})
+        assert d.state[dec_td].open and not any(
+            r.about == dec_td and r.open and r.held is None for r in d.state.live(Run)
+        )
+        assert_td_refused(dec_entry, "dec_entry", [dec_tr2], dec_td)
+        d.submit("task.stopped", dec_td, {"why": "manual stop"})
+        assert_td_refused(dec_entry, "dec_entry", [dec_tr2], dec_td)
+
+        # D. Safe explicit replacement BEFORE cleanup starts (withdrawn decision before schedule).
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 12, "job_caps": 6})
+        _withdraw(d, ext_ask, dec_safe)
+        assert _task_runs(d.state, safe_td) == [] and d.state[safe_td].open
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_safe2 = f"dec-{d.state.seq}"
+        assert "seq" in d.answer({"kind": "task.updated", "subject": safe_entry, "data": {"after": [dec_safe2]}})
+        assert d.state[safe_entry].wait == until(dec_safe2) and d.state[safe_td].wait == until(safe_c)
+        d.submit("decision.answered", dec_safe2, {"answer": "Merge"})
+        d.submit("run.ended", live_run(d.state, safe_entry), {"outcome": "ok", "result": "entry ok"})
+        d.submit("run.ended", live_run(d.state, safe_c1), {"outcome": "ok", "result": "c1 ok"})
+        assert _task_runs(d.state, safe_td) == []
+        d.submit("run.ended", live_run(d.state, safe_c), {"outcome": "ok", "result": "created db"})
+        d.submit("run.ended", live_run(d.state, safe_td), {"outcome": "ok", "result": "cleaned db"})
+        assert len(_task_runs(d.state, safe_c)) == 1 and len(_task_runs(d.state, safe_td)) == 1
+
+        # E. Safe explicit replacement BEFORE cleanup starts while teardown is queued behind cap=1.
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 1, "job_caps": 1})
+        d.submit("task", ext_ask, {"brief": "Hold slot", "role": "builder"})
+        slot_h = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Queued ext", "role": "builder"})
+        ext_q = f"task-{d.state.seq}"
+        d.submit("task", ext_ask, {"brief": "Queued retry", "role": "builder"})
+        retry_q = f"task-{d.state.seq}"
+        q_def = {
+            "deliverable": "Queued teardown safe replace",
+            "items": [
+                {
+                    "id": "qc",
+                    "worker": "builder",
+                    "brief": "Queued creator",
+                    "after": [ext_q],
+                    "resources": ["vm-q"],
+                    "teardown": "qtd",
+                },
+                {"id": "qtd", "worker": "operator", "brief": "Queued td", "after": ["qc"]},
+            ],
+        }
+        d.submit("lane.asked", "lane-a", {"text": "Queued drive"})
+        q_ask = f"ask-{d.state.seq}"
+        if d.state["lane-a"].run:
+            d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        sq = d.answer({"kind": "drive.started", "subject": q_ask, "data": {"drive": q_def}})["seq"]
+        qc, qtd = f"task-{sq}.qc", f"task-{sq}.qtd"
+        d.submit("task.stopped", ext_q, {"why": "stopped"})
+        assert _task_runs(d.state, qtd) == [] and d.state[qtd].open
+        assert "seq" in d.answer({"kind": "task.updated", "subject": qc, "data": {"after": [retry_q]}})
+        assert d.state[qc].wait == until(retry_q) and d.state[qtd].wait == until(qc)
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 12, "job_caps": 6})
+        d.submit("run.ended", live_run(d.state, retry_ok), {"outcome": "ok", "result": "ok"})
+        d.submit("run.ended", live_run(d.state, slot_h), {"outcome": "ok", "result": "ok"})
+        assert _task_runs(d.state, qtd) == [] and _task_runs(d.state, qc) == []
+        d.submit("run.ended", live_run(d.state, retry_q), {"outcome": "ok", "result": "retry ok"})
+        d.submit("run.ended", live_run(d.state, qc), {"outcome": "ok", "result": "qc ok"})
+        d.submit("run.ended", live_run(d.state, qtd), {"outcome": "ok", "result": "qtd ok"})
+        assert len(_task_runs(d.state, qc)) == 1 and len(_task_runs(d.state, qtd)) == 1
+        final_state = d.state
+    finally:
+        await _close_daemon(d)
+
+    _assert_restart_rebuild(db, final_state, monkeypatch)
+
+
+@pytest.mark.anyio
+async def test_atomic_rewrite_every_copy_unrelated_deps_chained_edits_gate_retarget_restart_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    # 1. Direct reducer check: legacy task with old dep ONLY in needs.after + required_after (empty task.after).
+    s0 = State()
+    s0, _ = reduce.reduce(s0, reduce.Event(1, 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 4}))
+    s0, _ = reduce.reduce(s0, reduce.Event(2, 2.0, "lane.configured", "lane-a", {"channel": "C1"}))
+    s0, _ = reduce.reduce(s0, reduce.Event(3, 3.0, "lane.asked", "lane-a", {"text": "legacy"}))
+    s0, _ = reduce.reduce(s0, reduce.Event(4, 4.0, "run.ended", s0["lane-a"].run, {"outcome": "ok"}))
+    for seq_i, br in ((5, "A"), (6, "U"), (7, "B")):
+        s0, _ = reduce.reduce(s0, reduce.Event(seq_i, float(seq_i), "task", "ask-3", {"brief": br}))
+    s0, _ = reduce.reduce(s0, reduce.Event(8, 8.0, "task.stopped", "task-5", {"why": "failed A"}))
+    s0 = s0.put(
+        Task(
+            id="task-99",
+            wait=until("task-6"),
+            ask="ask-3",
+            lane="lane-a",
+            rank=2,
+            role="builder",
+            brief="Legacy only",
+            after=(),
+            needs={"after": ["task-5", "task-6"], "required_after": ["task-5"]},
+        )
+    )
+    s1, _ = reduce.reduce(s0, reduce.Event(9, 9.0, "task.updated", "task-99", {"after": ["task-7", "task-6"]}))
+    assert s1["task-99"].after == ("task-7", "task-6")
+    assert "after" not in s1["task-99"].needs and s1["task-99"].needs["required_after"] == ["task-7"]
+    assert hosts.deps(s1["task-99"]) == ("task-7", "task-6")
+
+    # 2. Persisted SQLite daemon test: duplicate old dep across after, needs.after, spec.after, required_after,
+    #    unrelated deps preserved, mixed drop, drive.revised rewrite, chained A->B->C, gate retarget, restart, rebuild.
+    db = tmp_path / "rewrite_copies.db"
+    d = Daemon(Log(db), {}, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 12, "job_caps": 4})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.asked", "lane-a", {"text": "Rewrite every copy"})
+        ext_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+
+        ext_ids = []
+        for name in ("A", "B", "C", "U_after", "U_needs"):
+            d.submit("task", ext_ask, {"brief": name, "role": "builder"})
+            ext_ids.append(f"task-{d.state.seq}")
+        dep_a, dep_b, dep_c, u_after, u_needs = ext_ids
+
+        # External drive for cross-drive gate retargeting (work -> check -> review -> check -> work).
+        d_ext = {"deliverable": "Ext gate", "items": [{"id": "gx", "worker": "builder", "brief": "GX"}]}
+        d.submit("lane.asked", "lane-a", {"text": "Ext gate drive"})
+        ext_drive_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        se_rep = d.answer({"kind": "drive.started", "subject": ext_drive_ask, "data": {"drive": d_ext}})
+        se = se_rep["seq"]
+        gx, gx_c1, gx_rev = f"task-{se}.gx", f"task-{se}.gx.check.c1", f"task-{se}.gx.review"
+
+        defn = {
+            "deliverable": "Atomic rewrite and chained edits",
+            "items": [
+                {"id": "plain", "worker": "builder", "brief": "Plain", "after": [dep_a]},
+                {"id": "mixed", "worker": "builder", "brief": "Mixed", "after": [dep_a]},
+                {"id": "rev_i", "worker": "builder", "brief": "Revised", "after": [dep_a]},
+                {"id": "other", "worker": "builder", "brief": "Other"},
+                {"id": "cross", "worker": "research", "brief": "Cross-drive", "after": [gx]},
+            ],
+        }
+        d.submit("lane.asked", "lane-a", {"text": "Main rewrite drive"})
+        main_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        st_rep = d.answer({"kind": "drive.started", "subject": main_ask, "data": {"drive": defn}})
+        s = st_rep["seq"]
+        plain, mixed, rev_i, cross = f"task-{s}.plain", f"task-{s}.mixed", f"task-{s}.rev_i", f"task-{s}.cross"
+
+        # Record optional unrelated waits u_after and u_needs via event log so rebuild matches post-rewrite state.
+        for tid in (plain, mixed, rev_i):
+            assert "seq" in d.answer(
+                {"kind": "task.updated", "subject": tid, "data": {"after": [dep_a, u_after, u_needs]}}
+            )
+        # Patch persisted rows to simulate legacy duplicate dep_a + u_needs in needs.after.
+        for tid in (plain, mixed, rev_i):
+            cur = d.state[tid]
+            patched = dc_replace(cur, after=(dep_a, u_after), needs={**cur.needs, "after": [dep_a, u_needs]})
+            d.log.db.execute(log_mod.UPSERT_SUB, log_mod.row(patched))
+        d.log.db.commit()
+    finally:
+        await _close_daemon(d)
+
+    d2 = Daemon(Log(db), {}, now=lambda: 200.0)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(log_mod, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("restart must not refold")))
+            d2.state = d2.log.replay()
+        for tid in (plain, mixed, rev_i):
+            assert d2.state[tid].after == (dep_a, u_after) and d2.state[tid].needs["after"] == [dep_a, u_needs]
+
+        # Fail A -> rewrite A -> B via task.updated and drive.revised.
+        d2.submit("run.ended", live_run(d2.state, dep_a), {"outcome": "failed", "result": "A failed"})
+        assert "seq" in d2.answer(
+            {"kind": "task.updated", "subject": plain, "data": {"after": [dep_b, u_after, u_needs]}}
+        )
+        assert "seq" in d2.answer({"kind": "task.updated", "subject": mixed, "data": {"after": [dep_b, u_after]}})
+        assert "seq" in d2.answer(
+            {
+                "kind": "drive.revised",
+                "subject": main_ask,
+                "data": {"revise": {"items": [{"id": "rev_i", "after": [dep_b]}]}},
+            }
+        )
+        assert d2.state[plain].after == (dep_b, u_after, u_needs) and d2.state[plain].needs["spec"]["after"] == [dep_b]
+        assert "after" not in d2.state[plain].needs
+        assert d2.state[mixed].after == (dep_b, u_after) and d2.state[mixed].needs["spec"]["after"] == [dep_b]
+        assert "after" not in d2.state[mixed].needs
+        assert d2.state[rev_i].after == (dep_b, u_after, u_needs) and d2.state[rev_i].needs["spec"]["after"] == [dep_b]
+        assert "after" not in d2.state[rev_i].needs
+
+        # Chained B -> C across all three + unrelated drive.revised must NEVER revert dep_c or drop unrelated waits!
+        d2.submit("run.ended", live_run(d2.state, dep_b), {"outcome": "failed", "result": "B failed"})
+        assert "seq" in d2.answer(
+            {"kind": "task.updated", "subject": plain, "data": {"after": [dep_c, u_after, u_needs]}}
+        )
+        assert "seq" in d2.answer({"kind": "task.updated", "subject": mixed, "data": {"after": [dep_c, u_after]}})
+        assert "seq" in d2.answer(
+            {
+                "kind": "drive.revised",
+                "subject": main_ask,
+                "data": {"revise": {"items": [{"id": "rev_i", "after": [dep_c]}]}},
+            }
+        )
+        assert "seq" in d2.answer(
+            {
+                "kind": "drive.revised",
+                "subject": main_ask,
+                "data": {"revise": {"items": [{"id": "other", "priority": 5}]}},
+            }
+        )
+        assert d2.state[plain].after == (dep_c, u_after, u_needs) and d2.state[plain].needs["spec"]["after"] == [dep_c]
+        assert d2.state[mixed].after == (dep_c, u_after) and d2.state[mixed].needs["spec"]["after"] == [dep_c]
+        assert d2.state[rev_i].after == (dep_c, u_after, u_needs) and d2.state[rev_i].needs["spec"]["after"] == [dep_c]
+
+        # Cross-drive gate revisions (work -> check -> review -> check -> work) retarget cross atomically.
+        for patch, want_g in (
+            ({"items": [{"id": "gx", "checks": [{"id": "c1", "command": "echo 1"}]}]}, gx_c1),
+            ({"items": [{"id": "gx", "verify": True}]}, gx_rev),
+            ({"items": [{"id": "gx", "verify": None}]}, gx_c1),
+            ({"items": [{"id": "gx", "checks": []}]}, gx),
+        ):
+            assert "seq" in d2.answer({"kind": "drive.revised", "subject": ext_drive_ask, "data": {"revise": patch}})
+            assert d2.state[cross].after == (want_g,) and d2.state[cross].needs["spec"]["after"] == [want_g]
+            assert (
+                "required wait"
+                in d2.answer({"kind": "task.updated", "subject": cross, "data": {"after": []}})["refused"]
+            )
+
+        # Complete u_after -> none start yet; complete C -> mixed starts ONCE; complete u_needs -> plain & rev_i ONCE!
+        d2.submit("run.ended", live_run(d2.state, u_after), {"outcome": "ok", "result": "u_after ok"})
+        assert all(_task_runs(d2.state, tid) == [] for tid in (plain, mixed, rev_i))
+        d2.submit("run.ended", live_run(d2.state, dep_c), {"outcome": "ok", "result": "C ok"})
+        assert len(_task_runs(d2.state, mixed)) == 1
+        assert _task_runs(d2.state, plain) == [] and _task_runs(d2.state, rev_i) == []
+        d2.submit("run.ended", live_run(d2.state, u_needs), {"outcome": "ok", "result": "u_needs ok"})
+        assert all(len(_task_runs(d2.state, tid)) == 1 for tid in (plain, mixed, rev_i))
+        for tid in (plain, mixed, rev_i):
+            d2.submit("run.ended", live_run(d2.state, tid), {"outcome": "ok", "result": "done"})
+        assert all(len(_task_runs(d2.state, tid)) == 1 for tid in (plain, mixed, rev_i))
+        final_state = d2.state
+    finally:
+        await _close_daemon(d2)
+
+    _assert_restart_rebuild(db, final_state, monkeypatch)

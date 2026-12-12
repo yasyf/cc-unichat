@@ -1095,6 +1095,8 @@ def valid_deps(
     always = hosts.need_deps(self_task, "always_after") if isinstance(self_task, Task) else set()
     cur = set(deps(self_task)) if isinstance(self_task, Task) else set()
     for d in ids:
+        if self_id and d == self_id:
+            return f"cyclic dependency: {self_id} cannot depend on itself"
         if not isinstance(t := subjects.get(d), Task | Decision):
             return f"{'unknown ' if t is None else ''}dependency {d} is not a task or decision"
         if lane and t.lane != lane:

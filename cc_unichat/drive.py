@@ -675,6 +675,9 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
                         chk(not (ex := sorted(set(p) - ITEM_KEYS)), iid, f"unknown field(s): {', '.join(ex)}")
                         bad = sorted((set(p) & ITEM_KEYS) - STARTED_EDIT_KEYS)
                         chk(not bad, iid, f"started item {iid!r} cannot edit {', '.join(bad)}", "started")
+                    elif "after" in p and (tds := reduce.started_teardowns(subjects, live[iid])):
+                        msg = f"cannot change deps of {live[iid].id}: downstream teardown ({', '.join(tds)})"
+                        chk(False, iid, msg, "started")
                     patches[iid] = p
                 else:
                     added.append(p)
@@ -728,9 +731,6 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
                 continue
             work = kept_live[iid]
             if iid not in started and "after" in (patches.get(iid) or {}):
-                if tds := reduce.started_teardowns(subjects, work):
-                    msg = f"cannot change deps of {work.id}: downstream teardown started/closed ({', '.join(tds)})"
-                    chk(False, iid, msg, "started")
                 new_after = tuple(dict.fromkeys([*sp["deps"], *extra_deps(subjects, work, dropped_refs)]))
                 dk, alw = hosts.drive_key(work), hosts.need_deps(work, "always_after")
                 moved = {work_gate(w) for wi, w in kept_live.items() if new_gates.get(wi) in new_after}
