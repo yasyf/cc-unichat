@@ -18,6 +18,7 @@ from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, 
 BUDGET, DEFAULT, RAISE, KEEP = "budget", PROFILES["budget"], "Raise", "Keep the stop"
 RANKS = {"0": "incident", "1": "priority", "2": "other", "meta": "meta"}
 KINDS = {"cache_creation_input": "cache_write", "cache_read_input": "cache_read"}
+USAGE_V, USAGE_FIELDS = 2, ("dollars", "tokens", "session", "usage_key", "model")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -145,16 +146,96 @@ def answers_owner(state: State, run: Run) -> bool:
     return any(not any(p.ref for p in reduce.told(state, ask)) for ask in said)
 
 
+def bound(per: Mapping[str, tuple[int, float]], cums: list[tuple[int, float]], leg: float, at: int = 1 << 62) -> float:
+    terms = [t + sum(x for a, x in per.values() if s <= a < at) for s, t in cums if s <= at]
+    return max([leg + sum(x for a, x in per.values() if a < at), *terms])
+
+
+def usage_update(
+    state: State, run: Run, data: Mapping[str, Any], at_seq: int, *, late: bool = False, alive: bool = False
+) -> tuple[float, dict[str, int], Mapping[str, Any] | None] | None:
+    if run.open == late:
+        return None
+    vals: dict[str, float] = {k: int(v) for k, v in (data.get("tokens") or {}).items() if int(v) > 0}
+    vals |= {"": d} if (d := float(data.get("dollars") or 0)) > 0 else {}
+    if not vals:
+        return None if late else (run.dollars, dict(run.tokens), run.usage)
+    final, prev = not late and not alive, run.usage or {}
+    uk, sess, prev_g = data.get("usage_key") or None, data.get("session") or None, prev.get("g") or run.session
+    g = (uk.partition(":")[0] or sess) if uk and ":" in uk else (sess or prev_g)
+    p0 = {k: dict(v) for k, v in (prev.get("p") or {}).items()}
+    c0, l0 = list(prev.get("c") or ()), dict(prev.get("l") or {})
+    pk = (uk if ":" in uk else f"{g}:{uk}" if g else uk) if uk else None if g and not alive else run.id
+    pk = next(iter(p0)) if not uk and alive and len(p0) == 1 else pk
+    if run.usage is None:
+        base = [(k, v) for k, v in (("", run.dollars), *run.tokens.items()) if v]
+        l0 |= {k: v for k, v in base if v < 0}
+        p0 |= {pk or run.id: pos} if (pos := {k: v for k, v in base if v > 0}) else {}
+    for old_k in {run.id, *((pk,) if pk else ())} & p0.keys() if final else ():
+        p0 |= {old_k: left} if (left := {k: v for k, v in p0.pop(old_k).items() if k not in vals}) else {}
+    changed = bool(g and g != prev_g and (run.dollars or run.tokens))
+    if pk and pk != run.id and run.id in p0:
+        old, cur = p0.pop(run.id), p0.get(pk, {})
+        p0[pk], changed = {k: max(cur.get(k, 0), old.get(k, 0)) for k in cur | old}, True
+    peers = [r for r in state.of(Run) if r.id == run.id or (g and (r.usage["g"] if r.usage else r.session) == g)]
+    my_u, ra = {"p": p0, "c": c0, "l": l0}, (run.admitted if run.admitted is not None else seq(run.id))
+    dst, keep, deltas = dict(p0.get(pk) or {}) if pk is not None else {}, {}, {}
+    for k, v in vals.items():
+        eps, per, cper, cums, leg, rec = (1e-12 if not k else 0), {}, {}, [], 0.0, 0.0
+        for r in peers:
+            rv = r.dollars if not k else r.tokens.get(k, 0)
+            rec += 0.0 if final and r.id == run.id else rv
+            if (u := my_u if r.id == run.id else r.usage) is None:
+                leg += rv
+                continue
+            a = r.admitted if r.admitted is not None else seq(r.id)
+            leg += (u.get("l") or {}).get(k, 0)
+            for rpk, row in (u.get("p") or {}).items():
+                if mv := row.get(k):
+                    for target in (per, *(() if r.open else (cper,))):
+                        oa, ov = target.get(rpk, (a, 0.0))
+                        target[rpk] = (min(oa, a), max(ov, mv))
+            cums += [(cs, cv) for cs, row in u.get("c") or () if (cv := row.get(k))]
+        if pk is not None:
+            oa, ov = per.get(pk, (ra, 0.0))
+            ca, cv = (oa, ov) if alive else cper.get(pk, (ra, 0.0))
+            if v > max(dst.get(k, 0), cv) + eps or (v > dst.get(k, 0) + eps and ra < ca):
+                dst[k], changed = max(dst.get(k, 0), v), True
+            per[pk] = (min(oa, ra), max(ov, v))
+        elif v > bound(cper, cums, leg, at_seq) + eps:
+            keep[k], changed = v, True
+            cums.append((at_seq, v))
+        if (delta := bound(per, cums, leg) - rec) > eps:
+            deltas[k] = delta
+    p0 |= {pk: dst} if pk is not None and dst else {}
+    c0 += [[at_seq, keep]] if keep else []
+    if late and not changed and not deltas:
+        return None
+    dollars = (deltas.get("", 0.0) if final else run.dollars + deltas.get("", 0.0)) if "" in vals else run.dollars
+    base_t = {k: v for k, v in run.tokens.items() if not (final and k in vals)}
+    tokens = base_t | {k: int(v) if final else base_t.get(k, 0) + int(v) for k, v in deltas.items() if k}
+    new_u = {"g": g} | {k: v for k, v in (("p", p0), ("c", c0), ("l", l0)) if v}
+    return dollars, tokens, new_u
+
+
 def record(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
     was = before.subjects.get(event.subject)
-    if event.kind in ("run.alive", "run.ended", "deadline.fired") and isinstance(was, Run):
-        dollars, tokens = event.data.get("dollars", was.dollars), Counter(event.data.get("tokens", was.tokens))
-        session = event.data.get("session") if event.kind == "run.ended" and event.data.get("tokens") else None
+    if event.kind in ("run.alive", "run.ended", "deadline.fired", "run.usage") and isinstance(was, Run):
+        late, cur = event.kind == "run.usage", state.subjects.get(was.id)
+        if cur is None or was.open == late:
+            return state, effects
+        d, alive = event.data, event.kind == "run.alive"
+        if late or was.usage is not None or d.get("usage_v") or d.get("usage_key") or (alive and d.get("session")):
+            if not (up := usage_update(before, was, d, event.seq, late=late, alive=alive)):
+                return state, effects
+            model = (cur.model or d.get("model")) if late else cur.model
+            return state.put(replace(cur, dollars=up[0], tokens=up[1], usage=up[2], model=model)), effects
+        dollars, tokens = d.get("dollars", was.dollars), Counter(d.get("tokens", was.tokens))
+        session = d.get("session") if event.kind == "run.ended" and d.get("tokens") else None
         for earlier in [r for r in before.of(Run) if session is not None and r.session == session]:
             dollars -= earlier.dollars
             tokens.subtract(earlier.tokens)
-        cur = state.subjects.get(was.id) if was.open else None
-        return (state.put(replace(cur, dollars=dollars, tokens=dict(tokens))) if cur else state), effects
+        return state.put(replace(cur, dollars=dollars, tokens=dict(tokens))), effects
     if event.kind not in ("judge.answered", "post.rewritten"):
         return state, effects
     lane = lane_of(state, event.subject)
@@ -191,7 +272,8 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
                 released.append(Effect("judge", run.held))
             else:
                 seen = frozenset() if event.kind != "run.held" else run.released
-                up = replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE), released=seen)
+                lease = Wait(deadline=event.at + RUN_LEASE)
+                up = replace(run, held=None, started=event.at, admitted=event.seq, wait=lease, released=seen)
                 state = state.put(up)
                 released += [] if run.id in fresh else [Effect("run.start", run.held)]
             continue
@@ -251,7 +333,15 @@ def unlaunched(state: State, event: Event) -> Result:
     if not run.open or run.held is not None or not state[run.about].open:
         return state, rel
     held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace")}
-    return state.put(replace(run, held=held, started=None)), rel
+    return state.put(replace(run, held=held, started=None, admitted=None)), rel
+
+
+@on("run.usage")
+def late_usage(state: State, event: Event) -> Result:
+    if not (run := state[event.subject]).open and (c := reduce.claimed_ws(run, event.data)):
+        run = replace(run, stream=c[0], released=run.released | {c[1]})
+        return reduce.release(state.put(run), event, run.id, c[0], ws=c[1])
+    return state, []
 
 
 AFTER.extend([record, gate])

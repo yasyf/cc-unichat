@@ -4,8 +4,10 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -1559,3 +1561,352 @@ async def test_implement_guidance_delivers_rebase_instruction_independently_of_o
     assert len(sent_prompts) == 1
     assert sent_prompts[0].startswith(run.told("implement") + "\n\n{")
     assert sent_prompts[0].count(expected) == 1
+
+
+@pytest.mark.anyio
+async def test_late_cursor_stop_records_paid_usage_once_across_repeated_callbacks_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_started, allow_create = asyncio.Event(), asyncio.Event()
+    usage_reply: dict[str, Any] = {
+        "runs": [
+            {
+                "id": "cr-late",
+                "usage": {"inputTokens": 314_169, "outputTokens": 94_251, "cacheReadTokens": 8_325_621},
+                "cost": {"chargedCents": 578.86},
+            }
+        ]
+    }
+    archived: list[str] = []
+    now = [1000.0]
+
+    class GatedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, req: httpx.Request) -> httpx.Response:
+            match (req.method, req.url.path):
+                case ("POST", "/v1/agents"):
+                    create_started.set()
+                    await allow_create.wait()
+                    return httpx.Response(201, json={"agent": {"id": "bc-late"}, "run": {"id": "cr-late"}})
+                case ("POST", "/v1/agents/bc-late/runs/cr-late/cancel"):
+                    return httpx.Response(200, json={"status": "CANCELLED"})
+                case ("GET", "/v1/agents/bc-late/usage"):
+                    assert req.url.params["runId"] == "cr-late"
+                    return httpx.Response(200, json=usage_reply)
+                case ("POST", "/v1/agents/bc-late/archive"):
+                    archived.append(req.url.path)
+                    return httpx.Response(200, json={"status": "ARCHIVED"})
+            raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(changes, "REPOS", {"o/r": changes.Repo("o/r", config={"cursor_env": "env-1"})})
+    monkeypatch.setattr(run, "cursor_client", lambda: CursorCloud("test-key", transport=GatedTransport()))
+
+    async def no_secrets(*, fresh: bool = False) -> list[str]:
+        return []
+
+    monkeypatch.setattr(run, "remember_secrets", no_secrets)
+    home = tmp_path / "home"
+    home.mkdir()
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    db = home / "log.db"
+    daemon = Daemon(Log(db), executors, now=lambda: now[0])
+    daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "fix it", "role": "implement", "repo": "o/r"})
+    await create_started.wait()
+    run_id = next(r.id for r in daemon.state.of(Run) if r.role == "implement")
+    task_id = daemon.state[run_id].about
+
+    now[0] = 1010.0
+    daemon.submit("task.stopped", task_id, {"why": "superseded"})
+    for _ in range(10):
+        await asyncio.sleep(0)
+    closed_before = daemon.state[run_id]
+    assert not closed_before.open and closed_before.outcome == "stopped" and closed_before.dollars == 0.0
+    finished_at = closed_before.finished
+
+    now[0] = 1020.0
+    allow_create.set()
+    await settle(daemon)
+
+    got = daemon.state[run_id]
+    expected_tokens = {
+        "gemini-4-neon/input": 314_169,
+        "gemini-4-neon/output": 94_251,
+        "gemini-4-neon/cache_read": 8_325_621,
+    }
+    assert not got.open and got.wait is None and got.outcome == "stopped" and got.result == "stopped: superseded"
+    assert got.finished == finished_at and got.session is None and got.usage and "bc-late:cr-late" in got.usage["p"]
+    assert got.dollars == pytest.approx(5.7886) and got.tokens == expected_tokens
+    assert [e.kind for e in daemon.log.events() if e.subject == run_id] == ["run.ended", "run.started", "run.usage"]
+    summary = spend.summary(daemon.state, now[0])
+    assert summary["dollars"] == pytest.approx(5.7886)
+    assert summary["by"]["lane"]["lane-a"] == pytest.approx(5.7886)
+    assert summary["by"]["model"]["gemini-4-neon"] == pytest.approx(5.7886)
+    snap = web.project(daemon.state, now[0])
+    assert snap["cost"]["dollars"] == pytest.approx(5.7886)
+    hist = [m for m in web.history(daemon.log.events(), daemon.state) if m["subject"] == run_id]
+    assert len(hist) == 1 and hist[0]["dollars"] == pytest.approx(5.7886)
+
+    release = daemon.state[f"release-{run_id}"]
+    assert release.open and release.wait.deadline == 1020.0 + RELEASE_LEASE and archived == []
+
+    await daemon.execute("dup.0", Effect("run.stop", {"run": run_id}))
+    assert [e.kind for e in daemon.log.events() if e.subject == run_id] == ["run.ended", "run.started", "run.usage"]
+    assert daemon.state[run_id].dollars == pytest.approx(5.7886) and daemon.state[run_id].tokens == expected_tokens
+
+    now[0] = release.wait.deadline
+    daemon.submit("deadline.fired", release.id, {"deadline": release.wait.deadline})
+    await settle(daemon)
+    assert archived == ["/v1/agents/bc-late/archive"]
+    assert daemon.log.pending() == []
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
+
+    for rebuild in (False, True):
+        replayed = Log(db)
+        try:
+            st = replayed.replay(rebuild=rebuild)
+            assert not st[run_id].open and st[run_id].outcome == "stopped" and st[run_id].finished == finished_at
+            assert st[run_id].session is None and st[run_id].usage == got.usage
+            assert st[run_id].dollars == pytest.approx(5.7886) and st[run_id].tokens == expected_tokens
+        finally:
+            replayed.db.close()
+
+
+@pytest.mark.anyio
+async def test_cursor_empty_runs_preserves_agent_total_as_cumulative_and_distinguishes_per_run_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    usage_by_rid: dict[str | None, dict[str, Any]] = {
+        "cr-1": {
+            "runs": [{"id": "cr-1", "usage": {"inputTokens": 100}, "cost": {"chargedCents": 100.0}}],
+            "totalUsage": {"inputTokens": 100},
+            "cost": {"chargedCents": 100.0},
+        },
+        "cr-2": {
+            "runs": [
+                {"id": "cr-1", "usage": {"inputTokens": 100}, "cost": {"chargedCents": 100.0}},
+                {"id": "cr-2", "usage": {"inputTokens": 60}, "cost": {"chargedCents": 60.0}},
+            ],
+            "totalUsage": {"inputTokens": 160},
+            "cost": {"chargedCents": 160.0},
+        },
+        "cr-3": {"runs": [{"runId": "cr-3", "usage": {"inputTokens": 140}, "cost": {"chargedCents": 140.0}}]},
+        "cr-missing": {
+            "runs": [{"id": "cr-1", "usage": {"inputTokens": 100}, "cost": {"chargedCents": 100.0}}],
+            "totalUsage": {"inputTokens": 999},
+            "cost": {"chargedCents": 999.0},
+        },
+        "cr-empty": {"runs": [], "totalUsage": {"inputTokens": 250}, "cost": {"chargedCents": 250.0}},
+        "cr-empty-solo": {"runs": [], "totalUsage": {"inputTokens": 420}, "cost": {"chargedCents": 420.0}},
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path.endswith("/usage"):
+            return httpx.Response(200, json=usage_by_rid[req.url.params.get("runId")])
+        if req.method == "POST" and req.url.path.endswith("/cancel"):
+            return httpx.Response(200, json={"status": "CANCELLED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, handler)
+    client = run.cursor_client()
+    head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:bc-reuse", "agent_id": "bc-reuse", "model": "gem"}
+
+    # Non-empty mismatched runs never charges another run or totalUsage; empty runs preserves agent total as cumulative.
+    assert await client.usage("bc-reuse", "cr-missing") == ({}, 0.0, True)
+    assert await client.usage("bc-reuse", "cr-empty") == ({"inputTokens": 250}, 2.50, False)
+
+    # Empty runs on a solo agent preserves full agent total ($4.20 / 420) without setting a per-run usage_key.
+    solo_head = head | {"agent_id": "bc-solo", "host": f"{CURSOR}:bc-solo", "run_id": "cr-empty-solo"}
+    solo_paid = await run.cursor_paid(client, solo_head, "cr-empty-solo")
+    assert solo_paid["session_id"] == "bc-solo" and "usage_key" not in solo_paid
+    solo = routed()
+    solo("run.ended", "run-2", outcome="ok")
+    solo("task", "ask-1", brief="solo", role="implement", repo="o/r")
+    solo_rid = next(r.id for r in solo.state.live(Run) if r.role == "implement")
+    solo("run.ended", solo_rid, **run.ending(solo_paid, 0, 1, None))
+    assert solo.state[solo_rid].dollars == pytest.approx(4.20)
+    assert solo.state[solo_rid].tokens == {"gem/input": 420}
+    assert "p" not in (solo.state[solo_rid].usage or {}) and solo.state[solo_rid].usage["c"]
+
+    # Reused agent: per-run cr-1 ($1.00) + cr-2 ($0.60) = $1.60; empty runs totalUsage ($2.50) adds only +$0.90.
+    story = routed()
+    story("run.ended", "run-2", outcome="ok")
+    for rid, expected_d, expected_in in (("cr-1", 1.00, 100), ("cr-2", 0.60, 60)):
+        story("task", "ask-1", brief=f"work {rid}", role="implement", repo="o/r")
+        run_id = next(r.id for r in story.state.live(Run) if r.role == "implement")
+        stream = tmp_path / f"{rid}.jsonl"
+        stream.write_text(json.dumps(head | {"run_id": rid}) + "\n")
+        _, _, end_data = await run.cursor_settle(
+            client, stream, head | {"run_id": rid}, story.state[run_id], status="FINISHED", result="ok"
+        )
+        assert end_data["session"] == "bc-reuse" and end_data["usage_key"] == f"bc-reuse:{rid}"
+        story("run.ended", run_id, **end_data)
+        assert story.state[run_id].dollars == pytest.approx(expected_d)
+        assert story.state[run_id].tokens == {"gem/input": expected_in}
+    assert spend.summary(story.state, story.at)["dollars"] == pytest.approx(1.60)
+
+    story("task", "ask-1", brief="empty runs total", role="implement", repo="o/r")
+    run_empty = next(r.id for r in story.state.live(Run) if r.role == "implement")
+    stream_empty = tmp_path / "cr-empty.jsonl"
+    stream_empty.write_text(json.dumps(head | {"run_id": "cr-empty"}) + "\n")
+    _, _, empty_data = await run.cursor_settle(
+        client, stream_empty, head | {"run_id": "cr-empty"}, story.state[run_empty], status="FINISHED", result="ok"
+    )
+    assert empty_data["session"] == "bc-reuse" and "usage_key" not in empty_data
+    story("run.ended", run_empty, **empty_data)
+    assert story.state[run_empty].dollars == pytest.approx(0.90)
+    assert story.state[run_empty].tokens == {"gem/input": 90}
+    assert spend.summary(story.state, story.at)["dollars"] == pytest.approx(2.50)
+
+    # Distinct later per-run cr-3 ($1.40) admitted after cumulative $2.50 adds full $1.40 -> $3.90; repeat is no-op.
+    story("task", "ask-1", brief="late cr-3", role="implement", repo="o/r")
+    run_late = next(r.id for r in story.state.live(Run) if r.role == "implement")
+    stream_late = tmp_path / "cr-3.jsonl"
+    stream_late.write_text(json.dumps(head | {"run_id": "cr-3"}) + "\n")
+    story("run.started", run_late, stream=str(stream_late), pid=None, host=f"{CURSOR}:bc-reuse", model="gem")
+    story("run.ended", run_late, outcome="stopped")
+    _, _, stop_data = await run.stop("9.0", Effect("run.stop", {"run": run_late}), story.state)
+    paid = {k: stop_data[k] for k in spend.USAGE_FIELDS if stop_data.get(k) is not None}
+    assert paid["usage_key"] == "bc-reuse:cr-3"
+    assert spend.usage_update(story.state, story.state[run_late], paid, story.state.seq + 1, late=True) is not None
+    story("run.usage", run_late, **paid)
+    assert story.state[run_late].dollars == pytest.approx(1.40)
+    assert story.state[run_late].tokens == {"gem/input": 140}
+    assert spend.summary(story.state, story.at)["dollars"] == pytest.approx(3.90)
+    assert spend.usage_update(story.state, story.state[run_late], paid, story.state.seq + 1, late=True) is None
+
+
+@pytest.mark.anyio
+async def test_cursor_mixed_per_run_and_cumulative_reports_preserve_exact_bounds_and_finish_days(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: dict[tuple[str, str | None], list[dict[str, Any]]] = {
+        ("bc-mix", "cr-c"): [{"totalUsage": {"inputTokens": 500, "outputTokens": 100}, "cost": {"chargedCents": 500}}],
+        ("bc-mix", "cr-a"): [
+            {
+                "runs": [
+                    {"id": "cr-a", "usage": {"inputTokens": 300, "outputTokens": 60}, "cost": {"chargedCents": 300}}
+                ]
+            },
+            {
+                "runs": [
+                    {"id": "cr-a", "usage": {"inputTokens": 300, "outputTokens": 60}, "cost": {"chargedCents": 300}}
+                ]
+            },
+            {
+                "runs": [
+                    {"id": "cr-a", "usage": {"inputTokens": 450, "outputTokens": 90}, "cost": {"chargedCents": 450}}
+                ]
+            },
+        ],
+        ("bc-mix", "cr-b"): [
+            {
+                "runs": [
+                    {"id": "cr-b", "usage": {"inputTokens": 300, "outputTokens": 60}, "cost": {"chargedCents": 300}}
+                ]
+            },
+        ],
+        ("bc-days", "cr-2"): [
+            {
+                "runs": [
+                    {"id": "cr-1", "usage": {"inputTokens": 300}, "cost": {"chargedCents": 300}},
+                    {"id": "cr-2", "usage": {"inputTokens": 200}, "cost": {"chargedCents": 200}},
+                ],
+                "totalUsage": {"inputTokens": 500},
+                "cost": {"chargedCents": 500},
+            }
+        ],
+        ("bc-days", "cr-1"): [
+            {
+                "runs": [
+                    {"id": "cr-1", "usage": {"inputTokens": 300}, "cost": {"chargedCents": 300}},
+                    {"id": "cr-2", "usage": {"inputTokens": 200}, "cost": {"chargedCents": 200}},
+                ],
+                "totalUsage": {"inputTokens": 500},
+                "cost": {"chargedCents": 500},
+            }
+        ],
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path.endswith("/usage"):
+            aid = req.url.path.split("/")[3]
+            return httpx.Response(200, json=replies[(aid, req.url.params.get("runId"))].pop(0))
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, handler)
+    client = run.cursor_client()
+
+    async def report(aid: str, rid: str) -> dict[str, Any]:
+        head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:{aid}", "agent_id": aid, "model": "gem"}
+        out = run.ending(await run.cursor_paid(client, head, rid), 0, 1, None)
+        return {k: out[k] for k in (*spend.USAGE_FIELDS, "usage_v") if out.get(k) is not None}
+
+    def new_impl(story: Any, brief: str) -> str:
+        story("task", "ask-1", brief=brief, role="implement", repo="o/r")
+        return max((r.id for r in story.state.live(Run) if r.role == "implement"), key=lambda i: int(i.split("-")[1]))
+
+    # $5 cumulative on C, then earlier per-run $3 on A (charge delta 0, evidence kept!), then earlier $3 on B -> $6.
+    s = routed()
+    s("run.ended", "run-2", outcome="ok")
+    ra, rb, rc = new_impl(s, "a"), new_impl(s, "b"), new_impl(s, "c")
+    s("run.ended", ra, outcome="stopped")
+    s("run.ended", rb, outcome="stopped")
+    s("run.ended", rc, outcome="ok", **(await report("bc-mix", "cr-c")))
+    assert spend.summary(s.state, s.at)["dollars"] == pytest.approx(5.00)
+
+    pa1 = await report("bc-mix", "cr-a")
+    assert spend.usage_update(s.state, s.state[ra], pa1, s.state.seq + 1, late=True) is not None
+    s("run.usage", ra, **pa1)
+    assert s.state[ra].dollars == 0.0 and spend.summary(s.state, s.at)["dollars"] == pytest.approx(5.00)
+    # Repeat of A's $3 is now deduped.
+    assert spend.usage_update(s.state, s.state[ra], await report("bc-mix", "cr-a"), s.state.seq + 1, late=True) is None
+    # Distinct earlier B $3 brings per-run baseline to $6 > $5 -> +$1.00, 600 input / 120 output.
+    s("run.usage", rb, **(await report("bc-mix", "cr-b")))
+    assert spend.summary(s.state, s.at)["dollars"] == pytest.approx(6.00)
+    assert spend.summary(s.state, s.at)["tokens"] == {"input": 600, "output": 120}
+    # Growing per-run on A ($4.50) brings total to $7.50, 750 input / 150 output.
+    s("run.usage", ra, **(await report("bc-mix", "cr-a")))
+    assert spend.summary(s.state, s.at)["dollars"] == pytest.approx(7.50)
+    assert spend.summary(s.state, s.at)["tokens"] == {"input": 750, "output": 150}
+
+    # Cross-day finish attribution preserved when runs + totalUsage are both present.
+    ny = "America/New_York"
+    day1 = datetime(2026, 11, 17, 23, 0, tzinfo=ZoneInfo(ny)).timestamp()
+    day2 = datetime(2026, 11, 18, 1, 0, tzinfo=ZoneInfo(ny)).timestamp()
+    sd = routed()
+    sd.at = day1
+    sd("budget.configured", spend.BUDGET, ceilings=spend.DEFAULT["ceilings"], meta=0.15, zone=ny)
+    sd("run.ended", "run-2", outcome="ok")
+    ad = new_impl(sd, "day1")
+    sd("run.ended", ad, outcome="stopped")
+    sd.at = day2
+    bd = new_impl(sd, "day2")
+    sd("run.ended", bd, outcome="ok", **(await report("bc-days", "cr-2")))
+    sd("run.usage", ad, **(await report("bc-days", "cr-1")))
+    assert spend.summary(sd.state, day1)["dollars"] == pytest.approx(3.00)
+    assert spend.summary(sd.state, day2)["dollars"] == pytest.approx(2.00)
