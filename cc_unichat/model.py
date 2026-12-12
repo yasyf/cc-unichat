@@ -169,6 +169,7 @@ class Run(Subject):
     asks: frozenset[str] = frozenset()
     context: int = 0
     inbox: tuple[int, ...] = ()
+    events: tuple[int, ...] = ()
     read: int = 0
     wakes: frozenset[int] = frozenset()
     warned: bool = False

@@ -316,14 +316,15 @@ def reopen(state: State, event: Event, ask: Ask) -> Result:
 
 
 def deliver(state: State, lane: str, ev: Event, ask: str | None = None, wake: bool = True, live: bool = False) -> State:
-    about = state[lane]
+    about, asks = state[lane], ({ask} if ask else set())
     if live and (run := state.subjects.get(about.run or "")) and run.open:
-        inbox = run.inbox if ev.seq in run.inbox else (*run.inbox, ev.seq)
-        wakes, asks = run.wakes | ({ev.seq} if wake else set()), run.asks | ({ask} if ask else set())
-        return state.put(replace(run, inbox=inbox, wakes=wakes, asks=asks))
+        inbox = run.inbox if ev.seq in run.inbox + run.events else (*run.inbox, ev.seq)
+        wakes = run.wakes | ({ev.seq} if wake and ev.seq not in run.events else set())
+        return state.put(replace(run, inbox=inbox, wakes=wakes, asks=run.asks | asks))
     if not wake:
         return state if ev.seq in about.held + about.pending else state.put(replace(about, held=(*about.held, ev.seq)))
-    return state.put(replace(about, pending=(*about.pending, ev.seq), asks=about.asks | ({ask} if ask else set())))
+    pending = about.pending if ev.seq in about.pending else (*about.pending, ev.seq)
+    return state.put(replace(about, pending=pending, asks=about.asks | asks))
 
 
 def child_of(s: Subject) -> str | None:
@@ -412,7 +413,7 @@ def settle(state: State, lane_id: str, event: Event) -> Result:
         events = list(dict.fromkeys((*lane.held, *lane.pending)))
         run, effect = start(event, "owner", lane_id, lane_id, name=run_id, asks=lane.asks, events=events)
         lane, effects = replace(lane, run=run.id, pending=(), asks=frozenset(), held=()), [*effects, effect]
-        state = state.put(run)
+        state = state.put(replace(run, events=tuple(events)))
     state = state.put(replace(lane, wait=until(lane.run) if lane.run else OWNER))
     for ask in (state[a.id] for a in asks):
         on = waiting(state, ask) | ({lane.run} if lane.run else set())
@@ -492,10 +493,12 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             state = state.put(replace(ask, front=None, wait=until(*done))) if ask.open else state
             return deliver(state, run.lane, event, wake=False), []
         case "owner":
-            state = state.put(replace(state[run.lane], run=None))
-            for s in (s for s in run.inbox[run.read :] if s in run.wakes or f"ask-{s}" not in state.subjects):
+            state, un = state.put(replace(state[run.lane], run=None)), outcome == "unstarted"
+            carry = [*(run.events if un else ()), *run.inbox[0 if un else run.read :]]
+            for s in (s for s in carry if un and s in run.events or s in run.wakes or f"ask-{s}" not in state.subjects):
                 state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
-            return settle(retried(state, event, run), run.lane, event)
+            re = replace(event, seq=run.events[-1]) if un and run.events else event
+            return settle(retried(state, re, run), run.lane, event)
         case _:
             task, effects, kept = state[run.about], [], False
             if task.open:
@@ -758,22 +761,16 @@ def task(state: State, event: Event) -> Result:
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
     task, why = state[event.subject], event.data.get("why") or ""
-    norm, prev = " ".join(why.split()), " ".join((task.why or "").split())
-    tell = event.kind != "judge.answered" and task.role != "parent" and bool(norm) and norm != prev
+    tell = event.kind != "judge.answered" and task.role != "parent" and bool(why.strip())
+    if not task.open and not tell:
+        return state, []
+    runs = [r for r in state.live(Run) if task.open and r.about == task.id and r.role != "judge"]
+    stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=Wait(deadline=event.at + CHECK_LEASE)) for r in runs]
+    out = "answered" if (parent := task.role == "parent") else "stopped"
+    state = state.put(replace(task, why=why, **({"wait": None, "outcome": out} if task.open else {})), *stopped)
     ask_id = task.ask if isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open else None
-    if not task.open:  # a late Stop still reaches the coordinator: its reason may ask for more than this task
-        if not tell:
-            return state, []
-        state = deliver(state.put(replace(task, why=why)), task.lane, event, ask_id, live=True)
-        return settle(state, task.lane, event)
-    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
-    lease = Wait(deadline=event.at + CHECK_LEASE)
-    stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
-    out = "answered" if (parent_task := task.role == "parent") else "stopped"
-    state = state.put(replace(task, wait=None, outcome=out, why=why), *stopped)
-    left = ask_id is not None and not waiting(state, ask)
-    if tell or parent_task or (state[task.lane].run is None and left):
-        state = deliver(state, task.lane, event, task.ask if parent_task else ask_id, live=tell)
+    if tell or parent or (task.open and state[task.lane].run is None and ask_id and not waiting(state, ask)):
+        state = deliver(state, task.lane, event, task.ask if parent else ask_id, live=tell)
     state, effects = settle(state, task.lane, event)
     return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 

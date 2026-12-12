@@ -321,19 +321,6 @@ async def environment(run: str, role: str) -> dict[str, str]:
     return inherited | session["env"] | profile.get("env", {}) | {"CCU_RUN": run} | hooks | extra
 
 
-def stop_context(state: State, task: Task) -> dict[str, Any]:
-    live_ask = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open
-    cmd = f"ccu task {task.ask} ..." if live_ask else f"ccu ask {task.lane} ... then ccu task"
-    same = (t for t in state.live(Task) if t.lane == task.lane and t.id != task.id and t.role != "parent")
-    open_tasks = [
-        {"id": t.id, "ask": t.ask, "role": t.role, "title": t.title or t.brief.split("\n", 1)[0][:120]}
-        for t in sorted((t for t in same if t.wait.deadline is None), key=lambda t: t.ask != task.ask)
-    ]
-    hint = f"Stopped run never reads WHY. Queue requested follow-up via `{cmd}` if not queued; none for explanations."
-    out = {"task": task.id, "ask": task.ask, "role": task.role, "brief": task.brief[:200], "instruction": hint}
-    return out | ({"open_tasks": open_tasks} if open_tasks else {})
-
-
 def returned(state: State, event: Event) -> dict[str, Any]:
     pid = f"post-{event.seq}" if event.kind == "say" else reduce.post_id(event) or event.subject
     if isinstance(p := state.subjects.get(pid), Post) and (p.returned or event.kind == "deadline.fired" and not p.open):
@@ -345,10 +332,8 @@ def returned(state: State, event: Event) -> dict[str, Any]:
     if event.kind == "run.alive" and isinstance(r := state.subjects.get(event.subject), Run) and r.warned:
         hours = round((event.at - r.started) / 3600, 1) if r.started is not None else 0.0
         return {"long_running": {"task": r.about, "hours": hours, "host": r.host}}
-    if event.kind == "deadline.fired" and isinstance(task := state.subjects.get(event.subject), Task):
+    if event.kind in ("deadline.fired", "task.stopped") and isinstance(task := state.subjects.get(event.subject), Task):
         return {"task": task.id, "brief": task.brief}
-    if event.kind == "task.stopped" and isinstance(t := state.subjects.get(event.subject), Task) and t.role != "parent":
-        return stop_context(state, t)
     if event.kind in ("run.ended", "deadline.fired") and isinstance(r := state.subjects.get(event.subject), Run):
         if r.open or not isinstance(task := state.subjects.get(r.about), Task):
             return {}
