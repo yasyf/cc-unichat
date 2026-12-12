@@ -54,12 +54,17 @@ def run_fenced(state: State, run: Run) -> bool:
 
 
 def latest_run(state: State, task_id: str) -> Run | None:
-    t = state.subjects.get(task_id)
-    fence = t.needs.get("fence_seq", 0) if isinstance(t, Task) else 0
+    if not isinstance(t := state.subjects.get(task_id), Task) or t.open or t.outcome != "ok":
+        return None
+    fence = t.needs.get("fence_seq", 0)
     runs = [
         r
         for r in state.of(Run)
-        if r.about == task_id and r.role != "judge" and r.finished is not None and seq(r.id) >= fence
+        if r.about == task_id
+        and r.role != "judge"
+        and r.finished is not None
+        and r.outcome == "ok"
+        and seq(r.id) >= fence
     ]
     return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
 
@@ -71,7 +76,12 @@ def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
         case Task() as t:
             if always:
                 return "ready" if not t.open or failed_ancestor(state, t) else "waiting"
-            return "waiting" if t.open else "ready" if t.outcome == "ok" else (t.outcome or "failed")
+            if t.open or t.outcome != "ok":
+                return "waiting" if t.open else (t.outcome or "failed")
+            if isinstance(work := state.subjects.get(t.needs.get("work") or ""), Task):
+                if work.open or work.outcome != "ok" or t.needs.get("round", 0) != work.needs.get("round", 0):
+                    return "stale" if work.open or work.outcome == "ok" else (work.outcome or "failed")
+            return "ready"
         case Decision() as d:
             return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
         case _:
@@ -90,7 +100,8 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
     waiting, failed = blockers(state, task)
     if not (waiting or failed):
         return {}
-    live, need = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}, {*waiting, *failed}
+    live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge" and not run_fenced(state, r)}
+    need = {*waiting, *failed}
 
     def label(d: str) -> str:
         match state.subjects.get(d):
@@ -98,7 +109,7 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
                 return "open" if dec.open else "withdrawn"
             case Task() as t:
                 if not t.open:
-                    return t.outcome or "failed"
+                    return dep_state(state, d)
                 return "running" if d in live else "blocked" if any(blockers(state, t)) else "queued"
             case _:
                 return "missing"
@@ -134,21 +145,58 @@ def queued(state: State) -> list[Task]:
     )
 
 
+def verified_evidence(state: State, dep: Task, last: Run) -> dict[str, Any] | None:
+    work, wrun, checks = dep, last, []
+    if dep.needs.get("node") in ("check", "review"):
+        if not isinstance(work := state.subjects.get(dep.needs.get("work") or ""), Task):
+            return None
+        rnd, cids = work.needs.get("round", 0), list(work.needs.get("checks") or ())
+        if dep.needs.get("round", 0) != rnd or (wrun := latest_run(state, work.id)) is None:
+            return None
+        if dep.needs.get("node") == "check":
+            if dep.id not in cids:
+                return None
+            cids = cids[: cids.index(dep.id) + 1]
+        for cid in cids:
+            c = state.subjects.get(cid)
+            if not isinstance(c, Task) or c.needs.get("round", 0) != rnd or c.needs.get("advised"):
+                return None
+            if (cr := latest_run(state, c.id)) is None:
+                return None
+            checks.append(
+                {
+                    "id": c.needs.get("check_id", c.id),
+                    "task": c.id,
+                    "outcome": c.outcome,
+                    "run": cr.id,
+                    "result": cr.result,
+                }
+            )
+    row: dict[str, Any] = {
+        "id": work.id,
+        "kind": "task",
+        "role": work.role,
+        "title": work.title or work.brief[:160],
+        "outcome": work.outcome,
+        "run": wrun.id,
+        "result": wrun.result,
+    }
+    if dep.id != work.id:
+        row |= {"gate": dep.id} | ({"checks": checks} if checks else {})
+    if dep.needs.get("node") == "review":
+        rev: dict[str, Any] = {"id": dep.id, "role": dep.role, "outcome": dep.outcome, "run": last.id}
+        rev |= {k: v for k, v in (("verdict", dep.needs.get("verdict")), ("result", last.result)) if v is not None}
+        row["review"] = rev
+    return row
+
+
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for d in deps(task):
         match state.subjects.get(d):
-            case Task(wait=None) as dep:
-                last = latest_run(state, dep.id)
-                row = {"id": dep.id, "kind": "task", "role": dep.role, "title": dep.title or dep.brief[:160]}
-                rows.append(
-                    row
-                    | {
-                        "outcome": dep.outcome,
-                        "run": last.id if last else None,
-                        "result": last.result if last else dep.why,
-                    }
-                )
+            case Task(wait=None, outcome="ok") as dep if not dep.needs.get("advised"):
+                if (last := latest_run(state, dep.id)) is not None and (row := verified_evidence(state, dep, last)):
+                    rows.append(row)
             case Decision(wait=None, answer=str() as ans, closed=None) as dec:
                 row = {"id": dec.id, "kind": "decision", "title": dec.title or dec.doc.get("title")}
                 rows.append(row | {"answer": ans, "picked": list(dec.picked)})
