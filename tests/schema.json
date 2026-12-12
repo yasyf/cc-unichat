@@ -200,6 +200,10 @@
       "default": false,
       "type": "float"
     },
+    "meta_day": {
+      "default": true,
+      "type": "Mapping[str, Any] | None"
+    },
     "meta_raises": {
       "default": true,
       "type": "bool"

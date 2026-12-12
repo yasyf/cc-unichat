@@ -29,6 +29,7 @@ class Budget(Subject):
     caps: Mapping[str, int] | int | None = None
     job_caps: int | None = None
     repo_caps: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    meta_day: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -106,16 +107,43 @@ def spent(state: State, at: float, zone: str) -> list[Run]:
     return [*done, *(r for r in state.live(Run) if r.held is None)]
 
 
+def kept_day(plan: Budget | Subject | None, day: str) -> Mapping[str, Any] | None:
+    return plan.meta_day if isinstance(plan, Budget) and (plan.meta_day or {}).get("day") == day else None
+
+
+def raises(state: State, key: str, day: str) -> list[Raise]:
+    over = kept_day(budget(state), day) if key == "meta" else None
+    after = over["seq"] if over else -1
+    return [r for r in state.of(Raise) if r.key == key and r.day == day and seq(r.id) > after]
+
+
 def ceiling(state: State, key: str, at: float) -> float:
-    day, typed = today(at, budget(state).zone), re.compile(rf"{RAISE} \$([\d,]+) today")
-    raises = [(r, typed.fullmatch(r.answer or "")) for r in state.of(Raise) if r.key == key and r.day == day]
-    raised = [r.amount if r.answer == r.label else float(m[1].replace(",", "")) for r, m in raises if m]
-    return allowance(state, key, at) + sum(raised)
+    plan, typed = budget(state), re.compile(rf"{RAISE} \$([\d,]+) today")
+    day, rank = today(at, plan.zone), str(getattr(state.subjects.get(META), "rank", 2))
+    matched = [(r, typed.fullmatch(r.answer or "")) for r in raises(state, key, day)]
+    raised = [r.amount if r.answer == r.label else float(m[1].replace(",", "")) for r, m in matched if m]
+    over = kept_day(plan, day) if key == "meta" else None
+    base = min(float(over["ceiling"]), ceiling(state, rank, at)) if over else allowance(state, key, at)
+    return base + sum(raised)
 
 
 def allowance(state: State, key: str, at: float) -> float:
     plan, rank = budget(state), str(getattr(state.subjects.get(META), "rank", 2))
     return plan.meta * ceiling(state, rank, at) if key == "meta" else plan.ceilings[key]
+
+
+def ceiling_refusal(state: State, data: Mapping[str, Any], at: float) -> str | None:
+    amt, src, day = data.get("ceiling"), data.get("source"), data.get("day")
+    if type(amt) not in (int, float) or not (0 < amt < float("inf")):
+        return "ceiling must be a positive dollar amount"
+    if not isinstance(src, str) or not src.strip():
+        return "source must name the owner authorization"
+    plan, rank = budget(state), str(getattr(state.subjects.get(META), "rank", 2))
+    cur = today(at, plan.zone)
+    if not isinstance(day, str) or day != cur:
+        return f"day must be today ({cur} in {plan.zone}), not {day!r}"
+    cap = ceiling(state, rank, at)
+    return f"meta ceiling ${amt:,.2f} exceeds rank {rank} ceiling ${cap:,.2f}" if float(amt) > cap else None
 
 
 def used(state: State, key: str, at: float) -> float:
@@ -206,7 +234,7 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
 def tell(state: State, event: Event, run: Run, key: str) -> Result:
     day, plan = today(event.at, budget(state).zone), budget(state)
     ask = ask_of(state, run.id) or max((a.id for a in state.of(Ask) if a.lane == run.lane), key=seq, default=None)
-    if not run.lane or run.lane not in state.subjects or any(r.key == key and r.day == day for r in state.of(Raise)):
+    if not run.lane or run.lane not in state.subjects or raises(state, key, day):
         return state, []
     if not isinstance(state.subjects.get(ask or ""), Ask):
         return state, []
@@ -231,6 +259,7 @@ def configured(state: State, event: Event) -> Result:
     data, ceilings = event.data, {str(rank): float(dollars) for rank, dollars in event.data["ceilings"].items()}
     wait, get = Wait(deadline=bounds(event.at, data["zone"])[1]), data.get
     optional = {k: get(k) for k in ("caps", "long_run_hours", "job_caps")} | {"repo_caps": get("repo_caps") or {}}
+    optional["meta_day"] = kept_day(was, today(event.at, data["zone"]))
     plan = Budget(id=BUDGET, wait=wait, ceilings=ceilings, meta=data["meta"], zone=data["zone"], **optional)
     lane = state.subjects.get(META) or Lane(id=META, wait=OWNER, channel=dashboard(META))
     state = state.put(plan, replace(lane, channel=data.get("channel", lane.channel)))
@@ -240,6 +269,20 @@ def configured(state: State, event: Event) -> Result:
     return state, [*regrade, *more]
 
 
+@on("budget.ceiling")
+def meta_ceiling(state: State, event: Event) -> Result:
+    if why := ceiling_refusal(state, event.data, event.at):
+        raise ValueError(why)
+    plan, data = budget(state), event.data
+    day = data["day"]
+    over = dict(day=day, ceiling=float(data["ceiling"]), source=data["source"].strip(), at=event.at, seq=event.seq)
+    state, effects = state.put(replace(plan, wait=Wait(deadline=bounds(event.at, plan.zone)[1]), meta_day=over)), []
+    for r in [r for r in state.live(Raise) if r.key == "meta" and r.day == day]:
+        state, more = reduce.withdraw(state, event, r.id, "superseded")
+        effects += more
+    return state, effects
+
+
 @on("run.held")
 def unlaunched(state: State, event: Event) -> Result:
     if not (run := state[event.subject]).open or run.held is not None or not state[run.about].open:
@@ -247,8 +290,13 @@ def unlaunched(state: State, event: Event) -> Result:
     return state.put(replace(run, held=dict(event.data), started=None)), []
 
 
+def roll(state: State, event: Event, plan: Budget) -> Result:
+    wait = Wait(deadline=bounds(event.at, plan.zone)[1])
+    return state.put(replace(plan, wait=wait, meta_day=kept_day(plan, today(event.at, plan.zone)))), []
+
+
 AFTER.extend([record, gate])
-WAKE[Budget] = lambda s, e, p: (s.put(replace(p, wait=Wait(deadline=bounds(e.at, p.zone)[1]))), [])
+WAKE[Budget] = roll
 
 
 def model_of(run: Run) -> str | None:
