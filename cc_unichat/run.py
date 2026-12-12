@@ -967,7 +967,7 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
             return closed(path, run.id, kw.get("found"), why=f"lost: cursor agent {aid} is gone (404)")
         status, res = info.get("status", status or ""), info.get("result") if res is None else res
         if status not in TERMINAL:
-            out = {"progress": kw.get("progress") or status}
+            out = {"progress": kw.get("progress") or status} | ({"empty": True} if kw.get("empty") else {})
             return "run.alive", run.id, out | ({"offset": path.stat().st_size} if kw.get("offset") else {})
     if done := ended_from(run, inspect_stream(path), path):
         return done
@@ -1172,19 +1172,19 @@ class CursorHost(Host):
                         return "run.alive", run.id, {"offset": stream.stat().st_size} | step
                     except StopAsyncIteration:
                         break
+                    if kind == "done":
+                        break
                     entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
                     with stream.open("a") as out:
                         out.write(json.dumps(entry) + "\n")
                     saw, progress = True, summary(entry) or progress
-                    if kind == "done":
-                        break
                     if (kind == "status" and data.get("status") in TERMINAL) or kind in ("result", "error"):
                         st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
                         txt = (data.get("message") or data.get("code")) if kind == "error" else data.get("text")
                         return await cursor_settle(client, stream, head, run, status=st, result=txt)
         except httpx.HTTPError:
             pass
-        return await cursor_settle(client, stream, head, run, progress=progress, offset=saw)
+        return await cursor_settle(client, stream, head, run, progress=progress, offset=True, empty=not saw)
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         aid, client = head["agent_id"], cursor_client()

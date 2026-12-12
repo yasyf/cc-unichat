@@ -1212,9 +1212,17 @@
       "default": true,
       "type": "int"
     },
+    "refollow": {
+      "default": true,
+      "type": "int | None"
+    },
     "result": {
       "default": true,
       "type": "str | None"
+    },
+    "retries": {
+      "default": true,
+      "type": "int"
     },
     "role": {
       "default": false,

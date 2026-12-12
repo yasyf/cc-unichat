@@ -483,7 +483,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
     data = event.data
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
-    run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
+    run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text, refollow=None)
     state = state.put(replace(run, finished=event.at, context=data.get("context", run.context)))
     match run.role:
         case "side":
@@ -554,6 +554,9 @@ def fired(state: State, event: Event) -> Result:
             return route(state, event, subject, card.lane if isinstance(card, Decision) else MAIN)
         case Run(stream=None):
             return ended(state, event, subject, "lost", "lost: run never started")
+        case Run(refollow=int(off)) if not task_stopped(state, subject):
+            ready = replace(subject, refollow=None, wait=Wait(deadline=event.at + RUN_LEASE))
+            return state.put(ready), [follow(ready, off)]
         case Run():
             stopped = task_stopped(state, subject)
             if subject.lapses >= HEARTBEAT_LIMIT:
@@ -609,7 +612,8 @@ def started(state: State, event: Event) -> Result:
 def daemon_started(state: State, event: Event) -> Result:
     live, d = [r for r in state.live(Run) if r.held is None and not task_stopped(state, r)], event.data
     filled, seen, has_seen = d.get("answered_at", {}), set(d.get("following", ())), "following" in d
-    updates: list[Subject] = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
+    lease = Wait(deadline=event.at + RUN_LEASE)
+    updates: list[Subject] = [replace(r, lapses=0, refollow=None, retries=0, wait=lease) for r in live]
     updates += [replace(state[id], answered_at=at) for id, at in filled.items()]
     effects = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None]
     effects += [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen]
@@ -635,11 +639,16 @@ def daemon_started(state: State, event: Event) -> Result:
 def alive(state: State, event: Event) -> Result:
     if not (run := state[event.subject]).open or task_stopped(state, run):
         return state, []
-    data, lease, step = event.data, Wait(deadline=event.at + RUN_LEASE), event.data.get("progress") or run.progress
+    data, off, step = event.data, event.data.get("offset"), event.data.get("progress") or run.progress
+    empty = bool(data.get("empty")) and off is not None
+    delay = min(CHECK_LEASE, 2.0 ** min(run.retries, 6)) if empty else RUN_LEASE
+    lease = run.wait if off is None and run.refollow is not None else Wait(deadline=event.at + delay)
+    refollow = off if empty else None if off is not None else run.refollow
+    retries = run.retries + 1 if empty else 0 if off is not None else run.retries
     stepped = event.at if step != run.progress else run.stepped
     run = replace(run, wait=lease, progress=step, stepped=stepped, pid=data.get("pid", run.pid))
-    run = replace(run, lapses=0, context=data.get("context", run.context))
-    effects = [follow(run, data["offset"])] if "offset" in data else []
+    run = replace(run, lapses=0, context=data.get("context", run.context), refollow=refollow, retries=retries)
+    effects = [follow(run, off)] if off is not None and not empty else []
     hours = getattr(state.subjects.get("budget"), "long_run_hours", None)
     over = hours and hours > 0 and not run.warned and run.started is not None
     if over and event.at - run.started >= float(hours) * 3600:
@@ -764,7 +773,7 @@ def stop_task(state: State, event: Event) -> Result:
         return state, []
     runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     lease = Wait(deadline=event.at + CHECK_LEASE)
-    stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
+    stopped = [replace(r, held=None, refollow=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"
     state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
