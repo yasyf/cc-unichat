@@ -687,7 +687,9 @@ def test_score_trace_flags_per_run_stop_at_twice_gold_wakes_or_45_min() -> None:
         wid = case.wakes[min(i, len(case.wakes) - 1)].id
         t = case.wakes[0].at + i * 60.0
         seq += 1
-        wake_events.append(DriveEvent(seq=seq, at=t, wake_id=wid, actor="environment", kind="wake.started", subject=wid))
+        wake_events.append(
+            DriveEvent(seq=seq, at=t, wake_id=wid, actor="environment", kind="wake.started", subject=wid)
+        )
         seq += 1
         wake_events.append(
             DriveEvent(
@@ -720,7 +722,9 @@ def test_score_trace_flags_per_run_stop_at_twice_gold_wakes_or_45_min() -> None:
     seq = 0
     for w in case.wakes:
         seq += 1
-        wall_events.append(DriveEvent(seq=seq, at=w.at, wake_id=w.id, actor="environment", kind="wake.started", subject=w.id))
+        wall_events.append(
+            DriveEvent(seq=seq, at=w.at, wake_id=w.id, actor="environment", kind="wake.started", subject=w.id)
+        )
         seq += 1
         wall_events.append(
             DriveEvent(

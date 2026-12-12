@@ -808,6 +808,8 @@ class MatchPlan:
             errors.append(f"duplicate orders in plan: {list(self.orders)}")
         if len(expected_configs) != len(self.configs):
             errors.append(f"duplicate configs in plan: {list(self.configs)}")
+        if self.repeats < 1:
+            errors.append(f"repeats must be >= 1, got {self.repeats}")
         if len(self.orders) != self.repeats:
             errors.append(
                 f"repeat/order pairing mismatch: {self.repeats} repeats requires exactly {self.repeats} "
@@ -960,7 +962,11 @@ class MatchPlan:
             )
         elif require_full_pilot and self.repeats != PRICED_PILOT_REPEATS:
             errors.append(f"incomplete pilot: got {self.repeats} repeats, expected {PRICED_PILOT_REPEATS}")
-        expected_orders = REQUIRED_ORDERS if require_full_pilot else REQUIRED_ORDERS[: min(self.repeats, len(REQUIRED_ORDERS))]
+        expected_orders = (
+            REQUIRED_ORDERS
+            if require_full_pilot
+            else REQUIRED_ORDERS[: min(max(self.repeats, 0), len(REQUIRED_ORDERS))]
+        )
         if tuple(self.orders) != expected_orders:
             errors.append(f"orders {list(self.orders)} do not match required {list(expected_orders)}")
         if len(self.configs) > len(expected_efforts):
@@ -973,7 +979,7 @@ class MatchPlan:
             )
         if self.dual_judge_calls_max > MAX_MATCHED_JUDGE_CALLS:
             errors.append(
-                f"pilot widened: {self.dual_judge_calls_max} matched judging calls exceeds max {MAX_MATCHED_JUDGE_CALLS}"
+                f"pilot widened: {self.dual_judge_calls_max} judging calls exceeds max {MAX_MATCHED_JUDGE_CALLS}"
             )
         return errors
 
@@ -1177,8 +1183,8 @@ class StagedPilotPlan:
         return errors
 
     def to_dict(self) -> dict[str, Any]:
-        repeat_1_runs = sum(len(s.runs) for s in self.stages if s.kind == "repeat" and all(r.repeat == 1 for r in s.runs))
-        repeat_2_runs = sum(len(s.runs) for s in self.stages if s.kind == "repeat" and all(r.repeat == 2 for r in s.runs))
+        repeat_1_runs = sum(1 for s in self.stages if s.kind == "repeat" for r in s.runs if r.repeat == 1)
+        repeat_2_runs = sum(1 for s in self.stages if s.kind == "repeat" for r in s.runs if r.repeat == 2)
         return {
             "cases": list(self.match_plan.cases),
             "orders": list(self.match_plan.orders),
@@ -1508,7 +1514,10 @@ def build_staged_pilot_plan(
                 "Run 4 scripted gold checks (one per case) and validate graphs, fixed completion orders, "
                 "matched digests, and resolved efforts."
             ),
-            gate="All 4 scripted gold checks and offline validations green; merged runtime installed and tested (ruling 108086).",
+            gate=(
+                "All 4 scripted gold checks and offline validations green; "
+                "merged runtime installed and tested (ruling 108086)."
+            ),
             counts_toward_matched_scores=False,
             runs=(),
             scripted_checks=plan.cases,
@@ -1516,7 +1525,10 @@ def build_staged_pilot_plan(
         PilotStage(
             id="stage-1-smoke",
             kind="smoke",
-            description=f"3 unscored smoke runs ({smoke_case}@{smoke_order}, one per model), excluded from matched scores.",
+            description=(
+                f"3 unscored smoke runs ({smoke_case}@{smoke_order}, one per model), "
+                "excluded from matched scores."
+            ),
             gate=(
                 "All 3 smoke traces validate cleanly with expected effort bindings and zero identity leaks; "
                 "smoke runs are never reused in repeat 1 or matched scores."

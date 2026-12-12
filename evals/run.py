@@ -2534,17 +2534,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     dv_p = drives_sub.add_parser("validate", help="Validate offline drive cases, graphs, orders, and matched inputs.")
     dv_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
-    dv_p.add_argument("--repeat", type=int, default=2, help="Matched repeats (1=order-a, 2=order-a then order-b; max 2).")
+    dv_p.add_argument(
+        "--repeat",
+        type=int,
+        default=2,
+        help="Matched repeats (1=order-a, 2=order-a then order-b; max 2).",
+    )
     dv_p.set_defaults(func=cmd_drives_validate)
 
     dp_p = drives_sub.add_parser("plan", help="Emit the matched Astra/Carbon/Fable offline comparison matrix.")
     dp_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
     dp_p.add_argument("--configs", help="Optional comma-separated config names from evals/models.toml.")
-    dp_p.add_argument("--repeat", type=int, default=2, help="Matched repeats (1=order-a, 2=order-a then order-b; max 2).")
+    dp_p.add_argument(
+        "--repeat",
+        type=int,
+        default=2,
+        help="Matched repeats (1=order-a, 2=order-a then order-b; max 2).",
+    )
     dp_p.add_argument(
         "--staged",
         action="store_true",
-        help="Emit the staged pilot plan (4 scripted gold checks, 3 unscored smoke, 12 order-a repeat 1, 12 order-b repeat 2).",
+        help="Emit staged pilot plan (4 scripted gold, 3 unscored smoke, 12 order-a repeat 1, 12 order-b repeat 2).",
     )
     dp_p.set_defaults(func=cmd_drives_plan)
 

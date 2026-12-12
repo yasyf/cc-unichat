@@ -422,6 +422,25 @@ def test_blind_bundle_rejects_duplicate_cells_and_smoke_traces() -> None:
             TARGET_CONFIGS,
         )
 
+    # Verify unseal_and_compare also rejects smoke (repeat=0), third repeat (repeat=3), and wrong order pairing
+    for bad_entry, pattern in (
+        (replace(orig_entries[0], blind_id="cand-smoke", repeat=0), "smoke/non-pilot"),
+        (replace(orig_entries[0], blind_id="cand-rep3", repeat=3), "no automatic third repeat"),
+        (replace(orig_entries[0], blind_id="cand-wrong-ord", repeat=1, order_id="order-b"), "must use 'order-a'"),
+    ):
+        bad_key = BlindKey(
+            seed=single_bundle.blind_key.seed,
+            judge_slots=single_bundle.blind_key.judge_slots,
+            entries=(bad_entry,),
+        )
+        with pytest.raises(ValueError, match=pattern):
+            unseal_and_compare(
+                bad_key,
+                {"judge-a": {bad_entry.blind_id: sample_verdict}, "judge-b": {}},
+                cases_by_id,
+                TARGET_CONFIGS,
+            )
+
 
 def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parent.parent
