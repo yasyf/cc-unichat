@@ -42,19 +42,15 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
     run, lane = (r := subjects.get(data.get("run"))), r.lane if isinstance(r, Run) else None
     if local and isinstance(run, Run) and hosts.host(run) == "remote":
         return f"{run.id} is a remote run and must call the daemon over the tailnet"
-    if kind == "task.stopped":
-        if not isinstance(target := subjects.get(subject), Task):
-            return f"{subject} is not a task"
-        parent_reply = target.role == "parent" and state[target.lane].parent == lane
-        ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
-        return None if ok else f"{subject} is outside this run's lane"
-    if kind in ("lane.stopped", "task.updated"):
+    if kind in ("task.stopped", "lane.stopped", "task.updated"):
         t = subjects.get(subject)
+        if kind == "task.stopped" and not isinstance(t, Task):
+            return f"{subject} is not a task"
         ok_lanes = (
             (t.id, t.parent)
             if kind == "lane.stopped" and isinstance(t, Lane)
-            else (t.lane,)
-            if kind == "task.updated" and isinstance(t, Task)
+            else (t.lane, *((state[t.lane].parent,) if kind == "task.stopped" and t.role == "parent" else ()))
+            if kind != "lane.stopped" and isinstance(t, Task)
             else ()
         )
         if ok_lanes and not ((local and not data.get("run")) or bool(lane and lane in ok_lanes)):
