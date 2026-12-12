@@ -1046,12 +1046,7 @@ async def test_implement_checks_and_isolated_review_bind_to_pushed_revision_and_
     assert got["head"] == work_sha and got["app"] == 'VALUE = "work-v1"\n'
     assert got["system"] == run.VERIFY_RULES
     vin = json.loads(got["stdin"])
-    assert vin["revision"]["repo"] == "acme/app"
-    assert vin["revision"]["sha"] == work_sha
-    assert vin["revision"]["branch"] == "feat/work"
-    assert vin["revision"]["base"] == base_sha
-    assert vin["revision"]["files"] == ["M\tapp.py"]
-    assert '-VALUE = "base"' in vin["revision"]["diff"] and '+VALUE = "work-v1"' in vin["revision"]["diff"]
+    assert vin["revision"] == {"repo": "acme/app", "sha": work_sha, "branch": "feat/work"}
     assert vin["checks"][0]["id"] == "unit" and vin["checks"][0]["outcome"] == "ok"
     assert "remotes" not in got["stdin"]
     # Local clone stayed on main (base_sha), untouched.

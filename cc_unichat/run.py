@@ -55,8 +55,13 @@ VERIFY_RULES = (
     "Verify the artifact and checked-out revision (when provided) strictly against the provided criteria "
     "and return only a json:ccu-verdict block."
 )
-ISOLATED_DROP = tuple("CLAUDE_CODE_SESSION CLAUDECODE CCU_ HOOKS_ CAPT_HOOK_ SLACK_ AWS_ GH_ GITHUB_".split())
-ISOLATED_KEYS = frozenset("CURSOR_API_KEY CEREBRAS_API_KEY GIT_ASKPASS SSH_AUTH_SOCK".split())
+ISOLATED_ENV = frozenset(
+    "PATH HOME USER LOGNAME SHELL TERM LANG LC_ALL LC_CTYPE TMPDIR TEMP TMP TZ "
+    "XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME".split()
+)
+ISOLATED_BLOCKED = tuple("CCU_ HOOKS_ CAPT_HOOK_ CLAUDECODE CLAUDE_CODE_SESSION SLACK_ AWS_ GH_ GITHUB_".split())
+ISOLATED_SUFFIX = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+ISOLATED_DROP_KEYS = frozenset("GIT_ASKPASS SSH_AUTH_SOCK".split())
 Spool = tuple[dict[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
 
 
@@ -338,13 +343,44 @@ async def inherited_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)}
 
 
+def isolated_env_parts(role: str, *, local: bool) -> tuple[frozenset[str], dict[str, str]]:
+    session, profile = PROFILES["session"], PROFILES["role"][role]
+    blocked = config.kept() | set(config.settings()["secrets"])
+    allow = ISOLATED_ENV - blocked
+    extra = (
+        {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if local and codex.is_codex(profile["model"]) else {}
+    )
+    merged = session["env"] | profile.get("env", {}) | extra
+    over = {
+        k: v
+        for k, v in merged.items()
+        if k not in (blocked | ISOLATED_DROP_KEYS)
+        and not k.startswith(ISOLATED_BLOCKED)
+        and not k.endswith(ISOLATED_SUFFIX)
+    }
+    return allow, over
+
+
+def isolated_exec(role: str) -> str:
+    allow, over = isolated_env_parts(role, local=False)
+    extra = " ".join(shlex.quote(f"{k}={v}") for k, v in over.items())
+    return (
+        "unset IFS; _n=$#; "
+        f"for _k in {' '.join(sorted(allow))}; do "
+        """eval '[ -n "${'"$_k"'+x}" ] && set -- "$@" "'"$_k"'=$'"$_k"'"'; """
+        "done; "
+        + (f'set -- "$@" {extra}; ' if extra else "")
+        + 'while [ "$_n" -gt 0 ]; do set -- "$@" "$1"; shift; _n=$((_n - 1)); done; '
+        'exec env -i "$@"'
+    )
+
+
 async def environment(run: str, role: str, *, isolated: bool = False) -> dict[str, str]:
+    if isolated:
+        allow, over = isolated_env_parts(role, local=True)
+        return {k: v for k, v in os.environ.items() if k in allow} | over
     session, profile = PROFILES["session"], PROFILES["role"][role]
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if codex.is_codex(profile["model"]) else {}
-    if isolated:
-        drop = config.kept() | set(config.settings()["secrets"]) | ISOLATED_KEYS
-        merged = dict(os.environ) | session["env"] | profile.get("env", {}) | extra
-        return {k: v for k, v in merged.items() if k not in drop and not k.startswith(ISOLATED_DROP)}
     inherited = await inherited_env()
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
@@ -401,12 +437,11 @@ def prompt(
     *,
     changed: Mapping[str, Any] | None = None,
     notes: Mapping[str, str] | None = None,
-    revision: Mapping[str, Any] | None = None,
 ) -> bytes:
     from .cli import usage
 
     if isinstance(sub := state.subjects.get(data["about"]), Task) and sub.needs.get("isolated"):
-        return json.dumps(drive.verifier_input(state, sub, revision=revision), default=sorted).encode()
+        return json.dumps(drive.verifier_input(state, sub), default=sorted).encode()
 
     log, run = Log(HOME / "log.db"), state[data["run"]]
     inbox = [s for s in run.inbox[run.read :] if s not in data.get("events", [])]
@@ -459,18 +494,21 @@ def box_script(command: str, ref: str | None = None, repo: str | None = None, *,
         at = f"cd {checkout}"
     else:
         tree, url = f"~/box/{shlex.quote(repo.rpartition('/')[2])}", shlex.quote(f"https://github.com/{repo}")
-        at = f"git init -q {tree} && cd {tree} && git remote add origin {url}"
+        clean = f"rm -rf {tree} && " if sha is not None else ""
+        at = f"{clean}git init -q {tree} && cd {tree} && git remote add origin {url}"
     if sha is not None:
         qsha = shlex.quote(sha)
         direct = f'git fetch -q --depth 1 origin {qsha} && [ "$(git rev-parse FETCH_HEAD^{{commit}})" = {qsha} ]'
         if ref:
             fb = f"git fetch -q origin {shlex.quote(ref)} && git merge-base --is-ancestor {qsha}^{{commit}} FETCH_HEAD"
-            fetch = f"(({direct}) || ({fb})) && git checkout -q {qsha}"
+            got = f"{{ {{ {direct}; }} || {{ {fb}; }}; }}"
         else:
-            fetch = f"{direct} && git checkout -q {qsha}"
-        return f"{at} && {fetch} && {command}"
+            got = direct
+        fetch = f'{got} && git checkout -qf --detach {qsha} && [ "$(git rev-parse HEAD)" = {qsha} ]'
+        return f"{{ {at} && {fetch}; }} </dev/null && {{\n{command}\n}}"
     fetch = f"git fetch -q --depth 1 origin {shlex.quote(ref or 'HEAD')} && git checkout -q FETCH_HEAD"
-    return f"{at} && {fetch} && {command}"
+    body = f"{{\n{command}\n}}" if any(c in command for c in ";\n|&") else command
+    return f"{at} && {fetch} && {body}"
 
 
 async def keyed(machine: str, only: list[str] | None = None) -> None:
@@ -582,32 +620,31 @@ async def output(*argv: str) -> bytes:
     return said.encode()
 
 
-async def fetched(tree: Path) -> str:
+async def fetched(clone: Path) -> str:
     said = ""
     for _ in range(3):
-        code, said = await spawned("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", "HEAD")
-        if not code:
-            return "FETCH_HEAD"
+        try:
+            return await context.fetch(clone, "HEAD", track=False)
+        except RuntimeError as error:
+            said = str(error)
     now, why = time.strftime("%Y-%m-%d %H:%M:%S %Z"), f" ({s})" if (s := " ".join(said.split())) else ""
-    print(f"{now} ccu: warning: fetch failed for {tree}{why}; using origin/HEAD", file=sys.stderr, flush=True)
+    print(f"{now} ccu: warning: fetch failed for {clone}{why}; using origin/HEAD", file=sys.stderr, flush=True)
     return "origin/HEAD"
 
 
-def find_repo(name: str) -> Any:
-    return REPOS.get(name) or next((r for k, r in REPOS.items() if k.lower() == name.lower()), None)
-
-
-async def checkout_sha(tree: Path, name: str, sha: str, ref: str | None = None) -> None:
+async def fetch_sha(clone: Path, name: str, sha: str, ref: str | None = None) -> str:
     async def git(*a: str) -> tuple[int, str]:
-        return await spawned("git", "-C", str(tree), *a)
+        return await spawned("git", "-C", str(clone), *a)
 
     ok = False
-    if ref and not (await git("fetch", "-q", "--no-tags", "--refmap=", "origin", ref))[0]:
-        ok = not (await git("merge-base", "--is-ancestor", f"{sha}^{{commit}}", "FETCH_HEAD"))[0]
+    if ref:
+        with suppress(RuntimeError):
+            tip = await context.fetch(clone, ref, track=False)
+            ok = tip == sha or not (await git("merge-base", "--is-ancestor", f"{sha}^{{commit}}", tip))[0]
     if not ok:
         if (await git("cat-file", "-e", f"{sha}^{{commit}}"))[0]:
-            c1, _ = await git("fetch", "-q", "--no-tags", "--refmap=", "origin", sha)
-            ok = not c1 and await git("rev-parse", "FETCH_HEAD^{commit}") == (0, f"{sha}\n")
+            with suppress(RuntimeError):
+                ok = await context.fetch(clone, sha, track=False) == sha
         else:
             c_ls, listed = await git("ls-remote", "origin")
             ok = not c_ls and any(line.split()[0] == sha for line in listed.splitlines() if line.strip())
@@ -615,44 +652,35 @@ async def checkout_sha(tree: Path, name: str, sha: str, ref: str | None = None) 
                 with tempfile.TemporaryDirectory() as probe:
                     await spawned("git", "-C", probe, "init", "-q")
                     ok = not (await spawned("git", "-C", probe, "fetch", "-q", "--depth", "1", u[1].strip(), sha))[0]
-    if not ok:
+    if not ok or await git("rev-parse", "--verify", "-q", f"{sha}^{{commit}}") != (0, f"{sha}\n"):
         raise drive.RevisionError(f"revision {sha} is unavailable in {name}")
-    await output("git", "-C", str(tree), "reset", "-q", "--hard", sha)
-
-
-async def review_revision(tree: Path, rev: Mapping[str, str]) -> dict[str, Any]:
-    async def git(*a: str) -> tuple[int, str]:
-        return await spawned("git", "-C", str(tree), *a)
-
-    _, subj = await git("show", "-s", "--format=%s", "HEAD")
-    c_mb, mb = await git("merge-base", "origin/HEAD", "HEAD")
-    base = mb.strip() if not c_mb and mb.strip() else None
-    mode = ("diff", f"{base}..HEAD") if base else ("show", "--format=", "HEAD")
-    _, files = await git(mode[0], "--name-status", *mode[1:])
-    _, diff = await git(*mode)
-    diff = diff[:20_000] + "\n... [truncated]" if len(diff) > 20_000 else diff
-    extra = {"checkout": str(tree), "commit": subj.strip(), "files": files.splitlines(), "diff": diff}
-    return dict(rev) | ({"base": base} if base else {}) | extra
+    return sha
 
 
 async def checkout(id: str, clone: Path, name: str, ref: str | None = None, *, sha: str | None = None) -> Path:
+    target = (
+        await fetch_sha(clone, name, sha, ref)
+        if sha is not None
+        else await context.fetch(clone, ref, track=False)
+        if ref
+        else await fetched(clone)
+    )
     tree = HOME / "checkouts" / id / name.rpartition("/")[2]
     if tree.exists():
         await output("git", "-C", str(clone), "worktree", "remove", "--force", str(tree))
-    await output("git", "-C", str(clone), "worktree", "add", "-q", "--detach", "--no-checkout", str(tree))
-    try:
-        if sha is not None:
-            await checkout_sha(tree, name, sha, ref)
-        else:
-            if ref:
-                await output("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", ref)
-            await output("git", "-C", str(tree), "reset", "-q", "--hard", "FETCH_HEAD" if ref else await fetched(tree))
-    except BaseException:
-        await spawned("git", "-C", str(clone), "worktree", "remove", "--force", str(tree))
-        with suppress(OSError):
-            tree.parent.rmdir()
-        raise
+    await output("git", "-C", str(clone), "worktree", "add", "-q", "--detach", str(tree), target)
     return tree
+
+
+async def local_checkout(
+    id: str, repo_name: str, ref: str | None = None, *, sha: str | None = None, for_what: str
+) -> Path:
+    target = REPOS.get(repo_name) or next((r for k, r in REPOS.items() if k.lower() == repo_name.lower()), None)
+    if not (target and target.clone):
+        raise (drive.RevisionError if sha else RuntimeError)(
+            f"{repo_name} has no local clone configured for {for_what}"
+        )
+    return await checkout(id, target.clone, target.name, ref, sha=sha)
 
 
 async def checkouts(id: str) -> list[Path]:
@@ -704,11 +732,7 @@ async def start_job(
         if kind == "local":
             trees: list[Path] = []
             if repo_name and not gate.exists():
-                target = find_repo(repo_name)
-                if not (target and target.clone):
-                    err_cls = drive.RevisionError if sha else RuntimeError
-                    raise err_cls(f"{repo_name} has no local clone configured for --host local")
-                trees = [await checkout(id, target.clone, target.name, ref, sha=sha)]
+                trees = [await local_checkout(id, repo_name, ref, sha=sha, for_what="--host local")]
             elif (ref or sha) and not repo_name:
                 raise ValueError("--ref with --host local requires --repo")
             head = {"type": "ccu.start", "host": "local"}
@@ -759,6 +783,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             raise drive.RevisionError(rev_err or f"missing pushed work revision for {sub.id}")
         project_rules = "" if isolated else (await context.rules_for(bound.context) if bound and bound.context else "")
         if profile["host"] == CURSOR:
+            if isolated:
+                raise drive.RevisionError(f"unsupported Cursor reviewer_role {data['role']!r}")
             if not head.get("agent_id"):
                 await remember_secrets()
                 task, client = state[data["about"]], cursor_client()
@@ -828,17 +854,14 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         argv, lead = command(
             data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork, isolated=isolated
         )
-        trees, rev_info = [], rev
-        if isolated and rev and not sprite:
-            target = find_repo(rev["repo"])
-            if not (target and target.clone):
-                raise drive.RevisionError(f"{rev['repo']} has no local clone configured for isolated review")
-            if not gate.exists():
-                tree = await checkout(id, target.clone, target.name, rev.get("branch"), sha=rev["sha"])
-                trees, rev_info = [tree], await review_revision(tree, rev)
-        elif not isolated and not sprite and profile.get("checkout") and not gate.exists():
-            trees = await checkouts(id)
-        body = prompt(state, data, resumed=events_only, changed=changed, notes=notes, revision=rev_info)
+        trees = (
+            [await local_checkout(id, rev["repo"], rev.get("branch"), sha=rev["sha"], for_what="isolated review")]
+            if isolated and rev and not sprite and not gate.exists()
+            else await checkouts(id)
+            if not isolated and not sprite and profile.get("checkout") and not gate.exists()
+            else []
+        )
+        body = prompt(state, data, resumed=events_only, changed=changed, notes=notes)
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
@@ -855,6 +878,20 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         if sprite:
             if isolated:
                 await keyed(head["host"], PROFILES["hosts"].get("box_keys") if rev else [])
+                go = (
+                    box_script(isolated_exec(data["role"]), ref=rev.get("branch"), repo=rev["repo"], sha=rev["sha"])
+                    if rev
+                    else isolated_exec(data["role"])
+                )
+                argv = [
+                    *remote("step", "--id", head["step"], "--stdin", head["host"]),
+                    "--",
+                    "sh",
+                    "-c",
+                    go,
+                    "_",
+                    *argv,
+                ]
             else:
                 said = await output(*remote("keys", "push", head["host"]))
                 try:
@@ -865,27 +902,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
                     await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
                     await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
-            extra = (
-                {}
-                if isolated
-                else ({"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1])
-            )
-            env_vars = PROFILES["session"]["env"] | extra
-            if isolated:
-                env_vars = {k: v for k, v in env_vars.items() if not k.startswith(ISOLATED_DROP)}
-                scrub = (
-                    "for v in $(env | awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/{print $1}'); do "
-                    "case $v in CCU_*|HOOKS_*|CAPT_HOOK_*|SLACK_*|AWS_*|GH_*|GITHUB_*|CURSOR_API_KEY|CEREBRAS_API_KEY) "
-                    'unset "$v";; esac; done'
-                )
-                go = (
-                    box_script(f'{scrub}; exec "$@"', ref=rev.get("branch"), repo=rev["repo"], sha=rev["sha"])
-                    if rev
-                    else f'{scrub}; exec "$@"'
-                )
-                argv = ["sh", "-c", go, "_", *argv]
-            env = ["env", *(f"{k}={v}" for k, v in env_vars.items())]
-            argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
+                extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
+                env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
+                argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local = {} if sprite else await environment(data["run"], data["role"], isolated=isolated)
         if not isolated:

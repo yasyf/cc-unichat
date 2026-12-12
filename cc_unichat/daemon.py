@@ -121,6 +121,8 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         elif not local:
             return f"{subject} is outside this run's lane"
         return drive.drive_rule(subjects, subject, data, local=local)
+    if kind == "kind.defined":
+        return drive.kind_rule(subjects, subject, data, local=local)
     return rule(subjects, subject, data) if (rule := reduce.RULES.get(kind)) else None
 
 

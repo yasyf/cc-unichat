@@ -10,7 +10,7 @@ from typing import Any
 
 from . import doc, reduce
 from .changes import Change
-from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, deps, latest_run, seq
+from .hosts import BOX, CURSOR, JOB, PROFILES, VALID_REF, VALID_REPO, deps, latest_run, seq
 from .model import OWNER, Ask, Event, Lane, State, Subject, Task, until
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -138,7 +138,7 @@ def work_revision(state: State, task: Task) -> tuple[bool, dict[str, str] | None
     return True, {"repo": rp, "sha": sha} | ({"branch": br} if br else {}), None
 
 
-def verifier_input(state: State, review_task: Task, *, revision: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
     """Build isolated reviewer input: artifact, bound revision, criteria, and check results only."""
     wid = review_task.needs.get("work") or ""
     req, rev, err = work_revision(state, review_task)
@@ -164,10 +164,9 @@ def verifier_input(state: State, review_task: Task, *, revision: Mapping[str, An
     ]
     fmt = {"passed": True, "criteria": {"<id>": {"passed": True, "evidence": "<concrete evidence>"}}}
     crit = scrub(canonical(review_task.needs.get("criteria") or []))
-    bound = (dict(rev) | (dict(revision) if revision else {})) if rev else (dict(revision) if revision else None)
     return (
         {"artifact": art, "criteria": crit, "verdict_format": fmt}
-        | ({"revision": bound} if bound else {})
+        | ({"revision": dict(rev)} if rev else {})
         | ({"checks": chks} if chks else {})
     )
 
@@ -235,8 +234,22 @@ def parse_worker(raw: Any, loc: str, chk: Chk) -> tuple[str | None, dict[str, An
     return (role, opts) if chk(role in VALID_ROLES, loc, f"unknown worker role {role!r}{hint}") else (None, opts)
 
 
+def reviewer_role_error(rrole: Any) -> str | None:
+    if not isinstance(rrole, str) or rrole not in PROFILES["role"] or rrole in FORBIDDEN_REV:
+        return f"invalid reviewer_role {rrole!r}"
+    if PROFILES["role"][rrole].get("host") == CURSOR:
+        return f"unsupported Cursor reviewer_role {rrole!r}"
+    return None
+
+
 def resolve_checks(
-    eff: Mapping[str, Any], loc: str, chk: Chk, *, repo: str | None = None, local: bool = True
+    eff: Mapping[str, Any],
+    loc: str,
+    chk: Chk,
+    *,
+    repo: str | None = None,
+    local: bool = True,
+    require_verified: bool = True,
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]], dict[str, Any] | None]:
     crit, crefs, rc, acc = [], [], eff.get("criteria"), eff.get("acceptance")
     rows = (
@@ -259,7 +272,8 @@ def resolve_checks(
         crit += [{"id": f"c{i}", "text": x.strip()} for i, x in enumerate(acc, len(crit) + 1)]
 
     prod = eff.get("produces") if eff.get("produces") is not None else eff.get("deliverable")
-    raw, verify, rrole = eff.get("checks"), eff.get("verify"), str(eff.get("reviewer_role") or "review")
+    raw, verify = eff.get("checks"), eff.get("verify")
+    rrole: Any = eff["reviewer_role"] if (explicit_rrole := eff.get("reviewer_role") is not None) else "review"
     jobs, jud, seen, want_rev, entries = [], [], set(), False, []
     if isinstance(raw, list | tuple):
         entries = [(None, e) for e in raw]
@@ -279,7 +293,8 @@ def resolve_checks(
                 if chk(bool(t), loc, f"invalid judgment[{i - 1}]"):
                     jud.append({"id": jid, "text": t or ""})
                     want_rev = True
-        rrole = rr if isinstance(rr := raw.get("reviewer_role"), str) else rrole
+        if raw.get("reviewer_role") is not None:
+            rrole, explicit_rrole = raw["reviewer_role"], True
     elif isinstance(raw, Mapping):
         entries = [(str(k), v) for k, v in raw.items()]
     else:
@@ -313,28 +328,28 @@ def resolve_checks(
     if isinstance(verify, bool):
         want_rev |= verify
     elif rv := text(verify):
-        want_rev, rrole = True, rv
+        want_rev, rrole, explicit_rrole = True, rv, True
     elif isinstance(verify, Mapping) and verify:
-        want_rev, rrole = (
-            True,
-            rr if isinstance(rr := verify.get("role") or verify.get("reviewer_role"), str) else rrole,
-        )
+        want_rev = True
+        if (rr := verify.get("role") if verify.get("role") is not None else verify.get("reviewer_role")) is not None:
+            rrole, explicit_rrole = rr, True
     else:
         chk(verify is None, loc, "verify must be bool, role, or mapping")
 
     review = None
-    if want_rev and chk(
-        rrole in PROFILES["role"] and rrole not in FORBIDDEN_REV, loc, f"invalid reviewer_role {rrole!r}"
-    ):
-        rc_t = tuple(jud or crit)
-        review = {
-            "role": rrole,
-            "criteria": rc_t,
-            "fp": digest({"role": rrole, "criteria": rc_t, "produces": prod, "verify": verify}),
-        }
-    chk(not crit or bool(jobs or review), loc, f"criteria with no check or review on {loc}", "unverified_criteria")
-    for cid in crefs:
-        chk(cid in seen, loc, f"unknown check {cid!r} in criteria", "unverified_criteria")
+    if want_rev or explicit_rrole:
+        err = reviewer_role_error(rrole)
+        if chk(err is None, loc, err or "") and want_rev:
+            rc_t = tuple(jud or crit)
+            review = {
+                "role": rrole,
+                "criteria": rc_t,
+                "fp": digest({"role": rrole, "criteria": rc_t, "produces": prod, "verify": verify}),
+            }
+    if require_verified:
+        chk(not crit or bool(jobs or review), loc, f"criteria with no check or review on {loc}", "unverified_criteria")
+        for cid in crefs:
+            chk(cid in seen, loc, f"unknown check {cid!r} in criteria", "unverified_criteria")
     return crit, jobs, review
 
 
@@ -411,6 +426,7 @@ def compile_drive(
             ):
                 chk(not (ex := sorted(set(spec) - KIND_KEYS)), loc, f"unknown field(s): {', '.join(ex)}")
                 kinds[name] = dict(spec)
+                resolve_checks(spec, loc, chk, local=local, require_verified=False)
     else:
         chk("kinds" not in raw, "kinds", "kinds must be an object")
     kworkers = {k: parse_worker(s["worker"], f"kinds.{k}", chk) for k, s in kinds.items() if "worker" in s}
@@ -706,7 +722,9 @@ def drive_rule(
     return None
 
 
-def kind_rule(subjects: Mapping[str, Subject], lane_id: str, data: Mapping[str, Any]) -> str | None:
+def kind_rule(
+    subjects: Mapping[str, Subject], lane_id: str, data: Mapping[str, Any], *, local: bool = True
+) -> str | None:
     if not isinstance(ln := subjects.get(lane_id), Lane):
         return f"{lane_id} is not a lane"
     if ln.stopped is not None:
@@ -726,7 +744,17 @@ def kind_rule(subjects: Mapping[str, Subject], lane_id: str, data: Mapping[str, 
 
     if "worker" in merged:
         parse_worker(merged["worker"], f"kinds.{name}", chk)
-    resolve_checks(merged, f"kinds.{name}", chk)
+    resolve_checks(merged, f"kinds.{name}", chk, local=local)
+    for work in subjects.values():
+        if (
+            isinstance(work, Task)
+            and work.lane == lane_id
+            and work.needs.get("node") == "work"
+            and work.needs.get("kind") == name
+        ):
+            over = work.needs.get("overrides") or {}
+            eff = {k: over[k] if k in over else merged[k] for k in KIND_KEYS if k in over or k in merged}
+            resolve_checks(eff, work.id, chk, repo=work.repo, local=local)
     return str(DriveError(issues)) if issues else None
 
 
