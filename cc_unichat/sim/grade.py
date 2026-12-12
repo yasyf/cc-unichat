@@ -4,13 +4,40 @@ import math
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from ..model import Ask, Post, Run, State, Subject
+from ..hosts import deps, failed_ancestor, queued, runnable
+from ..model import Ask, Post, Run, State, Subject, Task
 from . import Scenario, Trace, renamed
+
+
+def has_ancestor(state: State, task: Task, targets: set[str]) -> bool:
+    seen, stack = set(), [task.id]
+    while stack:
+        if (cid := stack.pop()) in seen:
+            continue
+        if cid in targets:
+            return True
+        seen.add(cid)
+        if isinstance(cur := state.subjects.get(cid), Task):
+            stack.extend(deps(cur))
+    return False
+
+
+def stuck(state: State, task: Task) -> bool:
+    if task.wait is None or task.wait.deadline is not None or task.role == "parent":
+        return False
+    if task.wait.owner:
+        return runnable(state, task) and task in queued(state)
+    if not (al := set(task.needs.get("always_after") or ())) or not task.wait.until:
+        return False
+    return all(
+        isinstance(t := state.subjects.get(id), Task) and failed_ancestor(state, t) and has_ancestor(state, t, al)
+        for id in task.wait.until
+    )
 
 
 def grounded(state: State, subject: Subject, seen: frozenset[str] = frozenset()) -> bool:
     wait = subject.wait
-    if wait is None or subject.id in seen:
+    if wait is None or subject.id in seen or (isinstance(subject, Task) and stuck(state, subject)):
         return False
     if wait.owner or wait.deadline is not None:
         return True

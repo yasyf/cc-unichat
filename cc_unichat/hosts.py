@@ -107,9 +107,10 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
 
 
 def failed_ancestor(state: State, task: Task) -> bool:
+    live = {r.about for r in state.live(Run) if r.role != "judge" and r.held is None}
     seen, stack = set(), [task]
     while stack:
-        if (cur := stack.pop()).id in seen:
+        if (cur := stack.pop()).id in seen or cur.id in live:
             continue
         seen.add(cur.id)
         waiting, failed = blockers(state, cur)

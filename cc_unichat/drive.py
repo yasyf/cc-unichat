@@ -511,12 +511,11 @@ def compile_drive(
                 if tdi is not None and (tdi == iid or tdi not in down)
                 else None
             )
-            if (
-                chk(err is None, iid, f"resource {lbl!r} lacks teardown ({err})", "missing_teardown")
-                and tdi
-                and gates[iid] not in always_map[tdi]
-            ):
-                always_map[tdi].append(gates[iid])
+            if chk(err is None, iid, f"resource {lbl!r} lacks teardown ({err})", "missing_teardown") and tdi:
+                span = ({iid} | (down & reachable(tdi, prereqs))) - {tdi}
+                for u, _ in entries:
+                    if u in span and gates[u] not in always_map[tdi]:
+                        always_map[tdi].append(gates[u])
     for iid, refs in cards:
         chk(
             bool(refs) or any(roles.get(a) == "research" for a in reachable(iid, prereqs)),

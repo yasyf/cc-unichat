@@ -275,7 +275,9 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
     state = put_decision(state, event, updated) if decision else state.put(updated)
     fenced: list[Effect] = []
     if decision:
-        state, fenced = fence_dependents(state, event, (id,), reopen=True)
+        state, fenced = fence_dependents(state, event, (id,), reopen=False)
+        state, sched = schedule(state, event)
+        fenced += sched
     posts = [p for p in state.of(Post) if p.about == id and not p.gone]
     state, more = sync_posts(state, event, posts) if decision else fold_posts(state, event, posts)
     return state, [*fenced, *more]
@@ -509,7 +511,7 @@ def fence_dependents(state: State, event: Event, roots: Collection[str], *, reop
         ordered.extend(sorted(nxt, key=lambda t: (seq(t.id), t.id)))
     for t in ordered:
         cur = state[t.id]
-        if reopen or cur.open:
+        if (reopen and not cur.needs.get("always_after")) or cur.open:
             state, more = fence_task(state, event, cur)
             effects += more
         else:
