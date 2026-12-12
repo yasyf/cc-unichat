@@ -14,7 +14,7 @@ from cc_unichat import daemon as daemon_mod
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import Decision, Effect, Post, Run, State, Task, until
+from cc_unichat.model import Ask, Decision, Effect, Post, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.slack import Slack
 from tests.test_reduce import Story
@@ -929,10 +929,14 @@ async def test_p2_p3_multi_diagram_60s_each_500s_restart_and_host_fault_recovery
     # 1. P2-A: Multiple diagrams each taking ~55s (165s total > 60s!) complete cleanly with ZERO retries/rework/defects!
     now_t = [1000.0]
     draw_calls: list[str] = []
+    live_daemon: list[Daemon] = []
 
     async def slow_valid_draw(kind: str, source: str, folder: Path) -> Path:
         draw_calls.append(source)
         now_t[0] += 55.0
+        if live_daemon:
+            # Even if the daemon timer fires mid-render (>30s backoff), ZERO retries spawn while in flight!
+            live_daemon[0].fire()
         folder.mkdir(parents=True, exist_ok=True)
         out = folder / f"{len(draw_calls)}.png"
         out.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -986,6 +990,7 @@ async def test_p2_p3_multi_diagram_60s_each_500s_restart_and_host_fault_recovery
         ],
     )
     d1 = Daemon(Log(tmp_path / "multi.db"), execs, now=lambda: now_t[0])
+    live_daemon.append(d1)
     try:
         d1.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
         d1.submit("lane.configured", "lane-a", {"channel": "C1"})
@@ -1001,6 +1006,7 @@ async def test_p2_p3_multi_diagram_60s_each_500s_restart_and_host_fault_recovery
         assert d1.state[f"task-{s}.pick"].needs["reworks"] == 0
         assert d1.state.defects == {} and d1.log.pending() == [] and told == []
     finally:
+        live_daemon.clear()
         await close_daemon(d1)
 
     # 2. P2-B: 500s restart downtime while card.post is pending in outbox recovers via existing pending-effect recovery!
@@ -1048,7 +1054,8 @@ async def test_p2_p3_multi_diagram_60s_each_500s_restart_and_host_fault_recovery
         await close_daemon(d_post)
 
     # 3. P3: Missing renderer, host timeout (>60s), and OSError NEVER spend rework or reject valid content;
-    #        use pending-effect recovery, bounded host fault reporting, and ZERO hot retries!
+    #        schedule durable bounded-backoff retries while live (NO restart needed), deduplicate/cap operator notes,
+    #        and NEVER increment generic effect.failed:card.post defects that would launch paid meta work!
     fault_mode: list[Exception | None] = [picture.PictureHostError("no Chrome or Chromium here; install Google Chrome")]
     host_calls = [0]
 
@@ -1063,8 +1070,9 @@ async def test_p2_p3_multi_diagram_60s_each_500s_restart_and_host_fault_recovery
 
     monkeypatch.setattr(picture, "draw", flaky_host_draw)
     told.clear()
+    now_h = [3000.0]
     db_host = tmp_path / "host_fault.db"
-    d_h0 = Daemon(Log(db_host), execs, now=lambda: 3000.0)
+    d_h0 = Daemon(Log(db_host), execs, now=lambda: now_h[0])
     try:
         d_h0.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
         d_h0.submit("lane.configured", "lane-a", {"channel": "C1"})
@@ -1084,52 +1092,68 @@ async def test_p2_p3_multi_diagram_60s_each_500s_restart_and_host_fault_recovery
         assert d_h0.state[pick_h].outcome == "ok" and d_h0.state[pick_h].needs["reworks"] == 0
         assert "card_doc" in d_h0.state[pick_h].needs
         assert d_h0.state[card_h].open and "no Chrome" in d_h0.state[card_h].needs["host_error"]
+        assert d_h0.state[card_h].wait.deadline == 3000.0 + drive.CARD_BACKOFF[0]
+        assert not hosts.is_checkback(d_h0.state[card_h])
+        assert pages.due_at(d_h0.state, d_h0.state[card_h], now_h[0]) is None
+        assert hosts.card_status(d_h0.state[card_h]) == "host_fault"
         assert hosts.blocked_by(d_h0.state, d_h0.state[impl_h]) == {card_h: "host_fault"}
-        st_act, _, waits_act = pages.ask_activity(d_h0.state, d_h0.state[f"ask-{sh}"], 3000.0)
+        assert run.task_row(d_h0.state, d_h0.state[card_h])["status"] == "host_fault"
+        assert pages.task_info(d_h0.state, d_h0.state[card_h], (), at=now_h[0])[0] == "held"
+        st_act, _, waits_act = pages.ask_activity(d_h0.state, d_h0.state[f"ask-{sh}"], now_h[0])
         assert st_act == "idle" and any("renderer fault" in w for w in waits_act)
-        assert any(e.kind == "card.post" for _, e in d_h0.log.pending())
+        assert not any("scheduled check" in w for w in waits_act)
+        assert d_h0.log.pending() == []  # NO restart-only pending card.post left in outbox!
         assert len(told) == 1
+        assert d_h0.state.defects == {}
         assert list(d_h0.state.of(Decision)) == []
         assert dangling(d_h0.state) == [] and stalled(d_h0.state) == []
+
+        # Firing before the backoff deadline runs ZERO retries!
+        now_h[0] = d_h0.state[card_h].wait.deadline - 1.0
+        d_h0.fire()
+        await settle_daemon(d_h0)
+        assert host_calls[0] == 1
+
+        # Synthetic clock advances through 4 more failures (same error deduped, distinct capped at CARD_FAULT_CAP),
+        # verifying bounded exponential backoff and ZERO generic defect counts or paid meta work!
+        for idx, err in enumerate(
+            (
+                picture.PictureHostError("no Chrome or Chromium here; install Google Chrome"),
+                picture.PictureError("cc-ui is not installed yet"),
+                picture.PictureHostError("Chrome took over 60 s to draw http://127.0.0.1/visual.html"),
+                OSError("spawn failed"),
+            ),
+            start=1,
+        ):
+            fault_mode[0] = err
+            prev_calls = host_calls[0]
+            due = d_h0.state[card_h].wait.deadline
+            assert due is not None
+            now_h[0] = due
+            d_h0.fire()
+            await settle_daemon(d_h0)
+            assert host_calls[0] == prev_calls + 1  # single retry per backoff deadline!
+            assert d_h0.state[pick_h].needs["reworks"] == 0 and d_h0.state[card_h].open
+            assert d_h0.state[card_h].wait.deadline == due + drive.CARD_BACKOFF[idx]
+            assert d_h0.log.pending() == []
+            assert d_h0.state.defects == {}
+            assert not any(a.lane == hosts.META for a in d_h0.state.of(Ask))
+        assert len(told) == drive.CARD_FAULT_CAP  # bounded reporting across 5 failures!
+
+        # Renderer restored -> next synthetic clock deadline recovers LIVE with ZERO restarts or rework!
+        fault_mode[0] = None
+        now_h[0] = d_h0.state[card_h].wait.deadline
+        d_h0.fire()
+        await settle_daemon(d_h0)
+        assert len(list(d_h0.state.of(Decision))) == 1
+        assert not d_h0.state[card_h].open and d_h0.state[card_h].outcome == "ok"
+        assert "host_error" not in d_h0.state[card_h].needs
+        assert d_h0.state[pick_h].needs["reworks"] == 0
+        assert len([r for r in d_h0.state.of(Run) if r.about == pick_h and r.role != "judge"]) == 1
+        assert d_h0.state.defects == {} and d_h0.log.pending() == []
+        assert Log(db_host).replay(rebuild=True) == d_h0.state
     finally:
         await close_daemon(d_h0)
-
-    # Repeated restarts with same fault (0 extra tells), then distinct faults (plain PictureError prefix match,
-    # missing cc-ui, 60s timeout, OSError), hard-capped at CARD_FAULT_CAP!
-    for err in (
-        picture.PictureHostError("no Chrome or Chromium here; install Google Chrome"),
-        picture.PictureError("cc-ui is not installed yet"),
-        picture.PictureHostError("Chrome took over 60 s to draw http://127.0.0.1/visual.html"),
-        OSError("spawn failed"),
-    ):
-        fault_mode[0] = err
-        prev_calls = host_calls[0]
-        d_hr = Daemon(Log(db_host), execs, now=lambda: 3500.0)
-        try:
-            d_hr.started()
-            d_hr.resume()
-            await settle_daemon(d_hr)
-            assert host_calls[0] == prev_calls + 1  # single attempt per restart, NO hot retries!
-            assert d_hr.state[pick_h].needs["reworks"] == 0 and d_hr.state[card_h].open
-            assert any(e.kind == "card.post" for _, e in d_hr.log.pending())
-        finally:
-            await close_daemon(d_hr)
-    assert len(told) == drive.CARD_FAULT_CAP  # bounded reporting across 5 failures!
-
-    # Renderer restored -> next restart recovers pending card.post cleanly with ZERO rework spent!
-    fault_mode[0] = None
-    d_ok = Daemon(Log(db_host), execs, now=lambda: 4000.0)
-    try:
-        d_ok.started()
-        d_ok.resume()
-        await settle_daemon(d_ok)
-        assert len(list(d_ok.state.of(Decision))) == 1
-        assert not d_ok.state[card_h].open and d_ok.state[card_h].outcome == "ok"
-        assert "host_error" not in d_ok.state[card_h].needs
-        assert d_ok.state[pick_h].needs["reworks"] == 0
-        assert d_ok.log.pending() == []
-    finally:
-        await close_daemon(d_ok)
 
     # 4. Real picture.draw raises PictureHostError on missing cc-ui and missing Chrome (never worker error).
     monkeypatch.undo()
@@ -1257,7 +1281,8 @@ async def test_no_card_on_failed_stopped_lane_stop_and_stale_outbox_drop_on_rest
     finally:
         await close_daemon(daemon)
 
-    # 4. Pending card.post left in outbox after host fault is dropped cleanly by daemon.started() if lane stopped!
+    # 4a. Backoff-waiting card stopped via lane.stopped cancels as task (not checkback), ignores stale deadline,
+    #     and runs zero retries after restart!
     async def fail_draw(kind: str, source: str, folder: Path) -> Path:
         raise picture.PictureHostError("no Chrome")
 
@@ -1278,8 +1303,15 @@ async def test_no_card_on_failed_stopped_lane_stop_and_stale_outbox_drop_on_rest
             {"outcome": "ok", "result": json.dumps(valid_card_doc(visual=mermaid_visual()))},
         )
         await settle_daemon(d_st)
-        assert any(e.kind == "card.post" for _, e in d_st.log.pending())
-        d_st.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halted", "owner": "lane-ops"}})
+        card_s2 = f"task-{ss2}.pick.card"
+        stale_due = d_st.state[card_s2].wait.deadline
+        assert stale_due is not None and d_st.log.pending() == []
+        rep = d_st.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halted", "owner": "lane-ops"}})
+        assert card_s2 in rep["cancelled"]["tasks"] and card_s2 not in rep["cancelled"]["checkbacks"]
+        # Stale deadline.fired after lane stop is ignored cleanly!
+        d_st.submit("deadline.fired", card_s2, {"deadline": stale_due})
+        await settle_daemon(d_st)
+        assert list(d_st.state.of(Decision)) == [] and d_st.state.defects == {}
     finally:
         await close_daemon(d_st)
 
@@ -1294,10 +1326,384 @@ async def test_no_card_on_failed_stopped_lane_stop_and_stale_outbox_drop_on_rest
         d_st2.started()
         assert not any(e.kind == "card.post" for _, e in d_st2.log.pending())
         d_st2.resume()
+        await asyncio.sleep(0)
         await settle_daemon(d_st2)
         assert called_after_stop[0] == 0 and list(d_st2.state.of(Decision)) == []
     finally:
         await close_daemon(d_st2)
+
+    # 4b. In-flight card.post left in outbox when lane stops before restart is dropped cleanly by daemon.started()!
+    db_inflight = tmp_path / "stale_inflight.db"
+    gate_if, started_if = asyncio.Event(), asyncio.Event()
+
+    async def hung_if(id: str, effect: Effect, state: State) -> Outcome | None:
+        started_if.set()
+        await gate_if.wait()
+        return None
+
+    d_if = Daemon(Log(db_inflight), execs | {"card.post": hung_if}, now=lambda: 200.0)
+    try:
+        d_if.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d_if.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d_if.submit("lane.configured", "lane-ops", {"channel": "C2"})
+        ss3 = d_if.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn_simple}})["seq"]
+        await asyncio.sleep(0)
+        d_if.submit("run.ended", live_run(d_if.state, f"task-{ss3}.r1"), {"outcome": "ok", "result": "facts"})
+        await asyncio.sleep(0)
+        d_if.submit(
+            "run.ended",
+            live_run(d_if.state, f"task-{ss3}.pick"),
+            {"outcome": "ok", "result": json.dumps(valid_card_doc())},
+        )
+        await started_if.wait()
+        assert any(e.kind == "card.post" for _, e in d_if.log.pending())
+        d_if.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halted", "owner": "lane-ops"}})
+    finally:
+        await close_daemon(d_if)
+
+    d_if2 = Daemon(Log(db_inflight), execs | {"card.post": must_not_run}, now=lambda: 700.0)
+    try:
+        d_if2.started()
+        assert not any(e.kind == "card.post" for _, e in d_if2.log.pending())
+        d_if2.resume()
+        await settle_daemon(d_if2)
+        assert called_after_stop[0] == 0 and list(d_if2.state.of(Decision)) == []
+    finally:
+        await close_daemon(d_if2)
+
+
+@pytest.mark.anyio
+async def test_prolonged_outage_exhaustion_unblocks_cleanup_and_preserves_unrelated_defects_and_rework(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_t = [1000.0]
+    host_calls, told = [0], []
+
+    async def always_down(kind: str, source: str, folder: Path) -> Path:
+        host_calls[0] += 1
+        raise picture.PictureHostError("no Chrome or Chromium here")
+
+    monkeypatch.setattr(picture, "draw", always_down)
+    monkeypatch.setattr(picture, "PICTURES", tmp_path / "pics_prolonged")
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    async def fake_start(id: str, effect: Effect, state: State) -> Outcome:
+        return "run.started", effect.data["run"], {"host": "sim"}
+
+    async def fake_tell(id: str, effect: Effect, state: State) -> Outcome:
+        told.append(effect.data["text"])
+        return "operator.told", effect.data["about"], {}
+
+    execs = {
+        "run.start": fake_start,
+        "run.stop": noop,
+        "card.post": drive.post_card,
+        "publish": noop,
+        "judge": noop,
+        "title": noop,
+        "operator.tell": fake_tell,
+    }
+    defn = {
+        "deliverable": "Prolonged outage cleanup",
+        "items": [
+            {"id": "r1", "worker": "research", "brief": "Collect evidence"},
+            {
+                "id": "pick",
+                "worker": "review",
+                "card": True,
+                "brief": "Draft card with resource",
+                "after": ["r1"],
+                "max_rework": 2,
+                "resources": ["sandbox"],
+                "teardown": {"item": "td"},
+            },
+            {"id": "td", "worker": "operator", "brief": "Tear down sandbox", "after": ["pick"]},
+            {"id": "impl", "worker": "builder", "brief": "Build chosen option", "after": ["pick"]},
+        ],
+    }
+    db_path = tmp_path / "prolonged.db"
+    d = Daemon(Log(db_path), execs, now=lambda: now_t[0])
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        s = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})["seq"]
+        await settle_daemon(d)
+        d.submit("run.ended", live_run(d.state, f"task-{s}.r1"), {"outcome": "ok", "result": "facts"})
+        await settle_daemon(d)
+        d.submit(
+            "run.ended",
+            live_run(d.state, f"task-{s}.pick"),
+            {"outcome": "ok", "result": json.dumps(valid_card_doc(visual=mermaid_visual()))},
+        )
+        await settle_daemon(d)
+
+        card_id, pick_id, td_id, impl_id = (
+            f"task-{s}.pick.card",
+            f"task-{s}.pick",
+            f"task-{s}.td",
+            f"task-{s}.impl",
+        )
+        # Step through every scheduled retry until exhaustion: td stays waiting during transient retries!
+        for i in range(len(drive.CARD_BACKOFF)):
+            assert d.state[card_id].open and d.state[card_id].wait.deadline is not None
+            assert not any(r.about == td_id for r in d.state.of(Run))
+            assert not any(r.about == impl_id for r in d.state.of(Run))
+            assert d.state[pick_id].needs["reworks"] == 0
+            assert d.state.defects == {}
+            assert not any(a.lane == hosts.META for a in d.state.of(Ask))
+            now_t[0] = d.state[card_id].wait.deadline
+            d.fire()
+            await settle_daemon(d)
+
+        # Exhausted: card failed cleanly (no rework), cleanup td ran automatically, impl stays blocked,
+        # NO Decision posted, NO generic card.post defects, NO paid meta work!
+        assert host_calls[0] == len(drive.CARD_BACKOFF) + 1
+        assert not d.state[card_id].open and d.state[card_id].outcome == "failed"
+        assert "renderer unavailable" in (d.state[card_id].why or "")
+        assert d.state[pick_id].needs["reworks"] == 0
+        assert len([r for r in d.state.of(Run) if r.about == pick_id and r.role != "judge"]) == 1
+        assert any(r.about == td_id for r in d.state.of(Run))
+        assert not any(r.about == impl_id for r in d.state.of(Run))
+        assert hosts.blocked_by(d.state, d.state[impl_id]) == {card_id: "failed"}
+        assert list(d.state.of(Decision)) == []
+        assert len(told) == 2 and len(told) <= drive.CARD_FAULT_CAP  # initial fault + exhaustion note!
+        assert d.state.defects == {}
+        assert not any(a.lane == hosts.META for a in d.state.of(Ask))
+        assert dangling(d.state) == [] and stalled(d.state) == []
+
+        # Complete cleanup td and woken owner turn cleanly, then advance 25 simulated hours -> ZERO further retries!
+        d.submit("run.ended", live_run(d.state, td_id), {"outcome": "ok", "result": "sandbox destroyed"})
+        if lr := d.state["lane-a"].run:
+            d.submit("run.ended", lr, {"outcome": "ok"})
+        await settle_daemon(d)
+        assert d.state[td_id].outcome == "ok"
+        now_t[0] += 25 * 3600.0
+        d.fire()
+        await settle_daemon(d)
+        assert host_calls[0] == len(drive.CARD_BACKOFF) + 1
+        assert d.state.defects == {}
+        assert Log(db_path).replay(rebuild=True) == d.state
+
+        # Unrelated defects (e.g. effect.failed:publish x2) STILL tally and launch meta work as before!
+        d.submit("effect.failed", "pub-1", {"kind": "publish", "error": "SlackError('500')"})
+        d.submit("effect.failed", "pub-2", {"kind": "publish", "error": "SlackError('500')"})
+        await settle_daemon(d)
+        assert d.state.defects == {"effect.failed:publish": 2}
+        assert any(a.lane == hosts.META for a in d.state.of(Ask))
+    finally:
+        await close_daemon(d)
+
+    # Non-host PictureError (bad diagram syntax) STILL triggers bounded rework up to max_rework and then rejects!
+    async def syntax_err(kind: str, source: str, folder: Path) -> Path:
+        raise picture.PictureError("Parse error on line 1")
+
+    monkeypatch.setattr(picture, "draw", syntax_err)
+    d_bad = Daemon(Log(tmp_path / "bad_doc.db"), execs, now=lambda: 5000.0)
+    try:
+        d_bad.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d_bad.submit("lane.configured", "lane-a", {"channel": "C1"})
+        sb = d_bad.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})["seq"]
+        await settle_daemon(d_bad)
+        d_bad.submit("run.ended", live_run(d_bad.state, f"task-{sb}.r1"), {"outcome": "ok", "result": "facts"})
+        await settle_daemon(d_bad)
+        for _ in range(3):
+            d_bad.submit(
+                "run.ended",
+                live_run(d_bad.state, f"task-{sb}.pick"),
+                {"outcome": "ok", "result": json.dumps(valid_card_doc(visual=mermaid_visual()))},
+            )
+            await settle_daemon(d_bad)
+        assert d_bad.state[f"task-{sb}.pick"].needs["reworks"] == 2
+        assert d_bad.state[f"task-{sb}.pick.card"].outcome == "rejected"
+        assert any(r.about == f"task-{sb}.td" for r in d_bad.state.of(Run))
+        assert not any(r.about == f"task-{sb}.impl" for r in d_bad.state.of(Run))
+        assert list(d_bad.state.of(Decision)) == []
+        assert d_bad.state.defects == {}
+    finally:
+        await close_daemon(d_bad)
+
+
+@pytest.mark.anyio
+async def test_card_retry_restart_exactly_once_and_stop_revision_stale_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fault_mode: list[Exception | None] = [picture.PictureHostError("no Chrome")]
+    host_calls = [0]
+
+    async def flaky_draw(kind: str, source: str, folder: Path) -> Path:
+        host_calls[0] += 1
+        if fault_mode[0] is not None:
+            raise fault_mode[0]
+        folder.mkdir(parents=True, exist_ok=True)
+        out = folder / "ok.png"
+        out.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return out
+
+    monkeypatch.setattr(picture, "draw", flaky_draw)
+    monkeypatch.setattr(picture, "PICTURES", tmp_path / "pics_restart")
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    async def fake_start(id: str, effect: Effect, state: State) -> Outcome:
+        return "run.started", effect.data["run"], {"host": "sim"}
+
+    execs = {
+        "run.start": fake_start,
+        "run.stop": noop,
+        "card.post": drive.post_card,
+        "publish": noop,
+        "judge": noop,
+        "title": noop,
+        "operator.tell": noop,
+    }
+    defn = {
+        "deliverable": "Restart and revision stale retries",
+        "kinds": {"ck": {"worker": "review", "card": True}},
+        "items": [
+            {"id": "r1", "worker": "research", "brief": "Facts"},
+            {
+                "id": "pick",
+                "kind": "ck",
+                "brief": "Pick",
+                "after": ["r1"],
+                "resources": ["sandbox"],
+                "teardown": {"item": "td"},
+            },
+            {"id": "td", "worker": "operator", "brief": "Cleanup", "after": ["pick"]},
+            {"id": "impl", "worker": "builder", "brief": "Build", "after": ["pick"]},
+        ],
+    }
+
+    # 1. Crash while waiting on backoff deadline: restart BEFORE deadline runs 0 retries;
+    #    restart AFTER deadline runs EXACTLY ONCE and posts ONE Decision!
+    db_r = tmp_path / "restart_once.db"
+    d1 = Daemon(Log(db_r), execs, now=lambda: 1000.0)
+    try:
+        d1.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d1.submit("lane.configured", "lane-a", {"channel": "C1"})
+        sr = d1.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})["seq"]
+        await settle_daemon(d1)
+        d1.submit("run.ended", live_run(d1.state, f"task-{sr}.r1"), {"outcome": "ok", "result": "facts"})
+        await settle_daemon(d1)
+        d1.submit(
+            "run.ended",
+            live_run(d1.state, f"task-{sr}.pick"),
+            {"outcome": "ok", "result": json.dumps(valid_card_doc(visual=mermaid_visual()))},
+        )
+        await settle_daemon(d1)
+        card_r, pick_r = f"task-{sr}.pick.card", f"task-{sr}.pick"
+        due = d1.state[card_r].wait.deadline
+        assert host_calls[0] == 1 and due == 1000.0 + drive.CARD_BACKOFF[0] and d1.log.pending() == []
+    finally:
+        await close_daemon(d1)
+
+    # Restart BEFORE deadline -> ZERO immediate retries!
+    d2 = Daemon(Log(db_r), execs, now=lambda: due - 5.0)
+    try:
+        d2.started()
+        d2.resume()
+        await asyncio.sleep(0)
+        await settle_daemon(d2)
+        assert host_calls[0] == 1 and d2.state[card_r].wait.deadline == due
+    finally:
+        await close_daemon(d2)
+
+    # Renderer recovers -> restart AFTER deadline -> runs EXACTLY ONCE (not twice!), ONE Decision!
+    fault_mode[0] = None
+    d3 = Daemon(Log(db_r), execs, now=lambda: due + 10.0)
+    try:
+        d3.started()
+        d3.resume()
+        await asyncio.sleep(0)
+        await settle_daemon(d3)
+        d3.fire()  # second fire after timer already fired must be a complete no-op!
+        await settle_daemon(d3)
+        assert host_calls[0] == 2
+        assert len(list(d3.state.of(Decision))) == 1
+        assert not d3.state[card_r].open and d3.state[card_r].outcome == "ok"
+        assert d3.state[pick_r].needs["reworks"] == 0
+        assert d3.state.defects == {} and d3.log.pending() == []
+        assert Log(db_r).replay(rebuild=True) == d3.state
+    finally:
+        await close_daemon(d3)
+
+    # 2. task.stopped while waiting on backoff deadline runs cleanup td and ignores stale deadline!
+    fault_mode[0] = picture.PictureHostError("no Chrome")
+    host_calls[0] = 0
+    d_ts = Daemon(Log(tmp_path / "task_stop.db"), execs, now=lambda: 2000.0)
+    try:
+        d_ts.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d_ts.submit("lane.configured", "lane-a", {"channel": "C1"})
+        st = d_ts.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})["seq"]
+        await settle_daemon(d_ts)
+        d_ts.submit("run.ended", live_run(d_ts.state, f"task-{st}.r1"), {"outcome": "ok", "result": "facts"})
+        await settle_daemon(d_ts)
+        d_ts.submit(
+            "run.ended",
+            live_run(d_ts.state, f"task-{st}.pick"),
+            {"outcome": "ok", "result": json.dumps(valid_card_doc(visual=mermaid_visual()))},
+        )
+        await settle_daemon(d_ts)
+        card_t, td_t, impl_t = f"task-{st}.pick.card", f"task-{st}.td", f"task-{st}.impl"
+        stale_due = d_ts.state[card_t].wait.deadline
+        assert host_calls[0] == 1 and stale_due is not None
+        d_ts.answer({"kind": "task.stopped", "subject": card_t, "data": {"why": "operator aborted card"}})
+        await settle_daemon(d_ts)
+        assert not d_ts.state[card_t].open and d_ts.state[card_t].outcome == "stopped"
+        assert any(r.about == td_t for r in d_ts.state.of(Run))
+        assert not any(r.about == impl_t for r in d_ts.state.of(Run))
+        d_ts.submit("deadline.fired", card_t, {"deadline": stale_due})
+        await settle_daemon(d_ts)
+        assert host_calls[0] == 1 and list(d_ts.state.of(Decision)) == []
+        assert dangling(d_ts.state) == [] and stalled(d_ts.state) == []
+    finally:
+        await close_daemon(d_ts)
+
+    # 3. kind.defined revision while waiting on backoff deadline fences/supersedes stale retries cleanly!
+    host_calls[0] = 0
+    d_rev = Daemon(Log(tmp_path / "rev_stale.db"), execs, now=lambda: 3000.0)
+    try:
+        d_rev.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d_rev.submit("lane.configured", "lane-a", {"channel": "C1"})
+        sv = d_rev.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})["seq"]
+        await settle_daemon(d_rev)
+        d_rev.submit("run.ended", live_run(d_rev.state, f"task-{sv}.r1"), {"outcome": "ok", "result": "facts"})
+        await settle_daemon(d_rev)
+        d_rev.submit(
+            "run.ended",
+            live_run(d_rev.state, f"task-{sv}.pick"),
+            {"outcome": "ok", "result": json.dumps(valid_card_doc(visual=mermaid_visual()))},
+        )
+        await settle_daemon(d_rev)
+        card_v = f"task-{sv}.pick.card"
+        stale_due = d_rev.state[card_v].wait.deadline
+        assert host_calls[0] == 1 and stale_due is not None
+
+        # Adding a check fences card_v (clearing backoff deadline and host_error); stale deadline is ignored!
+        d_rev.answer(
+            {
+                "kind": "kind.defined",
+                "subject": "lane-a",
+                "data": {"name": "ck", "checks": [{"id": "c1", "command": "echo ok"}]},
+            }
+        )
+        await settle_daemon(d_rev)
+        assert d_rev.state[card_v].wait.deadline is None and "host_error" not in d_rev.state[card_v].needs
+        d_rev.submit("deadline.fired", card_v, {"deadline": stale_due})
+        await settle_daemon(d_rev)
+        assert host_calls[0] == 1 and list(d_rev.state.of(Decision)) == []
+        assert dangling(d_rev.state) == [] and stalled(d_rev.state) == []
+
+        # Removing card: True supersedes card_v cleanly!
+        d_rev.answer({"kind": "kind.defined", "subject": "lane-a", "data": {"name": "ck", "card": False}})
+        await settle_daemon(d_rev)
+        assert not d_rev.state[card_v].open and d_rev.state[card_v].outcome == "superseded"
+        assert dangling(d_rev.state) == [] and stalled(d_rev.state) == []
+    finally:
+        await close_daemon(d_rev)
 
 
 @pytest.mark.parametrize("seed", range(30))
@@ -1355,6 +1761,8 @@ def test_property_card_drive_invariants(seed: int) -> None:
                 else:
                     moves.append(("run.ended", r.id, {"outcome": rng.choice(["ok", "ok", "failed"])}))
         c = story.state[card_id]
+        if c.open and c.wait.deadline is not None:
+            moves.append(("deadline.fired", c.id, {"deadline": c.wait.deadline}))
         if c.open and (att := c.needs.get("attempt")):
             did = c.needs.get("decision")
             replaces = did if did and story.state[did].open else None
@@ -1384,6 +1792,7 @@ def test_property_card_drive_invariants(seed: int) -> None:
         # Invariants at every reachable state!
         assert dangling(story.state) == [], (seed, step_i, k, subj)
         assert stalled(story.state) == [], (seed, step_i, k, subj)
+        assert "effect.failed:card.post" not in story.state.defects, (seed, step_i, k, subj)
         assert story.state[down_id].after == (card_id,), (seed, step_i, k, subj)
         card_decs = [d for d in story.state.of(Decision) if d.id != dec_up]
         assert len([d for d in card_decs if d.open]) <= 1, (seed, step_i, k, subj)
