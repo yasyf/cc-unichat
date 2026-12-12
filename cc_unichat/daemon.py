@@ -15,7 +15,7 @@ from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
-from .run import ask_facts
+from .run import ask_facts, stop_confirmed
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
@@ -245,9 +245,7 @@ class Daemon:
             self.log.drop(id)
             return
         if kind == "run.ended" and (r := self.state[subject]).open and (st := reduce.stopped_outcome(self.state, r)):
-            why = data["why"] if "why" in data else data.get("result")
-            ok = data.get("outcome") != "lost" or data.get("code") is not None or data.get("status") == "CANCELLED"
-            if ok or why == st["result"]:
+            if stop_confirmed(data):
                 data = {**data, **st}
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 

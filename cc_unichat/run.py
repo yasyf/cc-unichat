@@ -582,7 +582,7 @@ def detach(
     claim = 'set -C; { echo $$ > "$0"; } 2> /dev/null || exit 0; set +C'
     tidy = "".join(f"git -C {shlex.quote(str(t))} worktree remove --force {shlex.quote(str(t))}; " for t in trees)
     tidy += f"rmdir {shlex.quote(str(trees[0].parent))}; " if trees else ""
-    end = f"end() {{ tidy; echo '{EXIT}'\"$1\"'}}'; }}; "
+    end = f"end() {{ tidy; echo '{EXIT}'\"$1\"'}}'; }}; " if term_exit else ""
     on_term = "end 143; exit 143" if term_exit else "tidy; exit 143"
     script = f"{claim}; tidy() {{ :; {tidy}}}; {end}trap '{on_term}' TERM; \"$@\"; echo '{EXIT}'$?'}}'; tidy"
     fed = stream.with_suffix(".in")
@@ -953,26 +953,34 @@ def ending(
     last = codex.token_usage(HOME / "codex", sid, kind="last") if (sid := result.get("session_id")) else {}
     out |= {"context": last["input_tokens"]} if last else {}
     text = why if code is None and why else result.get("result")
-    out |= {"why": why or ""} if code is None else {}
     return out | {"session": result.get("session_id"), "result": text, "offset": offset} | extra
+
+
+def stop_confirmed(data: Mapping[str, Any]) -> bool:
+    return data["status"] == "CANCELLED" if data.get("status") else type(data.get("code")) is int
+
+
+def exit_data(
+    res: Mapping[str, Any] | None,
+    ex: Mapping[str, Any],
+    off: int,
+    path: Path | None = None,
+    paid: Mapping[Any, tuple[float, dict[str, int]]] | None = None,
+) -> dict[str, Any]:
+    code = ex["code"]
+    out = ending(res, code, off, ex.get("why"), path, status=ex.get("status"))
+    out |= ({"code": code} if code is not None else {}) | ({"context": spent(paid)["context"]} if res and paid else {})
+    return out
 
 
 def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | None:
     _, _, result, exited, _, paid, size, _ = info
-    if exited is None:
-        return None
-    code = exited["code"]
-    out = ending(result, code, size, exited.get("why"), stream, status=exited.get("status"))
-    out |= {"code": code} if result is None and code is not None else {}
-    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
+    return None if exited is None else ("run.ended", run.id, exit_data(result, exited, size, stream, paid))
 
 
 def settled_exit(run: Run, info: Spool, stream: Path, st: Mapping[str, str]) -> Outcome | None:
-    if (done := ended_from(run, info, stream)) is None:
-        return None
-    ex = info[3]
-    ok = bool(st) and (ex.get("code") is not None or ex.get("status") == "CANCELLED" or ex.get("why") == st["result"])
-    return (done[0], done[1], {**done[2], **st}) if ok else done
+    done = ended_from(run, info, stream)
+    return (done[0], done[1], {**done[2], **st}) if done and st and stop_confirmed(done[2]) else done
 
 
 async def cursor_paid(client: CursorCloud, head: Mapping[str, Any], rid: str | None) -> dict[str, Any]:
@@ -1005,7 +1013,7 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
     ex = {"type": "ccu.exit", "code": code} | ({"why": why} if why else {}) | ({"status": status} if status else {})
     with path.open("a") as out:
         out.write(json.dumps(rec) + "\n" + json.dumps(ex) + "\n")
-    return "run.ended", run.id, ending(rec, code, path.stat().st_size, why, status=status)
+    return "run.ended", run.id, exit_data(rec, ex, path.stat().st_size)
 
 
 STEP_PROBE_TIMEOUT = 30.0
@@ -1026,7 +1034,7 @@ STEP_PROBE = (
     "    fcntl.flock(fd, fcntl.LOCK_UN)\n"
     "    if (ex := d / 'exit').is_file():\n"
     "        code = ex.read_text().strip()\n"
-    "        print(f'ccu.step:ended:{code}' if code.lstrip('-').isdigit() else 'ccu.step:unknown:bad exit')\n"
+    "        print(f'ccu.step:ended:{code}' if code.removeprefix('-').isdigit() else 'ccu.step:unknown:bad exit')\n"
     "    elif (pf := d / 'pid').is_file() and (raw := pf.read_text().strip()).isdigit() and int(raw) > 0:\n"
     "        alive = False\n"
     "        for target in (-int(raw), int(raw)):\n"
@@ -1050,11 +1058,11 @@ async def box_present(ws: str) -> bool:
 
 
 async def step_state(box_host: str, step: str) -> tuple[str, str]:
-    argv = [*remote("step", box_host), "--", "python3", "-c", STEP_PROBE, step]
     try:
+        argv = [*remote("step", box_host), "--", "python3", "-c", STEP_PROBE, step]
         said = (await asyncio.wait_for(output(*argv), STEP_PROBE_TIMEOUT)).decode()
     except Exception as error:
-        return "unknown", f"{type(error).__name__}: {error}"
+        return "unknown", f"{type(error).__name__}: {error}".rstrip(": ")
     lines = [line.strip() for line in said.splitlines() if line.strip().startswith("ccu.step:")]
     if not lines:
         return "unknown", f"unexpected probe output: {said.strip()[:120] or 'empty'}"
@@ -1172,11 +1180,8 @@ class BoxHost(Host):
         if done := settled_exit(run, fresh := inspect_stream(stream), stream, st):
             return done
         head, result = fresh[0], fresh[2]
-        box_host, ws, step = (
-            head.get("host") or run.host or "?",
-            head.get("workspace") or run.workspace,
-            head.get("step"),
-        )
+        box_host = head.get("host") or run.host or "?"
+        ws, step = head.get("workspace") or run.workspace, head.get("step")
         try:
             present = bool(ws and await box_present(ws))
         except Exception as err:
@@ -1185,8 +1190,11 @@ class BoxHost(Host):
             return settled_exit(run, inspect_stream(stream), stream, st) or closed(
                 stream, run.id, result, why=f"lost: box {box_host} ({ws or '?'}) is gone"
             )
-        kind, detail = await step_state(box_host, step) if step else ("unknown", "no step")
-        if kind == "ended" and detail.lstrip("-").isdigit():
+        try:
+            kind, detail = await step_state(box_host, step) if step else ("unknown", "no step")
+        except Exception as err:
+            kind, detail = "unknown", f"{type(err).__name__}: {err}".rstrip(": ")
+        if kind == "ended" and detail.removeprefix("-").isdigit():
             with stream.open("a") as out:
                 out.write(f"{EXIT}{int(detail)}}}\n")
             return settled_exit(run, inspect_stream(stream), stream, st)
@@ -1251,19 +1259,15 @@ class CursorHost(Host):
                 stream, run.id, info[2], why=f"lost: cursor agent {aid} owned by live sibling" if st else NO_HEARTBEAT
             )
         res = await client.cancel(aid, rid)
-        if st and res.get("_code") == 409:
-            return await cursor_settle(client, stream, head, run, found=info[2])
-        if st and (status := res.get("status")) and status != "CANCELLED":
-            return (
-                await cursor_settle(client, stream, head, run, status=status, result=res.get("result"))
-                if status in TERMINAL
-                else None
-            )
-        paid = await cursor_paid(client, head, rid) or info[2]
-        kind, subject, data = closed(
-            stream, run.id, paid, why=st["result"] if st else NO_HEARTBEAT, status="CANCELLED" if st else None
-        )
-        return kind, subject, ({**data, **st} if st else data)
+        if not st:
+            return closed(stream, run.id, await cursor_paid(client, head, rid) or info[2], why=NO_HEARTBEAT)
+        raw = None if res.get("_code") == 409 else res.get("status")
+        status = raw if isinstance(raw, str) and raw else None
+        if status and status not in TERMINAL:
+            return None
+        head = head | ({"run_id": rid} if rid and not head.get("run_id") else {})
+        done = await cursor_settle(client, stream, head, run, status=status, result=res.get("result"), found=info[2])
+        return None if done[0] != "run.ended" else settled_exit(run, inspect_stream(stream), stream, st) or done
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         aid, host_name = head["agent_id"], head["host"]
@@ -1327,10 +1331,7 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
                 case "result":
                     result = event
                 case "ccu.exit":
-                    code = event["code"]
-                    out = ending(result, code, offset, event.get("why"), Path(spool.name), status=event.get("status"))
-                    out |= {"code": code} if result is None and code is not None else {}
-                    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
+                    return "run.ended", run.id, exit_data(result, event, offset, Path(spool.name), paid)
                 case _:
                     progress = summary(event) or progress
         window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
