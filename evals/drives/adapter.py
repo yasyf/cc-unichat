@@ -69,13 +69,18 @@ REMAINING_SEAMS: tuple[AdapterSeam, ...] = (
     ),
     AdapterSeam(
         id="authorized-live-execution",
-        boundary="MatchPlan + RuntimeAdapter -> live Astra/Carbon/Fable runs and dual-judge scoring",
-        blocked_on="Owner gate: all runtime code written, merged, installed, tested, plus run-day spend ceiling",
+        boundary="StagedPilotPlan + RuntimeAdapter -> live Astra/Carbon/Fable runs and dual-judge scoring",
+        blocked_on=(
+            "Owner gate (ruling 108086): merged/installed/tested runtime, run-day spend ceiling, "
+            "and evals/models.toml integration (task 110392 gpt-6.3-astra + [configs.fable-high] effort='high')"
+        ),
         offline_ready=(
-            "MatchPlan matrix, evals/run.py CLI invocation builders, blind dual-judge packets, agreement math"
+            "StagedPilotPlan/MatchPlan with resolved effort verification (Astra medium, Fable high, Carbon high), "
+            "evals/run.py CLI invocation builders, blind dual-judge packets, agreement/early-stop math"
         ),
         adapter_responsibility=(
-            "Execute explicit, user-triggered pilot runs via evals/run.py against the installed runtime "
+            "Verify resolved efforts from evals/models.toml, execute staged pilot runs (smoke -> repeat 1 -> "
+            "conditional repeat 2) via evals/run.py against the installed runtime without double-counting smoke cells, "
             "and feed produced DriveTraces into blind.build_blind_bundle and blind.unseal_and_compare."
         ),
     ),

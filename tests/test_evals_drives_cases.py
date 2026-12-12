@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
+from cc_unichat import codex
+from evals import run as eval_run
 from evals.drives import (
+    PRICED_FAMILY_EFFORTS,
     REMAINING_SEAMS,
     REQUIRED_ORDERS,
     TARGET_CONFIGS,
@@ -12,9 +17,13 @@ from evals.drives import (
     DriveCase,
     DriveEvent,
     DriveTrace,
+    PilotStage,
     ReferenceGraph,
+    StagedPilotPlan,
     build_match_plan,
+    build_staged_pilot_plan,
     load_drive_cases,
+    resolve_target_configs,
 )
 
 EXPECTED_CASE_IDS = (
@@ -81,13 +90,44 @@ def test_failed_check_scoped_hold_case_separates_check_experiment_and_hold_scope
     }
 
 
-def test_match_plan_enforces_identical_inputs_across_astra_carbon_and_fable() -> None:
+def test_match_plan_enforces_identical_inputs_and_priced_efforts_across_contestants(tmp_path: Path) -> None:
     cases = load_drive_cases()
     plan = build_match_plan(cases, repeats=2)
+    assert TARGET_CONFIGS == ("astra-medium", "carbon-xhigh", "fable-high")
     assert plan.configs == TARGET_CONFIGS
     assert plan.orders == REQUIRED_ORDERS
     assert len(plan.runs) == 4 * 2 * 3 * 2
     assert plan.verify_matched_inputs() == []
+    assert plan.verify_priced_efforts() == []
+    assert plan.verify_priced_protocol(require_full_pilot=True) == []
+
+    by_family = {t.family: t for t in plan.resolved_targets}
+    assert set(by_family) == {"astra", "fable", "carbon"}
+    assert {fam: t.config.effort for fam, t in by_family.items()} == dict(PRICED_FAMILY_EFFORTS)
+    assert by_family["carbon"].config.name == "carbon-xhigh"
+    assert by_family["carbon"].config.effort == "high"
+    assert by_family["fable"].effort_overridden is True
+    assert by_family["fable"].source_config == "fable-xhigh"
+    assert any("fable-high" in dep for dep in plan.integration_dependencies)
+    assert any("110392" in dep and "gpt-6.3-astra" in dep for dep in plan.integration_dependencies)
+
+    # Verify actual provider effort bindings offline (no subprocess / API calls)
+    astra_cfg = by_family["astra"].config
+    codex_cmd = codex.argv(astra_cfg.model, astra_cfg.effort, "sys", hooks=False, binary="codex")
+    assert "model_reasoning_effort=medium" in codex_cmd
+
+    carbon_cfg = by_family["carbon"].config
+    gemini_settings = tmp_path / "settings.json"
+    eval_run.write_gemini_settings(gemini_settings, carbon_cfg.model, carbon_cfg.effort, ())
+    parsed_gemini = json.loads(gemini_settings.read_text(encoding="utf-8"))
+    thinking_level = parsed_gemini["modelConfigs"]["customOverrides"][0]["modelConfig"]["generateContentConfig"][
+        "thinkingConfig"
+    ]["thinkingLevel"]
+    assert thinking_level == "HIGH"
+
+    fable_cfg = by_family["fable"].config
+    assert (fable_cfg.cli, fable_cfg.model, fable_cfg.effort) == ("claude", "fable", "high")
+    assert by_family["fable"].effort_binding == "claude:--effort high"
 
     by_cell: dict[tuple[str, str], set[str]] = {}
     for run in plan.runs:
@@ -96,6 +136,178 @@ def test_match_plan_enforces_identical_inputs_across_astra_carbon_and_fable() ->
 
     for case in cases:
         assert case.input_digest("order-a") != case.input_digest("order-b")
+
+
+def test_resolved_effort_checks_actual_effort_not_config_names(tmp_path: Path) -> None:
+    cases = load_drive_cases()
+
+    # Old xhigh targets fail on resolved effort for Astra and Fable, NOT Carbon (whose resolved effort is high)
+    old_plan = build_match_plan(cases, configs=("astra-xhigh", "carbon-xhigh", "fable-xhigh"), repeats=2)
+    old_errors = old_plan.verify_priced_efforts()
+    assert any("astra-xhigh" in err and "'xhigh'" in err and "'medium'" in err for err in old_errors)
+    assert any("fable-xhigh" in err and "'xhigh'" in err and "'high'" in err for err in old_errors)
+    assert not any("carbon-xhigh" in err for err in old_errors)
+
+    # Poisoned models.toml with matching config names but wrong resolved efforts MUST fail
+    poisoned_toml = tmp_path / "poisoned-models.toml"
+    poisoned_toml.write_text(
+        """
+[judge]
+name = "judge"
+cli = "claude"
+model = "claude-opus-5-5"
+effort = "medium"
+
+[configs.astra-medium]
+name = "astra-medium"
+cli = "codex"
+model = "gpt-6.3-astra"
+effort = "high"
+
+[configs.carbon-xhigh]
+name = "carbon-xhigh"
+cli = "gemini"
+model = "gemini-4-carbon"
+effort = "xhigh"
+
+[configs.fable-high]
+name = "fable-high"
+cli = "claude"
+model = "fable"
+effort = "xhigh"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    poisoned_plan = build_match_plan(cases, configs=TARGET_CONFIGS, repeats=2, models_file=poisoned_toml)
+    poisoned_errors = poisoned_plan.verify_priced_efforts()
+    assert any("astra-medium" in err and "'high'" in err for err in poisoned_errors)
+    assert any("carbon-xhigh" in err and "'xhigh'" in err for err in poisoned_errors)
+    assert any("fable-high" in err and "'xhigh'" in err for err in poisoned_errors)
+
+    # Arbitrary config labels resolving to post-110392 Astra 6.3 medium, Fable high, Carbon high MUST pass
+    post_migration_toml = tmp_path / "post-110392-models.toml"
+    post_migration_toml.write_text(
+        """
+[judge]
+name = "judge"
+cli = "claude"
+model = "claude-opus-5-5"
+effort = "medium"
+
+[configs.pilot-slot-1]
+name = "pilot-slot-1"
+cli = "codex"
+model = "gpt-6.3-astra"
+effort = "medium"
+
+[configs.pilot-slot-2]
+name = "pilot-slot-2"
+cli = "claude"
+model = "fable"
+effort = "high"
+
+[configs.pilot-slot-3]
+name = "pilot-slot-3"
+cli = "gemini"
+model = "gemini-4-carbon"
+effort = "high"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    renamed_plan = build_match_plan(
+        cases,
+        configs=("pilot-slot-1", "pilot-slot-2", "pilot-slot-3"),
+        repeats=2,
+        models_file=post_migration_toml,
+    )
+    assert renamed_plan.verify_priced_protocol(require_full_pilot=True) == []
+    assert renamed_plan.integration_dependencies == ()
+
+    # from_profile=true config resolves actual model and effort from cc_unichat/profiles.toml
+    resolved_shipped, _ = resolve_target_configs(("shipped",))
+    assert resolved_shipped[0].config.from_profile is True
+    assert resolved_shipped[0].family == "astra"
+    assert resolved_shipped[0].config.effort == "medium"
+
+
+def test_match_plan_flags_extra_runs_double_counting_and_pilot_widening() -> None:
+    cases = load_drive_cases()
+    with pytest.raises(ValueError, match="duplicate configs"):
+        build_match_plan(cases, configs=("astra-medium", "astra-medium", "carbon-xhigh"), repeats=2)
+    with pytest.raises(ValueError, match="duplicate completion orders"):
+        build_match_plan(cases, orders=("order-a", "order-a"), repeats=2)
+    with pytest.raises(ValueError, match="duplicate drive cases"):
+        build_match_plan([cases[0], cases[0]], repeats=2)
+
+    plan = build_match_plan(cases, repeats=2)
+    doubled = replace(plan, runs=(*plan.runs, plan.runs[0]))
+    dup_errors = doubled.verify_matched_inputs()
+    assert any("duplicate run cell" in err for err in dup_errors)
+    assert any("run count mismatch" in err for err in dup_errors)
+
+    extra_run = replace(plan.runs[0], repeat=3)
+    with_extra = replace(plan, runs=(*plan.runs, extra_run))
+    extra_errors = with_extra.verify_matched_inputs()
+    assert any("extra run outside planned matrix" in err for err in extra_errors)
+
+    widened_repeats = build_match_plan(cases, repeats=3)
+    assert any("pilot widened: 3 repeats" in err for err in widened_repeats.verify_priced_protocol())
+
+    widened_configs = build_match_plan(
+        cases, configs=("astra-medium", "astra-medium-lean", "carbon-xhigh", "fable-high"), repeats=2
+    )
+    widened_errors = widened_configs.verify_priced_protocol()
+    assert any("duplicate contestant configs for family 'astra'" in err for err in widened_errors)
+    assert any("pilot widened: 4 configs" in err for err in widened_errors)
+
+
+def test_staged_pilot_plan_prevents_double_counting_and_flags_smoke_runs() -> None:
+    cases = load_drive_cases()
+
+    separate = build_staged_pilot_plan(cases, reuse_smoke_in_repeat_1=False)
+    assert separate.verify_staged_plan() == []
+    assert [s.id for s in separate.stages] == [
+        "stage-0-offline",
+        "stage-1-smoke",
+        "stage-2-repeat-1",
+        "stage-3-repeat-2",
+    ]
+    assert [len(s.runs) for s in separate.stages] == [0, 3, 24, 24]
+    assert separate.extra_smoke_runs == 3
+    assert separate.scored_matched_runs == 48
+    assert separate.total_planned_runs == 51
+    assert separate.stages[1].counts_toward_matched_scores is False
+
+    reused = build_staged_pilot_plan(cases, reuse_smoke_in_repeat_1=True)
+    assert reused.verify_staged_plan() == []
+    assert [len(s.runs) for s in reused.stages] == [0, 3, 21, 24]
+    assert reused.extra_smoke_runs == 0
+    assert reused.scored_matched_runs == 48
+    assert reused.total_planned_runs == 48
+    assert reused.stages[1].counts_toward_matched_scores is True
+
+    # Synthetic double counting: smoke cells left inside stage-2-repeat-1 must fail loudly
+    bad_reused = StagedPilotPlan(
+        match_plan=reused.match_plan,
+        stages=(
+            reused.stages[0],
+            reused.stages[1],
+            PilotStage(
+                id="stage-2-repeat-1",
+                kind="repeat",
+                description="bad duplicate repeat 1",
+                gate="none",
+                counts_toward_matched_scores=True,
+                runs=tuple(r for r in reused.match_plan.runs if r.repeat == 1),
+            ),
+            reused.stages[3],
+        ),
+        reuse_smoke_in_repeat_1=True,
+        extra_smoke_runs=0,
+    )
+    assert any("double-counted run cell across stages" in err for err in bad_reused.verify_staged_plan())
 
 
 def test_validation_catches_cycle_and_out_of_order_completion() -> None:
@@ -142,7 +354,7 @@ def test_trace_roundtrip_and_actor_validation() -> None:
         trace_id="t-1",
         case_id="twelve-questions",
         order_id="order-a",
-        config="astra-xhigh",
+        config="astra-medium",
         model="gpt-6.2-astra",
         repeat=1,
         input_digest="abc123",
