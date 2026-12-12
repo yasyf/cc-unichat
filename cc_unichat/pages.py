@@ -266,9 +266,9 @@ def ask_summaries(
 
 
 def ask_status(ask: Ask, summaries: Mapping[str, AskSummary]) -> tuple[str, str | None]:
-    if not ask.open:
-        return ("stopped", ask.stopped) if ask.stopped is not None else ("done", None)
-    return summaries[ask.id].status, summaries[ask.id].reason
+    if ask.open:
+        return summaries[ask.id].status, summaries[ask.id].reason
+    return ("stopped", ask.stopped) if ask.stopped is not None else ("done", None)
 
 
 def task_counts(state: State, kept: Iterable[str]) -> dict[str, int]:
@@ -777,10 +777,9 @@ def listed(state: State, at: float = 0.0, posts: Mapping[str, Sequence[Post]] | 
 def open_records(state: State) -> dict[str, Counter[str]]:
     proj = [(f"{context.project_of(ln.context)}/", ln.id) for ln in state.of(Lane) if ln.context and ln.parent is None]
     out: dict[str, Counter[str]] = defaultdict(Counter)
-    for r in state.of(Record):
-        if r.kind in OPEN_REC and r.status not in DONE_REC:
-            for lid in {*(i for p, i in proj if r.id.startswith(p)), *([r.lane] if r.lane else ())}:
-                out[lid][r.kind] += 1
+    for r in (r for r in state.of(Record) if r.kind in OPEN_REC and r.status not in DONE_REC):
+        for lid in {*(i for p, i in proj if r.id.startswith(p)), *([r.lane] if r.lane else ())}:
+            out[lid][r.kind] += 1
     return out
 
 
@@ -801,9 +800,9 @@ def ask_activity(
         queued_w |= isinstance(ln, Lane) and bool(ln.pending) and (not ln.asks or a.id in ln.asks)
     raw = {s.id: s for a in asks for s in kids.get(a.id, ()) if not isinstance(s, Ask)}
     for s in [s for s in raw.values() if isinstance(s, Change)]:
-        raw |= {
-            c.id: c for i in (s.approval, s.bypass) if isinstance(c := state.subjects.get(i or ""), Decision) and c.open
-        }
+        for i in (s.approval, s.bypass):
+            if isinstance(c := state.subjects.get(i or ""), Decision) and c.open:
+                raw[c.id] = c
     decs, checks, exts, od, op, ot = [], [], [], [], [], []
     for s in raw.values():
         match s:
@@ -824,9 +823,11 @@ def ask_activity(
                     if failed_ancestor(state, s):
                         exts.append(f"{s.id} (blocked by {', '.join(f'{k}: {v}' for k, v in blk.items())})")
                     else:
-                        for d in blk:
-                            if d not in raw and isinstance(dec := state.subjects.get(d), Decision) and dec.open:
-                                decs.append(f"{d} ({card_title(state, dec, 48) or d})")
+                        decs += [
+                            f"{d} ({card_title(state, dec, 48) or d})"
+                            for d in blk
+                            if d not in raw and isinstance(dec := state.subjects.get(d), Decision) and dec.open
+                        ]
                 else:
                     queued_w = True
             case Decision() if not rejected(state, s, posts):
@@ -834,42 +835,37 @@ def ask_activity(
                 od += [] if type(s) is Approval else [s.id]
             case Change():
                 op.append(s.id)
-                cards = ((c := raw.get(i or "")) and not rejected(state, c, posts) for i in (s.approval, s.bypass))
-                if s.queued or not any(cards):
-                    exts.append(
-                        f"{s.id} ({s.why or ('queued to merge' if s.queued else f'PR {s.verdict or s.status}')})"
-                    )
+                if s.queued or not any(
+                    (c := raw.get(i or "")) and not rejected(state, c, posts) for i in (s.approval, s.bypass)
+                ):
+                    why = s.why or ("queued to merge" if s.queued else f"PR {s.verdict or s.status}")
+                    exts.append(f"{s.id} ({why})")
             case _ if not isinstance(s, Run | Decision):
                 exts.append(f"{s.id} ({type(s).__name__.lower()})")
     grps = (("decision", od), ("PR", op), ("task", ot), ("child ask", [a.id for a in asks[1:]]))
     rem = [f"{len(x)} open {n}{'s' * (len(x) != 1)} ({', '.join(x[:3])}{', ...' * (len(x) > 3)})" for n, x in grps if x]
     rem += [f"{n} open {k} record{'s' * (n != 1)}" for k, n in sorted(recs.get(ask.lane or "", Counter()).items())]
-    waits = [
-        f"{k}: {', '.join(x[:3])}{f' (+{len(x) - 3})' * (len(x) > 3)}"
-        for k, x in (("decision", decs), ("scheduled check", checks), ("external dependency", exts))
-        if x
-    ]
-    return (
-        ("active" if active else "queued" if queued_w else "idle"),
-        rem or ["none recorded"],
-        waits or ["none recorded"],
-    )
+    wgrps = (("decision", decs), ("scheduled check", checks), ("external dependency", exts))
+    waits = [f"{k}: {', '.join(x[:3])}{f' (+{len(x) - 3})' * (len(x) > 3)}" for k, x in wgrps if x]
+    st = "active" if active else "queued" if queued_w else "idle"
+    return st, rem or ["none recorded"], waits or ["none recorded"]
 
 
 def idle_entries(state: State, at: float = 0.0) -> list[tuple[Ask, str, list[str], list[str]]]:
-    live = [
-        a
-        for a in state.live(Ask)
-        if not a.deleted
-        and a.lane in state.subjects
-        and not reduce.lane_stopped(state, a.lane)
-        and answered_card(state, a) is None
-    ]
+    def ok(a: Ask) -> bool:
+        return (
+            not a.deleted
+            and a.lane in state.subjects
+            and not reduce.lane_stopped(state, a.lane)
+            and answered_card(state, a) is None
+        )
+
+    live = sorted((a for a in state.live(Ask) if ok(a)), key=lambda a: (seq(a.id), a.id))
     goals, recs = {a.id: context.deliverable_of(a) for a in live}, open_records(state)
     has_goal = {a.lane for a in live if goals[a.id]}
     targets = [
         (a, goals[a.id])
-        for a in sorted(live, key=lambda a: (seq(a.id), a.id))
+        for a in live
         if goals[a.id] or (recs.get(a.lane) and a.parent is None and a.lane not in has_goal)
     ]
     pre = (live_by(state)[0], runs_by(state), posts_by(state), recs) if targets else None
@@ -881,9 +877,8 @@ def idle_text(ask: Ask, goal: str, rem: Sequence[str], waits: Sequence[str], *, 
     body = [f"deliverable: {short(goal, 120)}", *tail] if goal else tail
     if one_line:
         return f"  {ask.id}  {ask.lane}  {' | '.join(body)}"
-    return "\n".join(
-        [f"Idle ask {ask.id} ({ask.lane}): no active or queued work.", *(p[0].upper() + p[1:] for p in body)]
-    )
+    head = f"Idle ask {ask.id} ({ask.lane}): no active or queued work."
+    return "\n".join([head, *(p[0].upper() + p[1:] for p in body)])
 
 
 def watch_idle(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
@@ -893,10 +888,11 @@ def watch_idle(before: State, after: State, event: Event, effects: list[Effect])
     if not entries and not existing:
         return after, effects
     ids = {f"idle-{a.id}" for a, *_ in entries}
+    due = Wait(deadline=event.at + IDLE_GRACE)
     updates = [
-        Idle(id=f"idle-{a.id}", wait=Wait(deadline=event.at + IDLE_GRACE), target=a.id, lane=a.lane)
+        Idle(id=i, wait=due, target=a.id, lane=a.lane)
         for a, *_ in entries
-        if not (isinstance(cur := after.subjects.get(f"idle-{a.id}"), Idle) and (cur.open or cur.reported))
+        if not (isinstance(cur := after.subjects.get(i := f"idle-{a.id}"), Idle) and (cur.open or cur.reported))
     ]
     after = after.drop(*drops) if (drops := [s.id for s in existing if s.id not in ids]) else after
     return (after.put(*updates) if updates else after), effects

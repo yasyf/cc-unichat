@@ -194,13 +194,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
     if isinstance(subject, Task) and (subject.needs.get("failures") or subject.needs.get("history")):
         n = subject.needs
-        out["rework"] = {
-            "round": n.get("round", 0),
-            "reworks": n.get("reworks", 0),
-            "max_rework": n.get("max_rework", 2),
-            "failures": list(n.get("failures") or ()),
-            "history": list(n.get("history") or ()),
-        }
+        out["rework"] = {k: n.get(k, d) for k, d in (("round", 0), ("reworks", 0), ("max_rework", 2))}
+        out["rework"] |= {k: list(n.get(k) or ()) for k in ("failures", "history")}
     out |= {"rulings": [asdict(r) for r in applying]}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
@@ -745,11 +740,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         argv, lead = command(
             data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork, isolated=isolated
         )
-        trees = (
-            []
-            if isolated
-            else (await checkouts(id) if not sprite and profile.get("checkout") and not gate.exists() else [])
-        )
+        want_trees = not isolated and not sprite and profile.get("checkout") and not gate.exists()
+        trees = await checkouts(id) if want_trees else []
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
@@ -773,11 +765,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
                 await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
                 await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
-            extra = (
-                {}
-                if isolated
-                else ({"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1])
-            )
+            base_env = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
+            extra = {} if isolated else base_env
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}

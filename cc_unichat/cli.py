@@ -104,11 +104,7 @@ def usage(*verbs: str) -> str:
     named = verbs or (
         *"say curate decide task job schedule stop stop-lane lane ask deliverable ask-parent forward-to-parent".split(),
         *"reply show log ruling page check spend problem tell".split(),
-        "context put",
-        "drive check",
-        "drive start",
-        "drive revise",
-        "drive stop",
+        *"context put|drive check|drive start|drive revise|drive stop".split("|"),
     )
     lines = []
     for words in (verb.split() for verb in named):
@@ -588,13 +584,8 @@ def drive_group() -> None:
 def drive_check(definition: str) -> None:
     """Validate DEFINITION (JSON, TOML, file path, or `-`) offline without creating runnable work."""
     _, plan = load_drive(definition)
-    out = {
-        "ok": True,
-        "deliverable": plan["deliverable"],
-        "kinds": sorted(plan["kinds"]),
-        "items": [i["id"] for i in plan["items"]],
-    }
-    click.echo(json.dumps(out | {"first_generation": list(plan["first_generation"]), "limits": dict(plan["limits"])}))
+    out = {"ok": True, "kinds": sorted(plan["kinds"]), "items": [i["id"] for i in plan["items"]]}
+    click.echo(json.dumps(out | {k: plan[k] for k in ("deliverable", "first_generation", "limits")}))
 
 
 @drive_group.command(name="start")
