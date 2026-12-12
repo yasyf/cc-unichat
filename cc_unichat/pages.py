@@ -513,7 +513,7 @@ def shown(
             st, _, reason = run_status(state, s)
             return base | {"title": role_name(s.role), "status": st} | ({"reason": reason} if reason else {})
         case Record():
-            st = "done" if s.status in ("done", "ruled", "superseded", "closed") else "working"
+            st = "done" if s.status in DONE_REC else "working"
             return base | {"title": s.title or id, "status": st, "record_kind": s.kind, "path": s.path}
     return base | {"title": getattr(s, "title", None) or id, "status": "working" if s.open else "done"}
 
@@ -788,22 +788,19 @@ def ask_activity(
     state: State, ask: Ask, at: float = 0.0, pre: tuple[Any, Any, Any, Any] | None = None
 ) -> tuple[str, list[str], list[str]]:
     kids, by, posts, recs = pre or (live_by(state)[0], runs_by(state), posts_by(state), open_records(state))
-    asks = [ask]
+    get, asks = state.subjects.get, [ask]
     for cur in asks:
         asks += [s for s in kids.get(cur.id, ()) if isinstance(s, Ask) and s.open and s not in asks]
-    active = queued_w = False
+    active = any(a.lane is None or bool(a.wait and a.wait.deadline is not None) for a in asks)
+    queued_w, raw = False, {}
     for a in asks:
-        ln = state.subjects.get(a.lane or "")
-        r = state.subjects.get(ln.run or "") if isinstance(ln, Lane) else None
-        active |= a.lane is None or bool(a.wait and a.wait.deadline is not None)
-        if isinstance(r, Run) and r.open and (not r.asks or a.id in r.asks):
-            active, queued_w = active or r.held is None, queued_w or r.held is not None
-        queued_w |= isinstance(ln, Lane) and bool(ln.pending) and (not ln.asks or a.id in ln.asks)
-    raw = {s.id: s for a in asks for s in kids.get(a.id, ()) if not isinstance(s, Ask)}
+        if isinstance(ln := get(a.lane or ""), Lane):
+            if isinstance(r := get(ln.run or ""), Run) and r.open and (not r.asks or a.id in r.asks):
+                active, queued_w = active or r.held is None, queued_w or r.held is not None
+            queued_w |= bool(ln.pending) and (not ln.asks or a.id in ln.asks)
+        raw |= {s.id: s for s in kids.get(a.id, ()) if not isinstance(s, Ask)}
     for s in [s for s in raw.values() if isinstance(s, Change)]:
-        raw |= {
-            c.id: c for i in (s.approval, s.bypass) if isinstance(c := state.subjects.get(i or ""), Decision) and c.open
-        }
+        raw |= {c.id: c for i in (s.approval, s.bypass) if isinstance(c := get(i or ""), Decision) and c.open}
     decs, checks, exts, od, op, ot = [], [], [], [], [], []
     for s in raw.values():
         match s:
@@ -811,8 +808,8 @@ def ask_activity(
                 active, queued_w = active or s.held is None, queued_w or s.held is not None
             case Post():
                 active = True
-            case Task() if s.wait.deadline is not None and not s.wait.until:
-                checks.append(f"{s.id} ({due_at(state, s, at) or 'scheduled'})")
+            case Task() if due := due_at(state, s, at):
+                checks.append(f"{s.id} ({due})")
                 ot.append(s.id)
             case Task() if s.role == "parent":
                 exts.append(f"{s.id} (waiting on {', '.join(sorted(s.wait.until))})")
@@ -825,7 +822,7 @@ def ask_activity(
                         exts.append(f"{s.id} (blocked by {', '.join(f'{k}: {v}' for k, v in blk.items())})")
                     else:
                         for d in blk:
-                            if d not in raw and isinstance(dec := state.subjects.get(d), Decision) and dec.open:
+                            if d not in raw and isinstance(dec := get(d), Decision) and dec.open:
                                 decs.append(f"{d} ({card_title(state, dec, 48) or d})")
                 else:
                     queued_w = True
@@ -836,9 +833,8 @@ def ask_activity(
                 op.append(s.id)
                 cards = ((c := raw.get(i or "")) and not rejected(state, c, posts) for i in (s.approval, s.bypass))
                 if s.queued or not any(cards):
-                    exts.append(
-                        f"{s.id} ({s.why or ('queued to merge' if s.queued else f'PR {s.verdict or s.status}')})"
-                    )
+                    why = s.why or ("queued to merge" if s.queued else f"PR {s.verdict or s.status}")
+                    exts.append(f"{s.id} ({why})")
             case _ if not isinstance(s, Run | Decision):
                 exts.append(f"{s.id} ({type(s).__name__.lower()})")
     grps = (("decision", od), ("PR", op), ("task", ot), ("child ask", [a.id for a in asks[1:]]))
@@ -849,11 +845,8 @@ def ask_activity(
         for k, x in (("decision", decs), ("scheduled check", checks), ("external dependency", exts))
         if x
     ]
-    return (
-        ("active" if active else "queued" if queued_w else "idle"),
-        rem or ["none recorded"],
-        waits or ["none recorded"],
-    )
+    st = "active" if active else "queued" if queued_w else "idle"
+    return st, rem or ["none recorded"], waits or ["none recorded"]
 
 
 def idle_entries(state: State, at: float = 0.0) -> list[tuple[Ask, str, list[str], list[str]]]:
@@ -889,24 +882,21 @@ def idle_text(ask: Ask, goal: str, rem: Sequence[str], waits: Sequence[str], *, 
 def watch_idle(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     if before.subjects is after.subjects and event.kind != "daemon.started":
         return after, effects
-    existing, entries = list(after.of(Idle)), idle_entries(after, event.at)
-    if not entries and not existing:
-        return after, effects
+    existing, entries = {s.id: s for s in after.of(Idle)}, idle_entries(after, event.at)
     ids = {f"idle-{a.id}" for a, *_ in entries}
     updates = [
         Idle(id=f"idle-{a.id}", wait=Wait(deadline=event.at + IDLE_GRACE), target=a.id, lane=a.lane)
         for a, *_ in entries
-        if not (isinstance(cur := after.subjects.get(f"idle-{a.id}"), Idle) and (cur.open or cur.reported))
+        if not ((cur := existing.get(f"idle-{a.id}")) and (cur.open or cur.reported))
     ]
-    after = after.drop(*drops) if (drops := [s.id for s in existing if s.id not in ids]) else after
+    after = after.drop(*drops) if (drops := [id for id in existing if id not in ids]) else after
     return (after.put(*updates) if updates else after), effects
 
 
 def wake_idle(state: State, event: Event, idle: Idle) -> Result:
     if not (found := next((e for e in idle_entries(state, event.at) if e[0].id == idle.target), None)):
         return state.drop(idle.id), []
-    ask, goal, rem, waits = found
-    told = {"about": ask.id, "lane": ask.lane, "text": idle_text(ask, goal, rem, waits)}
+    told = {"about": found[0].id, "lane": found[0].lane, "text": idle_text(*found)}
     return state.put(replace(idle, wait=None, reported=True)), [Effect("operator.tell", told)]
 
 
