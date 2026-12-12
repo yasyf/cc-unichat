@@ -4,6 +4,7 @@ import json
 import os
 import select
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -1651,9 +1652,12 @@ async def test_shared_isolated_env_allowlist_matches_between_local_and_remote_re
         "TZ": "UTC",
         "UNLISTED_RANDOM_VAR": "should_not_pass",
         "DATABASE_URL": "postgres://dummy",
+        "__CF_USER_TEXT_ENCODING": "0x0:dummy:inherited",
     }
+    env_bin = str(Path(shutil.which("env") or "/usr/bin/env").parent)
+    clean_path = os.pathsep.join(dict.fromkeys([env_bin, "/usr/bin", "/bin"]))
     clean_os = {
-        "PATH": os.environ["PATH"],
+        "PATH": clean_path,
         "HOME": str(tmp_path / "u"),
         "TERM": "xterm",
         "LANG": "C.UTF-8",
@@ -1661,31 +1665,94 @@ async def test_shared_isolated_env_allowlist_matches_between_local_and_remote_re
     }
     monkeypatch.setattr(os, "environ", dict(clean_os))
 
+    write_env = "import json, os, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps(dict(os.environ)))"
+
+    def read_probe(argv: list[str], env: dict[str, str], tag: str) -> dict[str, str]:
+        out = tmp_path / f"probe-{tag}.json"
+        subprocess.run([*argv, str(out)], env=env, capture_output=True, check=True)
+        data = json.loads(out.read_text())
+        out.unlink(missing_ok=True)
+        return data
+
+    def probe_shell_added_shell(shell: str, env: dict[str, str], tag: str) -> str | None:
+        out = tmp_path / f"shell-{tag}.txt"
+        subprocess.run(
+            [shell, "-c", 'if [ -n "${SHELL+x}" ]; then printf "%s" "$SHELL" > "$1"; fi', "_", str(out)],
+            env=env,
+            capture_output=True,
+            check=True,
+        )
+        if not out.exists():
+            return None
+        val = out.read_text()
+        out.unlink(missing_ok=True)
+        return val
+
     local_env = await run.environment("run-rev", "review", isolated=True)
-    probe = subprocess.run(
-        [
-            "/bin/sh",
-            "-c",
-            run.isolated_exec("builder"),
-            "_",
-            sys.executable,
-            "-c",
-            "import json, os; print(json.dumps(dict(os.environ)))",
-        ],
-        env=clean_os,
-        capture_output=True,
-        text=True,
-        check=True,
+    py_base = read_probe([sys.executable, "-c", write_env], local_env, "py-base")
+    shells = ["/bin/sh"] + ([b] if (b := shutil.which("bash")) and b != "/bin/sh" else [])
+
+    for idx, shell in enumerate(shells):
+        allowed_extra: dict[str, str] = {}
+        for k in ("LC_CTYPE", "__CF_USER_TEXT_ENCODING"):
+            if k not in local_env and k in py_base:
+                allowed_extra[k] = py_base[k]
+        sh_added = probe_shell_added_shell(shell, local_env, f"sh-{idx}")
+        if "SHELL" not in local_env and sh_added is not None:
+            allowed_extra["SHELL"] = sh_added
+
+        remote_env = read_probe(
+            [shell, "-c", run.isolated_exec("builder"), "_", sys.executable, "-c", write_env],
+            clean_os,
+            f"remote-{idx}",
+        )
+        missing = set(local_env) - set(remote_env)
+        extra = set(remote_env) - set(local_env)
+        assert not missing, f"missing keys: {sorted(missing)}"
+        assert extra <= set(allowed_extra), f"unexpected extra keys: {sorted(extra - set(allowed_extra))}"
+        for k in local_env:
+            assert remote_env[k] == local_env[k], f"value mismatch for key {k}"
+        for k in extra:
+            assert remote_env[k] == allowed_extra[k], f"unexpected synthesized value for key {k}"
+        for k, val in poisoned.items():
+            assert k not in local_env, f"{k} leaked into local isolated env"
+            if k in allowed_extra:
+                assert remote_env.get(k) != val, f"inherited {k} leaked into remote isolated env"
+            else:
+                assert k not in remote_env, f"{k} leaked into remote isolated env"
+        assert "HOOKS_LEAK" not in local_env and "DUMMY_API_KEY" not in local_env
+        assert "HOOKS_LEAK" not in remote_env and "DUMMY_API_KEY" not in remote_env
+        assert (
+            local_env["SAFE_FLAG"] == "1" and local_env["HOME"] == str(tmp_path / "u") and local_env["TERM"] == "xterm"
+        )
+
+    # Explicit SHELL in clean_os is forwarded identically without being treated as extra.
+    with_shell = clean_os | {"SHELL": "/bin/dummy-shell"}
+    monkeypatch.setattr(os, "environ", dict(with_shell))
+    local_with_shell = await run.environment("run-rev", "review", isolated=True)
+    remote_with_shell = read_probe(
+        ["/bin/sh", "-c", run.isolated_exec("builder"), "_", sys.executable, "-c", write_env],
+        with_shell,
+        "with-shell",
     )
-    remote_env = json.loads(probe.stdout)
-    # Python on Linux may synthesize LC_CTYPE when absent; exclude only that interpreter-added key from equality.
-    remote_keys = set(remote_env) - ({"LC_CTYPE"} if "LC_CTYPE" not in clean_os else set())
-    assert set(local_env) == remote_keys
-    for env in (local_env, remote_env):
-        for k in poisoned:
-            assert k not in env, f"{k} leaked into isolated env"
-        assert "HOOKS_LEAK" not in env and "DUMMY_API_KEY" not in env
-        assert env["SAFE_FLAG"] == "1" and env["HOME"] == str(tmp_path / "u") and env["TERM"] == "xterm"
+    assert local_with_shell["SHELL"] == "/bin/dummy-shell" and remote_with_shell["SHELL"] == "/bin/dummy-shell"
+
+    # Blocked SHELL in secrets is stripped even when a bash-like shell synthesizes SHELL internally.
+    monkeypatch.setitem(
+        run.PROFILES,
+        "secrets",
+        run.PROFILES["secrets"] | {"SHELL": [sys.executable, "-c", "print('never')"]},
+    )
+    monkeypatch.setattr(os, "environ", dict(clean_os))
+    local_blocked_shell = await run.environment("run-rev", "review", isolated=True)
+    assert "SHELL" not in local_blocked_shell
+    for idx, shell in enumerate(shells):
+        remote_blocked = read_probe(
+            [shell, "-c", run.isolated_exec("builder"), "_", sys.executable, "-c", write_env],
+            clean_os,
+            f"blocked-shell-{idx}",
+        )
+        assert "SHELL" not in remote_blocked, f"blocked SHELL leaked via {shell}"
 
 
 @pytest.mark.anyio
@@ -1954,3 +2021,213 @@ async def test_checkout_requires_exact_pushed_sha_not_local_object_or_tag_and_ke
         {"repo": "acme/app", "sha": tip_sha, "branch": "feat/work"},
         None,
     )
+
+
+@pytest.mark.anyio
+async def test_local_checkout_skips_post_checkout_hooks_verifies_head_preserves_push_guard_and_unrelated_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    if not hasattr(select, "kqueue"):
+        monkeypatch.setattr(run, "watched", ticking)
+    _, clone, shas = make_disposable_git_repo(
+        tmp_path,
+        "acme/app",
+        [
+            ("main", {"app.py": 'VALUE = "base"\n'}, "base commit"),
+            ("feat/work", {"app.py": 'VALUE = "work-v1"\n'}, "work commit"),
+        ],
+    )
+    monkeypatch.setitem(REPOS, "acme/app", Repo("acme/app", {}, clone))
+    base_sha, work_sha = shas["main"], shas["feat/work"]
+    real_git = shutil.which("git")
+    assert real_git is not None
+
+    # Keep a harmless local marker in clone to confirm clone is never reset or cleaned.
+    clone_marker = clone / "local-untracked.txt"
+    clone_marker.write_text("keep-me\n")
+
+    # Create both a live unrelated worktree and a missing (prunable) unrelated worktree on clone.
+    other_live = tmp_path / "unrelated-live"
+    other_missing = tmp_path / "unrelated-missing"
+    subprocess.run(
+        [real_git, "-C", str(clone), "worktree", "add", "-q", "--detach", str(other_live), base_sha], check=True
+    )
+    subprocess.run(
+        [real_git, "-C", str(clone), "worktree", "add", "-q", "--detach", str(other_missing), base_sha], check=True
+    )
+    shutil.rmtree(other_missing)
+
+    # Install both default .git/hooks/post-checkout + pre-push and custom core.hooksPath hooks.
+    default_pc_marker = tmp_path / "default-post-checkout.marker"
+    default_pc = clone / ".git" / "hooks" / "post-checkout"
+    default_pc.write_text(f"#!/bin/sh\necho fired >> {shlex.quote(str(default_pc_marker))}\n")
+    default_pc.chmod(0o755)
+
+    hooks_dir = tmp_path / "hooks"
+    hooks_dir.mkdir()
+    path_pc_marker = tmp_path / "path-post-checkout.marker"
+    push_guard_marker = tmp_path / "push-guard.marker"
+    path_pc = hooks_dir / "post-checkout"
+    path_pc.write_text(
+        f"#!/bin/sh\necho fired >> {shlex.quote(str(path_pc_marker))}\n{shlex.quote(real_git)} checkout -q main\n"
+    )
+    path_pc.chmod(0o755)
+    pre_push = hooks_dir / "pre-push"
+    pre_push.write_text(
+        f"#!/bin/sh\necho blocked >> {shlex.quote(str(push_guard_marker))}\necho push-guard-blocked >&2\nexit 1\n"
+    )
+    pre_push.chmod(0o755)
+
+    def listed_worktrees() -> list[str]:
+        out = subprocess.check_output([real_git, "-C", str(clone), "worktree", "list", "--porcelain"], text=True)
+        return [line.removeprefix("worktree ") for line in out.splitlines() if line.startswith("worktree ")]
+
+    def assert_preserved() -> None:
+        wts = {Path(p).resolve() for p in listed_worktrees()}
+        assert clone.resolve() in wts and other_live.resolve() in wts and other_missing.resolve() in wts
+        assert other_live.is_dir() and clone_marker.read_text() == "keep-me\n"
+        assert subprocess.check_output([real_git, "-C", str(clone), "rev-parse", "HEAD"], text=True).strip() == base_sha
+
+    # 1. Default .git/hooks/post-checkout must NOT fire during local_checkout.
+    t_default = await run.local_checkout("chk-default-hooks", "acme/app", "feat/work", sha=work_sha, for_what="test")
+    assert subprocess.check_output([real_git, "-C", str(t_default), "rev-parse", "HEAD"], text=True).strip() == work_sha
+    assert (t_default / "app.py").read_text() == 'VALUE = "work-v1"\n'
+    assert not default_pc_marker.exists()
+    await run.drop_trees([t_default])
+    assert not t_default.exists() and not t_default.parent.exists()
+    assert_preserved()
+
+    # 2. Custom core.hooksPath: post-checkout must NOT fire and pre-push push guard stays active.
+    subprocess.run([real_git, "-C", str(clone), "config", "core.hooksPath", str(hooks_dir)], check=True)
+    capture, bin_dir = tmp_path / "review-capture.json", tmp_path / "bin"
+    verdict = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "verified detached HEAD"}}}
+    install_fake_claude(bin_dir, capture, verdict)
+
+    def make_review_story() -> tuple[Story, str, Effect]:
+        story = setup_lane_story()
+        story(
+            "drive.started",
+            "lane-a",
+            drive={
+                "deliverable": "Isolated local checkout safety",
+                "items": [
+                    {
+                        "id": "impl",
+                        "worker": {"role": "implement", "repo": "acme/app"},
+                        "brief": "Implement change",
+                        "criteria": [{"id": "c1", "text": "Verified"}],
+                        "verify": True,
+                        "max_rework": 0,
+                    }
+                ],
+            },
+        )
+        s = story.state.seq
+        w_id, rev_id = f"task-{s}.impl", f"task-{s}.impl.review"
+        story("run.ended", live_run(story.state, w_id), outcome="ok", result=f"branch: feat/work\nhead: {work_sha}\n")
+        rev_run = live_run(story.state, rev_id)
+        return story, rev_id, Effect("run.start", {"run": rev_run, "about": rev_id, "role": "review", "lane": "lane-a"})
+
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+    story_ok, rev_ok, eff_ok = make_review_story()
+    out_ok, _ = await run_local_effect(story_ok, eff_ok, "rev-hooks-ok")
+    assert out_ok == "ok" and story_ok.state[rev_ok].outcome == "ok"
+    got_ok = json.loads(capture.read_text())
+    assert got_ok["head"] == work_sha and got_ok["app"] == 'VALUE = "work-v1"\n'
+    assert not path_pc_marker.exists() and not default_pc_marker.exists()
+    assert subprocess.check_output(
+        [real_git, "-C", str(clone), "config", "--get", "core.hooksPath"], text=True
+    ).strip() == str(hooks_dir)
+    push_res = subprocess.run(
+        [real_git, "-C", str(clone), "push", "origin", "HEAD:refs/heads/blocked-by-guard"],
+        capture_output=True,
+        text=True,
+    )
+    assert push_res.returncode != 0 and "push-guard-blocked" in push_res.stderr and push_guard_marker.exists()
+    assert_preserved()
+
+    # 3. Preparation failures refuse review (outcome='failed', reviewer never runs) and clean only owned resources.
+    wrap_bin = tmp_path / "wrap-bin"
+    wrap_bin.mkdir()
+    wrapper = wrap_bin / "git"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, subprocess, sys\n"
+        f"real_git = {real_git!r}\n"
+        f"base_sha = {base_sha!r}\n"
+        f"clone_git = {str(clone / '.git')!r}\n"
+        "args = sys.argv[1:]\n"
+        "mode = os.environ.get('CCU_TEST_GIT_MODE', '')\n"
+        "if mode == 'fail-reset' and len(args) >= 3 and args[2] == 'reset':\n"
+        "    sys.stderr.write('simulated reset failure\\n')\n"
+        "    sys.exit(1)\n"
+        "if mode == 'wrong-head' and len(args) >= 6 and args[2] == 'reset':\n"
+        "    sys.exit(subprocess.call([real_git, *args[:-1], base_sha]))\n"
+        "if mode == 'attached-head' and len(args) >= 6 and args[2] == 'reset':\n"
+        "    rc = subprocess.call([real_git, *args])\n"
+        "    if rc == 0:\n"
+        "        subprocess.call([real_git, '-C', args[1], 'update-ref', 'refs/heads/attached-tmp', args[-1]])\n"
+        "        subprocess.call([real_git, '-C', args[1], 'symbolic-ref', 'HEAD', 'refs/heads/attached-tmp'])\n"
+        "    sys.exit(rc)\n"
+        "if mode == 'non-isolated' and len(args) >= 4 and args[2] == 'worktree' and args[3] == 'add':\n"
+        "    pathlib.Path(args[-1]).mkdir(parents=True, exist_ok=True)\n"
+        "    sys.exit(0)\n"
+        "if mode == 'shared-gitdir' and len(args) >= 4 and args[2] == 'worktree' and args[3] == 'add':\n"
+        "    t = pathlib.Path(args[-1])\n"
+        "    t.mkdir(parents=True, exist_ok=True)\n"
+        "    (t / '.git').write_text(f'gitdir: {clone_git}\\n')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(subprocess.call([real_git, *args]))\n"
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(wrap_bin) + os.pathsep + str(bin_dir) + os.pathsep + os.environ["PATH"])
+
+    keep_sibling = run.HOME / "checkouts" / "unrelated-run" / "app"
+    keep_sibling.mkdir(parents=True)
+    keep_marker = keep_sibling / "marker.txt"
+    keep_marker.write_text("unrelated\n")
+
+    for mode, expected_err in (
+        ("fail-reset", "checkout failed"),
+        ("wrong-head", "checkout HEAD mismatch"),
+        ("attached-head", "checkout HEAD mismatch"),
+        ("non-isolated", "not an isolated checkout"),
+        ("shared-gitdir", "resolved to unexpected root"),
+    ):
+        capture.unlink(missing_ok=True)
+        monkeypatch.setenv("CCU_TEST_GIT_MODE", mode)
+        story_f, rev_f, eff_f = make_review_story()
+        step_id = f"rev-fail-{mode}"
+        kind, subj, ended = await run.start(step_id, eff_f, story_f.state)
+        assert kind == "run.ended" and ended["outcome"] == "failed", (mode, ended)
+        assert expected_err in ended["result"], (mode, ended)
+        assert not capture.exists(), f"reviewer launched after {mode}"
+        assert not (run.HOME / "checkouts" / step_id).exists(), f"owned checkout dir leaked on {mode}"
+        assert keep_marker.read_text() == "unrelated\n"
+        story_f(kind, subj, **ended)
+        assert story_f.state[rev_f].outcome == "rejected"
+        assert_preserved()
+    monkeypatch.delenv("CCU_TEST_GIT_MODE", raising=False)
+
+    # 4. Pre-existing unowned directory at checkout path refuses review without deleting the unowned directory.
+    capture.unlink(missing_ok=True)
+    unowned = run.HOME / "checkouts" / "rev-unowned" / "app"
+    unowned.mkdir(parents=True)
+    unowned_marker = unowned / "keep.txt"
+    unowned_marker.write_text("do-not-delete\n")
+    story_u, _, eff_u = make_review_story()
+    ku, _, du = await run.start("rev-unowned", eff_u, story_u.state)
+    assert ku == "run.ended" and du["outcome"] == "failed" and "worktree remove failed" in du["result"]
+    assert not capture.exists() and unowned_marker.read_text() == "do-not-delete\n"
+    assert_preserved()
+
+    # 5. Failure in detach after successful checkout cleans only owned worktree without pruning unrelated worktrees.
+    capture.unlink(missing_ok=True)
+    monkeypatch.setattr(run, "detach", lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn failed")))
+    story_d, _, eff_d = make_review_story()
+    kd, _, dd = await run.start("rev-detach-fail", eff_d, story_d.state)
+    assert kd == "run.ended" and dd["outcome"] == "unstarted"
+    assert not (run.HOME / "checkouts" / "rev-detach-fail").exists()
+    assert not path_pc_marker.exists() and not default_pc_marker.exists()
+    assert_preserved()
