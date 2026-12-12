@@ -69,7 +69,6 @@ CALLS: dict[str, dict[str, Any]] = {
     "route": {"about": "ask-2", "channel": "C1"},
     "advice": {"about": "post-3", "owner": ["brief.md line 1: Uploads never time out."]},
     "checkback_note": {"about": "task-4"},
-    "relevant": {"about": "alert-1", "alert": {"title": "5xx", "text": "errors", "raw": {"huge": "x" * 50_000}}},
     "compatible": {"about": "o/r#7", "approved": "h1", "head": "h2", "reviews": ["x" * 50_000]},
     "port": {
         "about": "o/r#8",
@@ -79,7 +78,6 @@ CALLS: dict[str, dict[str, Any]] = {
         "raw": "x" * 50_000,
     },
     "defect": {"about": "defect-1", "defect": "say timed out", "clusters": {"c1": "slack send times out"}},
-    "group": {"about": "lane-uploads", "tasks": ["task-4", "task-5", "task-6"]},
     "curate": {"about": "curate-lane-uploads", "thread": "C1"},
     "picks": {"about": "dec-7"},
 }
@@ -301,19 +299,6 @@ def test_the_compatible_context_sends_only_what_changed_and_his_words() -> None:
     }
 
 
-def test_grouping_sets_a_group_for_every_task_and_never_drops_one() -> None:
-    read = QUESTIONS["group"][1]
-    data = CALLS["group"]
-    assert read(lanes(), data, {"task-4": "task-5", "task-6": "alone"})["groups"] == {
-        "task-4": "g1",
-        "task-5": "g1",
-        "task-6": "task-6",
-    }
-    looped = read(lanes(), data, {"task-4": "task-6", "task-6": "task-4"})["groups"]
-    assert looped.keys() == {"task-4", "task-5", "task-6"}
-    assert looped["task-4"] == looped["task-6"]
-
-
 def decided(answers: Mapping[str, Any], tokens: int = 1000) -> Any:
     async def decide(state: Any, questions: Any, **_: Any) -> spawnllm.Decision:
         return spawnllm.Decision(answers, MODEL, tokens, 120.0)
@@ -322,25 +307,25 @@ def decided(answers: Mapping[str, Any], tokens: int = 1000) -> Any:
 
 
 async def test_a_sure_jev_answer_is_used_and_costed_with_no_escalation(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(spawnllm, "decide", decided({"relevant": spawnllm.BinaryAnswer(0.9, 0.8)}))
-    got = await answer("relevant", lanes(), CALLS["relevant"])
-    assert got["relevant"] is True
+    monkeypatch.setattr(spawnllm, "decide", decided({"compatible": spawnllm.BinaryAnswer(0.9, 0.8)}))
+    got = await answer("compatible", lanes(), CALLS["compatible"])
+    assert got["compatible"] is True
     assert got["spent"] == [{"model": MODEL, "tokens": {"input": 1000}, "dollars": 1000 * JEV_DOLLARS_PER_TOKEN}]
     assert got["dollars"] == 1000 * JEV_DOLLARS_PER_TOKEN
-    assert got["state_chars"] == len(json.dumps({"alert": {"title": "5xx", "text": "errors"}}, ensure_ascii=False))
+    assert got["state_chars"] == len(json.dumps({"change": {"title": "", "body": ""}}, ensure_ascii=False))
 
 
 async def test_an_answer_in_the_uncertain_band_goes_to_sonnet_and_both_calls_are_costed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(spawnllm, "decide", decided({"relevant": spawnllm.BinaryAnswer(0.5, 0.0)}))
+    monkeypatch.setattr(spawnllm, "decide", decided({"compatible": spawnllm.BinaryAnswer(0.5, 0.0)}))
 
     async def sonnet(context: Any, questions: Any, spent: list[dict[str, Any]]) -> Any:
-        return {"relevant": False}, [*spent, {"model": "sonnet", "tokens": {"input": 9}, "dollars": 0.01}]
+        return {"compatible": False}, [*spent, {"model": "sonnet", "tokens": {"input": 9}, "dollars": 0.01}]
 
     monkeypatch.setattr(judge, "sonnet", sonnet)
-    got = await answer("relevant", lanes(), CALLS["relevant"])
-    assert got["relevant"] is False
+    got = await answer("compatible", lanes(), CALLS["compatible"])
+    assert got["compatible"] is False
     assert [call["model"] for call in got["spent"]] == [MODEL, "sonnet"]
     assert got["dollars"] == pytest.approx(0.01 + 1000 * JEV_DOLLARS_PER_TOKEN)
 
@@ -418,12 +403,12 @@ async def test_sonnet_escalation_resolves_model_alias_from_model_usage(
 
     async def fake_run(spec: Any, *, backend: Any) -> spawnllm.Response:
         return spawnllm.Response(
-            spec=spec, output=spawnllm.Output(raw=raw), result=spawnllm.Result(raw='{"relevant": false}')
+            spec=spec, output=spawnllm.Output(raw=raw), result=spawnllm.Result(raw='{"compatible": false}')
         )
 
     monkeypatch.setattr(spawnllm, "run", fake_run)
-    answers, spent = await judge.sonnet({"alert": {}}, {"relevant": judge.RELEVANT}, [])
-    assert answers == {"relevant": False}
+    answers, spent = await judge.sonnet({"change": {}}, {"compatible": judge.CARRIES}, [])
+    assert answers == {"compatible": False}
     assert spent == [
         {
             "model": "claude-sonnet-5-5",
