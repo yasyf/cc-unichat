@@ -2329,7 +2329,7 @@ async def test_cursor_follow_honors_retry_after_120_across_liveness_window_and_r
     assert waited == [120.0] and mid_headers == [None, "e-m1"]
     assert (km, dm["outcome"], dm["result"]) == ("run.ended", "ok", "waited 120")
 
-    # Part D: Overlong Retry-After (> FOLLOW_MAX_WAIT) raises immediately without retrying early at 60s.
+    # Part D: Persistent 900s Retry-After honors full 900s waits across retries before exhausting backoff.
     waited.clear()
 
     def huge_ra(req: httpx.Request) -> httpx.Response:
@@ -2345,7 +2345,7 @@ async def test_cursor_follow_honors_retry_after_120_across_liveness_window_and_r
         await run.follow(
             "1.6", Effect("run.follow", {"run": "run-1", "stream": str(s_big), "offset": 0}), task_state().put(r_big)
         )
-    assert exc_big.value.response.status_code == 429 and waited == []
+    assert exc_big.value.response.status_code == 429 and waited == [900.0] * len(run.FOLLOW_BACKOFF)
 
 
 @pytest.mark.anyio
