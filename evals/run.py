@@ -2439,13 +2439,27 @@ def cmd_drives_validate(args: argparse.Namespace) -> int:
     cases = drives.load_drive_cases(selected)
     errors = [err for case in cases for err in case.validate()]
     plan = drives.build_match_plan(cases, repeats=args.repeat)
-    errors.extend(plan.verify_matched_inputs())
+    full_pilot = selected is None and args.repeat == drives.PRICED_PILOT_REPEATS
+    errors.extend(plan.verify_priced_protocol(require_full_pilot=full_pilot))
+    staged_summary: dict[str, Any] | None = None
+    if full_pilot:
+        staged = drives.build_staged_pilot_plan(cases)
+        errors.extend(staged.verify_staged_plan())
+        staged_summary = {
+            "matched_pilot_runs": len(staged.match_plan.runs),
+            "extra_smoke_runs": staged.extra_smoke_runs,
+            "total_planned_runs": staged.total_planned_runs,
+            "stages": {s.id: len(s.runs) for s in staged.stages},
+        }
     payload = {
         "ok": not errors,
         "cases": [c.id for c in cases],
         "configs": list(plan.configs),
         "orders": list(plan.orders),
         "planned_runs": len(plan.runs),
+        "resolved_targets": [t.to_dict() for t in plan.resolved_targets],
+        "integration_dependencies": list(plan.integration_dependencies),
+        "staged_summary": staged_summary,
         "errors": errors,
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -2462,8 +2476,20 @@ def cmd_drives_plan(args: argparse.Namespace) -> int:
         else drives.TARGET_CONFIGS
     )
     cases = drives.load_drive_cases(selected)
+    if args.staged:
+        staged = drives.build_staged_pilot_plan(
+            cases,
+            configs=configs,
+            repeats=args.repeat,
+            reuse_smoke_in_repeat_1=bool(args.reuse_smoke),
+        )
+        if errors := staged.verify_staged_plan():
+            raise ValueError("; ".join(errors))
+        print(json.dumps(staged.to_dict(), indent=2, ensure_ascii=False))
+        return 0
     plan = drives.build_match_plan(cases, configs=configs, repeats=args.repeat)
-    if errors := plan.verify_matched_inputs():
+    full_pilot = selected is None and args.repeat == drives.PRICED_PILOT_REPEATS
+    if errors := plan.verify_priced_protocol(require_full_pilot=full_pilot):
         raise ValueError("; ".join(errors))
     print(json.dumps(plan.to_dict(), indent=2, ensure_ascii=False))
     return 0
@@ -2542,6 +2568,16 @@ def build_parser() -> argparse.ArgumentParser:
     dp_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
     dp_p.add_argument("--configs", help="Optional comma-separated config names from evals/models.toml.")
     dp_p.add_argument("--repeat", type=int, default=2, help="Repetitions per (case, order, config).")
+    dp_p.add_argument(
+        "--staged",
+        action="store_true",
+        help="Emit the staged pilot plan (offline/smoke/repeat1/repeat2).",
+    )
+    dp_p.add_argument(
+        "--reuse-smoke",
+        action="store_true",
+        help="With --staged, deduplicate smoke cells out of stage-2-repeat-1 (0 extra smoke runs).",
+    )
     dp_p.set_defaults(func=cmd_drives_plan)
 
     ds_p = drives_sub.add_parser("score", help="Compute event-based judgment/scheduler/cost metrics for a trace JSON.")
