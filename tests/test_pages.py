@@ -4,6 +4,7 @@ import asyncio
 import json
 import shutil
 import subprocess
+import time
 from collections.abc import Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
@@ -11,18 +12,19 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
+import spawnllm
 from click.testing import CliRunner
 
-from cc_unichat import cli, pages, run, slack, web
+from cc_unichat import cli, judge, pages, run, slack, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
-from cc_unichat.daemon import TOOLS, refusal
+from cc_unichat.daemon import TOOLS, Daemon, refusal
 from cc_unichat.doc import DocError, usable_title
 from cc_unichat.hosts import META
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 from cc_unichat.reduce import MAIN, PUBLISH_LEASE, PUBLISH_TRIES, reduce
-from cc_unichat.spend import BUDGET, DEFAULT, summary
+from cc_unichat.spend import BUDGET, DEFAULT, bounds, summary
 from tests.cases import QUESTION
 from tests.test_reduce import Story, routed
 
@@ -1874,3 +1876,413 @@ def test_pages_check_reports_field_and_exact_bounds_under_at_and_over_limits() -
     with pytest.raises(DocError) as exc:
         pages.check({"title": "Widget", "blocks": [{"kind": "custom", "html": "<div/>", "code": "x", "height": 2401}]})
     assert str(exc.value) == "page['blocks'][0]['height']: 2401 is greater than the maximum of 2400"
+
+
+def gemini_response(spec: Any, rewritten: Mapping[str, Any]) -> spawnllm.Response:
+    raw_out = json.dumps(
+        {
+            "response": f"```json\n{json.dumps(rewritten)}\n```",
+            "stats": {
+                "models": {
+                    "gemini-4-neon": {"tokens": {"prompt": 1000, "candidates": 120, "thoughts": 80, "cached": 100}},
+                }
+            },
+        }
+    )
+    return spawnllm.Response(
+        spec=spec,
+        output=spawnllm.Output(raw=raw_out),
+        result=spawnllm.Result(raw=f"```json\n{json.dumps(rewritten)}\n```"),
+    )
+
+
+async def test_aba_stale_page_rewrite_is_rejected_through_daemon_effect_path_while_matching_rewrite_applies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    block_a = {"kind": "text", "text": "Measured p99 latency is 42.7 ms on warm cache."}
+    block_b = {"kind": "cost"}
+    block_c = {"kind": "text", "text": "Temporary draft note to drop."}
+    doc_ab = {"title": "Latency report", "blocks": [block_a, block_b]}
+    doc_abc = {"title": "Latency report", "blocks": [block_a, block_b, block_c]}
+    stale_rw = {
+        "title": "Latency report",
+        "blocks": [{"kind": "text", "text": "Warm cache p99 is ~43 ms."}, block_b],
+    }
+    abc_rw = {
+        "title": "Latency report",
+        "blocks": [{"kind": "text", "text": "Warm cache p99 is ~43 ms."}, block_b, {"kind": "text", "text": "Draft."}],
+    }
+    fresh_rw = {
+        "title": "Latency report",
+        "blocks": [{"kind": "text", "text": "Warm cache p99: 42.7 ms."}, block_b],
+    }
+
+    started: list[asyncio.Event] = [asyncio.Event(), asyncio.Event(), asyncio.Event()]
+    gates: list[asyncio.Event] = [asyncio.Event(), asyncio.Event(), asyncio.Event()]
+    outputs = [stale_rw, abc_rw, fresh_rw]
+    call_index = 0
+
+    async def fake_run(spec: Any, *, backend: Any) -> spawnllm.Response:
+        nonlocal call_index
+        idx = call_index
+        call_index += 1
+        started[idx].set()
+        await gates[idx].wait()
+        return gemini_response(spec, outputs[idx])
+
+    monkeypatch.setattr(spawnllm, "run", fake_run)
+
+    publishes: list[str] = []
+
+    async def stub(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]] | None:
+        if effect.kind == "publish":
+            publishes.append(effect.data["post"])
+            return "post.published", effect.data["post"], {"ref": f"https://acme.slack.com/archives/C1/p{id}"}
+        return None
+
+    table = {k: stub for k in ("publish", "react", "judge", "title", "canvas", "run.start")} | {
+        "rewrite": judge.rewrite,
+    }
+    now = bounds(time.time(), "UTC")[0] + 10.0
+    db_path = tmp_path / "aba.db"
+    daemon = Daemon(Log(db_path), table, lambda: now)
+    daemon.submit("budget.configured", BUDGET, DEFAULT)
+    daemon.submit("owner.said", "C1/1.0", {"text": "check latency", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"})
+
+    # Edit 1: [A, B] queues R1 (paused inside spawnllm.run).
+    daemon.submit("page", "ask-2", doc_ab)
+    page_id = f"page-{daemon.state.seq}"
+    edit1_seq = daemon.state.seq
+    await started[0].wait()
+    assert daemon.state[page_id].edit == edit1_seq
+
+    # Edit 2: [A, B, C] queues R2.
+    daemon.submit("page", "ask-2", {"page": page_id, **doc_abc})
+    await started[1].wait()
+
+    # Edit 3: return to identical [A, B] queues R3.
+    daemon.submit("page", "ask-2", {"page": page_id, **doc_ab})
+    edit3_seq = daemon.state.seq
+    await started[2].wait()
+    assert daemon.state[page_id].edit == edit3_seq
+    publishes_before_r1 = len(publishes)
+
+    # Release stale R1 first: doc matches current [A, B], but stamp is edit1_seq != edit3_seq.
+    gates[0].set()
+    r1_task = next(t for t in daemon.running if t.get_name().startswith(f"{edit1_seq}."))
+    await r1_task
+    assert daemon.state[page_id].doc == doc_ab
+    assert "42.7 ms" in daemon.state[page_id].blocks[0]["text"]
+    assert "~43 ms" not in daemon.state[page_id].blocks[0]["text"]
+    assert len(publishes) == publishes_before_r1
+    assert any(r.model == "gemini-4-neon" for r in daemon.state.of(Run))
+
+    # Release stale R2: also rejected.
+    gates[1].set()
+    # Release matching R3: applies and redraws.
+    gates[2].set()
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+    assert daemon.state[page_id].doc == fresh_rw
+    assert len(publishes) == publishes_before_r1 + 1
+    assert daemon.state.defects == {}
+    rebuilt = Log(db_path).replay(rebuild=True)
+    assert rebuilt == daemon.state
+
+
+async def test_page_rewrite_stamp_rejects_title_head_aba_repeated_edits_and_replayed_or_bad_stamps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    story = asked()
+    story.at = bounds(time.time(), "UTC")[0] + 1.0
+    story("budget.configured", BUDGET, **DEFAULT)
+    g1 = {"tone": "warn", "status": "1 waiting", "next": "Check latency"}
+    g2 = {"tone": "ok", "status": "ready", "next": "Ship"}
+    base_blocks = [{"kind": "text", "text": "Measured 42.7 ms p99."}, {"kind": "cost"}]
+    doc1 = {"title": "Title A", "summary": "Summary A.", "glance": g1, "blocks": base_blocks}
+    doc_title = {"title": "Title B", "summary": "Summary A.", "glance": g1, "blocks": base_blocks}
+    doc_head = {"title": "Title A", "summary": "Summary B.", "glance": g2, "blocks": base_blocks}
+    rewritten1 = {
+        "title": "Short A",
+        "summary": "Short summary.",
+        "glance": g1,
+        "blocks": [{"kind": "text", "text": "About ~43 ms."}, {"kind": "cost"}],
+    }
+    rewritten_ok = {
+        "title": "Latency A",
+        "summary": "Summary A short.",
+        "glance": g1,
+        "blocks": [{"kind": "text", "text": "42.7 ms p99."}, {"kind": "cost"}],
+    }
+
+    effs1 = story("page", "ask-1", **doc1)
+    page_id = f"page-{story.state.seq}"
+    [linked] = [p for p in story.state.of(Post) if p.about == page_id]
+    story("post.published", linked.id, ref="https://acme.slack.com/archives/C1/p1")
+    [rw1] = [e for e in effs1 if e.kind == "rewrite"]
+    state_at_1 = story.state
+
+    async def fake_run(spec: Any, *, backend: Any) -> spawnllm.Response:
+        return gemini_response(spec, rewritten1)
+
+    monkeypatch.setattr(spawnllm, "run", fake_run)
+    outcome1 = await judge.rewrite(f"{rw1.data['edit']}.2", rw1, state_at_1)
+    assert outcome1 is not None and outcome1[2]["edit"] == rw1.data["edit"]
+
+    # Title-only ABA: Title A -> Title B -> Title A.
+    story("page", "ask-1", page=page_id, **doc_title)
+    story("page", "ask-1", page=page_id, **doc1)
+    assert story(outcome1[0], outcome1[1], **outcome1[2]) == []
+    assert story.state[page_id].doc == doc1
+
+    # Head-only ABA: (summary A, glance g1) -> (summary B, glance g2) -> (summary A, glance g1).
+    effs_head = story("page", "ask-1", page=page_id, **doc1)
+    [rw_head] = [e for e in effs_head if e.kind == "rewrite"]
+    state_before_head = story.state
+    out_head = await judge.rewrite(f"{rw_head.data['edit']}.2", rw_head, state_before_head)
+    assert out_head is not None
+    story("page", "ask-1", page=page_id, **doc_head)
+    story("page", "ask-1", page=page_id, **doc1)
+    assert story(out_head[0], out_head[1], **out_head[2]) == []
+    assert story.state[page_id].doc == doc1
+
+    # Repeated identical edits: edit N queues rw_a, edit N+1 repeats identical doc1 and queues rw_b.
+    effs_a = story("page", "ask-1", page=page_id, **doc1)
+    [rw_a] = [e for e in effs_a if e.kind == "rewrite"]
+    state_a = story.state
+    out_a = await judge.rewrite(f"{rw_a.data['edit']}.2", rw_a, state_a)
+    assert out_a is not None
+
+    effs_b = story("page", "ask-1", page=page_id, **doc1)
+    [rw_b] = [e for e in effs_b if e.kind == "rewrite"]
+    assert rw_b.data["edit"] > rw_a.data["edit"]
+
+    # Stale rw_a rejected; invalid stamp types (including bool True/False, None, 0, str) also rejected.
+    assert story(out_a[0], out_a[1], **out_a[2]) == []
+    for bad_stamp in (True, False, None, 0, -1, float(rw_b.data["edit"]), str(rw_b.data["edit"])):
+        assert story("post.rewritten", page_id, doc=rewritten_ok, was=doc1, edit=bad_stamp) == []
+    assert story.state[page_id].doc == doc1
+
+    # Normal matching rw_b applies through judge.rewrite and consumes its stamp.
+    async def fake_ok(spec: Any, *, backend: Any) -> spawnllm.Response:
+        return gemini_response(spec, rewritten_ok)
+
+    monkeypatch.setattr(spawnllm, "run", fake_ok)
+    out_b = await judge.rewrite(f"{rw_b.data['edit']}.2", rw_b, story.state)
+    assert out_b is not None and out_b[2]["edit"] == rw_b.data["edit"]
+    assert story(out_b[0], out_b[1], **out_b[2]) == [Effect("publish", {"post": linked.id})]
+    assert story.state[page_id].doc == rewritten_ok
+    assert story.state[page_id].edit == story.state.seq
+
+    # Replaying rw_b's edit stamp even with was=rewritten_ok is rejected because applying consumed it.
+    chained = {**rewritten_ok, "title": "Chained"}
+    assert story("post.rewritten", page_id, doc=chained, was=rewritten_ok, edit=rw_b.data["edit"]) == []
+    assert story.state[page_id].doc == rewritten_ok
+
+    # Bool True must never match integer edit == 1.
+    one = State().put(
+        pages.Page(
+            id="page-1", wait=None, about="ask-1", lane="lane-a", title="T", at=0.0, blocks=tuple(base_blocks), edit=1
+        )
+    )
+    bad_ev = Event(
+        2,
+        0.0,
+        "post.rewritten",
+        "page-1",
+        {"doc": {"title": "X", "blocks": base_blocks}, "was": one["page-1"].doc, "edit": True},
+    )
+    after, eff = reduce(one, bad_ev)
+    assert eff == [] and after["page-1"].title == "T"
+
+
+async def test_old_pending_page_rewrite_effects_are_dropped_cleanly_without_calling_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "upgrade.db"
+    events, state = Log(db_path), State()
+    now = bounds(time.time(), "UTC")[0] + 10.0
+    state, _ = events.append(state, now, "budget.configured", BUDGET, DEFAULT)
+    state, _ = events.append(state, now, "owner.said", "C1/1.0", {"text": "upgrade test", "channel": "C1"})
+    state, _ = events.append(
+        state, now, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    orig = {"title": "Plan", "blocks": [{"kind": "text", "text": "Retain 42.7 ms."}, {"kind": "cost"}]}
+    state, outbox = events.append(state, now, "page", "ask-2", orig)
+    page_id = f"page-{state.seq}"
+    [rw_id] = [i for i, e in outbox if e.kind == "rewrite"]
+
+    # Simulate a pre-upgrade log.db: Page row & schema have no `edit`, and outbox rewrite has no `edit`.
+    saved_schema = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved_schema["Page"].pop("edit")
+    events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved_schema, sort_keys=True),))
+    raw_page = json.loads(events.db.execute("select data from subjects where id = ?", (page_id,)).fetchone()[0])
+    raw_page.pop("edit")
+    events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_page), page_id))
+    events.db.execute("update outbox set data = ? where id = ?", (json.dumps({"post": page_id, "doc": orig}), rw_id))
+    events.db.close()
+
+    async def fail_if_called(spec: Any, *, backend: Any) -> spawnllm.Response:
+        raise AssertionError("stale or unstamped pending page rewrite must not call model")
+
+    monkeypatch.setattr(spawnllm, "run", fail_if_called)
+
+    async def noop(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]] | None:
+        return ("post.published", effect.data["post"], {"ref": f"C1/{id}"}) if effect.kind == "publish" else None
+
+    table = {k: noop for k in ("publish", "react", "judge", "title", "canvas", "run.start")} | {
+        "rewrite": judge.rewrite
+    }
+    daemon = Daemon(Log(db_path), table, lambda: now)
+    assert daemon.state[page_id].edit == 0
+    daemon.resume()
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+
+    assert daemon.log.pending() == []
+    assert daemon.state[page_id].doc == orig
+    assert daemon.state.defects == {}
+
+    # A fresh stamped rewrite on a post-upgrade edit runs and applies normally.
+    newer = {"title": "Plan v2", "blocks": [{"kind": "text", "text": "Keep 42.7 ms."}, {"kind": "cost"}]}
+    shorter = {"title": "Plan v2", "blocks": [{"kind": "text", "text": "42.7 ms."}, {"kind": "cost"}]}
+
+    async def ok_run(spec: Any, *, backend: Any) -> spawnllm.Response:
+        return gemini_response(spec, shorter)
+
+    monkeypatch.setattr(spawnllm, "run", ok_run)
+    daemon.submit("page", "ask-2", {"page": page_id, **newer})
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    if daemon.timer:
+        daemon.timer.cancel()
+    assert daemon.state[page_id].doc == shorter
+    assert daemon.state.defects == {}
+
+    # Also verify judge.rewrite drops unstamped or stale effects against a post-upgrade page without calling model.
+    monkeypatch.setattr(spawnllm, "run", fail_if_called)
+    cur_edit = daemon.state[page_id].edit
+    assert cur_edit > 0
+    assert await judge.rewrite("99.0", Effect("rewrite", {"post": page_id, "doc": shorter}), daemon.state) is None
+    assert (
+        await judge.rewrite(
+            "99.1", Effect("rewrite", {"post": page_id, "doc": shorter, "edit": cur_edit - 1}), daemon.state
+        )
+        is None
+    )
+
+
+async def test_stale_and_matching_page_rewrites_never_wake_a_stopped_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc_ab = {"title": "Stopped lane page", "blocks": [{"kind": "text", "text": "Keep 42.7 ms."}, {"kind": "cost"}]}
+    doc_abc = {
+        "title": "Stopped lane page",
+        "blocks": [{"kind": "text", "text": "Keep 42.7 ms."}, {"kind": "cost"}, {"kind": "text", "text": "Extra."}],
+    }
+    stale_rw = {"title": "Stopped lane page", "blocks": [{"kind": "text", "text": "~43 ms."}, {"kind": "cost"}]}
+    ok_rw = {"title": "Stopped lane page", "blocks": [{"kind": "text", "text": "42.7 ms."}, {"kind": "cost"}]}
+
+    db_path = tmp_path / "stopped.db"
+    events, state = Log(db_path), State()
+    now = bounds(time.time(), "UTC")[0] + 10.0
+    state, _ = events.append(state, now, "budget.configured", BUDGET, DEFAULT)
+    # Build a stopped/closed lane with a closed ask and a published page link post.
+    stopped_lane = Lane(id="lane-stopped", wait=None, channel="web/lane-stopped", run=None, pending=())
+    closed_ask = Ask(id="ask-2", wait=None, words="done work", source="web/1", lane="lane-stopped")
+    page = pages.Page(
+        id="page-lane-stopped",
+        wait=None,
+        about="lane-stopped",
+        lane="lane-stopped",
+        title="Stopped lane page",
+        at=now,
+        blocks=tuple(doc_ab["blocks"]),
+        edit=10,
+    )
+    link_post = Post(
+        id="post-10",
+        wait=None,
+        about="page-lane-stopped",
+        channel="web/lane-stopped",
+        doc={"blocks": [{"kind": "text", "text": "{page-lane-stopped|Stopped lane page}"}]},
+        at=now,
+        ref="web/post-10",
+    )
+    base = state.put(stopped_lane, closed_ask, page, link_post)
+    events.db.execute("begin immediate")
+    with events.db:
+        events.persist(state, base, {}, full=True)
+    events.db.close()
+
+    started: list[asyncio.Event] = [asyncio.Event(), asyncio.Event(), asyncio.Event()]
+    gates: list[asyncio.Event] = [asyncio.Event(), asyncio.Event(), asyncio.Event()]
+    outputs = [stale_rw, stale_rw, ok_rw]
+    idx_counter = 0
+
+    async def fake_run(spec: Any, *, backend: Any) -> spawnllm.Response:
+        nonlocal idx_counter
+        i = idx_counter
+        idx_counter += 1
+        started[i].set()
+        await gates[i].wait()
+        return gemini_response(spec, outputs[i])
+
+    monkeypatch.setattr(spawnllm, "run", fake_run)
+
+    seen_effects: list[str] = []
+
+    async def stub(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]] | None:
+        seen_effects.append(effect.kind)
+        if effect.kind == "publish":
+            return "post.published", effect.data["post"], {"ref": "web/post-10"}
+        return None
+
+    table = {k: stub for k in ("publish", "react", "judge", "title", "canvas", "run.start")} | {
+        "rewrite": judge.rewrite
+    }
+    daemon = Daemon(Log(db_path), table, lambda: now)
+    assert daemon.state["lane-stopped"].wait is None
+
+    daemon.submit("page", "ask-2", {"page": "page-lane-stopped", **doc_ab})
+    edit1_seq = daemon.state.seq
+    await started[0].wait()
+    daemon.submit("page", "ask-2", {"page": "page-lane-stopped", **doc_abc})
+    await started[1].wait()
+    daemon.submit("page", "ask-2", {"page": "page-lane-stopped", **doc_ab})
+    await started[2].wait()
+
+    # Drain the non-rewrite effects (publish + advice) so the stopped lane settles back to closed.
+    for task in list(daemon.running):
+        if not task.get_name().endswith(".2"):
+            await task
+    assert daemon.state["lane-stopped"].wait is None
+    before_r1_publishes = seen_effects.count("publish")
+
+    # Release stale R1: rejected, no publish, lane remains stopped and unwoken.
+    gates[0].set()
+    await next(t for t in daemon.running if t.get_name().startswith(f"{edit1_seq}."))
+    assert daemon.state["page-lane-stopped"].doc == doc_ab
+    assert seen_effects.count("publish") == before_r1_publishes
+    assert "run.start" not in seen_effects
+    ln = daemon.state["lane-stopped"]
+    assert ln.wait is None and ln.run is None and ln.pending == ()
+
+    # Release R2 (stale) and R3 (matching): R3 redraws without ever waking the stopped lane.
+    gates[1].set()
+    gates[2].set()
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+    assert daemon.state["page-lane-stopped"].doc == ok_rw
+    assert seen_effects.count("publish") == before_r1_publishes + 1
+    assert "run.start" not in seen_effects
+    ln = daemon.state["lane-stopped"]
+    assert ln.wait is None and ln.run is None and ln.pending == ()
+    assert daemon.state.defects == {}
