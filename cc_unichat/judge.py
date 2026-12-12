@@ -31,7 +31,6 @@ from .speak import flat, problems
 MODEL, JEV_DOLLARS_PER_TOKEN = "jev-1.14.0", 0.042 / 1_000_000
 YES, NO, PICKED = 0.7, 0.3, 0.6
 JEV_SECONDS, SONNET_SECONDS, NOTE_SECONDS = 4.0, 15, 90
-ALERT = ("source", "title", "text", "service", "count")
 ROUTE_ASKS, RETITLE_INFLIGHT = 5, 8
 UNTITLED, TITLE, title_wait = set[str](), config.settings()["title"], wait
 TITLE_BACKOFF, TITLE_MAX_WAIT, TITLE_TIMEOUT, TITLE_LIMIT = (2.0, 4.0, 8.0, 16.0), 60.0, 30, 2
@@ -76,12 +75,6 @@ def named(fields: Mapping[str, Any], names: tuple[str, ...]) -> dict[str, Any]:
     return {name: fields[name] for name in names if name in fields}
 
 
-RELEVANT = Yes(
-    "Is `alert` a real problem with the systems being run that needs someone to investigate or fix it now?",
-    yes="A sustained error, an outage or a regression in a system we own, hurting users or work.",
-    no="A blip that recovered, a noisy monitor, a 403 from a CDN or bot filter, an upstream model provider error that a"
-    " fallback absorbed, or another team's outage that is theirs to fix.",
-)
 SINCE = (
     " `same_patch` is true when the pull request's own patch is unchanged, as after a pure rebase. `commits` are the"
     " messages of its commits added since, and `files` each file whose part of its patch changed since, with its"
@@ -261,11 +254,6 @@ def picks(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
     return {"card": c.doc, "answer": c.answer, "options": opts}, {str(n): Yes(ask.format(n), yes, no) for n in opts}
 
 
-@question("relevant", lambda state, data, answers: {"relevant": answers["relevant"]})
-def relevant(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
-    return {"alert": named(data["alert"], ALERT)}, {"relevant": RELEVANT}
-
-
 def carried(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str, Any]:
     return {"compatible": answers["compatible"], **named(data, ("tap", "approved", "head", "commits", "files"))}
 
@@ -300,31 +288,6 @@ def defect(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Quest
     options = {"new": "None of them: a different fault, even in the same code.", **dict.fromkeys(clusters)}
     ask = "Which known defect in `clusters` is `defect` another case of: the same fault, whatever its words?"
     return {"defect": data["defect"], "clusters": clusters}, {"cluster": Pick(ask, options)} if clusters else {}
-
-
-def grouped(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str, Any]:
-    parent = {id: id for id in data["tasks"]}
-
-    def root(id: str) -> str:
-        return id if parent[id] == id else root(parent[id])
-
-    for id, other in answers.items():
-        if other != "alone":
-            parent[root(id)] = root(other)
-    roots = {id: root(id) for id in data["tasks"]}
-    named = {root: state[id].group for id, root in roots.items() if state[id].group}
-    return {"groups": {id: named.get(root, root) for id, root in roots.items()}}
-
-
-@question("group", grouped)
-def group(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
-    tasks = [state[id] for id in data["tasks"]]
-    ctx = {"tasks": {t.id: {"brief": t.brief, "needs": dict(t.needs)} for t in tasks}}
-    alone = {"alone": "None of them: it is separate work, even in the same code."}
-    ask = "Which task in `tasks` does `tasks.{}` belong with: the same change, so one builder does both in"
-    todo = [t for t in tasks if t.group is None] if len(tasks) > 1 else []
-    q = f"{ask} one pull request?"
-    return ctx, {t.id: Pick(q.format(t.id), alone | {o.id: None for o in tasks if o.id != t.id}) for t in todo}
 
 
 async def jev(context: dict[str, Any], questions: Questions) -> tuple[Answers, list[dict[str, Any]]]:
