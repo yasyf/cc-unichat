@@ -3,13 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from cc_unichat import doc, slack
-from cc_unichat.changes import Change
+from cc_unichat.changes import APPROVE, HOLD, Approval, Change
 from cc_unichat.clock import deadlines
 from cc_unichat.context import Pending
 from cc_unichat.hosts import META
 from cc_unichat.log import Log
 from cc_unichat.meta import Defect
-from cc_unichat.model import OWNER, Ask, Post, Run, State, Task
+from cc_unichat.model import OWNER, Ask, Post, Run, State, Task, Wait
 from cc_unichat.pages import Page
 from cc_unichat.reduce import undo_until
 from cc_unichat.spend import BUDGET, DEFAULT
@@ -289,21 +289,18 @@ def test_published_lane_level_redraw_stays_quiet_with_only_owner_waiting_asks_an
         woke_direct = refuse_publish(active_ask, "post-direct-act", f"302a.{about_kind}")
         assert [e.data["lane"] for e in woke_direct if e.kind == "run.start"] == ["lane-a"]
 
-    # Active lane controls: open Task, open Decision, or open Change alongside owner-waiting asks
+    # Active lane controls: open Task or active (non-owner-only) Change alongside owner-waiting asks
     # STILL wake the idle lane on failed/timed-out lane-level status redraw.
-    for active_kind in ("task", "decision", "change"):
+    for active_kind in ("task", "change"):
         for mode in ("refused", "timeout"):
             active = routed()
             if active_kind == "task":
                 active("task", "ask-1", brief="active worker", role="builder")
-            elif active_kind == "decision":
-                active("decide", "ask-1", doc=ASKED)
-                active("post.published", f"post-{active.state.seq}", ref=CARD)
             else:
                 active.state = active.state.put(
                     Change(
                         id="o/r#9",
-                        wait=OWNER,
+                        wait=Wait(deadline=3600.0),
                         repo="o/r",
                         number=9,
                         ask="ask-1",
@@ -324,6 +321,58 @@ def test_published_lane_level_redraw_stays_quiet_with_only_owner_waiting_asks_an
                 else refuse_publish(active, "post-lane-act", f"303.{active_kind}")
             )
             assert [e.data["lane"] for e in eff if e.kind == "run.start"] == ["lane-a"]
+
+    # Owner-only Decision or owner-only Change (held or waiting on open Approval) alongside owner-waiting asks
+    # stay quiet on idle lane-level status redraw while keeping the lane open (no general readiness change).
+    for owner_kind in ("decision", "held_change", "approval_change"):
+        for mode in ("refused", "timeout"):
+            quiet_own = routed()
+            if owner_kind == "decision":
+                quiet_own("decide", "ask-1", doc=ASKED)
+                quiet_own("post.published", f"post-{quiet_own.state.seq}", ref=CARD)
+            elif owner_kind == "held_change":
+                quiet_own.state = quiet_own.state.put(
+                    Change(
+                        id="o/r#9",
+                        wait=OWNER,
+                        repo="o/r",
+                        number=9,
+                        ask="ask-1",
+                        lane="lane-a",
+                        head="1" * 40,
+                        active=0.0,
+                    )
+                )
+            else:
+                app_id = "o/r#9@1111111"
+                quiet_own.state = quiet_own.state.put(
+                    Approval(id=app_id, wait=OWNER, ask="ask-1", lane="lane-a", doc=ASKED, change="o/r#9"),
+                    Change(
+                        id="o/r#9",
+                        wait=Wait(until=frozenset({app_id}), deadline=3600.0),
+                        repo="o/r",
+                        number=9,
+                        ask="ask-1",
+                        lane="lane-a",
+                        head="1" * 40,
+                        active=0.0,
+                        approval=app_id,
+                    ),
+                )
+            quiet_own("run.ended", "run-2", outcome="ok")
+            quiet_own.state = quiet_own.state.put(
+                Ask(id="ask-owner-1", wait=OWNER, words="owner wait", source="ask-owner-1", lane="lane-a")
+            )
+            assert quiet_own.state["lane-a"].run is None and quiet_own.state["lane-a"].open
+            start_redraw(quiet_own, "post-lane-own", "lane-a", "https://acme.slack.com/archives/C1/p7770211", "status")
+            eff = (
+                expire_publish(quiet_own, "post-lane-own")
+                if mode == "timeout"
+                else refuse_publish(quiet_own, "post-lane-own", f"303o.{owner_kind}")
+            )
+            assert [e for e in eff if e.kind == "run.start"] == []
+            assert quiet_own.state["lane-a"].run is None and quiet_own.state["lane-a"].pending == ()
+            assert quiet_own.state["lane-a"].held == () and quiet_own.state["lane-a"].open
 
     # Live coordinator controls: while lane.run is active (even with an open Ask), failed/timed-out
     # lane-level status redraw delivers to run.inbox live without cold follow-up when the turn ends.
@@ -1085,11 +1134,29 @@ def test_operator_say_suppresses_empty_wakes_but_delivers_closing_post_when_othe
     starts2 = [e.data for e in kept_for_task if e.kind == "run.start"]
     assert len(starts2) == 1 and starts2[0]["lane"] == "lane-a" and op_seq2 in starts2[0]["events"]
 
-    # 5. Operator closing an ask while the lane has a live owner turn MUST deliver to the lane.
-    live_turn = routed()
-    live_turn("say", "ask-1", run=None, doc=SAID, done=True)
-    op_seq3 = live_turn.state.seq
-    assert op_seq3 in live_turn.state["lane-a"].pending
+    # 5. Operator closing an ask while the lane has a live owner turn and NO other work delivers to run.inbox ONLY
+    #    (no pending second turn when run-2 ends), whereas with an active task it STILL queues pending for next turn.
+    for read_inbox in (True, False):
+        live_turn = routed()
+        live_turn("say", "ask-1", run=None, doc=SAID, done=True)
+        op_seq3 = live_turn.state.seq
+        assert op_seq3 in live_turn.state["run-2"].inbox and op_seq3 not in live_turn.state["run-2"].wakes
+        assert live_turn.state["lane-a"].pending == ()
+        if read_inbox:
+            live_turn("inbox.read", "run-2", read=len(live_turn.state["run-2"].inbox))
+        live_turn("post.published", f"post-{op_seq3}", ref=CARD)
+        ended_live = live_turn("run.ended", "run-2", outcome="ok")
+        assert [e for e in ended_live if e.kind == "run.start"] == []
+        assert live_turn.state["lane-a"].run is None and live_turn.state["lane-a"].pending == ()
+
+    live_with_task = routed()
+    live_with_task("task", "ask-1", brief="still running work", role="builder")
+    live_with_task("say", "ask-1", run=None, doc=SAID, done=True)
+    op_seq4 = live_with_task.state.seq
+    assert op_seq4 in live_with_task.state["lane-a"].pending
+    ended_task = live_with_task("run.ended", "run-2", outcome="ok")
+    starts4 = [e.data for e in ended_task if e.kind == "run.start"]
+    assert len(starts4) == 1 and starts4[0]["lane"] == "lane-a" and op_seq4 in starts4[0]["events"]
 
 
 def test_deliberate_reopens_late_completions_and_cleanup_handoffs_still_wake_closed_lane() -> None:
@@ -1327,9 +1394,9 @@ def test_overlapping_operator_status_posts_do_not_wake_finished_lane_while_real_
     assert not with_dec.state["ask-1"].open and with_dec.state[dec_id].open and with_dec.state["lane-a"].run is None
     with_dec("say", "lane-a", doc={"blocks": [{"kind": "text", "text": "in-flight note"}]})
     op_dec = with_dec("say", "lane-a", run=None, doc={"blocks": [{"kind": "text", "text": "operator note"}]})
-    op_dec_seq = with_dec.state.seq
-    starts_dec = [e.data for e in op_dec if e.kind == "run.start"]
-    assert len(starts_dec) == 1 and starts_dec[0]["lane"] == "lane-a" and op_dec_seq in starts_dec[0]["events"]
+    assert [e for e in op_dec if e.kind == "run.start"] == []
+    assert with_dec.state["lane-a"].run is None and with_dec.state["lane-a"].pending == ()
+    assert with_dec.state["lane-a"].open
 
     owner_only = routed()
     owner_only("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "in-flight note"}]})
@@ -1357,7 +1424,11 @@ def test_overlapping_operator_status_posts_do_not_wake_finished_lane_while_real_
     op_run1 = running.state.seq
     running("say", "ask-1", run=None, doc={"blocks": [{"kind": "text", "text": "operator 2"}]})
     op_run2 = running.state.seq
-    assert op_run1 in running.state["lane-a"].pending and op_run2 in running.state["lane-a"].pending
+    assert {op_run1, op_run2} <= set(running.state["run-2"].inbox)
+    assert not ({op_run1, op_run2} & running.state["run-2"].wakes)
+    assert running.state["lane-a"].pending == ()
+    assert [e for e in running("run.ended", "run-2", outcome="ok") if e.kind == "run.start"] == []
+    assert running.state["lane-a"].run is None and running.state["lane-a"].pending == ()
 
 
 def test_removed_context_subject_clears_redraw_wait_and_deadline_without_keyerror_or_repeat_defects() -> None:
@@ -1508,19 +1579,16 @@ def test_published_ask_and_lane_redraws_when_owner_waiting_stay_inbox_only_witho
                 assert [e for e in ended if e.kind == "run.start"] == []
                 assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
 
-    # Genuine open work on ask (open Task, Decision, Change, or active child Ask) STILL wakes idle lane on ask redraw.
-    for work_kind in ("task", "decision", "change", "child"):
+    # Genuine open work on ask (open Task, active Change, or active child Ask) STILL wakes idle lane on ask redraw.
+    for work_kind in ("task", "change", "child"):
         story = routed()
         if work_kind == "task":
             story("task", "ask-1", brief="active work", role="builder")
-        elif work_kind == "decision":
-            story("decide", "ask-1", doc=ASKED)
-            story("post.published", f"post-{story.state.seq}", ref=CARD)
         elif work_kind == "change":
             story.state = story.state.put(
                 Change(
                     id="o/r#19",
-                    wait=OWNER,
+                    wait=Wait(deadline=3600.0),
                     repo="o/r",
                     number=19,
                     ask="ask-1",
@@ -1790,6 +1858,443 @@ def test_review_120375_fixes_survive_sqlite_restart_and_full_replay(tmp_path: Pa
         {"op": "context.read", "repo": "o/docs", "lane": "lane-ctx", "commit": "", "error": "targeted"},
     )
     assert [e.data["lane"] for _, e in tail_out if e.kind == "run.start"] == ["lane-ctx"]
+
+    rebuilt = Log(db).replay(rebuild=True)
+    assert rebuilt == state and deadlines(rebuilt) == deadlines(state)
+
+
+def owner_wait_story(
+    kind: str, *, running: bool = False, ctx: str | None = None, with_task: bool = False
+) -> tuple[Story, str, str]:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    cfg = {"channel": "C1"} | ({"context": ctx} if ctx else {})
+    story("lane.configured", "lane-a", **cfg)
+    if ctx:
+        repo_name, _, base = ctx.partition(":")
+        story("context.indexed", repo_name, commit="init0", base=base, project=Path(base).name, records=[])
+    story("owner.said", LINK, text="ship it", channel="C1")
+    ask_id = f"ask-{story.state.seq}"
+    story("judge.answered", ask_id, question="route", lane="lane-a", channel="C1")
+    if kind == "decision":
+        story("decide", ask_id, doc=ASKED)
+        sub_id, card_post = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+        story("post.published", card_post, ref=CARD)
+    else:
+        head = "a" * 40
+        story("task", ask_id, brief="open pr", role="builder")
+        builder = next(r.id for r in story.state.live(Run) if r.role == "builder")
+        story("change.reported", "o/r#42", run=builder, head=head)
+        story("run.ended", story.state["lane-a"].run, outcome="ok")
+        story("run.ended", builder, outcome="ok")
+        story(
+            "change.read",
+            "o/r#42",
+            asked=head,
+            head=head,
+            title="Fix",
+            body="Body",
+            state="open",
+            base="main",
+            branch="fix",
+            files=["a.py"],
+            comments=[],
+            checks={"ci": "success"},
+            node="PR_42",
+            home="o/r",
+        )
+        story("change.graded", "o/r#42", head=head, read=head, kind=None, verdict="green")
+        app_id = story.state["o/r#42"].approval
+        app_post = next(p.id for p in story.state.of(Post) if p.about == app_id)
+        story("post.published", app_post, ref=CARD)
+        sub_id = "o/r#42"
+        if kind == "held_change":
+            story("run.ended", story.state["lane-a"].run, outcome="ok")
+            story("decision.answered", app_id, answer=HOLD, head=head)
+            story("post.published", app_post, ref=CARD, drawn="h:undo")
+            assert story.state["o/r#42"].held and story.state["o/r#42"].wait == OWNER
+        else:
+            assert story.state["o/r#42"].wait.until == frozenset({app_id})
+    if with_task:
+        story("task", ask_id, brief="extra active work", role="builder")
+    if not running:
+        while story.state["lane-a"].run:
+            story("run.ended", story.state["lane-a"].run, outcome="ok")
+    assert story.state["lane-a"].open and story.state["lane-a"].pending == ()
+    return story, ask_id, sub_id
+
+
+def test_owner_only_decisions_and_changes_redraws_idle_and_running_and_preserve_own_wakes() -> None:
+    # 1. Idle coordinator: lane, lane_page, ask, and ask_page redraw refusal AND timeout stay quiet for
+    #    owner-only Decision, Approval-waiting Change, and owner-held Change; lane remains open.
+    for kind in ("decision", "approval_change", "held_change"):
+        for target_kind in ("lane", "lane_page", "ask", "ask_page"):
+            for mode in ("refused", "timeout"):
+                story, ask_id, _ = owner_wait_story(kind, running=False)
+                story.state = story.state.put(
+                    Page(id="page-lane-a", wait=None, about="lane-a", lane="lane-a", title="Lane", at=1.0),
+                    Page(id="page-ask-a", wait=None, about=ask_id, lane="lane-a", title="Ask", at=1.0),
+                )
+                about_id = {
+                    "lane": "lane-a",
+                    "lane_page": "page-lane-a",
+                    "ask": ask_id,
+                    "ask_page": "page-ask-a",
+                }[target_kind]
+                start_redraw(story, "post-own-rd", about_id, "https://acme.slack.com/archives/C1/p7770900", "status")
+                eff = (
+                    expire_publish(story, "post-own-rd")
+                    if mode == "timeout"
+                    else refuse_publish(story, "post-own-rd", f"900.{kind}.{target_kind}")
+                )
+                assert [e for e in eff if e.kind == "run.start"] == []
+                assert not story.state["post-own-rd"].open and story.state["lane-a"].run is None
+                assert story.state["lane-a"].pending == () and story.state["lane-a"].held == ()
+                assert story.state["lane-a"].open
+                if mode == "timeout":
+                    assert story.state.defects == {"post.lost": 1}
+
+    # 2. Running coordinator: lane and ask redraw refusal AND timeout deliver live inbox only,
+    #    with no pending second turn on run.ended (both read and unread inbox).
+    for kind in ("decision", "approval_change", "held_change"):
+        for target_kind in ("lane", "ask"):
+            for mode in ("refused", "timeout"):
+                for read_inbox in (True, False):
+                    story, ask_id, _ = owner_wait_story(kind, running=True)
+                    live_run = story.state["lane-a"].run
+                    assert live_run is not None
+                    about_id = "lane-a" if target_kind == "lane" else ask_id
+                    start_redraw(story, "post-own-live", about_id, "https://acme.slack.com/archives/C1/p7770901", "s")
+                    eff = (
+                        expire_publish(story, "post-own-live")
+                        if mode == "timeout"
+                        else refuse_publish(story, "post-own-live", f"901.{kind}.{target_kind}.{read_inbox}")
+                    )
+                    ev_seq = story.state.seq
+                    assert [e for e in eff if e.kind == "run.start"] == []
+                    assert ev_seq in story.state[live_run].inbox and ev_seq not in story.state[live_run].wakes
+                    assert story.state["lane-a"].pending == ()
+                    if read_inbox:
+                        story("inbox.read", live_run, read=len(story.state[live_run].inbox))
+                    ended = story("run.ended", live_run, outcome="ok")
+                    assert [e for e in ended if e.kind == "run.start"] == []
+                    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+
+    # 3. Own deadline and answer wakes are preserved for Decision, Approval-waiting Change, and owner-held Change.
+    dec_story, _, dec_id = owner_wait_story("decision", running=False)
+    due = dec_story.state[dec_id].wait.deadline
+    dec_story.at = due
+    resurfaced = dec_story("deadline.fired", dec_id, deadline=due)
+    assert [e.kind for e in resurfaced] == ["publish"] and dec_story.state[dec_id].wait.deadline > due
+    answered = dec_story("decision.answered", dec_id, answer="a")
+    assert [e.data["lane"] for e in answered if e.kind == "run.start"] == ["lane-a"]
+
+    app_story, _, ch_id = owner_wait_story("approval_change", running=False)
+    idle_due = app_story.state[ch_id].wait.deadline
+    app_story.at = idle_due
+    polled = app_story("deadline.fired", ch_id, deadline=idle_due)
+    assert [e.kind for e in polled] == ["change.read"] and app_story.state["lane-a"].run is None
+    app_id = app_story.state[ch_id].approval
+    merged_tap = app_story("decision.answered", app_id, answer=APPROVE, head=app_story.state[ch_id].head)
+    assert [e.kind for e in merged_tap if e.kind == "enqueue"] == ["enqueue"]
+    assert app_story.state[ch_id].approved == app_story.state[ch_id].head
+
+    held_story, _, hch_id = owner_wait_story("held_change", running=False)
+    held_app = held_story.state[hch_id].approval
+    undone_hold = held_story("decision.undone", held_app)
+    assert held_story.state[held_app].open and not held_story.state[hch_id].held
+    assert [e.kind for e in undone_hold if e.kind == "publish"] == ["publish"]
+
+    # 4. Actionable work alongside owner waits STILL wakes idle lane on both lane and ask redraws.
+    for kind in ("decision", "approval_change", "held_change"):
+        for target_kind in ("lane", "ask"):
+            story, ask_id, _ = owner_wait_story(kind, running=False, with_task=True)
+            about_id = "lane-a" if target_kind == "lane" else ask_id
+            start_redraw(story, "post-with-task", about_id, "https://acme.slack.com/archives/C1/p7770902", "s")
+            woke = refuse_publish(story, "post-with-task", f"902.{kind}.{target_kind}")
+            assert [e.data["lane"] for e in woke if e.kind == "run.start"] == ["lane-a"]
+
+
+def test_operator_say_and_repo_wide_context_failures_with_owner_waits_and_running_coordinators() -> None:
+    # 1. Operator say (lane, ask, and done=True) with owner-only Decision/Change:
+    #    - idle coordinator -> stays quiet, no pending/held, lane remains open;
+    #    - running coordinator -> delivers to live run.inbox ONLY, no pending second turn (read or unread);
+    #    - actionable work alongside owner waits -> wakes idle / queues pending on running.
+    for kind in ("decision", "approval_change", "held_change"):
+        for mode in ("lane", "ask", "done"):
+            idle, ask_id, _ = owner_wait_story(kind, running=False)
+            target = "lane-a" if mode == "lane" else ask_id
+            eff = idle("say", target, run=None, doc=SAID, done=(mode == "done"))
+            assert [e for e in eff if e.kind == "run.start"] == []
+            assert idle.state["lane-a"].run is None and idle.state["lane-a"].pending == ()
+            assert idle.state["lane-a"].held == () and idle.state["lane-a"].open
+
+            for read_inbox in (True, False):
+                live, ask_id_l, _ = owner_wait_story(kind, running=True)
+                live_run = live.state["lane-a"].run
+                assert live_run is not None
+                target_l = "lane-a" if mode == "lane" else ask_id_l
+                live_eff = live("say", target_l, run=None, doc=SAID, done=(mode == "done"))
+                op_seq = live.state.seq
+                assert [e for e in live_eff if e.kind == "run.start"] == []
+                assert op_seq in live.state[live_run].inbox and op_seq not in live.state[live_run].wakes
+                assert live.state["lane-a"].pending == ()
+                if read_inbox:
+                    live("inbox.read", live_run, read=len(live.state[live_run].inbox))
+                if mode == "done":
+                    live("post.published", f"post-{op_seq}", ref="https://acme.slack.com/archives/C1/p7770910")
+                ended = live("run.ended", live_run, outcome="ok")
+                assert [e for e in ended if e.kind == "run.start"] == []
+                assert live.state["lane-a"].run is None and live.state["lane-a"].pending == ()
+
+        active_idle, ask_ai, _ = owner_wait_story(kind, running=False, with_task=True)
+        woke_ai = active_idle("say", ask_ai, run=None, doc=SAID)
+        assert [e.data["lane"] for e in woke_ai if e.kind == "run.start"] == ["lane-a"]
+
+        active_live, ask_al, _ = owner_wait_story(kind, running=True, with_task=True)
+        al_run = active_live.state["lane-a"].run
+        active_live("say", ask_al, run=None, doc=SAID)
+        op_al = active_live.state.seq
+        assert op_al in active_live.state["lane-a"].pending
+        al_next = active_live("run.ended", al_run, outcome="ok")
+        starts_al = [e.data for e in al_next if e.kind == "run.start"]
+        assert len(starts_al) == 1 and starts_al[0]["lane"] == "lane-a" and op_al in starts_al[0]["events"]
+
+    # 2. Both repo-wide failure paths (context.failed and effect.failed(context.read)) with owner-only
+    #    Decision/Change, idle vs running coordinator, actionable work alongside owner waits, and targeted failures.
+    for kind in ("decision", "approval_change", "held_change"):
+        for fail_path in ("context.failed", "effect.failed"):
+            # Idle coordinator: stays quiet, records defect (+ Pending.error on effect.failed).
+            idle, _, _ = owner_wait_story(kind, running=False, ctx="o/docs:context/p1")
+            idle("context.merged", "o/docs", commit="dead9001", number=51)
+            op_seq = idle.state.seq
+            if fail_path == "context.failed":
+                eff = idle(
+                    "context.failed",
+                    "o/docs",
+                    op="context.read",
+                    repo="o/docs",
+                    commit="dead9001",
+                    number=51,
+                    op_id=f"ctx-op-{op_seq}",
+                    error="fetch timeout",
+                )
+                assert idle.state.defects == {"context.failed:context.read": 1}
+            else:
+                eff = idle("effect.failed", f"{op_seq}.0", kind="context.read", error="boom")
+                assert idle.state.defects == {"effect.failed:context.read": 1}
+                assert isinstance(op := idle.state[f"ctx-op-{op_seq}"], Pending) and op.error == "boom"
+            assert [e for e in eff if e.kind == "run.start"] == []
+            assert idle.state["lane-a"].run is None and idle.state["lane-a"].pending == ()
+            assert idle.state["lane-a"].held == () and idle.state["lane-a"].open
+
+            # Targeted failure on the same idle owner-only lane STILL wakes it.
+            if fail_path == "context.failed":
+                targ = idle(
+                    "context.failed",
+                    "lane-a",
+                    op="context.read",
+                    repo="o/docs",
+                    lane="lane-a",
+                    commit="",
+                    error="targeted",
+                )
+                assert [e.data["lane"] for e in targ if e.kind == "run.start"] == ["lane-a"]
+
+            # Running coordinator (otherwise idle): delivers to live run.inbox ONLY, no pending second turn.
+            for read_inbox in (True, False):
+                live, _, _ = owner_wait_story(kind, running=True, ctx="o/docs:context/p1")
+                live_run = live.state["lane-a"].run
+                assert live_run is not None
+                live("context.merged", "o/docs", commit="dead9002", number=52)
+                op_seq_l = live.state.seq
+                if fail_path == "context.failed":
+                    live_eff = live(
+                        "context.failed",
+                        "o/docs",
+                        op="context.read",
+                        repo="o/docs",
+                        commit="dead9002",
+                        number=52,
+                        op_id=f"ctx-op-{op_seq_l}",
+                        error="fetch timeout",
+                    )
+                    assert live.state.defects == {}
+                else:
+                    live_eff = live("effect.failed", f"{op_seq_l}.0", kind="context.read", error="boom")
+                    assert live.state.defects == {"effect.failed:context.read": 1}
+                    assert isinstance(op := live.state[f"ctx-op-{op_seq_l}"], Pending) and op.error == "boom"
+                fail_seq = live.state.seq
+                assert [e for e in live_eff if e.kind == "run.start"] == []
+                assert fail_seq in live.state[live_run].inbox and fail_seq not in live.state[live_run].wakes
+                assert live.state["lane-a"].pending == ()
+                if read_inbox:
+                    live("inbox.read", live_run, read=len(live.state[live_run].inbox))
+                ended = live("run.ended", live_run, outcome="ok")
+                assert [e for e in ended if e.kind == "run.start"] == []
+                assert live.state["lane-a"].run is None and live.state["lane-a"].pending == ()
+
+            # Actionable work alongside owner waits: wakes idle lane AND queues pending on running lane.
+            act_idle, _, _ = owner_wait_story(kind, running=False, ctx="o/docs:context/p1", with_task=True)
+            act_idle("context.merged", "o/docs", commit="dead9003", number=53)
+            op_ai = act_idle.state.seq
+            if fail_path == "context.failed":
+                woke_ai = act_idle(
+                    "context.failed",
+                    "o/docs",
+                    op="context.read",
+                    repo="o/docs",
+                    commit="dead9003",
+                    number=53,
+                    op_id=f"ctx-op-{op_ai}",
+                    error="fetch timeout",
+                )
+            else:
+                woke_ai = act_idle("effect.failed", f"{op_ai}.0", kind="context.read", error="boom")
+            assert [e.data["lane"] for e in woke_ai if e.kind == "run.start"] == ["lane-a"]
+
+            act_live, _, _ = owner_wait_story(kind, running=True, ctx="o/docs:context/p1", with_task=True)
+            al_run = act_live.state["lane-a"].run
+            act_live("context.merged", "o/docs", commit="dead9004", number=54)
+            op_al = act_live.state.seq
+            if fail_path == "context.failed":
+                act_live(
+                    "context.failed",
+                    "o/docs",
+                    op="context.read",
+                    repo="o/docs",
+                    commit="dead9004",
+                    number=54,
+                    op_id=f"ctx-op-{op_al}",
+                    error="fetch timeout",
+                )
+            else:
+                act_live("effect.failed", f"{op_al}.0", kind="context.read", error="boom")
+            fail_al = act_live.state.seq
+            assert fail_al in act_live.state["lane-a"].pending
+            al_ended = act_live("run.ended", al_run, outcome="ok")
+            starts_al = [e.data for e in al_ended if e.kind == "run.start"]
+            assert len(starts_al) == 1 and starts_al[0]["lane"] == "lane-a" and fail_al in starts_al[0]["events"]
+
+
+def test_review_124961_fixes_survive_sqlite_restart_and_full_replay(tmp_path: Path) -> None:
+    db = tmp_path / "log.db"
+    log = Log(db)
+    state, at = State(), 0.0
+
+    def step(ev_kind: str, subject: str, **data) -> list:
+        nonlocal state, at
+        at += 1.0
+        state, outbox = log.append(state, at, ev_kind, subject, data)
+        return [e for _, e in outbox]
+
+    step("budget.configured", BUDGET, **DEFAULT)
+    step("lane.configured", "lane-ctx", channel="C1", context="o/docs:context/p1")
+    step("context.indexed", "o/docs", commit="c1", base="context/p1", project="p1", records=[])
+    step("owner.said", LINK, text="ship it", channel="C1")
+    ask1 = f"ask-{state.seq}"
+    step("judge.answered", ask1, question="route", lane="lane-ctx", channel="C1")
+    run1 = state["lane-ctx"].run
+
+    # Create both an owner-only Decision and an Approval-waiting Change on lane-ctx while run1 is running.
+    step("decide", ask1, doc=ASKED)
+    dec1, dec1_post = f"dec-{state.seq}", f"post-{state.seq}"
+    step("post.published", dec1_post, ref=CARD)
+
+    head = "b" * 40
+    step("task", ask1, brief="open pr", role="builder")
+    builder = next(r.id for r in state.live(Run) if r.role == "builder")
+    step("change.reported", "o/r#77", run=builder, head=head)
+    step("run.ended", run1, outcome="ok")
+    step("run.ended", builder, outcome="ok")
+    run1 = state["lane-ctx"].run
+    assert run1 is not None and state["lane-ctx"].pending == ()
+    step(
+        "change.read",
+        "o/r#77",
+        asked=head,
+        head=head,
+        title="Fix",
+        body="Body",
+        state="open",
+        base="main",
+        branch="fix",
+        files=["a.py"],
+        comments=[],
+        checks={"ci": "success"},
+        node="PR_77",
+        home="o/r",
+    )
+    step("change.graded", "o/r#77", head=head, read=head, kind=None, verdict="green")
+    app1 = state["o/r#77"].approval
+    app1_post = next(p.id for p in state.of(Post) if p.about == app1)
+    step("post.published", app1_post, ref="https://acme.slack.com/archives/C1/p9000077")
+
+    # Running coordinator otherwise idle: operator say and both repo-wide context failures go to live inbox only.
+    assert [e for e in step("say", "lane-ctx", run=None, doc=SAID) if e.kind == "run.start"] == []
+    op_say_seq = state.seq
+    assert op_say_seq in state[run1].inbox and op_say_seq not in state[run1].wakes and state["lane-ctx"].pending == ()
+
+    step("context.merged", "o/docs", commit="dead7701", number=71)
+    cf_op = f"ctx-op-{state.seq}"
+    assert [
+        e
+        for e in step(
+            "context.failed",
+            "o/docs",
+            op="context.read",
+            repo="o/docs",
+            commit="dead7701",
+            number=71,
+            op_id=cf_op,
+            error="timeout",
+        )
+        if e.kind == "run.start"
+    ] == []
+    cf_seq = state.seq
+    assert cf_seq in state[run1].inbox and cf_seq not in state[run1].wakes and state["lane-ctx"].pending == ()
+
+    step("context.merged", "o/docs", commit="dead7702", number=72)
+    ef_op_seq = state.seq
+    assert [
+        e for e in step("effect.failed", f"{ef_op_seq}.0", kind="context.read", error="boom") if e.kind == "run.start"
+    ] == []
+    ef_seq = state.seq
+    assert ef_seq in state[run1].inbox and ef_seq not in state[run1].wakes and state["lane-ctx"].pending == ()
+
+    step("inbox.read", run1, read=len(state[run1].inbox))
+    assert [e for e in step("run.ended", run1, outcome="ok") if e.kind == "run.start"] == []
+    assert state["lane-ctx"].run is None and state["lane-ctx"].pending == () and state["lane-ctx"].open
+
+    # Idle with only owner-only Decision and Approval-waiting Change: operator say and context.failed stay quiet.
+    assert [e for e in step("say", ask1, run=None, doc=SAID) if e.kind == "run.start"] == []
+    step("context.merged", "o/docs", commit="dead7703", number=73)
+    cf_op2 = f"ctx-op-{state.seq}"
+    assert [
+        e
+        for e in step(
+            "context.failed",
+            "o/docs",
+            op="context.read",
+            repo="o/docs",
+            commit="dead7703",
+            number=73,
+            op_id=cf_op2,
+            error="timeout2",
+        )
+        if e.kind == "run.start"
+    ] == []
+    assert state.defects["context.failed:context.read"] == 1
+    assert state["lane-ctx"].run is None and state["lane-ctx"].pending == ()
+
+    # Restart from persisted SQLite state, fold a post-restart Decision answer wake, and verify full rebuild parity.
+    restarted_log = Log(db)
+    restarted = restarted_log.replay()
+    assert restarted == state and deadlines(restarted) == deadlines(state)
+
+    at += 1.0
+    state, ans_out = restarted_log.append(restarted, at, "decision.answered", dec1, {"answer": "a"})
+    assert [e.data["lane"] for _, e in ans_out if e.kind == "run.start"] == ["lane-ctx"]
 
     rebuilt = Log(db).replay(rebuild=True)
     assert rebuilt == state and deadlines(rebuilt) == deadlines(state)
