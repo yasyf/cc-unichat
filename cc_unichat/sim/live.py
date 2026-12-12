@@ -46,12 +46,7 @@ LOOK = (
 VERDICTS = {"na": "It does not apply to this post.", "pass": "The post meets it.", "fail": "The post breaks it."}
 WHOLE = {"good": "The owner would call it good.", "bad": "The owner would call it bad."}
 BREAKS = ("It clearly breaks that criterion.", "It meets it, or the criterion does not apply to this post.")
-READY = (
-    "(async () => { const s = document.getElementById('screen');"
-    " if (s?.querySelector('.loading-state')) await new Promise((r) => {"
-    " const o = new MutationObserver(() => { if (!s.querySelector('.loading-state')) { o.disconnect(); r(); } });"
-    " o.observe(s, { childList: true, subtree: true }); }); await document.fonts.ready; })()"
-)
+READY = "window.__ccuReady()"
 
 
 def criteria(step: str) -> dict[str, Mapping[str, Any]]:
@@ -187,6 +182,11 @@ async def shot(decided: Mapping[str, Any], scratch: Path, page: str) -> Path:
     daemon = Daemon(Log(scratch / "log.db"), {})
     daemon.state = state
     url, out = f"{(await Web(daemon).listen(0))[0]}#/page/{page}", scratch / "shot.png"
-    _, png = await picture.capture(url, scratch / "profile", size=(1280, 1800), wait=READY)
+
+    def full_box(dom: str) -> tuple[int, int]:
+        m = (d := picture.DRAWN.search(dom)) and picture.SIZE.fullmatch(d[1])
+        return (int(m[1]), int(m[2])) if m else (1280, 720)
+
+    _, png = await picture.capture(url, scratch / "profile", size=(1280, 720), wait=READY, clip=full_box)
     out.write_bytes(png)
     return out

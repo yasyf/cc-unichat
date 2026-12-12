@@ -3059,7 +3059,7 @@ async function openFullVisual(kind, source, caption) {
 window.addEventListener('hashchange', () => {
   hideCitation(true);
   $('#mobile-sheet').close();
-  scrolls.set(lastHash, $('.workspace').scrollTop);
+  scrolls.set(lastHash, window.scrollY);
   route = readRoute();
   lastHash = location.hash;
   routeFromCustom = pendingCustomHash !== null && location.hash === pendingCustomHash;
@@ -3069,7 +3069,7 @@ window.addEventListener('hashchange', () => {
   mapSelected = null;
   historyLimit = 60;
   render();
-  $('.workspace').scrollTop = scrolls.get(lastHash) ?? 0;
+  window.scrollTo(0, scrolls.get(lastHash) ?? 0);
   reviewOpenItem();
 });
 
@@ -3322,3 +3322,17 @@ stream.addEventListener('message', (event) => {
   reviewOpenItem();
 });
 if (!location.hash || location.hash === '#main') history.replaceState(null, '', '#/queue');
+window.__ccuReady = async () => {
+  const settled = () => {
+    const s = document.getElementById('screen');
+    if (!s || s.querySelector('.loading-state')) return false;
+    return [...document.querySelectorAll('cc-page')].every((p) => p.dataset.ccState === 'ready' && p.shadowRoot
+      && [...p.shadowRoot.querySelectorAll('iframe[data-cc-frame]')].every((f) => ['ready', 'failed'].includes(f.dataset.kitState))
+      && [...p.shadowRoot.querySelectorAll('[data-cc-arch-key]')].every((a) => !a.getBoundingClientRect().width || a.dataset.archState === 'ready'));
+  };
+  await new Promise((r) => { const step = () => (settled() ? r() : requestAnimationFrame(step)); step(); });
+  await document.fonts.ready;
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const e = document.documentElement;
+  e.dataset.drawn = `${e.scrollWidth}x${e.scrollHeight}`;
+};
