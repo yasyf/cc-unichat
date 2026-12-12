@@ -36,7 +36,7 @@ from .pages import AskSummary, ask_status, ask_summaries, deliverable_items, run
 from .speak import ROLES, flat, prefix, system, told
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
-FOLLOW_BACKOFF, FOLLOW_MAX_WAIT, follow_wait = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0), 600.0, effects.wait
+FOLLOW_BACKOFF, follow_wait = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0), effects.wait
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
@@ -1154,9 +1154,8 @@ def cursor_retry_delay(err: BaseException, attempt: int) -> float | None:
     if isinstance(err, httpx.HTTPStatusError):
         if (code := err.response.status_code) not in (408, 429) and not 500 <= code < 600:
             return None
-        ra = effects.retry_after(err.response.headers.get("retry-after"))
-        return None if ra is not None and ra > FOLLOW_MAX_WAIT else max(FOLLOW_BACKOFF[attempt], ra or 0.0)
-    return FOLLOW_BACKOFF[attempt] if isinstance(err, (httpx.TransportError, httpx.StreamError, TimeoutError)) else None
+        return max(FOLLOW_BACKOFF[attempt], effects.retry_after(err.response.headers.get("retry-after")) or 0.0)
+    return FOLLOW_BACKOFF[attempt] if isinstance(err, (httpx.HTTPError, httpx.StreamError, TimeoutError)) else None
 
 
 class CursorHost(Host):
@@ -1165,10 +1164,12 @@ class CursorHost(Host):
 
     async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome:
         head, progress, last_id = info[0], info[4], info[7]
-        aid, client, saw, loop = head["agent_id"], cursor_client(), False, asyncio.get_running_loop()
+        aid, client, loop = head["agent_id"], cursor_client(), asyncio.get_running_loop()
+        lines = stream.read_bytes().splitlines() if stream.is_file() else []
+        seen = {json.dumps(e, sort_keys=True) for b in lines if (e := parse_json(b)).get("event_id")}
         since, waited, attempt, terminal = loop.time(), 0.0, 0, {}
         while True:
-            err: BaseException | None = None
+            err, saw, sent_id = None, False, last_id
             if not terminal:
                 opened = loop.time()
                 try:
@@ -1187,9 +1188,13 @@ class CursorHost(Host):
                             except StopAsyncIteration:
                                 break
                             entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
+                            if eid and (line := json.dumps(entry, sort_keys=True)) in seen:
+                                continue
                             with stream.open("a") as out:
-                                out.write(json.dumps(entry) + "\n")
-                            saw, progress, last_id = True, summary(entry) or progress, eid or last_id
+                                out.write((line if eid else json.dumps(entry)) + "\n")
+                            seen |= {line} if eid else set()
+                            saw = saw or not (eid and eid == sent_id)
+                            progress, last_id = summary(entry) or progress, eid or last_id
                             if kind == "done":
                                 break
                             if (kind == "status" and data.get("status") in TERMINAL) or kind in ("result", "error"):
@@ -1201,7 +1206,7 @@ class CursorHost(Host):
                     code, ra = e.response.status_code, effects.retry_after(e.response.headers.get("retry-after"))
                     if code != 404 and (code == 429 or ra is not None or cursor_retry_delay(e, 0) is None):
                         err = e
-                except (httpx.TransportError, httpx.StreamError):
+                except (httpx.HTTPError, httpx.StreamError):
                     pass
             if done := ended_from(run, inspect_stream(stream), stream):
                 return done
@@ -1209,7 +1214,7 @@ class CursorHost(Host):
                 kw = terminal or {"progress": progress, "offset": True}
                 try:
                     outcome = await cursor_settle(client, stream, head, run, **kw)
-                except (httpx.HTTPError, TimeoutError) as e:
+                except (httpx.HTTPError, httpx.StreamError, TimeoutError) as e:
                     err = e
             elapsed = max(loop.time() - since, waited)
             if err is None:
@@ -1249,10 +1254,8 @@ def host_driver(head: Mapping[str, Any]) -> Host:
 
 @executor("run.follow")
 async def follow(id: str, effect: Effect, state: State) -> Outcome:
-    run, info = state[effect.data["run"]], inspect_stream(path := Path(effect.data["stream"]))
-    return ended_from(run, info, path) or await host_driver(info[0]).follow(
-        run, path, info, effect.data["offset"], state
-    )
+    run, info = state[(d := effect.data)["run"]], inspect_stream(path := Path(d["stream"]))
+    return ended_from(run, info, path) or await host_driver(info[0]).follow(run, path, info, d["offset"], state)
 
 
 @contextmanager
@@ -1346,10 +1349,9 @@ def inspect_stream(stream: Path) -> Spool:
     rev = list(reversed(events))
     result = next((e for e in rev if e.get("type") == "result"), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
-    paid = paid_map(events)
     progress = next((s for s in map(summary, rev) if s), None)
     last_id = next((e["event_id"] for e in rev if e.get("event_id")), None)
-    return head, skip, result, exited, progress, paid, len(raw), last_id
+    return head, skip, result, exited, progress, paid_map(events), len(raw), last_id
 
 
 @executor("run.stop")
