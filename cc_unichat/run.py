@@ -319,8 +319,13 @@ async def environment(run: str, role: str) -> dict[str, str]:
 
 def returned(state: State, event: Event) -> dict[str, Any]:
     pid = f"post-{event.seq}" if event.kind == "say" else reduce.post_id(event)
-    if pid and isinstance(p := state.subjects.get(pid), Post) and p.returned and not p.ref:
-        return {"returned": list(p.returned), "doc": p.doc}
+    if isinstance(p := state.subjects.get(pid or ""), Post):
+        if p.returned and not p.ref:
+            return {"returned": list(p.returned), "doc": p.doc}
+        card = p.ref and isinstance(a := state.subjects.get(p.about), Decision) and reduce.is_card(p, a)
+        if not (p.open or p.folded or p.gone) and card and event.kind in ("deadline.fired", "effect.failed"):
+            why = f" after {p.tries} tries" if event.kind == "deadline.fired" else f": {event.data['error']}"
+            return {"returned": [f"it could not be updated{why}"], "doc": p.doc}
     if event.kind == "effect.failed":
         op = state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
         if isinstance(op, context.Pending):

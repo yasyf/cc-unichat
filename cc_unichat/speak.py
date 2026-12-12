@@ -8,7 +8,7 @@ from typing import Any
 from . import config, reduce
 from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Text
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Subject, Task, until
-from .reduce import HANDLERS, RULES, Result, addressed, on, permalink, publish, returned, settle, withdraw
+from .reduce import HANDLERS, RULES, Result, addressed, on, permalink, publish, settle, withdraw
 
 VOICE, ROLES = ("voice/rules.md", "voice/examples.md", "voice/gold.md"), ("owner", "side")
 WORDLESS, BARE_NUMBER = re.compile(r"\{([^{}|\s]+)\}"), re.compile(r"(?<![\w&/#])#\d+\b")
@@ -154,20 +154,6 @@ def rewritten(state: State, event: Event) -> Result:
     except (DocError, TypeError):
         ok = False
     return publish(state, event, replace(p, doc={**p.doc, **n}, tries=0)) if ok else (state, [])
-
-
-core_failed = HANDLERS["effect.failed"]
-
-
-@on("effect.failed")
-def failed(state: State, event: Event) -> Result:
-    state, effects = core_failed(state, event)
-    refused = event.data.get("refused")
-    if event.data["kind"] != "publish" or refused is None or not state[refused["post"]].open:
-        return state, effects
-    why = f"it could not be delivered, and sending it again would fail the same way: {event.data['error']}"
-    state, more = returned(state, event, state[refused["post"]], [why])
-    return state, [*effects, *more]
 
 
 def released(state: State, event: Event, post: Post) -> Result:

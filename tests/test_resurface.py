@@ -256,20 +256,20 @@ def test_resurface_handles_unpublished_cards_and_failed_edit_delivery_without_lo
         assert story("deadline.fired", "post-3", deadline=lease) == [Effect("publish", {"post": "post-3"})]
     lease = story.state["post-3"].wait.deadline
     story.at = lease
-    assert story("deadline.fired", "post-3", deadline=lease) == []
-    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+    woke = story("deadline.fired", "post-3", deadline=lease)
+    assert [e.kind for e in woke] == ["run.start"]  # the lane hears
     assert story.state.defects.get("post.lost") == 1
     assert story.state["post-3"].ref == root and not story.state["post-3"].folded
+    story("run.ended", woke[0].data["run"], outcome="ok")
 
     due2 = story.state["dec-3"].wait.deadline
     story.at = due2
     assert story("deadline.fired", "dec-3", deadline=due2) == [Effect("publish", {"post": "post-3"})]
     assert story.state["post-3"].tries == 1 and story.state["post-3"].open
 
-    # 3. Refused edit leaves the live card ref intact and unfolded without waking the lane; next resurface retries it.
+    # 3. Refused edit keeps the live card ref intact and unfolded while waking the lane; next resurface retries it.
     refusal = {"kind": "publish", "error": "SlackRefused('invalid_blocks')", "refused": {"post": "post-3"}}
-    assert story("effect.failed", "9.0", **refusal) == []
-    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+    assert [e.kind for e in story("effect.failed", "9.0", **refusal)] == ["run.start"]
     assert story.state["post-3"].ref == root and not story.state["post-3"].folded and not story.state["post-3"].returned
     due3 = story.state["dec-3"].wait.deadline
     story.at = due3

@@ -1784,6 +1784,25 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
     assert "returned" not in by_seq[advice_seq] and "doc" not in by_seq[advice_seq]
     assert by_seq[state.seq]["doc"] == unsent and "invalid_blocks" in by_seq[state.seq]["returned"][0]
 
+    # Failed in-place updates on an open decision card remain visible with reason and doc in the lane prompt.
+    state, _ = log.append(state, 1.3, "run.ended", again["run"], {"outcome": "ok"})
+    card_doc = {"title": "Ship?", "blocks": [{"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]}]}
+    state, _ = log.append(state, 1.4, "decide", "ask-1", {"doc": card_doc})
+    dec_id, card_id = f"dec-{state.seq}", f"post-{state.seq}"
+    state, _ = log.append(state, 1.5, "post.published", card_id, {"ref": "https://s/archives/C1/p9"})
+    revised = {**card_doc, "title": "Ship revised?"}
+    state, _ = log.append(state, 1.6, "decide", "ask-1", {"doc": revised, "replaces": dec_id})
+    bad_edit = {"kind": "publish", "error": "SlackRefused('invalid_blocks')", "refused": {"post": card_id}}
+    state, outbox = log.append(state, 1.7, "effect.failed", "10.0", bad_edit)
+    [dec_turn] = [e.data for _, e in outbox if e.kind == "run.start" and e.data["run"] == state["lane-a"].run]
+    [refused_edit] = json.loads(run.prompt(state, dec_turn))["events"]
+    assert refused_edit["doc"] == revised
+    assert refused_edit["returned"] == ["it could not be updated: SlackRefused('invalid_blocks')"]
+    assert run.returned(state, Event(99, 2.0, "deadline.fired", card_id, {"deadline": 30.0})) == {
+        "returned": [f"it could not be updated after {state[card_id].tries} tries"],
+        "doc": revised,
+    }
+
     owner_rules = run.system("owner")
     assert "genuinely unsent `returned` posts" in owner_rules
     assert "forward guidance for later posts only" in owner_rules
