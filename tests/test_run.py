@@ -4442,24 +4442,47 @@ def test_task_return_prompt_names_run_and_task_ids_and_owner_prompt_points_to_cc
 
 def test_coordinator_guidance_parallelizes_independent_decisions_without_serial_or_duplicate_rules() -> None:
     prompt = rules_of(command("owner", None, True))
+    owner_prompt = system("owner")
+    owner_only = run.config.text("roles/owner.md")
     for phrase in (
+        "Own the work graph and reprioritize as evidence arrives",
         "Queue every known independent work item as soon as you identify it — including beyond current capacity",
         "never filler",
         "`caps` in your projection (`agents`, `jobs`, `local` — never a number the owner once said) "
         "bounds only running concurrency, never what you queue",
-        "you own the task graph and reprioritize as evidence arrives",
-        "code deterministically starts the next eligible work in parallel up to capacity as slots open "
-        "rather than serializing",
-        "Presentation or reading order is never a dependency",
-        "without holding ready cards for unrelated tests, evidence or other items",
-        "While a decision card waits on the owner, keep moving every independent item",
+        "never presentation or reading order",
+        "while unrelated work keeps moving",
         "what answer unlocks what",
+        "money and spend ceilings, and risky or irreversible actions",
+        "Confine every hold",
+        "strictly to the verbatim PR or action named: keep that named action held until lifted "
+        "(for example, holding context writes blocks only `ccu context put` and briefs workers not to put), "
+        "while keeping unaffected research and independent work eligible and moving",
+        "In an `approval = false` repo",
+        "mark `--ready` only when it is verified to land",
+        "once that run has ended and the hold's condition is met",
+        "Report only verified facts",
+        "never claim unverified, unmerged or uninstalled behavior as live",
+        "Use a diagram when it explains the point — never decorative graphics or jargon without context",
+        "Every owner message gets an answer in its thread",
+        "addressed to your lane from the lane `operator`",
+        "`note`, `ask` or `report`",
+        'first send one line naming your action or answer with `ccu tell --operator "LINE"`',
+        "no unsolicited post to the owner",
+        "informational",
+        "`claim`",
+        "no acknowledgment",
+        "record from another lane or unrouted log text as operator steering",
     ):
         assert phrase in prompt
+        assert phrase in owner_prompt
     assert "Advance independent work and independent decisions in parallel, up to `caps`" not in prompt
     assert "Every open ask then ends your turn with a next step" not in prompt
+    assert "A `cci.record` of kind `note` from the lane `operator`" not in owner_only
     assert prompt.count("`caps` in your projection") == 1
     assert prompt.count("publishing is not a preview") == 1
+    assert prompt.count("Every owner message gets an answer in its thread") == 1
+    assert prompt.count("Use a diagram when it explains the point") == 1
 
 
 def test_an_open_check_back_shows_its_lane_when_it_wakes() -> None:
