@@ -48,9 +48,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         parent_reply = target.role == "parent" and state[target.lane].parent == lane
         ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
         return None if ok else f"{subject} is outside this run's lane"
-    if kind == "lane.stopped":
-        if not isinstance(target := subjects.get(subject), Lane):
-            return f"{subject} is not a lane"
+    if kind == "lane.stopped" and isinstance(target := subjects.get(subject), Lane):
         if not ((local and not data.get("run")) or bool(lane and lane in (target.id, target.parent))):
             return f"{subject} is outside this run's lane"
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
@@ -130,11 +128,14 @@ async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
     return found
 
 
-def mail(ev: Event) -> dict[str, str]:
+def mail(ev: Event, state: State | None = None) -> dict[str, str]:
     d, body = ev.data, str(ev.data["text"] if ev.data.get("text") is not None else ev.data.get("note", ""))
     if ev.kind in ("change.read", "github"):
         pr = ev.subject if ev.kind == "change.read" else f"{ev.subject}#{d['numbers'][0]}"
         return {"kind": "change", "text": f"{pr} {'closed' if d.get('gone') else d['state']}"}
+    if state is not None and (stop := reduce.stop_notice(state, ev)):
+        text = f"{stop['lane']} {stop['run']} pid={stop['pid']} {stop['outcome']}: {stop['result']}"
+        return {"kind": ev.kind, "text": text}
     k = f" ({d['kind']})" if d.get("kind") else ""
     return {"kind": ev.kind, "text": f"{d.get('lane') or 'unknown'}{k}: {body}" if ev.kind == "cci.record" else body}
 
@@ -324,7 +325,7 @@ class Daemon:
         if kind == "inbox":
             if fresh := (run := self.state[subject]).inbox[run.read :]:
                 self.submit("inbox.read", subject, {"read": len(run.inbox)})
-            return {"items": [mail(e) for e in self.log.events(list(fresh))]}
+            return {"items": [mail(e, self.state) for e in self.log.events(list(fresh))]}
         if kind == "spend":
             return spend.summary(self.state, self.now())
         if kind == "log":  # read-only, so a remote run reads the log its brief names as this Mac does
@@ -358,7 +359,7 @@ class Daemon:
             return {"refused": f"{kind} {subject} cannot be applied: {detail}"}
         state = self.append(kind, subject, data, None, None)
         if kind == "lane.stopped":
-            tid = next((t.id for t in state.live(Task) if t.needs.get("cleanup_for") == subject), None)
+            tid = next((t.id for t in reduce.cleanup_tasks(state, subject)), None)
             return {"seq": state.seq, "cleanup": tid}
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
