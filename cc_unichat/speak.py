@@ -7,7 +7,7 @@ from typing import Any
 
 from . import config, reduce
 from .doc import MARKDOWN_LINK, REF, Change, Doc, DocError, Text
-from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Subject, Task, until
+from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Subject, until
 from .reduce import HANDLERS, RULES, Result, addressed, advise, on, permalink, publish, returned, settle, withdraw
 
 VOICE, ROLES = ("voice/rules.md", "voice/examples.md", "voice/gold.md"), ("owner", "side")
@@ -185,8 +185,6 @@ on("judge:advice")(lambda state, event: (advise(state, event), []))
 
 
 def released(state: State, event: Event, post: Post) -> Result:
-    if "task" in post.doc:
-        return reduce.schedule(state.put(replace(post, wait=None), Task(wait=OWNER, **post.doc["task"])), event)
     state, effects = publish(state, event, replace(post, draft=False))
     if isinstance(about := state[post.about], Decision):
         return state, effects

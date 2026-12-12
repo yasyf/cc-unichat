@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import CURSOR, JOB, blockers, capped, deps, failed_ancestor, holds, host, queued, running, seq
+from .hosts import CURSOR, JOB, blockers, capped, deps, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -111,7 +111,7 @@ def answered_in_thread(state: State, ask: Ask) -> bool:
     get, src = state.subjects.get, permalink(ask.source, True) if ask.source.startswith((WEB, "https://")) else None
     seen = {p.id for p in told(state, ask)}
     for p in state.of(Post):
-        if p.returned or p.gone or not (p.ref or p.open) or "task" in p.doc:
+        if p.returned or p.gone or not (p.ref or p.open):
             continue
         x = get(p.about)
         mine = p.id in seen or (
@@ -392,7 +392,7 @@ def owner_ask(state: State, ask: Ask) -> bool:
 def updates_for(state: State, ask: Ask) -> list[Post]:
     get = state.subjects.get
     ps = (p for p in told(state, ask) if not (p.returned or p.draft or p.gone or p.id.endswith(".thread")))
-    return [p for p in ps if (p.ref or p.open) and "task" not in p.doc and not isinstance(get(p.about), Decision)]
+    return [p for p in ps if (p.ref or p.open) and not isinstance(get(p.about), Decision)]
 
 
 def told(state: State, ask: Ask) -> list[Post]:
@@ -482,14 +482,13 @@ def complete_task(
 ) -> Result:
     closed = replace(task, wait=None, outcome=outcome, **({"why": why} if why is not None else {}))
     state, _ = sync_waits(state.put(closed))
-    batch = task.needs.get("batch") and outcome == "ok"
-    rest = bool(batch and any(t.ask == task.ask and not failed_ancestor(state, t) for t in state.live(Task)))
+    has_down = outcome == "ok" and any(task.id in deps(t) for t in state.live(Task))
     yield_for = state.subjects.get(task.needs.get("for") or "")
     quiet_yield = isinstance(yield_for, Task) and yield_for.open and outcome == "ok"
     if (caller := state.subjects.get(task.needs.get("follow") or "")) and caller.open:
         return state, []
     if not quiet_yield:
-        state = deliver(state, task.lane, event, task.ask, wake=(not rest) if wake is None else wake)
+        state = deliver(state, task.lane, event, task.ask, wake=(not has_down) if wake is None else wake)
     return settle(state, task.lane, event)
 
 
@@ -538,8 +537,6 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
             return settle(retried(state, event, run), run.lane, event)
         case _:
-            from . import contract
-
             task, effects, kept = state[run.about], [], False
             if task.open:
                 if task.needs.get("yielded_run") == run.id:
@@ -555,13 +552,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     state = state.defect(f"host.lost:{host(run)}") if lost else state
                     if tried == 1 and (outcome == "unstarted" or lost):
                         state = state.put(replace(task, wait=OWNER))
-                    elif outcome == "ok" and task.checks:
-                        state, effects = contract.resolve_task(state, event, task)
                     else:
                         state, effects = complete_task(state, event, task, outcome)
-                if not state[task.id].open:
-                    state, waited = contract.settle_waiters(state, event, task.id)
-                    effects += waited
             state, more = schedule(state, event)
             if run.stream is None or not holds(run) or kept:
                 return state, [*effects, *more]
@@ -610,8 +602,6 @@ def fired(state: State, event: Event) -> Result:
             lapsed = replace(subject, lapses=subject.lapses + 1, wait=Wait(deadline=event.at + CHECK_LEASE))
             act = "run.stop" if stopped or subject.lapses >= HEARTBEAT_LIMIT - 1 else "run.check"
             return state.put(lapsed), [Effect(act, {"run": subject.id})]
-        case Post() if "task" in subject.doc:
-            return schedule(state.put(replace(subject, wait=None), Task(wait=OWNER, **subject.doc["task"])), event)
         case Post() if subject.draft or subject.tries < PUBLISH_TRIES:
             return publish(state, event, replace(subject, draft=False, tries=subject.tries + 1))
         case Post():
@@ -848,10 +838,12 @@ def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
         if raw_after is not None and (why := valid_deps(subjects, lane, raw_after)):
             return why
     if needs.get("yield") or needs.get("for"):
-        if data.get("role") != JOB:
-            return "only a computational job can satisfy a worker yield"
-        if "at" in data:
-            return "--at and --yield cannot be combined"
+        if data.get("role") != JOB or "at" in data:
+            return (
+                "--at and --yield cannot be combined"
+                if "at" in data
+                else "only a computational job can satisfy a worker yield"
+            )
         if not isinstance(ask := subjects.get(subject), Ask) or not ask.lane:
             return f"{subject} is not an ask"
         if needs.get("yield"):
@@ -871,9 +863,7 @@ def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
             return f"{caller.id} is outside {ask.lane}"
         if has_cycle(subjects, caller.id, ("__yield__",), {"__yield__": raw_after or ()}):
             return f"cyclic dependency: {caller.id} cannot yield to a job that depends on it"
-    from . import contract
-
-    return contract.rule_task(subjects, subject, data)
+    return None
 
 
 def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
@@ -903,8 +893,6 @@ RULES["task.updated"] = task_updated_rule
 
 @on("task")
 def task(state: State, event: Event) -> Result:
-    from . import contract
-
     ask, data = state[event.subject], event.data
     needs, id, caller = dict(data.get("needs") or {}), f"task-{event.seq}", None
     raw_after = tuple(dict.fromkeys([*(data.get("after") or ()), *(needs.pop("after", ()) or ())]))
@@ -914,7 +902,6 @@ def task(state: State, event: Event) -> Result:
     fields = dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=needs, group=data.get("group"))
     fields |= dict(rank=state[ask.lane].rank, role=data.get("role", "builder"), repo=data.get("repo"))
     fields |= dict(effort=data.get("effort")) | {k: data[k] for k in ("advances", "pick") if k in data}
-    fields |= contract.normalize_contract(data)
     if raw_after:
         fields["after"] = raw_after
     if "priority" in data:
@@ -929,8 +916,6 @@ def task(state: State, event: Event) -> Result:
         asked = Effect("judge", {"question": "checkback_note", "about": id})
         return state.put(Task(id=id, wait=Wait(deadline=data["at"]), **fields)), [asked]
     state = state.put(Task(id=id, wait=OWNER, **fields))
-    if fields["role"] == JOB:
-        state = contract.link_verifies(state, event, id, fields["needs"])
     if caller is not None:
         rid = data.get("run") or next(
             (r.id for r in state.live(Run) if r.about == caller.id and r.role != "judge"), None
@@ -955,8 +940,6 @@ def update_task(state: State, event: Event) -> Result:
 
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
-    from . import contract
-
     if not (task := state[event.subject]).open:
         return state, []
     runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
@@ -964,13 +947,12 @@ def stop_task(state: State, event: Event) -> Result:
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"
     state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
-    state, waited = contract.settle_waiters(state, event, task.id)
     state, more = schedule(state, event)
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
     if parent_task or (state[task.lane].run is None and left):
         state = deliver(state, task.lane, event, task.ask)
     state, effects = settle(state, task.lane, event)
-    return state, [*effects, *waited, *more, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+    return state, [*effects, *more, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 
 
 @on("judge:checkback")
