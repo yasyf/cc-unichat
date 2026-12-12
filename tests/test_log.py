@@ -552,6 +552,7 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             blocks=({"kind": "text", "text": "x"},),
             post="post-1",
             head={"summary": "s"},
+            edit=7,
         ),
         Pending(
             id="ctx-op-1",

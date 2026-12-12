@@ -142,7 +142,7 @@ def test_a_page_an_agent_makes_is_bound_to_live_subjects_and_a_revision_redraws_
     revised = {"title": "The claims rollout, day two", "blocks": BOARD["blocks"]}
     effects = story("page", "ask-1", page="page-5", **revised)
     advice = Effect("judge", {"question": "advice", "about": "page-5"})
-    rw = Effect("rewrite", {"post": "page-5", "doc": revised})
+    rw = Effect("rewrite", {"post": "page-5", "doc": revised, "edit": story.state.seq})
     assert effects == [Effect("publish", {"post": linked.id}), advice, rw]
     assert story.state["page-5"].title == "The claims rollout, day two"
     assert len([p for p in story.state.of(Post) if p.about == "page-5"]) == 1
@@ -1268,7 +1268,8 @@ def test_a_page_event_queues_one_rewrite_with_the_sent_doc_and_other_page_paths_
     assert Effect("judge", {"question": "advice", "about": f"page-{dec_id}"}) in dec_page_eff
 
     effects = story("page", "lane-a", page="page-lane-a", run="run-2", **sent)
-    assert [e for e in effects if e.kind == "rewrite"] == [Effect("rewrite", {"post": "page-lane-a", "doc": sent})]
+    expected = Effect("rewrite", {"post": "page-lane-a", "doc": sent, "edit": story.state.seq})
+    assert [e for e in effects if e.kind == "rewrite"] == [expected]
     assert "page" not in effects[-1].data["doc"] and "run" not in effects[-1].data["doc"]
 
 

@@ -249,7 +249,7 @@ def test_a_judge_note_never_holds_post_page_decision_or_task_and_reaches_the_run
     page_id = f"page-{story.state.seq}"
     assert page_eff[0].kind == "publish" and page_eff[1:] == [
         Effect("judge", {"question": "advice", "about": page_id}),
-        Effect("rewrite", {"post": page_id, "doc": page_doc}),
+        Effect("rewrite", {"post": page_id, "doc": page_doc, "edit": story.state.seq}),
     ]
     story("judge.answered", page_id, question="advice", note="Contradicts CN009: keep replicas.")
     page_note = story.state.seq
@@ -598,7 +598,8 @@ def test_change_decide_page_link_and_task_posts_get_no_rewrite() -> None:
     page_doc = {"title": "Plan", "blocks": [{"kind": "text", "text": "Details."}]}
     page_eff = story("page", "ask-1", **page_doc)
     page_id, page_post = f"page-{story.state.seq}", f"post-{story.state.seq}"
-    assert [e for e in page_eff if e.kind == "rewrite"] == [Effect("rewrite", {"post": page_id, "doc": page_doc})]
+    expected = Effect("rewrite", {"post": page_id, "doc": page_doc, "edit": story.state.seq})
+    assert [e for e in page_eff if e.kind == "rewrite"] == [expected]
     assert "rewrite" not in story.kinds(story("post.published", page_post, ref="C1/3.0"))
 
     task_doc = {

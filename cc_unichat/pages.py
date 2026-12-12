@@ -48,6 +48,7 @@ class Page(Subject):
     blocks: tuple[Mapping[str, Any], ...] = ()
     post: str | None = None
     head: Mapping[str, Any] | None = None
+    edit: int = 0
 
     @property
     def doc(self) -> dict[str, Any]:
@@ -379,9 +380,10 @@ def made(state: State, event: Event) -> Result:
     data, id, about = event.data, event.data.get("page") or f"page-{event.seq}", state[event.subject].id
     old, head = state.subjects.get(id), {k: data[k] for k in ("summary", "glance") if data.get(k)} or None
     page = Page(id=id, wait=None, about=about, lane=lane_of(state, about), title=data["title"], at=event.at, head=head)
-    state = state.put(replace(page, blocks=tuple(data["blocks"]), post=old.post if isinstance(old, Page) else None))
+    page = replace(page, blocks=tuple(data["blocks"]), post=old.post if isinstance(old, Page) else None, edit=event.seq)
+    state = state.put(page)
     state, effects = publish(state, event, link(state, event, page)) if old is None else redraw(state, event, id)
-    rw = [] if id.startswith("page-dec-") else [Effect("rewrite", {"post": id, "doc": state[id].doc})]
+    rw = [] if id.startswith("page-dec-") else [Effect("rewrite", {"post": id, "doc": page.doc, "edit": event.seq})]
     return state, [*effects, Effect("judge", {"question": "advice", "about": id}), *rw]
 
 
@@ -402,7 +404,9 @@ RULES["page"] = lambda s, _, d: (
 def rewritten(state: State, event: Event) -> Result:
     if not isinstance(p := state.subjects.get(event.subject), Page):
         return core["post.rewritten"](state, event)
-    n, w = event.data.get("doc"), event.data.get("was")
+    n, w, edit = event.data.get("doc"), event.data.get("was"), event.data.get("edit")
+    if "edit" in event.data and (type(edit) is not int or not p.edit or edit != p.edit):
+        return state, []
     if p.doc != w or not (isinstance(n, Mapping) and set(n) == set(w) and isinstance(bs := n["blocks"], list | tuple)):
         return state, []
     kept = [b for b in p.blocks if b["kind"] in BOUND]
@@ -413,7 +417,8 @@ def rewritten(state: State, event: Event) -> Result:
     with contextlib.suppress(doc.DocError):
         if (n := dict(n) | {"blocks": [next(it) if k else b for b, k in zip(bs, kinds)]}) != w and check(n) is None:
             h = {k: n[k] for k in ("summary", "glance") if n.get(k)} or None
-            return redraw(state.put(replace(p, title=n["title"], blocks=tuple(n["blocks"]), head=h)), event, p.id)
+            updated = replace(p, title=n["title"], blocks=tuple(n["blocks"]), head=h, edit=event.seq)
+            return redraw(state.put(updated), event, p.id)
     return state, []
 
 
