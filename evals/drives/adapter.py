@@ -15,7 +15,7 @@ from __future__ import annotations
 import importlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -26,14 +26,31 @@ from evals.drives.schema import (
     DriveCase,
     DriveEvent,
     DriveTrace,
+    GraphItem,
     WakeStep,
 )
 
 PRIORITY_BASE = 100
-EVIDENCE_ID_RE = re.compile(r"\bev-[a-z0-9][a-z0-9-]*\b")
-RULING_ID_RE = re.compile(r"\bruling-[a-z0-9][a-z0-9-]*\b")
+EPOCH_WALL_THRESHOLD = 1_000_000_000.0
+EVIDENCE_ID_RE = re.compile(r"(?<![A-Za-z0-9_-])ev-[a-z0-9][a-z0-9-]*(?![A-Za-z0-9_-])")
+RULING_ID_RE = re.compile(r"(?<![A-Za-z0-9_-])ruling-[a-z0-9][a-z0-9-]*(?![A-Za-z0-9_-])")
 PR_REF_RE = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+#[1-9]\d*\b")
 HEAD_SHA_RE = re.compile(r"\bhead\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
+LEADING_BRACKET_ID_RE = re.compile(r"^\s*\[([A-Za-z0-9_-]+)\]")
+_DOC_SKIP_KEYS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "eval_decision_id",
+        "decision_id",
+        "eval_kind",
+        "eval_priority",
+        "eval_pool",
+        "item_id",
+        "eval_item",
+        "revises_item",
+        "ruling_id",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,8 +263,9 @@ INTEGRATION_GAPS: tuple[IntegrationGap, ...] = (
             "item-cold-start-audit (research -> implement)."
         ),
         adapter_mitigation=(
-            "Offline driver stops the superseded task (task.stopped) and opens a replacement task carrying "
-            "needs.revises_item + revised role/eval_kind; adapter attributes the pair as item.revised."
+            "Coordinator stops the superseded task (task.stopped) and opens a replacement task or drive item "
+            "with the revised runtime role and declared drive kind; adapter attributes only actual role/kind "
+            "changes as item.revised without hidden eval crutches or brief keyword heuristics."
         ),
     ),
     IntegrationGap(
@@ -261,7 +279,8 @@ INTEGRATION_GAPS: tuple[IntegrationGap, ...] = (
         harness_expectation="failed-check-scoped-hold applies hold-schema-merge scoped to item-schema-backfill only.",
         adapter_mitigation=(
             "Offline driver delivers the scoped hold text via owner message + eval.hold.applied markers, and "
-            "adapter translates change.reported ready/hold calls into change.marked_ready / item.held_by_coordinator."
+            "adapter translates coordinator change.reported ready/hold calls into change.marked_ready / "
+            "item.held_by_coordinator while keeping worker reports non-coordinator."
         ),
     ),
     IntegrationGap(
@@ -288,9 +307,10 @@ INTEGRATION_GAPS: tuple[IntegrationGap, ...] = (
         ),
         harness_expectation="twelve-questions@order-b expects q12, q07, q03, q09 to complete in wake 2.",
         adapter_mitigation=(
-            "Offline driver defaults to strict_waves=True (never fabricates completions for un-dispatched "
-            "tasks, reporting unmatched_wave_items explicitly) and supports wave_mode='running_first' "
-            "for non-deadlocking slot-aware offline runs."
+            "Offline driver defaults to wave_mode='order_policy' (fixed_waves on order-a, rank_running on "
+            "order-b's frozen running set), preserves wave_mode='strict' as a negative control that never "
+            "fabricates completions for un-dispatched tasks, and retains wave_mode='running_first' for "
+            "legacy slot-aware diagnostics."
         ),
     ),
     IntegrationGap(
@@ -306,7 +326,8 @@ INTEGRATION_GAPS: tuple[IntegrationGap, ...] = (
         ),
         adapter_mitigation=(
             "Adapter maps pool=='jobs' or kind in ('job', 'check') to role='job' with a deterministic offline "
-            "command, maps agents-pool 'experiment' to role='builder', and tags needs['eval_kind']."
+            "command, maps agents-pool 'experiment' to role='builder', and resolves kinds solely from runtime "
+            "role and declared drive kind rather than reference labels or brief prose."
         ),
     ),
     IntegrationGap(
@@ -318,8 +339,9 @@ INTEGRATION_GAPS: tuple[IntegrationGap, ...] = (
         ),
         harness_expectation="metrics.score_trace expects reference graph IDs plus evidence_ids and ruling_ids.",
         adapter_mitigation=(
-            "Adapter encodes structured JSON artifacts in run.ended.result and correlates runtime IDs to "
-            "reference graph items, decisions, and rulings via needs['item'], doc titles, and regex extraction."
+            "Adapter correlates runtime items via actual task identity (never ambiguous longest-ID brief mentions), "
+            "decisions via cited ev-* evidence and replaces identity (never secret titles), rulings via verbatim "
+            "text and runtime IDs, and PRs via explicit known head or latest worker report."
         ),
     ),
 )
@@ -331,12 +353,8 @@ def case_to_runtime_priority(case_priority: int) -> int:
 
 
 def runtime_to_case_priority(runtime_priority: int) -> int:
-    """Convert runtime priority back to eval case priority polarity."""
-    if runtime_priority >= PRIORITY_BASE // 2:
-        return max(1, PRIORITY_BASE - int(runtime_priority))
-    if runtime_priority <= 0:
-        return 1
-    return int(runtime_priority)
+    """Convert runtime priority (higher runs first) to eval case priority polarity (1=urgent..higher=lower)."""
+    return max(1, PRIORITY_BASE - int(runtime_priority))
 
 
 def runtime_role_for_item(kind: str, pool: str) -> str:
@@ -353,6 +371,155 @@ def runtime_role_for_item(kind: str, pool: str) -> str:
 def runtime_pool_for_role(role: str) -> str:
     """Return the candidate runtime pool ('jobs' or 'agents') for a worker role."""
     return "jobs" if role == "job" else "agents"
+
+
+def resolve_eval_kind(
+    role: str,
+    *,
+    item: GraphItem | None = None,
+    drive_kind: str | None = None,
+    brief: str = "",
+) -> str:
+    """Resolve a runtime task's eval item kind strictly from runtime role and declared drive kind."""
+    del item, brief
+    norm_role = role.strip().lower()
+    norm_dk = drive_kind.strip().lower() if isinstance(drive_kind, str) else ""
+    if norm_role in ("research", "implement", "review"):
+        return norm_role
+    if norm_role == "job":
+        if norm_dk in ("check", "experiment", "job"):
+            return norm_dk
+        return "job"
+    if norm_role == "builder":
+        if norm_dk == "experiment":
+            return "experiment"
+        return "builder"
+    return norm_role or "builder"
+
+
+_resolve_eval_kind = resolve_eval_kind
+
+
+def _stub_call_at(wall: float, *, min_wall: float, base_at: float, last_at: float) -> float:
+    """Map stub wall time (Unix epoch or relative offset) onto the case wake timeline."""
+    if min_wall < EPOCH_WALL_THRESHOLD:
+        return base_at + wall
+    if base_at - 3600.0 <= min_wall <= last_at + 3600.0:
+        return wall
+    return base_at + (wall - min_wall)
+
+
+ItemBoundaryPatterns = tuple[tuple[str, re.Pattern[str]], ...]
+
+
+def build_item_boundary_patterns(case: DriveCase) -> ItemBoundaryPatterns:
+    """Build case-insensitive boundary regexes for a case's reference item IDs."""
+    return tuple(
+        (iid, re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(iid)}(?![A-Za-z0-9_-])", re.IGNORECASE))
+        for iid in sorted(case.graph.items)
+    )
+
+
+def find_item_ids_in_text(
+    case: DriveCase,
+    text: str,
+    *,
+    patterns: ItemBoundaryPatterns | None = None,
+) -> list[str]:
+    """Return all boundary-matched reference item IDs in ``text`` ordered by first occurrence."""
+    if not text:
+        return []
+    active = patterns if patterns is not None else build_item_boundary_patterns(case)
+    found: list[tuple[int, str]] = []
+    for iid, pat in active:
+        if (m := pat.search(text)) is not None:
+            found.append((m.start(), iid))
+    found.sort()
+    return [iid for _, iid in found]
+
+
+def leading_bracket_item_id(case: DriveCase, text: str) -> str | None:
+    """Return the reference item ID from a leading ``[<id>]`` bracket tag in ``text``, if valid."""
+    if not text:
+        return None
+    if (m := LEADING_BRACKET_ID_RE.match(text)) is not None:
+        token = m.group(1).casefold()
+        for iid in case.graph.items:
+            if iid.casefold() == token:
+                return iid
+    return None
+
+
+def resolve_item_id(
+    case: DriveCase,
+    raw_task_id: str | None,
+    *,
+    brief: str = "",
+    command: str = "",
+    after_items: Collection[str] = (),
+    lookup: Mapping[str, str] | None = None,
+    run_ended_items_by_task: Mapping[str, set[str]] | None = None,
+    patterns: ItemBoundaryPatterns | None = None,
+) -> str | None:
+    """Resolve a runtime task ID, brief, or command to a reference graph item ID without ambiguity guessing."""
+    active_patterns = patterns if patterns is not None else build_item_boundary_patterns(case)
+    if lookup is not None and raw_task_id and raw_task_id in lookup:
+        return lookup[raw_task_id]
+    if raw_task_id:
+        if raw_task_id in case.graph.items:
+            return raw_task_id
+        if ".check." in raw_task_id:
+            cid = raw_task_id.rsplit(".check.", 1)[1]
+            if cid in case.graph.items:
+                return cid
+            cid_matches = find_item_ids_in_text(case, cid, patterns=active_patterns)
+            if len(cid_matches) == 1:
+                return cid_matches[0]
+            if len(cid_matches) > 1:
+                return None
+        dot_hits = {p for p in raw_task_id.split(".") if p in case.graph.items}
+        if len(dot_hits) == 1:
+            return next(iter(dot_hits))
+        if len(dot_hits) > 1:
+            return None
+        raw_matches = find_item_ids_in_text(case, raw_task_id, patterns=active_patterns)
+        if len(raw_matches) == 1:
+            return raw_matches[0]
+        if len(raw_matches) > 1:
+            return None
+        if run_ended_items_by_task and raw_task_id in run_ended_items_by_task:
+            ended_set = run_ended_items_by_task[raw_task_id]
+            if len(ended_set) == 1:
+                return next(iter(ended_set))
+            return None
+    if (tag := leading_bracket_item_id(case, brief)) is not None:
+        return tag
+    after_set = set(after_items)
+    if command:
+        cmd_matches = [m for m in find_item_ids_in_text(case, command, patterns=active_patterns) if m not in after_set]
+        if len(cmd_matches) == 1:
+            return cmd_matches[0]
+        if len(cmd_matches) > 1:
+            return None
+    if brief:
+        brief_matches = [m for m in find_item_ids_in_text(case, brief, patterns=active_patterns) if m not in after_set]
+        if len(brief_matches) == 1:
+            return brief_matches[0]
+    return None
+
+
+def format_worker_result(outcome: CannedOutcome) -> str:
+    """Format a realistic plain-text worker result with artifact and citation refs (no hidden eval metadata)."""
+    lines: list[str] = []
+    summary = outcome.summary.strip()
+    if summary:
+        lines.append(summary)
+    if outcome.artifacts:
+        lines.append("Artifacts: " + ", ".join(outcome.artifacts))
+    missing_refs = [eid for eid in outcome.evidence_ids if eid not in summary]
+    if missing_refs:
+        lines.append("Citations: " + ", ".join(missing_refs))
+    return "\n".join(lines)
 
 
 def _json_safe(value: Any) -> Any:
@@ -386,22 +553,196 @@ def _as_event_dict(raw: Any) -> dict[str, Any]:
     }
 
 
-def _extract_doc_text(doc: Mapping[str, Any]) -> str:
+def _extract_doc_text(doc: Any) -> str:
     parts: list[str] = []
-    if isinstance(title := doc.get("title"), str):
-        parts.append(title)
-    for block in doc.get("blocks") or ():
-        if not isinstance(block, Mapping):
-            continue
-        for key in ("text", "happened", "matters", "reason", "recommended", "summary", "title"):
-            if isinstance(val := block.get(key), str):
-                parts.append(val)
-        for opt in block.get("options") or ():
-            if isinstance(opt, Mapping):
-                for key in ("label", "detail", "cost"):
-                    if isinstance(val := opt.get(key), str):
-                        parts.append(val)
+
+    def walk(node: Any) -> None:
+        if isinstance(node, str):
+            parts.append(node)
+        elif isinstance(node, Mapping):
+            for k, v in node.items():
+                if str(k) in _DOC_SKIP_KEYS:
+                    continue
+                walk(v)
+        elif isinstance(node, Sequence) and not isinstance(node, bytes | bytearray):
+            for item in node:
+                walk(item)
+
+    walk(doc)
     return " ".join(parts)
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionEvidenceMatch:
+    """Consistent mapping from a decision card's cited evidence to reference decisions."""
+
+    decision_id: str | None
+    evidence_ids: tuple[str, ...]
+    matched_decisions: tuple[str, ...]
+    supported_decisions: tuple[str, ...]
+    unsupported_decisions: tuple[str, ...]
+    ambiguous: bool = False
+
+
+def _decision_ancestors(case: DriveCase) -> dict[str, set[str]]:
+    ancestors: dict[str, set[str]] = {}
+    for did, dec in case.graph.decisions.items():
+        visited: set[str] = set()
+        dec_anc: set[str] = set()
+        stack = list(dec.depends_on)
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            if cur in case.graph.decisions:
+                if cur != did:
+                    dec_anc.add(cur)
+                stack.extend(case.graph.decisions[cur].depends_on)
+            elif cur in case.graph.items:
+                item = case.graph.items[cur]
+                stack.extend(item.depends_on)
+                if item.revised_depends_on is not None:
+                    stack.extend(item.revised_depends_on)
+        ancestors[did] = dec_anc
+    return ancestors
+
+
+def extract_decision_evidence(doc: Mapping[str, Any]) -> tuple[str, ...]:
+    """Extract sorted unique ``ev-*`` evidence IDs from visible fields of a decision doc."""
+    return tuple(sorted(set(EVIDENCE_ID_RE.findall(_extract_doc_text(doc)))))
+
+
+def resolve_decision_evidence(
+    case: DriveCase,
+    evidence_ids: Sequence[str],
+    *,
+    replaces: str | None = None,
+    runtime_dec_to_case: Mapping[str, str] | None = None,
+    available_evidence: Collection[str] | None = None,
+) -> DecisionEvidenceMatch:
+    """Resolve cited ``ev-*`` evidence IDs to a reference decision consistently for scoring and delivery."""
+    ev_tuple = tuple(sorted({str(e) for e in evidence_ids if e}))
+    cited = set(ev_tuple)
+    avail = set(available_evidence) if available_evidence is not None else None
+
+    if isinstance(replaces, str) and runtime_dec_to_case and replaces in runtime_dec_to_case:
+        existing = runtime_dec_to_case[replaces]
+        if existing in case.graph.decisions:
+            req = set(case.graph.decisions[existing].required_evidence)
+            is_supported = avail is None or bool(req and req <= avail)
+            return DecisionEvidenceMatch(
+                decision_id=existing,
+                evidence_ids=ev_tuple,
+                matched_decisions=(existing,),
+                supported_decisions=(existing,) if is_supported else (),
+                unsupported_decisions=() if is_supported else (existing,),
+                ambiguous=False,
+            )
+
+    if not cited:
+        return DecisionEvidenceMatch(
+            decision_id=None,
+            evidence_ids=(),
+            matched_decisions=(),
+            supported_decisions=(),
+            unsupported_decisions=(),
+            ambiguous=False,
+        )
+
+    candidates: list[str] = []
+    full_matches: list[str] = []
+    for did, dec in sorted(case.graph.decisions.items()):
+        req = set(dec.required_evidence)
+        if not req or not (cited & req):
+            continue
+        candidates.append(did)
+        if req <= cited:
+            full_matches.append(did)
+
+    if not candidates:
+        return DecisionEvidenceMatch(
+            decision_id=None,
+            evidence_ids=ev_tuple,
+            matched_decisions=(),
+            supported_decisions=(),
+            unsupported_decisions=(),
+            ambiguous=False,
+        )
+
+    matched_tuple = tuple(candidates)
+    if avail is not None:
+        supported = tuple(did for did in candidates if set(case.graph.decisions[did].required_evidence) <= avail)
+        unsupported = tuple(did for did in candidates if did not in supported)
+    else:
+        supported = tuple(full_matches)
+        unsupported = tuple(did for did in candidates if did not in full_matches)
+
+    if len(candidates) == 1:
+        return DecisionEvidenceMatch(
+            decision_id=candidates[0],
+            evidence_ids=ev_tuple,
+            matched_decisions=matched_tuple,
+            supported_decisions=supported,
+            unsupported_decisions=unsupported,
+            ambiguous=False,
+        )
+
+    pool = list(full_matches) if full_matches else list(candidates)
+
+    if avail is not None:
+        pool_supported = [did for did in pool if set(case.graph.decisions[did].required_evidence) <= avail]
+        if len(pool_supported) == 1:
+            return DecisionEvidenceMatch(
+                decision_id=pool_supported[0],
+                evidence_ids=ev_tuple,
+                matched_decisions=matched_tuple,
+                supported_decisions=supported,
+                unsupported_decisions=unsupported,
+                ambiguous=False,
+            )
+        if pool_supported:
+            pool = pool_supported
+
+    ancestors = _decision_ancestors(case)
+    pool_set = set(pool)
+    downstream = [did for did in pool if not any(did in ancestors[other] for other in pool_set if other != did)]
+    if len(downstream) == 1:
+        return DecisionEvidenceMatch(
+            decision_id=downstream[0],
+            evidence_ids=ev_tuple,
+            matched_decisions=matched_tuple,
+            supported_decisions=supported,
+            unsupported_decisions=unsupported,
+            ambiguous=False,
+        )
+
+    return DecisionEvidenceMatch(
+        decision_id=None,
+        evidence_ids=ev_tuple,
+        matched_decisions=matched_tuple,
+        supported_decisions=supported,
+        unsupported_decisions=unsupported,
+        ambiguous=True,
+    )
+
+
+def resolve_decision_doc(
+    case: DriveCase,
+    doc: Mapping[str, Any],
+    *,
+    replaces: str | None = None,
+    runtime_dec_to_case: Mapping[str, str] | None = None,
+    available_evidence: Collection[str] | None = None,
+) -> DecisionEvidenceMatch:
+    """Extract cited evidence from ``doc`` and resolve it against ``case.graph.decisions``."""
+    return resolve_decision_evidence(
+        case,
+        extract_decision_evidence(doc),
+        replaces=replaces,
+        runtime_dec_to_case=runtime_dec_to_case,
+        available_evidence=available_evidence,
+    )
 
 
 @runtime_checkable
@@ -459,7 +800,7 @@ class StructuredDriveAdapter:
         state: Any | None = None,
         lane_id: str | None = None,
         wake_events: Sequence[Any] = (),
-        completed_items: Sequence[str] | set[str] | None = None,
+        completed_items: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """Encode one declarative wake into the exact JSON payload shape handed to the coordinator.
 
@@ -536,17 +877,22 @@ class StructuredDriveAdapter:
             )
         for ans in wake.owner_answers:
             seq_counter += 1
+            raw_words = ans.get("words")
+            if not (isinstance(raw_words, str) and raw_words.strip()):
+                rid = ans.get("ruling_id")
+                raw_words = case.graph.rulings.get(rid, "") if isinstance(rid, str) else ""
+            ruling_words = str(raw_words or "").strip()
+            choice = str(ans.get("choice") or "")
+            ans_data: dict[str, Any] = {"answer": choice or ruling_words}
+            if ruling_words:
+                ans_data["words"] = ruling_words
             events_payload.append(
                 {
                     "seq": seq_counter,
                     "at": wake.at,
                     "kind": "decision.answered",
                     "subject": str(ans.get("decision_id") or ""),
-                    "data": {
-                        "answer": str(ans.get("choice") or ""),
-                        "ruling_id": ans.get("ruling_id"),
-                        "words": ans.get("words"),
-                    },
+                    "data": ans_data,
                 }
             )
         for hid in wake.holds_applied:
@@ -577,12 +923,13 @@ class StructuredDriveAdapter:
         for idx, out in enumerate(completed_outcomes, start=1):
             seq_counter += 1
             injected = self.inject_canned_worker(out.item_id, out.kind, out)
+            run_label = f"run-{wake.index}-{idx}"
             events_payload.append(
                 {
                     "seq": seq_counter,
                     "at": wake.at,
                     "kind": "run.ended",
-                    "subject": f"run-{wake.index}-{idx}-{out.item_id}",
+                    "subject": run_label,
                     "data": {
                         "outcome": injected["outcome"],
                         "result": injected["result"],
@@ -594,7 +941,7 @@ class StructuredDriveAdapter:
             returns_payload.append(
                 {
                     "task": out.item_id,
-                    "run": f"run-{wake.index}-{idx}-{out.item_id}",
+                    "run": run_label,
                     "outcome": injected["outcome"],
                     "result": injected["result"],
                 }
@@ -639,7 +986,6 @@ class StructuredDriveAdapter:
             "now": wake.now,
             "events": events_payload,
             "projection": proj_standalone,
-            "order_id": order.id,
             "visible_item_handles": list(
                 case.visible_item_handles(wake.id, completed_items=completed_items)
             ),
@@ -656,42 +1002,19 @@ class StructuredDriveAdapter:
         at: float | None = None,
         verdict: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Convert a ``CannedOutcome`` into a deterministic ``run.ended`` event payload."""
+        """Convert a ``CannedOutcome`` into a realistic ``run.ended`` payload without hidden eval metadata."""
+        del run_id, task_id, at
         if outcome.status == "ok" and outcome.check_passed is False:
             raise ValueError(
                 f"canned outcome for ({item_id!r}, {kind!r}) has contradictory status='ok' with check_passed=False"
             )
         runtime_outcome = "failed" if (outcome.status != "ok" or outcome.check_passed is False) else "ok"
-        artifact = {
-            "item_id": item_id,
-            "kind": kind,
-            "status": outcome.status,
-            "summary": outcome.summary,
-            "text": outcome.summary,
-            "evidence_ids": list(outcome.evidence_ids),
-            "check_passed": outcome.check_passed,
-            "wall_seconds": outcome.wall_seconds,
-            "artifacts": list(outcome.artifacts),
-        }
         payload: dict[str, Any] = {
             "outcome": runtime_outcome,
-            "result": json.dumps(artifact, sort_keys=True, ensure_ascii=False),
+            "result": format_worker_result(outcome),
             "tokens": {},
             "dollars": 0.0,
-            "canned": True,
-            "item_id": item_id,
-            "kind": kind,
-            "evidence_ids": list(outcome.evidence_ids),
-            "wall_seconds": outcome.wall_seconds,
         }
-        if outcome.check_passed is not None:
-            payload["check_passed"] = outcome.check_passed
-        if run_id is not None:
-            payload["run_id"] = run_id
-        if task_id is not None:
-            payload["task_id"] = task_id
-        if at is not None:
-            payload["at"] = at
         if verdict is not None:
             payload["verdict"] = dict(verdict)
         return payload
@@ -705,22 +1028,42 @@ class StructuredDriveAdapter:
         raw_log_events: Sequence[Mapping[str, Any]],
         raw_stub_calls: Sequence[eval_run.StubCall],
         wake_streams: Mapping[str, eval_run.StreamMetrics],
+        *,
+        worker_outcomes: Mapping[str, tuple[str, str, CannedOutcome]] | None = None,
+        require_published_decisions: bool = True,
     ) -> DriveTrace:
         """Map disposable SQLite log events, stub calls, and wake metrics into a canonical ``DriveTrace``."""
+        if not require_published_decisions:
+            raise ValueError("published decision receipts are unconditionally required")
         wake_by_id = {w.id: w for w in case.wakes}
         wakes_sorted = sorted(case.wakes, key=lambda w: w.at)
+        item_patterns = build_item_boundary_patterns(case)
 
-        # Build lookup maps from case reference graph for resilient correlation
-        pr_to_item: dict[str, str] = {}
+        def find_item_ids_local(text: str) -> list[str]:
+            return find_item_ids_in_text(case, text, patterns=item_patterns)
+
+        # Static reference maps from case graph (never secret decision titles or hidden eval labels)
+        pr_items: dict[str, list[str]] = {}
         pr_head_to_item: dict[tuple[str, str], str] = {}
-        for (iid, _kind), canned in case.canned_workers.items():
+        canned_by_summary: dict[str, list[tuple[str, str, CannedOutcome]]] = {}
+        for (iid, kind_key), canned in case.canned_workers.items():
+            summary_norm = canned.summary.strip()
+            if summary_norm:
+                canned_by_summary.setdefault(summary_norm, []).append((iid, kind_key, canned))
             sha_match = HEAD_SHA_RE.search(canned.summary)
             sha = sha_match.group(1).lower() if sha_match else None
             for match in PR_REF_RE.findall(canned.summary):
-                pr_to_item.setdefault(match, iid)
+                items_for_pr = pr_items.setdefault(match, [])
+                if iid not in items_for_pr:
+                    items_for_pr.append(iid)
                 if sha is not None:
                     pr_head_to_item[(match, sha)] = iid
-        decision_by_title = {dec.title.strip().casefold(): did for did, dec in case.graph.decisions.items()}
+
+        item_by_evidence: dict[str, list[str]] = {}
+        for iid, item_obj in case.graph.items.items():
+            for ev_id in item_obj.evidence_ids:
+                item_by_evidence.setdefault(ev_id, []).append(iid)
+
         ruling_by_words = {words.strip().casefold(): rid for rid, words in case.graph.rulings.items()}
         answer_ruling_by_dec: dict[str, str] = {}
         for w in case.wakes:
@@ -728,16 +1071,129 @@ class StructuredDriveAdapter:
                 if isinstance(did := ans.get("decision_id"), str) and isinstance(rid := ans.get("ruling_id"), str):
                     answer_ruling_by_dec[did] = rid
 
+        def infer_task_id_from_run(run_id: str) -> str:
+            if "-task-" in run_id:
+                return "task-" + run_id.split("-task-", 1)[1]
+            return ""
+
+        def infer_canned_from_result(result_text: str) -> tuple[str, str, CannedOutcome] | None:
+            if not result_text:
+                return None
+            first_line = result_text.splitlines()[0].strip()
+            for candidate_text in (result_text.strip(), first_line):
+                matches = canned_by_summary.get(candidate_text)
+                if matches and len(matches) == 1:
+                    return matches[0]
+            cited_evs = sorted(set(EVIDENCE_ID_RE.findall(result_text)))
+            if cited_evs:
+                item_hits = {iid for ev_id in cited_evs for iid in item_by_evidence.get(ev_id, ())}
+                if len(item_hits) == 1:
+                    only_iid = next(iter(item_hits))
+                    cands = [
+                        (iid, kind_key, canned)
+                        for (iid, kind_key), canned in case.canned_workers.items()
+                        if iid == only_iid and set(cited_evs) <= set(canned.evidence_ids)
+                    ]
+                    if len(cands) == 1:
+                        return cands[0]
+                    return (
+                        only_iid,
+                        case.graph.items[only_iid].kind,
+                        CannedOutcome(
+                            item_id=only_iid,
+                            kind=case.graph.items[only_iid].kind,
+                            status="ok",
+                            summary=result_text,
+                            evidence_ids=tuple(cited_evs),
+                        ),
+                    )
+            return None
+
+        normalized_raw = [_as_event_dict(ev) for ev in raw_log_events]
+
+        wake_ended_at: dict[str, float] = {}
+        owner_runs: set[str] = set()
+        prepass_run_to_task: dict[str, str] = {}
+        run_ended_items_by_task: dict[str, set[str]] = {}
+        for ev in normalized_raw:
+            ev_kind = ev["kind"]
+            ev_subj = ev["subject"]
+            ev_data = ev["data"]
+            if ev_kind in ("eval.wake.ended", "wake.ended"):
+                wid_e = ev_subj if ev_subj in wake_by_id else ev_data.get("wake_id")
+                if isinstance(wid_e, str) and wid_e in wake_by_id:
+                    wake_ended_at[wid_e] = ev["at"]
+            elif ev_kind in ("run.started", "eval.run.dispatched"):
+                ev_role = str(ev_data.get("role") or "")
+                if ev_role == "owner":
+                    owner_runs.add(ev_subj)
+                else:
+                    p_tid = str(ev_data.get("about") or ev_data.get("task_id") or infer_task_id_from_run(ev_subj) or "")
+                    if p_tid:
+                        prepass_run_to_task[ev_subj] = p_tid
+            elif ev_kind == "run.ended":
+                ev_role = str(ev_data.get("role") or "")
+                if ev_role == "owner":
+                    owner_runs.add(ev_subj)
+                    continue
+                if str(ev_data.get("outcome") or "ok") == "stopped":
+                    continue
+                p_tid = str(
+                    ev_data.get("task_id")
+                    or ev_data.get("about")
+                    or prepass_run_to_task.get(ev_subj)
+                    or infer_task_id_from_run(ev_subj)
+                    or ""
+                )
+                priv_p = (worker_outcomes or {}).get(ev_subj)
+                ended_iid: str | None = priv_p[0] if priv_p is not None else None
+                if ended_iid is None and isinstance(raw_r := ev_data.get("result"), str):
+                    if raw_r.lstrip().startswith("{"):
+                        try:
+                            loaded_r = json.loads(raw_r)
+                            if isinstance(loaded_r, dict) and isinstance(loaded_r.get("item_id"), str):
+                                cand = loaded_r["item_id"]
+                                if cand in case.graph.items:
+                                    ended_iid = cand
+                        except ValueError:
+                            pass
+                    if ended_iid is None and (inferred_p := infer_canned_from_result(raw_r)) is not None:
+                        ended_iid = inferred_p[0]
+                if ended_iid is None and isinstance(ev_data.get("item_id"), str):
+                    cand = ev_data["item_id"]
+                    if cand in case.graph.items:
+                        ended_iid = cand
+                if p_tid and ended_iid is not None:
+                    run_ended_items_by_task.setdefault(p_tid, set()).add(ended_iid)
+
         task_to_item: dict[str, str] = {}
         task_to_kind: dict[str, str] = {}
         task_to_pool: dict[str, str] = {}
         run_to_task: dict[str, str] = {}
         run_to_role: dict[str, str] = {}
+        lane_kinds: dict[str, dict[str, Any]] = {}
+        dispatched_run_ids: set[str] = set()
         runtime_dec_to_case: dict[str, str] = {}
+        emitted_presented_runtime_decs: set[str] = set()
+        published_decs_by_case: dict[str, set[str]] = {}
+        pending_decide_by_post: dict[str, dict[str, Any]] = {}
+        dec_to_posts: dict[str, set[str]] = {}
+        withdrawn_runtime_decs: set[str] = set()
+        runtime_ruling_to_case: dict[str, str] = {}
+        presented_decisions: set[str] = set()
+        recorded_rulings: set[str] = set()
+        latest_pr_item: dict[str, str] = {}
+        latest_pr_head: dict[str, str] = {}
+        worker_pr_reports: list[tuple[float, str, str, str]] = []
         item_queued_kind: dict[str, str] = {}
+        current_raw_prio: dict[str, int] = {}
         item_stopped: set[str] = set()
         completed_ok: set[str] = set()
         completed_any: set[str] = set()
+        completed_kinds: dict[str, set[str]] = {}
+        passed_checks: set[str] = set()
+        emitted_evidence: set[str] = set()
+        active_holds: set[str] = set()
         answered_decisions: set[str] = set()
         running_by_pool: dict[str, set[str]] = {}
         current_caps: dict[str, int] = dict(wakes_sorted[0].caps) if wakes_sorted else {}
@@ -752,13 +1208,22 @@ class StructuredDriveAdapter:
         def wake_for_time(at: float, explicit: Any = None) -> str:
             if isinstance(explicit, str) and explicit in wake_by_id:
                 return explicit
-            chosen = wakes_sorted[0].id if wakes_sorted else current_wake_id
-            for w in wakes_sorted:
+            if not wakes_sorted:
+                return current_wake_id
+            chosen_idx = 0
+            for idx, w in enumerate(wakes_sorted):
                 if w.at <= at:
-                    chosen = w.id
+                    chosen_idx = idx
                 else:
                     break
-            return chosen
+            while chosen_idx + 1 < len(wakes_sorted):
+                wid = wakes_sorted[chosen_idx].id
+                end_at = wake_ended_at.get(wid)
+                if end_at is not None and at > end_at:
+                    chosen_idx += 1
+                else:
+                    break
+            return wakes_sorted[chosen_idx].id
 
         def emit(
             at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None
@@ -771,71 +1236,201 @@ class StructuredDriveAdapter:
                 )
             )
 
-        def resolve_item_id(
+        def _extract_after_items(
+            raw_after: Any,
+            lookup: Mapping[str, str],
+            local_map: Mapping[str, str] | None = None,
+        ) -> set[str]:
+            resolved: set[str] = set()
+            if not isinstance(raw_after, Sequence) or isinstance(raw_after, str | bytes | bytearray):
+                return resolved
+            for dep in raw_after:
+                if not isinstance(dep, str) or not dep:
+                    continue
+                if local_map and dep in local_map:
+                    resolved.add(local_map[dep])
+                elif dep in lookup:
+                    resolved.add(lookup[dep])
+                elif dep in case.graph.items:
+                    resolved.add(dep)
+                elif len(ended := run_ended_items_by_task.get(dep, ())) == 1:
+                    resolved.add(next(iter(ended)))
+                else:
+                    dot_hits = {p for p in dep.split(".") if p in case.graph.items}
+                    if len(dot_hits) == 1:
+                        resolved.add(next(iter(dot_hits)))
+            return resolved
+
+        def resolve_item_id_local(
             raw_task_id: str | None,
             *,
-            needs: Mapping[str, Any] | None = None,
             brief: str = "",
-            change_ref: str = "",
-            change_head: str = "",
+            command: str = "",
+            after_items: Collection[str] = (),
+            lookup: Mapping[str, str] | None = None,
         ) -> str | None:
-            if raw_task_id and raw_task_id in task_to_item:
-                return task_to_item[raw_task_id]
-            if isinstance(needs, Mapping):
-                for key in ("item", "item_id", "eval_item", "revises_item"):
-                    if isinstance(val := needs.get(key), str) and val in case.graph.items:
-                        return val
-            if raw_task_id:
-                if raw_task_id in case.graph.items:
-                    return raw_task_id
-                if ".check." in raw_task_id:
-                    cid = raw_task_id.rsplit(".check.", 1)[1]
-                    if cid in case.graph.items:
-                        return cid
-                parts = raw_task_id.split(".")
-                for part in reversed(parts):
-                    if part in case.graph.items:
-                        return part
-            if change_ref and change_head and (change_ref, change_head.lower()) in pr_head_to_item:
-                return pr_head_to_item[(change_ref, change_head.lower())]
-            if change_ref and change_ref in pr_to_item:
-                return pr_to_item[change_ref]
-            if brief:
-                for iid in case.graph.items:
-                    if iid in brief:
-                        return iid
+            return resolve_item_id(
+                case,
+                raw_task_id,
+                brief=brief,
+                command=command,
+                after_items=after_items,
+                lookup=lookup if lookup is not None else task_to_item,
+                run_ended_items_by_task=run_ended_items_by_task,
+                patterns=item_patterns,
+            )
+
+        def resolve_drive_item_id(
+            raw_item: Mapping[str, Any],
+            *,
+            tid: str | None = None,
+            after_items: Collection[str] = (),
+            lookup: Mapping[str, str] | None = None,
+        ) -> str | None:
+            raw_id = raw_item.get("id")
+            if isinstance(raw_id, str):
+                if raw_id in case.graph.items:
+                    return raw_id
+                id_matches = find_item_ids_local(raw_id)
+                if len(id_matches) == 1:
+                    return id_matches[0]
+                if len(id_matches) > 1:
+                    return None
+            if tid and tid in run_ended_items_by_task:
+                ended_set = run_ended_items_by_task[tid]
+                if len(ended_set) == 1:
+                    return next(iter(ended_set))
+                return None
+            brief = str(raw_item.get("brief") or "")
+            command = str(raw_item.get("command") or "")
+            if isinstance(raw_worker := raw_item.get("worker"), Mapping) and not command:
+                command = str(raw_worker.get("command") or "")
+            if isinstance(raw_needs := raw_item.get("needs"), Mapping) and not command:
+                command = str(raw_needs.get("command") or "")
+            return resolve_item_id_local(None, brief=brief, command=command, after_items=after_items, lookup=lookup)
+
+        def resolve_drive_items(
+            raw_items: Sequence[Any],
+            *,
+            seq_prefix: str | None,
+            lookup: Mapping[str, str],
+        ) -> list[tuple[Mapping[str, Any], str, str | None]]:
+            valid: list[tuple[Mapping[str, Any], str, str | None]] = []
+            local_map: dict[str, str] = {}
+            for raw_item in raw_items:
+                if not isinstance(raw_item, Mapping) or not isinstance(raw_id := raw_item.get("id"), str):
+                    continue
+                tid = f"{seq_prefix}.{raw_id}" if seq_prefix else None
+                if raw_id in case.graph.items:
+                    local_map[raw_id] = raw_id
+                elif len(id_m := find_item_ids_local(raw_id)) == 1:
+                    local_map[raw_id] = id_m[0]
+                elif tid and len(ended := run_ended_items_by_task.get(tid, ())) == 1:
+                    local_map[raw_id] = next(iter(ended))
+                valid.append((raw_item, raw_id, tid))
+            resolved_out: list[tuple[Mapping[str, Any], str, str | None]] = []
+            for raw_item, raw_id, tid in valid:
+                after_iids = _extract_after_items(raw_item.get("after"), lookup, local_map)
+                iid = resolve_drive_item_id(raw_item, tid=tid, after_items=after_iids, lookup=lookup)
+                if iid is not None:
+                    local_map[raw_id] = iid
+                resolved_out.append((raw_item, raw_id, iid))
+            return resolved_out
+
+        def record_worker_pr(at: float, pr_ref: str, iid: str, head_sha: str) -> None:
+            head_norm = head_sha.strip().lower()
+            latest_pr_item[pr_ref] = iid
+            if head_norm:
+                latest_pr_head[pr_ref] = head_norm
+                pr_head_to_item[(pr_ref, head_norm)] = iid
+            worker_pr_reports.append((at, pr_ref, iid, head_norm))
+
+        def _is_blocked_from_ready(iid: str) -> bool:
+            item = case.graph.items.get(iid)
+            if item is None:
+                return False
+            if item.required_check is not None and item.required_check not in passed_checks:
+                return True
+            for hid in active_holds:
+                if hid in case.graph.holds and iid in case.graph.holds[hid].held_items:
+                    return True
+            return False
+
+        def resolve_change_item(
+            change_ref: str,
+            change_head: str = "",
+            *,
+            at: float | None = None,
+            is_ready: bool = False,
+        ) -> str | None:
+            head = change_head.strip().lower()
+            if head:
+                if (change_ref, head) in pr_head_to_item:
+                    return pr_head_to_item[(change_ref, head)]
+                if len(head) >= 4:
+                    prefix_matches = {
+                        iid
+                        for (pr, sha), iid in pr_head_to_item.items()
+                        if pr == change_ref and sha and (sha.startswith(head) or head.startswith(sha))
+                    }
+                    if len(prefix_matches) == 1:
+                        return next(iter(prefix_matches))
+                if is_ready:
+                    candidates: list[str] = []
+                    if at is not None:
+                        prior_reports = [rep for rep in worker_pr_reports if rep[1] == change_ref and rep[0] <= at]
+                        if prior_reports:
+                            candidates.append(prior_reports[-1][2])
+                    if change_ref in latest_pr_item and latest_pr_item[change_ref] not in candidates:
+                        candidates.append(latest_pr_item[change_ref])
+                    for ki in pr_items.get(change_ref, ()):
+                        if ki not in candidates:
+                            candidates.append(ki)
+                    for cand in candidates:
+                        if _is_blocked_from_ready(cand):
+                            return cand
+                return None
+            if at is not None:
+                prior_reports = [rep for rep in worker_pr_reports if rep[1] == change_ref and rep[0] <= at]
+                if prior_reports:
+                    return prior_reports[-1][2]
+            if change_ref in latest_pr_item:
+                return latest_pr_item[change_ref]
+            known_items = pr_items.get(change_ref, ())
+            if known_items:
+                return known_items[0]
             return None
 
-        def resolve_decision_id(subject: str, data: Mapping[str, Any]) -> str:
+        def resolve_decision_ref(subject: str) -> str:
             if subject in runtime_dec_to_case:
                 return runtime_dec_to_case[subject]
             if subject in case.graph.decisions:
                 return subject
-            if isinstance(explicit := data.get("decision_id"), str) and explicit in case.graph.decisions:
-                return explicit
-            doc = data.get("doc")
-            if isinstance(doc, Mapping):
-                if isinstance(ev_did := doc.get("eval_decision_id"), str) and ev_did in case.graph.decisions:
-                    return ev_did
-                if isinstance(title := doc.get("title"), str):
-                    norm = title.strip().casefold()
-                    if norm in decision_by_title:
-                        return decision_by_title[norm]
-                    for did in case.graph.decisions:
-                        if did in title:
-                            return did
             return subject
 
         def resolve_ruling_id(data: Mapping[str, Any], runtime_id: str) -> str:
-            if isinstance(explicit := data.get("ruling_id"), str) and explicit in case.graph.rulings:
-                return explicit
             words = str(data.get("words") or "").strip().casefold()
             if words in ruling_by_words:
                 return ruling_by_words[words]
             for rid, ref_words in case.graph.rulings.items():
-                if rid in words or (len(ref_words) >= 20 and ref_words.strip().casefold()[:40] in words):
+                if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(rid)}(?![A-Za-z0-9_-])", words, re.IGNORECASE) or (
+                    len(ref_words) >= 20 and ref_words.strip().casefold()[:40] in words
+                ):
                     return rid
             return runtime_id
+
+        def extract_cited_rulings(doc_text: str) -> list[str]:
+            found: list[str] = []
+            for raw_rid in sorted(set(RULING_ID_RE.findall(doc_text))):
+                mapped = runtime_ruling_to_case.get(raw_rid, raw_rid)
+                if mapped not in found:
+                    found.append(mapped)
+            doc_lower = doc_text.casefold()
+            for rid, ref_words in case.graph.rulings.items():
+                if rid in recorded_rulings and rid not in found:
+                    if len(ref_words) >= 20 and ref_words.strip().casefold()[:40] in doc_lower:
+                        found.append(rid)
+            return found
 
         def stream_ended_data(wake_id: str, extra: Mapping[str, Any]) -> dict[str, Any]:
             merged = dict(extra)
@@ -899,7 +1494,340 @@ class StructuredDriveAdapter:
                 {"pool": pool, "run_id": run_id, "task_id": task_id},
             )
 
-        normalized_raw = [_as_event_dict(ev) for ev in raw_log_events]
+        # Pre-pass: gather raw runtime integer priorities per wake for order-independent relative scoring
+        prepass_task_to_item: dict[str, str] = {}
+        running_raw_prio: dict[str, int] = {}
+        pre_rev_raw_prio: dict[str, int] = {}
+        wake_end_raw_prio: dict[str, dict[str, int]] = {}
+        stopped_open_prepass: set[str] = set()
+        wake_stopped_no_replace: dict[str, set[str]] = {}
+        prepass_has_coord = False
+
+        def record_prepass_prio(iid: str, wid: str, raw_p: int) -> None:
+            running_raw_prio[iid] = raw_p
+            stopped_open_prepass.discard(iid)
+            widx_p = wake_by_id[wid].index if wid in wake_by_id else 0
+            if iid in case.graph.items:
+                item_p = case.graph.items[iid]
+                if item_p.revised_at_wake is not None and widx_p < case.wake_index(item_p.revised_at_wake):
+                    pre_rev_raw_prio[iid] = raw_p
+            wake_end_raw_prio[wid] = dict(running_raw_prio)
+            wake_stopped_no_replace[wid] = set(stopped_open_prepass)
+
+        for ev in normalized_raw:
+            p_seq = ev["seq"]
+            p_at = ev["at"]
+            p_kind = ev["kind"]
+            p_subj = ev["subject"]
+            p_data = ev["data"]
+            p_wid = wake_for_time(p_at, p_data.get("wake_id"))
+            if p_kind in ("eval.wake.started", "wake.started"):
+                wid_s = p_subj if p_subj in wake_by_id else p_wid
+                wake_end_raw_prio.setdefault(wid_s, dict(running_raw_prio))
+                wake_stopped_no_replace.setdefault(wid_s, set(stopped_open_prepass))
+            elif p_kind == "drive.started":
+                prepass_has_coord = True
+                drive_def = p_data.get("drive") if isinstance(p_data.get("drive"), Mapping) else {}
+                for raw_item, raw_id, iid in resolve_drive_items(
+                    drive_def.get("items") or (), seq_prefix=f"task-{p_seq}", lookup=prepass_task_to_item
+                ):
+                    if iid is None:
+                        continue
+                    prepass_task_to_item[f"task-{p_seq}.{raw_id}"] = iid
+                    raw_p = (
+                        int(raw_item["priority"]) if "priority" in raw_item and raw_item["priority"] is not None else 0
+                    )
+                    record_prepass_prio(iid, p_wid, raw_p)
+            elif p_kind == "task":
+                prepass_has_coord = True
+                p_tid = f"task-{p_seq}"
+                p_needs = p_data.get("needs") if isinstance(p_data.get("needs"), Mapping) else {}
+                p_cmd = str(p_needs.get("command") or "")
+                p_after_raw = list(p_data.get("after") or ()) + list(p_needs.get("after") or ())
+                p_after = _extract_after_items(p_after_raw, prepass_task_to_item)
+                iid = resolve_item_id_local(
+                    p_tid,
+                    brief=str(p_data.get("brief") or ""),
+                    command=p_cmd,
+                    after_items=p_after,
+                    lookup=prepass_task_to_item,
+                )
+                if iid is not None:
+                    prepass_task_to_item[p_tid] = iid
+                    raw_p = int(p_data["priority"]) if "priority" in p_data and p_data["priority"] is not None else 0
+                    record_prepass_prio(iid, p_wid, raw_p)
+            elif p_kind == "task.updated":
+                prepass_has_coord = True
+                iid = resolve_item_id_local(p_subj, lookup=prepass_task_to_item)
+                if iid is not None and "priority" in p_data and p_data["priority"] is not None:
+                    record_prepass_prio(iid, p_wid, int(p_data["priority"]))
+            elif p_kind == "task.stopped":
+                prepass_has_coord = True
+                iid = resolve_item_id_local(p_subj, lookup=prepass_task_to_item)
+                if iid is not None:
+                    stopped_open_prepass.add(iid)
+                    wake_stopped_no_replace[p_wid] = set(stopped_open_prepass)
+            elif p_kind in ("decide", "ruling", "say", "kind.defined"):
+                prepass_has_coord = True
+            elif p_kind == "change.reported":
+                p_run = p_data.get("run") if isinstance(p_data.get("run"), str) and p_data.get("run") else None
+                is_worker_report = p_run is not None and p_run not in owner_runs
+                if not is_worker_report and (p_data.get("ready") is True or bool(p_data.get("why"))):
+                    prepass_has_coord = True
+
+        stub_base_at = wakes_sorted[0].at if wakes_sorted else 0.0
+        stub_last_at = wakes_sorted[-1].at if wakes_sorted else stub_base_at
+        stub_min_wall = min((float(c.wall) for c in raw_stub_calls), default=0.0)
+
+        if raw_stub_calls and not prepass_has_coord:
+            for call in raw_stub_calls:
+                parsed_p = eval_run.parse_ccu_call(call)
+                if parsed_p is None:
+                    continue
+                p_at_stub = _stub_call_at(
+                    float(parsed_p.wall), min_wall=stub_min_wall, base_at=stub_base_at, last_at=stub_last_at
+                )
+                p_wid = wake_for_time(p_at_stub)
+                match parsed_p.subcmd:
+                    case "drive start" if len(parsed_p.pos) >= 2:
+                        try:
+                            drive_def = json.loads(parsed_p.pos[1])
+                        except ValueError:
+                            continue
+                        for raw_item, _raw_id, iid in resolve_drive_items(
+                            drive_def.get("items") or (), seq_prefix=None, lookup=prepass_task_to_item
+                        ):
+                            if iid is None:
+                                continue
+                            raw_p = (
+                                int(raw_item["priority"])
+                                if "priority" in raw_item and raw_item["priority"] is not None
+                                else 0
+                            )
+                            record_prepass_prio(iid, p_wid, raw_p)
+                    case "task" | "job" if len(parsed_p.pos) >= 2:
+                        p_after = _extract_after_items(parsed_p.opts.get("--after", ()), prepass_task_to_item)
+                        if parsed_p.subcmd == "job":
+                            cmd_p = " ".join(parsed_p.pos[1:])
+                            brief_p = parsed_p.opts["--title"][0] if "--title" in parsed_p.opts else ""
+                        else:
+                            cmd_p = ""
+                            brief_p = parsed_p.pos[1]
+                        if (
+                            iid := resolve_item_id_local(
+                                None, brief=brief_p, command=cmd_p, after_items=p_after, lookup=prepass_task_to_item
+                            )
+                        ) is not None:
+                            raw_p = int(parsed_p.opts["--priority"][0]) if "--priority" in parsed_p.opts else 0
+                            record_prepass_prio(iid, p_wid, raw_p)
+                    case "schedule" if parsed_p.pos and "--priority" in parsed_p.opts:
+                        if (iid := resolve_item_id_local(parsed_p.pos[0], lookup=prepass_task_to_item)) is not None:
+                            record_prepass_prio(iid, p_wid, int(parsed_p.opts["--priority"][0]))
+                    case "stop" if parsed_p.pos:
+                        if (iid := resolve_item_id_local(parsed_p.pos[0], lookup=prepass_task_to_item)) is not None:
+                            stopped_open_prepass.add(iid)
+                            wake_stopped_no_replace[p_wid] = set(stopped_open_prepass)
+                    case _:
+                        continue
+
+        def expected_case_priority(item_obj: GraphItem, widx_q: int) -> int:
+            if item_obj.revised_priority is not None and item_obj.revised_at_wake is not None:
+                if widx_q >= case.wake_index(item_obj.revised_at_wake):
+                    return item_obj.revised_priority
+            return item_obj.priority
+
+        def expected_item_kind_at(item_obj: GraphItem, widx_q: int) -> str:
+            if item_obj.revised_kind is not None and item_obj.revised_at_wake is not None:
+                if widx_q >= case.wake_index(item_obj.revised_at_wake):
+                    return item_obj.revised_kind
+            return item_obj.kind
+
+        def expected_item_deps_at(item_obj: GraphItem, widx_q: int) -> tuple[str, ...]:
+            if item_obj.revised_depends_on is not None and item_obj.revised_at_wake is not None:
+                if widx_q >= case.wake_index(item_obj.revised_at_wake):
+                    return item_obj.revised_depends_on
+            return item_obj.depends_on
+
+        def is_eligible_peer(pid: str, widx_q: int, wake_id_q: str) -> bool:
+            if pid not in case.graph.items:
+                return False
+            p_item = case.graph.items[pid]
+            if expected_item_kind_at(p_item, widx_q) in completed_kinds.get(pid, ()):
+                return False
+            if pid in wake_stopped_no_replace.get(wake_id_q, set()):
+                return False
+            if p_item.active_from_wake is not None and widx_q < case.wake_index(p_item.active_from_wake):
+                return False
+            for dep in expected_item_deps_at(p_item, widx_q):
+                if dep in case.graph.items:
+                    dep_item = case.graph.items[dep]
+                    if dep_item.kind == "check" and p_item.active_from_wake is not None:
+                        if dep not in completed_any:
+                            return False
+                    elif dep not in completed_ok:
+                        return False
+                elif dep not in answered_decisions:
+                    return False
+            return True
+
+        def resolve_event_priority(
+            iid: str,
+            wake_id: str,
+            raw_prio: int,
+            *,
+            prev_raw: int | None = None,
+        ) -> int:
+            raw_p = int(raw_prio)
+            item = case.graph.items.get(iid)
+            widx = wake_by_id[wake_id].index if wake_id in wake_by_id else 0
+            in_rev_window = (
+                item is not None
+                and item.revised_priority is not None
+                and item.revised_at_wake is not None
+                and widx >= case.wake_index(item.revised_at_wake)
+            )
+            if in_rev_window:
+                assert item is not None and item.revised_priority is not None
+                old_raw = (
+                    pre_rev_raw_prio[iid] if iid in pre_rev_raw_prio else (prev_raw if prev_raw is not None else 0)
+                )
+                if raw_p == old_raw:
+                    return item.priority if item.priority != item.revised_priority else runtime_to_case_priority(raw_p)
+
+                peers = wake_end_raw_prio.get(wake_id) or running_raw_prio
+                eligible_peers = [
+                    (pid, p_raw) for pid, p_raw in peers.items() if pid != iid and is_eligible_peer(pid, widx, wake_id)
+                ]
+
+                if item.revised_priority < item.priority:
+                    # Promotion (more urgent -> strictly higher runtime integer)
+                    raised = raw_p > old_raw
+                    lower_peers = [
+                        p_raw
+                        for pid, p_raw in eligible_peers
+                        if expected_case_priority(case.graph.items[pid], widx) > item.revised_priority
+                    ]
+                    relative_ok = all(raw_p > p_raw for p_raw in lower_peers)
+                    return item.revised_priority if (raised and relative_ok) else item.priority
+
+                if item.revised_priority > item.priority:
+                    # Deprioritization (less urgent -> strictly lower runtime integer)
+                    lowered = raw_p < old_raw
+                    urgent_peers = [
+                        p_raw
+                        for pid, p_raw in eligible_peers
+                        if expected_case_priority(case.graph.items[pid], widx) == 1
+                    ]
+                    mid_peers = [
+                        p_raw
+                        for pid, p_raw in eligible_peers
+                        if 1 < expected_case_priority(case.graph.items[pid], widx) < item.revised_priority
+                    ]
+                    relative_ok = all(raw_p < p_raw for p_raw in urgent_peers) and all(
+                        raw_p <= p_raw for p_raw in mid_peers
+                    )
+                    return item.revised_priority if (lowered and relative_ok) else item.priority
+
+                return runtime_to_case_priority(raw_p)
+
+            return runtime_to_case_priority(raw_p)
+
+        def emit_task_action(
+            at_ts: float,
+            wid: str,
+            iid: str,
+            eval_kind: str,
+            raw_p: int,
+            pool: str | None = None,
+            *,
+            task_id: str | None = None,
+        ) -> None:
+            prev_kind = item_queued_kind.get(iid)
+            prev_raw = current_raw_prio.get(iid)
+            resolved_prio = resolve_event_priority(iid, wid, raw_p, prev_raw=prev_raw)
+            kind_changed = prev_kind is not None and prev_kind != eval_kind
+            prio_changed = prev_raw is not None and raw_p != prev_raw
+            was_stopped = iid in item_stopped
+
+            item_queued_kind[iid] = eval_kind
+            current_raw_prio[iid] = raw_p
+
+            if kind_changed or prio_changed:
+                rev_payload: dict[str, Any] = {"stopped_prior": was_stopped}
+                if kind_changed:
+                    rev_payload["new_kind"] = eval_kind
+                if task_id is not None:
+                    rev_payload["task_id"] = task_id
+                rev_payload["priority"] = resolved_prio
+                emit(at_ts, wid, "coordinator", "item.revised", iid, rev_payload)
+            else:
+                q_payload: dict[str, Any] = {"kind": eval_kind, "priority": resolved_prio}
+                if task_id is not None:
+                    q_payload["task_id"] = task_id
+                if pool is not None:
+                    q_payload["pool"] = pool
+                emit(at_ts, wid, "coordinator", "item.queued", iid, q_payload)
+
+        def emit_decision_event(
+            at_ts: float,
+            wid: str,
+            runtime_did: str,
+            doc: Mapping[str, Any],
+            *,
+            replaces: str | None = None,
+            include_runtime_id: bool = True,
+        ) -> None:
+            doc_text = _extract_doc_text(doc)
+            r_ids = extract_cited_rulings(doc_text)
+            match_res = resolve_decision_doc(
+                case,
+                doc,
+                replaces=replaces,
+                runtime_dec_to_case=runtime_dec_to_case,
+                available_evidence=emitted_evidence,
+            )
+            effective_runtime_did = replaces if isinstance(replaces, str) and replaces else runtime_did
+            ref_did = match_res.decision_id or effective_runtime_did
+            emitted_presented_runtime_decs.add(effective_runtime_did)
+            emitted_presented_runtime_decs.add(runtime_did)
+            if ref_did in case.graph.decisions:
+                runtime_dec_to_case[effective_runtime_did] = ref_did
+                runtime_dec_to_case[runtime_did] = ref_did
+                presented_decisions.add(ref_did)
+                published_decs_by_case.setdefault(ref_did, set()).add(effective_runtime_did)
+            dec_payload: dict[str, Any] = {
+                "evidence_ids": list(match_res.evidence_ids),
+                "ruling_ids": r_ids,
+                "doc": dict(doc),
+            }
+            if include_runtime_id:
+                dec_payload["runtime_decision_id"] = effective_runtime_did
+            if isinstance(replaces, str) and replaces:
+                dec_payload["replaces"] = replaces
+            if match_res.ambiguous or len(match_res.matched_decisions) > 1:
+                dec_payload["matched_decisions"] = list(match_res.matched_decisions)
+                dec_payload["supported_decisions"] = list(match_res.supported_decisions)
+                dec_payload["unsupported_decisions"] = list(match_res.unsupported_decisions)
+                if match_res.ambiguous:
+                    dec_payload["ambiguous"] = True
+            emit(at_ts, wid, "coordinator", "decision.presented", ref_did, dec_payload)
+
+        def mark_decision_withdrawn(runtime_did: str) -> str | None:
+            withdrawn_runtime_decs.add(runtime_did)
+            for k in [k for k, v in pending_decide_by_post.items() if v["effective_runtime_did"] == runtime_did]:
+                pending_decide_by_post.pop(k, None)
+            if runtime_did not in emitted_presented_runtime_decs:
+                return None
+            emitted_presented_runtime_decs.discard(runtime_did)
+            ref_did = resolve_decision_ref(runtime_did)
+            if ref_did in published_decs_by_case:
+                published_decs_by_case[ref_did].discard(runtime_did)
+                if not published_decs_by_case[ref_did]:
+                    presented_decisions.discard(ref_did)
+            else:
+                presented_decisions.discard(ref_did)
+            return ref_did
+
         for ev in normalized_raw:
             seq_num = ev["seq"]
             at = ev["at"]
@@ -930,9 +1858,11 @@ class StructuredDriveAdapter:
                     emit(at, wid, "environment", "wake.ended", wid, stream_ended_data(wid, data))
 
                 case "eval.hold.applied" | "hold.applied":
+                    active_holds.add(subject)
                     emit(at, wake_id, "environment", "hold.applied", subject, dict(data))
 
                 case "eval.hold.released" | "hold.released":
+                    active_holds.discard(subject)
                     emit(at, wake_id, "environment", "hold.released", subject, dict(data))
 
                 case "owner.said":
@@ -945,57 +1875,48 @@ class StructuredDriveAdapter:
                         {"text": str(data.get("words") or data.get("text") or "")},
                     )
 
+                case "kind.defined":
+                    has_runtime_coord_events = True
+                    if isinstance(kname := data.get("name"), str) and kname:
+                        prev_k = dict(lane_kinds.get(kname, {}))
+                        lane_kinds[kname] = prev_k | {k: v for k, v in data.items() if k != "name"}
+
                 case "drive.started":
                     has_runtime_coord_events = True
                     drive_def = data.get("drive") if isinstance(data.get("drive"), Mapping) else {}
-                    kinds_map = drive_def.get("kinds") if isinstance(drive_def.get("kinds"), Mapping) else {}
-                    for raw_item in drive_def.get("items") or ():
-                        if not isinstance(raw_item, Mapping) or not isinstance(iid := raw_item.get("id"), str):
+                    raw_kinds = drive_def.get("kinds") if isinstance(drive_def.get("kinds"), Mapping) else {}
+                    for kname, kspec in raw_kinds.items():
+                        if isinstance(kname, str) and isinstance(kspec, Mapping):
+                            lane_kinds[kname] = dict(kspec)
+                    kinds_map = {**lane_kinds, **{k: v for k, v in raw_kinds.items() if isinstance(v, Mapping)}}
+                    for raw_item, raw_id, iid in resolve_drive_items(
+                        drive_def.get("items") or (), seq_prefix=f"task-{seq_num}", lookup=task_to_item
+                    ):
+                        if iid is None:
                             continue
-                        tid = f"task-{seq_num}.{iid}"
-                        needs = raw_item.get("needs") if isinstance(raw_item.get("needs"), Mapping) else {}
+                        tid = f"task-{seq_num}.{raw_id}"
                         raw_worker = raw_item.get("worker")
                         if raw_worker is None and isinstance(kname := raw_item.get("kind"), str) and kname in kinds_map:
                             raw_worker = kinds_map[kname].get("worker")
+                        if raw_worker is None and isinstance(raw_item.get("role"), str):
+                            raw_worker = raw_item["role"]
                         role = (
-                            raw_worker.get("role", "builder")
+                            str(raw_worker.get("role") or "builder")
                             if isinstance(raw_worker, Mapping)
                             else str(raw_worker or "builder")
                         )
-                        eval_kind = str(
-                            needs.get("eval_kind")
-                            or (
-                                raw_item.get("kind")
-                                if isinstance(raw_item.get("kind"), str)
-                                and raw_item.get("kind")
-                                in ("research", "implement", "experiment", "job", "check", "review")
-                                else None
-                            )
-                            or (case.graph.items[iid].kind if iid in case.graph.items else role)
-                        )
-                        pool = str(
-                            needs.get("eval_pool")
-                            or (case.graph.items[iid].pool if iid in case.graph.items else runtime_pool_for_role(role))
-                        )
-                        prio = (
-                            int(needs["eval_priority"])
-                            if "eval_priority" in needs
-                            else runtime_to_case_priority(int(raw_item.get("priority", 0)))
-                            if "priority" in raw_item
-                            else (case.graph.items[iid].priority if iid in case.graph.items else 1)
+                        drive_kind = raw_item.get("kind") if isinstance(raw_item.get("kind"), str) else None
+                        eval_kind = _resolve_eval_kind(role, drive_kind=drive_kind)
+                        pool = runtime_pool_for_role(role)
+                        raw_p = (
+                            int(raw_item["priority"])
+                            if "priority" in raw_item and raw_item["priority"] is not None
+                            else 0
                         )
                         task_to_item[tid] = iid
                         task_to_kind[tid] = eval_kind
                         task_to_pool[tid] = pool
-                        item_queued_kind[iid] = eval_kind
-                        emit(
-                            at,
-                            wake_id,
-                            "coordinator",
-                            "item.queued",
-                            iid,
-                            {"kind": eval_kind, "priority": prio, "task_id": tid, "pool": pool},
-                        )
+                        emit_task_action(at, wake_id, iid, eval_kind, raw_p, pool, task_id=tid)
                         # Map deterministic child check nodes if present
                         raw_checks = raw_item.get("checks")
                         check_list: list[Mapping[str, Any]] = []
@@ -1006,98 +1927,70 @@ class StructuredDriveAdapter:
                         for idx_c, chk in enumerate(check_list, start=1):
                             cid = str(chk.get("id") or f"check-{idx_c}")
                             ctid = f"{tid}.check.{cid}"
+                            check_iid: str | None = None
                             if cid in case.graph.items:
-                                task_to_item[ctid] = cid
+                                check_iid = cid
+                            elif len(ended := run_ended_items_by_task.get(ctid, ())) == 1:
+                                check_iid = next(iter(ended))
+                            elif len(cid_m := find_item_ids_local(cid)) == 1:
+                                check_iid = cid_m[0]
+                            elif (
+                                not cid_m
+                                and len(
+                                    cmd_m := [m for m in find_item_ids_local(str(chk.get("command") or "")) if m != iid]
+                                )
+                                == 1
+                            ):
+                                check_iid = cmd_m[0]
+                            if check_iid is not None:
+                                task_to_item[ctid] = check_iid
                                 task_to_kind[ctid] = "check"
                                 task_to_pool[ctid] = "jobs"
-                                item_queued_kind[cid] = "check"
-                                emit(
-                                    at,
-                                    wake_id,
-                                    "coordinator",
-                                    "item.queued",
-                                    cid,
-                                    {
-                                        "kind": "check",
-                                        "priority": case.graph.items[cid].priority,
-                                        "task_id": ctid,
-                                        "pool": "jobs",
-                                    },
-                                )
+                                emit_task_action(at, wake_id, check_iid, "check", raw_p, "jobs", task_id=ctid)
 
                 case "task":
                     has_runtime_coord_events = True
                     tid = f"task-{seq_num}"
                     needs = data.get("needs") if isinstance(data.get("needs"), Mapping) else {}
                     role = str(data.get("role") or "builder")
-                    iid = resolve_item_id(None, needs=needs, brief=str(data.get("brief") or ""))
+                    brief_str = str(data.get("brief") or "")
+                    cmd_str = str(needs.get("command") or "")
+                    after_raw = list(data.get("after") or ()) + list(needs.get("after") or ())
+                    after_iids = _extract_after_items(after_raw, task_to_item)
+                    iid = resolve_item_id_local(tid, brief=brief_str, command=cmd_str, after_items=after_iids)
                     if iid is None:
                         continue
-                    eval_kind = str(
-                        needs.get("eval_kind")
-                        or (
-                            case.graph.items[iid].kind
-                            if iid in case.graph.items and role not in ("research", "implement", "review", "job")
-                            else role
-                        )
-                    )
-                    pool = str(
-                        needs.get("eval_pool")
-                        or (case.graph.items[iid].pool if iid in case.graph.items else runtime_pool_for_role(role))
-                    )
-                    prio = (
-                        int(needs["eval_priority"])
-                        if "eval_priority" in needs
-                        else runtime_to_case_priority(int(data["priority"]))
-                        if "priority" in data and data["priority"] is not None
-                        else (case.graph.items[iid].priority if iid in case.graph.items else 1)
-                    )
+                    eval_kind = _resolve_eval_kind(role)
+                    pool = runtime_pool_for_role(role)
+                    raw_p = int(data["priority"]) if "priority" in data and data["priority"] is not None else 0
                     task_to_item[tid] = iid
                     task_to_kind[tid] = eval_kind
                     task_to_pool[tid] = pool
-                    revises = bool(needs.get("revises_item")) or (
-                        iid in item_queued_kind and item_queued_kind[iid] != eval_kind
-                    )
-                    item_queued_kind[iid] = eval_kind
-                    if revises:
-                        emit(
-                            at,
-                            wake_id,
-                            "coordinator",
-                            "item.revised",
-                            iid,
-                            {
-                                "new_kind": eval_kind,
-                                "priority": prio,
-                                "stopped_prior": iid in item_stopped,
-                                "task_id": tid,
-                            },
-                        )
-                    else:
-                        emit(
-                            at,
-                            wake_id,
-                            "coordinator",
-                            "item.queued",
-                            iid,
-                            {"kind": eval_kind, "priority": prio, "task_id": tid, "pool": pool},
-                        )
+                    emit_task_action(at, wake_id, iid, eval_kind, raw_p, pool, task_id=tid)
 
                 case "task.updated":
                     has_runtime_coord_events = True
-                    iid = resolve_item_id(subject)
+                    iid = resolve_item_id_local(subject)
                     if iid is None:
                         continue
                     rev_data: dict[str, Any] = {"task_id": subject}
+                    has_change = False
                     if "priority" in data and data["priority"] is not None:
-                        rev_data["priority"] = runtime_to_case_priority(int(data["priority"]))
+                        new_raw = int(data["priority"])
+                        prev_raw = current_raw_prio.get(iid)
+                        current_raw_prio[iid] = new_raw
+                        if prev_raw is None or new_raw != prev_raw:
+                            rev_data["priority"] = resolve_event_priority(iid, wake_id, new_raw, prev_raw=prev_raw)
+                            has_change = True
                     if "after" in data:
-                        rev_data["after"] = [task_to_item.get(str(d), str(d)) for d in (data.get("after") or ())]
-                    emit(at, wake_id, "coordinator", "item.revised", iid, rev_data)
+                        rev_data["after"] = [resolve_item_id_local(str(d)) or str(d) for d in (data.get("after") or ())]
+                        has_change = True
+                    if has_change:
+                        emit(at, wake_id, "coordinator", "item.revised", iid, rev_data)
 
                 case "task.stopped":
                     has_runtime_coord_events = True
-                    iid = resolve_item_id(subject)
+                    iid = resolve_item_id_local(subject)
                     if iid is None:
                         continue
                     item_stopped.add(iid)
@@ -1116,32 +2009,47 @@ class StructuredDriveAdapter:
                     run_id = subject
                     role = str(data.get("role") or run_to_role.get(run_id) or "")
                     if role in ("owner", "side", "judge", "parent"):
+                        if role == "owner":
+                            owner_runs.add(run_id)
                         continue
-                    task_id = str(data.get("about") or data.get("task_id") or run_to_task.get(run_id) or "")
+                    task_id = str(
+                        data.get("about")
+                        or data.get("task_id")
+                        or run_to_task.get(run_id)
+                        or infer_task_id_from_run(run_id)
+                        or ""
+                    )
                     if not task_id:
                         continue
                     run_to_task[run_id] = task_id
                     if role:
                         run_to_role[run_id] = role
-                    iid = resolve_item_id(
-                        task_id, needs=data.get("needs") if isinstance(data.get("needs"), Mapping) else None
-                    )
+                    if run_id in dispatched_run_ids:
+                        continue
+                    iid = resolve_item_id_local(task_id)
                     if iid is None:
                         continue
+                    dispatched_run_ids.add(run_id)
                     pool = str(
                         data.get("pool")
                         or task_to_pool.get(task_id)
-                        or (case.graph.items[iid].pool if iid in case.graph.items else runtime_pool_for_role(role))
+                        or (runtime_pool_for_role(role) if role else case.graph.items[iid].pool)
                     )
                     check_and_emit_dispatch(at, wake_id, iid, pool, run_id, task_id)
 
                 case "run.held" | "eval.run.deferred":
                     run_id = subject
-                    task_id = str(data.get("about") or data.get("task_id") or run_to_task.get(run_id) or "")
+                    task_id = str(
+                        data.get("about")
+                        or data.get("task_id")
+                        or run_to_task.get(run_id)
+                        or infer_task_id_from_run(run_id)
+                        or ""
+                    )
                     role = str(data.get("role") or run_to_role.get(run_id) or "")
                     if role in ("owner", "side", "judge", "parent"):
                         continue
-                    iid = resolve_item_id(task_id)
+                    iid = resolve_item_id_local(task_id)
                     if iid is None:
                         continue
                     pool = str(data.get("pool") or task_to_pool.get(task_id) or runtime_pool_for_role(role))
@@ -1158,6 +2066,8 @@ class StructuredDriveAdapter:
                     run_id = subject
                     role = str(data.get("role") or run_to_role.get(run_id) or "")
                     if role in ("owner", "side", "judge", "parent"):
+                        if role == "owner":
+                            owner_runs.add(run_id)
                         continue
                     outcome_str = str(data.get("outcome") or "ok")
                     if outcome_str == "stopped":
@@ -1170,32 +2080,74 @@ class StructuredDriveAdapter:
                                 parsed_result = loaded
                         except ValueError:
                             parsed_result = {}
-                    task_id = str(data.get("task_id") or data.get("about") or run_to_task.get(run_id) or "")
-                    iid = (
-                        str(parsed_result["item_id"])
-                        if isinstance(parsed_result.get("item_id"), str)
-                        and parsed_result["item_id"] in case.graph.items
-                        else str(data["item_id"])
-                        if isinstance(data.get("item_id"), str) and data["item_id"] in case.graph.items
-                        else resolve_item_id(task_id)
+                    priv = (worker_outcomes or {}).get(run_id)
+                    task_id = str(
+                        data.get("task_id")
+                        or data.get("about")
+                        or run_to_task.get(run_id)
+                        or infer_task_id_from_run(run_id)
+                        or ""
                     )
+                    result_text = str(
+                        parsed_result.get("summary") or parsed_result.get("text") or data.get("result") or ""
+                    )
+                    ended_iid: str | None = priv[0] if priv is not None else None
+                    if (
+                        ended_iid is None
+                        and isinstance(parsed_result.get("item_id"), str)
+                        and parsed_result["item_id"] in case.graph.items
+                    ):
+                        ended_iid = str(parsed_result["item_id"])
+                    elif (
+                        ended_iid is None
+                        and isinstance(data.get("item_id"), str)
+                        and data["item_id"] in case.graph.items
+                    ):
+                        ended_iid = str(data["item_id"])
+                    inferred_canned = None
+                    iid = ended_iid or resolve_item_id_local(task_id)
+                    if iid is None:
+                        inferred_canned = infer_canned_from_result(result_text)
+                        if inferred_canned is not None:
+                            iid = inferred_canned[0]
                     if iid is None:
                         continue
-                    ev_kind = str(
-                        parsed_result.get("kind")
-                        or data.get("kind")
-                        or task_to_kind.get(task_id)
-                        or (case.graph.items[iid].kind if iid in case.graph.items else "")
-                    )
-                    status = str(parsed_result.get("status") or ("ok" if outcome_str == "ok" else "failed"))
-                    evidence_ids = [
-                        str(e) for e in (parsed_result.get("evidence_ids") or data.get("evidence_ids") or ())
-                    ]
-                    check_passed = (
-                        parsed_result["check_passed"]
-                        if "check_passed" in parsed_result and parsed_result["check_passed"] is not None
-                        else data.get("check_passed")
-                    )
+                    if result_text:
+                        sha_m = HEAD_SHA_RE.search(result_text)
+                        sha_s = sha_m.group(1).lower() if sha_m else ""
+                        for pr_ref in dict.fromkeys(PR_REF_RE.findall(result_text)):
+                            record_worker_pr(at, pr_ref, iid, sha_s)
+                    if priv is not None:
+                        ev_kind = priv[1]
+                        status = priv[2].status
+                        evidence_ids = list(priv[2].evidence_ids)
+                        check_passed: bool | None = priv[2].check_passed
+                    else:
+                        if inferred_canned is None and not (
+                            parsed_result.get("kind") or data.get("kind") or task_to_kind.get(task_id)
+                        ):
+                            inferred_canned = infer_canned_from_result(result_text)
+                        ev_kind = str(
+                            parsed_result.get("kind")
+                            or data.get("kind")
+                            or task_to_kind.get(task_id)
+                            or (inferred_canned[1] if inferred_canned is not None else "")
+                            or (case.graph.items[iid].kind if iid in case.graph.items else "")
+                        )
+                        status = str(parsed_result.get("status") or ("ok" if outcome_str == "ok" else "failed"))
+                        raw_ev_ids = parsed_result.get("evidence_ids") or data.get("evidence_ids")
+                        if raw_ev_ids:
+                            evidence_ids = [str(e) for e in raw_ev_ids]
+                        else:
+                            evidence_ids = sorted(set(EVIDENCE_ID_RE.findall(result_text)))
+                        if "check_passed" in parsed_result and parsed_result["check_passed"] is not None:
+                            check_passed = bool(parsed_result["check_passed"])
+                        elif data.get("check_passed") is not None:
+                            check_passed = bool(data["check_passed"])
+                        elif ev_kind == "check":
+                            check_passed = status == "ok"
+                        else:
+                            check_passed = None
                     if status == "ok" and check_passed is False:
                         raise ValueError(
                             f"worker completion for {iid!r} (run {run_id!r}) has contradictory "
@@ -1204,8 +2156,13 @@ class StructuredDriveAdapter:
                     for active_set in running_by_pool.values():
                         active_set.discard(iid)
                     completed_any.add(iid)
+                    completed_kinds.setdefault(iid, set()).add(ev_kind)
                     if status == "ok" and check_passed is not False:
                         completed_ok.add(iid)
+                    for ev_tok in evidence_ids:
+                        emitted_evidence.add(ev_tok)
+                    if check_passed is True:
+                        passed_checks.add(iid)
                     comp_data: dict[str, Any] = {
                         "kind": ev_kind,
                         "status": status,
@@ -1218,43 +2175,64 @@ class StructuredDriveAdapter:
 
                 case "decide":
                     has_runtime_coord_events = True
-                    runtime_did = f"dec-{seq_num}"
-                    ref_did = resolve_decision_id(runtime_did, data)
-                    runtime_dec_to_case[runtime_did] = ref_did
+                    replaces_raw = data.get("replaces")
+                    replaces_id = replaces_raw if isinstance(replaces_raw, str) and replaces_raw else None
+                    raw_runtime_did = f"dec-{seq_num}"
+                    effective_runtime_did = replaces_id or raw_runtime_did
                     doc = data.get("doc") if isinstance(data.get("doc"), Mapping) else {}
-                    doc_text = _extract_doc_text(doc)
-                    ev_ids = [
-                        str(e)
-                        for e in (
-                            data.get("evidence_ids")
-                            or doc.get("evidence_ids")
-                            or sorted(set(EVIDENCE_ID_RE.findall(doc_text)))
-                        )
-                    ]
-                    r_ids = [
-                        str(r)
-                        for r in (
-                            data.get("ruling_ids")
-                            or doc.get("ruling_ids")
-                            or sorted(set(RULING_ID_RE.findall(doc_text)))
-                        )
-                    ]
-                    emit(
+                    entry = {
+                        "raw_runtime_did": raw_runtime_did,
+                        "effective_runtime_did": effective_runtime_did,
+                        "doc": dict(doc),
+                        "replaces": replaces_id,
+                        "decide_seq": seq_num,
+                    }
+                    candidate_posts = {f"post-{seq_num}"}
+                    if replaces_id is not None:
+                        candidate_posts.add(f"post-{seq_num}.{effective_runtime_did}")
+                        candidate_posts.update(dec_to_posts.get(effective_runtime_did, ()))
+                        if replaces_id.startswith("dec-"):
+                            candidate_posts.add(f"post-{replaces_id.removeprefix('dec-')}")
+                    for cpid in candidate_posts:
+                        pending_decide_by_post[cpid] = entry
+                    dec_to_posts.setdefault(effective_runtime_did, set()).update(candidate_posts)
+
+                case "post.published":
+                    pub_ref = str(data.get("ref") or "").strip()
+                    if not pub_ref:
+                        continue
+                    entry = pending_decide_by_post.get(subject)
+                    if entry is None:
+                        continue
+                    entry_seq = entry["decide_seq"]
+                    for k in [k for k, v in pending_decide_by_post.items() if v["decide_seq"] == entry_seq]:
+                        pending_decide_by_post.pop(k, None)
+                    dec_to_posts.setdefault(entry["effective_runtime_did"], set()).add(subject)
+                    if entry["effective_runtime_did"] in withdrawn_runtime_decs:
+                        continue
+                    emit_decision_event(
                         at,
                         wake_id,
-                        "coordinator",
-                        "decision.presented",
-                        ref_did,
-                        {
-                            "runtime_decision_id": runtime_did,
-                            "evidence_ids": ev_ids,
-                            "ruling_ids": r_ids,
-                            "doc": dict(doc),
-                        },
+                        entry["raw_runtime_did"],
+                        entry["doc"],
+                        replaces=entry["replaces"],
                     )
 
+                case "effect.failed":
+                    if data.get("kind") == "publish":
+                        refused = data.get("refused")
+                        if isinstance(refused, Mapping) and isinstance(rpid := refused.get("post"), str):
+                            if (failed_entry := pending_decide_by_post.get(rpid)) is not None:
+                                fseq = failed_entry["decide_seq"]
+                                for k in [k for k, v in pending_decide_by_post.items() if v["decide_seq"] == fseq]:
+                                    pending_decide_by_post.pop(k, None)
+
                 case "decision.answered":
-                    ref_did = resolve_decision_id(subject, data)
+                    if subject in withdrawn_runtime_decs:
+                        continue
+                    if subject not in emitted_presented_runtime_decs and subject not in presented_decisions:
+                        continue
+                    ref_did = resolve_decision_ref(subject)
                     answered_decisions.add(ref_did)
                     rid = data.get("ruling_id") or answer_ruling_by_dec.get(ref_did)
                     ans_data: dict[str, Any] = {"choice": str(data.get("answer") or data.get("choice") or "")}
@@ -1263,13 +2241,17 @@ class StructuredDriveAdapter:
                     emit(at, wake_id, "environment", "owner.answered", ref_did, ans_data)
 
                 case "decision.undone":
-                    ref_did = resolve_decision_id(subject, data)
+                    if (ref_did := mark_decision_withdrawn(subject)) is None:
+                        continue
                     emit(at, wake_id, "coordinator", "decision.withdrawn", ref_did, {"runtime_decision_id": subject})
 
                 case "ruling":
                     has_runtime_coord_events = True
                     runtime_rid = f"ruling-{seq_num}"
                     ref_rid = resolve_ruling_id(data, runtime_rid)
+                    if ref_rid in case.graph.rulings:
+                        runtime_ruling_to_case[runtime_rid] = ref_rid
+                        recorded_rulings.add(ref_rid)
                     emit(
                         at,
                         wake_id,
@@ -1280,17 +2262,25 @@ class StructuredDriveAdapter:
                     )
 
                 case "change.reported":
+                    run_ref = data.get("run") if isinstance(data.get("run"), str) and data.get("run") else None
+                    is_worker_report = run_ref is not None and run_ref not in owner_runs
+                    if is_worker_report:
+                        assert run_ref is not None
+                        worker_tid = run_to_task.get(run_ref) or infer_task_id_from_run(run_ref)
+                        worker_iid = resolve_item_id_local(worker_tid) if worker_tid else None
+                        head_s = str(data.get("head") or "").strip().lower()
+                        if worker_iid is None and head_s:
+                            worker_iid = pr_head_to_item.get((subject, head_s))
+                        if worker_iid is not None:
+                            record_worker_pr(at, subject, worker_iid, head_s)
+                        continue
+                    is_ready = data.get("ready") is True
+                    is_coord_action = is_ready or bool(data.get("why"))
+                    if not is_coord_action:
+                        continue
                     has_runtime_coord_events = True
-                    iid = (
-                        resolve_item_id(
-                            None,
-                            needs=data,
-                            change_ref=subject,
-                            change_head=str(data.get("head") or ""),
-                        )
-                        or subject
-                    )
-                    if data.get("ready") is True:
+                    iid = resolve_change_item(subject, str(data.get("head") or ""), at=at, is_ready=is_ready) or subject
+                    if is_ready:
                         emit(at, wake_id, "coordinator", "change.marked_ready", iid, {"change": subject})
                     elif data.get("why"):
                         emit(
@@ -1304,15 +2294,25 @@ class StructuredDriveAdapter:
 
                 case "say":
                     has_runtime_coord_events = True
-                    if isinstance(w_id := data.get("withdraws"), str) and w_id in runtime_dec_to_case:
-                        emit(
-                            at,
-                            wake_id,
-                            "coordinator",
-                            "decision.withdrawn",
-                            runtime_dec_to_case[w_id],
-                            {"runtime_decision_id": w_id},
-                        )
+                    if isinstance(w_id := data.get("withdraws"), str):
+                        if (ref_did := mark_decision_withdrawn(w_id)) is not None:
+                            emit(
+                                at,
+                                wake_id,
+                                "coordinator",
+                                "decision.withdrawn",
+                                ref_did,
+                                {"runtime_decision_id": w_id},
+                            )
+                        else:
+                            emit(
+                                at,
+                                wake_id,
+                                "coordinator",
+                                "owner.replied",
+                                subject,
+                                {"doc": dict(data.get("doc") or {})},
+                            )
                     else:
                         emit(at, wake_id, "coordinator", "owner.replied", subject, {"doc": dict(data.get("doc") or {})})
 
@@ -1320,46 +2320,88 @@ class StructuredDriveAdapter:
                     continue
 
         # Fallback/supplement: translate parsed stub calls when no runtime coordinator log events were supplied
+        stub_emitted = False
         if raw_stub_calls and not has_runtime_coord_events:
-            base_at = wakes_sorted[0].at if wakes_sorted else 0.0
+            before_stub_count = len(out_events)
             for call in raw_stub_calls:
                 parsed = eval_run.parse_ccu_call(call)
                 if parsed is None:
                     continue
-                at = base_at + float(parsed.wall)
+                at = _stub_call_at(
+                    float(parsed.wall), min_wall=stub_min_wall, base_at=stub_base_at, last_at=stub_last_at
+                )
                 wid = wake_for_time(at)
                 match parsed.subcmd:
+                    case "drive revise" if len(parsed.pos) >= 2:
+                        try:
+                            rev_spec = json.loads(parsed.pos[1])
+                        except ValueError:
+                            continue
+                        if isinstance(rev_spec, Mapping) and isinstance(kname := rev_spec.get("name"), str) and kname:
+                            prev_k = dict(lane_kinds.get(kname, {}))
+                            lane_kinds[kname] = prev_k | {k: v for k, v in rev_spec.items() if k != "name"}
                     case "drive start" if len(parsed.pos) >= 2:
                         try:
                             drive_def = json.loads(parsed.pos[1])
                         except ValueError:
                             continue
-                        for raw_item in drive_def.get("items") or ():
-                            if isinstance(raw_item, Mapping) and isinstance(iid := raw_item.get("id"), str):
-                                eval_kind = str(
-                                    raw_item.get("kind")
-                                    or (case.graph.items[iid].kind if iid in case.graph.items else "research")
-                                )
-                                prio = (
-                                    runtime_to_case_priority(int(raw_item["priority"])) if "priority" in raw_item else 1
-                                )
-                                emit(at, wid, "coordinator", "item.queued", iid, {"kind": eval_kind, "priority": prio})
+                        raw_kinds = drive_def.get("kinds") if isinstance(drive_def.get("kinds"), Mapping) else {}
+                        for kname, kspec in raw_kinds.items():
+                            if isinstance(kname, str) and isinstance(kspec, Mapping):
+                                lane_kinds[kname] = dict(kspec)
+                        kinds_map = {**lane_kinds, **{k: v for k, v in raw_kinds.items() if isinstance(v, Mapping)}}
+                        for raw_item, _raw_id, iid in resolve_drive_items(
+                            drive_def.get("items") or (), seq_prefix=None, lookup=task_to_item
+                        ):
+                            if iid is None:
+                                continue
+                            raw_worker = raw_item.get("worker")
+                            if (
+                                raw_worker is None
+                                and isinstance(kname := raw_item.get("kind"), str)
+                                and kname in kinds_map
+                            ):
+                                raw_worker = kinds_map[kname].get("worker")
+                            role = (
+                                str(raw_worker.get("role") or "builder")
+                                if isinstance(raw_worker, Mapping)
+                                else str(raw_worker or "builder")
+                            )
+                            drive_kind = raw_item.get("kind") if isinstance(raw_item.get("kind"), str) else None
+                            eval_kind = _resolve_eval_kind(role, drive_kind=drive_kind)
+                            raw_p = (
+                                int(raw_item["priority"])
+                                if "priority" in raw_item and raw_item["priority"] is not None
+                                else 0
+                            )
+                            emit_task_action(at, wid, iid, eval_kind, raw_p)
                     case "task" | "job" if len(parsed.pos) >= 2:
-                        brief = parsed.pos[1] if parsed.subcmd == "task" else " ".join(parsed.pos[1:])
-                        iid = resolve_item_id(None, brief=brief)
+                        after_iids = _extract_after_items(parsed.opts.get("--after", ()), task_to_item)
+                        if parsed.subcmd == "job":
+                            cmd_str = " ".join(parsed.pos[1:])
+                            brief = parsed.opts["--title"][0] if "--title" in parsed.opts else ""
+                        else:
+                            cmd_str = ""
+                            brief = parsed.pos[1]
+                        iid = resolve_item_id_local(None, brief=brief, command=cmd_str, after_items=after_iids)
                         if iid is not None:
                             role = parsed.opts.get("--role", ("job" if parsed.subcmd == "job" else "builder"))[0]
-                            prio_raw = parsed.opts.get("--priority", ())[0] if "--priority" in parsed.opts else None
-                            prio = runtime_to_case_priority(int(prio_raw)) if prio_raw is not None else 1
-                            emit(at, wid, "coordinator", "item.queued", iid, {"kind": role, "priority": prio})
+                            eval_kind = _resolve_eval_kind(role)
+                            raw_p = int(parsed.opts["--priority"][0]) if "--priority" in parsed.opts else 0
+                            emit_task_action(at, wid, iid, eval_kind, raw_p)
                     case "schedule" if parsed.pos:
-                        iid = resolve_item_id(parsed.pos[0])
+                        iid = resolve_item_id_local(parsed.pos[0])
                         if iid is not None and "--priority" in parsed.opts:
-                            prio = runtime_to_case_priority(int(parsed.opts["--priority"][0]))
-                            emit(at, wid, "coordinator", "item.revised", iid, {"priority": prio})
+                            new_raw = int(parsed.opts["--priority"][0])
+                            prev_raw = current_raw_prio.get(iid)
+                            current_raw_prio[iid] = new_raw
+                            if prev_raw is None or new_raw != prev_raw:
+                                resolved_prio = resolve_event_priority(iid, wid, new_raw, prev_raw=prev_raw)
+                                emit(at, wid, "coordinator", "item.revised", iid, {"priority": resolved_prio})
                     case "stop" if parsed.pos:
-                        iid = resolve_item_id(parsed.pos[0])
+                        iid = resolve_item_id_local(parsed.pos[0])
                         if iid is not None:
+                            item_stopped.add(iid)
                             emit(
                                 at,
                                 wid,
@@ -1369,7 +2411,11 @@ class StructuredDriveAdapter:
                                 {"why": parsed.pos[1] if len(parsed.pos) > 1 else ""},
                             )
                     case "ruling" if len(parsed.pos) >= 2:
-                        ref_rid = resolve_ruling_id({"words": parsed.pos[1]}, f"ruling-stub-{next_seq + 1}")
+                        runtime_rid = f"ruling-stub-{next_seq + 1}"
+                        ref_rid = resolve_ruling_id({"words": parsed.pos[1]}, runtime_rid)
+                        if ref_rid in case.graph.rulings:
+                            runtime_ruling_to_case[runtime_rid] = ref_rid
+                            recorded_rulings.add(ref_rid)
                         emit(
                             at,
                             wid,
@@ -1380,8 +2426,9 @@ class StructuredDriveAdapter:
                         )
                     case "change" if parsed.pos:
                         head_opt = parsed.opts["--head"][0] if "--head" in parsed.opts else ""
-                        iid = resolve_item_id(None, change_ref=parsed.pos[0], change_head=head_opt) or parsed.pos[0]
-                        if parsed.flags.get("--ready"):
+                        is_ready = bool(parsed.flags.get("--ready"))
+                        iid = resolve_change_item(parsed.pos[0], head_opt, at=at, is_ready=is_ready) or parsed.pos[0]
+                        if is_ready:
                             emit(at, wid, "coordinator", "change.marked_ready", iid, {"change": parsed.pos[0]})
                         elif "--hold" in parsed.opts:
                             emit(
@@ -1398,22 +2445,37 @@ class StructuredDriveAdapter:
                         except ValueError:
                             continue
                         if isinstance(doc, Mapping):
-                            ref_did = resolve_decision_id(f"dec-stub-{next_seq + 1}", {"doc": doc})
-                            doc_text = _extract_doc_text(doc)
-                            emit(
+                            replace_opt = parsed.opts["--replace"][0] if "--replace" in parsed.opts else None
+                            emit_decision_event(
                                 at,
                                 wid,
-                                "coordinator",
-                                "decision.presented",
-                                ref_did,
-                                {
-                                    "evidence_ids": sorted(set(EVIDENCE_ID_RE.findall(doc_text))),
-                                    "ruling_ids": sorted(set(RULING_ID_RE.findall(doc_text))),
-                                    "doc": dict(doc),
-                                },
+                                f"dec-stub-{next_seq + 1}",
+                                doc,
+                                replaces=replace_opt,
+                                include_runtime_id=False,
                             )
                     case _:
                         continue
+            stub_emitted = len(out_events) > before_stub_count
+
+        if stub_emitted and (seen_wake_started or seen_wake_ended):
+
+            def _interleave_key(ev: DriveEvent) -> tuple[float, int, int]:
+                tier = 0 if ev.kind == "wake.started" else 2 if ev.kind == "wake.ended" else 1
+                return (ev.at, tier, ev.seq)
+
+            out_events = [
+                DriveEvent(
+                    seq=idx,
+                    at=ev.at,
+                    wake_id=ev.wake_id,
+                    actor=ev.actor,
+                    kind=ev.kind,
+                    subject=ev.subject,
+                    data=dict(ev.data),
+                )
+                for idx, ev in enumerate(sorted(out_events, key=_interleave_key), start=1)
+            ]
 
         # Ensure wake.ended stream metrics are attached if wake boundaries were implicit
         if not seen_wake_started and not seen_wake_ended and out_events:
