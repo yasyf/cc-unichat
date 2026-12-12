@@ -602,6 +602,8 @@ async def test_progress_carries_the_spend_so_far_priced_from_each_messages_usage
     assert data2["tokens"] == {f"{model}/input": 4, f"{model}/output": 19, f"{model}/cache_read": 31230} | {
         f"{model}/cache_write": 8391
     }
+    assert data["session"] == "dca7a05d-00e4-440f-a8ed-a35c7467d868" and data["usage_v"] == 2
+    assert data2["session"] == "dca7a05d-00e4-440f-a8ed-a35c7467d868" and data2["usage_v"] == 2
 
 
 def test_fable_usage_is_priced_at_fable_rates() -> None:
