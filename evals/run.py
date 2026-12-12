@@ -109,7 +109,6 @@ GEMINI_JUDGE_EXCLUDED_TOOLS = (*GEMINI_SIDE_EXCLUDED_TOOLS, "run_shell_command")
 CCU_BOOL_FLAGS: dict[str, frozenset[str]] = {
     "say": frozenset({"--done", "--apart"}),
     "decide": frozenset({"--apart"}),
-    "task": frozenset({"--batch"}),
     "change": frozenset({"--ready"}),
     "lane": frozenset({"--fresh"}),
     "show": frozenset({"--list", "--json"}),
