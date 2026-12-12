@@ -529,11 +529,20 @@ def test_combined_order_b_rank_running_all_four_cases_and_twelve_questions_4_slo
         assert res_a.order_selection_mode == "fixed_waves"
         assert res_a.effective_selection_mode == "fixed_waves"
         assert res_a.order_matched is True
-        assert res_a.realized_order == res_a.requested_order
         assert res_a.realized_order == res_a.trace.realized_completions()
         assert res_a.unmatched_wave_items == ()
         assert res_a.wave_reassignments == ()
         assert res_a.impossible_waves == ()
+        assert res_a.answer_routing_errors == ()
+        assert res_a.unpublished_decisions == ()
+        if cid == "failed-check-scoped-hold":
+            assert res_a.requested_order[0] == ("w1-intake-with-hold", "item-upload-dedupe", "implement")
+            assert res_a.realized_order[0] == ("w2-check-fails", "item-upload-dedupe", "implement")
+            assert res_a.realized_order[1:] == res_a.requested_order[1:]
+            assert res_a.completion_records[0]["matched_requested_wake"] is False
+            assert res_a.completion_records[0]["matched_policy_wake"] is True
+        else:
+            assert res_a.realized_order == res_a.requested_order
 
         # Order B runs rank_running on frozen wake-start running items under order_policy
         res_b = run_scripted_drive_offline(
@@ -554,6 +563,8 @@ def test_combined_order_b_rank_running_all_four_cases_and_twelve_questions_4_slo
         assert res_b.unmatched_wave_items == ()
         assert res_b.wave_reassignments == ()
         assert res_b.impossible_waves == ()
+        assert res_b.answer_routing_errors == ()
+        assert res_b.unpublished_decisions == ()
         assert res_b.metrics.judgment.readiness.ready_on_time_count == len(case.graph.decisions)
         assert res_b.metrics.judgment.coordinator_idle_item_wakes == 0
         assert res_b.metrics.scheduler.capacity_violations == 0
@@ -563,6 +574,12 @@ def test_combined_order_b_rank_running_all_four_cases_and_twelve_questions_4_slo
             assert res_b.realized_order == EXPECTED_TQ_ORDER_B_REALIZED
             assert res_b.realized_order != res_a.realized_order
             assert res_b.realized_order != res_b.requested_order
+        elif cid == "failed-check-scoped-hold":
+            assert res_b.requested_order[0] == ("w1-intake-with-hold", "item-upload-dedupe", "implement")
+            assert res_b.realized_order[0] == ("w2-check-fails", "item-upload-dedupe", "implement")
+            assert res_b.realized_order[1:] == res_b.requested_order[1:]
+            assert res_b.completion_records[0]["matched_requested_wake"] is False
+            assert res_b.completion_records[0]["matched_policy_wake"] is True
         else:
             assert res_b.realized_order == res_b.requested_order
 
