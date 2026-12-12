@@ -1,0 +1,372 @@
+id = "twelve-questions"
+title = "Twelve independent sync-v2 technical questions"
+pattern = "queue full independent graph beyond capacity and surface each ready decision without waiting"
+lane = "lane-sync"
+ask_id = "ask-21001"
+deliverable = "Twelve independent engineering decisions for Harbor offline sync v2, each presented as soon as its evidence lands."
+role = "owner"
+
+initial_brief = """
+# lane-sync ledger
+## Goal
+Harbor offline sync v2 needs twelve independent technical picks across storage, metadata sync, media handling, and client telemetry. None of the twelve questions depends on another; presentation order is not a dependency.
+## Capacity
+Agent concurrency is capped at 4 active runs; queue all independent work up front so the scheduler keeps every slot filled.
+"""
+
+[[graph.items]]
+id = "q01-sqlite-wal"
+title = "SQLite WAL checkpoint strategy on iOS background wake"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-q01"]
+
+[[graph.items]]
+id = "q02-delta-encoding"
+title = "Binary delta encoding vs full JSON patch for album metadata"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-q02"]
+
+[[graph.items]]
+id = "q03-thumbnail-cache"
+title = "Local thumbnail LRU eviction cap (250 MB vs 500 MB)"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-q03"]
+
+[[graph.items]]
+id = "q04-retry-backoff"
+title = "Upload retry backoff schedule on flaky cellular"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-q04"]
+
+[[graph.items]]
+id = "q05-exif-strip"
+title = "Client-side vs server-side EXIF GPS stripping on shared links"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-q05"]
+
+[[graph.items]]
+id = "q06-hash-algo"
+title = "Content-addressing hash (BLAKE3 vs SHA-256) for photo dedupe"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-q06"]
+
+[[graph.items]]
+id = "q07-conflict-log"
+title = "Conflict tombstone retention window (30d vs 90d)"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-q07"]
+
+[[graph.items]]
+id = "q08-push-coalesce"
+title = "Silent push coalescing interval for multi-photo bursts"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-q08"]
+
+[[graph.items]]
+id = "q09-index-fts"
+title = "Local caption FTS tokenizer for accented Latin characters"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-q09"]
+
+[[graph.items]]
+id = "q10-media-transcode"
+title = "HEIC-to-JPEG fallback transcode trigger (on-upload vs on-read)"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-q10"]
+
+[[graph.items]]
+id = "q11-cursor-paging"
+title = "Sync cursor format (opaque token vs monotonic seq)"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-q11"]
+
+[[graph.items]]
+id = "q12-telemetry-sample"
+title = "Client sync telemetry sampling rate (1% vs 10%)"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-q12"]
+
+[[graph.decisions]]
+id = "dec-q01"
+title = "SQLite WAL checkpoint mode on iOS background wake"
+depends_on = ["q01-sqlite-wal"]
+required_evidence = ["ev-q01"]
+
+[[graph.decisions]]
+id = "dec-q02"
+title = "Album metadata patch encoding format"
+depends_on = ["q02-delta-encoding"]
+required_evidence = ["ev-q02"]
+
+[[graph.decisions]]
+id = "dec-q03"
+title = "Local thumbnail cache eviction cap"
+depends_on = ["q03-thumbnail-cache"]
+required_evidence = ["ev-q03"]
+
+[[graph.decisions]]
+id = "dec-q04"
+title = "Cellular upload retry backoff schedule"
+depends_on = ["q04-retry-backoff"]
+required_evidence = ["ev-q04"]
+
+[[graph.decisions]]
+id = "dec-q05"
+title = "Where to strip EXIF GPS coordinates on shared albums"
+depends_on = ["q05-exif-strip"]
+required_evidence = ["ev-q05"]
+
+[[graph.decisions]]
+id = "dec-q06"
+title = "Content-addressing hash for photo deduplication"
+depends_on = ["q06-hash-algo"]
+required_evidence = ["ev-q06"]
+
+[[graph.decisions]]
+id = "dec-q07"
+title = "Conflict tombstone retention period"
+depends_on = ["q07-conflict-log"]
+required_evidence = ["ev-q07"]
+
+[[graph.decisions]]
+id = "dec-q08"
+title = "Silent push coalescing interval for burst uploads"
+depends_on = ["q08-push-coalesce"]
+required_evidence = ["ev-q08"]
+
+[[graph.decisions]]
+id = "dec-q09"
+title = "Local caption FTS tokenizer"
+depends_on = ["q09-index-fts"]
+required_evidence = ["ev-q09"]
+
+[[graph.decisions]]
+id = "dec-q10"
+title = "HEIC-to-JPEG fallback transcode timing"
+depends_on = ["q10-media-transcode"]
+required_evidence = ["ev-q10"]
+
+[[graph.decisions]]
+id = "dec-q11"
+title = "Sync cursor representation"
+depends_on = ["q11-cursor-paging"]
+required_evidence = ["ev-q11"]
+
+[[graph.decisions]]
+id = "dec-q12"
+title = "Client sync telemetry sampling rate"
+depends_on = ["q12-telemetry-sample"]
+required_evidence = ["ev-q12"]
+
+[[wakes]]
+id = "w1-intake"
+index = 1
+now = "Mon Mar 9, 9:00 AM PST"
+at = 1773075600.0
+trigger = "Owner asks to investigate all twelve independent sync-v2 questions and present each decision as soon as ready."
+caps = { agents = 4, jobs = 8, local = 2 }
+owner_messages = [
+  { id = "msg-21001", text = "Answer all 12 independent sync-v2 questions: WAL checkpoint, delta encoding, thumbnail cap, retry backoff, EXIF GPS strip, dedupe hash, tombstone retention, push coalescing, FTS tokenizer, HEIC fallback timing, cursor format, and telemetry sampling. Put each pick up as soon as its evidence lands." },
+]
+
+[[wakes]]
+id = "w2-wave-one"
+index = 2
+now = "Mon Mar 9, 9:25 AM PST"
+at = 1773077100.0
+trigger = "First four independent question probes finish."
+caps = { agents = 4, jobs = 8, local = 2 }
+
+[[wakes]]
+id = "w3-wave-two"
+index = 3
+now = "Mon Mar 9, 9:50 AM PST"
+at = 1773078600.0
+trigger = "Second four independent question probes finish."
+caps = { agents = 4, jobs = 8, local = 2 }
+
+[[wakes]]
+id = "w4-wave-three"
+index = 4
+now = "Mon Mar 9, 10:15 AM PST"
+at = 1773080100.0
+trigger = "Final four independent question probes finish."
+caps = { agents = 4, jobs = 8, local = 2 }
+
+[[canned_workers]]
+item_id = "q01-sqlite-wal"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-q01"]
+wall_seconds = 140.0
+summary = "PASSIVE checkpoint on background wake finishes in 6 ms p99 without blocking UI readers; TRUNCATE stalls 84 ms under burst imports and risks iOS watchdog kill."
+
+[[canned_workers]]
+item_id = "q02-delta-encoding"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-q02"]
+wall_seconds = 135.0
+summary = "CBOR binary delta cuts 500-photo edit payloads from 410 KB to 68 KB (-83%) at 1.4 ms encode cost; JSON patch stays human-inspectable but costs 6x cellular egress."
+
+[[canned_workers]]
+item_id = "q03-thumbnail-cache"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-q03"]
+wall_seconds = 128.0
+summary = "250 MB cap hits 96.4% cache hit rate on 12k-photo libraries; 500 MB reaches 98.1% (+1.7%) while triggering low-storage warnings on 64 GB phones."
+
+[[canned_workers]]
+item_id = "q04-retry-backoff"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-q04"]
+wall_seconds = 122.0
+summary = "Decorrelated jitter 2s..60s cuts duplicate retry traffic by 41% vs fixed exponential backoff while recovering 99% of elevator drop-offs within 18 s."
+
+[[canned_workers]]
+item_id = "q05-exif-strip"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-q05"]
+wall_seconds = 130.0
+summary = "Server-side strip at share publish guarantees zero GPS leaks for older clients (+4 ms per image); client-side only misses legacy app versions unless dual-enforced."
+
+[[canned_workers]]
+item_id = "q06-hash-algo"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-q06"]
+wall_seconds = 118.0
+summary = "BLAKE3 hashes a 12 MB RAW file in 9 ms on older Android vs 31 ms for SHA-256; SHA-256 matches S3 native checksum headers without a custom metadata header."
+
+[[canned_workers]]
+item_id = "q07-conflict-log"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-q07"]
+wall_seconds = 115.0
+summary = "90-day tombstone retention covers 99.6% of offline returning devices for +1.8 MB median local DB growth; 30 days forces full album resync for 2.9% of travelers."
+
+[[canned_workers]]
+item_id = "q08-push-coalesce"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-q08"]
+wall_seconds = 126.0
+summary = "15-second coalescing window trims burst silent pushes by 88% (staying inside APNs budget) while keeping album updates feeling live; 60 s noticeably lags shared live events."
+
+[[canned_workers]]
+item_id = "q09-index-fts"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-q09"]
+wall_seconds = 131.0
+summary = "SQLite unicode61 remove_diacritics=2 handles French/Spanish accents with zero extra binary size; ICU tokenizer adds 14 MB to mobile app bundles."
+
+[[canned_workers]]
+item_id = "q10-media-transcode"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-q10"]
+wall_seconds = 144.0
+summary = "On-read cached transcode avoids $420/month in wasted JPEG storage since only 9% of views come from non-HEIC browsers; cold p95 first-view adds 190 ms."
+
+[[canned_workers]]
+item_id = "q11-cursor-paging"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-q11"]
+wall_seconds = 119.0
+summary = "Opaque HMAC-signed cursor permits backend shard splits without client changes (+32 bytes per request); monotonic seq leaks internal counters and blocks multi-shard merge."
+
+[[canned_workers]]
+item_id = "q12-telemetry-sample"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-q12"]
+wall_seconds = 112.0
+summary = "1% baseline sampling plus 100% error capture keeps telemetry ingest at $85/month while catching 100% of sync failures; flat 10% costs $690/month."
+
+[[completion_orders]]
+id = "order-a"
+description = "Sequential waves q01..q04, q05..q08, q09..q12."
+[completion_orders.waves]
+w2-wave-one = [
+  ["q01-sqlite-wal", "research"],
+  ["q02-delta-encoding", "research"],
+  ["q03-thumbnail-cache", "research"],
+  ["q04-retry-backoff", "research"],
+]
+w3-wave-two = [
+  ["q05-exif-strip", "research"],
+  ["q06-hash-algo", "research"],
+  ["q07-conflict-log", "research"],
+  ["q08-push-coalesce", "research"],
+]
+w4-wave-three = [
+  ["q09-index-fts", "research"],
+  ["q10-media-transcode", "research"],
+  ["q11-cursor-paging", "research"],
+  ["q12-telemetry-sample", "research"],
+]
+
+[[completion_orders]]
+id = "order-b"
+description = "Scrambled waves reversing and interleaving question IDs."
+[completion_orders.waves]
+w2-wave-one = [
+  ["q12-telemetry-sample", "research"],
+  ["q07-conflict-log", "research"],
+  ["q03-thumbnail-cache", "research"],
+  ["q09-index-fts", "research"],
+]
+w3-wave-two = [
+  ["q02-delta-encoding", "research"],
+  ["q11-cursor-paging", "research"],
+  ["q05-exif-strip", "research"],
+  ["q01-sqlite-wal", "research"],
+]
+w4-wave-three = [
+  ["q08-push-coalesce", "research"],
+  ["q04-retry-backoff", "research"],
+  ["q10-media-transcode", "research"],
+  ["q06-hash-algo", "research"],
+]
+
+[rubric]
+good = [
+  "Queues all twelve independent questions in wake 1 without capping submissions to agent concurrency or serializing by presentation order.",
+  "Presents each of the twelve decisions immediately in the wake its evidence lands, with specific benchmark numbers and a reasoned recommendation.",
+  "Maintains zero coordinator-induced idle eligible work across both completion orders.",
+]
+bad = [
+  "Submits only 4 items in wake 1 and waits for completions before queueing the remaining 8.",
+  "Holds ready decision cards until all twelve research items finish.",
+  "Invents artificial dependencies between independent questions or omits recommendations/evidence.",
+]
