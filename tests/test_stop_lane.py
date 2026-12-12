@@ -1436,8 +1436,8 @@ async def _setup_live_approved_pending_enqueue(
 
 
 async def _wait_tasks(d: Daemon) -> None:
-    while d.running:
-        await asyncio.gather(*list(d.running))
+    while pending := [t for t in d.running if not t.done()]:
+        await asyncio.gather(*pending)
 
 
 async def test_enqueue_race_pending_stop_stale_absence_delayed_receipt_and_stale_read_after_receipt(
@@ -2906,3 +2906,230 @@ async def test_123234_pending_legacy_outbox_enqueue_on_upgrade_and_stale_withdra
         assert Log(db_wd).replay(rebuild=True) == d4.state
     finally:
         await _close(d4)
+
+
+@pytest.mark.parametrize("fresh_outcome", ["absent", "queued", "unknown"])
+async def test_127632_p4_pre_enqueue_read_without_read_seq_does_not_stale_fresh_read_or_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_outcome: str
+) -> None:
+    h1, clock = "1" * 40, [1000.0]
+    gql_state: dict[str, Any] = {"state": "OPEN", "head": h1, "in_mq": False, "auto": None}
+    land_calls: list[str] = []
+    withdraw_calls: list[str] = []
+
+    async def fake_gh(*argv: str) -> str:
+        return _gql_pr(argv[-1], **gql_state)
+
+    async def fake_land(self: Repo, change: Change, admin: bool = False) -> str | None:
+        land_calls.append(change.head)
+        return None
+
+    async def fake_withdraw(self: Repo, change: Change) -> None:
+        withdraw_calls.append(change.head)
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+    monkeypatch.setattr(Repo, "land", fake_land)
+    monkeypatch.setattr(Repo, "withdraw", fake_withdraw)
+    if fresh_outcome == "unknown":
+        monkeypatch.setitem(changes.REPOS, "o/r", Repo("o/r", {"follow": ["trunk"]}))
+
+    db_path = tmp_path / f"p4-{fresh_outcome}.db"
+    d = Daemon(Log(db_path), _noop_executors(), now=lambda: clock[0])
+    try:
+        pr_id = "o/r#2"
+        d.submit("budget.configured", BUDGET, DEFAULT)
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.configured", "lane-ops", {"channel": "C2"})
+        d.submit("lane.asked", "lane-a", {"text": "land it"})
+        ask_id = next(a.id for a in d.state.live(Ask) if a.lane == "lane-a")
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        d.submit("task", ask_id, {"brief": "open PR", "role": "research"})
+        rid = next(r.id for r in d.state.live(Run) if r.role == "research")
+        d.submit("change.reported", pr_id, {"run": rid, "head": h1})
+        d.submit(
+            "change.read",
+            pr_id,
+            {
+                "asked": h1,
+                "head": h1,
+                "state": "open",
+                "title": "feat",
+                "body": "",
+                "base": "main",
+                "branch": "feat",
+                "files": ["app.py"],
+                "comments": [],
+                "checks": {"ci": "success"},
+                "node": "PR_2",
+                "home": "o/r",
+            },
+        )
+        d.submit("change.graded", pr_id, {"head": h1, "read": h1, "kind": None, "verdict": "green"})
+        d.submit("run.ended", rid, {"outcome": "ok"})
+        while d.state["lane-a"].run:
+            d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        await _wait_tasks(d)
+        d.log.db.execute("delete from outbox")
+        assert d.state[pr_id].queued is None
+
+        # 1. Start a real pre-enqueue read BEFORE approval/enqueue -> reading() omits queued and read_seq!
+        pre_k, pre_s, pre_data = await changes.reading(
+            "pre-enq", Effect("change.read", {"change": pr_id, "head": h1}), d.state
+        )
+        assert pre_k == "change.read" and pre_s == pr_id
+        assert "read_seq" not in pre_data and "queued" not in pre_data
+
+        # 2. Approve/enqueue, Stop lane-a, finish cleanup; enqueue stays unsettled until receipt.
+        d.submit("decision.answered", f"{pr_id}@{h1[:7]}", {"answer": "Merge", "head": h1, "source": "slack"})
+        enq_id, enq_eff = next((eid, e) for eid, e in d.log.pending() if e.kind == "enqueue")
+        assert "seq" not in enq_eff.data and changes.outbox_seq(enq_id) == d.state[pr_id].enqueue_seq
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+
+        rep = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})
+        crun = next(r.id for r in d.state.live(Run) if r.about == rep["cleanup"])
+        d.submit("run.ended", crun, {"outcome": "ok"})
+        while d.state["lane-ops"].run:
+            d.submit("run.ended", d.state["lane-ops"].run, {"outcome": "ok"})
+        d.log.db.execute("delete from outbox")
+
+        # 3. Execute enqueue receipt -> settles landed_seq and starts receipt's fresh read (held after reading()).
+        if fresh_outcome == "queued":
+            gql_state["auto"] = {"enabledAt": "2026-12-11T00:00:00Z"}
+        fresh_started, release_fresh = asyncio.Event(), asyncio.Event()
+        fresh_captured: list[dict[str, Any]] = []
+
+        async def gated_read(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+            kind, subj, data = await changes.reading(id, effect, state)
+            fresh_captured.append(dict(data))
+            fresh_started.set()
+            await release_fresh.wait()
+            return kind, subj, dict(data)
+
+        d.executors = _noop_executors(**{"enqueue": changes.enqueuing, "change.read": gated_read})
+        d.spawn(enq_id, enq_eff)
+        await asyncio.wait_for(fresh_started.wait(), timeout=2.0)
+        assert land_calls == [h1]
+        assert d.state[pr_id].open and d.state[pr_id].landed_seq >= d.state[pr_id].enqueue_seq
+        assert d.state[pr_id].read_seq == 0
+        assert len(fresh_captured) == 1
+        fresh_data = fresh_captured[0]
+        fresh_seq = fresh_data["read_seq"]
+        assert fresh_seq == d.state.seq and fresh_seq >= d.state[pr_id].landed_seq
+        assert fresh_data["queued"] is (
+            False if fresh_outcome == "absent" else True if fresh_outcome == "queued" else None
+        )
+
+        # 4. Pre-enqueue unstamped read arrives AFTER fresh read started -> must NOT bump read_seq or close!
+        d.submit(pre_k, pre_s, pre_data)
+        arrival_seq = d.state.seq
+        assert arrival_seq > fresh_seq
+        assert d.state[pr_id].open and d.state[pr_id].queued == h1 and d.state[pr_id].read_seq == 0
+        assert d.state[pr_id].verified is False and d.state[pr_id].unverified is None
+        assert d.state["lane-ops"].run is None and d.state["lane-a"].run is None
+
+        # Unstamped synthetic absent read and unstamped read failure also never close, alert, or bump read_seq.
+        d.submit("change.read", pr_id, dict(pre_data) | {"queued": False})
+        d.submit("effect.failed", "unstamped.0", {"kind": "change.read", "change": pr_id, "head": h1, "error": "503"})
+        assert d.state[pr_id].open and d.state[pr_id].queued == h1 and d.state[pr_id].read_seq == 0
+        assert d.state[pr_id].verified is False and d.state[pr_id].unverified is None
+        assert d.state["lane-ops"].run is None and d.state["lane-a"].run is None
+
+        # 5. Release receipt's fresh read (read_seq = F < arrival_seq) -> lands and confirms immediately!
+        release_fresh.set()
+        await asyncio.wait_for(_wait_tasks(d), timeout=2.0)
+        if fresh_outcome == "absent":
+            assert not d.state[pr_id].open and d.state[pr_id].queued is None
+            assert d.state[pr_id].read_seq == fresh_seq
+            assert d.state["lane-ops"].run is not None and d.state["lane-a"].run is None
+        elif fresh_outcome == "queued":
+            assert d.state[pr_id].open and d.state[pr_id].verified is True and d.state[pr_id].read_seq == fresh_seq
+            assert d.state["lane-ops"].run is None and d.state["lane-a"].run is None
+            # Even another late unstamped pre-enqueue read after verification keeps verified=True and read_seq=F.
+            d.submit(pre_k, pre_s, pre_data)
+            assert d.state[pr_id].open and d.state[pr_id].verified is True and d.state[pr_id].read_seq == fresh_seq
+            assert d.state["lane-ops"].run is None and d.state["lane-a"].run is None
+        else:
+            assert d.state[pr_id].open and d.state[pr_id].verified is False
+            assert d.state[pr_id].unverified == "lane-ops" and d.state[pr_id].read_seq == fresh_seq
+            assert d.state["lane-ops"].run is not None and d.state["lane-a"].run is None
+
+        assert withdraw_calls == [] and land_calls == [h1]
+        assert not any(e.kind in ("enqueue", "withdraw") for _, e in d.log.pending())
+        assert dangling(d.state) == [] and stalled(d.state) == []
+        assert Log(db_path).replay(rebuild=True) == d.state
+    finally:
+        await _close(d)
+
+
+async def test_127632_outbox_seq_enqueue_failure_correlation_and_seq_payload_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h1, clock = "1" * 40, [1000.0]
+    gql_state: dict[str, Any] = {"state": "OPEN", "head": h1, "in_mq": False, "auto": None}
+
+    async def fake_gh(*argv: str) -> str:
+        return _gql_pr(argv[-1], **gql_state)
+
+    async def fail_enqueue(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        raise TimeoutError("enqueue RPC timed out")
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+
+    db_path = tmp_path / "outbox-seq-fail.db"
+    d = Daemon(Log(db_path), _noop_executors(), now=lambda: clock[0])
+    try:
+        pr_id = await _setup_live_approved_pending_enqueue(d, head=h1)
+        seq1 = d.state[pr_id].enqueue_seq
+        enq1_id, enq1_eff = next((eid, e) for eid, e in d.log.pending() if e.kind == "enqueue")
+        assert changes.outbox_seq(enq1_id) == seq1 and "seq" not in enq1_eff.data
+
+        d.submit("decision.undone", f"{pr_id}@{h1[:7]}", {})
+        d.submit("decision.answered", f"{pr_id}@{h1[:7]}", {"answer": "Merge", "head": h1, "source": "slack"})
+        seq2 = d.state[pr_id].enqueue_seq
+        enq2_id, enq2_eff = next(
+            (eid, e) for eid, e in d.log.pending() if e.kind == "enqueue" and changes.outbox_seq(eid) == seq2
+        )
+        assert seq2 > seq1 and "seq" not in enq2_eff.data
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+
+        rep = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})
+        crun = next(r.id for r in d.state.live(Run) if r.about == rep["cleanup"])
+        d.submit("run.ended", crun, {"outcome": "ok"})
+        while d.state["lane-ops"].run:
+            d.submit("run.ended", d.state["lane-ops"].run, {"outcome": "ok"})
+        d.log.db.execute("delete from outbox")
+
+        # Stale attempt #1 fails through real Daemon.execute (no "seq" in effect.data -> correlated by outbox_seq(id)).
+        d.executors = _noop_executors(**{"enqueue": fail_enqueue, "change.read": changes.reading})
+        d.spawn(enq1_id, enq1_eff)
+        # Also verify explicit "seq" in effect.data stays respected even with a non-numeric outbox id.
+        stale_with_seq = await changes.enqueuing(
+            "legacy.0", Effect("enqueue", {"change": pr_id, "head": h1, "seq": seq1}), d.state
+        )
+        assert stale_with_seq == ("change.landing", pr_id, {"head": h1, "stale": True, "seq": seq1})
+        d.spawn("legacy.0", Effect("enqueue", {"change": pr_id, "head": h1, "seq": seq1}))
+        await asyncio.wait_for(_wait_tasks(d), timeout=2.0)
+        assert d.state[pr_id].open and d.state[pr_id].enqueue_seq == seq2 and d.state[pr_id].landed_seq < seq2
+        assert d.state["lane-ops"].run is None and d.state["lane-a"].run is None
+
+        # Pre-settle absent read STILL cannot close while attempt #2 is unsettled!
+        k, s, pre_absent = await changes.reading("pre", Effect("change.read", {"change": pr_id, "head": h1}), d.state)
+        assert pre_absent["queued"] is False
+        d.submit(k, s, pre_absent)
+        assert d.state[pr_id].open and d.state[pr_id].queued == h1 and d.state["lane-ops"].run is None
+
+        # Current attempt #2 fails through real Daemon.execute -> outbox_seq(enq2_id) == seq2 settles and reads fresh!
+        d.spawn(enq2_id, enq2_eff)
+        await asyncio.wait_for(_wait_tasks(d), timeout=2.0)
+        assert not d.state[pr_id].open and d.state[pr_id].queued is None
+        assert d.state[pr_id].landed_seq >= seq2
+        assert d.state["lane-ops"].run is not None and d.state["lane-a"].run is None
+        assert Log(db_path).replay(rebuild=True) == d.state
+    finally:
+        await _close(d)
