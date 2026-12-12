@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
+from .hosts import CURSOR, JOB, META, blockers, capped, holds, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -515,7 +515,7 @@ def fence_task(
 def fence_dependents(state: State, event: Event, roots: Collection[str], *, reopen: bool = True) -> Result:
     by_dep: dict[str, list[str]] = defaultdict(list)
     for t in state.of(Task):
-        for d in deps(t):
+        for d in t.after:
             by_dep[d].append(t.id)
     effects: list[Effect] = []
     for tid in sorted(reachable(roots, by_dep.__getitem__) - set(roots), key=lambda i: (seq(i), i)):
@@ -561,7 +561,7 @@ def rework_or_fail(
             effects += more
         return sync_waits(state)[0], effects
     if not work.needs.get("block_successors", True):
-        return complete_task(state, event, replace(node, needs={**node.needs, "advised": failures}), "ok")
+        return complete_task(state, event, node, "ok")
     state, ce = close_children(state, event, node, "rejected", reason)
     state, more = complete_task(state, event, node, "rejected", why=reason, wake=True)
     return state, [*ce, *more]
@@ -596,7 +596,7 @@ def finish_task_run(
 
 def sync_waits(state: State) -> tuple[State, list[Task]]:
     updates, blocked = [], []
-    for t in (t for t in state.live(Task) if deps(t) and t.wait.deadline is None and t.role != "parent"):
+    for t in (t for t in state.live(Task) if t.after and t.wait.deadline is None and t.role != "parent"):
         live = [r for r in state.live(Run) if r.about == t.id and r.role != "judge" and not run_fenced(state, r)]
         waiting, failed = blockers(state, t)
         if waiting or failed:
@@ -630,7 +630,7 @@ def complete_task(
 ) -> Result:
     closed = replace(task, wait=None, outcome=outcome, **({"why": why} if why is not None else {}))
     state, _ = sync_waits(state.put(closed))
-    has_down = outcome == "ok" and any(task.id in deps(t) for t in state.live(Task))
+    has_down = outcome == "ok" and any(task.id in t.after for t in state.live(Task))
     yield_for = state.subjects.get(task.needs.get("for") or "")
     if (caller := state.subjects.get(task.needs.get("follow") or "")) and caller.open:
         return state, []
@@ -993,7 +993,7 @@ def has_cycle(
     def adj(u: str) -> Collection[str]:
         if extra and u in extra:
             return extra[u]
-        return deps(n) if isinstance(n := subjects.get(u), Task) else ()
+        return n.after if isinstance(n := subjects.get(u), Task) else ()
 
     return node in reachable(start_deps, adj)
 
@@ -1027,7 +1027,7 @@ def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
         return why
     ask = subjects.get(subject)
     needs = data.get("needs") if isinstance(data.get("needs"), Mapping) else {}
-    raw_after = data.get("after") if "after" in data else needs.get("after")
+    raw_after = data.get("after")
     if "priority" in data or raw_after is not None:
         if "at" in data or data.get("role") == "parent":
             return "check-back and parent tasks cannot use --after or --priority"
@@ -1087,7 +1087,7 @@ RULES["task.updated"] = task_updated_rule
 def task(state: State, event: Event) -> Result:
     ask, data = state[event.subject], event.data
     needs, id, caller = dict(data.get("needs") or {}), f"task-{event.seq}", None
-    raw_after = tuple(dict.fromkeys([*(data.get("after") or ()), *(needs.pop("after", ()) or ())]))
+    raw_after = tuple(dict.fromkeys(data.get("after") or ()))
     if needs.get("yield") or needs.get("for"):
         caller = state[state[data["run"]].about] if needs.get("yield") else state[needs["for"]]
         needs = {k: v for k, v in needs.items() if k != "yield"} | {"for": caller.id}
@@ -1113,7 +1113,7 @@ def task(state: State, event: Event) -> Result:
             (r.id for r in state.live(Run) if r.about == caller.id and r.role != "judge"), None
         )
         c_needs = dict(caller.needs) | ({"yielded_run": rid} if rid is not None else {})
-        state = state.put(replace(caller, after=tuple(dict.fromkeys((*deps(caller), id))), needs=c_needs))
+        state = state.put(replace(caller, after=tuple(dict.fromkeys((*caller.after, id))), needs=c_needs))
     state, effects = schedule(state, event)
     judged = state[ask.lane].context and fields["role"] != JOB
     return state, [*effects, *([Effect("judge", {"question": "advice", "about": id})] if judged else [])]

@@ -69,11 +69,6 @@ def valid_work(
     return [msg for failed, msg in checks if failed]
 
 
-def deps(task: Task) -> tuple[str, ...]:
-    raw = (*task.after, *(a if isinstance(a := task.needs.get("after"), list | tuple) else ()))
-    return tuple(dict.fromkeys(d for d in raw if isinstance(d, str) and d))
-
-
 def generations(state: State) -> dict[str, int]:
     memo: dict[str, int] = {}
 
@@ -83,7 +78,7 @@ def generations(state: State) -> dict[str, int]:
         if not isinstance(t := state.subjects.get(tid), Task) or tid in stack:
             return 0
         nxt = stack | {tid}
-        g = max((depth(d, nxt) + 1 for d in deps(t) if isinstance(state.subjects.get(d), Task)), default=0)
+        g = max((depth(d, nxt) + 1 for d in t.after if isinstance(state.subjects.get(d), Task)), default=0)
         return memo.setdefault(tid, g)
 
     return {t.id: depth(t.id) for t in state.of(Task)}
@@ -115,7 +110,7 @@ def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
 
 def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
     w, f, always = [], [], set(task.needs.get("always_after") or ())
-    for d in deps(task):
+    for d in task.after:
         if (st := dep_state(state, d, always=d in always)) != "ready":
             (w if st == "waiting" else f).append(d)
     return w, f
@@ -127,7 +122,7 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
         return {}
     live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
     out: dict[str, str] = {}
-    for d in deps(task):
+    for d in task.after:
         if d in f:
             out[d] = dep_state(state, d)
         elif d in w:
@@ -163,7 +158,7 @@ def queued(state: State) -> list[Task]:
 
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for d in deps(task):
+    for d in task.after:
         match state.subjects.get(d):
             case Task(wait=None) as dep:
                 last = latest_run(state, dep.id)
