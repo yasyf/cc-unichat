@@ -822,7 +822,7 @@ DASHBOARD_POST_PROBE = f"""(() => {{{_TEXT_PROBE_HELPERS}
   const withRuns = (el) => ({{ ...boxInfo(el), runs: textRuns(el, ".smap-hint, .n") }});
   const screen = document.getElementById("screen"), footer = document.querySelector(".workspace-footer");
   const sidebar = document.querySelector(".sidebar"), ccPages = [...document.querySelectorAll("cc-page")];
-  const storyPs = [], frames = [], arches = [], sections = [];
+  const storyPs = [], frames = [], arches = [], captions = [], sections = [];
   for (const cp of ccPages) {{
     if (!cp.shadowRoot) continue;
     for (const p of cp.shadowRoot.querySelectorAll(".cc-story-beat p")) {{
@@ -842,6 +842,9 @@ DASHBOARD_POST_PROBE = f"""(() => {{{_TEXT_PROBE_HELPERS}
         storylines: [...a.querySelectorAll(".smap-storyline")].map(withRuns),
       }});
     }}
+    for (const c of cp.shadowRoot.querySelectorAll(".cc-visual figcaption")) {{
+      captions.push({{ ...boxInfo(c), runs: textRuns(c) }});
+    }}
     for (const b of cp.shadowRoot.querySelectorAll(".cc-block")) {{
       if (b.classList.contains("cc-hosted-card")) continue;
       const d = boxInfo(b);
@@ -855,7 +858,7 @@ DASHBOARD_POST_PROBE = f"""(() => {{{_TEXT_PROBE_HELPERS}
     viewport: [window.innerWidth, window.innerHeight], scrollHeight: document.documentElement.scrollHeight,
     sidebar: sidebar ? boxInfo(sidebar) : null, footer: footer ? boxInfo(footer) : null,
     ccStates: ccPages.map((p) => p.dataset.ccState ?? null), archDelay: window.__archDelay ?? null,
-    storyPs, frames, arches, lastSection: sections.length ? sections[sections.length - 1] : null,
+    storyPs, frames, arches, captions, lastSection: sections.length ? sections[sections.length - 1] : null,
   }};
 }})()"""
 
@@ -1143,6 +1146,24 @@ def _assert_story_paragraphs(probed: dict[str, object], expected_beats: tuple[st
         _assert_text_visible(p_item, expected=(expected_text,), min_ink=10)
 
 
+def _assert_visual_captions(
+    probed: dict[str, object],
+    expected: tuple[str, ...],
+    *,
+    min_ink: int = 8,
+    min_left: float | None = None,
+    max_bottom: float | None = None,
+) -> None:
+    captions = probed["captions"]
+    assert isinstance(captions, list) and len(captions) == len(expected), (
+        f"unexpected visual <figcaption> count: {captions}"
+    )
+    for caption, expected_text in zip(captions, expected, strict=True):
+        _assert_text_visible(
+            caption, expected=(expected_text,), min_ink=min_ink, min_left=min_left, max_bottom=max_bottom
+        )
+
+
 async def test_arch_picture_renders_all_story_blocks_with_and_without_start_story_or_path(
     tmp_path: Path, layers: tuple[Path, Path], drawn: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1305,6 +1326,7 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
         "The new claims queue is built and green on staging.",
         "Handover opens Thursday; picking today unblocks both builders.",
     )
+    long_captions = ("Dual-write path",)
 
     (short_dir := tmp_path / "short").mkdir()
     await live.shot(short_dec, short_dir, "page-dec-3")
@@ -1352,6 +1374,7 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
     _assert_story_paragraphs(p_ld, long_beats)
     assert len(p_ld["arches"]) == 1 and p_ld["arches"][0]["archState"] == "ready"
     _assert_text_visible(p_ld["arches"][0], expected=("API", "Old queue", "New queue"), min_ink=8)
+    _assert_visual_captions(p_ld, long_captions, min_left=190, max_bottom=p_ld["footer"]["rect"][1] + 2)
     _assert_text_visible(
         p_ld["lastSection"],
         expected=("Dual-write", "Copy once"),
@@ -1374,6 +1397,7 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
     p_ldm = probe.post[-1]
     assert p_ldm["imgSize"][0] == 390 and p_ldm["imgSize"][1] > 1800 and p_ldm["imgSize"][1] > p_sdm["imgSize"][1]
     _assert_story_paragraphs(p_ldm, long_beats)
+    _assert_visual_captions(p_ldm, long_captions, max_bottom=p_ldm["footer"]["rect"][1] + 2)
     _assert_text_visible(
         p_ldm["lastSection"],
         expected=("Dual-write", "Copy once"),
@@ -1402,6 +1426,7 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
         assert len(p_pr["arches"]) == 1 and p_pr["arches"][0]["archState"] == "ready"
         arch = p_pr["arches"][0]
         _assert_text_visible(arch, expected=("API", "Old queue", "New queue"), min_ink=8, min_left=min_left)
+        _assert_visual_captions(p_pr, long_captions, min_left=min_left, max_bottom=p_pr["footer"]["rect"][1] + 2)
         by_id = {s["story"]: s for s in arch["storylines"]}
         assert set(by_id) == {"dual"}
         _assert_text_visible(
@@ -1428,6 +1453,7 @@ async def test_dashboard_waits_for_delayed_arch_readiness(
     assert delay["readyAt"] - delay["startedAt"] >= 180, f"settled before delayed arch finished: {delay}"
     assert len(probed["arches"]) == 1 and probed["arches"][0]["archState"] == "ready"
     _assert_text_visible(probed["arches"][0], expected=("API", "Old queue", "New queue"), min_ink=8)
+    _assert_visual_captions(probed, ("Dual-write path",), min_left=190, max_bottom=probed["footer"]["rect"][1] + 2)
     _assert_story_paragraphs(
         probed,
         (
