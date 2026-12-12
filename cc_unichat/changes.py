@@ -108,7 +108,11 @@ class Change(Subject):
     judging: str | None = None
     judged: float = 0.0
     queued: str | None = None
+    verified: bool = False
     unverified: str | None = None
+    drifted: str | None = None
+    enqueue_seq: int = 0
+    landed_seq: int = 0
     past: str | None = None
     bypass: str | None = None
     idles: int = 0
@@ -234,7 +238,9 @@ class Repo:
             return None
         if not isinstance(in_mq := pr.get("isInMergeQueue"), bool) or "autoMergeRequest" not in pr:
             return None
-        return in_mq or pr["autoMergeRequest"] is not None
+        if (auto := pr["autoMergeRequest"]) is not None and not isinstance(auto, Mapping):
+            return None
+        return in_mq or auto is not None
 
 
 def repo(name: str) -> Repo:
@@ -373,11 +379,21 @@ def binds(change: Change, data: Mapping[str, Any]) -> bool:
     return change.open and change.judging is not None and (change.tap["seq"], change.approved, change.judging) == bound
 
 
-def moved(change: Change, head: str, event: Event) -> tuple[Change, list[Effect]]:
+def queue_status(change: Change) -> str:
+    if not change.open:
+        return change.status
+    return ("drifted" if change.head != change.queued else "monitored") if change.verified else "unknown"
+
+
+def moved(change: Change, head: str, event: Event, *, stopped: bool = False) -> tuple[Change, list[Effect]]:
     lead = {k: v for k, v in change.lead.items() if k in ("headline", "why")}
-    change = replace(change, head=head, checks={}, files=(), verdict=None, fresh=False, past=None, faithful=None)
+    change = replace(
+        change, head=head, checks={}, files=(), verdict=None, fresh=False, past=None, faithful=None, verified=False
+    )
     change = replace(change, lead=lead, tap=None if change.held else change.tap)
-    return (change, []) if change.approved is None and not change.scope or change.judging else judge(change, event)
+    if stopped or (change.approved is None and not change.scope) or change.judging:
+        return change, []
+    return judge(change, event)
 
 
 def revoked(change: Change, facts: Mapping[str, Any]) -> Change:
@@ -432,28 +448,42 @@ def offer(change: Change) -> dict[str, Any]:
 def advance(state: State, event: Event, change: Change, effects: list[Effect], tell: bool = False) -> Result:
     prior, updated = state.subjects.get(change.id), None
     if reduce.lane_stopped(state, change.lane):
-        read_queued = q if event.kind == "change.read" and isinstance(q := event.data.get("queued"), bool) else None
+        lane = state[change.lane]
+        settled = change.landed_seq >= change.enqueue_seq
+        rs = event.data.get("read_seq")
+        read_seq = rs if isinstance(rs, int) and not isinstance(rs, bool) else event.seq
+        fresh = read_seq >= lane.stopped_seq and (not settled or read_seq >= change.landed_seq)
+        has_q = event.kind == "change.read" and "queued" in event.data
+        read_q = q if has_q and isinstance(q := event.data["queued"], bool) else None
+        read_fail = event.kind == "effect.failed" and event.data.get("kind") == "change.read"
         dropped = (
             change.status != "open"
             or not change.queued
-            or change.queued != change.head
-            or (event.kind == "github" and event.data.get("action") == "dequeued")
+            or (event.kind == "github" and event.data.get("action") == "dequeued" and settled)
             or (event.kind == "change.landing" and bool(event.data.keys() & {"error", "held", "stale"}))
-            or (event.kind == "change.read" and read_queued is False)
+            or (has_q and read_q is False and settled and read_seq >= change.landed_seq)
         )
-        owner = reduce.cleanup_target(state, change.lane, state[change.lane].cleanup_owner)
-        alert = not dropped and event.kind == "change.read" and read_queued is None and change.unverified != owner
+        owner = reduce.cleanup_target(state, change.lane, lane.cleanup_owner)
+        uncertain = fresh and ((has_q and read_q is None) or read_fail)
+        verified = False if dropped or uncertain else True if fresh and has_q and read_q is True else change.verified
+        drift = not dropped and bool(change.queued) and change.head != change.queued
+        alert_u = not dropped and uncertain and change.unverified != owner
+        alert_d = drift and fresh and (read_q is True or uncertain) and change.drifted != owner
         out = replace(
             change,
             wait=None if dropped else Wait(deadline=max(change.active, event.at) + IDLE),
             queued=None if dropped else change.queued,
-            judging=None if dropped else change.judging,
-            unverified=None if dropped else (owner if alert else change.unverified),
+            judging=None,
+            verified=verified,
+            unverified=None if dropped else (owner if alert_u else change.unverified),
+            drifted=None if dropped else (owner if alert_d else change.drifted),
         )
         state = state.put(out)
-        if (dropped and (prior is None or prior.open)) or alert:
-            return reduce.notify_cleanup(state, event, change.lane)
-        return state, [e for e in effects if e.kind == "change.read"]
+        read_effs = [] if dropped else [e for e in effects if e.kind == "change.read"]
+        if (dropped and (prior is None or prior.open)) or alert_u or alert_d:
+            state, told = reduce.notify_cleanup(state, event, change.lane)
+            return state, [*read_effs, *told]
+        return state, read_effs
     bypass = state.subjects.get(change.bypass) if change.bypass else None
     if bypass is not None and bypass.open and (bypass.head != change.head or change.status != "open"):
         why = f"the PR {change.status}" if change.status != "open" else "the PR changed"
@@ -492,7 +522,7 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
             effects, updated = [*effects, *more], approval.id
         if ok and change.verdict == "green" and change.fresh and change.queued != change.head:
             effects = [*effects, Effect("enqueue", {"change": change.id, "head": change.head})]
-            change = replace(change, queued=change.head)
+            change = replace(change, queued=change.head, enqueue_seq=event.seq)
         change = replace(change, wait=waited(state, change))
     if prior is not None and prior.prs != change.prs:
         for d in [d for d in state.of(Decision) if d.id != updated]:
@@ -580,12 +610,19 @@ def report_refusal(state: State, id: Any, data: Mapping[str, Any]) -> str | None
         return f"invalid --port-of {p!r}: {PR_HINT}"
     if why := RULES["change.reported"](subjects, id, data):
         return why
+    task = task_of(subjects, data.get("run"))
     if not isinstance(found, Change):
+        if task and (why := reduce.stopped_why(subjects, task.lane)):
+            return why
         return None if head else f"{id} is not known yet: its first report names its commit, ccu change {id} --head SHA"
     target, err = report_target(state, id, found, data)
     if err or target is None:
-        ok = PR_ID.fullmatch(id) and task_of(subjects, data.get("run")) and head
+        if not err and task and (why := reduce.stopped_why(subjects, task.lane)):
+            return why
+        ok = PR_ID.fullmatch(id) and task and head
         return err or (f"{found.id} is {found.status}" if "ready" in data and not ok else None)
+    if why := reduce.stopped_why(subjects, target.lane):
+        return why
     need = target.marked != target.head or bool(head) and head != target.head
     mark = data.get("ready") and need and not setting(target.repo, "approval", True)
     why = hold_refusal(state, target, data, takeover=True)
@@ -595,7 +632,7 @@ def report_refusal(state: State, id: Any, data: Mapping[str, Any]) -> str | None
 def apply_report(
     state: State, event: Event, change: Change, data: Mapping[str, Any], *, before: str = "", at_seq: int | None = None
 ) -> Result:
-    if hold_refusal(state, change, data):
+    if reduce.lane_stopped(state, change.lane) or hold_refusal(state, change, data):
         return state, []
     effects: list[Effect] = []
     seq, before = event.seq if at_seq is None else at_seq, before or change.head
@@ -630,11 +667,15 @@ def reported(state: State, event: Event) -> Result:
         target, err = report_target(state, id, found, data)
         if target is not None:
             return apply_report(state, event, target, data)
-        if err or not (PR_ID.fullmatch(id) and task_of(state.subjects, data.get("run")) and data.get("head")):
+        if err or not (PR_ID.fullmatch(id) and (task := task_of(state.subjects, data.get("run"))) and data.get("head")):
+            return state, []
+        if reduce.lane_stopped(state, task.lane):
             return state, []
         report = {k: data[k] for k in REPORT_KEYS if k in data} | {"seq": event.seq}
         return state, [Effect("change.read", {"change": found.id, "head": data["head"], "report": report})]
     task, (name, _, number) = state[state[r := data["run"]].about], id.partition("#")
+    if reduce.lane_stopped(state, task.lane):
+        return state, []
     kw = {"id": id, "wait": None, "repo": name, "number": int(number), "ask": task.ask, "lane": task.lane}
     found = Change(**kw, head=data["head"], active=event.at, run=r, port_of=data.get("port_of"), head_seq=event.seq)
     state, more = apply_report(state, event, found, data)
@@ -654,6 +695,7 @@ def heard(state: State, event: Event, change: Change) -> Result:
     data, effects, tell = event.data, [], False
     if data["guid"] in change.heard:
         return state, []
+    stopped = reduce.lane_stopped(state, change.lane)
     change = replace(change, heard=change.heard | {data["guid"]}, active=event.at, idles=0)
     match data["event"]:
         case "pull_request":
@@ -662,19 +704,25 @@ def heard(state: State, event: Event, change: Change) -> Result:
                 change, effects = replace(change, faithful=None, verdict=None, fresh=False), [read(change)]
             change, tell = replace(change, status=data["state"], **fields), data["action"] == "dequeued"
             if data["head"] != change.head:
-                change, effects = moved(change, data["head"], event)
+                change, effects = moved(change, data["head"], event, stopped=stopped)
                 change = replace(change, head_seq=event.seq)
                 effects = [*effects, read(change)]
         case "pull_request_review":
             review = data["review"]
             change, tell = replace(change, reviewed=(*change.reviewed, review)), review["state"] == "CHANGES_REQUESTED"
         case "check_run" | "status" if data["head"] == change.head:
-            red = data["event"] == "check_run" and set(data["check"].values()) & RED
-            admin = red and setting(change.repo, "admin_merge", False)
-            seen = admin and change.read == change.head and all(change.checks.get(k) == "unrun" for k in data["check"])
-            if not seen:
-                change = replace(change, checks={**change.checks, **data["check"]}, fresh=False)
-                effects = [(read if admin else grade)(change)] if change.read == change.head else []
+            if stopped:
+                red = bool(set(data["check"].values()) & RED)
+                change = replace(change, checks={**change.checks, **data["check"]}, fresh=change.fresh and not red)
+            else:
+                red = data["event"] == "check_run" and set(data["check"].values()) & RED
+                admin = red and setting(change.repo, "admin_merge", False)
+                seen = (
+                    admin and change.read == change.head and all(change.checks.get(k) == "unrun" for k in data["check"])
+                )
+                if not seen:
+                    change = replace(change, checks={**change.checks, **data["check"]}, fresh=False)
+                    effects = [(read if admin else grade)(change)] if change.read == change.head else []
         case "issue_comment":
             change = replace(change, comments=(*change.comments, data["comment"]))
     return advance(state, event, change, effects, tell)
@@ -684,14 +732,18 @@ def apply_read(
     state: State, event: Event, change: Change, data: Mapping[str, Any], *, head_seq: int | None = None
 ) -> tuple[Change, list[Effect]]:
     effects: list[Effect] = []
+    stopped = reduce.lane_stopped(state, change.lane)
     if data["head"] != change.head:
-        change, effects = moved(change, data["head"], event)
+        change, effects = moved(change, data["head"], event, stopped=stopped)
         change = replace(change, head_seq=event.seq if head_seq is None else head_seq)
     f = {k: data[k] for k in ("title", "body", "base", "branch")} | {"checks": data["checks"], "read": data["head"]}
     f |= {k: data[k] for k in ("node", "home") if k in data}
-    f |= {"status": data["state"], "files": tuple(data["files"]), "comments": tuple(data["comments"]), "fresh": False}
+    fresh = (
+        change.fresh and not (set(data["checks"].values()) & RED) if stopped and data["head"] == change.head else False
+    )
+    f |= {"status": data["state"], "files": tuple(data["files"]), "comments": tuple(data["comments"]), "fresh": fresh}
     change = replace(change, **f)
-    if change.port_of and change.matched != change.span:
+    if not stopped and change.port_of and change.matched != change.span:
         change = replace(change, matched=change.span, faithful=None, judged=event.at)
         effects = [*effects, Effect("change.port", {"change": change.id, "span": change.span})]
     return change, effects
@@ -706,7 +758,11 @@ def reopened(state: State, event: Event, old: Change, data: Mapping[str, Any]) -
         return state, []
     at_seq = report.get("seq", event.seq)
     if live is not None:
-        if live.node and live.node != node or hold_refusal(state, live, report):
+        if (
+            (live.node and live.node != node)
+            or reduce.lane_stopped(state, live.lane)
+            or hold_refusal(state, live, report)
+        ):
             return state, []
         effects, before = [], live.head
         if rhead != live.head:
@@ -720,7 +776,7 @@ def reopened(state: State, event: Event, old: Change, data: Mapping[str, Any]) -
         return state, [*effects, *more]
     if any(c.node == node for c in state.of(Change)) or any(not c.node for c in closed) and data["state"] != "open":
         return state, []
-    if not (task := task_of(state.subjects, r := report.get("run"))):
+    if not (task := task_of(state.subjects, r := report.get("run"))) or reduce.lane_stopped(state, task.lane):
         return state, []
     kw = {"id": f"{old.repo}#{old.number}.{event.seq}", "wait": None, "repo": old.repo, "number": old.number}
     kw |= {"ask": task.ask, "lane": task.lane, "head": rhead, "active": event.at, "run": r}
@@ -749,6 +805,8 @@ def graded(state: State, event: Event) -> Result:
     change, data = state[event.subject], event.data
     if not change.open or data["head"] != change.head or data["read"] != change.head:
         return state, []
+    if reduce.lane_stopped(state, change.lane):
+        return state, []
     red = data["verdict"] == "red" != change.verdict
     change = replace(change, graded=change.head, kind=data.get("kind"), verdict=data["verdict"], fresh=True)
     return advance(state, event, change, [], tell=red)
@@ -757,15 +815,29 @@ def graded(state: State, event: Event) -> Result:
 @on("change.landing")
 def landing(state: State, event: Event) -> Result:
     change, head, failed = state[event.subject], event.data["head"], event.data.keys() & {"error", "held"}
-    if "stale" in event.data and change.open and change.queued == head:
-        return advance(state, event, replace(change, queued=None), [])
-    if not change.open or "stale" in event.data or bool(failed) != (change.queued == head):
+    if not change.open:
         return state, []
+    stopped = reduce.lane_stopped(state, change.lane)
+    if "stale" in event.data:
+        if change.queued != head:
+            return state, []
+        if stopped and change.verified:
+            return state.put(replace(change, landed_seq=max(change.landed_seq, event.seq))), []
+        return advance(state, event, replace(change, queued=None), [])
     if not failed:
-        return state, [Effect("withdraw", {"change": change.id, "head": head})]
+        if change.queued != head:
+            return (state, []) if stopped else (state, [Effect("withdraw", {"change": change.id, "head": head})])
+        settled = replace(change, landed_seq=max(change.landed_seq, event.seq))
+        return advance(state, event, settled, [read(settled)]) if stopped else (state.put(settled), [])
+    if change.queued != head:
+        return state, []
     h = event.data.get("holder")
     held = {"ready": False, "why": event.data.get("held", ""), "queued": None, "ready_seq": event.seq, "holder": h}
-    extra = (held | ({"marked": None} if h == CONFLICT else {})) if "held" in event.data else {}
+    extra = (
+        held | ({"marked": None} if h == CONFLICT else {})
+        if "held" in event.data
+        else {"landed_seq": max(change.landed_seq, event.seq)}
+    )
     return advance(state, event, replace(change, active=event.at, idles=0, **extra), [], tell=True)
 
 
@@ -780,7 +852,7 @@ def withdrawn(state: State, event: Event) -> Result:
 @on("change.compared")
 def compared(state: State, event: Event) -> Result:
     change, data = state[event.subject], event.data
-    if not binds(change, data):
+    if not binds(change, data) or reduce.lane_stopped(state, change.lane):
         return state, []
     if data["head"] != change.head:
         return advance(state, event, *judge(change, event))
@@ -792,7 +864,7 @@ def compared(state: State, event: Event) -> Result:
 @on("change.matched")
 def matched(state: State, event: Event) -> Result:
     change, data = state[event.subject], event.data
-    if not checking(change, data["span"]):
+    if not checking(change, data["span"]) or reduce.lane_stopped(state, change.lane):
         return state, []
     if "source" not in data:
         return advance(state, event, replace(change, faithful=False), [])
@@ -802,7 +874,7 @@ def matched(state: State, event: Event) -> Result:
 @on("judge:port")
 def ported_judged(state: State, event: Event) -> Result:
     change = state[event.subject]
-    if not checking(change, event.data["span"]):
+    if not checking(change, event.data["span"]) or reduce.lane_stopped(state, change.lane):
         return state, []
     if not event.data["faithful"]:
         return advance(state, event, replace(change, faithful=False), [])
@@ -810,10 +882,28 @@ def ported_judged(state: State, event: Event) -> Result:
     return advance(state, event, change, [grade(change)])
 
 
-HANDLERS["host.woke"] = HANDLERS["github.missed"] = lambda state, event: (state, [read(c) for c in state.live(Change)])
+HANDLERS["host.woke"] = HANDLERS["github.missed"] = lambda state, event: (
+    state,
+    [read(c) for c in state.live(Change) if not (reduce.lane_stopped(state, c.lane) and c.enqueue_seq > c.landed_seq)],
+)
 core_judged = HANDLERS["judge.answered"]
 core_decided, core_undone = HANDLERS["decision.answered"], HANDLERS["decision.undone"]
+core_failed = HANDLERS["effect.failed"]
 HOLD_CARD = "an approval card is withdrawn by holding its change: ccu change PR --hold WHY"
+
+
+@on("effect.failed")
+def failed_read(state: State, event: Event) -> Result:
+    state, effects = core_failed(state, event)
+    if event.data.get("kind") != "change.read" or not isinstance(cid := event.data.get("change"), str):
+        return state, effects
+    c = state.subjects.get(cid)
+    if not (isinstance(c, Change) and c.open and c.queued and reduce.lane_stopped(state, c.lane)):
+        return state, effects
+    if (head := event.data.get("head")) and head != c.head:
+        return state, effects
+    state, more = advance(state, event, c, [])
+    return state, [*effects, *more]
 
 
 def say_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
@@ -839,7 +929,7 @@ def judged(state: State, event: Event) -> Result:
     change = state.subjects.get(event.subject)
     if not isinstance(change, Change) or event.data.get("question") == "port":
         return core_judged(state, event)
-    if not binds(change, event.data):
+    if not binds(change, event.data) or reduce.lane_stopped(state, change.lane):
         return state, []
     if change.judging != change.head:
         return advance(state, event, *judge(change, event))
@@ -972,19 +1062,19 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
         at = (check.get("conclusion") or check.get("status") or check["state"]).lower()
         at = "unrun" if (job := unrun(home, check)) and job[1] in zero else at
         checks[name] = max(at, checks.get(name, at), key=worst) if admin else at
-    if change.queued and out["state"] == "open" and out["head"] == change.queued:
+    if change.queued and out["state"] == "open":
         try:
-            in_queue = await repo(change.repo).queued(change, pr)
+            in_queue = await repo(change.repo).queued(replace(change, head=out["head"]), pr)
         except Exception:
             in_queue = None
-        if isinstance(in_queue, bool):
-            out["queued"] = in_queue
+        out["queued"] = in_queue if isinstance(in_queue, bool) else None
+        out["read_seq"] = state.seq
     return "change.read", change.id, out | {"checks": checks} | extra
 
 
 @executor("change.grade")
 async def grading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
-    c, plug = (s := state[effect.data["change"]]), REPOS.get(s.repo) or repo(s.repo)
+    c, plug = (s := state[effect.data["change"]]), repo(s.repo)
     kind = plug.classify(c) or ("no approval" if not setting(c.repo, "approval", True) else None)
     return "change.graded", c.id, {"head": c.head, "read": c.read, "kind": kind, "verdict": plug.gate(c)}
 
@@ -1027,7 +1117,7 @@ def patch(title: str, side: Mapping[str, Any]) -> dict[str, Any] | None:
 async def enqueuing(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
     c, head, land = state[effect.data["change"]], effect.data["head"], effect.kind == "enqueue"
     kind = "change.landing" if land else "change.withdrawn"
-    plug = REPOS.get(c.repo) or repo(c.repo)
+    plug = repo(c.repo)
     if land and not (c.open and c.head == c.queued == head and c.fresh and c.verdict == "green" and landable(state, c)):
         return kind, c.id, {"head": head, "stale": True}
     try:

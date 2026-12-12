@@ -71,6 +71,7 @@ class Lane(Subject):
     canvassing: bool = False
     stopped: str | None = None
     stopped_at: float | None = None
+    stopped_seq: int = 0
     cleanup_owner: str | None = None
 
 

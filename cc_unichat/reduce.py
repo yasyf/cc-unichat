@@ -1135,11 +1135,13 @@ def stop_lane(state: State, event: Event) -> Result:
     raw = event.data.get("owner")
     explicit = raw.strip() if isinstance(raw, str) and raw.strip() else None
     lane: Lane = state[lane_id]
+    was_stopped = lane.stopped is not None
     eff_owner = cleanup_target(state, lane_id, explicit or lane.cleanup_owner)
     lane = replace(
         lane,
         stopped=why,
         stopped_at=lane.stopped_at or event.at,
+        stopped_seq=lane.stopped_seq or event.seq,
         cleanup_owner=eff_owner,
         pending=(),
         held=(),
@@ -1176,10 +1178,12 @@ def stop_lane(state: State, event: Event) -> Result:
             updates.append(replace(s, wait=None, front=None, stopped=why))
         elif isinstance(s, changes.Change):
             if s.queued:
-                updates.append(replace(s, wait=Wait(deadline=max(s.active, event.at) + changes.IDLE)))
-                effects.append(changes.read(s))
+                wait = Wait(deadline=max(s.active, event.at) + changes.IDLE)
+                updates.append(replace(s, wait=wait, judging=None, verified=s.verified if was_stopped else False))
+                if not was_stopped and s.landed_seq >= s.enqueue_seq:
+                    effects.append(changes.read(s))
             else:
-                updates.append(replace(s, wait=None))
+                updates.append(replace(s, wait=None, judging=None))
         elif type(s).__name__ == "Curation":
             updates.append(replace(s, wait=None))
     state = state.put(*updates)

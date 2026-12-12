@@ -306,6 +306,14 @@
       "default": true,
       "type": "tuple[str, ...]"
     },
+    "drifted": {
+      "default": true,
+      "type": "str | None"
+    },
+    "enqueue_seq": {
+      "default": true,
+      "type": "int"
+    },
     "faithful": {
       "default": true,
       "type": "bool | None"
@@ -361,6 +369,10 @@
     "kind": {
       "default": true,
       "type": "str | None"
+    },
+    "landed_seq": {
+      "default": true,
+      "type": "int"
     },
     "lane": {
       "default": false,
@@ -457,6 +469,10 @@
     "verdict": {
       "default": true,
       "type": "str | None"
+    },
+    "verified": {
+      "default": true,
+      "type": "bool"
     },
     "wait": {
       "default": false,
@@ -713,6 +729,10 @@
     "stopped_at": {
       "default": true,
       "type": "float | None"
+    },
+    "stopped_seq": {
+      "default": true,
+      "type": "int"
     },
     "title": {
       "default": true,

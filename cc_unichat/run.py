@@ -27,7 +27,7 @@ from typing import Any, BinaryIO
 import httpx
 
 from . import codex, config, context, effects, hosts, reduce, spend
-from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawned
+from .changes import CHANGE_ID, REPOS, Approval, Change, identities, queue_status, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
@@ -187,7 +187,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
     if isinstance(subject, Task) and (cf := subject.needs.get("cleanup_for")):
         out["cleanup_runs"] = reduce.cleanup_runs(state, cf)
         cs = [
-            {"id": c.id, "head": c.head, "queued": c.queued, "queue_status": "unknown" if c.unverified else "monitored"}
+            {"id": c.id, "head": c.head, "queued": c.queued, "queue_status": queue_status(c)}
+            | ({"drifted": True} if c.head != c.queued and not c.verified else {})
             for c in state.live(Change)
             if c.lane == cf and c.queued
         ]
@@ -333,12 +334,16 @@ def returned(state: State, event: Event) -> dict[str, Any]:
     pid = f"post-{event.seq}" if event.kind == "say" else reduce.post_id(event) or event.subject
     if isinstance(p := state.subjects.get(pid), Post) and (p.returned or event.kind == "deadline.fired" and not p.open):
         return {"returned": list(p.returned) or [f"it could not be updated after {p.tries} tries"], "doc": p.doc}
-    if event.kind == "change.read" and isinstance(c := state.subjects.get(event.subject), Change):
-        if reduce.lane_stopped(state, c.lane):
-            q = event.data.get("queued")
-            status = "unknown" if c.open and c.unverified else "removed" if not c.open and q is False else c.status
-            status = "stale_head" if not c.open and status == "open" else status
-            return {"stopped_lane": c.lane, "queue_status": status} | ({"queued": c.queued} if c.queued else {})
+    if event.kind == "change.read" or (event.kind == "effect.failed" and event.data.get("kind") == "change.read"):
+        cid = event.subject if event.kind == "change.read" else event.data.get("change", "")
+        if isinstance(c := state.subjects.get(cid), Change) and reduce.lane_stopped(state, c.lane):
+            status = queue_status(c)
+            if not c.open and status == "open":
+                status = "removed" if event.data.get("queued") is False else "stale_head"
+            drifted = bool(c.queued and c.head != c.queued) or bool(not c.open and c.approved and c.head != c.approved)
+            extra = ({"queued": c.queued} if c.queued else {}) | ({"head": c.head} if drifted else {})
+            extra |= {"drifted": True} if drifted and status != "drifted" else {}
+            return {"stopped_lane": c.lane, "queue_status": status} | extra
     if event.kind == "effect.failed":
         op = state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
         if isinstance(op, context.Pending):

@@ -232,11 +232,15 @@ class Daemon:
         task.add_done_callback(self.running.discard)
 
     async def execute(self, id: str, effect: Effect) -> None:
+        started_seq = self.state.seq
         try:
             outcome = await self.executors[effect.kind](id, effect, self.state)
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
+            if effect.kind == "change.read" and "change" in effect.data:
+                extra |= {"change": effect.data["change"], "read_seq": started_seq}
+                extra |= {"head": effect.data["head"]} if "head" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         closed = outcome is not None and outcome[0] == "run.ended" and not self.state[outcome[1]].open
         if outcome is None or (closed and not (outcome[2].get("stream") and outcome[2].get("workspace"))):
