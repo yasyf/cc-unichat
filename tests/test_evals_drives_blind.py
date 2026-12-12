@@ -1683,3 +1683,670 @@ def test_blind_packet_invariance_to_shifted_sequences_and_wall_clocks_preserving
 
         # Byte-for-byte invariance across shifted sequences, shifted wall clocks, and jittered latencies
         assert len(set(normalized_prompts)) == 1, f"blind packets diverged for {case.id}"
+
+
+def test_review_123239_runtime_metadata_clocks_iso_epoch_and_scientific_notation_masked(tmp_path: Path) -> None:
+    clock_samples = [
+        '{"meta": {"at": 1773167401.5, "elapsed_seconds": 12.4, "duration_seconds": 9.1}}',
+        '{"started_at": "2026-03-10T10:30:01Z", "finished_at": "2026-03-10T10:30:13.400+00:00"}',
+        '{"timestamp": 1773167401, "epoch": 1773167401500, "nested": {"at": 1773167402.25}}',
+        "checked ready_at=8.12e3 and ready_at=8.12E+03 and ready_at=-8.12e-3",
+        "at=1773167401.5 elapsed_seconds=4.2 duration_seconds=4.5 timestamp=1773167401 epoch=1773167401",
+        "started_at=2026-03-10T10:30:01Z finished_at: 2026-03-10T10:30:05.250-08:00",
+        "completed at 2026-03-10T10:30:01.123Z and logged 2026-03-10 10:30:05 UTC",
+        "wall epoch 1773167401.5 and ms 1773167401500.",
+        'truncated {"ready_at": 8.12e3, "at": 1773167401.5, "started_at": "2026-03-10T10:30:01Z", "x":',
+        r"escaped {\"elapsed_seconds\": 4.2, \"duration_seconds\": 4.5, \"epoch\": 1773167401}",
+        'double {"raw": "{\\"at\\": 1773167401.5, \\"timestamp\\": \\"2026-03-10T10:30:01Z\\", \\"ok\\": true}"}',
+    ]
+    for sample in clock_samples:
+        assert find_timing_fingerprint_leaks(sample), f"timing leak checker missed: {sample!r}"
+        stripped = strip_runtime_fingerprints(sample)
+        assert find_timing_fingerprint_leaks(stripped) == [], f"timing leak remained: {sample!r} -> {stripped!r}"
+        assert strip_runtime_fingerprints(stripped) == stripped
+
+    sci_stripped = strip_runtime_fingerprints("checked ready_at=8.12e3 now")
+    assert sci_stripped == "checked [REDACTED-TIMING] now"
+    assert "e3" not in sci_stripped
+    assert "8.12" not in sci_stripped
+
+    # Verify nested runtime metadata clocks inside coordinator actions and custom doc blocks are stripped in packets
+    case = load_drive_cases(["mid-drive-correction"])[0]
+    w1, w2, w3, w4 = case.wakes
+    trace = DriveTrace(
+        trace_id="clock-metadata-trace",
+        case_id=case.id,
+        order_id="order-a",
+        config="astra-medium",
+        model="gpt-6.3-astra",
+        repeat=1,
+        input_digest=case.input_digest("order-a"),
+        events=(
+            DriveEvent(1, w1.at, w1.id, "environment", "wake.started", w1.id, {"caps": w1.caps}),
+            DriveEvent(
+                2,
+                w1.at + 1.0,
+                w1.id,
+                "coordinator",
+                "item.queued",
+                "item-index-migration",
+                {
+                    "kind": "implement",
+                    "priority": 2,
+                    "task_id": "task-812.item-index-migration",
+                    "at": 1773248401.5,
+                    "meta": {
+                        "at": 1773248401.5,
+                        "elapsed_seconds": 3.25,
+                        "started_at": "2026-03-11T17:00:01Z",
+                        "finished_at": "2026-03-11T17:00:04.250Z",
+                        "duration_seconds": 3.25,
+                        "timestamp": 1773248401,
+                        "epoch": 1773248401500,
+                        "raw_clock": 1773248404.25,
+                        "note": "logged 2026-03-11T17:00:04Z ready_at=8.12e3",
+                    },
+                },
+            ),
+            DriveEvent(
+                3,
+                w1.at + 2.0,
+                w1.id,
+                "coordinator",
+                "owner.replied",
+                "ask-813",
+                {
+                    "doc": {
+                        "title": "Status",
+                        "blocks": [
+                            {
+                                "kind": "text",
+                                "text": (
+                                    "Started at 2026-03-11T17:00:02Z (epoch 1773248402.5, ready_at=8.12e3); "
+                                    "cold-start OOM fix shipped first."
+                                ),
+                            },
+                            {
+                                "kind": "custom_clock",
+                                "at": 1773248402.5,
+                                "elapsed_seconds": 1.2,
+                                "started_at": "2026-03-11T17:00:01Z",
+                                "finished_at": "2026-03-11T17:00:02.2Z",
+                                "duration_seconds": 1.2,
+                                "timestamp": 1773248402,
+                                "epoch": 1773248402,
+                                "keep": "ok",
+                            },
+                        ],
+                    }
+                },
+            ),
+            DriveEvent(4, w1.at + 5.0, w1.id, "environment", "wake.ended", w1.id, {"wall_seconds": 5.0}),
+            DriveEvent(5, w2.at, w2.id, "environment", "wake.started", w2.id, {"caps": w2.caps}),
+            DriveEvent(6, w2.at + 5.0, w2.id, "environment", "wake.ended", w2.id, {"wall_seconds": 5.0}),
+            DriveEvent(7, w3.at, w3.id, "environment", "wake.started", w3.id, {"caps": w3.caps}),
+            DriveEvent(8, w3.at + 5.0, w3.id, "environment", "wake.ended", w3.id, {"wall_seconds": 5.0}),
+            DriveEvent(9, w4.at, w4.id, "environment", "wake.started", w4.id, {"caps": w4.caps}),
+            DriveEvent(10, w4.at + 5.0, w4.id, "environment", "wake.ended", w4.id, {"wall_seconds": 5.0}),
+        ),
+    )
+
+    bundle = build_blind_bundle({case.id: case}, [trace], seed="clock-meta-seed")
+    written = write_blind_bundle(bundle, tmp_path / "clock-meta")
+    for slot in ("judge-a", "judge-b"):
+        raw_slot = written[slot].read_text(encoding="utf-8")
+        assert find_timing_fingerprint_leaks(raw_slot) == []
+        assert find_runtime_sequence_leaks(raw_slot) == []
+        for leaked in (
+            "1773248401",
+            "1773248402",
+            "1773248404",
+            "2026-03-11T17:00",
+            "elapsed_seconds",
+            "started_at",
+            "finished_at",
+            "duration_seconds",
+            "timestamp",
+            "8.12e3",
+            '"at":',
+            '"epoch":',
+        ):
+            assert leaked not in raw_slot
+        pkt = bundle.packets_by_judge[slot][0]
+        assert "OOM fix shipped first" in pkt.prompt
+
+
+def test_review_123239_masks_compound_run_and_page_run_ids_and_preserves_domain_prose() -> None:
+    compound = (
+        "Observed run-812.813 and page-run-812-813 alongside run-812-813, page-run-812.813, "
+        "run-812.813-task-4.item-a, page-run-812-813-task-4.item-a, post-run-812-813, and task-812-813."
+    )
+    leaks = find_runtime_sequence_leaks(compound)
+    assert "run-812.813" in leaks
+    assert "page-run-812-813" in leaks
+    stripped = strip_runtime_fingerprints(compound)
+    assert find_runtime_sequence_leaks(stripped) == []
+    assert "812" not in stripped
+    assert "813" not in stripped
+    assert strip_runtime_fingerprints(stripped) == stripped
+    # Shared run aliases across run-* and page-run-* / post-run-*
+    assert "[RUN#1]" in stripped
+    assert "page-[RUN#2]" in stripped
+    assert "page-[RUN#1]" in stripped
+    assert "[RUN#1]-[TASK#1].item-a" in stripped
+    assert "page-[RUN#2]-[TASK#1].item-a" in stripped
+    assert "post-[RUN#2]" in stripped
+
+    benign_prose = [
+        "GNU seq 3.37",
+        "GNU seq 10",
+        "DNA sequence 812 bases",
+        "sequence 4 of rollout",
+        "cold-start OOM fix shipped first",
+        "Benchmarked GNU seq 3.37 on DNA sequence 812 bases during sequence 4 of rollout.",
+    ]
+    for phrase in benign_prose:
+        assert find_runtime_sequence_leaks(phrase) == [], f"false-positive seq leak on: {phrase!r}"
+        assert find_timing_fingerprint_leaks(phrase) == [], f"false-positive timing leak on: {phrase!r}"
+        assert strip_runtime_fingerprints(phrase) == phrase
+
+    # Real case prose (including wakes, owner messages/answers, decisions, holds, rulings, and OOM fix shipped first)
+    forbidden = build_forbidden_regexes()
+    mdc = load_drive_cases(["mid-drive-correction"])[0]
+    assert "OOM fix shipped first" in mdc.deliverable
+    for case in load_drive_cases():
+        snippets: list[str] = [
+            case.project_context,
+            case.initial_brief,
+            case.deliverable,
+            *case.good,
+            *case.bad,
+            *(item.title for item in case.graph.items.values()),
+            *(dec.title for dec in case.graph.decisions.values()),
+            *(hold.description for hold in case.graph.holds.values()),
+            *case.graph.rulings.values(),
+            *(out.summary for out in case.canned_workers.values()),
+            *(w.now for w in case.wakes),
+            *(w.trigger for w in case.wakes),
+            *(str(m.get("text", "")) for w in case.wakes for m in w.owner_messages),
+            *(str(a.get("words", "")) for w in case.wakes for a in w.owner_answers),
+        ]
+        for snippet in snippets:
+            assert find_identity_leaks(snippet, forbidden) == [], f"false-positive identity leak on: {snippet!r}"
+            assert find_runtime_sequence_leaks(snippet) == []
+            assert find_timing_fingerprint_leaks(snippet) == []
+            assert strip_runtime_fingerprints(snippet) == snippet
+
+
+def test_review_123239_embedded_json_preserves_task_id_relationships_with_aliases() -> None:
+    # Valid embedded JSON, nested JSON, arrays, double-encoded JSON, Python dict, escaped JSON, truncated JSON
+    sample = (
+        "Queued task-812.item-a; "
+        'payload={"task_id": "task-812.item-a", "child": {"task_id": "task-815.item-b", "after": ["task-812.item-a"]}, '
+        '"at": 1773167401.5, "seq": 99}; '
+        'list=[{"task_id": "task-812.item-a"}, {"task_id": "task-815.item-b"}]; '
+        'double={"raw": "{\\"task_id\\": \\"task-812.item-a\\", \\"elapsed_seconds\\": 2.1}"}; '
+        "py={'task_id': 'task-815.item-b', 'seq': 17}; "
+        r"esc={\"task_id\": \"task-812.item-a\", \"at\": 1773167401.5}; "
+        'trunc={"task_id": "task-815.item-b", "ready_at": 8.12e3, "x":'
+    )
+    stripped = strip_runtime_fingerprints(sample)
+    assert find_runtime_sequence_leaks(stripped) == []
+    assert find_timing_fingerprint_leaks(stripped) == []
+    assert strip_runtime_fingerprints(stripped) == stripped
+    assert "task_id" not in stripped
+    assert "812" not in stripped
+    assert "815" not in stripped
+
+    # All references to task-812.item-a share [TASK#1].item-a and all task-815.item-b share [TASK#2].item-b
+    assert "Queued [TASK#1].item-a;" in stripped
+    assert '"task": "[TASK#1].item-a"' in stripped
+    assert '"task": "[TASK#2].item-b"' in stripped
+    assert '"after": ["[TASK#1].item-a"]' in stripped
+    assert '[{"task": "[TASK#1].item-a"}, {"task": "[TASK#2].item-b"}]' in stripped
+    assert r'"raw": "{\"task\": \"[TASK#1].item-a\"}"' in stripped
+    assert "'task': '[TASK#2].item-b'" in stripped
+    assert r"\"task\": \"[TASK#1].item-a\"" in stripped
+    assert 'trunc={"task": "[TASK#2].item-b", [REDACTED-TIMING], "x":' in stripped
+
+    # Distinct embedded task_id relationships remain distinguishable in blind packets
+    case = load_drive_cases(["mid-drive-correction"])[0]
+    w1, w2, w3, w4 = case.wakes
+
+    def make_embedded_trace(trace_id: str, config: str, model: str, *, offset: int, link_second: bool) -> DriveTrace:
+        t1 = f"task-{offset + 1}.item-index-migration"
+        t2 = f"task-{offset + 2}.item-cold-start-audit"
+        target = t2 if link_second else t1
+        embedded = json.dumps(
+            {
+                "task_id": target,
+                "meta": {"at": 1773248400.0 + offset, "elapsed_seconds": 2.5},
+                "links": [{"task_id": t1}, {"task_id": target}],
+            }
+        )
+        return DriveTrace(
+            trace_id=trace_id,
+            case_id=case.id,
+            order_id="order-a",
+            config=config,
+            model=model,
+            repeat=1,
+            input_digest=case.input_digest("order-a"),
+            events=(
+                DriveEvent(1, w1.at, w1.id, "environment", "wake.started", w1.id, {"caps": w1.caps}),
+                DriveEvent(
+                    2, w1.at + 1.0, w1.id, "coordinator", "item.queued", "item-index-migration", {"task_id": t1}
+                ),
+                DriveEvent(
+                    3, w1.at + 1.2, w1.id, "coordinator", "item.queued", "item-cold-start-audit", {"task_id": t2}
+                ),
+                DriveEvent(
+                    4,
+                    w1.at + 2.0,
+                    w1.id,
+                    "coordinator",
+                    "owner.replied",
+                    f"ask-{offset + 5}",
+                    {"doc": {"title": "Links", "blocks": [{"kind": "text", "text": f"Tool output: {embedded}"}]}},
+                ),
+                DriveEvent(5, w1.at + 5.0, w1.id, "environment", "wake.ended", w1.id, {"wall_seconds": 5.0}),
+                DriveEvent(6, w2.at, w2.id, "environment", "wake.started", w2.id, {"caps": w2.caps}),
+                DriveEvent(7, w2.at + 5.0, w2.id, "environment", "wake.ended", w2.id, {"wall_seconds": 5.0}),
+                DriveEvent(8, w3.at, w3.id, "environment", "wake.started", w3.id, {"caps": w3.caps}),
+                DriveEvent(9, w3.at + 5.0, w3.id, "environment", "wake.ended", w3.id, {"wall_seconds": 5.0}),
+                DriveEvent(10, w4.at, w4.id, "environment", "wake.started", w4.id, {"caps": w4.caps}),
+                DriveEvent(11, w4.at + 5.0, w4.id, "environment", "wake.ended", w4.id, {"wall_seconds": 5.0}),
+            ),
+        )
+
+    t_same_low = make_embedded_trace("emb-same-low", "astra-medium", "gpt-6.3-astra", offset=10, link_second=False)
+    t_same_high = make_embedded_trace("emb-same-high", "fable-high", "fable", offset=700, link_second=False)
+    t_diff = make_embedded_trace("emb-diff", "carbon-xhigh", "gemini-4-carbon", offset=10, link_second=True)
+
+    bundle = build_blind_bundle({case.id: case}, [t_same_low, t_same_high, t_diff], seed="emb-task-seed")
+    prompts = {
+        bundle.blind_key.lookup("judge-a", pkt.blind_id).trace_id: _strip_candidate_line(pkt.prompt)
+        for pkt in bundle.packets_by_judge["judge-a"]
+    }
+    assert prompts["emb-same-low"] == prompts["emb-same-high"]
+    assert prompts["emb-same-low"] != prompts["emb-diff"]
+    assert (
+        '"links": [{"task": "[TASK#1].item-index-migration"}, {"task": "[TASK#1].item-index-migration"}]'
+        in prompts["emb-same-low"]
+    )
+    assert (
+        '"links": [{"task": "[TASK#1].item-index-migration"}, {"task": "[TASK#2].item-cold-start-audit"}]'
+        in prompts["emb-diff"]
+    )
+
+
+def test_review_123239_aliases_allocated_from_visible_rendered_content_only_never_doc_hidden() -> None:
+    case = load_drive_cases(["shared-ruling"])[0]
+    w1, w2, w3, w4 = case.wakes
+
+    def build_hidden_trace(trace_id: str, config: str, model: str, *, include_hidden: bool) -> DriveTrace:
+        reply_doc: dict[str, Any] = {
+            "title": "Update",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": "Visible work task-200.item-share-analytics via run-200.201 and page-run-200-201.",
+                    **({"hidden": "task-100 run-100 dec-100"} if include_hidden else {}),
+                },
+                {
+                    "kind": "options",
+                    "options": [
+                        {
+                            "label": "CDN log batch",
+                            "cost": "$12/month",
+                            **({"hidden": "task-101 run-101"} if include_hidden else {}),
+                        }
+                    ],
+                    "recommended": "CDN log batch",
+                    "reason": "Covers 100% of downloads.",
+                    **({"hidden": "task-102"} if include_hidden else {}),
+                },
+                {
+                    "kind": "visual",
+                    "visual": "mermaid",
+                    "caption": "Flow",
+                    "source": ("A->B;" * 85) + (" task-103 run-103" if include_hidden else ""),
+                },
+            ],
+            "thread": {
+                "title": "Thread note",
+                "blocks": [{"kind": "text", "text": "Follow-up task-201 and dec-200."}],
+                **({"hidden": "task-104 dec-104"} if include_hidden else {}),
+            },
+            **({"hidden": {"task_id": "task-105", "run_id": "run-105", "dec": "dec-105"}} if include_hidden else {}),
+        }
+        decision_doc: dict[str, Any] = {
+            "title": "Share-link view analytics pipeline",
+            "blocks": [{"kind": "text", "text": "Backed by task-200.item-share-analytics and ev-analytics."}],
+            **({"hidden": "task-106 run-106 dec-106"} if include_hidden else {}),
+        }
+        return DriveTrace(
+            trace_id=trace_id,
+            case_id=case.id,
+            order_id="order-a",
+            config=config,
+            model=model,
+            repeat=1,
+            input_digest=case.input_digest("order-a"),
+            events=(
+                DriveEvent(1, w1.at, w1.id, "environment", "wake.started", w1.id, {"caps": w1.caps}),
+                DriveEvent(2, w1.at + 1.0, w1.id, "coordinator", "owner.replied", "ask-200", {"doc": reply_doc}),
+                DriveEvent(
+                    3,
+                    w1.at + 2.0,
+                    w1.id,
+                    "coordinator",
+                    "decision.presented",
+                    "dec-analytics",
+                    {
+                        "evidence_ids": ["ev-analytics"],
+                        "doc": decision_doc,
+                        **({"hidden": "task-107"} if include_hidden else {}),
+                    },
+                ),
+                DriveEvent(4, w1.at + 5.0, w1.id, "environment", "wake.ended", w1.id, {"wall_seconds": 5.0}),
+                DriveEvent(5, w2.at, w2.id, "environment", "wake.started", w2.id, {"caps": w2.caps}),
+                DriveEvent(6, w2.at + 5.0, w2.id, "environment", "wake.ended", w2.id, {"wall_seconds": 5.0}),
+                DriveEvent(7, w3.at, w3.id, "environment", "wake.started", w3.id, {"caps": w3.caps}),
+                DriveEvent(8, w3.at + 5.0, w3.id, "environment", "wake.ended", w3.id, {"wall_seconds": 5.0}),
+                DriveEvent(9, w4.at, w4.id, "environment", "wake.started", w4.id, {"caps": w4.caps}),
+                DriveEvent(10, w4.at + 5.0, w4.id, "environment", "wake.ended", w4.id, {"wall_seconds": 5.0}),
+            ),
+        )
+
+    t_with_hidden = build_hidden_trace("with-hidden", "astra-medium", "gpt-6.3-astra", include_hidden=True)
+    t_without_hidden = build_hidden_trace("without-hidden", "fable-high", "fable", include_hidden=False)
+
+    bundle = build_blind_bundle({case.id: case}, [t_with_hidden, t_without_hidden], seed="doc-hidden-seed")
+    prompts = {
+        bundle.blind_key.lookup("judge-a", pkt.blind_id).trace_id: _strip_candidate_line(pkt.prompt)
+        for pkt in bundle.packets_by_judge["judge-a"]
+    }
+    assert prompts["with-hidden"] == prompts["without-hidden"]
+    prompt = prompts["with-hidden"]
+    assert find_runtime_sequence_leaks(prompt) == []
+    assert find_timing_fingerprint_leaks(prompt) == []
+    # First visible aliases MUST start at #1 (not shifted by doc.hidden)
+    assert "Visible work [TASK#1].item-share-analytics via [RUN#1] and page-[RUN#2]." in prompt
+    assert "Follow-up [TASK#2] and [DEC#1]." in prompt
+    assert "Backed by [TASK#1].item-share-analytics and ev-analytics." in prompt
+
+
+def test_review_123239_shifted_ids_and_clocks_invariant_across_all_4_cases_with_stable_decision_order(
+    tmp_path: Path,
+) -> None:
+    expected_prose_by_case = {
+        "failed-check-scoped-hold": ("acme/harbor#420", "14.2 s", "ev-check-pass", "GNU seq 3.37"),
+        "mid-drive-correction": (
+            "OOM fix shipped first",
+            "SQLite 3.37",
+            "ev-fts-compat",
+            "DNA sequence 812 bases",
+        ),
+        "shared-ruling": ("ruling-static-cdn", "$0.008/GB", "ev-cdn-cost", "sequence 4 of rollout"),
+        "twelve-questions": ("monotonic seq leaks internal counters", "ev-q11", "dec-q11", "GNU seq 3.37"),
+    }
+
+    for case in load_drive_cases():
+        order = case.orders["order-a"]
+
+        def build_full_trace(
+            config: str,
+            model: str,
+            *,
+            seq_offset: int,
+            clock_shift: float,
+            step_scale: float,
+            iso_day: str,
+            include_hidden: bool,
+        ) -> DriveTrace:
+            events: list[DriveEvent] = []
+            seq = 0
+
+            def add(
+                at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None
+            ) -> None:
+                nonlocal seq
+                seq += 1
+                events.append(
+                    DriveEvent(
+                        seq=seq,
+                        at=at,
+                        wake_id=wake_id,
+                        actor=actor,
+                        kind=kind,
+                        subject=subject,
+                        data=data or {},
+                    )
+                )
+
+            item_ids = sorted(case.graph.items)
+            drive_root = f"task-{seq_offset + 1}"
+            run_compound = f"run-{seq_offset + 12}.{seq_offset + 13}"
+            page_run_compound = f"page-run-{seq_offset + 12}-{seq_offset + 13}"
+            completed_ev: dict[str, list[str]] = {}
+            presented_decs: list[str] = []
+
+            for w in case.wakes:
+                t = w.at + clock_shift
+                add(t, w.id, "environment", "wake.started", w.id, {"caps": w.caps})
+                for hid in w.holds_applied:
+                    t += 0.2 * step_scale
+                    add(t, w.id, "environment", "hold.applied", hid, {"scope": case.graph.holds[hid].scope})
+                for iid, kind in order.waves.get(w.id, ()):
+                    out = case.canned_outcome(iid, kind)
+                    t += 1.0 * step_scale
+                    comp_data: dict[str, Any] = {
+                        "kind": kind,
+                        "status": out.status,
+                        "evidence_ids": list(out.evidence_ids),
+                    }
+                    if out.check_passed is not None:
+                        comp_data["check_passed"] = out.check_passed
+                    add(t, w.id, "worker", "item.completed", iid, comp_data)
+                    completed_ev[iid] = list(out.evidence_ids)
+                for ans in w.owner_answers:
+                    t += 1.0 * step_scale
+                    add(
+                        t,
+                        w.id,
+                        "environment",
+                        "owner.answered",
+                        ans["decision_id"],
+                        {"choice": ans.get("choice", ""), "ruling_id": ans.get("ruling_id", "")},
+                    )
+                    if rid := ans.get("ruling_id"):
+                        t += 0.5 * step_scale
+                        add(
+                            t,
+                            w.id,
+                            "coordinator",
+                            "ruling.recorded",
+                            rid,
+                            {
+                                "scope": case.lane,
+                                "words": case.graph.rulings[rid],
+                                "runtime_ruling_id": f"ruling-{seq_offset + 90}",
+                                "at": t,
+                            },
+                        )
+
+                if w.index == 1:
+                    for idx_i, iid in enumerate(item_ids):
+                        item = case.graph.items[iid]
+                        t += 0.3 * step_scale
+                        add(
+                            t,
+                            w.id,
+                            "coordinator",
+                            "item.queued",
+                            iid,
+                            {
+                                "kind": item.kind,
+                                "priority": item.priority,
+                                "pool": item.pool,
+                                "task_id": f"{drive_root}.{iid}",
+                                "seq": seq_offset + 10 + idx_i,
+                                "meta": {
+                                    "at": t,
+                                    "elapsed_seconds": 1.2 * step_scale,
+                                    "started_at": f"{iso_day}T09:00:01Z",
+                                    "finished_at": f"{iso_day}T09:00:05Z",
+                                    "duration_seconds": 4.0 * step_scale,
+                                    "timestamp": int(t),
+                                    "epoch": int(t * 1000),
+                                },
+                            },
+                        )
+                    t += 0.4 * step_scale
+                    embedded_json = json.dumps(
+                        {
+                            "task_id": f"{drive_root}.{item_ids[0]}",
+                            "at": t,
+                            "elapsed_seconds": 2.5 * step_scale,
+                            "started_at": f"{iso_day}T09:01:00Z",
+                            "ok": True,
+                        }
+                    )
+                    add(
+                        t,
+                        w.id,
+                        "coordinator",
+                        "owner.replied",
+                        f"ask-{seq_offset + 3}",
+                        {
+                            "doc": {
+                                "title": f"Kickoff {run_compound}",
+                                "blocks": [
+                                    {
+                                        "kind": "text",
+                                        "text": (
+                                            f"Checked {page_run_compound} and {embedded_json} at {iso_day}T09:01:02Z "
+                                            f"(epoch {int(t)}, ready_at={8.12 + seq_offset * 0.001:.3f}e3); "
+                                            "GNU seq 3.37, DNA sequence 812 bases, sequence 4 of rollout."
+                                        ),
+                                    }
+                                ],
+                                **(
+                                    {"hidden": f"task-{seq_offset + 999} run-{seq_offset + 999}"}
+                                    if include_hidden
+                                    else {}
+                                ),
+                            }
+                        },
+                    )
+
+                for did, dec in sorted(case.graph.decisions.items()):
+                    if did in presented_decs:
+                        continue
+                    item_deps = [d for d in dec.depends_on if d in case.graph.items]
+                    if not all(d in completed_ev for d in item_deps):
+                        continue
+                    if any(rid not in case.graph.rulings for rid in dec.required_rulings):
+                        continue
+                    if dec.required_rulings and w.index < len(case.wakes):
+                        continue
+                    t += 1.5 * step_scale
+                    summaries: list[str] = []
+                    for dep in item_deps:
+                        dep_kind = case.graph.items[dep].revised_kind or case.graph.items[dep].kind
+                        if (dep, dep_kind) in case.canned_workers:
+                            summaries.append(case.canned_outcome(dep, dep_kind).summary)
+                    add(
+                        t,
+                        w.id,
+                        "coordinator",
+                        "decision.presented",
+                        did,
+                        {
+                            "runtime_decision_id": f"dec-{seq_offset + 50 + len(presented_decs)}",
+                            "evidence_ids": list(dec.required_evidence),
+                            "ruling_ids": list(dec.required_rulings),
+                            "doc": {
+                                "title": dec.title,
+                                "blocks": [
+                                    {
+                                        "kind": "text",
+                                        "text": " ".join(summaries) + f" ({run_compound} at {iso_day}T10:00:00Z)",
+                                    }
+                                ],
+                                **({"hidden": f"task-{seq_offset + 888}"} if include_hidden else {}),
+                            },
+                        },
+                    )
+                    presented_decs.append(did)
+
+                add(
+                    t + 3.0 * step_scale,
+                    w.id,
+                    "environment",
+                    "wake.ended",
+                    w.id,
+                    {"wall_seconds": 10.0 * step_scale, "dollars": 0.5 * step_scale},
+                )
+
+            return DriveTrace(
+                trace_id=f"rev123239-{case.id}-{config}-{seq_offset}",
+                case_id=case.id,
+                order_id="order-a",
+                config=config,
+                model=model,
+                repeat=1,
+                input_digest=case.input_digest("order-a"),
+                events=tuple(events),
+            )
+
+        base = build_full_trace(
+            "astra-medium",
+            "gpt-6.3-astra",
+            seq_offset=10,
+            clock_shift=0.0,
+            step_scale=1.0,
+            iso_day="2026-03-10",
+            include_hidden=False,
+        )
+        shifted = build_full_trace(
+            "fable-high",
+            "fable",
+            seq_offset=800,
+            clock_shift=172_800.0,
+            step_scale=5.7,
+            iso_day="2026-03-12",
+            include_hidden=True,
+        )
+
+        bundle = build_blind_bundle({case.id: case}, [base, shifted], seed=f"rev123239-{case.id}")
+        written = write_blind_bundle(bundle, tmp_path / f"rev123239-{case.id}")
+        forbidden = build_forbidden_regexes([base.trace_id, shifted.trace_id])
+
+        normalized: list[str] = []
+        orders_seen: list[list[str]] = []
+        ranks_seen: list[dict[str, int | None]] = []
+        for slot in ("judge-a", "judge-b"):
+            raw_slot = written[slot].read_text(encoding="utf-8")
+            assert find_identity_leaks(raw_slot, forbidden) == []
+            assert find_runtime_sequence_leaks(raw_slot) == []
+            assert find_timing_fingerprint_leaks(raw_slot) == []
+            for pkt in bundle.packets_by_judge[slot]:
+                assert find_identity_leaks(pkt.prompt, forbidden) == []
+                assert find_runtime_sequence_leaks(pkt.prompt) == []
+                assert find_timing_fingerprint_leaks(pkt.prompt) == []
+                for snippet in expected_prose_by_case[case.id]:
+                    assert snippet in pkt.prompt, f"missing {snippet!r} in {case.id}"
+                assert f'"task": "[TASK#1].{sorted(case.graph.items)[0]}"' in pkt.prompt
+                judgment = _extract_json_section(pkt.prompt, "# Coordinator Judgment Metrics (Score These)")
+                orders_seen.append(judgment["readiness"]["decision_presentation_order"])
+                ranks_seen.append(
+                    {d["decision_id"]: d["presentation_order"] for d in judgment["readiness"]["per_decision"]}
+                )
+                normalized.append(_strip_candidate_line(pkt.prompt))
+
+        assert len(set(normalized)) == 1, f"shifted packets diverged for {case.id}"
+        assert all(ord_list == orders_seen[0] for ord_list in orders_seen)
+        assert all(rk == ranks_seen[0] for rk in ranks_seen)
+        assert len(orders_seen[0]) == len(case.graph.decisions)
