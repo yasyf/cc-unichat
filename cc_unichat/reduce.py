@@ -107,16 +107,17 @@ def post_key(post: Post) -> tuple[int, int, float, str]:
     return (0, int(n), post.at, post.id) if n else (1, 0, post.at, post.id)
 
 
+def paged(sub: Subject | None) -> str | None:
+    return None if sub is None or isinstance(sub, Ask | Post | Run) else getattr(sub, "about", None)
+
+
 def answered_in_thread(state: State, ask: Ask) -> bool:
     get, src = state.subjects.get, permalink(ask.source, True) if ask.source.startswith((WEB, "https://")) else None
     seen = {p.id for p in told(state, ask)}
     for p in state.of(Post):
         if p.returned or p.gone or not (p.ref or p.open) or "task" in p.doc:
             continue
-        x = get(p.about)
-        mine = p.id in seen or (
-            not isinstance(x, Ask | Post | Run) and owning(state, getattr(x, "about", "") or "") == ask
-        )
+        mine = p.id in seen or owning(state, paged(get(p.about)) or "") == ask
         if mine and (src is None or permalink(p.ref or p.to, True) == src):
             return True
     return False
@@ -146,22 +147,26 @@ def thread_key(p: Post) -> str:
     return permalink(p.to if (p.to or "").startswith("https://") else p.ref, True) or ""
 
 
-def root_blocked(subjects: Mapping[str, Subject], post: Post, folding: Collection[str] = ()) -> bool:
+def fold_blocked(subjects: Mapping[str, Subject], post: Post, folding: Collection[str] = ()) -> str | None:
+    refs = (*Doc.of(post.doc).refs, paged(subjects.get(post.about)) or "")
+    if cid := next((t for t in refs if isinstance(d := subjects.get(t), Decision) and d.open), None):
+        return f"{post.id} carries open decision {cid}'s buttons"
     if not (is_root(post) and (k := thread_key(post))):
-        return False
+        return None
     live = [p for p in subjects.values() if isinstance(p, Post) and p.ref and not (p.gone or p.folded)]
     live = [p for p in live if p.channel == post.channel and p.id not in folding]
     if not (under := [q for q in live if not is_root(q) and thread_key(q) == k]):
-        return False
+        return None
     decs = {d.id for q in under if isinstance(d := subjects.get(q.about), Decision) and d.open}
     hidden = any(not any(p.about == id and is_root(p) and is_card(p, subjects[id]) for p in live) for id in decs)
     later = any(is_root(q) and q.about == post.about and post_key(q) > post_key(post) for q in live)
-    return hidden or (any(q.about == post.about for q in under) and not later)
+    blocked = hidden or (any(q.about == post.about for q in under) and not later)
+    return f"{post.id} is a thread root whose only covering post is in its own thread" if blocked else None
 
 
 def place(state: State, about: str, to: str | None = None, apart: bool = False) -> str | None:
     sub, lane = (get := state.subjects.get)(about), lane_of(state, about)
-    under = None if sub is None or isinstance(sub, Ask | Post | Run) else getattr(sub, "about", None)
+    under = paged(sub)
     ask = owning(state, about) or (owning(state, under) if under else None)
     ch = state[lane].channel if lane and lane in state.subjects else model.dashboard(about)
     web, s = ch.startswith(WEB), ask.source if ask is not None else ""
@@ -290,17 +295,15 @@ def follow_cover(state: State, id: str, cur: str | None, links: Mapping[str, str
 
 
 def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str, str] | None = None) -> Result:
-    effects, plan, cmap, ids = [], {}, covers or {}, list(dict.fromkeys(fold))
+    plan, cmap, ids = {}, covers or {}, list(dict.fromkeys(fold))
     for id in sorted(ids, key=lambda i: post_key(state[i]), reverse=True):
         p = state[id]
-        if p.gone or (p.folded and valid_cover(state, p, p.cover)) or root_blocked(state.subjects, p, {*plan, id}):
+        if p.gone or (p.folded and valid_cover(state, p, p.cover)) or fold_blocked(state.subjects, p, {*plan, id}):
             continue
         if live := valid_cover(state, p, follow_cover(state, id, cmap.get(id), plan)):
             plan[id] = live
-    for id in (i for i in ids if i in plan):
-        state, more = fold_posts(state, event, [state[id]], plan[id])
-        effects += more
-    return state, effects
+    folded = [replace(state[i], folded=True, cover=plan[i], kept=False) for i in ids if i in plan]
+    return sync_posts(state, event, folded)
 
 
 def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
