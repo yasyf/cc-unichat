@@ -113,17 +113,15 @@ def say(state: State, event: Event) -> Result:
         state, closed = withdraw(state, event, withdrawn, withdrawal(state, data["doc"], withdrawn))
         state, woken = settle(state, state[withdrawn].lane, event)
         effects = [*closed, *woken]
-    operator = ("run", None) in data.items() and (lane := reduce.lane_of(state, event.subject))
-    if operator:
+    lane = reduce.lane_of(state, event.subject) if ("run", None) in data.items() else None
+    if operator := reduce.has_work(state, lane, event.subject if kw["done"] else None):
         state = reduce.deliver(state, lane, event, ask.id if (ask := reduce.owning(state, event.subject)) else None)
     d, ch = {k: post.doc[k] for k in post.doc if k != "thread"}, any(type(b) is Change for b in Doc.of(post.doc).blocks)
     state, more = (publish if ch else released)(state, event, post)
     more += [] if ch else [Effect("judge", {"question": "advice", "about": post.id})]
     more += [] if ch or "task" in d else [Effect("rewrite", {"post": post.id, "doc": d})]
-    if operator:
-        state, woken = settle(state, lane, event)
-        more = [*more, *woken]
-    return state, [*effects, *more]
+    state, woken = settle(state, lane, event) if operator else (state, [])
+    return state, [*effects, *more, *woken]
 
 
 core_published = HANDLERS["post.published"]
@@ -166,8 +164,7 @@ core_failed = HANDLERS["effect.failed"]
 @on("effect.failed")
 def failed(state: State, event: Event) -> Result:
     state, effects = core_failed(state, event)
-    refused = event.data.get("refused")
-    if event.data["kind"] != "publish" or refused is None or not state[refused["post"]].open:
+    if event.data["kind"] != "publish" or not (refused := event.data.get("refused")) or not state[refused["post"]].open:
         return state, effects
     why = f"it could not be delivered, and sending it again would fail the same way: {event.data['error']}"
     state, more = returned(state, event, state[refused["post"]], [why])
@@ -183,7 +180,5 @@ def released(state: State, event: Event, post: Post) -> Result:
     if isinstance(about, Ask) and post.done:
         return state.put(replace(about, wait=until(post.id))), effects
     found, lane = reduce.owning(state, post.about), reduce.lane_of(state, post.about)
-    if found is None or not state[found.id].open or lane is None:
-        return state, effects
-    state, more = settle(state, lane, event)
+    state, more = settle(state, lane, event) if found and found.open and lane else (state, [])
     return state, [*effects, *more]

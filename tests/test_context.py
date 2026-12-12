@@ -538,8 +538,16 @@ async def test_failed_context_write_and_read_wake_lane_with_identity(
     rk, rs, rd = await context.read(read_out[0][0], read_out[0][1], state)
     assert rk == "context.failed" and rd["op"] == "context.read" and rd["number"] == 4
     state, read_woke = log.append(state, 7.0, rk, rs, rd)
-    assert [e.kind for _, e in read_woke] == ["run.start"]
-    state, _ = log.append(state, 8.0, "run.ended", read_woke[0][1].data["run"], {"outcome": "ok"})
+    assert read_woke == [] and state.defects == {"context.failed:context.read": 1}
+
+    state, asked = log.append(state, 7.5, "lane.asked", "lane-store", {"text": "active work"})
+    state, _ = log.append(state, 7.6, "run.ended", asked[0][1].data["run"], {"outcome": "ok"})
+    state, read_out2 = log.append(state, 7.7, "context.merged", "o/docs", {"commit": "deadbeef", "number": 5})
+    rk2, rs2, rd2 = await context.read(read_out2[0][0], read_out2[0][1], state)
+    assert rk2 == "context.failed" and rd2["op"] == "context.read" and rd2["number"] == 5
+    state, active_woke = log.append(state, 7.8, rk2, rs2, rd2)
+    assert [e.kind for _, e in active_woke] == ["run.start"]
+    state, _ = log.append(state, 8.0, "run.ended", active_woke[0][1].data["run"], {"outcome": "ok"})
 
     state, out2 = log.append(state, 9.0, "context.put", "lane-store", {"name": "c2.md", "text": chunk})
     eff_id = out2[0][0]
@@ -547,7 +555,7 @@ async def test_failed_context_write_and_read_wake_lane_with_identity(
         state, 10.0, "effect.failed", eff_id, {"kind": "context.write", "error": "Refused('blocked')"}
     )
     assert state["store-v2/CH02"].status == "failed"
-    assert state.defects == {"effect.failed:context.write": 1}
+    assert state.defects == {"context.failed:context.read": 1, "effect.failed:context.write": 1}
     assert [e.kind for _, e in ef_woke] == ["run.start"]
     ef_payload = json.loads(run.prompt(state, ef_woke[0][1].data))
     assert ef_payload["events"][0]["context"]["record"] == "store-v2/CH02"
