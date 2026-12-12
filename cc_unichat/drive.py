@@ -9,7 +9,7 @@ from typing import Any
 
 from . import doc, reduce
 from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, deps, latest_run, seq
-from .model import OWNER, Ask, Event, Lane, State, Subject, Task, until
+from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 TASK_ROLES = frozenset(r for r in PROFILES["role"] if r not in ("owner", "side"))
@@ -536,6 +536,126 @@ def compile_drive(
     return {"deliverable": deliverable, "kinds": kinds, "items": specs, "first_generation": gen0, "limits": limits}
 
 
+def node_unchanged(cur: Subject | None, nid: str, active: set[str], fp: str, rnd: int, prev: str, dirty: bool) -> bool:
+    return (
+        isinstance(cur, Task)
+        and nid in active
+        and cur.outcome != "superseded"
+        and cur.needs.get("fp") == fp
+        and cur.needs.get("round", 0) == rnd
+        and cur.after == (prev,)
+        and not dirty
+    )
+
+
+def node_diff(
+    subjects: Mapping[str, Subject], work: Task, cjobs: Sequence[Mapping[str, Any]], rev: Mapping[str, Any] | None
+) -> tuple[list[str], list[str], list[str], str, str, set[str]]:
+    old_ids = [*(work.needs.get("checks") or ()), *([r] if (r := work.needs.get("review")) else ())]
+    specs = [(f"{work.id}.check.{c['id']}", c["fp"]) for c in cjobs]
+    specs += [(f"{work.id}.review", rev["fp"])] if rev else []
+    wanted, active, rnd = {nid for nid, _ in specs}, set(old_ids), work.needs.get("round", 0)
+    dirty, prev, changed = False, work.id, []
+    for nid, fp in specs:
+        if not node_unchanged(subjects.get(nid), nid, active, fp, rnd, prev, dirty):
+            dirty = True
+            changed.append(nid)
+        prev = nid
+    return old_ids, changed, [i for i in old_ids if i not in wanted], work.needs.get("gate") or work.id, prev, wanted
+
+
+def is_teardown(subjects: Mapping[str, Subject], task: Task) -> bool:
+    work = subjects.get(task.needs.get("work") or "")
+    return any(
+        isinstance(t, Task) and bool(t.needs.get("always_after") or t.needs.get("cleanup_for")) for t in (task, work)
+    )
+
+
+def kind_plan(
+    subjects: Mapping[str, Subject], lane_id: str, name: str, merged: Mapping[str, Any], chk: Chk
+) -> list[tuple[Task, list[dict[str, str]], list[dict[str, Any]], dict[str, Any] | None]]:
+    works = [
+        s
+        for s in subjects.values()
+        if isinstance(s, Task) and s.lane == lane_id and s.needs.get("node") == "work" and s.needs.get("kind") == name
+    ]
+    return [
+        (w, *resolve_checks(merged | (w.needs.get("overrides") or {}), w.id, chk, repo=w.repo))
+        for w in sorted(works, key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id))
+    ]
+
+
+def preflight_edits(
+    subjects: Mapping[str, Subject],
+    lane_id: str,
+    edits: Sequence[tuple[Task, Sequence[Mapping[str, Any]], Mapping[str, Any] | None]],
+) -> str | None:
+    """Refuse check/review edits that interrupt live work, repeat teardown, or revive closed/finished work."""
+    affected = [
+        (work, *diff)
+        for work, cjobs, rev in sorted(edits, key=lambda x: (seq(x[0].id), x[0].needs.get("order", 0), x[0].id))
+        if (diff := node_diff(subjects, work, cjobs, rev))[1] or diff[2] or diff[4] != diff[3]
+    ]
+    if not affected:
+        return None
+    tasks = [s for s in subjects.values() if isinstance(s, Task)]
+    live_runs = {
+        s.about for s in subjects.values() if isinstance(s, Run) and s.open and s.held is None and s.role != "judge"
+    }
+    all_removed = {nid for _, _, _, rem, *_ in affected for nid in rem}
+    repoint = {old_g: (new_g, wanted) for _, _, _, _, old_g, new_g, wanted in affected if new_g != old_g}
+    roots = {new_g for _, _, _, _, _, new_g, _ in affected}
+    active_tasks = [t for t in tasks if t.outcome != "superseded" and t.id not in all_removed]
+
+    def vdeps(t: Task) -> tuple[str, ...]:
+        return tuple(repoint[d][0] if d in repoint and t.id not in repoint[d][1] else d for d in deps(t))
+
+    seen, frontier = set(roots), set(roots)
+    ordered = sorted(
+        (t for t in active_tasks if t.id in roots and any(d in repoint and t.id not in repoint[d][1] for d in deps(t))),
+        key=lambda t: (seq(t.id), t.id),
+    )
+    while frontier:
+        nxt = [t for t in active_tasks if t.id not in seen and any(d in frontier for d in vdeps(t))]
+        frontier = {t.id for t in nxt}
+        seen |= frontier
+        ordered.extend(sorted(nxt, key=lambda t: (seq(t.id), t.id)))
+
+    def role_lbl(t: Task) -> str:
+        return "teardown" if is_teardown(subjects, t) else "dependent"
+
+    for w, _, chg, rem, *_ in affected:
+        if is_teardown(subjects, w) and w.id in live_runs:
+            return f"cannot interrupt running teardown {w.id}"
+        if rid := next((nid for nid in (*chg, *rem) if nid in live_runs), None):
+            return f"cannot interrupt running {rid}"
+    if rt := next((t for t in ordered if t.id in live_runs), None):
+        return f"cannot interrupt running {role_lbl(rt)} {rt.id}"
+    for w, old, chg, rem, *_ in affected:
+        if not w.open and w.outcome != "ok":
+            return f"cannot edit {w.id}: already {w.outcome}"
+        for nid in dict.fromkeys((*old, *chg, *rem)):
+            if isinstance(cur := subjects.get(nid), Task) and not cur.open and cur.outcome not in ("ok", "superseded"):
+                return f"cannot edit {w.id}: {nid} is already {cur.outcome}"
+    if ct := next((t for t in ordered if not t.open and t.outcome != "ok"), None):
+        return f"cannot reopen {ct.outcome} {role_lbl(ct)} {ct.id}"
+    all_touched = (*(w for w, *_ in affected), *ordered)
+    if td := next((t for t in all_touched if is_teardown(subjects, t) and not t.open), None):
+        return f"cannot reopen finished teardown {td.id} ({td.outcome})"
+
+    open_drives = {t.needs["drive"] for t in tasks if t.open and t.lane == lane_id and t.needs.get("drive") is not None}
+    open_asks = {t.ask for t in tasks if t.open and t.lane == lane_id}
+
+    def finished_drive(t: Task) -> str | None:
+        if isinstance(ask := subjects.get(t.ask), Ask) and not ask.open:
+            return f"closed ask {ask.id}"
+        if (did := t.needs.get("drive")) is not None:
+            return None if did in open_drives else f"finished drive {did}"
+        return None if t.open or t.ask in open_asks else f"finished drive {t.ask}"
+
+    return next((f"cannot edit {t.id}: {why}" for t in all_touched if (why := finished_drive(t))), None)
+
+
 def sync_nodes(
     state: State,
     event: Event,
@@ -570,15 +690,7 @@ def sync_nodes(
     wanted, active = {nid for nid, *_ in desired}, set(old_ids)
     for nid, role, brief, repo, ex in desired:
         cur = state.subjects.get(nid)
-        if not (
-            isinstance(cur, Task)
-            and nid in active
-            and cur.outcome != "superseded"
-            and cur.needs.get("fp") == ex["fp"]
-            and cur.needs.get("round", 0) == base["round"]
-            and cur.after == (prev,)
-            and not dirty
-        ):
+        if not node_unchanged(cur, nid, active, ex["fp"], base["round"], prev, dirty):
             dirty = True
             if isinstance(cur, Task):
                 state, e1 = reduce.fence_task(state, event, cur, after=(prev,))
@@ -648,7 +760,8 @@ def kind_rule(subjects: Mapping[str, Subject], lane_id: str, data: Mapping[str, 
         return f"unknown kind field(s): {', '.join(ex)}"
     if name not in ln.kinds and not any(data.get(k) is not None for k in KIND_FIELDS):
         return f"kind {name} needs at least one of {', '.join(KIND_FIELDS)}"
-    issues, merged = [], merge_kind(ln.kinds.get(name), data)
+    issues, prev = [], ln.kinds.get(name)
+    merged = merge_kind(prev, data)
 
     def chk(ok: bool, item: str, msg: str, code: str = "schema") -> bool:
         if not ok:
@@ -658,7 +771,17 @@ def kind_rule(subjects: Mapping[str, Subject], lane_id: str, data: Mapping[str, 
     if "worker" in merged:
         parse_worker(merged["worker"], f"kinds.{name}", chk)
     resolve_checks(merged, f"kinds.{name}", chk)
-    return str(DriveError(issues)) if issues else None
+    if issues:
+        return str(DriveError(issues))
+    rec = kind_rec(name, merged, (prev["revision"] + 1) if prev else 1)
+    if prev and prev["digest"] == rec["digest"]:
+        return None
+    plan = kind_plan(subjects, lane_id, name, merged, chk)
+    return (
+        str(DriveError(issues))
+        if issues
+        else preflight_edits(subjects, lane_id, [(w, cj, rv) for w, _, cj, rv in plan])
+    )
 
 
 reduce.RULES["drive.started"] = drive_rule
@@ -700,15 +823,12 @@ def define_kind(state: State, event: Event) -> reduce.Result:
     rec = kind_rec(name, merged, (prev["revision"] + 1) if prev else 1)
     if prev and prev["digest"] == rec["digest"]:
         return state, []
+    plan = kind_plan(state.subjects, lane.id, name, merged, lambda *_: True)
+    if why := preflight_edits(state.subjects, lane.id, [(w, cj, rv) for w, _, cj, rv in plan]):
+        raise PermissionError(why)
     state, effects, roots = state.put(replace(lane, kinds={**lane.kinds, name: rec})), [], set()
-    works = [
-        t for t in state.of(Task) if t.lane == lane.id and t.needs.get("node") == "work" and t.needs.get("kind") == name
-    ]
-    for wid in [t.id for t in sorted(works, key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id))]:
-        work = state[wid]
-        over = work.needs.get("overrides") or {}
-        eff = {k: over[k] if k in over else merged[k] for k in KIND_KEYS if k in over or k in merged}
-        crit, cjobs, rev = resolve_checks(eff, work.id, lambda *_: True, repo=work.repo)
+    for planned, crit, cjobs, rev in plan:
+        work = state[planned.id]
         old_g = work.needs.get("gate") or work.id
         state, e1, dirty, new_g = sync_nodes(state, event, work, cjobs, rev, fencing=True)
         effects += e1
