@@ -450,6 +450,10 @@
       "default": true,
       "type": "str | None"
     },
+    "unverified": {
+      "default": true,
+      "type": "str | None"
+    },
     "verdict": {
       "default": true,
       "type": "str | None"

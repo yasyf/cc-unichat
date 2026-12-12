@@ -108,6 +108,7 @@ class Change(Subject):
     judging: str | None = None
     judged: float = 0.0
     queued: str | None = None
+    unverified: str | None = None
     past: str | None = None
     bypass: str | None = None
     idles: int = 0
@@ -224,6 +225,16 @@ class Repo:
         except RuntimeError as error:
             if not NOT_QUEUED.search(str(error)):
                 raise
+
+    async def queued(self, change: Change, pr: Mapping[str, Any]) -> bool | None:
+        """Whether the open change is still queued at its head, or None when queue status cannot be verified."""
+        if type(self).land is not Repo.land or type(self).withdraw is not Repo.withdraw:
+            return None
+        if "trunk" in self.config.get("follow", ()):
+            return None
+        if not isinstance(in_mq := pr.get("isInMergeQueue"), bool) or "autoMergeRequest" not in pr:
+            return None
+        return in_mq or pr["autoMergeRequest"] is not None
 
 
 def repo(name: str) -> Repo:
@@ -421,20 +432,26 @@ def offer(change: Change) -> dict[str, Any]:
 def advance(state: State, event: Event, change: Change, effects: list[Effect], tell: bool = False) -> Result:
     prior, updated = state.subjects.get(change.id), None
     if reduce.lane_stopped(state, change.lane):
+        read_queued = q if event.kind == "change.read" and isinstance(q := event.data.get("queued"), bool) else None
         dropped = (
             change.status != "open"
             or not change.queued
             or change.queued != change.head
             or (event.kind == "github" and event.data.get("action") == "dequeued")
             or (event.kind == "change.landing" and bool(event.data.keys() & {"error", "held", "stale"}))
+            or (event.kind == "change.read" and read_queued is False)
         )
+        owner = reduce.cleanup_target(state, change.lane, state[change.lane].cleanup_owner)
+        alert = not dropped and event.kind == "change.read" and read_queued is None and change.unverified != owner
         out = replace(
             change,
             wait=None if dropped else Wait(deadline=max(change.active, event.at) + IDLE),
             queued=None if dropped else change.queued,
+            judging=None if dropped else change.judging,
+            unverified=None if dropped else (owner if alert else change.unverified),
         )
         state = state.put(out)
-        if dropped and (prior is None or prior.open):
+        if (dropped and (prior is None or prior.open)) or alert:
             return reduce.notify_cleanup(state, event, change.lane)
         return state, [e for e in effects if e.kind == "change.read"]
     bypass = state.subjects.get(change.bypass) if change.bypass else None
@@ -833,6 +850,8 @@ def judged(state: State, event: Event) -> Result:
 
 
 def expired(state: State, event: Event, change: Change) -> Result:
+    if reduce.lane_stopped(state, change.lane):
+        return advance(state, event, replace(change, active=event.at, idles=change.idles + 1), [read(change)])
     if change.judging:
         return advance(state, event, revoked(change, {}), [])
     if checking(change, change.span):
@@ -900,6 +919,7 @@ def untapped(state: State, event: Event) -> Result:
 
 PULL = (
     "... on PullRequest { id repository { nameWithOwner } title body state headRefOid baseRefName headRefName"
+    " isInMergeQueue autoMergeRequest { enabledAt }"
     " comments(first: 100) { nodes { body } } files(first: 100) { totalCount nodes { path } } commits(last: 1) {"
     " nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {"
     " ... on CheckRun { name conclusion status detailsUrl } ... on StatusContext { context state } } } } } } } }"
@@ -952,6 +972,13 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
         at = (check.get("conclusion") or check.get("status") or check["state"]).lower()
         at = "unrun" if (job := unrun(home, check)) and job[1] in zero else at
         checks[name] = max(at, checks.get(name, at), key=worst) if admin else at
+    if change.queued and out["state"] == "open" and out["head"] == change.queued:
+        try:
+            in_queue = await repo(change.repo).queued(change, pr)
+        except Exception:
+            in_queue = None
+        if isinstance(in_queue, bool):
+            out["queued"] = in_queue
     return "change.read", change.id, out | {"checks": checks} | extra
 
 

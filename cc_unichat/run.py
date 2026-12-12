@@ -186,6 +186,12 @@ def projection(state: State, about: str) -> dict[str, Any]:
     out |= ({"earlier_runs": earlier} if tries else {}) | {"rulings": [asdict(r) for r in applying]}
     if isinstance(subject, Task) and (cf := subject.needs.get("cleanup_for")):
         out["cleanup_runs"] = reduce.cleanup_runs(state, cf)
+        cs = [
+            {"id": c.id, "head": c.head, "queued": c.queued, "queue_status": "unknown" if c.unverified else "monitored"}
+            for c in state.live(Change)
+            if c.lane == cf and c.queued
+        ]
+        out |= {"cleanup_changes": cs} if cs else {}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
@@ -327,6 +333,12 @@ def returned(state: State, event: Event) -> dict[str, Any]:
     pid = f"post-{event.seq}" if event.kind == "say" else reduce.post_id(event) or event.subject
     if isinstance(p := state.subjects.get(pid), Post) and (p.returned or event.kind == "deadline.fired" and not p.open):
         return {"returned": list(p.returned) or [f"it could not be updated after {p.tries} tries"], "doc": p.doc}
+    if event.kind == "change.read" and isinstance(c := state.subjects.get(event.subject), Change):
+        if reduce.lane_stopped(state, c.lane):
+            q = event.data.get("queued")
+            status = "unknown" if c.open and c.unverified else "removed" if not c.open and q is False else c.status
+            status = "stale_head" if not c.open and status == "open" else status
+            return {"stopped_lane": c.lane, "queue_status": status} | ({"queued": c.queued} if c.queued else {})
     if event.kind == "effect.failed":
         op = state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
         if isinstance(op, context.Pending):
