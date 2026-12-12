@@ -49,11 +49,28 @@ def generations(state: State) -> dict[str, int]:
     return memo
 
 
-def dep_state(state: State, dep_id: str) -> str:
+def run_fenced(state: State, run: Run) -> bool:
+    return isinstance(t := state.subjects.get(run.about), Task) and seq(run.id) < t.needs.get("fence_seq", 0)
+
+
+def latest_run(state: State, task_id: str) -> Run | None:
+    t = state.subjects.get(task_id)
+    fence = t.needs.get("fence_seq", 0) if isinstance(t, Task) else 0
+    runs = [
+        r
+        for r in state.of(Run)
+        if r.about == task_id and r.role != "judge" and r.finished is not None and seq(r.id) >= fence
+    ]
+    return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
+
+
+def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
     match state.subjects.get(dep_id):
         case Task(role="parent"):
             return "invalid"
         case Task() as t:
+            if always:
+                return "ready" if not t.open or failed_ancestor(state, t) else "waiting"
             return "waiting" if t.open else "ready" if t.outcome == "ok" else (t.outcome or "failed")
         case Decision() as d:
             return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
@@ -62,9 +79,9 @@ def dep_state(state: State, dep_id: str) -> str:
 
 
 def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
-    waiting, failed = [], []
+    waiting, failed, always = [], [], set(task.needs.get("always_after") or ())
     for d in deps(task):
-        if (st := dep_state(state, d)) != "ready":
+        if (st := dep_state(state, d, always=d in always)) != "ready":
             (waiting if st == "waiting" else failed).append(d)
     return waiting, failed
 
@@ -107,9 +124,13 @@ def runnable(state: State, task: Task) -> bool:
 
 
 def queued(state: State) -> list[Task]:
-    busy, gens = {run.about for run in state.live(Run) if run.role != "judge"}, generations(state)
+    busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
+    gens = generations(state)
     waiting = [t for t in state.live(Task) if t.id not in busy and runnable(state, t)]
-    return sorted(waiting, key=lambda t: (t.rank, t.lane == META, -gens[t.id], -t.priority, seq(t.id)))
+    return sorted(
+        waiting,
+        key=lambda t: (t.rank, t.lane == META, -gens[t.id], -t.priority, seq(t.id), t.needs.get("order", 0), t.id),
+    )
 
 
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
@@ -117,8 +138,7 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
     for d in deps(task):
         match state.subjects.get(d):
             case Task(wait=None) as dep:
-                runs = [r for r in state.of(Run) if r.about == dep.id and r.role != "judge" and r.finished is not None]
-                last = max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
+                last = latest_run(state, dep.id)
                 row = {"id": dep.id, "kind": "task", "role": dep.role, "title": dep.title or dep.brief[:160]}
                 rows.append(
                     row
@@ -135,7 +155,7 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
 
 
 def seq(id: str) -> int:
-    head = id.split("-", 1)[1].split(".", 1)[0] if "-" in id else ""
+    head = id.split("-")[1].split(".")[0] if "-" in id else ""
     return int(head) if head.isdigit() else 0
 
 
@@ -154,10 +174,12 @@ def pool_cap(state: State, task: Task, pool: str) -> int:
 def running(state: State, task: Task) -> tuple[list[str], int]:
     if task.role == JOB:
         held = [r.id for r in state.live(Run) if r.role == JOB and r.held is None]
-        return held, pool_cap(state, task, "jobs")
-    pool = {t.id for t in state.of(Task) if t.lane == task.lane and t.role != JOB}
-    held = [r.id for r in state.live(Run) if r.about in pool and r.held is None and capped(r.role)]
-    return held, pool_cap(state, task, "agents")
+        cap = pool_cap(state, task, "jobs")
+    else:
+        pool = {t.id for t in state.of(Task) if t.lane == task.lane and t.role != JOB}
+        held = [r.id for r in state.live(Run) if r.about in pool and r.held is None and capped(r.role)]
+        cap = pool_cap(state, task, "agents")
+    return held, min(cap, int(lim)) if (lim := task.needs.get("pool_limit")) else cap
 
 
 def capped(role: str) -> bool:
