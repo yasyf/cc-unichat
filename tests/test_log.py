@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, clock, log, reduce, run, web
+from cc_unichat import cli, clock, hosts, log, reduce, run, web
 from cc_unichat.changes import Approval, Change, PastQueue
 from cc_unichat.context import Pending
 from cc_unichat.curate import Curation
@@ -1465,10 +1465,10 @@ def test_old_release_rows_without_workspace_load_with_none_and_refresh_schema(
         reopened.db.close()
 
 
-def test_old_rows_without_release_seq_and_run_handed_load_with_defaults_and_replay_cleanly(
+def test_old_rows_from_main_and_renamed_175_upgrade_to_stop_with_pending_handoffs_without_rebuild(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    db_path = tmp_path / "old-release-seq.db"
+    db_path = tmp_path / "upgrade-175-stop.db"
     events = Log(db_path)
     state, _ = events.append(
         State(),
@@ -1486,33 +1486,114 @@ def test_old_rows_without_release_seq_and_run_handed_load_with_defaults_and_repl
     base = {"run": "run-4", "role": "builder", "about": "task-4", "lane": "lane-a"}
     state, _ = events.append(state, 6.0, "run.held", "run-4", {**base, "stream": "/s/4.jsonl", "workspace": "w-1"})
     rel_id = f"release-run-4.{state.seq}"
-    assert state[rel_id].open and state[rel_id].seq == state.seq and state["run-4"].handed == frozenset({"w-1"})
+    assert state[rel_id].open and state[rel_id].seq == state.seq and state[rel_id].gen == state.seq
+    assert state["run-4"].handed == frozenset({"w-1"}) and not reduce.verified(state, state["run-4"], "w-1")
 
     # Rebuild from seq 0 matches persisted state identically.
     assert events.replay(rebuild=True) == state
 
+    stop_only = {
+        "Ask": ("stopped",),
+        "Lane": ("cleanup_owner", "stopped", "stopped_at", "stopped_seq"),
+        "Release": ("gen",),
+        "Run": ("claims", "late_local"),
+    }
+    # 1. Saved renamed #175 -> Stop upgrade WITH pending handoffs (Run.handed + live Release) without rebuild.
     saved = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
-    saved["Release"].pop("seq")
-    saved["Run"].pop("handed")
+    for cls, fields in stop_only.items():
+        for name in fields:
+            saved[cls].pop(name)
     events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved, sort_keys=True),))
-    raw_rel = json.loads(events.db.execute("select data from subjects where id = ?", (rel_id,)).fetchone()[0])
-    raw_rel.pop("seq")
-    events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_rel), rel_id))
-    raw_run = json.loads(events.db.execute("select data from subjects where id = ?", ("run-4",)).fetchone()[0])
-    raw_run.pop("handed")
-    events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_run), "run-4"))
+    for sid, fields in (
+        ("ask-2", stop_only["Ask"]),
+        ("lane-a", stop_only["Lane"]),
+        (rel_id, stop_only["Release"]),
+        ("run-4", stop_only["Run"]),
+    ):
+        raw = json.loads(events.db.execute("select data from subjects where id = ?", (sid,)).fetchone()[0])
+        for name in fields:
+            raw.pop(name)
+        events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw), sid))
     events.db.close()
 
-    old_recorded = json.loads(schema.PATH.read_text())
-    old_recorded["Release"].pop("seq")
-    old_recorded["Run"].pop("handed")
-    assert schema.check(old_recorded, schema.current()) == ([], ["Release.seq", "Run.handed"])
+    renamed_175 = json.loads(schema.PATH.read_text())
+    for cls, fields in stop_only.items():
+        for name in fields:
+            renamed_175[cls].pop(name)
+    assert schema.check(renamed_175, schema.current()) == (
+        [],
+        [
+            "Ask.stopped",
+            "Lane.cleanup_owner",
+            "Lane.stopped",
+            "Lane.stopped_at",
+            "Lane.stopped_seq",
+            "Release.gen",
+            "Run.claims",
+            "Run.late_local",
+        ],
+    )
 
     with monkeypatch.context() as mp:
         mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
         reopened = Log(db_path)
         loaded = reopened.replay()
-        assert loaded[rel_id].open and loaded[rel_id].seq == 0 and loaded["run-4"].handed == frozenset()
+        assert loaded[rel_id].open and loaded[rel_id].seq == 6 and loaded[rel_id].gen == 0
+        run4 = loaded["run-4"]
+        assert run4.handed == frozenset({"w-1"}) and run4.claims == {} and run4.late_local is False
+        assert not reduce.verified(loaded, run4, "w-1")
+        assert loaded["ask-2"].stopped is None and loaded["lane-a"].stopped is None
+        assert loaded["lane-a"].stopped_at is None and loaded["lane-a"].stopped_seq is None
+        assert loaded["lane-a"].cleanup_owner is None
         refreshed = json.loads(reopened.db.execute("select value from state where key = 'schema'").fetchone()[0])
-        assert refreshed["Release"]["seq"] == "int" and refreshed["Run"]["handed"] == "frozenset[str]"
+        assert refreshed["Run"]["handed"] == "frozenset[str]" and "released" not in refreshed["Run"]
+        assert refreshed["Run"]["claims"] == "Mapping[str, str]" and refreshed["Run"]["late_local"] == "bool"
+        assert refreshed["Release"]["gen"] == "int" and refreshed["Release"]["seq"] == "int"
+    # Continuing on the upgraded DB: stopping lane-a blocks on the pre-upgrade pending Release,
+    # never treats Run.handed as verified, and settles verified on host.released!
+    try:
+        after_stop, _ = reopened.append(loaded, 7.0, "lane.stopped", "lane-a", {"why": "halt"})
+        assert hosts.cleanup_blockers(after_stop, "lane-a") == {rel_id}
+        assert reduce.cleanup_runs(after_stop, "lane-a") == [
+            {
+                "id": "run-4",
+                "role": "builder",
+                "outcome": "stopped",
+                "host": None,
+                "pid": None,
+                "released": "releasing",
+                "workspace": "w-1",
+            }
+        ]
+        after_rel, _ = reopened.append(after_stop, 8.0, "host.released", rel_id, {"host": "m-1", "workspace": "w-1"})
+        assert rel_id not in after_rel.subjects and reduce.verified(after_rel, after_rel["run-4"], "w-1")
+        assert hosts.cleanup_blockers(after_rel, "lane-a") == set()
+        assert reduce.cleanup_runs(after_rel, "lane-a")[0]["released"] is True
+    finally:
         reopened.db.close()
+
+    # 2. Pre-#175 (main) -> Stop upgrade without rebuild also adds only defaulted fields.
+    main_recorded = json.loads(schema.PATH.read_text())
+    for cls, fields in (
+        ("Ask", ("stopped",)),
+        ("Lane", ("cleanup_owner", "stopped", "stopped_at", "stopped_seq")),
+        ("Release", ("gen", "seq")),
+        ("Run", ("claims", "handed", "late_local")),
+    ):
+        for name in fields:
+            main_recorded[cls].pop(name)
+    assert schema.check(main_recorded, schema.current()) == (
+        [],
+        [
+            "Ask.stopped",
+            "Lane.cleanup_owner",
+            "Lane.stopped",
+            "Lane.stopped_at",
+            "Lane.stopped_seq",
+            "Release.gen",
+            "Release.seq",
+            "Run.claims",
+            "Run.handed",
+            "Run.late_local",
+        ],
+    )

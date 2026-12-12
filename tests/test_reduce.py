@@ -14,7 +14,17 @@ from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Release, Run, State, Task, Wait, until
 from cc_unichat.pages import Page
-from cc_unichat.reduce import CHECK_LEASE, JUDGE_LEASE, PUBLISH_TRIES, RELEASE_TRIES, RUN_LEASE, deliver, place, reduce
+from cc_unichat.reduce import (
+    CHECK_LEASE,
+    JUDGE_LEASE,
+    PUBLISH_TRIES,
+    RELEASE_TRIES,
+    RUN_LEASE,
+    deliver,
+    place,
+    reduce,
+    verified,
+)
 from cc_unichat.run import projection
 from cc_unichat.spend import BUDGET, DEFAULT
 
@@ -2768,11 +2778,16 @@ def test_overlapping_release_claims_deduplicate_in_either_order_and_preserve_new
         sl("run.held", r1.id, **base, stream="/s/h1.jsonl", workspace="w-1")
         first_rel = f"release-{r1.id}.{sl.state.seq}"
         sl("host.released", first_rel, host="m-1", workspace="w-1")
-        # Raise ceiling -> unholds r1 and starts a new launch lifetime.
+        # Raise ceiling -> unholds r1 and starts a new launch lifetime (clears handed dedupe, preserves verified claim).
         sl("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 10.0}, meta=0.15, zone=DEFAULT["zone"])
-        assert sl.state[r1.id].held is None and sl.state[r1.id].handed == frozenset()
+        assert (
+            sl.state[r1.id].held is None
+            and sl.state[r1.id].handed == frozenset()
+            and verified(sl.state, sl.state[r1.id], "w-1")
+        )
         if mode == "normal":
             sl("run.started", r1.id, host="m-1", workspace="w-1", stream="/s/h2.jsonl", pid=8)
+            assert sl.state[r1.id].claims == {}
             assert releases(sl("run.ended", r1.id, outcome="ok")) == [
                 Effect("host.release", {"release": f"release-{r1.id}", "stream": "/s/h2.jsonl"})
             ]
@@ -2780,12 +2795,14 @@ def test_overlapping_release_claims_deduplicate_in_either_order_and_preserve_new
             assert releases(sl("run.ended", r1.id, outcome="unstarted", stream="", workspace="w-1")) == [
                 Effect("host.release", {"release": f"release-{r1.id}", "stream": ""})
             ]
+            assert not verified(sl.state, sl.state[r1.id], "w-1")
         else:
             sl("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone=DEFAULT["zone"])
             effs2 = sl("run.held", r1.id, **base, stream="/s/h2.jsonl", workspace="w-1")
             second_rel = f"release-{r1.id}.{sl.state.seq}"
             assert second_rel != first_rel
             assert releases(effs2) == [Effect("host.release", {"release": second_rel, "stream": "/s/h2.jsonl"})]
+            assert not verified(sl.state, sl.state[r1.id], "w-1")
 
     # 6. Ownership transfer: live run starting on w-1 retires open Release for w-1 without disturbing w-2,
     # and the new live owner releases w-1 when it ends.
