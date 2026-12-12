@@ -48,7 +48,7 @@ pre code { padding: 0; background: none; }
 .skip-link { position: fixed; z-index: 100; left: 20px; top: -80px; background: var(--accent); color: #fff; padding: 12px 20px; border-radius: 8px; }
 .skip-link:focus { top: 12px; color: #fff; }
 .app-shell { display: grid; grid-template-columns: 190px minmax(0, 1fr); min-height: 100dvh; }
-.sidebar { display: flex; flex-direction: column; height: 100dvh; min-width: 0; padding: 28px 16px 16px; border-right: 1px solid var(--line); background: #f1f3ef; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
+.sidebar { display: flex; flex-direction: column; min-height: 100dvh; min-width: 0; padding: 28px 16px 16px; border-right: 1px solid var(--line); background: #f1f3ef; overflow-x: hidden; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 0 10px 34px; font-size: 18px; font-weight: 650; letter-spacing: -.6px; }
 .brand-mark { display: grid; place-content: center; flex-shrink: 0; width: 31px; height: 33px; color: #fff; background: var(--accent); border-radius: 10px 10px 12px 12px; font-size: 29px; line-height: 1; font-weight: 500; padding-bottom: 5px; }
 .brand-owner { display: block; margin-top: 2px; color: var(--muted); font-size: 10px; font-weight: 450; letter-spacing: 0; }
@@ -88,7 +88,7 @@ pre code { padding: 0; background: none; }
 .status-dot.failed { background: var(--danger); }
 .status-dot.done { background: var(--accent); }
 .incident-dot { background: var(--danger); }
-.workspace { height: 100dvh; overflow-y: auto; min-width: 0; padding: 0 40px; scroll-padding-top: 24px; overscroll-behavior-y: contain; }
+.workspace { min-height: 100dvh; min-width: 0; padding: 0 40px; scroll-padding-top: 24px; }
 .attention-band { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 26px; min-height: 51px; border-bottom: 1px solid var(--line); font-size: 11px; color: var(--muted); }
 .attention-band strong { color: var(--ink); margin-right: 3px; font-variant-numeric: tabular-nums; }
 .band-incident { display: flex; align-items: center; gap: 7px; min-width: 0; max-width: 48%; color: var(--danger); }
@@ -467,7 +467,7 @@ noscript { display: block; padding: 30px; text-align: center; }
 }
 @media (max-width: 720px) {
   .app-shell { grid-template-columns: minmax(0, 1fr); }
-  .sidebar { position: sticky; top: 0; z-index: 40; flex-direction: row; align-items: center; gap: 8px; height: 64px; padding: 10px 14px; border-right: 0; border-bottom: 1px solid var(--line); overflow: visible; }
+  .sidebar { position: sticky; top: 0; z-index: 40; flex-direction: row; align-items: center; gap: 8px; height: 64px; min-height: 0; padding: 10px 14px; border-right: 0; border-bottom: 1px solid var(--line); overflow: visible; }
   .brand { padding: 0; font-size: 0; gap: 0; }
   .brand-mark { font-size: 26px; width: 29px; height: 31px; }
   .brand-owner { display: none; }
@@ -477,7 +477,7 @@ noscript { display: block; padding: 30px; text-align: center; }
   .nav-count { min-width: 16px; padding: 0 3px; font-size: 9px; }
   .collections, .sidebar-bottom { display: none; }
   .mobile-menu-btn { display: inline-grid; place-content: center; flex-shrink: 0; width: 34px; height: 34px; border: 1px solid #dde4dc; border-radius: 8px; background: #fff; color: #56634f; }
-  .workspace { height: calc(100dvh - 64px); padding: 0 16px; }
+  .workspace { min-height: calc(100dvh - 64px); padding: 0 16px; }
   .attention-band { gap: 8px 18px; min-height: 49px; font-size: 10px; padding: 8px 0; }
   .band-incident { max-width: 100%; }
   .band-incident-title { max-width: 210px; }
