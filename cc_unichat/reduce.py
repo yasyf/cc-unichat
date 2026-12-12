@@ -275,7 +275,7 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
     state = put_decision(state, event, updated) if decision else state.put(updated)
     fenced: list[Effect] = []
     if decision:
-        state, fenced = fence_dependents(state, event, (id,), reopen=True)
+        state, fenced = fence_dependents(state, event, (id,))
     posts = [p for p in state.of(Post) if p.about == id and not p.gone]
     state, more = sync_posts(state, event, posts) if decision else fold_posts(state, event, posts)
     return state, [*fenced, *more]
@@ -502,21 +502,20 @@ def fence_task(
     return state, [Effect("run.stop", {"run": r.id}) for r in active]
 
 
-def fence_dependents(state: State, event: Event, roots: Collection[str], *, reopen: bool = True) -> Result:
+def fence_dependents(state: State, event: Event, roots: Collection[str]) -> Result:
     seen, frontier, ordered, effects = set(roots), set(roots), [], []
     while frontier:
-        nxt = [t for t in state.of(Task) if t.id not in seen and any(d in frontier for d in deps(t))]
+        nxt = [
+            t
+            for t in state.of(Task)
+            if t.id not in seen and t.outcome != "superseded" and any(d in frontier for d in deps(t))
+        ]
         frontier = {t.id for t in nxt}
         seen |= frontier
         ordered.extend(sorted(nxt, key=lambda t: (seq(t.id), t.id)))
     for t in ordered:
-        cur = state[t.id]
-        if reopen or cur.open:
-            state, more = fence_task(state, event, cur)
-            effects += more
-        else:
-            stale = dict(cur.needs.get("stale_upstreams") or {}) | dict.fromkeys(roots, event.seq)
-            state = state.put(replace(cur, needs={**cur.needs, "stale_upstreams": stale}))
+        state, more = fence_task(state, event, state[t.id])
+        effects += more
     return sync_waits(state)[0], effects
 
 
@@ -977,7 +976,7 @@ def decided(state: State, event: Event) -> Result:
     updated = replace(decision, wait=wait, answer=answer, answered_at=at, picked=())
     state, drawn = redraw(put_decision(state, event, updated), event, decision.id)
     if undo:
-        state, woken = fence_dependents(state, event, (decision.id,), reopen=True)
+        state, woken = fence_dependents(state, event, (decision.id,))
     else:
         state, _ = sync_waits(state)
         state, woken = schedule(state, event)

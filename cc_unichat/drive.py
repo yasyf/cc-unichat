@@ -566,17 +566,25 @@ def sync_nodes(
     if rev:
         rx = {"node": "review", "criteria": [dict(c) for c in rev["criteria"]], "fp": rev["fp"], "isolated": True}
         desired.append((f"{work.id}.review", rev["role"], f"Review {item} against criteria", None, rx | fx | wlim))
-    wanted = {nid for nid, *_ in desired}
+    old_ids = [*(work.needs.get("checks") or ()), *([r] if (r := work.needs.get("review")) else ())]
+    wanted, active = {nid for nid, *_ in desired}, set(old_ids)
     for nid, role, brief, repo, ex in desired:
         cur = state.subjects.get(nid)
-        if not (isinstance(cur, Task) and cur.needs.get("fp") == ex["fp"] and cur.after == (prev,) and not dirty):
+        if not (
+            isinstance(cur, Task)
+            and nid in active
+            and cur.outcome != "superseded"
+            and cur.needs.get("fp") == ex["fp"]
+            and cur.needs.get("round", 0) == base["round"]
+            and cur.after == (prev,)
+            and not dirty
+        ):
             dirty = True
             if isinstance(cur, Task):
                 state, e1 = reduce.fence_task(state, event, cur, after=(prev,))
                 effects += e1
-                state = state.put(
-                    replace(state[nid], role=role, repo=repo, brief=brief, needs={**state[nid].needs, **ex})
-                )
+                needs = {k: v for k, v in state[nid].needs.items() if k != "ref"} | base | ex
+                state = state.put(replace(state[nid], role=role, repo=repo, brief=brief, needs=needs))
             else:
                 kw = dict(
                     ask=work.ask, lane=work.lane, rank=work.rank, role=role, repo=repo, brief=brief, after=(prev,)
@@ -591,7 +599,6 @@ def sync_nodes(
                     )
                 )
         prev = nid
-    old_ids = [*(work.needs.get("checks") or ()), *([r] if (r := work.needs.get("review")) else ())]
     for dead in [i for i in old_ids if i not in wanted]:
         if isinstance(dt := state.subjects.get(dead), Task):
             state, e1 = reduce.fence_task(state, event, dt, close="superseded")
@@ -697,7 +704,8 @@ def define_kind(state: State, event: Event) -> reduce.Result:
     works = [
         t for t in state.of(Task) if t.lane == lane.id and t.needs.get("node") == "work" and t.needs.get("kind") == name
     ]
-    for work in sorted(works, key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id)):
+    for wid in [t.id for t in sorted(works, key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id))]:
+        work = state[wid]
         over = work.needs.get("overrides") or {}
         eff = {k: over[k] if k in over else merged[k] for k in KIND_KEYS if k in over or k in merged}
         crit, cjobs, rev = resolve_checks(eff, work.id, lambda *_: True, repo=work.repo)
@@ -706,21 +714,22 @@ def define_kind(state: State, event: Event) -> reduce.Result:
         effects += e1
         if dirty or new_g != old_g:
             new_c, new_r = [f"{work.id}.check.{c['id']}" for c in cjobs], (f"{work.id}.review" if rev else None)
-            wn = {k: v for k, v in work.needs.items() if k not in ("checks", "review")}
+            wn = {k: v for k, v in work.needs.items() if k not in ("checks", "review", "criteria")}
             wn |= {"gate": new_g, "kind_revision": rec["revision"]} | ({"checks": new_c} if new_c else {})
             wn |= ({"review": new_r} if new_r else {}) | ({"criteria": crit} if crit else {})
             state = state.put(replace(work, needs=wn))
             if new_g != old_g:
                 for t in list(state.of(Task)):
-                    if old_g in deps(t) and t.id not in (*new_c, new_r):
+                    if old_g in deps(t) and t.id not in (*new_c, new_r) and t.outcome != "superseded":
                         al = [new_g if d == old_g else d for d in (t.needs.get("always_after") or ())]
-                        na = tuple(new_g if d == old_g else d for d in t.after)
+                        na = tuple(dict.fromkeys(new_g if d == old_g else d for d in t.after))
                         state = state.put(
                             replace(t, after=na, needs={**t.needs, "always_after": al} if al else t.needs)
                         )
             roots.add(new_g)
     if roots:
-        state, f_eff = reduce.fence_dependents(state, event, roots, reopen=False)
+        state, f_eff = reduce.fence_dependents(state, event, roots)
         state, more = reduce.schedule(state, event)
-        effects += [*f_eff, *more]
+        state, settled = reduce.settle(state, lane.id, event)
+        effects += [*f_eff, *more, *settled]
     return state, effects
