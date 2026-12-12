@@ -78,8 +78,24 @@ def latest_run(state: State, task_id: str) -> Run | None:
     return max((r for r in runs if seq(r.id) >= fence), key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
 
 
+def decision_card(state: State, dec_id: str) -> Task | None:
+    for t in state.of(Task):
+        if t.needs.get("node") == "card" and t.outcome != "superseded":
+            if t.needs.get("decision") == dec_id or dec_id in (t.needs.get("decisions") or ()):
+                return t
+    return None
+
+
+def dec_state(s: Any) -> str:
+    if not isinstance(s, Decision):
+        return "missing"
+    return "waiting" if s.open else "ready" if s.answer is not None and s.closed is None else "withdrawn"
+
+
 def dep_target(state: State, dep_id: str) -> str:
     s = state.subjects.get(dep_id)
+    if isinstance(s, Decision) and (c := decision_card(state, dep_id)) is not None:
+        s, dep_id = c, c.id
     ok = isinstance(s, Task) and s.needs.get("node") == "card" and not s.open and s.outcome == "ok"
     return did if ok and (did := s.needs.get("decision")) else dep_id
 
@@ -92,10 +108,12 @@ def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
             if always:
                 return "ready" if not t.open or failed_ancestor(state, t) else "waiting"
             if not t.open and t.outcome == "ok" and t.needs.get("node") == "card":
-                return dep_state(state, did) if (did := t.needs.get("decision")) else "failed"
+                return dec_state(state.subjects.get(did)) if (did := t.needs.get("decision")) else "failed"
             return "waiting" if t.open else "ready" if t.outcome == "ok" else (t.outcome or "failed")
         case Decision() as d:
-            return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
+            if not always and (c := decision_card(state, d.id)) is not None:
+                return dep_state(state, c.id)
+            return dec_state(d)
         case _:
             return "missing"
 

@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from . import doc, reduce
+from . import doc, hosts, reduce
 from .effects import Outcome, executor
 from .hosts import BOX, JOB, PROFILES, VALID_REPO, deps, job_errors, latest_run, parse_json, reachable, seq
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, State, Subject, Task, until
@@ -270,8 +270,7 @@ def resolve_checks(
     for cid in crefs:
         chk(cid in seen, loc, f"unknown check {cid!r} in criteria", "unverified_criteria")
     if eff.get("card") is True:
-        cx = {"node": "card", "fp": digest({"card": True, "produces": prod})}
-        nodes.append((".card", "card", "Post decision card for {item}", None, cx))
+        nodes.append((".card", "card", "Post decision card for {item}", None, {"node": "card", "fp": "card"}))
     return nodes
 
 
@@ -481,9 +480,7 @@ def sync_nodes(
         lim = lims.get("jobs" if role == JOB else "workers")
         ex = raw_ex | ({"fence_seq": event.seq} if fencing else {}) | ({"pool_limit": lim} if lim else {})
         cur = state.subjects.get(nid)
-        dec = state.subjects.get(cur.needs.get("decision") or "") if isinstance(cur, Task) else None
-        wd = fencing and isinstance(dec, Decision) and dec.closed is not None and not cur.open
-        if not (isinstance(cur, Task) and cur.needs.get("fp") == ex["fp"] and cur.after == (prev,) and not dirty) or wd:
+        if not (isinstance(cur, Task) and cur.needs.get("fp") == ex["fp"] and cur.after == (prev,) and not dirty):
             dirty = True
             if isinstance(cur, Task):
                 state, e1 = reduce.fence_task(state, event, cur, after=(prev,), needs=ex)
@@ -603,14 +600,53 @@ def card_decide_rule(subjects: Mapping[str, Subject], subject: str, data: Mappin
 reduce.RULES["decide"] = card_decide_rule
 
 
+def card_withdrawn(state: State, card: Subject | None) -> bool:
+    did = card.needs.get("decision") if isinstance(card, Task) and card.needs.get("node") == "card" else None
+    return isinstance(dec := state.subjects.get(did or ""), Decision) and dec.closed is not None
+
+
+def card_evidence(state: State, work: Task) -> list[Any]:
+    def up(uid: str) -> list[str]:
+        match state.subjects.get(uid):
+            case Task() as t:
+                did = t.needs.get("decision") if t.needs.get("node") == "card" else None
+                return [*deps(t), *([did] if did else ())]
+            case Decision() as d if (c := hosts.decision_card(state, d.id)) is not None:
+                return [c.id, *([did] if (did := c.needs.get("decision")) else ())]
+            case _:
+                return []
+
+    rows: list[Any] = []
+    for aid in sorted(reachable(deps(work), up) - {work.id}):
+        match state.subjects.get(aid):
+            case Task() as t if t.needs.get("node") == "card":
+                rows.append(("card", aid, t.outcome, t.needs.get("decision")))
+            case Task() as t if t.needs.get("node") == "review":
+                rows.append(("review", aid, t.outcome, t.needs.get("advised")))
+            case Task() as t:
+                last = latest_run(state, aid)
+                rows.append(("task", aid, t.outcome, last.result if last else t.why, t.needs.get("advised")))
+            case Decision() as d:
+                rows.append(("decision", aid, d.answer, d.closed, d.doc))
+            case _:
+                rows.append(("missing", aid))
+    return rows
+
+
+def card_digest(state: State, work: Subject | None, raw: Mapping[str, Any]) -> str:
+    return digest({"doc": raw, "evidence": card_evidence(state, work) if isinstance(work, Task) else []})
+
+
 def maybe_post_card(state: State, event: Event, card: Task) -> reduce.Result:
     cn = {k: v for k, v in card.needs.items() if k not in reduce.CARD_TRANSIENT}
+    if card_withdrawn(state, card):
+        return state.put(replace(card, wait=None, outcome="ok", why=None, needs=cn)), []
     work = state.subjects.get(card.needs.get("work") or "")
     if not isinstance(work, Task) or not isinstance(raw := work.needs.get("card_doc"), Mapping):
         return state.put(replace(card, wait=None, outcome="failed", why="missing card document", needs=cn)), []
-    dec = state.subjects.get(card.needs.get("decision") or "")
-    changed = digest(raw) != card.needs.get("posted_digest")
-    if isinstance(dec, Decision) and dec.closed is None and not changed:
+    dec, cur_dig = state.subjects.get(card.needs.get("decision") or ""), card_digest(state, work, raw)
+    changed = cur_dig != card.needs.get("posted_digest")
+    if isinstance(dec, Decision) and not changed:
         return state.put(replace(card, wait=None, outcome="ok", why=None, needs=cn)), []
     replaces = dec.id if isinstance(dec, Decision) and dec.open and changed else None
     updated = replace(card, wait=OWNER, outcome=None, why=None, needs=cn | {"attempt": event.seq})
@@ -650,10 +686,13 @@ def card_decide(state: State, event: Event) -> reduce.Result:
         return state, []
     cn = {k: v for k, v in card.needs.items() if k not in reduce.CARD_TRANSIENT}
     old_did, ev, rep = card.needs.get("decision"), event, event.data.get("replaces")
-    doc_dig, old, effects, fenced = digest(event.data["doc"]), state.subjects.get(rep) if rep else None, [], []
-    answered = isinstance(old, Decision) and not old.open
-    if (rep is None or (isinstance(old, Decision) and old.closed is None)) and not (
-        answered and doc_dig == card.needs.get("posted_digest")
+    work = state.subjects.get(card.needs.get("work") or "")
+    cur_dig, old = card_digest(state, work, event.data["doc"]), state.subjects.get(rep) if rep else None
+    effects, fenced, answered = [], [], isinstance(old, Decision) and not old.open
+    if (
+        not card_withdrawn(state, card)
+        and (rep is None or (isinstance(old, Decision) and old.closed is None))
+        and not (answered and cur_dig == card.needs.get("posted_digest"))
     ):
         if answered:
             rep, ev = None, replace(event, data={k: v for k, v in event.data.items() if k != "replaces"})
@@ -662,7 +701,7 @@ def card_decide(state: State, event: Event) -> reduce.Result:
         if old_did and old_did != dec_id:
             state, fenced = reduce.fence_dependents(state, event, (old_did,), reopen=True)
         hist = list(dict.fromkeys([*(card.needs.get("decisions") or ()), dec_id]))
-        cn |= {"decision": dec_id, "decisions": hist, "posted_digest": doc_dig}
+        cn |= {"decision": dec_id, "decisions": hist, "posted_digest": cur_dig}
     state = state.put(replace(card, wait=None, outcome="ok", why=None, needs=cn))
     state, sched = reduce.schedule(state, event)
     state, woken = reduce.settle(state, card.lane, event)
@@ -677,10 +716,10 @@ async def post_card(id: str, effect: Effect, state: State) -> Outcome | None:
     card_id, attempt, raw = data["card"], data["attempt"], data["doc"]
     if (card := card_live(state.subjects, card_id, attempt)) is None:
         return None
+    if card_withdrawn(state, card):
+        return "decide", card.ask, {"doc": raw, "card": card_id, "attempt": attempt}
     replaces = data.get("replaces")
     if replaces and isinstance(old := state.subjects.get(replaces), Decision) and not old.open:
-        if old.closed is not None:
-            return "decide", card.ask, {"doc": raw, "replaces": replaces, "card": card_id, "attempt": attempt}
         replaces = None
     decide_data = {"doc": raw, **({"replaces": replaces} if replaces else {})}
     if why := core_decide_rule(state.subjects, card.ask, decide_data):
@@ -725,6 +764,8 @@ def define_kind(state: State, event: Event) -> reduce.Result:
         t for t in state.of(Task) if t.lane == lane.id and t.needs.get("node") == "work" and t.needs.get("kind") == name
     ]
     for work in sorted(works, key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id)):
+        if card_withdrawn(state, state.subjects.get(f"{work.id}.card")):
+            continue
         over = work.needs.get("overrides") or {}
         eff = {k: over[k] if k in over else merged[k] for k in KIND_KEYS if k in over or k in merged}
         if (is_card := eff.get("card") is True) != bool(work.needs.get("card")):

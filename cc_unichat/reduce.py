@@ -521,14 +521,16 @@ def fence_dependents(state: State, event: Event, roots: Collection[str], *, reop
         always = set(t.needs.get("always_after") or ())
         for d in deps(t):
             by_dep[d].append(t.id)
+            if d in always:
+                continue
             s = state.subjects.get(d)
-            if (
-                d not in always
-                and isinstance(s, Task)
-                and s.needs.get("node") == "card"
-                and (did := s.needs.get("decision"))
-            ):
-                by_dep[did].append(t.id)
+            if isinstance(s, Task) and s.needs.get("node") == "card":
+                if did := s.needs.get("decision"):
+                    by_dep[did].append(t.id)
+            elif isinstance(s, Decision) and (c := hosts.decision_card(state, d)):
+                by_dep[c.id].append(t.id)
+                if (did := c.needs.get("decision")) and did != d:
+                    by_dep[did].append(t.id)
     effects: list[Effect] = []
     for tid in sorted(reachable(roots, by_dep.__getitem__) - set(roots), key=lambda i: (seq(i), i)):
         if reopen or (cur := state[tid]).open:
@@ -1016,7 +1018,14 @@ def picks(state: State, event: Event) -> Result:
 
 
 def has_cycle(subjects: Mapping[str, Subject], node: str, start_deps: Collection[str]) -> bool:
-    return node in reachable(start_deps, lambda u: deps(n) if isinstance(n := subjects.get(u), Task) else ())
+    st = State(subjects=subjects)
+
+    def adj(u: str) -> tuple[str, ...]:
+        if isinstance(n := subjects.get(u), Task):
+            return deps(n)
+        return (c.id,) if isinstance(n, Decision) and (c := hosts.decision_card(st, u)) else ()
+
+    return node in reachable(start_deps, adj)
 
 
 def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, self_id: str | None = None) -> str | None:
