@@ -3634,6 +3634,222 @@ async def test_retained_retry_late_start_destroys_once_and_superseded_recycled_c
     assert run.box_claim(head, st.state, r3) == ("w-1", False)
 
 
+async def test_retained_w1_missing_stream_header_falls_back_to_fresh_w2_without_losing_w1_or_releasing_other_owner(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. R1 retains w-1, then R1's stream header is missing on disk so R2's kept() falls back to fresh w-2.
+    # Release for w-1 is opened immediately, fails closed (stays open and tallies host.unreleased once at threshold),
+    # while w-2 runs and destroys cleanly on completion.
+    wrap_cc_remote(
+        fakes,
+        """  "pool claim")
+    echo '{"workspace": "w-2", "machine": "m-2", "allocation": "warm"}'
+    ;;""",
+    )
+    (d1 := tmp_path / "r1").mkdir()
+    s1 = spool(d1, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-3-0"}, b"")
+
+    async def judge(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"], "lane": "lane-a"}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    async def start_worker(id: str, effect: Effect, state: State) -> Outcome | None:
+        if effect.data["role"] != "builder":
+            return None
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    execs = {
+        **EXECUTORS,
+        "judge": judge,
+        "react": noop,
+        "publish": noop,
+        "title": noop,
+        "run.start": start_worker,
+        "run.follow": noop,
+    }
+
+    now = [1000.0]
+    d = Daemon(Log(tmp_path / "missing-header.db"), execs, now=lambda: now[0])
+    try:
+        d.submit("owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+        await settle(d)
+        # Seed R1 directly so it retains w-1, then remove R1's stream header before R2 starts.
+        t_seq = d.submit("task", "ask-1", {"brief": "missing-header-fallback"}).seq
+        t1 = f"task-{t_seq}"
+        r1 = next(r.id for r in d.state.live(Run) if r.about == t1)
+        await settle(d)
+        d.submit("run.started", r1, {"host": "m-1", "workspace": "w-1", "stream": str(s1), "pid": 7, "kept": False})
+        s1.write_text("")  # Missing stream header on R1 -> kept() returns None -> R2 falls back to fresh w-2.
+        (fakes / "cc-remote").write_text("")
+        now[0] = 1010.0
+        d.submit("run.ended", r1, {"outcome": "lost"})
+        await settle(d)
+
+        r2 = next(r.id for r in d.state.live(Run) if r.about == t1)
+        assert d.state[r2].workspace == "w-2" and d.state[r2].host == "m-2"
+        # W1 obligation is preserved as an open Release (fails closed on missing header, never dropped).
+        rel1 = f"release-{r1}"
+        assert d.state[rel1].open and d.state[rel1].workspace == "w-1"
+        assert d.state[r1].handed == frozenset({"w-1"})
+
+        # R2 finishes cleanly and destroys w-2 once, while W1 obligation remains open and signals host.unreleased once.
+        now[0] = 1020.0
+        d.submit("run.ended", r2, {"outcome": "ok"})
+        await settle(d)
+        assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-2 --config c.yaml") == 1
+        assert f"release-{r2}" not in d.state.subjects and d.state[rel1].open
+        for n in range(1, reduce.RELEASE_TRIES + 3):
+            now[0] = d.state[rel1].wait.deadline
+            d.drain()
+            await settle(d)
+            assert d.state.defects.get("host.unreleased", 0) == (0 if n < reduce.RELEASE_TRIES else 1)
+        assert d.state[rel1].open
+    finally:
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+    # 2. Same missing-header fallback while ANOTHER task owns w-1 -> never opens release-R1 or destroys w-1.
+    (d1b := tmp_path / "r1b").mkdir()
+    s1b = spool(d1b, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-3-0"}, b"")
+    (d_other := tmp_path / "other").mkdir()
+    s_other = spool(d_other, {"type": "ccu.start", "host": "m-9", "workspace": "w-1", "step": "ccu-9-0"}, b"")
+    (fakes / "cc-remote").write_text("")
+    now2 = [2000.0]
+    d2 = Daemon(Log(tmp_path / "missing-header-other-owner.db"), execs, now=lambda: now2[0])
+    try:
+        d2.submit("owner.said", "C1/1.0", {"text": "go2", "channel": "C1"})
+        await settle(d2)
+        t_a = f"task-{d2.submit('task', 'ask-1', {'brief': 'task-a'}).seq}"
+        r_a1 = next(r.id for r in d2.state.live(Run) if r.about == t_a)
+        await settle(d2)
+        d2.submit("run.started", r_a1, {"host": "m-1", "workspace": "w-1", "stream": str(s1b), "pid": 7, "kept": False})
+        # Another task T2 takes ownership of w-1.
+        t_b = f"task-{d2.submit('task', 'ask-1', {'brief': 'task-b'}).seq}"
+        r_b1 = next(r.id for r in d2.state.live(Run) if r.about == t_b)
+        await settle(d2)
+        d2.submit(
+            "run.started", r_b1, {"host": "m-9", "workspace": "w-1", "stream": str(s_other), "pid": 9, "kept": False}
+        )
+        s1b.write_text("")
+        (fakes / "cc-remote").write_text("")
+        now2[0] = 2010.0
+        d2.submit("run.ended", r_a1, {"outcome": "lost"})
+        await settle(d2)
+        r_a2 = next(r.id for r in d2.state.live(Run) if r.about == t_a)
+        assert d2.state[r_a2].workspace == "w-2"
+        assert f"release-{r_a1}" not in d2.state.subjects
+        assert not any("destroy w-1" in c for c in (fakes / "cc-remote").read_text().splitlines())
+        now2[0] = 2020.0
+        d2.submit("run.ended", r_a2, {"outcome": "ok"})
+        await settle(d2)
+        calls = (fakes / "cc-remote").read_text().splitlines()
+        assert calls.count("destroy w-2 --config c.yaml") == 1
+        assert not any("destroy w-1" in c for c in calls)
+    finally:
+        if d2.timer:
+            d2.timer.cancel()
+        d2.log.db.close()
+
+
+async def test_recycled_workspace_name_on_fresh_claim_releases_even_on_same_host_via_start_and_daemon(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. R1 retained w-1 on m-1; old w-1 is gone from provider; pool claim recycles exact name w-1 on SAME host m-1.
+    # Setup failure (keys push) classifies it as FRESH (not reused), hands off w-1 with kept=False, and destroys once.
+    wrap_cc_remote(
+        fakes,
+        """  "pool claim")
+    echo '{"workspace": "w-1", "machine": "m-1", "allocation": "warm"}'
+    ;;
+  "keys push") echo "ssh unreachable" >&2; exit 1 ;;""",
+    )
+    monkeypatch.setenv("FAKE_RECORDED", "[]")
+    (d_rec1 := tmp_path / "rec1").mkdir()
+    s1 = spool(d_rec1, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-3-0"}, b"")
+    st = routed()
+    st("task", "ask-1", brief="recycled-same-host")
+    st("run.started", "run-3", host="m-1", workspace="w-1", stream=str(s1), pid=7, kept=False)
+    st.at = 10.0
+    st("run.ended", "run-3", outcome="lost")
+    [r2] = [r for r in st.state.live(Run) if r.about == "task-3"]
+
+    eff = Effect("run.start", {"run": r2.id, "role": "builder", "about": "task-3", "lane": "lane-a"})
+    k, sub, data = await run.start("5.0", eff, st.state)
+    assert (k, sub, data["outcome"], data["workspace"], data["kept"]) == ("run.ended", r2.id, "unstarted", "w-1", False)
+    head = run.header(Path(data["stream"]))[0]
+    assert run.box_claim(head, st.state, r2) == ("w-1", False)
+
+    # Reducer accepts the fresh recycled w-1 claim, supersedes dead R1, and opens Release for R2's fresh w-1.
+    st.at = 20.0
+    rels = [e for e in st(k, sub, **data) if e.kind == "host.release"]
+    assert rels == [Effect("host.release", {"release": f"release-{r2.id}", "stream": data["stream"]})]
+    assert st.state["run-3"].handed == frozenset({"w-1"})
+
+    # 2. Late closed run.started from fresh recycled w-1 on SAME host m-1 (kept=False) destroys once in Daemon,
+    # whereas stale late reuse (kept=True) destroys zero times.
+    wrap_cc_remote(fakes, "")
+    (d_fresh := tmp_path / "fresh").mkdir()
+    s_fresh = spool(d_fresh, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-6-0"}, b"")
+    (d_kept := tmp_path / "kept").mkdir()
+    s_kept = spool(
+        d_kept, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "kept": True, "step": "ccu-3-0"}, b""
+    )
+
+    async def judge(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"], "lane": "lane-a"}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    execs = {
+        **EXECUTORS,
+        "judge": judge,
+        "react": noop,
+        "publish": noop,
+        "title": noop,
+        "run.start": noop,
+        "run.follow": noop,
+    }
+    for is_kept, stream_path, want_destroys in ((False, s_fresh, 2), (True, s_kept, 1)):
+        (fakes / "cc-remote").write_text("")
+        now = 1000.0
+        d = Daemon(Log(tmp_path / f"rec-late-{is_kept}.db"), execs, now=lambda: now)
+        try:
+            d.submit("owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+            await settle(d)
+            d.submit("task", "ask-1", {"brief": f"rec-{is_kept}"})
+            await settle(d)
+            r1 = next(r.id for r in d.state.live(Run) if r.role == "builder")
+            t1 = d.state[r1].about
+            d.submit("run.started", r1, {"host": "m-1", "workspace": "w-1", "stream": str(s1), "pid": 7, "kept": False})
+            now = 1010.0
+            d.submit("run.ended", r1, {"outcome": "lost"})
+            await settle(d)
+            r2_id = next(r.id for r in d.state.live(Run) if r.about == t1)
+            now = d.state[r2_id].wait.deadline
+            d.drain()
+            await settle(d)
+            assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
+
+            d.submit(
+                "run.started",
+                r2_id,
+                {"host": "m-1", "workspace": "w-1", "stream": str(stream_path), "pid": 999999, "kept": is_kept},
+            )
+            await settle(d)
+            calls = (fakes / "cc-remote").read_text().splitlines()
+            assert calls.count("destroy w-1 --config c.yaml") == want_destroys
+            assert not list(d.state.of(Release)) and d.log.pending() == []
+            assert d.log.replay(rebuild=True) == d.state
+        finally:
+            if d.timer:
+                d.timer.cancel()
+            d.log.db.close()
+
+
 async def test_the_follower_reads_only_what_was_appended_each_time_it_is_woken(tmp_path: Path) -> None:
     body = MAC.read_bytes() + (run.EXIT + "0}\n").encode()
     path = tmp_path / "spool.jsonl"

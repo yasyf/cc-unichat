@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -14,7 +16,18 @@ from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Release, Run, State, Task, Wait, until
 from cc_unichat.pages import Page
-from cc_unichat.reduce import CHECK_LEASE, JUDGE_LEASE, PUBLISH_TRIES, RELEASE_TRIES, RUN_LEASE, deliver, place, reduce
+from cc_unichat.reduce import (
+    CHECK_LEASE,
+    JUDGE_LEASE,
+    PUBLISH_TRIES,
+    RELEASE_TRIES,
+    RUN_LEASE,
+    deliver,
+    place,
+    reduce,
+    retained,
+    workspace_held,
+)
 from cc_unichat.run import projection
 from cc_unichat.spend import BUDGET, DEFAULT
 
@@ -3032,3 +3045,372 @@ def test_host_unreleased_defect_signals_only_at_threshold_across_repeated_failed
         s.at = s.state[f"release-{r2.id}"].wait.deadline
         s("deadline.fired", f"release-{r2.id}", deadline=s.at)
     assert s.state.defects["host.unreleased"] == 2
+
+
+def test_workspace_held_one_pass_preserves_semantics_and_scales_at_60_live_tasks_60k_subjects() -> None:
+    # 1. Semantic equivalence against live-owner and latest-eligible-retained rules.
+    def ref_held(st: State, ws: str | None) -> bool:
+        live = (r.workspace for r in st.live(Run))
+        return bool(ws) and (ws in live or any((k := retained(st, t.id)) and k.workspace == ws for t in st.live(Task)))
+
+    subjects: dict[str, Any] = {
+        # Live task with older lost w-sup superseded by newer ok w-ok -> neither held.
+        "task-1": Task(id="task-1", wait=OWNER, ask="ask-1", lane="lane-a", brief="sup"),
+        "run-1": Run(
+            id="run-1",
+            wait=None,
+            role="builder",
+            about="task-1",
+            lane="lane-a",
+            host="m-1",
+            workspace="w-sup",
+            stream="/s/1.jsonl",
+            outcome="lost",
+            finished=10.0,
+        ),
+        "run-2": Run(
+            id="run-2",
+            wait=None,
+            role="builder",
+            about="task-1",
+            lane="lane-a",
+            host="m-2",
+            workspace="w-ok",
+            stream="/s/2.jsonl",
+            outcome="ok",
+            finished=20.0,
+        ),
+        # Live task with lost w-keep followed by ineligible streamless unstarted run -> w-keep still retained.
+        "task-3": Task(id="task-3", wait=OWNER, ask="ask-1", lane="lane-a", brief="keep"),
+        "run-3": Run(
+            id="run-3",
+            wait=None,
+            role="builder",
+            about="task-3",
+            lane="lane-a",
+            host="m-1",
+            workspace="w-keep",
+            stream="/s/3.jsonl",
+            outcome="lost",
+            finished=10.0,
+        ),
+        "run-4": Run(
+            id="run-4",
+            wait=None,
+            role="builder",
+            about="task-3",
+            lane="lane-a",
+            outcome="unstarted",
+            finished=20.0,
+        ),
+        # Live task with older lost w-old superseded by open run on w-live -> w-live held, w-old not held.
+        "task-5": Task(id="task-5", wait=OWNER, ask="ask-1", lane="lane-a", brief="live"),
+        "run-5": Run(
+            id="run-5",
+            wait=None,
+            role="builder",
+            about="task-5",
+            lane="lane-a",
+            host="m-1",
+            workspace="w-old",
+            stream="/s/5.jsonl",
+            outcome="lost",
+            finished=10.0,
+        ),
+        "run-6": Run(
+            id="run-6",
+            wait=Wait(deadline=100.0),
+            role="builder",
+            about="task-5",
+            lane="lane-a",
+            host="m-2",
+            workspace="w-live",
+            stream="/s/6.jsonl",
+        ),
+        # Live task with lost w-handed already marked handed -> not held.
+        "task-7": Task(id="task-7", wait=OWNER, ask="ask-1", lane="lane-a", brief="handed"),
+        "run-7": Run(
+            id="run-7",
+            wait=None,
+            role="builder",
+            about="task-7",
+            lane="lane-a",
+            host="m-1",
+            workspace="w-handed",
+            stream="/s/7.jsonl",
+            outcome="lost",
+            finished=10.0,
+            handed=frozenset({"w-handed"}),
+        ),
+        # Closed task with closed lost w-closed -> not held.
+        "task-8": Task(id="task-8", wait=None, ask="ask-1", lane="lane-a", brief="closed", outcome="lost"),
+        "run-8": Run(
+            id="run-8",
+            wait=None,
+            role="builder",
+            about="task-8",
+            lane="lane-a",
+            host="m-1",
+            workspace="w-closed",
+            stream="/s/8.jsonl",
+            outcome="lost",
+            finished=10.0,
+        ),
+        # Live job task with lost w-job -> non-remote, not retained.
+        "task-9": Task(id="task-9", wait=OWNER, ask="ask-1", lane="lane-a", brief="job", role="job"),
+        "run-9": Run(
+            id="run-9",
+            wait=None,
+            role="job",
+            about="task-9",
+            lane="lane-a",
+            host="m-1",
+            workspace="w-job",
+            stream="/s/9.jsonl",
+            outcome="lost",
+            finished=10.0,
+        ),
+        # Closed task whose run is still open on w-orphan -> held by live run.
+        "task-10": Task(id="task-10", wait=None, ask="ask-1", lane="lane-a", brief="stopped", outcome="stopped"),
+        "run-10": Run(
+            id="run-10",
+            wait=Wait(deadline=100.0),
+            role="job",
+            about="task-10",
+            lane="lane-a",
+            host="m-1",
+            workspace="w-orphan",
+            stream="/s/10.jsonl",
+        ),
+    }
+    sem = State(MappingProxyType(subjects))
+    expected = {
+        None: False,
+        "": False,
+        "w-sup": False,
+        "w-ok": False,
+        "w-keep": True,
+        "w-old": False,
+        "w-live": True,
+        "w-handed": False,
+        "w-closed": False,
+        "w-job": False,
+        "w-orphan": True,
+        "w-none": False,
+    }
+    for ws, want in expected.items():
+        assert workspace_held(sem, ws) is want
+        assert ref_held(sem, ws) is want
+
+    # 2. Single-pass scaling verification at 60 live tasks / 60,000 subjects.
+    big: dict[str, Any] = {}
+    for i in range(1, 20_001):
+        big[f"task-{i}"] = Task(id=f"task-{i}", wait=None, ask="ask-1", lane="lane-a", brief="old", outcome="ok")
+        big[f"run-{i}"] = Run(
+            id=f"run-{i}",
+            wait=None,
+            role="builder",
+            about=f"task-{i}",
+            lane="lane-a",
+            host="m-1",
+            workspace=f"old-{i}",
+            stream=f"/s/{i}.jsonl",
+            outcome="lost",
+            finished=float(i),
+        )
+    for i in range(1, 19_881):
+        big[f"post-{i}"] = Post(id=f"post-{i}", wait=None, about="ask-1", channel="C1", doc={"title": "p"}, at=float(i))
+    for i in range(1, 61):
+        n = 30_000 + i
+        big[f"task-{n}"] = Task(id=f"task-{n}", wait=OWNER, ask="ask-1", lane="lane-a", brief="live")
+        big[f"run-{n}"] = Run(
+            id=f"run-{n}",
+            wait=None,
+            role="builder",
+            about=f"task-{n}",
+            lane="lane-a",
+            host="m-1",
+            workspace=f"live-{i}",
+            stream=f"/s/{n}.jsonl",
+            outcome="lost",
+            finished=float(n),
+        )
+
+    class CountingState(State):
+        passes: int = 0
+
+        def of(self, cls: type[Any]) -> Any:
+            object.__setattr__(self, "passes", self.passes + 1)
+            return super().of(cls)
+
+    big_state = CountingState(MappingProxyType(big))
+    assert len(big_state.subjects) == 60_000
+    assert sum(1 for _ in State.live(big_state, Task)) == 60
+
+    object.__setattr__(big_state, "passes", 0)
+    t0 = time.perf_counter()
+    assert workspace_held(big_state, "absent") is False
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert big_state.passes == 1
+    assert workspace_held(big_state, "live-60") is True
+    assert workspace_held(big_state, "old-1") is False
+    assert elapsed_ms < 100.0
+
+
+def test_retained_w1_fallback_to_fresh_w2_preserves_w1_obligation_and_spares_other_owners() -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # 1. R1 retains w-1; R2 starts on fresh w-2 -> immediately opens Release for R1 w-1 and marks R1 handed.
+    # Ending R2 (ok, failed, stopped, or second lost) releases w-2 without losing or re-releasing w-1.
+    for end_out in ("ok", "failed", "stopped", "lost"):
+        s = routed()
+        s("task", "ask-1", brief=f"fallback-{end_out}")
+        s("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7, kept=False)
+        s.at = 10.0
+        assert releases(s("run.ended", "run-3", outcome="lost")) == []
+        [r2] = [r for r in s.state.live(Run) if r.about == "task-3"]
+        start_effs = s("run.started", r2.id, host="m-2", workspace="w-2", stream="/s/2.jsonl", pid=8, kept=False)
+        assert releases(start_effs) == [Effect("host.release", {"release": "release-run-3", "stream": "/s/1.jsonl"})]
+        assert any(e.kind == "run.follow" and e.data["run"] == r2.id for e in start_effs)
+        assert s.state["release-run-3"].open and s.state["release-run-3"].workspace == "w-1"
+        assert s.state["run-3"].handed == frozenset({"w-1"})
+        s("host.released", "release-run-3", host="m-1", workspace="w-1")
+        s.at = 20.0
+        assert releases(s("run.ended", r2.id, outcome=end_out)) == [
+            Effect("host.release", {"release": f"release-{r2.id}", "stream": "/s/2.jsonl"})
+        ]
+        assert "release-run-3" not in s.state.subjects
+
+    # 2. Task stopped while R2 starts on fresh w-2 -> stops R2 and opens Release for R1 w-1; ending R2 releases w-2.
+    ss = routed()
+    ss("task", "ask-1", brief="fallback-stop-race")
+    ss("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7, kept=False)
+    ss.at = 10.0
+    ss("run.ended", "run-3", outcome="lost")
+    [r2s] = [r for r in ss.state.live(Run) if r.about == "task-3"]
+    ss("task.stopped", "task-3", run="run-2", why="stop during start")
+    start_stopped = ss("run.started", r2s.id, host="m-2", workspace="w-2", stream="/s/2.jsonl", pid=8, kept=False)
+    assert Effect("run.stop", {"run": r2s.id}) in start_stopped
+    assert releases(start_stopped) == [Effect("host.release", {"release": "release-run-3", "stream": "/s/1.jsonl"})]
+    ss("host.released", "release-run-3", host="m-1", workspace="w-1")
+    ss.at = 20.0
+    assert releases(ss("run.ended", r2s.id, outcome="stopped")) == [
+        Effect("host.release", {"release": f"release-{r2s.id}", "stream": "/s/2.jsonl"})
+    ]
+
+    # 3. Another task owns w-1 (live or retained) when R2 falls back to w-2 -> never releases other owner's w-1.
+    for other_mode in ("live", "retained"):
+        so = routed()
+        so("task", "ask-1", brief=f"other-{other_mode}-1")
+        so("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7, kept=False)
+        so.at = 10.0
+        so("run.ended", "run-3", outcome="lost")
+        [r2o] = [r for r in so.state.live(Run) if r.about == "task-3"]
+        so("task", "ask-1", brief=f"other-{other_mode}-2")
+        t_other = f"task-{so.state.seq}"
+        [r_other] = [r for r in so.state.live(Run) if r.about == t_other]
+        so("run.started", r_other.id, host="m-9", workspace="w-1", stream="/s/other.jsonl", pid=9, kept=False)
+        if other_mode == "retained":
+            so.at = 15.0
+            so("run.ended", r_other.id, outcome="lost")
+        assert (
+            releases(so("run.started", r2o.id, host="m-2", workspace="w-2", stream="/s/2.jsonl", pid=8, kept=False))
+            == []
+        )
+        assert "release-run-3" not in so.state.subjects and so.state["run-3"].handed == frozenset({"w-1"})
+        if other_mode == "live":
+            so.at = 18.0
+            so("run.ended", r_other.id, outcome="ok")
+            so("host.released", f"release-{r_other.id}", host="m-9", workspace="w-1")
+        so.at = 20.0
+        assert releases(so("run.ended", r2o.id, outcome="ok")) == [
+            Effect("host.release", {"release": f"release-{r2o.id}", "stream": "/s/2.jsonl"})
+        ]
+        assert "release-run-3" not in so.state.subjects
+
+
+def test_recycled_workspace_name_distinguishes_fresh_ownership_from_stale_late_retry() -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # 1. Late closed R2 with recycled name w-1:
+    # - explicit kept=False (even on SAME host m-1) -> FRESH ownership, opens Release.
+    # - omitted kept on DIFFERENT host m-2 -> FRESH ownership, opens Release.
+    # - explicit kept=True (or omitted kept on SAME host m-1) -> STALE late retry, no Release.
+    cases = [
+        ("started", {"host": "m-1", "workspace": "w-1", "stream": "/s/2.jsonl", "pid": 8, "kept": False}, True),
+        ("started", {"host": "m-2", "workspace": "w-1", "stream": "/s/2.jsonl", "pid": 8}, True),
+        ("started", {"host": "m-1", "workspace": "w-1", "stream": "/s/2.jsonl", "pid": 8, "kept": True}, False),
+        ("started", {"host": "m-1", "workspace": "w-1", "stream": "/s/2.jsonl", "pid": 8}, False),
+        ("ended", {"outcome": "unstarted", "stream": "/s/2.jsonl", "workspace": "w-1", "kept": False}, True),
+        ("ended", {"outcome": "unstarted", "stream": "", "workspace": "w-1", "kept": False}, True),
+        ("ended", {"outcome": "unstarted", "stream": "/s/2.jsonl", "workspace": "w-1", "host": "m-2"}, True),
+        ("ended", {"outcome": "unstarted", "stream": "/s/2.jsonl", "workspace": "w-1", "kept": True}, False),
+        ("held", {"stream": "/s/2.jsonl", "workspace": "w-1", "kept": False}, True),
+        ("held", {"stream": "/s/2.jsonl", "workspace": "w-1", "host": "m-2"}, True),
+        ("held", {"stream": "/s/2.jsonl", "workspace": "w-1", "kept": True}, False),
+    ]
+    for kind, payload, expect_release in cases:
+        s = routed()
+        s("task", "ask-1", brief=f"recycled-{kind}-{expect_release}")
+        s("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7, kept=False)
+        s.at = 10.0
+        s("run.ended", "run-3", outcome="lost")
+        [r2] = [r for r in s.state.live(Run) if r.about == "task-3"]
+        s.at = r2.wait.deadline
+        s("deadline.fired", r2.id, deadline=s.at)
+        s("host.released", "release-run-3", host="m-1", workspace="w-1")
+        assert not list(s.state.of(Release))
+
+        if kind == "started":
+            effs = s("run.started", r2.id, **payload)
+        elif kind == "ended":
+            effs = s("run.ended", r2.id, **payload)
+        else:
+            base = {"run": r2.id, "role": "builder", "about": "task-3", "lane": "lane-a"}
+            effs = s("run.held", r2.id, **base, **payload)
+        got = releases(effs)
+        if expect_release:
+            assert len(got) == 1 and got[0].data["stream"] == payload["stream"]
+        else:
+            assert got == [] and not list(s.state.of(Release))
+
+    # 2. Open R2 fresh recycled w-1 setup failure (1st unstarted keeping task open) and spend hold both supersede
+    # dead R1 so R1 never blocks releasing R2's fresh w-1, while still sparing another task's live w-1.
+    for other_holds in (False, True):
+        sf = routed()
+        sf("task", "ask-1", brief=f"open-recycled-{other_holds}")
+        sf("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7, kept=False)
+        sf.at = 10.0
+        sf("run.ended", "run-3", outcome="lost")
+        [r2f] = [r for r in sf.state.live(Run) if r.about == "task-3"]
+        if other_holds:
+            sf("task", "ask-1", brief="other-live-w1")
+            t_other = f"task-{sf.state.seq}"
+            [r_other] = [r for r in sf.state.live(Run) if r.about == t_other]
+            sf("run.started", r_other.id, host="m-9", workspace="w-1", stream="/s/other.jsonl", pid=9, kept=False)
+        sf.at = 20.0
+        effs = releases(sf("run.ended", r2f.id, outcome="unstarted", stream="/s/2.jsonl", workspace="w-1", kept=False))
+        assert sf.state["run-3"].handed == frozenset({"w-1"})
+        assert retained(sf.state, "task-3") is None
+        if other_holds:
+            assert effs == []
+        else:
+            assert effs == [Effect("host.release", {"release": f"release-{r2f.id}", "stream": "/s/2.jsonl"})]
+
+    sh = Story()
+    sh("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone=DEFAULT["zone"])
+    sh("owner.said", "C1/1.0", text="ship", channel="C1")
+    sh("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
+    sh("task", "ask-2", brief="held-recycled")
+    th = f"task-{sh.state.seq}"
+    [rh1] = [r for r in sh.state.live(Run) if r.about == th]
+    sh("run.started", rh1.id, host="m-1", workspace="w-1", stream="/s/h1.jsonl", pid=7, kept=False)
+    sh.at = 10.0
+    sh("run.ended", rh1.id, outcome="lost", dollars=1.0)
+    [rh2] = [r for r in sh.state.live(Run) if r.about == th]
+    base_h = {"run": rh2.id, "role": "builder", "about": th, "lane": "lane-a"}
+    held_rels = releases(sh("run.held", rh2.id, **base_h, stream="/s/h2.jsonl", workspace="w-1", kept=False))
+    assert len(held_rels) == 1 and held_rels[0].data["stream"] == "/s/h2.jsonl"
+    assert sh.state[rh1.id].handed == frozenset({"w-1"}) and sh.state[rh2.id].held == base_h

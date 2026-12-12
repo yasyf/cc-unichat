@@ -27,6 +27,7 @@ from cc_unichat.model import (
     OWNER,
     Ask,
     Decision,
+    Effect,
     Lane,
     Post,
     Record,
@@ -1566,3 +1567,164 @@ def test_old_rows_without_release_seq_and_run_handed_load_with_defaults_and_repl
         refreshed = json.loads(reopened.db.execute("select value from state where key = 'schema'").fetchone()[0])
         assert refreshed["Release"]["seq"] == "int" and refreshed["Run"]["handed"] == "frozenset[str]"
         reopened.db.close()
+
+
+async def test_saved_main_to_candidate_upgrade_without_rebuild_preserves_pending_releases_and_handed_dedupe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "main-upgrade.db"
+    events = Log(db_path)
+    state, _ = events.append(
+        State(),
+        1.0,
+        "budget.configured",
+        BUDGET,
+        {"ceilings": {"0": 3.0, "1": 2.0, "2": 1.0}, "meta": 0.15, "zone": DEFAULT["zone"]},
+    )
+    state, _ = events.append(state, 2.0, "owner.said", "C1/1.0", {"text": "upgrade", "channel": "C1"})
+    state, _ = events.append(
+        state, 3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    # 1. Task with an open Release and pending host.release outbox row written in main's pre-candidate schema.
+    state, _ = events.append(state, 4.0, "task", "ask-2", {"brief": "pending-rel"})
+    r_pend = next(r.id for r in state.live(Run) if r.role == "builder")
+    state, _ = events.append(
+        state, 5.0, "run.started", r_pend, {"host": "m-1", "workspace": "w-pend", "stream": "/s/pend.jsonl", "pid": 7}
+    )
+    state, _ = events.append(state, 6.0, "run.ended", r_pend, {"outcome": "ok"})
+    pend_rel = f"release-{r_pend}"
+    assert any(e.kind == "host.release" and e.data["release"] == pend_rel for _, e in events.pending())
+
+    # 2. Task where R1 lost w-ret and R2 started on w-fresh before upgrade (main left R1 unhanded without Release).
+    state, _ = events.append(state, 7.0, "task", "ask-2", {"brief": "pre-upgrade-fallback"})
+    t_fb = f"task-{state.seq}"
+    r_fb1 = next(r.id for r in state.live(Run) if r.about == t_fb)
+    state, _ = events.append(
+        state, 8.0, "run.started", r_fb1, {"host": "m-2", "workspace": "w-ret", "stream": "/s/ret.jsonl", "pid": 8}
+    )
+    state, _ = events.append(state, 9.0, "run.ended", r_fb1, {"outcome": "lost"})
+    r_fb2 = next(r.id for r in state.live(Run) if r.about == t_fb)
+    state, _ = events.append(
+        state, 10.0, "run.started", r_fb2, {"host": "m-3", "workspace": "w-fresh", "stream": "/s/fresh.jsonl", "pid": 9}
+    )
+    # Simulate main's saved state: strip Release.seq/workspace and Run.handed from saved schema & rows,
+    # and remove the candidate-only release for r_fb1 so it reflects main's saved snapshot.
+    events.db.execute("delete from subjects where id = ?", (f"release-{r_fb1}",))
+    events.db.execute("delete from outbox where kind = 'host.release' and data like ?", (f"%release-{r_fb1}%",))
+    saved_schema = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved_schema["Release"].pop("seq", None)
+    saved_schema["Release"].pop("workspace", None)
+    saved_schema["Run"].pop("handed", None)
+    events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved_schema, sort_keys=True),))
+    for sid, kind, raw_json in events.db.execute("select id, kind, data from subjects").fetchall():
+        data = json.loads(raw_json)
+        if kind == "Release":
+            data.pop("seq", None)
+            data.pop("workspace", None)
+            events.db.execute("update subjects set data = ? where id = ?", (json.dumps(data), sid))
+        elif kind == "Run":
+            data.pop("handed", None)
+            events.db.execute("update subjects set data = ? where id = ?", (json.dumps(data), sid))
+    events.db.close()
+
+    # Load upgraded state WITHOUT rebuild (log.reduce must not be called).
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        upgraded = Log(db_path)
+        loaded = upgraded.replay()
+        assert loaded[pend_rel].open and loaded[pend_rel].seq == 0 and loaded[pend_rel].workspace is None
+        assert loaded[r_fb1].handed == frozenset()
+        refreshed = json.loads(upgraded.db.execute("select value from state where key = 'schema'").fetchone()[0])
+        assert refreshed["Release"]["seq"] == "int" and refreshed["Release"]["workspace"] == "str | None"
+        assert refreshed["Run"]["handed"] == "frozenset[str]" and "released" not in refreshed["Run"]
+        upgraded.db.close()
+
+    # Boot Daemon over upgraded DB without rebuild: pending release executes once, and closing R2 releases both.
+    released_targets: list[tuple[str, str]] = []
+
+    async def fake_release(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        rid = effect.data["release"]
+        ws = reduce.release_ws(state, state[rid])
+        released_targets.append((rid, ws or ""))
+        return "host.released", rid, {"host": "m-1", "workspace": ws}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    execs = {
+        "host.release": fake_release,
+        "run.start": noop,
+        "run.follow": noop,
+        "run.stop": noop,
+        "run.check": noop,
+        "judge": noop,
+        "react": noop,
+        "publish": noop,
+        "title": noop,
+    }
+    clock_now = [100.0]
+    daemon = Daemon(Log(db_path), execs, now=lambda: clock_now[0])
+    try:
+        daemon.resume()
+        while daemon.running:
+            await asyncio.gather(*list(daemon.running))
+        assert released_targets == [(pend_rel, "w-pend")]
+        assert pend_rel not in daemon.state.subjects
+
+        # Ending pre-upgrade R2 (w-fresh) releases both w-fresh and pre-upgrade unhanded R1 (w-ret).
+        clock_now[0] = 110.0
+        daemon.submit("run.ended", r_fb2, {"outcome": "ok"})
+        while daemon.running:
+            await asyncio.gather(*list(daemon.running))
+        assert (f"release-{r_fb2}", "w-fresh") in released_targets
+        assert (f"release-{r_fb1}", "w-ret") in released_targets
+        assert daemon.state[r_fb1].handed == frozenset({"w-ret"})
+
+        # Verify handed dedupe persists across restart (saved state) and rebuild (seq 0) on a fresh post-upgrade DB.
+        dedupe_db = tmp_path / "handed-dedupe.db"
+        d2 = Daemon(Log(dedupe_db), execs, now=lambda: clock_now[0])
+        try:
+            d2.submit(
+                "budget.configured",
+                BUDGET,
+                {"ceilings": {"0": 3.0, "1": 2.0, "2": 1.0}, "meta": 0.15, "zone": DEFAULT["zone"]},
+            )
+            d2.submit("owner.said", "C1/1.0", {"text": "dedupe", "channel": "C1"})
+            d2.submit("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"})
+            d2.submit("task", "ask-2", {"brief": "held-handed"})
+            r_held = next(r.id for r in d2.state.live(Run) if r.role == "builder")
+            d2.submit("run.ended", "run-3", {"outcome": "ok", "dollars": 1.0})
+            base = {"run": r_held, "role": "builder", "about": d2.state[r_held].about, "lane": "lane-a"}
+            held_seq = d2.submit(
+                "run.held", r_held, {**base, "stream": "/s/h.jsonl", "workspace": "w-held", "kept": False}
+            ).seq
+            while d2.running:
+                await asyncio.gather(*list(d2.running))
+            assert d2.state[r_held].handed == frozenset({"w-held"})
+            assert released_targets.count((f"release-{r_held}.{held_seq}", "w-held")) == 1
+        finally:
+            if d2.timer:
+                d2.timer.cancel()
+            d2.log.db.close()
+
+        # Restart without rebuild AND rebuild=True both retain Run.handed and reject duplicate handoff.
+        saved_after = Log(dedupe_db).replay()
+        rebuilt_after = Log(dedupe_db).replay(rebuild=True)
+        assert saved_after == rebuilt_after
+        assert saved_after[r_held].handed == frozenset({"w-held"})
+        d3 = Daemon(Log(dedupe_db), execs, now=lambda: clock_now[0])
+        try:
+            before_count = len(released_targets)
+            d3.submit("run.held", r_held, {**base, "stream": "/s/h.jsonl", "workspace": "w-held", "kept": False})
+            while d3.running:
+                await asyncio.gather(*list(d3.running))
+            assert len(released_targets) == before_count
+            assert not list(d3.state.of(Release))
+        finally:
+            if d3.timer:
+                d3.timer.cancel()
+            d3.log.db.close()
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
