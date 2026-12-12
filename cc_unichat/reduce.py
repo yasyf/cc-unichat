@@ -596,9 +596,13 @@ def finish_task_run(
 
 
 def sync_waits(state: State) -> tuple[State, list[Task]]:
-    updates, blocked = [], []
-    for t in (t for t in state.live(Task) if deps(t) and t.wait.deadline is None and t.role != "parent"):
-        live = [r for r in state.live(Run) if r.about == t.id and r.role != "judge" and not run_fenced(state, r)]
+    updates, blocked, runs = [], [], defaultdict(list)
+    tasks = [t for t in state.live(Task) if deps(t) and t.wait.deadline is None and t.role != "parent"]
+    for r in state.live(Run) if tasks else ():
+        if r.role != "judge" and not run_fenced(state, r):
+            runs[r.about].append(r)
+    for t in tasks:
+        live = runs.get(t.id, ())
         waiting, failed = blockers(state, t)
         if waiting or failed:
             if not any(r.held is None for r in live) and t.wait != (want := OWNER if failed else until(*waiting)):
@@ -626,17 +630,22 @@ def schedule(state: State, event: Event) -> Result:
     return state, effects
 
 
+def quiet_yield(state: State, task: Task, *, done_ok: bool = False) -> bool:
+    if not isinstance(caller := state.subjects.get(task.needs.get("for") or ""), Task):
+        return False
+    return (caller.open or (done_ok and caller.outcome == "ok")) and task.id in deps(caller) and task.outcome == "ok"
+
+
 def complete_task(
     state: State, event: Event, task: Task, outcome: str, *, why: str | None = None, wake: bool | None = None
 ) -> Result:
     closed = replace(task, wait=None, outcome=outcome, **({"why": why} if why is not None else {}))
     state, _ = sync_waits(state.put(closed))
-    has_down = outcome == "ok" and any(task.id in deps(t) for t in state.live(Task))
-    yield_for = state.subjects.get(task.needs.get("for") or "")
     if (caller := state.subjects.get(task.needs.get("follow") or "")) and caller.open:
         return state, []
-    if not (isinstance(yield_for, Task) and yield_for.open and outcome == "ok"):
-        state = deliver(state, task.lane, event, task.ask, wake=(not has_down) if wake is None else wake)
+    if not quiet_yield(state, closed):
+        w = wake if wake is not None else not (outcome == "ok" and any(task.id in deps(t) for t in state.live(Task)))
+        state = deliver(state, task.lane, event, task.ask, wake=w)
     return settle(state, task.lane, event)
 
 
@@ -1612,6 +1621,16 @@ def undo_rule(s: Mapping[str, Subject], id: str, _: Mapping[str, Any]) -> str | 
     return UNDO_PASSED
 
 
+def pending_ask(state: State, s: Subject) -> str | None:
+    if isinstance(s, Decision) or (isinstance(s, Task) and (s.wait.deadline is not None or s.role == "parent")):
+        return s.ask
+    if isinstance(s, Post):
+        return oa.id if (oa := owning(state, s.about)) else None
+    if type(s).__name__ == "Change" and (s.ready or s.queued or s.judging):
+        return s.ask
+    return s.parent if isinstance(s, Ask) else s.about if isinstance(s, Run) else None
+
+
 def stranded_items(
     state: State, ask: Ask, active: Collection[str] | None = None, tasks: Collection[Task] | None = None
 ) -> list[dict[str, Any]]:
@@ -1619,43 +1638,29 @@ def stranded_items(
         return []
     own = [t for t in state.live(Task) if t.ask == ask.id and t.lane == ask.lane] if tasks is None else tasks
     work = [t for t in own if t.wait.deadline is None and t.role != "parent"]
-    if not work:
-        return []
     live = (
         {r.about for r in state.live(Run) if r.held is None and r.role != "judge" and not run_fenced(state, r)}
-        if active is None
-        else active
+        if active is None and work
+        else active or ()
     )
+    if not work or any(t.id in live for t in work):
+        return []
     items: list[dict[str, Any]] = []
     for t in sorted(work, key=lambda t: (seq(t.id), t.id)):
-        if t.id in live or hosts.runnable(state, t) or not (roots := hosts.failed_ancestors(state, t)):
+        if not (roots := hosts.failed_ancestors(state, t)):
             return []
-        blk = hosts.blocked_by(state, t)
+        blk = hosts.blocked_by(state, t, live)
         items.append({"task": t.id, "blocked_by": blk} | ({"failed_ancestors": roots} if roots != blk else {}))
     return items
 
 
-def wake_pending(state: State, ask: Ask) -> bool:
+def wake_pending(state: State, ask: Ask, pending: Collection[str | None] | None = None) -> bool:
     ln = state[ask.lane]
-    if ln.run or ln.pending or ask.front or ask.wait.deadline is not None:
+    if ln.run or ln.pending or ask.front or (ask.wait and ask.wait.deadline is not None):
         return True
-    for s in state.subjects.values():
-        if not s.open:
-            continue
-        if (
-            (isinstance(s, Task) and s.ask == ask.id and (s.wait.deadline is not None or s.role == "parent"))
-            or (isinstance(s, Decision) and s.ask == ask.id)
-            or (isinstance(s, Ask) and s.parent == ask.id)
-            or (isinstance(s, Run) and s.about == ask.id)
-            or (isinstance(s, Post) and owning(state, s.about) == ask)
-            or (
-                type(s).__name__ == "Change"
-                and getattr(s, "ask", None) == ask.id
-                and bool(getattr(s, "ready", False) or getattr(s, "queued", None) or getattr(s, "judging", None))
-            )
-        ):
-            return True
-    return False
+    if pending is not None:
+        return ask.id in pending
+    return any(pending_ask(state, s) == ask.id for s in state.subjects.values() if s.open)
 
 
 def stranded(state: State, ask: Ask) -> list[dict[str, Any]]:
@@ -1666,20 +1671,34 @@ def wake_stranded(before: State, after: State, event: Event, effects: list[Effec
     if before.subjects is after.subjects and event.kind != "daemon.started":
         return after, effects
     by_ask: dict[str, list[Task]] = defaultdict(list)
-    for t in after.live(Task):
-        by_ask[t.ask].append(t)
-    if not by_ask and not any(a.stranded for a in after.of(Ask)):
+    active, pending, marked = set(), set(), set()
+    for s in after.subjects.values():
+        if isinstance(s, Ask) and s.stranded:
+            marked.add(s.id)
+        if not s.open:
+            continue
+        if isinstance(s, Task) and s.wait.deadline is None and s.role != "parent":
+            by_ask[s.ask].append(s)
+        else:
+            if (aid := pending_ask(after, s)) is not None:
+                pending.add(aid)
+            if isinstance(s, Run) and s.held is None and s.role != "judge" and not run_fenced(after, s):
+                active.add(s.about)
+    if not by_ask and not marked:
         return after, effects
-    active = {r.about for r in after.live(Run) if r.held is None and r.role != "judge" and not run_fenced(after, r)}
     by_lane: dict[str, list[tuple[Ask, list[dict[str, Any]], str]]] = defaultdict(list)
     clears: list[Ask] = []
-    for ask in sorted(after.of(Ask), key=lambda a: (seq(a.id), a.id)):
-        own = [t for t in by_ask.get(ask.id, ()) if t.lane == ask.lane]
+    for aid in sorted(marked | by_ask.keys(), key=lambda i: (seq(i), i)):
+        if not isinstance(ask := after.subjects.get(aid), Ask):
+            continue
+        busy = ask.open and ask.lane in after.subjects and wake_pending(after, ask, pending)
+        if busy and not ask.stranded:
+            continue
+        own = [t for t in by_ask.get(aid, ()) if t.lane == ask.lane]
         if not (items := stranded_items(after, ask, active, own)):
             if ask.stranded:
                 clears.append(replace(ask, stranded=""))
-            continue
-        if not wake_pending(after, ask) and ask.stranded != (sig := json.dumps(items, sort_keys=True)):
+        elif not busy and ask.stranded != (sig := json.dumps(items, sort_keys=True)):
             by_lane[ask.lane].append((ask, items, sig))
     state = after.put(*clears) if clears else after
     for lid, group in by_lane.items():

@@ -121,11 +121,12 @@ def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
     return w, f
 
 
-def blocked_by(state: State, task: Task) -> dict[str, str]:
+def blocked_by(state: State, task: Task, active: Collection[str] | None = None) -> dict[str, str]:
     w, f = blockers(state, task)
     if not (w or f):
         return {}
-    live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
+    need = active is None and any(isinstance(state.subjects[d], Task) for d in w)
+    live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"} if need else (active or ())
     out: dict[str, str] = {}
     for d in deps(task):
         if d in f:
@@ -139,16 +140,14 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
 
 
 def failed_ancestors(state: State, task: Task) -> dict[str, str]:
-    def adj(u: str) -> list[str]:
-        return blockers(state, t)[0] if isinstance(t := state.subjects.get(u), Task) else []
-
-    nodes = {task.id} | reachable(blockers(state, task)[0], adj)
-    return {
-        d: dep_state(state, d)
-        for i in sorted(nodes, key=lambda x: (seq(x), x))
-        if isinstance(s := state.subjects.get(i), Task)
-        for d in blockers(state, s)[1]
-    }
+    found, seen, stack = {}, set(), [task.id]
+    while stack:
+        if (cur := stack.pop()) not in seen and isinstance(s := state.subjects.get(cur), Task):
+            seen.add(cur)
+            w, f = blockers(state, s)
+            found |= {d: dep_state(state, d) for d in f}
+            stack.extend(w)
+    return dict(sorted(found.items(), key=lambda kv: (seq(kv[0]), kv[0])))
 
 
 def failed_ancestor(state: State, task: Task) -> bool:
