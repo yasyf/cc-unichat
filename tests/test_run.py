@@ -223,6 +223,25 @@ async def until_true(check: object) -> None:
     raise AssertionError("never happened")
 
 
+async def follow_ended(effect_id: str, running: Run, state: State, *, timeout: float = 15.0) -> Outcome:
+    assert running.stream is not None
+
+    async def drain() -> Outcome:
+        offset, current = 0, running
+        while True:
+            eff = Effect("run.follow", {"run": current.id, "stream": current.stream, "offset": offset})
+            kind, subject, data = await run.follow(effect_id, eff, state.put(current))
+            assert subject == current.id
+            if kind == "run.ended":
+                return kind, subject, data
+            assert kind == "run.alive" and data["offset"] > offset
+            offset = data["offset"]
+            if "progress" in data:
+                current = replace(current, progress=data["progress"])
+
+    return await asyncio.wait_for(drain(), timeout)
+
+
 async def test_a_local_run_streams_its_tool_calls_progress_and_cost(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1420,10 +1439,8 @@ async def test_a_local_job_filters_kept_secrets_from_its_environment(
     effect = Effect("run.start", {"run": "run-1", "about": "task-1", "role": run.JOB, "lane": "lane-a"})
     kind, subject, data = await run.start("1.0", effect, state)
     assert (kind, subject) == ("run.started", "run-1") and data["host"] == "local"
-    running = state.put(replace(started_run, stream=data["stream"], pid=data["pid"], host="local"))
-    end_kind, end_subject, end_data = await run.follow(
-        "1.1", Effect("run.follow", {"run": "run-1", "stream": data["stream"], "offset": 0}), running
-    )
+    running = replace(started_run, stream=data["stream"], pid=data["pid"], host="local")
+    end_kind, end_subject, end_data = await follow_ended("1.1", running, state)
     assert (end_kind, end_subject, end_data["outcome"]) == ("run.ended", "run-1", "ok")
     assert json.loads(end_data["result"].strip().splitlines()[-1]) == {
         "SEARCH_KEY": "search-secret",
@@ -1562,10 +1579,8 @@ async def test_a_local_job_guards_descendant_clone_pushes(tmp_path: Path, monkey
     effect = Effect("run.start", {"run": "run-1", "about": "task-1", "role": run.JOB, "lane": "lane-a"})
     kind, subject, data = await run.start("1.0", effect, state)
     assert (kind, subject) == ("run.started", "run-1") and data["host"] == "local"
-    running = state.put(replace(started_run, stream=data["stream"], pid=data["pid"], host="local"))
-    end_kind, end_subject, end_data = await run.follow(
-        "1.1", Effect("run.follow", {"run": "run-1", "stream": data["stream"], "offset": 0}), running
-    )
+    running = replace(started_run, stream=data["stream"], pid=data["pid"], host="local")
+    end_kind, end_subject, end_data = await follow_ended("1.1", running, state)
     assert (end_kind, end_subject, end_data["outcome"]) == ("run.ended", "run-1", "ok")
     assert subprocess.run(["git", "-C", str(public), "rev-parse", "-q", "--verify", "leak"]).returncode != 0
     assert subprocess.run(["git", "-C", str(public), "rev-parse", "-q", "--verify", "clean"]).returncode == 0
@@ -1747,18 +1762,14 @@ async def test_mac_verification_covers_distinct_usr_bin_git_and_tracks_developer
     monkeypatch.setenv("DEVELOPER_DIR", "xcode-2.54")
     kind2, _, data2 = await run.start("2.0", eff, state)
     assert kind2 == "run.started" and data2["host"] == "local"
-    end_k, _, end_d = await run.follow(
-        "2.1",
-        Effect("run.follow", {"run": "run-1", "stream": data2["stream"], "offset": 0}),
-        state.put(replace(job_run, stream=data2["stream"], pid=data2["pid"], host="local")),
+    end_k, _, end_d = await follow_ended(
+        "2.1", replace(job_run, stream=data2["stream"], pid=data2["pid"], host="local"), state
     )
     assert (end_k, end_d["outcome"]) == ("run.ended", "ok")
     wk2, _, wd2 = await run.start("2.5", op_eff, state)
     assert wk2 == "run.started" and wd2["host"] == "local"
-    wend_k, _, wend_d = await run.follow(
-        "2.6",
-        Effect("run.follow", {"run": "run-op", "stream": wd2["stream"], "offset": 0}),
-        state.put(replace(op_run, stream=wd2["stream"], pid=wd2["pid"], host="local")),
+    wend_k, _, wend_d = await follow_ended(
+        "2.6", replace(op_run, stream=wd2["stream"], pid=wd2["pid"], host="local"), state
     )
     assert (wend_k, wend_d["outcome"]) == ("run.ended", "ok")
 
@@ -1767,10 +1778,8 @@ async def test_mac_verification_covers_distinct_usr_bin_git_and_tracks_developer
     monkeypatch.setenv("DEVELOPER_DIR", "clt-2.50.1")
     kind3, _, data3 = await run.start("3.0", eff, state)
     assert kind3 == "run.started" and data3["host"] == "local"
-    end_k3, _, end_d3 = await run.follow(
-        "3.1",
-        Effect("run.follow", {"run": "run-1", "stream": data3["stream"], "offset": 0}),
-        state.put(replace(job_run, stream=data3["stream"], pid=data3["pid"], host="local")),
+    end_k3, _, end_d3 = await follow_ended(
+        "3.1", replace(job_run, stream=data3["stream"], pid=data3["pid"], host="local"), state
     )
     assert (end_k3, end_d3["outcome"]) == ("run.ended", "ok")
 
@@ -1780,12 +1789,67 @@ async def test_mac_verification_covers_distinct_usr_bin_git_and_tracks_developer
     monkeypatch.setenv("PATH", f"{mac_git.parent}{os.pathsep}{os.environ['PATH']}")
     kind4, _, data4 = await run.start("4.0", eff, state)
     assert kind4 == "run.started" and data4["host"] == "local"
-    end_k4, _, end_d4 = await run.follow(
-        "4.1",
-        Effect("run.follow", {"run": "run-1", "stream": data4["stream"], "offset": 0}),
-        state.put(replace(job_run, stream=data4["stream"], pid=data4["pid"], host="local")),
+    end_k4, _, end_d4 = await follow_ended(
+        "4.1", replace(job_run, stream=data4["stream"], pid=data4["pid"], host="local"), state
     )
     assert (end_k4, end_d4["outcome"]) == ("run.ended", "ok")
+
+
+async def test_follow_ended_drains_alive_heartbeats_and_surfaces_failed_runs(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = tmp_path / "release-worker"
+    monkeypatch.setattr(run, "ALIVE", 0.05)
+    monkeypatch.setenv("FAKE_SPLIT", "2")
+    monkeypatch.setenv("FAKE_GATE", str(gate))
+
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    ask = Ask(id="ask-1", wait=OWNER, words="heartbeat check", source="C1/1", lane="lane-a")
+    op_task = Task(id="task-op", wait=OWNER, ask="ask-1", lane="lane-a", brief="op", role="find")
+    op_run = Run(id="run-op", wait=OWNER, about="task-op", lane="lane-a", role="find")
+    fail_task = Task(
+        id="task-fail",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="fail",
+        role=run.JOB,
+        needs={"command": "exit 1", "host": "local"},
+    )
+    fail_run = Run(id="run-fail", wait=OWNER, about="task-fail", lane="lane-a", role=run.JOB)
+    state = State().put(lane, ask, op_task, op_run, fail_task, fail_run)
+
+    real_follow, seen = run.follow, []
+
+    async def spy_follow(effect_id: str, effect: Effect, cur: State) -> Outcome:
+        outcome = await real_follow(effect_id, effect, cur)
+        seen.append((outcome[0], outcome[2].get("offset")))
+        if outcome[0] == "run.alive":
+            gate.touch()
+        return outcome
+
+    monkeypatch.setattr(run, "follow", spy_follow)
+
+    wk, _, wd = await run.start(
+        "1.0", Effect("run.start", {"run": "run-op", "about": "task-op", "role": "find", "lane": "lane-a"}), state
+    )
+    assert wk == "run.started" and wd["host"] == "local"
+    end_k, end_s, end_d = await follow_ended(
+        "1.1", replace(op_run, stream=wd["stream"], pid=wd["pid"], host="local"), state
+    )
+    assert (end_k, end_s, end_d["outcome"]) == ("run.ended", "run-op", "ok")
+    assert any(kind == "run.alive" for kind, _ in seen) and seen[-1][0] == "run.ended"
+
+    seen.clear()
+    fk, _, fd = await run.start(
+        "2.0", Effect("run.start", {"run": "run-fail", "about": "task-fail", "role": run.JOB, "lane": "lane-a"}), state
+    )
+    assert fk == "run.started" and fd["host"] == "local"
+    fend_k, fend_s, fend_d = await follow_ended(
+        "2.1", replace(fail_run, stream=fd["stream"], pid=fd["pid"], host="local"), state
+    )
+    assert (fend_k, fend_s, fend_d["outcome"]) == ("run.ended", "run-fail", "failed")
+    assert sum(1 for kind, _ in seen if kind == "run.ended") == 1
 
 
 async def test_verify_push_guard_fails_closed_on_missing_disabled_tampered_and_broken_inputs(
