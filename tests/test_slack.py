@@ -336,6 +336,8 @@ async def test_an_answer_to_his_slack_message_replies_in_its_thread(fake: Fake) 
 
 def test_no_retract_executor_or_delete_transport_verb_exists() -> None:
     assert "retract" not in EXECUTORS and "delete" not in slack.TRANSPORT_VERBS
+    assert "canvas" not in EXECUTORS and "canvas" not in slack.TRANSPORT_VERBS
+    assert not hasattr(slack, "canvas") and not hasattr(slack, "canvas_draw") and not hasattr(slack, "canvassed")
 
 
 async def test_a_reaction_goes_to_the_message_it_marks(fake: Fake) -> None:
@@ -633,22 +635,18 @@ def test_recommended_reason_renders_on_decision_and_pr_approval_cards() -> None:
     assert pr_drawn[-2] == slack.context("_Recommended:_ Hold: test (3.13) failed")
 
 
-async def test_hear_names_channels_and_a_canvas_draws_through_the_transport(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[tuple[tuple[str, ...], str | None]] = []
+async def test_hear_names_channels_through_the_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, ...]] = []
 
-    async def fake_spawned(*argv: str, stdin: str | None = None) -> tuple[int, str]:
-        seen.append((argv, stdin))
+    async def fake_spawned(*argv: str) -> tuple[int, str]:
+        seen.append(argv)
         return 0, "{}"
 
     monkeypatch.setattr(slack.changes, "spawned", fake_spawned)
     monkeypatch.setitem(slack.changes.REPOS, "o/r", slack.changes.Repo("o/r", {"hear": ["C0", "C2"]}, Path(".")))
     heard = await slack.hear("1.0", Effect("hear", {"channels": ["C1", "C2"]}), State())
     assert heard == ("transport.heard", "transport", {"channels": ["C0", "C1", "C2"]})
-    await slack.cc_slack("canvas", "--channel", "C1", "--title", "Lane A", stdin="# Lane A")
-    assert seen == [
-        (("cc-slack", "transport", "hear", "--channel", "C0", "--channel", "C1", "--channel", "C2"), None),
-        (("cc-slack", "transport", "canvas", "--channel", "C1", "--title", "Lane A"), "# Lane A"),
-    ]
+    assert seen == [(("cc-slack", "transport", "hear", "--channel", "C0", "--channel", "C1", "--channel", "C2"))]
 
 
 @pytest.mark.anyio

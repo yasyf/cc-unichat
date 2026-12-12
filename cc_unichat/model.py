@@ -67,8 +67,6 @@ class Lane(Subject):
     briefed: int = 0
     curated: float = 0.0
     parent: str | None = None
-    canvas: str | None = None
-    canvassing: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)

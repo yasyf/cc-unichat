@@ -718,7 +718,7 @@ async def test_rewrite_executor_calls_gemini_medium_records_spend_respects_ceili
     async def stub(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]] | None:
         return ("post.published", effect.data["post"], {"ref": f"C1/{id}"}) if effect.kind == "publish" else None
 
-    table = {kind: stub for kind in ("publish", "react", "judge", "title", "canvas", "run.start")} | {
+    table = {kind: stub for kind in ("publish", "react", "judge", "title", "run.start")} | {
         "rewrite": judge.rewrite,
     }
     daemon = Daemon(Log(tmp_path / "log.db"), table, lambda: 0.0)

@@ -20,7 +20,7 @@ calls = [{ kind = "lane.asked", subject = "lane-storage", data = { text = "own s
 [[turns]]
 role = "owner"
 dollars = 0.1
-calls = [{ kind = "task", subject = "ask-7", data = { brief = "migrate storage schema", role = "builder" } }]
+calls = [{ kind = "task", subject = "ask-6", data = { brief = "migrate storage schema", role = "builder" } }]
 
 [[turns]]
 role = "builder"
@@ -29,17 +29,17 @@ dollars = 1.0
 [[turns]]
 role = "owner"
 dollars = 0.1
-calls = [{ kind = "task", subject = "ask-7", data = { brief = "Drop the legacy table now?", role = "parent" } }]
+calls = [{ kind = "task", subject = "ask-6", data = { brief = "Drop the legacy table now?", role = "parent" } }]
 
 [[turns]]
 role = "owner"
 dollars = 0.2
-calls = [{ kind = "task.stopped", subject = "task-14", data = { why = "Keep the legacy table for one release." } }]
+calls = [{ kind = "task.stopped", subject = "task-13", data = { why = "Keep the legacy table for one release." } }]
 
 [[turns]]
 role = "owner"
 dollars = 0.1
-calls = [{ kind = "task", subject = "ask-7", data = { brief = "Storage migrated; legacy table kept.", role = "parent", needs = { fyi = true, ref = "task-10", done = true } } }]
+calls = [{ kind = "task", subject = "ask-6", data = { brief = "Storage migrated; legacy table kept.", role = "parent", needs = { fyi = true, ref = "task-9", done = true } } }]
 
 [[turns]]
 role = "owner"
@@ -50,4 +50,4 @@ calls = [{ kind = "say", subject = "ask-2", data = { doc = { blocks = [{ kind = 
 reaction_s = 2
 dollars = 2
 model_calls = 10
-closed = ["ask-2", "ask-7", "task-10", "task-14", "task-19"]
+closed = ["ask-2", "ask-6", "task-9", "task-13", "task-18"]

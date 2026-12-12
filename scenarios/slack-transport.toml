@@ -29,7 +29,7 @@ live = true
 [[turns]]
 role = "owner"
 dollars = 0.1
-calls = [{ kind = "task.stopped", subject = "task-21", data = { why = "owner undid dec-7" } }]
+calls = [{ kind = "task.stopped", subject = "task-18", data = { why = "owner undid dec-6" } }]
 
 [[turns]]
 role = "owner"
@@ -42,59 +42,59 @@ dollars = 0.1
 [[outcomes]]
 effect = "run.stop"
 kind = "run.ended"
-subject = "run-21"
-data = { outcome = "stopped", result = "stopped: owner undid dec-7" }
+subject = "run-18"
+data = { outcome = "stopped", result = "stopped: owner undid dec-6" }
 
 [[slack]]
-id = "tap:C1/2.0/ccu:dec-7:1"
+id = "tap:C1/2.0/ccu:dec-6:1"
 kind = "tap"
 user = "U1"
 channel = "C1"
 link = "https://acme.slack.com/archives/C1/p2000000"
 ts = "2.0"
-action_id = "ccu:dec-7:1"
+action_id = "ccu:dec-6:1"
 value = "Merge"
 settle = true
 
 [[slack]]
-id = "tap:C1/2.1/ccu:dec-7:undo"
+id = "tap:C1/2.1/ccu:dec-6:undo"
 kind = "tap"
 user = "U1"
 channel = "C1"
 link = "https://acme.slack.com/archives/C1/p2000000"
 ts = "2.0"
-action_id = "ccu:dec-7:undo"
+action_id = "ccu:dec-6:undo"
 value = ""
 settle = true
 
 [[slack]]
-id = "tap:C1/2.2/ccu:other:dec-7"
+id = "tap:C1/2.2/ccu:other:dec-6"
 kind = "tap"
 user = "U1"
 channel = "C1"
 link = "https://acme.slack.com/archives/C1/p2000000"
 ts = "2.0"
-action_id = "ccu:other:dec-7"
-value = "{\"id\":\"dec-7\",\"label\":\"Other\"}"
+action_id = "ccu:other:dec-6"
+value = "{\"id\":\"dec-6\",\"label\":\"Other\"}"
 
 [[slack]]
-id = "tap:C1/2.3/ccu:wrote:dec-7"
+id = "tap:C1/2.3/ccu:wrote:dec-6"
 kind = "tap"
 user = "U1"
 channel = "C1"
 link = "https://acme.slack.com/archives/C1/p2000000"
 ts = "2.0"
-action_id = "ccu:wrote:dec-7"
-value = "{\"id\":\"dec-7\",\"label\":\"Merge after the freeze\"}"
+action_id = "ccu:wrote:dec-6"
+value = "{\"id\":\"dec-6\",\"label\":\"Merge after the freeze\"}"
 
 [[slack]]
-id = "tap:C1/2.4/ccu:explain:dec-7"
+id = "tap:C1/2.4/ccu:explain:dec-6"
 kind = "tap"
 user = "U1"
 channel = "C1"
 link = "https://acme.slack.com/archives/C1/p2000000"
 ts = "2.0"
-action_id = "ccu:explain:dec-7"
+action_id = "ccu:explain:dec-6"
 value = ""
 
 [[slack]]
@@ -137,17 +137,17 @@ ts = "1.0"
 previous = "merge #41 today?"
 
 [[slack]]
-id = "tap:C1/2.0/ccu:dec-7:1"
+id = "tap:C1/2.0/ccu:dec-6:1"
 kind = "tap"
 user = "U1"
 channel = "C1"
 link = "https://acme.slack.com/archives/C1/p2000000"
 ts = "2.0"
-action_id = "ccu:dec-7:1"
+action_id = "ccu:dec-6:1"
 value = "Merge"
 
 [expect]
-closed = ["ask-1", "dec-7", "task-21", "run-21"]
+closed = ["ask-1", "dec-6", "task-18", "run-18"]
 caused = { "run.ended" = "task.stopped" }
 dollars = 0.6
 model_calls = 9

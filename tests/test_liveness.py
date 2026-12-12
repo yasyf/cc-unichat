@@ -133,7 +133,7 @@ def test_daemon_restart_downtime_never_spends_a_strike_and_reattaches_or_settles
     # When run.follow is already pending in the outbox, daemon.started emits only run.check (no duplicate follow).
     story.at = 5100.0
     effects2 = story("daemon.started", "daemon", following=["run-3"])
-    assert [e for e in effects2 if e.kind != "canvas"] == [Effect("run.check", {"run": "run-3"})]
+    assert effects2 == [Effect("run.check", {"run": "run-3"})]
 
 
 async def test_box_run_reattaches_from_status_and_reaps_with_reason_only_when_box_is_gone(

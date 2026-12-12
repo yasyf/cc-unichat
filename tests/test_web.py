@@ -15,7 +15,7 @@ from urllib.parse import quote
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, pages, picture, reduce, run, slack, spend, web
+from cc_unichat import cli, pages, picture, reduce, run, spend, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.clock import deadlines
 from cc_unichat.daemon import Daemon
@@ -1478,7 +1478,6 @@ def test_six_idle_lane_asks_read_idle_across_every_surface_while_live_timer_stay
     assert view["asks"]["ask-7"]["status"] == pages.due_at(state, timer)
     derived_rows = pages.rows(state, pages.derived(state, state[META], sums)[0], 0.0, by, sums, {})["items"]
     assert [(i["id"], i["status"]) for i in derived_rows] == [(id, "idle") for id in six_ids]
-    assert "Waiting on you" not in slack.canvas(state, META, 0.0)
     assert "owner" not in spend.live(state, 0.0)
     assert [(r["id"], r["status"]) for r in run.projection(state, META)["open"]] == [(id, "idle") for id in six_ids]
 
@@ -2432,7 +2431,8 @@ def test_full_render_computes_ask_summaries_and_live_by_once(monkeypatch: pytest
     assert counts == {"ask_summaries": 1, "live_by": 1}
 
     counts.update(ask_summaries=0, live_by=0)
-    assert "Waiting on you" in slack.canvas(state, "lane-a", 0.0)
+    lane_page = pages.view(state, "page-lane-a", 0.0)
+    assert any(i["status"] == "waiting on you" for r in lane_page["rows"].values() for i in r.get("items", ()))
     assert counts == {"ask_summaries": 1, "live_by": 1}
 
     counts.update(ask_summaries=0, live_by=0)

@@ -501,7 +501,6 @@ async def test_cli_and_daemon_accept_reused_number_and_keep_old_record_addressab
         "change.read": changes.reading,
         "change.grade": noop,
         "title": noop,
-        "canvas": noop,
     }
     daemon = Daemon(Log(tmp_path / "log.db"), executors)
     daemon.submit("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})

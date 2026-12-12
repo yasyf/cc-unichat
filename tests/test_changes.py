@@ -921,7 +921,6 @@ async def test_change_reported_from_a_non_task_run_is_refused_at_the_tool_bounda
         "run.start": noop,
         "change.read": noop,
         "title": noop,
-        "canvas": noop,
     }
     daemon = Daemon(Log(tmp_path / "log.db"), executors)
     daemon.submit("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
@@ -988,7 +987,6 @@ async def test_ccu_change_normalizes_canonical_pr_urls_to_one_change_record(
         "run.start": noop,
         "change.read": read_pr,
         "title": noop,
-        "canvas": noop,
     }
     daemon = Daemon(Log(tmp_path / "log.db"), executors)
     daemon.submit("owner.said", "C1/1.0", {"text": "fix it", "channel": "C1"})
@@ -1724,7 +1722,6 @@ async def test_cli_refuses_stale_missing_head_and_unauthorized_hold_releases_wit
         "enqueue": noop,
         "withdraw": noop,
         "title": noop,
-        "canvas": noop,
     }
     daemon = Daemon(Log(tmp_path / "log.db"), executors)
     daemon.submit("budget.configured", BUDGET, DEFAULT)
@@ -2242,7 +2239,6 @@ async def test_request_time_refuses_unauthorized_takeovers_and_noop_holds_while_
         "enqueue": noop,
         "withdraw": noop,
         "title": noop,
-        "canvas": noop,
     }
     daemon = Daemon(Log(tmp_path / "log.db"), executors)
     daemon.submit("budget.configured", BUDGET, DEFAULT)
@@ -2419,7 +2415,6 @@ async def test_daemon_validates_ready_and_holds_against_applied_inbox_and_deadli
         "enqueue": noop,
         "withdraw": noop,
         "title": noop,
-        "canvas": noop,
     }
     daemon = Daemon(Log(tmp_path / "log.db"), executors, now=lambda: clock["now"])
     daemon.submit("budget.configured", BUDGET, DEFAULT)
