@@ -48,6 +48,7 @@ def cleanup_blockers(state: State, lane_id: str) -> set[str]:
         if rel.tries < RELEASE_TRIES
         and (r := release_run(state, rel.id)) is not None
         and lane_of_run(state, r) == lane_id
+        and not (rel.workspace and r.claims.get(rel.workspace) is True)
     }
     return runs | rels
 

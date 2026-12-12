@@ -673,7 +673,7 @@ async def test_lifecycle_deleted_release_failed_release_late_launch_and_wait_unt
     finally:
         await _close(d2)
 
-    # 4. Late launch while cleanup is waiting delays dispatch until late launch stops and releases.
+    # 4. Late launch on a terminal run while cleanup is waiting stays closed, releases once, and blocks cleanup.
     d3 = Daemon(Log(tmp_path / "life3.db"), _noop_executors(), now=lambda: 3000.0)
     try:
         d3.submit("budget.configured", BUDGET, DEFAULT)
@@ -690,22 +690,36 @@ async def test_lifecycle_deleted_release_failed_release_late_launch_and_wait_unt
         ctask = d3.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt"}})["cleanup"]
         # r1 closes at CHECK_LEASE while r2 is still stopping -> cleanup waits on r2.
         d3.submit("deadline.fired", r1, {"deadline": d3.state[r1].wait.deadline})
-        assert not d3.state[r1].open and d3.state[ctask].wait == until(r2)
-        # Late launch arrives for r1 before cleanup dispatches -> cleanup now waits on both r1 and r2!
+        r1_finished = d3.state[r1].finished
+        assert not d3.state[r1].open and r1_finished == 3000.0 and d3.state[ctask].wait == until(r2)
+        # Late launch arrives for terminal r1 before cleanup dispatches -> stays closed, releases once, blocks ctask!
+        d3.log.db.execute("delete from outbox")
         d3.submit("run.started", r1, {"host": "bx_1", "workspace": "w-1", "stream": "/s/r1.jsonl", "pid": 10})
-        assert d3.state[r1].open and d3.state[ctask].wait == until(r1, r2)
+        rel1 = f"release-{r1}"
+        assert not d3.state[r1].open and d3.state[r1].wait is None and d3.state[r1].finished == r1_finished
+        assert d3.state[r1].outcome == "stopped" and d3.state[r1].workspace is None
+        assert d3.state[r1].host == "bx_1" and d3.state[r1].pid == 10 and d3.state[r1].stream == "/s/r1.jsonl"
+        assert d3.state[rel1].open and d3.state[rel1].workspace == "w-1"
+        assert d3.state[ctask].wait == until(rel1, r2) and d3.state["lane-a"].run is None
+        pending = [e for _, e in d3.log.pending()]
+        assert Effect("run.stop", {"run": r1}) in pending
+        assert Effect("host.release", {"release": rel1, "stream": "/s/r1.jsonl"}) in pending
+        # Duplicate late run.started and late run.ended on terminal r1 are no-ops (no second ending or release).
+        d3.log.db.execute("delete from outbox")
+        d3.submit("run.started", r1, {"host": "bx_1", "workspace": "w-1", "stream": "/s/r1.jsonl", "pid": 10})
+        d3.submit("run.ended", r1, {"outcome": "lost", "result": "should be ignored"})
+        assert d3.log.pending() == [] and d3.state[r1].outcome == "stopped" and d3.state[r1].finished == r1_finished
         d3.submit("run.ended", r2, {"outcome": "stopped", "result": "stopped: halt"})
         d3.submit("host.released", f"release-{r2}", {"host": "bx_2", "workspace": "w-2"})
         assert not any(r.about == ctask for r in d3.state.of(Run))
-        assert d3.state[ctask].wait == until(r1)
-        d3.submit("run.ended", r1, {"outcome": "stopped", "result": "stopped: halt"})
-        assert d3.state[ctask].wait == until(f"release-{r1}")
-        d3.submit("host.released", f"release-{r1}", {"host": "bx_1", "workspace": "w-1"})
+        assert d3.state[ctask].wait == until(rel1)
+        d3.submit("host.released", rel1, {"host": "bx_1", "workspace": "w-1"})
         assert any(r.about == ctask and r.open for r in d3.state.of(Run))
         proj = run.projection(d3.state, ctask)
-        assert {r["id"]: (r["workspace"], r["released"]) for r in proj["cleanup_runs"]} == {
-            r1: ("w-1", True),
-            r2: ("w-2", True),
+        assert len(proj["cleanup_runs"]) == 2
+        assert {r["id"]: (r["workspace"], r["released"], r["host"], r["pid"]) for r in proj["cleanup_runs"]} == {
+            r1: ("w-1", True, "bx_1", 10),
+            r2: ("w-2", True, "bx_2", 20),
         }
         assert dangling(d3.state) == [] and stalled(d3.state) == []
     finally:
@@ -758,6 +772,11 @@ async def test_late_launch_after_check_lease_and_restart_and_cli_stop_lane(
         d1.submit("run.ended", d1.state["lane-a"].run, {"outcome": "ok"})
         d1.submit("task", ask_a, {"brief": "local research", "role": "research"})
         rid = next(r.id for r in d1.state.live(Run) if r.role == "research")
+        d1.submit("task", ask_a, {"brief": "still open local", "role": "research"})
+        rid_open = next(r.id for r in d1.state.live(Run) if r.role == "research" and r.id != rid)
+        open_stream = tmp_path / "open.jsonl"
+        open_stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        d1.submit("run.started", rid_open, {"host": "local", "stream": str(open_stream), "pid": 88888})
 
         async with await d1.listen(tmp_path / "ccu.sock"):
             res = await asyncio.to_thread(
@@ -768,14 +787,19 @@ async def test_late_launch_after_check_lease_and_restart_and_cli_stop_lane(
             assert set(out) == {"seq", "cleanup"}
         assert d1.state["lane-a"].stopped == "halt research" and d1.state["lane-a"].cleanup_owner == META
         d1.submit("deadline.fired", rid, {"deadline": d1.state[rid].wait.deadline})
-        assert not d1.state[rid].open and d1.state[rid].outcome == "stopped"
+        orig_finished = d1.state[rid].finished
+        assert not d1.state[rid].open and d1.state[rid].outcome == "stopped" and orig_finished == 100.0
         assert not any(k.startswith("host.lost") for k in d1.state.defects)
 
+        # Clear outbox before late start so rid_open's run.stop must be re-emitted on restart while rid keeps its
+        # durably queued run.stop from late run.started without reopening!
+        d1.log.db.execute("delete from outbox")
         stream = tmp_path / "late.jsonl"
         stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
         d1.submit("run.started", rid, {"host": "local", "stream": str(stream), "pid": 99999})
-        assert d1.state[rid].open and d1.state[rid].stream == str(stream)
-        d1.log.db.execute("delete from outbox")
+        assert not d1.state[rid].open and d1.state[rid].wait is None and d1.state[rid].finished == orig_finished
+        assert d1.state[rid].stream == str(stream) and d1.state[rid].pid == 99999
+        assert d1.state["lane-a"].run is None
     finally:
         await _close(d1)
 
@@ -783,9 +807,11 @@ async def test_late_launch_after_check_lease_and_restart_and_cli_stop_lane(
     try:
         assert d2.state["lane-a"].stopped == "halt research" and d2.state["lane-a"].cleanup_owner == META
         d2.started()
+        assert not d2.state[rid].open and d2.state[rid].finished == orig_finished
         pending = d2.log.pending()
         assert any(e.kind == "run.stop" and e.data["run"] == rid for _, e in pending)
-        assert not any(e.kind in ("run.check", "run.follow") and e.data["run"] == rid for _, e in pending)
+        assert any(e.kind == "run.stop" and e.data["run"] == rid_open for _, e in pending)
+        assert not any(e.kind in ("run.check", "run.follow") and e.data["run"] in (rid, rid_open) for _, e in pending)
         assert Log(db_path).replay(rebuild=True) == d2.state
     finally:
         await _close(d2)
@@ -908,7 +934,7 @@ async def test_116778_r1_eight_failed_release_fires_surface_once_via_cleanup_tas
 
         owner_runs = [r for r in d.state.of(Run) if r.role == "owner" and r.lane == "lane-ops"]
         assert len(owner_runs) == 1
-        assert d.state.defects["host.unreleased"] == 8 - hosts.RELEASE_TRIES + 1
+        assert d.state.defects["host.unreleased"] == 1
 
         # Durable retry still completes cleanly once the provider eventually destroys the workspace.
         d.submit("host.released", rel_id, {"host": "bx_1", "workspace": "w-stuck"})
@@ -960,6 +986,7 @@ async def test_116778_r1_eight_failed_release_fires_surface_once_via_cleanup_tas
             else:
                 assert d.state["lane-ops"].run is None
                 assert len([t for t in d.state.of(Task) if t.needs.get("cleanup_for") == "lane-late"]) == 2
+        assert d.state.defects["host.unreleased"] == 2
         assert dangling(d.state) == [] and stalled(d.state) == []
     finally:
         await _close(d)
@@ -1560,29 +1587,35 @@ async def test_116778_r5_enospc_filter_unlaunched_stopped_handoff_and_notificati
         ]
         # r1 times out at CHECK_LEASE while r2 is still stopping -> ctask is waiting on r2 (cleanup_waiting=True).
         d3.submit("deadline.fired", r1, {"deadline": d3.state[r1].wait.deadline})
-        assert d3.state[ctask].wait == until(r2) and d3.state["lane-ops"].run is None
+        r1_fin = d3.state[r1].finished
+        assert not d3.state[r1].open and d3.state[ctask].wait == until(r2) and d3.state["lane-ops"].run is None
 
-        # Late start for r1 while ctask is waiting -> extends ctask.wait WITHOUT redundantly waking lane-ops!
+        # Late start for terminal r1 while ctask is waiting -> stays closed, stops pid 201, preserves discovery,
+        # WITHOUT reopening r1 or redundantly waking lane-ops or lane-a!
+        d3.log.db.execute("delete from outbox")
         d3.submit("run.started", r1, {"host": "local", "stream": "/s/loc1.jsonl", "pid": 201})
-        assert d3.state[ctask].wait == until(r1, r2) and d3.state["lane-ops"].run is None
+        assert not d3.state[r1].open and d3.state[r1].wait is None and d3.state[r1].finished == r1_fin
+        assert d3.state[r1].host == "local" and d3.state[r1].pid == 201
+        assert any(e.kind == "run.stop" and e.data["run"] == r1 for _, e in d3.log.pending())
+        assert d3.state[ctask].wait == until(r2) and d3.state["lane-ops"].run is None and d3.state["lane-a"].run is None
 
         # r2 fails local stop ("stop did not finish") while ctask is waiting -> NO redundant owner wake;
-        # once r1 ends too, ctask starts and reports r2's lost local pid directly!
+        # ctask starts immediately and reports BOTH r1 (late pid 201) and r2 (lost pid 202)!
         d3.submit("run.ended", r2, {"outcome": "lost", "result": "lost: stop did not finish"})
-        assert d3.state["lane-ops"].run is None and d3.state[ctask].wait == until(r1)
-        d3.submit("run.ended", r1, {"outcome": "stopped", "result": "stopped: halt"})
         c_run = next(r for r in d3.state.live(Run) if r.about == ctask)
         assert d3.state["lane-ops"].run is None
+        rows = run.projection(d3.state, ctask)["cleanup_runs"]
+        assert any(row["id"] == r1 and row["host"] == "local" and row["pid"] == 201 for row in rows)
         assert any(
             row["id"] == r2 and row["host"] == "local" and row["pid"] == 202 and row["outcome"] == "lost"
-            for row in run.projection(d3.state, ctask)["cleanup_runs"]
+            for row in rows
         )
         d3.submit("run.ended", c_run.id, {"outcome": "ok", "result": "reported"})
         d3.submit("run.ended", d3.state["lane-ops"].run, {"outcome": "ok"})
         assert d3.state["lane-ops"].run is None
 
-        # Now ctask has ALREADY FINISHED (cleanup_waiting=False). Add a third run that starts late after cleanup:
-        # BOTH the late start AND a subsequent local stop failure MUST wake lane-ops!
+        # Now ctask has ALREADY FINISHED (cleanup_waiting=False). Late start on terminal rb MUST keep rb closed
+        # (never reopen or reset finished) and wake lane-ops ONCE; late run.ended on closed rb is a no-op!
         d3.submit("lane.configured", "lane-b", {"channel": "C3"})
         d3.submit("lane.asked", "lane-b", {"text": "late after done"})
         ask_b = next(a.id for a in d3.state.live(Ask) if a.lane == "lane-b")
@@ -1593,16 +1626,23 @@ async def test_116778_r5_enospc_filter_unlaunched_stopped_handoff_and_notificati
             {"kind": "lane.stopped", "subject": "lane-b", "data": {"why": "halt", "owner": "lane-ops"}}
         )["cleanup"]
         d3.submit("deadline.fired", rb, {"deadline": d3.state[rb].wait.deadline})
+        rb_fin = d3.state[rb].finished
         cb_run = next(r for r in d3.state.live(Run) if r.about == ctask_b)
         d3.submit("run.ended", cb_run.id, {"outcome": "ok", "result": "clean"})
         d3.submit("run.ended", d3.state["lane-ops"].run, {"outcome": "ok"})
         assert d3.state["lane-ops"].run is None
 
+        d3.log.db.execute("delete from outbox")
         d3.submit("run.started", rb, {"host": "local", "stream": "/s/lateb.jsonl", "pid": 303})
-        assert d3.state[rb].open and d3.state["lane-ops"].run is not None
+        assert not d3.state[rb].open and d3.state[rb].wait is None and d3.state[rb].finished == rb_fin
+        assert d3.state[rb].outcome == "stopped" and d3.state[rb].pid == 303
+        assert any(e.kind == "run.stop" and e.data["run"] == rb for _, e in d3.log.pending())
+        assert d3.state["lane-ops"].run is not None and d3.state["lane-b"].run is None
         d3.submit("run.ended", d3.state["lane-ops"].run, {"outcome": "ok"})
+        assert d3.state["lane-ops"].run is None
         d3.submit("run.ended", rb, {"outcome": "lost", "result": "lost: stop did not finish"})
-        assert d3.state["lane-ops"].run is not None
+        assert d3.state[rb].outcome == "stopped" and d3.state[rb].finished == rb_fin
+        assert d3.state["lane-ops"].run is None and d3.state["lane-b"].run is None
         assert Log(tmp_path / "r5c.db").replay(rebuild=True) == d3.state
         assert dangling(d3.state) == [] and stalled(d3.state) == []
     finally:
