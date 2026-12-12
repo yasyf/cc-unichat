@@ -631,12 +631,23 @@ def logged(subject: str, kind: str, text: str, after: int, before: int, limit: i
         click.echo(json.dumps(event, default=sorted))
 
 
-@main.command(name="spend")
+@main.group(name="spend", invoke_without_command=True)
 @click.option("--json", "raw", is_flag=True, help="Print the full JSON, with tokens, hosts and the per-ask map.")
-def spent(raw: bool) -> None:
+@click.pass_context
+def spent(ctx: click.Context, raw: bool) -> None:
     """Print today's spend: total, ceilings, top lanes, roles, models, per-unit cost and meta share."""
-    got = rpc("spend", "")
-    click.echo(json.dumps(got, default=sorted) if raw else spend.brief(got))
+    if ctx.invoked_subcommand is None:
+        got = rpc("spend", "")
+        click.echo(json.dumps(got, default=sorted) if raw else spend.brief(got))
+
+
+@spent.command(name="meta")
+@click.argument("ceiling", type=float)
+@click.option("--day", required=True, help="Today's date in the budget's time zone as YYYY-MM-DD.")
+@click.option("--source", required=True, help="Owner authorization for this ceiling, such as a card or note id.")
+def spend_meta(ceiling: float, day: str, source: str) -> None:
+    """Set today's meta spending ceiling in dollars without editing config or restarting; expires at midnight."""
+    send("budget.ceiling", spend.BUDGET, ceiling=ceiling, day=day, source=source)
 
 
 @main.command()
