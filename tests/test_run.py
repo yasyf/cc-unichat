@@ -37,6 +37,7 @@ from cc_unichat.model import (
     Lane,
     Post,
     Record,
+    Release,
     Ruling,
     Run,
     State,
@@ -944,11 +945,12 @@ async def test_a_builder_with_unknown_step_state_follows_its_own_step_and_keeps_
     assert len(steps) == 2 and all(c.startswith(f"step --id ccu-{seq}-0 ") for c in steps)
     assert len((fakes / "claude").read_text().splitlines()) == 1
     assert (fakes / "box" / "saved.txt").read_text().strip() == "wip-commit"
-    assert calls.count("destroy w-1 --config c.yaml") == (1 if follows else 0)
+    assert calls.count("destroy w-1 --config c.yaml") == 1
+    assert not list(server.state.of(Release))
 
 
 @pytest.mark.usefixtures("quiet_meta")
-async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_workspace_on_retry_loss(
+async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_releases_workspace_on_retry_loss(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (fakes.parent / "bin" / "claude").write_text(CUT_OFF)
@@ -1004,7 +1006,7 @@ async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_work
     assert len((fakes / "claude").read_text().splitlines()) == 2
     assert calls2.count("destroy w-1 --config c.yaml") == 1
 
-    # 3. Following fails a second time -> workspace is NOT destroyed while step may still be running.
+    # 3. Following fails a second time -> task closes and retained workspace is released once.
     (fakes / "cc-remote").write_text("")
     (fakes / "claude").write_text("")
     monkeypatch.setenv("FAKE_FOLLOW_FAIL", "1")
@@ -1026,10 +1028,11 @@ async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_work
     calls3 = (fakes / "cc-remote").read_text().splitlines()
     assert server.state[f"task-{seq3}"].outcome == "lost"
     assert len((fakes / "claude").read_text().splitlines()) == 1
-    assert not any(c.startswith("destroy ") for c in calls3)
+    assert calls3.count("destroy w-1 --config c.yaml") == 1
+    assert not list(server.state.of(Release))
     monkeypatch.delenv("FAKE_FOLLOW_FAIL")
 
-    # 4. Resume setup fails (keys push fails on retry) -> kept workspace is NOT destroyed.
+    # 4. Resume setup fails (keys push fails before run.started) -> task closes, retained workspace released once.
     (fakes / "cc-remote").write_text("")
     (fakes / "claude").write_text("")
     wrap_cc_remote(
@@ -1053,7 +1056,8 @@ async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_work
     calls4 = (fakes / "cc-remote").read_text().splitlines()
     assert server.state[f"task-{seq4}"].outcome == "lost"
     assert len((fakes / "claude").read_text().splitlines()) == 1
-    assert not any(c.startswith("destroy ") for c in calls4)
+    assert calls4.count("destroy w-1 --config c.yaml") == 1
+    assert not list(server.state.of(Release))
 
     # 5. Box confirmed gone from status -> retry claims a fresh box and runs fresh (no --resume).
     (fakes / "cc-remote").write_text("")
@@ -1976,6 +1980,38 @@ async def test_a_late_box_start_after_stop_releases_immediately_kills_attach_and
     assert (fakes / "cc-remote").read_text().splitlines() == []
     assert kinds(server, "run.ended", "run-late-other") == []
 
+    # Immediate Box release also spares a workspace retained by another open retrying task (no live run on it).
+    (retrying_dir := tmp_path / "retrying").mkdir()
+    retry_stream = spool(
+        retrying_dir, {"type": "ccu.start", "host": "m-retry", "workspace": "w-retry", "step": "s-2"}, b""
+    )
+    retrying_task = Task(id="task-retrying", wait=OWNER, ask="ask-1", lane="lane-a", brief="retry", role="builder")
+    retrying_lost = Run(
+        id="run-retrying-1",
+        wait=None,
+        role="builder",
+        about="task-retrying",
+        lane="lane-a",
+        host="m-retry",
+        workspace="w-retry",
+        stream=str(retry_stream),
+        outcome="lost",
+        finished=990.0,
+    )
+    closed_late_retry = Run(
+        id="run-late-retrying", wait=None, role="builder", about=tid, lane="lane-a", outcome="stopped"
+    )
+    server.state = server.state.put(retrying_task, retrying_lost, closed_late_retry)
+    server.submit(
+        "run.started",
+        "run-late-retrying",
+        {"host": "m-retry", "workspace": "w-retry", "stream": str(retry_stream), "pid": None},
+    )
+    await settle(server)
+    assert "release-run-late-retrying" not in server.state.subjects
+    assert (fakes / "cc-remote").read_text().splitlines() == []
+    assert kinds(server, "run.ended", "run-late-retrying") == []
+
 
 async def test_kept_returns_a_lost_run_and_skips_a_late_started_workspace_on_retry(
     fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -2124,6 +2160,71 @@ async def test_a_release_whose_destroy_fails_counts_only_once_the_workspace_is_g
     monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
     with pytest.raises(RuntimeError, match="no workspace is recorded"):
         await run.release("9.1", effect, State())
+
+
+async def test_release_rejects_mismatched_or_missing_stream_header_preserves_unknown_target_and_skips_shared(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (wrong_dir := tmp_path / "wrong").mkdir()
+    wrong = spool(wrong_dir, {"type": "ccu.start", "host": "m-1", "workspace": "w-other", "step": "ccu-6-0"}, b"")
+    owner_run = Run(
+        id="run-6", wait=None, role="builder", about="task-6", host="m-1", workspace="w-1", stream=str(wrong)
+    )
+    with pytest.raises(RuntimeError, match="release target mismatch"):
+        await run.release(
+            "9.0", Effect("host.release", {"release": "release-run-6", "stream": str(wrong)}), State().put(owner_run)
+        )
+    assert not (fakes / "cc-remote").exists()
+
+    missing = tmp_path / "missing.jsonl"
+    missing_run = replace(owner_run, stream=str(missing))
+    with pytest.raises(RuntimeError, match="release target mismatch"):
+        await run.release(
+            "9.1",
+            Effect("host.release", {"release": "release-run-6", "stream": str(missing)}),
+            State().put(missing_run),
+        )
+    assert not (fakes / "cc-remote").exists()
+
+    # Unknown target (run absent or workspace=None) with missing stream preserves prior LOCAL_HOST no-op behavior.
+    unknown_eff = Effect("host.release", {"release": "release-run-6", "stream": str(missing)})
+    unknown_out = ("host.released", "release-run-6", {"host": None, "workspace": None})
+    assert await run.release("9.1a", unknown_eff, State()) == unknown_out
+    assert await run.release("9.1b", unknown_eff, State().put(replace(missing_run, workspace=None))) == unknown_out
+    assert not (fakes / "cc-remote").exists()
+
+    (good_dir := tmp_path / "good").mkdir()
+    good = spool(good_dir, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-6-0"}, b"")
+    good_run = replace(owner_run, stream=str(good))
+    # Shared with another open task that retains w-1 (no live run with workspace="w-1" yet) -> skips destroy.
+    other_task = Task(id="task-9", wait=OWNER, ask="ask-1", lane="lane-a", brief="retry", role="builder")
+    other_lost = Run(
+        id="run-9",
+        wait=None,
+        role="builder",
+        about="task-9",
+        host="m-1",
+        workspace="w-1",
+        stream=str(good),
+        outcome="lost",
+        finished=5.0,
+    )
+    eff = Effect("host.release", {"release": "release-run-6", "stream": str(good)})
+    assert await run.release("9.2", eff, State().put(good_run, other_task, other_lost)) == (
+        "host.released",
+        "release-run-6",
+        {"host": "m-1", "workspace": "w-1"},
+    )
+    assert not (fakes / "cc-remote").exists()
+
+    # Blank inventory row in cc-remote status must not crash or block release when destroy fails on gone workspace.
+    monkeypatch.setenv("FAKE_DESTROY", "1")
+    monkeypatch.setenv("FAKE_RECORDED", '[{}, {"name": "w-2"}]')
+    assert await run.release("9.3", eff, State().put(good_run)) == (
+        "host.released",
+        "release-run-6",
+        {"host": "m-1", "workspace": "w-1"},
+    )
 
 
 async def test_the_follower_reads_only_what_was_appended_each_time_it_is_woken(tmp_path: Path) -> None:
