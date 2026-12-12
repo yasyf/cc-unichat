@@ -164,7 +164,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     owners = [r for r in state.of(Run) if r.about == lane and r.role == "owner" and r.outcome == "ok"]
     last = max(owners, key=lambda r: r.finished or 0.0) if owners else None
     after = (last.started or 0.0) if last else 0.0
-    live_tasks = {t.id for t in all_tasks if t.outcome != "stopped"}
+    live_tasks = {t.id for t in all_tasks if t.outcome != "stopped" and not reduce.quiet_yield(state, t, done_ok=True)}
     fresh = [r for r in state.of(Run) if r.about in live_tasks and r.role != "judge" and r.finished is not None]
     unseen = {r.about for r in fresh if last is None or r.finished > after}
     tasks = [t for t in all_tasks if t.open or t.id in unseen]

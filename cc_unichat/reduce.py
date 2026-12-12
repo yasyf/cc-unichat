@@ -626,16 +626,21 @@ def schedule(state: State, event: Event) -> Result:
     return state, effects
 
 
+def quiet_yield(state: State, task: Task, *, done_ok: bool = False) -> bool:
+    if not isinstance(caller := state.subjects.get(task.needs.get("for") or ""), Task):
+        return False
+    return (caller.open or (done_ok and caller.outcome == "ok")) and task.id in deps(caller) and task.outcome == "ok"
+
+
 def complete_task(
     state: State, event: Event, task: Task, outcome: str, *, why: str | None = None, wake: bool | None = None
 ) -> Result:
     closed = replace(task, wait=None, outcome=outcome, **({"why": why} if why is not None else {}))
     state, _ = sync_waits(state.put(closed))
     has_down = outcome == "ok" and any(task.id in deps(t) for t in state.live(Task))
-    yield_for = state.subjects.get(task.needs.get("for") or "")
     if (caller := state.subjects.get(task.needs.get("follow") or "")) and caller.open:
         return state, []
-    if not (isinstance(yield_for, Task) and yield_for.open and task.id in deps(yield_for) and outcome == "ok"):
+    if not quiet_yield(state, closed):
         state = deliver(state, task.lane, event, task.ask, wake=(not has_down) if wake is None else wake)
     return settle(state, task.lane, event)
 

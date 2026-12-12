@@ -495,9 +495,17 @@ def test_yield_fast_job_retries_loss_stop_and_saved_state_replay(tmp_path: Path,
     assert turn_eff.data["events"] == [w_ok_seq] and j_ok_seq not in turn_eff.data["events"]
     ev_log.db.close()
 
-    prompt_events = json.loads(run.prompt(state, turn_eff.data))["events"]
+    prompt_raw = run.prompt(state, turn_eff.data).decode()
+    prompt_body = json.loads(prompt_raw)
+    prompt_events = prompt_body["events"]
     assert [e["seq"] for e in prompt_events] == [w_ok_seq]
     assert all(e["subject"] != rj_r for e in prompt_events)
+    assert "p99=7ms" not in prompt_raw
+    assert all(item["run"] != rj_r for item in prompt_body["projection"].get("returns", ()))
+    assert any(
+        item["run"] == rw_r2 and item["result"] == "worker done"
+        for item in prompt_body["projection"].get("returns", ())
+    )
 
     # Full replay from seq 0 matches live state, held events, and wake sequence identically.
     replay_log = Log(db_path)
@@ -511,3 +519,216 @@ def test_yield_fast_job_retries_loss_stop_and_saved_state_replay(tmp_path: Path,
     assert folded == state
     assert replay_log.replay(rebuild=True) == state
     replay_log.db.close()
+
+
+def test_quiet_yield_returns_leak_fix_unrelated_wake_restart_replay_and_once_delivery(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    def make_log(name: str) -> tuple[Path, Log, State]:
+        home = tmp_path / name
+        home.mkdir()
+        monkeypatch.setattr(run, "HOME", home)
+        db = home / "log.db"
+        ev_log, st = Log(db), State()
+        st, _ = ev_log.append(st, 1.0, "budget.configured", BUDGET, DEFAULT | {"caps": 4, "job_caps": 4})
+        st, _ = ev_log.append(st, 2.0, "owner.said", "C1/1.0", {"text": "start lane", "channel": "C1"})
+        st, box = ev_log.append(
+            st, 3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}
+        )
+        owner_run = next(eff.data["run"] for _, eff in box if eff.kind == "run.start" and eff.data["role"] == "owner")
+        st, _ = ev_log.append(st, 3.5, "run.started", owner_run, {"host": "local", "stream": "/tmp/o1", "pid": 1})
+        st, _ = ev_log.append(st, 3.6, "say", "ask-2", {"doc": {"blocks": [{"kind": "text", "text": "on it"}]}})
+        st, _ = ev_log.append(st, 4.0, "run.ended", owner_run, {"outcome": "ok"})
+        assert st["lane-a"].run is None and st["ask-2"].open
+        return db, ev_log, st
+
+    # 1. Real later prompt on an unrelated wake (ordinary task + saved restart + full replay):
+    #    unique quiet-yield result is absent from coordinator prompt, still available to intended caller.
+    db1, log1, st1 = make_log("unrelated")
+    st1, box_w = log1.append(st1, 5.0, "task", "ask-2", {"brief": "caller worker", "role": "research"})
+    tw = f"task-{st1.seq}"
+    rw1 = next(eff.data["run"] for _, eff in box_w if eff.kind == "run.start")
+    st1, box_j = log1.append(
+        st1,
+        6.0,
+        "task",
+        "ask-2",
+        {"brief": "quiet bench", "role": JOB, "run": rw1, "needs": {"command": "bench", "host": BOX, "yield": True}},
+    )
+    tj = f"task-{st1.seq}"
+    rj = next(eff.data["run"] for _, eff in box_j if eff.kind == "run.start")
+    st1, _ = log1.append(st1, 7.0, "run.ended", rw1, {"outcome": "ok", "result": "yielding"})
+    unique_quiet = "UNIQUE-QUIET-YIELD-SENTINEL-991"
+    st1, box_j_ok = log1.append(st1, 8.0, "run.ended", rj, {"outcome": "ok", "result": unique_quiet})
+    assert not any(eff.kind == "run.start" and eff.data["role"] == "owner" for _, eff in box_j_ok)
+    assert st1["lane-a"].held == () and st1["lane-a"].pending == ()
+    [w2_eff] = [eff for _, eff in box_j_ok if eff.kind == "run.start" and eff.data["about"] == tw]
+    assert st1[tw].open
+
+    # Intended caller receives the unique result in both dep_evidence and its real prompt.
+    assert dep_evidence(st1, st1[tw]) == [
+        {
+            "id": tj,
+            "kind": "task",
+            "role": JOB,
+            "title": "quiet bench",
+            "outcome": "ok",
+            "run": rj,
+            "result": unique_quiet,
+        }
+    ]
+    caller_prompt = json.loads(run.prompt(st1, w2_eff.data))
+    assert caller_prompt["projection"]["evidence"][0]["result"] == unique_quiet
+
+    # Saved restart (no refold) before an unrelated wake with an ordinary task & ordinary job.
+    log1.db.close()
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        log1 = Log(db1)
+        st1 = log1.replay()
+    st1, box_ord = log1.append(st1, 8.5, "task", "ask-2", {"brief": "ordinary task", "role": "research"})
+    t_ord = f"task-{st1.seq}"
+    r_ord = next(eff.data["run"] for _, eff in box_ord if eff.kind == "run.start")
+    st1, box_job = log1.append(
+        st1, 8.6, "task", "ask-2", {"brief": "ordinary job", "role": JOB, "needs": {"command": "echo hi", "host": BOX}}
+    )
+    t_oj = f"task-{st1.seq}"
+    r_oj = next(eff.data["run"] for _, eff in box_job if eff.kind == "run.start")
+    st1, box_wake = log1.append(st1, 9.0, "run.ended", r_ord, {"outcome": "ok", "result": "ORDINARY-RESULT-442"})
+    [wake_eff] = [eff for _, eff in box_wake if eff.kind == "run.start" and eff.data["role"] == "owner"]
+    st1, _ = log1.append(st1, 9.1, "run.ended", r_oj, {"outcome": "ok", "result": "ORDINARY-JOB-331"})
+
+    coord_raw = run.prompt(st1, wake_eff.data).decode()
+    coord_body = json.loads(coord_raw)
+    assert unique_quiet not in coord_raw
+    assert all(item["task"] != tj and item["run"] != rj for item in coord_body["projection"].get("returns", ()))
+    assert all(item["id"] != tj for item in coord_body["projection"].get("tasks", ()))
+    assert {(item["task"], item["result"]) for item in coord_body["projection"]["returns"]} >= {
+        (t_ord, "ORDINARY-RESULT-442"),
+        (t_oj, "ORDINARY-JOB-331"),
+    }
+    # Quiet result remains available to intended caller after restart and unrelated wake.
+    assert run.projection(st1, tw)["evidence"][0]["result"] == unique_quiet
+
+    # Full replay from seq 0 reproduces identical state and prompt behavior.
+    rebuilt = log1.replay(rebuild=True)
+    assert rebuilt == st1
+    assert unique_quiet not in run.prompt(rebuilt, wake_eff.data).decode()
+    log1.db.close()
+
+    # 2. Legacy saved Task.needs["for"] (loaded without refold) hands off quietly and stays absent on unrelated wake.
+    db2, log2, st2 = make_log("legacy")
+    st2, box_lw = log2.append(st2, 5.0, "task", "ask-2", {"brief": "legacy caller", "role": "research"})
+    tw_l = f"task-{st2.seq}"
+    rw_l = next(eff.data["run"] for _, eff in box_lw if eff.kind == "run.start")
+    st2, box_lj = log2.append(
+        st2,
+        6.0,
+        "task",
+        "ask-2",
+        {"brief": "legacy job", "role": JOB, "run": rw_l, "needs": {"command": "bench", "host": BOX, "yield": True}},
+    )
+    tj_l = f"task-{st2.seq}"
+    rj_l = next(eff.data["run"] for _, eff in box_lj if eff.kind == "run.start")
+    st2, _ = log2.append(st2, 7.0, "run.ended", rw_l, {"outcome": "ok", "result": "yielding"})
+    # Confirm saved SQLite row carries needs["for"] and survives restart without refold.
+    saved_row = json.loads(log2.db.execute("select data from subjects where id = ?", (tj_l,)).fetchone()[0])
+    assert saved_row["needs"] == {"command": "bench", "host": BOX, "for": tw_l}
+    log2.db.close()
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        log2 = Log(db2)
+        st2 = log2.replay()
+    legacy_unique = "LEGACY-FOR-QUIET-777"
+    st2, box_lj_ok = log2.append(st2, 8.0, "run.ended", rj_l, {"outcome": "ok", "result": legacy_unique})
+    assert not any(eff.kind == "run.start" and eff.data["role"] == "owner" for _, eff in box_lj_ok)
+    assert st2["lane-a"].held == ()
+    st2, _ = log2.append(st2, 8.5, "owner.said", "C1/2.0", {"text": "status ping", "channel": "C1"})
+    ask_ping = f"ask-{st2.seq}"
+    st2, box_ping = log2.append(
+        st2, 9.0, "judge.answered", ask_ping, {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    [ping_eff] = [eff for _, eff in box_ping if eff.kind == "run.start" and eff.data["role"] == "owner"]
+    ping_raw = run.prompt(st2, ping_eff.data).decode()
+    assert legacy_unique not in ping_raw
+    assert run.projection(st2, tw_l)["evidence"][0]["result"] == legacy_unique
+    assert log2.replay(rebuild=True) == st2
+    log2.db.close()
+
+    # 3. Detached job (caller stopped before job ends) and rewired jobs (caller after=[] before job ends,
+    #    both while caller stays open and after caller finishes ok) each reach the coordinator exactly once.
+    for mode, unique_msg in (
+        ("detached", "DETACHED-YIELD-555"),
+        ("rewired", "REWIRED-YIELD-666"),
+        ("rewired_done", "REWIRED-DONE-777"),
+    ):
+        dbm, logm, stm = make_log(mode)
+        stm, box_mw = logm.append(stm, 5.0, "task", "ask-2", {"brief": f"{mode} caller", "role": "research"})
+        tw_m = f"task-{stm.seq}"
+        rw_m = next(eff.data["run"] for _, eff in box_mw if eff.kind == "run.start")
+        stm, box_mj = logm.append(
+            stm,
+            6.0,
+            "task",
+            "ask-2",
+            {
+                "brief": f"{mode} job",
+                "role": JOB,
+                "run": rw_m,
+                "needs": {"command": "bench", "host": BOX, "yield": True},
+            },
+        )
+        tj_m = f"task-{stm.seq}"
+        rj_m = next(eff.data["run"] for _, eff in box_mj if eff.kind == "run.start")
+        stm, _ = logm.append(stm, 7.0, "run.ended", rw_m, {"outcome": "ok", "result": "yielding"})
+
+        if mode == "detached":
+            stm, box_stop = logm.append(stm, 7.5, "task.stopped", tw_m, {"why": "cancelled"})
+            if stm["lane-a"].run:
+                stop_turn = stm["lane-a"].run
+                stm, _ = logm.append(
+                    stm, 7.6, "run.started", stop_turn, {"host": "local", "stream": "/tmp/s", "pid": 1}
+                )
+                stm, _ = logm.append(stm, 7.7, "run.ended", stop_turn, {"outcome": "ok"})
+            assert not any(eff.kind == "run.start" and eff.data["about"] == tw_m for _, eff in box_stop)
+        else:
+            stm, box_upd = logm.append(stm, 7.5, "task.updated", tw_m, {"after": []})
+            if mode == "rewired_done":
+                rw_m2 = next(
+                    eff.data["run"] for _, eff in box_upd if eff.kind == "run.start" and eff.data["about"] == tw_m
+                )
+                stm, _ = logm.append(stm, 7.6, "run.ended", rw_m2, {"outcome": "ok", "result": "caller finished early"})
+                assert not stm[tw_m].open and stm[tw_m].outcome == "ok"
+                if early_turn := stm["lane-a"].run:
+                    stm, _ = logm.append(
+                        stm, 7.7, "run.started", early_turn, {"host": "local", "stream": "/tmp/e", "pid": 1}
+                    )
+                    stm, _ = logm.append(stm, 7.8, "run.ended", early_turn, {"outcome": "ok"})
+
+        stm, box_m_ok = logm.append(stm, 8.0, "run.ended", rj_m, {"outcome": "ok", "result": unique_msg})
+        j_m_seq = stm.seq
+        [turn1_eff] = [eff for _, eff in box_m_ok if eff.kind == "run.start" and eff.data["role"] == "owner"]
+        p1_raw = run.prompt(stm, turn1_eff.data).decode()
+        p1 = json.loads(p1_raw)
+        assert j_m_seq in [e["seq"] for e in p1["events"]]
+        assert [item for item in p1["projection"]["returns"] if item["run"] == rj_m] == [
+            {"task": tj_m, "run": rj_m, "outcome": "ok", "result": unique_msg}
+        ]
+
+        # Complete that coordinator turn, then trigger a later unrelated wake -> must NOT appear a second time.
+        turn1_id = turn1_eff.data["run"]
+        stm, _ = logm.append(stm, 8.1, "run.started", turn1_id, {"host": "local", "stream": "/tmp/t1", "pid": 1})
+        stm, _ = logm.append(stm, 8.5, "run.ended", turn1_id, {"outcome": "ok"})
+        stm, _ = logm.append(stm, 9.0, "owner.said", f"C1/{mode}", {"text": "later ping", "channel": "C1"})
+        later_ask = f"ask-{stm.seq}"
+        stm, box_later = logm.append(
+            stm, 9.5, "judge.answered", later_ask, {"question": "route", "lane": "lane-a", "channel": "C1"}
+        )
+        [turn2_eff] = [eff for _, eff in box_later if eff.kind == "run.start" and eff.data["role"] == "owner"]
+        p2_raw = run.prompt(stm, turn2_eff.data).decode()
+        p2 = json.loads(p2_raw)
+        assert unique_msg not in p2_raw
+        assert all(item["run"] != rj_m for item in p2["projection"].get("returns", ()))
+        assert all(e["seq"] != j_m_seq for e in p2["events"])
+        assert logm.replay(rebuild=True) == stm
+        logm.db.close()
