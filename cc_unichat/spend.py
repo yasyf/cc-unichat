@@ -114,12 +114,10 @@ def day_raises(state: State, key: str, day: str) -> tuple[Raise | None, list[Rai
 
 def ceiling(state: State, key: str, at: float) -> float:
     base_r, after = day_raises(state, key, today(at, budget(state).zone))
-    typed = re.compile(rf"{RAISE} \$([\d,]+) today")
-    matched = [(r, typed.fullmatch(r.answer or "")) for r in after]
+    matched = [(r, re.fullmatch(rf"{RAISE} \$([\d,]+) today", r.answer or "")) for r in after]
     raised = [r.amount if r.answer == r.label else float(m[1].replace(",", "")) for r, m in matched if m]
-    rank = str(getattr(state.subjects.get(META), "rank", 2))
-    base = min(base_r.amount, ceiling(state, rank, at)) if base_r and key == "meta" else allowance(state, key, at)
-    return base + sum(raised)
+    cap = ceiling(state, str(getattr(state.subjects.get(META), "rank", 2)), at) if base_r and key == "meta" else None
+    return (min(base_r.amount, cap) if cap is not None else allowance(state, key, at)) + sum(raised)
 
 
 def allowance(state: State, key: str, at: float) -> float:
@@ -139,9 +137,10 @@ def ceiling_refusal(state: State, subject: str, data: Mapping[str, Any], at: flo
         return "source must name the owner authorization"
     if day != (cur := today(at, zone := budget(state).zone)):
         return f"day must be today ({cur} in {zone}), not {day!r}"
-    rank_key = str(getattr(state.subjects.get(META), "rank", 2))
-    cap = ceiling(state, rank_key, at)
-    return f"meta ceiling ${amt:,.2f} exceeds rank {rank_key} ceiling ${cap:,.2f}" if float(amt) > cap else None
+    if float(amt) > (cap := ceiling(state, key := str(getattr(state.subjects.get(META), "rank", 2)), at)):
+        return f"meta ceiling ${amt:,.2f} exceeds rank {key} ceiling ${cap:,.2f}"
+    base = day_raises(state, "meta", day)[0]
+    return f"today's meta base ceiling is already ${amt:,.2f}" if base and base.amount == float(amt) else None
 
 
 def used(state: State, key: str, at: float) -> float:
@@ -268,16 +267,20 @@ def configured(state: State, event: Event) -> Result:
 
 @on("budget.ceiling")
 def meta_ceiling(state: State, event: Event) -> Result:
-    if why := ceiling_refusal(state, event.subject, event.data, event.at):
-        raise ValueError(why)
     day, amt, src = event.data["day"], float(event.data["ceiling"]), event.data["source"].strip()
-    plan = replace(budget(state), wait=Wait(deadline=bounds(event.at, budget(state).zone)[1]))
+    base, after = day_raises(state, "meta", day)
+    if base and base.amount == amt:
+        return state, []
     doc = {"title": f"Meta ceiling ${amt:,.2f} on {day}", "blocks": []}
     info = dict(ask=None, lane=META, doc=doc, key="meta", day=day, amount=amt, label="", closed=src, closed_at=event.at)
-    state, effects = state.put(plan, Raise(id=f"dec-{event.seq}.meta", wait=None, **info)), []
-    for r in [r for r in state.live(Raise) if r.key == "meta" and r.day == day]:
-        state, more = reduce.withdraw(state, event, r.id, "superseded")
-        effects += more
+    state, effects = state.put(Raise(id=f"dec-{event.seq}.meta", wait=None, **info)), []
+    for r in after:
+        if r.open:
+            state, more = reduce.withdraw(state, event, r.id, "superseded")
+            effects += more
+        elif (u := state.subjects.get(f"undo-{r.id}")) and u.open:
+            state, more = reduce.sync_posts(state.put(replace(u, wait=None)), event, reduce.live_cards(state, r.id))
+            effects += more
     return state, effects
 
 
