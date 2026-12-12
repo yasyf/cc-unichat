@@ -337,8 +337,16 @@ def returned(state: State, event: Event) -> dict[str, Any]:
     if event.kind == "deadline.fired" and isinstance(task := state.subjects.get(event.subject), Task):
         return {"task": task.id, "brief": task.brief}
     if event.kind in ("run.ended", "deadline.fired") and isinstance(r := state.subjects.get(event.subject), Run):
-        if r.open or not isinstance(task := state.subjects.get(r.about), Task):
+        if r.open:
             return {}
+        lid = hosts.lane_of_run(state, r)
+        stop_info = (
+            {k: v for k, v in (("lane", lid), ("pid", r.pid), ("result", r.result)) if v is not None}
+            if reduce.lane_stopped(state, lid) and r.outcome == "lost"
+            else {}
+        )
+        if not isinstance(task := state.subjects.get(r.about), Task):
+            return ({"outcome": r.outcome} | stop_info) if stop_info else {}
         runs, named = {x.id for x in state.of(Run) if x.about == task.id}, set(CHANGE_ID.findall(task.brief))
         live_for = {f"{c.home or c.repo}#{c.number}" for c in state.live(Change)}
         changes = [
@@ -350,7 +358,7 @@ def returned(state: State, event: Event) -> dict[str, Any]:
         ]
         log = Path(r.stream).with_suffix(".log") if r.stream and r.outcome != "ok" and not r.result else None
         why = {"why": lines[-1]} if log and log.is_file() and (lines := log.read_text().strip().splitlines()) else {}
-        return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why
+        return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | stop_info
     return {}
 
 

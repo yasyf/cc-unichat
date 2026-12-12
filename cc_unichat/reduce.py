@@ -354,7 +354,9 @@ def deliver(state: State, lane: str, ev: Event, ask: str | None = None, wake: bo
         return state.put(replace(run, inbox=inbox, wakes=wakes, asks=asks))
     if not wake:
         return state if ev.seq in about.held + about.pending else state.put(replace(about, held=(*about.held, ev.seq)))
-    return state.put(replace(about, pending=(*about.pending, ev.seq), asks=about.asks | ({ask} if ask else set())))
+    pending = about.pending if ev.seq in about.pending else (*about.pending, ev.seq)
+    held = tuple(s for s in about.held if s != ev.seq) if ev.seq in about.held else about.held
+    return state.put(replace(about, pending=pending, held=held, asks=about.asks | ({ask} if ask else set())))
 
 
 def child_of(s: Subject) -> str | None:
@@ -525,6 +527,18 @@ def claimed_ws(run: Run, data: Mapping[str, Any]) -> tuple[str, str] | None:
     return (stream, ws) if ok and isinstance(stream, str) and isinstance(ws, str) and ws else None
 
 
+def local_uncertain(state: State, event: Event, run: Run, lid: str | None, outcome: str, text: str | None) -> Result:
+    if (
+        lane_stopped(state, lid)
+        and outcome == "lost"
+        and host(run) == "local"
+        and "stop did not finish" in (text or "")
+        and not cleanup_waiting(state, lid)
+    ):
+        return notify_cleanup(state, event, lid)
+    return state, []
+
+
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data, claimed = event.data, claimed_ws(run, event.data)
     if not run.open:
@@ -543,7 +557,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
         case "side":
             ask = state[run.about]
             if lane_stopped(state, run.lane):
-                return (state.put(replace(ask, front=None)) if ask.front == run.id else state), []
+                state = state.put(replace(ask, front=None)) if ask.front == run.id else state
+                return local_uncertain(state, event, run, run.lane, outcome, text)
             done = {p.id for p in state.live(Post) if p.about == ask.id and p.done}
             if ask.open and not done:
                 return reopen(state, event, ask)
@@ -552,7 +567,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
         case "owner":
             state = state.put(replace(state[run.lane], run=None))
             if lane_stopped(state, run.lane):
-                return state, []
+                return local_uncertain(state, event, run, run.lane, outcome, text)
             for s in (s for s in run.inbox[run.read :] if s in run.wakes or f"ask-{s}" not in state.subjects):
                 state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
             return settle(retried(state, event, run), run.lane, event)
@@ -567,15 +582,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 if not retry and not ((c := state.subjects.get(t.needs.get("follow"))) and c.open):
                     rest = outcome == "ok" and t.needs.get("batch") and any(x.ask == t.ask for x in state.live(Task))
                     state, effects = settle(deliver(state, t.lane, event, t.ask, wake=not rest), t.lane, event)
-            if (
-                lane_stopped(state, lid)
-                and outcome == "lost"
-                and host(run) == "local"
-                and "stop did not finish" in (text or "")
-                and not cleanup_waiting(state, lid)
-            ):
-                state, told = notify_cleanup(state, event, lid)
-                effects += told
+            state, told = local_uncertain(state, event, run, lid, outcome, text)
+            effects += told
             keep_ws = kept and not lane_stopped(state, lid)
             busy = state[t.id].open or any(r.about == t.id and r.role != "judge" for r in state.live(Run))
             rel_ws = claimed[1] if claimed else run.workspace
@@ -1160,18 +1168,41 @@ def ensure_lane(state: State, lane_id: str) -> State:
     return state.put(Lane(id=lane_id, wait=OWNER, channel=model.dashboard(lane_id)))
 
 
+def cleanup_unhandled(state: State, lane_id: str, owner_id: str) -> bool:
+    if not isinstance(owner := state.subjects.get(owner_id), Lane):
+        return False
+    tag, live = f"cleanup:{lane_id}", state.subjects.get(owner.run or "")
+    live_asks = owner.asks | (live.asks if isinstance(live, Run) and live.open else frozenset())
+    if tag in live_asks:
+        return True
+    tasks = (t for t in state.of(Task) if t.needs.get("cleanup_for") == lane_id)
+    last = max(tasks, key=lambda t: seq(t.id), default=None)
+    owners = [r for r in state.of(Run) if r.role == "owner" and r.lane == owner_id]
+    if (lt := max((r for r in owners if tag in r.asks), key=lambda r: seq(r.id), default=None)) and lt.outcome != "ok":
+        if last is None or seq(last.id) < seq(lt.id):
+            return True
+    if last is None or last.lane != owner_id or last.open or last.outcome != "ok":
+        return False
+    if last.ask in live_asks or (
+        isinstance(oa := state.subjects.get(last.ask), Ask) and oa.open and waiting(state, oa)
+    ):
+        return True
+    la = max((r for r in owners if last.ask in r.asks), key=lambda r: seq(r.id), default=None)
+    return la is None or la.open or la.outcome != "ok"
+
+
 def notify_cleanup(state: State, event: Event, lane_id: str) -> Result:
     owner = cleanup_target(state, lane_id, state[lane_id].cleanup_owner)
-    return settle(deliver(ensure_lane(state, owner), owner, event), owner, event)
+    return settle(deliver(ensure_lane(state, owner), owner, event, f"cleanup:{lane_id}"), owner, event)
 
 
 def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: str) -> Result:
     effects: list[Effect] = []
     for old in [t for t in state.live(Task) if t.needs.get("cleanup_for") == lane_id and t.lane != owner]:
         why_re = f"reassigned to {owner}"
-        state, more = stop_task(state, replace(event, subject=old.id, data={"why": why_re}))
-        if isinstance(oa := state.subjects.get(old.ask), Ask) and oa.open and not waiting(state, oa):
+        if isinstance(oa := state.subjects.get(old.ask), Ask) and oa.open and waiting(state, oa) <= {old.id}:
             state = state.put(replace(oa, wait=None, stopped=why_re))
+        state, more = stop_task(state, replace(event, subject=old.id, data={"why": why_re}))
         effects += more
     state = ensure_lane(state, owner)
     brief = (
@@ -1199,10 +1230,12 @@ def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: st
 def stop_lane(state: State, event: Event) -> Result:
     from . import changes
 
+    before = state
     lane_id, why = event.subject, event.data["why"].strip()
     raw = event.data.get("owner")
     explicit = raw.strip() if isinstance(raw, str) and raw.strip() else None
     lane: Lane = state[lane_id]
+    prev_owner = lane.cleanup_owner
     eff_owner = cleanup_target(state, lane_id, explicit or lane.cleanup_owner)
     lane = replace(
         lane,
@@ -1267,7 +1300,11 @@ def stop_lane(state: State, event: Event) -> Result:
     for d in [d for d in state.live(Decision) if d.lane == lane_id]:
         state, more = withdraw(state, event, d.id, f"lane stopped: {why}")
         effects += more
-    if not cleanup_done(state, lane_id) or hosts.cleanup_blockers(state, lane_id):
+    if (
+        not cleanup_done(state, lane_id)
+        or hosts.cleanup_blockers(state, lane_id)
+        or (bool(prev_owner) and prev_owner != eff_owner and cleanup_unhandled(before, lane_id, prev_owner))
+    ):
         state, clean_eff = assign_cleanup(state, event, lane_id, why, eff_owner)
         effects += clean_eff
     for dep in [
@@ -1275,7 +1312,11 @@ def stop_lane(state: State, event: Event) -> Result:
     ]:
         nxt = cleanup_target(state, dep.id, explicit)
         state = state.put(replace(dep, cleanup_owner=nxt))
-        if not cleanup_done(state, dep.id) or hosts.cleanup_blockers(state, dep.id):
+        if (
+            not cleanup_done(state, dep.id)
+            or hosts.cleanup_blockers(state, dep.id)
+            or cleanup_unhandled(before, dep.id, lane_id)
+        ):
             msg = f"Cleanup owner {lane_id} for stopped {dep.id} stopped; reassigned to {nxt}."
             state, re_eff = assign_cleanup(state, event, dep.id, dep.stopped, nxt)
             effects += [Effect("operator.tell", {"about": dep.id, "lane": dep.id, "text": msg}), *re_eff]
