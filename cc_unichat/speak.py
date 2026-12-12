@@ -35,7 +35,7 @@ def system(role: str) -> str:
 
 def told(role: str) -> str:
     parts = (f"roles/{role}.md",) if role in ROLES else (f"roles/{role}.md", "roles/worker.md")
-    return "\n".join(config.text(path).strip() for path in parts)
+    return "\n".join(filter(None, (config.text(path).strip() for path in parts)))
 
 
 def flat(doc: Mapping[str, Any]) -> str:
