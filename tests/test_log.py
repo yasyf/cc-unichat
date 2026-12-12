@@ -1728,3 +1728,153 @@ async def test_saved_main_to_candidate_upgrade_without_rebuild_preserves_pending
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def test_saved_main_late_start_release_upgrade_without_rebuild_fails_closed_on_bad_stream_and_retains_valid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat import run as run_mod
+
+    db_path = tmp_path / "main-late-start-upgrade.db"
+    events = Log(db_path)
+    state, _ = events.append(
+        State(),
+        1.0,
+        "budget.configured",
+        BUDGET,
+        {"ceilings": {"0": 3.0, "1": 2.0, "2": 1.0}, "meta": 0.15, "zone": DEFAULT["zone"]},
+    )
+    state, _ = events.append(state, 2.0, "owner.said", "C1/1.0", {"text": "upgrade-late", "channel": "C1"})
+    state, _ = events.append(
+        state, 3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+
+    valid_stream = tmp_path / "valid.jsonl"
+    valid_stream.write_text(
+        json.dumps({"type": "ccu.start", "host": "m-1", "workspace": "w-valid", "step": "ccu-v"}) + "\n"
+    )
+    valid_no_attach_stream = tmp_path / "valid-no-attach.jsonl"
+    valid_no_attach_stream.write_text(
+        json.dumps({"type": "ccu.start", "host": "m-1", "workspace": "w-valid-no-att", "step": "ccu-v2"}) + "\n"
+    )
+    missing_stream = tmp_path / "missing.jsonl"
+    empty_stream = tmp_path / "empty.jsonl"
+    empty_stream.write_text("")
+    wrong_ws_stream = tmp_path / "wrong-ws.jsonl"
+    wrong_ws_stream.write_text(
+        json.dumps({"type": "ccu.start", "host": "m-1", "workspace": "w-other", "step": "ccu-x"}) + "\n"
+    )
+    wrong_host_stream = tmp_path / "wrong-host.jsonl"
+    wrong_host_stream.write_text(
+        json.dumps({"type": "ccu.start", "host": "m-9", "workspace": "w-wrong-host", "step": "ccu-h"}) + "\n"
+    )
+
+    # Seed 6 closed runs that received late run.started on main (so Run.workspace=None and Release.workspace=None).
+    cases = [
+        ("valid", str(valid_stream), ["cc-remote", "attach", "w-valid", "--config", "c.yaml"]),
+        ("valid-no-att", str(valid_no_attach_stream), None),
+        ("missing", str(missing_stream), None),
+        ("empty", str(empty_stream), None),
+        ("wrong-ws", str(wrong_ws_stream), ["cc-remote", "attach", "w-expected", "--config", "c.yaml"]),
+        ("wrong-host", str(wrong_host_stream), None),
+    ]
+    rels: dict[str, str] = {}
+    t = 10.0
+    for label, spath, att in cases:
+        state, _ = events.append(state, t, "task", "ask-2", {"brief": f"late-{label}"})
+        tid = f"task-{state.seq}"
+        rid = next(r.id for r in state.live(Run) if r.about == tid)
+        state, _ = events.append(state, t + 1.0, "task.stopped", tid, {"run": "run-3", "why": "stop"})
+        state, _ = events.append(state, t + 2.0, "run.ended", rid, {"outcome": "stopped"})
+        payload: dict[str, Any] = {"host": "m-1", "workspace": f"w-{label}", "stream": spath, "pid": 99}
+        if att is not None:
+            payload["attach"] = att
+        state, _ = events.append(state, t + 3.0, "run.started", rid, payload)
+        rels[label] = f"release-{rid}"
+        t += 10.0
+
+    # Strip candidate-only schema and fields to match a saved main snapshot (no Release.workspace/seq, no Run.handed).
+    saved_schema = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved_schema["Release"].pop("seq", None)
+    saved_schema["Release"].pop("workspace", None)
+    saved_schema["Run"].pop("handed", None)
+    events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved_schema, sort_keys=True),))
+    for sid, kind, raw_json in events.db.execute("select id, kind, data from subjects").fetchall():
+        data = json.loads(raw_json)
+        if kind == "Release":
+            data.pop("seq", None)
+            data.pop("workspace", None)
+            events.db.execute("update subjects set data = ? where id = ?", (json.dumps(data), sid))
+        elif kind == "Run":
+            data.pop("handed", None)
+            events.db.execute("update subjects set data = ? where id = ?", (json.dumps(data), sid))
+    for oid, kind, _ in events.db.execute("select id, kind, data from outbox").fetchall():
+        if kind != "host.release":
+            events.db.execute("delete from outbox where id = ?", (oid,))
+    events.db.close()
+
+    # Load upgraded state WITHOUT rebuild (log.reduce must not be called).
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        upgraded = Log(db_path)
+        loaded = upgraded.replay()
+        for label, rid in rels.items():
+            assert loaded[rid].open and loaded[rid].workspace is None and loaded[rid].seq == 0
+            assert loaded[rid.removeprefix("release-")].workspace is None
+        upgraded.db.close()
+
+    # Execute real run.release over upgraded DB with fake remote destroy.
+    destroyed: list[str] = []
+
+    async def fake_output(*argv: str) -> bytes:
+        assert "destroy" in argv
+        destroyed.append(argv[argv.index("destroy") + 1])
+        return b""
+
+    monkeypatch.setattr(run_mod, "output", fake_output)
+    monkeypatch.setattr(run_mod, "remote", lambda *verb: ["cc-remote", *verb])
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    execs = {
+        "host.release": run_mod.release,
+        "run.start": noop,
+        "run.follow": noop,
+        "run.stop": noop,
+        "run.check": noop,
+        "judge": noop,
+        "react": noop,
+        "publish": noop,
+        "title": noop,
+    }
+    clock_now = [1000.0]
+    daemon = Daemon(Log(db_path), execs, now=lambda: clock_now[0])
+    try:
+        daemon.resume()
+        while daemon.running:
+            await asyncio.gather(*list(daemon.running))
+
+        # Only the verified valid legacy releases (with and without attach) destroyed their targets and cleared.
+        assert destroyed == ["w-valid", "w-valid-no-att"]
+        assert rels["valid"] not in daemon.state.subjects and rels["valid-no-att"] not in daemon.state.subjects
+        # Every missing/empty/mismatched release stays OPEN, durable, visible, and NEVER destroys another target.
+        for bad in ("missing", "empty", "wrong-ws", "wrong-host"):
+            assert daemon.state[rels[bad]].open
+            assert daemon.state[rels[bad]].workspace is None
+        # Firing deadlines to threshold signals host.unreleased cleanly while keeping unresolved releases durable.
+        for _ in range(reduce.RELEASE_TRIES):
+            clock_now[0] = max(
+                daemon.state[rels[b]].wait.deadline for b in ("missing", "empty", "wrong-ws", "wrong-host")
+            )
+            daemon.drain()
+            while daemon.running:
+                await asyncio.gather(*list(daemon.running))
+        assert destroyed == ["w-valid", "w-valid-no-att"]
+        assert daemon.state.defects["host.unreleased"] == 4
+        for bad in ("missing", "empty", "wrong-ws", "wrong-host"):
+            assert daemon.state[rels[bad]].open
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()

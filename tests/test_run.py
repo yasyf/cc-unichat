@@ -3856,6 +3856,198 @@ async def test_recycled_workspace_name_on_fresh_claim_releases_even_on_same_host
             d.log.db.close()
 
 
+async def test_n1_n2_fresh_recycled_claim_while_old_release_in_flight_preserves_new_cleanup_and_replay(
+    fakes: Path, tmp_path: Path
+) -> None:
+    wrap_cc_remote(fakes, "")
+    (d1 := tmp_path / "r1").mkdir()
+    s1 = spool(d1, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-3-0"}, b"")
+    (d2 := tmp_path / "r2").mkdir()
+    s2 = spool(d2, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-5-0"}, b"")
+    (dk := tmp_path / "rk").mkdir()
+    sk = spool(dk, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "kept": True, "step": "ccu-3-0"}, b"")
+
+    async def judge(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"], "lane": "lane-a"}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    # N1 (late run.started kept=False), N2-stream (late run.ended kept=False with stream),
+    # N2-headerless (late run.ended kept=False stream=""), and actual retained reuse (kept=True):
+    # release-R1 is actively in-flight (blocked inside host.release) when R2's late event arrives.
+    # For N1/N2: release-R1's stale confirmation is dropped and release-R2 runs after the lock and destroys fresh w-1.
+    # For kept=True: release-R1 completes once and R2 does not trigger a second destroy.
+    modes = [
+        ("n1", "started", {"host": "m-1", "workspace": "w-1", "stream": str(s2), "pid": 999999, "kept": False}, 2),
+        ("n2-stream", "ended", {"outcome": "unstarted", "stream": str(s2), "workspace": "w-1", "kept": False}, 2),
+        ("n2-headerless", "ended", {"outcome": "unstarted", "stream": "", "workspace": "w-1", "kept": False}, 2),
+        (
+            "retained-kept",
+            "started",
+            {"host": "m-1", "workspace": "w-1", "stream": str(sk), "pid": 999999, "kept": True},
+            1,
+        ),
+    ]
+    for label, kind, payload, want_destroys in modes:
+        (fakes / "cc-remote").write_text("")
+        r1_entered, r1_gate = asyncio.Event(), asyncio.Event()
+        seen_rels: list[str] = []
+
+        async def gated_release(id: str, effect: Effect, state: State) -> Outcome:
+            rid = effect.data["release"]
+            seen_rels.append(rid)
+            out = await EXECUTORS["host.release"](id, effect, state)
+            if rid == r1_rel[0] and len(seen_rels) == 1:
+                r1_entered.set()
+                await r1_gate.wait()
+            return out
+
+        execs = {
+            **EXECUTORS,
+            "judge": judge,
+            "react": noop,
+            "publish": noop,
+            "title": noop,
+            "run.start": noop,
+            "run.follow": noop,
+            "host.release": gated_release,
+        }
+        now = 1000.0
+        r1_rel = [""]
+        d = Daemon(Log(tmp_path / f"inflight-{label}.db"), execs, now=lambda: now)
+        try:
+            d.submit("owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+            await settle(d)
+            d.submit("task", "ask-1", {"brief": label})
+            await settle(d)
+            r1 = next(r.id for r in d.state.live(Run) if r.role == "builder")
+            t1 = d.state[r1].about
+            r1_rel[0] = f"release-{r1}"
+            d.submit("run.started", r1, {"host": "m-1", "workspace": "w-1", "stream": str(s1), "pid": 7, "kept": False})
+            now = 1010.0
+            d.submit("run.ended", r1, {"outcome": "lost"})
+            await settle(d)
+            r2 = next(r.id for r in d.state.live(Run) if r.about == t1)
+            # Stop task and close R2 -> release-R1 enters host.release and blocks before returning confirmation.
+            d.submit("task.stopped", t1, {"run": "run-2", "why": "stop"})
+            now = 1015.0
+            d.submit("run.ended", r2, {"outcome": "stopped"})
+            await asyncio.wait_for(r1_entered.wait(), 5.0)
+            assert d.state[r1_rel[0]].open
+
+            # Late event arrives while release-R1 is still pending in-flight.
+            now = 1020.0
+            d.submit("run.started" if kind == "started" else "run.ended", r2, payload)
+            if want_destroys == 2:
+                assert r1_rel[0] not in d.state.subjects and d.state[f"release-{r2}"].open
+            else:
+                assert d.state[r1_rel[0]].open and f"release-{r2}" not in d.state.subjects
+
+            # Release the gate on release-R1 -> stale confirmation drops for N1/N2, then release-R2 destroys fresh w-1.
+            r1_gate.set()
+            await settle(d)
+            calls = (fakes / "cc-remote").read_text().splitlines()
+            assert calls.count("destroy w-1 --config c.yaml") == want_destroys
+            assert not list(d.state.of(Release)) and d.log.pending() == []
+            assert d.releasing == {}
+            released_events = [e.subject for e in d.log.events() if e.kind == "host.released"]
+            assert released_events == ([f"release-{r2}"] if want_destroys == 2 else [r1_rel[0]])
+            assert d.log.replay(rebuild=True) == d.state
+        finally:
+            if d.timer:
+                d.timer.cancel()
+            d.log.db.close()
+
+
+async def test_legacy_release_without_workspace_verifies_stream_driver_host_and_attach_before_destroying(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    wrap_cc_remote(fakes, "")
+    (valid_dir := tmp_path / "valid").mkdir()
+    valid = spool(valid_dir, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-6-0"}, b"")
+    (wrong_ws_dir := tmp_path / "wrong-ws").mkdir()
+    wrong_ws = spool(wrong_ws_dir, {"type": "ccu.start", "host": "m-1", "workspace": "w-other", "step": "ccu-9-0"}, b"")
+    (wrong_host_dir := tmp_path / "wrong-host").mkdir()
+    wrong_host = spool(wrong_host_dir, {"type": "ccu.start", "host": "m-2", "workspace": "w-1", "step": "ccu-6-0"}, b"")
+    (no_ws_dir := tmp_path / "no-ws").mkdir()
+    no_ws = spool(no_ws_dir, {"type": "ccu.start", "host": "m-1", "step": "ccu-6-0"}, b"")
+    (cursor_dir := tmp_path / "cursor").mkdir()
+    cursor_s = spool(
+        cursor_dir, {"type": "ccu.start", "driver": run.CURSOR, "host": f"{run.CURSOR}:bc-9", "agent_id": "bc-9"}, b""
+    )
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("")
+    missing = tmp_path / "missing.jsonl"
+
+    attach = [str(fakes.parent / "bin" / "cc-remote"), "attach", "w-1", "--config", "c.yaml"]
+    base_run = Run(id="run-6", wait=None, role="builder", about="task-6", host="m-1", workspace=None, stream=str(valid))
+    base_rel = Release(id="release-run-6", wait=Wait(deadline=120.0), stream=str(valid), workspace=None, seq=0)
+
+    # 1. All missing/empty/mismatched legacy targetless releases MUST raise and NEVER call cc-remote.
+    bad_cases = [
+        # Missing stream (with and without attach)
+        (replace(base_rel, stream=str(missing)), replace(base_run, stream=str(missing), attach=attach)),
+        (replace(base_rel, stream=str(missing)), replace(base_run, stream=str(missing), attach=None)),
+        # Empty stream
+        (replace(base_rel, stream=str(empty)), replace(base_run, stream=str(empty), attach=None)),
+        # Same host m-1, wrong workspace w-other caught via legacy Run.attach
+        (replace(base_rel, stream=str(wrong_ws)), replace(base_run, stream=str(wrong_ws), attach=attach)),
+        # Different host m-2 caught via legacy Run.host even when attach is None
+        (replace(base_rel, stream=str(wrong_host)), replace(base_run, stream=str(wrong_host), attach=None)),
+        # Effect stream differs from Run.stream
+        (replace(base_rel, stream=str(wrong_ws)), replace(base_run, stream=str(valid), attach=None)),
+        # Box header missing workspace key
+        (replace(base_rel, stream=str(no_ws)), replace(base_run, stream=str(no_ws), attach=None)),
+        # Cursor header on a builder Run (driver mismatch)
+        (replace(base_rel, stream=str(cursor_s)), replace(base_run, stream=str(cursor_s), attach=None)),
+    ]
+    for rel_sub, run_sub in bad_cases:
+        (fakes / "cc-remote").write_text("")
+        eff = Effect("host.release", {"release": rel_sub.id, "stream": rel_sub.stream})
+        with pytest.raises(RuntimeError, match="release target mismatch"):
+            await run.release("9.0", eff, State().put(rel_sub, run_sub))
+        assert (fakes / "cc-remote").read_text() == ""
+
+    # 2. Verified valid legacy releases (with and without attach) destroy w-1 once.
+    for att in (attach, None):
+        (fakes / "cc-remote").write_text("")
+        eff = Effect("host.release", {"release": base_rel.id, "stream": str(valid)})
+        out = await run.release("9.1", eff, State().put(base_rel, replace(base_run, attach=att)))
+        assert out == ("host.released", "release-run-6", {"host": "m-1", "workspace": "w-1"})
+        assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
+
+    # 3. Cursor legacy release rejects missing stream and mismatched agent host, accepts verified match.
+    archived: list[str] = []
+
+    class FakeCursor:
+        async def archive(self, aid: str) -> None:
+            archived.append(aid)
+
+    monkeypatch.setattr(run, "cursor_client", lambda: FakeCursor())
+    c_run = Run(
+        id="run-7", wait=None, role="implement", about="task-7", host=f"{run.CURSOR}:bc-9", stream=str(cursor_s)
+    )
+    c_rel = Release(id="release-run-7", wait=Wait(deadline=120.0), stream=str(cursor_s), workspace=None, seq=0)
+    with pytest.raises(RuntimeError, match="release target mismatch"):
+        await run.release(
+            "10.0",
+            Effect("host.release", {"release": c_rel.id, "stream": str(missing)}),
+            State().put(replace(c_rel, stream=str(missing)), replace(c_run, stream=str(missing))),
+        )
+    with pytest.raises(RuntimeError, match="release target mismatch"):
+        await run.release(
+            "10.1",
+            Effect("host.release", {"release": c_rel.id, "stream": str(cursor_s)}),
+            State().put(c_rel, replace(c_run, host=f"{run.CURSOR}:bc-other")),
+        )
+    assert archived == []
+    assert await run.release(
+        "10.2", Effect("host.release", {"release": c_rel.id, "stream": str(cursor_s)}), State().put(c_rel, c_run)
+    ) == ("host.released", "release-run-7", {"host": f"{run.CURSOR}:bc-9", "workspace": "bc-9"})
+    assert archived == ["bc-9"]
+
+
 async def test_the_follower_reads_only_what_was_appended_each_time_it_is_woken(tmp_path: Path) -> None:
     body = MAC.read_bytes() + (run.EXIT + "0}\n").encode()
     path = tmp_path / "spool.jsonl"

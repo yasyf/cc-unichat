@@ -1290,7 +1290,7 @@ async def release(id: str, effect: Effect, state: State) -> Outcome:
     drv = host_driver(head)
     ws = head.get("workspace") if drv is BOX_HOST else head.get("agent_id") if drv is CURSOR_HOST else None
     bad = not (isinstance(ws, str) and ws) or (isinstance(rel, Release) and rel.stream != raw)
-    bad |= (drv is CURSOR_HOST and (bool(want) or not head.get("host"))) or (bool(want) and ws != want)
+    bad |= (drv is CURSOR_HOST and (bool(want) or head.get("host") != f"{CURSOR}:{ws}")) or (bool(want) and ws != want)
     if isinstance(r, Run):
         bad |= (bool(r.stream) and r.stream != raw) or (bool(raw) and bool(r.host) and head.get("host") != r.host)
         bad |= not hosts.holds(r) or (hosts.host(r) == CURSOR) != (drv is CURSOR_HOST)

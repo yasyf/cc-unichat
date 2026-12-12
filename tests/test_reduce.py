@@ -3414,3 +3414,123 @@ def test_recycled_workspace_name_distinguishes_fresh_ownership_from_stale_late_r
     held_rels = releases(sh("run.held", rh2.id, **base_h, stream="/s/h2.jsonl", workspace="w-1", kept=False))
     assert len(held_rels) == 1 and held_rels[0].data["stream"] == "/s/h2.jsonl"
     assert sh.state[rh1.id].handed == frozenset({"w-1"}) and sh.state[rh2.id].held == base_h
+
+
+def test_fresh_recycled_claim_while_old_release_pending_supersedes_old_and_ignores_old_confirmation() -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # N1 (closed late run.started), N2 (closed late run.ended, with stream & headerless), and closed run.held
+    # arriving with kept=False reusing w-1 while release-R1 is still pending MUST supersede release-R1,
+    # open the new obligation, ignore stale host.released(release-R1), and dedupe duplicate receipts.
+    fresh_cases = [
+        ("started", {"host": "m-1", "workspace": "w-1", "stream": "/s/2.jsonl", "pid": 8, "kept": False}, True),
+        ("started", {"host": "m-2", "workspace": "w-1", "stream": "/s/2.jsonl", "pid": 8}, True),
+        ("started", {"host": "m-1", "workspace": "w-1", "stream": "/s/2.jsonl", "pid": 8, "kept": True}, False),
+        ("started", {"host": "m-1", "workspace": "w-1", "stream": "/s/2.jsonl", "pid": 8}, False),
+        ("ended", {"outcome": "unstarted", "stream": "/s/2.jsonl", "workspace": "w-1", "kept": False}, True),
+        ("ended", {"outcome": "unstarted", "stream": "", "workspace": "w-1", "kept": False}, True),
+        ("ended", {"outcome": "unstarted", "stream": "/s/2.jsonl", "workspace": "w-1", "host": "m-2"}, True),
+        ("ended", {"outcome": "unstarted", "stream": "/s/2.jsonl", "workspace": "w-1", "kept": True}, False),
+        ("held", {"stream": "/s/2.jsonl", "workspace": "w-1", "kept": False}, True),
+        ("held", {"stream": "/s/2.jsonl", "workspace": "w-1", "kept": True}, False),
+    ]
+    for kind, payload, expect_new in fresh_cases:
+        s = routed()
+        s("task", "ask-1", brief=f"pending-{kind}-{expect_new}")
+        s("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7, kept=False)
+        s.at = 10.0
+        s("run.ended", "run-3", outcome="lost")
+        [r2] = [r for r in s.state.live(Run) if r.about == "task-3"]
+        # Stop task & close R2 -> hand_retained opens release-run-3 and leaves it PENDING.
+        s("task.stopped", "task-3", run="run-2", why="stop retry")
+        s.at = 15.0
+        assert releases(s("run.ended", r2.id, outcome="stopped")) == [
+            Effect("host.release", {"release": "release-run-3", "stream": "/s/1.jsonl"})
+        ]
+        assert s.state["release-run-3"].open and s.state["release-run-3"].workspace == "w-1"
+
+        s.at = 20.0
+        if kind == "started":
+            effs = s("run.started", r2.id, **payload)
+        elif kind == "ended":
+            effs = s("run.ended", r2.id, **payload)
+        else:
+            base = {"run": r2.id, "role": "builder", "about": "task-3", "lane": "lane-a"}
+            effs = s("run.held", r2.id, **base, **payload)
+        got = releases(effs)
+        if expect_new:
+            expected_rid = f"release-{r2.id}.{s.state.seq}" if kind == "held" else f"release-{r2.id}"
+            assert got == [Effect("host.release", {"release": expected_rid, "stream": payload["stream"]})]
+            assert "release-run-3" not in s.state.subjects
+            assert s.state[expected_rid].open and s.state[expected_rid].workspace == "w-1"
+            # Old confirmation from release-run-3 MUST NOT clear the new obligation.
+            assert s("host.released", "release-run-3", host="m-1", workspace="w-1") == []
+            assert s.state[expected_rid].open
+            # Duplicate late receipts for R2 do not re-emit release.
+            if kind == "started":
+                assert releases(s("run.started", r2.id, **payload)) == []
+            elif kind == "ended":
+                assert releases(s("run.ended", r2.id, **payload)) == []
+            else:
+                assert releases(s("run.held", r2.id, **base, **payload)) == []
+            # New confirmation clears the new obligation cleanly.
+            s("host.released", expected_rid, host=payload.get("host", "m-1"), workspace="w-1")
+            assert expected_rid not in s.state.subjects
+        else:
+            # Actual retained claim (kept=True or legacy same-host) preserves pending release-run-3 untouched.
+            assert got == []
+            assert s.state["release-run-3"].open and f"release-{r2.id}" not in s.state.subjects
+            s("host.released", "release-run-3", host="m-1", workspace="w-1")
+            assert not list(s.state.of(Release))
+
+    # Belt-and-suspenders: if an older Release (seq=3, /s/1) and newer Release (seq=10, /s/2 or "") coexist,
+    # confirming the older Release NEVER drops the newer obligation.
+    for new_stream in ("/s/2.jsonl", ""):
+        sb = routed()
+        sb("task", "ask-1", brief="coexist")
+        rel_old = Release(id="release-run-3", wait=Wait(deadline=120.0), stream="/s/1.jsonl", workspace="w-1", seq=3)
+        rel_new = Release(id="release-run-5", wait=Wait(deadline=120.0), stream=new_stream, workspace="w-1", seq=10)
+        sb.state = sb.state.put(rel_old, rel_new)
+        sb("host.released", "release-run-3", host="m-1", workspace="w-1")
+        assert "release-run-3" not in sb.state.subjects
+        assert sb.state["release-run-5"].open and sb.state["release-run-5"].stream == new_stream
+
+    # Another task owning w-1 (live or retained) is spared even on kept=False fresh late claim.
+    for owner_kind in ("live", "retained"):
+        so = routed()
+        so("task", "ask-1", brief=f"spare-{owner_kind}")
+        so("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7, kept=False)
+        so.at = 10.0
+        so("run.ended", "run-3", outcome="lost")
+        [r2] = [r for r in so.state.live(Run) if r.about == "task-3"]
+        so("task.stopped", "task-3", run="run-2", why="stop")
+        so.at = 15.0
+        so("run.ended", r2.id, outcome="stopped")
+        so("task", "ask-1", brief="new-owner")
+        t_new = f"task-{so.state.seq}"
+        [r_new] = [r for r in so.state.live(Run) if r.about == t_new]
+        so("run.started", r_new.id, host="m-9", workspace="w-1", stream="/s/new.jsonl", pid=9, kept=False)
+        if owner_kind == "retained":
+            so.at = 18.0
+            so("run.ended", r_new.id, outcome="lost")
+        so.at = 20.0
+        assert (
+            releases(so("run.started", r2.id, host="m-1", workspace="w-1", stream="/s/2.jsonl", pid=8, kept=False))
+            == []
+        )
+        assert not list(so.state.of(Release))
+
+    # Normal kept retry (kept=True on open R2) preserves w-1 without releasing until R2 finishes.
+    sk = routed()
+    sk("task", "ask-1", brief="normal-kept")
+    sk("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7, kept=False)
+    sk.at = 10.0
+    assert releases(sk("run.ended", "run-3", outcome="lost")) == []
+    [r2k] = [r for r in sk.state.live(Run) if r.about == "task-3"]
+    assert releases(sk("run.started", r2k.id, host="m-1", workspace="w-1", stream="/s/2.jsonl", pid=8, kept=True)) == []
+    assert not list(sk.state.of(Release))
+    sk.at = 20.0
+    assert releases(sk("run.ended", r2k.id, outcome="ok")) == [
+        Effect("host.release", {"release": f"release-{r2k.id}", "stream": "/s/2.jsonl"})
+    ]
