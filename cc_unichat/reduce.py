@@ -305,9 +305,21 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str,
     return sync_posts(state, event, folded)
 
 
-def has_work(state: State, lane: str | None, ignore: str | None = None, skip: tuple[type, ...] = (Post,)) -> bool:
-    work = lane_work(state)[2].get(lane or "", set()) - ({ignore} if ignore else set())
-    return lane in state.subjects and any(type(state[i]) not in skip for i in work)
+def has_work(state: State, sub: Subject | None, ignore: str | None = None, seen: frozenset[str] = frozenset()) -> bool:
+    if sub is None or sub.id == ignore or sub.id in seen or isinstance(sub, Post):
+        return False
+    seen = seen | {sub.id}
+    if isinstance(sub, Lane):
+        return any(has_work(state, state[i], ignore, seen) for i in lane_work(state)[2].get(sub.id, ()))
+    if not sub.open:
+        return False
+    if isinstance(sub, Ask):
+        if sub.wait.deadline is not None:
+            return True
+        kids = (s for s in state.subjects.values() if s.open and child_of(s) == sub.id)
+        waits = (s for i in (*sub.wait.until, sub.front or "") if (s := state.subjects.get(i)))
+        return any(has_work(state, s, ignore, seen) for s in (*kids, *waits))
+    return not (isinstance(sub, Run) and sub.role == "judge")
 
 
 def notify(state: State, lane: str | None, event: Event, ask: str | None = None, *, wake: bool = True) -> Result:
@@ -322,9 +334,9 @@ def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
     if post.folded or post.gone:
         return state.put(replace(post, wait=None)), []
     state = state.put(replace(post, wait=None, returned=tuple(why) if not post.ref else post.returned))
-    ask, lane, about = owning(state, post.about), lane_of(state, post.about), state[post.about]
-    t = state.subjects.get(paged(about) or "") or about
-    wake = not post.ref or (has_work(state, t.id, t.run, (Post, Ask)) if isinstance(t, Lane) else t.open)
+    ask, lane, about = owning(state, post.about), lane_of(state, post.about), state.subjects.get(post.about)
+    t = state.subjects.get(p) if (p := paged(about)) else about
+    wake = not post.ref or has_work(state, t, state[lane].run if lane in state.subjects else None)
     if wake and ask and ask.lane in state.subjects and (ask.open or (post.done and not post.ref)):
         return reopen(state, event, ask)
     return notify(state, lane, event, wake=wake)
@@ -893,7 +905,7 @@ def published(state: State, event: Event) -> Result:
     state, effects = state.put(post), []
     for _ in event.data.get("undrawn", ()):
         state = state.defect("picture.failed")
-    about, is_dec = state[post.about], isinstance(state[post.about], Decision)
+    is_dec = isinstance(about := state.subjects.get(post.about), Decision)
     withdrawn, no_undo = is_dec and about.closed is not None, is_dec and undo_until(state, about.id) is None
     stale = no_undo and (post.drawn or "").endswith(":undo")
     if not was.ref:
