@@ -154,10 +154,15 @@ def queued(state: State) -> list[Task]:
 
 
 def required_waits(subjects: Mapping[str, Any], task: Task) -> set[str]:
+    cur = set(deps(task))
+    st, req = State(subjects=subjects), set(task.needs.get("always_after") or ()) & cur
     if task.needs.get("node") in ("check", "review", "card"):
-        return set(deps(task))
-    st, req = State(subjects=subjects), set(task.needs.get("always_after") or ()) & set(deps(task))
-    for d in deps(task):
+        work = subjects.get(task.needs.get("work") or "")
+        if isinstance(work, Task) and task.id in (kids := work.needs.get("children") or ()):
+            req.add(work.id if (i := kids.index(task.id)) == 0 else kids[i - 1])
+        else:
+            req |= cur
+    for d in cur:
         s = subjects.get(d)
         card = isinstance(s, Decision) or (isinstance(s, Task) and s.needs.get("node") == "card")
         if (card and dep_state(st, d) in ("waiting", "ready")) or (

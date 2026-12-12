@@ -1023,6 +1023,7 @@ def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, se
     if not isinstance(after, list | tuple) or not all(isinstance(d, str) and d for d in after):
         return "--after expects task or decision ids"
     ids = tuple(dict.fromkeys(after))
+    always = set(s.needs.get("always_after") or ()) if self_id and isinstance(s := subjects.get(self_id), Task) else ()
     for d in ids:
         if self_id and d == self_id:
             return f"cyclic dependency: {self_id} cannot depend on itself"
@@ -1035,10 +1036,9 @@ def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, se
         ):
             return f"dependency {d} is not schedulable work"
         card_closed = isinstance(t, Task) and t.needs.get("node") == "card" and not t.open
-        if (isinstance(t, Decision) or card_closed) and hosts.dep_state(State(subjects=subjects), d) not in (
-            "waiting",
-            "ready",
-        ):
+        if (isinstance(t, Decision) or card_closed) and hosts.dep_state(
+            State(subjects=subjects), d, always=d in always
+        ) not in ("waiting", "ready"):
             return f"dependency {d} is already closed without an answer"
     return f"cyclic dependency involving {self_id}" if self_id and has_cycle(subjects, self_id, ids) else None
 
