@@ -386,9 +386,8 @@ def schedule(task: str, priority: int | None, after: tuple[str, ...], clear_afte
     """Reprioritize or update dependencies of an open task without interrupting running work."""
     if after and clear_after:
         raise click.UsageError("--after and --clear-after cannot be combined")
-    data: dict[str, Any] = ({"priority": priority} if priority is not None else {}) | (
-        {"after": [] if clear_after else list(after)} if after or clear_after else {}
-    )
+    data: dict[str, Any] = {"priority": priority} if priority is not None else {}
+    data |= {"after": [] if clear_after else list(after)} if after or clear_after else {}
     if not data:
         raise click.UsageError("pass --priority, --after, or --clear-after")
     send("task.updated", task, **data, **({"ledger": ledger} if ledger is not None else {}))
