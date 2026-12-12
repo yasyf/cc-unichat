@@ -1558,21 +1558,105 @@ def test_budget_meta_day_survives_replay_restart_and_midnight_reset_for_both_rai
         live_raises = [r for r in check.live(Raise) if r.key == "meta" and r.day == "2026-12-11"]
         assert len(live_raises) == 1 and live_raises[0].id != prior_raise.id
 
-    # Answering the new Raise card (+525 -> 1825) and repeating the same 1300 base must be refused and preserve 1825.
+    # Answering the new Raise card (+525 -> 1825):
+    # - retrying the original source ("auth-1") or conflicting reuse must be refused/ignored and preserve 1825 + Undo
+    # - a genuinely new authorization ("auth-2") back to 1300 must apply and invalidate Undo.
     new_raise = next(r for r in state.live(Raise) if r.key == "meta" and r.day == "2026-12-11")
     state, _ = events.append(state, t0 + 200.0, "decision.answered", new_raise.id, {"answer": new_raise.label})
     state = publish_open(state, t0 + 201.0)
-    retry = {"ceiling": 1300.0, "source": "auth-1-retry", "day": "2026-12-11"}
-    assert ceiling_refusal(state, BUDGET, retry, t0 + 210.0) is not None
-    state, _ = events.append(state, t0 + 210.0, "budget.ceiling", BUDGET, retry)
+    for bad in (
+        {"ceiling": 1300.0, "source": "auth-1", "day": "2026-12-11"},
+        {"ceiling": 900.0, "source": "auth-1", "day": "2026-12-11"},
+    ):
+        assert ceiling_refusal(state, BUDGET, bad, t0 + 210.0) is not None
+        state, _ = events.append(state, t0 + 210.0, "budget.ceiling", BUDGET, bad)
     for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
         assert check == state and not check.defects
         assert ceiling(check, "meta", t0 + 210.0) == pytest.approx(1825.0)
         assert reduce.undo_until(check, new_raise.id) is not None
+
+    back_to_1300 = {"ceiling": 1300.0, "source": "auth-2", "day": "2026-12-11"}
+    assert ceiling_refusal(state, BUDGET, back_to_1300, t0 + 215.0) is None
+    state, _ = events.append(state, t0 + 215.0, "budget.ceiling", BUDGET, back_to_1300)
+    state = publish_open(state, t0 + 216.0)
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        assert ceiling(check, "meta", t0 + 215.0) == pytest.approx(1300.0)
+        assert reduce.undo_until(check, new_raise.id) is None
 
     # Midnight rollover restores 525 baseline in both saved-state replay and full rebuild.
     state, _ = events.append(state, midnight, "deadline.fired", BUDGET, {"deadline": midnight})
     for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
         assert check == state and not check.defects
         assert ceiling(check, "meta", midnight) == pytest.approx(525.0)
+    events.db.close()
+
+
+@pytest.mark.parametrize(("spent_amt", "new_cap"), [(600.0, 400.0), (1400.0, 1300.0)])
+def test_budget_meta_still_blocked_raise_card_and_source_dedup_survive_restart_and_rebuild(
+    tmp_path: Path, spent_amt: float, new_cap: float
+) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from cc_unichat.hosts import META
+    from cc_unichat.model import Post, until
+    from cc_unichat.spend import Raise, ceiling
+
+    la = "America/Los_Angeles"
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    t0 = datetime(2026, 12, 11, 14, 0, tzinfo=ZoneInfo(la)).timestamp()
+    db_path = tmp_path / f"still-blocked-{int(spent_amt)}-{int(new_cap)}.db"
+    events, state = Log(db_path), State()
+    state, _ = events.append(state, t0, "budget.configured", BUDGET, cfg)
+    state, _ = events.append(state, t0 + 1.0, "lane.asked", META, {"text": "meta work"})
+    meta_ask = f"ask-{state.seq}"
+    owner_run = state[META].run
+    assert owner_run is not None
+    state, _ = events.append(state, t0 + 2.0, "run.ended", owner_run, {"outcome": "ok", "dollars": spent_amt})
+    state, _ = events.append(state, t0 + 3.0, "task", meta_ask, {"brief": "blocked task"})
+    held_run = f"run-{state.seq}"
+    first_raise = next(r for r in state.live(Raise) if r.key == "meta")
+    for p in list(state.live(Post)):
+        if p.wait and p.wait.deadline:
+            state, _ = events.append(state, t0 + 4.0, "post.published", p.id, {"ref": f"web/lane-meta/{p.id}"})
+
+    # Apply new_cap while spent_amt >= new_cap: old card withdrawn, one fresh actionable card opened without fresh runs.
+    state, _ = events.append(
+        state, t0 + 10.0, "budget.ceiling", BUDGET, {"ceiling": new_cap, "source": "auth-A", "day": "2026-12-11"}
+    )
+    # Direct duplicate event in the log must be a no-op (no duplicate card, no state change).
+    state, _ = events.append(
+        state, t0 + 11.0, "budget.ceiling", BUDGET, {"ceiling": new_cap, "source": "auth-A", "day": "2026-12-11"}
+    )
+    # Same-day restart (budget.configured) must preserve ceiling, held run, and the single Raise card.
+    state, _ = events.append(state, t0 + 12.0, "budget.configured", BUDGET, cfg)
+
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        assert ceiling(check, "meta", t0 + 12.0) == pytest.approx(new_cap)
+        assert check[held_run].held is not None and check[held_run].wait == until(BUDGET)
+        assert not check[first_raise.id].open and check[first_raise.id].closed == "superseded"
+        live_raises = [r for r in check.live(Raise) if r.key == "meta" and r.day == "2026-12-11"]
+        assert len(live_raises) == 1 and live_raises[0].id != first_raise.id
+        assert f"${new_cap:,.2f} ceiling" in live_raises[0].doc["blocks"][0]["happened"]
+
+    # Answering the current Raise card raises above spent_amt and releases the held run across replay and rebuild.
+    active_raise = next(r for r in state.live(Raise) if r.key == "meta")
+    state, _ = events.append(state, t0 + 20.0, "decision.answered", active_raise.id, {"answer": active_raise.label})
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        assert ceiling(check, "meta", t0 + 20.0) == pytest.approx(new_cap + 525.0)
+        assert check[held_run].held is None
+
+    # A second base B followed by direct replay retry of earlier base A must not undo B across restart or rebuild.
+    state, _ = events.append(
+        state, t0 + 25.0, "budget.ceiling", BUDGET, {"ceiling": 350.0, "source": "auth-B", "day": "2026-12-11"}
+    )
+    state, _ = events.append(
+        state, t0 + 26.0, "budget.ceiling", BUDGET, {"ceiling": new_cap, "source": "auth-A", "day": "2026-12-11"}
+    )
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        assert ceiling(check, "meta", t0 + 26.0) == pytest.approx(350.0)
     events.db.close()

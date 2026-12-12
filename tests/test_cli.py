@@ -1753,14 +1753,21 @@ async def test_cli_spend_meta_applies_live_records_audit_and_refuses_non_operato
             logged_rows = [json.loads(line) for line in audit.output.splitlines()]
             assert len(logged_rows) == 1 and logged_rows[0]["data"]["source"] == "owner-card-4be6ff0"
 
-            # Retrying the same latest dated base (even after a subsequent owner raise) is refused without logging.
+            # Retrying the same source (even after a subsequent Raise) or conflicting reuse is refused without logging.
             retry_same = await asyncio.to_thread(
                 CliRunner().invoke,
                 cli.main,
                 ["spend", "meta", "1300", "--source", "owner-card-4be6ff0", "--day", "2026-12-11"],
                 env={},
             )
-            assert retry_same.exit_code == 1 and "already $1,300.00" in retry_same.output
+            assert retry_same.exit_code == 1 and "already applied" in retry_same.output
+            conflict_same = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["spend", "meta", "900", "--source", "owner-card-4be6ff0", "--day", "2026-12-11"],
+                env={},
+            )
+            assert conflict_same.exit_code == 1 and "already used" in conflict_same.output
             daemon.submit("run.ended", work1_run, {"outcome": "ok", "dollars": 0.0})
             daemon.submit("task", meta_ask, {"brief": "work 2"})
             daemon.submit("run.ended", f"run-{daemon.state.seq}", {"outcome": "ok", "dollars": 775.0})
@@ -1774,9 +1781,40 @@ async def test_cli_spend_meta_applies_live_records_audit_and_refuses_non_operato
                 ["spend", "meta", "1300", "--source", "owner-card-4be6ff0", "--day", "2026-12-11"],
                 env={},
             )
-            assert retry_after_raise.exit_code == 1 and "already $1,300.00" in retry_after_raise.output
+            assert retry_after_raise.exit_code == 1 and "already applied" in retry_after_raise.output
             assert spend.ceiling(daemon.state, "meta", now[0]) == pytest.approx(1825.0)
             assert len([e for e in daemon.log.events() if e.kind == "budget.ceiling"]) == 1
+
+            # A genuinely new authorization back to $1300 applies and invalidates the prior Raise Undo window,
+            # while retrying the earlier source after a different base is still refused.
+            back_1300 = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["spend", "meta", "1300", "--source", "owner-card-new-1300", "--day", "2026-12-11"],
+                env={},
+            )
+            assert back_1300.exit_code == 0, back_1300.output
+            assert spend.ceiling(daemon.state, "meta", now[0]) == pytest.approx(1300.0)
+            from cc_unichat import reduce
+
+            assert reduce.undo_until(daemon.state, next_raise.id) is None
+            lower_400 = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["spend", "meta", "400", "--source", "owner-card-400", "--day", "2026-12-11"],
+                env={},
+            )
+            assert lower_400.exit_code == 0, lower_400.output
+            assert spend.ceiling(daemon.state, "meta", now[0]) == pytest.approx(400.0)
+            retry_old_a = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["spend", "meta", "1300", "--source", "owner-card-4be6ff0", "--day", "2026-12-11"],
+                env={},
+            )
+            assert retry_old_a.exit_code == 1 and "already applied" in retry_old_a.output
+            assert spend.ceiling(daemon.state, "meta", now[0]) == pytest.approx(400.0)
+            assert len([e for e in daemon.log.events() if e.kind == "budget.ceiling"]) == 3
 
             # Next day at 00:01 Pacific: ceiling reverts to 525; omitting --day or passing stale --day has no effect.
             now[0] = datetime(2026, 12, 12, 0, 1, tzinfo=ZoneInfo(la)).timestamp()
@@ -1802,7 +1840,7 @@ async def test_cli_spend_meta_applies_live_records_audit_and_refuses_non_operato
             audit_after = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["log", "budget", "--kind", "budget.ceiling"]
             )
-            assert len(audit_after.output.splitlines()) == 1
+            assert len(audit_after.output.splitlines()) == 3
             assert daemon.state.defects == {}
     finally:
         if daemon.timer:
