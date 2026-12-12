@@ -9,16 +9,17 @@ import pytest
 from cc_unichat import codex
 from evals import run as eval_run
 from evals.drives import (
-    MAX_MATCHED_JUDGE_CALLS,
     PER_RUN_MAX_WALL_SECONDS,
     PILOT_BUDGET_CEILING_USD,
     PRICED_ARM_COUNT,
     PRICED_ARM_EFFORTS,
     PRICED_CONTESTANT_SPECS,
     PRICED_FAMILY_EFFORTS,
+    PRICED_JUDGMENTS,
     PRICED_SCORED_RUNS,
     PRICED_SMOKE_RUNS,
     REMAINING_SEAMS,
+    REQUIRED_JUDGES_PER_SCORED_RUN,
     REQUIRED_ORDERS,
     TARGET_CONFIGS,
     CompletionOrder,
@@ -108,7 +109,8 @@ def test_match_plan_enforces_identical_inputs_and_real_provider_configs(tmp_path
     assert PRICED_ARM_COUNT == 4
     assert PRICED_SMOKE_RUNS == 4
     assert PRICED_SCORED_RUNS == 32
-    assert MAX_MATCHED_JUDGE_CALLS == 48
+    assert REQUIRED_JUDGES_PER_SCORED_RUN == 2
+    assert PRICED_JUDGMENTS == 64
     assert PILOT_BUDGET_CEILING_USD == 1250.0
     assert plan.configs == TARGET_CONFIGS
     assert plan.arm_keys == ("astra:medium", "astra:high", "carbon:high", "fable:high")
@@ -121,18 +123,7 @@ def test_match_plan_enforces_identical_inputs_and_real_provider_configs(tmp_path
     assert plan.verify_priced_contestants() == []
     assert plan.verify_priced_efforts() == []
     assert plan.verify_priced_efforts(PRICED_FAMILY_EFFORTS) == []
-
-    # Existing MAX_MATCHED_JUDGE_CALLS (48) is respected and incompatibility is reported, never silently expanded
-    jreport = plan.judge_limit_report()
-    assert jreport.compatible is False
-    assert jreport.required_judge_calls == 64
-    assert jreport.max_judge_calls == 48
-    assert jreport.excess_judge_calls == 16
-    assert jreport.max_compatible_scored_runs == 24
-    assert jreport.max_compatible_matched_groups == 6
-    assert jreport.incompatibility is not None
-    full_proto_errors = plan.verify_priced_protocol(require_full_pilot=True)
-    assert full_proto_errors == [jreport.incompatibility]
+    assert plan.verify_priced_protocol(require_full_pilot=True) == []
 
     # Repeat 1 uses order-a only (16 runs); repeat 2 uses order-b only (16 runs)
     rep1_runs = [r for r in plan.runs if r.repeat == 1]
@@ -152,18 +143,16 @@ def test_match_plan_enforces_identical_inputs_and_real_provider_configs(tmp_path
         assert len({r.input_digest for r in grp.runs}) == 1
         assert grp.dual_judge_calls == 8
 
-    # Subsets fitting within MAX_MATCHED_JUDGE_CALLS=48 validate cleanly without errors
+    # Subsets validate cleanly when require_full_pilot=False
     rep1_only = build_match_plan(cases, repeats=1)
     assert rep1_only.orders == ("order-a",)
     assert len(rep1_only.runs) == 16
     assert rep1_only.dual_judge_calls_max == 32
-    assert rep1_only.judge_limit_report().compatible is True
     assert rep1_only.verify_priced_protocol(require_full_pilot=False) == []
 
     three_cases = build_match_plan(cases[:3], repeats=2)
     assert len(three_cases.runs) == 24
     assert three_cases.dual_judge_calls_max == 48
-    assert three_cases.judge_limit_report().compatible is True
     assert three_cases.verify_priced_protocol(require_full_pilot=False) == []
 
     by_arm = {t.arm: t for t in plan.resolved_targets}
@@ -504,7 +493,6 @@ def test_match_plan_flags_extra_runs_double_counting_cross_product_and_pilot_wid
     cp_errors = cross_product_plan.verify_priced_protocol(require_full_pilot=True)
     assert any("extra repeat/order cross-product" in err for err in cp_errors)
     assert any("exceeds priced 32 runs" in err for err in cp_errors)
-    assert any("MAX_MATCHED_JUDGE_CALLS=48" in err for err in cp_errors)
 
     # Swapped repeat/order pairing (repeat 1 with order-b) must fail
     swapped_run = replace(plan.runs[0], order_id="order-b")
@@ -580,11 +568,8 @@ def test_staged_pilot_plan_prevents_double_counting_smoke_reuse_and_stage_4() ->
     assert {r.order_id for r in staged.stages[3].runs} == {"order-b"}
     assert {r.repeat for r in staged.stages[3].runs} == {2}
 
-    # Staged plan explicitly reports judge-limit incompatibility (64 > existing 48) rather than silently expanding
-    staged_errors = staged.verify_staged_plan()
-    assert len(staged_errors) == 1
-    assert "judge limit incompatibility" in staged_errors[0]
-    assert "64" in staged_errors[0] and "48" in staged_errors[0]
+    # Full 4-arm x 4-case x 2-repeat staged plan (32 scored runs, 64 dual-judge calls) validates cleanly
+    assert staged.verify_staged_plan() == []
 
     # Smoke reuse is strictly forbidden
     with pytest.raises(ValueError, match="smoke reuse is forbidden"):

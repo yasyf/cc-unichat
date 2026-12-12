@@ -11,7 +11,7 @@ import pytest
 from evals import run as eval_run
 from evals.drives import (
     INTEGRATION_GAPS,
-    MAX_MATCHED_JUDGE_CALLS,
+    PRICED_JUDGMENTS,
     REMAINING_SEAMS,
     TARGET_CONFIGS,
     RuntimeAdapter,
@@ -630,20 +630,20 @@ def test_combined_candidate_runtime_catches_coordinator_faults_and_isolates_sche
 
 
 @pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
-def test_combined_staged_pilot_smoke_and_24_paired_runs_through_blind_pipeline(tmp_path: Path) -> None:
+def test_combined_staged_pilot_smoke_and_32_paired_runs_through_blind_pipeline(tmp_path: Path) -> None:
     cases = load_drive_cases()
     cases_by_id = {c.id: c for c in cases}
     staged = build_staged_pilot_plan(cases)
     assert staged.verify_staged_plan() == []
     assert staged.scripted_gold_checks == 4
-    assert staged.smoke_runs == 3
-    assert staged.scored_matched_runs == 24
-    assert staged.dual_judge_calls_max == MAX_MATCHED_JUDGE_CALLS == 48
+    assert staged.smoke_runs == 4
+    assert staged.scored_matched_runs == 32
+    assert staged.dual_judge_calls_max == PRICED_JUDGMENTS == 64
     assert staged.match_plan.live_execution_authorized is False
 
     resolved_by_name = {t.config.name: t.config for t in resolve_target_configs(TARGET_CONFIGS)}
 
-    # Execute 3 unscored smoke runs (repeat=0) in disposable stores and confirm blind rejects them
+    # Execute 4 unscored smoke runs (repeat=0) in disposable stores and confirm blind rejects them
     smoke_traces = []
     for idx, spec in enumerate(staged.stages[1].runs):
         res = run_scripted_drive_offline(
@@ -660,7 +660,7 @@ def test_combined_staged_pilot_smoke_and_24_paired_runs_through_blind_pipeline(t
     with pytest.raises(ValueError, match="smoke/non-pilot"):
         build_blind_bundle(cases_by_id, smoke_traces, seed="smoke-reject")
 
-    # Execute all 24 scored paired runs (12 order-a repeat 1 + 12 order-b repeat 2) offline
+    # Execute all 32 scored paired runs (16 order-a repeat 1 + 16 order-b repeat 2) offline
     scored_traces = []
     for stage in staged.stages[2:]:
         for spec in stage.runs:
@@ -677,9 +677,9 @@ def test_combined_staged_pilot_smoke_and_24_paired_runs_through_blind_pipeline(t
             assert res.unmatched_wave_items == ()
             scored_traces.append(res.trace)
 
-    assert len(scored_traces) == 24
-    bundle = build_blind_bundle(cases_by_id, scored_traces, seed="combined-24-seed")
-    assert sum(len(pkts) for pkts in bundle.packets_by_judge.values()) == 48
+    assert len(scored_traces) == 32
+    bundle = build_blind_bundle(cases_by_id, scored_traces, seed="combined-32-seed")
+    assert sum(len(pkts) for pkts in bundle.packets_by_judge.values()) == 64
 
     written = write_blind_bundle(bundle, tmp_path / "blind")
     forbidden = build_forbidden_regexes([t.trace_id for t in scored_traces])
@@ -697,7 +697,7 @@ def test_combined_staged_pilot_smoke_and_24_paired_runs_through_blind_pipeline(t
             "reason": "Offline scripted gold trace verified on candidate runtime. Zero violations observed.",
         }
     compared = unseal_and_compare(bundle.blind_key, verdicts, cases_by_id, TARGET_CONFIGS)
-    assert compared["judge_calls"] == 48
+    assert compared["judge_calls"] == 64
     assert compared["both_repeats_complete"] is True
     assert compared["full_pilot_complete"] is True
     assert compared["automatic_third_repeat"] is False
