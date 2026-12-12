@@ -301,3 +301,129 @@ def test_cover_link_resolves_when_decision_closes_before_new_copy_publishes() ->
     ]
     assert "Withdrawn: No longer needed" in str(drawn.blocks[1])
     assert story("post.published", child_id, ref=new_ref, drawn="d2") == []
+
+
+def test_unified_root_card_recovery_across_ref_promotion_resurface_replace_restart_and_channels(tmp_path: Path) -> None:
+    from cc_unichat.log import Log, unfired
+    from cc_unichat.model import State
+
+    thread = "https://acme.slack.com/archives/C1/p1700000000000100"
+    legacy_ref = f"{thread[:-3]}200?thread_ts=1700000000.000100&cid=C1"
+
+    # 1. Ref-promoted root fails -> second ref does not duplicate -> resurface & replace both reuse same pending root,
+    #    keeping legacy threaded card unfolded until confirmed delivery, and preserving status tail.
+    story = Story()
+    story("owner.said", thread, text="ship it", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("decide", "ask-1", doc=ASKED)
+    story.state = story.state.put(replace(story.state["post-3"], to=thread, broadcast=True))
+    story("post.published", "post-3", ref=legacy_ref)
+    story.at = 10.0
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "See {dec-3|which one}."}]})
+    ref1 = f"post-{story.state.seq}"
+    promoted = story("post.published", ref1, ref="https://acme.slack.com/archives/C1/p1700000000000300")
+    root_id = f"{ref1}.dec-3"
+    assert promoted == [Effect("publish", {"post": root_id})]
+    assert story.state[root_id].at == 10.0 and not story.state["post-3"].folded
+
+    story("effect.failed", "f1", kind="publish", error="SlackRefused('invalid_blocks')", refused={"post": root_id})
+    assert story.state[root_id].returned and not story.state["post-3"].folded
+
+    story.at = 20.0
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Again {dec-3|which one}."}]})
+    ref2 = f"post-{story.state.seq}"
+    assert story("post.published", ref2, ref="https://acme.slack.com/archives/C1/p1700000000000400") == []
+    assert f"{ref2}.dec-3" not in story.state.subjects
+
+    due = story.state["dec-3"].wait.deadline
+    story.at = due
+    assert story("deadline.fired", "dec-3", deadline=due) == [Effect("publish", {"post": root_id})]
+    assert story.state[root_id].at == 10.0 and story.state[root_id].returned == () and not story.state["post-3"].folded
+    status_blocks = [b for b in story.state[root_id].doc["blocks"] if b.get("kind") == "status"]
+    assert len(status_blocks) == 1
+
+    updated = {**ASKED, "title": "Updated choice?"}
+    assert story("decide", "ask-1", doc=updated, replaces="dec-3") == [Effect("publish", {"post": root_id})]
+    assert story.state[root_id].at == 10.0 and not story.state["post-3"].folded
+    assert [b for b in story.state[root_id].doc["blocks"] if b.get("kind") == "status"] == status_blocks
+
+    new_root = "https://acme.slack.com/archives/C1/p1700000000000500"
+    assert story("post.published", root_id, ref=new_root) == [
+        Effect("publish", {"post": "post-3"}),
+        Effect("publish", {"post": ref1}),
+    ]
+    assert story.state["post-3"].folded and story.state["post-3"].cover == root_id
+
+    # 2. Cross-channel live Slack root is never duplicated into another Slack channel by a ref post.
+    story("owner.said", "https://acme.slack.com/archives/C2/p1700000000000600", text="other lane", channel="C2")
+    ask_c2 = f"ask-{story.state.seq}"
+    story("judge.answered", ask_c2, question="route", lane="lane-b", channel="C2")
+    story("say", ask_c2, doc={"blocks": [{"kind": "text", "text": "Waiting on {dec-3|which one}."}]})
+    c2_ref = f"post-{story.state.seq}"
+    assert story("post.published", c2_ref, ref="https://acme.slack.com/archives/C2/p1700000000000700") == []
+    assert f"{c2_ref}.dec-3" not in story.state.subjects and not story.state[root_id].folded
+
+    # 3. Restart/unfired unpublished root: resurface and replace reuse it; ref promotion does not treat it as live.
+    restarted = Story()
+    restarted("owner.said", thread, text="ship it", channel="C1")
+    restarted("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    restarted("decide", "ask-1", doc=ASKED)
+    restarted.state = restarted.state.put(replace(restarted.state["post-3"], to=thread, broadcast=True))
+    restarted("post.published", "post-3", ref=legacy_ref)
+    d1 = restarted.state["dec-3"].wait.deadline
+    restarted.at = d1
+    nudge_id = restarted("deadline.fired", "dec-3", deadline=d1)[0].data["post"]
+    restarted.state = unfired(restarted.state, d1 + 1000.0)
+    assert not restarted.state[nudge_id].open and restarted.state[nudge_id].ref is None
+    restarted("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Check {dec-3|which one}."}]})
+    r_ref = f"post-{restarted.state.seq}"
+    assert restarted("post.published", r_ref, ref="https://acme.slack.com/archives/C1/p1700000000000800") == [
+        Effect("publish", {"post": f"{r_ref}.dec-3"})
+    ]
+
+    # 4. WEB root card never blocks Slack resurface or ref promotion when a legacy Slack threaded card exists.
+    mixed = Story()
+    mixed("owner.said", thread, text="ship it", channel="C1")
+    mixed("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    mixed("decide", "ask-1", doc=ASKED)
+    mixed.state = mixed.state.put(
+        replace(mixed.state["post-3"], to=thread, broadcast=True),
+        Post(id="post-web", wait=None, about="dec-3", channel="web/lane-a", doc=ASKED, at=0.0, ref="web/lane-a/1"),
+    )
+    mixed("post.published", "post-3", ref=legacy_ref)
+    mixed_due = mixed.state["dec-3"].wait.deadline
+    mixed.at = mixed_due
+    mixed_eff = mixed("deadline.fired", "dec-3", deadline=mixed_due)
+    assert mixed_eff == [Effect("publish", {"post": f"post-{mixed.state.seq}.dec-3"})]
+    assert mixed.state[f"post-{mixed.state.seq}.dec-3"].channel == "C1"
+
+    # 5. Folded published root + open pending root: resurface updates pending root instead of prematurely unfolding.
+    folded_mix = asked(routed(), ref="https://acme.slack.com/archives/C1/p1700000000000900")
+    pending = Post(id="post-99.dec-3", wait=OWNER, about="dec-3", channel="C1", doc=ASKED, at=1.0)
+    folded_mix.state = folded_mix.state.put(replace(folded_mix.state["post-3"], folded=True, cover=pending.id), pending)
+    f_due = folded_mix.state["dec-3"].wait.deadline
+    folded_mix.at = f_due
+    assert folded_mix("deadline.fired", "dec-3", deadline=f_due) == [Effect("publish", {"post": pending.id})]
+    assert folded_mix.state["post-3"].folded is True
+
+    # 6. Full log replay across decide, resurface, replace, ref promotion, and legacy judge:post yields zero defects.
+    log = Log(tmp_path / "replay.db")
+    st = State()
+    for at, kind, subject, data in (
+        (0.0, "owner.said", thread, {"text": "ship it", "channel": "C1"}),
+        (1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (2.0, "decide", "ask-1", {"doc": ASKED}),
+        (3.0, "post.published", "post-3", {"ref": "https://acme.slack.com/archives/C1/p1700000000000950"}),
+        (3.5, "run.ended", "run-2", {"outcome": "ok"}),
+        (4.0, "say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "Open {dec-3|choice}."}]}}),
+        (5.0, "judge.answered", "post-6", {"question": "post"}),
+        (6.0, "post.published", "post-6", {"ref": "https://acme.slack.com/archives/C1/p1700000000000960"}),
+    ):
+        st, _ = log.append(st, at, kind, subject, data)
+    dl = st["dec-3"].wait.deadline
+    st, _ = log.append(st, dl, "deadline.fired", "dec-3", {"deadline": dl})
+    st, _ = log.append(st, dl + 1.0, "decide", "ask-1", {"doc": updated, "replaces": "dec-3"})
+    assert log.replay() == st
+    rebuilt = log.replay(rebuild=True)
+    assert rebuilt == unfired(st, dl + 1.0 - 60.0) and rebuilt.defects == {}
+    assert rebuilt["post-3"] == st["post-3"] and rebuilt["dec-3"] == st["dec-3"]
