@@ -1609,6 +1609,386 @@ async def test_116778_r5_enospc_filter_unlaunched_stopped_handoff_and_notificati
         await _close(d3)
 
 
+def _start_local_research(d: Daemon, lane: str, brief: str, pid: int, *, finish_owner: bool = True) -> str:
+    d.submit("lane.asked", lane, {"text": brief})
+    ask_id = next(a.id for a in d.state.live(Ask) if a.lane == lane and a.words == brief)
+    if finish_owner and d.state[lane].run is not None:
+        d.submit("run.ended", d.state[lane].run, {"outcome": "ok"})
+    d.submit("task", ask_id, {"brief": brief, "role": "research"})
+    tid = next(t.id for t in d.state.live(Task) if t.lane == lane and t.brief == brief)
+    rid = next(r.id for r in d.state.live(Run) if r.about == tid)
+    d.submit("run.started", rid, {"host": "local", "stream": f"/s/{lane}-{pid}.jsonl", "pid": pid})
+    return rid
+
+
+def _expire_local_stop(d: Daemon, rid: str) -> None:
+    while d.state[rid].open:
+        d.submit("deadline.fired", rid, {"deadline": d.state[rid].wait.deadline})
+
+
+@pytest.mark.parametrize("active_c", [False, True])
+async def test_chained_cleanup_transfer_before_uncertainty_cold_and_active_c(tmp_path: Path, active_c: bool) -> None:
+    d = Daemon(Log(tmp_path / f"chain-before-{active_c}.db"), _noop_executors(), now=lambda: 1000.0)
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT)
+        for lane, ch in (("lane-a", "C1"), ("lane-b", "C2"), ("lane-c", "C3")):
+            d.submit("lane.configured", lane, {"channel": ch})
+        r_a = _start_local_research(d, "lane-a", "local a", 101)
+        r_b = _start_local_research(d, "lane-b", "local b", 202)
+        if active_c:
+            d.submit("lane.asked", "lane-c", {"text": "active work on c"})
+            c_initial = d.state["lane-c"].run
+            assert c_initial is not None
+        else:
+            c_initial = None
+
+        d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt a", "owner": "lane-b"}})
+        d.log.db.execute("delete from outbox")
+        d.answer({"kind": "lane.stopped", "subject": "lane-b", "data": {"why": "halt b", "owner": "lane-c"}})
+
+        assert d.state["lane-a"].cleanup_owner == "lane-c"
+        assert d.state["lane-b"].cleanup_owner == "lane-c"
+        t_ac = next(t for t in d.state.live(Task) if t.lane == "lane-c" and t.needs.get("cleanup_for") == "lane-a")
+        t_bc = next(t for t in d.state.live(Task) if t.lane == "lane-c" and t.needs.get("cleanup_for") == "lane-b")
+        assert t_ac.wait == until(r_a) and t_bc.wait == until(r_b)
+        assert not any(e.kind == "run.start" and e.data.get("lane") in ("lane-a", "lane-b") for _, e in d.log.pending())
+
+        # Uncertainty arrives AFTER A -> B -> C transfer for both A and B.
+        d.log.db.execute("delete from outbox")
+        _expire_local_stop(d, r_a)
+        _expire_local_stop(d, r_b)
+        assert d.state[r_a].outcome == "lost" and "stop did not finish" in (d.state[r_a].result or "")
+        assert d.state[r_b].outcome == "lost" and "stop did not finish" in (d.state[r_b].result or "")
+
+        r_tac = next(r for r in d.state.live(Run) if r.about == t_ac.id)
+        r_tbc = next(r for r in d.state.live(Run) if r.about == t_bc.id)
+        assert any(
+            row["id"] == r_a and row["host"] == "local" and row["pid"] == 101 and row["outcome"] == "lost"
+            for row in run.projection(d.state, t_ac.id)["cleanup_runs"]
+        )
+        assert any(
+            row["id"] == r_b and row["host"] == "local" and row["pid"] == 202 and row["outcome"] == "lost"
+            for row in run.projection(d.state, t_bc.id)["cleanup_runs"]
+        )
+        assert not any(e.kind == "run.start" and e.data.get("lane") in ("lane-a", "lane-b") for _, e in d.log.pending())
+
+        d.log.db.execute("delete from outbox")
+        d.submit("run.ended", r_tac.id, {"outcome": "ok", "result": "reported a pid 101"})
+        seq_a = d.state.seq
+        d.submit("run.ended", r_tbc.id, {"outcome": "ok", "result": "reported b pid 202"})
+        seq_b = d.state.seq
+
+        if active_c:
+            assert d.state["lane-c"].run == c_initial
+            assert d.state["lane-c"].pending == (seq_a, seq_b)
+            d.log.db.execute("delete from outbox")
+            d.submit("run.ended", c_initial, {"outcome": "ok"})
+            starts = [e for _, e in d.log.pending() if e.kind == "run.start" and e.data.get("lane") == "lane-c"]
+            assert len(starts) == 1 and starts[0].data["events"] == [seq_a, seq_b]
+        else:
+            starts = [e for _, e in d.log.pending() if e.kind == "run.start" and e.data.get("lane") == "lane-c"]
+            assert len(starts) == 1 and starts[0].data["events"] == [seq_a]
+            assert d.state["lane-c"].pending == (seq_b,)
+            d.log.db.execute("delete from outbox")
+            d.submit("run.ended", d.state["lane-c"].run, {"outcome": "ok"})
+            starts2 = [e for _, e in d.log.pending() if e.kind == "run.start" and e.data.get("lane") == "lane-c"]
+            assert len(starts2) == 1 and starts2[0].data["events"] == [seq_b]
+
+        assert d.state["lane-a"].run is None and d.state["lane-b"].run is None
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await _close(d)
+
+
+@pytest.mark.parametrize("active_c", [False, True])
+@pytest.mark.parametrize("phase", ["task_running", "owner_open", "owner_pending", "followup_open", "late_notify"])
+async def test_chained_cleanup_transfer_after_uncertainty_preserves_pid_without_duplicates(
+    tmp_path: Path, active_c: bool, phase: str
+) -> None:
+    d = Daemon(Log(tmp_path / f"chain-after-{phase}-{active_c}.db"), _noop_executors(), now=lambda: 2000.0)
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT)
+        for lane, ch in (("lane-a", "C1"), ("lane-b", "C2"), ("lane-c", "C3")):
+            d.submit("lane.configured", lane, {"channel": ch})
+
+        if phase == "late_notify":
+            d.submit("lane.asked", "lane-a", {"text": "late a"})
+            ask_a = next(a.id for a in d.state.live(Ask) if a.lane == "lane-a")
+            d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+            d.submit("task", ask_a, {"brief": "local a", "role": "research"})
+            r_a = next(r.id for r in d.state.live(Run) if r.lane == "lane-a" and r.role == "research")
+        else:
+            r_a = _start_local_research(d, "lane-a", "local a", 101)
+
+        r_b = _start_local_research(d, "lane-b", "local b", 202, finish_owner=(phase != "owner_pending"))
+        if active_c:
+            d.submit("lane.asked", "lane-c", {"text": "active work on c"})
+            c_initial = d.state["lane-c"].run
+            assert c_initial is not None
+        else:
+            c_initial = None
+
+        t_ab = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt a", "owner": "lane-b"}})[
+            "cleanup"
+        ]
+        if phase == "late_notify":
+            d.submit("deadline.fired", r_a, {"deadline": d.state[r_a].wait.deadline})
+            r_tab = next(r.id for r in d.state.live(Run) if r.about == t_ab)
+            d.submit("run.ended", r_tab, {"outcome": "ok", "result": "clean before late start"})
+            d.submit("run.ended", d.state["lane-b"].run, {"outcome": "ok"})
+            d.submit("run.started", r_a, {"host": "local", "stream": "/s/late-a.jsonl", "pid": 101})
+            d.submit("run.ended", d.state["lane-b"].run, {"outcome": "ok"})
+            _expire_local_stop(d, r_a)
+            assert d.state["lane-b"].run is not None
+        else:
+            _expire_local_stop(d, r_a)
+            r_tab = next(r.id for r in d.state.live(Run) if r.about == t_ab)
+            if phase != "task_running":
+                d.submit("run.ended", r_tab, {"outcome": "ok", "result": "reported pid 101"})
+            if phase == "followup_open":
+                d.submit("task", d.state[t_ab].ask, {"brief": "kill pid 101", "role": "operator"})
+                d.submit("run.ended", d.state["lane-b"].run, {"outcome": "ok"})
+
+        d.log.db.execute("delete from outbox")
+        d.answer({"kind": "lane.stopped", "subject": "lane-b", "data": {"why": "halt b", "owner": "lane-c"}})
+
+        assert d.state["lane-a"].cleanup_owner == "lane-c"
+        assert d.state["lane-b"].cleanup_owner == "lane-c"
+        t_ac_list = [t for t in d.state.live(Task) if t.lane == "lane-c" and t.needs.get("cleanup_for") == "lane-a"]
+        t_bc_list = [t for t in d.state.live(Task) if t.lane == "lane-c" and t.needs.get("cleanup_for") == "lane-b"]
+        assert len(t_ac_list) == 1 and len(t_bc_list) == 1
+        t_ac, t_bc = t_ac_list[0], t_bc_list[0]
+        assert not any(e.kind == "run.start" and e.data.get("lane") in ("lane-a", "lane-b") for _, e in d.log.pending())
+        assert [e.data["about"] for _, e in d.log.pending() if e.kind == "operator.tell"] == ["lane-a"]
+
+        # C preserves original run_A id and pid=101 in cleanup_runs!
+        assert any(
+            row["id"] == r_a and row["host"] == "local" and row["pid"] == 101 and row["outcome"] == "lost"
+            for row in run.projection(d.state, t_ac.id)["cleanup_runs"]
+        )
+
+        # Finish A's cleanup on C -> exactly one notification for A.
+        r_tac = next(r.id for r in d.state.live(Run) if r.about == t_ac.id)
+        d.log.db.execute("delete from outbox")
+        d.submit("run.ended", r_tac, {"outcome": "ok", "result": "handled a pid 101"})
+        seq_a = d.state.seq
+
+        # Finish all B blockers (including r_b ending uncertain with pid=202) -> B's cleanup runs on C.
+        _expire_local_stop(d, r_b)
+        for br in [r for r in d.state.live(Run) if hosts.lane_of_run(d.state, r) == "lane-b"]:
+            d.submit("run.ended", br.id, {"outcome": "stopped", "result": "stopped: halt b"})
+        r_tbc = next(r.id for r in d.state.live(Run) if r.about == t_bc.id)
+        assert any(
+            row["id"] == r_b and row["host"] == "local" and row["pid"] == 202 and row["outcome"] == "lost"
+            for row in run.projection(d.state, t_bc.id)["cleanup_runs"]
+        )
+        d.submit("run.ended", r_tbc, {"outcome": "ok", "result": "handled b pid 202"})
+        seq_b = d.state.seq
+
+        if active_c:
+            assert d.state["lane-c"].run == c_initial
+            assert d.state["lane-c"].pending == (seq_a, seq_b)
+        else:
+            starts = [
+                e
+                for _, e in d.log.pending()
+                if e.kind == "run.start" and e.data.get("lane") == "lane-c" and e.data.get("role") == "owner"
+            ]
+            assert len(starts) == 1 and starts[0].data["events"] == [seq_a]
+            assert d.state["lane-c"].pending == (seq_b,)
+            d.log.db.execute("delete from outbox")
+            d.submit("run.ended", d.state["lane-c"].run, {"outcome": "ok"})
+            starts2 = [
+                e
+                for _, e in d.log.pending()
+                if e.kind == "run.start" and e.data.get("lane") == "lane-c" and e.data.get("role") == "owner"
+            ]
+            assert len(starts2) == 1 and starts2[0].data["events"] == [seq_b]
+        assert d.state["lane-a"].run is None and d.state["lane-b"].run is None
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await _close(d)
+
+
+async def test_chained_cleanup_repeated_transfers_no_resurrection_and_owner_run_uncertainty(tmp_path: Path) -> None:
+    d = Daemon(Log(tmp_path / "chain-3hop.db"), _noop_executors(), now=lambda: 3000.0)
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT)
+        for lane, ch in (("lane-a1", "C1"), ("lane-a2", "C2"), ("lane-b", "C3"), ("lane-c", "C4"), ("lane-d", "C5")):
+            d.submit("lane.configured", lane, {"channel": ch})
+
+        r_a1 = _start_local_research(d, "lane-a1", "unresolved a1", 101)
+        r_a2 = _start_local_research(d, "lane-a2", "resolved a2", 102)
+        r_b = _start_local_research(d, "lane-b", "unresolved b", 202)
+        r_c = _start_local_research(d, "lane-c", "unresolved c", 303)
+
+        # A2 stops cleanly and B completes A2's cleanup + owner turn -> RESOLVED!
+        t_a2 = d.answer({"kind": "lane.stopped", "subject": "lane-a2", "data": {"why": "done a2", "owner": "lane-b"}})[
+            "cleanup"
+        ]
+        d.submit("run.ended", r_a2, {"outcome": "stopped", "result": "stopped: done a2"})
+        r_ta2 = next(r.id for r in d.state.live(Run) if r.about == t_a2)
+        d.submit("run.ended", r_ta2, {"outcome": "ok", "result": "a2 clean"})
+        d.submit("run.ended", d.state["lane-b"].run, {"outcome": "ok"})
+
+        # A1 stops with unresolved local process -> task finishes on B, waking B, then B stops -> C!
+        t_a1 = d.answer({"kind": "lane.stopped", "subject": "lane-a1", "data": {"why": "halt a1", "owner": "lane-b"}})[
+            "cleanup"
+        ]
+        _expire_local_stop(d, r_a1)
+        r_ta1 = next(r.id for r in d.state.live(Run) if r.about == t_a1)
+        d.submit("run.ended", r_ta1, {"outcome": "ok", "result": "a1 pid 101 unresolved"})
+        assert d.state["lane-b"].run is not None
+
+        d.log.db.execute("delete from outbox")
+        d.answer({"kind": "lane.stopped", "subject": "lane-b", "data": {"why": "halt b", "owner": "lane-c"}})
+        assert d.state["lane-a2"].cleanup_owner == "lane-c"
+        assert [t.id for t in d.state.of(Task) if t.needs.get("cleanup_for") == "lane-a2"] == [t_a2]
+        assert [e.data["about"] for _, e in d.log.pending() if e.kind == "operator.tell"] == ["lane-a1"]
+
+        # C stops -> D BEFORE resolving A1 or B (and while C's own r_c is live): all three transfer, A2 still untouched!
+        d.log.db.execute("delete from outbox")
+        d.answer({"kind": "lane.stopped", "subject": "lane-c", "data": {"why": "halt c", "owner": "lane-d"}})
+        assert all(d.state[x].cleanup_owner == "lane-d" for x in ("lane-a1", "lane-a2", "lane-b", "lane-c"))
+        assert [t.id for t in d.state.of(Task) if t.needs.get("cleanup_for") == "lane-a2"] == [t_a2]
+        tells = sorted(e.data["about"] for _, e in d.log.pending() if e.kind == "operator.tell")
+        assert tells == ["lane-a1", "lane-b"]
+
+        live_d = {t.needs["cleanup_for"]: t for t in d.state.live(Task) if t.lane == "lane-d"}
+        assert set(live_d) == {"lane-a1", "lane-b", "lane-c"}
+        assert any(
+            row["id"] == r_a1 and row["pid"] == 101 and row["outcome"] == "lost"
+            for row in run.projection(d.state, live_d["lane-a1"].id)["cleanup_runs"]
+        )
+
+        # Expire remaining B/C runs, resolve all three on D, then stop D -> MAIN: ZERO resurrections!
+        _expire_local_stop(d, r_b)
+        _expire_local_stop(d, r_c)
+        for r in [r for r in d.state.live(Run) if hosts.lane_of_run(d.state, r) in ("lane-b", "lane-c")]:
+            d.submit("run.ended", r.id, {"outcome": "stopped"})
+        for cf, rid, pid in (("lane-a1", r_a1, 101), ("lane-b", r_b, 202), ("lane-c", r_c, 303)):
+            assert any(
+                row["id"] == rid and row["pid"] == pid and row["outcome"] == "lost"
+                for row in run.projection(d.state, live_d[cf].id)["cleanup_runs"]
+            )
+            c_run = next(r.id for r in d.state.live(Run) if r.about == live_d[cf].id)
+            d.submit("run.ended", c_run, {"outcome": "ok"})
+        while d.state["lane-d"].run is not None:
+            d.submit("run.ended", d.state["lane-d"].run, {"outcome": "ok"})
+
+        d.log.db.execute("delete from outbox")
+        d.answer({"kind": "lane.stopped", "subject": "lane-d", "data": {"why": "retire d", "owner": MAIN}})
+        assert all(d.state[x].cleanup_owner == MAIN for x in ("lane-a1", "lane-a2", "lane-b", "lane-c", "lane-d"))
+        assert not [
+            t for t in d.state.live(Task) if t.needs.get("cleanup_for") in ("lane-a1", "lane-a2", "lane-b", "lane-c")
+        ]
+        assert not any(e.kind == "operator.tell" for _, e in d.log.pending())
+
+        # Local owner-role run late uncertainty after resolved cleanup notifies surviving owner MAIN and preserves pid.
+        d.submit("lane.configured", "lane-own", {"channel": "C6"})
+        d.submit("lane.asked", "lane-own", {"text": "own run"})
+        r_own = d.state["lane-own"].run
+        assert r_own is not None
+        t_own = d.answer({"kind": "lane.stopped", "subject": "lane-own", "data": {"why": "halt own", "owner": MAIN}})[
+            "cleanup"
+        ]
+        d.submit("deadline.fired", r_own, {"deadline": d.state[r_own].wait.deadline})
+        d.submit("run.ended", next(r.id for r in d.state.live(Run) if r.about == t_own), {"outcome": "ok"})
+        while d.state[MAIN].run is not None:
+            d.submit("run.ended", d.state[MAIN].run, {"outcome": "ok"})
+        d.submit("run.started", r_own, {"host": "local", "stream": "/s/own.jsonl", "pid": 777})
+        d.submit("run.ended", d.state[MAIN].run, {"outcome": "ok"})
+        _expire_local_stop(d, r_own)
+        assert d.state[MAIN].run is not None
+        assert run.returned(d.state, Event(d.state.seq, 3000.0, "deadline.fired", r_own, {"deadline": 1.0})) == {
+            "outcome": "lost",
+            "lane": "lane-own",
+            "pid": 777,
+            "result": "lost: stop did not finish",
+        }
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await _close(d)
+
+
+async def test_chained_cleanup_duplicate_delivery_and_restart_replay(tmp_path: Path) -> None:
+    db_path = tmp_path / "chain-dup-replay.db"
+    d1 = Daemon(Log(db_path), _noop_executors(), now=lambda: 4000.0)
+    try:
+        d1.submit("budget.configured", BUDGET, DEFAULT)
+        for lane, ch in (("lane-a", "C1"), ("lane-b", "C2"), ("lane-c", "C3")):
+            d1.submit("lane.configured", lane, {"channel": ch})
+        r_a = _start_local_research(d1, "lane-a", "local a", 101)
+        r_b = _start_local_research(d1, "lane-b", "local b", 202)
+
+        t_ab = d1.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt a", "owner": "lane-b"}})[
+            "cleanup"
+        ]
+        _expire_local_stop(d1, r_a)
+        r_tab = next(r.id for r in d1.state.live(Run) if r.about == t_ab)
+        d1.submit("run.ended", r_tab, {"outcome": "ok", "result": "pid 101 unresolved"})
+        assert d1.state["lane-b"].run is not None
+
+        # Duplicate lane.stopped on A with SAME live owner B while B is handling it creates NO second cleanup task.
+        d1.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt a", "owner": "lane-b"}})
+        assert [t.id for t in d1.state.of(Task) if t.needs.get("cleanup_for") == "lane-a"] == [t_ab]
+
+        # Stop B -> C transfers A once; duplicate stop on B does NOT re-transfer A or duplicate operator.tell.
+        d1.log.db.execute("delete from outbox")
+        d1.answer({"kind": "lane.stopped", "subject": "lane-b", "data": {"why": "halt b", "owner": "lane-c"}})
+        t_ac = next(t.id for t in d1.state.live(Task) if t.lane == "lane-c" and t.needs.get("cleanup_for") == "lane-a")
+        t_bc = next(t.id for t in d1.state.live(Task) if t.lane == "lane-c" and t.needs.get("cleanup_for") == "lane-b")
+        assert [e.data["about"] for _, e in d1.log.pending() if e.kind == "operator.tell"] == ["lane-a"]
+
+        d1.log.db.execute("delete from outbox")
+        d1.answer({"kind": "lane.stopped", "subject": "lane-b", "data": {"why": "halt b again", "owner": "lane-c"}})
+        assert [t.id for t in d1.state.live(Task) if t.needs.get("cleanup_for") == "lane-a"] == [t_ac]
+        assert [t.id for t in d1.state.live(Task) if t.needs.get("cleanup_for") == "lane-b"] == [t_bc]
+        assert not any(e.kind == "operator.tell" for _, e in d1.log.pending())
+
+        # Duplicate run.ended on already-closed r_a is a no-op; duplicate deliver() on active C deduplicates pending.
+        d1.submit("run.ended", r_a, {"outcome": "lost", "result": "lost: stop did not finish"})
+        assert d1.state["lane-c"].run is None
+        ev_dup = Event(999, 4000.0, "run.ended", r_a, {"outcome": "lost"})
+        st_dup = reduce.deliver(d1.state, "lane-c", ev_dup, wake=False)
+        st_dup = reduce.deliver(st_dup, "lane-c", ev_dup, wake=True)
+        st_dup = reduce.deliver(st_dup, "lane-c", ev_dup, wake=True)
+        assert st_dup["lane-c"].pending == (999,) and st_dup["lane-c"].held == ()
+    finally:
+        await _close(d1)
+
+    # Restart and replay preserve chained ownership, pid=101, pid=202, and deliver once per obligation on C.
+    d2 = Daemon(Log(db_path), _noop_executors(), now=lambda: 4100.0)
+    try:
+        d2.started()
+        assert d2.state == Log(db_path).replay() == Log(db_path).replay(rebuild=True)
+        assert d2.state["lane-a"].cleanup_owner == "lane-c" and d2.state["lane-b"].cleanup_owner == "lane-c"
+        assert any(
+            row["id"] == r_a and row["pid"] == 101 and row["outcome"] == "lost"
+            for row in run.projection(d2.state, t_ac)["cleanup_runs"]
+        )
+        r_tac = next(r.id for r in d2.state.live(Run) if r.about == t_ac)
+        d2.submit("run.ended", r_tac, {"outcome": "ok", "result": "a done after restart"})
+        assert d2.state["lane-c"].run is not None
+        d2.submit("run.ended", d2.state["lane-c"].run, {"outcome": "ok"})
+
+        _expire_local_stop(d2, r_b)
+        for br in [r for r in d2.state.live(Run) if hosts.lane_of_run(d2.state, r) == "lane-b"]:
+            d2.submit("run.ended", br.id, {"outcome": "stopped"})
+        assert any(
+            row["id"] == r_b and row["pid"] == 202 and row["outcome"] == "lost"
+            for row in run.projection(d2.state, t_bc)["cleanup_runs"]
+        )
+        r_tbc = next(r.id for r in d2.state.live(Run) if r.about == t_bc)
+        d2.submit("run.ended", r_tbc, {"outcome": "ok", "result": "b done after restart"})
+        assert d2.state["lane-c"].run is not None
+        assert d2.state["lane-a"].run is None and d2.state["lane-b"].run is None
+        assert Log(db_path).replay(rebuild=True) == d2.state
+        assert dangling(d2.state) == [] and stalled(d2.state) == []
+    finally:
+        await _close(d2)
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_property_lane_stopped_never_stalls_or_dangles(seed: int) -> None:
     rng, state = Random(seed), State()
