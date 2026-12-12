@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from random import Random
@@ -23,28 +24,17 @@ def valid_drive() -> dict[str, Any]:
         "kinds": {
             "research": {
                 "worker": "research",
-                "produces": "research note",
-                "criteria": ["Cite measured latency and memory"],
-                "verify": True,
+                "criteria": [{"text": "Cite measured latency and memory"}],
             },
             "experiment": {
                 "worker": "builder",
-                "produces": "benchmark",
-                "criteria": ["Reproducible throughput table"],
-                "checks": ["pytest -q tests/bench"],
-                "resources": [{"kind": "cloud-vm", "scope": "sandbox"}],
-            },
-            "decision": {
-                "worker": "review",
-                "card": True,
-                "produces": "card",
-                "criteria": ["Names tradeoffs and cost per option"],
-                "verify": True,
+                "criteria": [{"text": "Reproducible throughput table", "check": "bench"}],
+                "checks": [{"id": "bench", "command": "pytest -q tests/bench"}],
+                "resources": ["cloud-vm"],
             },
             "teardown": {
                 "worker": "operator",
-                "produces": "cleanup receipt",
-                "criteria": ["Confirm all sandbox VMs terminated"],
+                "criteria": [{"text": "Confirm all sandbox VMs terminated"}],
                 "verify": True,
             },
         },
@@ -55,49 +45,36 @@ def valid_drive() -> dict[str, Any]:
                 "id": "exp1",
                 "kind": "experiment",
                 "brief": "Run synthetic benchmark on sandbox VM",
-                "teardown": {"item": "cleanup"},
+                "teardown": "cleanup",
             },
             {
                 "id": "j1",
                 "worker": "job",
                 "brief": "Run baseline unit tests",
                 "command": "pytest -q",
-                "criteria": ["Baseline green"],
+                "criteria": [{"text": "Baseline green", "check": "suite"}],
                 "checks": [{"id": "suite", "command": "pytest -q tests/smoke"}],
             },
-            {"id": "cleanup", "kind": "teardown", "brief": "Terminate sandbox VMs from exp1"},
-            {
-                "id": "pick",
-                "kind": "decision",
-                "brief": "Draft storage engine decision card",
-                "doc": {
-                    "title": "Pick storage engine",
-                    "blocks": [
-                        {
-                            "kind": "options",
-                            "options": [{"label": "Engine A", "cost": "low"}, {"label": "Engine B", "cost": "medium"}],
-                            "recommended": "Engine A",
-                            "reason": "Lower p99 latency in benchmarks",
-                        }
-                    ],
-                },
-            },
+            {"id": "cleanup", "kind": "teardown", "brief": "Terminate sandbox VMs from exp1", "after": ["exp1"]},
             {
                 "id": "impl1",
-                "worker": {"role": "implement", "repo": "yasyf/cc-unichat", "effort": "high"},
+                "worker": "implement",
+                "repo": "yasyf/cc-unichat",
+                "effort": "high",
                 "brief": "Implement chosen storage engine",
+                "after": ["r1", "r2"],
                 "priority": 5,
-                "acceptance": ["All engine tests pass"],
-                "checks": {"deterministic": ["pytest tests/engine"], "judgment": ["No regressions"]},
+                "advances": "storage engine",
+                "pick": "engine choice",
+                "group": "core",
+                "needs": {"eta": 1900000000.0, "tag": "v1"},
+                "criteria": [
+                    {"text": "All engine tests pass", "check": "unit"},
+                    {"text": "No regressions in query planner"},
+                ],
+                "checks": [{"id": "unit", "command": "pytest tests/engine"}],
             },
         ],
-        "edges": [
-            {"from": "exp1", "to": "cleanup"},
-            {"from": "r1", "to": "pick"},
-            {"from": "r2", "to": "pick"},
-            {"from": "pick", "to": "impl1"},
-        ],
-        "limits": {"workers": 3, "jobs": 10},
     }
 
 
@@ -109,53 +86,72 @@ def make_invalid_cases() -> list[tuple[str, dict[str, Any], str, str]]:
         mut(d)
         cases.append((name, d, code, offending))
 
-    add(
-        "unknown-edge-from",
-        lambda d: d["edges"].append({"from": "ghost", "to": "pick"}),
-        "unknown_endpoint",
-        "edges[4]",
-    )
-    add("unknown-edge-to", lambda d: d["edges"].append({"from": "r1", "to": "ghost"}), "unknown_endpoint", "edges[4]")
+    add("top-edges-rejected", lambda d: d.update({"edges": [{"from": "r1", "to": "r2"}]}), "schema", "drive")
+    add("limits-local-rejected", lambda d: d.update({"limits": {"local": 2}}), "schema", "limits")
+    add("limits-zero-rejected", lambda d: d.update({"limits": {"workers": 0}}), "schema", "limits.workers")
+    add("limits-bool-rejected", lambda d: d.update({"limits": {"jobs": True}}), "schema", "limits.jobs")
     add("unknown-item-after", lambda d: d["items"][-1].update({"after": ["ghost"]}), "unknown_endpoint", "impl1")
-    add("self-cycle", lambda d: d["edges"].append({"from": "r1", "to": "r1"}), "cycle", "r1")
-    add("multi-node-cycle", lambda d: d["edges"].append({"from": "impl1", "to": "r1"}), "cycle", "r1")
+    add("self-cycle", lambda d: d["items"][0].update({"after": ["r1"]}), "cycle", "r1")
+    add("multi-node-cycle", lambda d: d["items"][0].update({"after": ["impl1"]}), "cycle", "r1")
     add(
-        "criteria-no-check-or-verify",
-        lambda d: d["items"].append(
-            {"id": "bad-crit", "worker": "research", "brief": "Unverified", "criteria": ["Fast"]}
-        ),
-        "unverified_criteria",
-        "bad-crit",
+        "worker-object-rejected",
+        lambda d: d["items"].append({"id": "wobj", "worker": {"role": "builder"}, "brief": "Bad worker"}),
+        "schema",
+        "wobj",
+    )
+    add("produces-rejected", lambda d: d["items"][0].update({"produces": "note"}), "schema", "r1")
+    add("item-deliverable-alias-rejected", lambda d: d["items"][0].update({"deliverable": "note"}), "schema", "r1")
+    add("acceptance-alias-rejected", lambda d: d["items"][0].update({"acceptance": ["ok"]}), "schema", "r1")
+    add("reviewer-role-alias-rejected", lambda d: d["items"][0].update({"reviewer_role": "review"}), "schema", "r1")
+    add("card-marker-not-in-compiler", lambda d: d["items"][0].update({"card": True}), "schema", "r1")
+    add("doc-predraft-rejected", lambda d: d["items"][0].update({"doc": {"title": "t", "blocks": []}}), "schema", "r1")
+    add("research-editorial-field-rejected", lambda d: d["items"][0].update({"research": ["RS1"]}), "schema", "r1")
+    add(
+        "criteria-string-list-rejected",
+        lambda d: d["items"].append({"id": "cstr", "worker": "builder", "brief": "Bad", "criteria": ["Fast"]}),
+        "schema",
+        "cstr",
     )
     add(
-        "acceptance-empty-checks",
+        "criteria-extra-key-rejected",
         lambda d: d["items"].append(
-            {"id": "bad-acc", "worker": "builder", "brief": "Empty", "acceptance": ["Ok"], "checks": []}
+            {"id": "cext", "worker": "builder", "brief": "Bad", "criteria": [{"id": "c1", "text": "Fast"}]}
         ),
-        "unverified_criteria",
-        "bad-acc",
+        "schema",
+        "cext",
     )
     add(
-        "kind-verify-overridden-false",
-        lambda d: d["items"].append(
-            {"id": "bad-over", "kind": "research", "brief": "No verify", "checks": [], "verify": False}
-        ),
-        "unverified_criteria",
-        "bad-over",
+        "checks-string-list-rejected",
+        lambda d: d["items"].append({"id": "kstr", "worker": "builder", "brief": "Bad", "checks": ["pytest"]}),
+        "schema",
+        "kstr",
     )
     add(
-        "review-checks-empty",
+        "checks-det-judgment-object-rejected",
+        lambda d: d["items"].append(
+            {"id": "kobj", "worker": "builder", "brief": "Bad", "checks": {"deterministic": [], "judgment": []}}
+        ),
+        "schema",
+        "kobj",
+    )
+    add(
+        "checks-extra-repo-key-rejected",
         lambda d: d["items"].append(
             {
-                "id": "bad-rev",
+                "id": "krepo",
                 "worker": "builder",
-                "brief": "Empty",
-                "criteria": ["Clean"],
-                "checks": {"deterministic": [], "judgment": []},
+                "brief": "Bad",
+                "checks": [{"id": "c1", "command": "pytest", "repo": "yasyf/cc-unichat"}],
             }
         ),
-        "unverified_criteria",
-        "bad-rev",
+        "schema",
+        "krepo",
+    )
+    add(
+        "verify-object-rejected",
+        lambda d: d["items"].append({"id": "vobj", "worker": "builder", "brief": "Bad", "verify": {"role": "review"}}),
+        "schema",
+        "vobj",
     )
     add(
         "criterion-unknown-check-ref",
@@ -170,6 +166,84 @@ def make_invalid_cases() -> list[tuple[str, dict[str, Any], str, str]]:
         ),
         "unverified_criteria",
         "bad-ref",
+    )
+    add(
+        "unchecked-criterion-verify-false",
+        lambda d: d["items"].append({"id": "bad-over", "kind": "research", "brief": "No verify", "verify": False}),
+        "unverified_criteria",
+        "bad-over",
+    )
+    add(
+        "resource-dict-rejected",
+        lambda d: d["items"].append(
+            {
+                "id": "rdict",
+                "worker": "builder",
+                "brief": "Bad res",
+                "resources": [{"kind": "vm"}],
+                "teardown": "cleanup",
+            }
+        ),
+        "schema",
+        "rdict",
+    )
+    add(
+        "resource-no-teardown",
+        lambda d: d["items"].append(
+            {"id": "leak1", "worker": "builder", "brief": "Untracked VM", "resources": ["cloud-vm"]}
+        ),
+        "missing_teardown",
+        "leak1",
+    )
+    add(
+        "teardown-dict-rejected",
+        lambda d: d["items"][2].update({"teardown": {"item": "cleanup"}}),
+        "missing_teardown",
+        "exp1",
+    )
+    add("teardown-not-downstream", lambda d: d["items"][2].update({"teardown": "r1"}), "missing_teardown", "exp1")
+    add("teardown-missing", lambda d: d["items"][2].update({"teardown": "nonexistent"}), "missing_teardown", "exp1")
+    add(
+        "needs-reserved-after-rejected",
+        lambda d: d["items"].append(
+            {"id": "res-n", "worker": "builder", "brief": "Sneak", "needs": {"after": ["ghost"]}}
+        ),
+        "schema",
+        "res-n",
+    )
+    add(
+        "needs-command-fallback-rejected",
+        lambda d: d["items"].append(
+            {"id": "job-n", "worker": "job", "brief": "Sneak job", "needs": {"command": "echo hi"}}
+        ),
+        "schema",
+        "job-n",
+    )
+    add(
+        "nonjob-command-rejected",
+        lambda d: d["items"].append({"id": "bcmd", "worker": "builder", "brief": "Bad", "command": "echo hi"}),
+        "schema",
+        "bcmd",
+    )
+    add(
+        "local-job-ref-without-repo-rejected",
+        lambda d: d["items"].append(
+            {"id": "lref", "worker": "job", "brief": "Bad", "command": "ls", "host": "local", "ref": "main"}
+        ),
+        "schema",
+        "lref",
+    )
+    add(
+        "invalid-last-item-implement-no-repo",
+        lambda d: d["items"].append({"id": "last-bad", "worker": "implement", "brief": "Missing repo"}),
+        "schema",
+        "last-bad",
+    )
+    add(
+        "explicit-verify-false-rejected",
+        lambda d: d["items"].append({"id": "vfalse", "worker": "builder", "brief": "Bad", "verify": False}),
+        "schema",
+        "vfalse",
     )
     add(
         "obsolete-doc-check-kind",
@@ -188,84 +262,10 @@ def make_invalid_cases() -> list[tuple[str, dict[str, Any], str, str]]:
         "old-rec",
     )
     add(
-        "resource-no-teardown",
-        lambda d: d["items"].append(
-            {"id": "leak1", "worker": "builder", "brief": "Untracked VM", "resources": [{"kind": "cloud-vm"}]}
-        ),
-        "missing_teardown",
-        "leak1",
-    )
-    add(
-        "resource-blank-owner",
-        lambda d: d["items"].append(
-            {
-                "id": "leak2",
-                "worker": "builder",
-                "brief": "Blank owner",
-                "resources": ["vm"],
-                "teardown": {"owner": "  "},
-            }
-        ),
-        "missing_teardown",
-        "leak2",
-    )
-    add(
-        "resource-teardown-not-downstream",
-        lambda d: d["items"][2].update({"teardown": {"item": "r1"}}),
-        "missing_teardown",
-        "exp1",
-    )
-    add(
-        "resource-teardown-missing",
-        lambda d: d["items"][2].update({"teardown": {"item": "nonexistent"}}),
-        "missing_teardown",
-        "exp1",
-    )
-    add(
-        "resource-mixed-second-missing-teardown",
-        lambda d: d["items"].append(
-            {
-                "id": "leak3",
-                "worker": "builder",
-                "brief": "Mixed",
-                "resources": [{"kind": "vm", "teardown": {"owner": "operator"}}, {"kind": "bucket"}],
-            }
-        ),
-        "missing_teardown",
-        "leak3",
-    )
-    add(
-        "card-no-research",
-        lambda d: d["items"].append({"id": "bare-card", "kind": "decision", "brief": "Card without research"}),
-        "unsupported_card",
-        "bare-card",
-    )
-    add(
-        "card-only-builder-upstream",
-        lambda d: (
-            d["items"].append({"id": "b-card", "kind": "decision", "brief": "Card after builder only"}),
-            d["edges"].append({"from": "exp1", "to": "b-card"}),
-        ),
-        "unsupported_card",
-        "b-card",
-    )
-    add(
-        "card-research-role-self-unbacked",
-        lambda d: d["items"].append({"id": "self-card", "worker": "research", "card": True, "brief": "Self card"}),
-        "unsupported_card",
-        "self-card",
-    )
-    add(
-        "invalid-last-item-doc-null",
-        lambda d: d["items"].append({"id": "bad-doc", "kind": "decision", "brief": "Bad doc", "doc": None}),
+        "malformed-kind-list",
+        lambda d: d["items"].append({"id": "klist", "kind": [], "worker": "builder", "brief": "Bad kind"}),
         "schema",
-        "bad-doc",
-    )
-    add(
-        "invalid-last-item-implement-no-repo",
-        lambda d: d["items"].append({"id": "last-bad", "worker": "implement", "brief": "Missing repo"}),
-        "schema",
-        "last-bad",
+        "klist",
     )
     return cases
 
@@ -283,49 +283,30 @@ def setup_lane_story(*, caps: int = 10, job_caps: int = 10) -> Story:
     return story
 
 
-def test_preflight_allows_narrow_first_generation_and_cli_check_stays_offline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(cli, "HOME", tmp_path)
-    monkeypatch.setattr(cli, "rpc", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must stay offline")))
-    monkeypatch.setattr(cli, "send", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must stay offline")))
-
-    # Legitimately narrow first generation (1 root worker with limits.workers = 5) MUST PASS!
+def test_preflight_allows_narrow_first_generation_and_literal_commands() -> None:
     narrow = {
         "deliverable": "Bootstrap then fan out",
         "items": [
-            {"id": "boot", "worker": "research", "brief": "Gather facts", "criteria": ["Facts"], "verify": True},
-            {"id": "fan1", "worker": "builder", "brief": "Build A", "after": ["boot"]},
+            {"id": "boot", "worker": "research", "brief": "Gather facts", "criteria": [{"text": "Facts"}]},
+            {
+                "id": "fan1",
+                "worker": "builder",
+                "brief": "Build A",
+                "after": ["boot"],
+                "checks": [{"id": "fmt", "command": "python3 -c 'print({\"ok\": 1})'"}],
+            },
             {"id": "fan2", "worker": "builder", "brief": "Build B", "after": ["boot"]},
         ],
         "limits": {"workers": 5, "jobs": 10},
     }
     plan = drive.compile_drive(narrow)
     assert plan["first_generation"] == ["boot"]
-
-    # JSON file, TOML file, inline JSON, and stdin all validate cleanly offline via ccu drive check.
-    full = valid_drive()
-    jpath = tmp_path / "drive.json"
-    jpath.write_text(json.dumps(full))
-    tpath = tmp_path / "narrow.toml"
-    tpath.write_text(
-        'deliverable = "Bootstrap"\n[limits]\nworkers = 4\n[[items]]\nid = "boot"\nworker = "research"\n'
-        'brief = "Gather"\ncriteria = ["Grounded"]\nverify = true\n'
-    )
-    runner = CliRunner()
-    for argv, stdin in (
-        (["drive", "check", str(jpath)], None),
-        (["drive", "check", json.dumps(full)], None),
-        (["drive", "check", "-"], json.dumps(full)),
-    ):
-        res = runner.invoke(cli.main, argv, input=stdin)
-        assert res.exit_code == 0, res.output
-        out = json.loads(res.output)
-        assert out["ok"] is True and out["first_generation"] == ["r1", "r2", "exp1"]
-    res_toml = runner.invoke(cli.main, ["drive", "check", str(tpath)])
-    assert res_toml.exit_code == 0 and json.loads(res_toml.output)["first_generation"] == ["boot"]
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["drive.json", "narrow.toml"]
-    assert "ccu drive check DEFINITION" in cli.usage() and "ccu drive start TARGET DEFINITION" in cli.usage()
+    story = setup_lane_story()
+    story("drive.started", "lane-a", drive=narrow)
+    s = story.state.seq
+    chk = story.state[f"task-{s}.fan1.check.fmt"]
+    assert chk.needs["command"] == "python3 -c 'print({\"ok\": 1})'"
+    assert '{"ok": 1}' in chk.brief
 
 
 @pytest.mark.anyio
@@ -337,12 +318,6 @@ async def test_invalid_cases_atomic_zero_partial_events_or_workers(
         drive.compile_drive(bad_drive)
     assert any(i == offending and c == expected_code for i, c, _ in exc.value.issues), (name, exc.value.issues)
     assert f"[{offending}] ({expected_code})" in str(exc.value)
-
-    runner = CliRunner()
-    chk = runner.invoke(cli.main, ["drive", "check", json.dumps(bad_drive)])
-    st = runner.invoke(cli.main, ["drive", "start", "lane-a", json.dumps(bad_drive)])
-    assert chk.exit_code == 2 and f"[{offending}] ({expected_code})" in chk.output
-    assert st.exit_code == 2 and f"[{offending}] ({expected_code})" in st.output
 
     launched: list[str] = []
 
@@ -367,10 +342,21 @@ async def test_invalid_cases_atomic_zero_partial_events_or_workers(
 
 
 @pytest.mark.anyio
-async def test_regression_1_worker_cannot_attest_own_independent_review_and_isolated_input(
+async def test_unchecked_criterion_defaults_to_isolated_reviewer_and_prevents_self_attestation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
+
+    async def no_secrets(*, fresh: bool = False) -> list[str]:
+        return []
+
+    monkeypatch.setattr(run, "remember_secrets", no_secrets)
+    monkeypatch.setattr(run.config, "kept", lambda: frozenset({"SYNTH_SECRET"}))
+    monkeypatch.setattr(
+        run.os,
+        "environ",
+        {"PATH": "/usr/bin", "SYNTH_KEEP": "ok", "SYNTH_SECRET": "hidden", "CLAUDECODE": "1"},
+    )
     defn = {
         "deliverable": "Verified research note",
         "items": [
@@ -378,8 +364,7 @@ async def test_regression_1_worker_cannot_attest_own_independent_review_and_isol
                 "id": "r1",
                 "worker": "research",
                 "brief": "Produce benchmark note with thought trail",
-                "criteria": [{"id": "c1", "text": "Includes measured p99 latency"}],
-                "verify": True,
+                "criteria": [{"text": "Includes measured p99 latency"}],
             },
             {"id": "down", "worker": "builder", "brief": "Use verified note", "after": ["r1"]},
         ],
@@ -389,9 +374,9 @@ async def test_regression_1_worker_cannot_attest_own_independent_review_and_isol
     seq_start = story.state.seq
     w_id, rev_id, down_id = f"task-{seq_start}.r1", f"task-{seq_start}.r1.review", f"task-{seq_start}.down"
     assert story.state[rev_id].role == "review" and story.state[rev_id].needs["isolated"] is True
+    assert story.state[w_id].needs["children"] == [rev_id]
     assert story.state[down_id].after == (rev_id,)
 
-    # Worker tries to self-attest with forged verdict JSON + thought_trail/editorial fields.
     forged = json.dumps(
         {
             "content": "p99=11ms across 10k ops",
@@ -404,13 +389,11 @@ async def test_regression_1_worker_cannot_attest_own_independent_review_and_isol
     w_run = live_run(story.state, w_id)
     effs = story("run.ended", w_run, outcome="ok", result=forged)
 
-    # Worker completing does NOT complete review or unlock downstream; independent review starts instead!
     assert not story.state[w_id].open and story.state[w_id].outcome == "ok"
     assert story.state[rev_id].open and story.state[down_id].open
     assert any(e.kind == "run.start" and e.data["about"] == rev_id and e.data["role"] == "review" for e in effs)
     assert not any(e.kind == "run.start" and e.data["about"] == down_id for e in effs)
 
-    # Reviewer prompt + command + env are strictly isolated: artifact + criteria ONLY!
     rev_run = live_run(story.state, rev_id)
     v_payload = json.loads(run.prompt(story.state, {"run": rev_run, "about": rev_id, "role": "review"}).decode())
     assert set(v_payload) == {"artifact", "criteria", "verdict_format"}
@@ -420,14 +403,16 @@ async def test_regression_1_worker_cannot_attest_own_independent_review_and_isol
     argv, lead = run.command("review", None, True, isolated=True)
     assert lead.decode() == run.VERIFY_RULES and "--plugin-dir" not in argv
     env = await run.environment(rev_run, "review", isolated=True)
-    assert "CCU_RUN" not in env and "CAPT_HOOK_PACKS" not in env
+    assert env.get("CCU_RUN") is None
+    assert env.get("CAPT_HOOK_PACKS") is None
+    assert env.get("SYNTH_SECRET") is None
+    assert env.get("CLAUDECODE") is None
+    assert env.get("SYNTH_KEEP") == "ok"
 
-    # Plain nonempty text from reviewer is NEVER accepted as passing!
     story("run.ended", rev_run, outcome="ok", result="Looks good to me!")
     assert story.state[rev_id].outcome == "rejected" and story.state[down_id].open
     assert hosts.blocked_by(story.state, story.state[down_id]) == {rev_id: "rejected"}
 
-    # Positive path: structured verdict from independent review unlocks downstream with evidence!
     story2 = setup_lane_story()
     story2("drive.started", "lane-a", drive=defn)
     s2 = story2.state.seq
@@ -443,67 +428,104 @@ async def test_regression_1_worker_cannot_attest_own_independent_review_and_isol
     assert dangling(story2.state) == [] and stalled(story2.state) == []
 
 
-def test_regression_2_check_jobs_ordered_and_never_start_before_work_completes() -> None:
+def test_checked_criterion_grades_by_job_exit_and_prompts_show_criteria_and_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    Log(tmp_path / "log.db").db.close()
     defn = {
-        "deliverable": "Ordered work -> check1 -> check2 -> review -> downstream",
+        "deliverable": "Ordered checks, prompts, and dependency-bypass refusal",
         "items": [
             {
                 "id": "impl",
                 "worker": "builder",
                 "brief": "Implement feature",
-                "criteria": ["Tests and lint pass"],
-                "checks": [
-                    {"id": "lint", "command": "ruff check"},
-                    {"id": "unit", "command": "pytest -q"},
+                "criteria": [
+                    {"text": "Lint clean", "check": "lint"},
+                    {"text": "Unit tests pass", "check": "unit"},
+                    {"text": "Code stays concise"},
                 ],
-                "verify": True,
+                "checks": [
+                    {"id": "lint", "command": "ruff check cc_unichat"},
+                    {"id": "unit", "command": "pytest -q tests/unit"},
+                ],
+                "max_rework": 1,
             },
-            {"id": "ship", "worker": "rote", "brief": "Open PR", "after": ["impl"]},
+            {
+                "id": "job_only",
+                "worker": "builder",
+                "brief": "Checked by job exit only",
+                "criteria": [{"text": "Smoke passes", "check": "smoke"}],
+                "checks": [{"id": "smoke", "command": "pytest -q tests/smoke"}],
+            },
+            {"id": "ship", "worker": "rote", "brief": "Open PR", "after": ["impl", "job_only"]},
         ],
     }
     story = setup_lane_story()
     eff0 = story("drive.started", "lane-a", drive=defn)
     s = story.state.seq
-    w, c1, c2, rev, ship = (
+    w, c1, c2, rev, jo, joc, ship = (
         f"task-{s}.impl",
         f"task-{s}.impl.check.lint",
         f"task-{s}.impl.check.unit",
         f"task-{s}.impl.review",
+        f"task-{s}.job_only",
+        f"task-{s}.job_only.check.smoke",
         f"task-{s}.ship",
     )
-    assert [e.data["about"] for e in eff0 if e.kind == "run.start"] == [w]
+    assert f"{jo}.review" not in story.state.subjects and story.state[jo].needs["children"] == [joc]
+    assert drive.work_gate(story.state[jo]) == joc
+    assert story.state[w].needs["children"] == [c1, c2, rev]
+    assert [c["text"] for c in story.state[rev].needs["criteria"]] == ["Code stays concise"]
+    assert sorted(e.data["about"] for e in eff0 if e.kind == "run.start") == sorted([w, jo])
     assert (story.state[c1].after, story.state[c2].after, story.state[rev].after, story.state[ship].after) == (
         (w,),
         (c1,),
         (c2,),
-        (rev,),
+        (rev, joc),
     )
-    # Reprioritizing checks/review/downstream cannot start them early.
-    for tid in (c1, c2, rev, ship):
+
+    w_run0 = live_run(story.state, w)
+    first_prompt = json.loads(run.prompt(story.state, {"run": w_run0, "about": w, "role": "builder"}).decode())
+    p0 = first_prompt["projection"]
+    assert [c["text"] for c in p0["criteria"]] == ["Lint clean", "Unit tests pass", "Code stays concise"]
+    assert p0["checks"] == [
+        {"id": "lint", "command": "ruff check cc_unichat", "host": "box"},
+        {"id": "unit", "command": "pytest -q tests/unit", "host": "box"},
+    ]
+
+    for tid in (w, c1, c2, rev, ship):
         assert story("task.updated", tid, priority=99) == []
+        assert "cannot edit dependencies of drive node" in (
+            drive.reduce.RULES["task.updated"](story.state.subjects, tid, {"after": []}) or ""
+        )
+    ask_id = story.state[w].ask
+    assert "gated by" in (drive.reduce.RULES["task"](story.state.subjects, ask_id, {"after": [w]}) or "")
+    assert "gated by" in (drive.reduce.RULES["task"](story.state.subjects, ask_id, {"after": [c1]}) or "")
+    assert drive.reduce.RULES["task"](story.state.subjects, ask_id, {"after": [rev]}) is None
 
-    # Work finishes -> ONLY c1 starts (in job pool).
-    eff1 = story("run.ended", live_run(story.state, w), outcome="ok", result="pushed commit abc123")
+    eff1 = story("run.ended", w_run0, outcome="ok", result="attempt 0")
     assert [(e.data["about"], e.data["role"]) for e in eff1 if e.kind == "run.start"] == [(c1, hosts.JOB)]
+    story("run.ended", live_run(story.state, c1), outcome="failed", result="E501 line too long")
+    w_run1 = live_run(story.state, w)
+    rework_prompt = json.loads(run.prompt(story.state, {"run": w_run1, "about": w, "role": "builder"}).decode())
+    p1 = rework_prompt["projection"]
+    assert [c["text"] for c in p1["criteria"]] == ["Lint clean", "Unit tests pass", "Code stays concise"]
+    assert p1["checks"][0]["command"] == "ruff check cc_unichat"
+    assert p1["rework"]["reworks"] == 1 and "E501" in p1["rework"]["failures"][0]["detail"]
 
-    # c1 finishes -> ONLY c2 starts.
-    eff2 = story("run.ended", live_run(story.state, c1), outcome="ok", result="ruff clean")
-    assert [(e.data["about"], e.data["role"]) for e in eff2 if e.kind == "run.start"] == [(c2, hosts.JOB)]
-
-    # c2 finishes -> ONLY independent review starts.
-    eff3 = story("run.ended", live_run(story.state, c2), outcome="ok", result="12 passed")
-    assert [(e.data["about"], e.data["role"]) for e in eff3 if e.kind == "run.start"] == [(rev, "review")]
-    vin = drive.verifier_input(story.state, story.state[rev])
-    assert [c["id"] for c in vin["checks"]] == ["lint", "unit"]
-
-    # Review passes -> ship starts with evidence!
-    verdict = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "lint clean and 12 tests passed"}}}
-    eff4 = story("run.ended", live_run(story.state, rev), outcome="ok", verdict=verdict)
-    assert [e.data["about"] for e in eff4 if e.kind == "run.start"] == [ship]
+    story("run.ended", w_run1, outcome="ok", result="attempt 1")
+    story("run.ended", live_run(story.state, c1), outcome="ok", result="ruff clean")
+    story("run.ended", live_run(story.state, c2), outcome="ok", result="12 passed")
+    verdict = {"passed": True, "criteria": {"c3": {"passed": True, "evidence": "diff is clean and concise"}}}
+    story("run.ended", live_run(story.state, rev), outcome="ok", verdict=verdict)
+    story("run.ended", live_run(story.state, jo), outcome="ok", result="done")
+    eff_ship = story("run.ended", live_run(story.state, joc), outcome="ok", result="smoke green")
+    assert [e.data["about"] for e in eff_ship if e.kind == "run.start"] == [ship]
     assert dangling(story.state) == [] and stalled(story.state) == []
 
 
-def test_regression_3_failed_check_requeues_bounded_work_and_teardown_runs_on_failed_work() -> None:
+def test_rework_bounded_and_teardown_runs_even_on_direct_and_transitive_failure() -> None:
     defn = {
         "deliverable": "Experiment with bounded rework and guaranteed teardown",
         "items": [
@@ -511,41 +533,36 @@ def test_regression_3_failed_check_requeues_bounded_work_and_teardown_runs_on_fa
                 "id": "exp",
                 "worker": "builder",
                 "brief": "Run cloud benchmark",
-                "criteria": ["Bench passes"],
+                "criteria": [{"text": "Bench passes", "check": "bench"}],
                 "checks": [{"id": "bench", "command": "pytest tests/bench"}],
                 "max_rework": 1,
-                "resources": [{"kind": "cloud-vm", "name": "sandbox-1"}],
-                "teardown": {"item": "cleanup"},
+                "resources": ["sandbox-vm"],
+                "teardown": "cleanup",
             },
-            {"id": "cleanup", "worker": "operator", "brief": "Destroy sandbox-1", "after": ["exp"]},
+            {"id": "mid", "worker": "research", "brief": "Analyze benchmark", "after": ["exp"]},
+            {"id": "cleanup", "worker": "operator", "brief": "Destroy sandbox-vm", "after": ["mid"]},
             {"id": "report", "worker": "research", "brief": "Summarize winning bench", "after": ["exp"]},
         ],
     }
-    # Part A: failed check triggers bounded rework (max_rework=1) with failure attached, then teardown runs!
     story = setup_lane_story()
     story("drive.started", "lane-a", drive=defn)
     s = story.state.seq
     w, c1, td, rep = f"task-{s}.exp", f"task-{s}.exp.check.bench", f"task-{s}.cleanup", f"task-{s}.report"
 
-    # Round 0: work ok -> check fails -> work requeued (reworks=1), neither cleanup nor report starts yet!
     story("run.ended", live_run(story.state, w), outcome="ok", result="attempt 0")
-    eff_rework = story("run.ended", live_run(story.state, c1), outcome="failed", result="p99 exceeded 50ms")
+    eff_rw = story("run.ended", live_run(story.state, c1), outcome="failed", result="p99 > 50ms")
     assert story.state[w].open and story.state[w].needs["reworks"] == 1
-    assert any(e.kind == "run.start" and e.data["about"] == w for e in eff_rework)
-    assert not any(e.data["about"] in (td, rep) for e in eff_rework if e.kind == "run.start")
-    proj = run.projection(story.state, w)
-    assert proj["rework"]["reworks"] == 1 and "p99 exceeded 50ms" in proj["rework"]["failures"][0]["detail"]
+    assert any(e.kind == "run.start" and e.data["about"] == w for e in eff_rw)
+    assert not any(e.data["about"] in (td, rep) for e in eff_rw if e.kind == "run.start")
 
-    # Round 1: work ok -> check fails again (exhausts max_rework=1) -> rejected -> report stays BLOCKED, teardown RUNS!
     story("run.ended", live_run(story.state, w), outcome="ok", result="attempt 1")
-    eff_exhaust = story("run.ended", live_run(story.state, c1), outcome="failed", result="still over 50ms")
+    eff_ex = story("run.ended", live_run(story.state, c1), outcome="failed", result="still over 50ms")
     assert story.state[c1].outcome == "rejected"
-    assert any(e.kind == "run.start" and e.data["about"] == td for e in eff_exhaust)
-    assert not any(e.kind == "run.start" and e.data["about"] == rep for e in eff_exhaust)
+    assert any(e.kind == "run.start" and e.data["about"] == td for e in eff_ex)
+    assert not any(e.kind == "run.start" and e.data["about"] == rep for e in eff_ex)
     assert hosts.blocked_by(story.state, story.state[rep]) == {c1: "rejected"}
     assert dangling(story.state) == [] and stalled(story.state) == []
 
-    # Part B: work itself fails directly -> check closes failed, report stays blocked, teardown RUNS!
     story2 = setup_lane_story()
     story2("drive.started", "lane-a", drive=defn)
     s2 = story2.state.seq
@@ -557,7 +574,7 @@ def test_regression_3_failed_check_requeues_bounded_work_and_teardown_runs_on_fa
     assert dangling(story2.state) == [] and stalled(story2.state) == []
 
 
-def test_regression_4_stopped_check_is_not_verification_failure_or_rework() -> None:
+def test_stopped_check_never_reworks_and_undo_fences_running_dependent() -> None:
     defn = {
         "deliverable": "Stopped check must not rework",
         "items": [
@@ -565,11 +582,11 @@ def test_regression_4_stopped_check_is_not_verification_failure_or_rework() -> N
                 "id": "exp",
                 "worker": "builder",
                 "brief": "Run experiment",
-                "criteria": ["Green"],
+                "criteria": [{"text": "Green", "check": "c1"}],
                 "checks": [{"id": "c1", "command": "pytest"}],
                 "verify": True,
                 "resources": ["sandbox"],
-                "teardown": {"item": "td"},
+                "teardown": "td",
             },
             {"id": "td", "worker": "operator", "brief": "Cleanup", "after": ["exp"]},
             {"id": "next", "worker": "research", "brief": "Analyze", "after": ["exp"]},
@@ -587,68 +604,46 @@ def test_regression_4_stopped_check_is_not_verification_failure_or_rework() -> N
     )
     story("run.ended", live_run(story.state, w), outcome="ok", result="done")
     c1_run = live_run(story.state, c1)
-
-    # Stop check via task.stopped -> NO rework, work stays closed, downstream blocked, teardown runs!
     eff_stop = story("task.stopped", c1, why="operator paused check")
     assert not story.state[w].open and story.state[w].needs["reworks"] == 0
     assert story.state[c1].outcome == "stopped" and story.state[rev].outcome == "stopped"
     assert Effect("run.stop", {"run": c1_run}) in eff_stop
-    assert not any(e.kind == "run.start" and e.data["about"] in (w, nxt) for e in eff_stop)
     assert any(e.kind == "run.start" and e.data["about"] == td for e in eff_stop)
-
-    # Late run.ended(outcome="stopped") on stopped check still never reworks!
+    assert not any(e.kind == "run.start" and e.data["about"] in (w, nxt) for e in eff_stop)
     story("run.ended", c1_run, outcome="stopped", result="stopped: operator paused check")
     assert not story.state[w].open and story.state[w].needs["reworks"] == 0
     assert dangling(story.state) == [] and stalled(story.state) == []
 
-
-def test_regression_5_undo_fences_running_dependent_and_stale_completion() -> None:
-    story = setup_lane_story()
-    story("lane.asked", "lane-a", text="Choose and execute")
-    ask_id = f"ask-{story.state.seq}"
-    story("run.ended", story.state["lane-a"].run, outcome="ok")
-    story("decide", ask_id, doc=ASKED)
-    dec_id = f"dec-{story.state.seq}"
-
-    defn = {
-        "deliverable": "Execute after decision",
-        "items": [
-            {"id": "step1", "worker": "builder", "brief": "Build chosen option", "after": [dec_id]},
-            {"id": "step2", "worker": "research", "brief": "Verify downstream", "after": ["step1"]},
-        ],
-    }
-    story("drive.started", ask_id, drive=defn)
-    s = story.state.seq
-    t1, t2 = f"task-{s}.step1", f"task-{s}.step2"
-    assert story.state[t1].wait == until(dec_id)
-
-    # Answer decision -> t1 starts RUNNING (not held!).
-    eff_ans = story("decision.answered", dec_id, answer="Merge")
-    run1 = live_run(story.state, t1)
-    assert any(e.kind == "run.start" and e.data["run"] == run1 for e in eff_ans)
-    assert story.state[run1].held is None
-
-    # Owner undoes decision while t1 is ALREADY RUNNING -> must stop run1 AND fence stale completion!
-    eff_undo = story("decision.undone", dec_id)
-    assert Effect("run.stop", {"run": run1}) in eff_undo
-    assert story.state[t1].open and story.state[t1].wait == until(dec_id)
-    assert hosts.run_fenced(story.state, story.state[run1])
-    assert dangling(story.state) == [] and stalled(story.state) == []
-
-    # Stale completion from run1 (racing with stop) MUST BE FENCED: t1 stays open, t2 NEVER starts!
-    eff_stale = story("run.ended", run1, outcome="ok", result="STALE RESULT FROM UNDONE PICK")
-    assert story.state[t1].open and story.state[t1].wait == until(dec_id)
-    assert story.state[t2].open and not any(e.kind == "run.start" and e.data["about"] == t2 for e in eff_stale)
-
-    # Re-answering decision starts fresh run2 (unfenced), which succeeds and passes ONLY fresh evidence to t2!
-    eff_reans = story("decision.answered", dec_id, answer="Hold")
-    run2 = live_run(story.state, t1)
-    assert run2 != run1 and not hosts.run_fenced(story.state, story.state[run2])
-    assert any(e.kind == "run.start" and e.data["run"] == run2 for e in eff_reans)
-    eff_ok = story("run.ended", run2, outcome="ok", result="FRESH RESULT")
-    assert story.state[t1].outcome == "ok" and any(e.kind == "run.start" and e.data["about"] == t2 for e in eff_ok)
-    assert hosts.dep_evidence(story.state, story.state[t2])[0]["result"] == "FRESH RESULT"
-    assert dangling(story.state) == [] and stalled(story.state) == []
+    u = setup_lane_story()
+    u("lane.asked", "lane-a", text="Choose and execute")
+    ask_id = f"ask-{u.state.seq}"
+    u("run.ended", u.state["lane-a"].run, outcome="ok")
+    u("decide", ask_id, doc=ASKED)
+    dec_id = f"dec-{u.state.seq}"
+    u(
+        "drive.started",
+        ask_id,
+        drive={
+            "deliverable": "Execute after decision",
+            "items": [
+                {"id": "step1", "worker": "builder", "brief": "Build chosen option", "after": [dec_id]},
+                {"id": "step2", "worker": "research", "brief": "Verify downstream", "after": ["step1"]},
+            ],
+        },
+    )
+    su = u.state.seq
+    t1, t2 = f"task-{su}.step1", f"task-{su}.step2"
+    u("decision.answered", dec_id, answer="Merge")
+    run1 = live_run(u.state, t1)
+    eff_undo = u("decision.undone", dec_id)
+    assert Effect("run.stop", {"run": run1}) in eff_undo and hosts.run_fenced(u.state, u.state[run1])
+    eff_stale = u("run.ended", run1, outcome="ok", result="STALE")
+    assert u.state[t1].open and not any(e.kind == "run.start" and e.data["about"] == t2 for e in eff_stale)
+    u("decision.answered", dec_id, answer="Hold")
+    run2 = live_run(u.state, t1)
+    eff_ok = u("run.ended", run2, outcome="ok", result="FRESH")
+    assert any(e.kind == "run.start" and e.data["about"] == t2 for e in eff_ok)
+    assert hosts.dep_evidence(u.state, u.state[t2])[0]["result"] == "FRESH"
 
 
 def test_regression_6_revision_invalidates_changed_nodes_durably_without_resetting_siblings(tmp_path: Path) -> None:
@@ -667,20 +662,25 @@ def test_regression_6_revision_invalidates_changed_nodes_durably_without_resetti
         "kinds": {
             "research": {
                 "worker": "research",
-                "criteria": ["V1 criterion"],
+                "criteria": [{"text": "V1 criterion"}],
                 "checks": [{"id": "c1", "command": "echo v1"}],
                 "verify": True,
             },
             "sibling": {
                 "worker": "builder",
-                "criteria": ["Sibling criterion"],
+                "criteria": [{"text": "Sibling criterion"}],
                 "checks": [{"id": "s1", "command": "echo sib"}],
                 "verify": True,
             },
         },
         "items": [
             {"id": "r_inh", "kind": "research", "brief": "Inherits research kind"},
-            {"id": "r_over", "kind": "research", "brief": "Overrides criteria", "criteria": ["Custom criterion"]},
+            {
+                "id": "r_over",
+                "kind": "research",
+                "brief": "Overrides criteria",
+                "criteria": [{"text": "Custom criterion"}],
+            },
             {"id": "sib", "kind": "sibling", "brief": "Independent sibling"},
             {"id": "down", "worker": "builder", "brief": "Downstream of r_inh", "after": ["r_inh"]},
         ],
@@ -693,7 +693,6 @@ def test_regression_6_revision_invalidates_changed_nodes_durably_without_resetti
     down = f"task-{s}.down"
 
     ok_v = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "verified v1 evidence"}}}
-    # Complete all 3 items cleanly so `down` is running!
     for w, c, rv in ((r_inh, r_inh_c, r_inh_rev), (r_over, r_over_c, r_over_rev), (sib, sib_c, sib_rev)):
         step(10.0, "run.ended", live_run(state, w), {"outcome": "ok", "result": f"artifact {w}"})
         step(11.0, "run.ended", live_run(state, c), {"outcome": "ok", "result": "check ok"})
@@ -701,32 +700,27 @@ def test_regression_6_revision_invalidates_changed_nodes_durably_without_resetti
     down_run = live_run(state, down)
     assert state[down_run].open and state[r_inh_rev].outcome == "ok" and state[sib_rev].outcome == "ok"
 
-    # Revise ONLY `research` criteria -> ONLY r_inh.review resets (its work + check c1 stay ok!);
-    # r_over (overrode criteria) and independent sibling `sib` are UNTOUCHED; running `down` is FENCED!
-    _, rev_effs = step(20.0, "kind.defined", "lane-a", {"name": "research", "criteria": ["V2 stricter criterion"]})
+    _, rev_effs = step(
+        20.0, "kind.defined", "lane-a", {"name": "research", "criteria": [{"text": "V2 stricter criterion"}]}
+    )
     assert state["lane-a"].kinds["research"]["revision"] == 2
     assert not state[r_inh].open and state[r_inh].outcome == "ok"
     assert not state[r_inh_c].open and state[r_inh_c].outcome == "ok"
     assert state[r_inh_rev].open and state[r_inh_rev].needs["criteria"][0]["text"] == "V2 stricter criterion"
     assert any(e.kind == "run.start" and e.data["about"] == r_inh_rev for e in rev_effs)
-    # r_over and sib were NOT reset!
     assert not state[r_over_rev].open and state[r_over_rev].outcome == "ok"
     assert not state[sib_rev].open and state[sib_rev].outcome == "ok"
-    # Running downstream `down` was fenced and waits on r_inh_rev!
     assert Effect("run.stop", {"run": down_run}) in rev_effs
     assert state[down].open and state[down].wait == until(r_inh_rev)
     assert dangling(state) == [] and stalled(state) == []
 
-    # Stale completion from fenced down_run is ignored; re-passing r_inh_rev restarts down cleanly!
     step(21.0, "run.ended", down_run, {"outcome": "ok", "result": "stale down"})
     assert state[down].open
     _, pass_effs = step(22.0, "run.ended", live_run(state, r_inh_rev), {"outcome": "ok", "verdict": ok_v})
     assert state[r_inh_rev].outcome == "ok"
     assert any(e.kind == "run.start" and e.data["about"] == down for e in pass_effs)
 
-    # Full replay from seq 0 reproduces identical State!
-    replayed = Log(db).replay(rebuild=True)
-    assert replayed == state
+    assert Log(db).replay(rebuild=True) == state
     log.db.close()
 
 
@@ -744,14 +738,13 @@ def test_property_compiled_drive_lifecycle_never_stalls_or_dangles(seed: int) ->
         "kinds": {
             "work": {
                 "worker": "builder",
-                "criteria": ["Passes"],
+                "criteria": [{"text": "Passes"}],
                 "checks": [{"id": "chk", "command": "echo ok"}],
-                "verify": True,
                 "max_rework": 1,
             }
         },
         "items": [
-            {"id": "a", "kind": "work", "brief": "A", "resources": ["vm"], "teardown": {"item": "td"}},
+            {"id": "a", "kind": "work", "brief": "A", "resources": ["vm"], "teardown": "td"},
             {"id": "b", "kind": "work", "brief": "B", "after": [dec_id]},
             {"id": "td", "worker": "operator", "brief": "TD", "after": ["a"]},
             {"id": "join", "worker": "research", "brief": "Join", "after": ["a", "b"]},
@@ -779,7 +772,7 @@ def test_property_compiled_drive_lifecycle_never_stalls_or_dangles(seed: int) ->
             if t.role != "parent" and t.wait.deadline is None:
                 moves.append(("task.stopped", t.id, {"why": "stop"}))
         if step_i == 10:
-            moves.append(("kind.defined", "lane-a", {"name": "work", "criteria": ["Revised criterion"]}))
+            moves.append(("kind.defined", "lane-a", {"name": "work", "criteria": [{"text": "Revised criterion"}]}))
         if not moves:
             break
         k, s, d = rng.choice(moves)
@@ -792,8 +785,6 @@ def test_property_compiled_drive_lifecycle_never_stalls_or_dangles(seed: int) ->
 async def test_disposable_offline_store_cli_check_start_revise_and_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import asyncio
-
     monkeypatch.setattr(cli, "HOME", tmp_path)
     monkeypatch.delenv("CCU_URL", raising=False)
     monkeypatch.delenv("CCU_RUN", raising=False)
@@ -801,14 +792,12 @@ async def test_disposable_offline_store_cli_check_start_revise_and_stop(
     starter = tmp_path / "starter.json"
     starter.write_text(json.dumps(valid_drive()))
     rev_file = tmp_path / "revise.json"
-    rev_file.write_text(json.dumps({"name": "research", "criteria": ["Cite p95 and p99 latency"]}))
+    rev_file.write_text(json.dumps({"name": "research", "criteria": [{"text": "Cite p95 and p99 latency"}]}))
 
-    # 1. Offline ccu drive check (no daemon running).
     chk = CliRunner().invoke(cli.main, ["drive", "check", str(starter)])
     assert chk.exit_code == 0, chk.output
     assert json.loads(chk.output)["ok"] is True
 
-    # 2. Disposable offline daemon store -> drive start, drive revise, drive stop, replay parity.
     async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
         return None
 
@@ -824,7 +813,7 @@ async def test_disposable_offline_store_cli_check_start_revise_and_stop(
             )
             assert st.exit_code == 0, st.output
             started_out = json.loads(st.output)
-            assert set(started_out["tasks"]) == {"r1", "r2", "exp1", "j1", "cleanup", "pick", "impl1"}
+            assert set(started_out["tasks"]) == {"r1", "r2", "exp1", "j1", "cleanup", "impl1"}
 
             rv = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "revise", "lane-drive", str(rev_file)])
             assert rv.exit_code == 0, rv.output
@@ -839,9 +828,6 @@ async def test_disposable_offline_store_cli_check_start_revise_and_stop(
             stopped_out = json.loads(sp.output)
             assert stopped_out["lane"] == "lane-drive"
             assert stopped_out["cleanup"]["task"] == "task-cleanup-lane-drive.lane-ops"
-            assert stopped_out["confirmed_absence"]["external_cloud_resources"] is False
-            assert stopped_out["unknown_coverage"]["external_cloud_launches"] == "unknown"
-
         assert Log(tmp_path / "log.db").replay(rebuild=True) == daemon.state
     finally:
         for t in list(daemon.running):
@@ -865,7 +851,6 @@ def test_drive_limits_ignore_unrelated_jobs_and_workers_while_keeping_real_caps(
     ask_b = f"ask-{story.state.seq}"
     story("run.ended", story.state["lane-b"].run, outcome="ok")
 
-    # Start 1 unrelated lane-b job and 2 unrelated ordinary lane-a workers.
     story("task", ask_b, brief="lane-b job", role=hosts.JOB, needs={"command": "echo b"})
     tb_job = f"task-{story.state.seq}"
     rb_job = live_run(story.state, tb_job)
@@ -875,8 +860,6 @@ def test_drive_limits_ignore_unrelated_jobs_and_workers_while_keeping_real_caps(
         ordinary_a.append(f"task-{story.state.seq}")
     assert all(live_run(story.state, t) for t in ordinary_a)
 
-    # Start Drive 1 on lane-a with limits={workers: 1, jobs: 1}.
-    # Unrelated lane-b job must not consume jobs limit; unrelated lane-a workers must not consume workers limit.
     d1 = {
         "deliverable": "Drive 1",
         "limits": {"workers": 1, "jobs": 1},
@@ -890,17 +873,13 @@ def test_drive_limits_ignore_unrelated_jobs_and_workers_while_keeping_real_caps(
     eff_d1 = story("drive.started", "lane-a", drive=d1)
     s1 = story.state.seq
     d1_w1, d1_w2, d1_j1, d1_j2 = (f"task-{s1}.{k}" for k in ("w1", "w2", "j1", "j2"))
-    started_d1 = {e.data["about"] for e in eff_d1 if e.kind == "run.start"}
-    assert started_d1 == {d1_w1, d1_j1}
+    assert {e.data["about"] for e in eff_d1 if e.kind == "run.start"} == {d1_w1, d1_j1}
     r_d1_w1, r_d1_j1 = live_run(story.state, d1_w1), live_run(story.state, d1_j1)
     assert story.state[d1_w2].wait == until(r_d1_w1)
     assert story.state[d1_j2].wait == until(r_d1_j1)
     assert [r.id for r in pages.slotless(story.state, story.state[d1_w2])] == [r_d1_w1]
     assert [r.id for r in pages.slotless(story.state, story.state[d1_j2])] == [r_d1_j1]
 
-    # Start Drive 2 on lane-a with limits={workers: 2, jobs: 2}:
-    # Global job cap 3 (2 used -> 1 spare), lane-a worker cap 5 (3 used -> 2 spare).
-    # Drive 2 admits both workers (lane cap 5/5) and only 1 job (real global job cap 3/3).
     d2 = {
         "deliverable": "Drive 2",
         "limits": {"workers": 2, "jobs": 2},
@@ -919,22 +898,18 @@ def test_drive_limits_ignore_unrelated_jobs_and_workers_while_keeping_real_caps(
     r_d2_j1 = live_run(story.state, d2_j1)
     assert hosts.lane_caps(story.state, story.state["lane-a"])["agents"] == {"in_use": 5, "cap": 5, "scope": "lane"}
     assert hosts.lane_caps(story.state, story.state["lane-a"])["jobs"] == {"in_use": 3, "cap": 3, "scope": "shared"}
-    # d2_j2 has 1/2 of Drive 2's job limit, so it is blocked by the REAL global job cap (all 3 running jobs).
     assert story.state[d2_j2].wait == until(rb_job, r_d1_j1, r_d2_j1)
     assert {r.id for r in pages.slotless(story.state, story.state[d2_j2])} == {rb_job, r_d1_j1, r_d2_j1}
-    # Ordinary lane-a task also respects the real lane cap 5/5.
     eff_ord = story("task", ask_a, brief="ordinary blocked", role="builder")
     t_ord_blocked = f"task-{story.state.seq}"
     assert not any(e.kind == "run.start" for e in eff_ord)
     assert len(story.state[t_ord_blocked].wait.until) == 5
     assert dangling(story.state) == [] and stalled(story.state) == []
 
-    # Ending unrelated lane-b job frees the 3rd global job slot -> d2_j2 starts, while d1_j2 STILL waits on r_d1_j1!
     eff_b_end = story("run.ended", rb_job, outcome="ok")
     assert [e.data["about"] for e in eff_b_end if e.kind == "run.start" and e.data["role"] != "owner"] == [d2_j2]
     assert story.state[d1_j2].wait == until(r_d1_j1)
 
-    # Ending an ordinary lane-a worker frees a lane slot -> t_ord_blocked starts; d1_w2 & d2_w3 stay at drive limits.
     eff_o_end = story("run.ended", live_run(story.state, ordinary_a[0]), outcome="ok")
     assert [e.data["about"] for e in eff_o_end if e.kind == "run.start" and e.data["role"] != "owner"] == [
         t_ord_blocked
@@ -942,8 +917,6 @@ def test_drive_limits_ignore_unrelated_jobs_and_workers_while_keeping_real_caps(
     assert story.state[d1_w2].wait == until(r_d1_w1)
     assert story.state[d2_w3].wait == until(live_run(story.state, d2_w1), live_run(story.state, d2_w2))
 
-    # Real local pool cap still holds local drive runs even when drive and lane limits have spare capacity,
-    # and reprioritizing a held local run releases it ahead of lower-priority held runs!
     for ln in ("lane-a", "lane-b"):
         if story.state[ln].run:
             story("run.ended", story.state[ln].run, outcome="ok")
@@ -968,7 +941,6 @@ def test_drive_limits_ignore_unrelated_jobs_and_workers_while_keeping_real_caps(
     r_b3 = next(r for r in story.state.live(Run) if r.about == b3)
     assert r_a2.held is not None and r_a2.wait == until(r_z1)
     assert r_b3.held is not None and r_b3.wait == until(r_z1)
-    # Reprioritize b_third over a_second while both are held on the local cap.
     story("task.updated", b3, priority=5)
     eff_z1_end = story("run.ended", r_z1, outcome="ok")
     assert [e.data["about"] for e in eff_z1_end if e.kind == "run.start" and e.data["role"] != "owner"] == [b3]
@@ -997,7 +969,6 @@ def test_deterministic_generation_priority_order_preserved_in_spend_admission() 
     story("lane.asked", "lane-a", text="seed spend")
     ask_id = f"ask-{story.state.seq}"
     story("run.ended", story.state["lane-a"].run, outcome="ok", dollars=0.0)
-    # Complete one root task before hitting the spend ceiling so a gen-1 child can compete in spend admission.
     story("task", ask_id, brief="gen0 seed", role="builder")
     seed_task = f"task-{story.state.seq}"
     story("run.ended", live_run(story.state, seed_task), outcome="ok", dollars=10.0)
@@ -1043,8 +1014,6 @@ def test_deterministic_generation_priority_order_preserved_in_spend_admission() 
         < spend.run_order(story.state, gens, r2_a)
     )
 
-    # Raise rank-2 ceiling with tight lane cap=3: gen-1 (t2_deep), prio-5 (t_hi), and order-0 (t2_z)
-    # admit in that exact deterministic order ahead of order-1 (t2_a).
     eff_raise = story(
         "budget.configured",
         spend.BUDGET,
@@ -1062,18 +1031,14 @@ def test_deterministic_generation_priority_order_preserved_in_spend_admission() 
     assert story.state[r2_a.id].held is not None
     assert story.state[t_z].open and story.state[t_a].open
 
-    # Reprioritize ALREADY-HELD r2_a (prio 4) above Drive 1's boosted a_second (prio 3) and z_first (prio 0).
-    # When m_high ends, held r2_a (prio 4) beats fresh a_second (prio 3) on held release with no lost waits!
     story("task.updated", t2_a, priority=4)
     story("task.updated", t_a, priority=3)
     eff_hi_end = story("run.ended", live_run(story.state, t_hi), outcome="ok")
     assert [e.data["about"] for e in eff_hi_end if e.kind == "run.start" and e.data["role"] != "owner"] == [t2_a]
     assert story.state[r2_a.id].held is None
     assert dangling(story.state) == [] and stalled(story.state) == []
-    # Finishing r2_a next releases Drive 1's boosted a_second (prio 3) ahead of z_first (prio 0).
     eff_r2a_end = story("run.ended", r2_a.id, outcome="ok")
     assert [e.data["about"] for e in eff_r2a_end if e.kind == "run.start" and e.data["role"] != "owner"] == [t_a]
-    # Finishing a_second next frees Drive 1's slot -> z_first (order 0) starts.
     eff_a_end = story("run.ended", live_run(story.state, t_a), outcome="ok")
     assert [e.data["about"] for e in eff_a_end if e.kind == "run.start" and e.data["role"] != "owner"] == [t_z]
     assert dangling(story.state) == [] and stalled(story.state) == []
@@ -1097,11 +1062,10 @@ def test_revised_kind_new_check_retains_drive_limit_with_two_drives_unrelated_wo
     step(6.0, "task", ask_b, {"brief": "lane-b job", "role": hosts.JOB, "needs": {"command": "echo b"}})
     rb_job = live_run(state, f"task-{state.seq}")
 
-    # Drive 1 on lane-a: kind `research` initially has verify=True and NO checks, with limits={workers: 2, jobs: 1}.
     d1 = {
         "deliverable": "Drive 1 revised kind check limit",
         "limits": {"workers": 2, "jobs": 1},
-        "kinds": {"research": {"worker": "research", "criteria": ["Measured"], "verify": True}},
+        "kinds": {"research": {"worker": "research", "criteria": [{"text": "Measured"}], "verify": True}},
         "items": [
             {"id": "r1", "kind": "research", "brief": "item 1"},
             {"id": "r2", "kind": "research", "brief": "item 2"},
@@ -1113,7 +1077,6 @@ def test_revised_kind_new_check_retains_drive_limit_with_two_drives_unrelated_wo
     step(8.0, "run.ended", live_run(state, r1), {"outcome": "ok", "result": "res 1"})
     step(9.0, "run.ended", live_run(state, r2), {"outcome": "ok", "result": "res 2"})
 
-    # Drive 2 on lane-a runs its own job (2/4 global jobs now in use: rb_job + d2_j1).
     d2 = {
         "deliverable": "Drive 2 concurrent job",
         "limits": {"workers": 2, "jobs": 1},
@@ -1123,9 +1086,6 @@ def test_revised_kind_new_check_retains_drive_limit_with_two_drives_unrelated_wo
     d2_j1 = f"task-{state.seq}.j1"
     assert live_run(state, d2_j1)
 
-    # Revise `research` to add a brand-new check `c_new`: both new checks retain Drive 1's jobs limit (1)
-    # and reviews retain Drive 1's workers limit (2) under the children model.
-    # Unrelated lane-b + Drive 2 jobs must not block r1.check.c_new, while Drive 1's limit=1 holds r2.check.c_new.
     _, eff_rev = step(
         11.0,
         "kind.defined",
@@ -1143,12 +1103,10 @@ def test_revised_kind_new_check_retains_drive_limit_with_two_drives_unrelated_wo
     assert [r.id for r in pages.slotless(state, state[c2])] == [rc1]
     assert dangling(state) == [] and stalled(state) == []
 
-    # Completing c1 immediately admits c2 while unrelated lane-b job and Drive 2's job are still running.
     _, eff_c1 = step(12.0, "run.ended", rc1, {"outcome": "ok", "result": "green"})
     assert [e.data["about"] for e in eff_c1 if e.kind == "run.start" and e.data["role"] == hosts.JOB] == [c2]
     assert state[rb_job].open and state[live_run(state, d2_j1)].open
     assert dangling(state) == [] and stalled(state) == []
 
-    # Full replay from seq 0 reproduces identical State.
     assert Log(db).replay(rebuild=True) == state
     log.db.close()

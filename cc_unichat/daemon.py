@@ -81,16 +81,13 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         if (role := data.get("role", "builder")) == "parent":
             if not (lane and getattr(subjects.get(lane), "parent", None)):
                 return "only a child lane may message its parent"
-        elif role == hosts.JOB:
+        else:
             needs = data.get("needs") or {}
-            if errs := hosts.job_errors(
-                needs.get("command"), needs.get("host"), data.get("repo"), needs.get("ref"), local
-            ):
+            opts = {k: data.get(k) for k in ("repo", "effort")} | (
+                {k: needs.get(k) for k in ("command", "host", "ref")} if role == hosts.JOB else {}
+            )
+            if errs := hosts.valid_work(role, opts, local=local):
                 return errs[0]
-        elif role not in hosts.PROFILES["role"]:
-            return f"unknown role {role}: expected one of {', '.join(hosts.PROFILES['role'])}"
-        elif role == "implement" and not data.get("repo"):
-            return "--role implement needs --repo"
     if kind == "decide" and isinstance(data.get("doc"), dict):
         try:
             doc.check_options(doc.Doc.of(data["doc"]) and data["doc"], reasons=True)
