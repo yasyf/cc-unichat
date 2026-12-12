@@ -1182,11 +1182,12 @@ def test_manual_keep_survives_recurring_automatic_passes_while_preserving_explic
     assert curate.picked(story.state, root_job.data, {r1: r2, r2: r3}) == {"fold": [r1], "covers": {r1: r2}}
 
 
-def test_open_decision_ref_posts_stay_unfolded_across_auto_and_manual_paths_until_answered() -> None:
+def test_open_decision_last_buttons_stay_unfolded_until_covered_answered_or_withdrawn() -> None:
     story = threaded()
+    # Keep dec_id's root card unpublished so with_ref and page_post hold the only live buttons for dec_id.
     story("decide", "ask-2", doc=ASKED)
     dec_id, card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
-    deliver(story, card_id, 105)
+    assert story.state[card_id].ref is None
 
     earlier = said(story, "initial status", to=THREAD)
     story.at += 1
@@ -1200,11 +1201,13 @@ def test_open_decision_ref_posts_stay_unfolded_across_auto_and_manual_paths_unti
     story.at += 1
     later = said(story, "follow-up note", to=THREAD)
 
-    # Also create a decision page post (placed in dec_id's card thread) alongside a later reply in that same thread.
+    # Also create a decision page post in a separate thread alongside a later plain reply in that same thread.
+    page_root = root_post(story, "decision workspace", 190)
     story("page", dec_id, title="Decision notes", blocks=[{"kind": "text", "text": "Context for the pick."}])
     page_post = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    story.state = story.state.put(replace(story.state[page_post], to=story.state[page_root].ref))
     deliver(story, page_post, 200)
-    later_page_reply = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "later note"}]}, to=card_id)[
+    later_page_reply = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "later note"}]}, to=page_root)[
         0
     ].data["post"]
     deliver(story, later_page_reply, 210)
@@ -1216,15 +1219,40 @@ def test_open_decision_ref_posts_stay_unfolded_across_auto_and_manual_paths_unti
         drawn = asyncio.run(slack.draw(story.state[pid], story.state))
         assert [e["text"]["text"] for e in drawn.blocks[-1]["elements"]] == ["a", "b", "Other"]
 
-    # Shared guard blocks folding posts that carry open decision controls across both auto and manual paths.
-    for pid in (with_ref, page_post):
+    # Shared guard blocks folding posts carrying the last visible buttons across auto, manual, and direct tidy paths.
+    for pid, plain in ((with_ref, later), (page_post, later_page_reply)):
         why = reduce.fold_blocked(story.state.subjects, story.state[pid])
         assert why is not None and dec_id in why
+        assert reduce.fold_blocked(story.state.subjects, story.state[pid], (), plain) == why
         assert curate.refused(story.state.subjects, "lane-a", {"fold": [pid]}) == why
+        assert curate.refused(story.state.subjects, "lane-a", {"fold": [pid], "covers": {pid: plain}}) == why
         assert curate.refused(story.state.subjects, "lane-a", {"keep": [pid]}) is None
 
+    # Unpublished, folded, and wrong-place button-carrying posts never satisfy the cover check.
+    unsent_ref = story(
+        "say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"unsent {{{dec_id}|choose}}"}]}, to=THREAD
+    )[0].data["post"]
+    assert story.state[unsent_ref].ref is None
+    assert reduce.fold_blocked(story.state.subjects, story.state[with_ref], (), unsent_ref) is not None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [with_ref], "covers": {with_ref: unsent_ref}})
+    other_place_ref = story(
+        "say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"root {{{dec_id}|choose}}"}]}, apart=True
+    )[0].data["post"]
+    deliver(story, other_place_ref, 212)
+    assert reduce.fold_blocked(story.state.subjects, story.state[with_ref], (), other_place_ref) is not None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [with_ref], "covers": {with_ref: other_place_ref}})
+    folded_ref = story(
+        "say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"folded {{{dec_id}|choose}}"}]}, to=THREAD
+    )[0].data["post"]
+    deliver(story, folded_ref, 214)
+    story.state = story.state.put(replace(story.state[folded_ref], folded=True, cover=later))
+    assert reduce.fold_blocked(story.state.subjects, story.state[with_ref], (), folded_ref) is not None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [with_ref], "covers": {with_ref: folded_ref}})
+    # Clean up the temporary extra root/folded posts so the thread only holds earlier, with_ref, later.
+    story.state = story.state.drop(unsent_ref, other_place_ref, folded_ref)
+
     req = {"kind": "curated", "subject": "lane-a", "data": {"fold": [with_ref], "covers": {with_ref: later}}}
-    assert refusal(story.state, req) == reduce.fold_blocked(story.state.subjects, story.state[with_ref])
+    assert refusal(story.state, req) == reduce.fold_blocked(story.state.subjects, story.state[with_ref], (), later)
     assert [
         e for e in story("curated", "lane-a", fold=[with_ref], covers={with_ref: later}) if e.kind == "publish"
     ] == []
@@ -1291,8 +1319,8 @@ def test_open_decision_ref_posts_stay_unfolded_across_auto_and_manual_paths_unti
 
     # Undoing the answer reopens the decision and re-protects unfolded posts on both paths.
     story("decision.undone", dec_id)
-    assert reduce.fold_blocked(story.state.subjects, story.state[with_ref]) is not None
-    assert curate.refused(story.state.subjects, "lane-a", {"fold": [with_ref]}) is not None
+    assert reduce.fold_blocked(story.state.subjects, story.state[with_ref], (), later) is not None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [with_ref], "covers": {with_ref: later}}) is not None
     assert curate.ask(story.state, thread_data)[1] == {}
     assert curate.picked(story.state, thread_data, {with_ref: later}) == {"fold": [], "covers": {}}
 
@@ -1313,10 +1341,9 @@ def test_open_decision_ref_posts_stay_unfolded_across_auto_and_manual_paths_unti
     ]
     assert story.state[page_post].folded is True and story.state[page_post].cover == later_page_reply
 
-    # Withdrawing a decision also clears the open-card guard.
+    # Withdrawing a decision also clears the open-card guard (when no live root card exists).
     story("decide", "ask-2", doc={**ASKED, "title": "Second pick?"})
-    dec2_id, card2_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
-    deliver(story, card2_id, 220)
+    dec2_id = f"dec-{story.state.seq}"
     wd_ref = story(
         "say",
         "ask-2",
@@ -1325,10 +1352,273 @@ def test_open_decision_ref_posts_stay_unfolded_across_auto_and_manual_paths_unti
     )[0].data["post"]
     story("post.published", wd_ref, ref=f"{THREAD[:-3]}225?thread_ts=1700000000.000100&cid=C1")
     wd_after = said(story, "closing out", to=THREAD)
-    assert curate.refused(story.state.subjects, "lane-a", {"fold": [wd_ref]}) is not None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [wd_ref], "covers": {wd_ref: wd_after}}) is not None
     assert wd_ref not in curate.ask(story.state, thread_data)[1]
     story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "No longer needed."}]}, withdraws=dec2_id)
-    assert curate.refused(story.state.subjects, "lane-a", {"fold": [wd_ref]}) is None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [wd_ref], "covers": {wd_ref: wd_after}}) is None
     assert wd_ref in curate.ask(story.state, thread_data)[1]
     assert story("curated", "lane-a", fold=[wd_ref], covers={wd_ref: wd_after}) == [Effect("publish", {"post": wd_ref})]
     assert story.state[wd_ref].folded is True and story.state[wd_ref].cover == wd_after
+
+
+def test_live_root_card_and_same_place_button_covers_allow_replacing_decision_mentions() -> None:
+    story = threaded()
+    # 1. Exact offline regression: publish actual root card for dec on ask-2; publish X referencing it;
+    #    say --withdraws X with same decision ref and publish replacement in same place -> X folds under replacement.
+    story("decide", "ask-2", doc=ASKED)
+    dec_id, card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    deliver(story, card_id, 105)
+    assert reduce.is_root(story.state[card_id]) and story.state[card_id].ref is not None
+
+    x_thread = story(
+        "say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"Status v1: {{{dec_id}|choose}}"}]}, to=THREAD
+    )[0].data["post"]
+    deliver(story, x_thread, 110)
+    rep_thread = story(
+        "say",
+        "ask-2",
+        doc={"blocks": [{"kind": "text", "text": f"Status v2: {{{dec_id}|choose}}"}]},
+        withdraws=x_thread,
+    )[0].data["post"]
+    assert story.state[rep_thread].to == THREAD
+    assert not story.state[x_thread].folded
+    effects = story("post.published", rep_thread, ref=f"{THREAD[:-3]}115?thread_ts=1700000000.000100&cid=C1")
+    assert Effect("publish", {"post": x_thread}) in effects
+    assert story.state[x_thread].folded is True and story.state[x_thread].cover == rep_thread
+    assert not story.state[card_id].folded
+
+    # Same regression at channel root: root X referencing dec folds under root replacement carrying dec.
+    x_root = story(
+        "say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"Root v1: {{{dec_id}|choose}}"}]}, apart=True
+    )[0].data["post"]
+    deliver(story, x_root, 120)
+    rep_root = story(
+        "say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"Root v2: {{{dec_id}|choose}}"}]}, withdraws=x_root
+    )[0].data["post"]
+    assert story.state[rep_root].to is None
+    deliver(story, rep_root, 125)
+    assert story.state[x_root].folded is True and story.state[x_root].cover == rep_root
+
+    # 2. With actual live root card, a same-place status reply, manual curation, automatic curation, direct tidy,
+    #    and decision page folding all work while keeping the actual root card unfolded at channel root.
+    plain_thread = story(
+        "say", "ask-2", doc={"blocks": [{"kind": "text", "text": "Status v3: tests green"}]}, withdraws=rep_thread
+    )[0].data["post"]
+    deliver(story, plain_thread, 130)
+    assert story.state[rep_thread].folded is True and story.state[rep_thread].cover == plain_thread
+    assert story.state[x_thread].cover == plain_thread
+
+    m1 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"Mention: {{{dec_id}|choose}}"}]}, to=THREAD)[
+        0
+    ].data["post"]
+    deliver(story, m1, 135)
+    m2 = said(story, "latest summary", to=THREAD)
+    assert reduce.fold_blocked(story.state.subjects, story.state[m1], (), m2) is None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [m1], "covers": {m1: m2}}) is None
+    thread_data = {"about": "curate-lane-a", "thread": KEY}
+    _, qs = curate.ask(story.state, thread_data)
+    assert m1 in qs and m2 in qs[m1].options
+    assert curate.picked(story.state, thread_data, {m1: m2}) == {"fold": [m1], "covers": {m1: m2}}
+    # Kept check is still enforced for automatic curation, while manual --fold --by overrides it.
+    assert story("curated", "lane-a", keep=[m1]) == []
+    assert m1 not in curate.ask(story.state, thread_data)[1]
+    assert story("curated", "lane-a", fold=[m1], covers={m1: m2}) == [Effect("publish", {"post": m1})]
+    assert story.state[m1].folded is True and story.state[m1].cover == m2 and not story.state[m1].kept
+
+    # Decision page in card's thread can fold under a visible same-place reply when actual live root card exists.
+    story("page", dec_id, title="Decision notes", blocks=[{"kind": "text", "text": "Context."}])
+    page_post = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    deliver(story, page_post, 140)
+    page_reply = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "Updated context"}]}, to=card_id)[
+        0
+    ].data["post"]
+    deliver(story, page_reply, 145)
+    story.state, tidy_eff = reduce.tidy(
+        story.state,
+        Event(story.state.seq + 1, story.at, "curated", "lane-a", {}),
+        (page_post,),
+        {page_post: page_reply},
+    )
+    assert [e.data["post"] for e in tidy_eff] == [page_post]
+    assert story.state[page_post].folded is True and story.state[page_post].cover == page_reply
+
+    # Actual unanswered root decision card NEVER folds via curate, fold_blocked, or direct tidy.
+    assert reduce.fold_blocked(story.state.subjects, story.state[card_id]) is not None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [card_id]}) is not None
+    card_clone = Post(
+        id="post-9999", wait=None, about=dec_id, channel="C1", doc=ASKED, at=story.at + 1, ref=f"{THREAD[:-3]}999"
+    )
+    with_clone = story.state.put(card_clone)
+    _, blocked_card = reduce.tidy(
+        with_clone, Event(with_clone.seq + 1, story.at, "curated", "lane-a", {}), (card_id,), {card_id: card_clone.id}
+    )
+    assert blocked_card == [] and not story.state[card_id].folded
+
+    # Root-for-own-reply check still blocks folding a root referencing dec even when dec's root card is live.
+    own_reply = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "own reply"}]}, to=rep_root)[0].data[
+        "post"
+    ]
+    deliver(story, own_reply, 150)
+    assert reduce.fold_blocked(story.state.subjects, story.state[rep_root], (), own_reply) is not None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [rep_root], "covers": {rep_root: own_reply}})
+    # Even a later root for lane-a (not ask-2) cannot fold rep_root while rep_root has its ask-2 thread reply.
+    lane_root = root_post(story, "lane note", 155)
+    assert reduce.fold_blocked(story.state.subjects, story.state[rep_root], (), lane_root) is not None
+    assert story("curated", "lane-a", fold=[rep_root], covers={rep_root: lane_root}) == []
+    assert not story.state[rep_root].folded
+
+    # 3. Without a live root card, a same-place replacement carrying the decision's buttons STILL folds X,
+    #    while cover chains stop at the last button-carrying post.
+    story("decide", "ask-2", doc={**ASKED, "title": "Unpublished card?"})
+    dec2_id = f"dec-{story.state.seq}"
+    a1 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"v1 {{{dec2_id}|pick}}"}]}, to=THREAD)[0].data[
+        "post"
+    ]
+    deliver(story, a1, 160)
+    a2 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"v2 {{{dec2_id}|pick}}"}]}, withdraws=a1)[
+        0
+    ].data["post"]
+    deliver(story, a2, 165)
+    assert story.state[a1].folded is True and story.state[a1].cover == a2
+    a3 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"v3 {{{dec2_id}|pick}}"}]}, to=THREAD)[0].data[
+        "post"
+    ]
+    deliver(story, a3, 170)
+    a4_plain = said(story, "plain tail", to=THREAD)
+    # picks offers a3 as a cover for a2, never a4_plain; a3 itself is excluded because a4_plain lacks buttons.
+    _, qs2 = curate.ask(story.state, thread_data)
+    assert a2 in qs2 and list(qs2[a2].options) == ["keep", a3] and a3 not in qs2
+    assert curate.picked(story.state, thread_data, {a2: a3, a3: a4_plain}) == {"fold": [a2], "covers": {a2: a3}}
+    # Manual curated refuses a chain ending at plain a4_plain; direct tidy folds a2 -> a3 and keeps a3 live.
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [a2, a3], "covers": {a2: a3, a3: a4_plain}})
+    story.state, chain_eff = reduce.tidy(
+        story.state,
+        Event(story.state.seq + 1, story.at, "curated", "lane-a", {}),
+        (a2, a3),
+        {a2: a3, a3: a4_plain},
+    )
+    assert [e.data["post"] for e in chain_eff] == [a2]
+    assert story.state[a2].folded is True and story.state[a2].cover == a3 and not story.state[a3].folded
+    # A valid chain ending at a button-carrying post folds every link cleanly through manual curated too.
+    a5 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"v4 {{{dec2_id}|pick}}"}]}, to=THREAD)[0].data[
+        "post"
+    ]
+    deliver(story, a5, 175)
+    a6 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"v5 {{{dec2_id}|pick}}"}]}, to=THREAD)[0].data[
+        "post"
+    ]
+    deliver(story, a6, 180)
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [a3, a5], "covers": {a3: a5, a5: a6}}) is None
+    eff_chain = story("curated", "lane-a", fold=[a3, a5], covers={a3: a5, a5: a6})
+    assert {e.data["post"] for e in eff_chain if e.kind == "publish"} >= {a3, a5}
+    assert story.state[a3].folded is True and story.state[a3].cover == a6
+    assert story.state[a5].folded is True and story.state[a5].cover == a6 and not story.state[a6].folded
+
+
+def test_open_decision_fold_guard_with_multiple_decisions_and_decision_pages() -> None:
+    story = threaded()
+    # Two open decisions, neither with a published root card yet.
+    story("decide", "ask-2", doc={**ASKED, "title": "First choice?"})
+    d1, c1 = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story("decide", "ask-2", doc={**ASKED, "title": "Second choice?"})
+    d2, c2 = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+
+    both = story(
+        "say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"{{{d1}|one}} and {{{d2}|two}}"}]}, to=THREAD
+    )[0].data["post"]
+    deliver(story, both, 300)
+    only1 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"only {{{d1}|one}}"}]}, to=THREAD)[0].data[
+        "post"
+    ]
+    deliver(story, only1, 305)
+    only2 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"only {{{d2}|two}}"}]}, to=THREAD)[0].data[
+        "post"
+    ]
+    deliver(story, only2, 310)
+    both2 = story(
+        "say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"both {{{d1}|one}} {{{d2}|two}}"}]}, to=THREAD
+    )[0].data["post"]
+    deliver(story, both2, 315)
+    plain = said(story, "neither", to=THREAD)
+
+    # With neither root card live, only a cover carrying BOTH d1 and d2 can fold `both`.
+    assert d2 in (reduce.fold_blocked(story.state.subjects, story.state[both], (), only1) or "")
+    assert d1 in (reduce.fold_blocked(story.state.subjects, story.state[both], (), only2) or "")
+    assert reduce.fold_blocked(story.state.subjects, story.state[both], (), plain) is not None
+    assert reduce.fold_blocked(story.state.subjects, story.state[both], (), both2) is None
+    thread_data = {"about": "curate-lane-a", "thread": KEY}
+    _, qs = curate.ask(story.state, thread_data)
+    assert list(qs[both].options) == ["keep", both2]
+    assert list(qs[only1].options) == ["keep", both2]
+    assert list(qs[only2].options) == ["keep", both2]
+    assert both2 not in qs
+
+    # Publish d1's actual live root card: now `only2` also suffices to cover `both` (d1 is at root, d2 on cover),
+    # while `only1` and `plain` still cannot cover `both` because d2 still has no root card.
+    deliver(story, c1, 320)
+    assert reduce.fold_blocked(story.state.subjects, story.state[both], (), only2) is None
+    assert d2 in (reduce.fold_blocked(story.state.subjects, story.state[both], (), only1) or "")
+    assert d2 in (reduce.fold_blocked(story.state.subjects, story.state[both], (), plain) or "")
+    assert reduce.fold_blocked(story.state.subjects, story.state[only1], (), plain) is None
+    _, qs = curate.ask(story.state, thread_data)
+    assert list(qs[both].options) == ["keep", only2, both2]
+    assert list(qs[only1].options) == ["keep", only2, both2, plain]
+
+    # Decision page for d1 (live root card c1) can fold under a plain same-place reply, while a decision page for d2
+    # (no live root card yet) cannot fold under a plain reply — only under a same-place cover carrying d2's buttons.
+    story("page", d1, title="First decision notes", blocks=[{"kind": "text", "text": "Context for d1."}])
+    page_d1 = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    deliver(story, page_d1, 325)
+    reply_plain_c1 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "note"}]}, to=c1)[0].data["post"]
+    deliver(story, reply_plain_c1, 327)
+    assert reduce.fold_blocked(story.state.subjects, story.state[page_d1], (), reply_plain_c1) is None
+    assert story("curated", "lane-a", fold=[page_d1], covers={page_d1: reply_plain_c1}) == [
+        Effect("publish", {"post": page_d1})
+    ]
+    assert story.state[page_d1].folded is True and story.state[page_d1].cover == reply_plain_c1
+
+    story("page", d2, title="Second decision notes", blocks=[{"kind": "text", "text": "Context for d2."}])
+    page_d2 = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    story.state = story.state.put(replace(story.state[page_d2], to=story.state[c1].ref))
+    deliver(story, page_d2, 330)
+    reply_plain_2 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "plain note"}]}, to=c1)[0].data[
+        "post"
+    ]
+    deliver(story, reply_plain_2, 332)
+    reply_d2 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": f"{{{d2}|two}}"}]}, to=c1)[0].data["post"]
+    deliver(story, reply_d2, 335)
+    assert d2 in (reduce.fold_blocked(story.state.subjects, story.state[page_d2], (), reply_plain_2) or "")
+    assert reduce.fold_blocked(story.state.subjects, story.state[page_d2], (), reply_d2) is None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [page_d2], "covers": {page_d2: reply_plain_2}})
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [page_d2], "covers": {page_d2: reply_d2}}) is None
+    assert story("curated", "lane-a", fold=[page_d2], covers={page_d2: reply_d2}) == [
+        Effect("publish", {"post": page_d2})
+    ]
+    assert story.state[page_d2].folded is True and story.state[page_d2].cover == reply_d2
+
+    # A second decision page for d2 can also be covered by a newer decision page for d2 in the same place.
+    story("page", d2, title="Second decision notes v2", blocks=[{"kind": "text", "text": "v2"}])
+    page_d2_a = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    story.state = story.state.put(replace(story.state[page_d2_a], to=story.state[c1].ref))
+    deliver(story, page_d2_a, 336)
+    story("page", d2, title="Second decision notes v3", blocks=[{"kind": "text", "text": "v3"}])
+    page_d2_b = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    story.state = story.state.put(replace(story.state[page_d2_b], to=story.state[c1].ref))
+    deliver(story, page_d2_b, 338)
+    assert reduce.fold_blocked(story.state.subjects, story.state[page_d2_a], (), page_d2_b) is None
+    assert story("curated", "lane-a", fold=[page_d2_a], covers={page_d2_a: page_d2_b}) == [
+        Effect("publish", {"post": page_d2_a})
+    ]
+    assert story.state[page_d2_a].folded is True and story.state[page_d2_a].cover == page_d2_b
+
+    # Once d2's actual live root card is also published, plain covers work for `both` and `both2`,
+    # while both actual root cards stay live and protected.
+    deliver(story, c2, 340)
+    assert reduce.fold_blocked(story.state.subjects, story.state[both], (), plain) is None
+    assert reduce.fold_blocked(story.state.subjects, story.state[both2], (), plain) is None
+    assert story("curated", "lane-a", fold=[both, both2], covers={both: both2, both2: plain}) == [
+        Effect("publish", {"post": both}),
+        Effect("publish", {"post": both2}),
+    ]
+    assert story.state[both].cover == plain and story.state[both2].cover == plain
+    assert not story.state[c1].folded and not story.state[c2].folded
