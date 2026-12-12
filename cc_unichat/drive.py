@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import Any
 
 from . import doc, reduce
-from .hosts import BOX, JOB, PROFILES, VALID_REPO, deps, job_errors, latest_run, reachable, seq
+from .hosts import BOX, JOB, PROFILES, VALID_REPO, deps, job_errors, latest_run, parse_json, reachable, seq
 from .model import OWNER, Ask, Event, Lane, State, Subject, Task, until
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -16,10 +16,8 @@ VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n```", re.S)
 TASK_ROLES = frozenset(r for r in PROFILES["role"] if r not in ("owner", "side"))
 VALID_ROLES, FORBIDDEN_REV = TASK_ROLES | {JOB}, frozenset({"owner", "side", "parent", JOB})
 TOP_KEYS = frozenset("deliverable kinds items edges limits".split())
-LIMIT_KEYS, WORKER_KEYS = (
-    frozenset(("workers", "jobs", "local")),
-    frozenset("role repo effort command host ref".split()),
-)
+LIMIT_KEYS = frozenset(("workers", "jobs", "local"))
+WORKER_KEYS = frozenset("role repo effort command host ref".split())
 KIND_FIELDS = ("worker", "produces", "criteria", "checks", "verify")
 KIND_KEYS = frozenset(
     (*KIND_FIELDS, *"deliverable acceptance resources teardown card max_rework block_successors reviewer_role".split())
@@ -35,6 +33,7 @@ FORBIDDEN_VERIFIER = frozenset(
     "deliverables advances pick words".split()
 )
 Chk = Callable[..., bool]
+Node = tuple[str, str, str, str | None, dict[str, Any]]
 
 
 class DriveError(ValueError):
@@ -61,6 +60,17 @@ def digest(v: Any) -> str:
     return hashlib.sha256(json.dumps(v, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
 
 
+def checker() -> tuple[list[tuple[str, str, str]], Chk]:
+    issues: list[tuple[str, str, str]] = []
+
+    def chk(ok: bool, item: str, msg: str, code: str = "schema") -> bool:
+        if not ok:
+            issues.append((item, code, msg))
+        return ok
+
+    return issues, chk
+
+
 def scrub(v: Any) -> Any:
     if isinstance(v, Mapping):
         return {str(k): scrub(x) for k, x in sorted(v.items()) if str(k) not in FORBIDDEN_VERIFIER}
@@ -71,26 +81,18 @@ def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
     """Build isolated reviewer input: artifact, criteria, and check results only."""
     wid = review_task.needs.get("work") or ""
     work, last = state.subjects.get(wid), latest_run(state, wid)
-    raw = last.result if last else None
-    if isinstance(raw, str):
-        try:
-            raw = p if isinstance(p := json.loads(raw), Mapping) else raw
-        except ValueError:
-            pass
+    raw: Any = last.result if last else None
+    if isinstance(raw, str) and (parsed := parse_json(raw)):
+        raw = parsed
+    art = raw
     if isinstance(raw, Mapping):
         art = {str(k): scrub(v) for k, v in raw.items() if str(k) in ARTIFACT_KEYS} or scrub(raw)
-    else:
-        art = raw
     cids = (work.needs.get("checks") or ()) if isinstance(work, Task) else ()
-    chks = [
-        {
-            "id": c.needs.get("check_id", c.id),
-            "outcome": c.outcome,
-            "result": r.result if (r := latest_run(state, i)) else c.why,
-        }
-        for i in cids
-        if isinstance(c := state.subjects.get(i), Task)
-    ]
+    chks = []
+    for i in cids:
+        if isinstance(c := state.subjects.get(i), Task):
+            r = latest_run(state, i)
+            chks.append({"id": c.needs.get("check_id", c.id), "outcome": c.outcome, "result": r.result if r else c.why})
     fmt = {"passed": True, "criteria": {"<id>": {"passed": True, "evidence": "<concrete evidence>"}}}
     out = {"artifact": art, "criteria": scrub(review_task.needs.get("criteria") or []), "verdict_format": fmt}
     return out | ({"checks": chks} if chks else {})
@@ -106,11 +108,8 @@ def evaluate_verdict(
 
     v = data.get("verdict") if isinstance(data.get("verdict"), Mapping) else None
     if v is None and body:
-        try:
-            p = json.loads(m.group(1).strip() if (m := VERDICT_RE.search(body)) else body.strip())
-            v = p if isinstance(p, Mapping) and (isinstance(p.get("criteria"), Mapping) or "passed" in p) else None
-        except ValueError:
-            pass
+        p = parse_json(m.group(1).strip() if (m := VERDICT_RE.search(body)) else body.strip())
+        v = p if isinstance(p.get("criteria"), Mapping) or "passed" in p else None
     crit = review_task.needs.get("criteria") or ()
     if not isinstance(v, Mapping):
         msg = f"missing verdict for {', '.join(c['id'] for c in crit) or 'review'}"
@@ -149,7 +148,7 @@ def parse_worker(raw: Any, loc: str, chk: Chk) -> tuple[str | None, dict[str, An
 
 def resolve_checks(
     eff: Mapping[str, Any], loc: str, chk: Chk, *, repo: str | None = None, local: bool = True
-) -> tuple[list[dict[str, str]], list[dict[str, Any]], dict[str, Any] | None]:
+) -> tuple[list[dict[str, str]], list[Node]]:
     crit, crefs, rc, acc = [], [], eff.get("criteria"), eff.get("acceptance")
     rows = [rc] if isinstance(rc, str) else rc if isinstance(rc, list | tuple) else None
     if isinstance(rc, Mapping):
@@ -165,19 +164,21 @@ def resolve_checks(
 
     prod = eff.get("produces") if eff.get("produces") is not None else eff.get("deliverable")
     raw, verify, rrole = eff.get("checks"), eff.get("verify"), str(eff.get("reviewer_role") or "review")
-    jobs, jud, seen, want_rev = [], [], set(), False
-    entries: list[tuple[str | None, Any]] = [(None, e) for e in raw] if isinstance(raw, list | tuple) else []
-    if isinstance(raw, Mapping) and ("deterministic" in raw or "judgment" in raw):
+    nodes: list[Node] = []
+    jud, seen, want_rev, entries = [], set(), False, []
+    if isinstance(raw, list | tuple):
+        entries = [(None, e) for e in raw]
+    elif isinstance(raw, Mapping) and ("deterministic" in raw or "judgment" in raw):
         det, rj = raw.get("deterministic") or (), raw.get("judgment") or ()
         if chk(isinstance(det, list | tuple) and isinstance(rj, list | tuple), loc, "det/judgment must be lists"):
             entries = [(None, e) for e in det]
             for i, j in enumerate(rj, 1):
-                spec = {"kind": "judgment", "text": j} if isinstance(j, str) else None
-                entries.append((f"j{i}", {**j, "kind": "judgment"} if isinstance(j, Mapping) else spec))
+                sp = {"kind": "judgment", "text": j} if isinstance(j, str) else None
+                entries.append((f"j{i}", {**j, "kind": "judgment"} if isinstance(j, Mapping) else sp))
         rrole = rr if isinstance(rr := raw.get("reviewer_role"), str) else rrole
     elif isinstance(raw, Mapping):
         entries = [(str(k), v) for k, v in raw.items()]
-    elif raw is not None and not isinstance(raw, list | tuple):
+    elif raw is not None:
         chk(False, loc, "checks must be list or mapping")
 
     for i, (key, e) in enumerate(entries):
@@ -190,13 +191,13 @@ def resolve_checks(
             continue
         if (cmd := text(e.get("command"))) is not None:
             hk, r, ref = e.get("host"), e.get("repo", repo), e.get("ref")
-            errs = job_errors(cmd, hk, r, ref, local)
-            for m in errs:
-                chk(False, loc, m)
+            errs = [m for m in job_errors(cmd, hk, r, ref, local) if not chk(False, loc, m)]
             if chk(is_name(cid) and cid not in seen, loc, f"bad check id {cid!r}") and not errs:
                 seen.add(cid)
-                j = {"id": cid, "command": cmd, "host": hk or BOX, "repo": r, "ref": ref}
-                jobs.append(j | {"fp": digest(j | {"produces": prod})})
+                ex: dict[str, Any] = {"node": "check", "check_id": cid, "command": cmd, "host": hk or BOX}
+                ex |= {"ref": ref} if ref else {}
+                ex["fp"] = digest(ex | {"repo": r, "produces": prod})
+                nodes.append((f".check.{cid}", JOB, f"Check {{item}}:{cid}: {cmd}", r, ex))
         elif chk(
             e.get("kind") in ("review", "verify", "judgment") or e.get("mode") == "verify",
             loc,
@@ -214,34 +215,19 @@ def resolve_checks(
     elif isinstance(verify, str | Mapping) and verify:
         rr = verify if isinstance(verify, str) else verify.get("role") or verify.get("reviewer_role")
         want_rev, rrole = True, text(rr) or rrole
-    else:
-        chk(verify is None, loc, "verify must be bool, role, or mapping")
+    elif verify is not None:
+        chk(False, loc, "verify must be bool, role, or mapping")
 
-    review = None
     ok_rev = rrole in PROFILES["role"] and rrole not in FORBIDDEN_REV
     if want_rev and chk(ok_rev, loc, f"invalid reviewer_role {rrole!r}"):
-        rc_t = tuple(jud or crit)
+        rc_t = [dict(c) for c in (jud or crit)]
         fp = digest({"role": rrole, "criteria": rc_t, "produces": prod, "verify": verify})
-        review = {"role": rrole, "criteria": rc_t, "fp": fp}
-    chk(not crit or bool(jobs or review), loc, f"criteria with no check or review on {loc}", "unverified_criteria")
+        rx = {"node": "review", "criteria": rc_t, "fp": fp, "isolated": True}
+        nodes.append((".review", rrole, "Review {item} against criteria", None, rx))
+    chk(not crit or bool(nodes), loc, f"criteria with no check or review on {loc}", "unverified_criteria")
     for cid in crefs:
         chk(cid in seen, loc, f"unknown check {cid!r} in criteria", "unverified_criteria")
-    return crit, jobs, review
-
-
-def teardown_err(td: Any, iid: str, seen_ids: set[str], down: set[str]) -> tuple[str | None, str | None]:
-    if not isinstance(td, Mapping) or not td:
-        return None, "needs owner or downstream item"
-    ow, tdi = td.get("owner"), td.get("item")
-    if ow is None and tdi is None:
-        return None, "needs owner or downstream item"
-    if ow is not None and not text(ow):
-        return None, "teardown.owner blank"
-    if tdi is not None and (not isinstance(tdi, str) or tdi not in seen_ids):
-        return None, f"teardown.item {tdi!r} undefined"
-    if tdi is not None and (tdi == iid or tdi not in down):
-        return None, f"teardown.item {tdi!r} not downstream"
-    return tdi, None
+    return crit, nodes
 
 
 def compile_drive(
@@ -253,12 +239,7 @@ def compile_drive(
     base_seq: int = 0,
 ) -> dict[str, Any]:
     """Validate and compile one drive definition into ordinary tasks/jobs or raise DriveError."""
-    issues: list[tuple[str, str, str]] = []
-
-    def chk(ok: bool, item: str, msg: str, code: str = "schema") -> bool:
-        if not ok:
-            issues.append((item, code, msg))
-        return ok
+    issues, chk = checker()
 
     def ok_keys(m: Mapping[str, Any], allowed: frozenset[str], loc: str) -> None:
         if ex := sorted(set(m) - allowed):
@@ -290,9 +271,10 @@ def compile_drive(
             if chk(is_name(name), loc, f"invalid kind {name!r}") and chk(ok_s, loc, "kind must be non-empty"):
                 ok_keys(spec, KIND_KEYS, loc)
                 kinds[name] = dict(spec)
+                if "worker" in spec:
+                    parse_worker(spec["worker"], loc, chk)
     elif "kinds" in raw:
         chk(False, "kinds", "kinds must be an object")
-    kworkers = {k: parse_worker(s["worker"], f"kinds.{k}", chk) for k, s in kinds.items() if "worker" in s}
 
     raw_items = raw.get("items")
     ok_items = isinstance(raw_items, list | tuple) and bool(raw_items)
@@ -308,21 +290,8 @@ def compile_drive(
                     entries.append((iid, e))
 
     prereqs, ext_deps, succs = ({i: [] for i, _ in entries} for _ in range(3))
-    edge_pairs: list[tuple[str, str, str]] = []
-    if isinstance(re_list := raw.get("edges"), list | tuple):
-        for i, ed in enumerate(re_list):
-            ok_ed = isinstance(ed, Mapping) and set(ed) == {"from", "to"}
-            ok_ed = ok_ed and bool(text(ed.get("from")) and text(ed.get("to")))
-            if chk(ok_ed, f"edges[{i}]", "edge must be {from, to}"):
-                edge_pairs.append((ed["from"].strip(), ed["to"].strip(), f"edges[{i}]"))
-    elif "edges" in raw:
-        chk(False, "edges", "edges must be a list")
-    for iid, e in entries:
-        if "after" in e:
-            af = e["after"]
-            if chk(isinstance(af, list | tuple) and all(text(d) for d in af), iid, "after must be list"):
-                edge_pairs.extend((d.strip(), iid, iid) for d in af)
-    for src, dst, loc in edge_pairs:
+
+    def add_edge(src: str, dst: str, loc: str) -> None:
         chk(dst in seen_ids, loc, f"unknown target {dst!r}", "unknown_endpoint")
         if src in seen_ids:
             if dst in seen_ids and src not in prereqs[dst]:
@@ -334,6 +303,21 @@ def compile_drive(
                 ext_deps[dst].append(src)
         else:
             chk(False, loc, f"unknown source {src!r}", "unknown_endpoint")
+
+    if isinstance(re_list := raw.get("edges"), list | tuple):
+        for i, ed in enumerate(re_list):
+            ok_ed = isinstance(ed, Mapping) and set(ed) == {"from", "to"}
+            ok_ed = ok_ed and bool(text(ed.get("from")) and text(ed.get("to")))
+            if chk(ok_ed, f"edges[{i}]", "edge must be {from, to}"):
+                add_edge(ed["from"].strip(), ed["to"].strip(), f"edges[{i}]")
+    elif "edges" in raw:
+        chk(False, "edges", "edges must be a list")
+    for iid, e in entries:
+        if "after" in e:
+            af = e["after"]
+            if chk(isinstance(af, list | tuple) and all(text(d) for d in af), iid, "after must be list"):
+                for d in af:
+                    add_edge(d.strip(), iid, iid)
     in_cyc: set[str] = set()
     for n, _ in entries:
         if n not in in_cyc and n in (down := reachable(succs[n], succs.__getitem__)):
@@ -347,10 +331,8 @@ def compile_drive(
         kspec = kinds[kname] if isinstance(kname := e.get("kind"), str) and kname in kinds else {}
         chk(kname is None or bool(kspec), iid, f"unknown kind {kname!r}")
         eff = {k: e[k] if k in e else kspec[k] for k in KIND_KEYS if k in e or k in kspec}
-        if "worker" in e:
-            role, wopts = parse_worker(e["worker"], iid, chk)
-        elif isinstance(kname, str) and kname in kworkers:
-            role, wopts = kworkers[kname]
+        if "worker" in eff:
+            role, wopts = parse_worker(eff["worker"], iid, chk)
         else:
             chk(False, iid, "missing worker role")
             role, wopts = None, {}
@@ -374,7 +356,7 @@ def compile_drive(
         ok_mr = chk(type(mr) is int and 0 <= mr <= MAX_REWORK, iid, f"max_rework 0..{MAX_REWORK}")
         bs = eff.get("block_successors", rc.get("block_successors", True) if isinstance(rc, Mapping) else True)
         ok_bs = chk(isinstance(bs, bool), iid, "block_successors must be bool")
-        crit, cjobs, rev = resolve_checks(eff, iid, chk, repo=repo, local=local)
+        crit, nodes = resolve_checks(eff, iid, chk, repo=repo, local=local)
         if "doc" in e and chk(isinstance(rd := e["doc"], Mapping), iid, "card doc must be object"):
             try:
                 ok_doc = bool(doc.Doc.of(rd).options and doc.check_options(rd, reasons=True) is None)
@@ -388,20 +370,19 @@ def compile_drive(
             cword = str(prod.get("kind") or prod.get("type") or "").lower()
         rs = e.get("research", ())
         ok_rs = chk(isinstance(rs, list | tuple) and all(text(r) for r in rs), iid, "research must be strings")
-        refs, is_card = ([r.strip() for r in rs] if ok_rs else []), bool(raw_card) or cword in CARD_WORDS or "doc" in e
-        if is_card:
+        refs = [r.strip() for r in rs] if ok_rs else []
+        if bool(raw_card) or cword in CARD_WORDS or "doc" in e:
             cards.append((iid, refs))
         raw_res = eff.get("resources")
         if raw_res is not None and chk(isinstance(raw_res, list | tuple), iid, "resources must be list") and raw_res:
             res_checks.append((iid, list(raw_res), eff.get("teardown")))
 
         wid = f"task-{base_seq}.{iid}"
-        gid = gates[iid] = f"{wid}.review" if rev else f"{wid}.check.{cjobs[-1]['id']}" if cjobs else wid
-        needs = bneeds | {"drive": base_seq, "item": iid, "node": "work", "order": idx, "round": 0, "reworks": 0}
-        needs |= {"max_rework": mr if ok_mr else DEFAULT_REWORK, "block_successors": bs if ok_bs else True, "gate": gid}
-        opt = {"produces": prod, "resources": raw_res, "teardown": eff.get("teardown"), "doc": e.get("doc")}
-        opt |= {"pool_limit": limits.get("jobs" if role == JOB else "workers"), "card": True if is_card else None}
-        needs |= {k: v for k, v in (opt | {"research": refs or None}).items() if v is not None}
+        gid = gates[iid] = f"{wid}{nodes[-1][0]}" if nodes else wid
+        lim = limits.get("jobs" if role == JOB else "workers")
+        needs = bneeds | {"item": iid, "node": "work", "order": idx, "reworks": 0, "gate": gid}
+        needs |= {"max_rework": mr if ok_mr else DEFAULT_REWORK, "block_successors": bs if ok_bs else True}
+        needs |= {"pool_limit": lim} if lim else {}
         if role == JOB and text(cmd):
             needs |= {"command": cmd.strip(), "host": hk or BOX} | ({"ref": ref} if ref else {})
         if kspec:
@@ -409,7 +390,7 @@ def compile_drive(
         grp = e.get("group") if isinstance(e.get("group"), str) else None
         tf = {"brief": brief, "needs": needs, "role": role or "", "repo": repo, "effort": effort, "priority": prio}
         tf |= {"group": grp, "advances": str(e.get("advances") or ""), "pick": str(e.get("pick") or "")}
-        specs.append({"id": iid, "work_id": wid, "task": tf, "criteria": crit, "checks": cjobs, "review": rev})
+        specs.append({"id": iid, "work_id": wid, "task": tf, "criteria": crit, "nodes": nodes})
 
     always_map: dict[str, list[str]] = {i: [] for i, _ in entries}
     for iid, rlist, itd in res_checks:
@@ -421,10 +402,20 @@ def compile_drive(
             if text(td):
                 continue
             lbl = res.strip() if isinstance(res, str) else str(res.get("name") or res.get("kind") or f"resources[{i}]")
-            tdi, err = teardown_err(td, iid, seen_ids, down)
-            ok_td = chk(err is None, iid, f"resource {lbl!r} lacks teardown ({err})", "missing_teardown")
-            if ok_td and tdi and gates[iid] not in always_map[tdi]:
-                always_map[tdi].append(gates[iid])
+            ow, tdi = (td.get("owner"), td.get("item")) if isinstance(td, Mapping) and td else (None, None)
+            bad = (
+                "needs owner or downstream item"
+                if ow is None and tdi is None
+                else "teardown.owner blank"
+                if ow is not None and not text(ow)
+                else f"teardown.item {tdi!r} undefined"
+                if tdi is not None and (not isinstance(tdi, str) or tdi not in seen_ids)
+                else f"teardown.item {tdi!r} not downstream"
+                if tdi is not None and (tdi == iid or tdi not in down)
+                else None
+            )
+            if chk(bad is None, iid, f"resource {lbl!r} lacks teardown ({bad})", "missing_teardown") and tdi:
+                always_map[tdi] += [gates[iid]] if gates[iid] not in always_map[tdi] else []
     for iid, refs in cards:
         has_rs = bool(refs) or any(roles.get(a) == "research" for a in reachable(prereqs[iid], prereqs.__getitem__))
         chk(has_rs, iid, f"card {iid!r} lacks research", "unsupported_card")
@@ -444,29 +435,21 @@ def sync_nodes(
     state: State,
     event: Event,
     work: Task,
-    cjobs: Sequence[Mapping[str, Any]],
-    rev: Mapping[str, Any] | None,
+    nodes: Sequence[Node],
     *,
     crit: Sequence[Mapping[str, Any]] = (),
-    limits: Mapping[str, int] = (),
+    limits: Mapping[str, int] | None = None,
     fencing: bool = False,
     kind_rev: int | None = None,
 ) -> tuple[State, list[Any], bool, str]:
-    effects, item, dirty, prev = [], work.needs["item"], False, work.id
-    base = {k: work.needs.get(k, 0) for k in ("drive", "item", "round", "order")} | {"work": work.id}
-    fx = {"fence_seq": event.seq} if fencing else {}
-    jlim, wlim = ({"pool_limit": limits[s]} if s in limits else {} for s in ("jobs", "workers"))
-    desired = []
-    for c in cjobs:
-        ex = {"node": "check", "check_id": c["id"], "command": c["command"], "host": c["host"], "fp": c["fp"]} | fx
-        ex |= jlim | ({"ref": c["ref"]} if c["ref"] else {})
-        desired.append((f"{work.id}.check.{c['id']}", JOB, f"Check {item}:{c['id']}: {c['command']}", c["repo"], ex))
-    if rev:
-        rx = {"node": "review", "criteria": [dict(c) for c in rev["criteria"]], "fp": rev["fp"], "isolated": True} | fx
-        desired.append((f"{work.id}.review", rev["role"], f"Review {item} against criteria", None, rx | wlim))
-    wanted = {nid for nid, *_ in desired}
+    effects, item, dirty, prev, lims = [], work.needs["item"], False, work.id, limits or {}
+    base = {"item": item, "order": work.needs.get("order", 0), "work": work.id}
     base_kw = dict(ask=work.ask, lane=work.lane, rank=work.rank, priority=work.priority)
-    for nid, role, brief, repo, ex in desired:
+    wanted = {f"{work.id}{s}" for s, *_ in nodes}
+    for suffix, role, brief_t, repo, raw_ex in nodes:
+        nid, brief = f"{work.id}{suffix}", brief_t.format(item=item)
+        lim = lims.get("jobs" if role == JOB else "workers")
+        ex = raw_ex | ({"fence_seq": event.seq} if fencing else {}) | ({"pool_limit": lim} if lim else {})
         cur = state.subjects.get(nid)
         if not (isinstance(cur, Task) and cur.needs.get("fp") == ex["fp"] and cur.after == (prev,) and not dirty):
             dirty = True
@@ -479,14 +462,13 @@ def sync_nodes(
                 nt = Task(id=nid, wait=w, role=role, repo=repo, brief=brief, after=(prev,), needs=base | ex, **base_kw)
                 state = state.put(nt)
         prev = nid
-    old_ids = [*(work.needs.get("checks") or ()), *([r] if (r := work.needs.get("review")) else ())]
-    for dead in [i for i in old_ids if i not in wanted]:
-        if isinstance(dt := state.subjects.get(dead), Task):
-            state, e1 = reduce.fence_task(state, event, dt, close="superseded")
-            effects, dirty = effects + e1, True
+    for dt in [n for n in reduce.child_nodes(state, work) if n.id not in wanted]:
+        state, e1 = reduce.fence_task(state, event, dt, close="superseded")
+        effects, dirty = effects + e1, True
     old_g = work.needs.get("gate") or work.id
     if not fencing or dirty or prev != old_g:
-        new_c, new_r = [f"{work.id}.check.{c['id']}" for c in cjobs], (f"{work.id}.review" if rev else None)
+        new_c = [f"{work.id}{s}" for s, _, _, _, ex in nodes if ex["node"] == "check"]
+        new_r = next((f"{work.id}{s}" for s, _, _, _, ex in nodes if ex["node"] == "review"), None)
         wn = {k: v for k, v in state[work.id].needs.items() if k not in ("checks", "review", "criteria")}
         wn["gate"] = prev
         for k, v in (("checks", new_c), ("review", new_r), ("criteria", list(crit)), ("kind_revision", kind_rev)):
@@ -494,11 +476,10 @@ def sync_nodes(
                 wn[k] = v
         state = state.put(replace(state[work.id], needs=wn))
         if fencing and prev != old_g:
-            for t in list(state.of(Task)):
-                if old_g in deps(t) and t.id not in (*new_c, new_r):
-                    al = [prev if d == old_g else d for d in (t.needs.get("always_after") or ())]
-                    na = tuple(prev if d == old_g else d for d in t.after)
-                    state = state.put(replace(t, after=na, needs={**t.needs, "always_after": al} if al else t.needs))
+            for t in [t for t in state.of(Task) if old_g in deps(t) and t.id not in (*new_c, new_r)]:
+                al = [prev if d == old_g else d for d in (t.needs.get("always_after") or ())]
+                na = tuple(prev if d == old_g else d for d in t.after)
+                state = state.put(replace(t, after=na, needs={**t.needs, "always_after": al} if al else t.needs))
     return state, effects, dirty or prev != old_g, prev
 
 
@@ -507,6 +488,16 @@ def merge_kind(prev: Mapping[str, Any] | None, data: Mapping[str, Any]) -> dict[
     for k in KIND_KEYS & set(data):
         out.pop(k, None) if data[k] is None else out.__setitem__(k, data[k])
     return out
+
+
+def put_kind(kinds: dict[str, Mapping[str, Any]], name: str, spec: Mapping[str, Any]) -> int | None:
+    clean = {k: v for k, v in spec.items() if k in KIND_KEYS and v is not None}
+    prev = kinds.get(name)
+    if prev and prev.get("fields") == clean:
+        return None
+    rev = (prev["revision"] if prev else 0) + 1
+    kinds[name] = {"revision": rev, "fields": clean}
+    return rev
 
 
 def drive_rule(
@@ -519,13 +510,9 @@ def drive_rule(
         return f"{subject} is not a lane or ask"
     if why := reduce.stopped_msg(subjects, subject):
         return why
+    lid = target.id if isinstance(target, Lane) else target.lane
     try:
-        compile_drive(
-            data.get("drive"),
-            local=local,
-            subjects=subjects,
-            lane=target.id if isinstance(target, Lane) else target.lane,
-        )
+        compile_drive(data.get("drive"), local=local, subjects=subjects, lane=lid)
     except DriveError as err:
         return str(err)
     return None
@@ -542,13 +529,8 @@ def kind_rule(subjects: Mapping[str, Subject], lane_id: str, data: Mapping[str, 
         return f"unknown kind field(s): {', '.join(ex)}"
     if name not in ln.kinds and not any(data.get(k) is not None for k in KIND_FIELDS):
         return f"kind {name} needs at least one of {', '.join(KIND_FIELDS)}"
-    issues, merged = [], merge_kind(ln.kinds.get(name), data)
-
-    def chk(ok: bool, item: str, msg: str, code: str = "schema") -> bool:
-        if not ok:
-            issues.append((item, code, msg))
-        return ok
-
+    issues, chk = checker()
+    merged = merge_kind(ln.kinds.get(name), data)
     if "worker" in merged:
         parse_worker(merged["worker"], f"kinds.{name}", chk)
     resolve_checks(merged, f"kinds.{name}", chk)
@@ -571,16 +553,13 @@ def start_drive(state: State, event: Event) -> reduce.Result:
         ask = replace(target, deliverable=deliv)
     kinds = dict(lane.kinds)
     for name, spec in plan["kinds"].items():
-        clean = {k: v for k, v in spec.items() if k in KIND_KEYS and v is not None}
-        prev = kinds.get(name)
-        if not prev or prev.get("fields") != clean:
-            kinds[name] = {"revision": (prev["revision"] if prev else 0) + 1, "fields": clean}
+        put_kind(kinds, name, spec)
     state = state.put(replace(lane, kinds=kinds), ask)
     for sp in plan["items"]:
         w = until(*sp["deps"]) if sp["deps"] else OWNER
         work = Task(id=sp["work_id"], wait=w, ask=ask.id, lane=lane.id, rank=lane.rank, after=sp["deps"], **sp["task"])
         state, _, _, _ = sync_nodes(
-            state.put(work), event, work, sp["checks"], sp["review"], crit=sp["criteria"], limits=plan["limits"]
+            state.put(work), event, work, sp["nodes"], crit=sp["criteria"], limits=plan["limits"]
         )
     state, more = reduce.schedule(state, event)
     on_wait = reduce.waiting(state, state[ask.id]) | ({state[lane.id].run} if state[lane.id].run else set())
@@ -590,21 +569,19 @@ def start_drive(state: State, event: Event) -> reduce.Result:
 @reduce.on("kind.defined")
 def define_kind(state: State, event: Event) -> reduce.Result:
     lane: Lane = state[event.subject]
-    name, prev = event.data["name"], lane.kinds.get(event.data["name"])
-    merged = merge_kind(prev, event.data)
-    if prev and prev.get("fields") == merged:
+    name, kinds = event.data["name"], dict(lane.kinds)
+    merged = merge_kind(kinds.get(name), event.data)
+    if (rev := put_kind(kinds, name, merged)) is None:
         return state, []
-    rev = (prev["revision"] + 1) if prev else 1
-    state = state.put(replace(lane, kinds={**lane.kinds, name: {"revision": rev, "fields": merged}}))
-    effects, roots = [], set()
+    state, effects, roots = state.put(replace(lane, kinds=kinds)), [], set()
     works = [
         t for t in state.of(Task) if t.lane == lane.id and t.needs.get("node") == "work" and t.needs.get("kind") == name
     ]
     for work in sorted(works, key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id)):
         over = work.needs.get("overrides") or {}
         eff = {k: over[k] if k in over else merged[k] for k in KIND_KEYS if k in over or k in merged}
-        crit, cjobs, rev_spec = resolve_checks(eff, work.id, lambda *_: True, repo=work.repo)
-        state, e1, dirty, gate = sync_nodes(state, event, work, cjobs, rev_spec, crit=crit, fencing=True, kind_rev=rev)
+        crit, nodes = resolve_checks(eff, work.id, lambda *_: True, repo=work.repo)
+        state, e1, dirty, gate = sync_nodes(state, event, work, nodes, crit=crit, fencing=True, kind_rev=rev)
         effects += e1
         if dirty:
             roots.add(gate)

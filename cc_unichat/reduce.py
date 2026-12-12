@@ -551,17 +551,13 @@ def rework_or_fail(
 ) -> Result:
     if not isinstance(work := state.subjects.get(node.needs.get("work") or ""), Task):
         return complete_task(state, event, node, "rejected", why=reason)
-    reworks, cap, rnd = (
-        int(work.needs.get("reworks", 0)),
-        int(work.needs.get("max_rework", 2)),
-        int(work.needs.get("round", 0)),
-    )
-    hist = [*(work.needs.get("history") or ()), {"round": rnd, "node": node.id, "failures": failures}]
+    reworks, cap = int(work.needs.get("reworks", 0)), int(work.needs.get("max_rework", 2))
+    hist = [*(work.needs.get("history") or ()), {"round": reworks, "node": node.id, "failures": failures}]
     if reworkable and reworks < cap:
-        wn = {**work.needs, "round": rnd + 1, "reworks": reworks + 1, "failures": failures, "history": hist}
+        wn = {**work.needs, "reworks": reworks + 1, "failures": failures, "history": hist}
         state, effects = state.put(replace(work, wait=OWNER, outcome=None, why=None, needs=wn)), []
         for child in [node, *child_nodes(state, work, node.id)]:
-            state, more = fence_task(state, event, state[child.id], needs={"round": rnd + 1})
+            state, more = fence_task(state, event, state[child.id])
             effects += more
         return sync_waits(state)[0], effects
     if not work.needs.get("block_successors", True):
@@ -586,14 +582,8 @@ def finish_task_run(
     if node == "review":
         if run.role != task.role or outcome != "ok":
             d = text or f"reviewer {run.id} ended {outcome}"
-            return rework_or_fail(
-                state,
-                event,
-                task,
-                d,
-                [{"id": "review", "kind": "review", "status": "error", "detail": d}],
-                reworkable=False,
-            )
+            fail = [{"id": "review", "kind": "review", "status": "error", "detail": d}]
+            return rework_or_fail(state, event, task, d, fail, reworkable=False)
         from . import drive
 
         ok, reworkable, summary, fails = drive.evaluate_verdict(task, data, text)
@@ -1353,54 +1343,53 @@ def notify_cleanup(state: State, event: Event, lane_id: str, owner: str | None, 
 
 
 def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = ()) -> dict[str, Any]:
+    def res_key(r: Run) -> tuple[str, str] | None:
+        hk = host(r)
+        if hk in ("remote", "box") and (r.workspace or r.host):
+            return "workspace", r.workspace or r.host or r.id
+        if hk == "cursor" and (r.host or "").startswith("cursor:"):
+            return "cursor", r.host.removeprefix("cursor:")
+        if r.open and r.stream is None and r.held is None:
+            return "pending_launch", r.id
+        return ("local", r.id) if hk == "local" and (r.open or r.stream or r.pid) else None
+
     lane = state.subjects.get(lane_id)
     owner = surviving_owner(state, lane_id, lane.cleanup_owner) if isinstance(lane, Lane) else None
     runs = sorted(
         (r for r in state.of(Run) if r.role != "judge" and lane_of_run(state, r) == lane_id), key=lambda r: seq(r.id)
     )
     rels = {rel.id.removeprefix("release-") for rel in state.live(model.Release)}
-    others_live = [r for r in state.live(Run) if r.role != "judge" and lane_of_run(state, r) != lane_id]
     groups: dict[tuple[str, str], list[Run]] = defaultdict(list)
+    other_by: dict[tuple[str, str], list[Run]] = defaultdict(list)
     for r in runs:
-        hk = host(r)
-        if hk in ("remote", "box") and (r.workspace or r.host):
-            groups[("workspace", r.workspace or r.host or r.id)].append(r)
-        elif hk == "cursor" and (r.host or "").startswith("cursor:"):
-            groups[("cursor", r.host.removeprefix("cursor:"))].append(r)
-        elif r.open and r.stream is None and r.held is None:
-            groups[("pending_launch", r.id)].append(r)
-        elif hk == "local" and (r.open or r.stream is not None or r.pid is not None):
-            groups[("local", r.id)].append(r)
+        if k := res_key(r):
+            groups[k].append(r)
+    for r in state.live(Run):
+        if (
+            r.role != "judge"
+            and lane_of_run(state, r) != lane_id
+            and (k := res_key(r))
+            and k[0] in ("workspace", "cursor")
+        ):
+            other_by[k].append(r)
 
     resources, unresolved = [], []
     for (kind, rid), grp in sorted(groups.items()):
-        lh, last = [r.id for r in grp if r.open], grp[-1]
-        if kind == "workspace":
-            others = [r for r in others_live if (r.workspace or r.host) == rid]
-        elif kind == "cursor":
-            others = [r for r in others_live if r.host == f"cursor:{rid}"]
-        else:
-            others = []
+        lh, last, others = [r.id for r in grp if r.open], grp[-1], other_by.get((kind, rid), [])
         rec_rel = last.released is True or (last.released is None and f"release-{last.id}" in released_ids)
         unconf = kind == "local" and last.outcome == "lost" and "stop did not finish" in (last.result or "")
-        if kind == "pending_launch":
-            st = "launch_in_flight"
-        elif lh:
-            st = "stopping"
-        elif kind == "local":
-            st = "stop_unconfirmed" if unconf else "local_stopped"
-        elif any(r.id in rels for r in grp):
-            st = "releasing"
-        elif others:
-            st = "shared_elsewhere"
-        elif rec_rel:
-            st = "released_recorded"
-        elif last.released is False or (last.outcome == "lost" and host(last) == "remote"):
-            st = "retained"
-        elif last.outcome == "unstarted":
-            st = "unstarted"
-        else:
-            st = "released_unconfirmed" if last.released is None and last.outcome == "ok" else "stopped_unverified"
+        states = (
+            (kind == "pending_launch", "launch_in_flight"),
+            (bool(lh), "stopping"),
+            (kind == "local", "stop_unconfirmed" if unconf else "local_stopped"),
+            (any(r.id in rels for r in grp), "releasing"),
+            (bool(others), "shared_elsewhere"),
+            (rec_rel, "released_recorded"),
+            (last.released is False or (last.outcome == "lost" and host(last) == "remote"), "retained"),
+            (last.outcome == "unstarted", "unstarted"),
+            (True, "released_unconfirmed" if last.released is None and last.outcome == "ok" else "stopped_unverified"),
+        )
+        st = next(name for ok, name in states if ok)
         absent = st == "released_recorded"
         unres = st in (
             "launch_in_flight",
@@ -1418,8 +1407,7 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
         if unres:
             unresolved.append(rid)
 
-    lt = [t for t in state.live(Task) if t.lane == lane_id]
-    safe = ("shared_elsewhere", "unstarted")
+    lt, safe = [t for t in state.live(Task) if t.lane == lane_id], ("shared_elsewhere", "unstarted")
     rel_ok = not any(
         x["kind"] != "local" and not x["verified_absent"] and x["recorded_state"] not in safe for x in resources
     )
