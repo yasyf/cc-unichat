@@ -543,6 +543,9 @@ def titled(state: State, event: Event) -> Result:
 @executor("rewrite")
 async def rewrite(id: str, effect: Effect, state: State) -> Outcome | None:
     pid, doc, c, r = effect.data["post"], effect.data["doc"], (s := config.settings())["rewrite"], s["prices"]["gemini"]
+    sub, edit = state.subjects.get(pid), effect.data.get("edit")
+    if isinstance(sub, Page) and (type(edit) is not int or not sub.edit or edit != sub.edit):
+        return None
     p = Run(id=f"run-{id}", wait=until(spend.BUDGET), role="judge", about=pid, lane=spend.lane_of(state, pid))
     if spend.stopped(state.put(p), p, time.time()):
         return None
@@ -560,4 +563,5 @@ async def rewrite(id: str, effect: Effect, state: State) -> Outcome | None:
     t, raw = json.loads(res.output.raw)["stats"]["models"][c["model"]]["tokens"], res.result.raw.strip().strip("`")
     k = {"input": t["prompt"] - t["cached"], "cache_read_input": t["cached"], "output": t["candidates"] + t["thoughts"]}
     call = {"model": c["model"], "tokens": k, "dollars": sum(n * r[f"{m}_tokens"] for m, n in k.items()) / 1e6}
-    return "post.rewritten", pid, {"doc": hosts.parse_json(raw.removeprefix("json")), "was": doc, "spent": [call]}
+    out = {"doc": hosts.parse_json(raw.removeprefix("json")), "was": doc, "spent": [call]}
+    return "post.rewritten", pid, out | ({"edit": edit} if "edit" in effect.data else {})
