@@ -251,11 +251,9 @@ def check_doc(raw: Mapping[str, Any], *, decide: bool = False, reasons: bool = F
     if "thread" in raw:
         if not isinstance(th := raw["thread"], Mapping):
             raise DocError('thread must be {"title": ..., "blocks": [...]}')
-        Doc.of(th)
-        check_options(th)
+        check_options(Doc.of(th) and th)
     check_options(raw, reasons=reasons)
     if decide != bool(parsed.options):
         msg = "a decision carries one options block: the buttons the owner taps"
-        other = "options go through ccu decide, which binds their buttons to a Decision"
-        raise DocError(msg if decide else other)
+        raise DocError(msg if decide else "options go through ccu decide, which binds their buttons to a Decision")
     return parsed

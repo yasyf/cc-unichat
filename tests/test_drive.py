@@ -69,18 +69,7 @@ def valid_drive() -> dict[str, Any]:
             {
                 "id": "pick",
                 "kind": "decision",
-                "brief": "Draft storage engine decision card",
-                "doc": {
-                    "title": "Pick storage engine",
-                    "blocks": [
-                        {
-                            "kind": "options",
-                            "options": [{"label": "Engine A", "cost": "low"}, {"label": "Engine B", "cost": "medium"}],
-                            "recommended": "Engine A",
-                            "reason": "Lower p99 latency in benchmarks",
-                        }
-                    ],
-                },
+                "brief": "Draft storage engine decision card from upstream evidence",
             },
             {
                 "id": "impl1",
@@ -235,19 +224,31 @@ def make_invalid_cases() -> list[tuple[str, dict[str, Any], str, str]]:
         "leak3",
     )
     add(
-        "card-no-research",
-        lambda d: d["items"].append({"id": "bare-card", "kind": "decision", "brief": "Card without research"}),
+        "card-no-upstream",
+        lambda d: d["items"].append({"id": "bare-card", "kind": "decision", "brief": "Card without upstream"}),
         "unsupported_card",
         "bare-card",
     )
     add(
-        "card-only-builder-upstream",
-        lambda d: (
-            d["items"].append({"id": "b-card", "kind": "decision", "brief": "Card after builder only"}),
-            d["edges"].append({"from": "exp1", "to": "b-card"}),
+        "card-definition-doc-rejected",
+        lambda d: d["items"][5].update(
+            {
+                "doc": {
+                    "title": "Premature card",
+                    "blocks": [{"kind": "options", "options": [{"label": "A"}, {"label": "B"}]}],
+                }
+            }
         ),
-        "unsupported_card",
-        "b-card",
+        "schema",
+        "pick",
+    )
+    add(
+        "card-research-alias-rejected",
+        lambda d: d["items"].append(
+            {"id": "res-card", "kind": "decision", "brief": "Uses research alias", "research": ["r1"]}
+        ),
+        "schema",
+        "res-card",
     )
     add(
         "card-research-role-self-unbacked",

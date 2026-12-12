@@ -92,20 +92,9 @@ class PictureError(Exception): ...
 class PictureHostError(PictureError): ...
 
 
-HOST_ERROR_PREFIXES = (
-    "cc-ui is not installed yet",
-    "no Chrome or Chromium here",
-    "Chrome took over ",
-    "Chrome could not load ",
-    "Chrome exited ",
-    "Chrome gave no verdict ",
-)
-
-
 def is_host_error(error: BaseException) -> bool:
-    return isinstance(error, PictureHostError) or (
-        isinstance(error, PictureError) and str(error).startswith(HOST_ERROR_PREFIXES)
-    )
+    prefixes = ("cc-ui is not installed", "no Chrome", "Chrome ")
+    return isinstance(error, PictureHostError) or (isinstance(error, PictureError) and str(error).startswith(prefixes))
 
 
 class DevTools(asyncio.Protocol):

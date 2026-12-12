@@ -242,16 +242,25 @@ class Daemon:
         try:
             outcome = await self.executors[effect.kind](id, effect, self.state)
         except Exception as error:
+            if drive.card_stale(self.state.subjects, effect):
+                self.log.drop(id)
+                return
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
+            extra |= {k: effect.data[k] for k in ("card", "attempt")} if effect.kind == "card.post" else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
-        if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
+        if (
+            outcome is None
+            or drive.card_stale(self.state.subjects, effect)
+            or (outcome[0] == "run.ended" and not self.state[outcome[1]].open)
+        ):
             self.log.drop(id)
             return
         kind, subject, data = outcome
         if kind == "run.ended":
             data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
-        self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
+        keep = kind == "effect.failed" and effect.kind in ("title", "card.post")
+        self.submit(kind, subject, data, done=None if keep else id)
 
     def arm(self) -> None:
         if self.timer:
@@ -289,11 +298,14 @@ class Daemon:
         if stale := {
             id
             for id, e in pending
-            if e.kind == "run.stop"
-            and isinstance(r := state.subjects.get(e.data["run"]), Run)
-            and r.open
-            and r.lapses == 0
-            and not reduce.task_stopped(state, r)
+            if drive.card_stale(state.subjects, e)
+            or (
+                e.kind == "run.stop"
+                and isinstance(r := state.subjects.get(e.data["run"]), Run)
+                and r.open
+                and r.lapses == 0
+                and not reduce.task_stopped(state, r)
+            )
         }:
             self.log.drop(*stale)
             for task in [t for t in self.running if t.get_name() in stale]:

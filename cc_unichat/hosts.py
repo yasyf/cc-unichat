@@ -78,6 +78,12 @@ def latest_run(state: State, task_id: str) -> Run | None:
     return max((r for r in runs if seq(r.id) >= fence), key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
 
 
+def dep_target(state: State, dep_id: str) -> str:
+    s = state.subjects.get(dep_id)
+    ok = isinstance(s, Task) and s.needs.get("node") == "card" and not s.open and s.outcome == "ok"
+    return did if ok and (did := s.needs.get("decision")) else dep_id
+
+
 def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
     match state.subjects.get(dep_id):
         case Task(role="parent"):
@@ -85,6 +91,8 @@ def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
         case Task() as t:
             if always:
                 return "ready" if not t.open or failed_ancestor(state, t) else "waiting"
+            if not t.open and t.outcome == "ok" and t.needs.get("node") == "card":
+                return dep_state(state, did) if (did := t.needs.get("decision")) else "failed"
             return "waiting" if t.open else "ready" if t.outcome == "ok" else (t.outcome or "failed")
         case Decision() as d:
             return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
@@ -96,7 +104,7 @@ def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
     w, f, always = [], [], set(task.needs.get("always_after") or ())
     for d in deps(task):
         if (st := dep_state(state, d, always=d in always)) != "ready":
-            (w if st == "waiting" else f).append(d)
+            (w if st == "waiting" else f).append(d if d in always else dep_target(state, d))
     return w, f
 
 
@@ -105,13 +113,16 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
     if not (w or f):
         return {}
     live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
-    out: dict[str, str] = {}
-    for d in deps(task):
+    always, out = set(task.needs.get("always_after") or ()), {}
+    for raw in deps(task):
+        d = raw if raw in always else dep_target(state, raw)
         if d in f:
             out[d] = dep_state(state, d)
         elif d in w:
             if isinstance(s := state.subjects[d], Decision):
                 out[d] = "open"
+            elif s.needs.get("node") == "card" and s.needs.get("attempt"):
+                out[d] = "host_fault" if s.needs.get("host_error") else "posting"
             else:
                 out[d] = "running" if d in live else "blocked" if any(blockers(state, s)) else "queued"
     return out
@@ -126,7 +137,10 @@ def failed_ancestor(state: State, task: Task) -> bool:
 
 
 def runnable(state: State, task: Task) -> bool:
-    return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
+    idle = not (task.needs.get("node") == "card" and task.needs.get("attempt"))
+    return (
+        task.open and task.wait.deadline is None and task.role != "parent" and idle and not any(blockers(state, task))
+    )
 
 
 def queued(state: State) -> list[Task]:
@@ -139,10 +153,24 @@ def queued(state: State) -> list[Task]:
     )
 
 
+def required_waits(subjects: Mapping[str, Any], task: Task) -> set[str]:
+    if task.needs.get("node") in ("check", "review", "card"):
+        return set(deps(task))
+    st, req = State(subjects=subjects), set(task.needs.get("always_after") or ()) & set(deps(task))
+    for d in deps(task):
+        s = subjects.get(d)
+        card = isinstance(s, Decision) or (isinstance(s, Task) and s.needs.get("node") == "card")
+        if (card and dep_state(st, d) in ("waiting", "ready")) or (
+            isinstance(s, Task) and s.open and s.needs.get("for") == task.id
+        ):
+            req.add(d)
+    return req
+
+
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for d in deps(task):
-        match state.subjects.get(d):
+        match state.subjects.get(dep_target(state, d)):
             case Task(wait=None) as dep:
                 last = latest_run(state, dep.id)
                 row = {"id": dep.id, "kind": "task", "role": dep.role, "title": dep.title or dep.brief[:160]}

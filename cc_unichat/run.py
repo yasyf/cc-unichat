@@ -70,7 +70,11 @@ def warm(state: State, about: str, now: float, *, cursor: bool = False, since: f
 def task_row(state: State, t: Task) -> dict[str, Any]:
     r = next((r for r in reversed(list(state.live(Run))) if r.about == t.id and r.role != "judge"), None)
     blk = hosts.blocked_by(state, t) if r is None else {}
-    st = ("held" if r.held is not None else "running") if r else ("blocked" if blk else "queued")
+    card_st = "host_fault" if t.needs.get("host_error") else "posting"
+    if r is not None:
+        st = "held" if r.held is not None else "running"
+    else:
+        st = card_st if t.needs.get("node") == "card" and t.needs.get("attempt") else ("blocked" if blk else "queued")
     row: dict[str, Any] = {"task": t.id, "role": t.role, "title": t.title or t.brief[:160], "status": st}
     row |= {"blocked_by": blk} if blk else {}
     if r is not None:
@@ -192,6 +196,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     ev = hosts.dep_evidence(state, subject) if isinstance(subject, Task) else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
+    if isinstance(subject, Task) and subject.needs.get("node") == "work" and subject.needs.get("card"):
+        out["card"] = drive.CARD_BRIEF
     if isinstance(subject, Task) and (subject.needs.get("failures") or subject.needs.get("history")):
         n = subject.needs
         r = n.get("reworks", 0)

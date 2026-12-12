@@ -6,7 +6,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, replace
 from typing import Any
 
-from . import model, prcard
+from . import hosts, model, prcard
 from .doc import Change, Doc
 from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
@@ -16,6 +16,7 @@ PUBLISH_LEASE, PUBLISH_TRIES, RELEASE_LEASE, RELEASE_TRIES, UNDO_WINDOW = 30.0, 
 UNDO_PASSED = "the ten minutes to undo this answer have passed; reply in the thread to change it"
 MAIN = "lane-main"
 CCI_LANE = re.compile(r"[\w.:/-]+(?:@[\w.-]+)?")
+CARD_TRANSIENT = frozenset(("attempt", "host_error", "host_faults", "host_reported"))
 CHECKBACK_WHY = (
     "A pull request wakes you when it merges, closes, goes red or gets a review, so this check-back is not needed."
 )
@@ -507,7 +508,9 @@ def fence_task(
         if close is not None
         else dict(wait=OWNER, outcome=None, why=None, after=task.after if after is None else after)
     )
-    nt = replace(task, needs={**task.needs, **dict(needs), "fence_seq": event.seq}, **kw)
+    drop = CARD_TRANSIENT if task.needs.get("node") == "card" else (("card_doc",) if close is None else ())
+    base = {k: v for k, v in task.needs.items() if k not in drop}
+    nt = replace(task, needs={**base, **dict(needs), "fence_seq": event.seq}, **kw)
     state = state.drop(*held).put(nt, *stopped) if held else state.put(nt, *stopped)
     return state, [Effect("run.stop", {"run": r.id}) for r in active]
 
@@ -515,8 +518,17 @@ def fence_task(
 def fence_dependents(state: State, event: Event, roots: Collection[str], *, reopen: bool = True) -> Result:
     by_dep: dict[str, list[str]] = defaultdict(list)
     for t in state.of(Task):
+        always = set(t.needs.get("always_after") or ())
         for d in deps(t):
             by_dep[d].append(t.id)
+            s = state.subjects.get(d)
+            if (
+                d not in always
+                and isinstance(s, Task)
+                and s.needs.get("node") == "card"
+                and (did := s.needs.get("decision"))
+            ):
+                by_dep[did].append(t.id)
     effects: list[Effect] = []
     for tid in sorted(reachable(roots, by_dep.__getitem__) - set(roots), key=lambda i: (seq(i), i)):
         if reopen or (cur := state[tid]).open:
@@ -549,18 +561,21 @@ def close_children(state: State, event: Event, task: Task, outcome: str, why: st
 def rework_or_fail(
     state: State, event: Event, node: Task, reason: str, failures: list[dict[str, Any]], *, reworkable: bool
 ) -> Result:
-    if not isinstance(work := state.subjects.get(node.needs.get("work") or ""), Task):
+    is_work = node.needs.get("node") == "work"
+    work = node if is_work else state.subjects.get(node.needs.get("work") or "")
+    if not isinstance(work, Task):
         return complete_task(state, event, node, "rejected", why=reason)
     reworks, cap = int(work.needs.get("reworks", 0)), int(work.needs.get("max_rework", 2))
     hist = [*(work.needs.get("history") or ()), {"round": reworks, "node": node.id, "failures": failures}]
     if reworkable and reworks < cap:
-        wn = {**work.needs, "reworks": reworks + 1, "failures": failures, "history": hist}
+        wn = {k: v for k, v in work.needs.items() if k != "card_doc"}
+        wn |= {"reworks": reworks + 1, "failures": failures, "history": hist, "fence_seq": event.seq}
         state, effects = state.put(replace(work, wait=OWNER, outcome=None, why=None, needs=wn)), []
-        for child in [node, *child_nodes(state, work, node.id)]:
+        for child in child_nodes(state, work):
             state, more = fence_task(state, event, state[child.id])
             effects += more
         return sync_waits(state)[0], effects
-    if not work.needs.get("block_successors", True):
+    if not is_work and node.needs.get("node") != "card" and not work.needs.get("block_successors", True):
         return complete_task(state, event, replace(node, needs={**node.needs, "advised": failures}), "ok")
     state, ce = close_children(state, event, node, "rejected", reason)
     state, more = complete_task(state, event, node, "rejected", why=reason, wake=True)
@@ -587,6 +602,14 @@ def finish_task_run(
             if ok:
                 return complete_task(state, event, replace(task, needs={**task.needs, "verdict": summary}), "ok")
             return rework_or_fail(state, event, task, summary, fails, reworkable=reworkable)
+        if node == "work" and outcome == "ok" and task.needs.get("card"):
+            from . import drive
+
+            card_doc, err = drive.parse_card(data, text)
+            if err is not None:
+                fail = [{"id": "card", "kind": "card", "status": "failed", "detail": err}]
+                return rework_or_fail(state, event, task, err, fail, reworkable=True)
+            task = replace(task, needs={**task.needs, "card_doc": card_doc})
     ce: list[Effect] = []
     if outcome == "stopped" or (node == "work" and outcome != "ok"):
         state, ce = close_children(state, event, task, outcome, text or f"{node or 'task'} {task.id} {outcome}")
@@ -612,6 +635,13 @@ def sync_waits(state: State) -> tuple[State, list[Task]]:
 def schedule(state: State, event: Event) -> Result:
     state, _ = sync_waits(state)
     effects: list[Effect] = []
+    while cards := [t for t in queued(state) if t.needs.get("node") == "card"]:
+        from . import drive
+
+        for card in cards:
+            state, ce = drive.maybe_post_card(state, event, card)
+            effects += ce
+        state, _ = sync_waits(state)
     for task in queued(state):
         hosts, cap = running(state, task)
         if capped(task.role) and len(hosts) >= cap:
@@ -1004,7 +1034,11 @@ def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, se
             t.role == "parent" or (t.open and t.wait.deadline is not None) or t.outcome == "due"
         ):
             return f"dependency {d} is not schedulable work"
-        if isinstance(t, Decision) and not t.open and (t.answer is None or t.closed is not None):
+        card_closed = isinstance(t, Task) and t.needs.get("node") == "card" and not t.open
+        if (isinstance(t, Decision) or card_closed) and hosts.dep_state(State(subjects=subjects), d) not in (
+            "waiting",
+            "ready",
+        ):
             return f"dependency {d} is already closed without an answer"
     return f"cyclic dependency involving {self_id}" if self_id and has_cycle(subjects, self_id, ids) else None
 
@@ -1058,9 +1092,12 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
         return "priority must be an integer"
     if "after" in data:
         live = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.held is None and r.role != "judge")
-        if any(r.about == t.id for r in live):
+        if any(r.about == t.id for r in live) or (t.needs.get("node") == "card" and t.needs.get("attempt")):
             return f"cannot change dependencies of {subject} once a run exists"
-        return valid_deps(subjects, t.lane, data["after"], t.id)
+        if why := valid_deps(subjects, t.lane, data["after"], t.id):
+            return why
+        if req := hosts.required_waits(subjects, t) - set(data["after"]):
+            return f"cannot drop required wait(s) {', '.join(sorted(req))} from {subject}"
     return None
 
 
@@ -1516,6 +1553,10 @@ HANDLERS |= dict.fromkeys(
 def effect_failed(state: State, event: Event) -> Result:
     kind, refused = event.data["kind"], event.data.get("refused")
     state = state if kind == "host.release" else state.defect(f"effect.failed:{kind}")
+    if kind == "card.post":
+        from . import drive
+
+        return drive.card_host_fault(state, event)
     lid = event.data.get("lane") or (refused.get("lane") if isinstance(refused, Mapping) else None)
     lanes = () if kind != "canvas" else state.of(Lane) if lid is None else [state.subjects.get(lid)]
     stuck = [replace(ln, canvassing=False, canvas=None) for ln in lanes if isinstance(ln, Lane) and ln.canvassing]
