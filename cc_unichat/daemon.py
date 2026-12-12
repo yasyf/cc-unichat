@@ -203,15 +203,24 @@ class Daemon:
             self.drain()
         return self.append(kind, subject, data, done, queued)
 
-    def append(self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None) -> State:
-        if (drift := self.now() - time.monotonic()) - self.drift > SLEPT:
+    def append(
+        self,
+        kind: str,
+        subject: str,
+        data: Mapping[str, Any],
+        done: str | None,
+        queued: int | None,
+        at: float | None = None,
+    ) -> State:
+        now = self.now() if at is None else at
+        if (drift := now - time.monotonic()) - self.drift > SLEPT:
             self.drift = drift
-            self.append("host.woke", "host", {}, None, None)
+            self.append("host.woke", "host", {}, None, None, at=now)
         self.drift = drift
-        before, at = self.state, self.now()
-        self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
+        before = self.state
+        self.state, outbox = self.log.append(before, now, kind, subject, data, done, queued)
         for watch in self.watchers:
-            watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
+            watch(before, self.state, Event(self.state.seq, now, kind, subject, data))
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
@@ -336,10 +345,11 @@ class Daemon:
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
             subject = found
-        why = refusal(self.state, {**request, "subject": subject, "data": data}, local=local, at=self.now())
+        at = self.now()
+        why = refusal(self.state, {**request, "subject": subject, "data": data}, local=local, at=at)
         if why is not None:
             return {"refused": why}
-        trial = Event(self.state.seq + 1, self.now(), kind, subject, json.loads(json.dumps(data)))
+        trial = Event(self.state.seq + 1, at, kind, subject, json.loads(json.dumps(data)))
         try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
             reduce.applied(self.state, trial)
         except Exception as error:  # still tallied, so a handler bug earns its fix
@@ -347,7 +357,7 @@ class Daemon:
             refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
             self.submit("tool.refused", subject, refused)
             return {"refused": f"{kind} {subject} cannot be applied: {detail}"}
-        state = self.append(kind, subject, data, None, None)
+        state = self.append(kind, subject, data, None, None, at=at)
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}

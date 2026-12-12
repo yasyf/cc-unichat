@@ -106,18 +106,18 @@ def spent(state: State, at: float, zone: str) -> list[Run]:
     return [*done, *(r for r in state.live(Run) if r.held is None)]
 
 
-def day_raises(state: State, key: str, day: str) -> tuple[Raise | None, list[Raise]]:
+def day_raises(state: State, key: str, day: str) -> tuple[list[Raise], list[Raise]]:
     of = [r for r in state.of(Raise) if r.key == key and r.day == day]
-    base = max((r for r in of if not r.label), key=lambda r: seq(r.id), default=None)
-    return base, [r for r in of if r.label and (base is None or seq(r.id) > seq(base.id))]
+    bases = sorted((r for r in of if not r.label), key=lambda r: seq(r.id))
+    return bases, [r for r in of if r.label and (not bases or seq(r.id) >= seq(bases[-1].id))]
 
 
 def ceiling(state: State, key: str, at: float) -> float:
-    base_r, after = day_raises(state, key, today(at, budget(state).zone))
+    bases, after = day_raises(state, key, today(at, budget(state).zone))
     matched = [(r, re.fullmatch(rf"{RAISE} \$([\d,]+) today", r.answer or "")) for r in after]
     raised = [r.amount if r.answer == r.label else float(m[1].replace(",", "")) for r, m in matched if m]
-    cap = ceiling(state, str(getattr(state.subjects.get(META), "rank", 2)), at) if base_r and key == "meta" else None
-    return (min(base_r.amount, cap) if cap is not None else allowance(state, key, at)) + sum(raised)
+    cap = ceiling(state, str(getattr(state.subjects.get(META), "rank", 2)), at) if bases and key == "meta" else None
+    return (min(bases[-1].amount, cap) if cap is not None else allowance(state, key, at)) + sum(raised)
 
 
 def allowance(state: State, key: str, at: float) -> float:
@@ -133,14 +133,17 @@ def ceiling_refusal(state: State, subject: str, data: Mapping[str, Any], at: flo
     amt, src, day = data.get("ceiling"), data.get("source"), data.get("day")
     if type(amt) not in (int, float) or not (0 < amt < float("inf")):
         return "ceiling must be a positive dollar amount"
-    if not isinstance(src, str) or not src.strip():
+    if not isinstance(src, str) or not (src := src.strip()):
         return "source must name the owner authorization"
     if day != (cur := today(at, zone := budget(state).zone)):
         return f"day must be today ({cur} in {zone}), not {day!r}"
     if float(amt) > (cap := ceiling(state, key := str(getattr(state.subjects.get(META), "rank", 2)), at)):
         return f"meta ceiling ${amt:,.2f} exceeds rank {key} ceiling ${cap:,.2f}"
-    base = day_raises(state, "meta", day)[0]
-    return f"today's meta base ceiling is already ${amt:,.2f}" if base and base.amount == float(amt) else None
+    if prev := next((r for r in day_raises(state, "meta", day)[0] if r.closed == src), None):
+        if prev.amount == float(amt):
+            return f"authorization {src!r} was already applied for {day} (${prev.amount:,.2f})"
+        return f"authorization {src!r} was already used on {day} for ${prev.amount:,.2f}, not ${float(amt):,.2f}"
+    return None
 
 
 def used(state: State, key: str, at: float) -> float:
@@ -222,7 +225,8 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
         if wait.until == {BUDGET} and BUDGET not in state.subjects:
             state = state.put(replace(budget(state), wait=Wait(deadline=bounds(event.at, budget(state).zone)[1])))
         state, stopping = state.put(replace(run, wait=wait)), stopping | {run.id}
-        if run.id in fresh and wait.until == {BUDGET}:
+        recheck = event.kind == "budget.ceiling" and key == "meta" and f"dec-{event.seq}.meta" in state.subjects
+        if (run.id in fresh or recheck) and wait.until == {BUDGET}:
             state, told = tell(state, event, run, key)
             released += told
     return state, [*(e for e in effects if e.kind != "run.start" or e.data["run"] not in stopping), *released]
@@ -246,7 +250,8 @@ def tell(state: State, event: Event, run: Run, key: str) -> Result:
     blocks = [{"kind": "story", "happened": happened, "matters": matters}, {"kind": "options", "options": opts}]
     doc = {"title": f"Today's {kind} work reached its spend ceiling", "blocks": blocks}
     info = dict(ask=ask, lane=run.lane, doc=doc, key=key, day=day, amount=amount, label=label)
-    state = state.put(raised := Raise(id=f"dec-{event.seq}.{key}", wait=OWNER, **info))
+    rid = f"dec-{event.seq}.{key}"
+    state = state.put(raised := Raise(id=f"{rid}.card" if rid in state.subjects else rid, wait=OWNER, **info))
     return publish(state, event, addressed(state, event, f"post-{event.seq}.{raised.id}", raised.id, doc))
 
 
@@ -267,10 +272,10 @@ def configured(state: State, event: Event) -> Result:
 
 @on("budget.ceiling")
 def meta_ceiling(state: State, event: Event) -> Result:
-    day, amt, src = event.data["day"], float(event.data["ceiling"]), event.data["source"].strip()
-    base, after = day_raises(state, "meta", day)
-    if base and base.amount == amt:
+    if ceiling_refusal(state, event.subject, event.data, event.at) is not None:
         return state, []
+    day, amt, src = event.data["day"], float(event.data["ceiling"]), event.data["source"].strip()
+    after = day_raises(state, "meta", day)[1]
     doc = {"title": f"Meta ceiling ${amt:,.2f} on {day}", "blocks": []}
     info = dict(ask=None, lane=META, doc=doc, key="meta", day=day, amount=amt, label="", closed=src, closed_at=event.at)
     state, effects = state.put(Raise(id=f"dec-{event.seq}.meta", wait=None, **info)), []
