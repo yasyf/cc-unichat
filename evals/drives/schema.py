@@ -40,6 +40,9 @@ VALID_GEMINI_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
 REQUIRED_ORDERS: tuple[str, ...] = ("order-a", "order-b")
 INPUT_DIGEST_VERSION = "v3"
 DIGEST_HEX_RE = re.compile(r"[0-9a-f]{64}")
+DECISION_HANDLE_PREFIX = "dh-"
+DECISION_HANDLE_FULL_RE = re.compile(r"dh-[0-9a-f]{6}")
+DECISION_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_-])dh-[0-9a-f]{6}(?![A-Za-z0-9_-])")
 VALID_SELECTION_MODES = frozenset({"fixed_waves", "rank_running"})
 VALID_WAVE_MODES = frozenset({"order_policy", "strict", "running_first"})
 
@@ -470,6 +473,60 @@ class DriveCase:
             handles.append(iid)
         return tuple(handles)
 
+    def decision_handles(self) -> dict[str, str]:
+        """Return deterministic neutral handles ``{decision_id: 'dh-<6 hex>'}`` identical across all arms.
+
+        Derived solely from ``(case.id, decision_id)`` so handles never leak titles, graph ordering,
+        completion order, or answer keys.
+        """
+        assigned: dict[str, str] = {}
+        used: set[str] = set()
+        for did in sorted(self.graph.decisions):
+            attempt = 0
+            while True:
+                material = (
+                    f"decision-handle:{self.id}:{did}"
+                    if attempt == 0
+                    else f"decision-handle:{self.id}:{did}:{attempt}"
+                )
+                cand = f"{DECISION_HANDLE_PREFIX}{hashlib.sha256(material.encode('utf-8')).hexdigest()[:6]}"
+                if cand not in used:
+                    assigned[did] = cand
+                    used.add(cand)
+                    break
+                attempt += 1
+        return assigned
+
+    def decision_handle(self, decision_id: str) -> str:
+        """Return the neutral handle for ``decision_id``."""
+        return self.decision_handles()[decision_id]
+
+    def decision_id_for_handle(self, handle: str) -> str | None:
+        """Resolve a neutral decision handle back to its reference decision ID (internal to harness/scorer)."""
+        if not isinstance(handle, str) or DECISION_HANDLE_FULL_RE.fullmatch(handle) is None:
+            return None
+        for did, candidate in self.decision_handles().items():
+            if candidate == handle:
+                return did
+        return None
+
+    def decision_handles_for_evidence(self, evidence_ids: Iterable[str]) -> tuple[str, ...]:
+        """Return neutral handles whose required evidence intersects ``evidence_ids``, sorted by opaque handle."""
+        ev_set = frozenset(str(e) for e in evidence_ids if e)
+        if not ev_set:
+            return ()
+        handles_by_did = self.decision_handles()
+        matched = {
+            handles_by_did[did]
+            for did, dec in self.graph.decisions.items()
+            if dec.required_evidence and (ev_set & set(dec.required_evidence))
+        }
+        return tuple(sorted(matched))
+
+    def available_decision_handles(self, *, available_evidence: Iterable[str]) -> tuple[str, ...]:
+        """Return all neutral decision handles issued so far from arrived ``available_evidence``."""
+        return self.decision_handles_for_evidence(available_evidence)
+
     def canonical_input(self, order_id: str, *, wave_mode: str = "order_policy") -> dict[str, Any]:
         """Return the deterministic matched input & common policy payload shared identically across all arms.
 
@@ -535,9 +592,11 @@ class DriveCase:
                 }
             )
 
+        handles_by_did = self.decision_handles()
         decisions_policy = [
             {
                 "id": did,
+                "neutral_handle": handles_by_did[did],
                 "title": dec.title,
                 "depends_on": list(dec.depends_on),
                 "required_evidence": list(dec.required_evidence),
@@ -644,6 +703,7 @@ class DriveCase:
                 "same_wake_dispatch_completion_allowed": False,
                 "post_wake_1_inter_wake_transition": bool(self.wakes and order.waves.get(self.wakes[0].id)),
                 "reject_status_ok_with_check_passed_false": True,
+                "decision_handle_binding": "explicit_available_handle_at_evidence_arrival",
             },
             "priorities": {
                 "explicit_order_priorities": explicit_priorities,
@@ -812,6 +872,15 @@ class DriveCase:
         for tok in sorted(future_tokens):
             if _has_token(self.initial_brief, tok):
                 errors.append(f"case {self.id}: initial_brief leaks future evidence/ruling token {tok!r}")
+        for tok in sorted({*self.graph.decisions.keys(), *self.decision_handles().values()}):
+            if _has_token(self.initial_brief, tok):
+                errors.append(f"case {self.id}: initial_brief leaks future decision token {tok!r}")
+        for w in self.wakes:
+            for msg in w.owner_messages:
+                msg_text = str(msg.get("text") or "")
+                for handle in sorted(self.decision_handles().values()):
+                    if _has_token(msg_text, handle):
+                        errors.append(f"case {self.id}/{w.id}: owner_message leaks decision handle {handle!r}")
 
         return errors
 

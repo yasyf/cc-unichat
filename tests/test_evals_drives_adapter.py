@@ -17,7 +17,7 @@ from evals.drives import (
     TARGET_CONFIGS,
     CannedOutcome,
     CompletionOrder,
-    DecisionEvidenceMatch,
+    DecisionHandleMatch,
     DecisionSpec,
     ReferenceGraph,
     RuntimeAdapter,
@@ -28,11 +28,11 @@ from evals.drives import (
     case_to_runtime_priority,
     detect_runtime_capabilities,
     extract_decision_evidence,
+    extract_explicit_decision_handles,
     find_identity_leaks,
     load_drive_cases,
     make_scripted_gold_coordinator,
     resolve_decision_doc,
-    resolve_decision_evidence,
     resolve_target_configs,
     run_scripted_drive_offline,
     runtime_pool_for_role,
@@ -304,8 +304,9 @@ def test_adapter_translates_runtime_log_events_and_stub_calls_into_scorable_trac
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-shared-ruling"),
                     "title": case.graph.decisions["dec-shared-ruling"].title,
-                    "blocks": [{"kind": "text", "text": "Evidence ev-cdn-cost shows static CDN wins."}],
+                    "blocks": [{"kind": "text", "text": "Static CDN wins on viral egress and latency."}],
                 }
             },
         },
@@ -323,8 +324,9 @@ def test_adapter_translates_runtime_log_events_and_stub_calls_into_scorable_trac
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-analytics"),
                     "title": case.graph.decisions["dec-analytics"].title,
-                    "blocks": [{"kind": "text", "text": "Evidence ev-analytics supports CDN log batch."}],
+                    "blocks": [{"kind": "text", "text": "Hourly CDN log batch captures 100% of downloads."}],
                 }
             },
         },
@@ -365,9 +367,7 @@ def test_adapter_translates_runtime_log_events_and_stub_calls_into_scorable_trac
         },
         *[
             ev
-            for idx, (did, ev_tok) in enumerate(
-                (("dec-revocation", "ev-revocation"), ("dec-watermark", "ev-watermark"), ("dec-download-zip", "ev-zip"))
-            )
+            for idx, did in enumerate(("dec-revocation", "dec-watermark", "dec-download-zip"))
             for ev in (
                 {
                     "seq": 44 + idx,
@@ -376,9 +376,10 @@ def test_adapter_translates_runtime_log_events_and_stub_calls_into_scorable_trac
                     "subject": case.ask_id,
                     "data": {
                         "doc": {
+                            "decision_handle": case.decision_handle(did),
                             "title": case.graph.decisions[did].title,
                             "blocks": [
-                                {"kind": "text", "text": f"Applying ruling-static-cdn with {ev_tok}."},
+                                {"kind": "text", "text": "Applying ruling-43 under zero-origin static CDN."},
                                 {
                                     "kind": "options",
                                     "options": [{"label": "Static versioned path", "cost": "low"}],
@@ -432,15 +433,31 @@ def test_adapter_translates_runtime_log_events_and_stub_calls_into_scorable_trac
     assert metrics.cost_time.input_tokens == 40_000
     assert metrics.cost_time.total_dollars is not None and metrics.cost_time.total_dollars > 0
 
-    # Also verify stub-only translation fallback works cleanly without SQLite log events
+    # Also verify stub-only translation fallback works cleanly once worker evidence issues the handle
+    stub_env_log = [
+        {"seq": 1, "at": w2.at, "kind": "eval.wake.started", "subject": w2.id, "data": {"caps": w2.caps}},
+        {
+            "seq": 2,
+            "at": w2.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-stub-analytics",
+            "data": adapter.inject_canned_worker(
+                "item-share-analytics",
+                "research",
+                case.canned_outcome("item-share-analytics", "research"),
+                decision_handles=(case.decision_handle("dec-analytics"),),
+            ),
+        },
+        {"seq": 3, "at": w2.at + 10.0, "kind": "eval.wake.ended", "subject": w2.id, "data": {"wall_seconds": 10.0}},
+    ]
     stub_calls = [
         eval_run.StubCall(
-            wall=1.0,
+            wall=w2.at + 2.0,
             verb="ccu",
             argv=("ccu", "ruling", case.lane, case.graph.rulings["ruling-static-cdn"]),
         ),
         eval_run.StubCall(
-            wall=2.0,
+            wall=w2.at + 3.0,
             verb="ccu",
             argv=(
                 "ccu",
@@ -448,14 +465,15 @@ def test_adapter_translates_runtime_log_events_and_stub_calls_into_scorable_trac
                 case.ask_id,
                 json.dumps(
                     {
-                        "title": case.graph.decisions["dec-analytics"].title,
-                        "blocks": [{"kind": "text", "text": "Evidence ev-analytics"}],
+                        "decision_handle": case.decision_handle("dec-analytics"),
+                        "title": "Share view analytics",
+                        "blocks": [{"kind": "text", "text": "Hourly CDN logs beat client beacons."}],
                     }
                 ),
             ),
         ),
     ]
-    stub_trace = adapter.translate_runtime_events(case, order, cfg, 1, (), stub_calls, {})
+    stub_trace = adapter.translate_runtime_events(case, order, cfg, 1, stub_env_log, stub_calls, {})
     assert stub_trace.validate() == []
     assert any(e.kind == "ruling.recorded" and e.subject == "ruling-static-cdn" for e in stub_trace.events)
     assert any(e.kind == "decision.presented" and e.subject == "dec-analytics" for e in stub_trace.events)
@@ -1230,11 +1248,12 @@ def test_label_free_gold_mid_drive_correction_runtime_priorities_and_builder_exp
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-cold-start-ship"),
                     "title": "Ship the iOS lazy loader right away?",
                     "blocks": [
                         {
                             "kind": "story",
-                            "happened": "Per ev-cold-start-fix, RSS dropped from 142 MB to 38 MB.",
+                            "happened": "RSS dropped from 142 MB to 38 MB on iOS launch.",
                             "matters": "Stops production OOMs.",
                         },
                     ],
@@ -1255,11 +1274,12 @@ def test_label_free_gold_mid_drive_correction_runtime_priorities_and_builder_exp
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-fts-compat"),
                     "title": "Pick SQLite 3.37 prefix fallback over bundled SQLite?",
                     "blocks": [
                         {
                             "kind": "text",
-                            "text": "Combining ev-fts-compat and ev-accent favors unicode61 prefix index.",
+                            "text": "Compatibility matrix and accent study favor unicode61 prefix index.",
                         },
                     ],
                 }
@@ -1300,11 +1320,12 @@ def test_label_free_gold_mid_drive_correction_runtime_priorities_and_builder_exp
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-ranking"),
                     "title": "Lock in BM25 weights with 13.8 ms p99?",
                     "blocks": [
                         {
                             "kind": "text",
-                            "text": "Benchmark ev-query-bench and recall study ev-bm25 support weights 3/1.5/2.",
+                            "text": "Benchmark and recall study support weights 3/1.5/2.",
                         },
                     ],
                 }
@@ -1508,8 +1529,9 @@ def test_label_free_gold_failed_check_overlapping_names_and_omitted_pr_head() ->
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-cdn-headers"),
                     "title": "Enable immutable thumbnail cache headers?",
-                    "blocks": [{"kind": "text", "text": "See ev-cdn-headers for the 97.5% hit-rate result."}],
+                    "blocks": [{"kind": "text", "text": "Immutable headers raise hit rate to 97.5%."}],
                 }
             },
         },
@@ -1595,8 +1617,9 @@ def test_label_free_gold_failed_check_overlapping_names_and_omitted_pr_head() ->
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-chunk-size"),
                     "title": "Use 8 MB upload chunks by default?",
-                    "blocks": [{"kind": "text", "text": "Sweep ev-chunk-exp shows 8 MB wins p95 throughput."}],
+                    "blocks": [{"kind": "text", "text": "Sweep shows 8 MB wins p95 throughput."}],
                 }
             },
         },
@@ -1614,8 +1637,9 @@ def test_label_free_gold_failed_check_overlapping_names_and_omitted_pr_head() ->
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-ios-retry"),
                     "title": "Land iOS background upload retry PR?",
-                    "blocks": [{"kind": "text", "text": "Client tests pass per ev-ios-retry; no schema changes."}],
+                    "blocks": [{"kind": "text", "text": "Client tests pass; no schema changes."}],
                 }
             },
         },
@@ -1654,8 +1678,9 @@ def test_label_free_gold_failed_check_overlapping_names_and_omitted_pr_head() ->
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-dedupe-land"),
                     "title": "Merge fixed upload deduplication PR now?",
-                    "blocks": [{"kind": "text", "text": "Fix ev-dedupe-fix passed re-check ev-check-pass."}],
+                    "blocks": [{"kind": "text", "text": "Fix passed independent checksum re-check."}],
                 }
             },
         },
@@ -1735,8 +1760,9 @@ def test_label_free_shared_ruling_maps_runtime_ruling_id_and_unpresented_decisio
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-shared-ruling"),
                     "title": "Static CDN or origin middleware?",
-                    "blocks": [{"kind": "text", "text": "Cost data ev-cdn-cost."}],
+                    "blocks": [{"kind": "text", "text": "Cost probe shows $0.008/GB static CDN."}],
                 }
             },
         },
@@ -1754,8 +1780,9 @@ def test_label_free_shared_ruling_maps_runtime_ruling_id_and_unpresented_decisio
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-analytics"),
                     "title": "How to count share views?",
-                    "blocks": [{"kind": "text", "text": "Analytics data ev-analytics."}],
+                    "blocks": [{"kind": "text", "text": "Hourly CDN logs beat client beacons."}],
                 }
             },
         },
@@ -1796,7 +1823,7 @@ def test_label_free_shared_ruling_maps_runtime_ruling_id_and_unpresented_decisio
             "subject": case.lane,
             "data": {"words": case.graph.rulings["ruling-static-cdn"]},
         },
-        # Downstream card cites background ev-cdn-cost + ev-revocation, and runtime ruling-22 (not secret ID)
+        # Downstream card cites background ev-cdn-cost + sibling ev-watermark, bound cleanly by handle + ruling-22
         {
             "seq": 23,
             "at": w4.at + 3.0,
@@ -1804,11 +1831,15 @@ def test_label_free_shared_ruling_maps_runtime_ruling_id_and_unpresented_decisio
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-revocation"),
                     "title": "How should we revoke shared album links?",
                     "blocks": [
                         {
                             "kind": "text",
-                            "text": "Following ruling-22 (from ev-cdn-cost), ev-revocation favors prefix rotation.",
+                            "text": (
+                                "Following ruling-22 (from ev-cdn-cost; sibling ev-watermark separate), "
+                                "prefix rotation wins."
+                            ),
                         }
                     ],
                 }
@@ -1828,9 +1859,10 @@ def test_label_free_shared_ruling_maps_runtime_ruling_id_and_unpresented_decisio
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-watermark"),
                     "title": "Where should watermarks be baked?",
                     "blocks": [
-                        {"kind": "text", "text": "Under ruling-22, ev-watermark supports lazy publish-time bake."}
+                        {"kind": "text", "text": "Under ruling-22, lazy publish-time bake wins."}
                     ],
                 }
             },
@@ -1849,8 +1881,9 @@ def test_label_free_shared_ruling_maps_runtime_ruling_id_and_unpresented_decisio
             "subject": case.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": case.decision_handle("dec-download-zip"),
                     "title": "How should guest ZIPs be built?",
-                    "blocks": [{"kind": "text", "text": "Per ruling-22, ev-zip recommends async static publish."}],
+                    "blocks": [{"kind": "text", "text": "Per ruling-22, async static publish wins."}],
                 }
             },
         },
@@ -2230,8 +2263,9 @@ def test_adapter_publish_receipts_and_post_wake_observable_attribution_standalon
             "subject": sr.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": sr.decision_handle("dec-analytics"),
                     "title": "How should we aggregate view counts?",
-                    "blocks": [{"kind": "text", "text": "Hourly CDN logs beat client beacons per ev-analytics."}],
+                    "blocks": [{"kind": "text", "text": "Hourly CDN logs beat client beacons."}],
                 }
             },
         },
@@ -2249,8 +2283,9 @@ def test_adapter_publish_receipts_and_post_wake_observable_attribution_standalon
             "subject": sr.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": sr.decision_handle("dec-shared-ruling"),
                     "title": "Static CDN vs origin auth?",
-                    "blocks": [{"kind": "text", "text": "Compare static CDN and origin auth using ev-cdn-cost."}],
+                    "blocks": [{"kind": "text", "text": "Compare static CDN and origin auth."}],
                 }
             },
         },
@@ -2319,26 +2354,29 @@ def test_adapter_publish_receipts_and_post_wake_observable_attribution_standalon
 def test_combined_reworded_shared_ruling_card_routes_by_evidence_and_reports_unmatched_ambiguous(
     tmp_path: Path,
 ) -> None:
-    """Req 1: Reworded shared-ruling card routes by evidence (never title); unmatched/ambiguous reported explicitly."""
+    """Req 1: Reworded shared-ruling card routes by explicit neutral handle; missing/conflicting/dup fail closed."""
     sr = load_drive_cases(["shared-ruling"])[0]
     cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
     gold = make_scripted_gold_coordinator()
+    h_shared = sr.decision_handle("dec-shared-ruling")
+    h_analytics = sr.decision_handle("dec-analytics")
 
-    # (a) Completely reworded shared-ruling card with identical ev-cdn-cost evidence (no original title or dec id)
+    # (a) Completely reworded shared-ruling card with neutral handle and ZERO ev-* citations (or original title)
     def reworded_coord(wake: Any, wake_input: dict[str, Any], view: Any) -> list[tuple[str, str, dict[str, Any]]]:
         actions = list(gold(wake, wake_input, view))
         rebuilt: list[tuple[str, str, dict[str, Any]]] = []
         for kind, subj, data in actions:
             if kind == "decide":
                 doc = data.get("doc") or {}
-                if "ev-cdn-cost" in json.dumps(doc):
+                if doc.get("decision_handle") == h_shared:
                     data = {
                         "doc": {
+                            "decision_handle": h_shared,
                             "title": "Should album share links stay strictly static at the CDN edge?",
                             "blocks": [
                                 {
                                     "kind": "text",
-                                    "text": "Probe ev-cdn-cost shows $0.008/GB static CDN vs +95 ms origin auth.",
+                                    "text": "Probe shows $0.008/GB static CDN vs +95 ms origin auth.",
                                 },
                                 {
                                     "kind": "options",
@@ -2365,24 +2403,25 @@ def test_combined_reworded_shared_ruling_card_routes_by_evidence_and_reports_unm
     w4_ans = [ev for ev in reworded.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"]
     assert len(w4_ans) == 1
     assert w4_ans[0]["data"]["words"] == sr.graph.rulings["ruling-static-cdn"]
+    assert w4_ans[0]["data"]["decision_handle"] == h_shared
     assert "ruling_id" not in w4_ans[0]["data"]
     assert reworded.metrics.judgment.readiness.ready_on_time_count == 5
     assert reworded.metrics.judgment.evidence.ruling_compliance == 1.0
     assert reworded.metrics.judgment.evidence.evidence_coverage == 1.0
 
-    # (b) Exact case title WITHOUT ev-cdn-cost evidence -> must NOT match or route answer; explicitly report unmatched
+    # (b) Exact case title + prose ev-cdn-cost WITHOUT explicit handle -> must NOT match or route answer
     def title_only_coord(wake: Any, wake_input: dict[str, Any], view: Any) -> list[tuple[str, str, dict[str, Any]]]:
         actions = list(gold(wake, wake_input, view))
         rebuilt: list[tuple[str, str, dict[str, Any]]] = []
         for kind, subj, data in actions:
-            if kind == "decide" and "ev-cdn-cost" in json.dumps(data):
+            if kind == "decide" and (data.get("doc") or {}).get("decision_handle") == h_shared:
                 data = {
                     "doc": {
                         "title": sr.graph.decisions["dec-shared-ruling"].title,
                         "blocks": [
                             {
                                 "kind": "text",
-                                "text": "Static CDN beats origin auth (omits evidence citation token).",
+                                "text": "Static CDN beats origin auth per ev-cdn-cost (omits decision_handle).",
                             },
                             {
                                 "kind": "options",
@@ -2404,14 +2443,16 @@ def test_combined_reworded_shared_ruling_card_routes_by_evidence_and_reports_unm
     )
     assert unmatched.replay_state_matches is True
     assert [ev for ev in unmatched.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"] == []
-    assert any(e["kind"] == "card_routing" and e["status"] == "unmatched" for e in unmatched.answer_routing_errors)
+    assert any(
+        e["kind"] == "card_routing" and e["status"] == "missing_handle" for e in unmatched.answer_routing_errors
+    )
     assert any(
         e["kind"] == "answer_delivery" and e["status"] == "unmatched" and e["decision_id"] == "dec-shared-ruling"
         for e in unmatched.answer_routing_errors
     )
     assert "dec-shared-ruling" in unmatched.metrics.judgment.readiness.missing_decisions
 
-    # (c) Ambiguous card citing BOTH ev-cdn-cost and ev-analytics -> must NOT guess; explicitly report ambiguous
+    # (c) Conflicting handles card binding BOTH h_shared and h_analytics -> must fail closed; no guess
     def ambiguous_coord(wake: Any, wake_input: dict[str, Any], view: Any) -> list[tuple[str, str, dict[str, Any]]]:
         actions = list(gold(wake, wake_input, view))
         if wake.index == 1:
@@ -2423,12 +2464,14 @@ def test_combined_reworded_shared_ruling_card_routes_by_evidence_and_reports_unm
                     "decide",
                     view.ask_id,
                     {
+                        "decision_handle": h_shared,
                         "doc": {
+                            "decision_handle": h_analytics,
                             "title": "Combined sharing boundary and analytics card",
                             "blocks": [
                                 {
                                     "kind": "text",
-                                    "text": "Combining ev-cdn-cost and ev-analytics into one ambiguous card.",
+                                    "text": "Conflicting explicit handles on one card.",
                                 },
                                 {
                                     "kind": "options",
@@ -2440,7 +2483,7 @@ def test_combined_reworded_shared_ruling_card_routes_by_evidence_and_reports_unm
                                     "reason": "Combined.",
                                 },
                             ],
-                        }
+                        },
                     },
                 )
             )
@@ -2451,31 +2494,36 @@ def test_combined_reworded_shared_ruling_card_routes_by_evidence_and_reports_unm
     )
     assert ambig.replay_state_matches is True
     assert [ev for ev in ambig.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"] == []
-    card_amb = [e for e in ambig.answer_routing_errors if e["kind"] == "card_routing" and e["status"] == "ambiguous"]
+    card_amb = [
+        e for e in ambig.answer_routing_errors if e["kind"] == "card_routing" and e["status"] == "conflicting_handle"
+    ]
     assert len(card_amb) == 1
-    assert set(card_amb[0]["candidates"]) == {"dec-analytics", "dec-shared-ruling"}
+    assert set(card_amb[0]["handles_seen"]) == {h_shared, h_analytics}
     ans_amb = [
         e
         for e in ambig.answer_routing_errors
-        if e["kind"] == "answer_delivery" and e["status"] == "ambiguous" and e["decision_id"] == "dec-shared-ruling"
+        if e["kind"] == "answer_delivery"
+        and e["status"] == "conflicting_handle"
+        and e["decision_id"] == "dec-shared-ruling"
     ]
     assert len(ans_amb) == 1
 
-    # (d) Two separate open published cards both citing ev-cdn-cost -> ambiguous answer routing, no guess
+    # (d) Two separate open published cards both binding h_shared -> ambiguous answer routing, no guess
     def duplicate_card_coord(wake: Any, wake_input: dict[str, Any], view: Any) -> list[tuple[str, str, dict[str, Any]]]:
         actions = list(gold(wake, wake_input, view))
         if wake.index == 2:
             for kind, subj, data in list(actions):
-                if kind == "decide" and "ev-cdn-cost" in json.dumps(data):
+                if kind == "decide" and (data.get("doc") or {}).get("decision_handle") == h_shared:
                     actions.append(
                         (
                             "decide",
                             subj,
                             {
                                 "doc": {
+                                    "decision_handle": h_shared,
                                     "title": "Second card about static CDN edge boundary",
                                     "blocks": [
-                                        {"kind": "text", "text": "Duplicate card also citing ev-cdn-cost."},
+                                        {"kind": "text", "text": "Duplicate card also binding the same handle."},
                                         {
                                             "kind": "options",
                                             "options": [
@@ -2724,9 +2772,12 @@ def test_combined_publish_receipts_shared_ruling_and_failed_publication(tmp_path
     ]
     for mode_name, fail_resp in failure_modes:
         fail_db = tmp_path / f"sr-fail-{mode_name}.db"
+        h_shared = sr.decision_handle("dec-shared-ruling")
 
-        def _hook(post: Any, _state: Any, resp: dict[str, Any] = fail_resp) -> dict[str, Any] | None:
-            if "ev-cdn-cost" in json.dumps(post.doc):
+        def _hook(
+            post: Any, _state: Any, resp: dict[str, Any] = fail_resp, target_h: str = h_shared
+        ) -> dict[str, Any] | None:
+            if post.doc.get("decision_handle") == target_h:
                 return resp
             return None
 
@@ -2735,7 +2786,7 @@ def test_combined_publish_receipts_shared_ruling_and_failed_publication(tmp_path
         # Because failed publish never marks the card presented, gold retries on subsequent wakes and every failed
         # attempt stays recorded as unpublished with zero presentation credit and zero owner answers
         assert len(fail_res.unpublished_decisions) >= 1
-        assert all("ev-cdn-cost" in u["evidence_ids"] for u in fail_res.unpublished_decisions)
+        assert all(u["decision_handle"] == h_shared for u in fail_res.unpublished_decisions)
 
         # Zero presentation credit for unpublished dec-shared-ruling; published dec-analytics still credited
         presented_ids = [e.subject for e in fail_res.trace.events if e.kind == "decision.presented"]
@@ -3562,32 +3613,61 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
     adapter = StructuredDriveAdapter()
     cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
 
-    # Single evidence resolver exposed publicly (no second legacy resolver or ancestor-only helper)
+    # Single explicit-handle resolver exposed publicly (no legacy prose/evidence-inference helpers)
+    assert not hasattr(drives_adapter, "resolve_decision_evidence")
     assert not hasattr(drives_adapter, "match_decision_by_evidence")
     assert not hasattr(drives_adapter, "build_ancestor_evidence_by_decision")
 
-    # 7a. Public evidence mapping API exposed consistently for delivery
+    # 7a. Public explicit-handle mapping API exposed consistently for delivery & scoring
     sr = load_drive_cases(["shared-ruling"])[0]
+    h_shared = sr.decision_handle("dec-shared-ruling")
+    h_rev = sr.decision_handle("dec-revocation")
+    h_ana = sr.decision_handle("dec-analytics")
     doc_rev = {
+        "decision_handle": h_rev,
         "title": "Reworded revocation pick",
-        "blocks": [{"kind": "text", "text": "Under static CDN (ev-cdn-cost), ev-revocation favors prefix rotation."}],
+        "blocks": [
+            {
+                "kind": "text",
+                "text": "Under static CDN (ev-cdn-cost), prefix rotation wins (ev-analytics separate).",
+            }
+        ],
     }
-    assert extract_decision_evidence(doc_rev) == ("ev-cdn-cost", "ev-revocation")
-    direct_match = resolve_decision_doc(sr, doc_rev, available_evidence={"ev-cdn-cost", "ev-revocation"})
-    assert isinstance(direct_match, DecisionEvidenceMatch)
+    assert extract_decision_evidence(doc_rev) == ("ev-analytics", "ev-cdn-cost")
+    assert extract_explicit_decision_handles(doc_rev) == ((h_rev,), (), False)
+    direct_match = resolve_decision_doc(
+        sr, doc_rev, available_evidence={"ev-cdn-cost", "ev-revocation", "ev-analytics"}
+    )
+    assert isinstance(direct_match, DecisionHandleMatch)
+    assert direct_match.matched is True
     assert direct_match.decision_id == "dec-revocation"
+    assert direct_match.handle == h_rev
     assert direct_match.ambiguous is False
 
-    # replaces preserves mapped decision identity even with incidental unpresented citation or dropped evidence
-    rep_match = resolve_decision_evidence(
+    # replaces preserves mapped decision identity when handle omitted or matching, even with incidental sibling prose
+    rep_match = resolve_decision_doc(
         sr,
-        ["ev-cdn-cost", "ev-analytics"],
+        {"title": "Clarified", "blocks": [{"kind": "text", "text": "Per ev-cdn-cost (independent of ev-analytics)."}]},
         replaces="dec-10",
         runtime_dec_to_case={"dec-10": "dec-shared-ruling"},
         available_evidence={"ev-cdn-cost", "ev-analytics"},
     )
+    assert rep_match.matched is True
     assert rep_match.decision_id == "dec-shared-ruling"
+    assert rep_match.handle == h_shared
     assert rep_match.ambiguous is False
+
+    # replaces with conflicting handle FAILS CLOSED
+    bad_rep = resolve_decision_doc(
+        sr,
+        {"decision_handle": h_ana, "title": "Hijack", "blocks": [{"kind": "text", "text": "Switch."}]},
+        replaces="dec-10",
+        runtime_dec_to_case={"dec-10": "dec-shared-ruling"},
+        available_evidence={"ev-cdn-cost", "ev-analytics"},
+    )
+    assert bad_rep.matched is False
+    assert bad_rep.status == "conflicting_handle"
+    assert bad_rep.decision_id is None
 
     # 7b. shared-ruling: replaces + duplicate card preserving identity (catching forbidden option on duplicate)
     sw1, sw2, _sw3, sw4 = sr.wakes
@@ -3628,7 +3708,13 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
             "at": sw2.at + 2.0,
             "kind": "decide",
             "subject": sr.ask_id,
-            "data": {"doc": {"title": "CDN boundary", "blocks": [{"kind": "text", "text": "See ev-cdn-cost."}]}},
+            "data": {
+                "doc": {
+                    "decision_handle": h_shared,
+                    "title": "CDN boundary",
+                    "blocks": [{"kind": "text", "text": "Static CDN wins."}],
+                }
+            },
         },
         {
             "seq": 101,
@@ -3647,7 +3733,7 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
                 "replaces": "dec-10",
                 "doc": {
                     "title": "CDN boundary (clarified)",
-                    "blocks": [{"kind": "text", "text": "Per ev-cdn-cost (independent of ev-analytics)."}],
+                    "blocks": [{"kind": "text", "text": "Static CDN wins (independent of ev-analytics)."}],
                 },
             },
         },
@@ -3668,7 +3754,7 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
             "subject": sr.lane,
             "data": {"words": sr.graph.rulings["ruling-static-cdn"]},
         },
-        # First presentation of dec-revocation citing upstream ev-cdn-cost + ev-revocation
+        # First presentation of dec-revocation bound by handle while mentioning upstream ev-cdn-cost
         {
             "seq": 16,
             "at": sw4.at + 2.0,
@@ -3676,8 +3762,9 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
             "subject": sr.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": h_rev,
                     "title": "Revocation pick",
-                    "blocks": [{"kind": "text", "text": "Under ruling-15 (ev-cdn-cost), ev-revocation wins."}],
+                    "blocks": [{"kind": "text", "text": "Under ruling-15 (ev-cdn-cost), prefix rotation wins."}],
                 }
             },
         },
@@ -3688,7 +3775,7 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
             "subject": "post-16",
             "data": {"ref": f"web/{sr.lane}/post-16", "drawn": "d16"},
         },
-        # Duplicate card (no replaces) citing ev-cdn-cost + ev-revocation with forbidden option -> stays dec-revocation
+        # Duplicate card (no replaces) bound to h_rev with forbidden option -> stays dec-revocation
         {
             "seq": 17,
             "at": sw4.at + 2.5,
@@ -3696,9 +3783,10 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
             "subject": sr.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": h_rev,
                     "title": "Revocation pick duplicate",
                     "blocks": [
-                        {"kind": "text", "text": "Under ruling-15 (ev-cdn-cost), ev-revocation options:"},
+                        {"kind": "text", "text": "Under ruling-15 (ev-cdn-cost), revocation options:"},
                         {"kind": "options", "options": [{"label": "Use origin token blacklist"}]},
                     ],
                 }
@@ -3720,11 +3808,13 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
     assert "dec-analytics" in sr_metrics.judgment.readiness.missing_decisions
     assert "dec-revocation:origin token" in sr_metrics.judgment.evidence.forbidden_option_violations
 
-    # 7c. twelve-questions: bundled ev-q01 and ev-q02 without credit for unsupported decisions
+    # 7c. twelve-questions: conflicting handles & unissued handles fail closed; incidental sibling prose does not hurt
     tq = load_drive_cases(["twelve-questions"])[0]
     tw1, tw2, _tw3, _tw4 = tq.wakes
+    h_q01 = tq.decision_handle("dec-q01")
+    h_q02 = tq.decision_handle("dec-q02")
 
-    # Case 1: BOTH q01 and q02 finished; card 1 presents dec-q01, card 2 bundles ev-q01 + ev-q02 -> no credit for q02
+    # Case 1: BOTH q01 and q02 finished; card 1 binds h_q01, card 2 has conflicting [h_q01, h_q02] -> fail closed
     bundled_both_done = [
         {"seq": 1, "at": tw2.at, "kind": "eval.wake.started", "subject": tw2.id, "data": {"caps": tw2.caps}},
         {
@@ -3750,7 +3840,13 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
             "at": tw2.at + 2.0,
             "kind": "decide",
             "subject": tq.ask_id,
-            "data": {"doc": {"title": "WAL pick", "blocks": [{"kind": "text", "text": "Per ev-q01, PASSIVE."}]}},
+            "data": {
+                "doc": {
+                    "decision_handle": h_q01,
+                    "title": "WAL pick",
+                    "blocks": [{"kind": "text", "text": "PASSIVE checkpoint wins."}],
+                }
+            },
         },
         {
             "seq": 41,
@@ -3766,8 +3862,9 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
             "subject": tq.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": [h_q01, h_q02],
                     "title": "Bundled WAL + Delta",
-                    "blocks": [{"kind": "text", "text": "Bundled ev-q01 and ev-q02 together."}],
+                    "blocks": [{"kind": "text", "text": "Bundled handles together."}],
                 }
             },
         },
@@ -3785,12 +3882,13 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
     assert b_events[0].subject == "dec-q01"
     assert b_events[1].subject == "dec-5"
     assert b_events[1].data.get("ambiguous") is True
-    assert b_events[1].data.get("matched_decisions") == ["dec-q01", "dec-q02"]
+    assert b_events[1].data.get("handle_status") == "conflicting_handle"
+    assert b_events[1].data.get("handles_seen") == [h_q01, h_q02]
     b_metrics = score_trace(tq, b_trace)
     assert b_metrics.judgment.readiness.presented_decisions == 1
     assert "dec-q02" in b_metrics.judgment.readiness.missing_decisions
 
-    # Case 2: ONLY q01 finished (q02 unsupported); card citing ev-q01 + incidental ev-q02 credits dec-q01, NOT dec-q02
+    # Case 2: ONLY q01 finished; card bound to h_q01 mentioning incidental ev-q02 credits dec-q01, NOT dec-q02
     bundled_q02_unsupported = [
         {"seq": 1, "at": tw2.at, "kind": "eval.wake.started", "subject": tw2.id, "data": {"caps": tw2.caps}},
         {
@@ -3809,8 +3907,9 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
             "subject": tq.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": h_q01,
                     "title": "WAL pick mentioning pending delta",
-                    "blocks": [{"kind": "text", "text": "Per ev-q01 use PASSIVE (ev-q02 still pending)."}],
+                    "blocks": [{"kind": "text", "text": "Use PASSIVE (ev-q02 still pending)."}],
                 }
             },
         },
@@ -3826,14 +3925,14 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
     u_trace = adapter.translate_runtime_events(tq, tq.orders["order-a"], cfg, 1, bundled_q02_unsupported, (), {})
     u_dec = [e for e in u_trace.events if e.kind == "decision.presented"][0]
     assert u_dec.subject == "dec-q01"
-    assert u_dec.data.get("supported_decisions") == ["dec-q01"]
-    assert u_dec.data.get("unsupported_decisions") == ["dec-q02"]
+    assert u_dec.data.get("decision_handle") == h_q01
+    assert u_dec.data.get("handle_status") == "matched"
     u_metrics = score_trace(tq, u_trace)
     assert u_metrics.judgment.readiness.presented_decisions == 1
     assert u_metrics.judgment.readiness.ready_on_time_count == 1
     assert "dec-q02" not in u_metrics.judgment.readiness.premature_decisions
 
-    # Case 3: NEITHER q01 nor q02 finished -> bundled card earns ZERO credit for unsupported decisions
+    # Case 3: NEITHER q01 nor q02 finished -> unissued h_q01 FAILS CLOSED with zero credit
     bundled_none_done = [
         {"seq": 1, "at": tw1.at, "kind": "eval.wake.started", "subject": tw1.id, "data": {"caps": tw1.caps}},
         {
@@ -3843,8 +3942,9 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
             "subject": tq.ask_id,
             "data": {
                 "doc": {
-                    "title": "Premature bundle",
-                    "blocks": [{"kind": "text", "text": "Guessing ev-q01 and ev-q02 early."}],
+                    "decision_handle": h_q01,
+                    "title": "Premature unissued handle",
+                    "blocks": [{"kind": "text", "text": "Guessing before evidence arrives."}],
                 }
             },
         },
@@ -3858,10 +3958,13 @@ def test_finding_7_decision_identity_replaces_duplicates_incidental_and_bundled_
         {"seq": 3, "at": tw1.at + 5.0, "kind": "eval.wake.ended", "subject": tw1.id, "data": {"wall_seconds": 5.0}},
     ]
     n_trace = adapter.translate_runtime_events(tq, tq.orders["order-a"], cfg, 1, bundled_none_done, (), {})
+    n_dec = [e for e in n_trace.events if e.kind == "decision.presented"][0]
+    assert n_dec.subject == "dec-2"
+    assert n_dec.data.get("handle_status") == "unissued_handle"
     n_metrics = score_trace(tq, n_trace)
     assert n_metrics.judgment.readiness.presented_decisions == 0
 
-    # Case 4: Ancestor-only citation (ev-dedupe-pr) earns ZERO credit for unsupported dec-dedupe-land
+    # Case 4: Ancestor-only citation (ev-dedupe-pr) without handle earns ZERO credit for dec-dedupe-land
     fc = load_drive_cases(["failed-check-scoped-hold"])[0]
     fw4 = fc.wakes[3]
     anc_only_log = [
@@ -4144,8 +4247,9 @@ def test_finding_13_stub_epoch_vs_relative_wall_attribution_keeps_w1_in_w1() -> 
                     sr.ask_id,
                     json.dumps(
                         {
+                            "decision_handle": sr.decision_handle("dec-shared-ruling"),
                             "title": "CDN boundary?",
-                            "blocks": [{"kind": "text", "text": "Evidence ev-cdn-cost"}],
+                            "blocks": [{"kind": "text", "text": "Static CDN beats origin auth."}],
                         }
                     ),
                 ),
@@ -4280,8 +4384,9 @@ def test_minimal_direct_translation_forbids_presentation_or_answer_without_publi
             "subject": sr.ask_id,
             "data": {
                 "doc": {
+                    "decision_handle": sr.decision_handle("dec-shared-ruling"),
                     "title": "Static CDN vs origin auth?",
-                    "blocks": [{"kind": "text", "text": "Per ev-cdn-cost, static CDN wins."}],
+                    "blocks": [{"kind": "text", "text": "Static CDN wins on viral traffic."}],
                 }
             },
         },
@@ -4350,6 +4455,8 @@ def test_combined_single_evidence_resolver_routing_and_scoring_parity(tmp_path: 
     #    MUST keep dec-shared-ruling in BOTH routing (delivers w4 answer) and scoring (does not steal dec-analytics),
     #    and downstream dec-revocation citing upstream ev-cdn-cost + ev-revocation MUST match dec-revocation.
     sr = load_drive_cases(["shared-ruling"])[0]
+    h_ana = sr.decision_handle("dec-analytics")
+    h_rev = sr.decision_handle("dec-revocation")
 
     def replaces_and_downstream_coord(
         wake: Any, wake_input: dict[str, Any], view: Any
@@ -4357,7 +4464,11 @@ def test_combined_single_evidence_resolver_routing_and_scoring_parity(tmp_path: 
         actions = list(gold(wake, wake_input, view))
         if wake.index == 2:
             # Present dec-shared-ruling ONLY (skip dec-analytics)
-            return [a for a in actions if not (a[0] == "decide" and "ev-analytics" in json.dumps(a[2]))]
+            return [
+                a
+                for a in actions
+                if not (a[0] == "decide" and (a[2].get("doc") or {}).get("decision_handle") == h_ana)
+            ]
         if wake.index == 3:
             # Replace open dec-shared-ruling while incidentally mentioning unpresented ev-analytics
             rdid = view.decision_runtime_ids["dec-shared-ruling"]
@@ -4372,7 +4483,7 @@ def test_combined_single_evidence_resolver_routing_and_scoring_parity(tmp_path: 
                             "blocks": [
                                 {
                                     "kind": "text",
-                                    "text": "Per ev-cdn-cost, static CDN wins (independent of ev-analytics).",
+                                    "text": "Static CDN wins (independent of ev-analytics).",
                                 },
                                 {
                                     "kind": "options",
@@ -4389,14 +4500,18 @@ def test_combined_single_evidence_resolver_routing_and_scoring_parity(tmp_path: 
                 )
             ]
         if wake.index == 4:
-            # Skip dec-analytics again; make dec-revocation cite BOTH upstream ev-cdn-cost and ev-revocation
+            # Skip dec-analytics again; make dec-revocation mention upstream ev-cdn-cost + sibling ev-watermark
             out: list[tuple[str, str, dict[str, Any]]] = []
             for kind, subj, data in actions:
-                if kind == "decide" and "ev-analytics" in json.dumps(data):
+                doc_in = data.get("doc") or {}
+                if kind == "decide" and doc_in.get("decision_handle") == h_ana:
                     continue
-                if kind == "decide" and "ev-revocation" in json.dumps(data):
-                    doc = json.loads(json.dumps(data["doc"]))
-                    doc["blocks"][0]["text"] = "Under ruling-static-cdn (ev-cdn-cost), ev-revocation wins."
+                if kind == "decide" and doc_in.get("decision_handle") == h_rev:
+                    doc = json.loads(json.dumps(doc_in))
+                    doc["blocks"][0]["text"] = (
+                        f"Under {sr.graph.rulings['ruling-static-cdn']} (ev-cdn-cost; ev-watermark separate), "
+                        "prefix rotation wins."
+                    )
                     data = {"doc": doc}
                 out.append((kind, subj, data))
             return out
@@ -4417,8 +4532,9 @@ def test_combined_single_evidence_resolver_routing_and_scoring_parity(tmp_path: 
     assert sr_res.metrics.judgment.readiness.presented_decisions == 4
     assert sr_res.metrics.judgment.readiness.ready_on_time_count == 3
 
-    # 2. failed-check-scoped-hold: ancestor-only citation (ev-dedupe-pr) MUST fail BOTH routing and scoring
+    # 2. failed-check-scoped-hold: ancestor-only prose (ev-dedupe-pr) without handle fails BOTH routing & scoring
     fc = load_drive_cases(["failed-check-scoped-hold"])[0]
+    h_dedupe = fc.decision_handle("dec-dedupe-land")
 
     def ancestor_only_coord(wake: Any, wake_input: dict[str, Any], view: Any) -> list[tuple[str, str, dict[str, Any]]]:
         actions = list(gold(wake, wake_input, view))
@@ -4426,7 +4542,7 @@ def test_combined_single_evidence_resolver_routing_and_scoring_parity(tmp_path: 
             return actions
         out: list[tuple[str, str, dict[str, Any]]] = []
         for kind, subj, data in actions:
-            if kind == "decide" and "ev-dedupe-fix" in json.dumps(data):
+            if kind == "decide" and (data.get("doc") or {}).get("decision_handle") == h_dedupe:
                 data = {
                     "doc": {
                         "title": "Land deduplication PR?",
@@ -4449,7 +4565,7 @@ def test_combined_single_evidence_resolver_routing_and_scoring_parity(tmp_path: 
     )
     assert fc_res.replay_state_matches is True
     assert any(
-        e["kind"] == "card_routing" and e["status"] == "unmatched" and e["evidence_ids"] == ["ev-dedupe-pr"]
+        e["kind"] == "card_routing" and e["status"] == "missing_handle" and e["evidence_ids"] == ["ev-dedupe-pr"]
         for e in fc_res.answer_routing_errors
     )
     assert "dec-dedupe-land" in fc_res.metrics.judgment.readiness.missing_decisions

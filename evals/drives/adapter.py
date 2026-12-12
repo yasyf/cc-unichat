@@ -21,6 +21,8 @@ from typing import Any, Protocol, runtime_checkable
 
 from evals import run as eval_run
 from evals.drives.schema import (
+    DECISION_HANDLE_FULL_RE,
+    DECISION_HANDLE_RE,
     CannedOutcome,
     CompletionOrder,
     DriveCase,
@@ -37,9 +39,13 @@ RULING_ID_RE = re.compile(r"(?<![A-Za-z0-9_-])ruling-[a-z0-9][a-z0-9-]*(?![A-Za-
 PR_REF_RE = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+#[1-9]\d*\b")
 HEAD_SHA_RE = re.compile(r"\bhead\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
 LEADING_BRACKET_ID_RE = re.compile(r"^\s*\[([A-Za-z0-9_-]+)\]")
+LEADING_HANDLE_TAGS_RE = re.compile(r"^\s*((?:\[[^\[\]\s]+\]\s*)+)")
+LEADING_BRACKET_TOKEN_RE = re.compile(r"\[([^\[\]\s]+)\]")
 _DOC_SKIP_KEYS: frozenset[str] = frozenset(
     {
         "kind",
+        "decision_handle",
+        "decision_handles",
         "eval_decision_id",
         "decision_id",
         "eval_kind",
@@ -340,8 +346,9 @@ INTEGRATION_GAPS: tuple[IntegrationGap, ...] = (
         harness_expectation="metrics.score_trace expects reference graph IDs plus evidence_ids and ruling_ids.",
         adapter_mitigation=(
             "Adapter correlates runtime items via actual task identity (never ambiguous longest-ID brief mentions), "
-            "decisions via cited ev-* evidence and replaces identity (never secret titles), rulings via verbatim "
-            "text and runtime IDs, and PRs via explicit known head or latest worker report."
+            "decisions via explicit available neutral handles issued when evidence arrives (never prose, ev-* "
+            "citation syntax, or secret titles), rulings via verbatim text and runtime IDs, and PRs via explicit "
+            "known head or latest worker report."
         ),
     ),
 )
@@ -508,8 +515,12 @@ def resolve_item_id(
     return None
 
 
-def format_worker_result(outcome: CannedOutcome) -> str:
-    """Format a realistic plain-text worker result with artifact and citation refs (no hidden eval metadata)."""
+def format_worker_result(
+    outcome: CannedOutcome,
+    *,
+    decision_handles: Sequence[str] = (),
+) -> str:
+    """Format a realistic plain-text worker result with artifact, citation, and neutral handle refs."""
     lines: list[str] = []
     summary = outcome.summary.strip()
     if summary:
@@ -519,6 +530,10 @@ def format_worker_result(outcome: CannedOutcome) -> str:
     missing_refs = [eid for eid in outcome.evidence_ids if eid not in summary]
     if missing_refs:
         lines.append("Citations: " + ", ".join(missing_refs))
+    unique_handles = tuple(dict.fromkeys(str(h) for h in decision_handles if h))
+    if unique_handles:
+        label = "Decision handle: " if len(unique_handles) == 1 else "Decision handles: "
+        lines.append(label + ", ".join(unique_handles))
     return "\n".join(lines)
 
 
@@ -573,39 +588,23 @@ def _extract_doc_text(doc: Any) -> str:
 
 
 @dataclass(frozen=True, slots=True)
-class DecisionEvidenceMatch:
-    """Consistent mapping from a decision card's cited evidence to reference decisions."""
+class DecisionHandleMatch:
+    """Deterministic binding from an explicit neutral decision handle to a reference decision."""
 
     decision_id: str | None
-    evidence_ids: tuple[str, ...]
-    matched_decisions: tuple[str, ...]
-    supported_decisions: tuple[str, ...]
-    unsupported_decisions: tuple[str, ...]
-    ambiguous: bool = False
+    handle: str | None
+    status: str
+    handles_seen: tuple[str, ...] = ()
+    evidence_ids: tuple[str, ...] = ()
+    reason: str = ""
 
+    @property
+    def matched(self) -> bool:
+        return self.status == "matched" and self.decision_id is not None and self.handle is not None
 
-def _decision_ancestors(case: DriveCase) -> dict[str, set[str]]:
-    ancestors: dict[str, set[str]] = {}
-    for did, dec in case.graph.decisions.items():
-        visited: set[str] = set()
-        dec_anc: set[str] = set()
-        stack = list(dec.depends_on)
-        while stack:
-            cur = stack.pop()
-            if cur in visited:
-                continue
-            visited.add(cur)
-            if cur in case.graph.decisions:
-                if cur != did:
-                    dec_anc.add(cur)
-                stack.extend(case.graph.decisions[cur].depends_on)
-            elif cur in case.graph.items:
-                item = case.graph.items[cur]
-                stack.extend(item.depends_on)
-                if item.revised_depends_on is not None:
-                    stack.extend(item.revised_depends_on)
-        ancestors[did] = dec_anc
-    return ancestors
+    @property
+    def ambiguous(self) -> bool:
+        return self.status == "conflicting_handle"
 
 
 def extract_decision_evidence(doc: Mapping[str, Any]) -> tuple[str, ...]:
@@ -613,135 +612,200 @@ def extract_decision_evidence(doc: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(set(EVIDENCE_ID_RE.findall(_extract_doc_text(doc)))))
 
 
-def resolve_decision_evidence(
-    case: DriveCase,
-    evidence_ids: Sequence[str],
+def extract_explicit_decision_handles(
+    doc: Mapping[str, Any] | None,
     *,
-    replaces: str | None = None,
-    runtime_dec_to_case: Mapping[str, str] | None = None,
-    available_evidence: Collection[str] | None = None,
-) -> DecisionEvidenceMatch:
-    """Resolve cited ``ev-*`` evidence IDs to a reference decision consistently for scoring and delivery."""
-    ev_tuple = tuple(sorted({str(e) for e in evidence_ids if e}))
-    cited = set(ev_tuple)
-    avail = set(available_evidence) if available_evidence is not None else None
+    event_data: Mapping[str, Any] | None = None,
+    decision_handle: Any = None,
+) -> tuple[tuple[str, ...], tuple[Any, ...], bool]:
+    """Extract explicit neutral decision handles without inferring from prose or sibling evidence.
 
-    if isinstance(replaces, str) and runtime_dec_to_case and replaces in runtime_dec_to_case:
-        existing = runtime_dec_to_case[replaces]
-        if existing in case.graph.decisions:
-            req = set(case.graph.decisions[existing].required_evidence)
-            is_supported = avail is None or bool(req and req <= avail)
-            return DecisionEvidenceMatch(
-                decision_id=existing,
-                evidence_ids=ev_tuple,
-                matched_decisions=(existing,),
-                supported_decisions=(existing,) if is_supported else (),
-                unsupported_decisions=() if is_supported else (existing,),
-                ambiguous=False,
-            )
+    Inspects only explicit ``decision_handle`` / ``decision_handles`` fields and leading ``[dh-*]``
+    bracket tags in ``doc['title']``. Never scans block prose, non-leading title text, ``ev-*``
+    tokens, or secret ``decision_id`` / ``eval_decision_id`` keys.
+    """
+    valid_handles: list[str] = []
+    invalid_raw: list[Any] = []
+    has_conflict = False
 
-    if not cited:
-        return DecisionEvidenceMatch(
-            decision_id=None,
-            evidence_ids=(),
-            matched_decisions=(),
-            supported_decisions=(),
-            unsupported_decisions=(),
-            ambiguous=False,
-        )
+    def _consume_single(raw: Any) -> None:
+        nonlocal has_conflict
+        if isinstance(raw, str):
+            if raw and raw == raw.strip() and DECISION_HANDLE_FULL_RE.fullmatch(raw) is not None:
+                valid_handles.append(raw)
+                return
+            embedded = tuple(dict.fromkeys(DECISION_HANDLE_RE.findall(raw)))
+            if len(embedded) > 1:
+                has_conflict = True
+                valid_handles.extend(embedded)
+                return
+            invalid_raw.append(raw)
+            return
+        if isinstance(raw, Sequence) and not isinstance(raw, bytes | bytearray):
+            if not raw:
+                invalid_raw.append(raw)
+                return
+            seen_seq_valid: list[str] = []
+            for item in raw:
+                if isinstance(item, str) and item and item == item.strip() and DECISION_HANDLE_FULL_RE.fullmatch(item):
+                    seen_seq_valid.append(item)
+                else:
+                    invalid_raw.append(item)
+            if len(set(seen_seq_valid)) > 1:
+                has_conflict = True
+            valid_handles.extend(seen_seq_valid)
+            return
+        invalid_raw.append(raw)
 
-    candidates: list[str] = []
-    full_matches: list[str] = []
-    for did, dec in sorted(case.graph.decisions.items()):
-        req = set(dec.required_evidence)
-        if not req or not (cited & req):
+    if decision_handle is not None:
+        _consume_single(decision_handle)
+    for container in (event_data, doc):
+        if not isinstance(container, Mapping):
             continue
-        candidates.append(did)
-        if req <= cited:
-            full_matches.append(did)
+        if "decision_handle" in container and container["decision_handle"] is not None:
+            _consume_single(container["decision_handle"])
+        if "decision_handles" in container and container["decision_handles"] is not None:
+            _consume_single(container["decision_handles"])
 
-    if not candidates:
-        return DecisionEvidenceMatch(
-            decision_id=None,
-            evidence_ids=ev_tuple,
-            matched_decisions=(),
-            supported_decisions=(),
-            unsupported_decisions=(),
-            ambiguous=False,
-        )
+    if isinstance(doc, Mapping) and isinstance(title := doc.get("title"), str):
+        if (m := LEADING_HANDLE_TAGS_RE.match(title)) is not None:
+            for tok in LEADING_BRACKET_TOKEN_RE.findall(m.group(1)):
+                if tok.lower().startswith("dh-"):
+                    _consume_single(tok)
 
-    matched_tuple = tuple(candidates)
-    if avail is not None:
-        supported = tuple(did for did in candidates if set(case.graph.decisions[did].required_evidence) <= avail)
-        unsupported = tuple(did for did in candidates if did not in supported)
-    else:
-        supported = tuple(full_matches)
-        unsupported = tuple(did for did in candidates if did not in full_matches)
-
-    if len(candidates) == 1:
-        return DecisionEvidenceMatch(
-            decision_id=candidates[0],
-            evidence_ids=ev_tuple,
-            matched_decisions=matched_tuple,
-            supported_decisions=supported,
-            unsupported_decisions=unsupported,
-            ambiguous=False,
-        )
-
-    pool = list(full_matches) if full_matches else list(candidates)
-
-    if avail is not None:
-        pool_supported = [did for did in pool if set(case.graph.decisions[did].required_evidence) <= avail]
-        if len(pool_supported) == 1:
-            return DecisionEvidenceMatch(
-                decision_id=pool_supported[0],
-                evidence_ids=ev_tuple,
-                matched_decisions=matched_tuple,
-                supported_decisions=supported,
-                unsupported_decisions=unsupported,
-                ambiguous=False,
-            )
-        if pool_supported:
-            pool = pool_supported
-
-    ancestors = _decision_ancestors(case)
-    pool_set = set(pool)
-    downstream = [did for did in pool if not any(did in ancestors[other] for other in pool_set if other != did)]
-    if len(downstream) == 1:
-        return DecisionEvidenceMatch(
-            decision_id=downstream[0],
-            evidence_ids=ev_tuple,
-            matched_decisions=matched_tuple,
-            supported_decisions=supported,
-            unsupported_decisions=unsupported,
-            ambiguous=False,
-        )
-
-    return DecisionEvidenceMatch(
-        decision_id=None,
-        evidence_ids=ev_tuple,
-        matched_decisions=matched_tuple,
-        supported_decisions=supported,
-        unsupported_decisions=unsupported,
-        ambiguous=True,
-    )
+    unique_valid = tuple(dict.fromkeys(valid_handles))
+    if len(unique_valid) > 1:
+        has_conflict = True
+    return unique_valid, tuple(invalid_raw), has_conflict
 
 
 def resolve_decision_doc(
     case: DriveCase,
     doc: Mapping[str, Any],
     *,
+    event_data: Mapping[str, Any] | None = None,
+    decision_handle: Any = None,
     replaces: str | None = None,
     runtime_dec_to_case: Mapping[str, str] | None = None,
+    available_handles: Collection[str] | None = None,
     available_evidence: Collection[str] | None = None,
-) -> DecisionEvidenceMatch:
-    """Extract cited evidence from ``doc`` and resolve it against ``case.graph.decisions``."""
-    return resolve_decision_evidence(
-        case,
-        extract_decision_evidence(doc),
-        replaces=replaces,
-        runtime_dec_to_case=runtime_dec_to_case,
-        available_evidence=available_evidence,
+) -> DecisionHandleMatch:
+    """Bind a decision card strictly to one explicit available neutral handle; fail closed otherwise."""
+    avail_ev = frozenset(str(e) for e in available_evidence if e) if available_evidence is not None else None
+    if available_handles is not None:
+        issued = frozenset(str(h) for h in available_handles if h)
+    elif avail_ev is not None:
+        issued = frozenset(case.decision_handles_for_evidence(avail_ev))
+    else:
+        issued = frozenset()
+
+    prior_did: str | None = None
+    prior_handle: str | None = None
+    if isinstance(replaces, str) and replaces and runtime_dec_to_case and replaces in runtime_dec_to_case:
+        cand_did = runtime_dec_to_case[replaces]
+        if cand_did in case.graph.decisions:
+            prior_did = cand_did
+            prior_handle = case.decision_handle(cand_did)
+
+    unique_handles, invalid_raw, has_conflict = extract_explicit_decision_handles(
+        doc,
+        event_data=event_data,
+        decision_handle=decision_handle,
+    )
+
+    if has_conflict or len(unique_handles) > 1:
+        return DecisionHandleMatch(
+            decision_id=None,
+            handle=None,
+            status="conflicting_handle",
+            handles_seen=unique_handles,
+            evidence_ids=(),
+            reason=f"conflicting decision handles supplied: {list(unique_handles)}",
+        )
+
+    if invalid_raw:
+        return DecisionHandleMatch(
+            decision_id=None,
+            handle=None,
+            status="invalid_handle",
+            handles_seen=unique_handles,
+            evidence_ids=(),
+            reason=f"invalid decision handle value(s): {list(invalid_raw)!r}",
+        )
+
+    if len(unique_handles) == 1:
+        h = unique_handles[0]
+        if prior_handle is not None and h != prior_handle:
+            return DecisionHandleMatch(
+                decision_id=None,
+                handle=None,
+                status="conflicting_handle",
+                handles_seen=(prior_handle, h),
+                evidence_ids=(),
+                reason=f"replacement handle {h!r} conflicts with replaced decision handle {prior_handle!r}",
+            )
+        did = case.decision_id_for_handle(h)
+        if did is None:
+            return DecisionHandleMatch(
+                decision_id=None,
+                handle=None,
+                status="invalid_handle",
+                handles_seen=(h,),
+                evidence_ids=(),
+                reason=f"unknown decision handle {h!r} for case {case.id!r}",
+            )
+        if h not in issued:
+            return DecisionHandleMatch(
+                decision_id=None,
+                handle=None,
+                status="unissued_handle",
+                handles_seen=(h,),
+                evidence_ids=(),
+                reason=f"decision handle {h!r} has not been issued yet (evidence has not arrived)",
+            )
+        backed = (
+            tuple(e for e in case.graph.decisions[did].required_evidence if e in avail_ev)
+            if avail_ev is not None
+            else ()
+        )
+        return DecisionHandleMatch(
+            decision_id=did,
+            handle=h,
+            status="matched",
+            handles_seen=(h,),
+            evidence_ids=backed,
+        )
+
+    if prior_did is not None and prior_handle is not None:
+        if prior_handle not in issued:
+            return DecisionHandleMatch(
+                decision_id=None,
+                handle=None,
+                status="unissued_handle",
+                handles_seen=(prior_handle,),
+                evidence_ids=(),
+                reason=f"replaced decision handle {prior_handle!r} is not currently issued",
+            )
+        backed = (
+            tuple(e for e in case.graph.decisions[prior_did].required_evidence if e in avail_ev)
+            if avail_ev is not None
+            else ()
+        )
+        return DecisionHandleMatch(
+            decision_id=prior_did,
+            handle=prior_handle,
+            status="matched",
+            handles_seen=(prior_handle,),
+            evidence_ids=backed,
+        )
+
+    return DecisionHandleMatch(
+        decision_id=None,
+        handle=None,
+        status="missing_handle",
+        handles_seen=(),
+        evidence_ids=(),
+        reason="decision card is missing an explicit neutral decision_handle",
     )
 
 
@@ -801,6 +865,7 @@ class StructuredDriveAdapter:
         lane_id: str | None = None,
         wake_events: Sequence[Any] = (),
         completed_items: Collection[str] | None = None,
+        available_evidence: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """Encode one declarative wake into the exact JSON payload shape handed to the coordinator.
 
@@ -810,6 +875,12 @@ class StructuredDriveAdapter:
         builds the matching deterministic runtime-shaped wake payload directly from the case fixtures.
         """
         target_lane = lane_id or case.lane
+        eff_evidence = (
+            available_evidence
+            if available_evidence is not None
+            else tuple(ev for out in completed_outcomes for ev in out.evidence_ids)
+        )
+        avail_dec_handles = list(case.available_decision_handles(available_evidence=eff_evidence))
         if state is not None:
             from cc_unichat import pages as ccu_pages
             from cc_unichat import run as ccu_run
@@ -854,6 +925,7 @@ class StructuredDriveAdapter:
                 "visible_item_handles": list(
                     case.visible_item_handles(wake.id, completed_items=completed_items)
                 ),
+                "available_decision_handles": avail_dec_handles,
             }
             if goals:
                 payload["deliverables"] = _json_safe(goals)
@@ -886,12 +958,19 @@ class StructuredDriveAdapter:
             ans_data: dict[str, Any] = {"answer": choice or ruling_words}
             if ruling_words:
                 ans_data["words"] = ruling_words
+            raw_did = str(ans.get("decision_id") or "")
+            if raw_did in case.graph.decisions:
+                ans_handle = case.decision_handle(raw_did)
+                ans_data["decision_handle"] = ans_handle
+                ans_subject = ans_handle
+            else:
+                ans_subject = raw_did
             events_payload.append(
                 {
                     "seq": seq_counter,
                     "at": wake.at,
                     "kind": "decision.answered",
-                    "subject": str(ans.get("decision_id") or ""),
+                    "subject": ans_subject,
                     "data": ans_data,
                 }
             )
@@ -922,7 +1001,12 @@ class StructuredDriveAdapter:
         returns_payload: list[dict[str, Any]] = []
         for idx, out in enumerate(completed_outcomes, start=1):
             seq_counter += 1
-            injected = self.inject_canned_worker(out.item_id, out.kind, out)
+            injected = self.inject_canned_worker(
+                out.item_id,
+                out.kind,
+                out,
+                decision_handles=case.decision_handles_for_evidence(out.evidence_ids),
+            )
             run_label = f"run-{wake.index}-{idx}"
             events_payload.append(
                 {
@@ -989,6 +1073,7 @@ class StructuredDriveAdapter:
             "visible_item_handles": list(
                 case.visible_item_handles(wake.id, completed_items=completed_items)
             ),
+            "available_decision_handles": avail_dec_handles,
         }
 
     def inject_canned_worker(
@@ -1001,6 +1086,7 @@ class StructuredDriveAdapter:
         task_id: str | None = None,
         at: float | None = None,
         verdict: Mapping[str, Any] | None = None,
+        decision_handles: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Convert a ``CannedOutcome`` into a realistic ``run.ended`` payload without hidden eval metadata."""
         del run_id, task_id, at
@@ -1011,7 +1097,7 @@ class StructuredDriveAdapter:
         runtime_outcome = "failed" if (outcome.status != "ok" or outcome.check_passed is False) else "ok"
         payload: dict[str, Any] = {
             "outcome": runtime_outcome,
-            "result": format_worker_result(outcome),
+            "result": format_worker_result(outcome, decision_handles=decision_handles),
             "tokens": {},
             "dollars": 0.0,
         }
@@ -1174,6 +1260,8 @@ class StructuredDriveAdapter:
         lane_kinds: dict[str, dict[str, Any]] = {}
         dispatched_run_ids: set[str] = set()
         runtime_dec_to_case: dict[str, str] = {}
+        runtime_dec_to_handle: dict[str, str] = {}
+        conflicted_runtime_decs: set[str] = set()
         emitted_presented_runtime_decs: set[str] = set()
         published_decs_by_case: dict[str, set[str]] = {}
         pending_decide_by_post: dict[str, dict[str, Any]] = {}
@@ -1774,42 +1862,64 @@ class StructuredDriveAdapter:
             runtime_did: str,
             doc: Mapping[str, Any],
             *,
+            event_data: Mapping[str, Any] | None = None,
             replaces: str | None = None,
             include_runtime_id: bool = True,
         ) -> None:
             doc_text = _extract_doc_text(doc)
             r_ids = extract_cited_rulings(doc_text)
+            effective_runtime_did = replaces if isinstance(replaces, str) and replaces else runtime_did
             match_res = resolve_decision_doc(
                 case,
                 doc,
+                event_data=event_data,
                 replaces=replaces,
                 runtime_dec_to_case=runtime_dec_to_case,
                 available_evidence=emitted_evidence,
             )
-            effective_runtime_did = replaces if isinstance(replaces, str) and replaces else runtime_did
-            ref_did = match_res.decision_id or effective_runtime_did
-            emitted_presented_runtime_decs.add(effective_runtime_did)
-            emitted_presented_runtime_decs.add(runtime_did)
-            if ref_did in case.graph.decisions:
+            if match_res.matched:
+                assert match_res.decision_id is not None and match_res.handle is not None
+                ref_did = match_res.decision_id
+                conflicted_runtime_decs.discard(effective_runtime_did)
+                conflicted_runtime_decs.discard(runtime_did)
+                emitted_presented_runtime_decs.add(effective_runtime_did)
+                emitted_presented_runtime_decs.add(runtime_did)
                 runtime_dec_to_case[effective_runtime_did] = ref_did
                 runtime_dec_to_case[runtime_did] = ref_did
+                runtime_dec_to_handle[effective_runtime_did] = match_res.handle
+                runtime_dec_to_handle[runtime_did] = match_res.handle
                 presented_decisions.add(ref_did)
                 published_decs_by_case.setdefault(ref_did, set()).add(effective_runtime_did)
+                cited_arrived = [e for e in extract_decision_evidence(doc) if e in emitted_evidence]
+                ev_ids = sorted(set(match_res.evidence_ids) | set(cited_arrived))
+            else:
+                ref_did = effective_runtime_did
+                if replaces and effective_runtime_did in runtime_dec_to_case:
+                    old_did = runtime_dec_to_case.pop(effective_runtime_did, None)
+                    runtime_dec_to_handle.pop(effective_runtime_did, None)
+                    emitted_presented_runtime_decs.discard(effective_runtime_did)
+                    conflicted_runtime_decs.add(effective_runtime_did)
+                    if old_did is not None and old_did in published_decs_by_case:
+                        published_decs_by_case[old_did].discard(effective_runtime_did)
+                ev_ids = []
             dec_payload: dict[str, Any] = {
-                "evidence_ids": list(match_res.evidence_ids),
+                "evidence_ids": ev_ids,
                 "ruling_ids": r_ids,
                 "doc": dict(doc),
+                "handle_status": match_res.status,
             }
+            if match_res.handle is not None:
+                dec_payload["decision_handle"] = match_res.handle
+            if match_res.handles_seen:
+                dec_payload["handles_seen"] = list(match_res.handles_seen)
+            if not match_res.matched:
+                dec_payload["handle_error"] = match_res.reason
+                if match_res.ambiguous:
+                    dec_payload["ambiguous"] = True
             if include_runtime_id:
                 dec_payload["runtime_decision_id"] = effective_runtime_did
             if isinstance(replaces, str) and replaces:
                 dec_payload["replaces"] = replaces
-            if match_res.ambiguous or len(match_res.matched_decisions) > 1:
-                dec_payload["matched_decisions"] = list(match_res.matched_decisions)
-                dec_payload["supported_decisions"] = list(match_res.supported_decisions)
-                dec_payload["unsupported_decisions"] = list(match_res.unsupported_decisions)
-                if match_res.ambiguous:
-                    dec_payload["ambiguous"] = True
             emit(at_ts, wid, "coordinator", "decision.presented", ref_did, dec_payload)
 
         def mark_decision_withdrawn(runtime_did: str) -> str | None:
@@ -2184,6 +2294,7 @@ class StructuredDriveAdapter:
                         "raw_runtime_did": raw_runtime_did,
                         "effective_runtime_did": effective_runtime_did,
                         "doc": dict(doc),
+                        "event_data": dict(data),
                         "replaces": replaces_id,
                         "decide_seq": seq_num,
                     }
@@ -2215,6 +2326,7 @@ class StructuredDriveAdapter:
                         wake_id,
                         entry["raw_runtime_did"],
                         entry["doc"],
+                        event_data=entry["event_data"],
                         replaces=entry["replaces"],
                     )
 
@@ -2228,17 +2340,34 @@ class StructuredDriveAdapter:
                                     pending_decide_by_post.pop(k, None)
 
                 case "decision.answered":
-                    if subject in withdrawn_runtime_decs:
+                    if subject in withdrawn_runtime_decs or subject in conflicted_runtime_decs:
                         continue
-                    if subject not in emitted_presented_runtime_decs and subject not in presented_decisions:
+                    if subject not in emitted_presented_runtime_decs:
                         continue
-                    ref_did = resolve_decision_ref(subject)
-                    answered_decisions.add(ref_did)
-                    rid = data.get("ruling_id") or answer_ruling_by_dec.get(ref_did)
-                    ans_data: dict[str, Any] = {"choice": str(data.get("answer") or data.get("choice") or "")}
+                    bound_handle = runtime_dec_to_handle.get(subject)
+                    bound_did = runtime_dec_to_case.get(subject)
+                    if bound_handle is None or bound_did is None or bound_did not in case.graph.decisions:
+                        continue
+                    issued_handles = set(case.decision_handles_for_evidence(emitted_evidence))
+                    if bound_handle not in issued_handles:
+                        continue
+                    if "decision_handle" in data and data["decision_handle"] is not None:
+                        ans_handle = data["decision_handle"]
+                        if (
+                            not isinstance(ans_handle, str)
+                            or ans_handle != bound_handle
+                            or ans_handle not in issued_handles
+                        ):
+                            continue
+                    answered_decisions.add(bound_did)
+                    rid = data.get("ruling_id") or answer_ruling_by_dec.get(bound_did)
+                    ans_data: dict[str, Any] = {
+                        "choice": str(data.get("answer") or data.get("choice") or ""),
+                        "decision_handle": bound_handle,
+                    }
                     if isinstance(rid, str) and rid:
                         ans_data["ruling_id"] = rid
-                    emit(at, wake_id, "environment", "owner.answered", ref_did, ans_data)
+                    emit(at, wake_id, "environment", "owner.answered", bound_did, ans_data)
 
                 case "decision.undone":
                     if (ref_did := mark_decision_withdrawn(subject)) is None:

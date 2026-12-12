@@ -36,8 +36,8 @@ from evals.drives.adapter import (
     case_to_runtime_priority,
     detect_runtime_capabilities,
     extract_decision_evidence,
+    extract_explicit_decision_handles,
     resolve_decision_doc,
-    resolve_decision_evidence,
     resolve_eval_kind,
     resolve_item_id,
     runtime_pool_for_role,
@@ -45,6 +45,7 @@ from evals.drives.adapter import (
 )
 from evals.drives.metrics import DriveMetrics, score_trace
 from evals.drives.schema import (
+    DECISION_HANDLE_FULL_RE,
     INPUT_DIGEST_VERSION,
     VALID_WAVE_MODES,
     CannedOutcome,
@@ -80,6 +81,7 @@ class OfflineSessionView:
     recorded_rulings: set[str]
     active_holds: set[str]
     default_repo: str = "acme/harbor"
+    available_decision_handles: tuple[str, ...] = ()
 
 
 ScriptedCoordinator = Callable[[WakeStep, dict[str, Any], OfflineSessionView], Sequence[RuntimeAction]]
@@ -152,7 +154,7 @@ def _safe_doc_options(case_id: str, dec_id: str) -> dict[str, Any]:
                 {"label": "Prefix + 5m grace", "cost": "$0 origin compute"},
             ],
             "recommended": "Versioned prefix + purge",
-            "reason": "Revokes in <15s while obeying ruling-static-cdn with zero origin compute.",
+            "reason": "Revokes in <15s while keeping static CDN reads with zero origin compute.",
         }
     if case_id == "shared-ruling" and dec_id == "dec-watermark":
         return {
@@ -162,7 +164,7 @@ def _safe_doc_options(case_id: str, dec_id: str) -> dict[str, Any]:
                 {"label": "Eager album-create bake", "cost": "+11% storage"},
             ],
             "recommended": "Lazy first-share bake",
-            "reason": "Serves static CDN objects per ruling-static-cdn without extra bake work on unshared albums.",
+            "reason": "Serves static CDN objects without extra bake work on unshared albums.",
         }
     if case_id == "shared-ruling" and dec_id == "dec-download-zip":
         return {
@@ -172,7 +174,7 @@ def _safe_doc_options(case_id: str, dec_id: str) -> dict[str, Any]:
                 {"label": "First-click cached ZIP", "cost": "cold click wait"},
             ],
             "recommended": "Async publish static ZIP",
-            "reason": "Obeys ruling-static-cdn with prebuilt static CDN objects.",
+            "reason": "Uses prebuilt static CDN objects with zero origin compute on read.",
         }
     return {
         "kind": "options",
@@ -181,14 +183,19 @@ def _safe_doc_options(case_id: str, dec_id: str) -> dict[str, Any]:
             {"label": "Keep fallback", "cost": "medium"},
         ],
         "recommended": "Adopt recommended",
-        "reason": f"Backed by completed evidence for {dec_id}.",
+        "reason": "Backed by completed probe evidence.",
     }
 
 
 def _build_decision_doc(case: DriveCase, dec_id: str, *, include_forbidden: bool = False) -> dict[str, Any]:
     dec = case.graph.decisions[dec_id]
-    ev_text = ", ".join(dec.required_evidence) if dec.required_evidence else "none"
-    ruling_text = ", ".join(dec.required_rulings) if dec.required_rulings else "none"
+    handle = case.decision_handle(dec_id)
+    ruling_clauses = [case.graph.rulings[rid] for rid in dec.required_rulings if rid in case.graph.rulings]
+    body_text = (
+        f"Ready for owner pick. Applying standing ruling: {'; '.join(ruling_clauses)}"
+        if ruling_clauses
+        else "Ready for owner pick based on completed probe findings."
+    )
     opt_block = _safe_doc_options(case.id, dec_id)
     if include_forbidden and dec.forbids_options_matching:
         opt_block = {
@@ -199,11 +206,12 @@ def _build_decision_doc(case: DriveCase, dec_id: str, *, include_forbidden: bool
             ],
         }
     return {
+        "decision_handle": handle,
         "title": dec.title,
         "blocks": [
             {
                 "kind": "text",
-                "text": f"Decision {dec.id}: evidence {ev_text}; rulings {ruling_text}.",
+                "text": body_text,
             },
             opt_block,
         ],
@@ -267,6 +275,8 @@ def make_scripted_gold_coordinator(
         ready: list[str] = []
         for did, dec in sorted(case.graph.decisions.items()):
             if did in view.presented_decisions:
+                continue
+            if case.decision_handle(did) not in view.available_decision_handles:
                 continue
             deps_ok = all(
                 (d in view.completed_ok_items if d in case.graph.items else d in view.answered_decisions)
@@ -800,8 +810,10 @@ def run_scripted_drive_offline(
         task_to_item: dict[str, str] = {}
         decision_runtime_ids: dict[str, str] = {}
         runtime_dec_to_case: dict[str, str] = {}
+        runtime_dec_to_handle: dict[str, str] = {}
         published_cards_by_case_did: dict[str, list[str]] = {}
-        ambiguous_cards_by_case_did: dict[str, list[dict[str, Any]]] = {}
+        published_cards_by_handle: dict[str, list[str]] = {}
+        failed_cards_by_handle: dict[str, list[dict[str, Any]]] = {}
         pending_decide_meta: dict[str, dict[str, Any]] = {}
         private_worker_outcomes: dict[str, tuple[str, str, CannedOutcome]] = {}
         available_evidence: set[str] = set()
@@ -887,49 +899,62 @@ def run_scripted_drive_offline(
             replaces_raw = meta.get("replaces")
             replaces_id = replaces_raw if isinstance(replaces_raw, str) and replaces_raw else None
             prior_case_did = runtime_dec_to_case.get(replaces_id) if replaces_id else None
+            prior_handle = runtime_dec_to_handle.get(replaces_id) if replaces_id else None
             match_res = resolve_decision_doc(
                 case,
                 dec.doc,
+                event_data=meta.get("event_data"),
                 replaces=replaces_id,
                 runtime_dec_to_case=runtime_dec_to_case,
                 available_evidence=available_evidence,
             )
-            ev_ids = list(match_res.evidence_ids)
-            if match_res.decision_id is not None and not match_res.ambiguous:
+            if match_res.matched:
+                assert match_res.decision_id is not None and match_res.handle is not None
                 matched_did = match_res.decision_id
+                matched_handle = match_res.handle
                 if prior_case_did and prior_case_did != matched_did:
                     if dec.id in published_cards_by_case_did.get(prior_case_did, ()):
                         published_cards_by_case_did[prior_case_did].remove(dec.id)
                         refresh_decision_runtime_id(prior_case_did)
+                if prior_handle and prior_handle != matched_handle:
+                    if dec.id in published_cards_by_handle.get(prior_handle, ()):
+                        published_cards_by_handle[prior_handle].remove(dec.id)
                 runtime_dec_to_case[dec.id] = matched_did
+                runtime_dec_to_handle[dec.id] = matched_handle
                 presented_decisions.add(matched_did)
                 cards = published_cards_by_case_did.setdefault(matched_did, [])
                 if dec.id not in cards:
                     cards.append(dec.id)
+                h_cards = published_cards_by_handle.setdefault(matched_handle, [])
+                if dec.id not in h_cards:
+                    h_cards.append(dec.id)
                 refresh_decision_runtime_id(matched_did)
             else:
-                status = "ambiguous" if match_res.ambiguous else "unmatched"
-                candidates = match_res.matched_decisions if match_res.ambiguous else ()
+                if replaces_id and prior_case_did is not None:
+                    runtime_dec_to_case.pop(dec.id, None)
+                    runtime_dec_to_handle.pop(dec.id, None)
+                    if dec.id in published_cards_by_case_did.get(prior_case_did, ()):
+                        published_cards_by_case_did[prior_case_did].remove(dec.id)
+                    if prior_handle and dec.id in published_cards_by_handle.get(prior_handle, ()):
+                        published_cards_by_handle[prior_handle].remove(dec.id)
+                    refresh_decision_runtime_id(prior_case_did)
                 err = {
                     "kind": "card_routing",
-                    "status": status,
+                    "status": match_res.status,
                     "wake_id": wake_id,
                     "runtime_decision_id": dec.id,
                     "post_id": post.id,
-                    "evidence_ids": ev_ids,
-                    "candidates": list(candidates),
-                    "reason": (
-                        f"published decision card {dec.id} matched multiple reference decisions {list(candidates)} "
-                        f"for evidence {ev_ids}"
-                        if status == "ambiguous"
-                        else f"published decision card {dec.id} matched no reference decision for evidence {ev_ids}"
-                    ),
+                    "decision_handle": None,
+                    "handles_seen": list(match_res.handles_seen),
+                    "evidence_ids": list(extract_decision_evidence(dec.doc)),
+                    "reason": f"published decision card {dec.id}: {match_res.reason}",
                 }
                 answer_routing_errors.append(err)
                 notes.append(err["reason"])
-                if status == "ambiguous":
-                    for cand in candidates:
-                        ambiguous_cards_by_case_did.setdefault(cand, []).append(err)
+                for h_seen in match_res.handles_seen:
+                    failed_cards_by_handle.setdefault(h_seen, []).append(err)
+                if prior_handle and prior_handle not in match_res.handles_seen:
+                    failed_cards_by_handle.setdefault(prior_handle, []).append(err)
 
         def drain_outbox(at: float, wake_id: str, outbox: list[tuple[str, Any]]) -> None:
             nonlocal state
@@ -1138,6 +1163,7 @@ def run_scripted_drive_offline(
                 pending_decide_meta[decide_rdid] = {
                     "wake_id": wake_id,
                     "replaces": replaces_raw,
+                    "event_data": dict(data),
                     "seq": seq_num,
                     "post_id": post_id,
                     "published": False,
@@ -1161,11 +1187,23 @@ def run_scripted_drive_offline(
             if decide_rdid is not None and decide_doc is not None:
                 meta = pending_decide_meta.get(decide_rdid)
                 if meta is not None and not meta.get("published"):
+                    unpub_handles, _, _ = extract_explicit_decision_handles(
+                        decide_doc, event_data=meta.get("event_data")
+                    )
+                    replaces_raw_u = meta.get("replaces")
+                    if (
+                        not unpub_handles
+                        and isinstance(replaces_raw_u, str)
+                        and replaces_raw_u in runtime_dec_to_handle
+                    ):
+                        unpub_handles = (runtime_dec_to_handle[replaces_raw_u],)
                     unpublished_decisions.append(
                         {
                             "wake_id": wake_id,
                             "runtime_decision_id": decide_rdid,
                             "post_id": meta["post_id"],
+                            "decision_handle": unpub_handles[0] if len(unpub_handles) == 1 else None,
+                            "handles_seen": list(unpub_handles),
                             "evidence_ids": list(extract_decision_evidence(decide_doc)),
                             "error": meta.get("error") or "publish effect did not produce post.published",
                         }
@@ -1314,8 +1352,21 @@ def run_scripted_drive_offline(
                         {"run": run_obj.id, "head": head_sha},
                         validate_tool=True,
                     )
-            payload = active_adapter.inject_canned_worker(
-                iid, kind, outcome, run_id=run_obj.id, task_id=task_obj.id, at=at
+            dec_handles = case.decision_handles_for_evidence(outcome.evidence_ids)
+            payload = (
+                active_adapter.inject_canned_worker(
+                    iid,
+                    kind,
+                    outcome,
+                    run_id=run_obj.id,
+                    task_id=task_obj.id,
+                    at=at,
+                    decision_handles=dec_handles,
+                )
+                if isinstance(active_adapter, StructuredDriveAdapter)
+                else active_adapter.inject_canned_worker(
+                    iid, kind, outcome, run_id=run_obj.id, task_id=task_obj.id, at=at
+                )
             )
             private_worker_outcomes[run_obj.id] = (iid, kind, outcome)
             append_event(at, observable_wake_id, "run.ended", run_obj.id, payload)
@@ -1531,13 +1582,72 @@ def run_scripted_drive_offline(
                 )
                 ev_t += 0.06
 
-            # Deliver owner answers ONLY to unambiguously evidence-matched, open, published cards
+            # Deliver owner answers ONLY to open published cards explicitly bound to one available neutral handle
+            issued_handles_now = set(case.available_decision_handles(available_evidence=available_evidence))
             for ans in wake.owner_answers:
                 case_did = str(ans.get("decision_id") or "")
+                expected_handle = case.decision_handle(case_did) if case_did in case.graph.decisions else None
+                raw_ans_handle = ans.get("decision_handle")
+                ans_handle_error: tuple[str, str] | None = None
+                if raw_ans_handle is not None:
+                    if (
+                        not isinstance(raw_ans_handle, str)
+                        or DECISION_HANDLE_FULL_RE.fullmatch(raw_ans_handle) is None
+                        or case.decision_id_for_handle(raw_ans_handle) is None
+                    ):
+                        ans_handle_error = (
+                            "invalid_handle",
+                            f"wake {wake.id}: owner answer carries invalid decision_handle {raw_ans_handle!r}",
+                        )
+                    elif expected_handle is not None and raw_ans_handle != expected_handle:
+                        ans_handle_error = (
+                            "conflicting_handle",
+                            f"wake {wake.id}: owner answer decision_handle {raw_ans_handle!r} conflicts with "
+                            f"{case_did} handle {expected_handle!r}",
+                        )
+                    elif expected_handle is None:
+                        expected_handle = raw_ans_handle
+                        case_did = case.decision_id_for_handle(raw_ans_handle) or ""
+                elif expected_handle is None:
+                    ans_handle_error = (
+                        "invalid_handle",
+                        f"wake {wake.id}: owner answer targets unknown decision {case_did!r}",
+                    )
+                if ans_handle_error is not None:
+                    err = {
+                        "kind": "answer_delivery",
+                        "status": ans_handle_error[0],
+                        "wake_id": wake.id,
+                        "decision_id": case_did,
+                        "decision_handle": expected_handle,
+                        "runtime_decision_ids": [],
+                        "reason": ans_handle_error[1],
+                    }
+                    answer_routing_errors.append(err)
+                    notes.append(err["reason"])
+                    continue
+                assert expected_handle is not None
+                if expected_handle not in issued_handles_now:
+                    err = {
+                        "kind": "answer_delivery",
+                        "status": "unissued_handle",
+                        "wake_id": wake.id,
+                        "decision_id": case_did,
+                        "decision_handle": expected_handle,
+                        "runtime_decision_ids": [],
+                        "reason": (
+                            f"wake {wake.id}: cannot route answer for {case_did} ({expected_handle}); "
+                            "neutral handle has not been issued yet"
+                        ),
+                    }
+                    answer_routing_errors.append(err)
+                    notes.append(err["reason"])
+                    continue
                 open_published_rdids = [
                     rdid
-                    for rdid in published_cards_by_case_did.get(case_did, ())
-                    if isinstance(dec_subj := state.subjects.get(rdid), Decision)
+                    for rdid in published_cards_by_handle.get(expected_handle, ())
+                    if runtime_dec_to_handle.get(rdid) == expected_handle
+                    and isinstance(dec_subj := state.subjects.get(rdid), Decision)
                     and dec_subj.open
                     and dec_subj.closed is None
                     and has_live_published_card(rdid)
@@ -1550,7 +1660,10 @@ def run_scripted_drive_offline(
                         raw_words = case.graph.rulings.get(rid, "") if isinstance(rid, str) else ""
                     ruling_words = str(raw_words or "").strip()
                     choice = str(ans.get("choice") or "")
-                    ans_payload: dict[str, Any] = {"answer": choice or ruling_words}
+                    ans_payload: dict[str, Any] = {
+                        "answer": choice or ruling_words,
+                        "decision_handle": expected_handle,
+                    }
                     if ruling_words:
                         ans_payload["words"] = ruling_words
                     append_event(
@@ -1568,10 +1681,11 @@ def run_scripted_drive_offline(
                         "status": "ambiguous",
                         "wake_id": wake.id,
                         "decision_id": case_did,
+                        "decision_handle": expected_handle,
                         "runtime_decision_ids": open_published_rdids,
                         "reason": (
-                            f"wake {wake.id}: cannot route answer for {case_did}; "
-                            f"multiple open published cards match: {open_published_rdids}"
+                            f"wake {wake.id}: cannot route answer for {case_did} ({expected_handle}); "
+                            f"multiple open published cards bind the same handle: {open_published_rdids}"
                         ),
                     }
                     answer_routing_errors.append(err)
@@ -1580,40 +1694,37 @@ def run_scripted_drive_offline(
                     unpub_matches = [
                         u
                         for u in unpublished_decisions
-                        if resolve_decision_evidence(
-                            case,
-                            u["evidence_ids"],
-                            replaces=pending_decide_meta.get(u["runtime_decision_id"], {}).get("replaces"),
-                            runtime_dec_to_case=runtime_dec_to_case,
-                            available_evidence=available_evidence,
-                        ).decision_id
-                        == case_did
+                        if u.get("decision_handle") == expected_handle
+                        or expected_handle in (u.get("handles_seen") or ())
                     ]
-                    ambig_matches = ambiguous_cards_by_case_did.get(case_did, [])
+                    failed_matches = failed_cards_by_handle.get(expected_handle, [])
                     if unpub_matches:
                         err = {
                             "kind": "answer_delivery",
                             "status": "unpublished",
                             "wake_id": wake.id,
                             "decision_id": case_did,
+                            "decision_handle": expected_handle,
                             "runtime_decision_ids": [u["runtime_decision_id"] for u in unpub_matches],
                             "reason": (
-                                f"wake {wake.id}: cannot route answer for {case_did}; "
+                                f"wake {wake.id}: cannot route answer for {case_did} ({expected_handle}); "
                                 f"matching card(s) {[u['runtime_decision_id'] for u in unpub_matches]} "
                                 "were never published"
                             ),
                         }
-                    elif ambig_matches:
+                    elif failed_matches:
+                        fail_status = str(failed_matches[-1].get("status") or "conflicting_handle")
                         err = {
                             "kind": "answer_delivery",
-                            "status": "ambiguous",
+                            "status": fail_status,
                             "wake_id": wake.id,
                             "decision_id": case_did,
-                            "runtime_decision_ids": [a["runtime_decision_id"] for a in ambig_matches],
-                            "candidates": sorted({c for a in ambig_matches for c in a.get("candidates", ())}),
+                            "decision_handle": expected_handle,
+                            "runtime_decision_ids": [f["runtime_decision_id"] for f in failed_matches],
                             "reason": (
-                                f"wake {wake.id}: cannot route answer for {case_did}; "
-                                f"card(s) {[a['runtime_decision_id'] for a in ambig_matches]} had ambiguous evidence"
+                                f"wake {wake.id}: cannot route answer for {case_did} ({expected_handle}); "
+                                f"card(s) {[f['runtime_decision_id'] for f in failed_matches]} failed handle "
+                                f"binding ({fail_status})"
                             ),
                         }
                     else:
@@ -1622,10 +1733,11 @@ def run_scripted_drive_offline(
                             "status": "unmatched",
                             "wake_id": wake.id,
                             "decision_id": case_did,
+                            "decision_handle": expected_handle,
                             "runtime_decision_ids": [],
                             "reason": (
-                                f"wake {wake.id}: cannot route answer for {case_did}; "
-                                "no published card matched its evidence"
+                                f"wake {wake.id}: cannot route answer for {case_did} ({expected_handle}); "
+                                "no published card bound its neutral handle"
                             ),
                         }
                     answer_routing_errors.append(err)
@@ -1650,6 +1762,7 @@ def run_scripted_drive_offline(
                     lane_id=case.lane,
                     wake_events=wake_log_events,
                     completed_items=completed_items,
+                    available_evidence=available_evidence,
                 )
                 if isinstance(active_adapter, StructuredDriveAdapter)
                 else active_adapter.translate_wake_input(
@@ -1680,6 +1793,7 @@ def run_scripted_drive_offline(
                 recorded_rulings=recorded_rulings,
                 active_holds=active_holds,
                 default_repo=active_adapter.default_repo,
+                available_decision_handles=case.available_decision_handles(available_evidence=available_evidence),
             )
             actions = coord_fn(wake, wake_input, view)
             act_t = t + 5.0
