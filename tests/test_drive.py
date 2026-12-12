@@ -8,7 +8,8 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, drive, hosts, run, spend
+from cc_unichat import cli, drive, hosts, reduce, run, spend
+from cc_unichat import log as log_mod
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
@@ -1300,3 +1301,295 @@ def test_stop_exhaustion_and_host_loss_never_leak_failed_or_negative_evidence(
     assert Log(db).replay(rebuild=True) == state
     assert dangling(state) == [] and stalled(state) == []
     log.db.close()
+
+
+@pytest.mark.anyio
+async def test_optional_waits_removable_while_exact_compiled_requirements_protected_across_revision_and_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    db = tmp_path / "exact_deps.db"
+
+    async def close_daemon(d: Daemon) -> None:
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+    def add_ad(dm: Daemon, ask: str, brief: str, after: list[str]) -> str:
+        rep = dm.answer({"kind": "task", "subject": ask, "data": {"brief": brief, "after": after}})
+        return f"task-{rep['seq']}"
+
+    def upd(dm: Daemon, subj: str, after: list[str]) -> dict[str, Any]:
+        return dm.answer({"kind": "task.updated", "subject": subj, "data": {"after": after}})
+
+    d = Daemon(Log(db), {}, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 1, "job_caps": 1})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.asked", "lane-a", {"text": "External deps"})
+        ext_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        d.submit("decide", ext_ask, {"doc": ASKED})
+        dec_ext = f"dec-{d.state.seq}"
+        # Occupy the single agent slot with an external task so pending tasks stay unstarted for dep edits.
+        d.submit("task", ext_ask, {"brief": "External task", "role": "builder"})
+        task_ext = f"task-{d.state.seq}"
+
+        d1_defn = {
+            "deliverable": "Earlier drive",
+            "items": [
+                {"id": "d1_plain", "worker": "builder", "brief": "Plain item"},
+                {
+                    "id": "d1_gated",
+                    "worker": "builder",
+                    "brief": "Gated item",
+                    "criteria": ["Passes"],
+                    "checks": [{"id": "c1", "command": "echo d1"}],
+                    "verify": True,
+                },
+            ],
+        }
+        s1 = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": d1_defn}})["seq"]
+        d1_plain = f"task-{s1}.d1_plain"
+        d1_gated_c1, d1_gated_rev = f"task-{s1}.d1_gated.check.c1", f"task-{s1}.d1_gated.review"
+
+        d2_defn = {
+            "deliverable": "Main drive with exact compiled requirements",
+            "kinds": {"work_k": {"worker": "builder"}},
+            "items": [
+                {"id": "a", "kind": "work_k", "brief": "Item A", "resources": ["vm"], "teardown": {"item": "td"}},
+                {"id": "b", "kind": "work_k", "brief": "Item B", "after": ["a"]},
+                {
+                    "id": "cons",
+                    "worker": "research",
+                    "brief": "Consumer",
+                    "after": ["b", dec_ext, task_ext, d1_plain],
+                },
+                {"id": "td", "worker": "operator", "brief": "Teardown A", "after": ["a"]},
+                {
+                    "id": "sib",
+                    "worker": "builder",
+                    "brief": "Sibling with spoofed needs",
+                    "needs": {"required_after": [d1_gated_rev], "always_after": [d1_gated_rev]},
+                },
+                {"id": "sib2", "worker": "builder", "brief": "Second sibling"},
+                {
+                    "id": "chk_only",
+                    "worker": "builder",
+                    "brief": "Check-gated item",
+                    "criteria": ["Lint passes"],
+                    "checks": [{"id": "lint", "command": "echo lint"}],
+                },
+            ],
+            "edges": [{"from": d1_gated_rev, "to": "cons"}],
+        }
+        started = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": d2_defn}})
+        s2, ask2 = started["seq"], started["ask"]
+        a, a_c1, a_rev = f"task-{s2}.a", f"task-{s2}.a.check.c1", f"task-{s2}.a.review"
+        b, b_c1, b_rev = f"task-{s2}.b", f"task-{s2}.b.check.c1", f"task-{s2}.b.review"
+        cons, td, sib, sib2 = f"task-{s2}.cons", f"task-{s2}.td", f"task-{s2}.sib", f"task-{s2}.sib2"
+        chk_gate = f"task-{s2}.chk_only.check.lint"
+
+        # 1. Ad hoc tasks can remove optional waits on review, check, and work drive gates.
+        ad_rev = add_ad(d, ask2, "ad rev", [d1_gated_rev])
+        ad_chk = add_ad(d, ask2, "ad chk", [chk_gate])
+        ad_work = add_ad(d, ask2, "ad work", [d1_plain])
+        ad_keep = add_ad(d, ask2, "ad keep", [a])
+        for tid in (ad_rev, ad_chk, ad_work):
+            assert "seq" in upd(d, tid, []) and d.state[tid].after == ()
+        assert "seq" in upd(d, ad_rev, [d1_gated_rev])
+        assert "seq" in upd(d, ad_rev, []) and d.state[ad_rev].after == ()
+
+        # 2. Drive tasks can add and later remove optional same-drive waits (and spoofed needs are ignored).
+        assert reduce.mandatory_deps(d.state[sib]) == set()
+        assert "seq" in upd(d, sib, [sib2, chk_gate]) and d.state[sib].after == (sib2, chk_gate)
+        assert "seq" in upd(d, sib, []) and d.state[sib].after == ()
+
+        cons_req = [b, d1_gated_rev, dec_ext, task_ext, d1_plain]
+        assert d.state[cons].after == tuple(cons_req)
+        assert "seq" in upd(d, cons, [*cons_req, sib, ad_work])
+        assert d.state[cons].after == (*cons_req, sib, ad_work)
+        assert "seq" in upd(d, cons, cons_req) and d.state[cons].after == tuple(cons_req)
+
+        # 3. Edits cannot clear compiled external decision/task waits, same-drive waits, teardown, or generated edges.
+        for drop in cons_req:
+            rep = upd(d, cons, [x for x in cons_req if x != drop])
+            assert "refused" in rep and "mandatory" in rep["refused"] and drop in rep["refused"], (drop, rep)
+        assert "mandatory" in upd(d, cons, [])["refused"]
+        assert "mandatory" in upd(d, td, [])["refused"]
+        for gen, label in (
+            (chk_gate, "generated check"),
+            (d1_gated_c1, "generated check"),
+            (d1_gated_rev, "generated review"),
+        ):
+            rep = upd(d, gen, [])
+            assert "refused" in rep and label in rep["refused"], (gen, rep)
+
+        # Answering the external decision still does not allow clearing its compiled wait.
+        d.submit("decision.answered", dec_ext, {"answer": "Merge"})
+        rep = upd(d, cons, [x for x in cons_req if x != dec_ext])
+        assert "refused" in rep and dec_ext in rep["refused"]
+
+        # 4. Preserve exact requirements and optional waits through kind.defined revisions (including same-kind a -> b
+        #    and cross-drive compiled dependency on a's gate): work -> check -> review.
+        d3_defn = {
+            "deliverable": "Cross-drive dependent",
+            "items": [{"id": "d3_cons", "worker": "research", "brief": "Waits on d2 a", "after": [a]}],
+        }
+        s3 = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": d3_defn}})["seq"]
+        d3_cons = f"task-{s3}.d3_cons"
+        assert "seq" in upd(d, cons, [*cons_req, sib])
+
+        # Revision 1: work -> check on work_k (updates both a -> b and all dependents).
+        rev1 = {"name": "work_k", "criteria": ["Green"], "checks": [{"id": "c1", "command": "echo c1"}]}
+        assert "seq" in d.answer({"kind": "kind.defined", "subject": "lane-a", "data": rev1})
+        assert d.state[b].after == (a_c1,) and d.state[b].needs["required_after"] == [a_c1]
+        assert d.state[td].after == (a_c1,) and d.state[td].needs["always_after"] == [a_c1]
+        assert d.state[d3_cons].after == (a_c1,) and d.state[d3_cons].needs["required_after"] == [a_c1]
+        assert d.state[ad_keep].after == (a_c1,) and "required_after" not in d.state[ad_keep].needs
+        cons_req_r1 = [b_c1, d1_gated_rev, dec_ext, task_ext, d1_plain]
+        assert d.state[cons].after == (*cons_req_r1, sib)
+        assert "seq" in upd(d, cons, cons_req_r1)
+        for subj, kept in ((b, []), (td, []), (d3_cons, []), (cons, [x for x in cons_req_r1 if x != b_c1])):
+            assert "mandatory" in upd(d, subj, kept)["refused"]
+        assert "generated check" in upd(d, a_c1, [])["refused"]
+
+        # Revision 2: check -> review on work_k.
+        assert "seq" in d.answer(
+            {"kind": "kind.defined", "subject": "lane-a", "data": {"name": "work_k", "verify": True}}
+        )
+        assert d.state[b].after == (a_rev,) and d.state[b].needs["required_after"] == [a_rev]
+        assert d.state[td].after == (a_rev,) and d.state[td].needs["always_after"] == [a_rev]
+        assert d.state[d3_cons].after == (a_rev,) and d.state[d3_cons].needs["required_after"] == [a_rev]
+        assert d.state[ad_keep].after == (a_rev,) and "required_after" not in d.state[ad_keep].needs
+        cons_req_r2 = [b_rev, d1_gated_rev, dec_ext, task_ext, d1_plain]
+        assert d.state[cons].after == tuple(cons_req_r2)
+        assert "seq" in upd(d, ad_keep, [])
+        for subj in (b, td, d3_cons):
+            assert "mandatory" in upd(d, subj, [])["refused"]
+        for drop in cons_req_r2:
+            assert "mandatory" in upd(d, cons, [x for x in cons_req_r2 if x != drop])["refused"]
+        assert "generated review" in upd(d, a_rev, [])["refused"]
+
+        saved_state = d.state
+    finally:
+        await close_daemon(d)
+
+    # 5. Restart from persisted subjects without refolding preserves every compiled requirement and optional freedom.
+    with monkeypatch.context() as mp:
+        mp.setattr(log_mod, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("restart must not refold")))
+        reloaded = Log(db).replay()
+        assert reloaded == saved_state
+
+    d2 = Daemon(Log(db), {}, now=lambda: 200.0)
+    try:
+        d2.state = d2.log.replay()
+        cons_req_r2 = [b_rev, d1_gated_rev, dec_ext, task_ext, d1_plain]
+        for drop in cons_req_r2:
+            assert "mandatory" in upd(d2, cons, [x for x in cons_req_r2 if x != drop])["refused"]
+        assert "seq" in upd(d2, cons, [*cons_req_r2, sib])
+        assert "seq" in upd(d2, cons, cons_req_r2)
+        ad_post = add_ad(d2, ask2, "post restart", [d1_gated_rev])
+        assert "seq" in upd(d2, ad_post, []) and d2.state[ad_post].after == ()
+        assert "generated review" in upd(d2, d1_gated_rev, [])["refused"]
+        assert Log(db).replay(rebuild=True) == d2.state
+        assert dangling(d2.state) == [] and stalled(d2.state) == []
+    finally:
+        await close_daemon(d2)
+
+    # 6. Shrinking gate revisions (review -> check -> work) also preserve exact compiled requirements vs optional waits.
+    shrink_db = tmp_path / "shrink_deps.db"
+    d3 = Daemon(Log(shrink_db), {}, now=lambda: 100.0)
+    try:
+        d3.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 1, "job_caps": 1})
+        d3.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d3.submit("lane.asked", "lane-a", {"text": "Blocker"})
+        d3.submit("run.ended", d3.state["lane-a"].run, {"outcome": "ok"})
+        d3.submit("task", f"ask-{d3.state.seq - 1}", {"brief": "hold slot"})
+        s_def = {
+            "deliverable": "Shrinking gate revision",
+            "kinds": {
+                "gk": {
+                    "worker": "builder",
+                    "criteria": ["Green"],
+                    "checks": [{"id": "c1", "command": "echo c1"}],
+                    "verify": True,
+                }
+            },
+            "items": [
+                {"id": "x", "kind": "gk", "brief": "Item X"},
+                {"id": "y", "kind": "gk", "brief": "Item Y", "after": ["x"]},
+            ],
+        }
+        st = d3.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": s_def}})
+        ss, ask_s = st["seq"], st["ask"]
+        x, x_c1, x_rev, y = f"task-{ss}.x", f"task-{ss}.x.check.c1", f"task-{ss}.x.review", f"task-{ss}.y"
+        ad_x = add_ad(d3, ask_s, "ad x", [x_rev])
+        # review -> check
+        rev_s1 = {"name": "gk", "verify": False}
+        assert "seq" in d3.answer({"kind": "kind.defined", "subject": "lane-a", "data": rev_s1})
+        assert d3.state[y].after == (x_c1,) and d3.state[y].needs["required_after"] == [x_c1]
+        assert d3.state[ad_x].after == (x_c1,) and "required_after" not in d3.state[ad_x].needs
+        assert "mandatory" in upd(d3, y, [])["refused"]
+        # check -> work
+        rev_s2 = {"name": "gk", "checks": None, "criteria": None}
+        assert "seq" in d3.answer({"kind": "kind.defined", "subject": "lane-a", "data": rev_s2})
+        assert d3.state[y].after == (x,) and d3.state[y].needs["required_after"] == [x]
+        assert d3.state[ad_x].after == (x,) and "required_after" not in d3.state[ad_x].needs
+        assert "mandatory" in upd(d3, y, [])["refused"]
+        assert "seq" in upd(d3, ad_x, []) and d3.state[ad_x].after == ()
+        assert Log(shrink_db).replay() == d3.state
+        assert Log(shrink_db).replay(rebuild=True) == d3.state
+        assert stalled(d3.state) == []
+    finally:
+        await close_daemon(d3)
+
+
+@pytest.mark.anyio
+async def test_ordinary_task_replay_and_restart_keep_optional_waits_removable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    db = tmp_path / "ordinary.db"
+    olog, state = Log(db), State()
+    state, _ = olog.append(state, 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 1, "job_caps": 1})
+    state, _ = olog.append(state, 2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    state, _ = olog.append(state, 3.0, "lane.asked", "lane-a", {"text": "Ordinary tasks"})
+    state, _ = olog.append(state, 4.0, "run.ended", state["lane-a"].run, {"outcome": "ok"})
+    state, _ = olog.append(state, 5.0, "task", "ask-3", {"brief": "blocker"})
+    t1 = f"task-{state.seq}"
+    state, _ = olog.append(state, 6.0, "task", "ask-3", {"brief": "modern dep", "after": [t1]})
+    t2 = f"task-{state.seq}"
+    state, _ = olog.append(state, 7.0, "task", "ask-3", {"brief": "legacy needs.after", "needs": {"after": [t1]}})
+    t3 = f"task-{state.seq}"
+    assert state[t2].after == (t1,) and state[t3].after == (t1,)
+    assert all(reduce.mandatory_deps(state[tid]) == set() for tid in (t1, t2, t3))
+    olog.db.close()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(log_mod, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("restart must not refold")))
+        assert Log(db).replay() == state
+    assert Log(db).replay(rebuild=True) == state
+
+    d = Daemon(Log(db), {}, now=lambda: 10.0)
+    try:
+        d.state = d.log.replay()
+        assert "seq" in d.answer({"kind": "task.updated", "subject": t2, "data": {"after": []}})
+        assert "seq" in d.answer({"kind": "task.updated", "subject": t3, "data": {"after": []}})
+        assert d.state[t2].after == () and d.state[t3].after == ()
+        assert Log(db).replay(rebuild=True) == d.state
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
