@@ -48,8 +48,6 @@ html,body{margin:0;background:#fff}
 #visual{display:inline-block}
 #visual:not([data-kind=code]){padding:8px}
 #visual[data-kind=arch]{display:block;width:960px}
-.smap.printing>.smap-canvas{max-height:none!important}
-.smap-readout:not(:has(> :not(.smap-hint))){display:none}
 </style></head>
 <body><div id="visual"></div><script type="application/json" id="source">SOURCE</script>
 <script>window.__done = new Promise((r) => { window.__finish = r; });
