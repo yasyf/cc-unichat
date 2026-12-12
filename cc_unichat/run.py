@@ -616,7 +616,7 @@ def header(stream: Path) -> tuple[dict[str, Any], int]:
 
 def box_claim(head: Mapping[str, Any], state: State, run: Run, found: Any = None) -> tuple[str | None, bool]:
     ws, job = head.get("workspace"), run.role == JOB
-    reused = not job and bool(found or head.get("kept") or reduce.same_retained(state, run, ws))
+    reused = not job and bool(found or head.get("kept"))
     return (ws if host_driver(head) is BOX_HOST and isinstance(ws, str) and ws and not reused else None), reused
 
 
@@ -626,7 +626,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     gate, head = stream.with_suffix(".pid"), header(stream)[0]
     if not gate.exists() and not head.get("agent_id") and spend.stopped(state, me, time.time()):
         ws, _ = box_claim(head, state, me)
-        return "run.held", me.id, dict(data) | ({"stream": str(stream), "workspace": ws} if ws else {})
+        return "run.held", me.id, dict(data) | ({"stream": str(stream), "workspace": ws, "kept": False} if ws else {})
     stream.parent.mkdir(parents=True, exist_ok=True)
     is_job, step, had_head = me.role == JOB, "ccu-" + id.replace(".", "-"), bool(head)
     profile = None if is_job else PROFILES["role"][me.role]
@@ -766,8 +766,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         disk = header(stream)[0] if ws else {}
         ok = host_driver(disk) is BOX_HOST and disk.get("workspace") == ws
         out = {"outcome": "lost" if reused else "unstarted", "result": f"{type(error).__name__}: {error}"}
-        return "run.ended", me.id, out | ({"stream": str(stream) if ok else "", "workspace": ws} if ws else {})
+        claim = {"stream": str(stream) if ok else "", "workspace": ws, "kept": False} if ws else {}
+        return "run.ended", me.id, out | claim
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
+    extra |= {"kept": bool(head.get("kept"))} if sprite else {}
     started = {"stream": str(stream), "pid": pid, "host": head["host"]} | ({} if is_job else {"read": read}) | extra
     return "run.started", data["run"], started
 

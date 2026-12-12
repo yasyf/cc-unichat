@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import time
+import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from itertools import takewhile
@@ -170,10 +171,8 @@ def release_match(state: State, id: str, effect: Effect, *, current: bool) -> Re
 
 
 def release_key(state: State, rel: Release, effect: Effect) -> str:
-    ws = reduce.release_ws(state, rel)
-    if not ws and (raw := effect.data.get("stream")):
-        head = header(Path(raw))[0]
-        ws = head.get("workspace") or head.get("agent_id")
+    if not (ws := reduce.release_ws(state, rel)) and (raw := effect.data.get("stream")):
+        ws = (h := header(Path(raw))[0]).get("workspace") or h.get("agent_id")
     return f"ws:{ws}" if ws else f"rel:{rel.id}"
 
 
@@ -192,7 +191,7 @@ class Daemon:
         self.state = State() if defer else replay(log)
         self.timer: asyncio.TimerHandle | None = None
         self.running: set[asyncio.Task[None]] = set()
-        self.releasing: dict[str, tuple[asyncio.Lock, int]] = {}
+        self.releasing: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self.watchers: list[Watcher] = []
         self.drift = now() - time.monotonic()
 
@@ -243,21 +242,12 @@ class Daemon:
         if effect.kind != "host.release":
             return await self.run_effect(id, effect)
         if (rel := release_match(self.state, id, effect, current=True)) is None:
-            self.log.drop(id)
-            return
-        key = release_key(self.state, rel, effect)
-        lock, count = self.releasing.get(key) or (asyncio.Lock(), 0)
-        self.releasing[key] = (lock, count + 1)
-        try:
-            async with lock:
-                if (rel := release_match(self.state, id, effect, current=True)) is None:
-                    self.log.drop(id)
-                    return
-                await self.run_effect(id, effect, rel=rel)
-        finally:
-            lock, count = self.releasing.pop(key)
-            if count > 1:
-                self.releasing[key] = (lock, count - 1)
+            return self.log.drop(id)
+        lock = self.releasing.setdefault(release_key(self.state, rel, effect), asyncio.Lock())
+        async with lock:
+            if (rel := release_match(self.state, id, effect, current=True)) is None:
+                return self.log.drop(id)
+            await self.run_effect(id, effect, rel=rel)
 
     async def run_effect(self, id: str, effect: Effect, *, rel: Release | None = None) -> None:
         try:
@@ -271,8 +261,7 @@ class Daemon:
         )
         closed = outcome is not None and outcome[0] == "run.ended" and not (sub := self.state[outcome[1]]).open
         if stale or outcome is None or (closed and not reduce.claimed_ws(self.state, sub, outcome[2])):
-            self.log.drop(id)
-            return
+            return self.log.drop(id)
         kind, subject, data = outcome
         if kind == "run.ended" and self.state[subject].open:
             data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}

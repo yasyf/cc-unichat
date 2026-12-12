@@ -250,7 +250,7 @@ def unlaunched(state: State, event: Event) -> Result:
         state = state.put(run := replace(run, handed=run.handed | {c[1]}))
     if not run.open or run.held is not None or not state[run.about].open:
         return state, rel
-    held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace")}
+    held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace", "kept")}
     return state.put(replace(run, held=held, started=None)), rel
 
 
