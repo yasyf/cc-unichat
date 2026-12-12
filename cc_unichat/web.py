@@ -44,8 +44,24 @@ FORBIDDEN = "Not recorded: the daemon did not recognize this tab. Reload the pag
 CUSTOM = "Not recorded: custom frames may not send write actions."
 SECRET = re.compile(
     r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
+    r"|(?i:((?:(?<![\w-])|(?<=\\[nrt]))(?:proxy-|http_)?authorization"
+    r"(?:[ \t]*[:=]\\?[ \t]*\\?[\"']?|\\?[\"']\s*(?::\s*\[?|,\s*(?:\\?[\"']value\\?[\"']\s*:\s*)?)\\?[\"']))"
+    r"(?:((?:basic|bearer|token|apikey|bot|negotiate|ntlm|sharedkey|hoba|mutual)\\?[ \t]+)[^\s\"'\\<>)\]},\x00-\x1f]+"
+    r"|((?:digest|oauth|aws4-hmac-sha256)[ \t]+)(?:\\[\"']|[^\r\n\"'\\]|(?<==)\"[^\r\n\"\\]*\")+"
+    r"|(?<=[\"'])(?:\\[\"']|[^\"'\\\r\n])+"
+    r"|[^\s\"'\\<>)\]},\x00-\x1f]+(?=$|[\r\n\"',)\x00]|\\[nr])))"
+    r"|(?i:(\bextraheader(?:[ \t]*[:=]\\?[ \t]*|\\?[\"']\s*:\s*)\\?[\"']?(?:basic|bearer)\\?[ \t]+)"
+    r"[^\s\"'\\<>)\]},\x00-\x1f]+)"
     r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
 )
+
+
+def redact(value: Any) -> Any:
+    if isinstance(value, str):
+        return SECRET.sub(r"\1\2\3\4\5…", value)
+    if isinstance(value, Mapping):
+        return {k: redact(v) for k, v in value.items()}
+    return [redact(v) for v in value] if isinstance(value, list | tuple) else value
 
 
 class WebError(ValueError): ...
@@ -498,8 +514,8 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             done = run_title(state, run_sub) or task or for_title or "Turn completed"
             paid = run_sub.dollars if run_sub else data.get("dollars", 0.0)
             body = res.strip() if st != "done" and isinstance(res, str) else ""
-            tail = SECRET.sub(r"\1…", body.removeprefix(f"{outcome}: ")[-2000:]) if "\n" in body else ""
-            reason = None if st == "done" else f"{outcome}: {tail}" if tail else pages.failure(outcome, res)
+            tail = body.removeprefix(f"{outcome}: ")[-2000:] if "\n" in body else ""
+            reason = None if st == "done" else redact(f"{outcome}: {tail}" if tail else pages.failure(outcome, res))
             lbl = f"{role} {'finished' if st == 'done' else st}"
             said = {"label": lbl, "status": st, "dollars": paid, "text": done} | ({"reason": reason} if reason else {})
         case _:
@@ -634,7 +650,7 @@ class Web:
 
     def snapshot(self, after: int = 0) -> bytes:
         self.shown = fingerprints(view := project(self.daemon.state, self.daemon.now()))
-        payload = json.dumps({"view": view, **self.page(after)}, default=sorted)
+        payload = json.dumps(redact({"view": view, **self.page(after)}), default=sorted)
         return f"id: {self.daemon.state.seq}\ndata: {payload}\n\n".encode()
 
     async def listen(self, port: int = PORT, home: Path | None = None) -> list[str]:
@@ -677,7 +693,7 @@ class Web:
                 return await self.stream(writer, int(headers.get("last-event-id") or 0))
             elif method == "GET" and path == "/history":
                 before = int(b) if (b := target.partition("before=")[2].split("&")[0]) else None
-                reply = response(200, json.dumps(self.page(before=before)).encode())
+                reply = response(200, json.dumps(redact(self.page(before=before))).encode())
             elif method == "GET" and api:
                 s, out = self.daemon.state, {"error": FORBIDDEN}
                 if signed and path.startswith("/api/run/"):
@@ -687,7 +703,7 @@ class Web:
                     out = steps(p, after) if p and p.is_file() else None
                 elif signed:
                     out = item_row(s, unquote(path[10:]), self.daemon.now(), self.daemon.log)
-                body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
+                body = json.dumps(redact(out), default=sorted).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
                 body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))
@@ -788,7 +804,7 @@ class Web:
             while True:
                 await woke.wait()
                 woke.clear()
-                raw = f"id: {pending['seq']}\ndata: {json.dumps(pending, default=sorted)}\n\n".encode()
+                raw = f"id: {pending['seq']}\ndata: {json.dumps(redact(pending), default=sorted)}\n\n".encode()
                 pending.clear()
                 digests[0] = digests[1]
                 writer.write(gz.compress(raw) + gz.flush(zlib.Z_SYNC_FLUSH))

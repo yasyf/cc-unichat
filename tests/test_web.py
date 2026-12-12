@@ -3665,6 +3665,271 @@ async def test_api_steps_and_item_redact_tokens_and_query_secrets(tmp_path: Path
             task.cancel()
 
 
+@pytest.mark.anyio
+async def test_run_detail_paths_redact_authorization_headers_and_preserve_benign_text(tmp_path: Path) -> None:
+    stream = tmp_path / "run-auth.jsonl"
+    secrets_used = [
+        "SYNTH_BASIC_B64_001==",
+        "SYNTH_BEARER_JWT.payload.sig01",
+        "SYNTH_ESCAPED_B64_002==",
+        "SYNTH_PROXY_B64_003==",
+        "SYNTH_DIGEST_RESP_004",
+        "SYNTH_AWS_SIG_005",
+        "SYNTH_OPAQUE_006",
+        "SYNTH_STRUCT_BEARER_007",
+        "SYNTH_GO_BEARER_008",
+        "SYNTH_HAR_BASIC_009==",
+        "SYNTH_PAIR_BEARER_010",
+        "SYNTH_DBL_BEARER_011",
+        "SYNTH_CODEX_B64_012==",
+        "SYNTH_PROG_BEARER_013",
+        "SYNTH_RES_BASIC_014==",
+        "SYNTH_SINGLE_BEARER_015",
+    ]
+    benign_lines = [
+        "Ensure Authorization headers including Git extraHeader Basic/Bearer are redacted.",
+        "Basic auth and Bearer tokens are standard schemes; http.extraHeader is unset.",
+        "Authorization: see docs/auth.md",
+        "Authorization:\nHost: example.invalid",
+        "user.name=Alice",
+    ]
+    raw_shell_out = "\n".join(
+        [
+            "http.https://github.com/.extraheader=AUTHORIZATION: basic SYNTH_BASIC_B64_001==",
+            "http.extraheader=Authorization: Bearer SYNTH_BEARER_JWT.payload.sig01",
+            "Proxy-Authorization: Basic SYNTH_PROXY_B64_003==",
+            'Authorization: Digest username="synth", response="SYNTH_DIGEST_RESP_004"',
+            "Authorization: AWS4-HMAC-SHA256 Credential=SYNTH/2026/us/s3, Signature=SYNTH_AWS_SIG_005",
+            "Authorization: SYNTH_OPAQUE_006",
+            *benign_lines,
+        ]
+    )
+    structured_mcp = json.dumps(
+        {
+            "headers": {
+                "Authorization": "Bearer SYNTH_STRUCT_BEARER_007",
+                "Proxy-Authorization": "Basic SYNTH_PROXY_B64_003==",
+                "Accept": "application/json",
+            },
+            "go_headers": {"Authorization": ["Bearer SYNTH_GO_BEARER_008"], "Accept": ["*/*"]},
+            "header_list": [
+                {"name": "Authorization", "value": "Basic SYNTH_HAR_BASIC_009=="},
+                {"name": "Accept", "value": "application/json"},
+            ],
+            "header_pairs": [["Authorization", "Bearer SYNTH_PAIR_BEARER_010"]],
+            "empty_auth": {"Authorization": ""},
+            "nested": json.dumps({"Authorization": "Bearer SYNTH_DBL_BEARER_011"}),
+            "git_config": (
+                "http.https://github.com/.extraheader=AUTHORIZATION: basic SYNTH_BASIC_B64_001==\nuser.name=Alice"
+            ),
+            "authorization_url": "https://example.invalid/auth",
+            "authorized": True,
+            "benign": benign_lines[0],
+        }
+    )
+    raw_stream_text = (
+        "\n".join(
+            [
+                json.dumps({"type": "ccu.start", "host": "local"}),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "t1",
+                                    "name": "Bash",
+                                    "input": {
+                                        "command": (
+                                            r"git -c http.https://github.com/.extraheader="
+                                            r"Authorization:\ Basic\ SYNTH_ESCAPED_B64_002== ls-remote"
+                                        )
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "t1",
+                                    "content": [{"type": "text", "text": raw_shell_out}],
+                                }
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "m1",
+                        "name": "mcp",
+                        "args": {"serverIdentifier": "demo", "toolName": "inspect", "args": {"path": "x"}},
+                        "result": {"success": {"text": structured_mcp}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "m2",
+                        "name": "mcp",
+                        "args": {"serverIdentifier": "demo", "toolName": "headers", "args": {}},
+                        "result": {"headers": {"Authorization": "Bearer SYNTH_STRUCT_BEARER_007", "X-Ok": "1"}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "item.started",
+                        "item": {"id": "cx1", "type": "command_execution", "command": "git config --get user.name"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {
+                            "id": "cx1",
+                            "type": "command_execution",
+                            "exit_code": 0,
+                            "aggregated_output": "http.extraheader=Basic SYNTH_CODEX_B64_012==\nuser.name=Alice\n",
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n"
+    )
+    stream.write_text(raw_stream_text)
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "check auth redaction"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", "ask-1", {"brief": "inspect run details", "role": "builder"})
+    run_id = next(r.id for r in daemon.state.of(Run) if r.role == "builder")
+    task_id = daemon.state[run_id].about
+    daemon.submit("run.started", run_id, {"host": "local", "stream": str(stream), "pid": 1})
+    daemon.submit("run.alive", run_id, {"progress": "=> Send header: Authorization: Bearer SYNTH_PROG_BEARER_013"})
+    channel = web.Web(daemon)
+    server, sse_reader, sse_writer = await opened(channel)
+    port = server.sockets[0].getsockname()[1]
+
+    async def get(path: str, *, signed: bool = True) -> tuple[bytes, bytes]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        hdr = f"X-Ccu-Token: {channel.token}\r\n" if signed else ""
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
+        raw = await reader.read()
+        writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        return head.split(b"\r\n")[0], body
+
+    try:
+        # 1. SSE initial snapshot must redact live run progress
+        snap = await frames(sse_reader)
+        snap_text = json.dumps(snap)
+        assert "SYNTH_PROG_BEARER_013" not in snap_text
+        live_run = next(r for r in snap["view"]["runs"] if r["id"] == run_id)
+        assert live_run["progress"] == "=> Send header: Authorization: Bearer …"
+
+        # 2. End run with multiline auth failure and push an SSE delta, plus a single-line auth failure
+        daemon.submit(
+            "run.ended",
+            run_id,
+            {
+                "outcome": "failed",
+                "result": (
+                    "fatal: push failed\n"
+                    "http.https://github.com/.extraheader=AUTHORIZATION: basic SYNTH_RES_BASIC_014==\n"
+                    "Ensure Authorization headers including Git extraHeader Basic/Bearer are redacted."
+                ),
+            },
+        )
+        delta = await frames(sse_reader)
+        delta_text = json.dumps(delta, ensure_ascii=False)
+        assert "SYNTH_RES_BASIC_014==" not in delta_text
+        assert "AUTHORIZATION: basic …" in delta["view"]["runs"][run_id]["result"]
+        assert "AUTHORIZATION: basic …" in delta["moments"][0]["reason"]
+
+        daemon.submit("task", "ask-1", {"brief": "single line failure", "role": "builder"})
+        run2_id = next(r.id for r in daemon.state.live(Run) if r.role == "builder")
+        daemon.submit(
+            "run.ended", run2_id, {"outcome": "failed", "result": "Authorization: Bearer SYNTH_SINGLE_BEARER_015"}
+        )
+
+        # 3. GET /api/run/<id>/steps (raw + structured tool results + tool input + codex output)
+        status, steps_body = await get(f"/api/run/{run_id}/steps?after=0")
+        assert status == b"HTTP/1.1 200 OK"
+        steps_text = steps_body.decode()
+        for leaked in secrets_used:
+            assert leaked not in steps_text, f"leaked {leaked} in /api/run/*/steps"
+        payload = json.loads(steps_body)
+        by_id = {s["id"]: s for s in payload["steps"]}
+        assert by_id["t1"]["input"] == r"git -c http.https://github.com/.extraheader=Authorization:\ Basic\ … ls-remote"
+        assert "http.https://github.com/.extraheader=AUTHORIZATION: basic …" in by_id["t1"]["output"]
+        assert "http.extraheader=Authorization: Bearer …" in by_id["t1"]["output"]
+        assert "Proxy-Authorization: Basic …" in by_id["t1"]["output"]
+        assert "Authorization: Digest …" in by_id["t1"]["output"]
+        assert "Authorization: AWS4-HMAC-SHA256 …" in by_id["t1"]["output"]
+        assert "Authorization: …" in by_id["t1"]["output"]
+        for line in benign_lines:
+            assert line in by_id["t1"]["output"]
+
+        inner_mcp = json.loads(by_id["m1"]["output"])
+        assert inner_mcp["headers"] == {
+            "Authorization": "Bearer …",
+            "Proxy-Authorization": "Basic …",
+            "Accept": "application/json",
+        }
+        assert inner_mcp["go_headers"] == {"Authorization": ["Bearer …"], "Accept": ["*/*"]}
+        assert inner_mcp["header_list"] == [
+            {"name": "Authorization", "value": "Basic …"},
+            {"name": "Accept", "value": "application/json"},
+        ]
+        assert inner_mcp["header_pairs"] == [["Authorization", "Bearer …"]]
+        assert inner_mcp["empty_auth"] == {"Authorization": ""}
+        assert json.loads(inner_mcp["nested"]) == {"Authorization": "Bearer …"}
+        assert inner_mcp["git_config"] == "http.https://github.com/.extraheader=AUTHORIZATION: basic …\nuser.name=Alice"
+        assert inner_mcp["authorization_url"] == "https://example.invalid/auth"
+        assert inner_mcp["authorized"] is True
+        assert inner_mcp["benign"] == benign_lines[0]
+
+        inner_dict = json.loads(by_id["m2"]["output"])
+        assert inner_dict == {"headers": {"Authorization": "Bearer …", "X-Ok": "1"}}
+        assert by_id["cx1"]["output"] == "http.extraheader=Basic …\nuser.name=Alice\n"
+
+        # 4. GET /api/item/<run_id>, /api/item/<task_id>, and GET /history
+        for route in (f"/api/item/{run_id}", f"/api/item/{task_id}", f"/api/item/{run2_id}"):
+            st, body = await get(route)
+            assert st == b"HTTP/1.1 200 OK"
+            text = body.decode()
+            for leaked in secrets_used:
+                assert leaked not in text, f"leaked {leaked} in {route}"
+            assert json.loads(body)
+
+        hist_status, hist_body = await get("/history", signed=False)
+        assert hist_status == b"HTTP/1.1 200 OK"
+        hist_text = hist_body.decode()
+        for leaked in secrets_used:
+            assert leaked not in hist_text, f"leaked {leaked} in /history"
+        by_sub = {m["subject"]: m for m in json.loads(hist_body)["history"]}
+        assert "AUTHORIZATION: basic …" in by_sub[run_id]["reason"]
+        assert by_sub[run2_id]["reason"] == "failed: Authorization: Bearer …"
+
+        # Stored transcript on disk remains untouched
+        assert stream.read_text() == raw_stream_text
+    finally:
+        sse_writer.close()
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+
 def test_site_failure_reasons_name_the_failing_line_and_drop_bare_status() -> None:
     site = (web.SITE / "app.js").read_text()
 
