@@ -89,6 +89,14 @@ Clip = Callable[[str], tuple[int, int]]
 class PictureError(Exception): ...
 
 
+class PictureHostError(PictureError): ...
+
+
+def is_host_error(error: BaseException) -> bool:
+    prefixes = ("cc-ui is not installed", "no Chrome", "Chrome ")
+    return isinstance(error, PictureHostError) or (isinstance(error, PictureError) and str(error).startswith(prefixes))
+
+
 class DevTools(asyncio.Protocol):
     def __init__(self) -> None:
         self._buf, self._seq, self._closed = bytearray(), 0, False
@@ -145,7 +153,7 @@ class DevTools(asyncio.Protocol):
         self._write.write(json.dumps({"id": self._seq, "method": method} | extra).encode() + b"\0")
         reply = await fut
         if error := reply.get("error"):
-            raise PictureError(error.get("message", str(error)))
+            raise PictureHostError(error.get("message", str(error)))
         return reply["result"]
 
     async def loaded(self, loader_id: str) -> None:
@@ -161,7 +169,8 @@ class DevTools(asyncio.Protocol):
         params = {"expression": expression, "awaitPromise": True, "returnByValue": True}
         reply = await self.call("Runtime.evaluate", params, session)
         if details := reply.get("exceptionDetails"):
-            raise PictureError(details.get("exception", {}).get("description") or details.get("text", "eval failed"))
+            msg = details.get("exception", {}).get("description") or details.get("text", "eval failed")
+            raise PictureHostError(msg)
         return reply["result"].get("value")
 
 
@@ -181,7 +190,7 @@ async def draw(kind: str, source: str, folder: Path) -> Path:
     if (out := folder / f"{named(kind, source, grammars := config.grammars())}.png").is_file():
         return out
     if not (MODULES / "cc-ui/package.json").is_file():
-        raise PictureError("cc-ui is not installed yet")
+        raise PictureHostError("cc-ui is not installed yet")
     folder.mkdir(parents=True, exist_ok=True)
     shown = json.dumps({"kind": kind, "source": source}).replace("</", "<\\/")
 
@@ -189,7 +198,7 @@ async def draw(kind: str, source: str, folder: Path) -> Path:
         if failed := FAILED.search(dom):
             print(f"the {kind} drew without the grammars that failed: {html.unescape(failed[1])}", file=sys.stderr)
         if not (drawn := DRAWN.search(dom)):
-            raise PictureError(f"Chrome gave no verdict on the {kind}")
+            raise PictureHostError(f"Chrome gave no verdict on the {kind}")
         why = EMPTY.get(kind.split(":")[0], f"the {kind} drew nothing")
         if (said := html.unescape(drawn[1])) == "empty":
             raise PictureError(why)
@@ -248,7 +257,7 @@ async def drive(
     await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
     nav = await devtools.call("Page.navigate", {"url": url}, session)
     if error := nav.get("errorText"):
-        raise PictureError(f"Chrome could not load {url}: {error}")
+        raise PictureHostError(f"Chrome could not load {url}: {error}")
     await devtools.loaded(nav["loaderId"])
     if wait:
         await devtools.evaluate(wait, session)
@@ -308,7 +317,7 @@ async def capture(
                 drawn = await drive(devtools, url, size, scale, wait, clip)
             except EOFError:
                 out, err = await comm
-                raise PictureError(tail(out, err) or f"Chrome exited {process.returncode}") from None
+                raise PictureHostError(tail(out, err) or f"Chrome exited {process.returncode}") from None
             finally:
                 if process.returncode is None:
                     with contextlib.suppress(EOFError):
@@ -316,7 +325,7 @@ async def capture(
                     await comm
             return drawn
     except TimeoutError:
-        raise PictureError(f"Chrome took over {CHROME_SECONDS} s to draw {url}") from None
+        raise PictureHostError(f"Chrome took over {CHROME_SECONDS} s to draw {url}") from None
     finally:
         for handle in closables:
             handle.close()
@@ -337,4 +346,4 @@ def chrome() -> str:
     found = os.environ.get("CHROME") or next((app for app in CHROME_APPS if Path(app).exists()), None)
     if found := found or next(filter(None, map(shutil.which, CHROME_NAMES)), None):
         return found
-    raise PictureError("no Chrome or Chromium here; install Google Chrome or set CHROME to one")
+    raise PictureHostError("no Chrome or Chromium here; install Google Chrome or set CHROME to one")
