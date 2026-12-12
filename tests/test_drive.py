@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+from dataclasses import replace
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -10,6 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import cli, config, context, drive, hosts, judge, pages, run, spend
+from cc_unichat.changes import Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
@@ -2169,3 +2172,638 @@ async def test_review_118032_malformed_kind_list_readable_refusal_and_invalid_la
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_audit_dep_evidence_and_ordinary_review_checkout_and_separate_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(run, "HOME", home)
+    Log(home / "log.db").db.close()
+
+    async def no_secrets(*, fresh: bool = False) -> list[str]:
+        return []
+
+    monkeypatch.setattr(run, "remember_secrets", no_secrets)
+
+    def git(*argv: str) -> str:
+        res = subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return res.stdout.strip()
+
+    origin, clone, pusher = tmp_path / "app.git", tmp_path / "app", tmp_path / "app-pusher"
+    git("init", "-q", "--bare", str(origin))
+    git("clone", "-q", str(origin), str(pusher))
+    (pusher / "a.txt").write_text("v1\n")
+    git("-C", str(pusher), "add", "a.txt")
+    git("-C", str(pusher), "commit", "-q", "-m", "v1")
+    sha1 = git("-C", str(pusher), "rev-parse", "HEAD")
+    git("-C", str(pusher), "push", "-q", "origin", "HEAD")
+    git("clone", "-q", str(origin), str(clone))
+    (pusher / "a.txt").write_text("v2\n")
+    git("-C", str(pusher), "add", "a.txt")
+    git("-C", str(pusher), "commit", "-q", "-m", "v2")
+    sha2 = git("-C", str(pusher), "rev-parse", "HEAD")
+    git("-C", str(pusher), "push", "-q", "origin", "HEAD")
+    monkeypatch.setitem(run.REPOS, "acme/app", Repo("acme/app", {}, clone))
+
+    captured: list[dict[str, Any]] = []
+
+    def fake_detach(
+        argv: list[str],
+        stream: Path,
+        stdin: bytes,
+        gate: Path,
+        env: Any = None,
+        trees: Any = (),
+    ) -> int:
+        tree_heads = [git("-C", str(t), "rev-parse", "HEAD") for t in trees]
+        captured.append({"argv": list(argv), "stdin": stdin, "trees": list(trees), "heads": tree_heads})
+        for t in trees:
+            git("-C", str(clone), "worktree", "remove", "--force", str(t))
+        return 12345
+
+    monkeypatch.setattr(run, "detach", fake_detach)
+
+    defn = {
+        "deliverable": "Audit ordinary review task checkout and context isolation",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "builder",
+                "repo": "acme/app",
+                "brief": "Implement change",
+                "criteria": [
+                    {"text": "Lint clean", "check": "lint"},
+                    {"text": "Includes benchmark table"},
+                ],
+                "checks": [{"id": "lint", "command": "ruff check"}],
+            },
+            {
+                "id": "res_rev",
+                "worker": "builder",
+                "repo": "acme/app",
+                "brief": "Reviewed by research role",
+                "criteria": [{"text": "Sound math"}],
+                "verify": "research",
+            },
+        ],
+    }
+    story = setup_lane_story()
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    w, c1, rev = f"task-{s}.impl", f"task-{s}.impl.check.lint", f"task-{s}.impl.review"
+    w_res, rev_res = f"task-{s}.res_rev", f"task-{s}.res_rev.review"
+    assert story.state[rev].role == "review" and story.state[rev].repo == "acme/app"
+    assert "isolated" not in story.state[rev].needs
+    assert "Includes benchmark table" in story.state[rev].brief and "json:ccu-verdict" in story.state[rev].brief
+
+    stream_file = tmp_path / "worker.jsonl"
+    stream_file.write_text('{"type":"thinking","text":"PRIVATE_CHAIN_OF_THOUGHT"}\n')
+    w_run = live_run(story.state, w)
+    story("run.started", w_run, stream=str(stream_file), pid=11, host="local")
+    story("run.alive", w_run, progress="PRIVATE_PROGRESS_STEP")
+    story("run.ended", w_run, outcome="ok", session="sess-worker-999", result="artifact: p99=8ms")
+    story("run.ended", live_run(story.state, c1), outcome="ok", result="ruff clean")
+
+    rev_run = live_run(story.state, rev)
+    proj = run.projection(story.state, rev)
+    assert proj["evidence"] == [
+        {
+            "id": w,
+            "kind": "task",
+            "role": "builder",
+            "title": "Implement change",
+            "outcome": "ok",
+            "run": w_run,
+            "result": "artifact: p99=8ms",
+            "gate": c1,
+            "checks": [
+                {
+                    "id": "lint",
+                    "task": c1,
+                    "outcome": "ok",
+                    "run": proj["evidence"][0]["checks"][0]["run"],
+                    "result": "ruff clean",
+                }
+            ],
+        }
+    ]
+    dumped = json.dumps(proj, default=sorted)
+    for forbidden in ("PRIVATE_CHAIN_OF_THOUGHT", "worker.jsonl", "PRIVATE_PROGRESS_STEP", "sess-worker-999"):
+        assert forbidden not in dumped
+    assert "earlier_runs" not in proj and "returns" not in proj
+
+    # 1. Ordinary review-role task gets fresh detached repo checkout (HEAD = sha2) and no --resume.
+    eff_rev = Effect("run.start", {"run": rev_run, "role": "review", "about": rev, "lane": "lane-a"})
+    out1 = await run.start("10.0", eff_rev, story.state)
+    assert out1[0] == "run.started" and len(captured) == 1
+    assert captured[0]["heads"] == [sha2] and "--resume" not in captured[0]["argv"]
+
+    # 2. Pinning interface preserved: setting needs.ref pins the reviewer's checkout to exact commit sha1,
+    #    and even if a warm prior review session existed, review NEVER resumes it.
+    warm_prev = Run(
+        id="run-1-prev",
+        wait=None,
+        role="review",
+        about=rev,
+        lane="lane-a",
+        outcome="ok",
+        session="sess-old-review",
+        started=9999999999.0,
+        finished=9999999999.0,
+    )
+    pinned_rev = replace(story.state[rev], needs={**story.state[rev].needs, "repo": "acme/app", "ref": sha1})
+    st_pinned = story.state.put(warm_prev, pinned_rev)
+    out2 = await run.start("11.0", eff_rev, st_pinned)
+    assert out2[0] == "run.started" and len(captured) == 2
+    assert captured[1]["heads"] == [sha1] and "--resume" not in captured[1]["argv"]
+
+    # 3. Custom reviewer role (research, default resume=True) STILL runs in separate fresh context + repo checkout.
+    story("run.ended", live_run(story.state, w_res), outcome="ok", result="proof complete")
+    res_rev_run = live_run(story.state, rev_res)
+    warm_res = Run(
+        id="run-2-prev",
+        wait=None,
+        role="research",
+        about=rev_res,
+        lane="lane-a",
+        outcome="ok",
+        session="sess-old-research",
+        started=9999999999.0,
+        finished=9999999999.0,
+    )
+    eff_res = Effect("run.start", {"run": res_rev_run, "role": "research", "about": rev_res, "lane": "lane-a"})
+    out3 = await run.start("12.0", eff_res, story.state.put(warm_res))
+    assert out3[0] == "run.started" and len(captured) == 3
+    assert captured[2]["heads"] == [sha2] and "--resume" not in captured[2]["argv"]
+    assert len(git("-C", str(clone), "worktree", "list").splitlines()) == 1
+
+
+def test_single_verdict_schema_deletes_data_and_needs_verdict_and_allows_one_word_rework(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    Log(tmp_path / "log.db").db.close()
+
+    # Valid pass & fail-with-reasons verdicts (no two-word minimum).
+    assert drive.parse_verdict(verdict_block({"passed": True})) == ("pass", [])
+    assert drive.parse_verdict(verdict_block({"passed": True, "reasons": []})) == ("pass", [])
+    assert drive.parse_verdict('{"passed": true}') == ("pass", [])
+    assert drive.parse_verdict('Note\r\n```json:ccu-verdict  \r\n{"passed": true}\r\n```') == ("pass", [])
+    assert drive.parse_verdict(
+        f"{verdict_block({'passed': True})}\nCorrection:\n{verdict_block({'passed': False, 'reasons': ['flaky']})}"
+    ) == ("fail", ["flaky"])
+    assert drive.parse_verdict(verdict_block({"passed": False, "reasons": ["OOM", "  timeout  "]})) == (
+        "fail",
+        ["OOM", "timeout"],
+    )
+
+    # Malformed / missing / contradictory / legacy-criteria verdicts NEVER pass or rework.
+    bad_bodies: list[str | None] = [
+        None,
+        "",
+        "Looks good to me!",
+        '```json\n{"passed": true}\n```',
+        verdict_block("{truncated"),
+        verdict_block({"passed": "true"}),
+        verdict_block({"passed": 1}),
+        verdict_block({"passed": True, "reasons": ["bug"]}),
+        verdict_block({"passed": True, "reasons": "none"}),
+        verdict_block({"passed": True, "criteria": {"c1": {"passed": False, "evidence": "bad"}}}),
+        verdict_block({"passed": False}),
+        verdict_block({"passed": False, "reasons": []}),
+        verdict_block({"passed": False, "reasons": ["   "]}),
+        verdict_block({"passed": False, "reasons": ["ok", ""]}),
+        verdict_block({"passed": False, "reasons": "flaky"}),
+        verdict_block({"passed": False, "reasons": [42]}),
+    ]
+    for body in bad_bodies:
+        assert drive.parse_verdict(body) == ("invalid", []), body
+
+    # 1. Deleted data.verdict path NEVER approves; 1-word review fail and 1-word check fail both rework all checks.
+    defn = {
+        "deliverable": "One-word rework and deleted verdict paths",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "builder",
+                "brief": "Build feature",
+                "criteria": [
+                    {"text": "Lint clean", "check": "c1"},
+                    {"text": "Unit passes", "check": "c2"},
+                    {"text": "Clean design"},
+                ],
+                "checks": [
+                    {"id": "c1", "command": "ruff check"},
+                    {"id": "c2", "command": "pytest -q"},
+                ],
+                "max_rework": 2,
+            },
+            {"id": "cons", "worker": "research", "brief": "Consume", "after": ["impl"]},
+        ],
+    }
+    story = setup_lane_story()
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    w, c1, c2, rev, cons = (
+        f"task-{s}.impl",
+        f"task-{s}.impl.check.c1",
+        f"task-{s}.impl.check.c2",
+        f"task-{s}.impl.review",
+        f"task-{s}.cons",
+    )
+
+    # Round 0: c1 passes, c2 fails with 1-word output "OOM" -> reworks work AND re-runs c1 before c2!
+    story("run.ended", live_run(story.state, w), outcome="ok", result="R0_WORK")
+    story("run.ended", live_run(story.state, c1), outcome="ok", result="R0_C1")
+    eff_c2_fail = story("run.ended", live_run(story.state, c2), outcome="failed", result="OOM")
+    assert [e.data["about"] for e in eff_c2_fail if e.kind == "run.start"] == [w]
+    assert story.state[w].open and story.state[w].needs["reworks"] == 1
+    assert story.state[c1].open and story.state[c1].needs["round"] == 1
+    assert story.state[c2].open and story.state[c2].needs["round"] == 1
+    assert story.state[rev].open and story.state[rev].needs["round"] == 1
+
+    # Round 1: work finishes -> c1 MUST re-run before c2!
+    eff_w1 = story("run.ended", live_run(story.state, w), outcome="ok", result="R1_WORK")
+    assert [e.data["about"] for e in eff_w1 if e.kind == "run.start"] == [c1]
+    story("run.ended", live_run(story.state, c1), outcome="ok", result="R1_C1")
+    story("run.ended", live_run(story.state, c2), outcome="ok", result="R1_C2")
+
+    # Review fails with ONE-WORD reason "flaky" -> reworks to Round 2 with reason delivered to worker!
+    eff_rev_fail = story(
+        "run.ended",
+        live_run(story.state, rev),
+        outcome="ok",
+        result=verdict_block({"passed": False, "reasons": ["flaky"]}),
+    )
+    assert [e.data["about"] for e in eff_rev_fail if e.kind == "run.start"] == [w]
+    assert story.state[w].open and story.state[w].needs["reworks"] == 2
+    p_w2 = run.projection(story.state, w)
+    assert p_w2["rework"]["reworks"] == 2 and p_w2["rework"]["failures"] == [
+        {"id": "review", "kind": "review", "status": "failed", "detail": "flaky"}
+    ]
+
+    # Round 2: work + checks pass -> review passing legacy data.verdict without result block NEVER approves!
+    story("run.ended", live_run(story.state, w), outcome="ok", result="R2_WORK")
+    story("run.ended", live_run(story.state, c1), outcome="ok", result="R2_C1")
+    story("run.ended", live_run(story.state, c2), outcome="ok", result="R2_C2")
+    r_rev_bad = live_run(story.state, rev)
+    story("run.ended", r_rev_bad, outcome="ok", verdict={"passed": True})
+    assert story.state[rev].open and story.state[cons].open
+
+    # Retry succeeds with single pass block -> approves WITHOUT writing needs.verdict, no verdict key in dep_evidence!
+    r_rev_ok = live_run(story.state, rev)
+    assert r_rev_ok != r_rev_bad
+    eff_pass = story("run.ended", r_rev_ok, outcome="ok", result=verdict_block({"passed": True}))
+    assert story.state[rev].outcome == "ok" and "verdict" not in story.state[rev].needs
+    assert [e.data["about"] for e in eff_pass if e.kind == "run.start"] == [cons]
+    ev_cons = hosts.dep_evidence(story.state, story.state[cons])
+    assert len(ev_cons) == 1 and ev_cons[0]["result"] == "R2_WORK"
+    assert "verdict" not in ev_cons[0]["review"] and ev_cons[0]["review"]["run"] == r_rev_ok
+    assert "R0_WORK" not in json.dumps(ev_cons) and "R1_WORK" not in json.dumps(ev_cons)
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+
+def test_review_one_retry_per_round_across_crash_529_host_loss_and_malformed_verdicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "rev_retries.db"
+    log, state = Log(db), State()
+    at = 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+
+    def start(
+        iid: str, *, max_rework: int = 2, block_successors: bool = False, verify: Any = True
+    ) -> tuple[str, str, str, str]:
+        defn = {
+            "deliverable": f"Review retry {iid}",
+            "items": [
+                {
+                    "id": iid,
+                    "worker": "builder",
+                    "brief": "Produce output",
+                    "criteria": [{"text": "Includes benchmark"}],
+                    "verify": verify,
+                    "max_rework": max_rework,
+                    "block_successors": block_successors,
+                    "resources": ["vm"],
+                    "teardown": f"td_{iid}",
+                },
+                {"id": f"cons_{iid}", "worker": "research", "brief": "Consume", "after": [iid]},
+                {"id": f"td_{iid}", "worker": "operator", "brief": "Teardown", "after": [iid]},
+            ],
+        }
+        step("lane.asked", "lane-a", {"text": f"Drive {iid}"})
+        aid = f"ask-{state.seq}"
+        if state["lane-a"].run:
+            step("run.ended", state["lane-a"].run, {"outcome": "ok"})
+        step("drive.started", aid, {"drive": defn})
+        s = state.seq
+        return f"task-{s}.{iid}", f"task-{s}.{iid}.review", f"task-{s}.cons_{iid}", f"task-{s}.td_{iid}"
+
+    # 1. Mixed Host Loss -> API 529: ONE retry total (2 launches max), closes failed, releases 2nd workspace.
+    w1, rev1, cons1, td1 = start("loss_then_529", verify="builder")
+    step("run.ended", live_run(state, w1), {"outcome": "ok", "result": "vm i-0mix1"})
+    r1a = live_run(state, rev1)
+    step("run.started", r1a, {"host": "m-1", "workspace": "ws-1", "stream": "/s/1a.jsonl", "pid": 11})
+    e1a = step("run.ended", r1a, {"outcome": "lost", "result": "lost: box vanished"})
+    assert state[rev1].open and state[r1a].released is False and state.defects == {"host.lost:remote": 1}
+    assert [e for e in e1a if e.kind == "host.release"] == []
+    r1b = live_run(state, rev1)
+    step("run.started", r1b, {"host": "m-1", "workspace": "ws-1", "stream": "/s/1b.jsonl", "pid": 12})
+    e1b = step("run.ended", r1b, {"outcome": "failed", "result": "API Error: 529 overloaded"})
+    assert state[rev1].outcome == "failed" and not state[rev1].needs.get("advised")
+    assert state.defects == {"host.lost:remote": 1} and state[w1].needs["reworks"] == 0
+    assert [e for e in e1b if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{r1b}", "stream": "/s/1b.jsonl"})
+    ]
+    assert hosts.blocked_by(state, state[cons1]) == {rev1: "failed"} and hosts.dep_evidence(state, state[cons1]) == []
+    assert [e.data["about"] for e in e1b if e.kind == "run.start" and e.data["role"] != "owner"] == [td1]
+    ev_td1 = hosts.dep_evidence(state, state[td1])
+    assert ev_td1[0]["gate_outcome"] == "failed" and [a["run"] for a in ev_td1[0]["review"]["attempts"]] == [r1a, r1b]
+
+    # 2. Mixed API 529 -> Host Loss (reverse order): ONE retry total (2 launches max), releases 1st workspace.
+    w2, rev2, cons2, td2 = start("529_then_loss", verify="builder")
+    step("run.ended", live_run(state, w2), {"outcome": "ok", "result": "vm i-0mix2"})
+    r2a = live_run(state, rev2)
+    step("run.started", r2a, {"host": "m-2", "workspace": "ws-2a", "stream": "/s/2a.jsonl", "pid": 21})
+    e2a = step("run.ended", r2a, {"outcome": "failed", "result": "API Error: 529 overloaded"})
+    assert state[rev2].open and state[r2a].outcome == "failed" and state.defects == {"host.lost:remote": 1}
+    assert [e for e in e2a if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{r2a}", "stream": "/s/2a.jsonl"})
+    ]
+    r2b = live_run(state, rev2)
+    step("run.started", r2b, {"host": "m-3", "workspace": "ws-2b", "stream": "/s/2b.jsonl", "pid": 22})
+    e2b = step("run.ended", r2b, {"outcome": "lost", "result": "lost: box vanished"})
+    assert state[rev2].outcome == "lost" and not state[rev2].needs.get("advised")
+    assert state[w2].needs["reworks"] == 0 and state.defects == {"host.lost:remote": 2}
+    assert hosts.blocked_by(state, state[cons2]) == {rev2: "lost"} and hosts.dep_evidence(state, state[cons2]) == []
+    assert [
+        e.data["about"]
+        for e in e2b
+        if e.kind == "run.start" and e.data["lane"] == "lane-a" and e.data["role"] != "owner"
+    ] == [td2]
+    ev_td2 = hosts.dep_evidence(state, state[td2])
+    assert ev_td2[0]["gate_outcome"] == "lost" and [a["run"] for a in ev_td2[0]["review"]["attempts"]] == [r2a, r2b]
+
+    # 3. Malformed verdict -> Host loss AND Host loss -> Malformed verdict: ONE retry total each, never false approval.
+    w3, rev3, cons3, td3 = start("bad_then_loss")
+    step("run.ended", live_run(state, w3), {"outcome": "ok", "result": "vm i-0bad1"})
+    step("run.ended", live_run(state, rev3), {"outcome": "ok", "result": verdict_block({"passed": False})})
+    assert state[rev3].open
+    e3b = step("run.ended", live_run(state, rev3), {"outcome": "lost", "result": "lost: proc died"})
+    assert state[rev3].outcome == "lost" and not state[rev3].needs.get("advised")
+    assert [e.data["about"] for e in e3b if e.kind == "run.start" and e.data["role"] != "owner"] == [td3]
+    assert hosts.blocked_by(state, state[cons3]) == {rev3: "lost"}
+
+    w4, rev4, cons4, td4 = start("loss_then_bad")
+    step("run.ended", live_run(state, w4), {"outcome": "ok", "result": "vm i-0bad2"})
+    step("run.ended", live_run(state, rev4), {"outcome": "lost", "result": "lost: proc died"})
+    assert state[rev4].open
+    e4b = step("run.ended", live_run(state, rev4), {"outcome": "ok", "result": "Looks fine"})
+    assert state[rev4].outcome == "failed" and not state[rev4].needs.get("advised")
+    assert [e.data["about"] for e in e4b if e.kind == "run.start" and e.data["role"] != "owner"] == [td4]
+    assert hosts.blocked_by(state, state[cons4]) == {rev4: "failed"}
+
+    # 4. Failed process with passed:true NEVER approves (even block_successors=False); retries once then fails closed.
+    w5, rev5, cons5, td5 = start("fail_with_pass", block_successors=False)
+    step("run.ended", live_run(state, w5), {"outcome": "ok", "result": "vm i-0fpass"})
+    step("run.ended", live_run(state, rev5), {"outcome": "failed", "result": verdict_block({"passed": True})})
+    assert state[rev5].open and state[w5].needs["reworks"] == 0
+    e5b = step("run.ended", live_run(state, rev5), {"outcome": "failed", "result": verdict_block({"passed": True})})
+    assert state[rev5].outcome == "failed" and not state[rev5].needs.get("advised")
+    assert hosts.blocked_by(state, state[cons5]) == {rev5: "failed"}
+    assert [e.data["about"] for e in e5b if e.kind == "run.start" and e.data["role"] != "owner"] == [td5]
+
+    # 5. Failed process carrying explicit passed:false with 1-word reason applies normal rework & advisory policy.
+    w6, rev6, cons6, td6 = start("fail_with_reject", max_rework=0, block_successors=False)
+    step("run.ended", live_run(state, w6), {"outcome": "ok", "result": "ADV_WORK"})
+    e6 = step(
+        "run.ended",
+        live_run(state, rev6),
+        {"outcome": "failed", "result": verdict_block({"passed": False, "reasons": ["OOM"]})},
+    )
+    assert state[rev6].outcome == "rejected" and state[rev6].needs.get("advised")
+    assert sorted(e.data["about"] for e in e6 if e.kind == "run.start" and e.data["role"] != "owner") == sorted(
+        [cons6, td6]
+    )
+    ev_c6 = hosts.dep_evidence(state, state[cons6])
+    assert (
+        ev_c6[0]["unverified"] is True
+        and ev_c6[0]["review"]["outcome"] == "rejected"
+        and ev_c6[0]["review"]["advised"] is True
+    )
+
+    # 6. Per-round retry reset: Round 0 uses its 1 retry then reworks; Round 1 gets its own 1 retry (then fails closed).
+    w7, rev7, cons7, td7 = start("per_round", max_rework=1, block_successors=True)
+    step("run.ended", live_run(state, w7), {"outcome": "ok", "result": "R0_WORK"})
+    step("run.ended", live_run(state, rev7), {"outcome": "failed", "result": "API Error: 529 overloaded"})
+    assert state[rev7].open
+    e7_rw = step(
+        "run.ended",
+        live_run(state, rev7),
+        {"outcome": "ok", "result": verdict_block({"passed": False, "reasons": ["typo"]})},
+    )
+    assert [e.data["about"] for e in e7_rw if e.kind == "run.start" and e.data["role"] != "owner"] == [w7]
+    assert state[w7].needs["reworks"] == 1 and state[rev7].needs["round"] == 1
+    step("run.ended", live_run(state, w7), {"outcome": "ok", "result": "R1_WORK"})
+    step("run.ended", live_run(state, rev7), {"outcome": "lost", "result": "lost: round 1"})
+    assert state[rev7].open
+    e7_end = step("run.ended", live_run(state, rev7), {"outcome": "failed", "result": "API Error: 529 overloaded"})
+    assert state[rev7].outcome == "failed" and hosts.blocked_by(state, state[cons7]) == {rev7: "failed"}
+    assert [e.data["about"] for e in e7_end if e.kind == "run.start" and e.data["role"] != "owner"] == [td7]
+
+    assert Log(db).replay(rebuild=True) == state
+    assert dangling(state) == [] and stalled(state) == []
+    log.db.close()
+
+
+def test_cleanup_evidence_preserves_all_launches_while_grading_stays_latest_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "cleanup_vs_grading.db"
+    log, state = Log(db), State()
+    at = 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+
+    def start_gated(iid: str, *, max_rework: int = 1, block_successors: bool = True) -> tuple[str, str, str, str, str]:
+        defn = {
+            "deliverable": f"Cleanup vs grading {iid}",
+            "items": [
+                {
+                    "id": iid,
+                    "worker": "builder",
+                    "brief": "Launch sandbox VM",
+                    "criteria": [{"text": "Passes"}],
+                    "checks": [{"id": "unit", "command": "pytest"}],
+                    "verify": True,
+                    "max_rework": max_rework,
+                    "block_successors": block_successors,
+                    "resources": ["vm"],
+                    "teardown": f"td_{iid}",
+                },
+                {"id": f"cons_{iid}", "worker": "research", "brief": "Consume", "after": [iid]},
+                {"id": f"td_{iid}", "worker": "operator", "brief": "Teardown", "after": [iid]},
+            ],
+        }
+        step("lane.asked", "lane-a", {"text": f"Cleanup drive {iid}"})
+        aid = f"ask-{state.seq}"
+        if state["lane-a"].run:
+            step("run.ended", state["lane-a"].run, {"outcome": "ok"})
+        step("drive.started", aid, {"drive": defn})
+        s = state.seq
+        return (
+            f"task-{s}.{iid}",
+            f"task-{s}.{iid}.check.unit",
+            f"task-{s}.{iid}.review",
+            f"task-{s}.cons_{iid}",
+            f"task-{s}.td_{iid}",
+        )
+
+    # 1. Intra-round lost launch (i-0first) then retry succeeds (i-0second):
+    #    grading (review & consumer) sees ONLY i-0second; teardown sees BOTH launches.
+    w1, c1, rev1, cons1, td1 = start_gated("intra_ok")
+    r1a = live_run(state, w1)
+    step("run.ended", r1a, {"outcome": "lost", "result": "launched vm i-0first"})
+    r1b = live_run(state, w1)
+    step("run.ended", r1b, {"outcome": "ok", "result": "launched vm i-0second"})
+    step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "unit green"})
+
+    ev_rev1 = hosts.dep_evidence(state, state[rev1])
+    assert len(ev_rev1) == 1 and ev_rev1[0]["run"] == r1b and ev_rev1[0]["result"] == "launched vm i-0second"
+    assert "attempts" not in ev_rev1[0] and "i-0first" not in json.dumps(ev_rev1)
+
+    step("run.ended", live_run(state, rev1), {"outcome": "ok", "result": verdict_block({"passed": True})})
+    ev_cons1 = hosts.dep_evidence(state, state[cons1])
+    assert len(ev_cons1) == 1 and ev_cons1[0]["run"] == r1b and ev_cons1[0]["result"] == "launched vm i-0second"
+    assert "attempts" not in ev_cons1[0] and "unverified" not in ev_cons1[0] and "i-0first" not in json.dumps(ev_cons1)
+
+    ev_td1 = hosts.dep_evidence(state, state[td1])
+    assert len(ev_td1) == 1 and ev_td1[0]["run"] == r1b and ev_td1[0]["unverified"] is True
+    assert ev_td1[0]["attempts"] == [
+        {"run": r1a, "outcome": "lost", "result": "launched vm i-0first"},
+        {"run": r1b, "outcome": "ok", "result": "launched vm i-0second"},
+    ]
+
+    # 2. Cross-round rework + intra-round lost retry + advisory check failure:
+    #    Round 1 grading (review & consumer) sees ONLY Round 1 latest (i-0r1b) + advisory check failure;
+    #    teardown sees ALL 3 launches [i-0r0, i-0r1a, i-0r1b] so no prior-round VM leaks!
+    w2, c2, rev2, cons2, td2 = start_gated("rework_all", max_rework=1, block_successors=False)
+    r2_0 = live_run(state, w2)
+    step("run.ended", r2_0, {"outcome": "ok", "result": "launched vm i-0r0"})
+    step("run.ended", live_run(state, c2), {"outcome": "failed", "result": "r0 check failed"})
+    r2_1a = live_run(state, w2)
+    step("run.ended", r2_1a, {"outcome": "lost", "result": "launched vm i-0r1a"})
+    r2_1b = live_run(state, w2)
+    step("run.ended", r2_1b, {"outcome": "ok", "result": "launched vm i-0r1b"})
+    step("run.ended", live_run(state, c2), {"outcome": "failed", "result": "3 tests failed"})
+
+    ev_rev2 = hosts.dep_evidence(state, state[rev2])
+    assert len(ev_rev2) == 1 and ev_rev2[0]["run"] == r2_1b and ev_rev2[0]["result"] == "launched vm i-0r1b"
+    assert ev_rev2[0]["checks"][0]["outcome"] == "failed" and ev_rev2[0]["checks"][0]["advised"] is True
+    assert ev_rev2[0]["checks"][0]["result"] == "3 tests failed"
+    assert "i-0r0" not in json.dumps(ev_rev2) and "i-0r1a" not in json.dumps(ev_rev2)
+
+    step("run.ended", live_run(state, rev2), {"outcome": "ok", "result": verdict_block({"passed": True})})
+    ev_cons2 = hosts.dep_evidence(state, state[cons2])
+    assert len(ev_cons2) == 1 and ev_cons2[0]["run"] == r2_1b and ev_cons2[0]["unverified"] is True
+    assert ev_cons2[0]["checks"][0]["outcome"] == "failed" and ev_cons2[0]["checks"][0]["advised"] is True
+    assert "i-0r0" not in json.dumps(ev_cons2) and "i-0r1a" not in json.dumps(ev_cons2)
+
+    ev_td2 = hosts.dep_evidence(state, state[td2])
+    assert len(ev_td2) == 1 and ev_td2[0]["run"] == r2_1b and ev_td2[0]["unverified"] is True
+    assert ev_td2[0]["attempts"] == [
+        {"run": r2_0, "outcome": "ok", "result": "launched vm i-0r0"},
+        {"run": r2_1a, "outcome": "lost", "result": "launched vm i-0r1a"},
+        {"run": r2_1b, "outcome": "ok", "result": "launched vm i-0r1b"},
+    ]
+
+    # 3. Rework stopped BEFORE Round 1 finishes: teardown STILL sees Round 0 launch i-0r0stop; consumer sees nothing.
+    w3, c3, rev3, cons3, td3 = start_gated("rework_stop", max_rework=1, block_successors=True)
+    r3_0 = live_run(state, w3)
+    step("run.ended", r3_0, {"outcome": "ok", "result": "launched vm i-0r0stop"})
+    step("run.ended", live_run(state, c3), {"outcome": "ok", "result": "ok"})
+    step(
+        "run.ended",
+        live_run(state, rev3),
+        {"outcome": "ok", "result": verdict_block({"passed": False, "reasons": ["incomplete"]})},
+    )
+    e3_stop = step("task.stopped", w3, {"why": "operator halted round 1"})
+    assert [e.data["about"] for e in e3_stop if e.kind == "run.start" and e.data["role"] != "owner"] == [td3]
+    assert hosts.dep_evidence(state, state[cons3]) == []
+    ev_td3 = hosts.dep_evidence(state, state[td3])
+    assert len(ev_td3) == 1 and ev_td3[0]["outcome"] == "stopped" and ev_td3[0]["unverified"] is True
+    assert ev_td3[0]["attempts"] == [{"run": r3_0, "outcome": "ok", "result": "launched vm i-0r0stop"}]
+
+    # 4. Stale round check refuses earlier-round closed gate when work is on a newer round.
+    stale_w = Task(
+        id="tw",
+        wait=None,
+        ask="a",
+        lane="lane-a",
+        brief="w",
+        outcome="ok",
+        needs={"node": "work", "reworks": 1, "children": ["tr"]},
+    )
+    stale_r = Task(
+        id="tr",
+        wait=None,
+        ask="a",
+        lane="lane-a",
+        brief="r",
+        role="review",
+        outcome="ok",
+        needs={"node": "review", "work": "tw", "round": 0},
+    )
+    stale_c = Task(id="tc", wait=until("tr"), ask="a", lane="lane-a", brief="c", after=("tr",))
+    st_stale = State().put(
+        stale_w,
+        stale_r,
+        stale_c,
+        Run(id="run-10", wait=None, role="builder", about="tw", outcome="ok", finished=1.0, result="W"),
+        Run(
+            id="run-11",
+            wait=None,
+            role="review",
+            about="tr",
+            outcome="ok",
+            finished=2.0,
+            result=verdict_block({"passed": True}),
+        ),
+    )
+    assert hosts.dep_state(st_stale, "tr") == "stale"
+    assert not hosts.runnable(st_stale, stale_c)
+    assert hosts.dep_evidence(st_stale, stale_c) == []
+
+    replayed = Log(db).replay(rebuild=True)
+    assert replayed == state
+    assert hosts.dep_evidence(replayed, replayed[td1]) == ev_td1
+    assert hosts.dep_evidence(replayed, replayed[td2]) == ev_td2
+    assert hosts.dep_evidence(replayed, replayed[td3]) == ev_td3
+    assert dangling(state) == [] and stalled(state) == []
+    log.db.close()
