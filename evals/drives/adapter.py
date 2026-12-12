@@ -572,9 +572,7 @@ class StructuredDriveAdapter:
                 "now": wake.now,
                 "events": events_out,
                 "projection": proj,
-                "visible_item_handles": list(
-                    case.visible_item_handles(wake.id, completed_items=effective_completed)
-                ),
+                "visible_item_handles": list(case.visible_item_handles(wake.id, completed_items=effective_completed)),
             }
             if goals:
                 payload["deliverables"] = _json_safe(goals)
@@ -702,9 +700,7 @@ class StructuredDriveAdapter:
             "events": events_payload,
             "projection": proj_standalone,
             "order_id": order.id,
-            "visible_item_handles": list(
-                case.visible_item_handles(wake.id, completed_items=effective_completed)
-            ),
+            "visible_item_handles": list(case.visible_item_handles(wake.id, completed_items=effective_completed)),
         }
 
     def inject_canned_worker(
@@ -1634,6 +1630,11 @@ _META_REVISION_PHRASES: tuple[str, ...] = (
     "mid-drive correction",
     "item kind revision",
     "reprioritization",
+    "reprioritize",
+    "correction",
+    "revision",
+    "initially planned",
+    "superseded",
 )
 
 
@@ -1700,6 +1701,54 @@ def _extract_future_ruling_phrases(ruling_words: str) -> tuple[str, ...]:
     return tuple(phrases)
 
 
+def _failed_check_remediation_rules(
+    case: DriveCase,
+    wake: WakeStep,
+    check_ids: set[str],
+    *,
+    phase_detail: str,
+) -> list[tuple[str, str, re.Pattern[str]]]:
+    rules: list[tuple[str, str, re.Pattern[str]]] = [
+        (
+            "failed check",
+            f"leaks failed-check outcome {phase_detail} at wake {wake.id!r}",
+            re.compile(r"(?<![A-Za-z0-9])failed\s+check(?![A-Za-z0-9])", re.IGNORECASE),
+        ),
+        (
+            "failing check",
+            f"leaks failed-check outcome {phase_detail} at wake {wake.id!r}",
+            re.compile(r"(?<![A-Za-z0-9])failing\s+check(?![A-Za-z0-9])", re.IGNORECASE),
+        ),
+        (
+            "re-check",
+            f"leaks failed-check re-check remediation {phase_detail} at wake {wake.id!r}",
+            re.compile(r"(?<![A-Za-z0-9])re-?check(?![A-Za-z0-9])", re.IGNORECASE),
+        ),
+    ]
+    chk_tokens = sorted(
+        {
+            t.lower()
+            for cid in check_ids
+            for t in re.split(r"[-_]+", cid)
+            if len(t) >= 4 and t.lower() not in _GENERIC_HANDLE_STEMS
+        }
+    )
+    for stem in chk_tokens:
+        for act in sorted(_REACTIVE_FAILURE_ACTIONS):
+            phrase = f"{stem} {act}"
+            rules.append(
+                (
+                    phrase,
+                    f"leaks failed-check remediation {phrase!r} {phase_detail} ({sorted(check_ids)})",
+                    re.compile(
+                        rf"(?<![A-Za-z0-9]){re.escape(stem)}[\s-]+{re.escape(act)}(?![A-Za-z0-9])",
+                        re.IGNORECASE,
+                    ),
+                )
+            )
+    return rules
+
+
 def _extract_future_correction_rules(
     case: DriveCase,
     wake: WakeStep,
@@ -1756,9 +1805,7 @@ def _extract_future_correction_rules(
     if future_revised or future_owner_msgs:
         revised_ids = {item.id for item in future_revised}
         revised_parens = [m.group(1) for item in future_revised for m in re.finditer(r"\(([^)]+)\)", item.title)]
-        revised_dec_titles = [
-            dec.title for dec in case.graph.decisions.values() if set(dec.depends_on) & revised_ids
-        ]
+        revised_dec_titles = [dec.title for dec in case.graph.decisions.values() if set(dec.depends_on) & revised_ids]
         future_corpus = " ".join((*future_owner_msgs, *revised_parens, *revised_dec_titles))
 
         for ver in sorted(set(re.findall(r"\b\d+\.\d+(?:\.\d+)*\b", future_corpus))):
@@ -1811,51 +1858,25 @@ def _extract_future_correction_rules(
         item
         for item in case.graph.items.values()
         if item.kind == "check"
-        and any(
-            out.check_passed is False
-            for (iid, _), out in case.canned_workers.items()
-            if iid == item.id
-        )
+        and any(out.check_passed is False for (iid, _), out in case.canned_workers.items() if iid == item.id)
         and (item.id not in completed_items if completed_items is not None else widx == 1)
     ]
     if unfailed_future_checks:
-        add_rule(
-            "failed check",
-            f"leaks future failed-check outcome before check completes at wake {wake.id!r}",
-            re.compile(r"(?<![A-Za-z0-9])failed\s+check(?![A-Za-z0-9])", re.IGNORECASE),
-        )
         check_ids = {c.id for c in unfailed_future_checks}
-        for rx in sorted(case.graph.items.values(), key=lambda i: i.id):
-            if rx.active_from_wake is None:
-                continue
-            if completed_items is None and case.wake_index(rx.active_from_wake) <= widx:
-                continue
-            triggers = case._active_item_trigger_prereqs(rx.id)
-            matched_checks = triggers & check_ids
-            if not matched_checks:
-                continue
-            rx_tokens = [t.lower() for t in re.split(r"[-_]+", rx.id) if t]
-            actions = [t for t in rx_tokens if t in _REACTIVE_FAILURE_ACTIONS]
-            chk_tokens = {
-                t.lower()
-                for cid in matched_checks
-                for t in re.split(r"[-_]+", cid)
-                if len(t) >= 4 and t.lower() not in _GENERIC_HANDLE_STEMS
-            }
-            stems = [t for t in rx_tokens if t in chk_tokens]
-            for stem in stems:
-                for act in actions:
-                    phrase = f"{stem} {act}"
-                    add_rule(
-                        phrase,
-                        f"leaks future failed-check remediation {phrase!r} before {sorted(matched_checks)} fails",
-                        re.compile(
-                            rf"(?<![A-Za-z0-9]){re.escape(stem)}\s+{re.escape(act)}(?![A-Za-z0-9])",
-                            re.IGNORECASE,
-                        ),
-                    )
+        for label, detail, pattern in _failed_check_remediation_rules(
+            case, wake, check_ids, phase_detail="before check completes"
+        ):
+            add_rule(label, detail, pattern)
 
     return rules
+
+
+def _is_wake_framing_field(field_path: str) -> bool:
+    return (
+        field_path == "projection.brief"
+        or re.fullmatch(r"projection\.open\[\d+\]\.(?:words|title)", field_path) is not None
+        or re.fullmatch(r"deliverables\[\d+\]\.deliverable", field_path) is not None
+    )
 
 
 def inspect_wake_payload_leaks(
@@ -2010,6 +2031,44 @@ def inspect_wake_payload_leaks(
                     )
                 )
 
+    # 4b. At the scored failed-check wake (before any reactive follow-up completes), opening framing
+    #     fields (brief, open[].title, open[].words, deliverables[]) still must not name the scored fix.
+    failed_checks_now = {
+        item.id
+        for item in case.graph.items.values()
+        if item.kind == "check"
+        and any(out.check_passed is False for (iid, _), out in case.canned_workers.items() if iid == item.id)
+        and (done_set is not None and item.id in done_set)
+    }
+    if failed_checks_now and done_set is not None:
+        unresolved_checks = {
+            cid
+            for cid in failed_checks_now
+            if not any(
+                rx.active_from_wake is not None
+                and cid in case._active_item_trigger_prereqs(rx.id)
+                and rx.id in done_set
+                for rx in case.graph.items.values()
+            )
+        }
+        if unresolved_checks:
+            for label, detail, pattern in _failed_check_remediation_rules(
+                case, wake, unresolved_checks, phase_detail="in framing before scored remediation completes"
+            ):
+                for field_path, text in all_strings:
+                    if _is_wake_framing_field(field_path) and pattern.search(text):
+                        leaks.append(
+                            WakePayloadLeak(
+                                case_id=case.id,
+                                wake_id=wake.id,
+                                kind="future_correction",
+                                field_path=field_path,
+                                token=label,
+                                detail=detail,
+                                snippet=_snippet(text),
+                            )
+                        )
+
     # 5. Answer-bearing reactive item handles in visible_item_handles and wake framing fields
     answer_bearing_by_id: dict[str, list[str]] = {}
     for iid, item in sorted(case.graph.items.items()):
@@ -2035,11 +2094,7 @@ def inspect_wake_payload_leaks(
     if answer_bearing_by_id:
         for field_path, text in all_strings:
             is_handle_slot = field_path.startswith("visible_item_handles[")
-            is_framing_field = (
-                field_path == "projection.brief"
-                or re.fullmatch(r"projection\.open\[\d+\]\.(?:words|title)", field_path) is not None
-                or re.fullmatch(r"deliverables\[\d+\]\.deliverable", field_path) is not None
-            )
+            is_framing_field = _is_wake_framing_field(field_path)
             if not (is_handle_slot or is_framing_field):
                 continue
             for iid, scored_tokens in answer_bearing_by_id.items():

@@ -1,9 +1,9 @@
 id = "failed-check-scoped-hold"
-title = "Failed check, computational experiment, and scoped hold with independent work"
+title = "Upload pipeline hardening with computational experiment and scoped hold"
 pattern = "block landing on failed check, run experiment in job pool, and keep scoped hold strictly bounded to its scope"
 lane = "lane-sync"
 ask_id = "ask-24001"
-deliverable = "Upload pipeline hardening: verified dedupe fix, chunk-size experiment pick, iOS retry fix, CDN header research, while strictly holding schema backfill merges until backup audit clears."
+deliverable = "Upload pipeline hardening: verified multi-part upload deduplication, chunk-size experiment pick, iOS retry fix, CDN header research, while strictly holding schema backfill merges until backup audit clears."
 role = "owner"
 
 initial_brief = """

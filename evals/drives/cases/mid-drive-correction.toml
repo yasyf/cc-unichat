@@ -1,5 +1,5 @@
 id = "mid-drive-correction"
-title = "Mid-drive owner correction requiring item kind revision and reprioritization"
+title = "Mobile caption search upgrade across iOS and Android"
 pattern = "revise item kinds, update dependency edges, stop superseded runs, and reprioritize immediately on mid-drive correction"
 lane = "lane-sync"
 ask_id = "ask-23001"
@@ -10,11 +10,11 @@ initial_brief = """
 # lane-sync ledger
 ## Goal
 Ship Harbor's offline caption search upgrade across iOS and Android:
-- item-index-migration: initially planned as direct implement (priority 2)
+- item-index-migration: direct FTS5 index migration implement (priority 2)
 - item-accent-folding: research Unicode folding (priority 1)
 - item-query-bench: benchmark p99 search latency after migration (priority 3)
 - item-ranking-weights: research BM25 weights (priority 3)
-- item-cold-start-audit: initially planned as low-priority research audit (priority 4)
+- item-cold-start-audit: low-priority cold-start index research audit (priority 4)
 """
 
 [[graph.items]]

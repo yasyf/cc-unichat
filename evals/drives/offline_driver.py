@@ -207,10 +207,15 @@ def _drive_item_spec(
     eval_kind = kind_override or item.kind
     role = runtime_role_for_item(eval_kind, item.pool)
     prio = priority_override if priority_override is not None else item.priority
+    brief_title = (
+        re.sub(r"\s*\([^)]*revised[^)]*\)", "", item.title, flags=re.IGNORECASE).strip()
+        if item.revised_at_wake is not None and kind_override is None
+        else item.title
+    )
     spec: dict[str, Any] = {
         "id": item.id,
         "worker": role,
-        "brief": f"[{item.id}] {item.title}",
+        "brief": f"[{item.id}] {brief_title}",
         "priority": case_to_runtime_priority(prio),
         "needs": {
             "item": item.id,
@@ -1029,11 +1034,7 @@ def run_scripted_drive_offline(
             if item.active_from_wake is not None and wake.index < case.wake_index(item.active_from_wake):
                 return False
             use_rev = item.revised_at_wake is not None and wake.index >= case.wake_index(item.revised_at_wake)
-            deps = (
-                item.revised_depends_on
-                if use_rev and item.revised_depends_on is not None
-                else item.depends_on
-            )
+            deps = item.revised_depends_on if use_rev and item.revised_depends_on is not None else item.depends_on
             for dep in deps:
                 if dep in case.graph.items:
                     dep_item = case.graph.items[dep]
@@ -1172,9 +1173,7 @@ def run_scripted_drive_offline(
                         unmatched_wave_items.append((wake.id, iid, kind))
                 else:
                     # running_first: rank ONLY already-running items from the frozen start-of-wake set
-                    pref_pairs = [
-                        pair for pair in order.priority_order(case.wake_ids()) if pair not in completed_pairs
-                    ]
+                    pref_pairs = [pair for pair in order.priority_order(case.wake_ids()) if pair not in completed_pairs]
                     slots_needed = len(missed)
                     for pref_iid, pref_kind in pref_pairs:
                         if slots_needed <= 0:
