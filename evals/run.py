@@ -623,10 +623,9 @@ def write_gemini_policy(path: Path, role: str) -> None:
     path.write_text("\n\n".join(rules) + "\n", encoding="utf-8")
 
 
-def write_gemini_settings(path: Path, model: str, effort: str, excluded_tools: tuple[str, ...]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def build_gemini_settings(model: str, effort: str, excluded_tools: tuple[str, ...]) -> dict[str, Any]:
     thinking_level = effort.upper()
-    settings: dict[str, Any] = {
+    return {
         "security": {
             "auth": {"selectedType": "gemini-api-key"},
             "folderTrust": {"enabled": False},
@@ -653,7 +652,100 @@ def write_gemini_settings(path: Path, model: str, effort: str, excluded_tools: t
             ]
         },
     }
+
+
+def write_gemini_settings(path: Path, model: str, effort: str, excluded_tools: tuple[str, ...]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    settings = build_gemini_settings(model, effort, excluded_tools)
     path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+
+
+def build_claude_argv(
+    config: ModelConfig,
+    *,
+    claude_bin: str,
+    allowed_tools: str,
+    settings: dict[str, Any],
+    system_prompt: str,
+    plugin_dir: str | None = None,
+) -> list[str]:
+    argv = [
+        claude_bin,
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        config.model,
+        "--effort",
+        config.effort,
+        "--permission-mode",
+        "dontAsk",
+        "--allowedTools",
+        allowed_tools,
+        "--setting-sources",
+        "project,local",
+        "--strict-mcp-config",
+        "--mcp-config",
+        json.dumps({"mcpServers": {}}),
+        "--no-session-persistence",
+        "--settings",
+        json.dumps(settings),
+    ]
+    if config.advisor:
+        argv += ["--advisor", config.advisor]
+    if config.plugin and plugin_dir is not None:
+        argv += ["--plugin-dir", plugin_dir]
+    argv += ["--append-system-prompt", system_prompt]
+    return argv
+
+
+def build_codex_argv(
+    config: ModelConfig,
+    *,
+    codex_bin: str,
+    system_prompt: str,
+    pkg_dir: Path,
+    work_dir: Path,
+    meta_dir: Path,
+) -> list[str]:
+    inst = codex.instructions_file(config.instructions, pkg_dir) if config.instructions else None
+    flags = ("--sandbox", "workspace-write", "--add-dir", str(meta_dir), "--ephemeral", "-C", str(work_dir))
+    return codex.argv(
+        config.model,
+        config.effort,
+        system_prompt,
+        instructions=inst,
+        config=config.codex_config,
+        hooks=False,
+        binary=codex_bin,
+        flags=flags,
+    )
+
+
+def build_gemini_argv(
+    config: ModelConfig,
+    *,
+    gemini_cmd: list[str],
+    policy_file: Path,
+    meta_dir: Path,
+    role: str,
+) -> list[str]:
+    return [
+        *gemini_cmd,
+        "-m",
+        config.model,
+        "-e",
+        "none",
+        "-o",
+        "stream-json",
+        "--skip-trust",
+        "--policy",
+        str(policy_file),
+        *(["--approval-mode", "yolo", "--include-directories", str(meta_dir)] if role == "owner" else []),
+        "-p",
+        "",
+    ]
 
 
 def build_base_env(
@@ -710,37 +802,18 @@ def prepare_invocation(
                 "sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False},
                 "permissions": {"additionalDirectories": [str(meta_dir)]},
             }
-            argv = [
-                claude_bin,
-                "-p",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--model",
-                config.model,
-                "--effort",
-                config.effort,
-                "--permission-mode",
-                "dontAsk",
-                "--allowedTools",
-                allowed,
-                "--setting-sources",
-                "project,local",
-                "--strict-mcp-config",
-                "--mcp-config",
-                json.dumps({"mcpServers": {}}),
-                "--no-session-persistence",
-                "--settings",
-                json.dumps(settings),
-            ]
+            argv = build_claude_argv(
+                config,
+                claude_bin=claude_bin,
+                allowed_tools=allowed,
+                settings=settings,
+                system_prompt=system_prompt,
+                plugin_dir=role_prompt.plugin_dir,
+            )
             if case.role == "owner":
                 notes.append("owner: any shell command and file writes inside Claude Code's sandbox (no network)")
-            if config.advisor:
-                argv += ["--advisor", config.advisor]
             if config.plugin:
-                argv += ["--plugin-dir", role_prompt.plugin_dir]
                 notes.append("loaded plugin skills via --plugin-dir rather than appending SKILL.md to system prompt")
-            argv += ["--append-system-prompt", system_prompt]
             return argv, env, notes
 
         case "codex":
@@ -755,17 +828,13 @@ def prepare_invocation(
             env["CODEX_HOME"] = str(codex_home)
             env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
             pkg_dir = Path(role_prompt.plugin_dir).parent
-            inst = codex.instructions_file(config.instructions, pkg_dir) if config.instructions else None
-            flags = ("--sandbox", "workspace-write", "--add-dir", str(meta_dir), "--ephemeral", "-C", str(work_dir))
-            argv = codex.argv(
-                config.model,
-                config.effort,
-                system_prompt,
-                instructions=inst,
-                config=config.codex_config,
-                hooks=False,
-                binary=codex_bin,
-                flags=flags,
+            argv = build_codex_argv(
+                config,
+                codex_bin=codex_bin,
+                system_prompt=system_prompt,
+                pkg_dir=pkg_dir,
+                work_dir=work_dir,
+                meta_dir=meta_dir,
             )
             if config.instructions:
                 notes.append(f"codex base instructions replaced by {config.instructions}")
@@ -793,21 +862,13 @@ def prepare_invocation(
             env["HOME"] = str(Path.home())
             env["GEMINI_CLI_HOME"] = str(gemini_home)
             env["GEMINI_SYSTEM_MD"] = str(system_md)
-            argv = [
-                *gemini_cmd,
-                "-m",
-                config.model,
-                "-e",
-                "none",
-                "-o",
-                "stream-json",
-                "--skip-trust",
-                "--policy",
-                str(policy_file),
-                *(["--approval-mode", "yolo", "--include-directories", str(meta_dir)] if case.role == "owner" else []),
-                "-p",
-                "",
-            ]
+            argv = build_gemini_argv(
+                config,
+                gemini_cmd=gemini_cmd,
+                policy_file=policy_file,
+                meta_dir=meta_dir,
+                role=case.role,
+            )
             notes.extend(
                 [
                     "system prompt passed via GEMINI_SYSTEM_MD (replaces Gemini CLI default core system prompt)",
