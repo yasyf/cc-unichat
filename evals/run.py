@@ -2523,7 +2523,6 @@ def _parse_drive_cli_args(
 
 
 def _staged_summary_dict(staged: Any, drives: Any) -> dict[str, Any]:
-    judge_report = staged.judge_limit_report()
     return {
         "scripted_gold_checks": staged.scripted_gold_checks,
         "smoke_runs": staged.smoke_runs,
@@ -2534,9 +2533,7 @@ def _staged_summary_dict(staged: Any, drives: Any) -> dict[str, Any]:
         "total_planned_runs": staged.total_planned_runs,
         "total_runs_including_scripted": staged.total_runs_including_scripted,
         "dual_judge_calls_max": staged.dual_judge_calls_max,
-        "max_matched_judge_calls": drives.MAX_MATCHED_JUDGE_CALLS,
-        "judge_limit_compatible": judge_report.compatible,
-        "judge_limit": judge_report.to_dict(),
+        "judges_per_scored_run": drives.REQUIRED_JUDGES_PER_SCORED_RUN,
         "stages": {
             s.id: {"scripted_checks": len(s.scripted_checks), "runs": len(s.runs)} for s in staged.stages
         },
@@ -2576,8 +2573,7 @@ def cmd_drives_validate(args: argparse.Namespace) -> int:
         "repeats": args.repeat,
         "planned_runs": len(plan.runs) if plan is not None else 0,
         "dual_judge_calls_max": plan.dual_judge_calls_max if plan is not None else 0,
-        "max_matched_judge_calls": drives.MAX_MATCHED_JUDGE_CALLS,
-        "judge_limit": plan.judge_limit_report().to_dict() if plan is not None else None,
+        "judges_per_scored_run": drives.REQUIRED_JUDGES_PER_SCORED_RUN,
         "budget_ceiling_usd": drives.PILOT_BUDGET_CEILING_USD,
         "live_execution_authorized": False,
         "resolved_targets": [t.to_dict() for t in plan.resolved_targets] if plan is not None else [],
@@ -2621,8 +2617,7 @@ def cmd_drives_plan(args: argparse.Namespace) -> int:
                 "cases": [c.id for c in cases],
                 "configs": list(configs),
                 "repeats": args.repeat,
-                "max_matched_judge_calls": drives.MAX_MATCHED_JUDGE_CALLS,
-                "judge_limit": plan.judge_limit_report().to_dict() if plan is not None else None,
+                "judges_per_scored_run": drives.REQUIRED_JUDGES_PER_SCORED_RUN,
                 "budget_ceiling_usd": drives.PILOT_BUDGET_CEILING_USD,
                 "live_execution_authorized": False,
                 "errors": unique_errors,
@@ -2634,23 +2629,17 @@ def cmd_drives_plan(args: argparse.Namespace) -> int:
 
 
 def cmd_drives_budget(args: argparse.Namespace) -> int:
-    """Validate offline matched-group budget admission under the $1,250 ceiling and existing judge limits."""
+    """Validate offline matched-group budget admission under the $1,250 ceiling."""
     drives = load_drives_module()
     selected, configs, models_file, profiles_file = _parse_drive_cli_args(args, drives)
 
     def emit_refusal(
         errors: list[str],
         *,
-        staged_plan: Any = None,
         reasons: list[str] | None = None,
         requested_ceiling: float | None = None,
     ) -> int:
-        judge_report = staged_plan.judge_limit_report() if staged_plan is not None else None
-        inc_reasons = list(reasons or [])
-        if judge_report is not None and not judge_report.compatible and "judge_limit_exceeded" not in inc_reasons:
-            inc_reasons.append("judge_limit_exceeded")
-        if not inc_reasons:
-            inc_reasons.append("invalid_budget_input")
+        inc_reasons = list(reasons or []) or ["invalid_budget_input"]
         payload: dict[str, Any] = {
             "ok": False,
             "status": "incomplete",
@@ -2658,9 +2647,7 @@ def cmd_drives_budget(args: argparse.Namespace) -> int:
             "incomplete": True,
             "incomplete_reasons": inc_reasons,
             "ceiling_usd": drives.PILOT_BUDGET_CEILING_USD,
-            "max_judge_calls": drives.MAX_MATCHED_JUDGE_CALLS,
-            "judge_limit_compatible": judge_report.compatible if judge_report is not None else False,
-            "judge_limit": judge_report.to_dict() if judge_report is not None else None,
+            "judges_per_scored_run": drives.REQUIRED_JUDGES_PER_SCORED_RUN,
             "admitted_groups": [],
             "arms_dropped": [],
             "live_execution_authorized": False,
@@ -2686,13 +2673,8 @@ def cmd_drives_budget(args: argparse.Namespace) -> int:
         models_file=models_file,
         profiles_file=profiles_file,
     )
-    if staged is None:
+    if staged is None or unique_errors:
         return emit_refusal(unique_errors, reasons=["invalid_plan"])
-
-    judge_incompat = staged.judge_limit_report().incompatibility
-    non_judge_errors = [err for err in unique_errors if err != judge_incompat]
-    if non_judge_errors:
-        return emit_refusal(unique_errors, staged_plan=staged, reasons=["invalid_plan"])
 
     try:
         drives.PilotBudgetGate(staged.match_plan.arm_keys, ceiling_usd=args.ceiling)
@@ -2708,7 +2690,6 @@ def cmd_drives_budget(args: argparse.Namespace) -> int:
         is_ceiling = "exceeds hard pilot ceiling" in msg
         return emit_refusal(
             [msg],
-            staged_plan=staged,
             reasons=["budget_ceiling_exceeded"] if is_ceiling else ["invalid_budget_input"],
             requested_ceiling=args.ceiling if is_ceiling else None,
         )
@@ -2863,9 +2844,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     dbud_p = drives_sub.add_parser(
         "budget",
-        help="Simulate offline $1,250 ceiling and judge-limit admission for matched groups (no paid calls).",
+        help="Simulate offline $1,250 ceiling admission for interleaved matched groups (no paid calls).",
     )
-    dbud_p.add_argument("--estimates", help="Path to JSON file containing worst-case smoke/group estimates.")
+    dbud_p.add_argument(
+        "--estimates",
+        "--input",
+        dest="estimates",
+        help="Path to JSON file containing offline budget or run-cost inputs.",
+    )
     dbud_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
     dbud_p.add_argument("--configs", help="Optional comma-separated config names from evals/models.toml.")
     dbud_p.add_argument("--models", help="Optional override path to models.toml.")

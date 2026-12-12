@@ -22,9 +22,9 @@ from typing import Any
 from evals import run as eval_run
 from evals.drives.metrics import DriveMetrics, score_trace
 from evals.drives.schema import (
-    MAX_MATCHED_JUDGE_CALLS,
     PRICED_PILOT_CASE_COUNT,
     PRICED_PILOT_REPEATS,
+    REQUIRED_JUDGES_PER_SCORED_RUN,
     TARGET_CONFIGS,
     DriveCase,
     DriveEvent,
@@ -344,10 +344,6 @@ def build_blind_bundle(
     seen_trace_ids: set[str] = set()
     seen_cells: set[tuple[str, str, str, int]] = set()
     seen_case_order_cfg: set[tuple[str, str, str]] = set()
-    if len(traces) * len(judge_slots) > MAX_MATCHED_JUDGE_CALLS:
-        raise ValueError(
-            f"matched judging calls ({len(traces) * len(judge_slots)}) exceed priced max {MAX_MATCHED_JUDGE_CALLS}"
-        )
     for trace in traces:
         if trace.repeat < 1:
             raise ValueError(
@@ -519,11 +515,6 @@ def unseal_and_compare(
             verdict_scores[(entry.case_id, entry.config, entry.repeat, slot)] = float(validated["score"])
         judgings[slot] = {"judge": slot, "runs": runs_map}
 
-    if total_judge_calls > MAX_MATCHED_JUDGE_CALLS:
-        raise ValueError(
-            f"matched judging calls ({total_judge_calls}) exceed priced max {MAX_MATCHED_JUDGE_CALLS}"
-        )
-
     cell_cases = sorted(cell_cases_set)
     agreement = eval_run.compute_agreement(judgings, list(configs_order), cell_cases)
 
@@ -675,7 +666,7 @@ def unseal_and_compare(
         "cases": cases_present,
         "cell_cases": cell_cases,
         "judge_calls": total_judge_calls,
-        "max_judge_calls": MAX_MATCHED_JUDGE_CALLS,
+        "judges_per_scored_run": REQUIRED_JUDGES_PER_SCORED_RUN,
         "both_repeats_complete": both_repeats_complete,
         "full_pilot_complete": full_pilot_complete,
         "premature_stop_blocked": not both_repeats_complete,

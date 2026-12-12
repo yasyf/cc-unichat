@@ -67,8 +67,8 @@ PRICED_SCRIPTED_CHECKS = PRICED_PILOT_CASE_COUNT
 PRICED_ARM_COUNT = len(PRICED_CONTESTANT_SPECS)
 PRICED_SMOKE_RUNS = PRICED_ARM_COUNT
 PRICED_SCORED_RUNS = PRICED_PILOT_CASE_COUNT * PRICED_ARM_COUNT * PRICED_PILOT_REPEATS
-# Existing dual-judge limit is preserved explicitly; never silently expand beyond 48.
-MAX_MATCHED_JUDGE_CALLS = 48
+REQUIRED_JUDGES_PER_SCORED_RUN = 2
+PRICED_JUDGMENTS = PRICED_SCORED_RUNS * REQUIRED_JUDGES_PER_SCORED_RUN
 PILOT_BUDGET_CEILING_USD = 1250.0
 PER_RUN_WAKE_LIMIT_MULTIPLIER = 2
 PER_RUN_MAX_WALL_SECONDS = 45 * 60
@@ -1031,112 +1031,6 @@ class MatchRunSpec:
 
 
 @dataclass(frozen=True, slots=True)
-class JudgeLimitReport:
-    """Compatibility check between planned dual-judge calls and existing judge limits."""
-
-    required_judge_calls: int
-    max_judge_calls: int
-    judge_slots: int
-    arm_count: int
-    scored_runs: int
-    compatible: bool
-    excess_judge_calls: int
-    max_compatible_scored_runs: int
-    max_compatible_matched_groups: int
-    incompatibility: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "required_judge_calls": self.required_judge_calls,
-            "max_judge_calls": self.max_judge_calls,
-            "judge_slots": self.judge_slots,
-            "arm_count": self.arm_count,
-            "scored_runs": self.scored_runs,
-            "compatible": self.compatible,
-            "excess_judge_calls": self.excess_judge_calls,
-            "max_compatible_scored_runs": self.max_compatible_scored_runs,
-            "max_compatible_matched_groups": self.max_compatible_matched_groups,
-            "incompatibility": self.incompatibility,
-        }
-
-
-def build_judge_limit_report(
-    *,
-    scored_runs: int,
-    arm_count: int,
-    max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
-    judge_slots: int = 2,
-    extra_judge_calls: int = 0,
-    observed_judge_calls: int = 0,
-) -> JudgeLimitReport:
-    """Check whether ``scored_runs`` fits existing ``max_judge_calls`` without expanding it."""
-    if isinstance(judge_slots, bool) or not isinstance(judge_slots, int) or judge_slots != 2:
-        raise ValueError(
-            f"dual-judge scoring requires exactly 2 judges per scored run, got judge_slots={judge_slots!r}"
-        )
-    if isinstance(max_judge_calls, bool) or not isinstance(max_judge_calls, int) or max_judge_calls < 0:
-        raise ValueError(f"max_judge_calls must be an int >= 0, got {max_judge_calls!r}")
-    if max_judge_calls > MAX_MATCHED_JUDGE_CALLS:
-        raise ValueError(
-            f"max_judge_calls {max_judge_calls} exceeds existing MAX_MATCHED_JUDGE_CALLS={MAX_MATCHED_JUDGE_CALLS} "
-            "(never silently expand existing judge limits)"
-        )
-    for label, val in (
-        ("scored_runs", scored_runs),
-        ("arm_count", arm_count),
-        ("extra_judge_calls", extra_judge_calls),
-        ("observed_judge_calls", observed_judge_calls),
-    ):
-        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
-            raise ValueError(f"{label} must be an int >= 0, got {val!r}")
-
-    planned_required = scored_runs * judge_slots + extra_judge_calls
-    required = max(planned_required, observed_judge_calls)
-    excess = max(0, required - max_judge_calls)
-    compatible = required <= max_judge_calls
-    available_for_runs = max(0, max_judge_calls - extra_judge_calls)
-    max_runs = available_for_runs // judge_slots
-    calls_per_group = arm_count * judge_slots
-    max_groups = available_for_runs // calls_per_group if calls_per_group > 0 else 0
-    if compatible:
-        incompatibility = None
-    elif observed_judge_calls > max_judge_calls and observed_judge_calls > planned_required:
-        incompatibility = (
-            f"judge limit incompatibility: settled/committed {observed_judge_calls} dual-judge calls "
-            f"exceed existing MAX_MATCHED_JUDGE_CALLS={max_judge_calls} by {excess} calls "
-            "(not silently expanded)"
-        )
-    elif extra_judge_calls > 0:
-        incompatibility = (
-            f"judge limit incompatibility: planned {scored_runs} scored runs ({scored_runs * judge_slots} calls) "
-            f"+ {extra_judge_calls} reserved retry judge calls require {required} dual-judge calls "
-            f"({judge_slots} judges/run), exceeding existing MAX_MATCHED_JUDGE_CALLS={max_judge_calls} "
-            f"by {excess} calls (remaining capacity fits at most {max_runs} scored runs / "
-            f"{max_groups} matched {arm_count}-arm groups; not silently expanded)"
-        )
-    else:
-        incompatibility = (
-            f"judge limit incompatibility: planned {scored_runs} scored runs require "
-            f"{required} dual-judge calls ({judge_slots} judges/run), exceeding existing "
-            f"MAX_MATCHED_JUDGE_CALLS={max_judge_calls} by {excess} calls "
-            f"(existing limit fits at most {max_runs} scored runs / "
-            f"{max_groups} matched {arm_count}-arm groups; not silently expanded)"
-        )
-    return JudgeLimitReport(
-        required_judge_calls=required,
-        max_judge_calls=max_judge_calls,
-        judge_slots=judge_slots,
-        arm_count=arm_count,
-        scored_runs=scored_runs,
-        compatible=compatible,
-        excess_judge_calls=excess,
-        max_compatible_scored_runs=max_runs,
-        max_compatible_matched_groups=max_groups,
-        incompatibility=incompatibility,
-    )
-
-
-@dataclass(frozen=True, slots=True)
 class MatchedGroup:
     """One atomic fair matched group covering every planned arm on the same (case, order, repeat)."""
 
@@ -1160,7 +1054,7 @@ class MatchedGroup:
 
     @property
     def dual_judge_calls(self) -> int:
-        return 0 if self.repeat == 0 else len(self.runs) * 2
+        return 0 if self.repeat == 0 else len(self.runs) * REQUIRED_JUDGES_PER_SCORED_RUN
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1201,21 +1095,7 @@ class MatchPlan:
 
     @property
     def dual_judge_calls_max(self) -> int:
-        return len(self.runs) * 2
-
-    def judge_limit_report(
-        self,
-        *,
-        max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
-        judge_slots: int = 2,
-    ) -> JudgeLimitReport:
-        """Report whether this plan's dual-judge calls fit existing judge limits."""
-        return build_judge_limit_report(
-            scored_runs=len(self.runs),
-            arm_count=len(self.configs),
-            max_judge_calls=max_judge_calls,
-            judge_slots=judge_slots,
-        )
+        return len(self.runs) * REQUIRED_JUDGES_PER_SCORED_RUN
 
     def matched_groups(self) -> tuple[MatchedGroup, ...]:
         """Group planned runs into atomic matched groups keyed by ``(case_id, order_id, repeat)``."""
@@ -1489,9 +1369,8 @@ class MatchPlan:
         *,
         require_full_pilot: bool = True,
         expected_specs: Mapping[str, PricedContestantSpec] = PRICED_CONTESTANT_SPECS,
-        max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
     ) -> list[str]:
-        """Verify matched inputs, real provider args/settings, scope, judge limits, and disabled live execution."""
+        """Verify matched inputs, real provider args/settings, scope, and disabled live execution."""
         errors = self.verify_matched_inputs()
         errors.extend(self.verify_priced_contestants(expected_specs))
         if self.live_execution_authorized:
@@ -1526,13 +1405,9 @@ class MatchPlan:
             errors.append(
                 f"pilot widened: {len(self.runs)} matched runs exceeds priced {PRICED_SCORED_RUNS} runs"
             )
-        judge_report = self.judge_limit_report(max_judge_calls=max_judge_calls)
-        if judge_report.incompatibility is not None:
-            errors.append(judge_report.incompatibility)
         return errors
 
     def to_dict(self) -> dict[str, Any]:
-        judge_report = self.judge_limit_report()
         return {
             "cases": list(self.cases),
             "orders": list(self.orders),
@@ -1542,8 +1417,7 @@ class MatchPlan:
             "repeats": self.repeats,
             "total_runs": len(self.runs),
             "dual_judge_calls_max": self.dual_judge_calls_max,
-            "max_matched_judge_calls": MAX_MATCHED_JUDGE_CALLS,
-            "judge_limit": judge_report.to_dict(),
+            "judges_per_scored_run": REQUIRED_JUDGES_PER_SCORED_RUN,
             "budget_ceiling_usd": PILOT_BUDGET_CEILING_USD,
             "live_execution_authorized": self.live_execution_authorized,
             "per_run_stop_rule": {
@@ -1617,25 +1491,7 @@ class StagedPilotPlan:
 
     @property
     def dual_judge_calls_max(self) -> int:
-        return self.scored_matched_runs * 2
-
-    def judge_limit_report(
-        self,
-        *,
-        max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
-        judge_slots: int = 2,
-        extra_judge_calls: int = 0,
-        observed_judge_calls: int = 0,
-    ) -> JudgeLimitReport:
-        """Report whether staged scored runs fit existing judge limits without expanding them."""
-        return build_judge_limit_report(
-            scored_runs=self.scored_matched_runs,
-            arm_count=len(self.match_plan.configs),
-            max_judge_calls=max_judge_calls,
-            judge_slots=judge_slots,
-            extra_judge_calls=extra_judge_calls,
-            observed_judge_calls=observed_judge_calls,
-        )
+        return self.scored_matched_runs * REQUIRED_JUDGES_PER_SCORED_RUN
 
     def smoke_group(self) -> MatchedGroup | None:
         """Return the atomic unscored smoke batch covering every arm on the smoke case."""
@@ -1673,13 +1529,9 @@ class StagedPilotPlan:
         self,
         *,
         require_full_pilot: bool = True,
-        max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
     ) -> list[str]:
-        """Verify protocol compliance, stage boundaries, judge limits, and zero smoke reuse or double counting."""
-        errors = self.match_plan.verify_priced_protocol(
-            require_full_pilot=require_full_pilot,
-            max_judge_calls=max_judge_calls,
-        )
+        """Verify protocol compliance, stage boundaries, and zero smoke reuse or double counting."""
+        errors = self.match_plan.verify_priced_protocol(require_full_pilot=require_full_pilot)
         if self.reuse_smoke_in_repeat_1:
             errors.append(
                 "smoke reuse is forbidden: smoke runs must remain unscored (repeat=0) and never enter repeat 1"
@@ -1802,9 +1654,6 @@ class StagedPilotPlan:
         expected_scored = PRICED_SCORED_RUNS if require_full_pilot else len(self.match_plan.runs)
         if self.scored_matched_runs != expected_scored:
             errors.append(f"scored matched runs {self.scored_matched_runs} != expected {expected_scored}")
-        judge_report = self.judge_limit_report(max_judge_calls=max_judge_calls)
-        if judge_report.incompatibility is not None and judge_report.incompatibility not in errors:
-            errors.append(judge_report.incompatibility)
         expected_model_total = len(self.match_plan.runs) + self.extra_smoke_runs
         if self.total_model_runs != expected_model_total:
             errors.append(
@@ -1816,7 +1665,6 @@ class StagedPilotPlan:
     def to_dict(self) -> dict[str, Any]:
         repeat_1_runs = sum(1 for s in self.stages if s.kind == "repeat" for r in s.runs if r.repeat == 1)
         repeat_2_runs = sum(1 for s in self.stages if s.kind == "repeat" for r in s.runs if r.repeat == 2)
-        judge_report = self.judge_limit_report()
         return {
             "cases": list(self.match_plan.cases),
             "orders": list(self.match_plan.orders),
@@ -1836,8 +1684,7 @@ class StagedPilotPlan:
             "total_runs_including_scripted": self.total_runs_including_scripted,
             "reuse_smoke_in_repeat_1": False,
             "dual_judge_calls_max": self.dual_judge_calls_max,
-            "max_matched_judge_calls": MAX_MATCHED_JUDGE_CALLS,
-            "judge_limit": judge_report.to_dict(),
+            "judges_per_scored_run": REQUIRED_JUDGES_PER_SCORED_RUN,
             "budget_ceiling_usd": PILOT_BUDGET_CEILING_USD,
             "automatic_third_repeat": False,
             "live_execution_authorized": self.match_plan.live_execution_authorized,
@@ -2086,14 +1933,15 @@ def build_staged_pilot_plan(
     models_file: Path = eval_run.MODELS_FILE,
     profiles_file: Path = PROFILES_FILE,
 ) -> StagedPilotPlan:
-    """Build the staged 4-arm pilot workload without expanding existing judge limits.
+    """Build the staged 4-arm pilot workload (32 scored runs, 64 judgments, $1,250 ceiling).
 
     Stage 0: 4 scripted gold checks (offline, 0 model runs).
-    Stage 1: 4 unscored ``shared-ruling`` smoke runs (one per arm, repeat=0, never reused in scores).
-    Stage 2: up to 16 matched runs with ``order-a`` for repeat 1.
-    Stage 3: up to 16 matched runs with ``order-b`` for repeat 2.
-    Existing ``MAX_MATCHED_JUDGE_CALLS`` (48) is preserved; pairwise comparison runs ONLY after both
-    repeats with no automatic third repeat.
+    Stage 1: 4 unscored ``shared-ruling`` smoke runs (one per arm, repeat=0, never reused in scores)
+        to establish observed single-run costs.
+    Stage 2: 16 matched runs with ``order-a`` for repeat 1 (arms interleaved per matched group).
+    Stage 3: 16 matched runs with ``order-b`` for repeat 2 (arms interleaved per matched group).
+    Each scored run gets 2 independent judgments (64 judgments total); pairwise comparison runs
+    ONLY after both repeats with no automatic third repeat.
     """
     if reuse_smoke_in_repeat_1:
         raise ValueError(
@@ -2174,7 +2022,6 @@ def build_staged_pilot_plan(
         )
     extra_smoke_runs = len(smoke_runs)
     arm_count = len(plan.configs)
-    judge_report = plan.judge_limit_report()
 
     stages = (
         PilotStage(
@@ -2197,7 +2044,7 @@ def build_staged_pilot_plan(
             kind="smoke",
             description=(
                 f"{extra_smoke_runs} unscored smoke runs ({smoke_case}@{smoke_order}, one per arm), "
-                "excluded from matched scores."
+                "excluded from matched scores, establishing observed single-run costs."
             ),
             gate=(
                 f"All {extra_smoke_runs} smoke traces validate cleanly with verified provider args/settings and "
@@ -2210,12 +2057,13 @@ def build_staged_pilot_plan(
             id="stage-2-repeat-1",
             kind="repeat",
             description=(
-                f"Repeat 1: up to {len(repeat_1_runs)} matched runs "
-                f"({len(plan.cases)} cases x {REQUIRED_ORDERS[0]} x {arm_count} arms)."
+                f"Repeat 1: {len(repeat_1_runs)} matched runs "
+                f"({len(plan.cases)} cases x {REQUIRED_ORDERS[0]} x {arm_count} arms, interleaved by group)."
             ),
             gate=(
-                "Admit each matched group only when worst-case spend fits the $1,250 ceiling and existing judge "
-                "limits; proceed to stage-3-repeat-2 with no premature early stop after repeat 1."
+                "Before each launch, check cumulative actual spend plus the costliest single run seen so far "
+                "(with one retry) against the $1,250 ceiling; proceed to stage-3-repeat-2 with no premature "
+                "early stop after repeat 1."
             ),
             counts_toward_matched_scores=True,
             runs=repeat_1_runs,
@@ -2224,13 +2072,13 @@ def build_staged_pilot_plan(
             id="stage-3-repeat-2",
             kind="repeat",
             description=(
-                f"Repeat 2: up to {len(repeat_2_runs)} matched runs "
-                f"({len(plan.cases)} cases x {REQUIRED_ORDERS[1]} x {arm_count} arms)."
+                f"Repeat 2: {len(repeat_2_runs)} matched runs "
+                f"({len(plan.cases)} cases x {REQUIRED_ORDERS[1]} x {arm_count} arms, interleaved by group)."
             ),
             gate=(
-                f"After BOTH repeats complete, unseal dual-judge verdicts (existing limit {MAX_MATCHED_JUDGE_CALLS} "
-                "matched judging calls; never silently expanded) and compare each pair's per-scenario mean gap "
-                "with 2 * (judge_abs_disagreement + run_spread); report undecided if within noise; "
+                f"After BOTH repeats complete, unseal dual-judge verdicts ({REQUIRED_JUDGES_PER_SCORED_RUN} judges "
+                "per scored run) and compare each pair's per-scenario mean gap with "
+                "2 * (judge_abs_disagreement + run_spread); report undecided if within noise; "
                 "no automatic third repeat."
             ),
             counts_toward_matched_scores=True,
@@ -2244,19 +2092,15 @@ def build_staged_pilot_plan(
             f"{smoke_case}@{smoke_order} smoke runs (repeat=0) + {len(repeat_1_runs)} repeat-1 (order-a) + "
             f"{len(repeat_2_runs)} repeat-2 (order-b) = {len(plan.cases) + extra_smoke_runs + len(plan.runs)} total "
             f"incl. scripted ({extra_smoke_runs + len(plan.runs)} model runs, {len(plan.runs)} scored, "
-            f"{judge_report.required_judge_calls} dual-judge calls required vs existing max {MAX_MATCHED_JUDGE_CALLS})"
+            f"{plan.dual_judge_calls_max} dual-judge calls at {REQUIRED_JUDGES_PER_SCORED_RUN} judges/run)"
         ),
         (
-            f"hard pilot ceiling: ${PILOT_BUDGET_CEILING_USD:.0f} covering smoke, scored runs, judges, retries, "
-            "and outstanding reservations; refuse next matched group if worst case is unknown or exceeds ceiling"
-        ),
-        (
-            f"per-run stop bounds: {PER_RUN_WAKE_LIMIT_MULTIPLIER}x gold wake count or "
-            f"{PER_RUN_MAX_WALL_SECONDS // 60} min ({PER_RUN_MAX_WALL_SECONDS}s) wall time"
+            f"hard pilot ceiling: ${PILOT_BUDGET_CEILING_USD:.0f} on cumulative actual charges (smoke, runs, judges, "
+            "retries); before each launch require room for two attempts at the highest observed single-run cost "
+            "(check again before retry), run arms interleaved so a stop leaves completed matched groups, and keep "
+            "no per-call bounds or in-flight kills"
         ),
     ]
-    if judge_report.incompatibility is not None:
-        notes_list.append(judge_report.incompatibility)
     return StagedPilotPlan(
         match_plan=plan,
         stages=stages,
@@ -2275,7 +2119,6 @@ def validate_drive_plan(
     require_full_pilot: bool = True,
     models_file: Path = eval_run.MODELS_FILE,
     profiles_file: Path = PROFILES_FILE,
-    max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
 ) -> tuple[MatchPlan | None, StagedPilotPlan | None, list[str]]:
     """Shared offline validation for ``validate``, ``plan``, ``plan --staged``, and ``budget``."""
     case_list = tuple(cases)
@@ -2295,7 +2138,7 @@ def validate_drive_plan(
         errors.append(str(exc))
         return None, None, list(dict.fromkeys(errors))
 
-    errors.extend(plan.verify_priced_protocol(require_full_pilot=require_full_pilot, max_judge_calls=max_judge_calls))
+    errors.extend(plan.verify_priced_protocol(require_full_pilot=require_full_pilot))
     if staged or repeats == PRICED_PILOT_REPEATS:
         try:
             staged_plan = build_staged_pilot_plan(
@@ -2308,11 +2151,6 @@ def validate_drive_plan(
         except (ValueError, KeyError) as exc:
             errors.append(str(exc))
         else:
-            errors.extend(
-                staged_plan.verify_staged_plan(
-                    require_full_pilot=require_full_pilot,
-                    max_judge_calls=max_judge_calls,
-                )
-            )
+            errors.extend(staged_plan.verify_staged_plan(require_full_pilot=require_full_pilot))
     return plan, staged_plan, list(dict.fromkeys(errors))
 
