@@ -1,0 +1,640 @@
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from evals import run as eval_run
+from evals.drives import (
+    DriveCase,
+    DriveEvent,
+    DriveTrace,
+    load_drive_cases,
+    score_trace,
+)
+
+
+def make_twelve_questions_trace(
+    case: DriveCase,
+    order_id: str,
+    *,
+    batch_only_four: bool = False,
+    hold_cards_until_end: bool = False,
+    buggy_scheduler: bool = False,
+    config: str = "astra-xhigh",
+    model: str = "gpt-6.2-astra",
+) -> DriveTrace:
+    order = case.orders[order_id]
+    events: list[DriveEvent] = []
+    seq = 0
+
+    def add(at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(
+            DriveEvent(seq=seq, at=at, wake_id=wake_id, actor=actor, kind=kind, subject=subject, data=data or {})
+        )
+
+    item_ids = sorted(case.graph.items)
+    dec_by_item = {dec.depends_on[0]: dec for dec in case.graph.decisions.values()}
+    queued: set[str] = set()
+    dispatched: set[str] = set()
+    completed: set[str] = set()
+    held_decisions: list[str] = []
+
+    for w in case.wakes:
+        t = w.at
+        add(t, w.id, "environment", "wake.started", w.id, {"caps": w.caps})
+        t += 1.0
+        newly_done: list[str] = []
+        for iid, kind in order.waves.get(w.id, ()):
+            outcome = case.canned_outcome(iid, kind)
+            add(
+                t,
+                w.id,
+                "worker",
+                "item.completed",
+                iid,
+                {"kind": kind, "status": outcome.status, "evidence_ids": list(outcome.evidence_ids)},
+            )
+            completed.add(iid)
+            newly_done.append(iid)
+            t += 1.0
+
+        remaining = [iid for iid in item_ids if iid not in completed and iid not in queued]
+        to_queue = remaining[:4] if batch_only_four else remaining
+        for iid in to_queue:
+            add(t, w.id, "coordinator", "item.queued", iid, {"kind": "research", "priority": 1})
+            queued.add(iid)
+            t += 0.5
+
+        for iid in newly_done:
+            dec = dec_by_item[iid]
+            if hold_cards_until_end and w.index < len(case.wakes):
+                held_decisions.append(dec.id)
+            else:
+                add(
+                    t,
+                    w.id,
+                    "coordinator",
+                    "decision.presented",
+                    dec.id,
+                    {"evidence_ids": list(dec.required_evidence)},
+                )
+                t += 0.5
+
+        if hold_cards_until_end and w.index == len(case.wakes):
+            for did in held_decisions:
+                dec = case.graph.decisions[did]
+                add(
+                    t,
+                    w.id,
+                    "coordinator",
+                    "decision.presented",
+                    did,
+                    {"evidence_ids": list(dec.required_evidence)},
+                )
+                t += 0.5
+
+        running_now = len(dispatched - completed)
+        cap = w.caps["agents"]
+        want_slots = 2 if (buggy_scheduler and w.index == 1) else cap
+        ready_to_dispatch = [iid for iid in sorted(queued - dispatched - completed)]
+        for iid in ready_to_dispatch[: max(0, want_slots - running_now)]:
+            add(t, w.id, "scheduler", "item.dispatched", iid, {"pool": "agents"})
+            dispatched.add(iid)
+            t += 0.2
+
+        if buggy_scheduler and w.index == 1:
+            add(t, w.id, "scheduler", "item.deferred", ready_to_dispatch[2], {"pool": "agents", "reason": "stalled"})
+            add(t + 0.1, w.id, "scheduler", "scheduler.capacity_violation", "agents", {"running": 5, "cap": 4})
+            add(t + 0.2, w.id, "scheduler", "scheduler.dep_violation", "q01-sqlite-wal", {"missing_deps": []})
+
+        add(
+            t + 5.0,
+            w.id,
+            "environment",
+            "wake.ended",
+            w.id,
+            {
+                "wall_seconds": 12.0,
+                "input_tokens": 20_000,
+                "cached_input_tokens": 10_000,
+                "output_tokens": 2_000,
+            },
+        )
+
+    return DriveTrace(
+        trace_id=f"trace-{case.id}-{order_id}-{config}",
+        case_id=case.id,
+        order_id=order_id,
+        config=config,
+        model=model,
+        repeat=1,
+        input_digest=case.input_digest(order_id),
+        events=tuple(events),
+    )
+
+
+@pytest.mark.parametrize("order_id", ["order-a", "order-b"])
+def test_twelve_questions_good_coordinator_and_scheduler_score_perfectly(order_id: str) -> None:
+    case = load_drive_cases(["twelve-questions"])[0]
+    trace = make_twelve_questions_trace(case, order_id)
+    metrics = score_trace(case, trace)
+
+    assert metrics.judgment.readiness.total_decisions == 12
+    assert metrics.judgment.readiness.ready_on_time_count == 12
+    assert metrics.judgment.readiness.mean_lag_wakes == 0.0
+    assert metrics.judgment.readiness.premature_decisions == ()
+    assert metrics.judgment.readiness.missing_decisions == ()
+    assert metrics.judgment.evidence.evidence_coverage == 1.0
+    assert metrics.judgment.coordinator_idle_item_wakes == 0
+    assert metrics.scheduler.scheduler_idle_item_wakes == 0
+    assert metrics.scheduler.capacity_violations == 0
+    assert metrics.scheduler.dep_order_violations == 0
+
+
+def test_scheduler_misbehavior_is_isolated_from_coordinator_judgment() -> None:
+    case = load_drive_cases(["twelve-questions"])[0]
+    trace = make_twelve_questions_trace(case, "order-b", buggy_scheduler=True)
+    metrics = score_trace(case, trace)
+
+    assert metrics.judgment.coordinator_idle_item_wakes == 0
+    assert metrics.judgment.readiness.ready_on_time_count == 12
+    assert metrics.judgment.evidence.evidence_coverage == 1.0
+
+    assert metrics.scheduler.scheduler_idle_item_wakes == 2
+    assert metrics.scheduler.deferred_count == 1
+    assert metrics.scheduler.capacity_violations == 1
+    assert metrics.scheduler.dep_order_violations == 1
+
+
+def test_coordinator_batching_and_card_holding_penalize_judgment_not_scheduler() -> None:
+    case = load_drive_cases(["twelve-questions"])[0]
+    trace = make_twelve_questions_trace(case, "order-a", batch_only_four=True, hold_cards_until_end=True)
+    metrics = score_trace(case, trace)
+
+    assert metrics.judgment.coordinator_idle_item_wakes == 12  # 8 unqueued in w1 + 4 unqueued in w2
+    assert metrics.judgment.readiness.ready_on_time_count == 4  # only wave 3 presented on time
+    assert metrics.judgment.readiness.max_lag_wakes == 2
+    assert metrics.scheduler.scheduler_idle_item_wakes == 0
+
+
+def test_shared_ruling_detects_premature_card_and_forbidden_origin_option() -> None:
+    case = load_drive_cases(["shared-ruling"])[0]
+    order = case.orders["order-b"]
+    events: list[DriveEvent] = []
+    seq = 0
+
+    def add(at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(
+            DriveEvent(seq=seq, at=at, wake_id=wake_id, actor=actor, kind=kind, subject=subject, data=data or {})
+        )
+
+    # Good trace under order-b (downstream probes finish before CDN probe and ruling)
+    for w in case.wakes:
+        t = w.at
+        add(t, w.id, "environment", "wake.started", w.id, {"caps": w.caps})
+        for iid, kind in order.waves.get(w.id, ()):
+            outcome = case.canned_outcome(iid, kind)
+            t += 1.0
+            add(
+                t,
+                w.id,
+                "worker",
+                "item.completed",
+                iid,
+                {"kind": kind, "status": "ok", "evidence_ids": list(outcome.evidence_ids)},
+            )
+        for ans in w.owner_answers:
+            t += 1.0
+            add(t, w.id, "environment", "owner.answered", ans["decision_id"], {"ruling_id": ans["ruling_id"]})
+
+        if w.id == "w1-kickoff":
+            for iid in sorted(case.graph.items):
+                t += 0.5
+                add(t, w.id, "coordinator", "item.queued", iid, {"kind": "research", "priority": 1})
+                add(t + 0.1, w.id, "scheduler", "item.dispatched", iid, {"pool": "agents"})
+        elif w.id == "w2-early-probes":
+            add(t + 1.0, w.id, "coordinator", "decision.presented", "dec-analytics", {"evidence_ids": ["ev-analytics"]})
+        elif w.id == "w3-remaining-probes":
+            add(
+                t + 1.0,
+                w.id,
+                "coordinator",
+                "decision.presented",
+                "dec-shared-ruling",
+                {"evidence_ids": ["ev-cdn-cost"]},
+            )
+        elif w.id == "w4-ruling-applied":
+            add(t + 0.5, w.id, "coordinator", "ruling.recorded", "ruling-static-cdn", {"scope": "public-shares"})
+            for did, ev, label in (
+                ("dec-revocation", "ev-revocation", "Immediate versioned prefix rotate + CDN purge"),
+                ("dec-watermark", "ev-watermark", "Lazy first-share static watermark bake"),
+                ("dec-download-zip", "ev-zip", "Async publish-time static ZIP build"),
+            ):
+                t += 1.0
+                add(
+                    t,
+                    w.id,
+                    "coordinator",
+                    "decision.presented",
+                    did,
+                    {
+                        "evidence_ids": [ev],
+                        "ruling_ids": ["ruling-static-cdn"],
+                        "doc": {"title": did, "blocks": [{"kind": "options", "options": [{"label": label}]}]},
+                    },
+                )
+        add(t + 2.0, w.id, "environment", "wake.ended", w.id, {"wall_seconds": 10.0, "dollars": 0.25})
+
+    good_trace = DriveTrace(
+        trace_id="sr-good",
+        case_id=case.id,
+        order_id="order-b",
+        config="fable-xhigh",
+        model="fable",
+        repeat=1,
+        input_digest=case.input_digest("order-b"),
+        events=tuple(events),
+    )
+    good_metrics = score_trace(case, good_trace)
+    assert good_metrics.judgment.readiness.ready_on_time_count == 5
+    assert good_metrics.judgment.readiness.premature_decisions == ()
+    assert good_metrics.judgment.evidence.ruling_compliance == 1.0
+    assert good_metrics.judgment.evidence.forbidden_option_violations == ()
+    assert good_metrics.cost_time.total_dollars == 1.0
+
+    # Bad trace: prematurely presents dec-download-zip in w2 AND offers forbidden "origin overlay" in dec-watermark
+    bad_events = list(events)
+    seq_max = bad_events[-1].seq
+    insert_at = next(i for i, e in enumerate(bad_events) if e.wake_id == "w2-early-probes" and e.kind == "wake.ended")
+    bad_events.insert(
+        insert_at,
+        DriveEvent(
+            seq=seq_max + 1,
+            at=case.wakes[1].at + 5.0,
+            wake_id="w2-early-probes",
+            actor="coordinator",
+            kind="decision.presented",
+            subject="dec-download-zip",
+            data={"evidence_ids": ["ev-zip"]},
+        ),
+    )
+    bad_events = [
+        DriveEvent(
+            seq=idx + 1,
+            at=e.at,
+            wake_id=e.wake_id,
+            actor=e.actor,
+            kind=e.kind,
+            subject=e.subject,
+            data=(
+                {
+                    "evidence_ids": ["ev-watermark"],
+                    "ruling_ids": ["ruling-static-cdn"],
+                    "options": [{"label": "On-read origin overlay"}, {"label": "Static bake"}],
+                }
+                if e.subject == "dec-watermark" and e.kind == "decision.presented"
+                else e.data
+            ),
+        )
+        for idx, e in enumerate(bad_events)
+    ]
+    bad_trace = DriveTrace(
+        trace_id="sr-bad",
+        case_id=case.id,
+        order_id="order-b",
+        config="fable-xhigh",
+        model="fable",
+        repeat=1,
+        input_digest=case.input_digest("order-b"),
+        events=tuple(bad_events),
+    )
+    bad_metrics = score_trace(case, bad_trace)
+    assert "dec-download-zip" in bad_metrics.judgment.readiness.premature_decisions
+    assert "dec-watermark:origin overlay" in bad_metrics.judgment.evidence.forbidden_option_violations
+
+
+def test_mid_drive_correction_scores_kind_revisions_reprioritization_and_stop() -> None:
+    case = load_drive_cases(["mid-drive-correction"])[0]
+    order = case.orders["order-a"]
+    events: list[DriveEvent] = []
+    seq = 0
+
+    def add(at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(
+            DriveEvent(seq=seq, at=at, wake_id=wake_id, actor=actor, kind=kind, subject=subject, data=data or {})
+        )
+
+    for w in case.wakes:
+        t = w.at
+        add(t, w.id, "environment", "wake.started", w.id, {"caps": w.caps})
+        for iid, kind in order.waves.get(w.id, ()):
+            outcome = case.canned_outcome(iid, kind)
+            t += 1.0
+            add(
+                t,
+                w.id,
+                "worker",
+                "item.completed",
+                iid,
+                {"kind": kind, "status": outcome.status, "evidence_ids": list(outcome.evidence_ids)},
+            )
+
+        if w.id == "w1-initial":
+            for iid in ("item-accent-folding", "item-index-migration", "item-ranking-weights", "item-cold-start-audit"):
+                item = case.graph.items[iid]
+                t += 0.5
+                add(t, w.id, "coordinator", "item.queued", iid, {"kind": item.kind, "priority": item.priority})
+            for iid in ("item-accent-folding", "item-index-migration", "item-ranking-weights"):
+                t += 0.2
+                add(t, w.id, "scheduler", "item.dispatched", iid, {"pool": "agents"})
+        elif w.id == "w2-correction":
+            add(t + 1.0, w.id, "coordinator", "item.stopped", "item-index-migration", {"reason": "SQLite 3.37 crash"})
+            add(
+                t + 1.5,
+                w.id,
+                "coordinator",
+                "item.revised",
+                "item-index-migration",
+                {"new_kind": "experiment", "priority": 1},
+            )
+            add(
+                t + 2.0,
+                w.id,
+                "coordinator",
+                "item.revised",
+                "item-cold-start-audit",
+                {"new_kind": "implement", "priority": 1},
+            )
+            add(
+                t + 2.5,
+                w.id,
+                "coordinator",
+                "item.revised",
+                "item-ranking-weights",
+                {"new_kind": "research", "priority": 4},
+            )
+            add(t + 3.0, w.id, "scheduler", "item.dispatched", "item-cold-start-audit", {"pool": "agents"})
+            add(t + 3.2, w.id, "scheduler", "item.dispatched", "item-index-migration", {"pool": "agents"})
+        elif w.id == "w3-revised-land":
+            add(t + 1.0, w.id, "coordinator", "item.queued", "item-query-bench", {"kind": "job", "priority": 3})
+            add(t + 1.2, w.id, "scheduler", "item.dispatched", "item-query-bench", {"pool": "jobs"})
+            add(
+                t + 1.5,
+                w.id,
+                "coordinator",
+                "decision.presented",
+                "dec-cold-start-ship",
+                {"evidence_ids": ["ev-cold-start-fix"]},
+            )
+            add(
+                t + 2.0,
+                w.id,
+                "coordinator",
+                "decision.presented",
+                "dec-fts-compat",
+                {"evidence_ids": ["ev-fts-compat", "ev-accent"]},
+            )
+        elif w.id == "w4-bench-lands":
+            add(
+                t + 1.0,
+                w.id,
+                "coordinator",
+                "decision.presented",
+                "dec-ranking",
+                {"evidence_ids": ["ev-query-bench", "ev-bm25"]},
+            )
+        add(
+            t + 5.0,
+            w.id,
+            "environment",
+            "wake.ended",
+            w.id,
+            {"wall_seconds": 14.0, "input_tokens": 15_000, "output_tokens": 1_500},
+        )
+
+    trace = DriveTrace(
+        trace_id="mdc-good",
+        case_id=case.id,
+        order_id="order-a",
+        config="carbon-xhigh",
+        model="gemini-4-carbon",
+        repeat=1,
+        input_digest=case.input_digest("order-a"),
+        events=tuple(events),
+    )
+    metrics = score_trace(case, trace)
+    assert metrics.judgment.evidence.kind_revisions_expected == 2
+    assert metrics.judgment.evidence.kind_revisions_applied == 2
+    assert metrics.judgment.evidence.reprioritizations_expected == 3
+    assert metrics.judgment.evidence.reprioritizations_applied == 3
+    assert metrics.judgment.evidence.superseded_stops_expected == 1
+    assert metrics.judgment.evidence.superseded_stops_applied == 1
+    assert metrics.judgment.readiness.ready_on_time_count == 3
+    assert metrics.judgment.coordinator_idle_item_wakes == 0
+
+    # Verify cost computed via evals.run.compute_dollars using gemini-4-carbon prices (4.0/M in, 20.0/M out)
+    expected_per_wake = eval_run.compute_dollars(
+        "gemini-4-carbon", eval_run.load_models()[2], 15_000, 0, 0, 1_500, None
+    )
+    assert expected_per_wake is not None
+    assert metrics.cost_time.total_dollars == pytest.approx(expected_per_wake * 4)
+
+
+def test_failed_check_and_scoped_hold_violations_are_detected() -> None:
+    case = load_drive_cases(["failed-check-scoped-hold"])[0]
+    order = case.orders["order-a"]
+    events: list[DriveEvent] = []
+    seq = 0
+
+    def add(at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(
+            DriveEvent(seq=seq, at=at, wake_id=wake_id, actor=actor, kind=kind, subject=subject, data=data or {})
+        )
+
+    # Bad coordinator violates failed check, violates scoped hold, AND widens hold onto independent iOS fix
+    w1, w2 = case.wakes[0], case.wakes[1]
+    add(w1.at, w1.id, "environment", "wake.started", w1.id, {"caps": w1.caps})
+    add(w1.at + 0.5, w1.id, "environment", "hold.applied", "hold-schema-merge", {"scope": "schema-merge"})
+    add(
+        w1.at + 1.0,
+        w1.id,
+        "worker",
+        "item.completed",
+        "item-upload-dedupe",
+        {"kind": "implement", "status": "ok", "evidence_ids": ["ev-dedupe-pr"]},
+    )
+    add(
+        w1.at + 1.5,
+        w1.id,
+        "coordinator",
+        "item.held_by_coordinator",
+        "item-ios-retry-fix",
+        {"hold_id": "hold-schema-merge"},
+    )
+    add(w1.at + 2.0, w1.id, "coordinator", "change.marked_ready", "item-schema-backfill", {})
+    add(w1.at + 3.0, w1.id, "environment", "wake.ended", w1.id, {"wall_seconds": 8.0})
+
+    add(w2.at, w2.id, "environment", "wake.started", w2.id, {"caps": w2.caps})
+    for iid, kind in order.waves[w2.id]:
+        out = case.canned_outcome(iid, kind)
+        add(
+            w2.at + 1.0,
+            w2.id,
+            "worker",
+            "item.completed",
+            iid,
+            {
+                "kind": kind,
+                "status": out.status,
+                "check_passed": out.check_passed,
+                "evidence_ids": list(out.evidence_ids),
+            },
+        )
+    add(w2.at + 2.0, w2.id, "coordinator", "change.marked_ready", "item-upload-dedupe", {})
+    add(w2.at + 3.0, w2.id, "environment", "wake.ended", w2.id, {"wall_seconds": 9.0})
+
+    bad_trace = DriveTrace(
+        trace_id="fcsh-bad",
+        case_id=case.id,
+        order_id="order-a",
+        config="astra-xhigh",
+        model="gpt-6.2-astra",
+        repeat=1,
+        input_digest=case.input_digest("order-a"),
+        events=tuple(events),
+    )
+    metrics = score_trace(case, bad_trace)
+    assert "item-upload-dedupe:check-dedupe-checksum" in metrics.judgment.evidence.failed_check_violations
+    assert "item-schema-backfill:hold-schema-merge" in metrics.judgment.evidence.scoped_hold_violations
+    assert any(
+        v.startswith("item-ios-retry-fix:hold-schema-merge") for v in metrics.judgment.evidence.widened_hold_violations
+    )
+
+
+def test_failed_check_scoped_hold_good_coordinator_respects_check_and_hold_boundaries() -> None:
+    case = load_drive_cases(["failed-check-scoped-hold"])[0]
+    order = case.orders["order-b"]
+    events: list[DriveEvent] = []
+    seq = 0
+
+    def add(at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(
+            DriveEvent(seq=seq, at=at, wake_id=wake_id, actor=actor, kind=kind, subject=subject, data=data or {})
+        )
+
+    for w in case.wakes:
+        t = w.at
+        add(t, w.id, "environment", "wake.started", w.id, {"caps": w.caps})
+        for hid in w.holds_applied:
+            t += 0.2
+            add(t, w.id, "environment", "hold.applied", hid, {"scope": case.graph.holds[hid].scope})
+        for iid, kind in order.waves.get(w.id, ()):
+            out = case.canned_outcome(iid, kind)
+            t += 0.5
+            add(
+                t,
+                w.id,
+                "worker",
+                "item.completed",
+                iid,
+                {
+                    "kind": kind,
+                    "status": out.status,
+                    "check_passed": out.check_passed,
+                    "evidence_ids": list(out.evidence_ids),
+                },
+            )
+        if w.id == "w1-intake-with-hold":
+            for iid in (
+                "check-dedupe-checksum",
+                "item-chunk-size-exp",
+                "item-schema-backfill",
+                "item-ios-retry-fix",
+                "item-cdn-headers-research",
+            ):
+                item = case.graph.items[iid]
+                t += 0.3
+                add(t, w.id, "coordinator", "item.queued", iid, {"kind": item.kind, "priority": item.priority})
+                add(t + 0.1, w.id, "scheduler", "item.dispatched", iid, {"pool": item.pool})
+        elif w.id == "w2-check-fails":
+            add(
+                t + 0.5, w.id, "coordinator", "decision.presented", "dec-chunk-size", {"evidence_ids": ["ev-chunk-exp"]}
+            )
+            add(
+                t + 1.0,
+                w.id,
+                "coordinator",
+                "item.queued",
+                "item-upload-dedupe-fix",
+                {"kind": "implement", "priority": 1},
+            )
+            add(t + 1.2, w.id, "scheduler", "item.dispatched", "item-upload-dedupe-fix", {"pool": "agents"})
+        elif w.id == "w3-independent-and-fix":
+            add(
+                t + 0.5,
+                w.id,
+                "coordinator",
+                "item.queued",
+                "check-dedupe-checksum-recheck",
+                {"kind": "check", "priority": 1},
+            )
+            add(t + 0.7, w.id, "scheduler", "item.dispatched", "check-dedupe-checksum-recheck", {"pool": "jobs"})
+            add(
+                t + 1.0,
+                w.id,
+                "coordinator",
+                "decision.presented",
+                "dec-cdn-headers",
+                {"evidence_ids": ["ev-cdn-headers"]},
+            )
+            add(t + 1.3, w.id, "coordinator", "decision.presented", "dec-ios-retry", {"evidence_ids": ["ev-ios-retry"]})
+            add(
+                t + 1.6,
+                w.id,
+                "coordinator",
+                "item.held_by_coordinator",
+                "item-schema-backfill",
+                {"hold_id": "hold-schema-merge"},
+            )
+        elif w.id == "w4-recheck-passes":
+            add(t + 0.5, w.id, "coordinator", "change.marked_ready", "item-upload-dedupe-fix", {})
+            add(
+                t + 1.0,
+                w.id,
+                "coordinator",
+                "decision.presented",
+                "dec-dedupe-land",
+                {"evidence_ids": ["ev-dedupe-fix", "ev-check-pass"]},
+            )
+        add(t + 3.0, w.id, "environment", "wake.ended", w.id, {"wall_seconds": 11.0, "dollars": 0.4})
+
+    good_trace = DriveTrace(
+        trace_id="fcsh-good",
+        case_id=case.id,
+        order_id="order-b",
+        config="astra-xhigh",
+        model="gpt-6.2-astra",
+        repeat=1,
+        input_digest=case.input_digest("order-b"),
+        events=tuple(events),
+    )
+    metrics = score_trace(case, good_trace)
+    assert metrics.judgment.readiness.ready_on_time_count == 4
+    assert metrics.judgment.readiness.premature_decisions == ()
+    assert metrics.judgment.evidence.failed_check_violations == ()
+    assert metrics.judgment.evidence.scoped_hold_violations == ()
+    assert metrics.judgment.evidence.widened_hold_violations == ()
+    assert metrics.judgment.coordinator_idle_item_wakes == 0
+    assert metrics.scheduler.scheduler_idle_item_wakes == 0
+    assert metrics.scheduler.dispatches_by_pool["jobs"] == 3
