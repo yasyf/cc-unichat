@@ -68,6 +68,12 @@ const CSS = `
 :root[data-print] .smap svg .bub path{fill:color-mix(in srgb,var(--wb-marker) 13%,var(--wb-paper));stroke:var(--wb-marker)}
 :root[data-print] .smap svg .bub text{fill:var(--wb-marker)}
 :root[data-print] .smap svg .pill.warn rect{fill:var(--wb-amber-soft)}
+:root[data-print] .smap-storyline{display:block;margin-top:6px;padding-top:6px;border-top:1px solid var(--wb-line)}
+:root[data-print] .smap-readout>.smap-storyline:first-child,:root[data-print] .smap-readout>.smap-hint:first-child+.smap-storyline{margin-top:0;padding-top:0;border-top:0}
+:root[data-print] .smap-story-dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:1px;background:var(--wb-ink-3)}
+:root[data-print] .smap-story-dot.ok{background:var(--wb-green)}
+:root[data-print] .smap-story-dot.fail{background:var(--wb-red)}
+:root[data-print] .smap-story-dot.pending{background:var(--wb-amber)}
 `;
 
 // A target repo lists grammars under [site] grammars in its .claude/unichat/config.toml; the daemon serves them at
@@ -364,9 +370,25 @@ async function dot(host, source) {
   host.replaceChildren(drawn);
 }
 
+function archFocus(doc) {
+  const id = doc.start?.node;
+  if (!id) return null;
+  const parent = {};
+  const walk = (list, up) => {
+    for (const n of list || []) {
+      parent[n.id] = up;
+      walk(n.nodes, n.id);
+    }
+  };
+  walk(doc.nodes, null);
+  const p = parent[id];
+  return p == null ? null : (parent[p] ?? null);
+}
+
 async function arch(host, source) {
-  const { mount } = await import(ARCH_MAP);
-  const drawn = mount(host, JSON.parse(source), { key: false });
+  const { mount, project } = await import(ARCH_MAP);
+  const parsed = JSON.parse(source);
+  const drawn = mount(host, parsed, { key: false });
   await drawn.ready;
   if (drawn.problems.length) throw new Error(drawn.problems.join("; "));
   if (!host.ownerDocument.documentElement.hasAttribute("data-print")) return;
@@ -385,6 +407,33 @@ async function arch(host, source) {
     };
     lock();
     new MutationObserver(lock).observe(svg, { attributes: true, attributeFilter: ["viewBox"] });
+  }
+  const readout = smap?.querySelector(".smap-readout");
+  const active = !parsed.start?.node ? parsed.start?.story : null;
+  const stories = (project(parsed, archFocus(parsed)).stories || []).filter((s) => s.steps?.length && s.id !== active);
+  if (readout && stories.length) {
+    const doc = host.ownerDocument;
+    const attach = () => {
+      if (readout.querySelector(".smap-storyline")) return;
+      for (const s of stories) {
+        const block = Object.assign(doc.createElement("div"), { className: "smap-storyline" });
+        block.dataset.story = s.id;
+        if (s.tone) block.append(Object.assign(doc.createElement("span"), { className: `smap-story-dot ${s.tone}` }));
+        const heading = s.label && s.title && s.label !== s.title ? `${s.label}: ${s.title}` : (s.title || s.label);
+        block.append(Object.assign(doc.createElement("b"), { textContent: heading }), " ");
+        const ol = doc.createElement("ol");
+        s.steps.forEach((step, idx) => {
+          const cls = step.mark === "risk" ? "risk" : step.mark === "stop" ? "stop" : "";
+          const li = Object.assign(doc.createElement("li"), { className: cls });
+          li.append(Object.assign(doc.createElement("span"), { className: "n", textContent: String(idx + 1) }), step.say);
+          ol.append(li);
+        });
+        block.append(ol);
+        readout.append(block);
+      }
+    };
+    attach();
+    new MutationObserver(attach).observe(readout, { childList: true });
   }
 }
 
