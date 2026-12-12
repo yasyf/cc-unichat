@@ -306,13 +306,8 @@ async def environment(run: str, role: str) -> dict[str, str]:
     session, profile = PROFILES["session"], PROFILES["role"][role]
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
-    hooks = {
-        "HOOKS_CCU": str(Path(sys.executable).with_name("ccu")),
-        "HOOKS_CCU_RUN": run,
-        "HOOKS_CCN_REPOS": repos,
-        "HOOKS_CCN_LEDGER_NOTE": "off",
-        "CAPT_HOOK_PACKS": packs,
-    }
+    hooks = {"HOOKS_CCU": str(Path(sys.executable).with_name("ccu")), "HOOKS_CCU_RUN": run, "HOOKS_CCN_REPOS": repos}
+    hooks |= {"HOOKS_CCN_LEDGER_NOTE": "off", "CAPT_HOOK_PACKS": packs}
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if codex.is_codex(profile["model"]) else {}
     return inherited | session["env"] | profile.get("env", {}) | {"CCU_RUN": run} | hooks | extra
 
@@ -367,12 +362,10 @@ def prompt(
     about, ended = data["about"], [r for r in state.of(Run) if r.about == data["about"] and r.finished]
     ctx = max(ended, key=lambda r: r.finished).context if ended else 0
     resumed_body = ({"changed": changed} if changed else {}) | {"session": {"context": ctx}}
-    cold: dict[str, Any] = (
-        {"role": f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>", "ask": about}
-        if data["role"] == "side"
-        else {"projection": projection(state, about)}
+    side = {"role": f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>", "ask": about}
+    cold = (side if data["role"] == "side" else {"projection": projection(state, about)}) | (
+        {"notes": notes} if notes else {}
     )
-    cold |= {"notes": notes} if notes else {}
     lane = isinstance(state.subjects.get(about), Lane)
     goals = deliverable_items(state, about) if lane else []
     running = [row for t in state.live(Task) if lane and t.lane == about and "run" in (row := task_row(state, t))]
@@ -627,17 +620,18 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     res = await client.agent(want) if unstarted else None
                     if res is None:
                         cached, run_name = not named and slug in hosts.CURSOR_ENVS, f"{data['run']} {task.brief}"
-                        env = {"type": "cloud", "name": named} if named else await client.environment(task.repo)
-                        try:
-                            res = await client.create(full, model=model, env=env, name=run_name, agent_id=want)
-                        except httpx.HTTPStatusError as err:
-                            code, _ = hosts.cursor_error(err.response)
-                            if not cached or not (err.response.status_code == 404 or code == "environment_not_found"):
-                                raise
-                            if hosts.CURSOR_ENVS.get(slug) == env:
-                                hosts.CURSOR_ENVS.pop(slug, None)
-                            env = await client.environment(task.repo)
-                            res = await client.create(full, model=model, env=env, name=run_name, agent_id=want)
+                        for retry in range(2):
+                            env = {"type": "cloud", "name": named} if named else await client.environment(task.repo)
+                            try:
+                                res = await client.create(full, model=model, env=env, name=run_name, agent_id=want)
+                                break
+                            except httpx.HTTPStatusError as err:
+                                code, _ = hosts.cursor_error(err.response)
+                                gone = err.response.status_code == 404 or code == "environment_not_found"
+                                if retry or not (cached and gone):
+                                    raise
+                                if hosts.CURSOR_ENVS.get(slug) == env:
+                                    hosts.CURSOR_ENVS.pop(slug, None)
                     aid, rid, url = res["agent"]["id"], res["run"]["id"], res["agent"].get("url")
                 head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:{aid}", "agent_id": aid}
                 head |= {"run_id": rid, "url": url, "model": profile["model"]} | ({"env": env} if env else {})
@@ -754,17 +748,9 @@ def summary(event: Mapping[str, Any]) -> str | None:
     return None
 
 
-CURSOR_TOOLS = {
-    "run_terminal_cmd": "Shell",
-    "read_file": "Read",
-    "edit_file": "Edit",
-    "write_file": "Write",
-    "delete_file": "Delete",
-    "grep_search": "Grep",
-    "file_search": "Glob",
-    "web_fetch": "WebFetch",
-    "web_search": "WebSearch",
-}
+CURSOR_TOOLS = {"run_terminal_cmd": "Shell", "read_file": "Read", "edit_file": "Edit", "write_file": "Write"}
+CURSOR_TOOLS |= {"delete_file": "Delete", "grep_search": "Grep", "file_search": "Glob", "web_fetch": "WebFetch"}
+CURSOR_TOOLS |= {"web_search": "WebSearch"}
 ACTION_TOOLS = frozenset("Read Edit Write MultiEdit NotebookEdit Delete Grep Glob WebFetch WebSearch".split())
 SHELL_WRAP = re.compile(r"^(?:/\S+/)?(?:z|ba)?sh\s+-[a-z]*c\s+")
 STEP_ARGS = tuple("command pattern globPattern query path file_path url targetDirectory prompt title".split())
@@ -827,11 +813,9 @@ def step_output(raw: Any) -> str:
     if k := next((k for k in ("content", "diffString", "output", "message", "text") if k in raw), None):
         return step_output(raw[k])
     if isinstance(wr := raw.get("workspaceResults"), Mapping):
-        found = [
-            *(f for v in wr.values() for f in (v.get("files") or {}).get("files", ())),
-            *(m["file"] for v in wr.values() for m in (v.get("content") or {}).get("matches", ())),
-        ]
-        return "\n".join(found)[:4000]
+        fs = (f for v in wr.values() for f in (v.get("files") or {}).get("files", ()))
+        ms = (m["file"] for v in wr.values() for m in (v.get("content") or {}).get("matches", ()))
+        return "\n".join((*fs, *ms))[:4000]
     if isinstance(fs := raw.get("files"), list) or "pattern" in raw:
         return "\n".join(map(str, fs or ()))[:4000]
     return json.dumps(raw)[:4000]
@@ -1105,9 +1089,8 @@ class BoxHost(Host):
                 return "run.alive", run.id, {"pid": ap} | step
             box_host, workspace = head["host"], head.get("workspace")
             if not (workspace and await box_present(workspace)):
-                return ended_from(run, inspect_stream(stream), stream) or closed(
-                    stream, run.id, result, why=f"lost: box {box_host} ({workspace or '?'}) is gone"
-                )
+                why = f"lost: box {box_host} ({workspace or '?'}) is gone"
+                return ended_from(run, inspect_stream(stream), stream) or closed(stream, run.id, result, why=why)
             gate.unlink(missing_ok=True)
             argv = remote("step", "attach", head["host"], head["step"], "--offset", str(size - skip))
             return "run.alive", run.id, {"pid": detach(argv, stream, b"", gate)} | step

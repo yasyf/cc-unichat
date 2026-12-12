@@ -84,9 +84,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
                 return "a remote run may schedule only box jobs"
             if (repo := data.get("repo")) and not hosts.VALID_REPO.fullmatch(repo):
                 return f"invalid --repo {repo!r}: expected owner/repo"
-            if (ref := needs.get("ref")) is not None and (
-                not isinstance(ref, str) or not hosts.VALID_REF.fullmatch(ref)
-            ):
+            if (ref := needs.get("ref")) is not None and not (isinstance(ref, str) and hosts.VALID_REF.fullmatch(ref)):
                 return f"invalid --ref {ref!r}"
             return None
         if role not in hosts.PROFILES["role"]:
@@ -153,12 +151,8 @@ def short_comment(text: str) -> str:
 
 
 def short_change(change: Change) -> dict[str, Any]:
-    prs = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs]
-    return asdict(change) | {
-        "prs": prs,
-        "comments": [short_comment(c) for c in change.comments],
-        "heard": len(change.heard),
-    }
+    prs, comments = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs], [short_comment(c) for c in change.comments]
+    return asdict(change) | {"prs": prs, "comments": comments, "heard": len(change.heard)}
 
 
 def release_match(state: State, id: str, effect: Effect, *, current: bool) -> Release | None:
@@ -317,15 +311,12 @@ class Daemon:
         answered_at = self.log.last_at("decision.answered", missing)
         extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
-        if stale := {
-            id
-            for id, e in pending
-            if e.kind == "run.stop"
-            and isinstance(r := state.subjects.get(e.data["run"]), Run)
-            and r.open
-            and r.lapses == 0
-            and not reduce.task_stopped(state, r)
-        }:
+
+        def stoppable(e: Effect) -> bool:
+            r = state.subjects.get(e.data["run"]) if e.kind == "run.stop" else None
+            return isinstance(r, Run) and r.open and r.lapses == 0 and not reduce.task_stopped(state, r)
+
+        if stale := {id for id, e in pending if stoppable(e)}:
             self.log.drop(*stale)
             for task in [t for t in self.running if t.get_name() in stale]:
                 self.running.discard(task)

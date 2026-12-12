@@ -75,12 +75,11 @@ def answered_card(state: State, ask: Ask) -> Decision | None:
         return None
     if ask.lane is None or (card.answer is not None and ask.words.strip().casefold() == card.answer.strip().casefold()):
         return card
-    if ask.open or any(
+    linked = (
         not isinstance(s, Ask | Run | Defect) and ask.id in (getattr(s, "ask", None), getattr(s, "about", None))
         for s in state.subjects.values()
-    ):
-        return None
-    return card
+    )
+    return None if ask.open or any(linked) else card
 
 
 def ask_of(state: State, id: str) -> str | None:
@@ -188,8 +187,7 @@ def usage_update(
             if (u := my_u if r.id == run.id else r.usage) is None:
                 leg += rv
                 continue
-            a = r.admitted if r.admitted is not None else seq(r.id)
-            leg += (u.get("l") or {}).get(k, 0)
+            a, leg = (r.admitted if r.admitted is not None else seq(r.id)), leg + (u.get("l") or {}).get(k, 0)
             for rpk, row in (u.get("p") or {}).items():
                 if mv := row.get(k):
                     for target in (per, *(() if r.open else (cper,))):
@@ -214,8 +212,7 @@ def usage_update(
     dollars = (deltas.get("", 0.0) if final else run.dollars + deltas.get("", 0.0)) if "" in vals else run.dollars
     base_t = {k: v for k, v in run.tokens.items() if not (final and k in vals)}
     tokens = base_t | {k: int(v) if final else base_t.get(k, 0) + int(v) for k, v in deltas.items() if k}
-    new_u = {"g": g} | {k: v for k, v in (("p", p0), ("c", c0), ("l", l0)) if v}
-    return dollars, tokens, new_u
+    return dollars, tokens, {"g": g} | {k: v for k, v in (("p", p0), ("c", c0), ("l", l0)) if v}
 
 
 def record(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
@@ -273,8 +270,9 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
             else:
                 seen = frozenset() if event.kind != "run.held" else run.released
                 lease = Wait(deadline=event.at + RUN_LEASE)
-                up = replace(run, held=None, started=event.at, admitted=event.seq, wait=lease, released=seen)
-                state = state.put(up)
+                state = state.put(
+                    replace(run, held=None, started=event.at, admitted=event.seq, wait=lease, released=seen)
+                )
                 released += [] if run.id in fresh else [Effect("run.start", run.held)]
             continue
         key, wait = why
@@ -326,11 +324,9 @@ def configured(state: State, event: Event) -> Result:
 
 @on("run.held")
 def unlaunched(state: State, event: Event) -> Result:
-    run, rel = state[event.subject], []
-    if c := reduce.claimed_ws(run, event.data):
-        state, rel = reduce.release(state, event, f"{run.id}.{event.seq}", c[0], ws=c[1])
-        state = state.put(run := replace(run, released=run.released | {c[1]}))
-    if not run.open or run.held is not None or not state[run.about].open:
+    run_id = event.subject
+    state, rel = reduce.release_claimed(state, event, state[run_id], f"{run_id}.{event.seq}", stream=False)
+    if not (run := state[run_id]).open or run.held is not None or not state[run.about].open:
         return state, rel
     held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace")}
     return state.put(replace(run, held=held, started=None, admitted=None)), rel
@@ -338,10 +334,7 @@ def unlaunched(state: State, event: Event) -> Result:
 
 @on("run.usage")
 def late_usage(state: State, event: Event) -> Result:
-    if not (run := state[event.subject]).open and (c := reduce.claimed_ws(run, event.data)):
-        run = replace(run, stream=c[0], released=run.released | {c[1]})
-        return reduce.release(state.put(run), event, run.id, c[0], ws=c[1])
-    return state, []
+    return (state, []) if (run := state[event.subject]).open else reduce.release_claimed(state, event, run)
 
 
 AFTER.extend([record, gate])

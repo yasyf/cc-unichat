@@ -835,9 +835,9 @@ def tapped(state: State, event: Event) -> Result:
     if isinstance(approval, PastQueue):
         updated = replace(approval, wait=None, answer=answer, answered_at=event.at)
         state, drawn = redraw(reduce.put_decision(state, event, updated), event, approval.id)
-        if answer != PAST or approval.head != change.head:
-            return advance(state, event, replace(change, bypass=None), drawn, tell=True)
-        return advance(state, event, replace(change, past=change.head, bypass=None, queued=None), drawn)
+        ok = answer == PAST and approval.head == change.head
+        up = replace(change, past=change.head if ok else change.past, bypass=None, queued=None if ok else change.queued)
+        return advance(state, event, up, drawn, tell=not ok)
     if event.data.get("head") != change.head or change.read != change.head:
         return redraw(state, event, approval.id)
     state = reduce.put_decision(state, event, replace(approval, wait=None, answer=answer, answered_at=event.at))
@@ -855,18 +855,17 @@ def untapped(state: State, event: Event) -> Result:
     approval = state.subjects.get(event.subject)
     if not isinstance(approval, Approval | PastQueue):
         return core_undone(state, event)
-    change = state[approval.change]
-    current = approval.head == change.head if isinstance(approval, PastQueue) else approval.id == change.approval
+    change, pq = state[approval.change], isinstance(approval, PastQueue)
+    current = approval.head == change.head if pq else approval.id == change.approval
     if approval.open or approval.answer is None or approval.closed is not None or not current or not change.open:
         return state, []
-    if isinstance(approval, PastQueue):
-        updated = replace(approval, wait=OWNER, answer=None, answered_at=None)
-        state, drawn = redraw(reduce.put_decision(state, event, updated), event, approval.id)
+    body = None if pq else offer(change)
+    updated = replace(approval, wait=OWNER, answer=None, answered_at=None, **({} if body is None else {"doc": body}))
+    state = reduce.put_decision(state, event, updated)
+    if pq:
+        state, drawn = redraw(state, event, approval.id)
         change = replace(change, past=None, bypass=approval.id)
     else:
-        body = offer(change)
-        updated = replace(approval, wait=OWNER, answer=None, answered_at=None, doc=body)
-        state = reduce.put_decision(state, event, updated)
         change = replace(change, tap=None, approved=None, scope="", judging=None, active=event.at, idles=0)
         same = asks(change) and approval.id == f"{change.id}@{change.head[:7]}"
         state, drawn = redraw(state, event, approval.id, body) if same else (state, [])
@@ -884,18 +883,17 @@ PULL = (
 async def pull(change: Change, *, by_name: bool = False) -> Mapping[str, Any] | None:
     """The PR by its GitHub node id, which renames and transfers keep; by name only until the first read finds it."""
     owner, _, name = change.repo.partition("/")
-    if change.node and not by_name:
-        query = f'{{ pr: node(id: "{change.node}") {{ {PULL} }} }}'
-    else:
-        pr = f"pr: pullRequest(number: {change.number}) {{ {PULL} }}"
-        query = f'{{ r: repository(owner: "{owner}", name: "{name}") {{ {pr} }} }}'
+    by_node = bool(change.node and not by_name)
+    pr_q = f'node(id: "{change.node}") {{ {PULL} }}'
+    repo_q = f'repository(owner: "{owner}", name: "{name}") {{ pr: pullRequest(number: {change.number}) {{ {PULL} }} }}'
+    query = f"{{ pr: {pr_q} }}" if by_node else f"{{ r: {repo_q} }}"
     try:
         data = json.loads(await gh("api", "graphql", "-f", f"query={query}"))["data"]
     except RuntimeError as error:
         if '"type":"NOT_FOUND"' in str(error):
             return None
         raise
-    return data["pr"] if change.node and not by_name else (data["r"] or {}).get("pr")
+    return data["pr"] if by_node else (data["r"] or {}).get("pr")
 
 
 @executor("change.read")

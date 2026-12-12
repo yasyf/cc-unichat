@@ -81,6 +81,10 @@ async def reacted(id: str, effect: Effect, state: State) -> Outcome:
     return ("reacted", ref, {"emoji": emoji}) if ref.startswith(WEB) else await core_react(id, effect, state)
 
 
+def json_reply(status: int, body: Any) -> tuple[int, bytes]:
+    return status, response(status, json.dumps(body, default=sorted).encode())
+
+
 def lane_names(state: State) -> dict[str, str]:
     return {id: pages.lane_name(state, id) for id in (MAIN, META, *(ln.id for ln in state.of(Lane)))}
 
@@ -121,12 +125,9 @@ def ask_row(
     summary: pages.AskSummary | None,
     held: Mapping[str, set[str]],
     names: Mapping[str, str],
-    posts: Sequence[dict[str, Any]],
-    ask_pages: Sequence[pages.Page],
-    tasks: Sequence[Task],
-    changes: Sequence[Change],
-    decs: Sequence[Decision],
+    rel: tuple[Any, ...],
 ) -> dict[str, Any]:
+    posts, ask_pages, tasks, changes, decs = rel
     s = summary or pages.AskSummary("done", None, False, (), (), None)
     made = [{"id": p.id, "title": pages.page_title(state, p)} for p in ask_pages]
     extra = {
@@ -185,9 +186,8 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
         ps = [{"id": p.id, "doc": p.doc, "at": p.at} for p in posts[id] if p.ref]
         pgs, cs = [p for p in state.of(pages.Page) if p.about == id], [c for c in state.of(Change) if c.ask == id]
         ds = [d for d in state.of(Decision) if d.ask == id and not pages.rejected(state, d, posts)]
-        return {"kind": "ask"} | ask_row(
-            state, s, summary, holders(state), lane_names(state), ps, pgs, [state[i] for i in kept], cs, ds
-        )
+        rel = (ps, pgs, [state[i] for i in kept], cs, ds)
+        return {"kind": "ask"} | ask_row(state, s, summary, holders(state), lane_names(state), rel)
     if isinstance(s, Task):
         ask_tasks = [t.id for t in state.of(Task) if t.ask == s.ask] if s.ask else [s.id]
         _, absorbed = pages.units(state, ask_tasks)
@@ -274,20 +274,16 @@ def project(state: State, at: float) -> dict[str, Any]:
             named = next((a.project for a in lane_asks.get(ln.id, ()) if a.project and a.project != MAIN), None)
             lid = named or (ln.id if ln.context or ln.id == META else MAIN)
             by_proj[lane_project(state, lid, names)].setdefault(ln.id, [])
-    projs = [
-        {
-            "name": p,
-            "key": p,
-            "lanes": [
-                {"id": i, "asks": a}
-                for i, a in sorted(d.items(), key=lambda x: (not x[1], -lane_at.get(x[0], 0.0), x[0]))
-            ],
-        }
-        for p, d in sorted(
-            by_proj.items(),
-            key=lambda kv: (not any(kv[1].values()), -max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0]),
-        )
-    ]
+
+    def by_at(i: str) -> float:
+        return lane_at.get(i, 0.0)
+
+    projs = []
+    for p, d in sorted(
+        by_proj.items(), key=lambda kv: (not any(kv[1].values()), -max(map(by_at, kv[1]), default=0.0), kv[0])
+    ):
+        ls = [{"id": i, "asks": a} for i, a in sorted(d.items(), key=lambda x: (not x[1], -by_at(x[0]), x[0]))]
+        projs.append({"name": p, "key": p, "lanes": ls})
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
     keep = {r.id for r in spend.spent(state, at, zone) if r.role != "judge"} | {
         r.id for t in tasks for r in runs_by[t.id]
@@ -302,21 +298,8 @@ def project(state: State, at: float) -> dict[str, Any]:
     pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
-    out["asks"] = {
-        a.id: ask_row(
-            state,
-            a,
-            sums[a.id],
-            held,
-            names,
-            posts_by[a.id],
-            pages_by[a.id],
-            tasks_by[a.id],
-            chgs_by[a.id],
-            decs_by[a.id],
-        )
-        for a in asks
-    }
+    rels = {a.id: (posts_by[a.id], pages_by[a.id], tasks_by[a.id], chgs_by[a.id], decs_by[a.id]) for a in asks}
+    out["asks"] = {a.id: ask_row(state, a, sums[a.id], held, names, rels[a.id]) for a in asks}
     out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at) for t in tasks}
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
     out["repos"] = sorted({c.repo for c in state.of(Change)})
@@ -364,14 +347,9 @@ def project_name(state: State, ask: Ask, names: Mapping[str, str]) -> str:
 
 
 def item(
-    state: State,
-    decision: Decision,
-    held: Mapping[str, set[str]],
-    busy: bool,
-    since: float | None,
-    names: Mapping[str, str],
+    state: State, d: Decision, held: Mapping[str, set[str]], busy: bool, since: float | None, names: Mapping[str, str]
 ) -> dict[str, Any]:
-    ask, change = owning(state, decision.id), state[decision.change] if isinstance(decision, Approval) else None
+    ask, change = owning(state, d.id), state[d.change] if isinstance(d, Approval) else None
     kinds = (
         (Change, 0, "change", lambda s: s.title or s.id),
         (Task, 1, "task", lambda s: pages.heading(s.title, s.brief, 60)),
@@ -380,18 +358,18 @@ def item(
     )
     rows = sorted(
         (n, s.id, {"id": s.id, "kind": k, "title": f(s)})
-        for i in blocking(held, decision.id) - ({change.id} if change else set())
+        for i in blocking(held, d.id) - ({change.id} if change else set())
         for cls, n, k, f in kinds
         if isinstance(s := state.subjects.get(i), cls)
     )
-    level = rank(state, ask) if ask else (state[decision.lane].rank if decision.lane in state.subjects else 2)
-    unlocks, head = [r for _, _, r in rows], change.title if change else title(decision.doc) or decision.title
-    out = {"id": decision.id, "kind": "change" if change else "decision", "lane": decision.lane, "rank": level}
+    level = rank(state, ask) if ask else (state[d.lane].rank if d.lane in state.subjects else 2)
+    unlocks, head = [r for _, _, r in rows], change.title if change else title(d.doc) or d.title
+    out = {"id": d.id, "kind": "change" if change else "decision", "lane": d.lane, "rank": level}
     out |= {"title": head, "ask": ask.id if ask else None, "runs": [], "answering": busy, "since": since}
-    project = project_name(state, ask, names) if ask else names.get(decision.lane)
+    project = project_name(state, ask, names) if ask else names.get(d.lane)
     out |= {"project": project, "change": change.id if change else None}
     out |= {"priorities": list(ask.priorities) if ask else [], "blocks": len(unlocks), "unlocks": unlocks}
-    out["options"] = pages.option_labels(decision)
+    out["options"] = pages.option_labels(d)
     if busy:
         return out | {"why": "Being answered: it ranks lower until the reply comes back"}
     named = [names[p] for p in ask.priorities if p in names and state[p].rank == 1] if level == 1 and ask else []
@@ -423,14 +401,11 @@ def href(state: State, target: str) -> str:
 def news(before: State, after: State) -> list[dict[str, str]]:
     """What a push tells the owner with a browser notification: a new item waiting on them, or a reply to their ask."""
     d_new = [d for d in after.live(Decision) if not (d.id in before.subjects and before[d.id].open)]
-    told = [
-        {
-            "title": "Needs you",
-            "body": after[d.change].title if isinstance(d, Approval) else title(d.doc) or d.title,
-            "href": href(after, d.id),
-        }
-        for d in d_new
-    ]
+
+    def card_body(d: Decision) -> str | None:
+        return after[d.change].title if isinstance(d, Approval) else title(d.doc) or d.title
+
+    told = [{"title": "Needs you", "body": card_body(d), "href": href(after, d.id)} for d in d_new]
     for p in after.of(Post):
         was = before.subjects.get(p.id)
         if p.ref and not (was and was.ref) and isinstance(asked := after.subjects.get(p.about), Ask):
@@ -544,9 +519,7 @@ def diff_view(prev: Mapping[str, Any], curr: Mapping[str, Any], view: Mapping[st
             continue
         if (items := keyed(k, view[k])) is not None:
             old = prev.get(k, {})
-            out[k] = {sk: items[sk] for sk, sd in d.items() if old.get(sk) != sd} | {
-                sk: None for sk in old if sk not in d
-            }
+            out[k] = {sk: items[sk] for sk, sd in d.items() if old.get(sk) != sd} | dict.fromkeys(old.keys() - d.keys())
         else:
             out[k] = view[k]
     return out
@@ -625,11 +598,8 @@ class Web:
         hist = hist[-PAGE:]
         has_older = extra or (full and bool(self.daemon.log.page(MOMENTS, after, cursor, 1)))
         more = (hist[0]["seq"] if extra else cursor) if hist and has_older else None
-        span = {
-            "from": hist[0]["at"] if hist else None,
-            "to": hist[-1]["at"] if hist else None,
-            "complete": more is None,
-        }
+        first, last = (hist[0]["at"], hist[-1]["at"]) if hist else (None, None)
+        span = {"from": first, "to": last, "complete": more is None}
         return {"history": hist, "more": more, "since": 0 if more is not None else after, "range": span}
 
     def snapshot(self, after: int = 0) -> bytes:
@@ -672,12 +642,12 @@ class Web:
                 if method == "POST":
                     await reader.readexactly(int(headers.get("content-length", "0")))
                 code, out = (403, {"refused": STARTING}) if path == "/ccu" else (503, {"error": STARTING})
-                reply = response(code, json.dumps(out).encode())
+                reply = json_reply(code, out)[1]
             elif method == "GET" and path == "/stream":
                 return await self.stream(writer, int(headers.get("last-event-id") or 0))
             elif method == "GET" and path == "/history":
                 before = int(b) if (b := target.partition("before=")[2].split("&")[0]) else None
-                reply = response(200, json.dumps(self.page(before=before)).encode())
+                reply = json_reply(200, self.page(before=before))[1]
             elif method == "GET" and api:
                 s, out = self.daemon.state, {"error": FORBIDDEN}
                 if signed and path.startswith("/api/run/"):
@@ -697,14 +667,13 @@ class Web:
                     node, runs = who["Node"]["Name"].partition(".")[0] if who else None, self.daemon.state.live(Run)
                     live = [r for r in runs if node and r.workspace == node and hosts.host(r) == "remote"]
                     if len(live) != 1:
-                        err = {"refused": f"no open remote run for {node or 'peer'}"}
-                        reply = response(403, json.dumps(err).encode())
+                        reply = json_reply(403, {"refused": f"no open remote run for {node or 'peer'}"})[1]
                     elif path == "/box":
                         return await self.box(writer, live[0], body)
                     else:
                         data = {**(body.get("data") or {}), "run": live[0].id}
                         ans = await self.daemon.respond({**body, "data": data}, local=False)
-                        reply = response(403 if "refused" in ans else 200, json.dumps(ans, default=sorted).encode())
+                        reply = json_reply(403 if "refused" in ans else 200, ans)[1]
                 else:
                     same = headers.get("origin", "").partition("://")[2] == headers.get("host")
                     owns = local or (who is not None and who["UserProfile"]["LoginName"] == self.owner)
@@ -730,7 +699,7 @@ class Web:
         elif not isinstance(t := self.daemon.state.subjects.get(task), Task) or (t.role, t.lane) != (JOB, caller.lane):
             ans = {"refused": f"{task} is not a box job of this run's lane"}
         if "refused" in ans:
-            writer.write(response(403, json.dumps(ans).encode()))
+            writer.write(json_reply(403, ans)[1])
             return await writer.drain()
         writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nccu box: following {task}\n".encode())
         moved, sent, seen = asyncio.Event(), int(body.get("lines") or 0), {}
@@ -759,18 +728,18 @@ class Web:
 
     async def act(self, body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
         if not allowed or body.get("fromCustom"):
-            return 403, response(403, json.dumps({"error": FORBIDDEN if not allowed else CUSTOM}).encode())
+            return json_reply(403, {"error": FORBIDDEN if not allowed else CUSTOM})
         try:
             outcome = self.heard(body["action"], body.get("value", ""), body.get("head"))
         except WebError as error:
-            return 400, response(400, json.dumps({"error": str(error)}).encode())
+            return json_reply(400, {"error": str(error)})
         self.daemon.drain()
         if (rule := RULES.get(outcome[0])) and (why := rule(self.daemon.state.subjects, outcome[1], outcome[2])):
-            return 409, response(409, json.dumps({"error": why}).encode())
+            return json_reply(409, {"error": why})
         state = self.daemon.submit(*outcome)
         if outcome[0] == "decision.answered" and state[outcome[1]].answer is None:
-            return 409, response(409, json.dumps({"error": STALE}).encode())
-        return 200, response(200, json.dumps({"seq": state.seq}).encode())
+            return json_reply(409, {"error": STALE})
+        return json_reply(200, {"seq": state.seq})
 
     async def stream(self, writer: asyncio.StreamWriter, after: int) -> None:
         woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)

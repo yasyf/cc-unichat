@@ -188,13 +188,11 @@ async def secret(name: str, *, fresh: bool = False) -> str | None:
     try:
         code, said = await asyncio.wait_for(changes.spawned(*command), SECRET_TIMEOUT)
     except (OSError, TimeoutError, subprocess.TimeoutExpired, UnicodeDecodeError) as error:
-        secret_failed(name, command, type(error).__name__)
-        return None
-    if code:
-        secret_failed(name, command, f"exit {code}")
-        return None
-    if not (value := said.strip()):
-        secret_failed(name, command, "empty output")
+        why, value = type(error).__name__, ""
+    else:
+        why = f"exit {code}" if code else "empty output" if not (value := said.strip()) else None
+    if why is not None:
+        secret_failed(name, command, why)
         return None
     KEYS[name] = value
     return value

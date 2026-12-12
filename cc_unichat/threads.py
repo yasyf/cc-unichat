@@ -21,8 +21,7 @@ def bound(state: State, channel: str, thread: str) -> tuple[str, Ask | None, Dec
         case Subject(id=id):
             if (ask := owning(state, id)) is not None:
                 return (ask.lane, ask, None) if ask.lane is not None else None
-            if (lane := lane_of(state, id)) is not None:
-                return lane, None, None
+            return (lane, None, None) if (lane := lane_of(state, id)) is not None else None
     return None
 
 
@@ -59,8 +58,8 @@ def said(state: State, event: Event) -> Result:
         if not (labels := [o.label for o in options.options if o.label.casefold() == words] if options else []):
             return state, effects
         state, more = answer(state, event, ask, card, labels[0])
-        return state, [*(e for e in effects if e.kind != "judge"), *more]
-    state, more = route(state, placed(event, by), ask, lane)
+    else:
+        state, more = route(state, placed(event, by), ask, lane)
     return state, [*(e for e in effects if e.kind != "judge"), *more]
 
 

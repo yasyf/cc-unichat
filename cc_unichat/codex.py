@@ -41,14 +41,9 @@ def argv(
     flags: Sequence[str] = DEFAULT_FLAGS,
     tail: Sequence[str] = (),
 ) -> list[str]:
-    overrides = [
-        f"model_reasoning_effort={effort}",
-        OAIAPI,
-        "model_provider=oaiapi",
-        f"developer_instructions={json.dumps(rules, ensure_ascii=False)}",
-        *BASE_CONFIG,
-        f"features.hooks={'true' if hooks else 'false'}",
-    ]
+    overrides = [f"model_reasoning_effort={effort}", OAIAPI, "model_provider=oaiapi"]
+    overrides += [f"developer_instructions={json.dumps(rules, ensure_ascii=False)}", *BASE_CONFIG]
+    overrides += [f"features.hooks={'true' if hooks else 'false'}"]
     if instructions is not None:
         overrides.append(f"model_instructions_file={json.dumps(str(instructions), ensure_ascii=False)}")
     overrides.extend(config)

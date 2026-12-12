@@ -237,17 +237,12 @@ def ask_summaries(
             for s in own
             if not isinstance(s, Ask) or out[s.id].controls or out[s.id].has_work
         )
-        st, why = (
-            ("waiting on you", None)
-            if ctrls
-            else (("unanswered" if unheard(state, ask, heard) else "idle"), None)
-            if not has_work
-            else (tm[1], None)
-            if not non_tm and tm
-            else ("held", held)
-            if held
-            else ("working", None)
-        )
+        if ctrls:
+            st, why = "waiting on you", None
+        elif not has_work:
+            st, why = ("unanswered" if unheard(state, ask, heard) else "idle"), None
+        else:
+            st, why = (tm[1], None) if not non_tm and tm else ("held", held) if held else ("working", None)
         out[aid] = AskSummary(st, why, has_work, ctrls, tuple(sorted({*on_own, *ctrls})), prog[2] if prog else None)
         meta[aid] = (tm, non_tm, held, prog)
     return out
@@ -554,27 +549,19 @@ def rows(
             opts = next((b for b in s.doc["blocks"] if b["kind"] == "options"), {})
             story = next((b for b in s.doc["blocks"] if b["kind"] == "story"), {})
             choices = {"card": s.id, "options": opts.get("options", []), "recommended": opts.get("recommended")}
-            extra = {
-                k: v
-                for k, v in (
-                    ("reason", opts.get("reason")),
-                    ("happened", story.get("happened")),
-                    ("matters", story.get("matters")),
-                    ("picked", list(s.picked)),
-                )
-                if v
-            }
+            raw_ex = {"reason": opts.get("reason"), "happened": story.get("happened"), "matters": story.get("matters")}
+            extra = {k: v for k, v in (raw_ex | {"picked": list(s.picked)}).items() if v}
             tail = {"answered": {"label": item["answer"]}} if s.answer else {}
             tail |= {"closed": c} if not s.answer and (c := closed_line(state, s, at, posts)) else {}
             out["decisions"].append(item | choices | extra | tail)
     order = {"working": 0, "held": 0, "failed": 1, "done": 2, "stopped": 3}
-    out["tasks"].sort(
-        key=lambda t: (
-            order.get(t["state"], 0),
-            -(t["finished"] or t["started"] or 0.0) if t["state"] in ("done", "stopped") else 0.0,
-            -seq(t["id"]) if t["state"] in ("done", "stopped") else 0,
-        )
-    )
+
+    def by_state(t: Mapping[str, Any]) -> tuple[int, float, int]:
+        st = t["state"]
+        tail = (-(t["finished"] or t["started"] or 0.0), -seq(t["id"])) if st in ("done", "stopped") else (0.0, 0)
+        return order.get(st, 0), *tail
+
+    out["tasks"].sort(key=by_state)
     if n := len({state[t["id"]].ask for t in out["tasks"]}):
         out["asks"] = n
     return out

@@ -508,11 +508,18 @@ def claimed_ws(run: Run, data: Mapping[str, Any]) -> tuple[str, str] | None:
     return (stream, ws) if ok and fresh else None
 
 
+def release_claimed(state: State, event: Event, run: Run, id: str | None = None, *, stream: bool = True) -> Result:
+    if not (c := claimed_ws(run, event.data)):
+        return state, []
+    up = replace(run, released=run.released | {c[1]}, **({"stream": c[0]} if stream else {}))
+    return release(state.put(up), event, id or run.id, c[0], ws=c[1])
+
+
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
+    if not run.open:
+        return release_claimed(state, event, run)
     data, claimed = event.data, claimed_ws(run, event.data)
     run = replace(run, stream=claimed[0], released=run.released | {claimed[1]}) if claimed else run
-    if not run.open:
-        return release(state.put(run), event, run.id, claimed[0], ws=claimed[1]) if claimed else (state, [])
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
@@ -1017,9 +1024,7 @@ def closed_child(before: State, state: State, event: Event, effects: list[Effect
         if old.parent and isinstance(p := state.subjects.get(old.parent), Ask) and p.lane and p.lane in state.subjects:
             state, more = settle(deliver(state, p.lane, event, p.id), p.lane, event)
             effects = [*effects, *more]
-        for post in state.of(Post):
-            if not post.ref or post.draft or post.gone or post.id in already:
-                continue
+        for post in (p for p in state.of(Post) if p.ref and not (p.draft or p.gone) and p.id not in already):
             owner = owning(state, post.about) or owning(state, paged(state.subjects.get(post.about)) or "")
             if owner and owner.id == old.id and any(b.get("kind") == "status" for b in post.doc.get("blocks", ())):
                 state, more = publish(state, event, post)

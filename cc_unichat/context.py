@@ -19,7 +19,7 @@ from . import config, model
 from .changes import CONFIG, PLUGIN, RED, REPOS, gh, repo, spawned
 from .doc import REF
 from .effects import EXECUTORS, HOME, Outcome, Refused, executor, wait
-from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, Wait, until
+from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, until
 from .reduce import AFTER, HANDLERS, RULES, Result, addressed, deliver, on, publish, settle
 
 MODELS, FOLDERS = ("fable", "opus", "sonnet"), {"research": "research", "edge": "edges"}
@@ -210,24 +210,36 @@ def index_rows(state: State, ctx: str) -> list[str]:
     return rows
 
 
-async def owner_words(ctx: str) -> dict[str, str]:
+def context_clone(ctx: str) -> tuple[Path, str] | None:
     repo_name, base = split_context(ctx)
-    if (target := REPOS.get(repo_name)) is None or (clone := target.clone) is None:
+    return (target.clone, base) if (target := REPOS.get(repo_name)) and target.clone else None
+
+
+def drop_op(state: State, op_id: str | None) -> State:
+    return state.drop(op_id) if op_id and op_id in state.subjects else state
+
+
+async def git_try(clone: Path, *args: str) -> tuple[int, str]:
+    return await spawned("git", "-C", str(clone), *args)
+
+
+async def owner_words(ctx: str) -> dict[str, str]:
+    if (found := context_clone(ctx)) is None:
         return {}
-    listing = ("ls-tree", "--name-only", "origin/HEAD", f"{base}/constraints/")
-    code, listed = await spawned("git", "-C", str(clone), *listing)
+    clone, base = found
+    code, listed = await git_try(clone, "ls-tree", "--name-only", "origin/HEAD", f"{base}/constraints/")
     paths = [f"{base}/RULES.md", f"{base}/brief.md", *(listed.split() if code == 0 else [])]
-    shown = await asyncio.gather(*(spawned("git", "-C", str(clone), "show", f"origin/HEAD:{path}") for path in paths))
+    shown = await asyncio.gather(*(git_try(clone, "show", f"origin/HEAD:{path}") for path in paths))
     return {path.removeprefix(f"{base}/"): text.strip() for path, (code, text) in zip(paths, shown) if code == 0}
 
 
 async def notes_for(ctx: str, lane: str) -> dict[str, str]:
-    repo_name, base = split_context(ctx)
-    if (target := REPOS.get(repo_name)) is None or (clone := target.clone) is None:
+    if (found := context_clone(ctx)) is None:
         return {}
-    path, git = f"{base}/lanes/{lane}/notes.md", ("git", "-C", str(clone))
+    clone, base = found
+    path = f"{base}/lanes/{lane}/notes.md"
     (_, commit), (code, text) = await asyncio.gather(
-        spawned(*git, "rev-parse", "origin/HEAD"), spawned(*git, "show", f"origin/HEAD:{path}")
+        git_try(clone, "rev-parse", "origin/HEAD"), git_try(clone, "show", f"origin/HEAD:{path}")
     )
     return {"read": commit.strip(), "text": text} if code == 0 else {}
 
@@ -340,20 +352,9 @@ def resolve_one(state: State, subject: str, data: Mapping[str, Any], seq: int = 
                 raise ValueError(f"invalid record name: {raw_name!r}")
             local_id = check(Path(raw_name or f"rec-{seq}").stem, "record id")
         rel_path = target_path(base, kind, local_id, title_of(meta, body, local_id), rec_lane)
-    return {
-        "lane": lane,
-        "repo": repo_name,
-        "base": base,
-        "id": f"{project}/{local_id}",
-        "local": local_id,
-        "kind": kind,
-        "path": rel_path,
-        "title": title_of(meta, body, local_id),
-        "rec_lane": rec_lane,
-        "existing": existing,
-        "meta": meta,
-        "text": text,
-    }
+    row = {"lane": lane, "repo": repo_name, "base": base, "id": f"{project}/{local_id}", "local": local_id}
+    row |= {"kind": kind, "path": rel_path, "title": title_of(meta, body, local_id), "rec_lane": rec_lane}
+    return row | {"existing": existing, "meta": meta, "text": text}
 
 
 def resolve_put(state: State, subject: str, data: Mapping[str, Any], seq: int = 0) -> list[dict[str, Any]]:
@@ -401,50 +402,23 @@ def put(state: State, event: Event) -> Result:
         lid = None if p["kind"] in IDLESS_KINDS else p["local"]
         text = p["text"] if skip else stamp(p["text"], lid, p["rec_lane"], kind=p["kind"], updated=day)
         if not skip:
-            records.append(
-                Record(
-                    id=p["id"],
-                    wait=ex.wait if isinstance(ex, Record) else None,
-                    kind=p["kind"],
-                    path=rel_path,
-                    title=p["title"],
-                    status="pending",
-                    cites=as_cites(p["meta"].get("cites")),
-                    lane=first["lane"].id,
-                    commit=ex.commit if isinstance(ex, Record) else "",
-                    repo=p["repo"],
-                    run=event.data.get("run"),
-                )
-            )
+            wait, commit = (ex.wait, ex.commit) if isinstance(ex, Record) else (None, "")
+            cites, run_id = as_cites(p["meta"].get("cites")), event.data.get("run")
+            rec = Record(id=p["id"], wait=wait, kind=p["kind"], path=rel_path, title=p["title"], status="pending")
+            records.append(replace(rec, cites=cites, lane=first["lane"].id, commit=commit, repo=p["repo"], run=run_id))
         files.append({"id": p["id"], "path": rel_path, "text": text, "title": p["title"]})
-    op = Pending(
-        id=f"ctx-op-{event.seq}",
-        wait=None,
-        op="context.write",
-        repo=first["repo"],
-        lane=first["lane"].id,
-        record=first["id"],
-        path=first["path"],
-        records=tuple((p["id"], p["path"]) for p in items),
-    )
-    payload: dict[str, Any] = {
-        "repo": first["repo"],
-        "base": first["base"],
-        "path": first["path"],
-        "id": first["id"],
-        "title": first["title"],
-        "lane": first["lane"].id,
-        "op": op.id,
-        "read": event.data.get("read", ""),
-        **({"files": files} if len(files) > 1 else {"text": files[0]["text"]}),
-    }
+    recs = tuple((p["id"], p["path"]) for p in items)
+    op = Pending(id=f"ctx-op-{event.seq}", wait=None, op="context.write", repo=first["repo"], lane=first["lane"].id)
+    op = replace(op, record=first["id"], path=first["path"], records=recs)
+    body = {"files": files} if len(files) > 1 else {"text": files[0]["text"]}
+    base_d = {k: first[k] for k in ("repo", "base", "path", "id", "title")}
+    payload = base_d | {"lane": first["lane"].id, "op": op.id, "read": event.data.get("read", "")} | body
     return state.put(*records, op), [Effect("context.write", payload)]
 
 
 @on("context.written")
 def written(state: State, event: Event) -> Result:
-    if (op_id := event.data.get("op")) and op_id in state.subjects:
-        state = state.drop(op_id)
+    state = drop_op(state, event.data.get("op"))
     if raw := event.data.get("pr"):
         pr = int(str(raw).rstrip("/").rpartition("/")[2])
         state = update_pending(state, event.data.get("ids") or (event.subject,), pr=pr)
@@ -461,22 +435,13 @@ def check_failed(state: State, repo_name: str, data: Mapping[str, Any]) -> list[
         if rec.repo == repo_name and rec.status == "pending" and rec.pr is not None and rec.pr in numbers:
             by_pr.setdefault(rec.pr, []).append(rec)
     detail = ", ".join(f"{k}: {v}" for k, v in sorted(red.items()))
-    return [
-        (
-            recs[0].id,
-            {
-                "op": "context.check",
-                "id": recs[0].id,
-                "path": recs[0].path,
-                "repo": repo_name,
-                "lane": recs[0].lane,
-                "pr": pr,
-                "error": f"PR #{pr} check failed ({detail})",
-                **({"ids": [r.id for r in recs], "paths": [r.path for r in recs]} if len(recs) > 1 else {}),
-            },
-        )
-        for pr, recs in sorted(by_pr.items())
-    ]
+    out = []
+    for pr, recs in sorted(by_pr.items()):
+        r0 = recs[0]
+        extra = {"ids": [r.id for r in recs], "paths": [r.path for r in recs]} if len(recs) > 1 else {}
+        info = {"op": "context.check", "id": r0.id, "path": r0.path, "repo": repo_name, "lane": r0.lane, "pr": pr}
+        out.append((r0.id, info | {"error": f"PR #{pr} check failed ({detail})"} | extra))
+    return out
 
 
 @on("context.merged")
@@ -493,8 +458,7 @@ def merged(state: State, event: Event) -> Result:
 @on("context.failed")
 def ctx_failed(state: State, event: Event) -> Result:
     data = event.data
-    if (op_id := data.get("op_id")) and op_id in state.subjects:
-        state = state.drop(op_id)
+    state = drop_op(state, data.get("op_id"))
     state = update_pending(state, data.get("ids") or ([data["id"]] if data.get("id") else ()), status="failed")
     return wake_lanes(state, event, affected_lanes(state, data["repo"], data.get("lane")))
 
@@ -518,8 +482,7 @@ def effect_failed(state: State, event: Event) -> Result:
 @on("context.indexed")
 def indexed(state: State, event: Event) -> Result:
     repo_name, commit, wake = event.subject, event.data["commit"], set()
-    if (op_id := event.data.get("op")) and op_id in state.subjects:
-        state = state.drop(op_id)
+    state = drop_op(state, event.data.get("op"))
     base, proj = event.data.get("base"), event.data.get("project")
     removed_paths, upserted = set(event.data.get("removed") or ()), {item["id"] for item in event.data["records"]}
     drop_ids = [
@@ -536,36 +499,23 @@ def indexed(state: State, event: Event) -> Result:
         kind = PREFIXES.get(record_id.partition("/")[2][:2], item["kind"])
         status, cites = item["status"], tuple(item.get("cites") or ())
         lane, existing = bound_lane(state, repo_name, project, item.get("lane")), state.subjects.get(record_id)
-        wait: Wait | None = None
-        if kind == "deviation" and status == "open" and qualifies(state, cites, item.get("criterion")):
-            wait = until(lane.id) if lane is not None else None
-        rec = Record(
-            id=record_id,
-            wait=wait,
-            kind=kind,
-            path=item["path"],
-            title=item["title"],
-            status=status,
-            cites=cites,
-            lane=lane.id if lane else item.get("lane"),
-            commit=commit,
-            repo=repo_name,
-            run=existing.run if isinstance(existing, Record) else None,
+        qual = kind == "deviation" and status == "open" and qualifies(state, cites, item.get("criterion"))
+        wait = until(lane.id) if qual and lane is not None else None
+        run_id = existing.run if isinstance(existing, Record) else None
+        rec = Record(id=record_id, wait=wait, kind=kind, path=item["path"], title=item["title"], status=status)
+        rec = replace(
+            rec, cites=cites, lane=lane.id if lane else item.get("lane"), commit=commit, repo=repo_name, run=run_id
         )
         state = state.put(rec)
         if kind == "ruling" and status != "superseded":
             sup, prev = item.get("supersedes"), state.subjects.get(rid := f"ruling-{record_id}")
             if sup and not sup.startswith("ruling-"):
                 sup = f"ruling-{project}/{sup}" if "/" not in sup else f"ruling-{sup}"
+            at = prev.at if isinstance(prev, Ruling) else event.at
+            words, scope = item.get("words") or rec.title, lane.id if lane is not None else project
             state = state.put(
                 Ruling(
-                    id=rid,
-                    wait=None,
-                    words=item.get("words") or rec.title,
-                    at=prev.at if isinstance(prev, Ruling) else event.at,
-                    supersedes=sup,
-                    scope=lane.id if lane is not None else project,
-                    source=item.get("source", ""),
+                    id=rid, wait=None, words=words, at=at, supersedes=sup, scope=scope, source=item.get("source", "")
                 )
             )
         elif kind == "ruling" and f"ruling-{record_id}" in state.subjects:
@@ -604,7 +554,7 @@ AFTER.append(deviations)
 
 
 async def git(clone: Path, *args: str) -> str:
-    code, said = await spawned("git", "-C", str(clone), *args)
+    code, said = await git_try(clone, *args)
     if code:
         raise RuntimeError(f"git {' '.join(args)}: {said.strip() or f'exited {code}'}")
     return said
@@ -613,7 +563,7 @@ async def git(clone: Path, *args: str) -> str:
 async def fetch(clone: Path, ref: str = "HEAD", *, track: bool = True, timeout: float | None = None) -> str:
     """Return origin's REF, fetched into a ref only this call writes, so another fetch of the clone, ccu's or another
     tool's, holds no lock this fetch can fail on. origin's REF then moves forward to it only from the value read."""
-    into, g = f"refs/ccu/fetch/{uuid.uuid4().hex}", ("git", "-C", str(clone))
+    into = f"refs/ccu/fetch/{uuid.uuid4().hex}"
     try:
         op = git(clone, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", f"+{ref}:{into}")
         await (op if timeout is None else asyncio.wait_for(op, timeout))
@@ -623,10 +573,10 @@ async def fetch(clone: Path, ref: str = "HEAD", *, track: bool = True, timeout: 
             raise
         raise TimeoutError(f"git fetch origin {ref} timed out after {timeout:g}s") from None
     finally:
-        await spawned(*g, "update-ref", "-d", into)
-    code, old = await spawned(*g, "rev-parse", "-q", "--verify", tracked := f"refs/remotes/origin/{ref}")
-    if track and code == 0 and (await spawned(*g, "merge-base", "--is-ancestor", old.strip(), sha))[0] == 0:
-        await spawned(*g, "update-ref", tracked, sha, old.strip())
+        await git_try(clone, "update-ref", "-d", into)
+    code, old = await git_try(clone, "rev-parse", "-q", "--verify", tracked := f"refs/remotes/origin/{ref}")
+    if track and code == 0 and (await git_try(clone, "merge-base", "--is-ancestor", old.strip(), sha))[0] == 0:
+        await git_try(clone, "update-ref", tracked, sha, old.strip())
     return sha
 
 
@@ -714,15 +664,15 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
         for block in (await git(target.clone, "worktree", "list", "--porcelain")).split("\n\n"):
             if f"branch refs/heads/{branch}" in (lines := block.splitlines()):
                 await git(target.clone, "worktree", "remove", "--force", lines[0].removeprefix("worktree "))
-        await spawned("git", "-C", str(target.clone), "branch", "-D", branch)
+        await git_try(target.clone, "branch", "-D", branch)
         with tempfile.TemporaryDirectory(prefix="ccu-ctx-") as tmp:
             wt = Path(tmp) / "wt"
             await git(target.clone, "worktree", "add", "-b", branch, str(wt), head)
             try:
                 targets, read = [(safe_dest(wt, data["base"], f["path"]), f) for f in files], data.get("read", "")
                 for _, f in targets:
-                    was = await spawned("git", "-C", str(wt), "rev-parse", f"{read}:{f['path']}")
-                    now = await spawned("git", "-C", str(wt), "rev-parse", f"HEAD:{f['path']}")
+                    was = await git_try(wt, "rev-parse", f"{read}:{f['path']}")
+                    now = await git_try(wt, "rev-parse", f"HEAD:{f['path']}")
                     if now[0] == 0 and (not read or was[0] != 0 or now[1] != was[1]):
                         raise RuntimeError(f"{f['path']} changed on main since {read or 'no --read'}")
                 for dest, f in targets:
@@ -730,7 +680,7 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                     dest.write_text(f["text"])
                 await git(wt, "add", *paths)
                 out = {"repo": repo_name, "path": rel_path} | multi | ({"op": data["op"]} if data.get("op") else {})
-                if (await spawned("git", "-C", str(wt), "diff", "--cached", "--quiet"))[0] == 0:
+                if (await git_try(wt, "diff", "--cached", "--quiet"))[0] == 0:
                     return "context.written", record_id, out
                 await git(wt, "commit", "-m", headline)
                 await git(wt, "push", "-u", "--force", "origin", branch)
@@ -752,8 +702,8 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                     await gh("pr", "merge", url, "--rebase")
                 return "context.written", record_id, out | {"pr": url}
             finally:
-                await spawned("git", "-C", str(target.clone), "worktree", "remove", "--force", str(wt))
-                await spawned("git", "-C", str(target.clone), "branch", "-D", branch)
+                await git_try(target.clone, "worktree", "remove", "--force", str(wt))
+                await git_try(target.clone, "branch", "-D", branch)
     except Exception as error:
         err = {"op": "context.write", "id": record_id, "repo": repo_name, "path": rel_path}
         err |= {"lane": data["lane"], "error": repr(error)} | multi | ({"op_id": data["op"]} if data.get("op") else {})
@@ -774,8 +724,10 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
             present, removed, prefix = [ln for ln in out.splitlines() if ln], [], f"{base.strip('/')}/"
         else:
             # Main's head against the oldest indexed commit, so a read that failed is caught up by the next one.
-            g, s = ("git", "-C", str(target.clone)), data.get("since") or []
-            code, fork = await spawned(*g, "merge-base", "--octopus", *([s] if isinstance(s, str) else s), sha)
+            s = data.get("since") or []
+            code, fork = await git_try(
+                target.clone, "merge-base", "--octopus", *([s] if isinstance(s, str) else s), sha
+            )
             if s and code == 0:
                 present, removed = diff_paths(await git(target.clone, "diff", "--name-status", "-M", fork.strip(), sha))
             else:
@@ -802,7 +754,7 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
             if not in_scope(path):
                 continue
             project = data["project"] if base is not None else path.removeprefix(prefix).split("/", 1)[0]
-            show_code, content = await spawned("git", "-C", str(target.clone), "show", f"{sha}:{path}")
+            show_code, content = await git_try(target.clone, "show", f"{sha}:{path}")
             if show_code != 0:
                 kept_removed.append(path)
             elif entry := record_entry(project, path, content):
