@@ -3326,9 +3326,13 @@ window.__ccuReady = async () => {
   const settled = () => {
     const s = document.getElementById('screen');
     if (!s || s.querySelector('.loading-state')) return false;
-    return [...document.querySelectorAll('cc-page')].every((p) => p.dataset.ccState === 'ready' && p.shadowRoot
-      && [...p.shadowRoot.querySelectorAll('iframe[data-cc-frame]')].every((f) => ['ready', 'failed'].includes(f.dataset.kitState))
-      && [...p.shadowRoot.querySelectorAll('[data-cc-arch-key]')].every((a) => !a.getBoundingClientRect().width || a.dataset.archState === 'ready'));
+    return [...document.querySelectorAll('cc-page')].every((p) => {
+      const cs = p.dataset.ccState;
+      if (cs === 'drawing') return false;
+      if (cs !== 'ready' || !p.shadowRoot) return true;
+      return [...p.shadowRoot.querySelectorAll('iframe[data-cc-frame]')].every((f) => ['ready', 'failed'].includes(f.dataset.kitState) || !f.srcdoc)
+        && [...p.shadowRoot.querySelectorAll('[data-cc-arch-key]')].every((a) => !a.getBoundingClientRect().width || a.dataset.archState !== 'loading');
+    });
   };
   await new Promise((r) => { const step = () => (settled() ? r() : requestAnimationFrame(step)); step(); });
   await document.fonts.ready;
