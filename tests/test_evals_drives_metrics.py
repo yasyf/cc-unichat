@@ -9,6 +9,7 @@ from evals.drives import (
     DriveCase,
     DriveEvent,
     DriveTrace,
+    check_run_stop,
     load_drive_cases,
     score_trace,
 )
@@ -751,3 +752,219 @@ def test_score_trace_flags_per_run_stop_at_twice_gold_wakes_or_45_min() -> None:
     assert wall_metrics.cost_time.total_wall_seconds == 2700.0
     assert wall_metrics.cost_time.stop_limit_reached is True
     assert wall_metrics.cost_time.stop_reasons == ("max_wall_seconds",)
+
+
+def test_missing_wall_tokens_empty_trace_unknown_and_reuse_true_zero_extra() -> None:
+    case = load_drive_cases(["twelve-questions"])[0]
+
+    # Direct check_run_stop refuses false safe-to-continue when wall_seconds is unknown
+    unknown_stop = check_run_stop(case, wake_count=1, wall_seconds=None)
+    assert unknown_stop.wall_seconds is None
+    assert unknown_stop.should_stop is True
+    assert unknown_stop.reasons == ("unknown_wall_seconds",)
+
+    known_over = check_run_stop(case, wake_count=2, wall_seconds=None, known_wall_seconds=2700.0)
+    assert known_over.wall_seconds is None
+    assert known_over.should_stop is True
+    assert known_over.reasons == ("max_wall_seconds", "unknown_wall_seconds")
+
+    # Empty trace AND trace with wake.started only must keep all totals & incremental metrics unknown (never 0)
+    empty_trace = DriveTrace(
+        trace_id="tq-empty",
+        case_id=case.id,
+        order_id="order-a",
+        config="astra-medium",
+        model="gpt-6.3-astra",
+        repeat=1,
+        input_digest=case.input_digest("order-a"),
+        events=(),
+    )
+    started_only_trace = DriveTrace(
+        trace_id="tq-started-only",
+        case_id=case.id,
+        order_id="order-a",
+        config="astra-medium",
+        model="gpt-6.3-astra",
+        repeat=1,
+        input_digest=case.input_digest("order-a"),
+        events=(
+            DriveEvent(
+                seq=1,
+                at=case.wakes[0].at,
+                wake_id=case.wakes[0].id,
+                actor="environment",
+                kind="wake.started",
+                subject=case.wakes[0].id,
+            ),
+        ),
+    )
+    for tr in (empty_trace, started_only_trace):
+        ct = score_trace(case, tr).cost_time
+        assert ct.total_wall_seconds is None
+        assert ct.median_wake_seconds is None
+        assert ct.input_tokens is None
+        assert ct.cached_input_tokens is None
+        assert ct.cache_write_tokens is None
+        assert ct.output_tokens is None
+        assert ct.total_dollars is None
+        assert ct.incremental_wall_seconds is None
+        assert ct.incremental_input_tokens is None
+        assert ct.incremental_cached_input_tokens is None
+        assert ct.incremental_cache_write_tokens is None
+        assert ct.incremental_output_tokens is None
+        assert ct.incremental_dollars is None
+        assert ct.stop_limit_reached is True
+        assert ct.stop_reasons == ("unknown_wall_seconds",)
+
+    # Independent trace with 1 wake missing wall_seconds and 1 wake missing tokens -> incremental & total stay None
+    indep_missing_events: list[DriveEvent] = []
+    seq = 0
+    for idx, w in enumerate(case.wakes):
+        seq += 1
+        indep_missing_events.append(
+            DriveEvent(seq=seq, at=w.at, wake_id=w.id, actor="environment", kind="wake.started", subject=w.id)
+        )
+        seq += 1
+        data: dict[str, Any] = {"wake_id": w.id, "dollars": 1.0}
+        if idx != 1:
+            data["wall_seconds"] = 10.0
+        if idx != 2:
+            data["input_tokens"] = 5_000
+            data["output_tokens"] = 500
+        indep_missing_events.append(
+            DriveEvent(
+                seq=seq, at=w.at + 10.0, wake_id=w.id, actor="environment", kind="wake.ended", subject=w.id, data=data
+            )
+        )
+    ct_indep = score_trace(
+        case,
+        DriveTrace(
+            trace_id="tq-indep-missing",
+            case_id=case.id,
+            order_id="order-a",
+            config="astra-medium",
+            model="gpt-6.3-astra",
+            repeat=1,
+            input_digest=case.input_digest("order-a"),
+            events=tuple(indep_missing_events),
+        ),
+    ).cost_time
+    assert ct_indep.total_wall_seconds is None
+    assert ct_indep.incremental_wall_seconds is None
+    assert ct_indep.input_tokens is None
+    assert ct_indep.incremental_input_tokens is None
+    assert ct_indep.total_dollars == 4.0
+    assert ct_indep.incremental_dollars == 4.0
+    assert ct_indep.stop_limit_reached is True
+    assert ct_indep.stop_reasons == ("unknown_wall_seconds",)
+
+    # Reused w1 missing source_usage.wall_seconds while independent w2..w4 are measured:
+    # stop check cannot say safe-to-continue, total wall is None, yet incremental stays true 30s / 15k / $3!
+    partial_events: list[DriveEvent] = []
+    seq = 0
+    for idx, w in enumerate(case.wakes):
+        seq += 1
+        partial_events.append(
+            DriveEvent(seq=seq, at=w.at, wake_id=w.id, actor="environment", kind="wake.started", subject=w.id)
+        )
+        seq += 1
+        if idx == 0:
+            pdata: dict[str, Any] = {
+                "wake_id": w.id,
+                "dedup_reused": True,
+                "source_order_id": "order-a",
+                "source_repeat": 1,
+                "source_trace_id": "tq-src",
+                "source_wake_id": w.id,
+                "source_usage": {"wall_seconds": None, "input_tokens": None, "output_tokens": None, "dollars": None},
+            }
+        else:
+            pdata = {
+                "wake_id": w.id,
+                "wall_seconds": 10.0,
+                "input_tokens": 5_000,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 500,
+                "dollars": 1.0,
+            }
+        partial_events.append(
+            DriveEvent(
+                seq=seq, at=w.at + 10.0, wake_id=w.id, actor="environment", kind="wake.ended", subject=w.id, data=pdata
+            )
+        )
+    ct_partial = score_trace(
+        case,
+        DriveTrace(
+            trace_id="tq-partial-missing-src",
+            case_id=case.id,
+            order_id="order-b",
+            config="astra-medium",
+            model="gpt-6.3-astra",
+            repeat=1,
+            input_digest=case.input_digest("order-b"),
+            events=tuple(partial_events),
+        ),
+    ).cost_time
+    assert ct_partial.total_wall_seconds is None
+    assert ct_partial.input_tokens is None
+    assert ct_partial.total_dollars is None
+    assert ct_partial.incremental_wall_seconds == 30.0
+    assert ct_partial.incremental_input_tokens == 15_000
+    assert ct_partial.incremental_output_tokens == 1_500
+    assert ct_partial.incremental_dollars == 3.0
+    assert ct_partial.stop_limit_reached is True
+    assert ct_partial.stop_reasons == ("unknown_wall_seconds",)
+
+    # Fully reused trace with missing source_usage still keeps true zero extra charges for reuse,
+    # while preserving unknown attributed totals and refusing false safe-to-continue
+    full_reused_events: list[DriveEvent] = []
+    seq = 0
+    for w in case.wakes:
+        seq += 1
+        full_reused_events.append(
+            DriveEvent(seq=seq, at=w.at, wake_id=w.id, actor="environment", kind="wake.started", subject=w.id)
+        )
+        seq += 1
+        full_reused_events.append(
+            DriveEvent(
+                seq=seq,
+                at=w.at + 1.0,
+                wake_id=w.id,
+                actor="environment",
+                kind="wake.ended",
+                subject=w.id,
+                data={
+                    "wake_id": w.id,
+                    "dedup_reused": True,
+                    "source_order_id": "order-a",
+                    "source_repeat": 1,
+                    "source_trace_id": "tq-src",
+                    "source_wake_id": w.id,
+                },
+            )
+        )
+    ct_reused = score_trace(
+        case,
+        DriveTrace(
+            trace_id="tq-full-reused-missing-src",
+            case_id=case.id,
+            order_id="order-b",
+            config="astra-medium",
+            model="gpt-6.3-astra",
+            repeat=1,
+            input_digest=case.input_digest("order-b"),
+            events=tuple(full_reused_events),
+        ),
+    ).cost_time
+    assert ct_reused.total_wall_seconds is None
+    assert ct_reused.input_tokens is None
+    assert ct_reused.total_dollars is None
+    assert ct_reused.incremental_wall_seconds == 0.0
+    assert ct_reused.incremental_input_tokens == 0
+    assert ct_reused.incremental_cached_input_tokens == 0
+    assert ct_reused.incremental_cache_write_tokens == 0
+    assert ct_reused.incremental_output_tokens == 0
+    assert ct_reused.incremental_dollars == 0.0
+    assert ct_reused.stop_limit_reached is True
+    assert ct_reused.stop_reasons == ("unknown_wall_seconds",)

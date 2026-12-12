@@ -1233,6 +1233,7 @@ def run_scripted_drive_offline(
             return outcomes
 
         elapsed_wall = 0.0
+        missing_wall = False
         wakes_executed = 0
         last_stop = check_run_stop(case, wake_count=0, wall_seconds=0.0)
         carry_seq_for_next_wake: int | None = None
@@ -1276,7 +1277,12 @@ def run_scripted_drive_offline(
             )
 
         for wake in case.wakes:
-            last_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
+            last_stop = check_run_stop(
+                case,
+                wake_count=wakes_executed,
+                wall_seconds=None if missing_wall else elapsed_wall,
+                known_wall_seconds=elapsed_wall if missing_wall else None,
+            )
             if last_stop.should_stop:
                 break
 
@@ -1506,6 +1512,8 @@ def run_scripted_drive_offline(
 
             if measured_usage.wall_seconds is not None:
                 elapsed_wall += measured_usage.wall_seconds
+            else:
+                missing_wall = True
 
             if wake_reused:
                 assert hit is not None
@@ -1577,7 +1585,12 @@ def run_scripted_drive_offline(
             provenance=provenance.to_dict(),
         )
         metrics = score_trace(case, trace)
-        final_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
+        final_stop = check_run_stop(
+            case,
+            wake_count=wakes_executed,
+            wall_seconds=None if (wakes_executed == 0 or missing_wall) else elapsed_wall,
+            known_wall_seconds=elapsed_wall if (wakes_executed > 0 and missing_wall) else None,
+        )
         realized_tuple = tuple(realized_order)
         if effective_wave_mode == "rank_running":
             prio_idx = {pair: idx for idx, pair in enumerate(order.priority_order(case.wake_ids()))}

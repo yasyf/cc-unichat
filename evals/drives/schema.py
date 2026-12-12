@@ -1007,7 +1007,7 @@ class RunStopCheck:
     max_wakes: int
     max_wall_seconds: float
     wake_count: int
-    wall_seconds: float
+    wall_seconds: float | None
     should_stop: bool
     reasons: tuple[str, ...]
 
@@ -1027,27 +1027,37 @@ def check_run_stop(
     case: DriveCase,
     *,
     wake_count: int,
-    wall_seconds: float,
+    wall_seconds: float | None,
     max_wall_seconds: float = PER_RUN_MAX_WALL_SECONDS,
+    known_wall_seconds: float | None = None,
 ) -> RunStopCheck:
-    """Evaluate per-run stop bounds: stop at twice gold wake count or 45 min wall time."""
-    if wake_count < 0:
-        raise ValueError(f"wake_count must be >= 0, got {wake_count}")
-    if wall_seconds < 0:
-        raise ValueError(f"wall_seconds must be >= 0, got {wall_seconds}")
+    """Evaluate per-run stop bounds: stop at twice gold wake count, 45 min wall time, or unknown wall time."""
+    if isinstance(wake_count, bool) or wake_count < 0:
+        raise ValueError(f"wake_count must be >= 0, got {wake_count!r}")
+    if isinstance(wall_seconds, bool) or (wall_seconds is not None and wall_seconds < 0):
+        raise ValueError(f"wall_seconds must be >= 0 or None, got {wall_seconds!r}")
+    if isinstance(known_wall_seconds, bool) or (known_wall_seconds is not None and known_wall_seconds < 0):
+        raise ValueError(f"known_wall_seconds must be >= 0 or None, got {known_wall_seconds!r}")
     gold_wakes = case.gold_wake_count
     max_wakes = case.max_wakes
     reasons: list[str] = []
     if wake_count >= max_wakes:
         reasons.append("max_wakes")
-    if wall_seconds >= max_wall_seconds:
-        reasons.append("max_wall_seconds")
+    if wall_seconds is None:
+        if known_wall_seconds is not None and known_wall_seconds >= max_wall_seconds:
+            reasons.append("max_wall_seconds")
+        reasons.append("unknown_wall_seconds")
+        rounded_wall: float | None = None
+    else:
+        rounded_wall = round(float(wall_seconds), 3)
+        if wall_seconds >= max_wall_seconds:
+            reasons.append("max_wall_seconds")
     return RunStopCheck(
         gold_wake_count=gold_wakes,
         max_wakes=max_wakes,
         max_wall_seconds=float(max_wall_seconds),
         wake_count=wake_count,
-        wall_seconds=round(float(wall_seconds), 3),
+        wall_seconds=rounded_wall,
         should_stop=bool(reasons),
         reasons=tuple(reasons),
     )

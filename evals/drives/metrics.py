@@ -211,11 +211,11 @@ class TimeCostMetrics:
     stop_reasons: tuple[str, ...] = ()
     independent_wake_count: int = 0
     reused_wake_count: int = 0
-    incremental_wall_seconds: float = 0.0
-    incremental_input_tokens: int = 0
-    incremental_cached_input_tokens: int = 0
-    incremental_cache_write_tokens: int = 0
-    incremental_output_tokens: int = 0
+    incremental_wall_seconds: float | None = None
+    incremental_input_tokens: int | None = None
+    incremental_cached_input_tokens: int | None = None
+    incremental_cache_write_tokens: int | None = None
+    incremental_output_tokens: int | None = None
     incremental_dollars: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -361,6 +361,7 @@ def score_trace(
     attributed_walls: list[float] = []
     incremental_walls: list[float] = []
     missing_attributed_wall = False
+    missing_incremental_wall = False
     wake_ended_count = 0
     independent_wake_count = 0
     reused_wake_count = 0
@@ -369,8 +370,7 @@ def score_trace(
     attr_cache_write_tokens = 0
     attr_output_tokens = 0
     missing_attributed_tokens = False
-    any_tokens_measured = False
-    unmeasured_token_wakes = 0
+    missing_incremental_tokens = False
     incr_input_tokens = 0
     incr_cached_tokens = 0
     incr_cache_write_tokens = 0
@@ -578,12 +578,11 @@ def score_trace(
                         attributed_walls.append(src_usage.wall_seconds)
                     else:
                         missing_attributed_wall = True
-                    if src_usage.input_tokens is not None:
-                        any_tokens_measured = True
+                    if src_usage.input_tokens is not None and src_usage.output_tokens is not None:
                         attr_input_tokens += src_usage.input_tokens
                         attr_cached_tokens += src_usage.cached_input_tokens or 0
                         attr_cache_write_tokens += src_usage.cache_write_tokens or 0
-                        attr_output_tokens += src_usage.output_tokens or 0
+                        attr_output_tokens += src_usage.output_tokens
                     else:
                         missing_attributed_tokens = True
                     if src_usage.dollars is not None:
@@ -612,12 +611,12 @@ def score_trace(
                         incremental_walls.append(usage.wall_seconds)
                     else:
                         missing_attributed_wall = True
-                    if usage.input_tokens is not None:
-                        any_tokens_measured = True
+                        missing_incremental_wall = True
+                    if usage.input_tokens is not None and usage.output_tokens is not None:
                         in_tok = usage.input_tokens
                         cache_tok = usage.cached_input_tokens or 0
                         cw_tok = usage.cache_write_tokens or 0
-                        out_tok = usage.output_tokens or 0
+                        out_tok = usage.output_tokens
                         attr_input_tokens += in_tok
                         attr_cached_tokens += cache_tok
                         attr_cache_write_tokens += cw_tok
@@ -628,7 +627,8 @@ def score_trace(
                         incr_output_tokens += out_tok
                     else:
                         in_tok = cache_tok = cw_tok = out_tok = 0
-                        unmeasured_token_wakes += 1
+                        missing_attributed_tokens = True
+                        missing_incremental_tokens = True
                     if usage.dollars is not None:
                         attributed_dollars.append(usage.dollars)
                         incremental_dollars_list.append(usage.dollars)
@@ -845,41 +845,57 @@ def score_trace(
         dispatches_by_pool=dispatches_by_pool,
     )
 
-    total_dollars = round(sum(attributed_dollars), 6) if attributed_dollars and not missing_attributed_dollars else None
-    if independent_wake_count == 0 and reused_wake_count > 0:
-        incremental_dollars: float | None = 0.0
-    elif incremental_dollars_list and not missing_incremental_dollars:
-        incremental_dollars = round(sum(incremental_dollars_list), 6)
-    else:
-        incremental_dollars = None
     event_span = round(trace.events[-1].at - trace.events[0].at, 3) if len(trace.events) >= 2 else 0.0
     wake_count = wake_ended_count or len({e.wake_id for e in trace.events})
+
     if wake_ended_count == 0:
         independent_wake_count = wake_count
-        total_wall: float | None = 0.0
-        stop_wall = 0.0
-    elif not missing_attributed_wall:
-        total_wall = round(sum(attributed_walls), 3)
-        stop_wall = total_wall
+        total_wall: float | None = None
+        median_wall: float | None = None
+        known_wall: float | None = None
+        incr_wall: float | None = None
+        attr_tokens_ok = False
+        incr_tokens_ok = False
+        total_dollars: float | None = None
+        incremental_dollars: float | None = None
     else:
-        total_wall = None
-        stop_wall = round(sum(attributed_walls), 3)
-    incr_wall = round(sum(incremental_walls), 3)
-    tokens_missing = missing_attributed_tokens or (
-        unmeasured_token_wakes > 0 and (any_tokens_measured or reused_wake_count > 0)
-    )
-    stop_check = check_run_stop(case, wake_count=wake_count, wall_seconds=stop_wall)
+        if not missing_attributed_wall:
+            total_wall = round(sum(attributed_walls), 3)
+            median_wall = round(statistics.median(attributed_walls), 3)
+            known_wall = None
+        else:
+            total_wall = None
+            median_wall = None
+            known_wall = round(sum(attributed_walls), 3) if attributed_walls else None
+
+        attr_tokens_ok = not missing_attributed_tokens
+        total_dollars = (
+            round(sum(attributed_dollars), 6) if attributed_dollars and not missing_attributed_dollars else None
+        )
+
+        if independent_wake_count == 0 and reused_wake_count > 0:
+            incr_wall = 0.0
+            incr_tokens_ok = True
+            incremental_dollars = 0.0
+        else:
+            incr_wall = None if missing_incremental_wall else round(sum(incremental_walls), 3)
+            incr_tokens_ok = not missing_incremental_tokens
+            incremental_dollars = (
+                round(sum(incremental_dollars_list), 6)
+                if incremental_dollars_list and not missing_incremental_dollars
+                else None
+            )
+
+    stop_check = check_run_stop(case, wake_count=wake_count, wall_seconds=total_wall, known_wall_seconds=known_wall)
     cost_time = TimeCostMetrics(
         wake_count=wake_count,
         total_wall_seconds=total_wall,
-        median_wake_seconds=(
-            round(statistics.median(attributed_walls), 3) if attributed_walls and not missing_attributed_wall else None
-        ),
+        median_wake_seconds=median_wall,
         event_span_seconds=event_span,
-        input_tokens=None if tokens_missing else attr_input_tokens,
-        cached_input_tokens=None if tokens_missing else attr_cached_tokens,
-        cache_write_tokens=None if tokens_missing else attr_cache_write_tokens,
-        output_tokens=None if tokens_missing else attr_output_tokens,
+        input_tokens=attr_input_tokens if attr_tokens_ok else None,
+        cached_input_tokens=attr_cached_tokens if attr_tokens_ok else None,
+        cache_write_tokens=attr_cache_write_tokens if attr_tokens_ok else None,
+        output_tokens=attr_output_tokens if attr_tokens_ok else None,
         total_dollars=total_dollars,
         dollars_per_decision=(
             round(total_dollars / readiness.presented_decisions, 6)
@@ -897,10 +913,10 @@ def score_trace(
         independent_wake_count=independent_wake_count,
         reused_wake_count=reused_wake_count,
         incremental_wall_seconds=incr_wall,
-        incremental_input_tokens=incr_input_tokens,
-        incremental_cached_input_tokens=incr_cached_tokens,
-        incremental_cache_write_tokens=incr_cache_write_tokens,
-        incremental_output_tokens=incr_output_tokens,
+        incremental_input_tokens=incr_input_tokens if incr_tokens_ok else None,
+        incremental_cached_input_tokens=incr_cached_tokens if incr_tokens_ok else None,
+        incremental_cache_write_tokens=incr_cache_write_tokens if incr_tokens_ok else None,
+        incremental_output_tokens=incr_output_tokens if incr_tokens_ok else None,
         incremental_dollars=incremental_dollars,
     )
 
