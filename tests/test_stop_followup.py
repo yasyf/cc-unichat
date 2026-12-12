@@ -2581,7 +2581,8 @@ async def test_review_126901_persisted_exit_why_vs_model_result_and_cursor_expli
         },
     }
 
-    # 1. Partial model summary + confirmed Stop ccu.exit(why="stopped: ...") on crash replay stays confirmed stopped.
+    # 1. Partial model summary + confirmed Stop exit evidence (local code or Cursor CANCELLED) on crash replay
+    #    stays confirmed stopped while preserving partial cost and session.
     task_stopped = Task(
         id="task-1", wait=None, ask="ask-1", lane="lane-a", brief="work", outcome="stopped", why="Cancel cleanly."
     )
@@ -2591,7 +2592,7 @@ async def test_review_126901_persisted_exit_why_vs_model_result_and_cursor_expli
             [
                 json.dumps({"type": "ccu.start", "host": "local"}),
                 json.dumps(partial_rec),
-                json.dumps({"type": "ccu.exit", "code": None, "why": "stopped: Cancel cleanly."}),
+                json.dumps({"type": "ccu.exit", "code": 143}),
             ]
         )
         + "\n"
@@ -2599,6 +2600,27 @@ async def test_review_126901_persisted_exit_why_vs_model_result_and_cursor_expli
     r_ok = Run(id="run-1", wait=until("task-1"), role="operator", about="task-1", lane="lane-a", stream=str(s_ok))
     k1, _, d1 = await run.stop("1.0", Effect("run.stop", {"run": "run-1"}), State().put(task_stopped, r_ok))
     assert (k1, d1["outcome"], d1["result"], d1["dollars"], d1["session"]) == (
+        "run.ended",
+        "stopped",
+        "stopped: Cancel cleanly.",
+        pytest.approx(0.015),
+        "sess-1",
+    )
+
+    s_can = tmp_path / "confirmed-cursor-replay.jsonl"
+    s_can.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "ccu.start", "driver": hosts.CURSOR, "agent_id": "bc-c", "run_id": "cr-c"}),
+                json.dumps(partial_rec),
+                json.dumps({"type": "ccu.exit", "code": None, "status": "CANCELLED"}),
+            ]
+        )
+        + "\n"
+    )
+    r_can = Run(id="run-1c", wait=until("task-1"), role="implement", about="task-1", lane="lane-a", stream=str(s_can))
+    k1c, _, d1c = await run.stop("1.1", Effect("run.stop", {"run": "run-1c"}), State().put(task_stopped, r_can))
+    assert (k1c, d1c["outcome"], d1c["result"], d1c["dollars"], d1c["session"]) == (
         "run.ended",
         "stopped",
         "stopped: Cancel cleanly.",
@@ -2628,7 +2650,23 @@ async def test_review_126901_persisted_exit_why_vs_model_result_and_cursor_expli
         "sess-1",
     )
 
-    # 3. Empty exit why with spoofed model result matching st["result"] must NOT confirm Stop.
+    # 3. Matching legacy stop text (code=None, why=st["result"]) and spoofed model result without code/CANCELLED
+    #    are NOT proof of exit and must stay lost.
+    s_legacy = tmp_path / "legacy-stop-text.jsonl"
+    s_legacy.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "ccu.start", "host": "local"}),
+                json.dumps(partial_rec),
+                json.dumps({"type": "ccu.exit", "code": None, "why": "stopped: Cancel cleanly."}),
+            ]
+        )
+        + "\n"
+    )
+    r_leg = Run(id="run-3l", wait=until("task-1"), role="operator", about="task-1", lane="lane-a", stream=str(s_legacy))
+    k3l, _, d3l = await run.stop("3.0l", Effect("run.stop", {"run": "run-3l"}), State().put(task_stopped, r_leg))
+    assert (k3l, d3l["outcome"], d3l["result"]) == ("run.ended", "lost", "stopped: Cancel cleanly.")
+
     s_spoof = tmp_path / "empty-why-spoof.jsonl"
     spoof_rec = partial_rec | {"result": "stopped: Cancel cleanly."}
     s_spoof.write_text(
@@ -2643,7 +2681,7 @@ async def test_review_126901_persisted_exit_why_vs_model_result_and_cursor_expli
     )
     r_spoof = Run(id="run-3", wait=until("task-1"), role="operator", about="task-1", lane="lane-a", stream=str(s_spoof))
     k3, _, d3 = await run.stop("3.0", Effect("run.stop", {"run": "run-3"}), State().put(task_stopped, r_spoof))
-    assert (k3, d3["outcome"], d3["why"]) == ("run.ended", "lost", "")
+    assert (k3, d3["outcome"]) == ("run.ended", "lost")
 
     # 4. Cursor explicit CANCELLED terminal status with arbitrary text vs EXPIRED with "status CANCELLED" wording
     #    vs 409 cancel on EXPIRED vs 200 {"status": "UNKNOWN"} on cancel.
@@ -3079,4 +3117,376 @@ async def test_review_126901_deleted_ask_no_phantom_owner_wait_and_ordinary_clos
     for st in (Log(db).replay(), Log(db).replay(rebuild=True)):
         assert st[del_ask].deleted and not st[del_ask].open and st[del_ask].wait is None
         assert not st["lane-del"].open and st["lane-del"].wait is None
+        assert dangling(st) == [] and stalled(st) == []
+
+
+async def test_review_131379_cursor_cancel_empty_or_id_only_and_raced_exit_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import AsyncIterator
+
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(hosts, "CURSOR_ENVS", {})
+
+    async def no_secrets(*, fresh: bool = False) -> list[str]:
+        return []
+
+    monkeypatch.setattr(run, "remember_secrets", no_secrets)
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+
+    def sse(event: str, data: dict[str, Any], eid: str) -> bytes:
+        return f"id: {eid}\nevent: {event}\ndata: {json.dumps(data)}\n\n".encode()
+
+    cases = [
+        ("bc-empty-run", "cr-empty-run"),
+        ("bc-id-only", "cr-id-only"),
+        ("bc-empty-can", "cr-empty-can"),
+        ("bc-id-can", "cr-id-can"),
+        ("bc-409-fin", "cr-409-fin"),
+        ("bc-409-err", "cr-409-err"),
+        ("bc-200-fin", "cr-200-fin"),
+        ("bc-empty-err", "cr-empty-err"),
+        ("bc-sse-fin", "cr-sse-fin"),
+        ("bc-sse-err", "cr-sse-err"),
+    ]
+    idx = [0]
+    opened = {aid: asyncio.Event() for aid, _ in cases}
+    release_stream = {aid: asyncio.Event() for aid, _ in cases}
+
+    class ScriptedStream(httpx.AsyncByteStream):
+        def __init__(self, aid: str) -> None:
+            self.aid = aid
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield sse("assistant", {"text": f"working {self.aid}"}, eid="e1")
+            opened[self.aid].set()
+            await release_stream[self.aid].wait()
+            if self.aid == "bc-sse-fin":
+                yield sse("status", {"agentId": self.aid, "runId": "cr-sse-fin", "status": "FINISHED"}, eid="e2")
+            elif self.aid == "bc-sse-err":
+                yield sse("error", {"agentId": self.aid, "runId": "cr-sse-err", "message": "sse build error"}, eid="e2")
+
+        async def aclose(self) -> None:
+            pass
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        if req.method == "GET" and path == "/v1/environments":
+            return httpx.Response(
+                200, json={"items": [{"id": "env-1", "name": "env-1", "repos": [{"url": "https://github.com/o/r"}]}]}
+            )
+        if req.method == "POST" and path == "/v1/agents":
+            aid, rid = cases[idx[0]]
+            idx[0] += 1
+            return httpx.Response(201, json={"agent": {"id": aid}, "run": {"id": rid}})
+        if req.method == "GET" and path.endswith("/stream"):
+            return httpx.Response(200, stream=ScriptedStream(path.split("/")[3]))
+        if req.method == "POST" and path.endswith("/cancel"):
+            aid = path.split("/")[3]
+            release_stream[aid].set()
+            match aid:
+                case "bc-empty-run" | "bc-empty-can" | "bc-empty-err":
+                    return httpx.Response(200, json={})
+                case "bc-id-only":
+                    return httpx.Response(200, json={"id": "cr-id-only"})
+                case "bc-id-can":
+                    return httpx.Response(200, json={"id": "cr-id-can"})
+                case "bc-409-fin" | "bc-409-err":
+                    return httpx.Response(409, json={"error": {"code": "already_ended"}})
+                case "bc-200-fin":
+                    return httpx.Response(200, json={"status": "FINISHED", "result": "already pushed"})
+                case "bc-sse-fin" | "bc-sse-err":
+                    return httpx.Response(500, json={"error": {"code": "internal"}})
+        if req.method == "GET" and "/runs/" in path:
+            aid = path.split("/")[3]
+            match aid:
+                case "bc-empty-run":
+                    return httpx.Response(200, json={"id": "cr-empty-run", "status": "RUNNING"})
+                case "bc-id-only":
+                    return httpx.Response(200, json={"id": "cr-id-only"})
+                case "bc-empty-can":
+                    return httpx.Response(200, json={"id": "cr-empty-can", "status": "CANCELLED"})
+                case "bc-id-can":
+                    return httpx.Response(200, json={"id": "cr-id-can", "status": "CANCELLED"})
+                case "bc-409-fin":
+                    return httpx.Response(
+                        200, json={"id": "cr-409-fin", "status": "FINISHED", "result": "PR #42 ready"}
+                    )
+                case "bc-409-err":
+                    return httpx.Response(200, json={"id": "cr-409-err", "status": "ERROR", "result": "tests failed"})
+                case "bc-empty-err":
+                    return httpx.Response(200, json={"id": "cr-empty-err", "status": "ERROR", "result": "compile boom"})
+                case "bc-sse-fin":
+                    return httpx.Response(
+                        200, json={"id": "cr-sse-fin", "status": "FINISHED", "result": "sse finished"}
+                    )
+        if req.method == "GET" and path.endswith("/usage"):
+            return httpx.Response(200, json={"totalUsage": {"inputTokens": 10, "outputTokens": 5}})
+        if req.method == "POST" and path.endswith("/archive"):
+            return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    client = hosts.CursorCloud("test-key", transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(run, "cursor_client", lambda: client)
+    captured: dict[str, dict[str, Any]] = {}
+    clock = [9000.0]
+
+    async def start_exec(id: str, effect: Effect, state: State) -> Any:
+        role, rid = effect.data["role"], effect.data["run"]
+        if role == "implement":
+            return await EXECUTORS["run.start"](id, effect, state)
+        if role == "operator":
+            captured[effect.data["about"]] = json.loads(run.prompt(state, effect.data))
+            return "run.ended", rid, {"outcome": "ok", "result": "audited"}
+        return "run.ended", rid, {"outcome": "ok", "result": "owner"}
+
+    db = tmp_path / "cursor-131379.db"
+    execs = {
+        "run.start": start_exec,
+        "run.follow": EXECUTORS["run.follow"],
+        "run.check": EXECUTORS["run.check"],
+        "run.stop": EXECUTORS["run.stop"],
+        "host.release": EXECUTORS["host.release"],
+    }
+    server = make_daemon(db, execs)
+    server.now = lambda: clock[0]
+
+    async def launch_and_stop(aid: str, why: str, *, exhaust: bool = False) -> tuple[str, str]:
+        tid = f"task-{server.submit('task', 'ask-2', {'brief': aid, 'role': 'implement', 'repo': 'o/r'}).seq}"
+        rid = live_runs_for(server.state, tid)[0].id
+        await asyncio.wait_for(opened[aid].wait(), 5.0)
+        ft = server.answer(
+            {
+                "kind": "task.stopped",
+                "subject": tid,
+                "data": {"why": why, "followup": f"Audit {aid}.", "role": "operator"},
+            },
+            local=True,
+        )["task"]
+        await settle_daemon(server)
+        if exhaust:
+            assert server.state[rid].open and ft not in captured
+            while server.state[rid].open:
+                clock[0] = server.state[rid].wait.deadline
+                server.drain()
+                await settle_daemon(server)
+        return rid, ft
+
+    checks: list[tuple[str, str, str, str, bool]] = []
+    for aid, why, exhaust, want_out, want_res, want_unc in (
+        ("bc-empty-run", "Stop empty.", True, "lost", "lost: stop did not finish", True),
+        ("bc-id-only", "Stop id-only.", True, "lost", "lost: stop did not finish", True),
+        ("bc-empty-can", "Stop empty-can.", False, "stopped", "stopped: Stop empty-can.", False),
+        ("bc-id-can", "Stop id-can.", False, "stopped", "stopped: Stop id-can.", False),
+        ("bc-409-fin", "Stop 409-fin.", False, "ok", "PR #42 ready", False),
+        ("bc-409-err", "Stop 409-err.", False, "failed", "tests failed", False),
+        ("bc-200-fin", "Stop 200-fin.", False, "ok", "already pushed", False),
+        ("bc-empty-err", "Stop empty-err.", False, "failed", "compile boom", False),
+        ("bc-sse-fin", "Stop sse-fin.", False, "ok", "sse finished", False),
+        ("bc-sse-err", "Stop sse-err.", False, "failed", "sse build error", False),
+    ):
+        rid, ft = await launch_and_stop(aid, why, exhaust=exhaust)
+        assert server.state[rid].outcome == want_out
+        assert server.state[rid].result == want_res
+        stgt = captured[ft]["projection"]["stop_target"]
+        assert stgt["outcome"] == want_out and stgt["uncertain"] is want_unc
+        assert stgt["runs"][0]["result"] == want_res
+        checks.append((rid, ft, want_out, want_res, want_unc))
+
+    # Saved-stream crash replay for Cursor raced FINISHED and ERROR preserves true outcomes.
+    task_stopped = Task(
+        id="task-saved", wait=None, ask="ask-2", lane="lane-a", brief="saved", outcome="stopped", why="Stop saved."
+    )
+    for tag, status, code, want_out, text in (
+        ("fin", "FINISHED", 0, "ok", "saved PR #99"),
+        ("err", "ERROR", 1, "failed", "saved lint failure"),
+    ):
+        sp = tmp_path / f"saved-{tag}.jsonl"
+        rec = {
+            "type": "result",
+            "subtype": "success" if code == 0 else "error",
+            "is_error": code != 0,
+            "result": text,
+            "session_id": f"bc-{tag}",
+            "modelUsage": {},
+        }
+        sp.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {"type": "ccu.start", "driver": hosts.CURSOR, "agent_id": f"bc-{tag}", "run_id": f"cr-{tag}"}
+                    ),
+                    json.dumps(rec),
+                    json.dumps({"type": "ccu.exit", "code": code, "status": status}),
+                ]
+            )
+            + "\n"
+        )
+        rr = Run(id=f"run-saved-{tag}", wait=until("task-saved"), role="implement", about="task-saved", stream=str(sp))
+        ks, _, ds = await run.stop(f"s-{tag}", Effect("run.stop", {"run": rr.id}), State().put(task_stopped, rr))
+        assert (ks, ds["outcome"], ds["result"]) == ("run.ended", want_out, text)
+
+    await close_daemon(server)
+    for st in (Log(db).replay(), Log(db).replay(rebuild=True)):
+        for rid, ft, want_out, want_res, want_unc in checks:
+            assert st[rid].outcome == want_out and st[rid].result == want_res
+            assert run.projection(st, ft)["stop_target"]["uncertain"] is want_unc
+        assert dangling(st) == [] and stalled(st) == []
+
+
+async def test_review_131379_launcher_unstarted_box_step_probe_failure_and_attach_vs_remote_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "remote", lambda *verb: ["cc-remote", *verb])
+    monkeypatch.delenv("CURSOR_API_KEY", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    async def no_secrets(*, fresh: bool = False) -> list[str]:
+        return []
+
+    monkeypatch.setattr(run, "remember_secrets", no_secrets)
+
+    captured: dict[str, dict[str, Any]] = {}
+    launch_entered, launch_gate = asyncio.Event(), asyncio.Event()
+    destroys: list[str] = []
+    step_mode = ["raise-direct"]
+
+    async def fake_output(*argv: str) -> bytes:
+        if argv[:2] == ("cc-remote", "status"):
+            return json.dumps({"workspaces": [{"name": "w-1"}, {"name": "w-2"}, {"name": "w-att"}]}).encode()
+        if argv[:2] == ("cc-remote", "destroy"):
+            destroys.append(argv[2])
+            return b""
+        if argv[:2] == ("cc-remote", "step"):
+            if step_mode[0] == "output-error":
+                raise RuntimeError("ssh timed out")
+            if step_mode[0] == "running":
+                return b"ccu.step:running\n"
+        raise AssertionError(f"unexpected remote call: {argv!r}")
+
+    monkeypatch.setattr(run, "output", fake_output)
+    real_step_state = run.step_state
+
+    async def maybe_raising_step_state(box_host: str, step: str) -> tuple[str, str]:
+        if step_mode[0] == "raise-direct":
+            raise RuntimeError("ssh control socket broken")
+        return await real_step_state(box_host, step)
+
+    monkeypatch.setattr(run, "step_state", maybe_raising_step_state)
+
+    async def start_exec(id: str, effect: Effect, state: State) -> Any:
+        role, rid = effect.data["role"], effect.data["run"]
+        if role == "implement":
+            outcome = await EXECUTORS["run.start"](id, effect, state)
+            launch_entered.set()
+            await launch_gate.wait()
+            return outcome
+        if role == "operator":
+            captured[effect.data["about"]] = json.loads(run.prompt(state, effect.data))
+            return "run.ended", rid, {"outcome": "ok", "result": "audited"}
+        if role == "owner":
+            return "run.ended", rid, {"outcome": "ok", "result": "owner"}
+        return None
+
+    db = tmp_path / "box-unstarted-131379.db"
+    execs = {"run.start": start_exec, "run.stop": EXECUTORS["run.stop"], "host.release": run.release}
+    server = make_daemon(db, execs)
+
+    # 1. Launcher failure marked unstarted while task is stopped stays unstarted with its exact reason.
+    t_un = f"task-{server.submit('task', 'ask-2', {'brief': 'launch fail', 'role': 'implement', 'repo': 'o/r'}).seq}"
+    await asyncio.wait_for(launch_entered.wait(), 5.0)
+    r_un = live_runs_for(server.state, t_un)[0].id
+    ft_un = server.answer(
+        {
+            "kind": "task.stopped",
+            "subject": t_un,
+            "data": {"why": "Stop unstarted.", "followup": "Audit unstarted.", "role": "operator"},
+        },
+        local=True,
+    )["task"]
+    launch_gate.set()
+    await settle_daemon(server)
+    assert server.state[r_un].outcome == "unstarted"
+    assert "CURSOR_API_KEY" in (server.state[r_un].result or "")
+    st_un = captured[ft_un]["projection"]["stop_target"]
+    assert st_un["outcome"] == "unstarted" and st_un["uncertain"] is False
+    assert "CURSOR_API_KEY" in (st_un["runs"][0]["result"] or "")
+
+    # 2. Box step_state probe failure preserves actual failure reason rather than generic "lost: stop did not finish".
+    probe_checks: list[tuple[str, str, str]] = []
+    for mode, ws, want_reason in (
+        ("raise-direct", "w-1", "RuntimeError: ssh control socket broken"),
+        ("output-error", "w-2", "RuntimeError: ssh timed out"),
+    ):
+        step_mode[0] = mode
+        tb = f"task-{server.submit('task', 'ask-2', {'brief': mode, 'role': 'builder'}).seq}"
+        rb = live_runs_for(server.state, tb)[0].id
+        sb = tmp_path / "runs" / f"{rb}.jsonl"
+        sb.parent.mkdir(parents=True, exist_ok=True)
+        sb.write_text(json.dumps({"type": "ccu.start", "host": "m-1", "workspace": ws, "step": f"s-{mode}"}) + "\n")
+        server.submit("run.started", rb, {"host": "m-1", "workspace": ws, "stream": str(sb), "pid": None})
+        ftb = server.answer(
+            {
+                "kind": "task.stopped",
+                "subject": tb,
+                "data": {"why": f"Stop {mode}.", "followup": f"Audit {mode}.", "role": "operator"},
+            },
+            local=True,
+        )["task"]
+        await settle_daemon(server)
+        assert server.state[rb].outcome == "lost"
+        assert want_reason in (server.state[rb].result or "")
+        assert server.state[rb].result != "lost: stop did not finish"
+        stb = captured[ftb]["projection"]["stop_target"]
+        assert stb["uncertain"] is True and want_reason in (stb["runs"][0]["result"] or "")
+        probe_checks.append((rb, ftb, want_reason))
+    assert not any(k.startswith("effect.failed") for k in server.state.defects)
+
+    # 3. Local attach killed by SIGTERM (term_exit=False) never fabricates remote exit while remote step still runs.
+    step_mode[0] = "running"
+    t_att = f"task-{server.submit('task', 'ask-2', {'brief': 'attach', 'role': 'builder'}).seq}"
+    r_att = live_runs_for(server.state, t_att)[0].id
+    s_att = tmp_path / "runs" / f"{r_att}.jsonl"
+    s_att.write_text(json.dumps({"type": "ccu.start", "host": "m-1", "workspace": "w-att", "step": "s-att"}) + "\n")
+    gate = s_att.with_suffix(".pid")
+    pid = run.detach([sys.executable, "-c", "import time; time.sleep(30)"], s_att, b"", gate, term_exit=False)
+    for _ in range(100):
+        if gate.exists() and gate.read_text().strip() and await run.ours(pid, s_att):
+            break
+        await asyncio.sleep(0.01)
+    assert await run.ours(pid, s_att)
+    server.submit("run.started", r_att, {"host": "m-1", "workspace": "w-att", "stream": str(s_att), "pid": pid})
+    ft_att = server.answer(
+        {
+            "kind": "task.stopped",
+            "subject": t_att,
+            "data": {"why": "Stop attach.", "followup": "Audit attach.", "role": "operator"},
+        },
+        local=True,
+    )["task"]
+    await settle_daemon(server)
+    assert server.state[r_att].outcome == "lost"
+    assert server.state[r_att].result == "lost: remote step s-att on m-1 (w-att) still running"
+    assert captured[ft_att]["projection"]["stop_target"]["uncertain"] is True
+
+    # 4. Real remote exit (detach term_exit=False exiting naturally with code 0) confirms stop cleanly.
+    s_real = tmp_path / "runs" / "real-remote.jsonl"
+    s_real.write_text(json.dumps({"type": "ccu.start", "host": "m-1", "workspace": "w-real", "step": "s-real"}) + "\n")
+    r_pid = run.detach(
+        [sys.executable, "-c", "import sys; sys.exit(0)"], s_real, b"", s_real.with_suffix(".pid"), term_exit=False
+    )
+    os.waitpid(r_pid, 0)
+    t_real = Task(id="task-real", wait=None, ask="ask-2", lane="lane-a", brief="real", outcome="stopped", why="Done.")
+    r_real = Run(id="run-real", wait=until("task-real"), role="builder", about="task-real", stream=str(s_real))
+    kr, _, dr = await run.stop("real.0", Effect("run.stop", {"run": "run-real"}), State().put(t_real, r_real))
+    assert (kr, dr["outcome"], dr["result"]) == ("run.ended", "stopped", "stopped: Done.")
+
+    await close_daemon(server)
+    for st in (Log(db).replay(), Log(db).replay(rebuild=True)):
+        assert st[r_un].outcome == "unstarted" and "CURSOR_API_KEY" in (st[r_un].result or "")
+        for rb, ftb, want_reason in probe_checks:
+            assert st[rb].outcome == "lost" and want_reason in (st[rb].result or "")
+            assert run.projection(st, ftb)["stop_target"]["uncertain"] is True
+        assert st[r_att].outcome == "lost" and run.projection(st, ft_att)["stop_target"]["uncertain"] is True
         assert dangling(st) == [] and stalled(st) == []

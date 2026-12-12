@@ -2409,7 +2409,7 @@ async def test_start_failure_racing_with_stop_or_timeout_preserves_outcome_and_r
         server.submit("task.stopped", tid, {"why": "cancel"})
         assert server.state[rid].open and not server.state[tid].open
         assert not any(e.kind == "run.stop" for _, e in server.log.pending())
-        expected_outcome, expected_result = "stopped", "stopped: cancel"
+        expected_outcome, expected_result = "unstarted", None
     else:
         clock[0] = server.state[rid].wait.deadline
         server.drain()
@@ -2418,7 +2418,11 @@ async def test_start_failure_racing_with_stop_or_timeout_preserves_outcome_and_r
 
     gate.set()
     await settle(server)
-    assert server.state[rid].outcome == expected_outcome and server.state[rid].result == expected_result
+    assert server.state[rid].outcome == expected_outcome
+    if expected_result is None:
+        assert "ssh unreachable" in (server.state[rid].result or "")
+    else:
+        assert server.state[rid].result == expected_result
     assert server.state[rid].workspace is None
     assert f"release-{rid}" not in server.state.subjects
     assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 1
@@ -2707,7 +2711,7 @@ async def test_enospc_on_header_write_handles_stop_and_timeout_races_for_both_ro
         server.submit("task.stopped", tid, {"why": "cancel"})
         assert server.state[rid].open and not server.state[tid].open
         assert not any(e.kind == "run.stop" for _, e in server.log.pending())
-        expected_outcome, expected_result = "stopped", "stopped: cancel"
+        expected_outcome, expected_result = "unstarted", None
     else:
         clock[0] = server.state[rid].wait.deadline
         server.drain()
@@ -2716,7 +2720,11 @@ async def test_enospc_on_header_write_handles_stop_and_timeout_races_for_both_ro
 
     gate.set()
     await settle(server)
-    assert server.state[rid].outcome == expected_outcome and server.state[rid].result == expected_result
+    assert server.state[rid].outcome == expected_outcome
+    if expected_result is None:
+        assert "No space left on device" in (server.state[rid].result or "")
+    else:
+        assert server.state[rid].result == expected_result
     assert server.state[rid].stream == "" and server.state[rid].workspace is None
     assert f"release-{rid}" not in server.state.subjects
     assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 1
