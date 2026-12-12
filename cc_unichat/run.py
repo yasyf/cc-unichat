@@ -657,7 +657,20 @@ async def fetch_sha(clone: Path, name: str, sha: str, ref: str | None = None) ->
     return sha
 
 
+async def drop_trees(trees: Sequence[Path], clone: Path | None = None) -> None:
+    for tree in trees:
+        if clone is not None and tree.resolve() == clone.resolve():
+            continue
+        if clone is not None or tree.exists():
+            await spawned("git", "-C", str(clone or tree), "worktree", "remove", "--force", str(tree))
+            if tree.exists():
+                shutil.rmtree(tree, ignore_errors=True)
+        with suppress(OSError):
+            tree.parent.rmdir()
+
+
 async def checkout(id: str, clone: Path, name: str, ref: str | None = None, *, sha: str | None = None) -> Path:
+    err_cls = drive.RevisionError if sha is not None else RuntimeError
     target = (
         await fetch_sha(clone, name, sha, ref)
         if sha is not None
@@ -665,10 +678,39 @@ async def checkout(id: str, clone: Path, name: str, ref: str | None = None, *, s
         if ref
         else await fetched(clone)
     )
+    c_exp, exp = await spawned("git", "-C", str(clone), "rev-parse", "--verify", "-q", f"{target}^{{commit}}")
+    c_dir, cdir = await spawned("git", "-C", str(clone), "rev-parse", "--absolute-git-dir")
+    if c_exp or not (expected := exp.strip()) or c_dir or not cdir.strip():
+        raise err_cls(f"revision {target} is unavailable in {name}")
     tree = HOME / "checkouts" / id / name.rpartition("/")[2]
-    if tree.exists():
-        await output("git", "-C", str(clone), "worktree", "remove", "--force", str(tree))
-    await output("git", "-C", str(clone), "worktree", "add", "-q", "--detach", str(tree), target)
+    existed = tree.exists()
+    code, said = await spawned("git", "-C", str(clone), "worktree", "remove", "--force", str(tree))
+    if existed and code:
+        raise err_cls(f"worktree remove failed for {tree}: {said.strip()}")
+    head_ok = not (await spawned("git", "-C", str(clone), "rev-parse", "--verify", "-q", "HEAD"))[0]
+    try:
+        add = ("worktree", "add", "-q", "--detach", "--no-checkout", str(tree), *(() if head_ok else (expected,)))
+        await output("git", "-C", str(clone), *add)
+        if not (tree / ".git").is_file() or tree.resolve() == clone.resolve():
+            raise RuntimeError(f"worktree {tree} is not an isolated checkout of {name}")
+        info = (await output("git", "-C", str(tree), "rev-parse", "--show-toplevel", "--absolute-git-dir")).decode()
+        parts = info.splitlines()
+        if (
+            len(parts) != 2
+            or Path(parts[0]).resolve() != tree.resolve()
+            or Path(parts[1]).resolve() == Path(cdir.strip()).resolve()
+        ):
+            raise RuntimeError(f"worktree {tree} resolved to unexpected root")
+        await output("git", "-C", str(tree), "reset", "-q", "--hard", expected)
+        got = await spawned("git", "-C", str(tree), "rev-parse", "--verify", "-q", "HEAD")
+        sym = await spawned("git", "-C", str(tree), "symbolic-ref", "-q", "HEAD")
+        if got != (0, f"{expected}\n") or sym[0] == 0:
+            raise RuntimeError(f"checkout HEAD mismatch for {name}: expected detached {expected}")
+    except BaseException as error:
+        await drop_trees((tree,), clone)
+        if isinstance(error, Exception) and not isinstance(error, err_cls):
+            raise err_cls(f"checkout failed for {name}@{expected}: {error}") from error
+        raise
     return tree
 
 
@@ -684,7 +726,15 @@ async def local_checkout(
 
 
 async def checkouts(id: str) -> list[Path]:
-    return [await checkout(id, r.clone, r.name) for r in REPOS.values() if r.clone]
+    made: list[Path] = []
+    try:
+        for r in REPOS.values():
+            if r.clone:
+                made.append(await checkout(id, r.clone, r.name))
+    except BaseException:
+        await drop_trees(made)
+        raise
+    return made
 
 
 def detach(
@@ -728,9 +778,9 @@ async def start_job(
     )
     kind, cmd = task.needs.get("host", BOX), task.needs["command"]
     step = "ccu-" + id.replace(".", "-")
+    trees: list[Path] = []
     try:
         if kind == "local":
-            trees: list[Path] = []
             if repo_name and not gate.exists():
                 trees = [await local_checkout(id, repo_name, ref, sha=sha, for_what="--host local")]
             elif (ref or sha) and not repo_name:
@@ -754,6 +804,8 @@ async def start_job(
     except Exception as error:
         if "workspace" in head:
             await output(*remote("destroy", head["workspace"]))
+        if not gate.exists():
+            await drop_trees(trees)
         if isinstance(error, drive.RevisionError):
             return "run.ended", data["run"], {"outcome": "failed", "result": str(error)}
         return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
@@ -776,6 +828,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     profile, read = PROFILES["role"][data["role"]], len(state[data["run"]].inbox)
     bound = lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
     found: tuple[str, dict[str, Any]] | None = None
+    trees: list[Path] = []
     try:
         isolated = isinstance(sub := state.subjects.get(data["about"]), Task) and bool(sub.needs.get("isolated"))
         rev_req, rev, rev_err = drive.work_revision(state, sub) if isolated else (False, None, None)
@@ -916,10 +969,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         }
         if "workspace" in head and head["workspace"] not in prior_ws:
             await output(*remote("destroy", head["workspace"]))
-        if not gate.exists() and (made := HOME / "checkouts" / id).exists():
-            shutil.rmtree(made)
-            for target in (r for r in REPOS.values() if r.clone):
-                await output("git", "-C", str(target.clone), "worktree", "prune")
+        if not gate.exists():
+            await drop_trees(trees)
         if isinstance(error, drive.RevisionError):
             return "run.ended", data["run"], {"outcome": "failed", "result": str(error)}
         outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
