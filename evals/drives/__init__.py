@@ -1,6 +1,17 @@
 """Runtime-independent offline harness for multi-wake structured drive evaluations."""
 
 from evals.drives.adapter import REMAINING_SEAMS, AdapterSeam, RuntimeAdapter
+from evals.drives.metrics import (
+    DecisionMetric,
+    DecisionReadinessMetrics,
+    DriveMetrics,
+    EvidenceMetrics,
+    IdleWakeRecord,
+    JudgmentMetrics,
+    SchedulerMetrics,
+    TimeCostMetrics,
+    score_trace,
+)
 from evals.drives.schema import (
     ACTOR_EVENT_KINDS,
     DRIVE_CASES_DIR,
