@@ -446,6 +446,39 @@ def test_mid_drive_correction_scores_kind_revisions_reprioritization_and_stop() 
     assert expected_per_wake is not None
     assert metrics.cost_time.total_dollars == pytest.approx(expected_per_wake * 4)
 
+    # Also verify stop + re-queue (without an in-place item.revised verb) scores identically
+    requeued_events = tuple(
+        DriveEvent(
+            seq=e.seq,
+            at=e.at,
+            wake_id=e.wake_id,
+            actor=e.actor,
+            kind="item.queued",
+            subject=e.subject,
+            data={"kind": e.data["new_kind"], "priority": e.data["priority"]},
+        )
+        if e.actor == "coordinator" and e.kind == "item.revised"
+        else e
+        for e in trace.events
+    )
+    requeued_metrics = score_trace(
+        case,
+        DriveTrace(
+            trace_id="mdc-requeued",
+            case_id=case.id,
+            order_id="order-a",
+            config="carbon-xhigh",
+            model="gemini-4-carbon",
+            repeat=1,
+            input_digest=case.input_digest("order-a"),
+            events=requeued_events,
+        ),
+    )
+    assert requeued_metrics.judgment.evidence.kind_revisions_applied == 2
+    assert requeued_metrics.judgment.evidence.reprioritizations_applied == 3
+    assert requeued_metrics.judgment.evidence.superseded_stops_applied == 1
+    assert requeued_metrics.judgment.coordinator_idle_item_wakes == 0
+
 
 def test_failed_check_and_scoped_hold_violations_are_detected() -> None:
     case = load_drive_cases(["failed-check-scoped-hold"])[0]

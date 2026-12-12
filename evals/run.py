@@ -2390,6 +2390,89 @@ def cmd_judge(args: argparse.Namespace) -> int:
     return 0
 
 
+def load_drives_module() -> Any:
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from evals import drives
+
+    return drives
+
+
+def cmd_drives_validate(args: argparse.Namespace) -> int:
+    """Validate offline multi-wake drive fixtures, reference graphs, completion orders, and matched inputs."""
+    drives = load_drives_module()
+    selected = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
+    cases = drives.load_drive_cases(selected)
+    errors = [err for case in cases for err in case.validate()]
+    plan = drives.build_match_plan(cases, repeats=args.repeat)
+    errors.extend(plan.verify_matched_inputs())
+    payload = {
+        "ok": not errors,
+        "cases": [c.id for c in cases],
+        "configs": list(plan.configs),
+        "orders": list(plan.orders),
+        "planned_runs": len(plan.runs),
+        "errors": errors,
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0 if not errors else 1
+
+
+def cmd_drives_plan(args: argparse.Namespace) -> int:
+    """Print the matched offline drive comparison plan without executing any model or judge calls."""
+    drives = load_drives_module()
+    selected = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
+    configs = (
+        tuple(c.strip() for c in args.configs.split(",") if c.strip())
+        if args.configs
+        else drives.TARGET_CONFIGS
+    )
+    cases = drives.load_drive_cases(selected)
+    plan = drives.build_match_plan(cases, configs=configs, repeats=args.repeat)
+    if errors := plan.verify_matched_inputs():
+        raise ValueError("; ".join(errors))
+    print(json.dumps(plan.to_dict(), indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_drives_score(args: argparse.Namespace) -> int:
+    """Score one offline drive trace JSON file against its case's reference graph."""
+    drives = load_drives_module()
+    raw = json.loads(Path(args.trace).read_text(encoding="utf-8"))
+    trace = drives.DriveTrace.from_dict(raw)
+    case = drives.load_drive_cases([trace.case_id])[0]
+    metrics = drives.score_trace(case, trace)
+    print(json.dumps(metrics.to_dict(), indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_drives_blind(args: argparse.Namespace) -> int:
+    """Build anonymized dual-judge packets and a separate sealed blind key from offline trace JSON files."""
+    drives = load_drives_module()
+    traces: list[Any] = []
+    for raw_path in args.traces:
+        p = Path(raw_path)
+        files = sorted(p.glob("*.json")) if p.is_dir() else [p]
+        for file_path in files:
+            loaded = json.loads(file_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                traces.extend(drives.DriveTrace.from_dict(item) for item in loaded)
+            else:
+                traces.append(drives.DriveTrace.from_dict(loaded))
+    cases_by_id = {c.id: c for c in drives.load_drive_cases()}
+    bundle = drives.build_blind_bundle(cases_by_id, traces, seed=args.seed)
+    written = drives.write_blind_bundle(bundle, Path(args.out))
+    print(json.dumps({k: str(v) for k, v in written.items()}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_drives_seams(_args: argparse.Namespace) -> int:
+    """Print the remaining runtime adapter seams separating the offline harness from live execution."""
+    drives = load_drives_module()
+    print(json.dumps([s.to_dict() for s in drives.REMAINING_SEAMS], indent=2, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Coordinator eval harness for cc-unichat.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2412,6 +2495,33 @@ def build_parser() -> argparse.ArgumentParser:
     judge_p.add_argument("--jobs", type=int, default=MAX_JOBS, help=f"Parallel judge calls (max {MAX_JOBS}).")
     judge_p.add_argument("--against", help="Baseline results JSON (default: evals/results/baseline.json when present).")
     judge_p.set_defaults(func=cmd_judge)
+
+    drives_p = sub.add_parser("drives", help="Offline multi-wake drive harness utilities (no model or judge calls).")
+    drives_sub = drives_p.add_subparsers(dest="drives_command", required=True)
+
+    dv_p = drives_sub.add_parser("validate", help="Validate offline drive cases, graphs, orders, and matched inputs.")
+    dv_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
+    dv_p.add_argument("--repeat", type=int, default=2, help="Repetitions per (case, order, config).")
+    dv_p.set_defaults(func=cmd_drives_validate)
+
+    dp_p = drives_sub.add_parser("plan", help="Emit the matched Astra/Carbon/Fable offline comparison matrix.")
+    dp_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
+    dp_p.add_argument("--configs", help="Optional comma-separated config names from evals/models.toml.")
+    dp_p.add_argument("--repeat", type=int, default=2, help="Repetitions per (case, order, config).")
+    dp_p.set_defaults(func=cmd_drives_plan)
+
+    ds_p = drives_sub.add_parser("score", help="Compute event-based judgment/scheduler/cost metrics for a trace JSON.")
+    ds_p.add_argument("trace", help="Path to a serialized DriveTrace JSON file.")
+    ds_p.set_defaults(func=cmd_drives_score)
+
+    db_p = drives_sub.add_parser("blind", help="Write anonymized dual-judge packets and sealed key for trace JSONs.")
+    db_p.add_argument("traces", nargs="+", help="Paths to trace JSON files or directories.")
+    db_p.add_argument("--out", required=True, help="Output directory for anonymous packets and sealed key.")
+    db_p.add_argument("--seed", default="drives-v1", help="Deterministic blinding seed.")
+    db_p.set_defaults(func=cmd_drives_blind)
+
+    dseams_p = drives_sub.add_parser("seams", help="List remaining runtime adapter seams before live execution.")
+    dseams_p.set_defaults(func=cmd_drives_seams)
 
     return parser
 

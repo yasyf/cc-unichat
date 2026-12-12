@@ -427,6 +427,13 @@ def score_trace(
                 )
                 queued_kind[iid] = kind
                 queued_priority[iid] = prio
+                if iid in case.graph.items:
+                    item = case.graph.items[iid]
+                    if item.revised_at_wake is not None and widx >= case.wake_index(item.revised_at_wake):
+                        if item.revised_kind is not None:
+                            revised_kinds_seen[iid] = kind
+                        if item.revised_priority is not None:
+                            revised_priorities_seen[iid] = prio
 
             case ("coordinator", "item.revised"):
                 iid = event.subject
