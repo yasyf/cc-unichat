@@ -38,6 +38,7 @@ from .speak import ROLES, flat, prefix, system, told, worker_rules
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
 FOLLOW_BACKOFF, follow_wait = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0), effects.wait
+TRANSIENT = (httpx.HTTPError, httpx.StreamError, TimeoutError)
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
@@ -1187,12 +1188,12 @@ class BoxHost(Host):
         return {"host": head.get("host"), "workspace": workspace}
 
 
-def cursor_retry_delay(err: BaseException, attempt: int) -> float | None:
+def cursor_retry_delay(err: BaseException, attempt: int, floor: float = 0.0) -> float | None:
     if isinstance(err, httpx.HTTPStatusError):
         if (code := err.response.status_code) not in (408, 429) and not (300 <= code < 400 or 500 <= code < 600):
             return None
-        return max(FOLLOW_BACKOFF[attempt], effects.retry_after(err.response.headers.get("retry-after")) or 0.0)
-    return FOLLOW_BACKOFF[attempt] if isinstance(err, (httpx.HTTPError, httpx.StreamError, TimeoutError)) else None
+        return max(FOLLOW_BACKOFF[attempt], effects.retry_after(err.response.headers.get("retry-after")) or 0.0, floor)
+    return max(FOLLOW_BACKOFF[attempt], floor) if isinstance(err, TRANSIENT) else None
 
 
 class CursorHost(Host):
@@ -1219,14 +1220,14 @@ class CursorHost(Host):
         since, waited, attempt, terminal = loop.time(), 0.0, 0, {}
         while True:
             err: BaseException | None = None
-            saw, sent_id = False, last_id
+            saw, sent_id, stream_err, stream_ra = False, last_id, None, 0.0
             if not terminal:
                 opened = loop.time()
                 try:
                     async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
                         while True:
                             try:
-                                window = min(STEP, ALIVE) if saw and progress and progress != run.progress else ALIVE
+                                window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
                                 if (due := opened + window - loop.time()) <= 0:
                                     raise TimeoutError
                                 eid, kind, data = await asyncio.wait_for(anext(it), due)
@@ -1262,9 +1263,10 @@ class CursorHost(Host):
                                 terminal = {"status": st, "result": txt}
                                 break
                 except httpx.HTTPStatusError as e:
-                    code, ra = e.response.status_code, effects.retry_after(e.response.headers.get("retry-after"))
-                    if code != 404 and (code == 429 or ra is not None or cursor_retry_delay(e, 0) is None):
+                    if (code := e.response.status_code) == 429 or (code != 404 and cursor_retry_delay(e, 0) is None):
                         err = e
+                    elif code != 404 and (ra := effects.retry_after(e.response.headers.get("retry-after"))):
+                        stream_err, stream_ra = e, ra
                 except (httpx.HTTPError, httpx.StreamError):
                     pass
             if done := ended_from(run, inspect_stream(stream), stream):
@@ -1273,14 +1275,17 @@ class CursorHost(Host):
                 kw = terminal or {"progress": progress, "offset": True}
                 try:
                     outcome = await cursor_settle(client, stream, head, run, **kw)
-                except (httpx.HTTPError, httpx.StreamError, TimeoutError) as e:
+                except TRANSIENT as e:
                     err = e
             elapsed = max(loop.time() - since, waited)
-            if err is None:
-                if outcome[0] == "run.ended" or saw or elapsed >= ALIVE or attempt >= len(FOLLOW_BACKOFF):
+            window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
+            if err is None and outcome[0] == "run.ended":
+                return outcome
+            if (err := err or stream_err) is None:
+                if elapsed >= window or attempt >= len(FOLLOW_BACKOFF):
                     return outcome
-                delay = min(FOLLOW_BACKOFF[attempt], ALIVE - elapsed)
-            elif attempt >= len(FOLLOW_BACKOFF) or (delay := cursor_retry_delay(err, attempt)) is None:
+                delay = min(FOLLOW_BACKOFF[attempt], window - elapsed)
+            elif attempt >= len(FOLLOW_BACKOFF) or (delay := cursor_retry_delay(err, attempt, stream_ra)) is None:
                 raise err
             await follow_wait(delay)
             waited, attempt = elapsed + delay, attempt + 1
