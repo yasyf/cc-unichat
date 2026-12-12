@@ -721,13 +721,12 @@ def define_kind(state: State, event: Event) -> reduce.Result:
             if new_g != old_g:
                 for t in list(state.of(Task)):
                     if old_g in deps(t) and t.needs.get("work") != work.id:
-                        rew = {
-                            k: list(dict.fromkeys(new_g if d == old_g else d for d in vs))
-                            for k in ("always_after", "required_after")
-                            if (vs := t.needs.get(k))
-                        }
-                        na = tuple(dict.fromkeys(new_g if d == old_g else d for d in t.after))
-                        state = state.put(replace(t, after=na, needs={**t.needs, **rew} if rew else t.needs))
+                        needs = {k: v for k, v in t.needs.items() if k != "after"}
+                        for k in ("always_after", "required_after"):
+                            if vs := needs.get(k):
+                                needs[k] = list(dict.fromkeys(new_g if d == old_g else d for d in vs))
+                        na = tuple(dict.fromkeys(new_g if d == old_g else d for d in deps(t)))
+                        state = state.put(replace(t, after=na, needs=needs))
             roots.add(new_g)
     if roots:
         state, f_eff = reduce.fence_dependents(state, event, roots, reopen=False)

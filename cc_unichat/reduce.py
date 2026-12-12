@@ -1024,10 +1024,29 @@ def item_gate(subjects: Mapping[str, Subject], task: Task) -> str | None:
     return (work.needs.get("gate") or work.id) if isinstance(work, Task) and work.needs.get("node") == "work" else None
 
 
+def need_deps(task: Task, *keys: str) -> set[str]:
+    return {d for k in keys for d in (task.needs.get(k) or ()) if isinstance(d, str) and d}
+
+
 def mandatory_deps(task: Task) -> set[str]:
-    return {
-        d for key in ("required_after", "always_after") for d in (task.needs.get(key) or ()) if isinstance(d, str) and d
-    }
+    return need_deps(task, "required_after", "always_after")
+
+
+def started_teardowns(subjects: Mapping[str, Subject], target: Task) -> list[str]:
+    down, frontier = {target.id}, {target.id}
+    tasks = [t for t in subjects.values() if isinstance(t, Task)]
+    while frontier:
+        frontier = {t.id for t in tasks if t.id not in down and any(d in frontier for d in deps(t))}
+        down |= frontier
+    started = {r.about for r in subjects.values() if isinstance(r, Run) and r.held is None and r.role != "judge"}
+    return sorted(
+        t.id
+        for t in tasks
+        if t.id in down
+        and t.id != target.id
+        and (not t.open or t.id in started)
+        and need_deps(t, "always_after") & down
+    )
 
 
 def terminal_unsatisfied(subjects: Mapping[str, Subject], dep_id: str) -> bool:
@@ -1049,11 +1068,10 @@ def valid_replace_after(subjects: Mapping[str, Subject], target: Task, raw: Any)
         return "--replace-after expects task or decision ids"
     if len(set(raw.values())) != len(raw):
         return f"duplicate replacement targets for {target.id}"
-    req = {d for d in (target.needs.get("required_after") or ()) if isinstance(d, str) and d}
-    always = {d for d in (target.needs.get("always_after") or ()) if isinstance(d, str) and d}
+    req, always = need_deps(target, "required_after"), need_deps(target, "always_after")
     cur, drive_id = set(deps(target)), target.needs.get("drive")
     for old, new in raw.items():
-        if old not in req or old in always:
+        if old not in req or old in always or old not in cur:
             return f"cannot replace {old} on {target.id}: not a replaceable required dependency"
         old_s = subjects.get(old)
         if isinstance(old_s, Task) and drive_id is not None and old_s.needs.get("drive") == drive_id:
@@ -1062,12 +1080,15 @@ def valid_replace_after(subjects: Mapping[str, Subject], target: Task, raw: Any)
             return f"cannot replace {old} on {target.id}: dependency is not terminal unsatisfied"
         if new in cur:
             return f"cannot replace {old} with existing dependency {new} on {target.id}"
-        if why := valid_deps(subjects, target.lane, [new], target.id):
-            return why
-        new_s = subjects.get(new)
+    if why := valid_deps(subjects, target.lane, list(raw.values()), target.id):
+        return why
+    for old, new in raw.items():
+        old_s, new_s = subjects.get(old), subjects.get(new)
         if type(new_s) is not type(old_s):
             return f"cannot replace {type(old_s).__name__.lower()} {old} with {type(new_s).__name__.lower()} {new}"
-        if terminal_unsatisfied(subjects, new):
+        if isinstance(new_s, Decision) and (not new_s.open or new_s.answer is not None):
+            return f"cannot replace decision {old} with already-answered decision {new}"
+        elif terminal_unsatisfied(subjects, new):
             return f"replacement {new} for {old} is already terminal unsatisfied"
     return None
 
@@ -1175,6 +1196,11 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
             for r in subjects.values()
         ):
             return f"cannot change dependencies of {subject} once a run exists"
+        if tds := started_teardowns(subjects, target):
+            return (
+                f"cannot change dependencies of {subject}: "
+                f"downstream teardown already started or closed ({', '.join(tds)})"
+            )
         rep: Mapping[str, str] = {}
         if "replace_after" in data:
             if why := valid_replace_after(subjects, target, data["replace_after"]):
@@ -1237,13 +1263,16 @@ def update_task(state: State, event: Event) -> Result:
     fields: dict[str, Any] = {}
     if "priority" in data:
         fields["priority"] = data["priority"]
-    if rep := data.get("replace_after"):
-        req = list(dict.fromkeys(rep.get(d, d) for d in (task.needs.get("required_after") or ())))
-        fields["needs"] = {**task.needs, "required_after": req}
-        if "after" not in data:
-            fields["after"] = tuple(dict.fromkeys(rep.get(d, d) for d in deps(task)))
-    if "after" in data:
-        fields["after"] = tuple(dict.fromkeys(data["after"]))
+    if "after" in data or "replace_after" in data:
+        rep = data.get("replace_after") or {}
+        needs = {k: v for k, v in task.needs.items() if k != "after"}
+        if rep:
+            needs["required_after"] = list(dict.fromkeys(rep.get(d, d) for d in (needs.get("required_after") or ())))
+        fields["after"] = tuple(
+            dict.fromkeys(data["after"] if "after" in data else (rep.get(d, d) for d in deps(task)))
+        )
+        if needs != task.needs:
+            fields["needs"] = needs
     return schedule(state.put(replace(task, **fields)), event)
 
 
