@@ -82,8 +82,7 @@ def workspace_held(s: State, ws: str | None) -> bool:
 
 
 def release_ws(s: State, rel: model.Release) -> str | None:
-    r = None if rel.workspace else hosts.release_run(s, rel.id)
-    return rel.workspace or (r.workspace if r else None)
+    return rel.workspace or ((r := hosts.release_run(s, rel.id)) and r.workspace)
 
 
 def release(state: State, event: Event, id: str, stream: str, tries: int = 0, ws: str | None = None) -> Result:
@@ -146,10 +145,10 @@ def tracked_release(state: State, event: Event, id: str, stream: str, ws: str | 
     state, rel = release(state, event, id, stream, ws=ws)
     if (cur := hosts.release_run(state, id)) is None:
         return state, rel
-    if isinstance(ws, str) and ws and cur.claims.get(ws) is True:
-        return (state.put(replace(cur, released=True)) if not cur.open and cur.workspace == ws else state), rel
     if rel:
         return (state.put(replace(cur, released=None)) if cur.released is not None else state), rel
+    if isinstance(ws, str) and ws and cur.claims.get(ws) is True:
+        return (state.put(replace(cur, released=True)) if not cur.open and cur.workspace == ws else state), rel
     if isinstance(ws, str) and ws and workspace_held(state, ws):
         return state.put(settle_claim(state, cur, ws, ok=False)), rel
     return state, rel
@@ -752,12 +751,10 @@ def started(state: State, event: Event) -> Result:
     run, data = state[event.subject], event.data
     if not run.open and (run.stream is not None or data.get("stream") is None):
         return state, []
-    lid = lane_of_run(state, run)
-    lane_stop = lane_stopped(state, lid)
+    lid, ws = lane_of_run(state, run), data.get("workspace")
     fresh, stopped = run.stream is None and data.get("stream") is not None, not run.open or task_stopped(state, run)
     kept = {k: data[k] for k in ("host", "attach", "model", "stream", *(["workspace"] * run.open)) if k in data}
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open else None
-    ws = data.get("workspace")
     if run.open and ws and (stale := [x for x in state.live(model.Release) if release_ws(state, x) == ws]):
         state = state.drop(*(x.id for x in stale))
         for x in stale:
@@ -772,9 +769,8 @@ def started(state: State, event: Event) -> Result:
     run = replace(run, **kept, pid=data.get("pid"), wait=lease, read=max(run.read, data.get("read", 0)))
     state = state.put(run)
     state, rel = tracked_release(state, event, run.id, data["stream"], ws) if can_rel else (state, [])
-    state, told = (
-        notify_cleanup(state, event, lid) if lane_stop and fresh and not cleanup_waiting(state, lid) else (state, [])
-    )
+    notify = lane_stopped(state, lid) and fresh and not cleanup_waiting(state, lid)
+    state, told = notify_cleanup(state, event, lid) if notify else (state, [])
     stop = [Effect("run.stop", {"run": run.id}), *([] if host(run) == CURSOR else rel), *told]
     return state, stop if stopped else [follow(run, 0)] if fresh else []
 
@@ -1201,13 +1197,11 @@ def cleanup_runs(state: State, lane_id: str) -> list[dict[str, Any]]:
         seen = {ws} if has_main and ws else set()
         row_meta = {"host": None, "pid": None} if has_main else {"host": r.host, "pid": r.pid}
         for rel in extra:
-            if rel.workspace and rel.workspace in seen:
+            if (ews := rel.workspace) and ews in seen:
                 continue
-            st = release_state(r, rel.workspace, rels, None, rel)
-            tail = {"workspace": rel.workspace} if rel.workspace else {}
-            out.append(base | row_meta | {"released": st} | tail)
-            if rel.workspace:
-                seen.add(rel.workspace)
+            st = release_state(r, ews, rels, None, rel)
+            out.append(base | row_meta | {"released": st} | ({"workspace": ews} if ews else {}))
+            seen.update((ews,) if ews else ())
         for cws, cst in r.claims.items():
             if cws not in seen:
                 out.append(base | row_meta | {"released": cst, "workspace": cws})
@@ -1342,9 +1336,8 @@ def stop_lane(state: State, event: Event) -> Result:
     if needs_cleanup(state, lane_id):
         state, clean_eff = assign_cleanup(state, event, lane_id, why, eff_owner)
         effects += clean_eff
-    for dep in [
-        ln for ln in state.of(Lane) if ln.id != lane_id and ln.stopped is not None and ln.cleanup_owner == lane_id
-    ]:
+    deps = [ln for ln in state.of(Lane) if ln.id != lane_id and ln.stopped is not None and ln.cleanup_owner == lane_id]
+    for dep in deps:
         nxt = cleanup_target(state, dep.id, explicit)
         state = state.put(replace(dep, cleanup_owner=nxt))
         if needs_cleanup(state, dep.id):
