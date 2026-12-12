@@ -20,7 +20,7 @@ from .changes import CONFIG, PLUGIN, RED, REPOS, gh, repo, spawned
 from .doc import REF
 from .effects import EXECUTORS, HOME, Outcome, Refused, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, Wait, until
-from .reduce import AFTER, HANDLERS, RULES, Result, addressed, notify, on, publish
+from .reduce import AFTER, HANDLERS, RULES, Result, addressed, has_work, notify, on, publish
 
 MODELS, FOLDERS = ("fable", "opus", "sonnet"), {"research": "research", "edge": "edges"}
 NUMBERED = {"ruling": ("RL", "rulings", 3), "question": ("QN", "questions", 2), "chunk": ("CH", "plans", 2)}
@@ -195,9 +195,13 @@ def wake_lanes(state: State, event: Event, lanes: Iterable[str]) -> Result:
 
 
 def affected_lanes(state: State, repo_name: str, lane_id: str | None) -> list[str]:
-    if lane_id and lane_id in state.subjects:
-        return [lane_id]
-    return [ln.id for ln in state.of(Lane) if ln.open and ln.context and split_context(ln.context)[0] == repo_name]
+    if lane_id:
+        return [lane_id] if lane_id in state.subjects else []
+    return [
+        ln.id
+        for ln in state.of(Lane)
+        if ln.context and split_context(ln.context)[0] == repo_name and has_work(state, ln)
+    ]
 
 
 def index_rows(state: State, ctx: str) -> list[str]:
