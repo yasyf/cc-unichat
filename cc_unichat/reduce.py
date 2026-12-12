@@ -1011,6 +1011,8 @@ def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, se
             t.role == "parent" or (t.open and t.wait.deadline is not None) or t.outcome == "due"
         ):
             return f"dependency {d} is not schedulable work"
+        if isinstance(t, Task) and t.needs.get("dropped"):
+            return f"dependency {d} was dropped"
         if isinstance(t, Task) and t.needs.get("node") in ("work", "check"):
             work = t if t.needs.get("node") == "work" else subjects.get(t.needs.get("work") or "")
             if isinstance(work, Task) and (kids := work.needs.get("children")) and kids[-1] != t.id:
