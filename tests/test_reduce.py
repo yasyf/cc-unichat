@@ -2770,7 +2770,7 @@ def test_overlapping_release_claims_deduplicate_in_either_order_and_preserve_new
         sl("host.released", first_rel, host="m-1", workspace="w-1")
         # Raise ceiling -> unholds r1 and starts a new launch lifetime.
         sl("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 10.0}, meta=0.15, zone=DEFAULT["zone"])
-        assert sl.state[r1.id].held is None and sl.state[r1.id].released == frozenset()
+        assert sl.state[r1.id].held is None and sl.state[r1.id].handed == frozenset()
         if mode == "normal":
             sl("run.started", r1.id, host="m-1", workspace="w-1", stream="/s/h2.jsonl", pid=8)
             assert releases(sl("run.ended", r1.id, outcome="ok")) == [

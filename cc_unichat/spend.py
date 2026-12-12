@@ -190,8 +190,8 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
                     state = state.put(replace(about, wait=Wait(deadline=event.at + JUDGE_LEASE)))
                 released.append(Effect("judge", run.held))
             else:
-                seen = frozenset() if event.kind != "run.held" else run.released
-                up = replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE), released=seen)
+                seen = frozenset() if event.kind != "run.held" else run.handed
+                up = replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE), handed=seen)
                 state = state.put(up)
                 released += [] if run.id in fresh else [Effect("run.start", run.held)]
             continue
@@ -247,7 +247,7 @@ def unlaunched(state: State, event: Event) -> Result:
     run, rel = state[event.subject], []
     if c := reduce.claimed_ws(state, run, event.data):
         state, rel = reduce.release(state, event, f"{run.id}.{event.seq}", c[0], ws=c[1])
-        state = state.put(run := replace(run, released=run.released | {c[1]}))
+        state = state.put(run := replace(run, handed=run.handed | {c[1]}))
     if not run.open or run.held is not None or not state[run.about].open:
         return state, rel
     held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace")}

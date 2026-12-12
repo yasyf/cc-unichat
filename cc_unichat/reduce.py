@@ -509,13 +509,13 @@ def retried(state: State, event: Event, run: Run) -> State:
 def claimed_ws(state: State, run: Run, data: Mapping[str, Any]) -> tuple[str, str] | None:
     stream, ws = data.get("stream"), data.get("workspace")
     ok = run.stream is None and host(run) in ("remote", BOX)
-    fresh = isinstance(stream, str) and isinstance(ws, str) and bool(ws) and ws not in run.released
+    fresh = isinstance(stream, str) and isinstance(ws, str) and bool(ws) and ws not in run.handed
     return (stream, ws) if ok and fresh and not same_retained(state, run, ws) else None
 
 
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data, claimed = event.data, claimed_ws(state, run, event.data)
-    run = replace(run, stream=claimed[0], released=run.released | {claimed[1]}) if claimed else run
+    run = replace(run, stream=claimed[0], handed=run.handed | {claimed[1]}) if claimed else run
     if not run.open:
         return release(state.put(run), event, run.id, claimed[0], ws=claimed[1]) if claimed else (state, [])
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
@@ -639,10 +639,10 @@ def started(state: State, event: Event) -> Result:
     ws = data.get("workspace")
     if run.open and ws and (stale := [r.id for r in state.live(model.Release) if release_ws(state, r) == ws]):
         state = state.drop(*stale)
-    can_rel = not run.open and holds(run) and not (ws and (ws in run.released or same_retained(state, run, ws)))
+    can_rel = not run.open and holds(run) and not (ws and (ws in run.handed or same_retained(state, run, ws)))
     state, rel = release(state, event, run.id, data["stream"], ws=ws) if can_rel else (state, [])
-    seen = frozenset() if run.open else run.released | ({ws} if ws else frozenset())
-    run = replace(run, **kept, pid=data.get("pid"), wait=lease, read=max(run.read, data.get("read", 0)), released=seen)
+    seen = frozenset() if run.open else run.handed | ({ws} if ws else frozenset())
+    run = replace(run, **kept, pid=data.get("pid"), wait=lease, read=max(run.read, data.get("read", 0)), handed=seen)
     stop = [Effect("run.stop", {"run": run.id}), *([] if host(run) == CURSOR else rel)]
     return state.put(run), stop if stopped else [follow(run, 0)] if fresh else []
 

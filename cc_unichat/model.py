@@ -170,7 +170,7 @@ class Run(Subject):
     read: int = 0
     wakes: frozenset[int] = frozenset()
     warned: bool = False
-    released: frozenset[str] = frozenset()
+    handed: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, kw_only=True)
