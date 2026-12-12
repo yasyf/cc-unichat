@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import tomllib
 import uuid
@@ -597,36 +598,41 @@ def find_repo(name: str) -> Any:
 
 
 async def checkout_sha(tree: Path, name: str, sha: str, ref: str | None = None) -> None:
-    code, _ = await spawned("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", sha)
-    ok = not code and (await spawned("git", "-C", str(tree), "rev-parse", "FETCH_HEAD^{commit}")) == (0, f"{sha}\n")
-    if not ok and ref:
-        c1, _ = await spawned("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", ref)
-        c2, _ = (
-            await spawned("git", "-C", str(tree), "merge-base", "--is-ancestor", f"{sha}^{{commit}}", "FETCH_HEAD")
-            if not c1
-            else (1, "")
-        )
-        ok = not c1 and not c2
+    async def git(*a: str) -> tuple[int, str]:
+        return await spawned("git", "-C", str(tree), *a)
+
+    ok = False
+    if ref and not (await git("fetch", "-q", "--no-tags", "--refmap=", "origin", ref))[0]:
+        ok = not (await git("merge-base", "--is-ancestor", f"{sha}^{{commit}}", "FETCH_HEAD"))[0]
+    if not ok:
+        if (await git("cat-file", "-e", f"{sha}^{{commit}}"))[0]:
+            c1, _ = await git("fetch", "-q", "--no-tags", "--refmap=", "origin", sha)
+            ok = not c1 and await git("rev-parse", "FETCH_HEAD^{commit}") == (0, f"{sha}\n")
+        else:
+            c_ls, listed = await git("ls-remote", "origin")
+            ok = not c_ls and any(line.split()[0] == sha for line in listed.splitlines() if line.strip())
+            if not ok and not (u := await git("remote", "get-url", "origin"))[0] and u[1].strip():
+                with tempfile.TemporaryDirectory() as probe:
+                    await spawned("git", "-C", probe, "init", "-q")
+                    ok = not (await spawned("git", "-C", probe, "fetch", "-q", "--depth", "1", u[1].strip(), sha))[0]
     if not ok:
         raise drive.RevisionError(f"revision {sha} is unavailable in {name}")
     await output("git", "-C", str(tree), "reset", "-q", "--hard", sha)
 
 
 async def review_revision(tree: Path, rev: Mapping[str, str]) -> dict[str, Any]:
-    _, subj = await spawned("git", "-C", str(tree), "show", "-s", "--format=%s", "HEAD")
-    c_mb, mb = await spawned("git", "-C", str(tree), "merge-base", "origin/HEAD", "HEAD")
+    async def git(*a: str) -> tuple[int, str]:
+        return await spawned("git", "-C", str(tree), *a)
+
+    _, subj = await git("show", "-s", "--format=%s", "HEAD")
+    c_mb, mb = await git("merge-base", "origin/HEAD", "HEAD")
     base = mb.strip() if not c_mb and mb.strip() else None
-    f_cmd = ("diff", "--name-status", f"{base}..HEAD") if base else ("show", "--name-status", "--format=", "HEAD")
-    d_cmd = ("diff", f"{base}..HEAD") if base else ("show", "--format=", "HEAD")
-    _, files = await spawned("git", "-C", str(tree), *f_cmd)
-    _, diff = await spawned("git", "-C", str(tree), *d_cmd)
-    if len(diff) > 20_000:
-        diff = diff[:20_000] + "\n... [truncated]"
-    return (
-        dict(rev)
-        | ({"base": base} if base else {})
-        | {"checkout": str(tree), "commit": subj.strip(), "files": files.splitlines(), "diff": diff}
-    )
+    mode = ("diff", f"{base}..HEAD") if base else ("show", "--format=", "HEAD")
+    _, files = await git(mode[0], "--name-status", *mode[1:])
+    _, diff = await git(*mode)
+    diff = diff[:20_000] + "\n... [truncated]" if len(diff) > 20_000 else diff
+    extra = {"checkout": str(tree), "commit": subj.strip(), "files": files.splitlines(), "diff": diff}
+    return dict(rev) | ({"base": base} if base else {}) | extra
 
 
 async def checkout(id: str, clone: Path, name: str, ref: str | None = None, *, sha: str | None = None) -> Path:
@@ -873,11 +879,11 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     'unset "$v";; esac; done'
                 )
                 go = (
-                    box_script('exec "$@"', ref=rev.get("branch"), repo=rev["repo"], sha=rev["sha"])
+                    box_script(f'{scrub}; exec "$@"', ref=rev.get("branch"), repo=rev["repo"], sha=rev["sha"])
                     if rev
-                    else 'exec "$@"'
+                    else f'{scrub}; exec "$@"'
                 )
-                argv = ["sh", "-c", f"{scrub}; {go}", "_", *argv]
+                argv = ["sh", "-c", go, "_", *argv]
             env = ["env", *(f"{k}={v}" for k, v in env_vars.items())]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}

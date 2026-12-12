@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import replace
 from typing import Any
 
@@ -85,21 +86,15 @@ def scrub(v: Any) -> Any:
     return [scrub(x) for x in v] if isinstance(v, list | tuple) else v
 
 
-def parse_revision(raw: Any) -> tuple[dict[str, str], str | None]:
+def parse_revision(raw: Any) -> dict[str, str]:
     data: Mapping[str, Any] | None = raw if isinstance(raw, Mapping) else None
     if isinstance(raw, str):
-        try:
+        with suppress(ValueError):
             data = p if isinstance(p := json.loads(raw), Mapping) else None
-        except ValueError:
-            data = None
     found: dict[str, str] = {}
     if data is not None:
         src = r if isinstance(r := data.get("revision"), Mapping) else data
-        for dst, keys in (
-            ("repo", ("repo",)),
-            ("branch", ("branch",)),
-            ("sha", ("head_sha", "head", "sha", "commit")),
-        ):
+        for dst, keys in (("repo", ("repo",)), ("branch", ("branch",)), ("sha", ("head_sha", "head", "sha", "commit"))):
             if (val := next((v for k in keys if (v := text(src.get(k)))), None)) is not None:
                 found[dst] = val
     elif isinstance(raw, str):
@@ -107,15 +102,7 @@ def parse_revision(raw: Any) -> tuple[dict[str, str], str | None]:
             if m := REV_LINE_RE.match(line):
                 k = m.group(1).lower()
                 found["repo" if k == "repo" else "branch" if k == "branch" else "sha"] = m.group(2).strip("`*,;")
-    if (sha := found.get("sha")) is not None:
-        if not FULL_SHA.fullmatch(sha):
-            return {}, f"invalid pushed work head sha {sha!r} (expected 40-char hex)"
-        found["sha"] = sha.lower()
-    if (br := found.get("branch")) is not None and (not VALID_REF.fullmatch(br) or ".." in br):
-        return {}, f"invalid pushed work branch {br!r}"
-    if (rp := found.get("repo")) is not None and not VALID_REPO.fullmatch(rp):
-        return {}, f"invalid pushed work repo {rp!r}"
-    return found, None
+    return found
 
 
 def work_revision(state: State, task: Task) -> tuple[bool, dict[str, str] | None, str | None]:
@@ -129,25 +116,21 @@ def work_revision(state: State, task: Task) -> tuple[bool, dict[str, str] | None
     work_run = latest_run(state, work.id)
     if work.open or work_run is None or work_run.outcome != "ok":
         return (required, None, f"missing completed work run for {work.id}") if required else (False, None, None)
-    found, err = parse_revision(work_run.result)
-    if err:
-        return True, None, err
-    cands = [c for c in state.of(Change) if c.run == work_run.id]
-    chg = max(cands, key=lambda c: (c.head_seq, seq(c.id)), default=None)
-    if sha := found.get("sha"):
-        same = chg if chg and chg.head.lower() == sha else None
-        br = found.get("branch") or (same.branch if same else None)
-        rp = found.get("repo") or ((same.home or same.repo) if same else None) or work.repo
-    elif chg is not None:
-        if not FULL_SHA.fullmatch(chg.head):
-            return True, None, f"invalid Change head {chg.head!r} for {work.id}"
-        sha = chg.head.lower()
-        br = found.get("branch") or chg.branch
-        rp = found.get("repo") or chg.home or chg.repo or work.repo
-    else:
+    found = parse_revision(work_run.result)
+    chg = max(
+        (c for c in state.of(Change) if c.run == work_run.id), key=lambda c: (c.head_seq, seq(c.id)), default=None
+    )
+    raw_sha = found.get("sha") or (chg.head if chg is not None else None)
+    if raw_sha is None:
         if required or found:
             return True, None, f"missing pushed work revision (40-char head sha) for {work.id} ({work_run.id})"
         return False, None, None
+    if not FULL_SHA.fullmatch(raw_sha):
+        return True, None, f"invalid pushed work head sha {raw_sha!r} (expected 40-char hex)"
+    sha = raw_sha.lower()
+    same = chg if chg and chg.head.lower() == sha else None
+    br = found.get("branch") or (same.branch if same else None)
+    rp = found.get("repo") or ((same.home or same.repo) if same else None) or work.repo
     if not rp or not VALID_REPO.fullmatch(rp):
         return True, None, f"missing or invalid pushed work repo {rp!r} for {work.id}"
     if br is not None and (not VALID_REF.fullmatch(br) or ".." in br):
