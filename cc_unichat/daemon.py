@@ -259,8 +259,7 @@ class Daemon:
         kind, subject, data = outcome
         if kind == "run.ended":
             data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
-        keep = kind == "effect.failed" and effect.kind in ("title", "card.post")
-        self.submit(kind, subject, data, done=None if keep else id)
+        self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 
     def arm(self) -> None:
         if self.timer:
@@ -408,8 +407,8 @@ class Daemon:
         cur = f"curate-{lane_id}"
         held = [r.id for r in before.live(Run) if lor(before, r) == lane_id and r.held and not state[r.id].open]
         cancelled = {
-            "tasks": sorted(t.id for t in tasks if t.wait.deadline is None),
-            "checkbacks": sorted(t.id for t in tasks if t.wait.deadline is not None),
+            "tasks": sorted(t.id for t in tasks if not hosts.is_checkback(t)),
+            "checkbacks": sorted(t.id for t in tasks if hosts.is_checkback(t)),
             "asks": sorted(a.id for a in before.live(Ask) if a.lane == lane_id and not state[a.id].open),
             "curations": [cur] if (c := before.subjects.get(cur)) and c.open and not state[cur].open else [],
             "held_runs": sorted(held),

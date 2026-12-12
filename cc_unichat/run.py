@@ -70,11 +70,8 @@ def warm(state: State, about: str, now: float, *, cursor: bool = False, since: f
 def task_row(state: State, t: Task) -> dict[str, Any]:
     r = next((r for r in reversed(list(state.live(Run))) if r.about == t.id and r.role != "judge"), None)
     blk = hosts.blocked_by(state, t) if r is None else {}
-    card_st = "host_fault" if t.needs.get("host_error") else "posting"
-    if r is not None:
-        st = "held" if r.held is not None else "running"
-    else:
-        st = card_st if t.needs.get("node") == "card" and t.needs.get("attempt") else ("blocked" if blk else "queued")
+    idle = hosts.card_status(t) or ("blocked" if blk else "queued")
+    st = ("held" if r.held is not None else "running") if r is not None else idle
     row: dict[str, Any] = {"task": t.id, "role": t.role, "title": t.title or t.brief[:160], "status": st}
     row |= {"blocked_by": blk} if blk else {}
     if r is not None:

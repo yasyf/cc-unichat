@@ -10,7 +10,7 @@ from typing import Any
 from . import doc, reduce
 from .effects import Outcome, executor
 from .hosts import BOX, JOB, PROFILES, VALID_REPO, deps, job_errors, latest_run, parse_json, reachable, seq
-from .model import OWNER, Ask, Decision, Effect, Event, Lane, State, Subject, Task, until
+from .model import OWNER, Ask, Decision, Effect, Event, Lane, State, Subject, Task, Wait, until
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n```", re.S)
@@ -28,6 +28,7 @@ ITEM_KEYS = KIND_KEYS | frozenset(
     "id brief kind after priority advances pick group repo effort command host ref needs".split()
 )
 DEFAULT_REWORK, MAX_REWORK, CARD_FAULT_CAP = 2, 5, 3
+CARD_BACKOFF = (30.0, 60.0, 120.0, 240.0, 300.0, 300.0)
 CARD_BRIEF = (
     "Return a decision card JSON document in your final reply grounded in the upstream evidence "
     '({"title": "...", "blocks": [{"kind": "story", ...}, {"kind": "visual", ...}, '
@@ -581,7 +582,8 @@ core_decide = reduce.HANDLERS["decide"]
 
 def card_live(subjects: Mapping[str, Subject], card_id: Any, attempt: Any) -> Task | None:
     c = subjects.get(card_id or "")
-    if not (isinstance(c, Task) and c.needs.get("node") == "card" and c.open and c.needs.get("attempt") == attempt):
+    live = attempt and isinstance(c, Task) and c.open and c.needs.get("node") == "card"
+    if not (live and c.needs.get("attempt") == attempt):
         return None
     ln = subjects.get(c.lane)
     return None if isinstance(ln, Lane) and ln.stopped is not None else c
@@ -613,7 +615,7 @@ def maybe_post_card(state: State, event: Event, card: Task) -> reduce.Result:
     if isinstance(dec, Decision) and dec.closed is None and not changed:
         return state.put(replace(card, wait=None, outcome="ok", why=None, needs=cn)), []
     replaces = dec.id if isinstance(dec, Decision) and dec.open and changed else None
-    updated = replace(card, wait=OWNER, outcome=None, why=None, needs=cn | {"attempt": event.seq})
+    updated = replace(card, wait=OWNER, outcome=None, why=None, needs={**card.needs, "attempt": event.seq})
     payload = {"card": card.id, "work": work.id, "ask": card.ask, "lane": card.lane, "doc": raw, "attempt": event.seq}
     return state.put(updated), [Effect("card.post", payload | ({"replaces": replaces} if replaces else {}))]
 
@@ -623,11 +625,21 @@ def card_host_fault(state: State, event: Event) -> reduce.Result:
         return state, []
     err = str(event.data.get("error") or "card renderer fault")
     faults, reported = int(card.needs.get("host_faults", 0)) + 1, int(card.needs.get("host_reported", 0))
-    tell = reported < CARD_FAULT_CAP and (reported == 0 or err != card.needs.get("host_error"))
-    cn = {**card.needs, "host_error": err, "host_faults": faults, "host_reported": reported + int(tell)}
-    msg = f"Card {card.id} paused on host renderer fault ({err}); pending effect retained for recovery."
+    delay = CARD_BACKOFF[faults - 1] if faults <= len(CARD_BACKOFF) else None
+    tell = reported < CARD_FAULT_CAP and (delay is None or reported == 0 or err != card.needs.get("host_error"))
+    tail = f"retrying in {int(delay)}s." if delay is not None else "retries exhausted."
+    msg = f"Card {card.id} hit renderer fault ({err}); {tail}"
     eff = [Effect("operator.tell", {"about": card.id, "lane": card.lane, "text": msg})] if tell else []
-    return state.put(replace(card, needs=cn)), eff
+    if delay is not None:
+        meta = {"host_error": err, "host_faults": faults, "host_reported": reported + int(tell)}
+        cn = {k: v for k, v in card.needs.items() if k != "attempt"} | meta
+        return state.put(replace(card, wait=Wait(deadline=event.at + delay), needs=cn)), eff
+    cn = {k: v for k, v in card.needs.items() if k not in reduce.CARD_TRANSIENT}
+    why = f"card renderer unavailable after {faults} attempts: {err}"
+    state, done = reduce.complete_task(state, event, replace(card, needs=cn), "failed", why=why, wake=True)
+    state, sched = reduce.schedule(state, event)
+    state, woken = reduce.settle(state, card.lane, event)
+    return state, [*eff, *done, *sched, *woken]
 
 
 @reduce.on("card.failed")

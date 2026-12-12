@@ -18,7 +18,7 @@ import anyio
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
-from . import context, doc, prcard, reduce
+from . import context, doc, hosts, prcard, reduce
 from .changes import APPROVE, HOLD, Approval, Change
 from .doc import CTRL, REF, clean_title, usable_title
 from .effects import HOME
@@ -212,8 +212,9 @@ def units(state: State, ids: Sequence[str]) -> tuple[list[str], dict[str, list[d
 
 
 def due_at(state: State, task: Task, at: float = 0.0) -> str | None:
-    if not (task.open and (due := task.wait.deadline) is not None and not task.wait.until):
+    if not hosts.is_checkback(task):
         return None
+    due = task.wait.deadline
     same = not at or clock(state, due, "%Y-%m-%d") == clock(state, at, "%Y-%m-%d")
     return f"looks again {clock(state, due, 'at %-I:%M %p' if same else '%b %-d at %-I:%M %p')}"
 
@@ -303,8 +304,8 @@ def task_info(
     if not live and (blk := blocked_by(state, task)):
         parts = [f"{id} ({st})" if st not in ("running", "queued") else id for id, st in blk.items()]
         held = f"Blocked by {', '.join(parts)}"
-    if err := task.needs.get("host_error"):
-        held = f"Renderer fault: {err}"
+    if hosts.card_status(task) == "host_fault":
+        held = f"Renderer fault: {task.needs['host_error']}"
     return ("held" if held else "working"), held, progress, attempts
 
 
@@ -815,7 +816,7 @@ def ask_activity(
                 active, queued_w = active or s.held is None, queued_w or s.held is not None
             case Post():
                 active = True
-            case Task() if s.wait.deadline is not None and not s.wait.until:
+            case Task() if hosts.is_checkback(s):
                 checks.append(f"{s.id} ({due_at(state, s, at) or 'scheduled'})")
                 ot.append(s.id)
             case Task() if s.role == "parent":
@@ -824,9 +825,9 @@ def ask_activity(
                 ot.append(s.id)
                 if any(r.held is None for r in by.get(s.id, ()) if r.open):
                     active = True
-                elif s.needs.get("node") == "card" and s.needs.get("attempt"):
-                    if err := s.needs.get("host_error"):
-                        exts.append(f"{s.id} (renderer fault: {short(str(err), 80)})")
+                elif cs := hosts.card_status(s):
+                    if cs == "host_fault":
+                        exts.append(f"{s.id} (renderer fault: {short(str(s.needs['host_error']), 80)})")
                     else:
                         active = True
                 elif blk := blocked_by(state, s):

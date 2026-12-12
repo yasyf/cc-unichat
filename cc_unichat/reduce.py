@@ -424,7 +424,7 @@ def task_eta(needs: Mapping[str, Any]) -> float | None:
 def live_tasks(state: State, ask: Ask) -> list[Task]:
     ids = {ask.id} | {a.id for a in state.live(Ask) if a.parent == ask.id}
     tasks = (t for t in state.live(Task) if t.ask in ids and t.lane == ask.lane)
-    return [t for t in tasks if t.wait.deadline is None and t.role != "parent"]
+    return [t for t in tasks if not hosts.is_checkback(t) and t.role != "parent"]
 
 
 def owner_ask(state: State, ask: Ask) -> bool:
@@ -824,7 +824,12 @@ def fired(state: State, event: Event) -> Result:
         case Task() if lane_stopped(state, subject.lane):
             return state.put(replace(subject, wait=None, outcome="stopped", why=state[subject.lane].stopped)), []
         case Task() if not state[subject.ask].open:
-            return state.put(replace(subject, wait=None, outcome="due")), []
+            out = "stopped" if subject.needs.get("node") == "card" else "due"
+            return state.put(replace(subject, wait=None, outcome=out)), []
+        case Task() if subject.needs.get("node") == "card":
+            state, eff = schedule(state.put(replace(subject, wait=OWNER)), event)
+            state, more = settle(state, subject.lane, event)
+            return state, [*eff, *more]
         case Task():
             state = deliver(state.put(replace(subject, wait=None, outcome="due")), subject.lane, event, subject.ask)
             return settle(state, subject.lane, event)
@@ -1030,9 +1035,7 @@ def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, se
             return f"{'unknown ' if t is None else ''}dependency {d} is not a task or decision"
         if lane and t.lane != lane:
             return f"dependency {d} is outside {lane}"
-        if isinstance(t, Task) and (
-            t.role == "parent" or (t.open and t.wait.deadline is not None) or t.outcome == "due"
-        ):
+        if isinstance(t, Task) and (t.role == "parent" or hosts.is_checkback(t) or t.outcome == "due"):
             return f"dependency {d} is not schedulable work"
         card_closed = isinstance(t, Task) and t.needs.get("node") == "card" and not t.open
         if (isinstance(t, Decision) or card_closed) and hosts.dep_state(State(subjects=subjects), d) not in (
@@ -1084,7 +1087,7 @@ def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
 def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
     if not isinstance(t := subjects.get(subject), Task):
         return f"{subject} is not a task"
-    if not t.open or t.role == "parent" or t.wait.deadline is not None:
+    if not t.open or t.role == "parent" or hosts.is_checkback(t):
         return f"{subject} is already closed" if not t.open else f"{subject} is not schedulable work"
     if "priority" not in data and "after" not in data:
         return "pass --priority, --after, or --clear-after"
@@ -1095,7 +1098,7 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
         busy = any(
             r.about == t.id and r.held is None and r.role != "judge" and not run_fenced(st, r) for r in st.live(Run)
         )
-        if busy or (t.needs.get("node") == "card" and t.needs.get("attempt")):
+        if busy or hosts.card_status(t):
             return f"cannot change dependencies of {subject} once a run exists"
         if why := valid_deps(subjects, t.lane, data["after"], t.id):
             return why
@@ -1432,8 +1435,8 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
         x["kind"] != "local" and not x["verified_absent"] and x["recorded_state"] not in safe for x in resources
     )
     conf = {
-        "queued_work": not any(t.wait.deadline is None for t in lt),
-        "checkbacks": not any(t.wait.deadline is not None for t in lt),
+        "queued_work": not any(not hosts.is_checkback(t) for t in lt),
+        "checkbacks": not any(hosts.is_checkback(t) for t in lt),
         "open_cards": not any(d.lane == lane_id for d in state.live(Decision)),
         "active_lane_runs": not any(r.open for r in runs),
         "harness_resources_released": rel_ok,
@@ -1555,11 +1558,11 @@ HANDLERS |= dict.fromkeys(
 @on("effect.failed")
 def effect_failed(state: State, event: Event) -> Result:
     kind, refused = event.data["kind"], event.data.get("refused")
-    state = state if kind == "host.release" else state.defect(f"effect.failed:{kind}")
     if kind == "card.post":
         from . import drive
 
         return drive.card_host_fault(state, event)
+    state = state if kind == "host.release" else state.defect(f"effect.failed:{kind}")
     lid = event.data.get("lane") or (refused.get("lane") if isinstance(refused, Mapping) else None)
     lanes = () if kind != "canvas" else state.of(Lane) if lid is None else [state.subjects.get(lid)]
     stuck = [replace(ln, canvassing=False, canvas=None) for ln in lanes if isinstance(ln, Lane) and ln.canvassing]
