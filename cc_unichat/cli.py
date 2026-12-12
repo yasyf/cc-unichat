@@ -101,7 +101,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 
 def usage(*verbs: str) -> str:
     named = verbs or (
-        *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
+        *"say curate remove decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
         *"reply show log ruling page check spend problem tell".split(),
         "context put",
     )
@@ -260,6 +260,13 @@ def curate(lane: str, fold: tuple[str, ...], cover: str | None, keep: tuple[str,
         raise click.UsageError("--by needs --fold")
     extra = {"covers": dict.fromkeys(fold, cover)} if cover else {}
     send("curated", lane, fold=list(fold), keep=list(keep), **extra)
+
+
+@main.command()
+@click.argument("id")
+def remove(id: str) -> None:
+    """Remove one post or page by exact id."""
+    send("removed", id)
 
 
 @main.command()

@@ -91,7 +91,7 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
     lane: str | None = None
     if event.kind == "post.published" and not getattr(before.subjects.get(event.subject), "ref", ""):
         p = after.subjects.get(event.subject)
-        if isinstance(p, Post) and not p.folded and (s := after.subjects.get(p.about)):
+        if isinstance(p, Post) and not (p.folded or p.gone) and (s := after.subjects.get(p.about)):
             lane = None if isinstance(s, Decision) else lane_of(after, p.about)
     elif event.kind == "owner.said" and event.data.get("thread"):
         if isinstance(a := after.subjects.get(f"ask-{event.seq}"), Ask):

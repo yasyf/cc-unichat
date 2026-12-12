@@ -724,6 +724,10 @@
       "default": true,
       "type": "Mapping[str, Any] | None"
     },
+    "gone": {
+      "default": true,
+      "type": "bool"
+    },
     "head": {
       "default": true,
       "type": "Mapping[str, Any] | None"
@@ -929,6 +933,10 @@
     "ref": {
       "default": true,
       "type": "str | None"
+    },
+    "removed": {
+      "default": true,
+      "type": "bool"
     },
     "returned": {
       "default": true,
