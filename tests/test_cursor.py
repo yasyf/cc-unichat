@@ -11,13 +11,13 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, cli, config, hosts, run, spend, web
+from cc_unichat import changes, cli, config, hosts, reduce, run, spend, web
 from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.hosts import CURSOR, META, CursorCloud, holds, host, local
 from cc_unichat.log import Log
-from cc_unichat.model import Ask, Effect, Lane, Release, Run, State, Task, Wait
+from cc_unichat.model import Ask, Effect, Event, Lane, Release, Run, State, Task, Wait
 from cc_unichat.reduce import CHECK_LEASE, RELEASE_LEASE, RUN_LEASE
 from cc_unichat.run import warm
 
@@ -3502,3 +3502,380 @@ async def test_cursor_follow_bounds_rapid_reconnects_on_short_streams_without_sl
     kf, _, df = await asyncio.wait_for(follow_run(write_spool(tmp_path / "home", "fast", "bc-fast", "cr-fast")), 1.0)
     assert kf == "run.alive" and df["progress"] == "Edit fast.py"
     assert waited == [] and open_status == 0 and 0.03 <= asyncio.get_running_loop().time() - t0 < 0.5
+
+
+@pytest.mark.anyio
+async def test_cursor_follow_preserves_original_step_deadline_across_short_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 30.0)
+    monkeypatch.setattr(run, "STEP", 0.16)
+    monkeypatch.setattr(run, "FOLLOW_BACKOFF", (0.08, 0.16, 0.32))
+    monkeypatch.setattr(run, "follow_wait", run.effects.wait)
+
+    # A. Short reconnect after progress where conn 2 stays open silently reports at STEP (~0.16s), not backoff+STEP.
+    gate_a = asyncio.Event()
+    calls_a, status_a = 0, 0
+
+    def silent_after_reconnect(req: httpx.Request) -> httpx.Response:
+        nonlocal calls_a, status_a
+        if req.url.path.endswith("/stream"):
+            calls_a += 1
+            if calls_a == 1:
+                chunk = sse("tool_call", {"callId": "c1", "name": "Read", "args": {"path": "a.py"}}, eid="e1")
+                return httpx.Response(200, stream=SSEStream([chunk]))
+            return httpx.Response(200, stream=SSEStream([], gate=gate_a))
+        status_a += 1
+        return httpx.Response(200, json={"id": "cr-sa", "status": "RUNNING"})
+
+    configure(tmp_path, monkeypatch, silent_after_reconnect)
+    sp_a = write_spool(tmp_path / "home", "sa", "bc-sa", "cr-sa")
+    t0 = asyncio.get_running_loop().time()
+    ka, _, da = await asyncio.wait_for(follow_run(sp_a, eid="1.a"), 1.0)
+    dt_a = asyncio.get_running_loop().time() - t0
+    assert ka == "run.alive" and da["progress"] == "Read a.py" and da["offset"] == sp_a.stat().st_size
+    assert calls_a == 2 and status_a == 2 and 0.14 <= dt_a < 0.22
+
+    # B. Short reconnect after progress where conn 2 delivers a second event and stays open reports at STEP (~0.16s)
+    # without making a second status call.
+    gate_b = asyncio.Event()
+    calls_b, status_b = 0, 0
+
+    def active_after_reconnect(req: httpx.Request) -> httpx.Response:
+        nonlocal calls_b, status_b
+        if req.url.path.endswith("/stream"):
+            calls_b += 1
+            if calls_b == 1:
+                chunk = sse("tool_call", {"callId": "c1", "name": "Read", "args": {"path": "a.py"}}, eid="e1")
+                return httpx.Response(200, stream=SSEStream([chunk]))
+            chunk = sse("tool_call", {"callId": "c2", "name": "Edit", "args": {"path": "a.py"}}, eid="e2")
+            return httpx.Response(200, stream=SSEStream([chunk], gate=gate_b))
+        status_b += 1
+        return httpx.Response(200, json={"id": "cr-sb", "status": "RUNNING"})
+
+    configure(tmp_path, monkeypatch, active_after_reconnect)
+    sp_b = write_spool(tmp_path / "home", "sb", "bc-sb", "cr-sb")
+    t0 = asyncio.get_running_loop().time()
+    kb, _, db = await asyncio.wait_for(follow_run(sp_b, eid="1.b"), 1.0)
+    dt_b = asyncio.get_running_loop().time() - t0
+    assert kb == "run.alive" and db["progress"] == "Edit a.py" and db["offset"] == sp_b.stat().st_size
+    assert calls_b == 2 and status_b == 1 and 0.14 <= dt_b < 0.22
+
+    # C. Fake follow_wait with silent conn 2 accounts for both waited and connection time, avoiding a 3rd reconnect.
+    waited = record_waits(monkeypatch)
+    gate_c = asyncio.Event()
+    calls_c = 0
+
+    def fake_wait_silent(req: httpx.Request) -> httpx.Response:
+        nonlocal calls_c
+        if req.url.path.endswith("/stream"):
+            calls_c += 1
+            if calls_c == 1:
+                chunk = sse("tool_call", {"callId": "c1", "name": "Read", "args": {"path": "c.py"}}, eid="ec1")
+                return httpx.Response(200, stream=SSEStream([chunk]))
+            return httpx.Response(200, stream=SSEStream([], gate=gate_c))
+        return httpx.Response(200, json={"id": "cr-sc", "status": "RUNNING"})
+
+    configure(tmp_path, monkeypatch, fake_wait_silent)
+    sp_c = write_spool(tmp_path / "home", "sc", "bc-sc", "cr-sc")
+    t0 = asyncio.get_running_loop().time()
+    kc, _, dc = await asyncio.wait_for(follow_run(sp_c, eid="1.c"), 1.0)
+    dt_c = asyncio.get_running_loop().time() - t0
+    assert kc == "run.alive" and dc["progress"] == "Read c.py"
+    assert calls_c == 2 and waited == pytest.approx([0.08], abs=0.01) and 0.06 <= dt_c < 0.14
+
+    # D. Outage backoff exceeding STEP still gives the recovered stream a fresh window to read buffered events.
+    waited.clear()
+    monkeypatch.setattr(run, "STEP", 0.04)
+    monkeypatch.setattr(run, "FOLLOW_BACKOFF", (1.0, 2.0, 4.0))
+    calls_d = 0
+
+    def outage_then_buffered_finish(req: httpx.Request) -> httpx.Response:
+        nonlocal calls_d
+        if req.url.path.endswith("/stream"):
+            calls_d += 1
+            if calls_d == 1:
+                return httpx.Response(503)
+            chunks = [
+                sse("tool_call", {"callId": "c1", "name": "Edit", "args": {"path": "d.py"}}, eid="ed1"),
+                sse("status", {"agentId": "bc-sd", "status": "FINISHED"}, eid="ed2"),
+            ]
+            return httpx.Response(200, stream=SSEStream(chunks))
+        if req.url.path.endswith("/runs/cr-sd"):
+            if calls_d == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"id": "cr-sd", "status": "FINISHED", "result": "done after outage"})
+        return httpx.Response(200, json={"totalUsage": {"inputTokens": 10, "outputTokens": 5}})
+
+    configure(tmp_path, monkeypatch, outage_then_buffered_finish)
+    kd, _, dd = await asyncio.wait_for(
+        follow_run(write_spool(tmp_path / "home", "sd", "bc-sd", "cr-sd"), eid="1.d"), 1.0
+    )
+    assert (kd, dd["outcome"], dd["result"]) == ("run.ended", "ok", "done after outage")
+    assert calls_d == 2 and waited == [1.0]
+
+
+@pytest.mark.anyio
+async def test_cursor_retry_after_900_lost_attempt_cancels_stale_follower_and_retries_under_distinct_run_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "STEP", 0.01)
+    monkeypatch.setattr(run, "ALIVE", 30.0)
+
+    def make_clock(
+        start: float,
+    ) -> tuple[list[float], list[tuple[float, asyncio.Future[None]]], Callable[[float], Any]]:
+        clock = [start]
+        waits: list[tuple[float, asyncio.Future[None]]] = []
+
+        async def scheduled_wait(seconds: float) -> None:
+            fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            waits.append((clock[0] + seconds, fut))
+            await fut
+
+        return clock, waits, scheduled_wait
+
+    async def wake_due(clock: list[float], waits: list[tuple[float, asyncio.Future[None]]], to: float) -> None:
+        clock[0] = to
+        for due, fut in list(waits):
+            if due <= clock[0] and not fut.done():
+                fut.set_result(None)
+        await asyncio.sleep(0)
+
+    class StagedStream(httpx.AsyncByteStream):
+        def __init__(self, first: bytes, hold: asyncio.Event, tail: bytes) -> None:
+            self._first, self._hold, self._tail = first, hold, tail
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield self._first
+            await self._hold.wait()
+            yield self._tail
+
+        async def aclose(self) -> None:
+            pass
+
+    # A. Attempt 1 sleeps on 429 Retry-After: 900, loses lease after 3 lapses (t+600/660/720/780) during outage,
+    # cancels its sleeping follower immediately, and retries under a strictly distinct Run.id.
+    clock, waits, scheduled_wait = make_clock(1000.0)
+    monkeypatch.setattr(run, "follow_wait", scheduled_wait)
+    created, gate2 = 0, asyncio.Event()
+    calls_a: list[tuple[float, str, str]] = []
+    archived_a: list[str] = []
+
+    def lease_loss_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal created
+        calls_a.append((clock[0], req.method, req.url.path))
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                created += 1
+                return httpx.Response(
+                    201, json={"agent": {"id": f"bc-ll-{created}"}, "run": {"id": f"cr-ll-{created}"}}
+                )
+            case ("GET", "/v1/agents/bc-ll-1/stream"):
+                return httpx.Response(429, headers={"Retry-After": "900"})
+            case ("GET", "/v1/agents/bc-ll-1/runs/cr-ll-1") | ("POST", "/v1/agents/bc-ll-1/runs/cr-ll-1/cancel"):
+                return httpx.Response(503)
+            case ("GET", "/v1/agents/bc-ll-2/stream"):
+                return httpx.Response(
+                    200,
+                    stream=StagedStream(
+                        sse("tool_call", {"callId": "c2", "name": "Edit", "args": {"path": "fresh.py"}}, eid="ef1"),
+                        gate2,
+                        sse("status", {"agentId": "bc-ll-2", "status": "FINISHED"}, eid="ef2"),
+                    ),
+                )
+            case ("GET", "/v1/agents/bc-ll-2/runs/cr-ll-2"):
+                return httpx.Response(200, json={"id": "cr-ll-2", "status": "FINISHED", "result": "fresh retry ok"})
+            case ("GET", "/v1/agents/bc-ll-2/usage"):
+                return httpx.Response(
+                    200,
+                    json={"runs": [{"usage": {"inputTokens": 300, "outputTokens": 80}, "cost": {"chargedCents": 7}}]},
+                )
+            case ("POST", p) if p.endswith("/archive"):
+                archived_a.append(p)
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, lease_loss_handler)
+    home_a = tmp_path / "home-lease-loss"
+    home_a.mkdir()
+    monkeypatch.setattr(run, "HOME", home_a)
+    daemon_a = cursor_daemon(home_a, now=lambda: clock[0])
+    try:
+        await launch_implement(daemon_a)
+        while not waits:
+            await asyncio.sleep(0.005)
+        run1 = next(r for r in daemon_a.state.of(Run) if r.role == "implement")
+        assert waits[0][0] == 1900.0 and not waits[0][1].cancelled()
+
+        # Expire lease through check #1 (t+600), check #2 (t+660), stop (t+720), and loss (t+780).
+        for t_step in (1000.0 + RUN_LEASE, 1000.0 + RUN_LEASE + CHECK_LEASE, 1000.0 + RUN_LEASE + 2 * CHECK_LEASE):
+            clock[0] = t_step
+            daemon_a.drain()
+            while any(e.kind in ("run.check", "run.stop") for _, e in daemon_a.log.pending()):
+                await asyncio.sleep(0.005)
+        assert daemon_a.state[run1.id].open and daemon_a.state[run1.id].lapses == 3
+
+        clock[0] = 1000.0 + RUN_LEASE + 3 * CHECK_LEASE
+        daemon_a.drain()
+        while len([r for r in daemon_a.state.of(Run) if r.role == "implement"]) < 2:
+            await asyncio.sleep(0.005)
+        impls_a = sorted((r for r in daemon_a.state.of(Run) if r.role == "implement"), key=lambda r: r.id)
+        run2 = next(r for r in impls_a if r.id != run1.id)
+        while not any(e.kind == "run.follow" and e.data["run"] == run2.id for _, e in daemon_a.log.pending()):
+            await asyncio.sleep(0.005)
+
+        # Old sleeping follower was cancelled immediately when run1 closed; retry uses a distinct Run.id.
+        assert waits[0][1].cancelled()
+        assert run2.id != run1.id and not daemon_a.state[run1.id].open and daemon_a.state[run1.id].outcome == "lost"
+
+        # Advance past t+900 (old Retry-After deadline) while run2 is still live: zero stale bc-ll-1 calls or closures.
+        bc1_calls_before = [c for c in calls_a if "bc-ll-1" in c[2] and not c[2].endswith("/archive")]
+        await wake_due(clock, waits, 1950.0)
+        await asyncio.sleep(0.01)
+        assert [c for c in calls_a if "bc-ll-1" in c[2] and not c[2].endswith("/archive")] == bc1_calls_before
+        assert daemon_a.state[run2.id].open
+        assert len([e for _, e in daemon_a.log.pending() if e.kind == "run.follow" and e.data["run"] == run2.id]) == 1
+
+        gate2.set()
+        await asyncio.wait_for(settle(daemon_a), 2.0)
+
+        events_a = daemon_a.log.events()
+        assert len([e for e in events_a if e.kind == "run.ended" and e.subject == run1.id]) == 0  # closed by deadline
+        assert len([e for e in events_a if e.kind == "run.ended" and e.subject == run2.id]) == 1
+        final2 = daemon_a.state[run2.id]
+        assert not final2.open and final2.outcome == "ok" and final2.result == "fresh retry ok"
+        assert final2.dollars == pytest.approx(0.07) and daemon_a.state[run1.id].dollars == 0.0
+        assert sorted(archived_a) == ["/v1/agents/bc-ll-1/archive", "/v1/agents/bc-ll-2/archive"]
+        assert daemon_a.log.pending() == []
+    finally:
+        if daemon_a.timer:
+            daemon_a.timer.cancel()
+        daemon_a.log.db.close()
+
+    # B. Attempt 1 sleeps on 503 Retry-After: 900 on an explicit shared Cursor agent_id, closes as lost on
+    # run.check 404, cancels its sleeping follower immediately, retries under a distinct Run.id + run_id,
+    # and never archives the shared agent while attempt 2 is live.
+    clock_b, waits_b, scheduled_wait_b = make_clock(2000.0)
+    monkeypatch.setattr(run, "follow_wait", scheduled_wait_b)
+    followups_b, gate_b2 = 0, asyncio.Event()
+    calls_b: list[tuple[float, str, str]] = []
+    archived_b: list[str] = []
+
+    def shared_agent_loss_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal followups_b
+        calls_b.append((clock_b[0], req.method, req.url.path))
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents/bc-sh/runs"):
+                followups_b += 1
+                return httpx.Response(200, json={"run": {"id": f"cr-sh-{followups_b}"}})
+            case ("GET", "/v1/agents/bc-sh/stream"):
+                if followups_b == 1:
+                    return httpx.Response(503, headers={"Retry-After": "900"})
+                return httpx.Response(
+                    200,
+                    stream=StagedStream(
+                        sse("tool_call", {"callId": "cs2", "name": "Write", "args": {"path": "shared.py"}}, eid="es1"),
+                        gate_b2,
+                        sse("status", {"agentId": "bc-sh", "status": "FINISHED"}, eid="es2"),
+                    ),
+                )
+            case ("GET", "/v1/agents/bc-sh/runs/cr-sh-1"):
+                if clock_b[0] < 2000.0 + RUN_LEASE:
+                    return httpx.Response(200, json={"id": "cr-sh-1", "status": "RUNNING"})
+                return httpx.Response(404)
+            case ("GET", "/v1/agents/bc-sh/runs/cr-sh-2"):
+                return httpx.Response(200, json={"id": "cr-sh-2", "status": "FINISHED", "result": "shared retry ok"})
+            case ("GET", "/v1/agents/bc-sh/usage"):
+                return httpx.Response(
+                    200,
+                    json={"runs": [{"usage": {"inputTokens": 120, "outputTokens": 40}, "cost": {"chargedCents": 3}}]},
+                )
+            case ("POST", "/v1/agents/bc-sh/archive"):
+                archived_b.append(req.url.path)
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, shared_agent_loss_handler)
+    home_b = tmp_path / "home-shared-loss"
+    home_b.mkdir()
+    monkeypatch.setattr(run, "HOME", home_b)
+    daemon_b = cursor_daemon(home_b, now=lambda: clock_b[0])
+    try:
+        daemon_b.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+        await settle(daemon_b)
+        daemon_b.submit(
+            "task",
+            "ask-1",
+            {"brief": "fix it", "role": "implement", "repo": "o/r", "needs": {"agent_id": "bc-sh"}},
+        )
+        while not waits_b:
+            await asyncio.sleep(0.005)
+        r_b1 = next(r for r in daemon_b.state.of(Run) if r.role == "implement")
+        assert waits_b[0][0] == 2900.0
+
+        # Lease probe at t+600 gets 404 -> closes r_b1 as lost, cancels sleeping follower, launches distinct r_b2.
+        clock_b[0] = 2000.0 + RUN_LEASE
+        daemon_b.drain()
+        while len([r for r in daemon_b.state.of(Run) if r.role == "implement"]) < 2:
+            await asyncio.sleep(0.005)
+        while not any(e.kind == "run.follow" and e.data["run"] != r_b1.id for _, e in daemon_b.log.pending()):
+            await asyncio.sleep(0.005)
+
+        assert waits_b[0][1].cancelled()
+        r_b2 = next(r for r in daemon_b.state.of(Run) if r.role == "implement" and r.id != r_b1.id)
+        assert archived_b == []  # release-r_b1 did not archive bc-sh while r_b2 is live
+
+        # Advance past t+900: no stale follower wakes or interferes with r_b2.
+        await wake_due(clock_b, waits_b, 2950.0)
+        await asyncio.sleep(0.01)
+        assert daemon_b.state[r_b2.id].open
+        assert len([e for _, e in daemon_b.log.pending() if e.kind == "run.follow" and e.data["run"] == r_b2.id]) == 1
+
+        gate_b2.set()
+        await asyncio.wait_for(settle(daemon_b), 2.0)
+
+        events_b = daemon_b.log.events()
+        assert len([e for e in events_b if e.kind == "run.ended" and e.subject == r_b1.id]) == 1
+        assert len([e for e in events_b if e.kind == "run.ended" and e.subject == r_b2.id]) == 1
+        assert daemon_b.state[r_b1.id].outcome == "lost" and daemon_b.state[r_b2.id].outcome == "ok"
+        assert daemon_b.state[r_b2.id].result == "shared retry ok" and daemon_b.state[r_b2.id].dollars == pytest.approx(
+            0.03
+        )
+        assert archived_b == ["/v1/agents/bc-sh/archive"]
+        assert daemon_b.log.pending() == []
+    finally:
+        if daemon_b.timer:
+            daemon_b.timer.cancel()
+        daemon_b.log.db.close()
+
+    # C. Production reducer invariant: a closed Run can never be reopened or gain a new run.follow via any event.
+    closed_run = Run(
+        id="run-3",
+        wait=None,
+        role="implement",
+        about="task-3",
+        lane="lane-a",
+        stream="/tmp/old.jsonl",
+        outcome="lost",
+        finished=1780.0,
+    )
+    st_c = State().put(
+        Lane(id="lane-a", wait=None, channel="C1"),
+        Ask(id="ask-1", wait=Wait(owner=True), words="fix", source="C1:1", lane="lane-a"),
+        Task(id="task-3", wait=Wait(owner=True), ask="ask-1", lane="lane-a", brief="fix", role="implement", repo="o/r"),
+        closed_run,
+    )
+    for idx, (kind, subject, data) in enumerate(
+        (
+            ("run.started", "run-3", {"stream": "/tmp/new.jsonl", "pid": None, "host": f"{CURSOR}:bc-new"}),
+            ("run.alive", "run-3", {"offset": 0, "progress": "stale"}),
+            ("run.ended", "run-3", {"outcome": "ok", "result": "stale"}),
+            ("deadline.fired", "run-3", {"deadline": 1600.0}),
+            ("daemon.started", "daemon", {"following": []}),
+        ),
+        start=10,
+    ):
+        st_c, effs = reduce.reduce(st_c, Event(idx, 2000.0 + idx, kind, subject, data))
+        assert not st_c["run-3"].open and st_c["run-3"].outcome == "lost"
+        assert not [e for e in effs if e.kind == "run.follow" and e.data["run"] == "run-3"]
