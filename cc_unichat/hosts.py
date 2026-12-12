@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +27,27 @@ VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
 SSE = tuple[str | None, str, dict[str, Any]]
 
 
+def reachable(starts: Iterable[str], adj: Callable[[str], Iterable[str]]) -> set[str]:
+    seen, stack = set(), list(starts)
+    while stack:
+        if (cur := stack.pop()) not in seen:
+            seen.add(cur)
+            stack.extend(adj(cur))
+    return seen
+
+
+def job_errors(cmd: Any, hk: Any, repo: Any, ref: Any, local: bool) -> list[str]:
+    h = BOX if hk is None else hk
+    rules = (
+        (isinstance(cmd, str) and bool(cmd.strip()), "a job needs a command"),
+        (h in (BOX, "local"), f"unknown job host {h}: expected box or local"),
+        (local or h != "local", "a remote run may schedule only box jobs"),
+        (not repo or (isinstance(repo, str) and bool(VALID_REPO.fullmatch(repo))), f"invalid --repo {repo!r}"),
+        (ref is None or (isinstance(ref, str) and bool(VALID_REF.fullmatch(ref))), f"invalid --ref {ref!r}"),
+    )
+    return [msg for ok, msg in rules if not ok]
+
+
 def deps(task: Task) -> tuple[str, ...]:
     raw = (*task.after, *(a if isinstance(a := task.needs.get("after"), list | tuple) else ()))
     return tuple(dict.fromkeys(d for d in raw if isinstance(d, str) and d))
@@ -44,9 +65,7 @@ def generations(state: State) -> dict[str, int]:
         g = max((depth(d, nxt) + 1 for d in deps(t) if isinstance(state.subjects.get(d), Task)), default=0)
         return memo.setdefault(tid, g)
 
-    for t in state.of(Task):
-        depth(t.id)
-    return memo
+    return {t.id: depth(t.id) for t in state.of(Task)}
 
 
 def run_fenced(state: State, run: Run) -> bool:
@@ -54,14 +73,9 @@ def run_fenced(state: State, run: Run) -> bool:
 
 
 def latest_run(state: State, task_id: str) -> Run | None:
-    t = state.subjects.get(task_id)
-    fence = t.needs.get("fence_seq", 0) if isinstance(t, Task) else 0
-    runs = [
-        r
-        for r in state.of(Run)
-        if r.about == task_id and r.role != "judge" and r.finished is not None and seq(r.id) >= fence
-    ]
-    return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
+    fence = t.needs.get("fence_seq", 0) if isinstance(t := state.subjects.get(task_id), Task) else 0
+    runs = (r for r in state.of(Run) if r.about == task_id and r.role != "judge" and r.finished is not None)
+    return max((r for r in runs if seq(r.id) >= fence), key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
 
 
 def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
@@ -79,44 +93,42 @@ def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
 
 
 def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
-    waiting, failed, always = [], [], set(task.needs.get("always_after") or ())
+    w, f, always = [], [], set(task.needs.get("always_after") or ())
     for d in deps(task):
         if (st := dep_state(state, d, always=d in always)) != "ready":
-            (waiting if st == "waiting" else failed).append(d)
-    return waiting, failed
+            (w if st == "waiting" else f).append(d)
+    return w, f
 
 
 def blocked_by(state: State, task: Task) -> dict[str, str]:
-    waiting, failed = blockers(state, task)
-    if not (waiting or failed):
+    w, f = blockers(state, task)
+    if not (w or f):
         return {}
-    live, need = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}, {*waiting, *failed}
+    live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
 
     def label(d: str) -> str:
-        match state.subjects.get(d):
-            case Decision() as dec:
-                return "open" if dec.open else "withdrawn"
-            case Task() as t:
-                if not t.open:
-                    return t.outcome or "failed"
-                return "running" if d in live else "blocked" if any(blockers(state, t)) else "queued"
-            case _:
-                return "missing"
+        if d in f:
+            return dep_state(state, d)
+        s = state.subjects[d]
+        return (
+            "open"
+            if isinstance(s, Decision)
+            else "running"
+            if d in live
+            else "blocked"
+            if any(blockers(state, s))
+            else "queued"
+        )
 
-    return {d: label(d) for d in deps(task) if d in need}
+    return {d: label(d) for d in deps(task) if d in w or d in f}
 
 
 def failed_ancestor(state: State, task: Task) -> bool:
-    seen, stack = set(), [task]
-    while stack:
-        if (cur := stack.pop()).id in seen:
-            continue
-        seen.add(cur.id)
-        waiting, failed = blockers(state, cur)
-        if failed:
-            return True
-        stack.extend(s for d in waiting if isinstance(s := state.subjects.get(d), Task))
-    return False
+    def adj(u: str) -> list[str]:
+        return blockers(state, t)[0] if isinstance(t := state.subjects.get(u), Task) else []
+
+    nodes = {task.id} | reachable(blockers(state, task)[0], adj)
+    return any(blockers(state, s)[1] for i in nodes if isinstance(s := state.subjects.get(i), Task))
 
 
 def runnable(state: State, task: Task) -> bool:
@@ -125,8 +137,7 @@ def runnable(state: State, task: Task) -> bool:
 
 def queued(state: State) -> list[Task]:
     busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
-    stopped = {ln.id for ln in state.of(Lane) if ln.stopped is not None}
-    gens = generations(state)
+    stopped, gens = {ln.id for ln in state.of(Lane) if ln.stopped is not None}, generations(state)
     waiting = [t for t in state.live(Task) if t.id not in busy and t.lane not in stopped and runnable(state, t)]
     return sorted(
         waiting,
@@ -141,14 +152,12 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
             case Task(wait=None) as dep:
                 last = latest_run(state, dep.id)
                 row = {"id": dep.id, "kind": "task", "role": dep.role, "title": dep.title or dep.brief[:160]}
-                rows.append(
-                    row
-                    | {
-                        "outcome": dep.outcome,
-                        "run": last.id if last else None,
-                        "result": last.result if last else dep.why,
-                    }
-                )
+                extra = {
+                    "outcome": dep.outcome,
+                    "run": last.id if last else None,
+                    "result": last.result if last else dep.why,
+                }
+                rows.append(row | extra)
             case Decision(wait=None, answer=str() as ans, closed=None) as dec:
                 row = {"id": dec.id, "kind": "decision", "title": dec.title or dec.doc.get("title")}
                 rows.append(row | {"answer": ans, "picked": list(dec.picked)})
@@ -156,8 +165,7 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
 
 
 def seq(id: str) -> int:
-    head = id.split("-")[1].split(".")[0] if "-" in id else ""
-    return int(head) if head.isdigit() else 0
+    return int(head) if (head := id.split("-")[1].split(".")[0] if "-" in id else "").isdigit() else 0
 
 
 def pool_cap(state: State, task: Task, pool: str) -> int:
