@@ -119,6 +119,7 @@ def moves(state: State, random: Random, slack: bool) -> Iterator[tuple[str, str,
             case Run():
                 yield "run.alive", subject.id, {"progress": "Bash: make"}
                 yield "run.alive", subject.id, {"offset": state.seq, "progress": "Bash: make", "dollars": 0.05}
+                yield "run.alive", subject.id, {"offset": state.seq, "progress": "Bash: make", "empty": True}
                 if subject.stream is None and own.random() < 0.2:
                     yield (
                         "run.held",

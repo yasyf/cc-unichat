@@ -18,7 +18,7 @@ from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.hosts import CURSOR, META, CursorCloud, holds, host, local
 from cc_unichat.log import Log
 from cc_unichat.model import Ask, Effect, Lane, Release, Run, State, Task, Wait
-from cc_unichat.reduce import RELEASE_LEASE, RUN_LEASE
+from cc_unichat.reduce import CHECK_LEASE, HEARTBEAT_LIMIT, RELEASE_LEASE, RUN_LEASE
 from cc_unichat.run import warm
 
 from .test_reduce import routed, settle
@@ -1559,3 +1559,342 @@ async def test_implement_guidance_delivers_rebase_instruction_independently_of_o
     assert len(sent_prompts) == 1
     assert sent_prompts[0].startswith(run.told("implement") + "\n\n{")
     assert sent_prompts[0].count(expected) == 1
+
+
+@pytest.mark.anyio
+async def test_cursor_empty_reconnects_preserve_last_event_id_backoff_resume_progress_and_complete_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "STEP", 0.01)
+    monkeypatch.setattr(run, "ALIVE", 0.01)
+    clock = [1000.0]
+    gate = asyncio.Event()
+    stream_headers: list[str | None] = []
+    posts, usages, archived = 0, 0, 0
+    stream_plan: list[str] = [
+        "evt-1",
+        "empty",
+        "done",
+        "410",
+        "error",
+        "empty",
+        "empty",
+        "empty",
+        "empty",
+        "evt-2",
+        "empty",
+        "finish",
+    ]
+    status_value = ["RUNNING"]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal posts, usages, archived
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                posts += 1
+                aid, rid_api = ("bc-empty", "cr-empty") if posts == 1 else ("bc-empty-2", "cr-empty-2")
+                return httpx.Response(201, json={"agent": {"id": aid}, "run": {"id": rid_api}})
+            case ("GET", "/v1/agents/bc-empty/stream" | "/v1/agents/bc-empty-2/stream"):
+                stream_headers.append(req.headers.get("Last-Event-ID"))
+                step = stream_plan.pop(0)
+                if step == "evt-1":
+                    chunks = [sse("tool_call", {"name": "Read", "args": {"path": "hosts.py"}}, eid="evt-1")]
+                    return httpx.Response(200, stream=SSEStream(chunks, gate=gate))
+                if step == "evt-2":
+                    chunks = [sse("tool_call", {"name": "Edit", "args": {"path": "run.py"}}, eid="evt-2")]
+                    return httpx.Response(200, stream=SSEStream(chunks, gate=gate))
+                if step == "done":
+                    return httpx.Response(200, stream=SSEStream([sse("done", {})]))
+                if step == "410":
+                    return httpx.Response(410, json={"error": {"code": "stream_expired"}})
+                if step == "error":
+                    raise httpx.RemoteProtocolError("empty close", request=req)
+                if step == "sse-done":
+                    status_value[0] = "SSE_DONE"
+                    return httpx.Response(200, stream=SSEStream([sse("status", {"status": "FINISHED"}, eid="evt-3")]))
+                if step == "finish":
+                    status_value[0] = "FINISHED"
+                return httpx.Response(200, stream=SSEStream([]))
+            case ("GET", "/v1/agents/bc-empty/runs/cr-empty" | "/v1/agents/bc-empty-2/runs/cr-empty-2"):
+                if status_value[0] == "FINISHED":
+                    return httpx.Response(200, json={"id": "cr-empty", "status": "FINISHED", "result": "shipped"})
+                if status_value[0] == "SSE_DONE":
+                    return httpx.Response(200, json={"id": "cr-empty-2", "status": "FINISHED", "result": "sse done"})
+                return httpx.Response(200, json={"id": "cr-empty", "status": "RUNNING"})
+            case ("GET", "/v1/agents/bc-empty/usage" | "/v1/agents/bc-empty-2/usage"):
+                usages += 1
+                usage = {"inputTokens": 4000, "outputTokens": 1000}
+                return httpx.Response(200, json={"runs": [{"usage": usage, "cost": {"chargedCents": 42.0}}]})
+            case ("POST", "/v1/agents/bc-empty/archive" | "/v1/agents/bc-empty-2/archive"):
+                archived += 1
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    configure(tmp_path, monkeypatch, handler)
+    home = tmp_path / "home"
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(home / "log.db"), executors, now=lambda: clock[0])
+    daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "fix it", "role": "implement", "repo": "o/r"})
+    await settle(daemon)
+
+    rid = next(r.id for r in daemon.state.of(Run) if r.role == "implement")
+    first_stepped = daemon.state[rid].stepped
+    expected_delays = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, CHECK_LEASE, CHECK_LEASE]
+    observed_delays: list[float] = []
+
+    for idx, want_delay in enumerate(expected_delays, 1):
+        live = daemon.state[rid]
+        assert live.open and live.progress == "Read hosts.py" and live.stepped == first_stepped
+        assert live.retries == idx and live.refollow == Path(live.stream).stat().st_size
+        assert [e for _, e in daemon.log.pending() if e.kind == "run.follow"] == []
+        delay = live.wait.deadline - clock[0]
+        assert delay == pytest.approx(want_delay)
+        observed_delays.append(delay)
+        if idx == 3:
+            before_deadline = live.wait.deadline
+            daemon.submit("run.alive", rid, {"progress": "Read hosts.py"})
+            assert daemon.state[rid].wait.deadline == before_deadline
+            assert daemon.state[rid].refollow == live.refollow and daemon.state[rid].retries == 3
+            assert [e for _, e in daemon.log.pending() if e.kind == "run.follow"] == []
+        clock[0] = live.wait.deadline
+        daemon.drain()
+        await settle(daemon)
+
+    # Call #10 delivered real progress ("Edit run.py") and reset backoff; call #11 immediately hit empty -> 1.0s.
+    resumed = daemon.state[rid]
+    assert resumed.open and resumed.progress == "Edit run.py" and resumed.stepped == clock[0]
+    assert resumed.retries == 1 and resumed.refollow == Path(resumed.stream).stat().st_size
+    assert resumed.wait.deadline - clock[0] == pytest.approx(1.0)
+    observed_delays.append(resumed.wait.deadline - clock[0])
+
+    # Call #12 hits empty stream while run status is FINISHED -> settles once without extra backoff.
+    clock[0] = resumed.wait.deadline
+    daemon.drain()
+    await settle(daemon)
+
+    done = daemon.state[rid]
+    assert not done.open and done.outcome == "ok" and done.result == "shipped" and done.refollow is None
+    assert done.dollars == pytest.approx(0.42)
+    assert posts == 1 and usages == 1 and archived == 1
+    assert stream_headers == [None, *(["evt-1"] * 9), "evt-2", "evt-2"]
+    assert observed_delays == [*expected_delays, 1.0]
+    assert len([e for e in daemon.log.events() if e.kind == "run.ended" and e.subject == rid]) == 1
+    assert daemon.log.pending() == []
+
+    # Repeated empty reconnects followed directly by an SSE terminal status also settle once without re-launch.
+    stream_plan.extend(["empty", "empty", "sse-done"])
+    status_value[0] = "RUNNING"
+    t2 = f"task-{daemon.submit('task', 'ask-1', {'brief': 'second', 'role': 'implement', 'repo': 'o/r'}).seq}"
+    await settle(daemon)
+    r2 = next(r.id for r in daemon.state.of(Run) if r.about == t2)
+    assert daemon.state[r2].retries == 1 and daemon.state[r2].wait.deadline == clock[0] + 1.0
+    clock[0] = daemon.state[r2].wait.deadline
+    daemon.drain()
+    await settle(daemon)
+    assert daemon.state[r2].retries == 2 and daemon.state[r2].wait.deadline == clock[0] + 2.0
+    clock[0] = daemon.state[r2].wait.deadline
+    daemon.drain()
+    await settle(daemon)
+    assert not daemon.state[r2].open and daemon.state[r2].outcome == "ok" and daemon.state[r2].result == "sse done"
+    assert daemon.state[r2].dollars == pytest.approx(0.42)
+    assert posts == 2 and usages == 2 and archived == 2
+    assert len([e for e in daemon.log.events() if e.kind == "run.ended" and e.subject == r2]) == 1
+    assert daemon.log.pending() == []
+
+    reopened = Log(home / "log.db")
+    assert reopened.replay() == daemon.state
+    assert reopened.replay(rebuild=True) == daemon.state
+    reopened.db.close()
+    daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_cursor_empty_reconnects_stop_during_backoff_and_inflight_race_end_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "STEP", 0.01)
+    monkeypatch.setattr(run, "ALIVE", 0.01)
+    clock = [2000.0]
+    gate = asyncio.Event()
+    status_reached, status_release = asyncio.Event(), asyncio.Event()
+    stream_calls: dict[str, int] = {"bc-s1": 0, "bc-s2": 0}
+    cancels: list[str] = []
+    usages: list[str] = []
+    archived: list[str] = []
+    next_agent = iter([("bc-s1", "cr-s1"), ("bc-s2", "cr-s2")])
+
+    async def handler(req: httpx.Request) -> httpx.Response:
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                aid, rid = next(next_agent)
+                return httpx.Response(201, json={"agent": {"id": aid}, "run": {"id": rid}})
+            case ("GET", path) if path.endswith("/stream"):
+                aid = path.split("/")[3]
+                stream_calls[aid] += 1
+                if stream_calls[aid] == 1:
+                    chunks = [sse("tool_call", {"name": "Read", "args": {"path": "a.py"}}, eid="e1")]
+                    return httpx.Response(200, stream=SSEStream(chunks, gate=gate))
+                return httpx.Response(200, stream=SSEStream([]))
+            case ("GET", "/v1/agents/bc-s1/runs/cr-s1"):
+                return httpx.Response(200, json={"id": "cr-s1", "status": "RUNNING"})
+            case ("GET", "/v1/agents/bc-s2/runs/cr-s2"):
+                status_reached.set()
+                await status_release.wait()
+                return httpx.Response(200, json={"id": "cr-s2", "status": "RUNNING"})
+            case ("POST", path) if path.endswith("/cancel"):
+                cancels.append(path)
+                return httpx.Response(200, json={"status": "CANCELLED"})
+            case ("GET", path) if path.endswith("/usage"):
+                usages.append(path)
+                return httpx.Response(
+                    200, json={"totalUsage": {"inputTokens": 500, "outputTokens": 200}, "cost": {"chargedCents": 15.0}}
+                )
+            case ("POST", path) if path.endswith("/archive"):
+                archived.append(path)
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    configure(tmp_path, monkeypatch, handler)
+    home = tmp_path / "home"
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(home / "log.db"), executors, now=lambda: clock[0])
+    daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+    await settle(daemon)
+
+    # Sub-scenario A: stop while waiting in backoff after two empty reconnects.
+    t1 = f"task-{daemon.submit('task', 'ask-1', {'brief': 'first', 'role': 'implement', 'repo': 'o/r'}).seq}"
+    await settle(daemon)
+    r1 = next(r.id for r in daemon.state.of(Run) if r.about == t1)
+    assert daemon.state[r1].retries == 1 and daemon.state[r1].refollow is not None
+    clock[0] = daemon.state[r1].wait.deadline
+    daemon.drain()
+    await settle(daemon)
+    assert daemon.state[r1].retries == 2 and daemon.state[r1].wait.deadline == clock[0] + 2.0
+    old_deadline = daemon.state[r1].wait.deadline
+
+    daemon.submit("task.stopped", t1, {"why": "superseded"})
+    await settle(daemon)
+    assert not daemon.state[r1].open and daemon.state[r1].outcome == "stopped" and daemon.state[r1].refollow is None
+    assert daemon.state[r1].dollars == pytest.approx(0.15)
+    assert len([e for e in daemon.log.events() if e.kind == "run.ended" and e.subject == r1]) == 1
+
+    # Advancing past the old backoff deadline never fires another follow.
+    clock[0] = old_deadline + 10.0
+    daemon.drain()
+    await settle(daemon)
+    assert stream_calls["bc-s1"] == 3
+    assert cancels == ["/v1/agents/bc-s1/runs/cr-s1/cancel"]
+    assert usages == ["/v1/agents/bc-s1/usage"]
+    assert archived == ["/v1/agents/bc-s1/archive"]
+
+    # Sub-scenario B: stop races with an in-flight empty reconnect whose status returns RUNNING after stop.
+    t2 = f"task-{daemon.submit('task', 'ask-1', {'brief': 'second', 'role': 'implement', 'repo': 'o/r'}).seq}"
+    await asyncio.wait_for(status_reached.wait(), 5.0)
+    r2 = next(r.id for r in daemon.state.of(Run) if r.about == t2)
+
+    daemon.submit("task.stopped", t2, {"why": "cancelled mid-reconnect"})
+    while daemon.state[r2].open:
+        await asyncio.sleep(0.01)
+    status_release.set()
+    await settle(daemon)
+
+    assert not daemon.state[r2].open and daemon.state[r2].outcome == "stopped" and daemon.state[r2].refollow is None
+    assert daemon.state[r2].dollars == pytest.approx(0.15)
+    assert len([e for e in daemon.log.events() if e.kind == "run.ended" and e.subject == r2]) == 1
+    assert stream_calls["bc-s2"] == 2
+    assert cancels == ["/v1/agents/bc-s1/runs/cr-s1/cancel", "/v1/agents/bc-s2/runs/cr-s2/cancel"]
+    assert usages == ["/v1/agents/bc-s1/usage", "/v1/agents/bc-s2/usage"]
+    assert archived == ["/v1/agents/bc-s1/archive", "/v1/agents/bc-s2/archive"]
+    assert daemon.log.pending() == []
+    daemon.log.db.close()
+
+
+def test_empty_reconnect_preserves_lease_recovery_and_restart_without_duplicate_follows() -> None:
+    story = routed()
+    story("task", "ask-1", brief="fix it", role="implement", repo="o/r")
+    story("run.started", "run-3", stream="/s/3.jsonl", pid=None, host=f"{CURSOR}:bc-1")
+
+    # Empty reconnect schedules a backoff deadline rather than immediate follow.
+    story.at = 10.0
+    assert story("run.alive", "run-3", offset=120, progress="RUNNING", empty=True) == []
+    assert story.state["run-3"].refollow == 120 and story.state["run-3"].retries == 1
+    assert story.state["run-3"].wait == Wait(deadline=11.0)
+
+    # Backoff deadline fires one follow and restores RUN_LEASE with refollow cleared.
+    story.at = 11.0
+    assert story("deadline.fired", "run-3", deadline=11.0) == [
+        Effect("run.follow", {"run": "run-3", "stream": "/s/3.jsonl", "offset": 120})
+    ]
+    assert story.state["run-3"].refollow is None and story.state["run-3"].retries == 1
+    assert story.state["run-3"].wait == Wait(deadline=11.0 + RUN_LEASE)
+
+    # If the re-emitted follow stalls or fails, normal lease recovery runs (run.check -> run.stop -> lost).
+    story("effect.failed", "9.0", kind="run.follow", error="ConnectError('down')")
+    for want in ("run.check", "run.check", "run.stop"):
+        story.at = story.state["run-3"].wait.deadline
+        assert story("deadline.fired", "run-3", deadline=story.at) == [Effect(want, {"run": "run-3"})]
+    assert story.state["run-3"].lapses == HEARTBEAT_LIMIT
+    story.at = story.state["run-3"].wait.deadline
+    story("deadline.fired", "run-3", deadline=story.at)
+    assert not story.state["run-3"].open and story.state["run-3"].outcome == "lost"
+
+    # Restart while waiting in backoff resets backoff and emits one follow (no duplicate when already in outbox).
+    story("task", "ask-1", brief="second", role="implement", repo="o/r")
+    rid = max((r.id for r in story.state.live(Run) if r.role == "implement"), key=hosts.seq)
+    story("run.started", rid, stream="/s/next.jsonl", pid=None, host=f"{CURSOR}:bc-2")
+    story.at = 2000.0
+    assert story("run.alive", rid, offset=200, progress="RUNNING", empty=True) == []
+    assert story.state[rid].refollow == 200 and story.state[rid].retries == 1
+
+    story.at = 2000.5
+    effects = story("daemon.started", "daemon", following=[])
+    assert story.state[rid].refollow is None and story.state[rid].retries == 0
+    assert story.state[rid].wait == Wait(deadline=2000.5 + RUN_LEASE)
+    assert effects.count(Effect("run.follow", {"run": rid, "stream": "/s/next.jsonl", "offset": 0})) == 1
+    assert Effect("run.check", {"run": rid}) in effects
+
+    story.at = 2010.0
+    effects2 = story("daemon.started", "daemon", following=[rid])
+    assert [e for e in effects2 if e.kind == "run.follow"] == []
