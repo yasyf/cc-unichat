@@ -15,7 +15,7 @@ from typing import Any
 
 from . import doc, reduce
 from .effects import executor
-from .hosts import PROFILES, run_fenced
+from .hosts import PROFILES
 from .model import OWNER, Decision, Effect, Event, Post, Run, State, Subject, Task, Undo, Wait
 from .reduce import HANDLERS, RULES, WAKE, Result, addressed, deliver, fold_posts, on, publish, redraw, settle, withdraw
 from .speak import unaddressed
@@ -227,7 +227,7 @@ class Repo:
 
 
 def repo(name: str) -> Repo:
-    return REPOS.get(name) or next((r for k, r in REPOS.items() if k.lower() == name.lower()), Repo(name, {}))
+    return REPOS.get(name) or Repo(name, {})
 
 
 def setting(name: str, key: str, default: bool) -> bool:
@@ -564,6 +564,37 @@ def report_refusal(state: State, id: Any, data: Mapping[str, Any]) -> str | None
     return why or (head_refusal(target, head, "mark it ready to land") if mark else None)
 
 
+def track_reported(
+    state: State, data: Mapping[str, Any], key: str, seq: int, change: Change | None = None, *, drop: bool = False
+) -> State:
+    if (work := task_of(state.subjects, rid := data.get("run"))) is None or work.needs.get("node") != "work":
+        return state
+    if not (run := state[rid]).open or reduce.task_stopped(state, run):
+        return state
+    prev = work.needs.get("reported")
+    by_pr = dict(prev["changes"]) if isinstance(prev, Mapping) and prev.get("run") == rid else {}
+    if drop:
+        if by_pr.get(key, {}).get("seq") != seq:
+            return state
+        by_pr.pop(key, None)
+        needs = {k: v for k, v in work.needs.items() if k != "reported"}
+        return state.put(replace(work, needs=needs | ({"reported": {"run": rid, "changes": by_pr}} if by_pr else {})))
+    if not isinstance(raw := data.get("head"), str):
+        return state
+    base = f"{change.repo}#{change.number}" if change is not None else key
+    cur = max((by_pr[k] for k in (key, base) if k in by_pr), key=lambda x: int(x.get("seq", 0)), default=None)
+    cur_seq, head = (int(cur.get("seq", 0)) if cur is not None else -1), raw.strip()
+    same = cur is not None and str(cur.get("head") or "").lower() == head.lower()
+    if seq < cur_seq and not same:
+        return state
+    if base != key:
+        by_pr.pop(base, None)
+    repo_name = (change.home or change.repo) if change is not None else key.partition("#")[0]
+    br = (change.branch if change is not None else None) or (cur.get("branch") if same and cur is not None else None)
+    by_pr[key] = {"repo": repo_name, "head": head, "seq": max(seq, cur_seq)} | ({"branch": br} if br else {})
+    return state.put(replace(work, needs={**work.needs, "reported": {"run": rid, "changes": by_pr}}))
+
+
 def apply_report(
     state: State, event: Event, change: Change, data: Mapping[str, Any], *, before: str = "", at_seq: int | None = None
 ) -> Result:
@@ -574,19 +605,7 @@ def apply_report(
     if at_seq is None and data.get("head", change.head) != change.head:
         change, judged = moved(change, data["head"], event)
         change, effects = replace(change, head_seq=seq), [*judged, read(change)]
-    if (
-        isinstance(raw_head := data.get("head"), str)
-        and (work := task_of(state.subjects, rid := data.get("run"))) is not None
-        and work.open
-        and work.needs.get("node") == "work"
-        and (run := state[rid]).open
-        and not run_fenced(state, run)
-    ):
-        prev = work.needs.get("reported")
-        by_pr = dict(prev["changes"]) if isinstance(prev, Mapping) and prev.get("run") == rid else {}
-        entry = {"repo": change.home or change.repo, "head": raw_head.strip()}
-        by_pr[change.id] = entry | ({"branch": change.branch} if change.branch else {})
-        state = state.put(replace(work, needs={**work.needs, "reported": {"run": rid, "changes": by_pr}}))
+    state = track_reported(state, data, change.id, seq, change)
     bound = data.get("head", change.head) == change.head
     new = [k for k in ("lead", "staging", "stored") if k in data and (seq >= change.head_seq or not getattr(change, k))]
     extra: dict[str, Any] = {k: tuple(data[k]) if k == "stored" else data[k] for k in new}
@@ -617,6 +636,9 @@ def reported(state: State, event: Event) -> Result:
             return apply_report(state, event, target, data)
         if err or not (PR_ID.fullmatch(id) and task_of(state.subjects, data.get("run")) and data.get("head")):
             return state, []
+        _, closed = by_number(state, found.repo, found.number)
+        if isinstance(raw := data.get("head"), str) and not any(c.head.lower() == raw.strip().lower() for c in closed):
+            state = track_reported(state, data, found.id, event.seq)
         report = {k: data[k] for k in REPORT_KEYS if k in data} | {"seq": event.seq}
         return state, [Effect("change.read", {"change": found.id, "head": data["head"], "report": report})]
     task, (name, _, number) = state[state[r := data["run"]].about], id.partition("#")
@@ -683,16 +705,21 @@ def apply_read(
 
 
 def reopened(state: State, event: Event, old: Change, data: Mapping[str, Any]) -> Result:
-    report, node = data["report"], data.get("node") or ""
-    if data.get("gone") or not node or not (rhead := report.get("head")) or data["head"] != rhead:
-        return state, []
+    report, node, base = data["report"], data.get("node") or "", f"{old.repo}#{old.number}"
+    at_seq = report.get("seq", event.seq)
+    if data.get("gone") or not node:
+        return track_reported(state, report, base, at_seq, drop=True), []
     live, closed = by_number(state, old.repo, old.number)
+    old_pr = any(c.node == node for c in closed) or (
+        live is None and any(not c.node for c in closed) and data.get("state") != "open"
+    )
+    if not (rhead := report.get("head")) or data["head"] != rhead:
+        return (track_reported(state, report, base, at_seq, drop=True) if old_pr else state), []
     if stale_run(report.get("run"), live, closed):
         return state, []
-    at_seq = report.get("seq", event.seq)
     if live is not None:
         if live.node and live.node != node or hold_refusal(state, live, report):
-            return state, []
+            return track_reported(state, report, base, at_seq, drop=True), []
         effects, before = [], live.head
         if rhead != live.head:
             if at_seq < live.head_seq:
@@ -703,8 +730,8 @@ def reopened(state: State, event: Event, old: Change, data: Mapping[str, Any]) -
             live, effects = apply_read(state, event, live, data, head_seq=at_seq)
         state, more = apply_report(state, event, live, report, before=before, at_seq=at_seq)
         return state, [*effects, *more]
-    if any(c.node == node for c in state.of(Change)) or any(not c.node for c in closed) and data["state"] != "open":
-        return state, []
+    if old_pr or any(c.node == node for c in state.of(Change)):
+        return track_reported(state, report, base, at_seq, drop=True), []
     if not (task := task_of(state.subjects, r := report.get("run"))):
         return state, []
     kw = {"id": f"{old.repo}#{old.number}.{event.seq}", "wait": None, "repo": old.repo, "number": old.number}
