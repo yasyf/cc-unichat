@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from . import doc, reduce
+from . import context, doc, reduce
 from .hosts import BOX, JOB, PROFILES, VALID_REPO, deps, job_errors, latest_run, parse_json, reachable, seq
 from .model import OWNER, Ask, Event, Lane, State, Subject, Task, until
 
@@ -19,6 +19,7 @@ TOP_KEYS = frozenset("deliverable kinds items edges limits".split())
 LIMIT_KEYS = frozenset(("workers", "jobs", "local"))
 WORKER_KEYS = frozenset("role repo effort command host ref".split())
 KIND_FIELDS = ("worker", "produces", "criteria", "checks", "verify")
+PROMPT_KEYS = ("criteria", "acceptance", "resources", "teardown")
 KIND_KEYS = frozenset(
     (*KIND_FIELDS, *"deliverable acceptance resources teardown card max_rework block_successors reviewer_role".split())
 )
@@ -33,7 +34,7 @@ FORBIDDEN_VERIFIER = frozenset(
     "deliverables advances pick words".split()
 )
 Chk = Callable[..., bool]
-Node = tuple[str, str, str, str | None, dict[str, Any]]
+Node = tuple[str, str, str | None, dict[str, Any]]
 
 
 class DriveError(ValueError):
@@ -148,9 +149,7 @@ def parse_worker(raw: Any, loc: str, chk: Chk) -> tuple[str | None, dict[str, An
     return (role, opts) if chk(role in VALID_ROLES, loc, f"unknown worker role {role!r}{hint}") else (None, opts)
 
 
-def resolve_checks(
-    eff: Mapping[str, Any], loc: str, chk: Chk, *, repo: str | None = None, local: bool = True
-) -> list[Node]:
+def parse_criteria(eff: Mapping[str, Any], loc: str, chk: Chk) -> tuple[list[dict[str, str]], list[str]]:
     crit, crefs, rc, acc = [], [], eff.get("criteria"), eff.get("acceptance")
     rows = [rc] if isinstance(rc, str) else rc if isinstance(rc, list | tuple) else None
     if isinstance(rc, Mapping):
@@ -159,10 +158,52 @@ def resolve_checks(
         for i, e in enumerate(rows or (), 1):
             if chk(bool(t := as_text(e)), loc, f"invalid criteria[{i - 1}]"):
                 cid = (text(e.get("id")) if isinstance(e, Mapping) else None) or f"c{i}"
-                crit.append({"id": cid, "text": t or ""})
-                crefs += [r] if isinstance(e, Mapping) and (r := text(e.get("check"))) else []
+                ref = text(e.get("check")) if isinstance(e, Mapping) else None
+                crit.append({"id": cid, "text": t or ""} | ({"check": ref} if ref else {}))
+                crefs += [ref] if ref else []
     if acc is not None and chk(isinstance(acc, list | tuple) and all(text(x) for x in acc), loc, "invalid acceptance"):
         crit += [{"id": f"c{i}", "text": x.strip()} for i, x in enumerate(acc, len(crit) + 1)]
+    return crit, crefs
+
+
+def effective_fields(state: State, work: Task) -> dict[str, Any]:
+    kname = work.needs.get("kind")
+    ln = state.subjects.get(work.lane) if kname else None
+    kf = ln.kinds.get(kname, {}).get("fields", {}) if isinstance(ln, Lane) else {}
+    over = work.needs.get("overrides") or {}
+    return {k: over[k] if k in over else kf[k] for k in KIND_KEYS if k in over or k in kf}
+
+
+def work_projection(state: State, work: Task) -> dict[str, Any]:
+    eff, out = effective_fields(state, work), {}
+    crit, _ = parse_criteria(eff, work.id, lambda ok, *_: ok)
+    kids = reduce.child_nodes(state, work)
+    seen = {(c["id"], c["text"]) for c in crit}
+    for k in kids:
+        if k.needs.get("node") == "review":
+            crit += [dict(c) for c in (k.needs.get("criteria") or ()) if (c["id"], c["text"]) not in seen]
+    chks = [
+        {"id": c.needs.get("check_id", c.id), "command": c.needs["command"], "host": c.needs.get("host", BOX)}
+        | ({"ref": ref} if (ref := c.needs.get("ref")) else {})
+        for c in kids
+        if c.needs.get("node") == "check" and "command" in c.needs
+    ]
+    if isinstance(ask := state.subjects.get(work.ask), Ask) and (goal := context.deliverable_of(ask)):
+        out["deliverable"] = goal
+    out |= ({"criteria": crit} if crit else {}) | ({"checks": chks} if chks else {})
+    if isinstance(res := eff.get("resources"), list | tuple) and res:
+        out["resources"] = list(res)
+    if isinstance(td := eff.get("teardown"), Mapping) and td:
+        out["teardown"] = dict(td)
+    elif td_t := text(td):
+        out["teardown"] = td_t
+    return out
+
+
+def resolve_checks(
+    eff: Mapping[str, Any], loc: str, chk: Chk, *, repo: str | None = None, local: bool = True
+) -> list[Node]:
+    crit, crefs = parse_criteria(eff, loc, chk)
 
     prod = eff.get("produces") if eff.get("produces") is not None else eff.get("deliverable")
     raw, verify, rrole = eff.get("checks"), eff.get("verify"), str(eff.get("reviewer_role") or "review")
@@ -200,7 +241,7 @@ def resolve_checks(
                 ex: dict[str, Any] = {"node": "check", "check_id": cid, "command": cmd, "host": hk or BOX}
                 ex |= {"ref": ref} if ref else {}
                 ex["fp"] = digest(ex | {"repo": r, "produces": prod})
-                nodes.append((f".check.{cid}", JOB, f"Check {{item}}:{cid}: {cmd}", r, ex))
+                nodes.append((f".check.{cid}", JOB, r, ex))
         elif chk(
             e.get("kind") in ("review", "verify", "judgment") or e.get("mode") == "verify",
             loc,
@@ -224,7 +265,7 @@ def resolve_checks(
         rc_t = [dict(c) for c in (jud or crit)]
         fp = digest({"role": rrole, "criteria": rc_t, "produces": prod, "verify": verify})
         rx = {"node": "review", "criteria": rc_t, "fp": fp, "isolated": True}
-        nodes.append((".review", rrole, "Review {item} against criteria", None, rx))
+        nodes.append((".review", rrole, None, rx))
     chk(not crit or bool(nodes), loc, f"criteria with no check or review on {loc}", "unverified_criteria")
     for cid in crefs:
         chk(cid in seen, loc, f"unknown check {cid!r} in criteria", "unverified_criteria")
@@ -386,7 +427,9 @@ def compile_drive(
         if role == JOB and text(cmd):
             needs |= {"command": cmd.strip(), "host": hk or BOX} | ({"ref": ref} if ref else {})
         if kspec:
-            needs |= {"kind": kname} | ({"overrides": ov} if (ov := {k: e[k] for k in KIND_KEYS if k in e}) else {})
+            needs["kind"] = kname
+        if ov := {k: e[k] for k in (KIND_KEYS if kspec else PROMPT_KEYS) if k in e}:
+            needs["overrides"] = ov
         grp = e.get("group") if isinstance(e.get("group"), str) else None
         tf = {"brief": brief, "needs": needs, "role": role or "", "repo": repo, "effort": effort, "priority": prio}
         tf |= {"group": grp, "advances": str(e.get("advances") or ""), "pick": str(e.get("pick") or "")}
@@ -445,8 +488,12 @@ def sync_nodes(
     children = [f"{work.id}{s}" for s, *_ in nodes]
     old_kids = work.needs.get("children") or ()
     old_g = old_kids[-1] if old_kids else work.id
-    for nid, (_, role, brief_t, repo, raw_ex) in zip(children, nodes):
-        brief = brief_t.format(item=item)
+    for nid, (_, role, repo, raw_ex) in zip(children, nodes):
+        brief = (
+            f"Check {item}:{raw_ex['check_id']}: {raw_ex['command']}"
+            if raw_ex["node"] == "check"
+            else f"Review {item} against criteria"
+        )
         lim = lims.get("jobs" if role == JOB else "workers")
         ex = raw_ex | ({"fence_seq": event.seq} if fencing else {}) | ({"pool_limit": lim} if lim else {})
         cur = state.subjects.get(nid)
@@ -569,9 +616,7 @@ def define_kind(state: State, event: Event) -> reduce.Result:
         t for t in state.of(Task) if t.lane == lane.id and t.needs.get("node") == "work" and t.needs.get("kind") == name
     ]
     for work in sorted(works, key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id)):
-        over = work.needs.get("overrides") or {}
-        eff = {k: over[k] if k in over else merged[k] for k in KIND_KEYS if k in over or k in merged}
-        nodes = resolve_checks(eff, work.id, lambda *_: True, repo=work.repo)
+        nodes = resolve_checks(effective_fields(state, work), work.id, lambda ok, *_: ok, repo=work.repo)
         state, e1, dirty, gate = sync_nodes(state, event, work, nodes, fencing=True)
         effects += e1
         if dirty:
@@ -579,5 +624,6 @@ def define_kind(state: State, event: Event) -> reduce.Result:
     if roots:
         state, f_eff = reduce.fence_dependents(state, event, roots, reopen=False)
         state, more = reduce.schedule(state, event)
-        effects += [*f_eff, *more]
+        state, settled = reduce.settle(state, lane.id, event)
+        effects += [*f_eff, *more, *settled]
     return state, effects

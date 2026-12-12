@@ -555,8 +555,8 @@ def rework_or_fail(
     hist = [*(work.needs.get("history") or ()), {"round": reworks, "node": node.id, "failures": failures}]
     if reworkable and reworks < cap:
         wn = {**work.needs, "reworks": reworks + 1, "failures": failures, "history": hist}
-        state, effects = state.put(replace(work, wait=OWNER, outcome=None, why=None, needs=wn)), []
-        for child in [node, *child_nodes(state, work, node.id)]:
+        state, effects = fence_task(state, event, work, needs=wn)
+        for child in child_nodes(state, work):
             state, more = fence_task(state, event, state[child.id])
             effects += more
         return sync_waits(state)[0], effects

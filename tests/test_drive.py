@@ -851,3 +851,316 @@ async def test_disposable_offline_store_cli_check_start_revise_and_stop(
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def test_worker_prompt_projects_deliverable_criteria_checks_resources_and_teardown_across_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "log.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> tuple[State, list[Effect]]:
+        nonlocal state
+        state, out = log.append(state, at, kind, subject, data)
+        return state, [e for _, e in out]
+
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    defn = {
+        "deliverable": "Benchmark engines and ship storage winner",
+        "kinds": {
+            "exp": {
+                "worker": "builder",
+                "criteria": ["Measure p99 latency"],
+                "checks": [{"id": "bench", "command": "pytest -q tests/bench"}],
+                "resources": [{"kind": "cloud-vm", "scope": "sandbox"}],
+                "teardown": {"owner": "ops-v1"},
+            }
+        },
+        "items": [
+            {"id": "e_inh", "kind": "exp", "brief": "Run inherited benchmark"},
+            {
+                "id": "e_over",
+                "kind": "exp",
+                "brief": "Run overridden benchmark",
+                "criteria": [{"id": "c1", "text": "Custom p99 target", "check": "bench"}],
+                "teardown": {"item": "cleanup"},
+            },
+            {
+                "id": "kindless",
+                "worker": {"role": "implement", "repo": "yasyf/cc-unichat", "effort": "high"},
+                "brief": "Implement winner",
+                "acceptance": ["All engine tests pass"],
+                "checks": {"deterministic": ["pytest -q tests/engine"], "judgment": ["No planner regressions"]},
+                "resources": [{"kind": "gpu-box", "name": "g1"}],
+                "teardown": "terminate g1 before exit",
+            },
+            {
+                "id": "cleanup",
+                "worker": "operator",
+                "brief": "Terminate sandbox VMs",
+                "after": ["e_over"],
+                "criteria": ["Confirm sandbox terminated"],
+                "verify": True,
+            },
+        ],
+    }
+    step(3.0, "drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    ask_id = f"ask-{s}"
+    e_inh, e_over, kindless, cleanup = (
+        f"task-{s}.e_inh",
+        f"task-{s}.e_over",
+        f"task-{s}.kindless",
+        f"task-{s}.cleanup",
+    )
+
+    # Retain children as single source for checks/review/gate on every work task.
+    for wid in (e_inh, e_over, kindless, cleanup):
+        n = state[wid].needs
+        assert not ({"checks", "review", "gate", "criteria"} & set(n))
+        assert n["children"]
+    assert state[cleanup].after == (state[e_over].needs["children"][-1],)
+
+    def worker_proj(tid: str) -> dict[str, Any]:
+        rid = live_run(state, tid)
+        raw = run.prompt(state, {"run": rid, "about": tid, "role": state[tid].role})
+        return json.loads(raw.decode())["projection"]
+
+    p_inh, p_over, p_kless = worker_proj(e_inh), worker_proj(e_over), worker_proj(kindless)
+    assert p_inh["deliverable"] == "Benchmark engines and ship storage winner"
+    assert p_inh["criteria"] == [{"id": "c1", "text": "Measure p99 latency"}]
+    assert p_inh["checks"] == [{"id": "bench", "command": "pytest -q tests/bench", "host": "box"}]
+    assert p_inh["resources"] == [{"kind": "cloud-vm", "scope": "sandbox"}]
+    assert p_inh["teardown"] == {"owner": "ops-v1"}
+
+    assert p_over["deliverable"] == "Benchmark engines and ship storage winner"
+    assert p_over["criteria"] == [{"id": "c1", "text": "Custom p99 target", "check": "bench"}]
+    assert p_over["checks"] == [{"id": "bench", "command": "pytest -q tests/bench", "host": "box"}]
+    assert p_over["resources"] == [{"kind": "cloud-vm", "scope": "sandbox"}]
+    assert p_over["teardown"] == {"item": "cleanup"}
+
+    assert p_kless["deliverable"] == "Benchmark engines and ship storage winner"
+    assert p_kless["criteria"] == [
+        {"id": "c1", "text": "All engine tests pass"},
+        {"id": "j1", "text": "No planner regressions"},
+    ]
+    assert p_kless["checks"] == [{"id": "check-1", "command": "pytest -q tests/engine", "host": "box"}]
+    assert p_kless["resources"] == [{"kind": "gpu-box", "name": "g1"}]
+    assert p_kless["teardown"] == "terminate g1 before exit"
+
+    # Top-level deliverable edit propagates to all workers.
+    step(4.0, "ask.deliverable", ask_id, {"deliverable": "Updated top-level deliverable"})
+    assert worker_proj(e_inh)["deliverable"] == "Updated top-level deliverable"
+    assert worker_proj(kindless)["deliverable"] == "Updated top-level deliverable"
+
+    # Kind revision updates inherited fields on e_inh and non-overridden fields on e_over, keeping e_over overrides.
+    step(
+        5.0,
+        "kind.defined",
+        "lane-a",
+        {
+            "name": "exp",
+            "criteria": ["Measure p95 and p99 latency"],
+            "checks": [{"id": "bench2", "command": "pytest -q tests/bench_v2"}],
+            "resources": [{"kind": "gpu-vm", "scope": "sandbox-v2"}],
+            "teardown": {"owner": "ops-v2"},
+        },
+    )
+    p_inh2, p_over2 = worker_proj(e_inh), worker_proj(e_over)
+    assert p_inh2["criteria"] == [{"id": "c1", "text": "Measure p95 and p99 latency"}]
+    assert p_inh2["checks"] == [{"id": "bench2", "command": "pytest -q tests/bench_v2", "host": "box"}]
+    assert p_inh2["resources"] == [{"kind": "gpu-vm", "scope": "sandbox-v2"}]
+    assert p_inh2["teardown"] == {"owner": "ops-v2"}
+
+    assert p_over2["criteria"] == [{"id": "c1", "text": "Custom p99 target", "check": "bench"}]
+    assert p_over2["checks"] == [{"id": "bench2", "command": "pytest -q tests/bench_v2", "host": "box"}]
+    assert p_over2["resources"] == [{"kind": "gpu-vm", "scope": "sandbox-v2"}]
+    assert p_over2["teardown"] == {"item": "cleanup"}
+
+    # Clearing kind resources/teardown removes them from inherited prompt while preserving item override.
+    step(6.0, "kind.defined", "lane-a", {"name": "exp", "resources": None, "teardown": None})
+    p_inh3, p_over3 = worker_proj(e_inh), worker_proj(e_over)
+    assert "resources" not in p_inh3 and "teardown" not in p_inh3
+    assert "resources" not in p_over3 and p_over3["teardown"] == {"item": "cleanup"}
+
+    # Isolated review prompt remains strictly isolated (no deliverable/resources/teardown leak).
+    step(7.0, "run.ended", live_run(state, e_over), {"outcome": "ok", "result": "bench done"})
+    step(8.0, "run.ended", live_run(state, f"{e_over}.check.bench2"), {"outcome": "ok", "result": "green"})
+    step(9.0, "run.ended", live_run(state, cleanup), {"outcome": "ok", "result": "all terminated"})
+    rev_id = f"{cleanup}.review"
+    v_payload = json.loads(
+        run.prompt(state, {"run": live_run(state, rev_id), "about": rev_id, "role": "review"}).decode()
+    )
+    assert set(v_payload) == {"artifact", "criteria", "verdict_format"}
+
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+
+@pytest.mark.anyio
+async def test_literal_braces_in_check_commands_survive_check_start_prompt_and_kind_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    find_cmd = "find . -name '*.py' -exec grep -l foo {} +"
+    awk_cmd = "awk '{sum += $1} END {print sum, \"{item}\"}' metrics.tsv"
+    rev_find_cmd = "find /tmp -type f -exec stat -c '%n' {} +"
+    rev_awk_cmd = 'awk \'{print $2, "{{literal}}", "{item}"}\' out.log'
+    defn = {
+        "deliverable": "Verify brace-heavy shell check commands verbatim",
+        "kinds": {
+            "scan": {
+                "worker": "builder",
+                "criteria": ["Scan passes"],
+                "checks": [
+                    {"id": "find_chk", "command": find_cmd},
+                    {"id": "awk_chk", "command": awk_cmd},
+                ],
+            }
+        },
+        "items": [
+            {"id": "a", "kind": "scan", "brief": "Run kind-inherited scan"},
+            {
+                "id": "b",
+                "worker": "builder",
+                "brief": "Run kindless brace checks",
+                "criteria": ["Braces preserved"],
+                "checks": [find_cmd, {"id": "awk_b", "command": awk_cmd}],
+            },
+            {"id": "after_b", "worker": "research", "brief": "Follow b", "after": ["b"]},
+        ],
+    }
+
+    # 1. Offline compile_drive + CLI ccu drive check succeed.
+    plan = drive.compile_drive(defn)
+    assert [i["id"] for i in plan["items"]] == ["a", "b", "after_b"]
+    chk = CliRunner().invoke(cli.main, ["drive", "check", json.dumps(defn)])
+    assert chk.exit_code == 0 and json.loads(chk.output)["ok"] is True
+
+    # 2. Real Daemon reducer start succeeds without refusal or silent task loss.
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {"run.start": noop, "run.stop": noop}, now=lambda: 100.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        assert "refused" not in st and set(st["tasks"]) == {"a", "b", "after_b"}
+        wa, wb = st["tasks"]["a"], st["tasks"]["b"]
+        assert daemon.state[f"{wa}.check.find_chk"].needs["command"] == find_cmd
+        assert daemon.state[f"{wa}.check.find_chk"].brief == f"Check a:find_chk: {find_cmd}"
+        assert daemon.state[f"{wa}.check.awk_chk"].needs["command"] == awk_cmd
+        assert daemon.state[f"{wa}.check.awk_chk"].brief == f"Check a:awk_chk: {awk_cmd}"
+        assert daemon.state[f"{wb}.check.check-1"].needs["command"] == find_cmd
+        assert daemon.state[f"{wb}.check.awk_b"].needs["command"] == awk_cmd
+        assert daemon.state[st["tasks"]["after_b"]].after == (f"{wb}.check.awk_b",)
+
+        # 3. Actual worker prompts see verbatim brace-heavy commands.
+        pa = json.loads(
+            run.prompt(daemon.state, {"run": live_run(daemon.state, wa), "about": wa, "role": "builder"}).decode()
+        )["projection"]
+        assert [c["command"] for c in pa["checks"]] == [find_cmd, awk_cmd]
+
+        # 4. Real kind.defined revision with brace-heavy commands succeeds verbatim without silent task loss.
+        rv = daemon.answer(
+            {
+                "kind": "kind.defined",
+                "subject": "lane-a",
+                "data": {
+                    "name": "scan",
+                    "checks": [
+                        {"id": "find_chk", "command": rev_find_cmd},
+                        {"id": "awk_new", "command": rev_awk_cmd},
+                    ],
+                },
+            }
+        )
+        assert "refused" not in rv and rv["revision"] == 2
+        assert daemon.state[f"{wa}.check.find_chk"].needs["command"] == rev_find_cmd
+        assert daemon.state[f"{wa}.check.find_chk"].brief == f"Check a:find_chk: {rev_find_cmd}"
+        assert daemon.state[f"{wa}.check.awk_new"].needs["command"] == rev_awk_cmd
+        assert daemon.state[f"{wa}.check.awk_new"].brief == f"Check a:awk_new: {rev_awk_cmd}"
+        assert daemon.state[f"{wa}.check.awk_chk"].outcome == "superseded"
+        pa2 = json.loads(
+            run.prompt(daemon.state, {"run": live_run(daemon.state, wa), "about": wa, "role": "builder"}).decode()
+        )["projection"]
+        assert [c["command"] for c in pa2["checks"]] == [rev_find_cmd, rev_awk_cmd]
+        assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+        assert Log(tmp_path / "log.db").replay(rebuild=True) == daemon.state
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            import asyncio
+
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+def test_rework_from_later_check_or_review_realigns_entire_child_chain_to_new_round() -> None:
+    defn = {
+        "deliverable": "Multi-check rework keeps round alignment across work, checks, and review",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "builder",
+                "brief": "Implement feature",
+                "criteria": ["All checks and review pass"],
+                "checks": [
+                    {"id": "c1", "command": "ruff check"},
+                    {"id": "c2", "command": "pytest -q"},
+                ],
+                "verify": True,
+                "max_rework": 2,
+            },
+            {"id": "ship", "worker": "rote", "brief": "Ship it", "after": ["impl"]},
+        ],
+    }
+    story = setup_lane_story()
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    w, c1, c2, rev, ship = (
+        f"task-{s}.impl",
+        f"task-{s}.impl.check.c1",
+        f"task-{s}.impl.check.c2",
+        f"task-{s}.impl.review",
+        f"task-{s}.ship",
+    )
+
+    # Round 0: c1 passes, c2 fails -> work AND c1, c2, rev ALL reopen & fence; ONLY work starts round 1!
+    story("run.ended", live_run(story.state, w), outcome="ok", result="art-r0")
+    story("run.ended", live_run(story.state, c1), outcome="ok", result="c1-r0")
+    eff_r1 = story("run.ended", live_run(story.state, c2), outcome="failed", result="c2-r0 failed")
+    assert [e.data["about"] for e in eff_r1 if e.kind == "run.start"] == [w]
+    assert all(story.state[tid].open for tid in (w, c1, c2, rev))
+    assert (story.state[c1].wait, story.state[c2].wait, story.state[rev].wait) == (until(w), until(c1), until(c2))
+
+    # Round 1: work -> c1 -> c2 -> review rejects reworkably -> ALL children reopen; ONLY work starts round 2!
+    eff_c1 = story("run.ended", live_run(story.state, w), outcome="ok", result="art-r1")
+    assert [e.data["about"] for e in eff_c1 if e.kind == "run.start"] == [c1]
+    eff_c2 = story("run.ended", live_run(story.state, c1), outcome="ok", result="c1-r1")
+    assert [e.data["about"] for e in eff_c2 if e.kind == "run.start"] == [c2]
+    eff_rv = story("run.ended", live_run(story.state, c2), outcome="ok", result="c2-r1")
+    assert [e.data["about"] for e in eff_rv if e.kind == "run.start"] == [rev]
+    bad_v = {"passed": False, "criteria": {"c1": {"passed": False, "evidence": "round 1 missed edge case"}}}
+    eff_r2 = story("run.ended", live_run(story.state, rev), outcome="ok", verdict=bad_v)
+    assert [e.data["about"] for e in eff_r2 if e.kind == "run.start"] == [w]
+    assert all(story.state[tid].open for tid in (w, c1, c2, rev))
+    assert (story.state[c1].wait, story.state[c2].wait, story.state[rev].wait) == (until(w), until(c1), until(c2))
+
+    # Round 2: review sees ONLY round 2 artifact and round 2 check results!
+    story("run.ended", live_run(story.state, w), outcome="ok", result="art-r2")
+    story("run.ended", live_run(story.state, c1), outcome="ok", result="c1-r2")
+    story("run.ended", live_run(story.state, c2), outcome="ok", result="c2-r2")
+    vin = drive.verifier_input(story.state, story.state[rev])
+    assert vin["artifact"] == "art-r2"
+    assert [(c["id"], c["result"]) for c in vin["checks"]] == [("c1", "c1-r2"), ("c2", "c2-r2")]
+    ok_v = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "round 2 checks and artifact verified"}}}
+    eff_ship = story("run.ended", live_run(story.state, rev), outcome="ok", verdict=ok_v)
+    assert [e.data["about"] for e in eff_ship if e.kind == "run.start"] == [ship]
+    assert dangling(story.state) == [] and stalled(story.state) == []
