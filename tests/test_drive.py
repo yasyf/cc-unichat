@@ -1232,10 +1232,13 @@ def test_stop_exhaustion_and_host_loss_never_leak_failed_or_negative_evidence(
         for e in eff_lost
         if e.kind == "run.start" and e.data["lane"] == "lane-a" and e.data["role"] != "owner"
     ] == [td]
+    assert hosts.dep_evidence(state, state[cons]) == []
     p_td_a = prompt_json(state, td)
-    assert "evidence" not in p_td_a["projection"] and "UNVERIFIED_LOSS_WORK" not in json.dumps(p_td_a)
+    ev_a = p_td_a["projection"]["evidence"]
+    assert len(ev_a) == 1 and ev_a[0]["result"] == "UNVERIFIED_LOSS_WORK"
+    assert ev_a[0]["unverified"] is True and ev_a[0]["gate_outcome"] == "lost"
 
-    # B: Host unstarted on review is NEVER negative evidence or rework; blocks consumer, runs teardown with no evidence!
+    # B: Host unstarted on review never reworks; blocks consumer, runs teardown with unverified work!
     w, c1, c2, rev, cons, td = start_item_drive("loss_rev", max_rework=2, block_successors=False)
     step("run.ended", live_run(state, w), {"outcome": "ok", "result": "UNVERIFIED_REV_WORK"})
     step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "ok"})
@@ -1246,10 +1249,13 @@ def test_stop_exhaustion_and_host_loss_never_leak_failed_or_negative_evidence(
     assert state[rev].outcome == "unstarted" and "history" not in state[w].needs
     assert hosts.blocked_by(state, state[cons]) == {rev: "unstarted"}
     assert [e.data["about"] for e in eff_un if e.kind == "run.start" and e.data["role"] != "owner"] == [td]
+    assert hosts.dep_evidence(state, state[cons]) == []
     p_td_b = prompt_json(state, td)
-    assert "evidence" not in p_td_b["projection"] and "UNVERIFIED_REV_WORK" not in json.dumps(p_td_b)
+    ev_b = p_td_b["projection"]["evidence"]
+    assert len(ev_b) == 1 and ev_b[0]["result"] == "UNVERIFIED_REV_WORK"
+    assert ev_b[0]["unverified"] is True and ev_b[0]["gate_outcome"] == "unstarted"
 
-    # C: Exhaustion on c2 blocks consumer, runs teardown with ZERO failed/unverified evidence in its prompt!
+    # C: Exhaustion on c2 blocks consumer, runs teardown with current-round unverified work and ZERO stale Round 0 data!
     w, c1, c2, rev, cons, td = start_item_drive("exhaust", max_rework=1)
     step("run.ended", live_run(state, w), {"outcome": "ok", "result": "FAIL_R0_WORK"})
     step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "ok"})
@@ -1260,11 +1266,14 @@ def test_stop_exhaustion_and_host_loss_never_leak_failed_or_negative_evidence(
     assert state[c2].outcome == "rejected" and state[rev].outcome == "rejected"
     assert hosts.blocked_by(state, state[cons]) == {rev: "rejected"}
     assert [e.data["about"] for e in eff_ex if e.kind == "run.start" and e.data["role"] != "owner"] == [td]
+    assert hosts.dep_evidence(state, state[cons]) == []
     p_td_c = prompt_json(state, td)
-    assert "evidence" not in p_td_c["projection"]
-    assert "FAIL_R0_WORK" not in json.dumps(p_td_c) and "FAIL_R1_WORK" not in json.dumps(p_td_c)
+    ev_c = p_td_c["projection"]["evidence"]
+    assert len(ev_c) == 1 and ev_c[0]["result"] == "FAIL_R1_WORK"
+    assert ev_c[0]["unverified"] is True and ev_c[0]["gate_outcome"] == "rejected"
+    assert "FAIL_R0_WORK" not in json.dumps(p_td_c)
 
-    # D: Stopping c2 does NOT rework, blocks consumer, runs teardown with ZERO unverified evidence in its prompt!
+    # D: Stopping c2 does NOT rework, blocks consumer, runs teardown with unverified current work!
     w, c1, c2, rev, cons, td = start_item_drive("stop_chk", max_rework=2)
     step("run.ended", live_run(state, w), {"outcome": "ok", "result": "STOPPED_WORK"})
     step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "ok"})
@@ -1273,8 +1282,11 @@ def test_stop_exhaustion_and_host_loss_never_leak_failed_or_negative_evidence(
     assert not state[w].open and state[w].needs["reworks"] == 0
     assert hosts.blocked_by(state, state[cons]) == {rev: "stopped"}
     assert [e.data["about"] for e in eff_st if e.kind == "run.start" and e.data["role"] != "owner"] == [td]
+    assert hosts.dep_evidence(state, state[cons]) == []
     p_td_d = prompt_json(state, td)
-    assert "evidence" not in p_td_d["projection"] and "STOPPED_WORK" not in json.dumps(p_td_d)
+    ev_d = p_td_d["projection"]["evidence"]
+    assert len(ev_d) == 1 and ev_d[0]["result"] == "STOPPED_WORK"
+    assert ev_d[0]["unverified"] is True and ev_d[0]["gate_outcome"] == "stopped"
 
     # E: Stale round check refuses an earlier-round closed gate when work is on a newer round.
     stale_work = Task(
@@ -1296,6 +1308,345 @@ def test_stop_exhaustion_and_host_loss_never_leak_failed_or_negative_evidence(
     assert hosts.dep_state(st_stale, "t-r") == "stale"
     assert not hosts.runnable(st_stale, stale_cons)
     assert hosts.dep_evidence(st_stale, stale_cons) == []
+    assert drive.verifier_input(st_stale, stale_rev)["artifact"] is None
+
+    assert Log(db).replay(rebuild=True) == state
+    assert dangling(state) == [] and stalled(state) == []
+    log.db.close()
+
+
+def test_failed_and_rejected_work_reaches_teardown_as_unverified_without_stale_rounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "teardown.db"
+    log, state = Log(db), State()
+    at = 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+
+    # 1. Failed work with checks/review: teardown sees launched VM with unverified label; consumer stays blocked.
+    defn_gated = {
+        "deliverable": "Cleanup after failed gated work",
+        "items": [
+            {
+                "id": "exp",
+                "worker": "builder",
+                "brief": "Launch VM and benchmark",
+                "criteria": ["Passes"],
+                "checks": [{"id": "bench", "command": "pytest"}],
+                "verify": True,
+                "resources": ["vm"],
+                "teardown": {"item": "td"},
+            },
+            {"id": "cons", "worker": "research", "brief": "Consume", "after": ["exp"]},
+            {"id": "td", "worker": "operator", "brief": "Teardown", "after": ["exp"]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn_gated})
+    s = state.seq
+    w, rev, cons, td = f"task-{s}.exp", f"task-{s}.exp.review", f"task-{s}.cons", f"task-{s}.td"
+    eff = step("run.ended", live_run(state, w), {"outcome": "failed", "result": "launched vm i-0def456 then crashed"})
+    assert [e.data["about"] for e in eff if e.kind == "run.start" and e.data["role"] != "owner"] == [td]
+    assert hosts.blocked_by(state, state[cons]) == {rev: "failed"} and hosts.dep_evidence(state, state[cons]) == []
+    p_td = prompt_json(state, td)
+    ev = p_td["projection"]["evidence"]
+    assert len(ev) == 1 and ev[0]["id"] == w and ev[0]["outcome"] == "failed"
+    assert ev[0]["result"] == "launched vm i-0def456 then crashed"
+    assert ev[0]["unverified"] is True and ev[0]["gate_outcome"] == "failed"
+
+    # 2. Plain failed work (no checks/review): teardown still receives launched VM with unverified label.
+    defn_plain = {
+        "deliverable": "Cleanup after failed plain work",
+        "items": [
+            {
+                "id": "plain",
+                "worker": "builder",
+                "brief": "Launch VM",
+                "resources": ["vm"],
+                "teardown": {"item": "td_plain"},
+            },
+            {"id": "cons_plain", "worker": "research", "brief": "Consume", "after": ["plain"]},
+            {"id": "td_plain", "worker": "operator", "brief": "Teardown", "after": ["plain"]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn_plain})
+    s2 = state.seq
+    wp, consp, tdp = f"task-{s2}.plain", f"task-{s2}.cons_plain", f"task-{s2}.td_plain"
+    eff2 = step("run.ended", live_run(state, wp), {"outcome": "failed", "result": "launched vm i-0def456 then crashed"})
+    assert [e.data["about"] for e in eff2 if e.kind == "run.start" and e.data["role"] != "owner"] == [tdp]
+    assert hosts.dep_evidence(state, state[consp]) == []
+    ev2 = prompt_json(state, tdp)["projection"]["evidence"]
+    assert len(ev2) == 1 and ev2[0]["id"] == wp and ev2[0]["outcome"] == "failed"
+    assert ev2[0]["result"] == "launched vm i-0def456 then crashed" and ev2[0]["unverified"] is True
+
+    # 3. Work rejected by checks after rework: teardown gets current-round VM with unverified label, no stale Round 0.
+    defn_rej = {
+        "deliverable": "Cleanup after check rejection",
+        "items": [
+            {
+                "id": "rej",
+                "worker": "builder",
+                "brief": "Launch VM and verify",
+                "criteria": ["Passes"],
+                "checks": [{"id": "unit", "command": "pytest"}],
+                "max_rework": 1,
+                "resources": ["vm"],
+                "teardown": {"item": "td_rej"},
+            },
+            {"id": "cons_rej", "worker": "research", "brief": "Consume", "after": ["rej"]},
+            {"id": "td_rej", "worker": "operator", "brief": "Teardown", "after": ["rej"]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn_rej})
+    s3 = state.seq
+    wr, cr, consr, tdr = f"task-{s3}.rej", f"task-{s3}.rej.check.unit", f"task-{s3}.cons_rej", f"task-{s3}.td_rej"
+    step("run.ended", live_run(state, wr), {"outcome": "ok", "result": "launched vm i-0stale000"})
+    step("run.ended", live_run(state, cr), {"outcome": "failed", "result": "r0 check failed"})
+    step("run.ended", live_run(state, wr), {"outcome": "ok", "result": "launched vm i-0def456"})
+    eff3 = step("run.ended", live_run(state, cr), {"outcome": "failed", "result": "r1 check failed"})
+    assert [e.data["about"] for e in eff3 if e.kind == "run.start" and e.data["role"] != "owner"] == [tdr]
+    assert hosts.dep_evidence(state, state[consr]) == []
+    p_tdr = prompt_json(state, tdr)
+    ev3 = p_tdr["projection"]["evidence"]
+    assert len(ev3) == 1 and ev3[0]["result"] == "launched vm i-0def456"
+    assert ev3[0]["unverified"] is True and ev3[0]["gate_outcome"] == "rejected"
+    assert ev3[0]["checks"][0]["outcome"] == "rejected" and ev3[0]["checks"][0]["result"] == "r1 check failed"
+    assert "i-0stale000" not in json.dumps(p_tdr) and "r0 check failed" not in json.dumps(p_tdr)
+
+    assert Log(db).replay(rebuild=True) == state
+    assert dangling(state) == [] and stalled(state) == []
+    log.db.close()
+
+
+def test_advisory_failure_reaches_isolated_reviewer_and_consumer_without_stale_rounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "advisory.db"
+    log, state = Log(db), State()
+    at = 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+
+    # 1. block_successors=False with rework + checks + isolated review + consumer.
+    defn = {
+        "deliverable": "Advisory check failure propagates to reviewer and consumer",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "builder",
+                "brief": "Implement change",
+                "criteria": [{"id": "c1", "text": "Tests pass"}],
+                "checks": [
+                    {"id": "lint", "command": "ruff check"},
+                    {"id": "unit", "command": "pytest -q"},
+                ],
+                "verify": True,
+                "max_rework": 1,
+                "block_successors": False,
+            },
+            {"id": "cons", "worker": "research", "brief": "Consume", "after": ["impl"]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    w, c1, c2, rev, cons = (
+        f"task-{s}.impl",
+        f"task-{s}.impl.check.lint",
+        f"task-{s}.impl.check.unit",
+        f"task-{s}.impl.review",
+        f"task-{s}.cons",
+    )
+    # Round 0 fails c2 -> reworks to Round 1.
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "R0_STALE_WORK"})
+    step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "R0_LINT"})
+    step("run.ended", live_run(state, c2), {"outcome": "failed", "result": "R0_OLD_FAIL"})
+    # Round 1 exhausts rework -> advisory failure reaches isolated reviewer with real failure outcome & text.
+    r1_art = json.dumps({"content": "R1_ARTIFACT", "thought_trail": "SECRET_TRACE"})
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": r1_art})
+    step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "R1_LINT_OK"})
+    eff_adv = step("run.ended", live_run(state, c2), {"outcome": "failed", "result": "3 tests failed"})
+    assert state[c2].outcome == "failed" and state[c2].needs.get("advised")
+    assert [e.data["about"] for e in eff_adv if e.kind == "run.start" and e.data["role"] != "owner"] == [rev]
+
+    p_rev = prompt_json(state, rev)
+    rev_raw = json.dumps(p_rev)
+    assert set(p_rev) == {"artifact", "criteria", "verdict_format", "checks"}
+    assert p_rev["artifact"] == {"content": "R1_ARTIFACT"}
+    assert p_rev["checks"] == [
+        {"id": "lint", "outcome": "ok", "result": "R1_LINT_OK"},
+        {"id": "unit", "outcome": "failed", "result": "3 tests failed", "advised": True},
+    ]
+    for leaked in ("SECRET_TRACE", "R0_STALE_WORK", "R0_LINT", "R0_OLD_FAIL"):
+        assert leaked not in rev_raw
+
+    # Review passes -> consumer STILL sees failed advisory check with '3 tests failed', never ok/None!
+    ok_v = {
+        "passed": True,
+        "summary": "acceptable with advisory test failures",
+        "criteria": {"c1": {"passed": True, "evidence": "reviewed advisory failures"}},
+    }
+    eff_cons = step("run.ended", live_run(state, rev), {"outcome": "ok", "verdict": ok_v})
+    assert [e.data["about"] for e in eff_cons if e.kind == "run.start" and e.data["role"] != "owner"] == [cons]
+    p_cons = prompt_json(state, cons)
+    cons_raw = json.dumps(p_cons)
+    ev = p_cons["projection"]["evidence"]
+    assert len(ev) == 1 and ev[0]["id"] == w and ev[0]["result"] == r1_art and ev[0]["unverified"] is True
+    assert [(c["id"], c["outcome"], c["result"], c.get("advised")) for c in ev[0]["checks"]] == [
+        ("lint", "ok", "R1_LINT_OK", None),
+        ("unit", "failed", "3 tests failed", True),
+    ]
+    for stale in ("R0_STALE_WORK", "R0_LINT", "R0_OLD_FAIL"):
+        assert stale not in cons_raw
+
+    # 2. Check-only advisory failure (no reviewer) + review advisory rejection (verify=True, max_rework=0).
+    defn_both = {
+        "deliverable": "Check-only and review advisory failures",
+        "items": [
+            {
+                "id": "chk_only",
+                "worker": "builder",
+                "brief": "Build",
+                "criteria": ["Tests pass"],
+                "checks": [{"id": "unit", "command": "pytest"}],
+                "verify": False,
+                "max_rework": 0,
+                "block_successors": False,
+            },
+            {"id": "cons_chk", "worker": "research", "brief": "Consume check-only", "after": ["chk_only"]},
+            {
+                "id": "rev_adv",
+                "worker": "builder",
+                "brief": "Build reviewed",
+                "criteria": [{"id": "c1", "text": "No regressions"}],
+                "verify": True,
+                "max_rework": 0,
+                "block_successors": False,
+            },
+            {"id": "cons_rev", "worker": "research", "brief": "Consume rev-adv", "after": ["rev_adv"]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn_both})
+    s2 = state.seq
+    wc, cc, consc = f"task-{s2}.chk_only", f"task-{s2}.chk_only.check.unit", f"task-{s2}.cons_chk"
+    wr, rr, consr = f"task-{s2}.rev_adv", f"task-{s2}.rev_adv.review", f"task-{s2}.cons_rev"
+
+    step("run.ended", live_run(state, wc), {"outcome": "ok", "result": "CHK_WORK"})
+    step("run.ended", live_run(state, cc), {"outcome": "failed", "result": "3 tests failed"})
+    ev_c = prompt_json(state, consc)["projection"]["evidence"]
+    assert len(ev_c) == 1 and ev_c[0]["result"] == "CHK_WORK" and ev_c[0]["gate_outcome"] == "failed"
+    assert ev_c[0]["checks"][0]["outcome"] == "failed" and ev_c[0]["checks"][0]["result"] == "3 tests failed"
+
+    step("run.ended", live_run(state, wr), {"outcome": "ok", "result": "REV_WORK"})
+    bad_v = {"passed": False, "criteria": {"c1": {"passed": False, "evidence": "regression in parser"}}}
+    step("run.ended", live_run(state, rr), {"outcome": "ok", "verdict": bad_v})
+    ev_r = prompt_json(state, consr)["projection"]["evidence"]
+    assert len(ev_r) == 1 and ev_r[0]["result"] == "REV_WORK" and ev_r[0]["gate_outcome"] == "rejected"
+    assert ev_r[0]["review"]["outcome"] == "rejected" and "regression in parser" in ev_r[0]["review"]["result"]
+    assert ev_r[0]["review"]["advised"] is True
+
+    assert Log(db).replay(rebuild=True) == state
+    assert dangling(state) == [] and stalled(state) == []
+    log.db.close()
+
+
+def test_reviewer_infra_failure_retries_as_loss_once_and_preserves_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "rev_infra.db"
+    log, state = Log(db), State()
+    at = 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+
+    def start(iid: str, *, max_rework: int = 2, block_successors: bool = False) -> tuple[str, ...]:
+        defn = {
+            "deliverable": f"Review infra {iid}",
+            "items": [
+                {
+                    "id": iid,
+                    "worker": "builder",
+                    "brief": "Produce output",
+                    "criteria": [{"id": "c1", "text": "Includes benchmark"}],
+                    "verify": True,
+                    "max_rework": max_rework,
+                    "block_successors": block_successors,
+                    "resources": ["vm"],
+                    "teardown": {"item": f"td_{iid}"},
+                },
+                {"id": f"cons_{iid}", "worker": "research", "brief": "Consume", "after": [iid]},
+                {"id": f"td_{iid}", "worker": "operator", "brief": "Teardown", "after": [iid]},
+            ],
+        }
+        step("drive.started", "lane-a", {"drive": defn})
+        s = state.seq
+        return f"task-{s}.{iid}", f"task-{s}.{iid}.review", f"task-{s}.cons_{iid}", f"task-{s}.td_{iid}"
+
+    # 1. API 529 retries once as loss (no rework/verdict); 2nd API 529 closes lost even with block_successors=False.
+    w, rev, cons, td = start("api529", max_rework=2, block_successors=False)
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "launched vm i-0rev529"})
+    r1 = live_run(state, rev)
+    eff1 = step("run.ended", r1, {"outcome": "failed", "result": "API Error: 529 overloaded"})
+    assert state[r1].outcome == "lost" and state[rev].open
+    assert not state[w].open and state[w].needs["reworks"] == 0 and "history" not in state[w].needs
+    assert [e.data["about"] for e in eff1 if e.kind == "run.start" and e.data["role"] != "owner"] == [rev]
+    r2 = live_run(state, rev)
+    assert r2 != r1 and prompt_json(state, rev)["artifact"] == "launched vm i-0rev529"
+
+    eff2 = step("run.ended", r2, {"outcome": "failed", "result": "API Error: 529 overloaded"})
+    assert state[r2].outcome == "lost" and state[rev].outcome == "lost" and not state[rev].needs.get("advised")
+    assert not state[w].open and state[w].needs["reworks"] == 0 and "history" not in state[w].needs
+    assert hosts.blocked_by(state, state[cons]) == {rev: "lost"} and hosts.dep_evidence(state, state[cons]) == []
+    assert [
+        e.data["about"]
+        for e in eff2
+        if e.kind == "run.start" and e.data["lane"] == "lane-a" and e.data["role"] != "owner"
+    ] == [td]
+    ev_td = prompt_json(state, td)["projection"]["evidence"]
+    assert len(ev_td) == 1 and ev_td[0]["result"] == "launched vm i-0rev529"
+    assert ev_td[0]["unverified"] is True and ev_td[0]["gate_outcome"] == "lost"
+
+    # 2. Retry after API 529 preserves explicit rejection (rework) and missing-verdict non-reworkable rejection.
+    w2, rev2, cons2, td2 = start("reject", max_rework=2, block_successors=True)
+    step("run.ended", live_run(state, w2), {"outcome": "ok", "result": "R0_DRAFT"})
+    step("run.ended", live_run(state, rev2), {"outcome": "failed", "result": "API Error: 529 overloaded"})
+    assert state[rev2].open and state[w2].needs["reworks"] == 0
+    bad_v = {"passed": False, "criteria": {"c1": {"passed": False, "evidence": "benchmark numbers missing"}}}
+    eff_rw = step("run.ended", live_run(state, rev2), {"outcome": "ok", "verdict": bad_v})
+    assert [e.data["about"] for e in eff_rw if e.kind == "run.start" and e.data["role"] != "owner"] == [w2]
+    assert state[w2].open and state[w2].needs["reworks"] == 1 and state[w2].needs["round"] == 1
+
+    # Round 1: plain text without structured verdict still rejects immediately (no retry, no rework).
+    step("run.ended", live_run(state, w2), {"outcome": "ok", "result": "R1_DRAFT"})
+    eff_plain = step("run.ended", live_run(state, rev2), {"outcome": "ok", "result": "Looks good to me!"})
+    assert state[rev2].outcome == "rejected" and state[w2].needs["reworks"] == 1
+    assert hosts.blocked_by(state, state[cons2]) == {rev2: "rejected"}
+    assert [e.data["about"] for e in eff_plain if e.kind == "run.start" and e.data["role"] != "owner"] == [td2]
+    p_td2 = prompt_json(state, td2)
+    assert p_td2["projection"]["evidence"][0]["result"] == "R1_DRAFT" and "R0_DRAFT" not in json.dumps(p_td2)
 
     assert Log(db).replay(rebuild=True) == state
     assert dangling(state) == [] and stalled(state) == []
