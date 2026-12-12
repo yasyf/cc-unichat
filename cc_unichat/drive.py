@@ -498,8 +498,10 @@ def compile_drive(
             if not chk(bool(text(res) or (isinstance(res, Mapping) and res)), iid, f"resources[{i}] is empty"):
                 continue
             td = res["teardown"] if isinstance(res, Mapping) and "teardown" in res else itd
-            if text(td):
-                continue
+            if (st := text(td)) is not None:
+                if st not in seen_ids:
+                    continue
+                td = {"item": st}
             lbl = res.strip() if isinstance(res, str) else str(res.get("name") or res.get("kind") or f"resources[{i}]")
             ow, tdi = (td.get("owner"), td.get("item")) if isinstance(td, Mapping) and td else (None, None)
             err = (

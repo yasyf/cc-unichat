@@ -131,8 +131,120 @@ def ancestors(state: State, task_id: str) -> set[str]:
     return seen
 
 
-def teardown_creators(task: Task) -> tuple[str, ...]:
-    return tuple(task.needs.get("creators") or task.needs.get("always_after") or ())
+def handoff_of(task: Task) -> str | None:
+    ref = task.needs.get("handoff_of") or task.needs.get("cleanup_handoff")
+    return ref if isinstance(ref, str) and ref else None
+
+
+def is_cleanup(task: Task) -> bool:
+    return bool(task.needs.get("always_after")) and handoff_of(task) is None
+
+
+def res_teardown(res: Any, default: Any) -> Mapping[str, Any]:
+    raw = res["teardown"] if isinstance(res, Mapping) and "teardown" in res else default
+    return {"item": s} if isinstance(raw, str) and (s := raw.strip()) else raw if isinstance(raw, Mapping) else {}
+
+
+def teardown_creators(task: Task, state: State | None = None) -> tuple[str, ...]:
+    if not is_cleanup(task):
+        return ()
+    if cs := task.needs.get("creators"):
+        return tuple(cs)
+    if state is not None and (item := task.needs.get("item")):
+        anc = ancestors(state, task.id)
+        found = [
+            t.id
+            for t in state.of(Task)
+            if t.id in anc
+            and t.needs.get("node") == "work"
+            and any(
+                res_teardown(r, t.needs.get("teardown")).get("item") == item for r in t.needs.get("resources") or ()
+            )
+        ]
+        if found:
+            return tuple(sorted(found, key=lambda i: (seq(i), i)))
+    return tuple(task.needs.get("always_after") or ())
+
+
+def creator_life(state: State, cid: str) -> int:
+    return int(t.needs.get("lifetime", 0)) if isinstance(t := state.subjects.get(cid), Task) else 0
+
+
+def handoff_scope(state: State, td: Task, ht: Task) -> dict[str, int]:
+    if isinstance(sc := ht.needs.get("creator_lifetimes"), Mapping):
+        return {str(k): int(v) for k, v in sc.items()}
+    if ht.open or td.needs.get("handoff") == ht.id:
+        return {str(c): 0 for c in (ht.needs.get("creators") or teardown_creators(td, state))}
+    return {}
+
+
+def bump_map(dst: dict[str, int], src: Mapping[str, int]) -> None:
+    for cid, life in src.items():
+        dst[cid] = max(dst.get(cid, -1), life)
+
+
+def run_scope(state: State, td: Task, run: Run) -> dict[str, int]:
+    if isinstance(scopes := td.needs.get("run_scopes"), Mapping) and isinstance(sc := scopes.get(run.id), Mapping):
+        return {str(k): int(v) for k, v in sc.items()}
+    rseq = seq(run.id)
+    if rseq >= int(td.needs.get("gen_seq", 0)):
+        return {c: creator_life(state, c) for c in teardown_creators(td, state)}
+    return {
+        c: 0
+        for c in teardown_creators(td, state)
+        if isinstance(t := state.subjects.get(c), Task)
+        and not t.open
+        and creator_life(state, c) == 0
+        and int(t.needs.get("fence_seq", 0)) <= rseq
+    }
+
+
+def cleanup_maps(state: State, td: Task) -> tuple[dict[str, int], dict[str, int]]:
+    if not is_cleanup(td):
+        return {}, {}
+    cleaned = {str(k): int(v) for k, v in (td.needs.get("cleaned") or {}).items()}
+    torn = {str(k): int(v) for k, v in (td.needs.get("torn") or {}).items()}
+    tracked, gen = any(k in td.needs for k in ("cleaned", "torn", "run_scopes")), int(td.needs.get("gen_seq", 0))
+    for r in state.of(Run):
+        if r.about == td.id and r.role != "judge" and r.held is None and (r.open or r.outcome != "unstarted"):
+            bump_map(torn, sc := run_scope(state, td, r))
+            if not tracked and not r.open and r.outcome == "ok" and seq(r.id) < gen:
+                bump_map(cleaned, sc)
+    for ht in state.of(Task):
+        if handoff_of(ht) == td.id:
+            bump_map(torn, sc := handoff_scope(state, td, ht))
+            if not ht.open and ht.outcome == "ok":
+                bump_map(cleaned, sc)
+    if not td.open and (not tracked or td.outcome == "stopped"):
+        cur = {cid: creator_life(state, cid) for cid in teardown_creators(td, state)}
+        bump_map(torn, cur)
+        if not tracked and td.outcome == "ok":
+            bump_map(cleaned, cur)
+    return cleaned, torn
+
+
+def uncleaned_creators(state: State, td: Task) -> list[str]:
+    cleaned = cleanup_maps(state, td)[0]
+    return [c for c in teardown_creators(td, state) if cleaned.get(c) != creator_life(state, c)]
+
+
+def unsettled_handoffs(state: State, td: Task) -> list[Task]:
+    hts = (t for t in state.of(Task) if handoff_of(t) == td.id and (t.open or t.outcome != "ok"))
+    return sorted(hts, key=lambda t: (seq(t.id), t.id))
+
+
+def live_cleanup_runs(state: State, task: Task) -> list[str]:
+    live = [r for r in state.live(Run) if r.role != "judge" and r.held is None]
+    if is_cleanup(task):
+        return [r.id for r in live if r.about == task.id]
+    life = creator_life(state, task.id)
+    return [
+        r.id
+        for r in live
+        if isinstance(td := state.subjects.get(r.about), Task)
+        and task.id in teardown_creators(td, state)
+        and run_scope(state, td, r).get(task.id) not in (None, life)
+    ]
 
 
 def terminal_dep(state: State, dep_id: str) -> bool:
@@ -143,7 +255,8 @@ def terminal_dep(state: State, dep_id: str) -> bool:
 
 
 def runnable(state: State, task: Task) -> bool:
-    return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
+    ok = task.open and task.wait.deadline is None and task.role != "parent"
+    return ok and not any(blockers(state, task)) and not live_cleanup_runs(state, task)
 
 
 def queued(state: State) -> list[Task]:
@@ -158,8 +271,16 @@ def queued(state: State) -> list[Task]:
 
 
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
+    stale: set[str] = set()
+    if is_cleanup(task):
+        cs, cleaned = teardown_creators(task, state), cleanup_maps(state, task)[0]
+        last = None if task.open else latest_run(state, task.id)
+        sc = run_scope(state, task, last) if last else {}
+        stale = {c for c in cs if cleaned.get(c) == creator_life(state, c) and (task.open or (sc and c not in sc))}
     rows: list[dict[str, Any]] = []
     for d in deps(task):
+        if stale and (d in stale or bool(ancestors(state, d) & stale)):
+            continue
         match state.subjects.get(d):
             case Task(wait=None) as dep:
                 last = latest_run(state, dep.id)
