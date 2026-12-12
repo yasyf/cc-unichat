@@ -601,11 +601,9 @@ def test_checked_criterion_grades_by_job_exit_and_prompts_show_criteria_and_chec
         {"id": "unit", "command": "pytest -q tests/unit", "host": "box"},
     ]
 
-    for tid in (w, c1, c2, rev, ship):
+    for tid, why in ((w, "once a run exists"), *((n, "required wait") for n in (c1, c2, rev, ship))):
         assert story("task.updated", tid, priority=99) == []
-        assert "cannot edit dependencies of drive node" in (
-            drive.reduce.RULES["task.updated"](story.state.subjects, tid, {"after": []}) or ""
-        )
+        assert why in (drive.reduce.RULES["task.updated"](story.state.subjects, tid, {"after": []}) or "")
     ask_id = story.state[w].ask
     assert "gated by" in (drive.reduce.RULES["task"](story.state.subjects, ask_id, {"after": [w]}) or "")
     assert "gated by" in (drive.reduce.RULES["task"](story.state.subjects, ask_id, {"after": [c1]}) or "")

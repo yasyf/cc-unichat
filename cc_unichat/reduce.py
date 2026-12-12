@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, replace
 from typing import Any
 
-from . import model, prcard
+from . import hosts, model, prcard
 from .doc import Change, Doc
 from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
@@ -998,10 +998,102 @@ def has_cycle(
     return node in reachable(start_deps, adj)
 
 
-def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, self_id: str | None = None) -> str | None:
+def terminal_unsatisfied(subjects: Mapping[str, Subject], dep_id: str) -> bool:
+    match subjects.get(dep_id):
+        case Decision() as d:
+            return not d.open and (d.answer is None or d.closed is not None)
+        case Task() as t:
+            if not t.open and t.outcome != "ok":
+                return True
+            return isinstance(w := subjects.get(t.needs.get("work") or ""), Task) and not w.open and w.outcome != "ok"
+        case _:
+            return False
+
+
+def started_teardowns(subjects: Mapping[str, Subject], target: Task) -> list[str]:
+    by_dep: dict[str, list[str]] = defaultdict(list)
+    tasks = [t for t in subjects.values() if isinstance(t, Task)]
+    for t in tasks:
+        for d in deps(t):
+            by_dep[d].append(t.id)
+    down = reachable((target.id,), by_dep.__getitem__)
+    started = {
+        r.about
+        for r in subjects.values()
+        if isinstance(r, Run) and r.role != "judge" and (r.held is None or r.started or r.finished)
+    }
+    return sorted(
+        t.id
+        for t in tasks
+        if t.id in down
+        and t.id != target.id
+        and (not t.open or t.id in started)
+        and hosts.need_deps(t, "always_after") & down
+    )
+
+
+def match_replacements(
+    subjects: Mapping[str, Subject], target: Task, new_ids: Sequence[str], *, allow_drop: Collection[str] = ()
+) -> tuple[dict[str, str] | None, str | None]:
+    cur, new_set = deps(target), set(new_ids)
+    req = hosts.required_waits(subjects, target) - set(allow_drop)
+    if not (missing := [d for d in cur if d in req and d not in new_set]):
+        return {}, None
+    locked, dk = hosts.need_deps(target, "always_after") | hosts.child_link(subjects, target), hosts.drive_key(target)
+    for old in missing:
+        old_s = subjects.get(old)
+        if old in locked or (isinstance(old_s, Task) and old_s.open and old_s.needs.get("for") == target.id):
+            return None, f"cannot drop required wait {old} on {target.id}"
+        if isinstance(old_s, Task) and dk is not None and hosts.drive_key(old_s) == dk:
+            return None, f"cannot replace internal drive dependency {old} on {target.id} (required wait)"
+        if not terminal_unsatisfied(subjects, old):
+            return None, f"cannot drop required wait {old} on {target.id}: dependency is not terminal unsatisfied"
+    added, rep = [d for d in new_ids if d not in set(cur)], {}
+    for cls, need in ((Decision, "open decision"), (Task, "valid task")):
+        if not (miss := [d for d in missing if isinstance(subjects.get(d), cls)]):
+            continue
+        cands = [d for d in added if isinstance(subjects.get(d), cls)]
+        for nd in cands:
+            s = subjects[nd]
+            if isinstance(s, Decision) and (not s.open or s.answer is not None):
+                return None, f"cannot replace decision with already-answered decision {nd}"
+            if terminal_unsatisfied(subjects, nd):
+                return None, f"replacement {nd} is already terminal unsatisfied"
+        if len(cands) < len(miss):
+            return None, f"cannot drop required wait(s) {', '.join(miss)} on {target.id} without {need} replacement"
+        rep.update(zip(miss, cands, strict=False))
+    return rep, None
+
+
+def rewrite_deps(
+    task: Task, rep: Mapping[str, str], after: Sequence[str] | None = None
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    na = tuple(dict.fromkeys(after if after is not None else (rep.get(d, d) for d in deps(task))))
+    needs = {k: v for k, v in task.needs.items() if k != "after"}
+    if rep:
+        for k in ("always_after", "required_after"):
+            if vs := needs.get(k):
+                needs[k] = list(dict.fromkeys(rep.get(d, d) for d in vs))
+        if isinstance(spec := needs.get("spec"), Mapping) and isinstance(sa := spec.get("after"), list):
+            sa2 = [rep.get(s, d) if isinstance(d, str) and (s := d.strip()) else d for d in sa]
+            needs["spec"] = {**spec, "after": list(dict.fromkeys(sa2))}
+    return na, needs
+
+
+def valid_deps(
+    subjects: Mapping[str, Subject],
+    lane: str | None,
+    after: Any,
+    self_id: str | None = None,
+    *,
+    check_cycle: bool = True,
+) -> str | None:
     if not isinstance(after, list | tuple) or not all(isinstance(d, str) and d for d in after):
         return "--after expects task or decision ids"
     ids = tuple(dict.fromkeys(after))
+    self_task = subjects.get(self_id) if self_id else None
+    always = hosts.need_deps(self_task, "always_after") if isinstance(self_task, Task) else set()
+    cur = set(deps(self_task)) if isinstance(self_task, Task) else set()
     for d in ids:
         if not isinstance(t := subjects.get(d), Task | Decision):
             return f"{'unknown ' if t is None else ''}dependency {d} is not a task or decision"
@@ -1016,10 +1108,16 @@ def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, se
         if isinstance(t, Task) and t.needs.get("node") in ("work", "check"):
             work = t if t.needs.get("node") == "work" else subjects.get(t.needs.get("work") or "")
             if isinstance(work, Task) and (kids := work.needs.get("children")) and kids[-1] != t.id:
-                return f"dependency {d} is gated by {kids[-1]}; depend on {kids[-1]}"
+                if not (isinstance(self_task, Task) and self_task.needs.get("work") == work.id and d in cur):
+                    return f"dependency {d} is gated by {kids[-1]}; depend on {kids[-1]}"
         if isinstance(t, Decision) and not t.open and (t.answer is None or t.closed is not None):
-            return f"dependency {d} is already closed without an answer"
-    return f"cyclic dependency involving {self_id}" if self_id and has_cycle(subjects, self_id, ids) else None
+            if d not in always and d not in cur:
+                return f"dependency {d} is already closed without an answer"
+    return (
+        f"cyclic dependency involving {self_id}"
+        if check_cycle and self_id and has_cycle(subjects, self_id, ids)
+        else None
+    )
 
 
 def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
@@ -1070,12 +1168,19 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
     if "priority" in data and type(data["priority"]) is not int:
         return "priority must be an integer"
     if "after" in data:
-        if t.needs.get("node") in ("work", "check", "review"):
-            return f"cannot edit dependencies of drive node {subject} via schedule; use ccu drive revise"
-        live = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.held is None and r.role != "judge")
-        if any(r.about == t.id for r in live):
+        st = State(subjects=subjects)
+        if any(
+            r.about == t.id and r.held is None and r.role != "judge" and not run_fenced(st, r) for r in st.live(Run)
+        ):
             return f"cannot change dependencies of {subject} once a run exists"
-        return valid_deps(subjects, t.lane, data["after"], t.id)
+        if tds := started_teardowns(subjects, t):
+            return (
+                f"cannot change dependencies of {subject}: "
+                f"downstream teardown already started or closed ({', '.join(tds)})"
+            )
+        if why := valid_deps(subjects, t.lane, data["after"], t.id):
+            return why
+        return match_replacements(subjects, t, tuple(dict.fromkeys(data["after"])))[1]
     return None
 
 
@@ -1121,10 +1226,14 @@ def task(state: State, event: Event) -> Result:
 
 @on("task.updated")
 def update_task(state: State, event: Event) -> Result:
-    data = event.data
-    fields = {k: data[k] for k in ("priority",) if k in data}
-    fields |= {"after": tuple(dict.fromkeys(data["after"]))} if "after" in data else {}
-    return schedule(state.put(replace(state[event.subject], **fields)), event)
+    data, task = event.data, state[event.subject]
+    fields: dict[str, Any] = {k: data[k] for k in ("priority",) if k in data}
+    if "after" in data:
+        new_ids = tuple(dict.fromkeys(data["after"]))
+        rep, _ = match_replacements(state.subjects, task, new_ids)
+        na, needs = rewrite_deps(task, rep or {}, after=new_ids)
+        fields |= {"after": na} | ({"needs": needs} if needs != task.needs else {})
+    return schedule(state.put(replace(task, **fields)), event)
 
 
 @on("task.stopped")

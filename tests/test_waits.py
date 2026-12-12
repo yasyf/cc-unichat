@@ -4,7 +4,7 @@ from typing import Any
 
 from click.testing import CliRunner
 
-from cc_unichat import cli, hosts, pages, run
+from cc_unichat import cli, hosts, pages, reduce, run
 from cc_unichat.hosts import BOX, JOB, blocked_by, dep_evidence, lane_caps
 from cc_unichat.model import OWNER, Run, until
 from cc_unichat.sim.grade import dangling, stalled
@@ -134,8 +134,13 @@ def test_stale_held_runs_cannot_start_after_decision_undo_withdrawal_or_rewire()
     assert not [r for r in story.state.live(Run) if r.about in (t_dep, t_rew)]
     assert pages.task_info(story.state, story.state[t_dep], ())[:2] == ("held", f"Blocked by {dec} (withdrawn)")
 
-    # Rewiring clears block and starts immediately.
-    eff_clear = story("task.updated", t_dep, after=[])
+    # Dropping a withdrawn approval without replacement is refused; explicit open-decision replacement works.
+    assert "required wait" in (reduce.RULES["task.updated"](story.state.subjects, t_dep, {"after": []}) or "")
+    story("decide", ask, doc=card_doc("Replacement card"))
+    dec2 = f"dec-{story.state.seq}"
+    story("task.updated", t_dep, after=[dec2])
+    assert story.state[t_dep].wait == until(dec2)
+    eff_clear = story("decision.answered", dec2, answer="Option A")
     assert any(e.kind == "run.start" and e.data["about"] == t_dep for e in eff_clear)
     assert_sound(story)
 

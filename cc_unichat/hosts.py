@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 import re
-from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -72,6 +72,45 @@ def valid_work(
 def deps(task: Task) -> tuple[str, ...]:
     raw = (*task.after, *(a if isinstance(a := task.needs.get("after"), list | tuple) else ()))
     return tuple(dict.fromkeys(d for d in raw if isinstance(d, str) and d))
+
+
+def need_deps(task: Task, *keys: str) -> set[str]:
+    return {d for k in keys for d in (task.needs.get(k) or ()) if isinstance(d, str) and d}
+
+
+def child_link(subjects: Mapping[str, Any], task: Task, kids: Sequence[str] | None = None) -> set[str]:
+    if task.needs.get("node") not in ("check", "review", "card"):
+        return set()
+    work = subjects.get(task.needs.get("work") or "")
+    ks = (work.needs.get("children") or ()) if kids is None and isinstance(work, Task) else (kids or ())
+    if isinstance(work, Task) and task.id in ks:
+        return {work.id if (i := ks.index(task.id)) == 0 else ks[i - 1]}
+    return set(deps(task))
+
+
+def compiled_deps(subjects: Mapping[str, Any], task: Task) -> set[str]:
+    cur, out = set(deps(task)), need_deps(task, "always_after", "required_after")
+    if task.needs.get("node") == "work" and isinstance(spec := task.needs.get("spec"), Mapping):
+        base = f"task-{seq(task.id)}."
+        for raw in spec.get("after") or ():
+            if isinstance(raw, str) and (d := raw.strip()):
+                w = subjects.get(f"{base}{d}")
+                out.add((w.needs["children"][-1] if w.needs.get("children") else w.id) if isinstance(w, Task) else d)
+    return out & cur
+
+
+def required_waits(subjects: Mapping[str, Any], task: Task) -> set[str]:
+    cur = set(deps(task))
+    req = compiled_deps(subjects, task) | child_link(subjects, task)
+    for d in cur:
+        s = subjects.get(d)
+        if (
+            isinstance(s, Decision)
+            or (isinstance(s, Task) and s.needs.get("node") == "card")
+            or (isinstance(s, Task) and s.open and s.needs.get("for") == task.id)
+        ):
+            req.add(d)
+    return req
 
 
 def generations(state: State) -> dict[str, int]:
