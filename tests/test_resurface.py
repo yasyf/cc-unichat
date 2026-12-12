@@ -1433,3 +1433,540 @@ def test_ordinary_post_cover_tracking_before_receipt_and_cross_surface_isolation
         st, _ = log.append(st, at, kind, subject, data)
     assert log.replay() == st and log.replay(rebuild=True).defects == {}
     assert not st["post-3"].folded and st["post-3"].cover is None
+
+
+def test_c1_c2_c1_late_c2_never_activates_duplicate_buttons_after_replace_refusal_or_restart(tmp_path: Path) -> None:
+    from cc_unichat import reduce
+    from cc_unichat.log import Log, unfired
+    from cc_unichat.model import State
+
+    def has_buttons(post: Post, state: State) -> bool:
+        drawn = asyncio.run(slack.Slack(unused, Path()).draw(post, state))
+        return any(b["type"] == "actions" for b in drawn.blocks)
+
+    def option_labels(post: Post, state: State) -> list[str]:
+        drawn = asyncio.run(slack.Slack(unused, Path()).draw(post, state))
+        return [e["text"]["text"] for b in drawn.blocks if b["type"] == "actions" for e in b["elements"]]
+
+    c1_ref = "https://acme.slack.com/archives/C1/p1700000000000100"
+    c2_ref = "https://acme.slack.com/archives/C2/p1700000000000200"
+    v1 = {"title": "Updated C1?", "blocks": [{"kind": "options", "options": [{"label": "X"}, {"label": "Y"}]}]}
+    v2 = {"title": "Final C1?", "blocks": [{"kind": "options", "options": [{"label": "P"}, {"label": "Q"}]}]}
+
+    for mode in ("plain", "replace_back", "replace_in_c2", "restart", "replace_restart", "refuse_fresh_c1"):
+        story = routed()
+        story("decide", "ask-1", doc=ASKED)
+        story("post.published", "post-3", ref=c1_ref, drawn="c1-v0")
+        c2_id = next(e.data["post"] for e in story("lane.configured", "lane-a", channel="C2") if e.kind == "publish")
+        if mode == "replace_in_c2":
+            story("decide", "ask-1", doc=v1, replaces="dec-3")
+        c1_fresh = next(e.data["post"] for e in story("lane.configured", "lane-a", channel="C1") if e.kind == "publish")
+
+        expected_opts = ["a", "b"]
+        if mode == "replace_in_c2":
+            expected_opts = ["X", "Y"]
+        elif mode == "replace_back":
+            assert story("decide", "ask-1", doc=v1, replaces="dec-3") == [Effect("publish", {"post": "post-3"})]
+            assert story.state[c2_id].folded is True and story.state[c2_id].cover == "post-3"
+            expected_opts = ["X", "Y"]
+        elif mode == "restart":
+            story.state = unfired(story.state, 1000.0)
+            story("daemon.started", "daemon")
+        elif mode == "replace_restart":
+            story("decide", "ask-1", doc=v1, replaces="dec-3")
+            story.state = unfired(story.state, 1000.0)
+            story("daemon.started", "daemon")
+            story("decide", "ask-1", doc=v2, replaces="dec-3")
+            expected_opts = ["P", "Q"]
+        elif mode == "refuse_fresh_c1":
+            story(
+                "effect.failed",
+                "f-c1",
+                kind="publish",
+                error="SlackRefused('invalid_blocks')",
+                refused={"post": c1_fresh},
+            )
+            story("decide", "ask-1", doc=v1, replaces="dec-3")
+            story(
+                "effect.failed",
+                "f-c1u",
+                kind="publish",
+                error="SlackRefused('invalid_blocks')",
+                refused={"post": "post-3"},
+            )
+            expected_opts = ["X", "Y"]
+
+        # Late C2 receipt must immediately fold C2 with link to C1, never activate buttons or displace C1.
+        assert story("post.published", c2_id, ref=c2_ref, drawn="c2-late") == [Effect("publish", {"post": c2_id})]
+        assert story.state[c2_id].folded is True and story.state[c2_id].cover == "post-3"
+        assert not has_buttons(story.state[c2_id], story.state)
+        assert not story.state["post-3"].folded and has_buttons(story.state["post-3"], story.state)
+        assert option_labels(story.state["post-3"], story.state)[:2] == expected_opts
+        assert reduce.active_card(story.state.subjects, story.state["dec-3"]) == story.state["post-3"]
+        drawn_c2 = asyncio.run(slack.Slack(unused, Path()).draw(story.state[c2_id], story.state))
+        assert drawn_c2.blocks[0]["elements"][0]["elements"][-2:] == [
+            {"type": "text", "text": "Folded: "},
+            {"type": "link", "url": c1_ref, "text": "a later post covers it"},
+        ]
+        # Repeat receipt for folded C2 converges with no further edits.
+        assert story("post.published", c2_id, ref=c2_ref, drawn="c2-folded") == []
+
+    # Separate obsolete decision destination covers from ordinary root cover validity.
+    sep = routed()
+    sep("decide", "ask-1", doc=ASKED)
+    sep("post.published", "post-3", ref=c1_ref)
+    c2_id = next(e.data["post"] for e in sep("lane.configured", "lane-a", channel="C2") if e.kind == "publish")
+    c1_fresh = next(e.data["post"] for e in sep("lane.configured", "lane-a", channel="C1") if e.kind == "publish")
+    sep("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Ordinary root 1"}]})
+    ord1 = f"post-{sep.state.seq}"
+    sep("post.published", ord1, ref="https://acme.slack.com/archives/C1/p1700000000000300")
+    sep("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Ordinary root 2"}]})
+    ord2 = f"post-{sep.state.seq}"
+    sep("post.published", ord2, ref="https://acme.slack.com/archives/C1/p1700000000000301")
+
+    assert reduce.valid_cover(sep.state, sep.state[c2_id], "post-3") == "post-3"
+    assert reduce.valid_cover(sep.state, sep.state["post-3"], c2_id) is None
+    assert reduce.valid_cover(sep.state, sep.state[c1_fresh], "post-3") is None
+    assert reduce.valid_cover(sep.state, sep.state[ord2], ord1) is None
+    assert reduce.valid_cover(sep.state, sep.state[ord1], ord2) == ord2
+
+    # Log replay round-trip for C1 -> C2 -> C1 -> replace -> late C2 keeps zero defects.
+    log = Log(tmp_path / "c1-c2-c1.db")
+    st = State()
+    for at, kind, subject, data in (
+        (0.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        (1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (2.0, "decide", "ask-1", {"doc": ASKED}),
+        (3.0, "post.published", "post-3", {"ref": c1_ref}),
+        (4.0, "lane.configured", "lane-a", {"channel": "C2"}),
+        (5.0, "lane.configured", "lane-a", {"channel": "C1"}),
+        (6.0, "decide", "ask-1", {"doc": v1, "replaces": "dec-3"}),
+        (7.0, "post.published", "post-5.dec-3", {"ref": c2_ref}),
+    ):
+        st, _ = log.append(st, at, kind, subject, data)
+    assert log.replay() == st and log.replay(rebuild=True).defects == {}
+    assert st["post-5.dec-3"].folded is True and st["post-5.dec-3"].cover == "post-3"
+    assert not st["post-3"].folded and option_labels(st["post-3"], st)[:2] == ["X", "Y"]
+
+
+def test_decision_doc_with_authored_status_converges_without_duplicate_blocks_across_receipts() -> None:
+    from cc_unichat import reduce
+    from cc_unichat.model import Event
+
+    opts_a = {"kind": "options", "options": [{"label": "a"}, {"label": "b"}]}
+    opts_x = {"kind": "options", "options": [{"label": "x"}, {"label": "y"}]}
+    auth1 = {"kind": "status", "state": "working", "text": "Staging checks green"}
+    auth2 = {"kind": "status", "state": "done", "text": "Ready to ship"}
+    c1_ref = "https://acme.slack.com/archives/C1/p1700000000000100"
+
+    for position in ("leading", "trailing"):
+        doc1 = {"title": "Ship?", "blocks": [auth1, opts_a] if position == "leading" else [opts_a, auth1]}
+        story = routed()
+        story("decide", "ask-1", doc=doc1)
+
+        # 4 publish receipts must produce zero repeated edits and preserve authored status once.
+        for i in range(4):
+            assert story("post.published", "post-3", ref=c1_ref, drawn=f"r-{i}") == []
+            assert story.state["post-3"].doc == doc1
+            assert [b for b in story.state["post-3"].doc["blocks"] if b.get("kind") == "status"] == [auth1]
+
+        # Resurface appends dynamic status; 4 more receipts preserve both authored & dynamic without duplicating.
+        due = story.state["dec-3"].wait.deadline
+        story.at = due
+        assert story("deadline.fired", "dec-3", deadline=due) == [Effect("publish", {"post": "post-3"})]
+        expected_statuses = [b for b in story.state["post-3"].doc["blocks"] if b.get("kind") == "status"]
+        assert len(expected_statuses) == 2 and expected_statuses[0] == auth1
+        dyn = expected_statuses[1]
+        for i in range(4):
+            assert story("post.published", "post-3", ref=c1_ref, drawn=f"res-{i}") == []
+            assert [b for b in story.state["post-3"].doc["blocks"] if b.get("kind") == "status"] == [auth1, dyn]
+
+        # Direct card_doc idempotence check.
+        assert reduce.card_doc(story.state["post-3"], doc1) == story.state["post-3"].doc
+
+        # Replace keeping same authored status, changing authored status, and removing authored status.
+        for next_auth, expected_tail in (
+            (auth1, [auth1, dyn]),
+            (auth2, [auth2, dyn]),
+            (None, [dyn]),
+        ):
+            blocks = ([next_auth, opts_x] if position == "leading" else [opts_x, next_auth]) if next_auth else [opts_x]
+            next_doc = {"title": "Ship revised?", "blocks": blocks}
+            assert story("decide", "ask-1", doc=next_doc, replaces="dec-3") == [Effect("publish", {"post": "post-3"})]
+            assert [b for b in story.state["post-3"].doc["blocks"] if b.get("kind") == "status"] == expected_tail
+            for i in range(4):
+                assert story("post.published", "post-3", ref=c1_ref, drawn=f"rep-{i}") == []
+                assert [b for b in story.state["post-3"].doc["blocks"] if b.get("kind") == "status"] == expected_tail
+
+    # slack.uncovered unfolding a card with authored + dynamic status also converges without duplicates.
+    unc = routed()
+    doc_auth = {"title": "Pick?", "blocks": [auth1, opts_a]}
+    unc("decide", "ask-1", doc=doc_auth)
+    unc("post.published", "post-3", ref=c1_ref)
+    due = unc.state["dec-3"].wait.deadline
+    unc.at = due
+    unc("deadline.fired", "dec-3", deadline=due)
+    unc("post.published", "post-3", ref=c1_ref, drawn="res")
+    dyn_block = unc.state["post-3"].doc["blocks"][-1]
+    pending_c2 = Post(id="post-9.dec-3", wait=OWNER, about="dec-3", channel="C2", doc=doc_auth, at=due + 1.0)
+    before = unc.state.put(replace(unc.state["post-3"], folded=True, cover=pending_c2.id), pending_c2)
+    after = before.put(replace(pending_c2, wait=None, returned=("refused",)))
+    unfolded, effs = slack.uncovered(before, after, Event(99, due + 2.0, "effect.failed", "e1", {}), [])
+    assert effs == [Effect("publish", {"post": "post-3"})]
+    assert [b for b in unfolded["post-3"].doc["blocks"] if b.get("kind") == "status"] == [auth1, dyn_block]
+
+
+def test_web_moved_lane_explicit_slack_thread_and_confirmed_link_preserve_place_and_protect_root() -> None:
+    from cc_unichat import curate, reduce, web
+
+    root_ref = "https://acme.slack.com/archives/C1/p1700000000000100"
+    a_ref = "https://acme.slack.com/archives/C1/p1700000000000200?thread_ts=1700000000.000100&cid=C1"
+    b_ref = "https://acme.slack.com/archives/C1/p1700000000000300?thread_ts=1700000000.000100&cid=C1"
+
+    for target_kind in ("url", "root_id", "reply_id", "implicit"):
+        story = routed()
+        story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Root update"}]}, apart=True)
+        root_id = f"post-{story.state.seq}"
+        story("post.published", root_id, ref=root_ref)
+
+        story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Thread update A"}]}, to=root_id)
+        post_a = f"post-{story.state.seq}"
+        story("post.published", post_a, ref=a_ref)
+
+        # Move lane to web/ dashboard.
+        story("lane.configured", "lane-a", channel="web/lane-a")
+        assert story.state["lane-a"].channel == "web/lane-a"
+
+        # Explicit Slack thread target (or implicit via --withdraws A) keeps Slack place and folds A on confirm.
+        to_arg = {"url": root_ref, "root_id": root_id, "reply_id": post_a, "implicit": None}[target_kind]
+        kw = {"to": to_arg} if to_arg is not None else {}
+        story("lane.asked", "lane-a", text="Follow-up on thread")
+        ask_b = f"ask-{story.state.seq}"
+        say_effs = story(
+            "say",
+            ask_b,
+            doc={"blocks": [{"kind": "text", "text": "Thread update B"}]},
+            withdraws=post_a,
+            **kw,
+        )
+        post_b = next(e.data["post"] for e in say_effs if e.kind == "publish")
+        assert story.state[post_b].channel == "web/lane-a"
+        assert not story.state[post_b].where.startswith("web/")
+        assert reduce.post_channel(story.state[post_b]) == "C1"
+        assert reduce.post_place(story.state[post_b]) == "C1/1700000000000100" == reduce.post_place(story.state[post_a])
+        assert slack.target(story.state[post_b])[:2] == ["reply", "--url"]
+
+        assert story("post.published", post_b, ref=b_ref) == [Effect("publish", {"post": post_a})]
+        assert story.state[post_a].folded is True and story.state[post_a].cover == post_b
+        assert not story.state[post_b].folded and not story.state[root_id].folded
+        assert reduce.post_channel(story.state[post_b]) == "C1"
+        assert reduce.post_place(story.state[post_b]) == "C1/1700000000000100"
+        assert [p.id for p in curate.shown(story.state, "lane-a")] == [root_id, post_b]
+
+        # Reply in thread must never fold its root via --withdraws or curate.
+        story(
+            "say",
+            "ask-1",
+            doc={"blocks": [{"kind": "text", "text": "Reply targeting root"}]},
+            to=root_ref,
+            withdraws=root_id,
+        )
+        post_c = f"post-{story.state.seq}"
+        c_ref = "https://acme.slack.com/archives/C1/p1700000000000400?thread_ts=1700000000.000100&cid=C1"
+        assert story("post.published", post_c, ref=c_ref) == []
+        assert not story.state[root_id].folded
+
+        # Confirmed Slack link with web/ lane channel (even with to=None or to="web/1") still determines Slack place.
+        confirmed_root = Post(
+            id="post-880",
+            wait=None,
+            about=ask_b,
+            channel="web/lane-a",
+            to="web/1",
+            doc={"blocks": [{"kind": "text", "text": "Other ask Slack root"}]},
+            at=5.0,
+            ref="https://acme.slack.com/archives/C1/p1700000000000500",
+        )
+        confirmed_reply = Post(
+            id="post-881",
+            wait=None,
+            about="ask-1",
+            channel="web/lane-a",
+            to=None,
+            doc={"blocks": [{"kind": "text", "text": "Confirmed Slack thread reply"}]},
+            at=6.0,
+            ref="https://acme.slack.com/archives/C1/p1700000000000550?thread_ts=1700000000.000100&cid=C1",
+        )
+        story.state = story.state.put(confirmed_root, confirmed_reply)
+        assert reduce.post_channel(confirmed_root) == "C1" and reduce.post_place(confirmed_root) == "root:C1"
+        assert (
+            reduce.post_channel(confirmed_reply) == "C1" and reduce.post_place(confirmed_reply) == "C1/1700000000000100"
+        )
+        assert (
+            reduce.fold_blocked(story.state.subjects, story.state[root_id], (root_id,), confirmed_root.id) is not None
+        )
+        assert story("curated", "lane-a", fold=[root_id], covers={root_id: confirmed_root.id}) == []
+        assert not story.state[root_id].folded
+
+        # Withdrawing B's ask removes the same-place cover and restores A.
+        wd_effs = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Drop B"}]}, withdraws=ask_b)
+        assert Effect("publish", {"post": post_b}) in wd_effs
+        assert Effect("publish", {"post": post_a}) in wd_effs
+        assert story.state[post_b].folded is True
+        assert not story.state[post_a].folded and story.state[post_a].cover is None
+
+    # Confirm web.published does NOT intercept explicit Slack thread target on a web/ lane.
+    w_story = routed()
+    w_story("lane.configured", "lane-a", channel="web/lane-a")
+    w_story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Web root"}]}, apart=True)
+    web_post = f"post-{w_story.state.seq}"
+    assert asyncio.run(web.published("w1", Effect("publish", {"post": web_post}), w_story.state))[:2] == (
+        "post.published",
+        web_post,
+    )
+
+
+def test_restart_edit_receipt_recovers_missing_root_once_and_handles_newly_added_mention_without_loops(
+    tmp_path: Path,
+) -> None:
+    from cc_unichat.log import Log, unfired
+    from cc_unichat.model import State
+
+    thread = "https://acme.slack.com/archives/C1/p1700000000000100"
+    legacy_ref = f"{thread[:-3]}200?thread_ts=1700000000.000100&cid=C1"
+    mention_ref = "https://acme.slack.com/archives/C1/p1700000000000300"
+    c1_root = "https://acme.slack.com/archives/C1/p1700000000000400"
+
+    # 1. Promoted root loses its deadline on log.unfired + daemon.started -> edit receipt recovers it exactly once.
+    story = Story()
+    story("owner.said", thread, text="ship it", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("decide", "ask-1", doc=ASKED)
+    story.state = story.state.put(replace(story.state["post-3"], to=thread, broadcast=True))
+    story("post.published", "post-3", ref=legacy_ref)
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Needs {dec-3|which one}."}]})
+    mention = f"post-{story.state.seq}"
+    promo = f"{mention}.dec-3"
+    assert story("post.published", mention, ref=mention_ref) == [Effect("publish", {"post": promo})]
+
+    story.state = unfired(story.state, 1000.0)
+    story("daemon.started", "daemon")
+    assert not story.state[promo].open and story.state[promo].ref is None
+
+    # First edit receipt recovers promo once; repeated edit receipts do not loop or duplicate.
+    assert story("post.published", mention, ref=mention_ref, drawn="edit-1") == [Effect("publish", {"post": promo})]
+    assert story.state[promo].open and story.state[promo].ref is None
+    assert story("post.published", mention, ref=mention_ref, drawn="edit-2") == []
+    assert story("post.published", mention, ref=mention_ref, drawn="edit-3") == []
+
+    # Confirmed promo folds legacy card and redraws mention; post-redraw receipt emits nothing.
+    assert story("post.published", promo, ref=c1_root) == [
+        Effect("publish", {"post": "post-3"}),
+        Effect("publish", {"post": mention}),
+    ]
+    assert story("post.published", mention, ref=mention_ref, drawn="edit-after-confirm") == []
+
+    # 2. Initial root post-3 lost on log.unfired + daemon.started -> edit receipt on existing mention recovers post-3.
+    init = routed()
+    init("decide", "ask-1", doc=ASKED)
+    init("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "See {dec-3|which one}."}]})
+    m_init = f"post-{init.state.seq}"
+    assert init("post.published", m_init, ref=mention_ref) == []
+    init.state = unfired(init.state, 1000.0)
+    init("daemon.started", "daemon")
+    assert not init.state["post-3"].open and init.state["post-3"].ref is None
+    assert init("post.published", m_init, ref=mention_ref, drawn="e1") == [Effect("publish", {"post": "post-3"})]
+    assert f"{m_init}.dec-3" not in init.state.subjects and init.state["post-3"].open
+    assert init("post.published", m_init, ref=mention_ref, drawn="e2") == []
+
+    # 3. Newly added mention on an already-published post creates missing root once without loops.
+    added = Story()
+    added("owner.said", thread, text="ship it", channel="C1")
+    added("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    added("decide", "ask-1", doc=ASKED)
+    added.state = added.state.put(replace(added.state["post-3"], to=thread, broadcast=True))
+    added("post.published", "post-3", ref=legacy_ref)
+    added("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Initial update without mention."}]})
+    edited_post = f"post-{added.state.seq}"
+    assert added("post.published", edited_post, ref=mention_ref, drawn="v0") == []
+    assert f"{edited_post}.dec-3" not in added.state.subjects
+
+    # Post doc is edited to newly mention dec-3; edit receipt promotes once and never loops.
+    new_doc = {"blocks": [{"kind": "text", "text": "Now waiting on {dec-3|which one}."}]}
+    added.state = added.state.put(replace(added.state[edited_post], doc=new_doc))
+    new_promo = f"{edited_post}.dec-3"
+    assert added("post.published", edited_post, ref=mention_ref, drawn="v1") == [Effect("publish", {"post": new_promo})]
+    assert added.state[new_promo].channel == "C1" and added.state[new_promo].open
+    assert added("post.published", edited_post, ref=mention_ref, drawn="v2") == []
+    assert added("post.published", new_promo, ref=c1_root) == [
+        Effect("publish", {"post": "post-3"}),
+        Effect("publish", {"post": edited_post}),
+    ]
+    assert added("post.published", edited_post, ref=mention_ref, drawn="v3") == []
+
+    # 4. Log replay round-trip for unfired + daemon.started + edit receipt recovery keeps zero defects.
+    log = Log(tmp_path / "restart-edit.db")
+    st = State()
+    for at, kind, subject, data in (
+        (0.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        (1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (2.0, "decide", "ask-1", {"doc": ASKED}),
+        (3.0, "say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "Waiting on {dec-3|which one}."}]}}),
+        (200.0, "post.published", "post-4", {"ref": mention_ref}),
+    ):
+        st, _ = log.append(st, at, kind, subject, data)
+    st = log.replay(rebuild=True)
+    assert not st["post-3"].open and st["post-3"].ref is None
+    st, _ = log.append(st, 205.0, "daemon.started", "daemon", {})
+    st, rec_effs = log.append(st, 206.0, "post.published", "post-4", {"ref": mention_ref, "drawn": "e1"})
+    assert [e for _, e in rec_effs] == [Effect("publish", {"post": "post-3"})]
+    st, noop_effs = log.append(st, 207.0, "post.published", "post-4", {"ref": mention_ref, "drawn": "e2"})
+    assert noop_effs == []
+    assert log.replay() == st and log.replay(rebuild=True).defects == {}
+
+
+def test_seeded_moves_replaces_refusals_restarts_and_undo_preserve_card_and_cover_invariants() -> None:
+    import random
+
+    from cc_unichat import reduce
+    from cc_unichat.log import unfired
+    from cc_unichat.model import State, Undo
+
+    def drawn_actions(post: Post, state: State) -> list[str]:
+        drawn = asyncio.run(slack.Slack(unused, Path()).draw(post, state))
+        return [e["action_id"] for b in drawn.blocks if b["type"] == "actions" for e in b["elements"]]
+
+    channels = ("C1", "C2", "C3", "web/lane-a")
+
+    for seed in range(40):
+        rng = random.Random(seed)
+        story = routed()
+        auth = {"kind": "status", "state": "working", "text": f"Seed {seed} check"}
+        base_doc = {
+            "title": "Pick?",
+            "blocks": [auth, {"kind": "options", "options": [{"label": "a"}, {"label": "b"}]}],
+        }
+        story("decide", "ask-1", doc=base_doc)
+        ref_seq = 100
+        had_slack_confirm = False
+
+        def check_step(effects: list[Effect], *, allow_zero_slack: bool = False) -> None:
+            pubs = [e.data["post"] for e in effects if e.kind == "publish"]
+            assert len(pubs) == len(set(pubs)), (seed, pubs)
+
+            dec = story.state["dec-3"]
+            slack_cards = [
+                p
+                for p in story.state.of(Post)
+                if p.about == "dec-3" and p.ref and not p.gone and reduce.post_channel(p) != "web/"
+            ]
+            unfolded = [p for p in slack_cards if not p.folded]
+            actionable = [p for p in slack_cards if drawn_actions(p, story.state)]
+            if dec.open:
+                assert len(unfolded) <= 1, (seed, [(p.id, p.channel, p.folded, p.cover) for p in slack_cards])
+                assert len(actionable) <= 1, (seed, [p.id for p in actionable])
+                if had_slack_confirm and not allow_zero_slack:
+                    assert len(unfolded) == 1 and len(actionable) == 1, (seed, slack_cards)
+                for p in actionable:
+                    assert not any(a.endswith(":undo") for a in drawn_actions(p, story.state))
+            elif dec.answer is not None and dec.closed is None:
+                has_undo = reduce.undo_until(story.state, "dec-3") is not None
+                for p in slack_cards:
+                    acts = drawn_actions(p, story.state)
+                    if p.folded or not has_undo:
+                        assert acts == [], (seed, p.id, acts)
+                    else:
+                        assert all(a.endswith(":undo") for a in acts) and len(acts) == 1, (seed, p.id, acts)
+            else:
+                for p in slack_cards:
+                    assert drawn_actions(p, story.state) == [], (seed, p.id)
+
+        # Confirm initial C1 root first on half the seeds, leave pending on the other half.
+        if seed % 2 == 0:
+            ref_seq += 1
+            eff = story("post.published", "post-3", ref=f"https://acme.slack.com/archives/C1/p1700000000000{ref_seq}")
+            had_slack_confirm = True
+            check_step(eff)
+
+        for step in range(45):
+            story.at += 1.0
+            dec = story.state["dec-3"]
+            cards = [p for p in story.state.of(Post) if p.about == "dec-3" and not p.gone]
+            pending = [p for p in cards if not p.ref]
+            confirmed = [p for p in cards if p.ref]
+            action = rng.choice(
+                [
+                    "move",
+                    "move",
+                    "replace",
+                    "publish_pending",
+                    "publish_pending",
+                    "publish_edit",
+                    "refuse",
+                    "exhaust",
+                    "resurface",
+                    "restart",
+                ]
+            )
+            effs: list[Effect] = []
+            if action == "move":
+                ch = rng.choice(channels)
+                effs = story("lane.configured", "lane-a", channel=ch)
+            elif action == "replace" and dec.open:
+                opt = {"kind": "options", "options": [{"label": f"o{step}a"}, {"label": f"o{step}b"}]}
+                use_auth = rng.choice([None, auth, {"kind": "status", "state": "done", "text": f"v{step}"}])
+                blks = [use_auth, opt] if (use_auth and step % 2 == 0) else ([opt, use_auth] if use_auth else [opt])
+                effs = story("decide", "ask-1", doc={"title": f"Q{step}?", "blocks": blks}, replaces="dec-3")
+            elif action == "publish_pending" and pending:
+                p = rng.choice(pending)
+                ref_seq += 1
+                ch = reduce.post_channel(p)
+                ref = p.where if ch == "web/" else f"https://acme.slack.com/archives/{ch}/p1700000000000{ref_seq}"
+                effs = story("post.published", p.id, ref=ref, drawn=f"d-{step}")
+                if ch != "web/":
+                    had_slack_confirm = True
+            elif action == "publish_edit" and confirmed:
+                p = rng.choice(confirmed)
+                effs = story("post.published", p.id, ref=p.ref, drawn=f"e-{step}")
+            elif action == "refuse" and (open_cards := [p for p in cards if p.open]):
+                p = rng.choice(open_cards)
+                effs = story(
+                    "effect.failed",
+                    f"f-{step}",
+                    kind="publish",
+                    error="SlackRefused('invalid_blocks')",
+                    refused={"post": p.id},
+                )
+            elif action == "exhaust" and (open_cards := [p for p in cards if p.open]):
+                p = rng.choice(open_cards)
+                for _ in range(reduce.PUBLISH_TRIES):
+                    if not story.state[p.id].open or story.state[p.id].wait.deadline is None:
+                        break
+                    dl = story.state[p.id].wait.deadline
+                    story.at = max(story.at, dl)
+                    effs = story("deadline.fired", p.id, deadline=dl)
+                    check_step(effs)
+                continue
+            elif action == "resurface" and dec.open and dec.wait.deadline is not None:
+                story.at = max(story.at, dec.wait.deadline)
+                effs = story("deadline.fired", "dec-3", deadline=dec.wait.deadline)
+            elif action == "restart":
+                story.state = unfired(story.state, story.at + 1000.0)
+                effs = story("daemon.started", "daemon")
+            check_step(effs)
+
+        # Verify answered Undo only -> Undo expiry -> withdraw invariants on the final seeded state.
+        if story.state["dec-3"].open:
+            effs = story("decision.answered", "dec-3", answer="a")
+            check_step(effs)
+            if seed % 3 == 0:
+                effs = story("decision.undone", "dec-3")
+                check_step(effs)
+                effs = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Closed."}]}, withdraws="dec-3")
+                check_step(effs)
+            else:
+                undo_sub = story.state.subjects.get("undo-dec-3")
+                if isinstance(undo_sub, Undo) and undo_sub.open:
+                    story.at = max(story.at, undo_sub.wait.deadline)
+                    effs = story("deadline.fired", "undo-dec-3", deadline=undo_sub.wait.deadline)
+                    check_step(effs)

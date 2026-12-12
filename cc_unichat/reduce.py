@@ -151,11 +151,6 @@ def same_surface(post: Post, target: Post | str) -> bool:
     return (post_channel(post) == WEB) == ((target if isinstance(target, str) else post_channel(target)) == WEB)
 
 
-def obsolete_card(subjects: Mapping[str, Subject], post: Post, dec: Decision) -> bool:
-    ch = decision_channel(subjects, dec)
-    return same_surface(post, ch) and post_channel(post) != ch
-
-
 def card_doc(post: Post, doc: Mapping[str, Any], old: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
     bs = post.doc["blocks"]
     cut = next((i + 1 for i in range(len(bs) - 1, -1, -1) if bs[i].get("kind") != "status"), 0)
@@ -184,6 +179,12 @@ def active_card(subjects: Mapping[str, Subject], dec: Decision) -> Post | None:
     live = [p for p in ps if not p.folded and is_card(p, dec)] or [p for p in ps if not p.folded]
     ch = decision_channel(subjects, dec)
     return max(live, key=lambda p: (post_channel(p) == ch, same_surface(p, ch), is_root(p), post_key(p)), default=None)
+
+
+def surface_card(subjects: Mapping[str, Subject], dec: Decision, post: Post) -> Post | None:
+    live = [p for p in decision_cards(subjects, dec) if p.id != post.id and p.ref and same_surface(p, post)]
+    ch = decision_channel(subjects, dec)
+    return max(live, key=lambda p: (post_channel(p) == ch, is_root(p), post_key(p)), default=None)
 
 
 def is_root(p: Post) -> bool:
@@ -333,12 +334,9 @@ def valid_cover(state: State, post: Post, cover: str | None, *, pending: bool = 
     newer = post_key(c) > post_key(post)
     if dp and ((cp := is_card(post, sp)) or is_card(c, sc)):
         ok = cp and is_card(c, sc) and c.about == post.about and (c.ref or (pending and is_root(c) and c.open))
-        obs = (
-            obsolete_card(state.subjects, post, sp)
-            and is_root(c)
-            and post_channel(c) == decision_channel(state.subjects, sp)
-        )
-        same = newer and post_channel(c) == post_channel(post) and (is_root(c) or post_place(c) == post_place(post))
+        pc, cc, ch = post_channel(post), post_channel(c), decision_channel(state.subjects, sp)
+        obs = same_surface(post, ch) and pc != ch and is_root(c) and cc == ch
+        same = newer and cc == pc and (is_root(c) or post_place(c) == post_place(post))
         return c.id if ok and (obs or same) else None
     return c.id if newer and c.ref and post_place(c) == post_place(post) and (not dp or c.about == post.about) else None
 
@@ -954,22 +952,19 @@ def published(state: State, event: Event) -> Result:
         pc, ch, k = post_channel(post), decision_channel(state.subjects, about), post_key(post)
         live = [p for p in decision_cards(state.subjects, about) if p.id != post.id and same_surface(p, pc)]
         covers = [p for p in live if p.ref and valid_cover(state, post, p.id)]
-        if not covers and obsolete_card(state.subjects, post, about):
-            covers = [p for p in live if p.ref and post_channel(p) == ch]
+        if not covers and pc != ch and (kept := surface_card(state.subjects, about, post)):
+            if same_surface(post, ch) or post_channel(kept) != pc:
+                covers = [kept]
         if covers:
             keeper = max(covers, key=lambda p: (is_root(p), post_key(p)))
             state, more = fold_posts(state, event, [post], keeper.id)
             return state, [*effects, *more]
-        if is_root(post) and (
-            dupes := [
-                p
-                for p in live
-                if (pc == ch and post_channel(p) != ch)
-                or (post_channel(p) == pc and (not is_root(p) or post_key(p) < k))
-            ]
-        ):
-            state, more = fold_posts(state, event, dupes, post.id)
-            effects += more
+        if is_root(post):
+            dupes = [p for p in live if post_channel(p) == pc and (not is_root(p) or post_key(p) < k)]
+            dupes += [p for p in live if pc == ch and post_channel(p) != ch]
+            if dupes:
+                state, more = fold_posts(state, event, dupes, post.id)
+                effects += more
     if post.gone or stale or (not was.ref and (post.folded or withdrawn or (is_dec and about.answer is not None))):
         updated = replace(post, gone=False, folded=post.folded if withdrawn else True) if post.gone else post
         state, more = publish(state, event, updated)

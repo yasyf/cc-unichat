@@ -235,8 +235,9 @@ def uncovered(before: State, after: State, event: Event, effects: list[Effect]) 
         nxt = reduce.follow_cover(after, post.id, after[post.cover].cover if after[post.cover].folded else None)
         live = reduce.valid_cover(after, post, nxt, pending=True)
         d = after.subjects.get(post.about)
-        fresh = not live and post.ref and isinstance(d, Decision) and d.open and reduce.is_card(post, d)
-        doc = reduce.card_doc(post, d.doc) if fresh else post.doc
+        card = isinstance(d, Decision) and reduce.is_card(post, d)
+        live = live or (k.id if card and (k := reduce.surface_card(after.subjects, d, post)) else None)
+        doc = reduce.card_doc(post, d.doc) if not live and post.ref and card and d.open else post.doc
         after = after.put(post := replace(post, doc=doc, folded=bool(live), cover=live))
         if post.ref and post.id not in already and (not post.folded or after[post.cover].ref):
             after, more = publish(after, event, post)
