@@ -1531,10 +1531,16 @@ def test_budget_meta_day_survives_replay_restart_and_midnight_reset_for_both_rai
     )
     if prior_history == "withdrawn":
         assert state[prior_raise.id].closed == "superseded"
+    else:
+        assert reduce.undo_until(state, prior_raise.id) is None
+        state, _ = events.append(state, t0 + 60.5, "decision.undone", prior_raise.id, {})
+        assert not state[prior_raise.id].open and state[prior_raise.id].answer == prior_raise.label
     state = publish_open(state, t0 + 61.0)
     for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
         assert check == state and not check.defects
         assert ceiling(check, "meta", t0 + 60.0) == pytest.approx(1300.0)
+        if prior_history == "answered":
+            assert reduce.undo_until(check, prior_raise.id) is None and not check[prior_raise.id].open
 
     # Same-day restart preserves dated Raise limit and cutoff across replay and rebuild.
     state, _ = events.append(state, t0 + 120.0, "budget.configured", BUDGET, cfg)
@@ -1551,6 +1557,18 @@ def test_budget_meta_day_survives_replay_restart_and_midnight_reset_for_both_rai
         assert check == state and not check.defects
         live_raises = [r for r in check.live(Raise) if r.key == "meta" and r.day == "2026-12-11"]
         assert len(live_raises) == 1 and live_raises[0].id != prior_raise.id
+
+    # Answering the new Raise card (+525 -> 1825) and repeating the same 1300 base must preserve 1825 through replay.
+    new_raise = next(r for r in state.live(Raise) if r.key == "meta" and r.day == "2026-12-11")
+    state, _ = events.append(state, t0 + 200.0, "decision.answered", new_raise.id, {"answer": new_raise.label})
+    state = publish_open(state, t0 + 201.0)
+    state, _ = events.append(
+        state, t0 + 210.0, "budget.ceiling", BUDGET, {"ceiling": 1300.0, "source": "auth-1-retry", "day": "2026-12-11"}
+    )
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        assert ceiling(check, "meta", t0 + 210.0) == pytest.approx(1825.0)
+        assert reduce.undo_until(check, new_raise.id) is not None
 
     # Midnight rollover restores 525 baseline in both saved-state replay and full rebuild.
     state, _ = events.append(state, midnight, "deadline.fired", BUDGET, {"deadline": midnight})
