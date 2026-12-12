@@ -3,17 +3,18 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
-from cc_unichat import changes, meta, spend
-from cc_unichat.changes import Approval, Change, Repo
+from cc_unichat import changes, context, hosts, meta, pages, reduce, spend
+from cc_unichat.changes import Approval, Change, PastQueue, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Effect, Lane, Record, Run, State, Task, Wait, until
-from cc_unichat.pages import IDLE_GRACE, Idle, ask_activity, idle_entries
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Task, Wait, until
+from cc_unichat.pages import IDLE_GRACE, Idle, ask_activity, idle_entries, idle_text, wake_idle, watch_idle
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.cases import QUESTION
 from tests.test_reduce import SAID, Story
@@ -552,3 +553,501 @@ def test_idle_entries_handles_nonnumeric_ask_id_at_daemon_started(tmp_path: Path
         assert [a.id for a, *_ in idle_entries(state, 100.0)] == ["ask-custom"]
     finally:
         log.db.close()
+
+
+def _reference_ask_activity(state: State, ask: Ask, at: float = 0.0) -> tuple[str, list[str], list[str]]:
+    kids, by, posts, recs = (
+        reduce.live_by(state)[0],
+        pages.runs_by(state),
+        pages.posts_by(state),
+        pages.open_records(state),
+    )
+    asks = [ask]
+    for cur in asks:
+        asks += [s for s in kids.get(cur.id, ()) if isinstance(s, Ask) and s.open and s not in asks]
+    active = queued_w = False
+    for a in asks:
+        ln = state.subjects.get(a.lane or "")
+        r = state.subjects.get(ln.run or "") if isinstance(ln, Lane) else None
+        active |= a.lane is None or bool(a.wait and a.wait.deadline is not None)
+        if isinstance(r, Run) and r.open and (not r.asks or a.id in r.asks):
+            active, queued_w = active or r.held is None, queued_w or r.held is not None
+        queued_w |= isinstance(ln, Lane) and bool(ln.pending) and (not ln.asks or a.id in ln.asks)
+    raw = {s.id: s for a in asks for s in kids.get(a.id, ()) if not isinstance(s, Ask)}
+    for s in [s for s in raw.values() if isinstance(s, Change)]:
+        raw |= {
+            c.id: c for i in (s.approval, s.bypass) if isinstance(c := state.subjects.get(i or ""), Decision) and c.open
+        }
+    decs, checks, exts, od, op, ot = [], [], [], [], [], []
+    for s in raw.values():
+        match s:
+            case Run() if s.role != "judge":
+                active, queued_w = active or s.held is None, queued_w or s.held is not None
+            case Post():
+                active = True
+            case Task() if s.wait.deadline is not None and not s.wait.until:
+                checks.append(f"{s.id} ({pages.due_at(state, s, at) or 'scheduled'})")
+                ot.append(s.id)
+            case Task() if s.role == "parent":
+                exts.append(f"{s.id} (waiting on {', '.join(sorted(s.wait.until))})")
+            case Task():
+                ot.append(s.id)
+                if any(r.held is None for r in by.get(s.id, ()) if r.open):
+                    active = True
+                elif blk := hosts.blocked_by(state, s):
+                    if hosts.failed_ancestor(state, s):
+                        exts.append(f"{s.id} (blocked by {', '.join(f'{k}: {v}' for k, v in blk.items())})")
+                    else:
+                        for d in blk:
+                            if d not in raw and isinstance(dec := state.subjects.get(d), Decision) and dec.open:
+                                decs.append(f"{d} ({pages.card_title(state, dec, 48) or d})")
+                else:
+                    queued_w = True
+            case Decision() if not pages.rejected(state, s, posts):
+                decs.append(f"{s.id} ({pages.card_title(state, s, 48) or s.id})")
+                od += [] if type(s) is Approval else [s.id]
+            case Change():
+                op.append(s.id)
+                cards = (
+                    (c := raw.get(i or "")) and not pages.rejected(state, c, posts) for i in (s.approval, s.bypass)
+                )
+                if s.queued or not any(cards):
+                    exts.append(
+                        f"{s.id} ({s.why or ('queued to merge' if s.queued else f'PR {s.verdict or s.status}')})"
+                    )
+            case _ if not isinstance(s, Run | Decision):
+                exts.append(f"{s.id} ({type(s).__name__.lower()})")
+    grps = (("decision", od), ("PR", op), ("task", ot), ("child ask", [a.id for a in asks[1:]]))
+    rem = [f"{len(x)} open {n}{'s' * (len(x) != 1)} ({', '.join(x[:3])}{', ...' * (len(x) > 3)})" for n, x in grps if x]
+    rem += [f"{n} open {k} record{'s' * (n != 1)}" for k, n in sorted(recs.get(ask.lane or "", Counter()).items())]
+    waits = [
+        f"{k}: {', '.join(x[:3])}{f' (+{len(x) - 3})' * (len(x) > 3)}"
+        for k, x in (("decision", decs), ("scheduled check", checks), ("external dependency", exts))
+        if x
+    ]
+    return (
+        ("active" if active else "queued" if queued_w else "idle"),
+        rem or ["none recorded"],
+        waits or ["none recorded"],
+    )
+
+
+def _reference_idle_entries(state: State, at: float = 0.0) -> list[tuple[Ask, str, list[str], list[str]]]:
+    live = [
+        a
+        for a in state.live(Ask)
+        if not a.deleted
+        and a.lane in state.subjects
+        and not reduce.lane_stopped(state, a.lane)
+        and spend.answered_card(state, a) is None
+    ]
+    goals, recs = {a.id: context.deliverable_of(a) for a in live}, pages.open_records(state)
+    has_goal = {a.lane for a in live if goals[a.id]}
+    targets = [
+        (a, goals[a.id])
+        for a in sorted(live, key=lambda a: (hosts.seq(a.id), a.id))
+        if goals[a.id] or (recs.get(a.lane) and a.parent is None and a.lane not in has_goal)
+    ]
+    return [(a, g, r, w) for a, g in targets for st, r, w in (_reference_ask_activity(state, a, at),) if st == "idle"]
+
+
+def _assert_matches_reference(state: State, ask_id: str, at: float = 100.0) -> tuple[str, list[str], list[str]]:
+    got = ask_activity(state, state[ask_id], at)
+    assert got == _reference_ask_activity(state, state[ask_id], at)
+    entries, ref_entries = idle_entries(state, at), _reference_idle_entries(state, at)
+    assert entries == ref_entries
+    assert [idle_text(*e) for e in entries] == [idle_text(*e) for e in ref_entries]
+    assert [idle_text(*e, one_line=True) for e in entries] == [idle_text(*e, one_line=True) for e in ref_entries]
+    return got
+
+
+def test_differential_queued_behind_full_agent_and_job_pools_vs_failed_ancestors() -> None:
+    # Full agent pool via real scheduler: task.wait == until(*other_runs) must stay queued, not idle.
+    story = Story()
+    story("budget.configured", BUDGET, **{**DEFAULT, "caps": {"2": 1}})
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="Busy work", deliverable="Busy")
+    ask_busy, run_coord = f"ask-{story.state.seq}", story.state["lane-a"].run
+    assert run_coord is not None
+    story("task", ask_busy, brief="occupies pool", role="research")
+    busy_run = f"run-{story.state.seq}"
+    story("run.ended", run_coord, outcome="ok")
+    story("lane.asked", "lane-a", text="Waiting work", deliverable="Queued behind agent cap")
+    ask_q, run_coord2 = f"ask-{story.state.seq}", story.state["lane-a"].run
+    assert run_coord2 is not None
+    story("task", ask_q, brief="queued behind cap", role="research")
+    task_q = f"task-{story.state.seq}"
+    story("run.ended", run_coord2, outcome="ok")
+    assert story.state[task_q].wait == until(busy_run)
+    st, _, _ = _assert_matches_reference(story.state, ask_q, story.at)
+    assert st == "queued" and f"idle-{ask_q}" not in story.state.subjects
+
+    # Full shared job pool via real scheduler: job task.wait == until(*job_runs) must stay queued, not idle.
+    jstory = Story()
+    jstory("budget.configured", BUDGET, **{**DEFAULT, "job_caps": 1})
+    jstory("lane.configured", "lane-j", channel="C1")
+    jstory("lane.asked", "lane-j", text="Job 1", deliverable="J1")
+    ask_j1, r1 = f"ask-{jstory.state.seq}", jstory.state["lane-j"].run
+    assert r1 is not None
+    jstory("task", ask_j1, brief="first job", role="job", needs={"command": "echo 1", "host": "box"})
+    job_run = f"run-{jstory.state.seq}"
+    jstory("run.ended", r1, outcome="ok")
+    jstory("lane.asked", "lane-j", text="Job 2", deliverable="J2")
+    ask_j2, r2 = f"ask-{jstory.state.seq}", jstory.state["lane-j"].run
+    assert r2 is not None
+    jstory("task", ask_j2, brief="second job", role="job", needs={"command": "echo 2", "host": "box"})
+    task_j2 = f"task-{jstory.state.seq}"
+    jstory("run.ended", r2, outcome="ok")
+    assert jstory.state[task_j2].wait == until(job_run)
+    st_j, _, _ = _assert_matches_reference(jstory.state, ask_j2, jstory.at)
+    assert st_j == "queued" and f"idle-{ask_j2}" not in jstory.state.subjects
+
+    # Both cap=0/unscheduled task and failed-ancestor task carry task.wait == OWNER, yet diverge: queued vs idle.
+    same_wait_queued = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("task-1"), words="Q", source="ask-1", lane="lane-a", deliverable="Ship"),
+        Task(id="task-1", wait=OWNER, ask="ask-1", lane="lane-a", brief="queued", role="research"),
+    )
+    same_wait_failed = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("task-2"), words="F", source="ask-1", lane="lane-a", deliverable="Ship"),
+        Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", brief="up", role="research", outcome="failed"),
+        Task(id="task-2", wait=OWNER, ask="ask-1", lane="lane-a", brief="down", role="research", after=("task-1",)),
+    )
+    assert same_wait_queued["task-1"].wait == same_wait_failed["task-2"].wait == OWNER
+    assert _assert_matches_reference(same_wait_queued, "ask-1")[0] == "queued"
+    assert _assert_matches_reference(same_wait_failed, "ask-1") == (
+        "idle",
+        ["1 open task (task-2)"],
+        ["external dependency: task-2 (blocked by task-1: failed)"],
+    )
+
+    # Transitive failed ancestor: task-3 waits on open task-2 (task-3.wait == until("task-2")), still idle.
+    transitive = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=OWNER, words="T", source="ask-1", lane="lane-a", deliverable="Ship"),
+        Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", brief="a", role="research", outcome="failed"),
+        Task(id="task-2", wait=OWNER, ask="ask-1", lane="lane-a", brief="b", role="research", after=("task-1",)),
+        Task(
+            id="task-3", wait=until("task-2"), ask="ask-1", lane="lane-a", brief="c", role="research", after=("task-2",)
+        ),
+    )
+    st_tr, rem_tr, waits_tr = _assert_matches_reference(transitive, "ask-1")
+    assert st_tr == "idle" and rem_tr == ["2 open tasks (task-2, task-3)"]
+    assert waits_tr == ["external dependency: task-2 (blocked by task-1: failed), task-3 (blocked by task-2: blocked)"]
+
+
+def test_differential_live_parent_turns_sibling_turns_pending_wakes_and_side_work() -> None:
+    # Sibling coordinator turn after settle(): ask-1.wait.until includes run-other, yet ask-1 MUST stay idle.
+    settled_sibling = State().put(
+        Lane(id="lane-a", wait=until("run-other"), channel="C1", run="run-other"),
+        Ask(id="ask-1", wait=until("run-other"), words="Idle", source="ask-1", lane="lane-a", deliverable="Ship 1"),
+        Ask(id="ask-2", wait=until("run-other"), words="Active", source="ask-2", lane="lane-a"),
+        Run(
+            id="run-other",
+            wait=Wait(deadline=600.0),
+            role="owner",
+            about="lane-a",
+            lane="lane-a",
+            asks=frozenset({"ask-2"}),
+        ),
+    )
+    assert "run-other" in settled_sibling["ask-1"].wait.until
+    assert _assert_matches_reference(settled_sibling, "ask-1")[0] == "idle"
+
+    # Lane-wide coordinator turn (empty r.asks): unheld -> active, held -> queued, even with ask.wait == OWNER.
+    lane_wide_held = State().put(
+        Lane(id="lane-a", wait=until("run-h"), channel="C1", run="run-h"),
+        Ask(id="ask-1", wait=OWNER, words="Idle?", source="ask-1", lane="lane-a", deliverable="Ship"),
+        Run(id="run-h", wait=until(BUDGET), role="owner", about="lane-a", lane="lane-a", held={"run": "run-h"}),
+    )
+    assert pages.ask_summaries(lane_wide_held, pages.runs_by(lane_wide_held))["ask-1"].status == "idle"
+    assert _assert_matches_reference(lane_wide_held, "ask-1")[0] == "queued"
+
+    # Pending lane wake: sibling-scoped pending does not hide idle; lane-wide pending makes ask queued.
+    sibling_pending = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1", pending=(12,), asks=frozenset({"ask-2"})),
+        Ask(id="ask-1", wait=OWNER, words="Idle", source="ask-1", lane="lane-a", deliverable="Ship"),
+    )
+    wide_pending = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1", pending=(12,), asks=frozenset()),
+        Ask(id="ask-1", wait=OWNER, words="Queued", source="ask-1", lane="lane-a", deliverable="Ship"),
+    )
+    assert _assert_matches_reference(sibling_pending, "ask-1")[0] == "idle"
+    assert _assert_matches_reference(wide_pending, "ask-1")[0] == "queued"
+
+    # Parent ask + child ask on child lane: live parent turn keeps parent active; live child turn keeps both active;
+    # when both quiet with child decision, parent reports child ask + decision.
+    parent_live = State().put(
+        Lane(id="lane-up", wait=until("run-up"), channel="C1", run="run-up"),
+        Lane(id="lane-ch", wait=OWNER, channel="C1", parent="lane-up"),
+        Ask(id="ask-p", wait=until("ask-c"), words="Parent", source="ask-p", lane="lane-up", deliverable="Root"),
+        Ask(id="ask-c", wait=OWNER, words="Child", source="ask-c", lane="lane-ch", parent="ask-p", deliverable="Sub"),
+        Run(id="run-up", wait=Wait(deadline=600.0), role="owner", about="lane-up", lane="lane-up"),
+    )
+    assert _assert_matches_reference(parent_live, "ask-p")[0] == "active"
+    assert _assert_matches_reference(parent_live, "ask-c")[0] == "idle"
+
+    child_live = State().put(
+        Lane(id="lane-up", wait=OWNER, channel="C1"),
+        Lane(id="lane-ch", wait=until("run-ch"), channel="C1", parent="lane-up", run="run-ch"),
+        Ask(id="ask-p", wait=until("ask-c"), words="Parent", source="ask-p", lane="lane-up", deliverable="Root"),
+        Ask(id="ask-c", wait=until("run-ch"), words="Child", source="ask-c", lane="lane-ch", parent="ask-p"),
+        Run(id="run-ch", wait=Wait(deadline=600.0), role="owner", about="lane-ch", lane="lane-ch"),
+    )
+    assert _assert_matches_reference(child_live, "ask-p")[0] == "active"
+
+    both_quiet = State().put(
+        Lane(id="lane-up", wait=OWNER, channel="C1"),
+        Lane(id="lane-ch", wait=OWNER, channel="C1", parent="lane-up"),
+        Ask(id="ask-p", wait=until("ask-c"), words="Parent", source="ask-p", lane="lane-up", deliverable="Root"),
+        Ask(id="ask-c", wait=until("dec-9"), words="Child", source="ask-c", lane="lane-ch", parent="ask-p"),
+        Decision(id="dec-9", wait=OWNER, ask="ask-c", lane="lane-ch", doc=QUESTION),
+    )
+    assert _assert_matches_reference(both_quiet, "ask-p") == (
+        "idle",
+        ["1 open decision (dec-9)", "1 open child ask (ask-c)"],
+        [f"decision: dec-9 ({QUESTION['title']})"],
+    )
+
+    # Child ask with role="parent" task while parent lane has a live turn still reports idle with parent-lane wait.
+    parent_task_live_up = State().put(
+        Lane(id="lane-up", wait=until("run-up"), channel="C1", run="run-up"),
+        Lane(id="lane-ch", wait=OWNER, channel="C1", parent="lane-up"),
+        Ask(id="ask-c", wait=until("task-p"), words="Sub", source="ask-c", lane="lane-ch", deliverable="Done"),
+        Task(id="task-p", wait=until("lane-up"), ask="ask-c", lane="lane-ch", brief="Need ruling", role="parent"),
+        Run(id="run-up", wait=Wait(deadline=600.0), role="owner", about="lane-up", lane="lane-up"),
+    )
+    assert _assert_matches_reference(parent_task_live_up, "ask-c") == (
+        "idle",
+        ["none recorded"],
+        ["external dependency: task-p (waiting on lane-up)"],
+    )
+
+    # Side run (unheld -> active, held -> queued) and open draft/done Post (-> active).
+    side_active = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(
+            id="ask-1",
+            wait=until("run-side"),
+            words="Q",
+            source="ask-1",
+            lane="lane-a",
+            front="run-side",
+            deliverable="D",
+        ),
+        Run(id="run-side", wait=Wait(deadline=600.0), role="side", about="ask-1", lane="lane-a"),
+    )
+    side_held = side_active.put(
+        Run(id="run-side", wait=until(BUDGET), role="side", about="ask-1", lane="lane-a", held={"run": "run-side"})
+    )
+    draft_post = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("post-1"), words="Q", source="ask-1", lane="lane-a", deliverable="D"),
+        Post(id="post-1", wait=OWNER, about="ask-1", channel="C1", doc=SAID, at=10.0, done=True),
+    )
+    assert _assert_matches_reference(side_active, "ask-1")[0] == "active"
+    assert _assert_matches_reference(side_held, "ask-1")[0] == "queued"
+    assert _assert_matches_reference(draft_post, "ask-1")[0] == "active"
+
+
+def test_differential_external_waits_decisions_timers_truncation_and_closed_lanes() -> None:
+    # Open decision + active builder run -> active (even though ask_summaries prioritizes "waiting on you").
+    dec_and_active = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("dec-1", "task-1"), words="Work", source="ask-1", lane="lane-a", deliverable="Ship"),
+        Decision(id="dec-1", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
+        Task(id="task-1", wait=until("run-1"), ask="ask-1", lane="lane-a", brief="build", role="research"),
+        Run(id="run-1", wait=Wait(deadline=600.0), role="research", about="task-1", lane="lane-a"),
+    )
+    assert pages.ask_summaries(dec_and_active, pages.runs_by(dec_and_active))["ask-1"].status == "waiting on you"
+    assert _assert_matches_reference(dec_and_active, "ask-1")[0] == "active"
+
+    # Open decision + queued task -> queued.
+    dec_and_queued = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("dec-1", "task-1"), words="Work", source="ask-1", lane="lane-a", deliverable="Ship"),
+        Decision(id="dec-1", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
+        Task(id="task-1", wait=OWNER, ask="ask-1", lane="lane-a", brief="queued", role="research"),
+    )
+    assert _assert_matches_reference(dec_and_queued, "ask-1")[0] == "queued"
+
+    # Rejected decision ignored; PR with queued=True + open Approval reports both decision and queued-to-merge;
+    # PR with rejected Approval falls back to PR status; PR with PastQueue bypass counts in od + decs only.
+    pr_states = [
+        State().put(
+            Lane(id="lane-a", wait=OWNER, channel="C1"),
+            Ask(id="ask-1", wait=until("dec-rej"), words="W", source="ask-1", lane="lane-a", deliverable="Ship"),
+            Decision(id="dec-rej", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
+            Post(id="post-r", wait=None, about="dec-rej", channel="C1", doc=QUESTION, at=1.0, returned=("bad",)),
+        ),
+        State().put(
+            Lane(id="lane-a", wait=OWNER, channel="C1"),
+            Ask(id="ask-1", wait=until("o/r#1"), words="W", source="ask-1", lane="lane-a", deliverable="Ship"),
+            Change(
+                id="o/r#1",
+                wait=OWNER,
+                repo="o/r",
+                number=1,
+                ask="ask-1",
+                lane="lane-a",
+                head="abc",
+                active=1.0,
+                title="Queued PR",
+                approval="o/r#1@abc",
+                queued=True,
+            ),
+            Approval(id="o/r#1@abc", wait=OWNER, ask="ask-1", lane="lane-a", change="o/r#1", doc=QUESTION),
+        ),
+        State().put(
+            Lane(id="lane-a", wait=OWNER, channel="C1"),
+            Ask(id="ask-1", wait=until("o/r#2"), words="W", source="ask-1", lane="lane-a", deliverable="Ship"),
+            Change(
+                id="o/r#2",
+                wait=OWNER,
+                repo="o/r",
+                number=2,
+                ask="ask-1",
+                lane="lane-a",
+                head="def",
+                active=1.0,
+                title="Rejected card PR",
+                approval="o/r#2@def",
+                why="checks red",
+            ),
+            Approval(id="o/r#2@def", wait=OWNER, ask="ask-1", lane="lane-a", change="o/r#2", doc=QUESTION),
+            Post(id="post-r2", wait=None, about="o/r#2@def", channel="C1", doc=QUESTION, at=1.0, returned=("bad",)),
+        ),
+        State().put(
+            Lane(id="lane-a", wait=OWNER, channel="C1"),
+            Ask(id="ask-1", wait=until("o/r#3"), words="W", source="ask-1", lane="lane-a", deliverable="Ship"),
+            Change(
+                id="o/r#3",
+                wait=OWNER,
+                repo="o/r",
+                number=3,
+                ask="ask-1",
+                lane="lane-a",
+                head="ghi",
+                active=1.0,
+                title="Bypass PR",
+                bypass="dec-byp",
+            ),
+            PastQueue(id="dec-byp", wait=OWNER, ask="ask-1", lane="lane-a", change="o/r#3", head="ghi", doc=QUESTION),
+        ),
+    ]
+    assert _assert_matches_reference(pr_states[0], "ask-1") == ("idle", ["none recorded"], ["none recorded"])
+    assert _assert_matches_reference(pr_states[1], "ask-1") == (
+        "idle",
+        ["1 open PR (o/r#1)"],
+        ["decision: o/r#1@abc (Queued PR)", "external dependency: o/r#1 (queued to merge)"],
+    )
+    assert _assert_matches_reference(pr_states[2], "ask-1") == (
+        "idle",
+        ["1 open PR (o/r#2)"],
+        ["external dependency: o/r#2 (checks red)"],
+    )
+    assert _assert_matches_reference(pr_states[3], "ask-1") == (
+        "idle",
+        ["1 open decision (dec-byp)", "1 open PR (o/r#3)"],
+        [f"decision: dec-byp ({QUESTION['title']})"],
+    )
+
+    # Withdrawn decision blocker, external open decision on another ask, open non-Run/non-Decision subject,
+    # ask-level deadline, open_records dedup/suppression, and >3 truncation wording.
+    cross_and_ext = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("rec-1"), words="W", source="ask-1", lane="lane-a", deliverable="D"),
+        Ask(id="ask-2", wait=until("dec-ext"), words="Other", source="ask-2", lane="lane-a"),
+        Decision(id="dec-closed", wait=None, ask="ask-1", lane="lane-a", doc=QUESTION, closed="withdrawn"),
+        Decision(id="dec-ext", wait=OWNER, ask="ask-2", lane="lane-a", doc=QUESTION),
+        Task(id="task-w", wait=OWNER, ask="ask-1", lane="lane-a", brief="w", role="research", after=("dec-closed",)),
+        Task(
+            id="task-d",
+            wait=until("dec-ext"),
+            ask="ask-1",
+            lane="lane-a",
+            brief="d",
+            role="research",
+            after=("dec-ext",),
+        ),
+        Record(id="rec-1", wait=OWNER, kind="note", path="n.md", title="Pending", status="open", lane="lane-a"),
+    )
+    assert _assert_matches_reference(cross_and_ext, "ask-1") == (
+        "idle",
+        ["2 open tasks (task-w, task-d)"],
+        [
+            f"decision: dec-ext ({QUESTION['title']})",
+            "external dependency: rec-1 (record), task-w (blocked by dec-closed: withdrawn)",
+        ],
+    )
+
+    ask_deadline = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=Wait(deadline=500.0), words="W", source="ask-1", lane="lane-a", deliverable="D"),
+    )
+    assert _assert_matches_reference(ask_deadline, "ask-1")[0] == "active"
+
+    many_decs = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=OWNER, words="W", source="ask-1", lane="lane-a", deliverable="D"),
+        *(Decision(id=f"dec-{i}", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION) for i in range(1, 5)),
+    )
+    assert _assert_matches_reference(many_decs, "ask-1") == (
+        "idle",
+        ["4 open decisions (dec-1, dec-2, dec-3, ...)"],
+        [f"decision: dec-1 ({QUESTION['title']}), dec-2 ({QUESTION['title']}), dec-3 ({QUESTION['title']}) (+1)"],
+    )
+
+    # Open context record matched by both project prefix and r.lane is counted once; when another ask on the
+    # same lane sets a deliverable, the deliverable-less root ask is not also reported.
+    rec_dedup = State().put(
+        Lane(id="lane-proj", wait=OWNER, channel="C1", context="o/docs:context/proj"),
+        Ask(id="ask-1", wait=OWNER, words="Root", source="ask-1", lane="lane-proj"),
+        Ask(id="ask-2", wait=OWNER, words="Goal", source="ask-2", lane="lane-proj", deliverable="Finish"),
+        Record(id="proj/QN01", wait=None, kind="question", path="q1.md", title="Q1", status="open", lane="lane-proj"),
+    )
+    assert [a.id for a, *_ in idle_entries(rec_dedup, 100.0)] == ["ask-2"]
+    assert _assert_matches_reference(rec_dedup, "ask-2") == ("idle", ["1 open question record"], ["none recorded"])
+
+    # Closed/stopped lane, deleted ask, answered_card ask, and stale wake_idle drop.
+    stopped_story, ask_s, run_s = open_deliverable_story(deliverable="Stop me", with_context=False)
+    stopped_story.at = 100.0
+    stopped_story("run.ended", run_s, outcome="ok")
+    assert f"idle-{ask_s}" in stopped_story.state.subjects
+    stopped_story.at = 120.0
+    stop_effs = stopped_story("lane.stopped", "lane-proj", why="done")
+    assert f"idle-{ask_s}" not in stopped_story.state.subjects
+    assert not any(e.kind == "operator.tell" and "Idle ask" in e.data["text"] for e in stop_effs)
+    assert idle_entries(stopped_story.state, 120.0) == _reference_idle_entries(stopped_story.state, 120.0) == []
+
+    # Synthetic open ask on stopped lane, deleted ask, and answered_card ask are all excluded from idle_entries.
+    excluded = State().put(
+        Lane(id="lane-stop", wait=OWNER, channel="C1", stopped="halted"),
+        Lane(id="lane-ok", wait=OWNER, channel="C1"),
+        Ask(id="ask-stop", wait=OWNER, words="S", source="ask-stop", lane="lane-stop", deliverable="D"),
+        Ask(id="ask-del", wait=OWNER, words="X", source="ask-del", lane="lane-ok", deliverable="D", deleted=True),
+        Decision(id="dec-ans", wait=None, ask=None, lane="lane-ok", doc=QUESTION, answer="Yes"),
+        Ask(id="ask-ans", wait=OWNER, words="Yes", source="dec-ans", lane="lane-ok", deliverable="D", about="dec-ans"),
+    )
+    assert idle_entries(excluded, 100.0) == _reference_idle_entries(excluded, 100.0) == []
+
+    # Stale wake_idle when ask is no longer idle drops Idle and sends no operator.tell.
+    stale_state = dec_and_active.put(Idle(id="idle-ask-1", wait=Wait(deadline=700.0), target="ask-1", lane="lane-a"))
+    ev = Event(seq=99, at=700.0, kind="deadline.fired", subject="idle-ask-1", data={"deadline": 700.0})
+    after_stale, stale_effs = wake_idle(stale_state, ev, stale_state["idle-ask-1"])
+    assert "idle-ask-1" not in after_stale.subjects and stale_effs == []
+
+    # watch_idle with unchanged subjects is a no-op except on daemon.started.
+    noop_ev = Event(seq=100, at=800.0, kind="transport.heard", subject="daemon", data={})
+    base_idle = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=OWNER, words="W", source="ask-1", lane="lane-a", deliverable="D"),
+    )
+    same_state, same_effs = watch_idle(base_idle, base_idle, noop_ev, [])
+    assert same_state is base_idle and same_effs == []
+    boot_ev = Event(seq=101, at=800.0, kind="daemon.started", subject="daemon", data={"following": []})
+    boot_state, boot_effs = watch_idle(base_idle, base_idle, boot_ev, [])
+    assert boot_effs == [] and boot_state["idle-ask-1"] == Idle(
+        id="idle-ask-1", wait=Wait(deadline=800.0 + IDLE_GRACE), target="ask-1", lane="lane-a"
+    )
