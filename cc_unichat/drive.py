@@ -186,25 +186,19 @@ def item_policy(eff: Mapping[str, Any], loc: str, chk: Chk) -> tuple[int, bool]:
     return mr if ok_mr else DEFAULT_REWORK, bs if ok_bs else True
 
 
-def bad_teardown(
-    td: Any, iid: str = "", seen_ids: Collection[str] | None = None, down: Collection[str] = ()
-) -> str | None:
+def bad_teardown(td: Any, iid: str = "", seen: Collection[str] | None = None, down: Collection[str] = ()) -> str | None:
     if text(td):
         return None
     ow, tdi = (td.get("owner"), td.get("item")) if isinstance(td, Mapping) and td else (None, None)
-    errs = (
-        (ow is None and tdi is None, "needs owner or downstream item"),
-        (ow is not None and not text(ow), "teardown.owner blank"),
-        (
-            tdi is not None and (not text(tdi) or (seen_ids is not None and tdi not in seen_ids)),
-            f"teardown.item {tdi!r} undefined",
-        ),
-        (
-            tdi is not None and seen_ids is not None and (tdi == iid or tdi not in down),
-            f"teardown.item {tdi!r} not downstream",
-        ),
-    )
-    return next((m for hit, m in errs if hit), None)
+    if ow is None and tdi is None:
+        return "needs owner or downstream item"
+    if ow is not None and not text(ow):
+        return "teardown.owner blank"
+    if tdi is not None and (not text(tdi) or (seen is not None and tdi not in seen)):
+        return f"teardown.item {tdi!r} undefined"
+    if tdi is not None and seen is not None and (tdi == iid or tdi not in down):
+        return f"teardown.item {tdi!r} not downstream"
+    return None
 
 
 def check_worker_opts(
@@ -225,11 +219,11 @@ def check_resources(
     iid: str,
     chk: Chk,
     *,
-    seen_ids: Collection[str] | None = None,
+    seen: Collection[str] | None = None,
     down: Collection[str] = (),
 ) -> list[str]:
     raw_res, itd, td_items = eff.get("resources"), eff.get("teardown"), []
-    if seen_ids is None and "teardown" in eff and (bad := bad_teardown(itd)):
+    if seen is None and "teardown" in eff and (bad := bad_teardown(itd)):
         chk(False, loc, f"invalid teardown ({bad})", "missing_teardown")
     if raw_res is None or not chk(isinstance(raw_res, list | tuple), loc, "resources must be list") or not raw_res:
         return td_items
@@ -238,10 +232,10 @@ def check_resources(
             continue
         has_td = isinstance(res, Mapping) and "teardown" in res
         td = res["teardown"] if has_td else itd
-        if text(td) or (seen_ids is None and not has_td):
+        if text(td) or (seen is None and not has_td):
             continue
         lbl = res.strip() if isinstance(res, str) else str(res.get("name") or res.get("kind") or f"resources[{i}]")
-        bad = bad_teardown(td, iid, seen_ids, down)
+        bad = bad_teardown(td, iid, seen, down)
         tdi = td.get("item") if isinstance(td, Mapping) else None
         if chk(bad is None, loc, f"resource {lbl!r} lacks teardown ({bad})", "missing_teardown") and tdi:
             td_items.append(tdi)
@@ -259,15 +253,13 @@ def kind_works(subjects: Mapping[str, Subject], lane_id: str, name: str) -> list
 
 def drive_graph(subjects: Mapping[str, Subject], work: Task) -> tuple[dict[str, Task], set[str]]:
     pfx, by_dep, items = f"{work.id.partition('.')[0]}.", {}, {}
-    for t in subjects.values():
-        if isinstance(t, Task):
-            for d in deps(t):
-                by_dep.setdefault(d, []).append(t.id)
-            if t.id.startswith(pfx) and t.needs.get("node") == "work" and (iid := t.needs.get("item")):
-                items[iid] = t
+    for t in (s for s in subjects.values() if isinstance(s, Task)):
+        for d in deps(t):
+            by_dep.setdefault(d, []).append(t.id)
+        if t.id.startswith(pfx) and t.needs.get("node") == "work" and (iid := t.needs.get("item")):
+            items[iid] = t
     by_id = {t.id: iid for iid, t in items.items()}
-    down = {by_id[tid] for tid in reachable([work.id], lambda u: by_dep.get(u, ())) if tid != work.id and tid in by_id}
-    return items, down
+    return items, {by_id[i] for i in reachable([work.id], lambda u: by_dep.get(u, ())) if i != work.id and i in by_id}
 
 
 def validate_work(
@@ -282,7 +274,7 @@ def validate_work(
     nodes = resolve_checks(eff, work.id, chk, repo=work.repo, local=local)
     items, down = drive_graph(subjects, work)
     gate, td_tasks = (work.needs.get("children") or [work.id])[-1], []
-    for tdi in check_resources(eff, work.id, work.needs["item"], chk, seen_ids=items, down=down):
+    for tdi in check_resources(eff, work.id, work.needs["item"], chk, seen=items, down=down):
         td_task = items[tdi]
         already = gate in (td_task.needs.get("always_after") or ())
         if chk(already or td_task.open, work.id, f"teardown.item {tdi!r} is already closed", "missing_teardown"):
@@ -304,11 +296,8 @@ def work_projection(state: State, work: Task) -> dict[str, Any]:
         for c in kids
         if c.needs.get("node") == "check" and "command" in c.needs
     ]
-    if (
-        isinstance(ask := state.subjects.get(work.ask), Ask)
-        and not ask.deliverable
-        and (goal := context.deliverable_of(ask))
-    ):
+    ask = state.subjects.get(work.ask)
+    if isinstance(ask, Ask) and not ask.deliverable and (goal := context.deliverable_of(ask)):
         out["deliverable"] = goal
     out |= ({"criteria": crit} if crit else {}) | ({"checks": chks} if chks else {})
     if isinstance(res := eff.get("resources"), list | tuple) and res:
@@ -437,13 +426,8 @@ def compile_drive(
                 if "worker" in spec:
                     parse_worker(spec["worker"], loc, chk)
                 if isinstance(ln, Lane) and name in ln.kinds:
-                    prev = ln.kinds[name].get("fields", {})
-                    chk(
-                        clean == prev,
-                        loc,
-                        f"kind {name!r} already defined on {lane}; use a new name or revise explicitly",
-                        "kind_conflict",
-                    )
+                    msg = f"kind {name!r} already defined on {lane}; use a new name or revise explicitly"
+                    chk(clean == ln.kinds[name].get("fields", {}), loc, msg, "kind_conflict")
                 kinds[name] = clean
     elif "kinds" in raw:
         chk(False, "kinds", "kinds must be an object")
@@ -553,9 +537,7 @@ def compile_drive(
 
     always_map: dict[str, list[str]] = {i: [] for i, _ in entries}
     for iid, eff in res_checks:
-        for tdi in check_resources(
-            eff, iid, iid, chk, seen_ids=seen_ids, down=reachable(succs[iid], succs.__getitem__)
-        ):
+        for tdi in check_resources(eff, iid, iid, chk, seen=seen_ids, down=reachable(succs[iid], succs.__getitem__)):
             always_map[tdi] += [gates[iid]] if gates[iid] not in always_map[tdi] else []
     for iid, refs in cards:
         has_rs = bool(refs) or any(roles.get(a) == "research" for a in reachable(prereqs[iid], prereqs.__getitem__))
