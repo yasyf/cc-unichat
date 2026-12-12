@@ -414,6 +414,10 @@
       "default": true,
       "type": "str | None"
     },
+    "read_seq": {
+      "default": true,
+      "type": "int"
+    },
     "ready": {
       "default": true,
       "type": "bool"

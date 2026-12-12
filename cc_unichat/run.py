@@ -339,7 +339,7 @@ def returned(state: State, event: Event) -> dict[str, Any]:
         if isinstance(c := state.subjects.get(cid), Change) and reduce.lane_stopped(state, c.lane):
             status = queue_status(c)
             if not c.open and status == "open":
-                status = "removed" if event.data.get("queued") is False else "stale_head"
+                status = "removed"
             drifted = bool(c.queued and c.head != c.queued) or bool(not c.open and c.approved and c.head != c.approved)
             extra = ({"queued": c.queued} if c.queued else {}) | ({"head": c.head} if drifted else {})
             extra |= {"drifted": True} if drifted and status != "drifted" else {}

@@ -689,6 +689,14 @@ def daemon_started(state: State, event: Event) -> Result:
     stopping = set(d.get("stopping", ()))
     updates: list[Subject] = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
     updates += [replace(state[id], answered_at=at) for id, at in filled.items()]
+    if enq := d.get("enqueuing"):
+        from . import changes
+
+        updates += [
+            replace(c, enqueue_seq=s)
+            for cid, s in enq.items()
+            if isinstance(c := state.subjects.get(cid), changes.Change) and c.open and c.queued and c.enqueue_seq < s
+        ]
     effects = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None]
     effects += [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen]
     effects += [

@@ -380,13 +380,76 @@ async def test_114360_d_dropped_or_settled_queued_pr_closes_notifies_owner_no_re
                     "state": "open",
                 },
             )
+            assert d.state["o/r#2"].open and d.state["o/r#2"].queued == "def5678"
+            assert Effect("change.read", {"change": "o/r#2", "head": "def5678"}) in [e for _, e in d.log.pending()]
+            assert d.state["lane-ops"].run is None
+            d.log.db.execute("delete from outbox")
+            d.submit(
+                "change.read",
+                "o/r#2",
+                {
+                    "head": "def5678",
+                    "asked": "def5678",
+                    "state": "open",
+                    "queued": False,
+                    "title": "PR",
+                    "body": "",
+                    "base": "main",
+                    "branch": "feat",
+                    "files": [],
+                    "comments": [],
+                    "checks": {},
+                },
+            )
             assert d.state["o/r#2"].status == "open"
         elif mode == "landing_error":
             d.submit("change.landing", "o/r#2", {"head": "def5678", "error": "evicted by trunk"})
+            assert d.state["o/r#2"].open and d.state["o/r#2"].queued == "def5678"
+            assert Effect("change.read", {"change": "o/r#2", "head": "def5678"}) in [e for _, e in d.log.pending()]
+            assert d.state["lane-ops"].run is None
+            d.log.db.execute("delete from outbox")
+            d.submit(
+                "change.read",
+                "o/r#2",
+                {
+                    "head": "def5678",
+                    "asked": "def5678",
+                    "state": "open",
+                    "queued": False,
+                    "title": "PR",
+                    "body": "",
+                    "base": "main",
+                    "branch": "feat",
+                    "files": [],
+                    "comments": [],
+                    "checks": {},
+                },
+            )
             assert d.state["o/r#2"].status == "open"
         elif mode == "landing_held":
             d.submit("change.landing", "o/r#2", {"head": "def5678", "held": "conflicts", "holder": "conflict"})
+            assert d.state["o/r#2"].open and d.state["o/r#2"].queued == "def5678"
             assert d.state["o/r#2"].ready is False and d.state["o/r#2"].why == "conflicts"
+            assert Effect("change.read", {"change": "o/r#2", "head": "def5678"}) in [e for _, e in d.log.pending()]
+            assert d.state["lane-ops"].run is None
+            d.log.db.execute("delete from outbox")
+            d.submit(
+                "change.read",
+                "o/r#2",
+                {
+                    "head": "def5678",
+                    "asked": "def5678",
+                    "state": "open",
+                    "queued": False,
+                    "title": "PR",
+                    "body": "",
+                    "base": "main",
+                    "branch": "feat",
+                    "files": [],
+                    "comments": [],
+                    "checks": {},
+                },
+            )
         elif mode == "head_moved":
             d.submit(
                 "github",
@@ -1254,13 +1317,13 @@ async def test_116778_r3_pre_upgrade_saved_change_loads_and_reconciles(
         # Strip newly added fields from saved Change, Lane, and schema to emulate pre-patch DB on disk.
         raw_row = d1.log.db.execute("select data from subjects where id = ?", (pr_id,)).fetchone()[0]
         saved_pr = json.loads(raw_row)
-        for field_name in ("verified", "unverified", "drifted", "enqueue_seq", "landed_seq"):
+        for field_name in ("verified", "unverified", "drifted", "enqueue_seq", "landed_seq", "read_seq"):
             saved_pr.pop(field_name, None)
         raw_lane = d1.log.db.execute("select data from subjects where id = ?", ("lane-a",)).fetchone()[0]
         saved_lane = json.loads(raw_lane)
         saved_lane.pop("stopped_seq", None)
         raw_schema = json.loads(d1.log.db.execute("select value from state where key = 'schema'").fetchone()[0])
-        for field_name in ("verified", "unverified", "drifted", "enqueue_seq", "landed_seq"):
+        for field_name in ("verified", "unverified", "drifted", "enqueue_seq", "landed_seq", "read_seq"):
             raw_schema["Change"].pop(field_name, None)
         raw_schema["Lane"].pop("stopped_seq", None)
         with d1.log.db:
@@ -1573,6 +1636,16 @@ async def test_enqueue_race_failure_and_restart_rebuild(
         else:
             d.submit("change.landing", pr_id, {"head": head, "stale": True})
 
+        # Failure/stale/held settles current attempt and requests fresh confirmation; never assumes absence alone!
+        assert d.state[pr_id].open and d.state[pr_id].queued == head
+        assert d.state[pr_id].landed_seq >= d.state[pr_id].enqueue_seq
+        assert Effect("change.read", {"change": pr_id, "head": head}) in [e for _, e in d.log.pending()]
+        assert d.state["lane-ops"].run is None and d.state["lane-a"].run is None
+        d.log.db.execute("delete from outbox")
+
+        k, s, data = await changes.reading("post-fail", eff, d.state)
+        assert data["queued"] is False and data["read_seq"] >= d.state[pr_id].landed_seq
+        d.submit(k, s, data)
         assert not d.state[pr_id].open and d.state[pr_id].queued is None
         assert d.state["lane-ops"].run is not None and d.state["lane-a"].run is None
         assert not any(e.kind in ("withdraw", "enqueue") for _, e in d.log.pending())

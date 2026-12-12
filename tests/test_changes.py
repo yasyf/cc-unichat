@@ -96,7 +96,11 @@ def quiet(story: Story) -> Story:
 
 
 def enqueues(effects: list[Effect]) -> list[dict]:
-    return [dict(effect.data) for effect in effects if effect.kind == "enqueue"]
+    return [{"change": e.data["change"], "head": e.data["head"]} for e in effects if e.kind == "enqueue"]
+
+
+def withdraws(effects: list[Effect]) -> list[dict]:
+    return [{"change": e.data["change"], "head": e.data["head"]} for e in effects if e.kind == "withdraw"]
 
 
 def test_only_a_pr_a_builders_run_reported_becomes_a_change() -> None:
@@ -402,7 +406,7 @@ def test_his_words_that_do_not_approve_the_change_hold_it_and_tell_the_lane() ->
 def test_undo_before_landing_withdraws_the_enqueue_and_asks_again() -> None:
     story = approved()
     effects = story("decision.undone", APPROVAL)
-    assert Effect("withdraw", {"change": PR, "head": H1}) in effects
+    assert Effect("withdraw", {"change": PR, "head": H1, "seq": story.state.seq}) in effects
     change = story.state[PR]
     assert (change.queued, change.tap, change.approved, change.wait.until) == (None, None, None, {APPROVAL})
     assert story.state[APPROVAL].wait.owner
@@ -411,7 +415,9 @@ def test_undo_before_landing_withdraws_the_enqueue_and_asks_again() -> None:
 def test_a_landing_that_finishes_after_its_undo_is_withdrawn_again() -> None:
     story = approved()
     story("decision.undone", APPROVAL)
-    assert story("change.landing", PR, head=H1) == [Effect("withdraw", {"change": PR, "head": H1})]
+    assert story("change.landing", PR, head=H1) == [
+        Effect("withdraw", {"change": PR, "head": H1, "seq": story.state.seq})
+    ]
 
 
 def test_a_hold_holds_until_a_new_head_asks_again() -> None:
@@ -476,7 +482,7 @@ def test_a_change_not_ready_has_its_card_withdrawn_says_why_and_never_enqueues()
 def test_holding_a_queued_change_withdraws_it() -> None:
     story = approved()
     effects = story("change.reported", PR, ready=False, why="Waits for cutover.")
-    assert Effect("withdraw", {"change": PR, "head": H1}) in effects
+    assert Effect("withdraw", {"change": PR, "head": H1, "seq": story.state.seq}) in effects
     assert story.state[PR].queued is None
 
 
@@ -791,7 +797,8 @@ def test_retargeting_a_port_drops_its_verdict_class_and_queue_and_checks_it_agai
     grade(story, H2, "port", "green", PORT)
     assert story.state[PORT].queued == H2
     effects = story("github", "o/r", **pull("g1", H2, action="edited", number=8) | {"base": "release"})
-    assert Effect("withdraw", {"change": PORT, "head": H2}) in effects and story.state[PORT].queued is None
+    assert Effect("withdraw", {"change": PORT, "head": H2, "seq": story.state.seq}) in effects
+    assert story.state[PORT].queued is None
     assert Repo("o/r", PORTS).classify(story.state[PORT]) is None
     assert story("judge.answered", PORT, question="port", faithful=True, span=SPAN) == []
     effects = read(story, H2, PORT, title="fix: the flake (port of #12)", base="release")
@@ -878,9 +885,9 @@ async def test_a_replayed_enqueue_lands_nothing_once_its_checks_are_no_longer_gr
     assert landed == [] and outcome == ("change.landing", PR, {"head": H1, "stale": True})
     story(*outcome[:2], **outcome[2])
     assert story.state[PR].queued is None
-    assert Effect("withdraw", {"change": PR, "head": H1}) in approved()(
-        "change.graded", PR, head=H1, read=H1, kind=None, verdict="red"
-    )
+    assert withdraws(approved()("change.graded", PR, head=H1, read=H1, kind=None, verdict="red")) == [
+        {"change": PR, "head": H1}
+    ]
 
 
 def test_a_reply_under_a_pr_card_answers_it_at_the_head_the_card_shows() -> None:
@@ -1338,14 +1345,14 @@ def test_a_queued_change_that_turns_red_or_moves_head_is_still_withdrawn(first: 
     if first == "pending":
         grade(story, verdict="pending")
     effects = grade(story, verdict="red")
-    assert Effect("withdraw", {"change": PR, "head": H1}) in effects
+    assert Effect("withdraw", {"change": PR, "head": H1, "seq": story.state.seq}) in effects
     assert story.state[PR].queued is None
 
     story = approved()
     if first == "pending":
         grade(story, verdict="pending")
     effects = story("github", "o/r", **pull("g1", H2))
-    assert Effect("withdraw", {"change": PR, "head": H1}) in effects
+    assert Effect("withdraw", {"change": PR, "head": H1, "seq": story.state.seq}) in effects
     assert story.state[PR].queued is None
 
 
@@ -1459,7 +1466,7 @@ def test_a_hold_clears_the_mark_so_a_builders_ready_at_the_same_head_does_not_la
     assert enqueues(story("change.reported", FREE, run=lane, head=H1, ready=True)) == [{"change": FREE, "head": H1}]
     assert story.state[FREE].marked == H1
     held = story("change.reported", FREE, run=lane, ready=False, why="late finding")
-    assert Effect("withdraw", {"change": FREE, "head": H1}) in held
+    assert Effect("withdraw", {"change": FREE, "head": H1, "seq": story.state.seq}) in held
     assert story.state[FREE].marked is None and story.state[FREE].ready is False
     assert enqueues(story("change.reported", FREE, run="run-4", head=H1, ready=True)) == []
     assert story.state[FREE].marked is None and not changes.landable(story.state, story.state[FREE])

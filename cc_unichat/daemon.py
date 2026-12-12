@@ -233,14 +233,17 @@ class Daemon:
 
     async def execute(self, id: str, effect: Effect) -> None:
         started_seq = self.state.seq
+        if effect.kind in ("enqueue", "withdraw") and "seq" not in effect.data and (s := changes.outbox_seq(id)):
+            effect = Effect(effect.kind, {**effect.data, "seq": s})
         try:
             outcome = await self.executors[effect.kind](id, effect, self.state)
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
-            if effect.kind == "change.read" and "change" in effect.data:
-                extra |= {"change": effect.data["change"], "read_seq": started_seq}
-                extra |= {"head": effect.data["head"]} if "head" in effect.data else {}
+            if effect.kind in ("change.read", "enqueue") and "change" in effect.data:
+                extra |= {"change": effect.data["change"]}
+                extra |= {"read_seq": started_seq} if effect.kind == "change.read" else {}
+                extra |= {k: effect.data[k] for k in ("head", "seq") if k in effect.data}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         closed = outcome is not None and outcome[0] == "run.ended" and not self.state[outcome[1]].open
         if outcome is None or (closed and not (outcome[2].get("stream") and outcome[2].get("workspace"))):
@@ -280,9 +283,16 @@ class Daemon:
         following = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
         stopping = sorted({e.data["run"] for _, e in pending if e.kind == "run.stop"})
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
+        enqueuing: dict[str, int] = {}
+        for eid, e in pending:
+            c = self.state.subjects.get(e.data.get("change", "")) if e.kind == "enqueue" else None
+            if isinstance(c, Change) and c.open and c.queued == e.data.get("head") and c.enqueue_seq == 0:
+                s = changes.seq_of(e.data) or changes.outbox_seq(eid) or self.state.seq
+                enqueuing[c.id] = max(enqueuing.get(c.id, 0), s)
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
-        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at), ("stopping", stopping)) if v}
+        pairs = (("titling", titling), ("answered_at", answered_at), ("stopping", stopping), ("enqueuing", enqueuing))
+        extra = {k: v for k, v in pairs if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
         if stale := {
             id
