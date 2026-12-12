@@ -2268,7 +2268,7 @@ def test_coordinator_posted_card_scheduling_race_with_predeclared_dependents() -
 
 
 @pytest.mark.anyio
-async def test_coordinator_posted_card_deferred_dependents_and_measured_gaps(
+async def test_coordinator_posted_card_deferred_dependents_workflow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     doc = _decision_doc()
@@ -2360,13 +2360,18 @@ async def test_coordinator_posted_card_deferred_dependents_and_measured_gaps(
             "run.ended", live_run(daemon.state, up_plain), {"outcome": "ok", "result": "UP_PLAIN_WORK: SLA 15ms p99"}
         )
 
-        # Inspect draft's prompt on 27ae362 baseline: Gap 1 drops gated upstream work results.
+        # (a) draft sees work results from reviewed (round 1), checked, and plain upstreams in projection.evidence.
         r_draft0 = live_run(daemon.state, draft)
         p_draft = json.loads(run.prompt(daemon.state, {"run": r_draft0, "about": draft, "role": "research"}).decode())
-        ev_dump = json.dumps(p_draft["projection"].get("evidence", []))
-        assert "UP_PLAIN_WORK: SLA 15ms p99" in ev_dump
-        assert "UP_REV_ROUND1_GOOD" not in ev_dump
-        assert "UP_CHK_WORK" not in ev_dump
+        ev_by_id = {e["id"]: e for e in p_draft["projection"]["evidence"]}
+        assert set(ev_by_id) == {up_rev, up_chk, up_plain}
+        assert ev_by_id[up_rev]["result"] == "UP_REV_ROUND1_GOOD: A=11ms/$40, B=24ms/$12"
+        assert ev_by_id[up_rev]["gate"] == f"{up_rev}.review" and ev_by_id[up_rev]["gate_outcome"] == "ok"
+        assert "p99 and cost verified" in ev_by_id[up_rev]["gate_result"]
+        assert "UP_REV_ROUND0_BAD" not in json.dumps(p_draft["projection"]["evidence"])
+        assert ev_by_id[up_chk]["result"] == "UP_CHK_WORK: migration 200ms"
+        assert ev_by_id[up_chk]["gate"] == f"{up_chk}.check.smoke" and ev_by_id[up_chk]["gate_result"] == "ok"
+        assert ev_by_id[up_plain]["result"] == "UP_PLAIN_WORK: SLA 15ms p99" and "gate" not in ev_by_id[up_plain]
 
         # draft fails check round 0, reworks round 1 with doc, passes check + review normally.
         now_t[0] = 110.0
@@ -2377,7 +2382,8 @@ async def test_coordinator_posted_card_deferred_dependents_and_measured_gaps(
             {"outcome": "failed", "result": "missing options block"},
         )
         now_t[0] = 112.0
-        daemon.submit("run.ended", live_run(daemon.state, draft), {"outcome": "ok", "result": json.dumps(doc)})
+        r_draft1 = live_run(daemon.state, draft)
+        daemon.submit("run.ended", r_draft1, {"outcome": "ok", "result": json.dumps(doc)})
         daemon.submit(
             "run.ended",
             live_run(daemon.state, f"{draft}.check.valid"),
@@ -2390,7 +2396,8 @@ async def test_coordinator_posted_card_deferred_dependents_and_measured_gaps(
         assert v_in["artifact"] == doc
         assert v_in["checks"] == [{"id": "valid", "outcome": "ok", "result": '{"ok": true, "kind": "decide"}'}]
 
-        # (b) draft.review passing wakes coordinator even while parallel is still running.
+        # (b) draft.review passing wakes coordinator even while parallel is still running; passing final gate
+        # carries verified work doc directly while intermediate check does not duplicate it.
         now_t[0] = 113.0
         daemon.submit(
             "run.ended", r_draft_rev, {"outcome": "ok", "result": _verdict(True, "c2", "concise card verified")}
@@ -2399,7 +2406,10 @@ async def test_coordinator_posted_card_deferred_dependents_and_measured_gaps(
         assert owner_run is not None and daemon.state[par_run].open
         owner_eff = next(e for _, e in daemon.log.pending() if e.kind == "run.start" and e.data["run"] == owner_run)
         p_owner = json.loads(run.prompt(daemon.state, owner_eff.data, resumed=False).decode())
-        assert doc["title"] in json.dumps(p_owner["events"])
+        rev_ev = next(e for e in p_owner["events"] if e["subject"] == r_draft_rev)
+        assert rev_ev["work"] == {"task": draft, "run": r_draft1, "result": json.dumps(doc)}
+        chk_evs = [e for e in p_owner["events"] if e.get("task") == f"{draft}.check.valid"]
+        assert chk_evs and all("work" not in e for e in chk_evs)
         assert doc["title"] in json.dumps(p_owner["projection"].get("returns", []))
 
         # Coordinator posts via normal ccu decide and adds deferred dependents via ccu drive revise.
@@ -2455,11 +2465,13 @@ async def test_coordinator_posted_card_deferred_dependents_and_measured_gaps(
             assert not any(r.about == impl for r in daemon.state.of(Run))
             assert dangling(daemon.state) == [] and stalled(daemon.state) == []
 
-            # Answer releases impl with decision answer; undo fences impl; re-answer restarts fresh.
+            # Answer releases impl with decision answer and drafted card; undo fences impl; re-answer restarts fresh.
             daemon.submit("decision.answered", dec_id, {"answer": "Engine A"})
             r_impl1 = live_run(daemon.state, impl)
             p_impl1 = json.loads(run.prompt(daemon.state, {"run": r_impl1, "about": impl, "role": "builder"}).decode())
-            assert any(e["id"] == dec_id and e["answer"] == "Engine A" for e in p_impl1["projection"]["evidence"])
+            ev1 = {e["id"]: e for e in p_impl1["projection"]["evidence"]}
+            assert ev1[dec_id]["answer"] == "Engine A"
+            assert ev1[draft]["result"] == json.dumps(doc) and ev1[draft]["gate"] == f"{draft}.review"
 
             daemon.submit("decision.undone", dec_id, {})
             assert hosts.run_fenced(daemon.state, daemon.state[r_impl1]) and daemon.state[impl].wait == until(dec_id)
@@ -2467,7 +2479,22 @@ async def test_coordinator_posted_card_deferred_dependents_and_measured_gaps(
             daemon.submit("decision.answered", dec_id, {"answer": "Engine B"})
             r_impl2 = live_run(daemon.state, impl)
             p_impl2 = json.loads(run.prompt(daemon.state, {"run": r_impl2, "about": impl, "role": "builder"}).decode())
-            assert any(e["id"] == dec_id and e["answer"] == "Engine B" for e in p_impl2["projection"]["evidence"])
+            ev2 = {e["id"]: e for e in p_impl2["projection"]["evidence"]}
+            assert ev2[dec_id]["answer"] == "Engine B" and ev2[draft]["result"] == json.dumps(doc)
+            assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+
+            # Undo then withdraw cleanly blocks impl without dangling or stalling.
+            daemon.submit("decision.undone", dec_id, {})
+            daemon.submit("run.ended", r_impl2, {"outcome": "stopped"})
+            daemon.submit(
+                "say",
+                ask_id,
+                {
+                    "doc": {"title": "Cancel pick", "blocks": [{"kind": "text", "text": "Withdrawing."}]},
+                    "withdraws": dec_id,
+                },
+            )
+            assert hosts.blocked_by(daemon.state, daemon.state[impl]) == {dec_id: "withdrawn"}
             assert dangling(daemon.state) == [] and stalled(daemon.state) == []
 
         assert Log(home1 / "log.db").replay(rebuild=True) == daemon.state
@@ -2480,7 +2507,8 @@ async def test_coordinator_posted_card_deferred_dependents_and_measured_gaps(
             daemon.timer.cancel()
         daemon.log.db.close()
 
-    # Part 2: Intervening sibling wake while draft.review is running drains lane.held (Gap 2 on 27ae362).
+    # Part 2: Intervening sibling wake drains lane.held, yet cold and warm wakes on review or check-only gate
+    # completion still carry the verified work doc directly (and stale rejected review runs do not attach it).
     home2 = tmp_path / "intervening"
     home2.mkdir()
     monkeypatch.setattr(run, "HOME", home2)
@@ -2503,36 +2531,64 @@ async def test_coordinator_posted_card_deferred_dependents_and_measured_gaps(
                                 "worker": "research",
                                 "brief": "Draft decision doc",
                                 "criteria": [{"text": "Concise"}],
+                                "max_rework": 1,
+                            },
+                            {
+                                "id": "chk_draft",
+                                "worker": "research",
+                                "brief": "Check-only draft doc",
+                                "criteria": [{"text": "Valid", "check": "v"}],
+                                "checks": [{"id": "v", "command": "ccu check decide -"}],
                             },
                         ],
                     }
                 },
             }
         )
-        sib2, draft2 = st2["tasks"]["sib"], st2["tasks"]["draft"]
+        sib2, draft2, chk_d2 = st2["tasks"]["sib"], st2["tasks"]["draft"], st2["tasks"]["chk_draft"]
+        # draft2 fails review round 0, reworks round 1 with doc.
+        t2[0] = 205.0
+        d2.submit("run.ended", live_run(d2.state, draft2), {"outcome": "ok", "result": json.dumps({"title": "OLD_R0"})})
+        r_rev_r0 = live_run(d2.state, f"{draft2}.review")
+        t2[0] = 206.0
+        d2.submit("run.ended", r_rev_r0, {"outcome": "ok", "result": _verdict(False, "c1", "needs options")})
         t2[0] = 210.0
-        d2.submit("run.ended", live_run(d2.state, draft2), {"outcome": "ok", "result": json.dumps(doc)})
+        r_draft2_r1 = live_run(d2.state, draft2)
+        d2.submit("run.ended", r_draft2_r1, {"outcome": "ok", "result": json.dumps(doc)})
+        r_chk_d2 = live_run(d2.state, chk_d2)
+        d2.submit("run.ended", r_chk_d2, {"outcome": "ok", "result": json.dumps(doc)})
+        # sib2 wakes coordinator o1 while draft2.review and chk_d2.check.v are still running -> drains lane.held!
         t2[0] = 220.0
         d2.submit("run.ended", live_run(d2.state, sib2), {"outcome": "ok", "result": "sib done"})
         o1 = d2.state["lane-a"].run
         assert o1 is not None
         t2[0] = 225.0
         d2.submit("run.ended", o1, {"outcome": "ok", "result": "handled sib"})
+        # Now draft2.review passes and wakes o2 -> BOTH cold and warm o2 events carry verified round-1 work doc!
         t2[0] = 230.0
-        d2.submit(
-            "run.ended",
-            live_run(d2.state, f"{draft2}.review"),
-            {"outcome": "ok", "result": _verdict(True, "c1", "concise verified")},
-        )
+        r_rev_r1 = live_run(d2.state, f"{draft2}.review")
+        d2.submit("run.ended", r_rev_r1, {"outcome": "ok", "result": _verdict(True, "c1", "concise verified")})
         o2 = d2.state["lane-a"].run
         assert o2 is not None
         o2_eff = next(e for _, e in d2.log.pending() if e.kind == "run.start" and e.data["run"] == o2)
-        p_o2_cold = json.loads(run.prompt(d2.state, o2_eff.data, resumed=False).decode())
-        p_o2_warm = json.loads(run.prompt(d2.state, o2_eff.data, resumed=True).decode())
-        # Baseline Gap 2 on 27ae362: o2 wake events and cold returns omit draft's doc.
-        assert doc["title"] not in json.dumps(p_o2_cold["events"])
-        assert doc["title"] not in json.dumps(p_o2_warm["events"])
-        assert doc["title"] not in json.dumps(p_o2_cold["projection"].get("returns", []))
+        for resumed in (False, True):
+            p_o2 = json.loads(run.prompt(d2.state, o2_eff.data, resumed=resumed).decode())
+            assert p_o2["events"] == [e for e in p_o2["events"] if e["subject"] == r_rev_r1]
+            assert p_o2["events"][0]["work"] == {"task": draft2, "run": r_draft2_r1, "result": json.dumps(doc)}
+        # Stale round-0 review event must NOT attach round-1's work doc!
+        r0_ev = next(e for e in d2.log.events() if e.kind == "run.ended" and e.subject == r_rev_r0)
+        assert "work" not in run.returned(d2.state, r0_ev)
+        # Check-only gate passing after intervening wake also carries its work doc!
+        t2[0] = 235.0
+        d2.submit("run.ended", o2, {"outcome": "ok", "result": "posted"})
+        t2[0] = 240.0
+        r_chk_gate = live_run(d2.state, f"{chk_d2}.check.v")
+        d2.submit("run.ended", r_chk_gate, {"outcome": "ok", "result": '{"ok": true}'})
+        o3 = d2.state["lane-a"].run
+        assert o3 is not None
+        o3_eff = next(e for _, e in d2.log.pending() if e.kind == "run.start" and e.data["run"] == o3)
+        p_o3 = json.loads(run.prompt(d2.state, o3_eff.data, resumed=False).decode())
+        assert p_o3["events"][0]["work"] == {"task": chk_d2, "run": r_chk_d2, "result": json.dumps(doc)}
     finally:
         for t in list(d2.running):
             t.cancel()
