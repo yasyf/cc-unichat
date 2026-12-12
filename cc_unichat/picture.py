@@ -48,8 +48,6 @@ html,body{margin:0;background:#fff}
 #visual{display:inline-block}
 #visual:not([data-kind=code]){padding:8px}
 #visual[data-kind=arch]{display:block;width:960px}
-.smap.printing>.smap-canvas{max-height:none!important}
-.smap-readout:not(:has(> :not(.smap-hint))){display:none}
 </style></head>
 <body><div id="visual"></div><script type="application/json" id="source">SOURCE</script>
 <script>window.__done = new Promise((r) => { window.__finish = r; });
@@ -256,8 +254,10 @@ async def drive(
     params: dict[str, Any] = {"format": "png"}
     if clip is not None:
         cw, ch = clip(dom)
-        box = {"x": 0, "y": 0, "width": cw, "height": ch, "scale": 1}
-        params |= {"clip": box, "captureBeyondViewport": True}
+        if ch > height:
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics | {"height": min(16384, ch)}, session)
+            await devtools.evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", session)
+        params |= {"clip": {"x": 0, "y": 0, "width": cw, "height": ch, "scale": 1}, "captureBeyondViewport": True}
     shot = await devtools.call("Page.captureScreenshot", params, session)
     return dom, base64.b64decode(shot["data"])
 
