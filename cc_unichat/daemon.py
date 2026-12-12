@@ -35,6 +35,30 @@ def normalize_change(subject: Any, data: Mapping[str, Any]) -> tuple[Any, Mappin
     return subject, data
 
 
+def drive_plan(
+    state: State, kind: str, subject: str, data: Mapping[str, Any], *, local: bool = False
+) -> tuple[dict[str, Any] | None, str | None]:
+    subjects = state.subjects
+    run, lane = (r := subjects.get(data.get("run"))), r.lane if isinstance(r, Run) else None
+    if local and isinstance(run, Run) and hosts.host(run) == "remote":
+        return None, f"{run.id} is a remote run and must call the daemon over the tailnet"
+    target = subjects.get(subject)
+    t_lane = target.id if isinstance(target, Lane) else target.lane if isinstance(target, Ask) else None
+    if data.get("run"):
+        if not isinstance(run, Run) or (t_lane is not None and lane != t_lane):
+            return None, f"{subject} is outside this run's lane"
+        if kind == "drive.started" and isinstance(target, Lane) and run.role != "owner":
+            return None, "only a lane's coordinator opens a drive on it"
+    elif not local:
+        return None, f"{subject} is outside this run's lane"
+    try:
+        if kind == "drive.started":
+            return drive.plan_start(subjects, subject, data.get("drive"), local=local, base_seq=state.seq + 1), None
+        return drive.plan_revise(subjects, subject, data.get("revise"), local=local), None
+    except drive.DriveError as error:
+        return None, str(error)
+
+
 def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) -> str | None:
     if (kind := request["kind"]) not in TOOLS:
         return kind
@@ -96,17 +120,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
     if kind == "change.reported":
         return changes.report_refusal(state, *normalize_change(subject, data))
     if kind in ("drive.started", "drive.revised"):
-        target = subjects.get(subject)
-        t_lane = target.id if isinstance(target, Lane) else target.lane if isinstance(target, Ask) else None
-        if data.get("run"):
-            if not isinstance(run, Run) or (t_lane is not None and lane != t_lane):
-                return f"{subject} is outside this run's lane"
-            if kind == "drive.started" and isinstance(target, Lane) and run.role != "owner":
-                return "only a lane's coordinator opens a drive on it"
-        elif not local:
-            return f"{subject} is outside this run's lane"
-        fn = drive.drive_rule if kind == "drive.started" else drive.revise_rule
-        return fn(subjects, subject, data, local=local)
+        return drive_plan(state, kind, subject, data, local=local)[1]
     return rule(subjects, subject, data) if (rule := reduce.RULES.get(kind)) else None
 
 
@@ -212,11 +226,14 @@ class Daemon:
             self.drain()
         return self.append(kind, subject, data, done, queued)
 
-    def append(self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None) -> State:
+    def wake(self) -> None:
         if (drift := self.now() - time.monotonic()) - self.drift > SLEPT:
             self.drift = drift
             self.append("host.woke", "host", {}, None, None)
         self.drift = drift
+
+    def append(self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None) -> State:
+        self.wake()
         before, at = self.state, self.now()
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
@@ -335,15 +352,12 @@ class Daemon:
             where, terms = "(? in ('', kind)) and (? in ('', subject)) and instr(data, ?) > 0", (of, subject, text)
             got = self.log.page(where, data.get("after", 0), before, data.get("limit", 50), terms)
             return {"events": [asdict(e) for e in got]}
-        if kind == "drive.check":
-            if (found := reduce.named(self.state, subject)) is None:
-                return {"refused": NAMELESS.format(subject)}
-            req = {"kind": "drive.started", "subject": found, "data": data}
-            if (why := refusal(self.state, req, local=local)) is not None:
-                return {"refused": why}
-            return drive.check_summary(self.state, found, data, local=local)
-        self.flush()
-        self.drain()
+        check = kind == "drive.check"
+        ev_kind = "drive.started" if check else kind
+        if not check:
+            self.flush()
+            self.drain()
+            self.wake()
         if kind == "task" and ((request.get("data") or {}).get("needs") or {}).get("fyi"):
             subject = found.id if (found := reduce.owning(self.state, subject)) else subject
         if kind == "task" and data.get("role") == hosts.JOB:
@@ -352,22 +366,35 @@ class Daemon:
                 data = {**data, "repo": t.repo} if not data.get("repo") and t.repo else data
         if kind == "change.reported":
             subject, data = normalize_change(subject, data)
-        if kind in TOOLS - MAKES:  # every other tool is about a subject it names, in any form its runs hold
+        if ev_kind in TOOLS - MAKES:  # every other tool is about a subject it names, in any form its runs hold
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
             subject = found
-        if (why := refusal(self.state, {**request, "subject": subject, "data": data}, local=local)) is not None:
-            return {"refused": why}
-        trial = Event(self.state.seq + 1, self.now(), kind, subject, json.loads(json.dumps(data)))
+        doc: dict[str, Any] | None = None
+        if ev_kind in ("drive.started", "drive.revised"):
+            doc, why = drive_plan(self.state, ev_kind, subject, data, local=local)
+            if doc is None:
+                return {"refused": why}
+            ev_data: Mapping[str, Any] = {k: v for k, v in data.items() if k in ("run", "ledger") and v is not None} | {
+                "plan": doc
+            }
+        else:
+            if (why := refusal(self.state, {**request, "subject": subject, "data": data}, local=local)) is not None:
+                return {"refused": why}
+            ev_data = data
+        trial = Event(self.state.seq + 1, self.now(), ev_kind, subject, json.loads(json.dumps(ev_data)))
         try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
             reduce.applied(self.state, trial)
         except Exception as error:  # still tallied, so a handler bug earns its fix
             detail = f"{type(error).__name__}: {error}"
-            refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
-            self.submit("tool.refused", subject, refused)
-            return {"refused": f"{kind} {subject} cannot be applied: {detail}"}
+            if not check:
+                refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
+                self.submit("tool.refused", subject, refused)
+            return {"refused": f"{ev_kind} {subject} cannot be applied: {detail}"}
+        if check:
+            return drive.check_summary(self.state, doc)
         before = self.state
-        state = self.append(kind, subject, data, None, None)
+        state = self.append(kind, subject, ev_data, None, None)
         if kind == "lane.stopped":
             return self.stop_report(before, state, subject)
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
