@@ -114,6 +114,10 @@
       "default": true,
       "type": "str | None"
     },
+    "stopped": {
+      "default": true,
+      "type": "str | None"
+    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -650,6 +654,10 @@
       "default": false,
       "type": "str"
     },
+    "cleanup_owner": {
+      "default": true,
+      "type": "str | None"
+    },
     "context": {
       "default": true,
       "type": "str | None"
@@ -693,6 +701,14 @@
     "run": {
       "default": true,
       "type": "str | None"
+    },
+    "stopped": {
+      "default": true,
+      "type": "str | None"
+    },
+    "stopped_at": {
+      "default": true,
+      "type": "float | None"
     },
     "title": {
       "default": true,
@@ -1164,6 +1180,10 @@
       "default": true,
       "type": "list[str] | None"
     },
+    "claims": {
+      "default": true,
+      "type": "Mapping[str, bool]"
+    },
     "context": {
       "default": true,
       "type": "int"
@@ -1175,6 +1195,10 @@
     "finished": {
       "default": true,
       "type": "float | None"
+    },
+    "handed": {
+      "default": true,
+      "type": "frozenset[str]"
     },
     "held": {
       "default": true,
@@ -1222,7 +1246,7 @@
     },
     "released": {
       "default": true,
-      "type": "frozenset[str]"
+      "type": "bool | None"
     },
     "result": {
       "default": true,

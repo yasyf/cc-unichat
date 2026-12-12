@@ -1465,7 +1465,7 @@ def test_old_release_rows_without_workspace_load_with_none_and_refresh_schema(
         reopened.db.close()
 
 
-def test_old_rows_without_release_seq_and_run_released_load_with_defaults_and_replay_cleanly(
+def test_old_rows_without_release_seq_and_stop_fields_load_with_defaults_and_replay_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db_path = tmp_path / "old-release-seq.db"
@@ -1486,33 +1486,66 @@ def test_old_rows_without_release_seq_and_run_released_load_with_defaults_and_re
     base = {"run": "run-4", "role": "builder", "about": "task-4", "lane": "lane-a"}
     state, _ = events.append(state, 6.0, "run.held", "run-4", {**base, "stream": "/s/4.jsonl", "workspace": "w-1"})
     rel_id = f"release-run-4.{state.seq}"
-    assert state[rel_id].open and state[rel_id].seq == state.seq and state["run-4"].released == frozenset({"w-1"})
+    assert state[rel_id].open and state[rel_id].seq == state.seq
+    # Handed to cleanup is tracked for retry dedupe, NOT verified release success.
+    assert (
+        state["run-4"].handed == frozenset({"w-1"}) and state["run-4"].released is None and state["run-4"].claims == {}
+    )
 
     # Rebuild from seq 0 matches persisted state identically.
     assert events.replay(rebuild=True) == state
 
+    stripped = {
+        "Ask": ("stopped",),
+        "Lane": ("cleanup_owner", "stopped", "stopped_at"),
+        "Release": ("seq",),
+        "Run": ("claims", "handed", "released"),
+    }
     saved = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
-    saved["Release"].pop("seq")
-    saved["Run"].pop("released")
+    for cls, fields in stripped.items():
+        for name in fields:
+            saved[cls].pop(name)
     events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved, sort_keys=True),))
-    raw_rel = json.loads(events.db.execute("select data from subjects where id = ?", (rel_id,)).fetchone()[0])
-    raw_rel.pop("seq")
-    events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_rel), rel_id))
-    raw_run = json.loads(events.db.execute("select data from subjects where id = ?", ("run-4",)).fetchone()[0])
-    raw_run.pop("released")
-    events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_run), "run-4"))
+    for sid, fields in (
+        ("ask-2", stripped["Ask"]),
+        ("lane-a", stripped["Lane"]),
+        (rel_id, stripped["Release"]),
+        ("run-4", stripped["Run"]),
+    ):
+        raw = json.loads(events.db.execute("select data from subjects where id = ?", (sid,)).fetchone()[0])
+        for name in fields:
+            raw.pop(name)
+        events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw), sid))
     events.db.close()
 
     old_recorded = json.loads(schema.PATH.read_text())
-    old_recorded["Release"].pop("seq")
-    old_recorded["Run"].pop("released")
-    assert schema.check(old_recorded, schema.current()) == ([], ["Release.seq", "Run.released"])
+    for cls, fields in stripped.items():
+        for name in fields:
+            old_recorded[cls].pop(name)
+    assert schema.check(old_recorded, schema.current()) == (
+        [],
+        [
+            "Ask.stopped",
+            "Lane.cleanup_owner",
+            "Lane.stopped",
+            "Lane.stopped_at",
+            "Release.seq",
+            "Run.claims",
+            "Run.handed",
+            "Run.released",
+        ],
+    )
 
     with monkeypatch.context() as mp:
         mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
         reopened = Log(db_path)
         loaded = reopened.replay()
-        assert loaded[rel_id].open and loaded[rel_id].seq == 0 and loaded["run-4"].released == frozenset()
+        assert loaded[rel_id].open and loaded[rel_id].seq == 0
+        run4 = loaded["run-4"]
+        assert run4.handed == frozenset() and run4.released is None and run4.claims == {}
+        assert loaded["ask-2"].stopped is None and loaded["lane-a"].stopped is None
+        assert loaded["lane-a"].stopped_at is None and loaded["lane-a"].cleanup_owner is None
         refreshed = json.loads(reopened.db.execute("select value from state where key = 'schema'").fetchone()[0])
-        assert refreshed["Release"]["seq"] == "int" and refreshed["Run"]["released"] == "frozenset[str]"
+        assert refreshed["Release"]["seq"] == "int" and refreshed["Run"]["handed"] == "frozenset[str]"
+        assert refreshed["Run"]["released"] == "bool | None" and refreshed["Run"]["claims"] == "Mapping[str, bool]"
         reopened.db.close()

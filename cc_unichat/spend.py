@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import LOCAL, META, PROFILES, capped, holds, local, queued, running, seq
+from .hosts import LOCAL, META, PROFILES, capped, holds, lane_of_run, local, queued, running, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -183,6 +183,9 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
         return state, effects
     stopping, released = set(), []
     for run in sorted(held, key=lambda r: (rank(state, r), lane_of(state, r.id) == META, seq(r.id))):
+        if reduce.lane_stopped(state, lid := lane_of_run(state, run)):
+            state, stopping = state.put(reduce.stop_run(state, run, state[lid].stopped, event.at)), stopping | {run.id}
+            continue
         if (why := stopped(state, run, event.at)) is None:
             if run.role == "judge":
                 about, state = state.subjects.get(run.about), state.drop(run.id)
@@ -190,8 +193,8 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
                     state = state.put(replace(about, wait=Wait(deadline=event.at + JUDGE_LEASE)))
                 released.append(Effect("judge", run.held))
             else:
-                seen = frozenset() if event.kind != "run.held" else run.released
-                up = replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE), released=seen)
+                seen = frozenset() if event.kind != "run.held" else run.handed
+                up = replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE), handed=seen)
                 state = state.put(up)
                 released += [] if run.id in fresh else [Effect("run.start", run.held)]
             continue
@@ -246,9 +249,15 @@ def configured(state: State, event: Event) -> Result:
 def unlaunched(state: State, event: Event) -> Result:
     run, rel = state[event.subject], []
     if c := reduce.claimed_ws(run, event.data):
-        state, rel = reduce.release(state, event, f"{run.id}.{event.seq}", c[0], ws=c[1])
-        state = state.put(run := replace(run, released=run.released | {c[1]}))
-    if not run.open or run.held is not None or not state[run.about].open:
+        state = state.put(run := reduce.hand_off(run, c[1]))
+        state, rel = reduce.tracked_release(state, event, f"{run.id}.{event.seq}", c[0], c[1])
+        run = state[run.id]
+    if (
+        not run.open
+        or run.held is not None
+        or not state[run.about].open
+        or reduce.lane_stopped(state, lane_of_run(state, run))
+    ):
         return state, rel
     held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace")}
     return state.put(replace(run, held=held, started=None)), rel
