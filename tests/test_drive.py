@@ -851,3 +851,452 @@ async def test_disposable_offline_store_cli_check_start_revise_and_stop(
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def prompt_json(state: State, task_id: str) -> dict[str, Any]:
+    rid = live_run(state, task_id)
+    role = state[task_id].role
+    return json.loads(run.prompt(state, {"run": rid, "about": task_id, "role": role}).decode())
+
+
+def test_actual_prompts_work_two_checks_review_consumer_and_rework_on_second_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "log.db"
+    log, state = Log(db), State()
+    at = 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    defn = {
+        "deliverable": "Verified work -> two checks -> review -> consumer with sibling",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "builder",
+                "brief": "Build artifact",
+                "criteria": [{"id": "c1", "text": "Lint and unit green"}],
+                "checks": [
+                    {"id": "lint", "command": "ruff check"},
+                    {"id": "unit", "command": "pytest -q"},
+                ],
+                "verify": True,
+                "max_rework": 2,
+                "resources": ["vm-1"],
+                "teardown": {"item": "td"},
+            },
+            {"id": "consumer", "worker": "research", "brief": "Consume verified artifact", "after": ["impl"]},
+            {"id": "td", "worker": "operator", "brief": "Teardown vm-1", "after": ["impl"]},
+            {
+                "id": "sib",
+                "worker": "builder",
+                "brief": "Independent sibling work",
+                "criteria": ["Sibling check passes"],
+                "checks": [{"id": "s1", "command": "echo sib"}],
+                "verify": False,
+            },
+            {"id": "sib_consumer", "worker": "research", "brief": "Consume sibling", "after": ["sib"]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    w, c1, c2, rev = f"task-{s}.impl", f"task-{s}.impl.check.lint", f"task-{s}.impl.check.unit", f"task-{s}.impl.review"
+    cons, td = f"task-{s}.consumer", f"task-{s}.td"
+    sib, sib_c1, sib_cons = f"task-{s}.sib", f"task-{s}.sib.check.s1", f"task-{s}.sib_consumer"
+
+    # Round 0: impl prompt has no stale evidence or rework.
+    p_w0 = prompt_json(state, w)
+    assert "evidence" not in p_w0["projection"] and "rework" not in p_w0["projection"]
+
+    # Round 0: work ok -> only c1 starts; c1 ok -> only c2 starts.
+    r0_art = json.dumps({"content": "ROUND0_STALE_ARTIFACT", "path": "r0.txt"})
+    e_w0 = step("run.ended", live_run(state, w), {"outcome": "ok", "result": r0_art})
+    assert [e.data["about"] for e in e_w0 if e.kind == "run.start"] == [c1]
+    e_c1 = step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "ROUND0_LINT_OK"})
+    assert [e.data["about"] for e in e_c1 if e.kind == "run.start"] == [c2]
+
+    # Round 0: second check (c2) FAILS -> rework to Round 1; ALL nodes reset; c2/review/consumer/td NEVER run early!
+    e_fail = step("run.ended", live_run(state, c2), {"outcome": "failed", "result": "ROUND0_UNIT_FAIL"})
+    assert [e.data["about"] for e in e_fail if e.kind == "run.start"] == [w]
+    for tid in (w, c1, c2, rev):
+        assert state[tid].open and state[tid].needs["round"] == 1
+    for tid in (c1, c2, rev, cons, td):
+        assert not any(r.about == tid and not hosts.run_fenced(state, r) for r in state.live(Run))
+        assert hosts.dep_evidence(state, state[tid]) == []
+
+    # Round 1 work prompt carries rework failure context.
+    p_w1 = prompt_json(state, w)
+    assert p_w1["projection"]["rework"]["round"] == 1
+    assert p_w1["projection"]["rework"]["reworks"] == 1
+    assert "ROUND0_UNIT_FAIL" in p_w1["projection"]["rework"]["failures"][0]["detail"]
+
+    # Sibling proceeds undisturbed while impl reworks, and check-only consumer gets sibling's actual work result!
+    e_sib = step("run.ended", live_run(state, sib), {"outcome": "ok", "result": "SIB_WORK_ARTIFACT"})
+    assert [e.data["about"] for e in e_sib if e.kind == "run.start"] == [sib_c1]
+    e_sibc = step("run.ended", live_run(state, sib_c1), {"outcome": "ok", "result": "SIB_CHECK_OK"})
+    assert [e.data["about"] for e in e_sibc if e.kind == "run.start"] == [sib_cons]
+    p_sib_cons = prompt_json(state, sib_cons)
+    sib_ev = p_sib_cons["projection"]["evidence"]
+    assert len(sib_ev) == 1 and sib_ev[0]["id"] == sib and sib_ev[0]["result"] == "SIB_WORK_ARTIFACT"
+    assert sib_ev[0]["gate"] == sib_c1 and sib_ev[0]["checks"][0]["result"] == "SIB_CHECK_OK"
+    assert "review" not in sib_ev[0]
+
+    # Round 1: impl ok -> c1 -> c2 -> review -> consumer + td in strict order!
+    r1_art = json.dumps({"content": "ROUND1_VERIFIED_ARTIFACT", "path": "r1.txt"})
+    assert [
+        e.data["about"]
+        for e in step("run.ended", live_run(state, w), {"outcome": "ok", "result": r1_art})
+        if e.kind == "run.start"
+    ] == [c1]
+    assert [
+        e.data["about"]
+        for e in step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "ROUND1_LINT_OK"})
+        if e.kind == "run.start"
+    ] == [c2]
+    assert [
+        e.data["about"]
+        for e in step("run.ended", live_run(state, c2), {"outcome": "ok", "result": "ROUND1_UNIT_OK"})
+        if e.kind == "run.start"
+    ] == [rev]
+
+    # Isolated reviewer prompt has ONLY Round 1 artifact & checks, zero Round 0 stale data.
+    p_rev = prompt_json(state, rev)
+    rev_raw = json.dumps(p_rev)
+    assert p_rev["artifact"] == {"content": "ROUND1_VERIFIED_ARTIFACT", "path": "r1.txt"}
+    assert [c["result"] for c in p_rev["checks"]] == ["ROUND1_LINT_OK", "ROUND1_UNIT_OK"]
+    for stale in ("ROUND0_STALE_ARTIFACT", "ROUND0_LINT_OK", "ROUND0_UNIT_FAIL"):
+        assert stale not in rev_raw
+
+    # Review passes with structured verdict (result=None) -> consumer & td start!
+    verdict = {
+        "passed": True,
+        "summary": "round 1 verified cleanly",
+        "criteria": {"c1": {"passed": True, "evidence": "lint and unit green on round 1"}},
+    }
+    e_rev = step("run.ended", live_run(state, rev), {"outcome": "ok", "verdict": verdict})
+    assert sorted(e.data["about"] for e in e_rev if e.kind == "run.start") == sorted([cons, td])
+
+    # Consumer's ACTUAL prompt contains verified Round 1 work artifact, checks, review verdict, and ZERO Round 0 data!
+    p_cons = prompt_json(state, cons)
+    cons_raw = json.dumps(p_cons)
+    ev = p_cons["projection"]["evidence"]
+    assert len(ev) == 1
+    assert ev[0]["id"] == w and ev[0]["role"] == "builder" and ev[0]["result"] == r1_art and ev[0]["gate"] == rev
+    assert [(c["id"], c["result"]) for c in ev[0]["checks"]] == [("lint", "ROUND1_LINT_OK"), ("unit", "ROUND1_UNIT_OK")]
+    assert ev[0]["review"]["id"] == rev and ev[0]["review"]["verdict"] == "round 1 verified cleanly"
+    for stale in ("ROUND0_STALE_ARTIFACT", "ROUND0_LINT_OK", "ROUND0_UNIT_FAIL"):
+        assert stale not in cons_raw
+
+    # Full replay reproduces identical state and consumer prompt!
+    replayed = Log(db).replay(rebuild=True)
+    assert replayed == state
+    assert prompt_json(replayed, cons)["projection"]["evidence"] == ev
+    assert dangling(state) == [] and stalled(state) == []
+    log.db.close()
+
+
+def test_rework_on_review_resets_entire_chain_and_preserves_round_gating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    story = setup_lane_story()
+    defn = {
+        "deliverable": "Review rejection reworks full work -> c1 -> c2 -> review chain",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "builder",
+                "brief": "Produce report",
+                "criteria": [{"id": "c1", "text": "Includes benchmark"}],
+                "checks": [
+                    {"id": "c1", "command": "echo 1"},
+                    {"id": "c2", "command": "echo 2"},
+                ],
+                "verify": True,
+                "max_rework": 1,
+            },
+            {"id": "cons", "worker": "research", "brief": "Use report", "after": ["impl"]},
+        ],
+    }
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    w, c1, c2, rev, cons = (
+        f"task-{s}.impl",
+        f"task-{s}.impl.check.c1",
+        f"task-{s}.impl.check.c2",
+        f"task-{s}.impl.review",
+        f"task-{s}.cons",
+    )
+    story("run.ended", live_run(story.state, w), outcome="ok", result="R0_WORK")
+    story("run.ended", live_run(story.state, c1), outcome="ok", result="R0_C1")
+    story("run.ended", live_run(story.state, c2), outcome="ok", result="R0_C2")
+    bad_v = {"passed": False, "criteria": {"c1": {"passed": False, "evidence": "benchmark missing in r0"}}}
+    eff_rej = story("run.ended", live_run(story.state, rev), outcome="ok", verdict=bad_v)
+    assert [e.data["about"] for e in eff_rej if e.kind == "run.start"] == [w]
+    for tid in (w, c1, c2, rev):
+        assert story.state[tid].open and story.state[tid].needs["round"] == 1
+    assert not any(
+        r.about in (c1, c2, rev, cons) and not hosts.run_fenced(story.state, r) for r in story.state.live(Run)
+    )
+
+    # Round 1 executes in exact order and delivers only Round 1 evidence to consumer.
+    assert [
+        e.data["about"]
+        for e in story("run.ended", live_run(story.state, w), outcome="ok", result="R1_WORK")
+        if e.kind == "run.start"
+    ] == [c1]
+    assert [
+        e.data["about"]
+        for e in story("run.ended", live_run(story.state, c1), outcome="ok", result="R1_C1")
+        if e.kind == "run.start"
+    ] == [c2]
+    assert [
+        e.data["about"]
+        for e in story("run.ended", live_run(story.state, c2), outcome="ok", result="R1_C2")
+        if e.kind == "run.start"
+    ] == [rev]
+    ok_v = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "benchmark present in r1"}}}
+    assert [
+        e.data["about"]
+        for e in story("run.ended", live_run(story.state, rev), outcome="ok", verdict=ok_v)
+        if e.kind == "run.start"
+    ] == [cons]
+    p_cons = prompt_json(story.state, cons)
+    assert p_cons["projection"]["evidence"][0]["result"] == "R1_WORK"
+    assert "R0_" not in json.dumps(p_cons)
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+
+@pytest.mark.anyio
+async def test_mandatory_generated_deps_protected_from_task_updates_while_priority_edits_work(tmp_path: Path) -> None:
+    d = Daemon(Log(tmp_path / "deps.db"), {}, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 1, "job_caps": 1})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        defn = {
+            "deliverable": "Protect mandatory drive edges while allowing priority edits",
+            "items": [
+                {
+                    "id": "impl",
+                    "worker": "builder",
+                    "brief": "Implement core",
+                    "criteria": ["Checks pass"],
+                    "checks": [
+                        {"id": "lint", "command": "ruff check"},
+                        {"id": "unit", "command": "pytest -q"},
+                    ],
+                    "verify": True,
+                    "resources": ["sandbox"],
+                    "teardown": {"item": "td"},
+                },
+                {"id": "sib1", "worker": "builder", "brief": "Sibling 1"},
+                {"id": "sib2", "worker": "builder", "brief": "Sibling 2"},
+                {"id": "cons", "worker": "research", "brief": "Consume core", "after": ["impl"]},
+                {"id": "td", "worker": "operator", "brief": "Cleanup sandbox", "after": ["impl"]},
+            ],
+        }
+        started = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        s, ask_id = started["seq"], started["ask"]
+        w, c1, c2, rev = (
+            f"task-{s}.impl",
+            f"task-{s}.impl.check.lint",
+            f"task-{s}.impl.check.unit",
+            f"task-{s}.impl.review",
+        )
+        sib1, sib2, cons, td = f"task-{s}.sib1", f"task-{s}.sib2", f"task-{s}.cons", f"task-{s}.td"
+
+        # Every attempt to clear or bypass mandatory generated ordering via task.updated or task is REFUSED!
+        before_seq = d.state.seq
+        for subj, after, why_sub in (
+            (c1, [], "generated check"),
+            (c2, [], "generated check"),
+            (c2, [w], "generated check"),
+            (rev, [], "generated review"),
+            (rev, [w], "generated review"),
+            (rev, [c1], "generated review"),
+            (cons, [], "mandatory"),
+            (cons, [w], "gated by"),
+            (cons, [c1], "gated by"),
+            (cons, [c2], "gated by"),
+            (td, [], "mandatory"),
+        ):
+            rep = d.answer({"kind": "task.updated", "subject": subj, "data": {"after": after}})
+            assert "refused" in rep and why_sub in rep["refused"], (subj, after, rep)
+
+        for bad_dep in (w, c1, c2):
+            rep = d.answer({"kind": "task", "subject": ask_id, "data": {"brief": "bypass", "after": [bad_dep]}})
+            assert "refused" in rep and "gated by" in rep["refused"], (bad_dep, rep)
+        assert d.state.seq == before_seq
+
+        # Adding a plain task after the gate IS allowed, and additive deps keeping mandatory gate ARE allowed.
+        assert "seq" in d.answer({"kind": "task", "subject": ask_id, "data": {"brief": "after gate", "after": [rev]}})
+        assert "seq" in d.answer({"kind": "task.updated", "subject": cons, "data": {"after": [rev, sib1]}})
+        assert d.state[cons].after == (rev, sib1)
+
+        # Legitimate priority edits work on checks, review, consumer, teardown, and siblings without bypassing checks!
+        for tid in (c1, c2, rev, cons, td, sib2):
+            assert "seq" in d.answer({"kind": "task.updated", "subject": tid, "data": {"priority": 50}})
+        assert not any(r.about in (c1, c2, rev, cons, td) for r in d.state.live(Run))
+
+        # Completing impl starts c1 in job pool and prioritizes sib2 (priority 50) over sib1 (priority 0) in agent pool!
+        d.submit("run.ended", live_run(d.state, w), {"outcome": "ok", "result": "impl done"})
+        active = {r.about for r in d.state.live(Run) if r.held is None and r.role != "judge"}
+        assert active == {c1, sib2}
+        assert Log(tmp_path / "deps.db").replay(rebuild=True) == d.state
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        import asyncio
+
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+
+def test_stop_exhaustion_and_host_loss_never_leak_failed_or_negative_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "log.db"
+    log, state = Log(db), State()
+    at = 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+
+    def start_item_drive(item_id: str, *, max_rework: int = 1, block_successors: bool = True) -> tuple[str, ...]:
+        defn = {
+            "deliverable": f"Drive {item_id}",
+            "items": [
+                {
+                    "id": item_id,
+                    "worker": "builder",
+                    "brief": f"Work {item_id}",
+                    "criteria": [{"id": "c1", "text": "Passes"}],
+                    "checks": [
+                        {"id": "c1", "command": "echo 1"},
+                        {"id": "c2", "command": "echo 2"},
+                    ],
+                    "verify": True,
+                    "max_rework": max_rework,
+                    "block_successors": block_successors,
+                    "resources": ["vm"],
+                    "teardown": {"item": f"td_{item_id}"},
+                },
+                {"id": f"cons_{item_id}", "worker": "research", "brief": "Consume", "after": [item_id]},
+                {"id": f"td_{item_id}", "worker": "operator", "brief": "Teardown", "after": [item_id]},
+            ],
+        }
+        step("drive.started", "lane-a", {"drive": defn})
+        s = state.seq
+        return (
+            f"task-{s}.{item_id}",
+            f"task-{s}.{item_id}.check.c1",
+            f"task-{s}.{item_id}.check.c2",
+            f"task-{s}.{item_id}.review",
+            f"task-{s}.cons_{item_id}",
+            f"task-{s}.td_{item_id}",
+        )
+
+    # A: Host loss on c2 even with block_successors=False is NEVER negative evidence, NEVER reworks, NEVER passes!
+    w, c1, c2, rev, cons, td = start_item_drive("loss_chk", max_rework=2, block_successors=False)
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "UNVERIFIED_LOSS_WORK"})
+    step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "LINT_LOSS_WORK"})
+    # 1st host loss retries c2 without reworking work or recording negative history.
+    step("run.ended", live_run(state, c2), {"outcome": "lost", "result": "lost: box vanished"})
+    assert state[c2].open and not state[w].open and state[w].needs["reworks"] == 0 and "history" not in state[w].needs
+    assert not any(r.about in (cons, td) for r in state.live(Run))
+    # 2nd host loss closes c2 & review as "lost" (NOT "rejected" and NOT "ok"), blocks consumer, runs teardown cleanly!
+    eff_lost = step("run.ended", live_run(state, c2), {"outcome": "lost", "result": "lost: box vanished again"})
+    assert state[c2].outcome == "lost" and state[rev].outcome == "lost"
+    assert not state[w].open and state[w].needs["reworks"] == 0 and "history" not in state[w].needs
+    assert hosts.blocked_by(state, state[cons]) == {rev: "lost"}
+    assert [
+        e.data["about"]
+        for e in eff_lost
+        if e.kind == "run.start" and e.data["lane"] == "lane-a" and e.data["role"] != "owner"
+    ] == [td]
+    p_td_a = prompt_json(state, td)
+    assert "evidence" not in p_td_a["projection"] and "UNVERIFIED_LOSS_WORK" not in json.dumps(p_td_a)
+
+    # B: Host unstarted on review is NEVER negative evidence or rework; blocks consumer, runs teardown with no evidence!
+    w, c1, c2, rev, cons, td = start_item_drive("loss_rev", max_rework=2, block_successors=False)
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "UNVERIFIED_REV_WORK"})
+    step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "ok"})
+    step("run.ended", live_run(state, c2), {"outcome": "ok", "result": "ok"})
+    step("run.ended", live_run(state, rev), {"outcome": "unstarted", "result": "no host"})
+    assert state[rev].open and not state[w].open and state[w].needs["reworks"] == 0
+    eff_un = step("run.ended", live_run(state, rev), {"outcome": "unstarted", "result": "no host again"})
+    assert state[rev].outcome == "unstarted" and "history" not in state[w].needs
+    assert hosts.blocked_by(state, state[cons]) == {rev: "unstarted"}
+    assert [e.data["about"] for e in eff_un if e.kind == "run.start" and e.data["role"] != "owner"] == [td]
+    p_td_b = prompt_json(state, td)
+    assert "evidence" not in p_td_b["projection"] and "UNVERIFIED_REV_WORK" not in json.dumps(p_td_b)
+
+    # C: Exhaustion on c2 blocks consumer, runs teardown with ZERO failed/unverified evidence in its prompt!
+    w, c1, c2, rev, cons, td = start_item_drive("exhaust", max_rework=1)
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "FAIL_R0_WORK"})
+    step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "ok"})
+    step("run.ended", live_run(state, c2), {"outcome": "failed", "result": "err r0"})
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "FAIL_R1_WORK"})
+    step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "ok"})
+    eff_ex = step("run.ended", live_run(state, c2), {"outcome": "failed", "result": "err r1"})
+    assert state[c2].outcome == "rejected" and state[rev].outcome == "rejected"
+    assert hosts.blocked_by(state, state[cons]) == {rev: "rejected"}
+    assert [e.data["about"] for e in eff_ex if e.kind == "run.start" and e.data["role"] != "owner"] == [td]
+    p_td_c = prompt_json(state, td)
+    assert "evidence" not in p_td_c["projection"]
+    assert "FAIL_R0_WORK" not in json.dumps(p_td_c) and "FAIL_R1_WORK" not in json.dumps(p_td_c)
+
+    # D: Stopping c2 does NOT rework, blocks consumer, runs teardown with ZERO unverified evidence in its prompt!
+    w, c1, c2, rev, cons, td = start_item_drive("stop_chk", max_rework=2)
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "STOPPED_WORK"})
+    step("run.ended", live_run(state, c1), {"outcome": "ok", "result": "ok"})
+    eff_st = step("task.stopped", c2, {"why": "operator halted check"})
+    assert state[c2].outcome == "stopped" and state[rev].outcome == "stopped"
+    assert not state[w].open and state[w].needs["reworks"] == 0
+    assert hosts.blocked_by(state, state[cons]) == {rev: "stopped"}
+    assert [e.data["about"] for e in eff_st if e.kind == "run.start" and e.data["role"] != "owner"] == [td]
+    p_td_d = prompt_json(state, td)
+    assert "evidence" not in p_td_d["projection"] and "STOPPED_WORK" not in json.dumps(p_td_d)
+
+    # E: Stale round check refuses an earlier-round closed gate when work is on a newer round.
+    stale_work = Task(
+        id="t-w", wait=None, ask="a", lane="lane-a", brief="w", outcome="ok", needs={"node": "work", "round": 1}
+    )
+    stale_rev = Task(
+        id="t-r",
+        wait=None,
+        ask="a",
+        lane="lane-a",
+        brief="r",
+        outcome="ok",
+        needs={"node": "review", "work": "t-w", "round": 0},
+    )
+    stale_cons = Task(id="t-c", wait=until("t-r"), ask="a", lane="lane-a", brief="c", after=("t-r",))
+    stale_run = Run(id="run-1", wait=None, role="builder", about="t-w", outcome="ok", finished=1.0, result="STALE")
+    stale_rrev = Run(id="run-2", wait=None, role="review", about="t-r", outcome="ok", finished=2.0, result="STALE_REV")
+    st_stale = State().put(stale_work, stale_rev, stale_cons, stale_run, stale_rrev)
+    assert hosts.dep_state(st_stale, "t-r") == "stale"
+    assert not hosts.runnable(st_stale, stale_cons)
+    assert hosts.dep_evidence(st_stale, stale_cons) == []
+
+    assert Log(db).replay(rebuild=True) == state
+    assert dangling(state) == [] and stalled(state) == []
+    log.db.close()
