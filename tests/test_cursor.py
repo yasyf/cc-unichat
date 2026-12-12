@@ -11,7 +11,7 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, cli, hosts, run, spend, web
+from cc_unichat import changes, cli, config, hosts, run, spend, web
 from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -1533,3 +1533,29 @@ async def test_cursor_follow_emits_alive_on_step_change_with_step_floor_and_keep
     task2.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task2
+
+
+@pytest.mark.anyio
+async def test_implement_guidance_delivers_rebase_instruction_independently_of_owner_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = "When updating a PR branch, rebase onto the latest base; never merge `main` into the branch."
+    assert config.text("roles/implement.md").count(expected) == 1
+    assert run.told("implement").count(expected) == 1
+    assert expected not in config.text("roles/owner.md")
+
+    sent_prompts: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert (req.method, req.url.path) == ("POST", "/v1/agents")
+        sent_prompts.append(json.loads(req.content)["prompt"]["text"])
+        return httpx.Response(201, json={"agent": {"id": "bc-rebase"}, "run": {"id": "run-rebase"}})
+
+    configure(tmp_path, monkeypatch, handler, rules="")
+    kind, subject, _ = await run.start(
+        "1.0", Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}), task_state()
+    )
+    assert (kind, subject) == ("run.started", "run-1")
+    assert len(sent_prompts) == 1
+    assert sent_prompts[0].startswith(run.told("implement") + "\n\n{")
+    assert sent_prompts[0].count(expected) == 1
