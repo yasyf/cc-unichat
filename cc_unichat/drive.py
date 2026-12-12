@@ -587,10 +587,8 @@ def card_live(subjects: Mapping[str, Subject], card_id: Any, attempt: Any) -> Ta
     return None if isinstance(ln, Lane) and ln.stopped is not None else c
 
 
-def card_stale(subjects: Mapping[str, Subject], effect: Effect) -> bool:
-    return (
-        effect.kind == "card.post" and card_live(subjects, effect.data.get("card"), effect.data.get("attempt")) is None
-    )
+def card_stale(subjects: Mapping[str, Subject], e: Effect) -> bool:
+    return e.kind == "card.post" and card_live(subjects, e.data.get("card"), e.data.get("attempt")) is None
 
 
 def card_decide_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
@@ -652,17 +650,19 @@ def card_decide(state: State, event: Event) -> reduce.Result:
         return state, []
     cn = {k: v for k, v in card.needs.items() if k not in reduce.CARD_TRANSIENT}
     old_did, ev, rep = card.needs.get("decision"), event, event.data.get("replaces")
-    old = state.subjects.get(rep) if rep is not None else None
-    effects, fenced = [], []
-    if rep is None or (isinstance(old, Decision) and old.closed is None):
-        if isinstance(old, Decision) and not old.open:
+    doc_dig, old, effects, fenced = digest(event.data["doc"]), state.subjects.get(rep) if rep else None, [], []
+    answered = isinstance(old, Decision) and not old.open
+    if (rep is None or (isinstance(old, Decision) and old.closed is None)) and not (
+        answered and doc_dig == card.needs.get("posted_digest")
+    ):
+        if answered:
             rep, ev = None, replace(event, data={k: v for k, v in event.data.items() if k != "replaces"})
         state, effects = core_decide(state, ev)
         dec_id = rep or f"dec-{event.seq}"
         if old_did and old_did != dec_id:
             state, fenced = reduce.fence_dependents(state, event, (old_did,), reopen=True)
         hist = list(dict.fromkeys([*(card.needs.get("decisions") or ()), dec_id]))
-        cn |= {"decision": dec_id, "decisions": hist, "posted_digest": digest(event.data["doc"])}
+        cn |= {"decision": dec_id, "decisions": hist, "posted_digest": doc_dig}
     state = state.put(replace(card, wait=None, outcome="ok", why=None, needs=cn))
     state, sched = reduce.schedule(state, event)
     state, woken = reduce.settle(state, card.lane, event)

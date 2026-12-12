@@ -1091,8 +1091,11 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
     if "priority" in data and type(data["priority"]) is not int:
         return "priority must be an integer"
     if "after" in data:
-        live = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.held is None and r.role != "judge")
-        if any(r.about == t.id for r in live) or (t.needs.get("node") == "card" and t.needs.get("attempt")):
+        st = State(subjects=subjects)
+        busy = any(
+            r.about == t.id and r.held is None and r.role != "judge" and not run_fenced(st, r) for r in st.live(Run)
+        )
+        if busy or (t.needs.get("node") == "card" and t.needs.get("attempt")):
             return f"cannot change dependencies of {subject} once a run exists"
         if why := valid_deps(subjects, t.lane, data["after"], t.id):
             return why
