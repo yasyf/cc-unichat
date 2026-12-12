@@ -146,11 +146,6 @@ def evaluate_verdict(
     return False, not miss, "; ".join(f"{f['id']} ({f['status']}): {f['detail']}" for f in fails)[:500], fails
 
 
-def report_errs(loc: str, chk: Chk, errs: Sequence[str], prefix: str = "") -> None:
-    for err in errs:
-        chk(False, loc, f"{prefix}{err}", "permission" if "box jobs" in err else "schema")
-
-
 def parse_items(raw_items: Any, chk: Chk, *, allow_empty: bool = False) -> list[tuple[str, Mapping[str, Any]]]:
     if not chk(isinstance(raw_items, list) and (allow_empty or bool(raw_items)), "items", "items must be non-empty"):
         return []
@@ -168,6 +163,10 @@ def parse_items(raw_items: Any, chk: Chk, *, allow_empty: bool = False) -> list[
 def validate_fields(
     eff: Mapping[str, Any], loc: str, chk: Chk, *, local: bool = True, partial: bool = False
 ) -> dict[str, Any]:
+    def report(errs: Sequence[str], prefix: str = "") -> None:
+        for err in errs:
+            chk(False, loc, f"{prefix}{err}", "permission" if "box jobs" in err else "schema")
+
     role, repo, effort, cmd, hk, ref = (eff.get(k) for k in ("worker", "repo", "effort", "command", "host", "ref"))
     if role is not None and not isinstance(role, str):
         chk(False, loc, "worker must be role string")
@@ -176,10 +175,9 @@ def validate_fields(
         chk(False, loc, "missing worker role")
     elif role is not None or any(x is not None for x in (repo, effort, cmd, hk, ref)):
         r_eff = role or (JOB if any(x is not None for x in (cmd, hk, ref)) else "builder")
-        c_val = "ok" if partial and r_eff == JOB and cmd is None else cmd
-        r_val = "a/b" if partial and r_eff == "implement" and repo is None else repo
-        kw = dict(repo=r_val, effort=effort, command=c_val, host_kind=hk, ref=ref, local=local, roles=TASK_ROLES)
-        report_errs(loc, chk, hosts.valid_work(r_eff, **kw))
+        opts = dict(eff) | ({"command": "ok"} if partial and r_eff == JOB and cmd is None else {})
+        opts |= {"repo": "a/b"} if partial and r_eff == "implement" and repo is None else {}
+        report(hosts.valid_work(r_eff, opts, local=local, roles=TASK_ROLES))
 
     mr = DEFAULT_REWORK if (mr_raw := eff.get("max_rework")) is None else mr_raw
     mr = mr if chk(type(mr) is int and 0 <= mr <= MAX_REWORK, loc, f"max_rework 0..{MAX_REWORK}") else DEFAULT_REWORK
@@ -208,8 +206,8 @@ def validate_fields(
                 chk(not (ex := sorted(set(e) - CHECK_KEYS)), loc, f"checks[{i}] unknown: {', '.join(ex)}")
                 cid, ccmd, chk_h = text(e.get("id")), text(e.get("command")), e.get("host")
                 ok_id = chk(is_name(cid) and cid not in seen, loc, f"bad or duplicate check id {e.get('id')!r}")
-                jerrs = hosts.valid_work(JOB, command=ccmd, host_kind=chk_h, repo=r_ok, ref=ref_ok, local=local)
-                report_errs(loc, chk, jerrs, f"check {cid or i}: ")
+                jerrs = hosts.valid_work(JOB, dict(command=ccmd, host=chk_h, repo=r_ok, ref=ref_ok), local=local)
+                report(jerrs, f"check {cid or i}: ")
                 if ok_id and not jerrs and cid and ccmd:
                     seen.add(cid)
                     row = dict(id=cid, command=ccmd, host=chk_h or BOX, repo=r_ok, ref=ref_ok)
@@ -217,7 +215,7 @@ def validate_fields(
     for ck in (c["check"] for c in crit if "check" in c):
         chk(ck in seen, loc, f"unknown check {ck!r} in criteria", "unverified_criteria")
     unchecked = [{"id": c["id"], "text": c["text"]} for c in crit if "check" not in c]
-    verify, want_rev, rrole = eff.get("verify"), False, "review"
+    verify, rrole = eff.get("verify"), "review"
     if verify is None:
         want_rev = bool(unchecked)
     elif type(verify) is bool:
@@ -226,7 +224,7 @@ def validate_fields(
     elif rv := text(verify):
         want_rev, rrole = True, rv
     else:
-        chk(False, loc, "verify must be bool or reviewer role string")
+        want_rev = chk(False, loc, "verify must be bool or reviewer role string")
     review = None
     if want_rev and chk(rrole in PROFILES["role"] and rrole not in FORBIDDEN_REV, loc, f"invalid reviewer {rrole!r}"):
         fp = digest(dict(role=rrole, criteria=unchecked, checks=[j["fp"] for j in jobs]))
@@ -260,14 +258,8 @@ def merge_kinds(
 
 
 def checker() -> tuple[list[tuple[str, str, str]], Chk]:
-    issues: list[tuple[str, str, str]] = []
-
-    def chk(ok: bool, item: str, msg: str, code: str = "schema") -> bool:
-        if not ok:
-            issues.append((item, code, msg))
-        return ok
-
-    return issues, chk
+    out: list[tuple[str, str, str]] = []
+    return out, lambda ok, i, m, c="schema": bool(ok) or bool(out.append((i, c, m)))
 
 
 def compile_drive(
@@ -344,7 +336,7 @@ def compile_drive(
             user_needs = {str(k): v for k, v in rn.items() if str(k) not in RESERVED_NEEDS}
         kf = validate_fields(eff, iid, chk, local=local)
         role, cjobs, rev = kf["role"], kf["checks"], kf["review"]
-        if kf["resources"] or eff.get("teardown") is not None:
+        if kf["resources"] or (td := eff.get("teardown")) is not None:
             res_checks.append((iid, eff.get("teardown")))
         wid, cids = f"task-{base_seq}.{iid}", [f"task-{base_seq}.{iid}.check.{c['id']}" for c in cjobs]
         rid = f"{wid}.review" if rev else None
@@ -353,28 +345,32 @@ def compile_drive(
         meta = dict(drive=base_seq, item=iid, node="work", order=idx, max_rework=kf["mr"], block_successors=kf["bs"])
         opt = dict(round=0, reworks=0, gate=gid, checks=cids or None, review=rid, criteria=kf["crit"] or None)
         opt |= dict(pool_limit=limits.get("jobs" if role == JOB else "workers"), limits=dict(limits) or None)
-        td = eff.get("teardown")
-        opt |= dict(resources=kf["resources"] or None, teardown=td if isinstance(td, str) else None)
+        opt |= dict(
+            resources=kf["resources"] or None, teardown=td if isinstance(td := eff.get("teardown"), str) else None
+        )
         opt |= dict(kind=kname if isinstance(kname, str) else None, spec=spec or None)
         needs = user_needs | meta | {k: v for k, v in opt.items() if v is not None}
         if role == JOB and (cmd := text(eff.get("command"))):
             needs |= {"command": cmd, "host": eff.get("host") or BOX} | ({"ref": r} if (r := eff.get("ref")) else {})
         tf = dict(brief=brief, needs=needs, role=role or "", priority=prio)
-        tf |= {k: eff.get(k) if isinstance(eff.get(k), str) else None for k in ("repo", "effort")}
-        tf |= dict(group=e.get("group") if isinstance(e.get("group"), str) else None)
-        tf |= {k: e.get(k) if isinstance(e.get(k), str) else "" for k in ("advances", "pick")}
+        tf |= {k: v if isinstance(v := eff.get(k), str) else None for k in ("repo", "effort")}
+        tf |= {"group": v if isinstance(v := e.get("group"), str) else None}
+        tf |= {k: v if isinstance(v := e.get(k), str) else "" for k in ("advances", "pick")}
         specs.append(dict(id=iid, work_id=wid, gate_id=gid, task=tf, checks=cjobs, review=rev))
 
     always_map: dict[str, list[str]] = {i: [] for i, _ in entries}
     for iid, td in res_checks:
-        if not isinstance(td, str) or not text(td):
-            err = "requires downstream teardown item id" if td is None else f"teardown must be item id, not {td!r}"
-        elif td not in seen_ids:
-            err = f"teardown {td!r} undefined"
-        elif td == iid or not reduce.has_cycle({}, iid, prereqs[td], prereqs):
-            err = f"teardown {td!r} not downstream of {iid!r}"
-        else:
-            err = None
+        err = (
+            "requires downstream teardown item id"
+            if td is None
+            else f"teardown must be item id, not {td!r}"
+            if not isinstance(td, str) or not text(td)
+            else f"teardown {td!r} undefined"
+            if td not in seen_ids
+            else None
+            if td != iid and reduce.has_cycle({}, iid, prereqs[td], prereqs)
+            else f"teardown {td!r} not downstream of {iid!r}"
+        )
         if chk(err is None, iid, f"resource safety: {err}", "missing_teardown") and isinstance(td, str):
             ds = [d for d in prereqs[td] if d == iid or reduce.has_cycle({}, iid, prereqs[d], prereqs)]
             always_map[td] = list(dict.fromkeys([*always_map[td], *(gates[dep] for dep in (iid, *ds))]))
@@ -487,6 +483,13 @@ def plan_start(
         fail(ask.id, "duplicate", f"{ask.id} already has a drive; use ccu drive revise")
     if ask is None and (active := drive_asks(subjects, lane.id)):
         fail(lane.id, "duplicate", f"{lane.id} already has an active drive ({', '.join(active)}); use ccu drive revise")
+    if ask is not None and isinstance(raw, Mapping) and isinstance(rk := raw.get("kinds"), Mapping):
+        if drive_asks(subjects, lane.id):
+            for name, spec in rk.items():
+                if name in lane.kinds and isinstance(spec, Mapping):
+                    clean = walk({k: v for k, v in spec.items() if k in KIND_KEYS and v is not None})
+                    if digest(clean) != lane.kinds[name]["digest"]:
+                        fail(f"kinds.{name}", "conflict", f"kind {name!r} exists on {lane.id}; use ccu drive revise")
     return lane, ask, compile_drive(raw, local=local, subjects=subjects, lane=lane.id, base_seq=base_seq)
 
 
@@ -512,11 +515,8 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
     new_kinds, deleted_kinds = (dict(old_kinds), set())
     if "kinds" in raw:
         new_kinds, deleted_kinds = merge_kinds(old_kinds, raw["kinds"], chk, local=local, patch=True)
-    needs_drive, active, target_ask = (
-        any(k in raw for k in ("items", "drop", "limits", "deliverable")),
-        drive_asks(subjects, lane.id),
-        None,
-    )
+    needs_drive = any(k in raw for k in ("items", "drop", "limits", "deliverable"))
+    active, target_ask = drive_asks(subjects, lane.id), None
     if ask is not None:
         has_w = bool(ask_works(subjects, ask.id))
         chk(not needs_drive or has_w, ask.id, f"{ask.id} has no drive; use ccu drive start")
@@ -541,16 +541,20 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         live = {w.needs["item"]: w for w in works if w.outcome not in DEAD}
         started = {i for i, w in live.items() if not w.open or bool({w.id, *work_nodes(w)} & started_about)}
         primary = target_ask is not None and aid == target_ask.id
+        if not primary and not live:
+            continue
 
         drop_ids: list[str] = []
-        if primary and "drop" in raw:
-            rd = raw["drop"]
-            if chk(isinstance(rd, list) and all(text(x) for x in rd), "drop", "drop must be list of item ids"):
-                for iid in dict.fromkeys(x.strip() for x in rd):
-                    if iid in dead or iid in started:
-                        chk(False, iid, f"cannot drop {'closed' if iid in dead else 'started'} item {iid!r}", "started")
-                    elif chk(iid in live, iid, f"unknown item {iid!r}", "unknown_endpoint"):
-                        drop_ids.append(iid)
+        if (
+            primary
+            and "drop" in raw
+            and chk(isinstance(rd := raw["drop"], list) and all(text(x) for x in rd), "drop", "drop must be list")
+        ):
+            for iid in dict.fromkeys(x.strip() for x in rd):
+                if iid in dead or iid in started:
+                    chk(False, iid, f"cannot drop {'closed' if iid in dead else 'started'} item {iid!r}", "started")
+                elif chk(iid in live, iid, f"unknown item {iid!r}", "unknown_endpoint"):
+                    drop_ids.append(iid)
         drop_set, patches, added = set(drop_ids), {}, []
         if primary and "items" in raw:
             for iid, p in parse_items(raw["items"], chk, allow_empty=True):

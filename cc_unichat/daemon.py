@@ -87,12 +87,10 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
                 return "only a child lane may message its parent"
         else:
             needs = data.get("needs") or {}
-            jkw = (
-                dict(command=needs.get("command"), host_kind=needs.get("host"), ref=needs.get("ref"))
-                if role == hosts.JOB
-                else {}
+            opts = {k: data.get(k) for k in ("repo", "effort")} | (
+                {k: needs.get(k) for k in ("command", "host", "ref")} if role == hosts.JOB else {}
             )
-            if errs := hosts.valid_work(role, repo=data.get("repo"), effort=data.get("effort"), local=local, **jkw):
+            if errs := hosts.valid_work(role, opts, local=local):
                 return errs[0]
     if kind == "decide" and isinstance(data.get("doc"), dict):
         try:

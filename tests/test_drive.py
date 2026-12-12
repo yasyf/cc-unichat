@@ -1217,3 +1217,123 @@ async def test_disposable_offline_store_cli_check_start_mid_run_revise_and_stop(
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def test_revise_edge_cases_teardown_cycles_limits_role_verify_block_successors_and_kind_conflicts(
+    tmp_path: Path,
+) -> None:
+    story = setup_lane_story(caps=10, job_caps=10)
+    story(
+        "budget.configured",
+        spend.BUDGET,
+        **(spend.DEFAULT | {"caps": 10, "job_caps": 10, "repo_caps": {"acme/app": {"agents": 3}}}),
+    )
+    story("lane.asked", "lane-a", text="First drive")
+    ask1 = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
+
+    # 1. check_summary on Ask target reflects repo_caps and singular '1 item'.
+    one = {
+        "deliverable": "Single repo item",
+        "items": [{"id": "i1", "worker": "implement", "repo": "acme/app", "brief": "Code"}],
+    }
+    chk1 = drive.check_summary(story.state, ask1, {"drive": one})
+    assert chk1["text"] == "ok: 1 item, first-generation width 1, worker limit 3"
+
+    # 2. Custom verify role string, block_successors=False, resources+teardown, and limits.
+    defn = {
+        "deliverable": "Edge cases drive",
+        "kinds": {
+            "unused": {"worker": "find"},
+            "used": {"worker": "builder", "verify": "research", "max_rework": 0, "block_successors": False},
+        },
+        "items": [
+            {"id": "exp", "worker": "builder", "brief": "Run", "resources": ["vm"], "teardown": "td"},
+            {"id": "td", "worker": "operator", "brief": "Clean", "after": ["exp"]},
+            {
+                "id": "adv",
+                "kind": "used",
+                "brief": "Advisory check",
+                "criteria": [{"text": "Lint", "check": "c1"}],
+                "checks": [{"id": "c1", "command": "ruff check"}],
+            },
+            {"id": "after_adv", "worker": "find", "brief": "After advisory", "after": ["adv"]},
+            {"id": "plain", "worker": "builder", "brief": "Plain item"},
+            {"id": "down_plain", "worker": "builder", "brief": "Downstream of plain", "after": ["plain"]},
+        ],
+        "limits": {"workers": 2},
+    }
+    story("drive.started", ask1, drive=defn)
+    s = story.state.seq
+    adv, adv_c, adv_r, after_adv = (
+        f"task-{s}.adv",
+        f"task-{s}.adv.check.c1",
+        f"task-{s}.adv.review",
+        f"task-{s}.after_adv",
+    )
+    plain, down_plain = f"task-{s}.plain", f"task-{s}.down_plain"
+    assert story.state[adv_r].role == "research" and story.state[adv_r].needs["isolated"] is True
+
+    # Dropping teardown or breaking teardown downstream edge is refused!
+    assert "missing_teardown" in (drive.revise_rule(story.state.subjects, ask1, {"revise": {"drop": ["td"]}}) or "")
+    assert "missing_teardown" in (
+        drive.revise_rule(story.state.subjects, ask1, {"revise": {"items": [{"id": "td", "after": []}]}}) or ""
+    )
+    # Deleting used kind is refused; deleting unused kind succeeds!
+    assert "cannot remove kind 'used'" in (
+        drive.revise_rule(story.state.subjects, ask1, {"revise": {"kinds": {"used": None}}}) or ""
+    )
+    story("drive.revised", ask1, revise={"kinds": {"unused": None}})
+    assert "unused" not in story.state["lane-a"].kinds
+
+    # Clearing limits.workers via null widens pool_limit and dispatches queued plain/adv workers!
+    story("drive.revised", ask1, revise={"limits": {"workers": None}})
+    assert "pool_limit" not in story.state[plain].needs
+
+    # Cross-task cycle via ordinary external task is refused!
+    story("task", ask1, brief="External watcher", after=[f"task-{s}.td"])
+    ext_t = f"task-{story.state.seq}"
+    assert "cycle" in (
+        drive.revise_rule(story.state.subjects, ask1, {"revise": {"items": [{"id": "td", "after": ["exp", ext_t]}]}})
+        or ""
+    )
+
+    # Advisory failure (block_successors=False, max_rework=0) still completes ok -> review -> after_adv!
+    story("run.ended", live_run(story.state, adv), outcome="ok", result="built")
+    eff_adv = story("run.ended", live_run(story.state, adv_c), outcome="failed", result="minor warning")
+    assert story.state[adv_c].outcome == "ok" and story.state[adv_c].needs["advised"]
+    assert any(e.kind == "run.start" and e.data["about"] == adv_r for e in eff_adv)
+    verdict = {"passed": True, "summary": "advisory warning acceptable"}
+    eff_aa = story("run.ended", live_run(story.state, adv_r), outcome="ok", verdict=verdict)
+    assert any(e.kind == "run.start" and e.data["about"] == after_adv for e in eff_aa)
+
+    # Adding a check to an ALREADY-OK item whose downstream is running fences downstream and runs the new check!
+    story("run.ended", live_run(story.state, plain), outcome="ok", result="plain ok")
+    dp_run = live_run(story.state, down_plain)
+    eff_add_chk = story(
+        "drive.revised",
+        ask1,
+        revise={"items": [{"id": "plain", "checks": [{"id": "late", "command": "echo late"}]}]},
+    )
+    assert Effect("run.stop", {"run": dp_run}) in eff_add_chk
+    assert story.state[down_plain].after == (f"{plain}.check.late",)
+    assert any(e.kind == "run.start" and e.data["about"] == f"{plain}.check.late" for e in eff_add_chk)
+
+    # Second distinct ask on same lane cannot silently redefine an active lane kind with a different spec!
+    story("lane.asked", "lane-a", text="Second drive")
+    ask2 = f"ask-{story.state.seq}"
+    conflict = {
+        "deliverable": "Conflicting kind",
+        "kinds": {"used": {"worker": "research"}},
+        "items": [{"id": "x", "kind": "used", "brief": "X"}],
+    }
+    assert "conflict" in (drive.drive_rule(story.state.subjects, ask2, {"drive": conflict}) or "")
+
+    # CLI drive start and drive revise reject inline JSON and TOML files too!
+    tpath = tmp_path / "bad.toml"
+    tpath.write_text('deliverable = "x"\n')
+    runner = CliRunner()
+    assert runner.invoke(cli.main, ["drive", "start", "lane-a", json.dumps(one)]).exit_code == 2
+    assert runner.invoke(cli.main, ["drive", "start", "lane-a", str(tpath)]).exit_code == 2
+    assert runner.invoke(cli.main, ["drive", "revise", "lane-a", json.dumps({"drop": ["x"]})]).exit_code == 2
+    assert runner.invoke(cli.main, ["drive", "revise", "lane-a", str(tpath)]).exit_code == 2

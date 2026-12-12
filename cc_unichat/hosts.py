@@ -28,44 +28,36 @@ SSE = tuple[str | None, str, dict[str, Any]]
 
 
 def valid_work(
-    role: Any,
-    *,
-    repo: Any = None,
-    effort: Any = None,
-    command: Any = None,
-    host_kind: Any = None,
-    ref: Any = None,
-    local: bool = True,
-    roles: Collection[str] | None = None,
+    role: Any, opts: Mapping[str, Any], *, local: bool = True, roles: Collection[str] | None = None
 ) -> list[str]:
-    errs: list[str] = []
+    repo, effort, cmd, ref = (opts.get(k) for k in ("repo", "effort", "command", "ref"))
     if role == JOB:
-        if not isinstance(command, str) or not command.strip():
-            errs.append("a job needs a command")
-        hk = BOX if host_kind is None else host_kind
-        if hk not in (BOX, "local"):
-            errs.append(f"unknown job host {hk}: expected box or local")
-        elif hk == "local" and not local:
-            errs.append("a remote run may schedule only box jobs")
-        if ref is not None and (not isinstance(ref, str) or not VALID_REF.fullmatch(ref)):
-            errs.append(f"invalid --ref {ref!r}")
-        if hk == "local" and ref and not repo:
-            errs.append("--ref with --host local requires --repo")
-        errs += ["job cannot set effort"] if effort is not None else []
+        hk = BOX if opts.get("host") is None else opts.get("host")
+        checks = [
+            (not isinstance(cmd, str) or not cmd.strip(), "a job needs a command"),
+            (hk not in (BOX, "local"), f"unknown job host {hk}: expected box or local"),
+            (hk == "local" and not local, "a remote run may schedule only box jobs"),
+            (ref is not None and (not isinstance(ref, str) or not VALID_REF.fullmatch(ref)), f"invalid --ref {ref!r}"),
+            (hk == "local" and bool(ref) and not repo, "--ref with --host local requires --repo"),
+            (effort is not None, "job cannot set effort"),
+        ]
     else:
         allowed = PROFILES["role"] if roles is None else roles
         if not isinstance(role, str) or role not in allowed:
             return [f"unknown role {role}: expected one of {', '.join(allowed)}"]
-        if role == "implement" and not (isinstance(repo, str) and repo.strip()):
-            errs.append("--role implement needs --repo")
-        if effort is not None and effort not in ("high", "xhigh"):
-            errs.append(f"invalid effort {effort!r}: expected high or xhigh")
-        if bad := [k for k, v in (("command", command), ("host", host_kind), ("ref", ref)) if v is not None]:
-            errs.append(f"{role} worker cannot set {', '.join(bad)}")
+        bad = [k for k in ("command", "host", "ref") if opts.get(k) is not None]
+        checks = [
+            (role == "implement" and not (isinstance(repo, str) and repo.strip()), "--role implement needs --repo"),
+            (
+                effort is not None and effort not in ("high", "xhigh"),
+                f"invalid effort {effort!r}: expected high or xhigh",
+            ),
+            (bool(bad), f"{role} worker cannot set {', '.join(bad)}"),
+        ]
     bad_repo = repo is not None and (not isinstance(repo, str) or not VALID_REPO.fullmatch(repo))
     if bad_repo and not (role == "implement" and not (isinstance(repo, str) and repo.strip())):
-        errs.append(f"invalid --repo {repo!r}: expected owner/repo")
-    return errs
+        checks.append((True, f"invalid --repo {repo!r}: expected owner/repo"))
+    return [msg for failed, msg in checks if failed]
 
 
 def deps(task: Task) -> tuple[str, ...]:
