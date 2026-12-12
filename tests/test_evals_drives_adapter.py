@@ -748,3 +748,60 @@ def test_combined_offline_driver_ignores_poisoned_host_config(tmp_path: Path, mo
         ccu_config.found.cache_clear()
         ccu_config.repo_file.cache_clear()
         ccu_config.layers.cache_clear()
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_offline_driver_delivers_owner_messages_and_ruling_words(tmp_path: Path) -> None:
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    cases_by_id = {c.id: c for c in load_drive_cases()}
+
+    # Every case delivers every declared wake.owner_messages via owner.said in wake_inputs and owner.message in trace
+    for cid, case in cases_by_id.items():
+        res = run_scripted_drive_offline(
+            case, "order-a", cfg, repeat=1, store_path=tmp_path / f"deliver-{cid}.db", wave_mode="strict"
+        )
+        assert res.replay_state_matches is True
+        for wake, wi in zip(case.wakes, res.wake_inputs, strict=True):
+            delivered_said = [ev for ev in wi["events"] if ev["kind"] == "owner.said"]
+            assert len(delivered_said) == len(wake.owner_messages), f"{cid}/{wake.id}: {delivered_said}"
+            for msg, ev in zip(wake.owner_messages, delivered_said, strict=True):
+                assert ev["subject"] == msg["id"]
+                assert ev["data"]["text"] == msg["text"]
+                assert ev["data"]["about"].startswith("ask-")
+        trace_owner_msgs = {
+            (e.wake_id, e.subject): e.data["text"] for e in res.trace.events if e.kind == "owner.message"
+        }
+        for wake in case.wakes:
+            for msg in wake.owner_messages:
+                assert trace_owner_msgs[(wake.id, msg["id"])] == msg["text"]
+
+    # Specifically verify mid-drive correction (w2 msg-23002) and scoped hold (w1 msg-24001)
+    mdc = run_scripted_drive_offline(
+        cases_by_id["mid-drive-correction"], "order-a", cfg, store_path=tmp_path / "mdc-msg.db"
+    )
+    w2_said = [ev for ev in mdc.wake_inputs[1]["events"] if ev["kind"] == "owner.said"]
+    assert len(w2_said) == 1
+    assert w2_said[0]["subject"] == "msg-23002"
+    assert "SQLite 3.37" in w2_said[0]["data"]["text"]
+    assert "item-cold-start-audit" in w2_said[0]["data"]["text"]
+    assert len(mdc.wake_inputs[1]["projection"].get("returns", ())) >= 1
+
+    fcsh = run_scripted_drive_offline(
+        cases_by_id["failed-check-scoped-hold"], "order-a", cfg, store_path=tmp_path / "fcsh-msg.db"
+    )
+    w1_said = [ev for ev in fcsh.wake_inputs[0]["events"] if ev["kind"] == "owner.said"]
+    assert len(w1_said) == 1
+    assert w1_said[0]["subject"] == "msg-24001"
+    assert "Scoped hold" in w1_said[0]["data"]["text"]
+    assert "backup audit" in w1_said[0]["data"]["text"]
+
+    # Specifically verify shared-ruling wake 4 delivers actual verbatim ruling words with decision.answered
+    sr_case = cases_by_id["shared-ruling"]
+    sr = run_scripted_drive_offline(sr_case, "order-a", cfg, store_path=tmp_path / "sr-words.db")
+    w4_ans = [ev for ev in sr.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"]
+    assert len(w4_ans) == 1
+    expected_words = sr_case.graph.rulings["ruling-static-cdn"]
+    assert w4_ans[0]["data"]["answer"] == sr_case.wakes[3].owner_answers[0]["choice"]
+    assert w4_ans[0]["data"]["words"] == expected_words
+    assert "ruling_id" not in w4_ans[0]["data"]
+    assert sr.metrics.judgment.evidence.ruling_compliance == 1.0

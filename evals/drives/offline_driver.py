@@ -316,17 +316,31 @@ def make_scripted_gold_coordinator(
                         },
                     )
                 )
-            for ans in wake.owner_answers:
-                rid = ans.get("ruling_id")
-                if isinstance(rid, str) and rid in case.graph.rulings and rid not in view.recorded_rulings:
+            for ev in _wake_input.get("events") or ():
+                if ev.get("kind") != "decision.answered":
+                    continue
+                ev_data = ev.get("data") if isinstance(ev.get("data"), Mapping) else {}
+                delivered_words = str(ev_data.get("words") or "").strip()
+                if not delivered_words:
+                    continue
+                matched_rid = next(
+                    (
+                        rid
+                        for rid, ref_words in case.graph.rulings.items()
+                        if ref_words.strip().casefold() == delivered_words.casefold()
+                    ),
+                    None,
+                )
+                if matched_rid is None or matched_rid not in view.recorded_rulings:
                     actions.append(
                         (
                             "ruling",
                             view.lane_id,
-                            {"words": case.graph.rulings[rid], "source": str(ans.get("decision_id") or "")},
+                            {"words": delivered_words, "source": str(ev.get("subject") or "")},
                         )
                     )
-                    view.recorded_rulings.add(rid)
+                    if matched_rid is not None:
+                        view.recorded_rulings.add(matched_rid)
             for did in _ready_decisions(case, view):
                 actions.append(
                     (
@@ -758,6 +772,8 @@ def run_scripted_drive_offline(
         wake_inputs: list[dict[str, Any]] = []
         completed_pairs: set[tuple[str, str]] = set()
         decision_by_title = {dec.title.strip().casefold(): did for did, dec in case.graph.decisions.items()}
+        ruling_by_words = {words.strip().casefold(): rid for rid, words in case.graph.rulings.items()}
+        owner_run_ids: set[str] = set()
 
         def drain_outbox(at: float, wake_id: str, outbox: list[tuple[str, Any]]) -> None:
             nonlocal state
@@ -774,7 +790,8 @@ def run_scripted_drive_offline(
                             log.drop(oid)
                             continue
                         if role == "owner":
-                            # Mark owner wake run as started and immediately finished (no live LLM spawn)
+                            # Start the owner wake run and leave it open until coordinator actions complete
+                            owner_run_ids.add(rid)
                             state, more1 = log.append(
                                 state,
                                 at,
@@ -784,14 +801,6 @@ def run_scripted_drive_offline(
                                 done=oid,
                             )
                             queue.extend(more1)
-                            state, more2 = log.append(
-                                state,
-                                at + 0.01,
-                                "run.ended",
-                                rid,
-                                {"outcome": "ok", "result": "scripted wake handled", "dollars": 0.0, "tokens": {}},
-                            )
-                            queue.extend(more2)
                         elif role not in ("side", "judge", "parent"):
                             host_kind = "box" if role == ccu_hosts.JOB else "local"
                             state, more = log.append(
@@ -887,9 +896,36 @@ def run_scripted_drive_offline(
                     case_did = decision_by_title[title_norm]
                     decision_runtime_ids[case_did] = rdid
                     presented_decisions.add(case_did)
+            elif kind == "ruling":
+                words_norm = str(data.get("words") or "").strip().casefold()
+                if words_norm in ruling_by_words:
+                    recorded_rulings.add(ruling_by_words[words_norm])
             record_log_event(seq_num)
             drain_outbox(at + 0.05, wake_id, outbox)
             return seq_num
+
+        def close_owner_run(at: float, wake_id: str) -> None:
+            nonlocal state
+            cursor = at
+            while (
+                isinstance(lane := state.subjects.get(case.lane), object)
+                and isinstance(rid := getattr(lane, "run", None), str)
+                and isinstance(run_subj := state.subjects.get(rid), Run)
+                and run_subj.open
+            ):
+                if run_subj.inbox and run_subj.read < len(run_subj.inbox):
+                    state, _ = log.append(state, cursor, "inbox.read", rid, {"read": len(run_subj.inbox)})
+                    cursor += 0.01
+                state, more = log.append(
+                    state,
+                    cursor,
+                    "run.ended",
+                    rid,
+                    {"outcome": "ok", "result": "scripted wake handled", "dollars": 0.0, "tokens": {}},
+                )
+                cursor += 0.01
+                drain_outbox(cursor, wake_id, more)
+                cursor += 0.01
 
         # Bootstrap disposable store with case caps, lane, and ask (pure real cc_unichat events)
         w1_caps = case.wakes[0].caps
@@ -916,6 +952,7 @@ def run_scripted_drive_offline(
         )
         ask_id = f"ask-{state.seq}"
         drain_outbox(base_at + 2.0, case.wakes[0].id, box2)
+        close_owner_run(base_at + 2.1, case.wakes[0].id)
 
         def active_worker_runs() -> dict[str, tuple[Run, Task, str]]:
             out: dict[str, tuple[Run, Task, str]] = {}
@@ -1037,21 +1074,45 @@ def run_scripted_drive_offline(
                     {"wake_id": wake.id, "scope": hold.scope if hold else hid},
                 )
 
+            # Deliver all owner_messages via real owner.said events (incl. mid-drive corrections and scoped holds)
+            for idx_m, msg in enumerate(wake.owner_messages, start=1):
+                if getattr(state.subjects.get(case.lane), "run", None) is not None:
+                    close_owner_run(t + 0.02 * idx_m - 0.005, wake.id)
+                msg_id = str(msg.get("id") or f"{case.ask_id}-{wake.id}-msg-{idx_m}")
+                msg_text = str(msg.get("text") or "")
+                append_event(
+                    t + 0.02 * idx_m,
+                    wake.id,
+                    "owner.said",
+                    msg_id,
+                    {"text": msg_text, "about": ask_id, "channel": f"web/{case.lane}"},
+                )
+
+            # Deliver owner answers with actual verbatim ruling words
+            for idx_a, ans in enumerate(wake.owner_answers, start=1):
+                case_did = str(ans.get("decision_id") or "")
+                rdid = decision_runtime_ids.get(case_did)
+                if rdid and isinstance(state.subjects.get(rdid), Decision) and state[rdid].open:
+                    raw_words = ans.get("words")
+                    if not (isinstance(raw_words, str) and raw_words.strip()):
+                        rid = ans.get("ruling_id")
+                        raw_words = case.graph.rulings.get(rid, "") if isinstance(rid, str) else ""
+                    ruling_words = str(raw_words or "").strip()
+                    choice = str(ans.get("choice") or "")
+                    ans_payload: dict[str, Any] = {"answer": choice or ruling_words}
+                    if ruling_words:
+                        ans_payload["words"] = ruling_words
+                    append_event(
+                        t + 0.1 * idx_a,
+                        wake.id,
+                        "decision.answered",
+                        rdid,
+                        ans_payload,
+                    )
+                    answered_decisions.add(case_did)
+
             completed_this_wake: list[CannedOutcome] = []
             if wake.index >= 2:
-                # Deliver owner answers first (e.g. shared ruling answered)
-                for idx_a, ans in enumerate(wake.owner_answers, start=1):
-                    case_did = str(ans.get("decision_id") or "")
-                    rdid = decision_runtime_ids.get(case_did)
-                    if rdid and isinstance(state.subjects.get(rdid), Decision) and state[rdid].open:
-                        append_event(
-                            t + 0.1 * idx_a,
-                            wake.id,
-                            "decision.answered",
-                            rdid,
-                            {"answer": str(ans.get("choice") or "")},
-                        )
-                        answered_decisions.add(case_did)
                 completed_this_wake.extend(inject_wave(t + 1.0, wake))
                 # In running_first mode on final wake, finish any remaining active runs from earlier deferred waves
                 if wave_mode == "running_first" and wake.index == len(case.wakes):
@@ -1067,7 +1128,11 @@ def run_scripted_drive_offline(
                             if (done := complete_item_run(extra_t, wake.id, rem_iid, rem_kind)) is not None:
                                 completed_this_wake.append(done)
 
-            wake_log_events = log.events(after=seq_before_wake)
+            wake_log_events = [
+                ev
+                for ev in log.events(after=seq_before_wake)
+                if not (ev.subject in owner_run_ids and ev.kind in ("run.started", "run.ended", "inbox.read"))
+            ]
             wake_input = active_adapter.translate_wake_input(
                 case,
                 order,
@@ -1114,9 +1179,12 @@ def run_scripted_drive_offline(
                             act_t, wake.id, "task.updated", bench_tid, {"after": [new_mig_tid]}, validate_tool=True
                         )
 
+            close_owner_run(act_t + 0.3, wake.id)
+
             # On wake 1, inject any wake-1 completions AFTER initial coordinator intake (e.g. failed-check-scoped-hold)
             if wake.index == 1 and order.waves.get(wake.id):
                 inject_wave(act_t + 0.5, wake)
+                close_owner_run(act_t + 1.5, wake.id)
 
             wall_s = 10.0
             elapsed_wall += wall_s
