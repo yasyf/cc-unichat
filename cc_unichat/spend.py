@@ -13,11 +13,12 @@ from .changes import Approval, Change, PastQueue, read, setting
 from .hosts import LOCAL, META, PROFILES, capped, holds, local, queued, running, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
-from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
+from .reduce import AFTER, HANDLERS, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
 
 BUDGET, DEFAULT, RAISE, KEEP = "budget", PROFILES["budget"], "Raise", "Keep the stop"
 RANKS = {"0": "incident", "1": "priority", "2": "other", "meta": "meta"}
 KINDS = {"cache_creation_input": "cache_write", "cache_read_input": "cache_read"}
+USAGE_FIELDS = ("dollars", "tokens", "session", "usage_key", "model")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -145,16 +146,40 @@ def answers_owner(state: State, run: Run) -> bool:
     return any(not any(p.ref for p in reduce.told(state, ask)) for ask in said)
 
 
+def usage_update(
+    state: State, run: Run, data: Mapping[str, Any], *, late: bool = False, cumulative: bool = True
+) -> tuple[float, dict[str, int], str | None] | None:
+    if run.open == late:
+        return None
+    has_d = data.get("dollars") is not None
+    key = data.get("usage_key") or run.usage_key or data.get("session") or run.session
+    scope = key if cumulative and (has_d or data.get("tokens")) else None
+    same = [
+        r
+        for r in (state.of(Run) if scope else ())
+        if not r.open and r.id != run.id and (rk := r.usage_key or r.session) and scope in (rk, rk.partition(":")[0])
+    ]
+    other_d, other_t = sum(r.dollars for r in same), sum((Counter(r.tokens) for r in same), Counter())
+    raw_d = float(data["dollars"]) - other_d if has_d else run.dollars
+    raw_t = data.get("tokens") if late else (data["tokens"] if data.get("tokens") is not None else run.tokens)
+    if late or same:
+        floor_d, base_t = (run.dollars, run.tokens) if late else (0.0, {})
+        dollars = raw_d if raw_d - floor_d > 1e-12 else floor_d
+        add_t = {k: t for k, n in (raw_t or {}).items() if (t := int(n) - other_t[k]) > base_t.get(k, 0)}
+        return None if late and dollars == run.dollars and not add_t else (dollars, dict(base_t) | add_t, key)
+    return raw_d, dict(raw_t), key
+
+
 def record(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
     was = before.subjects.get(event.subject)
-    if event.kind in ("run.alive", "run.ended", "deadline.fired") and isinstance(was, Run):
-        dollars, tokens = event.data.get("dollars", was.dollars), Counter(event.data.get("tokens", was.tokens))
-        session = event.data.get("session") if event.kind == "run.ended" and event.data.get("tokens") else None
-        for earlier in [r for r in before.of(Run) if session is not None and r.session == session]:
-            dollars -= earlier.dollars
-            tokens.subtract(earlier.tokens)
-        cur = state.subjects.get(was.id) if was.open else None
-        return (state.put(replace(cur, dollars=dollars, tokens=dict(tokens))) if cur else state), effects
+    if event.kind in ("run.alive", "run.ended", "deadline.fired", "run.usage") and isinstance(was, Run):
+        late, cur = event.kind == "run.usage", state.subjects.get(was.id)
+        updated = usage_update(before, was, event.data, late=late, cumulative=late or event.kind == "run.ended")
+        if cur is None or updated is None:
+            return state, effects
+        dollars, tokens, key = updated
+        model = (cur.model or event.data.get("model")) if late else cur.model
+        return state.put(replace(cur, dollars=dollars, tokens=tokens, usage_key=key, model=model)), effects
     if event.kind not in ("judge.answered", "post.rewritten"):
         return state, effects
     lane = lane_of(state, event.subject)
@@ -247,6 +272,7 @@ def unlaunched(state: State, event: Event) -> Result:
     return state.put(replace(run, held=dict(event.data), started=None)), []
 
 
+HANDLERS["run.usage"] = lambda s, _: (s, [])
 AFTER.extend([record, gate])
 WAKE[Budget] = lambda s, e, p: (s.put(replace(p, wait=Wait(deadline=bounds(e.at, p.zone)[1]))), [])
 

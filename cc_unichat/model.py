@@ -161,6 +161,7 @@ class Run(Subject):
     stream: str | None = None
     pid: int | None = None
     session: str | None = None
+    usage_key: str | None = None
     started: float | None = None
     finished: float | None = None
     held: Mapping[str, Any] | None = None

@@ -233,7 +233,10 @@ class Daemon:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
-        if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
+        if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
+            paid = {k: outcome[2][k] for k in spend.USAGE_FIELDS if outcome[2].get(k) is not None}
+            outcome = ("run.usage", run.id, paid) if spend.usage_update(self.state, run, paid, late=True) else None
+        if outcome is None:
             self.log.drop(id)
             return
         kind, subject, data = outcome

@@ -938,7 +938,8 @@ def ending(
     last = codex.token_usage(HOME / "codex", sid, kind="last") if (sid := result.get("session_id")) else {}
     out |= {"context": last["input_tokens"]} if last else {}
     text = result.get("result") or (why if code is None else None)
-    return out | {"session": result.get("session_id"), "result": text, "offset": offset}
+    key = {"usage_key": k} if (k := result.get("usage_key")) else {}
+    return out | {"session": result.get("session_id"), "result": text, "offset": offset} | key
 
 
 def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | None:
@@ -950,10 +951,11 @@ def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | N
 
 
 async def cursor_paid(client: CursorCloud, head: Mapping[str, Any], rid: str | None) -> dict[str, Any]:
-    (u, usd), model = await client.usage(head["agent_id"], rid), head.get("model") or CURSOR
+    (u, usd, scoped), model = await client.usage(aid := head["agent_id"], rid), head.get("model") or CURSOR
     ci, co, cr, cw = (u.get(k, 0) for k in ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"))
     mu = {"inputTokens": ci, "outputTokens": co, "cacheReadInputTokens": cr, "cacheCreationInputTokens": cw}
-    return {"total_cost_usd": usd, "modelUsage": {model: mu | {"costUSD": usd}}}
+    scope = {"session_id": aid} | ({"usage_key": f"{aid}:{rid}"} if scoped and rid else {})
+    return {"total_cost_usd": usd, "modelUsage": {model: mu | {"costUSD": usd}}} | scope
 
 
 async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any], run: Run, **kw: Any) -> Outcome:
@@ -975,7 +977,7 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
     why = None if code is not None else (res or f"lost: cursor run {rid or aid} ended with status {status}")
     rec = {"type": "result", "subtype": "success" if code == 0 else "error", "is_error": code != 0}
-    rec |= {"result": res or why, "session_id": aid} | paid
+    rec |= {"result": res or why} | paid
     exit_line = json.dumps({"type": "ccu.exit", "code": code, "why": why}) if why else EXIT + f"{json.dumps(code)}}}"
     with path.open("a") as out:
         out.write(json.dumps(rec) + "\n" + exit_line + "\n")
@@ -1247,11 +1249,13 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
     spool.seek(0)
     prior = [tr.translate(parse_json(line)) for line in spool.read(offset).splitlines()]
     result, paid = next((e for e in reversed(prior) if e.get("type") == "result"), None), paid_map(prior)
+    sid = next((s for e in reversed(prior) if isinstance(s := e.get("session_id"), str)), tr.session)
     while True:
         *lines, held = (held + spool.read()).split(b"\n")
         for line in lines:
             offset += len(line) + 1
             event = tr.translate(parse_json(line))
+            sid = s if isinstance(s := event.get("session_id"), str) else tr.session or sid
             if event.get("type") == "assistant" and event["message"].get("usage"):
                 paid[event["message"].get("id")] = cost(event["message"])
             match event.get("type"):
@@ -1270,7 +1274,7 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
             await asyncio.wait_for(wake(), due)
         except TimeoutError:
             step = {"progress": progress} if progress and progress != run.progress else {}
-            return "run.alive", run.id, {"offset": offset, **spent(paid)} | step
+            return "run.alive", run.id, {"offset": offset, **spent(paid)} | step | ({"session": sid} if sid else {})
 
 
 @executor("host.release")
