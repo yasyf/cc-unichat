@@ -1992,3 +1992,100 @@ def test_a_lost_redraw_on_an_already_published_closed_or_folded_post_never_reope
     assert not closed.state["ask-1"].open
     assert closed.state["lane-a"].run is None and closed.state["lane-a"].pending == ()
     assert effects == []
+
+
+def test_place_never_picks_folded_roots_for_decision_updates_while_preserving_explicit_to_and_root_promotion() -> None:
+    r1_url = "https://acme.slack.com/archives/C1/p1700000000000100"
+    lane_root_url = "https://acme.slack.com/archives/C1/p1700000000000200"
+    explicit_url = "https://acme.slack.com/archives/C1/p1700000000000999"
+
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="Roll out storage v2")
+    ask1 = f"ask-{story.state.seq}"
+
+    # Fold ask1's only root under a lane-level root post (ambiguous cover for ask1's decisions).
+    story("say", ask1, doc=said("Initial storage status."))
+    r1 = f"post-{story.state.seq}"
+    story("post.published", r1, ref=r1_url)
+    story("say", "lane-a", doc=said("Lane-wide summary."))
+    r_lane = f"post-{story.state.seq}"
+    story("post.published", r_lane, ref=lane_root_url)
+    assert story("curated", "lane-a", fold=[r1], covers={r1: r_lane}) == [Effect("publish", {"post": r1})]
+    assert story.state[r1].folded is True and story.state[r1].cover == r_lane
+
+    # 1. Before card publication: decision update and decision page never fall back under folded r1 or unrelated r_lane.
+    story("decide", ask1, doc=ASKED)
+    dec1, card1 = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    assert story.state[card1].ref is None
+    assert place(story.state, dec1) is None
+    story("say", dec1, doc=said("Context before card publishes."))
+    assert story.state[f"post-{story.state.seq}"].to is None
+    story("page", dec1, title="Decision brief", blocks=[{"kind": "text", "text": "Full context."}])
+    [page1_post] = [p for p in story.state.of(Post) if p.about == f"page-{story.state.seq}"]
+    assert page1_post.to is None
+
+    # 2. Thread-only legacy card under folded ask root: update does not route under folded r1.
+    story("decide", ask1, doc={**ASKED, "title": "Legacy thread card?"})
+    dec2, card2 = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story.state = story.state.put(replace(story.state[card2], to=r1_url))
+    story(
+        "post.published",
+        card2,
+        ref="https://acme.slack.com/archives/C1/p1700000000000250?thread_ts=1700000000.000100&cid=C1",
+    )
+    assert place(story.state, dec2) is None
+    story("say", dec2, doc=said("Note on legacy thread-only card."))
+    assert story.state[f"post-{story.state.seq}"].to is None
+
+    # 3. Explicit valid thread destinations are preserved.
+    assert place(story.state, dec2, to=explicit_url) == explicit_url
+    story("say", dec2, doc=said("Pinned to explicit thread."), to=explicit_url)
+    assert story.state[f"post-{story.state.seq}"].to == explicit_url
+    story("say", dec2, doc=said("Pinned to explicit post."), to=r_lane)
+    assert story.state[f"post-{story.state.seq}"].to == lane_root_url
+
+    # 4. Working root promotion for thread-only cards remains intact and routes subsequent updates to the promoted root.
+    story("say", ask1, doc=said(f"Still open: {{{dec2}|decide now}}."))
+    mention = f"post-{story.state.seq}"
+    promoted = story("post.published", mention, ref="https://acme.slack.com/archives/C1/p1700000000000300")
+    promoted_card = f"{mention}.{dec2}"
+    assert promoted == [Effect("publish", {"post": promoted_card})]
+    assert story.state[promoted_card].to is None and story.state[promoted_card].broadcast is False
+    promoted_ref = "https://acme.slack.com/archives/C1/p1700000000000310"
+    story("post.published", promoted_card, ref=promoted_ref)
+    assert story.state[card2].folded is True and story.state[card2].cover == promoted_card
+    assert place(story.state, dec2) == promoted_ref
+
+    # 5. Ambiguous mixed unfolded + folded ask roots and folded decision root: always skip folded roots.
+    story("lane.asked", "lane-a", text="Check cache eviction")
+    ask2 = f"ask-{story.state.seq}"
+    u1_url = "https://acme.slack.com/archives/C1/p1700000000000400"
+    f1_url = "https://acme.slack.com/archives/C1/p1700000000000410"
+    other_url = "https://acme.slack.com/archives/C1/p1700000000000420"
+    story("say", ask2, doc=said("Older live root."))
+    u1 = f"post-{story.state.seq}"
+    story("post.published", u1, ref=u1_url)
+    story("say", ask2, doc=said("Newer root later folded."), apart=True)
+    f1 = f"post-{story.state.seq}"
+    story("post.published", f1, ref=f1_url)
+    story("say", "lane-a", doc=said("Separate lane summary."), apart=True)
+    other = f"post-{story.state.seq}"
+    story("post.published", other, ref=other_url)
+    assert story("curated", "lane-a", fold=[f1], covers={f1: other}) == [Effect("publish", {"post": f1})]
+    assert story.state[f1].folded is True
+
+    story("decide", ask2, doc=ASKED)
+    dec3, card3 = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    assert story.state[card3].ref is None
+    assert place(story.state, dec3) == u1_url
+
+    # A folded decision root card is skipped too, falling back to unfolded ask root u1, or None once u1 is also folded.
+    folded_card_url = "https://acme.slack.com/archives/C1/p1700000000000430"
+    story("post.published", card3, ref=folded_card_url)
+    story.state = story.state.put(replace(story.state[card3], folded=True))
+    assert place(story.state, dec3) == u1_url
+    assert story("curated", "lane-a", fold=[u1], covers={u1: other}) == [Effect("publish", {"post": u1})]
+    assert story.state[u1].folded is True
+    assert place(story.state, dec3) is None
