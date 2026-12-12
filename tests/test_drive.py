@@ -10,8 +10,8 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, drive, hosts, pages, run, spend
-from cc_unichat.daemon import Daemon
+from cc_unichat import cli, drive, hosts, pages, reduce, run, spend
+from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.effects import Outcome
 from cc_unichat.log import UPSERT_SUB, Log, row
 from cc_unichat.model import Ask, Decision, Effect, Run, State, Task, until
@@ -2517,6 +2517,237 @@ def test_partial_revisions_cannot_split_drive_limits_across_items_drops_and_chil
         assert "limits" not in state[tid].needs and "pool_limit" not in state[tid].needs
         assert hosts.drive_limit(state, state[tid]) is None
     assert hosts.drive_limit(state, state[e_c1]) is None
+    assert dangling(state) == [] and stalled(state) == []
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+
+def test_p9_priority_update_on_finished_work_reprioritizes_pending_children_without_side_effects(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "p9_queued.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> tuple[State, list[Effect]]:
+        nonlocal state
+        state, out = log.append(state, at, kind, subject, data)
+        return state, [e for _, e in out]
+
+    verdict_ok = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "verified clean"}}}
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    step(3.0, "lane.configured", "lane-b", {"channel": "C2"})
+    step(4.0, "lane.asked", "lane-a", {"text": "ordinary ask"})
+    ask_a = f"ask-{state.seq}"
+    owner_a = state["lane-a"].run
+    step(5.0, "lane.asked", "lane-b", {"text": "other lane ask"})
+    owner_b = state["lane-b"].run
+    # Create & finish an ordinary task so we can assert closed non-work tasks stay uneditable.
+    step(6.0, "task", ask_a, {"brief": "ordinary done", "role": "builder"})
+    ord_done = f"task-{state.seq}"
+    step(7.0, "run.ended", live_run(state, ord_done), {"outcome": "ok", "result": "done"})
+
+    # Drive with workers=4, jobs=1 so all 4 work items finish, then checks contend for the single job slot.
+    defn = {
+        "deliverable": "P9 queued children reprioritization",
+        "limits": {"workers": 4, "jobs": 1},
+        "kinds": {
+            "v": {
+                "worker": "builder",
+                "criteria": [{"text": "Clean"}],
+                "checks": [
+                    {"id": "c1", "command": "echo c1"},
+                    {"id": "c2", "command": "echo c2"},
+                ],
+                "verify": True,
+            }
+        },
+        "items": [
+            {"id": "a", "kind": "v", "brief": "item a"},
+            {"id": "b", "kind": "v", "brief": "item b"},
+            {"id": "c", "kind": "v", "brief": "item c"},
+            {"id": "d", "kind": "v", "brief": "item d fails"},
+        ],
+    }
+    step(8.0, "drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    ask_d = f"ask-{s}"
+    wa, wb, wc, wd = (f"task-{s}.{k}" for k in ("a", "b", "c", "d"))
+    a_c1, a_c2, a_rev = f"{wa}.check.c1", f"{wa}.check.c2", f"{wa}.review"
+    b_c1, b_c2, b_rev = f"{wb}.check.c1", f"{wb}.check.c2", f"{wb}.review"
+    c_c1, c_c2, c_rev = f"{wc}.check.c1", f"{wc}.check.c2", f"{wc}.review"
+
+    # Finish a, b, c with ok; fail d so d is terminal failed.
+    step(9.0, "run.ended", live_run(state, wa), {"outcome": "ok", "result": "a out"})
+    r_ac1 = live_run(state, a_c1)
+    step(10.0, "run.ended", live_run(state, wb), {"outcome": "ok", "result": "b out"})
+    step(11.0, "run.ended", live_run(state, wc), {"outcome": "ok", "result": "c out"})
+    step(12.0, "run.ended", live_run(state, wd), {"outcome": "failed", "result": "boom"})
+    assert not state[wa].open and not state[wb].open and not state[wc].open and not state[wd].open
+    assert state[b_c1].wait == until(r_ac1) and state[c_c1].wait == until(r_ac1)
+
+    # Active run non-disturbance: priority-only update on finished `wa` while `a_c1` runs
+    # keeps `wa` closed, does not disturb `r_ac1`, and reprioritizes `a_c2` and `a_rev`.
+    assert (
+        refusal(state, {"kind": "task.updated", "subject": wa, "data": {"run": owner_a, "priority": 3, "ledger": "up"}})
+        is None
+    )
+    r_ac1_before = state[r_ac1]
+    _, eff_wa = step(13.0, "task.updated", wa, {"priority": 3, "ledger": "up"})
+    assert eff_wa == []
+    assert not state[wa].open and state[wa].wait is None and state[wa].outcome == "ok"
+    assert state[r_ac1] == r_ac1_before and state[a_c1].wait == until(r_ac1)
+    assert state[a_c2].priority == 3 and state[a_rev].priority == 3
+
+    # Priority-only update on finished `wc` (priority=99) boosts queued `c_c1` above `b_c1`
+    # WITHOUT reopening `wc`, while generation-first still lets `a_c2` (gen 2, prio 3) beat `c_c1` (gen 1, prio 99).
+    assert refusal(state, {"kind": "task.updated", "subject": wc, "data": {"run": owner_a, "priority": 99}}) is None
+    _, eff_wc = step(14.0, "task.updated", wc, {"priority": 99})
+    assert eff_wc == []
+    assert not state[wc].open and state[wc].wait is None and state[wc].outcome == "ok"
+    assert not any(r.about == wc for r in state.live(Run))
+    assert (state[c_c1].priority, state[c_c2].priority, state[c_rev].priority) == (99, 99, 99)
+
+    # Finishing `a_c1` -> `a_c2` (gen 2, prio 3) MUST beat `c_c1` (gen 1, prio 99): generation-first unchanged.
+    _, eff_ac1_end = step(15.0, "run.ended", r_ac1, {"outcome": "ok", "result": "a c1 ok"})
+    assert [e.data["about"] for e in eff_ac1_end if e.kind == "run.start" and e.data["role"] != "owner"] == [a_c2]
+    r_ac2 = live_run(state, a_c2)
+    assert not state[a_c1].open and state[a_c1].outcome == "ok"
+
+    # Terminal child non-revival: updating finished `wa` again must NOT revive or modify closed `a_c1`.
+    a_c1_closed = state[a_c1]
+    step(16.0, "task.updated", wa, {"priority": 7})
+    assert state[a_c1] == a_c1_closed and not state[a_c1].open and state[a_rev].priority == 7
+
+    # Finishing `a_c2` frees jobs=1 -> boosted `c_c1` (gen 1, prio 99) now beats earlier `b_c1` (gen 1, prio 0).
+    _, eff_ac2_end = step(17.0, "run.ended", r_ac2, {"outcome": "ok", "result": "a c2 ok"})
+    started_jobs = [e.data["about"] for e in eff_ac2_end if e.kind == "run.start" and e.data["role"] == hosts.JOB]
+    assert started_jobs == [c_c1]
+    assert live_run(state, a_rev)
+
+    # Superseded child from drive.revised is NEVER revived by a priority update on finished work.
+    step(
+        18.0,
+        "drive.revised",
+        ask_d,
+        {"revise": {"items": [{"id": "b", "checks": [{"id": "c1", "command": "echo c1"}]}]}},
+    )
+    assert not state[b_c2].open and state[b_c2].outcome == "superseded"
+    b_c2_sup = state[b_c2]
+    step(19.0, "task.updated", wb, {"priority": 5})
+    assert state[b_c2] == b_c2_sup and not state[b_c2].open and state[b_c1].priority == 5 and state[b_rev].priority == 5
+
+    # Finish `a_rev` so ALL children of `wa` are closed.
+    step(20.0, "run.ended", live_run(state, a_rev), {"outcome": "ok", "verdict": verdict_ok})
+    assert not state[a_rev].open
+
+    # Every other closed edit MUST be refused AND be a no-op in direct reducer.
+    bad_requests = [
+        (wb, {"run": owner_a, "after": []}, "already closed"),
+        (wb, {"run": owner_a, "priority": 4, "after": []}, "already closed"),
+        (wb, {"run": owner_a, "priority": 4, "brief": "nope"}, "already closed"),
+        (wb, {"run": owner_a, "priority": "high"}, "integer"),
+        (wb, {"run": owner_a, "priority": True}, "integer"),
+        (wb, {"run": owner_a}, "already closed"),
+        (wb, {"run": owner_b, "priority": 4}, "outside"),
+        (wa, {"run": owner_a, "priority": 12}, "already closed"),
+        (wd, {"run": owner_a, "priority": 12}, "already closed"),
+        (ord_done, {"run": owner_a, "priority": 12}, "already closed"),
+        (a_c1, {"run": owner_a, "priority": 12}, "already closed"),
+        (a_rev, {"run": owner_a, "priority": 12}, "already closed"),
+        (b_c2, {"run": owner_a, "priority": 12}, "already closed"),
+    ]
+    for subj, payload, needle in bad_requests:
+        why = refusal(state, {"kind": "task.updated", "subject": subj, "data": payload})
+        assert why is not None and needle in why, (subj, payload, why)
+
+    # Direct reducer guard: invalid closed edits never mutate state or revive terminal tasks.
+    for subj, payload in (
+        (wb, {"after": []}),
+        (wb, {"priority": 4, "after": []}),
+        (wb, {"priority": 4, "brief": "nope"}),
+        (wa, {"priority": 12}),
+        (wd, {"priority": 12}),
+        (ord_done, {"priority": 12}),
+        (a_c1, {"priority": 12}),
+        (b_c2, {"priority": 12}),
+    ):
+        before = state[subj]
+        next_state, effs = reduce.reduce(state, reduce.Event(state.seq + 1, 21.0, "task.updated", subj, payload))
+        assert effs == [] and next_state[subj] == before
+
+    assert dangling(state) == [] and stalled(state) == []
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+
+def test_p9_priority_update_on_finished_work_reorders_held_children_and_preserves_generation_first(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "p9_held.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> tuple[State, list[Effect]]:
+        nonlocal state
+        state, out = log.append(state, at, kind, subject, data)
+        return state, [e for _, e in out]
+
+    ceilings = {"0": 100.0, "1": 100.0, "2": 10.0}
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"ceilings": ceilings, "caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+
+    defn = {
+        "deliverable": "P9 held spend admission order",
+        "items": [
+            {"id": "first", "worker": "builder", "brief": "first", "checks": [{"id": "c1", "command": "echo 1"}]},
+            {"id": "second", "worker": "builder", "brief": "second", "checks": [{"id": "c1", "command": "echo 2"}]},
+            {
+                "id": "deep",
+                "worker": "builder",
+                "brief": "deep",
+                "checks": [
+                    {"id": "c1", "command": "echo d1"},
+                    {"id": "c2", "command": "echo d2"},
+                ],
+            },
+        ],
+    }
+    step(3.0, "drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    w1, w2, wd = f"task-{s}.first", f"task-{s}.second", f"task-{s}.deep"
+    c1, c2, d_c1, d_c2 = f"{w1}.check.c1", f"{w2}.check.c1", f"{wd}.check.c1", f"{wd}.check.c2"
+
+    step(4.0, "run.ended", live_run(state, wd), {"outcome": "ok", "dollars": 0.0})
+    r_dc1 = live_run(state, d_c1)
+    step(5.0, "run.ended", live_run(state, w1), {"outcome": "ok", "dollars": 10.0})
+    step(6.0, "run.ended", live_run(state, w2), {"outcome": "ok", "dollars": 0.0})
+    step(7.0, "run.ended", r_dc1, {"outcome": "ok", "dollars": 0.0})
+
+    r_c1 = next(r for r in state.live(Run) if r.about == c1)
+    r_c2 = next(r for r in state.live(Run) if r.about == c2)
+    r_dc2 = next(r for r in state.live(Run) if r.about == d_c2)
+    assert all(r.held is not None for r in (r_c1, r_c2, r_dc2))
+    assert not state[w1].open and not state[w2].open and not state[wd].open and not state[d_c1].open
+
+    # Reprioritize finished `w2` via priority-only task.updated -> held `r_c2` moves ahead of `r_c1`,
+    # while gen-2 `r_dc2` (priority 0) STILL stays ahead of gen-1 `r_c2` (priority 50).
+    assert refusal(state, {"kind": "task.updated", "subject": w2, "data": {"priority": 50}}, local=True) is None
+    _, eff_upd = step(8.0, "task.updated", w2, {"priority": 50})
+    assert eff_upd == []
+    assert not state[w2].open and state[w2].wait is None and state[w2].outcome == "ok"
+    assert state[c2].priority == 50
+    gens = hosts.generations(state)
+    assert spend.run_order(state, gens, r_dc2) < spend.run_order(state, gens, r_c2) < spend.run_order(state, gens, r_c1)
+
+    _, eff_raise = step(
+        9.0,
+        "budget.configured",
+        spend.BUDGET,
+        spend.DEFAULT | {"ceilings": {"0": 100.0, "1": 100.0, "2": 100.0}, "caps": 10, "job_caps": 2},
+    )
+    assert [e.data["about"] for e in eff_raise if e.kind == "run.start" and e.data["role"] != "owner"] == [d_c2, c2]
+    assert state[r_c1.id].held is not None
+    assert not state[w2].open and not state[d_c1].open
     assert dangling(state) == [] and stalled(state) == []
     assert Log(db).replay(rebuild=True) == state
     log.db.close()
