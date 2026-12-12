@@ -571,29 +571,26 @@ def finish_task_run(
     state: State, event: Event, task: Task, run: Run, outcome: str, text: str | None, data: Mapping[str, Any]
 ) -> Result:
     node = task.needs.get("node")
-    if outcome == "stopped":
-        state, ce = close_children(state, event, task, "stopped", text or "stopped")
-        state, more = complete_task(state, event, task, "stopped", why=text)
-        return state, [*ce, *more]
-    if node == "check" and outcome != "ok":
-        cid = task.needs.get("check_id", task.id)
-        fail = [{"id": cid, "kind": "check", "status": outcome, "detail": text or outcome}]
-        return rework_or_fail(state, event, task, text or f"check {cid} {outcome}", fail, reworkable=True)
-    if node == "review":
-        if run.role != task.role or outcome != "ok":
-            d = text or f"reviewer {run.id} ended {outcome}"
-            fail = [{"id": "review", "kind": "review", "status": "error", "detail": d}]
-            return rework_or_fail(state, event, task, d, fail, reworkable=False)
-        from . import drive
+    if outcome != "stopped":
+        if node == "check" and outcome != "ok":
+            cid = task.needs.get("check_id", task.id)
+            fail = [{"id": cid, "kind": "check", "status": outcome, "detail": text or outcome}]
+            return rework_or_fail(state, event, task, text or f"check {cid} {outcome}", fail, reworkable=True)
+        if node == "review":
+            if run.role != task.role or outcome != "ok":
+                d = text or f"reviewer {run.id} ended {outcome}"
+                fail = [{"id": "review", "kind": "review", "status": "error", "detail": d}]
+                return rework_or_fail(state, event, task, d, fail, reworkable=False)
+            from . import drive
 
-        ok, reworkable, summary, fails = drive.evaluate_verdict(task, data, text)
-        if ok:
-            return complete_task(state, event, replace(task, needs={**task.needs, "verdict": summary}), "ok")
-        return rework_or_fail(state, event, task, summary, fails, reworkable=reworkable)
+            ok, reworkable, summary, fails = drive.evaluate_verdict(task, data, text)
+            if ok:
+                return complete_task(state, event, replace(task, needs={**task.needs, "verdict": summary}), "ok")
+            return rework_or_fail(state, event, task, summary, fails, reworkable=reworkable)
     ce: list[Effect] = []
-    if node == "work" and outcome != "ok":
-        state, ce = close_children(state, event, task, outcome, text or f"work {task.id} {outcome}")
-    state, more = complete_task(state, event, task, outcome)
+    if outcome == "stopped" or (node == "work" and outcome != "ok"):
+        state, ce = close_children(state, event, task, outcome, text or f"{node or 'task'} {task.id} {outcome}")
+    state, more = complete_task(state, event, task, outcome, why=text if outcome == "stopped" else None)
     return state, [*ce, *more]
 
 
@@ -636,10 +633,9 @@ def complete_task(
     state, _ = sync_waits(state.put(closed))
     has_down = outcome == "ok" and any(task.id in deps(t) for t in state.live(Task))
     yield_for = state.subjects.get(task.needs.get("for") or "")
-    quiet_yield = isinstance(yield_for, Task) and yield_for.open and outcome == "ok"
     if (caller := state.subjects.get(task.needs.get("follow") or "")) and caller.open:
         return state, []
-    if not quiet_yield:
+    if not (isinstance(yield_for, Task) and yield_for.open and outcome == "ok"):
         state = deliver(state, task.lane, event, task.ask, wake=(not has_down) if wake is None else wake)
     return settle(state, task.lane, event)
 
