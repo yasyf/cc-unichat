@@ -123,15 +123,16 @@ def runnable(state: State, task: Task) -> bool:
     return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
 
 
+def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]:
+    return (-gens.get(task.id, 0), -task.priority, seq(task.id), task.needs.get("order", 0))
+
+
 def queued(state: State) -> list[Task]:
     busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
     stopped = {ln.id for ln in state.of(Lane) if ln.stopped is not None}
     gens = generations(state)
     waiting = [t for t in state.live(Task) if t.id not in busy and t.lane not in stopped and runnable(state, t)]
-    return sorted(
-        waiting,
-        key=lambda t: (t.rank, t.lane == META, -gens[t.id], -t.priority, seq(t.id), t.needs.get("order", 0), t.id),
-    )
+    return sorted(waiting, key=lambda t: (t.rank, t.lane == META, *task_order(gens, t), t.id))
 
 
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
@@ -172,15 +173,28 @@ def pool_cap(state: State, task: Task, pool: str) -> int:
     return caps if isinstance(caps, int) else int(caps[str(task.rank)]) if caps else CAPS[task.rank]
 
 
-def running(state: State, task: Task) -> tuple[list[str], int]:
+def running(state: State, task: Task, *, exclude: str | None = None) -> tuple[list[str], int]:
+    live = [r for r in state.live(Run) if r.held is None and r.id != exclude]
     if task.role == JOB:
-        held = [r.id for r in state.live(Run) if r.role == JOB and r.held is None]
-        cap = pool_cap(state, task, "jobs")
+        held, cap = [r.id for r in live if r.role == JOB], pool_cap(state, task, "jobs")
     else:
         pool = {t.id for t in state.of(Task) if t.lane == task.lane and t.role != JOB}
-        held = [r.id for r in state.live(Run) if r.about in pool and r.held is None and capped(r.role)]
+        held = [r.id for r in live if r.about in pool and capped(r.role)]
         cap = pool_cap(state, task, "agents")
-    return held, min(cap, int(lim)) if (lim := task.needs.get("pool_limit")) else cap
+    if lim := task.needs.get("pool_limit"):
+        dlim = min(cap, int(lim))
+        if (drive := task.needs.get("drive")) is None:
+            return held, dlim
+        dheld = [
+            r
+            for r in held
+            if isinstance(t := state.subjects.get(state[r].about), Task)
+            and t.lane == task.lane
+            and t.needs.get("drive") == drive
+        ]
+        if len(dheld) >= dlim or len(held) < cap:
+            return dheld, dlim
+    return held, cap
 
 
 def capped(role: str) -> bool:
