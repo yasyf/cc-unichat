@@ -21,7 +21,7 @@ from typing import Any
 
 from evals import run as eval_run
 from evals.drives.metrics import DriveMetrics, score_trace
-from evals.drives.schema import DriveCase, DriveEvent, DriveTrace
+from evals.drives.schema import TARGET_CONFIGS, DriveCase, DriveEvent, DriveTrace
 
 DEFAULT_JUDGE_SLOTS: tuple[str, str] = ("judge-a", "judge-b")
 
@@ -184,6 +184,7 @@ def build_forbidden_regexes(
     patterns: list[re.Pattern[str]] = [re.compile(p, re.IGNORECASE) for p in STATIC_FORBIDDEN_PATTERNS]
     configs_map, default_judge, _ = eval_run.load_models(models_file)
     dynamic_tokens = {
+        *TARGET_CONFIGS,
         *(cfg.name for cfg in configs_map.values()),
         *(cfg.model for cfg in configs_map.values()),
         default_judge.model,
@@ -331,6 +332,22 @@ def build_blind_bundle(
     if len(judge_slots) != 2 or judge_slots[0] == judge_slots[1]:
         raise ValueError(f"need two distinct independent judge slots, got {judge_slots!r}")
 
+    seen_trace_ids: set[str] = set()
+    seen_cells: set[tuple[str, str, str, int]] = set()
+    for trace in traces:
+        if trace.repeat < 1:
+            raise ValueError(
+                f"trace {trace.trace_id!r} has repeat={trace.repeat}; "
+                "smoke/non-pilot traces must not enter blind scoring"
+            )
+        if trace.trace_id in seen_trace_ids:
+            raise ValueError(f"duplicate trace_id in blind bundle (double counting): {trace.trace_id!r}")
+        seen_trace_ids.add(trace.trace_id)
+        cell = (trace.case_id, trace.order_id, trace.config, trace.repeat)
+        if cell in seen_cells:
+            raise ValueError(f"duplicate cell in blind bundle (double counting): {cell}")
+        seen_cells.add(cell)
+
     scored: dict[str, DriveMetrics] = {}
     for trace in traces:
         case = cases_by_id[trace.case_id]
@@ -435,6 +452,8 @@ def unseal_and_compare(
             cell_case = f"{entry.case_id}@{entry.order_id}"
             cell_cases_set.add(cell_case)
             key = eval_run.run_key(cell_case, entry.config, entry.repeat)
+            if key in runs_map:
+                raise ValueError(f"duplicate verdict for ({slot}, {key}) (double counting)")
             runs_map[key] = {
                 "judge": slot,
                 "case": cell_case,
