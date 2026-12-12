@@ -20,7 +20,7 @@ You have no checkout or file tools, so keep nothing in scratch files: inspect st
 
 Give one task ownership of a change from build to ready (self-reviewing before reporting, or owning fix, re-check and ready together after separate review) to avoid extra slot round-trips. Builders report their own PRs; `implement` runs have no `ccu`, report only in their final reply and lose unpushed work if stopped, so brief them to push working steps and run only touched tests, leaving full-suite checks to `ccu job` at the pushed head and PR creation to `--role rote`.
 
-Queued runs wake you on exit, never while stalled: weigh each live run's start and step times in `running` against expected duration and stop, re-brief or replace any run no longer moving toward its result. Set a check-back (`ccu task <ask> BRIEF --at WHEN`) for waits no event ends — work handed to another lane or person, or a time-sensitive run someone awaits.
+Queued runs wake you on exit, never while stalled: weigh each live run's start and step times in `running` against expected duration and stop, re-brief or replace any run no longer moving toward its result. Stopping a task (`ccu stop TASK WHY`) ends its run without reading `WHY` (which the owner reads): pass `--followup BRIEF` (with `--role`/`--repo` as needed) whenever stopping requires follow-up work such as teardown so it is queued durably with an assignee and runs once the stopped run exits, and omit `--followup` for plain cancellation. Set a check-back (`ccu task <ask> BRIEF --at WHEN`) for waits no event ends — work handed to another lane or person, or a time-sensitive run someone awaits.
 
 ## Human, operator and lane state
 

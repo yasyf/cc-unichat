@@ -600,7 +600,8 @@ def started(state: State, event: Event) -> Result:
     kept = {k: data[k] for k in ("host", "attach", "model", "stream", *(["workspace"] * run.open)) if k in data}
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open else None
     state, rel = (state, []) if run.open or not holds(run) else release(state, event, run.id, data["stream"])
-    run = replace(run, **kept, pid=data.get("pid"), wait=lease, read=max(run.read, data.get("read", 0)))
+    lapses = max(run.lapses, 1) if stopped and run.open else run.lapses
+    run = replace(run, **kept, pid=data.get("pid"), wait=lease, lapses=lapses, read=max(run.read, data.get("read", 0)))
     stop = [Effect("run.stop", {"run": run.id}), *([] if host(run) == CURSOR else rel)]
     return state.put(run), stop if stopped else [follow(run, 0)] if fresh else []
 
@@ -753,25 +754,38 @@ def task(state: State, event: Event) -> Result:
     if "at" in data:
         asked = Effect("judge", {"question": "checkback_note", "about": id})
         return state.put(Task(id=id, wait=Wait(deadline=data["at"]), **fields)), [asked]
-    state, effects = schedule(state.put(Task(id=id, wait=OWNER, **fields)), event)
+    stop_runs = [r.id for r in state.live(Run) if r.about == fields["needs"].get("stop") and r.role != "judge"]
+    state, effects = schedule(state.put(Task(id=id, wait=until(*stop_runs) if stop_runs else OWNER, **fields)), event)
     judged = state[ask.lane].context and fields["role"] != JOB
     return state, [*effects, *([Effect("judge", {"question": "advice", "about": id})] if judged else [])]
 
 
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
-    if not (task := state[event.subject]).open:
+    target, data, live, more = state[event.subject], event.data, [], []
+    follow = "" if (parent := target.role == "parent") else str(data.get("followup") or "").strip()
+    fresh = bool(follow) and not any(t.needs.get("stop") == target.id for t in state.of(Task))
+    if not target.open and not fresh:
         return state, []
-    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
-    lease = Wait(deadline=event.at + CHECK_LEASE)
-    stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
-    out = "answered" if (parent_task := task.role == "parent") else "stopped"
-    state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
-    left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
-    if parent_task or (state[task.lane].run is None and left):
-        state = deliver(state, task.lane, event, task.ask)
-    state, effects = settle(state, task.lane, event)
-    return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+    if target.open:
+        runs = [r for r in state.live(Run) if r.about == target.id and r.role != "judge"]
+        done = dict(held=None, wait=None, outcome="stopped", result=f"stopped: {data['why']}", finished=event.at)
+        held = [replace(r, **done) for r in runs if r.held is not None]
+        live = [r for r in runs if r.held is None and (r.stream is not None or r.host == "sim")]
+        stopped = [replace(r, lapses=max(r.lapses, 1), wait=Wait(deadline=event.at + CHECK_LEASE)) for r in live]
+        out = "answered" if parent else "stopped"
+        state = state.put(replace(target, wait=None, outcome=out, why=data["why"]), *held, *stopped)
+    ask, opened = state.subjects.get(target.ask), ()
+    if fresh:
+        opened = (replace(ask, front=None, wait=OWNER),) if isinstance(ask, Ask) and not ask.open else ()
+        tdata = {"brief": follow, "needs": {"stop": target.id}} | {k: data[k] for k in ("role", "repo") if data.get(k)}
+        state, more = task(state.put(*opened), replace(event, subject=target.ask, data=tdata))
+    elif parent or (state[target.lane].run is None and isinstance(ask, Ask) and ask.open and not waiting(state, ask)):
+        state = deliver(state, target.lane, event, target.ask)
+    state, effects = settle(state, target.lane, event)
+    if opened and isinstance(up := state.subjects.get(ask.parent or ""), Ask) and up.open and not up.front and up.lane:
+        state = state.put(replace(up, wait=until(*up.wait.until, ask.id)))
+    return state, [*more, *effects, *(Effect("run.stop", {"run": r.id}) for r in live)]
 
 
 @on("judge:checkback")
@@ -966,7 +980,7 @@ def lane_work(state: State) -> tuple[list[Lane], dict[str, set[str]], dict[str, 
 def closed_child(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
     already = {e.data["post"] for e in effects if e.kind == "publish"}
     for old in (a for a in before.live(Ask) if (cur := state.subjects.get(a.id)) and not cur.open):
-        if old.parent and isinstance(p := state.subjects.get(old.parent), Ask) and p.lane and p.lane in state.subjects:
+        if old.parent and isinstance(p := state.subjects.get(old.parent), Ask) and p.open and p.lane in state.subjects:
             state, more = settle(deliver(state, p.lane, event, p.id), p.lane, event)
             effects = [*effects, *more]
         for post in state.of(Post):

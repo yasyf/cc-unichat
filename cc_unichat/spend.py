@@ -242,8 +242,10 @@ def configured(state: State, event: Event) -> Result:
 
 @on("run.held")
 def unlaunched(state: State, event: Event) -> Result:
-    if not (run := state[event.subject]).open or run.held is not None or not state[run.about].open:
+    if not (run := state[event.subject]).open or run.held is not None or run.stream is not None:
         return state, []
+    if not state[run.about].open:
+        return reduce.ended(state, event, run, "stopped", reduce.stopped_outcome(state, run).get("result"))
     return state.put(replace(run, held=dict(event.data), started=None)), []
 
 

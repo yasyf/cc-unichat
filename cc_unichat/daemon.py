@@ -46,8 +46,17 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         if not isinstance(target := subjects.get(subject), Task):
             return f"{subject} is not a task"
         parent_reply = target.role == "parent" and state[target.lane].parent == lane
-        ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
-        return None if ok else f"{subject} is outside this run's lane"
+        if not ((local and not data.get("run")) or (lane and (lane == target.lane or parent_reply))):
+            return f"{subject} is outside this run's lane"
+        if not any(data.get(k) is not None for k in ("followup", "role", "repo")):
+            return None
+        if target.role == "parent":
+            return "cannot attach --followup to a parent reply"
+        if not isinstance(f := data.get("followup"), str) or not f.strip():
+            return "--followup must be non-empty"
+        if existing := next((t for t in state.of(Task) if t.needs.get("stop") == subject), None):
+            status = "open" if existing.open else existing.outcome or "closed"
+            return f"{subject} already has follow-up {existing.id} ({status}); use ccu task {existing.ask} BRIEF"
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
     if kind == "lane.asked":
@@ -70,11 +79,14 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             return f"{subject} is not an ask{hint if kind == 'task' and isinstance(ask, Lane) else ''}"
         if data.get("run") and lane != ask.lane:
             return f"{subject} is outside this run's lane"
-    if kind == "task":
-        if (role := data.get("role", "builder")) == "parent":
+    if kind in ("task", "task.stopped"):
+        if (repo := data.get("repo")) is not None and not (isinstance(repo, str) and hosts.VALID_REPO.fullmatch(repo)):
+            return f"invalid --repo {repo!r}: expected owner/repo"
+        role = "builder" if data.get("role") is None else data["role"]
+        if kind == "task" and role == "parent":
             ok = bool(lane and getattr(subjects.get(lane), "parent", None))
             return None if ok else "only a child lane may message its parent"
-        if role == hosts.JOB:
+        if kind == "task" and role == hosts.JOB:
             needs = data.get("needs") or {}
             if not isinstance(needs.get("command"), str) or not needs["command"].strip():
                 return "a job needs a command"
@@ -82,15 +94,11 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
                 return f"unknown job host {kind_h}: expected box or local"
             if kind_h == "local" and not local:
                 return "a remote run may schedule only box jobs"
-            if (repo := data.get("repo")) and not hosts.VALID_REPO.fullmatch(repo):
-                return f"invalid --repo {repo!r}: expected owner/repo"
-            if (ref := needs.get("ref")) is not None and (
-                not isinstance(ref, str) or not hosts.VALID_REF.fullmatch(ref)
-            ):
+            if (ref := needs.get("ref")) is not None and not (isinstance(ref, str) and hosts.VALID_REF.fullmatch(ref)):
                 return f"invalid --ref {ref!r}"
             return None
-        if role not in hosts.PROFILES["role"]:
-            return f"unknown role {role}: expected one of {', '.join(hosts.PROFILES['role'])}"
+        if role not in (roles := [r for r in hosts.PROFILES["role"] if r not in ("owner", "side")]):
+            return f"unknown role {role}: expected one of {', '.join(roles)}"
         if role == "implement" and not data.get("repo"):
             return "--role implement needs --repo"
     if kind == "decide" and isinstance(data.get("doc"), dict):
@@ -353,7 +361,8 @@ class Daemon:
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
-        return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
+        extra = {"task": tid} if kind == "task.stopped" and (tid := f"task-{state.seq}") in state.subjects else {}
+        return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else extra)
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
         if self.ready and request["kind"] in ("say", "decide"):

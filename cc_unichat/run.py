@@ -184,6 +184,13 @@ def projection(state: State, about: str) -> dict[str, Any]:
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     out |= ({"earlier_runs": earlier} if tries else {}) | {"rulings": [asdict(r) for r in applying]}
+    if isinstance(subject, Task) and isinstance(tgt := state.subjects.get(subject.needs.get("stop") or ""), Task):
+        tr = sorted((r for r in state.of(Run) if r.about == tgt.id and r.role != "judge"), key=lambda r: seq(r.id))
+        trows = [{k: getattr(r, k) for k in ("id", "outcome", "host", "workspace", "result")} for r in tr]
+        base = {"task": tgt.id, "why": tgt.why, "outcome": (tr[-1].outcome or tgt.outcome) if tr else tgt.outcome}
+        picked = {k: next((v for r in reversed(tr) if (v := getattr(r, k))), None) for k in ("host", "workspace")}
+        unc = tgt.outcome == "lost" or any(r.outcome == "lost" or r.open for r in tr)
+        out["stop_target"] = base | picked | {"uncertain": unc, "runs": trows}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
@@ -625,9 +632,11 @@ async def start_job(
 @executor("run.start")
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
-    gate, head = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}
-    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, state[data["run"]], time.time()):
-        return "run.held", data["run"], dict(data)
+    gate, head, r = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}, state[data["run"]]
+    if not gate.exists() and not head and (not r.open or reduce.task_stopped(state, r)):
+        return "run.ended", r.id, {"outcome": "stopped", **reduce.stopped_outcome(state, r)}
+    if not gate.exists() and not head and spend.stopped(state, r, time.time()):
+        return "run.held", r.id, dict(data)
     stream.parent.mkdir(parents=True, exist_ok=True)
     if data["role"] == JOB:
         return await start_job(id, data, state, stream, gate, head)
