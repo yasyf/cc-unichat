@@ -391,8 +391,6 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             briefed=1,
             curated=5.0,
             parent="lane-0",
-            canvas="c1",
-            canvassing=True,
         ),
         Ask(
             id="ask-1",
@@ -1425,3 +1423,55 @@ def test_rebuild_replays_old_decision_answered_events_without_window_state(tmp_p
     assert "undo-dec-3" not in rebuilt.subjects
     assert reduce.undo_until(rebuilt, "dec-3") is None
     assert reduce.RULES["decision.undone"](rebuilt.subjects, "dec-3", {}) == reduce.UNDO_PASSED
+
+
+def test_dropped_lane_canvas_fields_and_historical_canvas_events_load_replay_and_rebuild_cleanly(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "old-canvas.db"
+    events, state = Log(db_path), State()
+    doc = {"title": "Ship?", "blocks": [{"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]}]}
+    page = {"page": "page-lane-a", "title": "Ship it", "blocks": [{"kind": "text", "text": "Go"}]}
+    for at, kind, subject, data in (
+        (1.0, "budget.configured", BUDGET, DEFAULT),
+        (2.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        (3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (4.0, "page", "lane-a", page),
+        (5.0, "decide", "ask-2", {"doc": doc}),
+        (6.0, "post.published", "post-5", {"ref": "https://acme.slack.com/archives/C1/p5", "drawn": "d5"}),
+        (7.0, "canvas.drawn", "lane-a", {"digest": "c0"}),
+        (8.0, "canvas.drawn", "lane-a", {"digest": None, "refused": "no_permission"}),
+        (9.0, "effect.failed", "7.0", {"kind": "canvas", "lane": "lane-a", "error": "OSError('broken pipe')"}),
+        (10.0, "effect.failed", "8.0", {"kind": "canvas", "error": "RuntimeError('boom')"}),
+    ):
+        state, _ = events.append(state, at, kind, subject, data)
+
+    # Inject legacy Lane.canvas / Lane.canvassing in saved subjects and saved schema, plus a tail canvas.drawn event.
+    raw_lane = json.loads(events.db.execute("select data from subjects where id = 'lane-a'").fetchone()[0])
+    events.db.execute(
+        "update subjects set data = ? where id = 'lane-a'",
+        (json.dumps(raw_lane | {"canvas": "c0", "canvassing": True}),),
+    )
+    saved_schema = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved_schema["Lane"] |= {"canvas": "str | None", "canvassing": "bool"}
+    events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved_schema, sort_keys=True),))
+    events.db.execute(
+        "insert into events values(null,?,?,?,?)", (11.0, "canvas.drawn", "lane-a", json.dumps({"digest": "tail"}))
+    )
+    events.db.close()
+
+    loaded = log.read_state(Log(db_path).db)
+    assert loaded == state
+    assert not hasattr(loaded["lane-a"], "canvas") and not hasattr(loaded["lane-a"], "canvassing")
+    assert loaded["page-lane-a"].title == "Ship it" and loaded["dec-5"].open and loaded["post-5"].ref
+
+    replayed = Log(db_path).replay()
+    assert replayed.seq == state.seq + 1
+    assert replayed.defects == {"effect.failed:canvas": 2}
+    assert replayed["page-lane-a"].title == "Ship it" and replayed["dec-5"].open
+
+    rebuilt = Log(db_path).replay(rebuild=True)
+    assert rebuilt.seq == state.seq + 1
+    assert rebuilt.defects == {"effect.failed:canvas": 2}
+    assert rebuilt["page-lane-a"].title == "Ship it" and rebuilt["dec-5"].open and rebuilt["post-5"].ref
+    assert len(Log(db_path).events()) == 11

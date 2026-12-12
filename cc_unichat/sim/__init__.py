@@ -75,7 +75,6 @@ def scripted(scenario: Scenario, daemon: Daemon, was: dict[int, int], ids: dict[
         "rewrite": lambda i, d: ("post.rewritten", d["post"], {"doc": d["doc"], "was": d["doc"]}),
         "channel.create": lambda i, d: ("lane.configured", d["lane"], {"channel": f"CSIM{d['lane'].upper()[:8]}"}),
         "title": lambda i, d: ("titled", d["about"], {"title": d["text"][:40], "text": d["text"]}),
-        "canvas": lambda i, d: ("canvas.drawn", d["lane"], {"digest": "sim"}),
     }
 
     async def reply(id: str, effect: Effect, state: State) -> Outcome:

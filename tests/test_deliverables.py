@@ -167,7 +167,7 @@ def test_lane_without_its_own_deliverable_takes_the_owners_words_from_repo_confi
     assert "(research): A task that names no pick" in payload["deliverables"][0]["left"][0]
 
 
-def test_lane_page_and_canvas_show_deliverable_and_what_is_left() -> None:
+def test_lane_page_shows_deliverable_and_what_is_left() -> None:
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
     story("lane.configured", "lane-a", channel="C1")
@@ -204,9 +204,6 @@ def test_lane_page_and_canvas_show_deliverable_and_what_is_left() -> None:
     assert "o/r#7 (PR): Add spike script" in block["text"]
     assert "task-6 (research): parser (pick: sql vs nom)" in block["text"]
     assert "Done (1):" in block["text"] and "S3 latency (pick: S3 vs io2)" in block["text"]
-
-    canvas_md = slack.canvas(story.state, "lane-a", 0.0)
-    assert "Tooling choices + spikes" in canvas_md and "parser (pick: sql vs nom)" in canvas_md
 
     dec_view = pages.view(story.state, "page-dec-8", 0.0)
     assert not any(b.get("title") == "Deliverable" for b in dec_view["blocks"])
@@ -315,7 +312,7 @@ def test_deliverables_block_draws_only_on_the_lanes_own_page() -> None:
     ]
 
 
-def test_free_text_answers_show_picked_option_or_answered_in_deliverables_pages_and_canvas() -> None:
+def test_free_text_answers_show_picked_option_or_answered_in_deliverables_and_pages() -> None:
     secret = "Use token zebra-private-473 for Rotate"
     card_doc = {
         "title": "Choose credentials",
@@ -334,21 +331,15 @@ def test_free_text_answers_show_picked_option_or_answered_in_deliverables_pages_
     items = pages.deliverable_items(story.state, "lane-a")
     assert items[0]["done"] == [f"{dec_id}: Choose credentials -> answered"]
     lane_view = pages.view(story.state, "page-lane-a", 0.0)
-    canvas_md = slack.canvas(story.state, "lane-a", 0.0)
     proj = web.project(story.state, 0.0)
     assert "zebra-private-473" not in json.dumps(lane_view)
-    assert "zebra-private-473" not in canvas_md
     assert "zebra-private-473" not in json.dumps(proj["decisions"][dec_id])
     assert "zebra-private-473" not in json.dumps(proj["listed"])
-    assert f"{dec_id}: Choose credentials -> answered" in canvas_md
 
     story("judge.answered", dec_id, question="picks", answer=secret, picked=["Rotate"])
     assert pages.deliverable_items(story.state, "lane-a")[0]["done"] == [f"{dec_id}: Choose credentials -> Rotate"]
     picked_view = pages.view(story.state, "page-lane-a", 0.0)
-    picked_canvas = slack.canvas(story.state, "lane-a", 0.0)
     assert "zebra-private-473" not in json.dumps(picked_view)
-    assert "zebra-private-473" not in picked_canvas
-    assert f"{dec_id}: Choose credentials -> Rotate" in picked_canvas
     assert any(d["answered"] == {"label": "Rotate"} for r in picked_view["rows"].values() for d in r["decisions"])
 
     drawn = slack.layout(slack.Doc.of(card_doc), slack.View(dec_id, answer=secret))

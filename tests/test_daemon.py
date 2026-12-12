@@ -55,9 +55,6 @@ class Fakes:
         self.calls.append((id, effect.kind))
         return "titled", effect.data["about"], {"title": effect.data["text"][:40]}
 
-    async def canvas(self, id: str, effect: Effect, state: State) -> Outcome:
-        return "canvas.drawn", effect.data["lane"], {"digest": "d"}
-
     def daemon(self, path: Path, **executors: object) -> Daemon:
         table = {
             "react": self.react,
@@ -66,7 +63,6 @@ class Fakes:
             "publish": self.publish,
             "rewrite": self.rewrite,
             "title": self.title,
-            "canvas": self.canvas,
         }
         table |= executors
         return Daemon(Log(path / "log.db"), table, lambda: self.now)
@@ -1119,75 +1115,52 @@ async def test_exhausted_title_retries_keep_outbox_for_restart_and_permanent_err
     perm.log.db.close()
 
 
-async def test_a_non_slack_canvas_exception_clears_canvassing_and_recovers_on_next_update(
+async def test_pending_canvas_outbox_and_inbox_drain_cleanly_without_writes_or_defects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from cc_unichat import slack
 
+    spawned_calls: list[tuple[str, ...]] = []
+
+    async def fail_spawned(*argv: str, **kw: object) -> tuple[int, str]:
+        spawned_calls.append(argv)
+        raise AssertionError(f"unexpected cc-slack call: {argv}")
+
+    monkeypatch.setattr(slack.changes, "spawned", fail_spawned)
+
     fakes = Fakes()
-    fail = {"on": False}
-    calls: list[str] = []
-
-    async def spawned(*argv: str, stdin: str | None = None) -> tuple[int, str]:
-        channel = argv[argv.index("--channel") + 1]
-        calls.append(channel)
-        if fail["on"] and channel == "C1":
-            raise OSError("broken pipe")
-        return 0, "{}"
-
-    monkeypatch.setattr(slack.changes, "spawned", spawned)
-
-    async def judge(id: str, effect: Effect, state: State) -> Outcome:
-        if effect.data["question"] != "route":
-            return "judge.answered", effect.data["about"], {"question": effect.data["question"], "note": None}
-        lane = "lane-b" if effect.data.get("channel") == "C2" else "lane-a"
-        return (
-            "judge.answered",
-            effect.data["about"],
-            {"question": "route", "lane": lane, "channel": effect.data.get("channel")},
-        )
-
-    daemon = fakes.daemon(tmp_path, judge=judge, canvas=slack.canvas_draw)
+    daemon = fakes.daemon(tmp_path)
     try:
         daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
         await settle(daemon)
-        daemon.submit("owner.said", "C2/1.0", {"text": "other", "channel": "C2"})
+        daemon.submit("say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "Ready."}]}})
         await settle(daemon)
-        ask_a = next(a.id for a in daemon.state.of(Ask) if a.lane == "lane-a")
-        ask_b = next(a.id for a in daemon.state.of(Ask) if a.lane == "lane-b")
-        daemon.submit("say", ask_a, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
-        daemon.submit("say", ask_b, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
-        await settle(daemon)
-        daemon.submit("run.ended", daemon.state["lane-a"].run, {"outcome": "ok"})
-        daemon.submit("run.ended", daemon.state["lane-b"].run, {"outcome": "ok"})
-        await settle(daemon)
-        assert daemon.state["lane-a"].run is None and daemon.state["lane-b"].run is None
-        # Keep lane-b synthetically in-flight to verify lane-a's failure never clobbers lane-b.
-        daemon.state = daemon.state.put(replace(daemon.state["lane-b"], canvassing=True, canvas="keep-b"))
+        post = next(p for p in daemon.state.of(Post) if p.about == "ask-1")
+        assert post.ref is not None and not daemon.log.pending()
 
-        calls.clear()
-        fail["on"] = True
-        runs_before = {r.id for r in daemon.state.of(Run)}
-        daemon.submit("task", ask_a, {"brief": "check logs", "at": 9999.0})
+        # Simulate pre-upgrade pending canvas outbox effects and a queued canvas.drawn inbox event.
+        daemon.log.db.execute(
+            "insert into outbox values(?,?,?)", ("99.0", "canvas", json.dumps({"lane": "lane-a", "at": 10.0}))
+        )
+        daemon.log.db.execute("insert into outbox values(?,?,?)", ("99.1", "publish", json.dumps({"post": post.id})))
+        daemon.log.enqueue("canvas.drawn", "lane-a", {"digest": "stale-d1"})
+
+        daemon.started()
+        daemon.resume()
         await settle(daemon)
 
-        assert calls == ["C1"]
-        assert (daemon.state["lane-a"].canvassing, daemon.state["lane-a"].canvas) == (False, None)
-        assert (daemon.state["lane-b"].canvassing, daemon.state["lane-b"].canvas) == (True, "keep-b")
-        assert daemon.state.defects == {"effect.failed:canvas": 1}
-        failed = [e.data for e in daemon.log.events() if e.kind == "effect.failed"]
-        assert failed == [{"kind": "canvas", "error": "OSError('broken pipe')", "lane": "lane-a"}]
-        assert {r.id for r in daemon.state.of(Run)} == runs_before
+        assert daemon.log.pending() == []
+        assert daemon.log.queued() == []
+        assert spawned_calls == []
+        assert daemon.state.defects == {}
+        assert [e for e in daemon.log.events() if e.kind == "effect.failed"] == []
 
-        # Next update on lane-a triggers a fresh canvas draw that succeeds.
-        fail["on"] = False
-        daemon.submit("task", ask_a, {"brief": "retry canvas", "at": 9999.0})
-        await settle(daemon)
-
-        assert calls == ["C1", "C1"]
-        assert not daemon.state["lane-a"].canvassing and daemon.state["lane-a"].canvas is not None
-        assert (daemon.state["lane-b"].canvassing, daemon.state["lane-b"].canvas) == (True, "keep-b")
-        assert daemon.state.defects == {"effect.failed:canvas": 1}
+        # Direct execute on a stray canvas effect also drops without failing or writing.
+        daemon.log.db.execute(
+            "insert into outbox values(?,?,?)", ("100.0", "canvas", json.dumps({"lane": "lane-a", "at": 20.0}))
+        )
+        await daemon.execute("100.0", Effect("canvas", {"lane": "lane-a", "at": 20.0}))
+        assert daemon.log.pending() == [] and spawned_calls == [] and daemon.state.defects == {}
     finally:
         if daemon.timer:
             daemon.timer.cancel()

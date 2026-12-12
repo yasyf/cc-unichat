@@ -15,12 +15,12 @@ from urllib.parse import urlparse
 from . import changes, intake, pages, picture, prcard, reduce
 from .doc import MARKDOWN_LINK, REF, Block, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
-from .model import Ask, Decision, Effect, Event, Lane, Post, State, Task
-from .reduce import AFTER, Result, active_card, lane_of, on, owning, publish, undo_until
+from .model import Decision, Effect, Event, Post, State
+from .reduce import AFTER, Result, active_card, lane_of, owning, publish, undo_until
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
 INFO, NEEDS = "ℹ️", "🙋"
-TRANSPORT_VERBS = {"send", "reply", "edit", "react", "status", "channel-create", "hear", "canvas"}
+TRANSPORT_VERBS = {"send", "reply", "edit", "react", "status", "channel-create", "hear"}
 MARKS = {"working": "🚧", "waiting": "⏳", "blocked": "⛔", "failed": "❌", "done": "✅"}
 LANDED = {"MERGED": "🟣 Merged", "CLOSED": "⚪ Closed without merging", "OPEN": "Open"}
 TAPPED = {"Merge": "Approved", "Hold": "Held"}
@@ -157,9 +157,9 @@ class Slack:
             return (await self.run("card", "render", "--card", file.name))["blocks"]
 
 
-async def cc_slack(*args: str, stdin: str | None = None) -> Mapping[str, Any]:
+async def cc_slack(*args: str) -> Mapping[str, Any]:
     via = ("transport",) if args[0] in TRANSPORT_VERBS else ()
-    code, said = await changes.spawned("cc-slack", *via, *args, stdin=stdin)
+    code, said = await changes.spawned("cc-slack", *via, *args)
     if code:
         why = said.strip() or f"cc-slack {args[0]} exited {code}"
         raise (SlackRefused if any(tag in why for tag in REFUSALS) else SlackError)(why)
@@ -224,43 +224,6 @@ def tapped(before: State, after: State, event: Event, effects: list[Effect]) -> 
     return after, [*effects, Effect("react", mark)]
 
 
-def canvas(state: State, lane: str, at: float) -> str:
-    page = pages.view(state, f"page-{lane}", at)
-
-    def md(text: str) -> str:
-        linked = REF.sub(lambda m: f"[{m[2]}]({u})" if (u := resolved(m[1], state)) else m[2], text)
-        return re.sub(r"(?<![*\w])\*([^*\n]+)\*(?![*\w])", r"**\1**", linked).replace("• ", "- ")
-
-    rows = {b["id"]: page["rows"].get(b["id"], {}).get("items", ()) for b in page["blocks"]}
-    whole = pages.url(page["id"])
-    named = {i["id"]: f"[{i['title']}]({resolved(i['id'], state) or whole})" for v in rows.values() for i in v}
-    waiting = [named[i["id"]] for v in rows.values() for i in v if i["status"] == "waiting on you"]
-    lines = [f"# {page['title']}", *([f"**Waiting on you:** {' · '.join(waiting)}"] if waiting else [])]
-    for b in page["blocks"]:
-        lines += [md(b["text"])] if b["kind"] in ("text", "status") else []
-        head = " · ".join(f"**{c}**" for c in b.get("columns", ()))
-        if b["kind"] == "table":
-            lines.append("\n".join([head, *(f"- {' · '.join(map(md, r))}" for r in b.get("rows", ()))]))
-        if items := [f"- {named[i['id']]}: {i.get('answer') or i['status']}" for i in rows[b["id"]]]:
-            lines.append("\n".join(items))
-    return "\n\n".join([*lines, f"[The whole page on the dashboard]({whole})"])
-
-
-def canvassed(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    sub = after.subjects.get(event.subject)
-    about = after.subjects.get(getattr(sub, "about", None) or "")
-    drawn = isinstance(sub, pages.Page | Decision | changes.Change | Task | Ask)
-    drawn = drawn or isinstance(about, Decision | changes.Change)
-    one = [lane_of(after, event.subject) or lane_of(after, getattr(about, "id", "")) or ""] if drawn else []
-    ids = [lane.id for lane in after.of(Lane)] if event.kind == "daemon.started" else one
-    for lane in (after.subjects.get(id) for id in ids):
-        if isinstance(lane, Lane) and lane.channel.startswith("C") and f"page-{lane.id}" in after.subjects:
-            if event.kind == "daemon.started" or not lane.canvassing:
-                after = after.put(replace(lane, canvassing=True))
-                effects = [*effects, Effect("canvas", {"lane": lane.id, "at": event.at})]
-    return after, effects
-
-
 def uncovered(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     was, fail, hid = before.subjects, event.kind in ("effect.failed", "deadline.fired"), set()
     for p in after.of(Post):
@@ -278,24 +241,7 @@ def uncovered(before: State, after: State, event: Event, effects: list[Effect]) 
     return after, effects
 
 
-AFTER.extend([uncovered, marked, tapped, canvassed])
-
-
-@on("canvas.drawn")
-def canvas_drawn(state: State, event: Event) -> Result:
-    return state.put(replace(state[event.subject], canvassing=False, canvas=event.data["digest"])), []
-
-
-@executor("canvas")
-async def canvas_draw(id: str, effect: Effect, state: State) -> Outcome:
-    lane = state[effect.data["lane"]]
-    drawn = canvas(state, lane.id, effect.data["at"])
-    if (digest := hashlib.sha256(drawn.encode()).hexdigest()[:16]) != lane.canvas:
-        try:
-            await cc_slack("canvas", "--channel", lane.channel, "--title", state[f"page-{lane.id}"].title, stdin=drawn)
-        except SlackError as error:
-            return "canvas.drawn", lane.id, {"digest": None, "refused": str(error)}
-    return "canvas.drawn", lane.id, {"digest": digest}
+AFTER.extend([uncovered, marked, tapped])
 
 
 def wire(id: str) -> str:

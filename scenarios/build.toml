@@ -25,4 +25,4 @@ calls = [{ kind = "say", subject = "ask-1", data = { doc = { blocks = [{ kind = 
 reaction_s = 2
 dollars = 2
 model_calls = 6
-closed = ["ask-1", "task-6"]
+closed = ["ask-1", "task-5"]

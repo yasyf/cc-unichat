@@ -309,11 +309,7 @@ def test_replaying_a_pre_pr_lane_link_post_records_no_defect_and_keeps_it_resolv
     assert slack.resolved("post-2", state) == link_url
     assert web.href(state, "post-2") == "#/page/page-lane-a"
     assert state["post-4"].returned == ()
-    assert [
-        e
-        for e in reduce(state, Event(25, 180.0, "daemon.started", "daemon", {}))[1]
-        if e.kind not in ("canvas", "title")
-    ] == []
+    assert [e for e in reduce(state, Event(25, 180.0, "daemon.started", "daemon", {}))[1] if e.kind != "title"] == []
     bad, _ = reduce(state, Event(25, 180.0, "post.published", "post-999", {"ref": link_url}))
     assert bad.defects["post.published:KeyError"] == 1
     bad_due, _ = reduce(state, Event(25, 180.0, "deadline.fired", "post-999", {"deadline": 30.0}))
@@ -330,7 +326,7 @@ def test_a_refused_retract_never_restores_a_missing_legacy_page_post() -> None:
     assert story.state["page-lane-a"].post == "post-2" and "post-2" not in story.state.subjects
     effects = story("effect.failed", "3.0", kind="retract", error="message_not_found", refused={"post": "post-2"})
     assert "post-2" not in story.state.subjects and not any(e.kind == "publish" for e in effects)
-    assert [e for e in story("daemon.started", "daemon") if e.kind not in ("canvas", "title")] == []
+    assert [e for e in story("daemon.started", "daemon") if e.kind != "title"] == []
 
 
 def test_lane_and_page_titles_name_the_work_never_internal_ids() -> None:
@@ -657,85 +653,34 @@ def test_withdrawn_decisions_stay_listed_with_closed_line_while_answered_and_ope
     assert story.state.defects == {}
 
 
-def test_a_lane_channel_canvas_draws_its_page_once_per_change_and_on_every_daemon_start() -> None:
+def test_lane_page_updates_never_emit_canvas_effects_and_historical_canvas_events_replay_cleanly() -> None:
     story = routed()
-    story("canvas.drawn", "lane-a", digest="d0")
-    assert [e for e in story("decide", "ask-1", doc=QUESTION) if e.kind == "canvas"] == [
-        Effect("canvas", {"lane": "lane-a", "at": story.at})
-    ]
+    assert not hasattr(story.state["lane-a"], "canvas") and not hasattr(story.state["lane-a"], "canvassing")
+    dec_effects = story("decide", "ask-1", doc=QUESTION)
+    assert not any(e.kind == "canvas" for e in dec_effects)
     card = next(p.id for p in story.state.of(Post) if p.about.startswith("dec-"))
-    story("judge.answered", card, question="post")
     ref = "https://acme.slack.com/archives/C1/p1700000000000300"
-    assert [e for e in story("post.published", card, ref=ref) if e.kind == "canvas"] == []
-    drawn = slack.canvas(story.state, "lane-a", 0.0)
-    assert drawn.startswith("# Ship it\n\n**Waiting on you:** [") and f"]({ref})" in drawn
-    assert drawn.endswith(f"[The whole page on the dashboard]({pages.url('page-lane-a')})")
-    story("canvas.drawn", "lane-a", digest="d1")
-    assert (story.state["lane-a"].canvas, story.state["lane-a"].canvassing) == ("d1", False)
-    assert Effect("canvas", {"lane": "lane-a", "at": story.at}) in story("post.published", card, ref=ref)
-    assert Effect("canvas", {"lane": "lane-a", "at": story.at}) in story("daemon.started", "daemon")
+    assert not any(e.kind == "canvas" for e in story("post.published", card, ref=ref))
+    assert not any(e.kind == "canvas" for e in story("daemon.started", "daemon"))
 
+    # Original dashboard page, index, Slack card, and decision stay intact.
+    view = pages.view(story.state, "page-lane-a", 0.0)
+    assert view["title"] == "Ship it"
+    assert any(p["id"] == "page-lane-a" for p in pages.listed(story.state))
+    assert story.state[card].ref == ref
 
-async def test_a_canvas_draw_cc_slack_refuses_is_drawn_again_on_the_next_page_change(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    story = routed()
-    story("canvas.drawn", "lane-a", digest="d0")
-    effect = next(e for e in story("decide", "ask-1", doc=QUESTION) if e.kind == "canvas")
-    said = [
-        "canvas needs text, the page's markdown, and file_id, the canvas to redraw, or name, the title of a new one"
-    ]
-
-    async def spawned(*argv: str, stdin: str | None = None) -> tuple[int, str]:
-        return (1, said.pop()) if said else (0, "{}")
-
-    monkeypatch.setattr(slack.changes, "spawned", spawned)
-    kind, lane, data = await slack.canvas_draw("1.0", effect, story.state)
-    assert (kind, lane, data["digest"]) == ("canvas.drawn", "lane-a", None) and "name, the title" in data["refused"]
-    story(kind, lane, **data)
-    assert (story.state["lane-a"].canvas, story.state["lane-a"].canvassing) == (None, False)
+    # Historical canvas.drawn events (digest, refused, or unknown lane) replay as no-ops with zero defects.
+    assert story("canvas.drawn", "lane-a", digest="d0") == []
+    assert story("canvas.drawn", "lane-a", digest=None, refused="no_permission") == []
+    assert story("canvas.drawn", "lane-deleted", digest="d1") == []
     assert story.state.defects == {}
-    card = next(p.id for p in story.state.of(Post) if p.about.startswith("dec-"))
-    again = next(
-        e for e in story("post.published", card, ref="https://acme.slack.com/archives/C1/p1") if e.kind == "canvas"
-    )
-    kind, lane, data = await slack.canvas_draw("2.0", again, story.state)
-    assert (kind, lane, "refused" in data) == ("canvas.drawn", "lane-a", False) and data["digest"]
 
-
-def test_a_canvas_effect_failure_clears_only_that_lanes_canvassing_and_allows_retry() -> None:
-    story = routed()
-    story("owner.said", "C2/1.0", text="other lane", channel="C2")
-    story("judge.answered", "ask-3", question="route", lane="lane-b", channel="C2")
-    story("canvas.drawn", "lane-a", digest="d0")
-    story("canvas.drawn", "lane-b", digest="d0")
-    story("decide", "ask-1", doc=QUESTION)
-    story("decide", "ask-3", doc=QUESTION)
-    assert story.state["lane-a"].canvassing and story.state["lane-b"].canvassing
-
-    effects = story("effect.failed", "7.0", kind="canvas", lane="lane-a", error="OSError('broken pipe')")
-    assert effects == []
-    assert (story.state["lane-a"].canvas, story.state["lane-a"].canvassing) == (None, False)
-    assert (story.state["lane-b"].canvas, story.state["lane-b"].canvassing) == ("d0", True)
-    assert story.state.defects == {"effect.failed:canvas": 1}
-
-    card = next(p.id for p in story.state.of(Post) if p.about == "dec-7")
-    retry = [
-        e for e in story("post.published", card, ref="https://acme.slack.com/archives/C1/p9") if e.kind == "canvas"
-    ]
-    assert retry == [Effect("canvas", {"lane": "lane-a", "at": story.at})]
-    story("canvas.drawn", "lane-a", digest="d1")
-    assert (story.state["lane-a"].canvas, story.state["lane-a"].canvassing) == ("d1", False)
-
-    # A stale canvas failure arriving after canvas.drawn already cleared canvassing preserves the confirmed digest.
-    stale = story("effect.failed", "7.5", kind="canvas", lane="lane-a", error="OSError('late')")
-    assert not [e for e in stale if e.kind == "canvas" or e.data.get("lane") in ("lane-a", "lane-b")]
-    assert (story.state["lane-a"].canvas, story.state["lane-a"].canvassing) == ("d1", False)
-
-    # Legacy effect.failed without a lane key still clears any stuck canvassing lane.
+    # Historical effect.failed for canvas (with or without lane) tallies without emitting canvas effects or crashing.
+    assert story("effect.failed", "7.0", kind="canvas", lane="lane-a", error="OSError('broken pipe')") == []
     legacy = story("effect.failed", "8.0", kind="canvas", error="RuntimeError('boom')")
-    assert not [e for e in legacy if e.kind == "canvas" or e.data.get("lane") in ("lane-a", "lane-b")]
-    assert (story.state["lane-b"].canvas, story.state["lane-b"].canvassing) == (None, False)
+    assert not any(e.kind == "canvas" for e in legacy)
+    assert story.state.defects == {"effect.failed:canvas": 2}
+    assert not any(e.kind == "canvas" for e in story("daemon.started", "daemon"))
 
 
 def test_a_lane_page_draws_no_hitch_sentences_and_its_coordinator_hears_which_task_waits_for_a_machine() -> None:
@@ -755,8 +700,8 @@ def test_a_lane_page_draws_no_hitch_sentences_and_its_coordinator_hears_which_ta
     dec = next(d.id for d in story.state.of(Decision))
     story("page", "lane-a", page=f"page-{dec}", title="Which day?", blocks=[{"kind": "text", "text": "Friday."}])
     assert [b["kind"] for b in pages.view(story.state, f"page-{dec}", 0.0)["blocks"]] == ["cards", "text"]
-    assert "Stuck" not in slack.canvas(story.state, "lane-a", 0.0)
-    assert "machines are busy" not in slack.canvas(story.state, "lane-a", 0.0)
+    rendered = json.dumps(pages.view(story.state, "page-lane-a", 0.0))
+    assert "Stuck" not in rendered and "machines are busy" not in rendered
 
 
 def test_a_page_draws_at_once_and_its_advice_reaches_the_running_turn_once() -> None:
@@ -1301,8 +1246,6 @@ def test_parent_lane_page_surfaces_child_decision_and_pr_controls_for_rule_13() 
     assert [o["label"] for o in cards[0]["options"]] == ["Cut over", "Hold"]
     scoped = pages.rows(state, {"kind": "waits", "scope": "lane:lane-a"}, 0.0, by, sums, {})["decisions"]
     assert [c["id"] for c in scoped] == ["dec-9"]
-    assert "Waiting on you" in slack.canvas(state, "lane-a", 0.0)
-    assert "Cut over traffic now?" in slack.canvas(state, "lane-a", 0.0)
 
     pr_state = State().put(
         Lane(id="lane-a", wait=OWNER, channel="C1"),
