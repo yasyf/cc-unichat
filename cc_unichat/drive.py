@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import Any
 
 from . import doc, reduce
+from .changes import Change
 from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, deps, latest_run, seq
 from .model import OWNER, Ask, Event, Lane, State, Subject, Task, until
 
@@ -29,7 +30,17 @@ ITEM_KEYS = KIND_KEYS | frozenset(
 )
 CARD_WORDS, DEFAULT_REWORK, MAX_REWORK = frozenset(("card", "decision", "decision_card")), 2, 5
 VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n```", re.S)
-ARTIFACT_KEYS = frozenset("path ref uri digest content text data files format produces media_type".split())
+CODE_ROLES = frozenset(("implement", "builder", "rote"))
+FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
+REV_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:\*\*)?(repo|branch|head(?:[_ ]sha)?|sha)"
+    r"(?:\s*:\s*\*\*|\*\*\s*:\s*|\s*:\s*)`?([^\s`]+)`?\s*$",
+    re.I,
+)
+ARTIFACT_KEYS = frozenset(
+    "path ref uri digest content text data files format produces media_type "
+    "repo branch head sha head_sha commit revision".split()
+)
 FORBIDDEN_VERIFIER = frozenset(
     "thought_trail reasoning chain_of_thought scratchpad transcript stream earlier_runs progress result session "
     "brief ledger editorial instructions coordinator_notes notes events projection rulings lineage open tasks runs "
@@ -44,6 +55,10 @@ class DriveError(ValueError):
     def __init__(self, issues: Sequence[tuple[str, str, str]]) -> None:
         self.issues = tuple(issues)
         super().__init__("drive preflight failed:\n" + "\n".join(f"- [{i}] ({c}): {m}" for i, c, m in self.issues))
+
+
+class RevisionError(ValueError):
+    """Raised when a code work item's pushed revision is missing, invalid, or unavailable."""
 
 
 def text(v: Any) -> str | None:
@@ -70,9 +85,82 @@ def scrub(v: Any) -> Any:
     return [scrub(x) for x in v] if isinstance(v, list | tuple) else v
 
 
-def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
-    """Build isolated reviewer input: artifact, criteria, and check results only."""
+def parse_revision(raw: Any) -> tuple[dict[str, str], str | None]:
+    data: Mapping[str, Any] | None = raw if isinstance(raw, Mapping) else None
+    if isinstance(raw, str):
+        try:
+            data = p if isinstance(p := json.loads(raw), Mapping) else None
+        except ValueError:
+            data = None
+    found: dict[str, str] = {}
+    if data is not None:
+        src = r if isinstance(r := data.get("revision"), Mapping) else data
+        for dst, keys in (
+            ("repo", ("repo",)),
+            ("branch", ("branch",)),
+            ("sha", ("head_sha", "head", "sha", "commit")),
+        ):
+            if (val := next((v for k in keys if (v := text(src.get(k)))), None)) is not None:
+                found[dst] = val
+    elif isinstance(raw, str):
+        for line in raw.splitlines():
+            if m := REV_LINE_RE.match(line):
+                k = m.group(1).lower()
+                found["repo" if k == "repo" else "branch" if k == "branch" else "sha"] = m.group(2).strip("`*,;")
+    if (sha := found.get("sha")) is not None:
+        if not FULL_SHA.fullmatch(sha):
+            return {}, f"invalid pushed work head sha {sha!r} (expected 40-char hex)"
+        found["sha"] = sha.lower()
+    if (br := found.get("branch")) is not None and (not VALID_REF.fullmatch(br) or ".." in br):
+        return {}, f"invalid pushed work branch {br!r}"
+    if (rp := found.get("repo")) is not None and not VALID_REPO.fullmatch(rp):
+        return {}, f"invalid pushed work repo {rp!r}"
+    return found, None
+
+
+def work_revision(state: State, task: Task) -> tuple[bool, dict[str, str] | None, str | None]:
+    """Resolve the current attempt's exact pushed revision and repo for a check or review task."""
+    if task.needs.get("node") not in ("check", "review"):
+        return False, None, None
+    work = state.subjects.get(task.needs.get("work") or "")
+    if not isinstance(work, Task) or work.role not in CODE_ROLES:
+        return False, None, None
+    required = work.role == "implement" or bool(work.repo or (task.needs.get("node") == "check" and task.repo))
+    work_run = latest_run(state, work.id)
+    if work.open or work_run is None or work_run.outcome != "ok":
+        return (required, None, f"missing completed work run for {work.id}") if required else (False, None, None)
+    found, err = parse_revision(work_run.result)
+    if err:
+        return True, None, err
+    cands = [c for c in state.of(Change) if c.run == work_run.id]
+    chg = max(cands, key=lambda c: (c.head_seq, seq(c.id)), default=None)
+    if sha := found.get("sha"):
+        same = chg if chg and chg.head.lower() == sha else None
+        br = found.get("branch") or (same.branch if same else None)
+        rp = found.get("repo") or ((same.home or same.repo) if same else None) or work.repo
+    elif chg is not None:
+        if not FULL_SHA.fullmatch(chg.head):
+            return True, None, f"invalid Change head {chg.head!r} for {work.id}"
+        sha = chg.head.lower()
+        br = found.get("branch") or chg.branch
+        rp = found.get("repo") or chg.home or chg.repo or work.repo
+    else:
+        if required or found:
+            return True, None, f"missing pushed work revision (40-char head sha) for {work.id} ({work_run.id})"
+        return False, None, None
+    if not rp or not VALID_REPO.fullmatch(rp):
+        return True, None, f"missing or invalid pushed work repo {rp!r} for {work.id}"
+    if br is not None and (not VALID_REF.fullmatch(br) or ".." in br):
+        return True, None, f"invalid pushed work branch {br!r} for {work.id}"
+    return True, {"repo": rp, "sha": sha} | ({"branch": br} if br else {}), None
+
+
+def verifier_input(state: State, review_task: Task, *, revision: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Build isolated reviewer input: artifact, bound revision, criteria, and check results only."""
     wid = review_task.needs.get("work") or ""
+    req, rev, err = work_revision(state, review_task)
+    if req and (err or rev is None):
+        raise RevisionError(err or f"missing pushed work revision for {wid}")
     work, last = state.subjects.get(wid), latest_run(state, wid)
     raw = last.result if last else None
     if isinstance(raw, str):
@@ -93,7 +181,12 @@ def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
     ]
     fmt = {"passed": True, "criteria": {"<id>": {"passed": True, "evidence": "<concrete evidence>"}}}
     crit = scrub(canonical(review_task.needs.get("criteria") or []))
-    return {"artifact": art, "criteria": crit, "verdict_format": fmt} | ({"checks": chks} if chks else {})
+    bound = (dict(rev) | (dict(revision) if revision else {})) if rev else (dict(revision) if revision else None)
+    return (
+        {"artifact": art, "criteria": crit, "verdict_format": fmt}
+        | ({"revision": bound} if bound else {})
+        | ({"checks": chks} if chks else {})
+    )
 
 
 def evaluate_verdict(

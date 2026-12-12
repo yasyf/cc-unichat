@@ -573,7 +573,8 @@ def apply_report(
     seq, before = event.seq if at_seq is None else at_seq, before or change.head
     if at_seq is None and data.get("head", change.head) != change.head:
         change, judged = moved(change, data["head"], event)
-        change, effects = replace(change, head_seq=seq), [*judged, read(change)]
+        who = r if (r := data.get("run")) and task_of(state.subjects, r) else change.run
+        change, effects = replace(change, head_seq=seq, run=who), [*judged, read(change)]
     bound = data.get("head", change.head) == change.head
     new = [k for k in ("lead", "staging", "stored") if k in data and (seq >= change.head_seq or not getattr(change, k))]
     extra: dict[str, Any] = {k: tuple(data[k]) if k == "stored" else data[k] for k in new}
