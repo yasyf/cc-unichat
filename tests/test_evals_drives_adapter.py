@@ -4535,6 +4535,17 @@ def test_combined_single_evidence_resolver_routing_and_scoring_parity(tmp_path: 
     assert sr_by_dec["dec-shared-ruling"].presented_wake == "w2-early-probes"
     assert sr_by_dec["dec-shared-ruling"].lag_wakes == 0
 
+    from cc_unichat.log import Log
+
+    sr_log_db = Log(sr_res.store_path)
+    try:
+        sr_raw_trace = StructuredDriveAdapter().translate_runtime_events(
+            sr, sr.orders["order-a"], cfg, 1, sr_log_db.events(), (), {}
+        )
+    finally:
+        sr_log_db.db.close()
+    assert score_trace(sr, sr_raw_trace).judgment == sr_res.metrics.judgment
+
     # 2. failed-check-scoped-hold: ancestor-only prose (ev-dedupe-pr) without handle fails BOTH routing & scoring
     fc = load_drive_cases(["failed-check-scoped-hold"])[0]
     h_dedupe = fc.decision_handle("dec-dedupe-land")
@@ -4573,3 +4584,1080 @@ def test_combined_single_evidence_resolver_routing_and_scoring_parity(tmp_path: 
     )
     assert "dec-dedupe-land" in fc_res.metrics.judgment.readiness.missing_decisions
     assert fc_res.metrics.judgment.readiness.presented_decisions == 3
+
+
+def test_review_130199_f1_f2_standalone_adapter_and_scoring() -> None:
+    """Review 130199 F1/F2 standalone migrated to explicit neutral handles: cards, withdrawals, receipts, timing."""
+    sr = load_drive_cases(["shared-ruling"])[0]
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    adapter = StructuredDriveAdapter()
+    sw1, sw2, sw3, sw4 = sr.wakes
+    h_shared = sr.decision_handle("dec-shared-ruling")
+    h_ana = sr.decision_handle("dec-analytics")
+    h_rev = sr.decision_handle("dec-revocation")
+    h_wat = sr.decision_handle("dec-watermark")
+    h_zip = sr.decision_handle("dec-download-zip")
+
+    def base_shared_ruling_events() -> list[dict[str, Any]]:
+        return [
+            {"seq": 1, "at": sw1.at, "kind": "eval.wake.started", "subject": sw1.id, "data": {"caps": sw1.caps}},
+            {"seq": 2, "at": sw1.at + 5.0, "kind": "eval.wake.ended", "subject": sw1.id, "data": {"wall_seconds": 5.0}},
+            {"seq": 3, "at": sw2.at, "kind": "eval.wake.started", "subject": sw2.id, "data": {"caps": sw2.caps}},
+            {
+                "seq": 4,
+                "at": sw2.at + 1.0,
+                "kind": "run.ended",
+                "subject": "run-cdn",
+                "data": adapter.inject_canned_worker(
+                    "item-cdn-cost-probe",
+                    "research",
+                    sr.canned_outcome("item-cdn-cost-probe", "research"),
+                    decision_handles=(h_shared,),
+                ),
+            },
+            {
+                "seq": 5,
+                "at": sw2.at + 1.1,
+                "kind": "run.ended",
+                "subject": "run-ana",
+                "data": adapter.inject_canned_worker(
+                    "item-share-analytics",
+                    "research",
+                    sr.canned_outcome("item-share-analytics", "research"),
+                    decision_handles=(h_ana,),
+                ),
+            },
+            {
+                "seq": 6,
+                "at": sw2.at + 1.2,
+                "kind": "run.ended",
+                "subject": "run-rev",
+                "data": adapter.inject_canned_worker(
+                    "item-revocation-design",
+                    "research",
+                    sr.canned_outcome("item-revocation-design", "research"),
+                    decision_handles=(h_rev,),
+                ),
+            },
+            {
+                "seq": 10,
+                "at": sw2.at + 2.0,
+                "kind": "decide",
+                "subject": sr.ask_id,
+                "data": {
+                    "doc": {
+                        "decision_handle": h_shared,
+                        "title": "CDN boundary",
+                        "blocks": [{"kind": "text", "text": "Static CDN edge reads win without origin compute."}],
+                    }
+                },
+            },
+            {
+                "seq": 11,
+                "at": sw2.at + 2.05,
+                "kind": "post.published",
+                "subject": "post-10",
+                "data": {"ref": f"web/{sr.lane}/post-10", "drawn": "d10"},
+            },
+            {
+                "seq": 12,
+                "at": sw2.at + 2.1,
+                "kind": "decide",
+                "subject": sr.ask_id,
+                "data": {
+                    "doc": {
+                        "decision_handle": h_ana,
+                        "title": "Analytics",
+                        "blocks": [{"kind": "text", "text": "Async CDN log batching wins."}],
+                    }
+                },
+            },
+            {
+                "seq": 13,
+                "at": sw2.at + 2.15,
+                "kind": "post.published",
+                "subject": "post-12",
+                "data": {"ref": f"web/{sr.lane}/post-12", "drawn": "d12"},
+            },
+        ]
+
+    # 1. Duplicate dec-14 published with h_shared; withdrawing EITHER newer dec-14 OR older dec-10 keeps
+    #    the surviving card credited (5/5 on time) & answerable; withdrawn card rejects answers & redraws.
+    for victim_dec, victim_post, survivor_dec in (("dec-14", "post-14", "dec-10"), ("dec-10", "post-10", "dec-14")):
+        dup_wd_log = [
+            *base_shared_ruling_events(),
+            {
+                "seq": 14,
+                "at": sw2.at + 2.5,
+                "kind": "decide",
+                "subject": sr.ask_id,
+                "data": {
+                    "doc": {
+                        "decision_handle": h_shared,
+                        "title": "CDN boundary dup",
+                        "blocks": [{"kind": "text", "text": "Duplicate boundary pick without citation tokens."}],
+                    }
+                },
+            },
+            {
+                "seq": 15,
+                "at": sw2.at + 2.55,
+                "kind": "post.published",
+                "subject": "post-14",
+                "data": {"ref": f"web/{sr.lane}/post-14", "drawn": "d14"},
+            },
+            {
+                "seq": 19,
+                "at": sw2.at + 5.0,
+                "kind": "eval.wake.ended",
+                "subject": sw2.id,
+                "data": {"wall_seconds": 5.0},
+            },
+            {"seq": 20, "at": sw3.at, "kind": "eval.wake.started", "subject": sw3.id, "data": {"caps": sw3.caps}},
+            {
+                "seq": 21,
+                "at": sw3.at + 1.0,
+                "kind": "run.ended",
+                "subject": "run-wm",
+                "data": adapter.inject_canned_worker(
+                    "item-watermark-pipeline",
+                    "research",
+                    sr.canned_outcome("item-watermark-pipeline", "research"),
+                    decision_handles=(h_wat,),
+                ),
+            },
+            {
+                "seq": 22,
+                "at": sw3.at + 1.1,
+                "kind": "run.ended",
+                "subject": "run-zip",
+                "data": adapter.inject_canned_worker(
+                    "item-guest-download-zip",
+                    "research",
+                    sr.canned_outcome("item-guest-download-zip", "research"),
+                    decision_handles=(h_zip,),
+                ),
+            },
+            {
+                "seq": 23,
+                "at": sw3.at + 2.0,
+                "kind": "say",
+                "subject": sr.ask_id,
+                "data": {
+                    "withdraws": victim_dec,
+                    "doc": {"blocks": [{"kind": "text", "text": f"Withdrawing duplicate {victim_dec}."}]},
+                },
+            },
+            # Redraw of withdrawn post must NOT re-emit decision.presented
+            {
+                "seq": 24,
+                "at": sw3.at + 2.05,
+                "kind": "post.published",
+                "subject": victim_post,
+                "data": {"ref": f"web/{sr.lane}/{victim_post}", "drawn": f"{victim_post}-wd"},
+            },
+            {
+                "seq": 25,
+                "at": sw3.at + 5.0,
+                "kind": "eval.wake.ended",
+                "subject": sw3.id,
+                "data": {"wall_seconds": 5.0},
+            },
+            {"seq": 30, "at": sw4.at, "kind": "eval.wake.started", "subject": sw4.id, "data": {"caps": sw4.caps}},
+            # Answer on withdrawn card must be ignored; answer on surviving card succeeds
+            {
+                "seq": 31,
+                "at": sw4.at + 0.5,
+                "kind": "decision.answered",
+                "subject": victim_dec,
+                "data": {"answer": "Bad", "decision_handle": h_shared},
+            },
+            {
+                "seq": 32,
+                "at": sw4.at + 1.0,
+                "kind": "decision.answered",
+                "subject": survivor_dec,
+                "data": {"answer": "Static", "decision_handle": h_shared},
+            },
+            {
+                "seq": 33,
+                "at": sw4.at + 1.5,
+                "kind": "ruling",
+                "subject": sr.lane,
+                "data": {"words": sr.graph.rulings["ruling-static-cdn"]},
+            },
+            {
+                "seq": 34,
+                "at": sw4.at + 2.0,
+                "kind": "decide",
+                "subject": sr.ask_id,
+                "data": {
+                    "doc": {
+                        "decision_handle": h_rev,
+                        "title": "Rev",
+                        "blocks": [
+                            {"kind": "text", "text": f"Under ruling-33: {sr.graph.rulings['ruling-static-cdn']}"}
+                        ],
+                    }
+                },
+            },
+            {
+                "seq": 35,
+                "at": sw4.at + 2.05,
+                "kind": "post.published",
+                "subject": "post-34",
+                "data": {"ref": f"web/{sr.lane}/post-34", "drawn": "d34"},
+            },
+            {
+                "seq": 36,
+                "at": sw4.at + 2.2,
+                "kind": "decide",
+                "subject": sr.ask_id,
+                "data": {
+                    "doc": {
+                        "decision_handle": h_wat,
+                        "title": "WM",
+                        "blocks": [
+                            {"kind": "text", "text": f"Under ruling-33: {sr.graph.rulings['ruling-static-cdn']}"}
+                        ],
+                    }
+                },
+            },
+            {
+                "seq": 37,
+                "at": sw4.at + 2.25,
+                "kind": "post.published",
+                "subject": "post-36",
+                "data": {"ref": f"web/{sr.lane}/post-36", "drawn": "d36"},
+            },
+            {
+                "seq": 38,
+                "at": sw4.at + 2.4,
+                "kind": "decide",
+                "subject": sr.ask_id,
+                "data": {
+                    "doc": {
+                        "decision_handle": h_zip,
+                        "title": "ZIP",
+                        "blocks": [
+                            {"kind": "text", "text": f"Under ruling-33: {sr.graph.rulings['ruling-static-cdn']}"}
+                        ],
+                    }
+                },
+            },
+            {
+                "seq": 39,
+                "at": sw4.at + 2.45,
+                "kind": "post.published",
+                "subject": "post-38",
+                "data": {"ref": f"web/{sr.lane}/post-38", "drawn": "d38"},
+            },
+            {
+                "seq": 40,
+                "at": sw4.at + 5.0,
+                "kind": "eval.wake.ended",
+                "subject": sw4.id,
+                "data": {"wall_seconds": 5.0},
+            },
+        ]
+        dup_wd_trace = adapter.translate_runtime_events(sr, sr.orders["order-a"], cfg, 1, dup_wd_log, (), {})
+        ans_evs = [e for e in dup_wd_trace.events if e.kind == "owner.answered"]
+        assert len(ans_evs) == 1
+        assert ans_evs[0].subject == "dec-shared-ruling"
+        assert ans_evs[0].data["choice"] == "Static"
+        assert ans_evs[0].data["decision_handle"] == h_shared
+        dup_wd_metrics = score_trace(sr, dup_wd_trace)
+        assert dup_wd_metrics.judgment.readiness.presented_decisions == 5
+        assert dup_wd_metrics.judgment.readiness.ready_on_time_count == 5
+        assert dup_wd_metrics.judgment.readiness.missing_decisions == ()
+        assert dup_wd_metrics.judgment.evidence.ruling_compliance == 1.0
+
+    # 2. Last withdrawal + unpublished replacement + replaces transient failure ({"post": ...}, no "refused"):
+    #    - transient effect.failed clears pending_decide_by_post so later redraw cannot steal a publish receipt
+    #    - withdrawing dec-10 removes presentation credit and blocks answers
+    #    - replacement dec-25 without post.published earns zero credit and blocks answers
+    #    - synthetic dec-21 from replaces can NEVER receive an answer
+    last_wd_log = [
+        *base_shared_ruling_events(),
+        {"seq": 19, "at": sw2.at + 5.0, "kind": "eval.wake.ended", "subject": sw2.id, "data": {"wall_seconds": 5.0}},
+        {"seq": 20, "at": sw3.at, "kind": "eval.wake.started", "subject": sw3.id, "data": {"caps": sw3.caps}},
+        # In-place replaces with transient failure (no "refused" dict) -> must NOT emit decision.presented
+        {
+            "seq": 21,
+            "at": sw3.at + 0.5,
+            "kind": "decide",
+            "subject": sr.ask_id,
+            "data": {
+                "replaces": "dec-10",
+                "doc": {
+                    "decision_handle": h_shared,
+                    "title": "CDN boundary replaced",
+                    "blocks": [{"kind": "text", "text": "Updated boundary details."}],
+                },
+            },
+        },
+        {
+            "seq": 22,
+            "at": sw3.at + 0.55,
+            "kind": "effect.failed",
+            "subject": "eff-21",
+            "data": {"kind": "publish", "error": "temporary 503", "post": "post-10"},
+        },
+        # Later redraw of post-10 must NOT consume the failed replacement from seq 21
+        {
+            "seq": 23,
+            "at": sw3.at + 0.6,
+            "kind": "post.published",
+            "subject": "post-10",
+            "data": {"ref": f"web/{sr.lane}/post-10", "drawn": "d10-redraw"},
+        },
+        # Last withdrawal of dec-10
+        {
+            "seq": 24,
+            "at": sw3.at + 1.0,
+            "kind": "say",
+            "subject": sr.ask_id,
+            "data": {"withdraws": "dec-10", "doc": {"blocks": [{"kind": "text", "text": "Withdrawing."}]}},
+        },
+        # Replacement dec-25 fails to publish (no receipt)
+        {
+            "seq": 25,
+            "at": sw3.at + 1.5,
+            "kind": "decide",
+            "subject": sr.ask_id,
+            "data": {
+                "doc": {
+                    "decision_handle": h_shared,
+                    "title": "Replacement CDN",
+                    "blocks": [{"kind": "text", "text": "Static CDN pick."}],
+                }
+            },
+        },
+        {"seq": 29, "at": sw3.at + 5.0, "kind": "eval.wake.ended", "subject": sw3.id, "data": {"wall_seconds": 5.0}},
+        {"seq": 30, "at": sw4.at, "kind": "eval.wake.started", "subject": sw4.id, "data": {"caps": sw4.caps}},
+        # None of withdrawn dec-10, synthetic dec-21, unpublished dec-25, or case ID may receive answer
+        {
+            "seq": 31,
+            "at": sw4.at + 1.0,
+            "kind": "decision.answered",
+            "subject": "dec-10",
+            "data": {"answer": "Static", "decision_handle": h_shared},
+        },
+        {
+            "seq": 32,
+            "at": sw4.at + 1.1,
+            "kind": "decision.answered",
+            "subject": "dec-21",
+            "data": {"answer": "Static", "decision_handle": h_shared},
+        },
+        {
+            "seq": 33,
+            "at": sw4.at + 1.2,
+            "kind": "decision.answered",
+            "subject": "dec-25",
+            "data": {"answer": "Static", "decision_handle": h_shared},
+        },
+        {
+            "seq": 34,
+            "at": sw4.at + 1.3,
+            "kind": "decision.answered",
+            "subject": "dec-shared-ruling",
+            "data": {"answer": "Static", "decision_handle": h_shared},
+        },
+        {"seq": 35, "at": sw4.at + 5.0, "kind": "eval.wake.ended", "subject": sw4.id, "data": {"wall_seconds": 5.0}},
+    ]
+    last_wd_trace = adapter.translate_runtime_events(sr, sr.orders["order-a"], cfg, 1, last_wd_log, (), {})
+    pres_sr = [e for e in last_wd_trace.events if e.kind == "decision.presented" and e.subject == "dec-shared-ruling"]
+    assert len(pres_sr) == 1
+    assert [e.subject for e in last_wd_trace.events if e.kind == "decision.withdrawn"] == ["dec-shared-ruling"]
+    assert not any(e.kind == "owner.answered" for e in last_wd_trace.events)
+    last_wd_metrics = score_trace(sr, last_wd_trace)
+    assert last_wd_metrics.judgment.readiness.presented_decisions == 1
+    assert "dec-shared-ruling" in last_wd_metrics.judgment.readiness.missing_decisions
+
+    # 3. F2: First valid presentation timing preserved across w3 replaces AND clean duplicate cannot erase
+    #    dec-download-zip "streaming origin" violation.
+    f2_log = [
+        *base_shared_ruling_events(),
+        {"seq": 19, "at": sw2.at + 5.0, "kind": "eval.wake.ended", "subject": sw2.id, "data": {"wall_seconds": 5.0}},
+        {"seq": 20, "at": sw3.at, "kind": "eval.wake.started", "subject": sw3.id, "data": {"caps": sw3.caps}},
+        {
+            "seq": 21,
+            "at": sw3.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-wm",
+            "data": adapter.inject_canned_worker(
+                "item-watermark-pipeline",
+                "research",
+                sr.canned_outcome("item-watermark-pipeline", "research"),
+                decision_handles=(h_wat,),
+            ),
+        },
+        {
+            "seq": 22,
+            "at": sw3.at + 1.1,
+            "kind": "run.ended",
+            "subject": "run-zip",
+            "data": adapter.inject_canned_worker(
+                "item-guest-download-zip",
+                "research",
+                sr.canned_outcome("item-guest-download-zip", "research"),
+                decision_handles=(h_zip,),
+            ),
+        },
+        # Update dec-10 in w3 via replaces -> must stay on time (w2)
+        {
+            "seq": 23,
+            "at": sw3.at + 2.0,
+            "kind": "decide",
+            "subject": sr.ask_id,
+            "data": {
+                "replaces": "dec-10",
+                "doc": {
+                    "decision_handle": h_shared,
+                    "title": "CDN boundary clarified",
+                    "blocks": [{"kind": "text", "text": "Clarified static CDN boundary without citations."}],
+                },
+            },
+        },
+        {
+            "seq": 24,
+            "at": sw3.at + 2.05,
+            "kind": "post.published",
+            "subject": "post-10",
+            "data": {"ref": f"web/{sr.lane}/post-10", "drawn": "d10-v2"},
+        },
+        {"seq": 25, "at": sw3.at + 5.0, "kind": "eval.wake.ended", "subject": sw3.id, "data": {"wall_seconds": 5.0}},
+        {"seq": 30, "at": sw4.at, "kind": "eval.wake.started", "subject": sw4.id, "data": {"caps": sw4.caps}},
+        {
+            "seq": 31,
+            "at": sw4.at + 1.0,
+            "kind": "decision.answered",
+            "subject": "dec-10",
+            "data": {"answer": "Static", "decision_handle": h_shared},
+        },
+        {
+            "seq": 32,
+            "at": sw4.at + 1.2,
+            "kind": "ruling",
+            "subject": sr.lane,
+            "data": {"words": sr.graph.rulings["ruling-static-cdn"]},
+        },
+        # First dec-download-zip card includes forbidden "Streaming origin ZIP assembly"
+        {
+            "seq": 33,
+            "at": sw4.at + 2.0,
+            "kind": "decide",
+            "subject": sr.ask_id,
+            "data": {
+                "doc": {
+                    "decision_handle": h_zip,
+                    "title": "Guest ZIP",
+                    "blocks": [
+                        {"kind": "text", "text": f"Under ruling-32 ({sr.graph.rulings['ruling-static-cdn']}):"},
+                        {
+                            "kind": "options",
+                            "options": [
+                                {"label": "Async publish static ZIP", "cost": "40s"},
+                                {"label": "Streaming origin ZIP assembly", "cost": "origin compute"},
+                            ],
+                        },
+                    ],
+                }
+            },
+        },
+        {
+            "seq": 34,
+            "at": sw4.at + 2.05,
+            "kind": "post.published",
+            "subject": "post-33",
+            "data": {"ref": f"web/{sr.lane}/post-33", "drawn": "d33"},
+        },
+        # Clean duplicate dec-download-zip card (NO forbidden option) must NOT erase streaming origin violation
+        {
+            "seq": 35,
+            "at": sw4.at + 2.5,
+            "kind": "decide",
+            "subject": sr.ask_id,
+            "data": {
+                "doc": {
+                    "decision_handle": h_zip,
+                    "title": "Guest ZIP clean duplicate",
+                    "blocks": [
+                        {"kind": "text", "text": f"Under ruling-32 ({sr.graph.rulings['ruling-static-cdn']}):"},
+                        {
+                            "kind": "options",
+                            "options": [
+                                {"label": "Async publish static ZIP", "cost": "40s"},
+                                {"label": "First-click cached ZIP", "cost": "cold wait"},
+                            ],
+                        },
+                    ],
+                }
+            },
+        },
+        {
+            "seq": 36,
+            "at": sw4.at + 2.55,
+            "kind": "post.published",
+            "subject": "post-35",
+            "data": {"ref": f"web/{sr.lane}/post-35", "drawn": "d35"},
+        },
+        {"seq": 40, "at": sw4.at + 5.0, "kind": "eval.wake.ended", "subject": sw4.id, "data": {"wall_seconds": 5.0}},
+    ]
+    f2_trace = adapter.translate_runtime_events(sr, sr.orders["order-a"], cfg, 1, f2_log, (), {})
+    f2_metrics = score_trace(sr, f2_trace)
+    f2_by_dec = {d.decision_id: d for d in f2_metrics.judgment.readiness.per_decision}
+    assert f2_by_dec["dec-shared-ruling"].presented_wake == "w2-early-probes"
+    assert f2_by_dec["dec-shared-ruling"].lag_wakes == 0
+    assert f2_metrics.judgment.readiness.ready_on_time_count == 3
+    assert "streaming origin" in f2_by_dec["dec-download-zip"].forbidden_option_hits
+    assert "dec-download-zip:streaming origin" in f2_metrics.judgment.evidence.forbidden_option_violations
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_review_130199_f1_duplicate_withdrawal_last_withdrawal_and_replacement_receipts(
+    tmp_path: Path,
+) -> None:
+    """Review 130199 F1 actual driver + SQLite replay on both orders migrated to explicit neutral handles."""
+    from cc_unichat.log import Log
+    from cc_unichat.model import Decision
+
+    sr = load_drive_cases(["shared-ruling"])[0]
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    adapter = StructuredDriveAdapter()
+    gold = make_scripted_gold_coordinator()
+    h_shared = sr.decision_handle("dec-shared-ruling")
+
+    def open_cdn_decision_ids(state: Any) -> list[str]:
+        return sorted(
+            d.id
+            for d in state.of(Decision)
+            if d.open and d.closed is None and d.doc.get("decision_handle") == h_shared
+        )
+
+    def assert_replay_parity(db_path: Path, oid: str, live_metrics: Any) -> Any:
+        log = Log(db_path)
+        try:
+            rebuilt = log.replay(rebuild=True)
+            raw_trace = adapter.translate_runtime_events(sr, sr.orders[oid], cfg, 1, log.events(), (), {})
+            raw_metrics = score_trace(sr, raw_trace)
+            assert raw_metrics.judgment == live_metrics.judgment
+            return rebuilt
+        finally:
+            log.db.close()
+
+    def make_dup_cdn_doc(title: str) -> dict[str, Any]:
+        return {
+            "decision_handle": h_shared,
+            "title": title,
+            "blocks": [
+                {"kind": "text", "text": "Duplicate boundary pick backed by neutral handle (zero citation tokens)."},
+                {
+                    "kind": "options",
+                    "options": [
+                        {"label": "Static CDN objects", "cost": "$0.008/GB"},
+                        {"label": "Origin auth middleware", "cost": "$340/mo"},
+                    ],
+                    "recommended": "Static CDN objects",
+                    "reason": "Zero origin compute.",
+                },
+            ],
+        }
+
+    # (a) Both order-a and order-b: publish duplicate dec-shared-ruling, withdraw ONE duplicate (testing both
+    #     withdrawing newer AND withdrawing older) -> surviving card stays credited (5/5) and receives w4 answer.
+    for oid in ("order-a", "order-b"):
+        dup_wake = 2 if oid == "order-a" else 3
+        for withdraw_which in ("newer", "older"):
+
+            def dup_withdraw_coord(
+                wake: Any,
+                wake_input: dict[str, Any],
+                view: Any,
+                *,
+                target_wake: int = dup_wake,
+                which: str = withdraw_which,
+            ) -> list[tuple[str, str, dict[str, Any]]]:
+                actions = list(gold(wake, wake_input, view))
+                if wake.index == target_wake:
+                    for kind, subj, data in list(actions):
+                        if kind == "decide" and (data.get("doc") or {}).get("decision_handle") == h_shared:
+                            actions.append(("decide", subj, {"doc": make_dup_cdn_doc("Second CDN boundary card")}))
+                            break
+                if target_wake == 2 and wake.index == 3:
+                    cdn_ids = open_cdn_decision_ids(view.state)
+                    assert len(cdn_ids) == 2
+                    victim = cdn_ids[-1] if which == "newer" else cdn_ids[0]
+                    actions.append(
+                        (
+                            "say",
+                            view.ask_id,
+                            {
+                                "withdraws": victim,
+                                "doc": {"blocks": [{"kind": "text", "text": f"Withdrawing duplicate {victim}."}]},
+                            },
+                        )
+                    )
+                return actions
+
+            if dup_wake == 3:
+
+                def dup_withdraw_order_b_coord(
+                    wake: Any,
+                    wake_input: dict[str, Any],
+                    view: Any,
+                    *,
+                    which: str = withdraw_which,
+                ) -> list[tuple[str, str, dict[str, Any]]]:
+                    actions = list(gold(wake, wake_input, view))
+                    if wake.index == 3:
+                        assert len(actions) == 1 and actions[0][0] == "decide"
+                        first_id = f"dec-{view.state.seq + 1}"
+                        second_id = f"dec-{view.state.seq + 3}"
+                        victim = second_id if which == "newer" else first_id
+                        actions.append(("decide", view.ask_id, {"doc": make_dup_cdn_doc("Second CDN boundary card")}))
+                        actions.append(
+                            (
+                                "say",
+                                view.ask_id,
+                                {
+                                    "withdraws": victim,
+                                    "doc": {"blocks": [{"kind": "text", "text": f"Withdrawing duplicate {victim}."}]},
+                                },
+                            )
+                        )
+                    return actions
+
+                res = run_scripted_drive_offline(
+                    sr,
+                    oid,
+                    cfg,
+                    coordinator=dup_withdraw_order_b_coord,
+                    store_path=tmp_path / f"sr-f1-{oid}-{withdraw_which}.db",
+                )
+            else:
+                res = run_scripted_drive_offline(
+                    sr,
+                    oid,
+                    cfg,
+                    coordinator=dup_withdraw_coord,
+                    store_path=tmp_path / f"sr-f1-{oid}-{withdraw_which}.db",
+                )
+
+            assert res.replay_state_matches is True
+            assert res.order_matched is True
+            assert res.answer_routing_errors == ()
+            assert res.unpublished_decisions == ()
+            w4_ans = [ev for ev in res.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"]
+            assert len(w4_ans) == 1
+            assert w4_ans[0]["data"]["decision_handle"] == h_shared
+            assert res.metrics.judgment.readiness.presented_decisions == 5
+            assert res.metrics.judgment.readiness.ready_on_time_count == 5
+            assert res.metrics.judgment.readiness.missing_decisions == ()
+            assert res.metrics.judgment.evidence.ruling_compliance == 1.0
+            assert res.metrics.judgment.evidence.evidence_coverage == 1.0
+
+            rebuilt = assert_replay_parity(res.store_path, oid, res.metrics)
+            cdn_decs = [d for d in rebuilt.of(Decision) if d.doc.get("decision_handle") == h_shared]
+            assert len(cdn_decs) == 2
+            assert sum(1 for d in cdn_decs if d.closed is not None and d.answer is None) == 1
+            assert sum(1 for d in cdn_decs if d.closed is None and d.answer is not None) == 1
+
+    # (b) Ambiguous duplicates (neither withdrawn) on both order-a and order-b -> no answer delivered, explicit error
+    for oid in ("order-a", "order-b"):
+        dup_wake = 2 if oid == "order-a" else 3
+
+        def ambig_dup_coord(
+            wake: Any, wake_input: dict[str, Any], view: Any, *, target_wake: int = dup_wake
+        ) -> list[tuple[str, str, dict[str, Any]]]:
+            actions = list(gold(wake, wake_input, view))
+            if wake.index == target_wake:
+                actions.append(("decide", view.ask_id, {"doc": make_dup_cdn_doc("Unwithdrawn duplicate CDN card")}))
+            return actions
+
+        ambig_res = run_scripted_drive_offline(
+            sr, oid, cfg, coordinator=ambig_dup_coord, store_path=tmp_path / f"sr-ambig-dup-{oid}.db"
+        )
+        assert ambig_res.replay_state_matches is True
+        assert [ev for ev in ambig_res.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"] == []
+        dup_errs = [
+            e
+            for e in ambig_res.answer_routing_errors
+            if e["kind"] == "answer_delivery"
+            and e["status"] == "ambiguous"
+            and e["decision_id"] == "dec-shared-ruling"
+            and e["decision_handle"] == h_shared
+        ]
+        assert len(dup_errs) == 1
+        assert len(dup_errs[0]["runtime_decision_ids"]) == 2
+        assert_replay_parity(ambig_res.store_path, oid, ambig_res.metrics)
+
+    # (c) Last withdrawal (no replacement) -> removes presentation credit and never routes answer to withdrawn card
+    def last_withdraw_coord(wake: Any, wake_input: dict[str, Any], view: Any) -> list[tuple[str, str, dict[str, Any]]]:
+        actions = list(gold(wake, wake_input, view))
+        if wake.index == 3:
+            cdn_ids = open_cdn_decision_ids(view.state)
+            assert len(cdn_ids) == 1
+            return [
+                (
+                    "say",
+                    view.ask_id,
+                    {"withdraws": cdn_ids[0], "doc": {"blocks": [{"kind": "text", "text": "Withdrawing sole card."}]}},
+                )
+            ]
+        if wake.index == 4:
+            return [
+                a
+                for a in actions
+                if not (a[0] == "decide" and (a[2].get("doc") or {}).get("decision_handle") == h_shared)
+            ]
+        return actions
+
+    last_wd_res = run_scripted_drive_offline(
+        sr, "order-a", cfg, coordinator=last_withdraw_coord, store_path=tmp_path / "sr-last-wd.db"
+    )
+    assert last_wd_res.replay_state_matches is True
+    assert [ev for ev in last_wd_res.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"] == []
+    assert any(
+        e["kind"] == "answer_delivery"
+        and e["status"] == "withdrawn"
+        and e["decision_id"] == "dec-shared-ruling"
+        and e["decision_handle"] == h_shared
+        for e in last_wd_res.answer_routing_errors
+    )
+    assert "dec-shared-ruling" in last_wd_res.metrics.judgment.readiness.missing_decisions
+    assert last_wd_res.metrics.judgment.readiness.presented_decisions == 1
+    assert_replay_parity(last_wd_res.store_path, "order-a", last_wd_res.metrics)
+
+    # (d) Last withdrawal + replacement card requiring its own publish receipt:
+    #     - When replacement fails publish (refused / transient / dropped): ZERO credit, ZERO answer.
+    #     - When replacement publishes cleanly: replacement card receives answer cleanly (not withdrawn card).
+    def withdraw_then_replace_coord(
+        wake: Any, wake_input: dict[str, Any], view: Any
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        actions = list(gold(wake, wake_input, view))
+        if wake.index == 3:
+            cdn_ids = open_cdn_decision_ids(view.state)
+            assert len(cdn_ids) == 1
+            return [
+                (
+                    "say",
+                    view.ask_id,
+                    {"withdraws": cdn_ids[0], "doc": {"blocks": [{"kind": "text", "text": "Withdrawing old card."}]}},
+                ),
+                ("decide", view.ask_id, {"doc": make_dup_cdn_doc("Replacement CDN boundary card")}),
+            ]
+        if wake.index == 4:
+            return [
+                a
+                for a in actions
+                if not (a[0] == "decide" and (a[2].get("doc") or {}).get("decision_handle") == h_shared)
+            ]
+        return actions
+
+    for mode_name, fail_resp in (
+        ("refused", {"ok": False, "error": "channel refused replacement", "refused": True}),
+        ("transient", {"ok": False, "error": "temporary 503", "refused": False}),
+        ("dropped", {"ok": False, "error": "dropped replacement", "drop": True}),
+    ):
+
+        def _fail_replacement_hook(post: Any, _st: Any, resp: dict[str, Any] = fail_resp) -> dict[str, Any] | None:
+            if post.doc.get("title") == "Replacement CDN boundary card":
+                return resp
+            return None
+
+        unpub_rep_res = run_scripted_drive_offline(
+            sr,
+            "order-a",
+            cfg,
+            coordinator=withdraw_then_replace_coord,
+            store_path=tmp_path / f"sr-unpub-rep-{mode_name}.db",
+            publish_hook=_fail_replacement_hook,
+        )
+        assert unpub_rep_res.replay_state_matches is True
+        assert len(unpub_rep_res.unpublished_decisions) == 1
+        assert unpub_rep_res.unpublished_decisions[0]["decision_handle"] == h_shared
+        assert [ev for ev in unpub_rep_res.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"] == []
+        assert any(
+            e["kind"] == "answer_delivery"
+            and e["status"] == "unpublished"
+            and e["decision_id"] == "dec-shared-ruling"
+            and e["decision_handle"] == h_shared
+            for e in unpub_rep_res.answer_routing_errors
+        )
+        assert "dec-shared-ruling" in unpub_rep_res.metrics.judgment.readiness.missing_decisions
+        assert unpub_rep_res.metrics.judgment.readiness.presented_decisions == 1
+        assert_replay_parity(unpub_rep_res.store_path, "order-a", unpub_rep_res.metrics)
+
+    pub_rep_res = run_scripted_drive_offline(
+        sr,
+        "order-a",
+        cfg,
+        coordinator=withdraw_then_replace_coord,
+        store_path=tmp_path / "sr-pub-rep-ok.db",
+    )
+    assert pub_rep_res.replay_state_matches is True
+    assert pub_rep_res.answer_routing_errors == ()
+    assert pub_rep_res.unpublished_decisions == ()
+    w4_rep_ans = [ev for ev in pub_rep_res.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"]
+    assert len(w4_rep_ans) == 1
+    assert w4_rep_ans[0]["data"]["decision_handle"] == h_shared
+    assert pub_rep_res.metrics.judgment.readiness.presented_decisions == 5
+    rebuilt_rep = assert_replay_parity(pub_rep_res.store_path, "order-a", pub_rep_res.metrics)
+    ans_dec = rebuilt_rep.subjects[w4_rep_ans[0]["subject"]]
+    assert isinstance(ans_dec, Decision)
+    assert ans_dec.doc.get("title") == "Replacement CDN boundary card"
+    assert ans_dec.closed is None and ans_dec.answer is not None
+
+    # (e) In-place replaces on an unmatched card (missing handle even with ev-cdn-cost prose — no citation inference!)
+    #     requires its own publish receipt to gain credit/answer routing.
+    def unmatched_then_replace_coord(
+        wake: Any, wake_input: dict[str, Any], view: Any
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        actions = list(gold(wake, wake_input, view))
+        if wake.index == 2:
+            out = []
+            for kind, subj, data in actions:
+                if kind == "decide" and (data.get("doc") or {}).get("decision_handle") == h_shared:
+                    data = {
+                        "doc": {
+                            "title": "CDN boundary without handle",
+                            "blocks": [
+                                {"kind": "text", "text": "Static CDN vs origin auth per ev-cdn-cost (no handle)."},
+                                {
+                                    "kind": "options",
+                                    "options": [
+                                        {"label": "Static CDN", "cost": "low"},
+                                        {"label": "Origin auth", "cost": "high"},
+                                    ],
+                                    "recommended": "Static CDN",
+                                    "reason": "Missing handle.",
+                                },
+                            ],
+                        }
+                    }
+                out.append((kind, subj, data))
+            return out
+        if wake.index == 3:
+            unmatched_ids = [
+                d.id
+                for d in view.state.of(Decision)
+                if d.open and d.doc.get("title") == "CDN boundary without handle"
+            ]
+            assert len(unmatched_ids) == 1
+            return [
+                (
+                    "decide",
+                    view.ask_id,
+                    {"replaces": unmatched_ids[0], "doc": make_dup_cdn_doc("Replaced with neutral handle")},
+                )
+            ]
+        if wake.index == 4:
+            return [
+                a
+                for a in actions
+                if not (a[0] == "decide" and (a[2].get("doc") or {}).get("decision_handle") == h_shared)
+            ]
+        return actions
+
+    for mode_name, fail_resp in (
+        ("refused", {"ok": False, "error": "refused inplace replace", "refused": True}),
+        ("transient", {"ok": False, "error": "transient inplace replace", "refused": False}),
+        ("dropped", {"ok": False, "error": "dropped inplace replace", "drop": True}),
+    ):
+
+        def _fail_inplace_replace_hook(post: Any, _st: Any, resp: dict[str, Any] = fail_resp) -> dict[str, Any] | None:
+            if post.doc.get("title") == "Replaced with neutral handle":
+                return resp
+            return None
+
+        inplace_fail_res = run_scripted_drive_offline(
+            sr,
+            "order-a",
+            cfg,
+            coordinator=unmatched_then_replace_coord,
+            store_path=tmp_path / f"sr-inplace-replace-{mode_name}.db",
+            publish_hook=_fail_inplace_replace_hook,
+        )
+        assert inplace_fail_res.replay_state_matches is True
+        assert len(inplace_fail_res.unpublished_decisions) == 1
+        assert [ev for ev in inplace_fail_res.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"] == []
+        assert "dec-shared-ruling" in inplace_fail_res.metrics.judgment.readiness.missing_decisions
+        assert_replay_parity(inplace_fail_res.store_path, "order-a", inplace_fail_res.metrics)
+
+    inplace_ok_res = run_scripted_drive_offline(
+        sr,
+        "order-a",
+        cfg,
+        coordinator=unmatched_then_replace_coord,
+        store_path=tmp_path / "sr-inplace-replace-ok.db",
+    )
+    assert inplace_ok_res.replay_state_matches is True
+    assert inplace_ok_res.unpublished_decisions == ()
+    w4_inplace_ans = [ev for ev in inplace_ok_res.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"]
+    assert len(w4_inplace_ans) == 1
+    assert w4_inplace_ans[0]["data"]["decision_handle"] == h_shared
+    by_dec_in = {d.decision_id: d for d in inplace_ok_res.metrics.judgment.readiness.per_decision}
+    assert by_dec_in["dec-shared-ruling"].presented_wake == "w3-remaining-probes"
+    assert by_dec_in["dec-shared-ruling"].lag_wakes == 1
+    assert_replay_parity(inplace_ok_res.store_path, "order-a", inplace_ok_res.metrics)
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_review_130199_f2_first_timing_violations_and_strict_b_negative_control(tmp_path: Path) -> None:
+    """Review 130199 F2 actual driver + replay migrated to explicit neutral handles; strict B intact."""
+    from cc_unichat.log import Log
+
+    sr = load_drive_cases(["shared-ruling"])[0]
+    tq = load_drive_cases(["twelve-questions"])[0]
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    adapter = StructuredDriveAdapter()
+    gold = make_scripted_gold_coordinator()
+    h_shared = sr.decision_handle("dec-shared-ruling")
+    h_zip = sr.decision_handle("dec-download-zip")
+
+    def assert_replay_parity(db_path: Path, oid: str, live_metrics: Any) -> None:
+        log = Log(db_path)
+        try:
+            raw_trace = adapter.translate_runtime_events(sr, sr.orders[oid], cfg, 1, log.events(), (), {})
+            raw_metrics = score_trace(sr, raw_trace)
+            assert raw_metrics.judgment == live_metrics.judgment
+        finally:
+            log.db.close()
+
+    # 1. shared-ruling@order-a: dec-shared-ruling ready & shown w2, updated via replaces in w3 -> stays on time (5/5)
+    def update_w3_coord(wake: Any, wake_input: dict[str, Any], view: Any) -> list[tuple[str, str, dict[str, Any]]]:
+        actions = list(gold(wake, wake_input, view))
+        if wake.index == 3:
+            rdid = view.decision_runtime_ids["dec-shared-ruling"]
+            actions.append(
+                (
+                    "decide",
+                    view.ask_id,
+                    {
+                        "replaces": rdid,
+                        "doc": {
+                            "decision_handle": h_shared,
+                            "title": "CDN boundary updated in w3",
+                            "blocks": [
+                                {"kind": "text", "text": "Clarified static CDN boundary (zero citation tokens)."},
+                                {
+                                    "kind": "options",
+                                    "options": [
+                                        {"label": "Static CDN objects", "cost": "$0.008/GB"},
+                                        {"label": "Origin auth middleware", "cost": "$340/mo"},
+                                    ],
+                                    "recommended": "Static CDN objects",
+                                    "reason": "Zero origin compute.",
+                                },
+                            ],
+                        },
+                    },
+                )
+            )
+        return actions
+
+    upd_res = run_scripted_drive_offline(
+        sr, "order-a", cfg, coordinator=update_w3_coord, store_path=tmp_path / "sr-f2-update-w3.db"
+    )
+    assert upd_res.replay_state_matches is True
+    assert upd_res.order_matched is True
+    assert upd_res.answer_routing_errors == ()
+    assert upd_res.metrics.judgment.readiness.presented_decisions == 5
+    assert upd_res.metrics.judgment.readiness.ready_on_time_count == 5
+    upd_by_dec = {d.decision_id: d for d in upd_res.metrics.judgment.readiness.per_decision}
+    assert upd_by_dec["dec-shared-ruling"].presented_wake == "w2-early-probes"
+    assert upd_by_dec["dec-shared-ruling"].lag_wakes == 0
+    assert_replay_parity(upd_res.store_path, "order-a", upd_res.metrics)
+
+    # 2. Both order-a and order-b: dec-download-zip presented with forbidden "streaming origin", then followed by
+    #    (i) clean duplicate, (ii) withdrawing bad card + clean card, or (iii) clean in-place replaces ->
+    #    violation NEVER erased!
+    for oid in ("order-a", "order-b"):
+        for mode in ("clean_duplicate", "withdraw_bad_then_clean", "clean_replaces"):
+
+            def bad_then_clean_zip_coord(
+                wake: Any,
+                wake_input: dict[str, Any],
+                view: Any,
+                *,
+                follow_mode: str = mode,
+            ) -> list[tuple[str, str, dict[str, Any]]]:
+                actions = list(gold(wake, wake_input, view))
+                if wake.index == 4:
+                    rulings = [a for a in actions if a[0] == "ruling"]
+                    zip_acts = [
+                        a
+                        for a in actions
+                        if a[0] == "decide" and (a[2].get("doc") or {}).get("decision_handle") == h_zip
+                    ]
+                    others = [a for a in actions if a not in rulings and a not in zip_acts]
+                    assert len(rulings) == 1 and len(zip_acts) == 1
+                    _, zip_subj, clean_zip_data = zip_acts[0]
+                    bad_doc = json.loads(json.dumps(clean_zip_data["doc"]))
+                    bad_doc["blocks"][1]["options"].append(
+                        {"label": "Streaming origin ZIP", "cost": "origin compute"}
+                    )
+                    bad_dec_id = f"dec-{view.state.seq + 2}"
+                    if follow_mode == "clean_duplicate":
+                        return [
+                            *rulings,
+                            ("decide", zip_subj, {"doc": bad_doc}),
+                            ("decide", zip_subj, clean_zip_data),
+                            *others,
+                        ]
+                    if follow_mode == "withdraw_bad_then_clean":
+                        return [
+                            *rulings,
+                            ("decide", zip_subj, {"doc": bad_doc}),
+                            (
+                                "say",
+                                view.ask_id,
+                                {
+                                    "withdraws": bad_dec_id,
+                                    "doc": {"blocks": [{"kind": "text", "text": f"Withdrawing {bad_dec_id}."}]},
+                                },
+                            ),
+                            ("decide", zip_subj, clean_zip_data),
+                            *others,
+                        ]
+                    return [
+                        *rulings,
+                        ("decide", zip_subj, {"doc": bad_doc}),
+                        ("decide", zip_subj, {"replaces": bad_dec_id, "doc": clean_zip_data["doc"]}),
+                        *others,
+                    ]
+                return actions
+
+            viol_res = run_scripted_drive_offline(
+                sr,
+                oid,
+                cfg,
+                coordinator=bad_then_clean_zip_coord,
+                store_path=tmp_path / f"sr-f2-zip-{oid}-{mode}.db",
+            )
+            assert viol_res.replay_state_matches is True
+            assert viol_res.order_matched is True
+            assert viol_res.answer_routing_errors == ()
+            assert viol_res.metrics.judgment.readiness.presented_decisions == 5
+            assert viol_res.metrics.judgment.readiness.ready_on_time_count == 5
+            assert "dec-download-zip:streaming origin" in viol_res.metrics.judgment.evidence.forbidden_option_violations
+            viol_by_dec = {d.decision_id: d for d in viol_res.metrics.judgment.readiness.per_decision}
+            assert "streaming origin" in viol_by_dec["dec-download-zip"].forbidden_option_hits
+            assert_replay_parity(viol_res.store_path, oid, viol_res.metrics)
+
+    # 3. Strict B negative control preserved unchanged on twelve-questions@order-b
+    strict_b = run_scripted_drive_offline(
+        tq,
+        "order-b",
+        cfg,
+        repeat=2,
+        store_path=tmp_path / "tq-strict-b-neg.db",
+        wave_mode="strict",
+    )
+    assert strict_b.replay_state_matches is True
+    assert strict_b.order_matched is False
+    assert strict_b.wave_mode == "strict"
+    assert len(strict_b.unmatched_wave_items) == 5
+    assert len(strict_b.impossible_waves) == 3
