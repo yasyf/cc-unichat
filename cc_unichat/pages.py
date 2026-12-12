@@ -793,15 +793,15 @@ def ask_activity(
     asks = [ask]
     for cur in asks:
         asks += [s for s in kids.get(cur.id, ()) if isinstance(s, Ask) and s.open and s not in asks]
+    raw = {s.id: s for a in asks for s in kids.get(a.id, ()) if not isinstance(s, Ask)}
     active = queued_w = False
     for a in asks:
         ln = state.subjects.get(a.lane or "")
-        r = state.subjects.get(ln.run or "") if isinstance(ln, Lane) else None
         active |= a.lane is None or bool(a.wait and a.wait.deadline is not None)
-        if isinstance(r, Run) and r.open and (not r.asks or a.id in r.asks):
-            active, queued_w = active or r.held is None, queued_w or r.held is not None
-        queued_w |= isinstance(ln, Lane) and bool(ln.pending) and (not ln.asks or a.id in ln.asks)
-    raw = {s.id: s for a in asks for s in kids.get(a.id, ()) if not isinstance(s, Ask)}
+        if isinstance(ln, Lane):
+            queued_w |= bool(ln.pending) and (not ln.asks or a.id in ln.asks)
+            if isinstance(r := state.subjects.get(ln.run or ""), Run) and r.open and (not r.asks or a.id in r.asks):
+                raw[r.id] = r
     for s in [s for s in raw.values() if isinstance(s, Change)]:
         for i in (s.approval, s.bypass):
             if isinstance(c := state.subjects.get(i or ""), Decision) and c.open:
@@ -855,15 +855,12 @@ def ask_activity(
 
 
 def idle_entries(state: State, at: float = 0.0) -> list[tuple[Ask, str, list[str], list[str]]]:
-    def ok(a: Ask) -> bool:
-        return (
-            not a.deleted
-            and a.lane in state.subjects
-            and not reduce.lane_stopped(state, a.lane)
-            and answered_card(state, a) is None
-        )
-
-    live = sorted((a for a in state.live(Ask) if ok(a)), key=lambda a: (seq(a.id), a.id))
+    live = [
+        a
+        for a in state.live(Ask)
+        if not a.deleted and a.lane in state.subjects and not reduce.lane_stopped(state, a.lane)
+    ]
+    live = sorted((a for a in live if answered_card(state, a) is None), key=lambda a: (seq(a.id), a.id))
     goals, recs = {a.id: context.deliverable_of(a) for a in live}, open_records(state)
     has_goal = {a.lane for a in live if goals[a.id]}
     targets = [
