@@ -955,7 +955,18 @@ def test_worker_prompt_projects_deliverable_criteria_checks_resources_and_teardo
     assert worker_proj(e_inh)["deliverable"] == "Updated top-level deliverable"
     assert worker_proj(kindless)["deliverable"] == "Updated top-level deliverable"
 
-    # Kind revision updates inherited fields on e_inh and non-overridden fields on e_over, keeping e_over overrides.
+    # Renaming a check still referenced by e_over's overridden criterion must refuse by item and check name.
+    bad_rename = {
+        "name": "exp",
+        "criteria": ["Measure p95 and p99 latency"],
+        "checks": [{"id": "bench2", "command": "pytest -q tests/bench_v2"}],
+        "resources": [{"kind": "gpu-vm", "scope": "sandbox-v2"}],
+        "teardown": {"owner": "ops-v2"},
+    }
+    why = drive.kind_rule(state.subjects, "lane-a", bad_rename)
+    assert why is not None and f"[{e_over}] (unverified_criteria)" in why and "'bench'" in why
+
+    # Valid kind revision keeps referenced check id `bench`, updating inherited fields while preserving overrides.
     step(
         5.0,
         "kind.defined",
@@ -963,23 +974,27 @@ def test_worker_prompt_projects_deliverable_criteria_checks_resources_and_teardo
         {
             "name": "exp",
             "criteria": ["Measure p95 and p99 latency"],
-            "checks": [{"id": "bench2", "command": "pytest -q tests/bench_v2"}],
+            "checks": [{"id": "bench", "command": "pytest -q tests/bench_v2"}],
             "resources": [{"kind": "gpu-vm", "scope": "sandbox-v2"}],
             "teardown": {"owner": "ops-v2"},
         },
     )
     p_inh2, p_over2 = worker_proj(e_inh), worker_proj(e_over)
     assert p_inh2["criteria"] == [{"id": "c1", "text": "Measure p95 and p99 latency"}]
-    assert p_inh2["checks"] == [{"id": "bench2", "command": "pytest -q tests/bench_v2", "host": "box"}]
+    assert p_inh2["checks"] == [{"id": "bench", "command": "pytest -q tests/bench_v2", "host": "box"}]
     assert p_inh2["resources"] == [{"kind": "gpu-vm", "scope": "sandbox-v2"}]
     assert p_inh2["teardown"] == {"owner": "ops-v2"}
 
     assert p_over2["criteria"] == [{"id": "c1", "text": "Custom p99 target", "check": "bench"}]
-    assert p_over2["checks"] == [{"id": "bench2", "command": "pytest -q tests/bench_v2", "host": "box"}]
+    assert p_over2["checks"] == [{"id": "bench", "command": "pytest -q tests/bench_v2", "host": "box"}]
     assert p_over2["resources"] == [{"kind": "gpu-vm", "scope": "sandbox-v2"}]
     assert p_over2["teardown"] == {"item": "cleanup"}
 
-    # Clearing kind resources/teardown removes them from inherited prompt while preserving item override.
+    # Clearing teardown alone while e_inh still inherits resources must refuse by item name.
+    why_td = drive.kind_rule(state.subjects, "lane-a", {"name": "exp", "teardown": None})
+    assert why_td is not None and f"[{e_inh}] (missing_teardown)" in why_td
+
+    # Clearing kind resources/teardown together removes them from inherited prompt while preserving item override.
     step(6.0, "kind.defined", "lane-a", {"name": "exp", "resources": None, "teardown": None})
     p_inh3, p_over3 = worker_proj(e_inh), worker_proj(e_over)
     assert "resources" not in p_inh3 and "teardown" not in p_inh3
@@ -987,7 +1002,7 @@ def test_worker_prompt_projects_deliverable_criteria_checks_resources_and_teardo
 
     # Isolated review prompt remains strictly isolated (no deliverable/resources/teardown leak).
     step(7.0, "run.ended", live_run(state, e_over), {"outcome": "ok", "result": "bench done"})
-    step(8.0, "run.ended", live_run(state, f"{e_over}.check.bench2"), {"outcome": "ok", "result": "green"})
+    step(8.0, "run.ended", live_run(state, f"{e_over}.check.bench"), {"outcome": "ok", "result": "green"})
     step(9.0, "run.ended", live_run(state, cleanup), {"outcome": "ok", "result": "all terminated"})
     rev_id = f"{cleanup}.review"
     v_payload = json.loads(
@@ -1164,3 +1179,262 @@ def test_rework_from_later_check_or_review_realigns_entire_child_chain_to_new_ro
     eff_ship = story("run.ended", live_run(story.state, rev), outcome="ok", verdict=ok_v)
     assert [e.data["about"] for e in eff_ship if e.kind == "run.start"] == [ship]
     assert dangling(story.state) == [] and stalled(story.state) == []
+
+
+@pytest.mark.anyio
+async def test_second_drive_same_lane_refuses_conflicting_kind_redefinition_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    exp_v1 = {
+        "worker": "builder",
+        "criteria": ["Drive 1 p99 target"],
+        "checks": [{"id": "bench", "command": "pytest -q tests/d1"}],
+        "resources": [{"kind": "cloud-vm", "name": "vm-d1"}],
+        "teardown": {"owner": "ops-d1"},
+    }
+    drive1 = {
+        "deliverable": "First drive deliverable",
+        "kinds": {"exp": exp_v1},
+        "items": [{"id": "e1", "kind": "exp", "brief": "Run drive 1 experiment"}],
+    }
+    drive2_conflict = {
+        "deliverable": "Second drive conflicting kind",
+        "kinds": {
+            "exp": {
+                "worker": "builder",
+                "criteria": ["Drive 2 p95 target"],
+                "checks": [{"id": "bench", "command": "pytest -q tests/d2"}],
+                "resources": [{"kind": "gpu-box", "name": "gpu-d2"}],
+                "teardown": {"owner": "ops-d2"},
+            }
+        },
+        "items": [{"id": "e2", "kind": "exp", "brief": "Run drive 2 experiment"}],
+    }
+    drive2_reuse = {
+        "deliverable": "Second drive reusing shared kind",
+        "items": [{"id": "e2", "kind": "exp", "brief": "Reuse shared kind without redefining"}],
+    }
+    drive2_identical = {
+        "deliverable": "Second drive repeating identical kind",
+        "kinds": {"exp": dict(exp_v1)},
+        "items": [{"id": "e3", "kind": "exp", "brief": "Repeat identical kind cleanly"}],
+    }
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {"run.start": noop, "run.stop": noop}, now=lambda: 100.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        daemon.submit("lane.configured", "lane-b", {"channel": "C2"})
+
+        st1 = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": drive1}})
+        assert "refused" not in st1
+        e1 = st1["tasks"]["e1"]
+
+        def proj(tid: str) -> dict[str, Any]:
+            rid = live_run(daemon.state, tid)
+            return json.loads(run.prompt(daemon.state, {"run": rid, "about": tid, "role": daemon.state[tid].role}))[
+                "projection"
+            ]
+
+        p1_before = proj(e1)
+        seq_before, tasks_before = daemon.state.seq, set(t.id for t in daemon.state.of(Task))
+
+        # Conflicting implicit kind redefinition on same lane (and on an ask in that lane) refuses atomically.
+        for target in ("lane-a", st1["ask"]):
+            bad = daemon.answer({"kind": "drive.started", "subject": target, "data": {"drive": drive2_conflict}})
+            assert "refused" in bad and "[kinds.exp] (kind_conflict)" in bad["refused"]
+        assert daemon.state.seq == seq_before
+        assert {t.id for t in daemon.state.of(Task)} == tasks_before
+        assert daemon.state["lane-a"].kinds["exp"]["revision"] == 1
+        assert daemon.state[f"{e1}.check.bench"].needs["command"] == "pytest -q tests/d1"
+        assert proj(e1) == p1_before
+
+        # Same kind name with different fields on a different lane succeeds independently.
+        other = daemon.answer({"kind": "drive.started", "subject": "lane-b", "data": {"drive": drive2_conflict}})
+        assert "refused" not in other
+        assert proj(e1) == p1_before
+
+        # Reusing existing kind without redefining, or with identical fields, succeeds cleanly.
+        st2 = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": drive2_reuse}})
+        st3 = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": drive2_identical}})
+        assert "refused" not in st2 and "refused" not in st3
+        e2, e3 = st2["tasks"]["e2"], st3["tasks"]["e3"]
+        assert daemon.state["lane-a"].kinds["exp"]["revision"] == 1
+
+        # Intentional valid explicit edit updates ALL drives' workers and checks consistently.
+        rev = daemon.answer(
+            {
+                "kind": "kind.defined",
+                "subject": "lane-a",
+                "data": {
+                    "name": "exp",
+                    "criteria": ["Shared updated p99 target"],
+                    "checks": [{"id": "bench", "command": "pytest -q tests/shared_v2"}],
+                    "resources": [{"kind": "cloud-vm", "name": "vm-shared"}],
+                    "teardown": {"owner": "ops-shared"},
+                },
+            }
+        )
+        assert "refused" not in rev and rev["revision"] == 2
+        for wid in (e1, e2, e3):
+            assert daemon.state[f"{wid}.check.bench"].needs["command"] == "pytest -q tests/shared_v2"
+            pw = proj(wid)
+            assert pw["criteria"] == [{"id": "c1", "text": "Shared updated p99 target"}]
+            assert pw["checks"] == [{"id": "bench", "command": "pytest -q tests/shared_v2", "host": "box"}]
+            assert pw["resources"] == [{"kind": "cloud-vm", "name": "vm-shared"}]
+            assert pw["teardown"] == {"owner": "ops-shared"}
+        assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+        assert Log(tmp_path / "log.db").replay(rebuild=True) == daemon.state
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_kind_defined_validates_combined_effective_fields_for_every_affected_item_before_accepting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    defn = {
+        "deliverable": "Validate combined effective fields across affected items",
+        "kinds": {
+            "exp": {
+                "worker": "builder",
+                "criteria": ["Base criterion"],
+                "checks": [{"id": "bench", "command": "pytest -q tests/v1"}],
+                "resources": [{"kind": "cloud-vm", "name": "vm1"}],
+                "teardown": {"owner": "ops-v1"},
+            }
+        },
+        "items": [
+            {"id": "inh", "kind": "exp", "brief": "Inherits kind fields"},
+            {
+                "id": "over_crit",
+                "kind": "exp",
+                "brief": "Overrides criterion referencing bench",
+                "criteria": [{"id": "c1", "text": "Needs bench", "check": "bench"}],
+                "teardown": {"item": "cleanup"},
+            },
+            {
+                "id": "over_chk",
+                "kind": "exp",
+                "brief": "Overrides checks to custom id",
+                "checks": [{"id": "custom", "command": "pytest -q tests/custom"}],
+            },
+            {
+                "id": "over_ver",
+                "kind": "exp",
+                "brief": "Overrides verify true",
+                "verify": True,
+            },
+            {
+                "id": "cleanup",
+                "worker": "operator",
+                "brief": "Cleanup downstream of over_crit only",
+                "after": ["over_crit"],
+                "criteria": ["Cleaned"],
+                "verify": True,
+            },
+        ],
+    }
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {"run.start": noop, "run.stop": noop}, now=lambda: 100.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        assert "refused" not in st
+        inh, over_crit, over_chk, over_ver = (
+            st["tasks"]["inh"],
+            st["tasks"]["over_crit"],
+            st["tasks"]["over_chk"],
+            st["tasks"]["over_ver"],
+        )
+        seq_before = daemon.state.seq
+
+        bad_edits = [
+            (
+                {"name": "exp", "checks": [{"id": "bench2", "command": "pytest -q tests/v2"}]},
+                True,
+                (f"[{over_crit}] (unverified_criteria)", "'bench'"),
+            ),
+            (
+                {"name": "exp", "criteria": [{"id": "c1", "text": "Kind cites bench", "check": "bench"}]},
+                True,
+                (f"[{over_chk}] (unverified_criteria)", "'bench'"),
+            ),
+            (
+                {"name": "exp", "criteria": None, "checks": None},
+                True,
+                (f"[{over_crit}] (unverified_criteria)", "'bench'"),
+            ),
+            (
+                {"name": "exp", "teardown": None},
+                True,
+                (f"[{inh}] (missing_teardown)",),
+            ),
+            (
+                {"name": "exp", "teardown": {"item": "cleanup"}},
+                True,
+                (f"[{inh}] (missing_teardown)", "not downstream"),
+            ),
+            (
+                {"name": "exp", "teardown": {"item": "ghost"}},
+                True,
+                (f"[{inh}] (missing_teardown)", "undefined"),
+            ),
+            (
+                {"name": "exp", "reviewer_role": "owner"},
+                True,
+                (f"[{over_ver}] (schema)", "invalid reviewer_role"),
+            ),
+            (
+                {"name": "exp", "worker": "implement"},
+                True,
+                (f"[{inh}] (schema)", "implement worker requires repo"),
+            ),
+            (
+                {"name": "exp", "checks": [{"id": "bench", "command": "echo hi", "host": "local"}]},
+                False,
+                ("box jobs",),
+            ),
+        ]
+        for data, is_local, needles in bad_edits:
+            reply = daemon.answer({"kind": "kind.defined", "subject": "lane-a", "data": data}, local=is_local)
+            assert "refused" in reply, data
+            for needle in needles:
+                assert needle in reply["refused"], (data, reply["refused"])
+
+        # Zero events logged, no dangling checks, revision stays 1, original checks intact.
+        assert daemon.state.seq == seq_before
+        assert daemon.state["lane-a"].kinds["exp"]["revision"] == 1
+        assert daemon.state[f"{over_crit}.check.bench"].needs["command"] == "pytest -q tests/v1"
+        assert f"{over_crit}.check.bench2" not in daemon.state.subjects
+        assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+        assert Log(tmp_path / "log.db").replay(rebuild=True) == daemon.state
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()

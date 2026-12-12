@@ -110,6 +110,8 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         if data.get("run") and isinstance(target, Lane) and (not isinstance(run, Run) or run.role != "owner"):
             return "only a lane's coordinator opens a drive on it"
         return drive.drive_rule(subjects, subject, data, local=local)
+    if kind == "kind.defined":
+        return drive.kind_rule(subjects, subject, data, local=local)
     return rule(subjects, subject, data) if (rule := reduce.RULES.get(kind)) else None
 
 

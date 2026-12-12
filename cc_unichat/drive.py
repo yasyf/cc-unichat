@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -166,12 +166,129 @@ def parse_criteria(eff: Mapping[str, Any], loc: str, chk: Chk) -> tuple[list[dic
     return crit, crefs
 
 
+def combine_fields(base: Mapping[str, Any], over: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: over[k] if k in over else base[k] for k in KIND_KEYS if k in over or k in base}
+
+
 def effective_fields(state: State, work: Task) -> dict[str, Any]:
     kname = work.needs.get("kind")
     ln = state.subjects.get(work.lane) if kname else None
     kf = ln.kinds.get(kname, {}).get("fields", {}) if isinstance(ln, Lane) else {}
-    over = work.needs.get("overrides") or {}
-    return {k: over[k] if k in over else kf[k] for k in KIND_KEYS if k in over or k in kf}
+    return combine_fields(kf, work.needs.get("overrides") or {})
+
+
+def item_policy(eff: Mapping[str, Any], loc: str, chk: Chk) -> tuple[int, bool]:
+    rc = eff.get("checks")
+    mr = eff.get("max_rework", rc.get("max_rework", DEFAULT_REWORK) if isinstance(rc, Mapping) else DEFAULT_REWORK)
+    ok_mr = chk(type(mr) is int and 0 <= mr <= MAX_REWORK, loc, f"max_rework 0..{MAX_REWORK}")
+    bs = eff.get("block_successors", rc.get("block_successors", True) if isinstance(rc, Mapping) else True)
+    ok_bs = chk(isinstance(bs, bool), loc, "block_successors must be bool")
+    chk(eff.get("card") is None or isinstance(eff.get("card"), bool), loc, "card must be bool")
+    return mr if ok_mr else DEFAULT_REWORK, bs if ok_bs else True
+
+
+def bad_teardown(
+    td: Any, iid: str = "", seen_ids: Collection[str] | None = None, down: Collection[str] = ()
+) -> str | None:
+    if text(td):
+        return None
+    ow, tdi = (td.get("owner"), td.get("item")) if isinstance(td, Mapping) and td else (None, None)
+    errs = (
+        (ow is None and tdi is None, "needs owner or downstream item"),
+        (ow is not None and not text(ow), "teardown.owner blank"),
+        (
+            tdi is not None and (not text(tdi) or (seen_ids is not None and tdi not in seen_ids)),
+            f"teardown.item {tdi!r} undefined",
+        ),
+        (
+            tdi is not None and seen_ids is not None and (tdi == iid or tdi not in down),
+            f"teardown.item {tdi!r} not downstream",
+        ),
+    )
+    return next((m for hit, m in errs if hit), None)
+
+
+def check_worker_opts(
+    role: str | None, repo: Any, effort: Any, cmd: Any, hk: Any, ref: Any, loc: str, chk: Chk, *, local: bool = True
+) -> None:
+    chk(effort is None or effort in ("high", "xhigh"), loc, f"invalid effort {effort!r}")
+    if role == JOB:
+        for m in job_errors(cmd, hk, repo, ref, local):
+            chk(False, loc, m)
+    else:
+        chk(repo is None or (isinstance(repo, str) and bool(VALID_REPO.fullmatch(repo))), loc, f"bad repo {repo!r}")
+        chk(role != "implement" or bool(repo), loc, "implement worker requires repo")
+
+
+def check_resources(
+    eff: Mapping[str, Any],
+    loc: str,
+    iid: str,
+    chk: Chk,
+    *,
+    seen_ids: Collection[str] | None = None,
+    down: Collection[str] = (),
+) -> list[str]:
+    raw_res, itd, td_items = eff.get("resources"), eff.get("teardown"), []
+    if seen_ids is None and "teardown" in eff and (bad := bad_teardown(itd)):
+        chk(False, loc, f"invalid teardown ({bad})", "missing_teardown")
+    if raw_res is None or not chk(isinstance(raw_res, list | tuple), loc, "resources must be list") or not raw_res:
+        return td_items
+    for i, res in enumerate(raw_res):
+        if not chk(bool(text(res) or (isinstance(res, Mapping) and res)), loc, f"resources[{i}] is empty"):
+            continue
+        has_td = isinstance(res, Mapping) and "teardown" in res
+        td = res["teardown"] if has_td else itd
+        if text(td) or (seen_ids is None and not has_td):
+            continue
+        lbl = res.strip() if isinstance(res, str) else str(res.get("name") or res.get("kind") or f"resources[{i}]")
+        bad = bad_teardown(td, iid, seen_ids, down)
+        tdi = td.get("item") if isinstance(td, Mapping) else None
+        if chk(bad is None, loc, f"resource {lbl!r} lacks teardown ({bad})", "missing_teardown") and tdi:
+            td_items.append(tdi)
+    return td_items
+
+
+def kind_works(subjects: Mapping[str, Subject], lane_id: str, name: str) -> list[Task]:
+    works = (
+        t
+        for t in subjects.values()
+        if isinstance(t, Task) and t.lane == lane_id and t.needs.get("node") == "work" and t.needs.get("kind") == name
+    )
+    return sorted(works, key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id))
+
+
+def drive_graph(subjects: Mapping[str, Subject], work: Task) -> tuple[dict[str, Task], set[str]]:
+    pfx, by_dep, items = f"{work.id.partition('.')[0]}.", {}, {}
+    for t in subjects.values():
+        if isinstance(t, Task):
+            for d in deps(t):
+                by_dep.setdefault(d, []).append(t.id)
+            if t.id.startswith(pfx) and t.needs.get("node") == "work" and (iid := t.needs.get("item")):
+                items[iid] = t
+    by_id = {t.id: iid for iid, t in items.items()}
+    down = {by_id[tid] for tid in reachable([work.id], lambda u: by_dep.get(u, ())) if tid != work.id and tid in by_id}
+    return items, down
+
+
+def validate_work(
+    subjects: Mapping[str, Subject], work: Task, eff: Mapping[str, Any], chk: Chk, *, local: bool = True
+) -> tuple[int, bool, list[Node], list[Task]]:
+    if "worker" in eff:
+        role, wopts = parse_worker(eff["worker"], work.id, chk)
+        repo, ef = wopts.get("repo", work.repo), wopts.get("effort", work.effort)
+        cmd, hk, ref = (wopts.get(k, work.needs.get(k)) for k in ("command", "host", "ref"))
+        check_worker_opts(role, repo, ef, cmd, hk, ref, work.id, chk, local=local)
+    mr, bs = item_policy(eff, work.id, chk)
+    nodes = resolve_checks(eff, work.id, chk, repo=work.repo, local=local)
+    items, down = drive_graph(subjects, work)
+    gate, td_tasks = (work.needs.get("children") or [work.id])[-1], []
+    for tdi in check_resources(eff, work.id, work.needs["item"], chk, seen_ids=items, down=down):
+        td_task = items[tdi]
+        already = gate in (td_task.needs.get("always_after") or ())
+        if chk(already or td_task.open, work.id, f"teardown.item {tdi!r} is already closed", "missing_teardown"):
+            td_tasks.append(td_task)
+    return mr, bs, nodes, td_tasks
 
 
 def work_projection(state: State, work: Task) -> dict[str, Any]:
@@ -312,9 +429,20 @@ def compile_drive(
             ok_s = isinstance(spec, Mapping) and bool(spec)
             if chk(is_name(name), loc, f"invalid kind {name!r}") and chk(ok_s, loc, "kind must be non-empty"):
                 ok_keys(spec, KIND_KEYS, loc)
-                kinds[name] = dict(spec)
+                clean = merge_kind(None, spec)
+                chk(bool(clean), loc, "kind must be non-empty")
                 if "worker" in spec:
                     parse_worker(spec["worker"], loc, chk)
+                if isinstance(ln, Lane) and name in ln.kinds:
+                    prev = ln.kinds[name].get("fields", {})
+                    chk(
+                        clean == prev,
+                        loc,
+                        f"kind {name!r} already defined on {lane}; use a new name or revise explicitly",
+                        "kind_conflict",
+                    )
+                else:
+                    kinds[name] = clean
     elif "kinds" in raw:
         chk(False, "kinds", "kinds must be an object")
 
@@ -372,7 +500,7 @@ def compile_drive(
         chk(bool(brief := text(e.get("brief")) or ""), iid, "brief must be non-empty")
         kspec = kinds[kname] if isinstance(kname := e.get("kind"), str) and kname in kinds else {}
         chk(kname is None or bool(kspec), iid, f"unknown kind {kname!r}")
-        eff = {k: e[k] if k in e else kspec[k] for k in KIND_KEYS if k in e or k in kspec}
+        eff = combine_fields(kspec, e)
         if "worker" in eff:
             role, wopts = parse_worker(eff["worker"], iid, chk)
         else:
@@ -385,19 +513,8 @@ def compile_drive(
         chk(rn is None or isinstance(rn, Mapping), iid, "needs must be object")
         repo, effort = e.get("repo", wopts.get("repo")), e.get("effort", wopts.get("effort"))
         cmd, hk, ref = (e.get(k, wopts.get(k, bneeds.get(k))) for k in ("command", "host", "ref"))
-        chk(effort is None or effort in ("high", "xhigh"), iid, f"invalid effort {effort!r}")
-        if role == JOB:
-            for m in job_errors(cmd, hk, repo, ref, local):
-                chk(False, iid, m)
-        else:
-            ok_r = repo is None or (isinstance(repo, str) and bool(VALID_REPO.fullmatch(repo)))
-            chk(ok_r, iid, f"bad repo {repo!r}")
-            chk(role != "implement" or bool(repo), iid, "implement worker requires repo")
-        rc = eff.get("checks")
-        mr = eff.get("max_rework", rc.get("max_rework", DEFAULT_REWORK) if isinstance(rc, Mapping) else DEFAULT_REWORK)
-        ok_mr = chk(type(mr) is int and 0 <= mr <= MAX_REWORK, iid, f"max_rework 0..{MAX_REWORK}")
-        bs = eff.get("block_successors", rc.get("block_successors", True) if isinstance(rc, Mapping) else True)
-        ok_bs = chk(isinstance(bs, bool), iid, "block_successors must be bool")
+        check_worker_opts(role, repo, effort, cmd, hk, ref, iid, chk, local=local)
+        mr, bs = item_policy(eff, iid, chk)
         nodes = resolve_checks(eff, iid, chk, repo=repo, local=local)
         if "doc" in e and chk(isinstance(rd := e["doc"], Mapping), iid, "card doc must be object"):
             try:
@@ -406,24 +523,20 @@ def compile_drive(
             except (doc.DocError, TypeError) as err:
                 chk(False, iid, f"invalid card doc: {err}")
         prod = eff.get("produces") if eff.get("produces") is not None else eff.get("deliverable")
-        chk((raw_card := eff.get("card")) is None or isinstance(raw_card, bool), iid, "card must be bool")
         cword = (
             prod if isinstance(prod, str) else prod.get("kind") or prod.get("type") if isinstance(prod, Mapping) else ""
         )
         rs = e.get("research", ())
         ok_rs = chk(isinstance(rs, list | tuple) and all(text(r) for r in rs), iid, "research must be strings")
-        if bool(raw_card) or str(cword or "").strip().lower() in CARD_WORDS or "doc" in e:
+        if bool(eff.get("card")) or str(cword or "").strip().lower() in CARD_WORDS or "doc" in e:
             cards.append((iid, [r.strip() for r in rs] if ok_rs else []))
-        raw_res = eff.get("resources")
-        if raw_res is not None and chk(isinstance(raw_res, list | tuple), iid, "resources must be list") and raw_res:
-            res_checks.append((iid, list(raw_res), eff.get("teardown")))
+        res_checks.append((iid, eff))
 
         wid = f"task-{base_seq}.{iid}"
         gates[iid] = f"{wid}{nodes[-1][0]}" if nodes else wid
         lim = limits.get("jobs" if role == JOB else "workers")
         needs = bneeds | {"item": iid, "node": "work", "order": idx, "reworks": 0}
-        needs |= {"max_rework": mr if ok_mr else DEFAULT_REWORK, "block_successors": bs if ok_bs else True}
-        needs |= {"pool_limit": lim} if lim else {}
+        needs |= {"max_rework": mr, "block_successors": bs} | ({"pool_limit": lim} if lim else {})
         if role == JOB and text(cmd):
             needs |= {"command": cmd.strip(), "host": hk or BOX} | ({"ref": ref} if ref else {})
         if kspec:
@@ -436,28 +549,11 @@ def compile_drive(
         specs.append({"id": iid, "work_id": wid, "task": tf, "nodes": nodes})
 
     always_map: dict[str, list[str]] = {i: [] for i, _ in entries}
-    for iid, rlist, itd in res_checks:
-        down = reachable(succs[iid], succs.__getitem__)
-        for i, res in enumerate(rlist):
-            if not chk(bool(text(res) or (isinstance(res, Mapping) and res)), iid, f"resources[{i}] is empty"):
-                continue
-            td = res["teardown"] if isinstance(res, Mapping) and "teardown" in res else itd
-            if text(td):
-                continue
-            lbl = res.strip() if isinstance(res, str) else str(res.get("name") or res.get("kind") or f"resources[{i}]")
-            ow, tdi = (td.get("owner"), td.get("item")) if isinstance(td, Mapping) and td else (None, None)
-            errs = (
-                (ow is None and tdi is None, "needs owner or downstream item"),
-                (ow is not None and not text(ow), "teardown.owner blank"),
-                (
-                    tdi is not None and (not isinstance(tdi, str) or tdi not in seen_ids),
-                    f"teardown.item {tdi!r} undefined",
-                ),
-                (tdi is not None and (tdi == iid or tdi not in down), f"teardown.item {tdi!r} not downstream"),
-            )
-            bad = next((m for hit, m in errs if hit), None)
-            if chk(bad is None, iid, f"resource {lbl!r} lacks teardown ({bad})", "missing_teardown") and tdi:
-                always_map[tdi] += [gates[iid]] if gates[iid] not in always_map[tdi] else []
+    for iid, eff in res_checks:
+        for tdi in check_resources(
+            eff, iid, iid, chk, seen_ids=seen_ids, down=reachable(succs[iid], succs.__getitem__)
+        ):
+            always_map[tdi] += [gates[iid]] if gates[iid] not in always_map[tdi] else []
     for iid, refs in cards:
         has_rs = bool(refs) or any(roles.get(a) == "research" for a in reachable(prereqs[iid], prereqs.__getitem__))
         chk(has_rs, iid, f"card {iid!r} lacks research", "unsupported_card")
@@ -558,7 +654,9 @@ def drive_rule(
     return None
 
 
-def kind_rule(subjects: Mapping[str, Subject], lane_id: str, data: Mapping[str, Any]) -> str | None:
+def kind_rule(
+    subjects: Mapping[str, Subject], lane_id: str, data: Mapping[str, Any], *, local: bool = True
+) -> str | None:
     if not isinstance(ln := subjects.get(lane_id), Lane):
         return f"{lane_id} is not a lane"
     if why := reduce.stopped_msg(subjects, lane_id):
@@ -567,13 +665,21 @@ def kind_rule(subjects: Mapping[str, Subject], lane_id: str, data: Mapping[str, 
         return f"invalid kind name {name!r}"
     if ex := sorted(set(data) - {"name", "replace", "run", "ledger", *KIND_KEYS}):
         return f"unknown kind field(s): {', '.join(ex)}"
+    if "replace" in data and not isinstance(data["replace"], bool):
+        return "replace must be bool"
     if name not in ln.kinds and not any(data.get(k) is not None for k in KIND_FIELDS):
         return f"kind {name} needs at least one of {', '.join(KIND_FIELDS)}"
     issues, chk = checker()
-    merged = merge_kind(ln.kinds.get(name), data)
+    loc, merged = f"kinds.{name}", merge_kind(ln.kinds.get(name), data)
+    chk(bool(merged), loc, "kind must be non-empty")
     if "worker" in merged:
-        parse_worker(merged["worker"], f"kinds.{name}", chk)
-    resolve_checks(merged, f"kinds.{name}", chk)
+        _, wopts = parse_worker(merged["worker"], loc, chk)
+        check_worker_opts(None, wopts.get("repo"), wopts.get("effort"), None, None, None, loc, chk, local=local)
+    item_policy(merged, loc, chk)
+    resolve_checks(merged, loc, chk, local=local)
+    check_resources(merged, loc, name, chk)
+    for work in kind_works(subjects, lane_id, name):
+        validate_work(subjects, work, combine_fields(merged, work.needs.get("overrides") or {}), chk, local=local)
     return str(DriveError(issues)) if issues else None
 
 
@@ -611,19 +717,31 @@ def define_kind(state: State, event: Event) -> reduce.Result:
     merged = merge_kind(kinds.get(name), event.data)
     if put_kind(kinds, name, merged) is None:
         return state, []
-    state, effects, roots = state.put(replace(lane, kinds=kinds)), [], set()
-    works = [
-        t for t in state.of(Task) if t.lane == lane.id and t.needs.get("node") == "work" and t.needs.get("kind") == name
-    ]
-    for work in sorted(works, key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id)):
-        nodes = resolve_checks(effective_fields(state, work), work.id, lambda ok, *_: ok, repo=work.repo)
+    state, effects, roots, rewired = state.put(replace(lane, kinds=kinds)), [], set(), False
+    for work in kind_works(state.subjects, lane.id, name):
+        issues, chk = checker()
+        mr, bs, nodes, td_tasks = validate_work(state.subjects, work, effective_fields(state, work), chk)
+        if issues:
+            raise DriveError(issues)
+        if work.needs.get("max_rework") != mr or work.needs.get("block_successors") != bs:
+            work = replace(work, needs=work.needs | {"max_rework": mr, "block_successors": bs})
+            state = state.put(work)
         state, e1, dirty, gate = sync_nodes(state, event, work, nodes, fencing=True)
         effects += e1
+        for td in td_tasks:
+            td = state[td.id]
+            al = list(td.needs.get("always_after") or ())
+            if gate not in al:
+                na = tuple(dict.fromkeys((*td.after, gate)))
+                state = state.put(replace(td, after=na, needs=td.needs | {"always_after": [*al, gate]}))
+                rewired = True
         if dirty:
             roots.add(gate)
-    if roots:
-        state, f_eff = reduce.fence_dependents(state, event, roots, reopen=False)
+    if roots or rewired:
+        if roots:
+            state, f_eff = reduce.fence_dependents(state, event, roots, reopen=False)
+            effects += f_eff
         state, more = reduce.schedule(state, event)
         state, settled = reduce.settle(state, lane.id, event)
-        effects += [*f_eff, *more, *settled]
+        effects += [*more, *settled]
     return state, effects
