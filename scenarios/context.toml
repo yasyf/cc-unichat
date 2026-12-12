@@ -39,7 +39,7 @@ data = { commit = "del5678", number = 3 }
 
 [[events]]
 kind = "decision.answered"
-subject = "dec-32"
+subject = "dec-30"
 data = { answer = "Allow fallback" }
 
 [[judge]]
@@ -176,7 +176,7 @@ data = { commit = "del5678", records = [], removed = ["context/store-v2/rulings/
 [expect]
 reaction_s = 2
 dollars = 1.0
-open = ["store-v2/DV-lane-store-01", "dec-35"]
-closed = ["ask-7", "dec-32", "store-v2/DV-lane-fresh-01", "store-v2/CH01", "store-v2/CH02", "store-v2/master", "store-v2/EC-parser-01"]
+open = ["store-v2/DV-lane-store-01", "dec-33"]
+closed = ["ask-7", "dec-30", "store-v2/DV-lane-fresh-01", "store-v2/CH01", "store-v2/CH02", "store-v2/master", "store-v2/EC-parser-01"]
 absent = ["store-v2/RL001", "ruling-store-v2/RL001"]
 caused = { "context.written" = "context.put", "context.indexed" = ["lane.configured", "context.merged"], "context.failed" = ["context.put", "context.merged"] }

@@ -1233,8 +1233,6 @@ async def test_a_judge_timeout_or_error_drops_silently_with_no_effect_failed_or_
             return "post.rewritten", effect.data["post"], {"doc": effect.data["doc"], "was": effect.data["doc"]}
         if effect.kind == "title":
             return "titled", effect.data["about"], {"title": "t"}
-        if effect.kind == "canvas":
-            return "canvas.drawn", effect.data["lane"], {"digest": "d"}
         return "reacted", "C1/1.0", {"emoji": "eyes"}
 
     table = {
@@ -1243,7 +1241,6 @@ async def test_a_judge_timeout_or_error_drops_silently_with_no_effect_failed_or_
         "publish": noop,
         "rewrite": noop,
         "title": noop,
-        "canvas": noop,
         "run.start": noop,
     }
     daemon = Daemon(Log(tmp_path / "log.db"), table, lambda: 0.0)

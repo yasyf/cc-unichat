@@ -38,11 +38,11 @@ calls = [
 role = "owner"
 dollars = 0.2
 calls = [
-    { kind = "say", subject = "ask-17", data = { doc = { blocks = [{ kind = "text", text = "Phase two is done." }] }, done = true } },
+    { kind = "say", subject = "ask-15", data = { doc = { blocks = [{ kind = "text", text = "Phase two is done." }] }, done = true } },
 ]
 
 [expect]
 reaction_s = 2
 dollars = 1
 model_calls = 8
-closed = ["ask-3", "ask-17"]
+closed = ["ask-3", "ask-15"]

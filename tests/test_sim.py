@@ -55,12 +55,12 @@ async def test_an_undone_decision_stops_the_task_and_run_it_started(tmp_path: Pa
     scenario = Scenario.load(Path(__file__).parent.parent / "scenarios/slack-transport.toml")
     trace = await play(scenario, tmp_path)
     assert grade(scenario, trace) == []
-    task, stopped = trace.state["task-21"], trace.state["run-21"]
-    assert (task.open, task.outcome, task.why) == (False, "stopped", "owner undid dec-7")
+    task, stopped = trace.state["task-18"], trace.state["run-18"]
+    assert (task.open, task.outcome, task.why) == (False, "stopped", "owner undid dec-6")
     assert (stopped.open, stopped.outcome, stopped.result) == (
         False,
         "stopped",
-        "stopped: owner undid dec-7",
+        "stopped: owner undid dec-6",
     )
 
 
@@ -75,20 +75,20 @@ async def test_curate_scenario_records_fresh_brief_and_runs_a_second_owner_turn(
 
 @pytest.mark.parametrize(
     ("name", "written", "moved"),
-    [("dashboard", "ask-41", "ask-42"), ("slack-transport", "task-21", "task-22")],
-    ids=["dashboard-third-ask", "slack-transport-undone-task"],
+    [("dashboard", "dec-38", "dec-37"), ("slack-transport", "dec-6", "dec-5")],
+    ids=["dashboard-decision", "slack-transport-decision"],
 )
-async def test_a_late_judge_plays_the_scenario_as_written_with_its_ids_mapped_onto_the_live_trace(
+async def test_a_late_title_plays_the_scenario_as_written_with_its_ids_mapped_onto_the_live_trace(
     name: str, written: str, moved: str, tmp_path: Path
 ) -> None:
     scenario = Scenario.load(Path(__file__).parent.parent / f"scenarios/{name}.toml")
-    on_time = scripted(scenario, Daemon(Log(tmp_path / "judge.db"), {}), {}, {})["judge"]
+    on_time = scripted(scenario, Daemon(Log(tmp_path / "title.db"), {}), {}, {})["title"]
 
     async def late(id: str, effect: Effect, state: State) -> Outcome | None:
         await after(0.5)
         return await on_time(id, effect, state)
 
-    trace = await play(scenario, tmp_path, {"judge": late})
+    trace = await play(scenario, tmp_path, {"title": late})
     assert grade(scenario, trace) == []
     assert written not in trace.state.subjects and moved in trace.state.subjects
 
