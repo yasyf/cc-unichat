@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, drive, hosts, run, spend
+from cc_unichat import cli, drive, hosts, pages, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
@@ -851,3 +851,229 @@ async def test_disposable_offline_store_cli_check_start_revise_and_stop(
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def test_drive_limits_ignore_unrelated_jobs_and_workers_while_keeping_real_caps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    story = setup_lane_story(caps=5, job_caps=3)
+    story("lane.configured", "lane-b", channel="C2")
+    story("lane.asked", "lane-a", text="unrelated lane-a work")
+    ask_a = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
+    story("lane.asked", "lane-b", text="unrelated lane-b work")
+    ask_b = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-b"].run, outcome="ok")
+
+    # Start 1 unrelated lane-b job and 2 unrelated ordinary lane-a workers.
+    story("task", ask_b, brief="lane-b job", role=hosts.JOB, needs={"command": "echo b"})
+    tb_job = f"task-{story.state.seq}"
+    rb_job = live_run(story.state, tb_job)
+    ordinary_a: list[str] = []
+    for i in range(2):
+        story("task", ask_a, brief=f"ordinary worker {i}", role="builder")
+        ordinary_a.append(f"task-{story.state.seq}")
+    assert all(live_run(story.state, t) for t in ordinary_a)
+
+    # Start Drive 1 on lane-a with limits={workers: 1, jobs: 1}.
+    # Unrelated lane-b job must not consume jobs limit; unrelated lane-a workers must not consume workers limit.
+    d1 = {
+        "deliverable": "Drive 1",
+        "limits": {"workers": 1, "jobs": 1},
+        "items": [
+            {"id": "w1", "worker": "builder", "brief": "d1 w1"},
+            {"id": "w2", "worker": "builder", "brief": "d1 w2"},
+            {"id": "j1", "worker": "job", "brief": "d1 j1", "command": "echo d1j1"},
+            {"id": "j2", "worker": "job", "brief": "d1 j2", "command": "echo d1j2"},
+        ],
+    }
+    eff_d1 = story("drive.started", "lane-a", drive=d1)
+    s1 = story.state.seq
+    d1_w1, d1_w2, d1_j1, d1_j2 = (f"task-{s1}.{k}" for k in ("w1", "w2", "j1", "j2"))
+    started_d1 = {e.data["about"] for e in eff_d1 if e.kind == "run.start"}
+    assert started_d1 == {d1_w1, d1_j1}
+    r_d1_w1, r_d1_j1 = live_run(story.state, d1_w1), live_run(story.state, d1_j1)
+    assert story.state[d1_w2].wait == until(r_d1_w1)
+    assert story.state[d1_j2].wait == until(r_d1_j1)
+    assert [r.id for r in pages.slotless(story.state, story.state[d1_w2])] == [r_d1_w1]
+    assert [r.id for r in pages.slotless(story.state, story.state[d1_j2])] == [r_d1_j1]
+
+    # Start Drive 2 on lane-a with limits={workers: 2, jobs: 2}:
+    # Global job cap 3 (2 used -> 1 spare), lane-a worker cap 5 (3 used -> 2 spare).
+    # Drive 2 admits both workers (lane cap 5/5) and only 1 job (real global job cap 3/3).
+    d2 = {
+        "deliverable": "Drive 2",
+        "limits": {"workers": 2, "jobs": 2},
+        "items": [
+            {"id": "w1", "worker": "builder", "brief": "d2 w1"},
+            {"id": "w2", "worker": "builder", "brief": "d2 w2"},
+            {"id": "w3", "worker": "builder", "brief": "d2 w3"},
+            {"id": "j1", "worker": "job", "brief": "d2 j1", "command": "echo d2j1"},
+            {"id": "j2", "worker": "job", "brief": "d2 j2", "command": "echo d2j2"},
+        ],
+    }
+    eff_d2 = story("drive.started", "lane-a", drive=d2)
+    s2 = story.state.seq
+    d2_w1, d2_w2, d2_w3, d2_j1, d2_j2 = (f"task-{s2}.{k}" for k in ("w1", "w2", "w3", "j1", "j2"))
+    assert {e.data["about"] for e in eff_d2 if e.kind == "run.start"} == {d2_w1, d2_w2, d2_j1}
+    r_d2_j1 = live_run(story.state, d2_j1)
+    assert hosts.lane_caps(story.state, story.state["lane-a"])["agents"] == {"in_use": 5, "cap": 5, "scope": "lane"}
+    assert hosts.lane_caps(story.state, story.state["lane-a"])["jobs"] == {"in_use": 3, "cap": 3, "scope": "shared"}
+    # d2_j2 has 1/2 of Drive 2's job limit, so it is blocked by the REAL global job cap (all 3 running jobs).
+    assert story.state[d2_j2].wait == until(rb_job, r_d1_j1, r_d2_j1)
+    assert {r.id for r in pages.slotless(story.state, story.state[d2_j2])} == {rb_job, r_d1_j1, r_d2_j1}
+    # Ordinary lane-a task also respects the real lane cap 5/5.
+    eff_ord = story("task", ask_a, brief="ordinary blocked", role="builder")
+    t_ord_blocked = f"task-{story.state.seq}"
+    assert not any(e.kind == "run.start" for e in eff_ord)
+    assert len(story.state[t_ord_blocked].wait.until) == 5
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+    # Ending unrelated lane-b job frees the 3rd global job slot -> d2_j2 starts, while d1_j2 STILL waits on r_d1_j1!
+    eff_b_end = story("run.ended", rb_job, outcome="ok")
+    assert [e.data["about"] for e in eff_b_end if e.kind == "run.start" and e.data["role"] != "owner"] == [d2_j2]
+    assert story.state[d1_j2].wait == until(r_d1_j1)
+
+    # Ending an ordinary lane-a worker frees a lane slot -> t_ord_blocked starts; d1_w2 & d2_w3 stay at drive limits.
+    eff_o_end = story("run.ended", live_run(story.state, ordinary_a[0]), outcome="ok")
+    assert [e.data["about"] for e in eff_o_end if e.kind == "run.start" and e.data["role"] != "owner"] == [
+        t_ord_blocked
+    ]
+    assert story.state[d1_w2].wait == until(r_d1_w1)
+    assert story.state[d2_w3].wait == until(live_run(story.state, d2_w1), live_run(story.state, d2_w2))
+
+    # Real local pool cap still holds local drive runs even when drive and lane limits have spare capacity,
+    # and reprioritizing a held local run releases it ahead of lower-priority held runs!
+    for ln in ("lane-a", "lane-b"):
+        if story.state[ln].run:
+            story("run.ended", story.state[ln].run, outcome="ok")
+    monkeypatch.setitem(hosts.PROFILES["hosts"], "local", 1)
+    d3 = {
+        "deliverable": "Local pool cap check",
+        "limits": {"workers": 3, "jobs": 3},
+        "items": [
+            {"id": "z_first", "worker": "job", "brief": "local 1", "command": "echo 1", "host": "local"},
+            {"id": "a_second", "worker": "job", "brief": "local 2", "command": "echo 2", "host": "local"},
+            {"id": "b_third", "worker": "job", "brief": "local 3", "command": "echo 3", "host": "local"},
+        ],
+    }
+    story("lane.configured", "lane-c", channel="C3")
+    story("budget.configured", spend.BUDGET, **(spend.DEFAULT | {"caps": 10, "job_caps": 10}))
+    eff_d3 = story("drive.started", "lane-c", drive=d3)
+    s3 = story.state.seq
+    z1, a2, b3 = f"task-{s3}.z_first", f"task-{s3}.a_second", f"task-{s3}.b_third"
+    assert [e.data["about"] for e in eff_d3 if e.kind == "run.start" and e.data["role"] != "owner"] == [z1]
+    r_z1 = live_run(story.state, z1)
+    r_a2 = next(r for r in story.state.live(Run) if r.about == a2)
+    r_b3 = next(r for r in story.state.live(Run) if r.about == b3)
+    assert r_a2.held is not None and r_a2.wait == until(r_z1)
+    assert r_b3.held is not None and r_b3.wait == until(r_z1)
+    # Reprioritize b_third over a_second while both are held on the local cap.
+    story("task.updated", b3, priority=5)
+    eff_z1_end = story("run.ended", r_z1, outcome="ok")
+    assert [e.data["about"] for e in eff_z1_end if e.kind == "run.start" and e.data["role"] != "owner"] == [b3]
+    r_b3_live = live_run(story.state, b3)
+    if story.state["lane-c"].run:
+        story("run.ended", story.state["lane-c"].run, outcome="ok")
+    assert story.state[r_a2.id].held is not None and story.state[r_a2.id].wait == until(r_b3_live)
+    eff_b3_end = story("run.ended", r_b3_live, outcome="ok")
+    assert [e.data["about"] for e in eff_b3_end if e.kind == "run.start" and e.data["role"] != "owner"] == [a2]
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+
+def test_deterministic_generation_priority_order_preserved_in_spend_admission() -> None:
+    story = Story()
+    ceilings = {"0": 100.0, "1": 100.0, "2": 10.0}
+    story(
+        "budget.configured",
+        spend.BUDGET,
+        ceilings=ceilings,
+        meta=0.15,
+        zone="America/New_York",
+        caps=10,
+        job_caps=10,
+    )
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.asked", "lane-a", text="seed spend")
+    ask_id = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-a"].run, outcome="ok", dollars=0.0)
+    # Complete one root task before hitting the spend ceiling so a gen-1 child can compete in spend admission.
+    story("task", ask_id, brief="gen0 seed", role="builder")
+    seed_task = f"task-{story.state.seq}"
+    story("run.ended", live_run(story.state, seed_task), outcome="ok", dollars=10.0)
+    if story.state["lane-a"].run:
+        story("run.ended", story.state["lane-a"].run, outcome="ok")
+
+    defn = {
+        "deliverable": "Deterministic spend admission order",
+        "limits": {"workers": 1},
+        "items": [
+            {"id": "z_first", "worker": "builder", "brief": "order 0 prio 0"},
+            {"id": "a_second", "worker": "builder", "brief": "order 1 prio 0"},
+            {"id": "m_high", "worker": "builder", "brief": "order 2 prio 5", "priority": 5},
+        ],
+    }
+    eff_start = story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    t_z, t_a, t_hi = f"task-{s}.z_first", f"task-{s}.a_second", f"task-{s}.m_high"
+    assert not any(e.kind == "run.start" for e in eff_start)
+
+    defn2 = {
+        "deliverable": "Generation and order tiebreak in spend gate",
+        "limits": {"workers": 3},
+        "items": [
+            {"id": "z_first", "worker": "builder", "brief": "decl order 0"},
+            {"id": "a_second", "worker": "builder", "brief": "decl order 1"},
+            {"id": "deep", "worker": "builder", "brief": "gen 1 child", "after": [seed_task]},
+        ],
+    }
+    story("drive.started", "lane-a", drive=defn2)
+    s2 = story.state.seq
+    t2_z, t2_a, t2_deep = f"task-{s2}.z_first", f"task-{s2}.a_second", f"task-{s2}.deep"
+    gens = hosts.generations(story.state)
+    r_hi = next(r for r in story.state.live(Run) if r.about == t_hi)
+    r2_z = next(r for r in story.state.live(Run) if r.about == t2_z)
+    r2_a = next(r for r in story.state.live(Run) if r.about == t2_a)
+    r2_deep = next(r for r in story.state.live(Run) if r.about == t2_deep)
+    assert all(r.held is not None for r in (r_hi, r2_z, r2_a, r2_deep))
+    assert (
+        spend.run_order(story.state, gens, r2_deep)
+        < spend.run_order(story.state, gens, r_hi)
+        < spend.run_order(story.state, gens, r2_z)
+        < spend.run_order(story.state, gens, r2_a)
+    )
+
+    # Raise rank-2 ceiling with tight lane cap=3: gen-1 (t2_deep), prio-5 (t_hi), and order-0 (t2_z)
+    # admit in that exact deterministic order ahead of order-1 (t2_a).
+    eff_raise = story(
+        "budget.configured",
+        spend.BUDGET,
+        ceilings={"0": 100.0, "1": 100.0, "2": 100.0},
+        meta=0.15,
+        zone="America/New_York",
+        caps=3,
+        job_caps=10,
+    )
+    assert [e.data["about"] for e in eff_raise if e.kind == "run.start" and e.data["role"] != "owner"] == [
+        t2_deep,
+        t_hi,
+        t2_z,
+    ]
+    assert story.state[r2_a.id].held is not None
+    assert story.state[t_z].open and story.state[t_a].open
+
+    # Reprioritize ALREADY-HELD r2_a (prio 4) above Drive 1's boosted a_second (prio 3) and z_first (prio 0).
+    # When m_high ends, held r2_a (prio 4) beats fresh a_second (prio 3) on held release with no lost waits!
+    story("task.updated", t2_a, priority=4)
+    story("task.updated", t_a, priority=3)
+    eff_hi_end = story("run.ended", live_run(story.state, t_hi), outcome="ok")
+    assert [e.data["about"] for e in eff_hi_end if e.kind == "run.start" and e.data["role"] != "owner"] == [t2_a]
+    assert story.state[r2_a.id].held is None
+    assert dangling(story.state) == [] and stalled(story.state) == []
+    # Finishing r2_a next releases Drive 1's boosted a_second (prio 3) ahead of z_first (prio 0).
+    eff_r2a_end = story("run.ended", r2_a.id, outcome="ok")
+    assert [e.data["about"] for e in eff_r2a_end if e.kind == "run.start" and e.data["role"] != "owner"] == [t_a]
+    # Finishing a_second next frees Drive 1's slot -> z_first (order 0) starts.
+    eff_a_end = story("run.ended", live_run(story.state, t_a), outcome="ok")
+    assert [e.data["about"] for e in eff_a_end if e.kind == "run.start" and e.data["role"] != "owner"] == [t_z]
+    assert dangling(story.state) == [] and stalled(story.state) == []
