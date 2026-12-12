@@ -776,6 +776,7 @@ async def pending_claim(head: Mapping[str, Any], stream: Path, step: str, state:
 
 def claim_ids_for(run: Run) -> list[str]:
     ids = list(ctx.pending_starts(run.id)) if (ctx := CTX.get()) else []
+    fallback = not ids
     if (runs := HOME / "runs").is_dir():
         parts = run.id.split("-")
         prefix = f"{parts[1].split('.')[0]}." if len(parts) > 1 and parts[1].split(".")[0].isdigit() else ""
@@ -783,7 +784,7 @@ def claim_ids_for(run: Run) -> list[str]:
             if (cid := p.stem) in ids:
                 continue
             raw = parse_json(p.read_bytes())
-            if raw.get("run") == run.id or (not raw.get("run") and prefix and cid.startswith(prefix)):
+            if raw.get("run") == run.id or (fallback and not raw.get("run") and prefix and cid.startswith(prefix)):
                 ids.append(cid)
     return ids
 

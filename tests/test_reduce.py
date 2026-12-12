@@ -2868,3 +2868,72 @@ def test_ambiguous_claim_retains_owner_release_surfaces_once_and_restart_preserv
     assert sr.state[r_rem].wait == Wait(deadline=1000.0 + RUN_LEASE)
     assert sr.state[r_job].wait == Wait(deadline=1000.0 + RUN_LEASE)
     assert sr.state[r_loc].wait == Wait(deadline=1400.0 + RUN_LEASE)
+
+
+def test_multiple_claim_obligations_unknown_workspace_handoff_and_stopped_unstarted_deadline() -> None:
+    from cc_unichat.sim.grade import dangling, stalled
+
+    # 1. Failed lookup with no guessed workspace name hands off Release(OWNER, workspace=None) once.
+    s = routed()
+    s("task", "ask-1", brief="failed lookup")
+    effs = s("run.ended", "run-3", outcome="unstarted", stream="", ambiguous="lookup failed for ccu-3-0")
+    assert [e for e in effs if e.kind == "host.release"] == []
+    tells = [e for e in effs if e.kind == "operator.tell"]
+    assert len(tells) == 1 and tells[0].data["about"] == "release-run-3"
+    assert "ccu-3-0" in tells[0].data["text"] and "(None)" not in tells[0].data["text"]
+    rel = s.state["release-run-3"]
+    assert rel.open and rel.wait == OWNER and rel.workspace is None
+    assert s.state.defects["host.unreleased"] == 1
+    assert stalled(s.state) == [] and dangling(s.state) == []
+    assert s("run.ended", "run-3", outcome="unstarted", stream="", ambiguous="again") == []
+    assert s.state.defects["host.unreleased"] == 1
+
+    # 2. Late failed-lookup handoff on a closed run preserves outcome and creates Release(OWNER, workspace=None).
+    sc = routed()
+    sc("task", "ask-1", brief="late failed lookup")
+    sc.at = RUN_LEASE
+    sc("deadline.fired", "run-3", deadline=RUN_LEASE)
+    assert not sc.state["run-3"].open and sc.state["run-3"].outcome == "lost"
+    late = sc("run.ended", "run-3", outcome="unstarted", stream="", ambiguous="lookup failed for ccu-3-0")
+    assert sc.state["run-3"].outcome == "lost" and sc.state["run-3"].result == "lost: run never started"
+    assert len([e for e in late if e.kind == "operator.tell"]) == 1
+    assert sc.state["release-run-3"].open and sc.state["release-run-3"].wait == OWNER
+    assert sc.state["release-run-3"].workspace is None and sc.state.defects["host.unreleased"] == 1
+
+    # 3. Multiple matches preserve every actual workspace obligation, tally once, and alert once.
+    sm = routed()
+    sm("task", "ask-1", brief="multiple matches")
+    claims = [
+        {"stream": "", "workspace": "pool-a", "ambiguous": "multiple workspaces matched ccu-3-0: pool-a, pool-b"},
+        {"stream": "", "workspace": "pool-b", "ambiguous": "multiple workspaces matched ccu-3-0: pool-a, pool-b"},
+    ]
+    meffs = sm("run.ended", "run-3", outcome="unstarted", claims=claims)
+    assert [e for e in meffs if e.kind == "host.release"] == []
+    mtells = [e for e in meffs if e.kind == "operator.tell"]
+    assert len(mtells) == 1 and mtells[0].data["about"] == "release-run-3"
+    assert "pool-a" in mtells[0].data["text"] and "pool-b" in mtells[0].data["text"]
+    ra, rb = sm.state["release-run-3.pool-a"], sm.state["release-run-3.pool-b"]
+    assert ra.open and ra.wait == OWNER and ra.workspace == "pool-a"
+    assert rb.open and rb.wait == OWNER and rb.workspace == "pool-b"
+    assert sm.state.defects["host.unreleased"] == 1
+    assert stalled(sm.state) == [] and dangling(sm.state) == []
+    assert sm("run.ended", "run-3", outcome="unstarted", claims=claims) == []
+    assert sm.state.defects["host.unreleased"] == 1
+
+    # 4. OWNER-held Release survives another run starting on that workspace; explicit host.released resolves it.
+    sm("task", "ask-1", brief="other task")
+    r_next = next(r.id for r in sm.state.live(Run) if r.about == f"task-{sm.state.seq}")
+    sm("run.started", r_next, host="m-2", workspace="pool-a", stream="/s/other.jsonl", pid=9)
+    assert "release-run-3.pool-a" in sm.state.subjects and sm.state["release-run-3.pool-a"].wait == OWNER
+    sm("host.released", "release-run-3.pool-a", workspace="pool-a")
+    assert "release-run-3.pool-a" not in sm.state.subjects and "release-run-3.pool-b" in sm.state.subjects
+
+    # 5. Stopped Run(stream=None) retries run.stop on CHECK_LEASE instead of ending lost on first tick.
+    ss = routed()
+    ss("task", "ask-1", brief="stopped unstarted")
+    ss("task.stopped", "task-3", why="cancel")
+    assert ss.state["run-3"].open and ss.state["run-3"].lapses == 1
+    ss.at = ss.state["run-3"].wait.deadline
+    re_effs = ss("deadline.fired", "run-3", deadline=ss.at)
+    assert re_effs == [Effect("run.stop", {"run": "run-3"})]
+    assert ss.state["run-3"].open and ss.state["run-3"].lapses == 2
