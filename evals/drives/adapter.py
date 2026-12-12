@@ -71,16 +71,18 @@ REMAINING_SEAMS: tuple[AdapterSeam, ...] = (
         id="authorized-live-execution",
         boundary="StagedPilotPlan + RuntimeAdapter -> live Astra/Carbon/Fable runs and dual-judge scoring",
         blocked_on=(
-            "Owner gate (ruling 108086): merged/installed/tested runtime, run-day spend ceiling, "
-            "and evals/models.toml integration (task 110392 gpt-6.3-astra + [configs.fable-high] effort='high')"
+            "Owner gate (ruling 108086): merged/installed/tested structured-drive runtime, "
+            "confirmed priced run count from private plan 107473 (24 vs 48 matched runs; 48 is not authorized), "
+            "and operator run-day spend allowance confirmation"
         ),
         offline_ready=(
-            "StagedPilotPlan/MatchPlan with resolved effort verification (Astra medium, Fable high, Carbon high), "
-            "evals/run.py CLI invocation builders, blind dual-judge packets, agreement/early-stop math"
+            "Real evals/models.toml configs and verified provider CLI args/settings for Astra 6.3 medium "
+            "(codex), Carbon high (gemini thinkingLevel=HIGH), and Fable high (claude); "
+            "StagedPilotPlan/MatchPlan, blind dual-judge packets, agreement/early-stop math"
         ),
         adapter_responsibility=(
-            "Verify resolved efforts from evals/models.toml, execute staged pilot runs (smoke -> repeat 1 -> "
-            "conditional repeat 2) via evals/run.py against the installed runtime without double-counting smoke cells, "
+            "Verify real provider args/settings from evals/models.toml, execute authorized staged pilot runs "
+            "via evals/run.py against the installed runtime without double-counting smoke cells, "
             "and feed produced DriveTraces into blind.build_blind_bundle and blind.unseal_and_compare."
         ),
     ),

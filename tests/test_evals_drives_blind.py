@@ -141,7 +141,7 @@ def synthetic_trace_for_config(
 def test_blind_bundle_scrubs_identities_separates_scheduler_and_uses_independent_judge_slots(tmp_path: Path) -> None:
     case = load_drive_cases(["shared-ruling"])[0]
     cases_by_id = {case.id: case}
-    resolved, _ = resolve_target_configs(TARGET_CONFIGS)
+    resolved = resolve_target_configs(TARGET_CONFIGS)
     model_by_cfg = {t.config.name: t.config.model for t in resolved}
     traces = [
         synthetic_trace_for_config(
@@ -183,7 +183,7 @@ def test_blind_bundle_scrubs_identities_separates_scheduler_and_uses_independent
 def test_unseal_and_compare_computes_agreement_and_early_stop_criterion() -> None:
     case = load_drive_cases(["shared-ruling"])[0]
     cases_by_id = {case.id: case}
-    resolved, _ = resolve_target_configs(TARGET_CONFIGS)
+    resolved = resolve_target_configs(TARGET_CONFIGS)
     model_by_cfg = {t.config.name: t.config.model for t in resolved}
     traces = [
         synthetic_trace_for_config(case, oid, cfg, model_by_cfg[cfg])
@@ -249,7 +249,7 @@ def test_find_identity_leaks_flags_model_and_config_tokens() -> None:
 def test_blind_bundle_rejects_duplicate_cells_and_smoke_traces() -> None:
     case = load_drive_cases(["shared-ruling"])[0]
     cases_by_id = {case.id: case}
-    t1 = synthetic_trace_for_config(case, "order-a", "astra-medium", "gpt-6.2-astra", repeat=1)
+    t1 = synthetic_trace_for_config(case, "order-a", "astra-medium", "gpt-6.3-astra", repeat=1)
     t1_dup_cell = DriveTrace(
         trace_id="different-trace-id",
         case_id=t1.case_id,
@@ -260,7 +260,7 @@ def test_blind_bundle_rejects_duplicate_cells_and_smoke_traces() -> None:
         input_digest=t1.input_digest,
         events=t1.events,
     )
-    smoke = synthetic_trace_for_config(case, "order-a", "astra-medium", "gpt-6.2-astra", repeat=0)
+    smoke = synthetic_trace_for_config(case, "order-a", "astra-medium", "gpt-6.3-astra", repeat=0)
 
     with pytest.raises(ValueError, match="duplicate trace_id"):
         build_blind_bundle(cases_by_id, [t1, t1])
@@ -312,29 +312,83 @@ def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
     assert validated["ok"] is True
     assert len(validated["cases"]) == 4
     assert validated["configs"] == list(TARGET_CONFIGS)
-    assert validated["planned_runs"] == 48
-    efforts_by_family = {t["family"]: t["effort"] for t in validated["resolved_targets"]}
-    assert efforts_by_family == {"astra": "medium", "fable": "high", "carbon": "high"}
-    assert validated["staged_summary"]["matched_pilot_runs"] == 48
+    assert validated["repeats"] == 1
+    assert validated["planned_runs"] == 24
+    assert validated["live_execution_authorized"] is False
+    assert validated["run_count_authorized"] is False
+    by_family = {t["family"]: t for t in validated["resolved_targets"]}
+    assert {fam: (t["cli"], t["model"], t["effort"]) for fam, t in by_family.items()} == {
+        "astra": ("codex", "gpt-6.3-astra", "medium"),
+        "carbon": ("gemini", "gemini-4-carbon", "high"),
+        "fable": ("claude", "fable", "high"),
+    }
+    assert by_family["astra"]["provider_invocation"]["effective_model"] == "gpt-6.3-astra"
+    assert by_family["astra"]["provider_invocation"]["effective_effort"] == "medium"
+    assert by_family["carbon"]["provider_invocation"]["effective_model"] == "gemini-4-carbon"
+    assert by_family["carbon"]["provider_invocation"]["effective_effort"] == "high"
+    assert by_family["fable"]["provider_invocation"]["effective_model"] == "fable"
+    assert by_family["fable"]["provider_invocation"]["effective_effort"] == "high"
+    assert validated["staged_summary"]["matched_pilot_runs"] == 24
     assert validated["staged_summary"]["extra_smoke_runs"] == 3
+    assert validated["staged_summary"]["total_planned_runs"] == 27
 
     planned = run_cli("plan", "--repeat", "1")
     assert planned["total_runs"] == 24
     assert planned["configs"] == list(TARGET_CONFIGS)
+    assert planned["live_execution_authorized"] is False
+    assert planned["run_count_authorized"] is False
 
     staged = run_cli("plan", "--staged")
-    assert staged["matched_pilot_runs"] == 48
+    assert staged["matched_pilot_runs"] == 24
     assert staged["extra_smoke_runs"] == 3
-    assert staged["total_planned_runs"] == 51
-    assert [s["run_count"] for s in staged["stages"]] == [0, 3, 24, 24]
+    assert staged["total_planned_runs"] == 27
+    assert staged["live_execution_authorized"] is False
+    assert staged["run_count_authorized"] is False
+    assert [s["run_count"] for s in staged["stages"]] == [0, 3, 12, 12]
 
     staged_reused = run_cli("plan", "--staged", "--reuse-smoke")
-    assert staged_reused["matched_pilot_runs"] == 48
+    assert staged_reused["matched_pilot_runs"] == 24
     assert staged_reused["extra_smoke_runs"] == 0
-    assert staged_reused["total_planned_runs"] == 48
-    assert [s["run_count"] for s in staged_reused["stages"]] == [0, 3, 21, 24]
+    assert staged_reused["total_planned_runs"] == 24
+    assert [s["run_count"] for s in staged_reused["stages"]] == [0, 3, 9, 12]
 
-    # CLI must reject xhigh substitution and pilot widening
+    # CLI validate MUST fail cleanly when fable-high is missing (no synthetic fallback)
+    missing_fable = tmp_path / "missing-fable.toml"
+    missing_fable.write_text(
+        '[judge]\nname = "judge"\ncli = "claude"\nmodel = "claude-opus-5-5"\neffort = "medium"\n\n'
+        '[configs.astra-medium]\nname = "astra-medium"\ncli = "codex"\nmodel = "gpt-6.3-astra"\neffort = "medium"\n\n'
+        '[configs.carbon-xhigh]\nname = "carbon-xhigh"\ncli = "gemini"\nmodel = "gemini-4-carbon"\neffort = "high"\n\n'
+        '[configs.fable-xhigh]\nname = "fable-xhigh"\ncli = "claude"\nmodel = "fable"\neffort = "xhigh"\n',
+        encoding="utf-8",
+    )
+    missing_proc = subprocess.run(
+        [sys.executable, str(run_py), "drives", "validate", "--models", str(missing_fable)],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert missing_proc.returncode == 1
+    missing_payload = json.loads(missing_proc.stdout)
+    assert missing_payload["ok"] is False
+    assert any("fable-high" in err for err in missing_payload["errors"])
+
+    # CLI MUST reject 48 matched runs (repeats=2) as unauthorized until plan 107473 confirms count
+    unconfirmed_48 = subprocess.run(
+        [sys.executable, str(run_py), "drives", "validate", "--repeat", "2"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert unconfirmed_48.returncode == 1
+    unconfirmed_payload = json.loads(unconfirmed_48.stdout)
+    assert unconfirmed_payload["ok"] is False
+    assert any("48 matched runs" in err for err in unconfirmed_payload["errors"])
+
+    # CLI MUST reject xhigh substitution and pilot widening
     bad_efforts = subprocess.run(
         [sys.executable, str(run_py), "drives", "plan", "--configs", "astra-xhigh,carbon-xhigh,fable-xhigh"],
         cwd=repo_root,
@@ -361,7 +415,7 @@ def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
     assert len(seams) == 4
 
     case = load_drive_cases(["shared-ruling"])[0]
-    resolved, _ = resolve_target_configs(TARGET_CONFIGS)
+    resolved = resolve_target_configs(TARGET_CONFIGS)
     model_by_cfg = {t.config.name: t.config.model for t in resolved}
     trace_paths: list[str] = []
     for cfg in TARGET_CONFIGS:

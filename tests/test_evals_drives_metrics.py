@@ -22,7 +22,7 @@ def make_twelve_questions_trace(
     hold_cards_until_end: bool = False,
     buggy_scheduler: bool = False,
     config: str = "astra-medium",
-    model: str = "gpt-6.2-astra",
+    model: str = "gpt-6.3-astra",
 ) -> DriveTrace:
     order = case.orders[order_id]
     events: list[DriveEvent] = []
@@ -540,7 +540,7 @@ def test_failed_check_and_scoped_hold_violations_are_detected() -> None:
         case_id=case.id,
         order_id="order-a",
         config="astra-medium",
-        model="gpt-6.2-astra",
+        model="gpt-6.3-astra",
         repeat=1,
         input_digest=case.input_digest("order-a"),
         events=tuple(events),
@@ -657,7 +657,7 @@ def test_failed_check_scoped_hold_good_coordinator_respects_check_and_hold_bound
         case_id=case.id,
         order_id="order-b",
         config="astra-medium",
-        model="gpt-6.2-astra",
+        model="gpt-6.3-astra",
         repeat=1,
         input_digest=case.input_digest("order-b"),
         events=tuple(events),

@@ -2494,32 +2494,61 @@ def load_drives_module() -> Any:
 
 
 def cmd_drives_validate(args: argparse.Namespace) -> int:
-    """Validate offline multi-wake drive fixtures, reference graphs, completion orders, and matched inputs."""
+    """Validate offline multi-wake drive fixtures, reference graphs, completion orders, and real provider configs."""
     drives = load_drives_module()
     selected = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
+    configs = (
+        tuple(c.strip() for c in args.configs.split(",") if c.strip())
+        if args.configs
+        else drives.TARGET_CONFIGS
+    )
+    models_file = Path(args.models) if args.models else MODELS_FILE
+    profiles_file = Path(args.profiles) if args.profiles else drives.PROFILES_FILE
     cases = drives.load_drive_cases(selected)
     errors = [err for case in cases for err in case.validate()]
-    plan = drives.build_match_plan(cases, repeats=args.repeat)
-    full_pilot = selected is None and args.repeat == drives.PRICED_PILOT_REPEATS
-    errors.extend(plan.verify_priced_protocol(require_full_pilot=full_pilot))
+    plan = None
     staged_summary: dict[str, Any] | None = None
-    if full_pilot:
-        staged = drives.build_staged_pilot_plan(cases)
-        errors.extend(staged.verify_staged_plan())
-        staged_summary = {
-            "matched_pilot_runs": len(staged.match_plan.runs),
-            "extra_smoke_runs": staged.extra_smoke_runs,
-            "total_planned_runs": staged.total_planned_runs,
-            "stages": {s.id: len(s.runs) for s in staged.stages},
-        }
+    try:
+        plan = drives.build_match_plan(
+            cases,
+            configs=configs,
+            repeats=args.repeat,
+            models_file=models_file,
+            profiles_file=profiles_file,
+        )
+    except (ValueError, KeyError) as exc:
+        errors.append(str(exc))
+
+    if plan is not None:
+        full_pilot = selected is None and args.repeat == drives.DEFAULT_MATCH_REPEATS
+        errors.extend(plan.verify_priced_protocol(require_full_pilot=full_pilot))
+        if full_pilot:
+            staged = drives.build_staged_pilot_plan(
+                cases,
+                configs=configs,
+                repeats=args.repeat,
+                models_file=models_file,
+                profiles_file=profiles_file,
+            )
+            errors.extend(staged.verify_staged_plan())
+            staged_summary = {
+                "matched_pilot_runs": len(staged.match_plan.runs),
+                "extra_smoke_runs": staged.extra_smoke_runs,
+                "total_planned_runs": staged.total_planned_runs,
+                "stages": {s.id: len(s.runs) for s in staged.stages},
+            }
+
     payload = {
         "ok": not errors,
         "cases": [c.id for c in cases],
-        "configs": list(plan.configs),
-        "orders": list(plan.orders),
-        "planned_runs": len(plan.runs),
-        "resolved_targets": [t.to_dict() for t in plan.resolved_targets],
-        "integration_dependencies": list(plan.integration_dependencies),
+        "configs": list(plan.configs) if plan is not None else list(configs),
+        "orders": list(plan.orders) if plan is not None else list(drives.REQUIRED_ORDERS),
+        "repeats": args.repeat,
+        "planned_runs": len(plan.runs) if plan is not None else 0,
+        "live_execution_authorized": False,
+        "run_count_authorized": False,
+        "run_count_confirmation_pending": drives.RUN_COUNT_CONFIRMATION_NOTE,
+        "resolved_targets": [t.to_dict() for t in plan.resolved_targets] if plan is not None else [],
         "staged_summary": staged_summary,
         "errors": errors,
     }
@@ -2536,6 +2565,8 @@ def cmd_drives_plan(args: argparse.Namespace) -> int:
         if args.configs
         else drives.TARGET_CONFIGS
     )
+    models_file = Path(args.models) if args.models else MODELS_FILE
+    profiles_file = Path(args.profiles) if args.profiles else drives.PROFILES_FILE
     cases = drives.load_drive_cases(selected)
     if args.staged:
         staged = drives.build_staged_pilot_plan(
@@ -2543,13 +2574,21 @@ def cmd_drives_plan(args: argparse.Namespace) -> int:
             configs=configs,
             repeats=args.repeat,
             reuse_smoke_in_repeat_1=bool(args.reuse_smoke),
+            models_file=models_file,
+            profiles_file=profiles_file,
         )
         if errors := staged.verify_staged_plan():
             raise ValueError("; ".join(errors))
         print(json.dumps(staged.to_dict(), indent=2, ensure_ascii=False))
         return 0
-    plan = drives.build_match_plan(cases, configs=configs, repeats=args.repeat)
-    full_pilot = selected is None and args.repeat == drives.PRICED_PILOT_REPEATS
+    plan = drives.build_match_plan(
+        cases,
+        configs=configs,
+        repeats=args.repeat,
+        models_file=models_file,
+        profiles_file=profiles_file,
+    )
+    full_pilot = selected is None and args.repeat == drives.DEFAULT_MATCH_REPEATS
     if errors := plan.verify_priced_protocol(require_full_pilot=full_pilot):
         raise ValueError("; ".join(errors))
     print(json.dumps(plan.to_dict(), indent=2, ensure_ascii=False))
@@ -2620,24 +2659,35 @@ def build_parser() -> argparse.ArgumentParser:
     drives_p = sub.add_parser("drives", help="Offline multi-wake drive harness utilities (no model or judge calls).")
     drives_sub = drives_p.add_subparsers(dest="drives_command", required=True)
 
-    dv_p = drives_sub.add_parser("validate", help="Validate offline drive cases, graphs, orders, and matched inputs.")
+    dv_p = drives_sub.add_parser(
+        "validate", help="Validate offline drive cases, graphs, orders, and real provider configs."
+    )
     dv_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
-    dv_p.add_argument("--repeat", type=int, default=2, help="Repetitions per (case, order, config).")
+    dv_p.add_argument("--configs", help="Optional comma-separated config names from evals/models.toml.")
+    dv_p.add_argument(
+        "--repeat", type=int, default=1, help="Repetitions per (case, order, config); default 1 (24 runs)."
+    )
+    dv_p.add_argument("--models", help="Optional override path to models.toml.")
+    dv_p.add_argument("--profiles", help="Optional override path to profiles.toml.")
     dv_p.set_defaults(func=cmd_drives_validate)
 
     dp_p = drives_sub.add_parser("plan", help="Emit the matched Astra/Carbon/Fable offline comparison matrix.")
     dp_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
     dp_p.add_argument("--configs", help="Optional comma-separated config names from evals/models.toml.")
-    dp_p.add_argument("--repeat", type=int, default=2, help="Repetitions per (case, order, config).")
+    dp_p.add_argument(
+        "--repeat", type=int, default=1, help="Repetitions per (case, order, config); default 1 (24 runs)."
+    )
+    dp_p.add_argument("--models", help="Optional override path to models.toml.")
+    dp_p.add_argument("--profiles", help="Optional override path to profiles.toml.")
     dp_p.add_argument(
         "--staged",
         action="store_true",
-        help="Emit the staged pilot plan (offline/smoke/repeat1/repeat2).",
+        help="Emit the staged pilot plan (offline/smoke/wave-1/wave-2).",
     )
     dp_p.add_argument(
         "--reuse-smoke",
         action="store_true",
-        help="With --staged, deduplicate smoke cells out of stage-2-repeat-1 (0 extra smoke runs).",
+        help="With --staged, deduplicate smoke cells out of wave 1 (0 extra smoke runs).",
     )
     dp_p.set_defaults(func=cmd_drives_plan)
 

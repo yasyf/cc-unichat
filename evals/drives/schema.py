@@ -17,16 +17,37 @@ DRIVES_DIR = Path(__file__).resolve().parent
 DRIVE_CASES_DIR = DRIVES_DIR / "cases"
 PROFILES_FILE = eval_run.REPO_ROOT / "cc_unichat" / "profiles.toml"
 TARGET_CONFIGS: tuple[str, ...] = ("astra-medium", "carbon-xhigh", "fable-high")
-PRICED_FAMILY_EFFORTS: Mapping[str, str] = {
-    "astra": "medium",
-    "fable": "high",
-    "carbon": "high",
+
+
+@dataclass(frozen=True, slots=True)
+class PricedContestantSpec:
+    """Required real provider configuration for one priced pilot contestant."""
+
+    family: str
+    cli: str
+    model: str
+    effort: str
+
+
+PRICED_CONTESTANT_SPECS: Mapping[str, PricedContestantSpec] = {
+    "astra": PricedContestantSpec(family="astra", cli="codex", model="gpt-6.3-astra", effort="medium"),
+    "carbon": PricedContestantSpec(family="carbon", cli="gemini", model="gemini-4-carbon", effort="high"),
+    "fable": PricedContestantSpec(family="fable", cli="claude", model="fable", effort="high"),
 }
+PRICED_FAMILY_EFFORTS: Mapping[str, str] = {fam: spec.effort for fam, spec in PRICED_CONTESTANT_SPECS.items()}
+VALID_GEMINI_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
 REQUIRED_ORDERS: tuple[str, ...] = ("order-a", "order-b")
 PRICED_PILOT_CASE_COUNT = 4
-PRICED_PILOT_REPEATS = 2
+DEFAULT_MATCH_REPEATS = 1
+MAX_PROVISIONAL_REPEATS = 2
 DEFAULT_SMOKE_CASE = "shared-ruling"
 DEFAULT_SMOKE_ORDER = "order-a"
+RUN_COUNT_CONFIRMATION_NOTE = (
+    "Run count is unconfirmed and live execution is disabled: confirm against private plan 107473 "
+    "whether the approved price covers 24 matched runs (1 per case/order) or 48 matched runs "
+    "(2 per case/order); 48 matched runs is NOT authorized, and live runs remain blocked until "
+    "the structured-drive runtime is merged, installed, and tested (ruling 108086)."
+)
 
 VALID_ITEM_KINDS = frozenset({"research", "implement", "experiment", "job", "check", "review"})
 VALID_POOLS = frozenset({"agents", "jobs", "local"})
@@ -519,13 +540,18 @@ class DriveTrace:
         )
 
 
-def model_family(config: eval_run.ModelConfig) -> str:
-    """Return the contestant model family from the resolved model ID (never from the config label)."""
-    lowered = config.model.lower()
+def model_family_name(model: str) -> str:
+    """Return the contestant model family from a resolved model ID (never from a config label)."""
+    lowered = model.lower()
     for family in ("astra", "fable", "carbon"):
         if family in lowered:
             return family
     return lowered
+
+
+def model_family(config: eval_run.ModelConfig) -> str:
+    """Return the contestant model family from the resolved model ID (never from the config label)."""
+    return model_family_name(config.model)
 
 
 def effective_effort_binding(config: eval_run.ModelConfig) -> str:
@@ -541,15 +567,234 @@ def effective_effort_binding(config: eval_run.ModelConfig) -> str:
             return f"{other}:{config.effort}"
 
 
+def _strip_quotes(value: str) -> str:
+    stripped = value.strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in {'"', "'"}:
+        return stripped[1:-1]
+    return stripped
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderInvocation:
+    """Actual provider CLI arguments and settings inspected offline without spawning subprocesses."""
+
+    cli: str
+    argv: tuple[str, ...]
+    effective_model: str | None
+    effective_effort: str | None
+    settings: dict[str, Any] = field(default_factory=dict)
+    errors: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cli": self.cli,
+            "effective_model": self.effective_model,
+            "effective_effort": self.effective_effort,
+            "argv": list(self.argv),
+            "settings": dict(self.settings),
+            "errors": list(self.errors),
+        }
+
+
+def inspect_provider_invocation(
+    config: eval_run.ModelConfig,
+    *,
+    pkg_dir: Path | None = None,
+) -> ProviderInvocation:
+    """Build and inspect actual provider CLI arguments and settings offline (zero subprocess/API calls)."""
+    errors: list[str] = []
+    match config.cli:
+        case "codex":
+            argv = eval_run.build_codex_argv(
+                config,
+                codex_bin="codex",
+                system_prompt="",
+                pkg_dir=pkg_dir or eval_run.REPO_ROOT / "cc_unichat",
+                work_dir=Path("/eval/work"),
+                meta_dir=Path("/eval/meta"),
+            )
+            argv_model: str | None = None
+            argv_effort: str | None = None
+            effort_overrides: list[str] = []
+            model_overrides: list[str] = []
+            i = 0
+            while i < len(argv):
+                if argv[i] == "-m" and i + 1 < len(argv):
+                    argv_model = argv[i + 1]
+                    i += 2
+                    continue
+                if argv[i] == "-c" and i + 1 < len(argv):
+                    key, sep, raw_val = argv[i + 1].partition("=")
+                    if sep:
+                        k = key.strip()
+                        v = _strip_quotes(raw_val)
+                        if k == "model_reasoning_effort":
+                            effort_overrides.append(v)
+                            argv_effort = v
+                        elif k == "model":
+                            model_overrides.append(v)
+                            argv_model = v
+                    i += 2
+                    continue
+                i += 1
+            if model_overrides:
+                errors.append(f"codex argv overrides model via -c model={model_overrides[-1]!r}")
+            if len(effort_overrides) != 1:
+                errors.append(
+                    f"codex argv contains {len(effort_overrides)} model_reasoning_effort overrides "
+                    f"({effort_overrides}); expected single effort binding"
+                )
+            if argv_model != config.model:
+                errors.append(
+                    f"codex argv selects model {argv_model!r}, disagrees with config model {config.model!r}"
+                )
+            if argv_effort != config.effort:
+                errors.append(
+                    f"codex argv selects model_reasoning_effort={argv_effort!r}, "
+                    f"disagrees with config effort {config.effort!r}"
+                )
+            return ProviderInvocation(
+                cli="codex",
+                argv=tuple(argv),
+                effective_model=argv_model,
+                effective_effort=argv_effort,
+                settings={},
+                errors=tuple(errors),
+            )
+
+        case "claude":
+            claude_settings = {
+                "autoMemoryEnabled": False,
+                "claudeMdExcludes": ["/eval/home/.claude/CLAUDE.md"],
+                "sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False},
+                "permissions": {"additionalDirectories": ["/eval/meta"]},
+            }
+            argv = eval_run.build_claude_argv(
+                config,
+                claude_bin="claude",
+                allowed_tools=eval_run.OWNER_CLAUDE_ALLOWED,
+                settings=claude_settings,
+                system_prompt="",
+                plugin_dir="/eval/plugin" if config.plugin else None,
+            )
+            argv_model = None
+            argv_effort = None
+            argv_advisor: str | None = None
+            i = 0
+            while i < len(argv):
+                if argv[i] == "--model" and i + 1 < len(argv):
+                    argv_model = argv[i + 1]
+                    i += 2
+                    continue
+                if argv[i] == "--effort" and i + 1 < len(argv):
+                    argv_effort = argv[i + 1]
+                    i += 2
+                    continue
+                if argv[i] == "--advisor" and i + 1 < len(argv):
+                    argv_advisor = argv[i + 1]
+                    i += 2
+                    continue
+                i += 1
+            if argv_model != config.model:
+                errors.append(
+                    f"claude argv selects --model {argv_model!r}, disagrees with config model {config.model!r}"
+                )
+            if argv_effort != config.effort:
+                errors.append(
+                    f"claude argv selects --effort {argv_effort!r}, disagrees with config effort {config.effort!r}"
+                )
+            return ProviderInvocation(
+                cli="claude",
+                argv=tuple(argv),
+                effective_model=argv_model,
+                effective_effort=argv_effort,
+                settings={"advisor": argv_advisor, "claude_settings": claude_settings},
+                errors=tuple(errors),
+            )
+
+        case "gemini":
+            argv = eval_run.build_gemini_argv(
+                config,
+                gemini_cmd=["gemini"],
+                policy_file=Path("/eval/meta/policy.toml"),
+                meta_dir=Path("/eval/meta"),
+                role="owner",
+            )
+            settings = eval_run.build_gemini_settings(config.model, config.effort, eval_run.GEMINI_EXCLUDED_TOOLS)
+            argv_model = None
+            i = 0
+            while i < len(argv):
+                if argv[i] == "-m" and i + 1 < len(argv):
+                    argv_model = argv[i + 1]
+                    i += 2
+                    continue
+                i += 1
+            overrides = settings.get("modelConfigs", {}).get("customOverrides") or []
+            matching = [
+                entry
+                for entry in overrides
+                if isinstance(entry, dict) and (entry.get("match") or {}).get("model") == argv_model
+            ]
+            thinking_level: str | None = None
+            include_thoughts: bool | None = None
+            if len(matching) != 1:
+                errors.append(
+                    f"gemini settings must have exactly 1 customOverrides entry matching {argv_model!r}, "
+                    f"found {len(matching)}"
+                )
+            else:
+                thinking_cfg = (
+                    matching[0].get("modelConfig", {}).get("generateContentConfig", {}).get("thinkingConfig") or {}
+                )
+                raw_level = thinking_cfg.get("thinkingLevel")
+                thinking_level = raw_level if isinstance(raw_level, str) else None
+                raw_thoughts = thinking_cfg.get("includeThoughts")
+                include_thoughts = raw_thoughts if isinstance(raw_thoughts, bool) else None
+                if include_thoughts is not True:
+                    errors.append(f"gemini settings includeThoughts={include_thoughts!r}, expected True")
+                if thinking_level not in VALID_GEMINI_THINKING_LEVELS:
+                    errors.append(
+                        f"gemini settings thinkingLevel={thinking_level!r} is not a valid Gemini thinking level "
+                        f"({sorted(VALID_GEMINI_THINKING_LEVELS)})"
+                    )
+            effective_effort = thinking_level.lower() if thinking_level is not None else None
+            if argv_model != config.model:
+                errors.append(
+                    f"gemini argv selects -m {argv_model!r}, disagrees with config model {config.model!r}"
+                )
+            if effective_effort != config.effort:
+                errors.append(
+                    f"gemini settings thinkingLevel={thinking_level!r} disagrees with config effort {config.effort!r}"
+                )
+            return ProviderInvocation(
+                cli="gemini",
+                argv=tuple(argv),
+                effective_model=argv_model,
+                effective_effort=effective_effort,
+                settings=settings,
+                errors=tuple(errors),
+            )
+
+        case other:
+            return ProviderInvocation(
+                cli=other,
+                argv=(),
+                effective_model=None,
+                effective_effort=None,
+                settings={},
+                errors=(f"unsupported provider cli {other!r}",),
+            )
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedTargetConfig:
-    """Actual resolved contestant configuration and provider effort binding."""
+    """Actual resolved contestant configuration and verified provider invocation."""
 
     config: eval_run.ModelConfig
     family: str
     source_config: str
-    effort_overridden: bool
     effort_binding: str
+    invocation: ProviderInvocation
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -560,8 +805,8 @@ class ResolvedTargetConfig:
             "effort": self.config.effort,
             "source_config": self.source_config,
             "from_profile": self.config.from_profile,
-            "effort_overridden": self.effort_overridden,
             "effort_binding": self.effort_binding,
+            "provider_invocation": self.invocation.to_dict(),
         }
 
 
@@ -571,57 +816,37 @@ def resolve_target_config(
     *,
     profiles_file: Path = PROFILES_FILE,
 ) -> ResolvedTargetConfig:
-    """Resolve one contestant config to its actual effective model, CLI, and effort.
+    """Resolve one real contestant config to its effective provider CLI arguments and settings.
 
     Resolves ``from_profile`` configs against ``cc_unichat/profiles.toml`` without invoking any
-    CLI. If ``fable-high`` is not yet present in ``evals/models.toml`` (which is owned separately
-    by task 110392), derives the offline target from ``fable-xhigh`` with ``effort="high"`` and
-    marks ``effort_overridden=True`` so callers report the integration dependency explicitly.
+    CLI. Never synthesizes fallback configs when a named config is missing from ``evals/models.toml``.
     """
-    if name in configs_map:
-        cfg = configs_map[name]
-        if cfg.from_profile:
-            profile = tomllib.loads(profiles_file.read_text(encoding="utf-8"))["role"]["owner"]
-            model = str(profile["model"])
-            cfg = eval_run.ModelConfig(
-                name=cfg.name,
-                cli="codex" if codex.is_codex(model) else cfg.cli,
-                model=model,
-                effort=str(profile["effort"]),
-                advisor=profile.get("advisor"),
-                plugin=bool(profile.get("plugin", False)),
-                from_profile=True,
-                instructions=profile.get("instructions"),
-                codex_config=tuple(profile.get("codex_config", ())),
-            )
-        return ResolvedTargetConfig(
-            config=cfg,
-            family=model_family(cfg),
-            source_config=name,
-            effort_overridden=False,
-            effort_binding=effective_effort_binding(cfg),
-        )
-    if name == "fable-high" and "fable-xhigh" in configs_map:
-        base = configs_map["fable-xhigh"]
+    if name not in configs_map:
+        raise KeyError(name)
+    cfg = configs_map[name]
+    if cfg.from_profile:
+        profile = tomllib.loads(profiles_file.read_text(encoding="utf-8"))["role"]["owner"]
+        model = str(profile["model"])
         cfg = eval_run.ModelConfig(
-            name="fable-high",
-            cli=base.cli,
-            model=base.model,
-            effort="high",
-            advisor=base.advisor,
-            plugin=base.plugin,
-            from_profile=False,
-            instructions=base.instructions,
-            codex_config=base.codex_config,
+            name=cfg.name,
+            cli="codex" if codex.is_codex(model) else cfg.cli,
+            model=model,
+            effort=str(profile["effort"]),
+            advisor=profile.get("advisor"),
+            plugin=bool(profile.get("plugin", False)),
+            from_profile=True,
+            instructions=profile.get("instructions"),
+            codex_config=tuple(profile.get("codex_config", ())),
         )
-        return ResolvedTargetConfig(
-            config=cfg,
-            family=model_family(cfg),
-            source_config="fable-xhigh",
-            effort_overridden=True,
-            effort_binding=effective_effort_binding(cfg),
-        )
-    raise KeyError(name)
+    invocation = inspect_provider_invocation(cfg)
+    family_model = invocation.effective_model or cfg.model
+    return ResolvedTargetConfig(
+        config=cfg,
+        family=model_family_name(family_model),
+        source_config=name,
+        effort_binding=effective_effort_binding(cfg),
+        invocation=invocation,
+    )
 
 
 def resolve_target_configs(
@@ -629,8 +854,8 @@ def resolve_target_configs(
     *,
     models_file: Path = eval_run.MODELS_FILE,
     profiles_file: Path = PROFILES_FILE,
-) -> tuple[tuple[ResolvedTargetConfig, ...], tuple[str, ...]]:
-    """Resolve all requested contestant configs and return any ``evals/models.toml`` dependencies."""
+) -> tuple[ResolvedTargetConfig, ...]:
+    """Resolve all requested real contestant configs from ``models_file`` without synthetic fallbacks."""
     configs_map, _, _ = eval_run.load_models(models_file)
     resolved: list[ResolvedTargetConfig] = []
     missing: list[str] = []
@@ -641,21 +866,7 @@ def resolve_target_configs(
             missing.append(cfg_name)
     if missing:
         raise ValueError(f"unknown configs in {models_file}: {', '.join(missing)}")
-
-    deps: list[str] = []
-    for item in resolved:
-        if item.effort_overridden:
-            deps.append(
-                f"{models_file.name}: add [configs.{item.config.name}] (cli={item.config.cli!r}, "
-                f"model={item.config.model!r}, effort={item.config.effort!r}) before live execution "
-                f"(currently derived offline from {item.source_config!r}; {models_file.name} is owned by task 110392)"
-            )
-        if item.family == "astra" and item.config.model == "gpt-6.2-astra":
-            deps.append(
-                f"{models_file.name}: task 110392 owns migrating {item.config.name!r} from "
-                "'gpt-6.2-astra' to 'gpt-6.3-astra' and adding its pricing entry before live execution"
-            )
-    return tuple(resolved), tuple(deps)
+    return tuple(resolved)
 
 
 @dataclass(frozen=True, slots=True)
@@ -704,7 +915,8 @@ class MatchPlan:
     repeats: int
     runs: tuple[MatchRunSpec, ...]
     resolved_targets: tuple[ResolvedTargetConfig, ...] = ()
-    integration_dependencies: tuple[str, ...] = ()
+    live_execution_authorized: bool = False
+    run_count_authorized: bool = False
 
     def verify_matched_inputs(self) -> list[str]:
         """Verify matched input digests, exact cell coverage, and zero duplicate or extra runs."""
@@ -758,76 +970,143 @@ class MatchPlan:
             errors.append(f"run count mismatch: got {len(self.runs)}, expected {expected_total}")
         return errors
 
-    def verify_priced_efforts(
+    def verify_priced_contestants(
         self,
-        expected_efforts: Mapping[str, str] = PRICED_FAMILY_EFFORTS,
+        expected_specs: Mapping[str, PricedContestantSpec] = PRICED_CONTESTANT_SPECS,
     ) -> list[str]:
-        """Verify actual resolved efforts by model family (never by config name)."""
+        """Verify actual provider CLI arguments and settings select Astra 6.3 medium, Carbon high, and Fable high."""
         errors: list[str] = []
         seen_families: dict[str, list[str]] = {}
-        target_by_config: dict[str, tuple[str, str]] = {}
+        target_by_config: dict[str, tuple[str, str, str, str]] = {}
 
+        targets: list[ResolvedTargetConfig]
         if self.resolved_targets:
-            for item in self.resolved_targets:
-                seen_families.setdefault(item.family, []).append(item.config.name)
-                target_by_config[item.config.name] = (item.family, item.config.effort)
-                if item.family not in expected_efforts:
-                    errors.append(
-                        f"unexpected contestant family {item.family!r} from config {item.config.name!r}"
-                    )
-                elif item.config.effort != expected_efforts[item.family]:
-                    errors.append(
-                        f"config {item.config.name!r} ({item.family}) resolves to effort "
-                        f"{item.config.effort!r}, expected priced effort {expected_efforts[item.family]!r}"
-                    )
+            targets = list(self.resolved_targets)
         else:
+            seen_cfg: set[str] = set()
+            targets = []
             for spec in self.runs:
-                fam = spec.family or model_family(
-                    eval_run.ModelConfig(name=spec.config, cli=spec.cli, model=spec.model, effort=spec.effort)
+                if spec.config in seen_cfg:
+                    continue
+                seen_cfg.add(spec.config)
+                cfg = eval_run.ModelConfig(name=spec.config, cli=spec.cli, model=spec.model, effort=spec.effort)
+                inv = inspect_provider_invocation(cfg)
+                targets.append(
+                    ResolvedTargetConfig(
+                        config=cfg,
+                        family=model_family_name(inv.effective_model or cfg.model),
+                        source_config=spec.source_config or spec.config,
+                        effort_binding=effective_effort_binding(cfg),
+                        invocation=inv,
+                    )
                 )
-                if spec.config not in target_by_config:
-                    seen_families.setdefault(fam, []).append(spec.config)
-                    target_by_config[spec.config] = (fam, spec.effort)
-                    if fam not in expected_efforts:
-                        errors.append(f"unexpected contestant family {fam!r} from config {spec.config!r}")
-                    elif spec.effort != expected_efforts[fam]:
-                        errors.append(
-                            f"config {spec.config!r} ({fam}) resolves to effort {spec.effort!r}, "
-                            f"expected priced effort {expected_efforts[fam]!r}"
-                        )
+
+        for item in targets:
+            inv = item.invocation
+            eff_model = inv.effective_model or item.config.model
+            eff_effort = inv.effective_effort or item.config.effort
+            fam = model_family_name(eff_model)
+            seen_families.setdefault(fam, []).append(item.config.name)
+            target_by_config[item.config.name] = (fam, inv.cli, eff_model, eff_effort)
+
+            for inv_err in inv.errors:
+                errors.append(f"config {item.config.name!r}: {inv_err}")
+
+            want = expected_specs.get(fam)
+            if want is None:
+                errors.append(
+                    f"unexpected contestant family {fam!r} (model {eff_model!r}) from config {item.config.name!r}"
+                )
+                continue
+            if inv.cli != want.cli:
+                errors.append(
+                    f"config {item.config.name!r} ({fam}) uses provider cli {inv.cli!r}, expected {want.cli!r}"
+                )
+            if inv.effective_model != want.model:
+                errors.append(
+                    f"config {item.config.name!r} ({fam}) selects model {inv.effective_model!r}, "
+                    f"expected {want.model!r}"
+                )
+            if inv.effective_effort != want.effort:
+                errors.append(
+                    f"config {item.config.name!r} ({fam}) resolves to effort {inv.effective_effort!r}, "
+                    f"expected priced effort {want.effort!r}"
+                )
+            if inv.cli == "claude" and inv.settings.get("advisor") is not None:
+                errors.append(
+                    f"config {item.config.name!r} ({fam}) passes unexpected --advisor "
+                    f"{inv.settings.get('advisor')!r}"
+                )
 
         for fam, names in sorted(seen_families.items()):
             if len(names) > 1:
                 errors.append(f"duplicate contestant configs for family {fam!r}: {names}")
-        for fam in sorted(expected_efforts):
+        for fam, want in sorted(expected_specs.items()):
             if fam not in seen_families:
-                errors.append(f"missing priced contestant family {fam!r} (expected effort {expected_efforts[fam]!r})")
+                errors.append(
+                    f"missing priced contestant family {fam!r} "
+                    f"(expected cli={want.cli!r}, model={want.model!r}, effort={want.effort!r})"
+                )
 
         for spec in self.runs:
             if spec.config in target_by_config:
-                fam, resolved_eff = target_by_config[spec.config]
+                fam, resolved_cli, resolved_model, resolved_eff = target_by_config[spec.config]
+                if spec.cli != resolved_cli:
+                    errors.append(
+                        f"run {spec.cell_key} cli {spec.cli!r} disagrees with resolved {resolved_cli!r}"
+                    )
+                if spec.model != resolved_model:
+                    errors.append(
+                        f"run {spec.cell_key} model {spec.model!r} disagrees with resolved {resolved_model!r}"
+                    )
                 if spec.effort != resolved_eff:
                     errors.append(
                         f"run {spec.cell_key} effort {spec.effort!r} disagrees with resolved {resolved_eff!r}"
                     )
-                if fam in expected_efforts and spec.effort != expected_efforts[fam]:
+                if fam in expected_specs and spec.effort != expected_specs[fam].effort:
                     msg = (
                         f"run {spec.cell_key} ({fam}) uses effort {spec.effort!r}, "
-                        f"expected priced effort {expected_efforts[fam]!r}"
+                        f"expected priced effort {expected_specs[fam].effort!r}"
                     )
                     if msg not in errors:
                         errors.append(msg)
         return errors
 
+    def verify_priced_efforts(
+        self,
+        expected_efforts: Mapping[str, str] = PRICED_FAMILY_EFFORTS,
+    ) -> list[str]:
+        """Verify actual provider arguments/settings and resolved efforts by model family (never labels)."""
+        specs = {
+            fam: PricedContestantSpec(
+                family=fam,
+                cli=PRICED_CONTESTANT_SPECS[fam].cli,
+                model=PRICED_CONTESTANT_SPECS[fam].model,
+                effort=effort,
+            )
+            for fam, effort in expected_efforts.items()
+            if fam in PRICED_CONTESTANT_SPECS
+        }
+        return self.verify_priced_contestants(specs)
+
     def verify_priced_protocol(
         self,
         *,
         require_full_pilot: bool = True,
-        expected_efforts: Mapping[str, str] = PRICED_FAMILY_EFFORTS,
+        allow_unconfirmed_repeats: bool = False,
+        expected_specs: Mapping[str, PricedContestantSpec] = PRICED_CONTESTANT_SPECS,
     ) -> list[str]:
-        """Verify matched inputs, resolved efforts, and non-widened priced pilot scope."""
+        """Verify matched inputs, real provider args/settings, non-widened scope, and unauthorized 48-run guard."""
         errors = self.verify_matched_inputs()
-        errors.extend(self.verify_priced_efforts(expected_efforts))
+        errors.extend(self.verify_priced_contestants(expected_specs))
+        if self.live_execution_authorized:
+            errors.append(
+                "live execution must remain disabled until the structured-drive runtime is merged/installed/tested"
+            )
+        if self.run_count_authorized:
+            errors.append(
+                "run count must not be marked authorized before private plan 107473 confirms 24 vs 48 runs"
+            )
         if len(self.cases) > PRICED_PILOT_CASE_COUNT:
             errors.append(
                 f"pilot widened: {len(self.cases)} cases exceeds priced {PRICED_PILOT_CASE_COUNT} cases"
@@ -836,16 +1115,19 @@ class MatchPlan:
             errors.append(f"incomplete pilot: got {len(self.cases)} cases, expected {PRICED_PILOT_CASE_COUNT}")
         if tuple(self.orders) != REQUIRED_ORDERS:
             errors.append(f"orders {list(self.orders)} do not match required {list(REQUIRED_ORDERS)}")
-        if len(self.configs) > len(expected_efforts):
+        if len(self.configs) > len(expected_specs):
             errors.append(
-                f"pilot widened: {len(self.configs)} configs exceeds priced {len(expected_efforts)} contestants"
+                f"pilot widened: {len(self.configs)} configs exceeds priced {len(expected_specs)} contestants"
             )
-        if self.repeats > PRICED_PILOT_REPEATS:
+        if self.repeats > MAX_PROVISIONAL_REPEATS:
             errors.append(
-                f"pilot widened: {self.repeats} repeats exceeds priced {PRICED_PILOT_REPEATS} repeats"
+                f"pilot widened: {self.repeats} repeats exceeds maximum provisional {MAX_PROVISIONAL_REPEATS} repeats"
             )
-        elif require_full_pilot and self.repeats != PRICED_PILOT_REPEATS:
-            errors.append(f"incomplete pilot: got {self.repeats} repeats, expected {PRICED_PILOT_REPEATS}")
+        elif self.repeats > DEFAULT_MATCH_REPEATS and not allow_unconfirmed_repeats:
+            errors.append(
+                f"unconfirmed repeat count: repeats={self.repeats} ({len(self.runs)} matched runs) is not authorized "
+                "until private plan 107473 confirms whether 24 or 48 runs were priced"
+            )
         return errors
 
     def to_dict(self) -> dict[str, Any]:
@@ -855,8 +1137,10 @@ class MatchPlan:
             "configs": list(self.configs),
             "repeats": self.repeats,
             "total_runs": len(self.runs),
+            "live_execution_authorized": self.live_execution_authorized,
+            "run_count_authorized": self.run_count_authorized,
+            "run_count_confirmation_pending": RUN_COUNT_CONFIRMATION_NOTE,
             "resolved_targets": [t.to_dict() for t in self.resolved_targets],
-            "integration_dependencies": list(self.integration_dependencies),
             "runs": [r.to_dict() for r in self.runs],
         }
 
@@ -886,7 +1170,7 @@ class PilotStage:
 
 @dataclass(frozen=True, slots=True)
 class StagedPilotPlan:
-    """Staged pilot workload (offline -> smoke -> repeat 1 + early stop -> repeat 2) with double-count checks."""
+    """Staged pilot workload (offline -> smoke -> wave 1 + early stop -> wave 2) with double-count checks."""
 
     match_plan: MatchPlan
     stages: tuple[PilotStage, ...]
@@ -902,9 +1186,12 @@ class StagedPilotPlan:
     def scored_matched_runs(self) -> int:
         return sum(len(stage.runs) for stage in self.stages if stage.counts_toward_matched_scores)
 
-    def verify_staged_plan(self) -> list[str]:
+    def verify_staged_plan(self, *, allow_unconfirmed_repeats: bool = False) -> list[str]:
         """Verify protocol compliance, stage boundaries, and zero duplicate or double-counted runs."""
-        errors = self.match_plan.verify_priced_protocol(require_full_pilot=True)
+        errors = self.match_plan.verify_priced_protocol(
+            require_full_pilot=True,
+            allow_unconfirmed_repeats=allow_unconfirmed_repeats,
+        )
         seen_all: set[tuple[str, str, str, int]] = set()
         scored_cells: list[tuple[str, str, str, int]] = []
         smoke_stage: PilotStage | None = None
@@ -935,7 +1222,7 @@ class StagedPilotPlan:
                 if not smoke_stage.counts_toward_matched_scores:
                     errors.append("reuse_smoke_in_repeat_1=True requires smoke stage to count toward matched scores")
                 if any(r.repeat != 1 for r in smoke_stage.runs):
-                    errors.append("reused smoke runs must carry repeat=1 so they deduplicate repeat-1 cells")
+                    errors.append("reused smoke runs must carry repeat=1 so they deduplicate matched cells")
                 if self.extra_smoke_runs != 0:
                     errors.append(f"reused smoke should have extra_smoke_runs=0, got {self.extra_smoke_runs}")
             else:
@@ -966,6 +1253,7 @@ class StagedPilotPlan:
         return errors
 
     def to_dict(self) -> dict[str, Any]:
+        early_stop_stage = self.stages[2].id if len(self.stages) >= 3 else "stage-2"
         return {
             "cases": list(self.match_plan.cases),
             "orders": list(self.match_plan.orders),
@@ -976,9 +1264,11 @@ class StagedPilotPlan:
             "extra_smoke_runs": self.extra_smoke_runs,
             "total_planned_runs": self.total_planned_runs,
             "dual_judge_calls_max": len(self.match_plan.runs) * 2,
-            "early_stop_gate": "top_gap > 2 * judge_noise after stage-2-repeat-1",
+            "live_execution_authorized": self.match_plan.live_execution_authorized,
+            "run_count_authorized": self.match_plan.run_count_authorized,
+            "run_count_confirmation_pending": RUN_COUNT_CONFIRMATION_NOTE,
+            "early_stop_gate": f"top_gap > 2 * judge_noise after {early_stop_stage}",
             "resolved_targets": [t.to_dict() for t in self.match_plan.resolved_targets],
-            "integration_dependencies": list(self.match_plan.integration_dependencies),
             "accounting_notes": list(self.accounting_notes),
             "stages": [s.to_dict() for s in self.stages],
         }
@@ -1124,15 +1414,15 @@ def build_match_plan(
     *,
     configs: Iterable[str] = TARGET_CONFIGS,
     orders: Iterable[str] = REQUIRED_ORDERS,
-    repeats: int = PRICED_PILOT_REPEATS,
+    repeats: int = DEFAULT_MATCH_REPEATS,
     models_file: Path = eval_run.MODELS_FILE,
     profiles_file: Path = PROFILES_FILE,
 ) -> MatchPlan:
     """Build the matched offline evaluation matrix across configs and fixed completion orders.
 
     Reuses ``evals.run.load_models`` so config metadata comes from ``evals/models.toml`` while
-    resolving actual effective effort per contestant. Performs zero model calls, zero judge calls,
-    and zero subprocess execution.
+    verifying actual provider CLI arguments and settings per contestant. Performs zero model
+    calls, zero judge calls, and zero subprocess execution.
     """
     if repeats < 1:
         raise ValueError(f"repeats must be >= 1, got {repeats}")
@@ -1147,7 +1437,7 @@ def build_match_plan(
     if len(set(config_list)) != len(config_list):
         raise ValueError(f"duplicate configs in match plan: {list(config_list)}")
 
-    resolved_targets, deps = resolve_target_configs(
+    resolved_targets = resolve_target_configs(
         config_list, models_file=models_file, profiles_file=profiles_file
     )
 
@@ -1182,7 +1472,8 @@ def build_match_plan(
         repeats=repeats,
         runs=tuple(runs),
         resolved_targets=resolved_targets,
-        integration_dependencies=deps,
+        live_execution_authorized=False,
+        run_count_authorized=False,
     )
 
 
@@ -1191,15 +1482,17 @@ def build_staged_pilot_plan(
     *,
     configs: Iterable[str] = TARGET_CONFIGS,
     orders: Iterable[str] = REQUIRED_ORDERS,
-    repeats: int = PRICED_PILOT_REPEATS,
+    repeats: int = DEFAULT_MATCH_REPEATS,
     smoke_case: str = DEFAULT_SMOKE_CASE,
     smoke_order: str = DEFAULT_SMOKE_ORDER,
     reuse_smoke_in_repeat_1: bool = False,
     models_file: Path = eval_run.MODELS_FILE,
     profiles_file: Path = PROFILES_FILE,
 ) -> StagedPilotPlan:
-    """Build the staged pilot workload (offline -> smoke -> repeat 1 + early stop -> repeat 2).
+    """Build the staged offline pilot workload (offline -> smoke -> wave 1 + early stop -> wave 2).
 
+    Defaults to ``repeats=1`` (24 matched runs: 4 cases x 2 completion orders x 3 contestants) so
+    48 matched runs is never treated as authorized prior to private plan 107473 confirmation.
     Explicitly separates or deduplicates smoke runs so no ``(case, order, config, repeat)`` cell
     is ever double-counted into matched pilot scoring or executed twice silently.
     """
@@ -1216,19 +1509,39 @@ def build_staged_pilot_plan(
     if smoke_order not in plan.orders:
         raise ValueError(f"smoke_order {smoke_order!r} is not in planned orders {list(plan.orders)}")
 
-    repeat_1_all = tuple(r for r in plan.runs if r.repeat == 1)
-    repeat_2_all = tuple(r for r in plan.runs if r.repeat == 2)
-    smoke_source = tuple(r for r in repeat_1_all if r.case_id == smoke_case and r.order_id == smoke_order)
+    if repeats == 1:
+        other_orders = tuple(oid for oid in plan.orders if oid != smoke_order)
+        first_wave_id = f"stage-2-{smoke_order}"
+        second_wave_id = f"stage-3-{other_orders[0]}" if len(other_orders) == 1 else "stage-3-remaining-orders"
+        first_wave_all = tuple(r for r in plan.runs if r.order_id == smoke_order)
+        second_wave_all = tuple(r for r in plan.runs if r.order_id != smoke_order)
+        first_wave_desc = (
+            f"First matched wave ({smoke_order}) across all "
+            f"{len(plan.cases)} cases x {len(plan.configs)} contestants."
+        )
+        second_wave_desc = (
+            f"Second matched wave ({', '.join(other_orders)}) across all "
+            f"{len(plan.cases)} cases x {len(plan.configs)} contestants."
+        )
+    else:
+        first_wave_id = "stage-2-repeat-1"
+        second_wave_id = "stage-3-repeat-2"
+        first_wave_all = tuple(r for r in plan.runs if r.repeat == 1)
+        second_wave_all = tuple(r for r in plan.runs if r.repeat >= 2)
+        first_wave_desc = "First matched repeat across all 4 cases x 2 completion orders x 3 contestants."
+        second_wave_desc = "Second matched repeat across all 4 cases x 2 completion orders x 3 contestants."
+
+    smoke_source = tuple(r for r in first_wave_all if r.case_id == smoke_case and r.order_id == smoke_order)
 
     if reuse_smoke_in_repeat_1:
         smoke_runs = smoke_source
         smoke_keys = {r.cell_key for r in smoke_runs}
-        repeat_1_runs = tuple(r for r in repeat_1_all if r.cell_key not in smoke_keys)
+        first_wave_runs = tuple(r for r in first_wave_all if r.cell_key not in smoke_keys)
         extra_smoke_runs = 0
         smoke_scored = True
         smoke_note = (
-            f"smoke reuses {len(smoke_runs)} repeat-1 cells ({smoke_case}@{smoke_order}) and "
-            "deduplicates them out of stage-2-repeat-1 (0 extra runs, 0 double counting)"
+            f"smoke reuses {len(smoke_runs)} matched cells ({smoke_case}@{smoke_order}) and "
+            f"deduplicates them out of {first_wave_id} (0 extra runs, 0 double counting)"
         )
     else:
         smoke_runs = tuple(
@@ -1247,19 +1560,20 @@ def build_staged_pilot_plan(
             )
             for r in smoke_source
         )
-        repeat_1_runs = repeat_1_all
+        first_wave_runs = first_wave_all
         extra_smoke_runs = len(smoke_runs)
         smoke_scored = False
         smoke_note = (
             f"smoke adds {extra_smoke_runs} separate pre-pilot runs ({smoke_case}@{smoke_order}, repeat=0) "
-            "excluded from matched pilot scoring (set reuse_smoke_in_repeat_1=True to deduplicate into repeat 1)"
+            f"excluded from matched pilot scoring "
+            f"(set reuse_smoke_in_repeat_1=True to deduplicate into {first_wave_id})"
         )
 
     stages = (
         PilotStage(
             id="stage-0-offline",
             kind="offline",
-            description="Validate 4 graphs, 2 fixed completion orders, matched digests, and resolved efforts.",
+            description="Validate 4 graphs, 2 completion orders, matched digests, and real provider args/settings.",
             gate="All offline checks green; merged runtime installed and tested (ruling 108086).",
             counts_toward_matched_scores=False,
             runs=(),
@@ -1268,25 +1582,25 @@ def build_staged_pilot_plan(
             id="stage-1-smoke",
             kind="smoke",
             description=f"Minimal 1-cell smoke check ({smoke_case}@{smoke_order}) across all 3 contestants.",
-            gate="Smoke traces validate cleanly with expected CLI effort bindings and zero identity leaks.",
+            gate="Smoke traces validate cleanly with verified provider args/settings and zero identity leaks.",
             counts_toward_matched_scores=smoke_scored,
             runs=smoke_runs,
         ),
         PilotStage(
-            id="stage-2-repeat-1",
+            id=first_wave_id,
             kind="repeat",
-            description="First matched repeat across all 4 cases x 2 completion orders x 3 contestants.",
+            description=first_wave_desc,
             gate="Unseal blinded dual-judge scores; stop early ONLY if top_gap > 2 * judge_noise.",
             counts_toward_matched_scores=True,
-            runs=repeat_1_runs,
+            runs=first_wave_runs,
         ),
         PilotStage(
-            id="stage-3-repeat-2",
+            id=second_wave_id,
             kind="repeat",
-            description="Second matched repeat across all 4 cases x 2 completion orders x 3 contestants.",
-            gate="Run only if stage-2-repeat-1 did not satisfy early-stop (top_gap <= 2 * judge_noise).",
+            description=second_wave_desc,
+            gate=f"Run only if {first_wave_id} did not satisfy early-stop (top_gap <= 2 * judge_noise).",
             counts_toward_matched_scores=True,
-            runs=repeat_2_all,
+            runs=second_wave_all,
         ),
     )
 
@@ -1295,10 +1609,9 @@ def build_staged_pilot_plan(
         (
             f"matched matrix has {len(plan.runs)} runs "
             f"({len(plan.cases)} cases x {len(plan.orders)} orders x {len(plan.configs)} contestants "
-            f"x {plan.repeats} repeats = {len(plan.orders) * plan.repeats} runs per (case, contestant)); "
-            "confirm against private plan 107473 before live launch that 2 repeats per (case, order) (48 runs) "
-            "was priced rather than 1 run per (case, order) paired as 2 repeats (24 runs)"
+            f"x {plan.repeats} repeat(s) per order = {len(plan.orders) * plan.repeats} runs per (case, contestant))"
         ),
+        RUN_COUNT_CONFIRMATION_NOTE,
     )
     return StagedPilotPlan(
         match_plan=plan,
