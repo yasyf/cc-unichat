@@ -2147,3 +2147,749 @@ async def test_stop_head_drift_checks_actual_new_head_in_plugin_and_handles_unkn
         assert Log(db_path).replay(rebuild=True) == d.state
     finally:
         await _close(d)
+
+
+async def test_123234_stacked_lower_pr_events_never_affect_stopped_upper_pr(tmp_path: Path) -> None:
+    h1, h2, clock = "1" * 40, "2" * 40, [1000.0]
+    db_path = tmp_path / "stacked-isolation.db"
+    d = Daemon(Log(db_path), _noop_executors(), now=lambda: clock[0])
+    try:
+        # Set up upper PR (#2, base="stack-base") in lane-a and lower PR (#1, branch="stack-base") in live lane-b.
+        d.submit("budget.configured", BUDGET, DEFAULT)
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.configured", "lane-b", {"channel": "C2"})
+        d.submit("lane.configured", "lane-ops", {"channel": "C3"})
+
+        d.submit("lane.asked", "lane-b", {"text": "lower"})
+        ask_b = next(a.id for a in d.state.live(Ask) if a.lane == "lane-b")
+        d.submit("run.ended", d.state["lane-b"].run, {"outcome": "ok"})
+        d.submit("task", ask_b, {"brief": "open lower", "role": "research"})
+        rid_b = next(r.id for r in d.state.live(Run) if r.lane == "lane-b" and r.role == "research")
+        d.submit("change.reported", "o/r#1", {"run": rid_b, "head": h1})
+        lower_read = {
+            "asked": h1,
+            "head": h1,
+            "state": "open",
+            "title": "lower",
+            "body": "",
+            "base": "main",
+            "branch": "stack-base",
+            "files": ["a.py"],
+            "comments": [],
+            "checks": {"ci": "success"},
+            "node": "PR_1",
+            "home": "o/r",
+        }
+        d.submit("change.read", "o/r#1", lower_read)
+        d.submit("change.graded", "o/r#1", {"head": h1, "read": h1, "kind": None, "verdict": "green"})
+        d.submit("decision.answered", f"o/r#1@{h1[:7]}", {"answer": "Merge", "head": h1, "source": "slack"})
+        d.submit("change.landing", "o/r#1", {"head": h1})
+        d.submit("run.ended", rid_b, {"outcome": "ok"})
+        while d.state["lane-b"].run:
+            d.submit("run.ended", d.state["lane-b"].run, {"outcome": "ok"})
+
+        d.submit("lane.asked", "lane-a", {"text": "upper"})
+        ask_a = next(a.id for a in d.state.live(Ask) if a.lane == "lane-a")
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        d.submit("task", ask_a, {"brief": "open upper", "role": "research"})
+        rid_a = next(r.id for r in d.state.live(Run) if r.lane == "lane-a" and r.role == "research")
+        d.submit("change.reported", "o/r#2", {"run": rid_a, "head": h2})
+        upper_read = {
+            "asked": h2,
+            "head": h2,
+            "state": "open",
+            "title": "upper",
+            "body": "",
+            "base": "stack-base",
+            "branch": "stack-top",
+            "files": ["b.py"],
+            "comments": [],
+            "checks": {"ci": "success"},
+            "node": "PR_2",
+            "home": "o/r",
+        }
+        d.submit("change.read", "o/r#2", upper_read)
+        d.submit("change.graded", "o/r#2", {"head": h2, "read": h2, "kind": None, "verdict": "green"})
+        d.submit("decision.answered", f"o/r#2@{h2[:7]}", {"answer": "Merge", "head": h2, "source": "slack"})
+        d.submit("change.landing", "o/r#2", {"head": h2})
+        d.submit("run.ended", rid_a, {"outcome": "ok"})
+        while d.state["lane-a"].run:
+            d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+
+        rep = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})
+        crun = next(r.id for r in d.state.live(Run) if r.about == rep["cleanup"])
+        d.submit("run.ended", crun, {"outcome": "ok"})
+        while d.state["lane-ops"].run:
+            d.submit("run.ended", d.state["lane-ops"].run, {"outcome": "ok"})
+        d.log.db.execute("delete from outbox")
+
+        upper_before = d.state["o/r#2"]
+        assert upper_before.open and upper_before.queued == h2 and upper_before.verified is False
+        _advance_clock(d, clock, 1500.0)
+
+        # Every kind of lower PR event MUST leave stopped upper PR completely untouched!
+        d.submit("change.read", "o/r#1", lower_read | {"queued": False})
+        d.submit("change.read", "o/r#1", lower_read | {"queued": True})
+        d.submit("change.read", "o/r#1", lower_read | {"queued": None})
+        d.submit("effect.failed", "99.0", {"kind": "change.read", "change": "o/r#1", "head": h1, "error": "503"})
+        d.submit(
+            "github",
+            "o/r",
+            {
+                "guid": "low-deq",
+                "event": "pull_request",
+                "action": "dequeued",
+                "numbers": [1],
+                "head": h1,
+                "state": "open",
+            },
+        )
+        d.submit("change.landing", "o/r#1", {"head": h1, "error": "evicted"})
+        d.submit("change.reported", "o/r#1", {"ready": False, "why": "hold lower"})
+        d.submit("change.reported", "o/r#1", {"head": h1, "ready": True})
+        d.submit(
+            "github",
+            "o/r",
+            {
+                "guid": "low-mrg",
+                "event": "pull_request",
+                "action": "closed",
+                "numbers": [1],
+                "head": h1,
+                "state": "merged",
+            },
+        )
+
+        assert d.state["o/r#2"] == upper_before
+        assert d.state["lane-ops"].run is None and d.state["lane-a"].run is None
+        assert not any(
+            e.kind in ("enqueue", "withdraw") and e.data.get("change") == "o/r#2" for _, e in d.log.pending()
+        )
+        assert not any(e.kind == "change.read" and e.data.get("change") == "o/r#2" for _, e in d.log.pending())
+
+        # Defense-in-depth: direct advance() with another PR's queue evidence never alters stopped PR.
+        for bad_ev in (
+            Event(d.state.seq + 1, clock[0], "change.read", "o/r#1", lower_read | {"queued": False}),
+            Event(d.state.seq + 1, clock[0], "change.read", "o/r#1", lower_read | {"queued": True}),
+            Event(d.state.seq + 1, clock[0], "change.read", "o/r#1", lower_read | {"queued": None}),
+            Event(
+                d.state.seq + 1,
+                clock[0],
+                "effect.failed",
+                "99.1",
+                {"kind": "change.read", "change": "o/r#1", "head": h1, "error": "503"},
+            ),
+        ):
+            st2, eff2 = changes.advance(d.state, bad_ev, d.state["o/r#2"], [])
+            assert st2["o/r#2"].open and st2["o/r#2"].queued == h2 and st2["o/r#2"].verified is False
+            assert st2["o/r#2"].unverified is None and eff2 == []
+
+        # Only o/r#2's own fresh read verifies and later removes it.
+        d.submit("change.read", "o/r#2", upper_read | {"queued": True})
+        assert d.state["o/r#2"].open and d.state["o/r#2"].verified is True and d.state["lane-ops"].run is None
+        d.submit("change.read", "o/r#2", upper_read | {"queued": False})
+        assert not d.state["o/r#2"].open and d.state["o/r#2"].queued is None and d.state["lane-ops"].run is not None
+        assert d.state["lane-a"].run is None
+        assert dangling(d.state) == [] and stalled(d.state) == []
+        assert Log(db_path).replay(rebuild=True) == d.state
+    finally:
+        await _close(d)
+
+
+async def test_123234_same_head_enqueue_sequence_correlation_stopped_and_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h1, h2, clock = "1" * 40, "2" * 40, [1000.0]
+    land_calls: list[str] = []
+
+    async def fake_land(self: Repo, change: Change, admin: bool = False) -> str | None:
+        land_calls.append(change.head)
+        return None
+
+    async def fake_gh(*argv: str) -> str:
+        return _gql_pr(argv[-1], head=h1, state="OPEN", in_mq=False, auto={"enabledAt": "2026-12-11T00:00:00Z"})
+
+    monkeypatch.setattr(Repo, "land", fake_land)
+    monkeypatch.setattr(changes, "gh", fake_gh)
+
+    # 1. Stopped lane: enqueue #1 (seq A, H1) -> undo -> re-enqueue #2 (seq B, SAME H1) -> Stop.
+    #    Late receipts/effect from #1 NEVER settle #2, hold, drop, or withdraw!
+    db1 = tmp_path / "seq-stopped.db"
+    d1 = Daemon(Log(db1), _noop_executors(), now=lambda: clock[0])
+    try:
+        pr_id = await _setup_live_approved_pending_enqueue(d1, head=h1)
+        seq1 = d1.state[pr_id].enqueue_seq
+        enq1_id, enq1_eff = next((eid, e) for eid, e in d1.log.pending() if e.kind == "enqueue")
+        assert enq1_eff.data["seq"] == seq1
+
+        d1.submit("decision.undone", f"{pr_id}@{h1[:7]}", {})
+        assert d1.state[pr_id].queued is None
+        d1.submit("decision.answered", f"{pr_id}@{h1[:7]}", {"answer": "Merge", "head": h1, "source": "slack"})
+        seq2 = d1.state[pr_id].enqueue_seq
+        assert seq2 > seq1 and d1.state[pr_id].queued == h1 and d1.state[pr_id].landed_seq < seq2
+        enq2_id, enq2_eff = next(
+            (eid, e) for eid, e in d1.log.pending() if e.kind == "enqueue" and e.data.get("seq") == seq2
+        )
+        for t in list(d1.running):
+            t.cancel()
+        if d1.running:
+            await asyncio.gather(*list(d1.running), return_exceptions=True)
+
+        rep = d1.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})
+        crun = next(r.id for r in d1.state.live(Run) if r.about == rep["cleanup"])
+        d1.submit("run.ended", crun, {"outcome": "ok"})
+        while d1.state["lane-ops"].run:
+            d1.submit("run.ended", d1.state["lane-ops"].run, {"outcome": "ok"})
+        d1.log.db.execute("delete from outbox")
+
+        # Running stale enqueue #1 effect does NOT call Repo.land and returns stale with seq1.
+        stale_out = await changes.enqueuing(enq1_id, enq1_eff, d1.state)
+        assert land_calls == [] and stale_out == ("change.landing", pr_id, {"head": h1, "stale": True, "seq": seq1})
+
+        # Every possible late receipt from attempt #1 (same head H1!) is ignored while #2 is unsettled.
+        for payload in (
+            {"head": h1, "seq": seq1},
+            {"head": h1, "seq": seq1, "stale": True},
+            {"head": h1, "seq": seq1, "error": "TimeoutError()"},
+            {"head": h1, "seq": seq1, "held": "conflicts", "holder": changes.CONFLICT},
+        ):
+            d1.submit("change.landing", pr_id, payload)
+        d1.submit(
+            "effect.failed",
+            enq1_id,
+            {"kind": "enqueue", "change": pr_id, "head": h1, "seq": seq1, "error": "TimeoutError()"},
+        )
+        assert d1.state[pr_id].open and d1.state[pr_id].queued == h1 and d1.state[pr_id].ready is True
+        assert d1.state[pr_id].enqueue_seq == seq2 and d1.state[pr_id].landed_seq < seq2
+        assert d1.state["lane-ops"].run is None and d1.state["lane-a"].run is None
+        assert not any(e.kind in ("enqueue", "withdraw") for _, e in d1.log.pending())
+
+        # Pre-settle absent read STILL cannot close because #2 has not settled!
+        d1.submit(
+            "change.read",
+            pr_id,
+            {
+                "asked": h1,
+                "head": h1,
+                "state": "open",
+                "queued": False,
+                "read_seq": d1.state.seq,
+                "title": "feat",
+                "body": "",
+                "base": "main",
+                "branch": "feat",
+                "files": ["app.py"],
+                "comments": [],
+                "checks": {"ci": "success"},
+            },
+        )
+        assert d1.state[pr_id].open and d1.state[pr_id].queued == h1 and d1.state["lane-ops"].run is None
+
+        # Now attempt #2 executes and settles -> emits fresh read -> confirms monitored!
+        d1.executors = _noop_executors(**{"enqueue": changes.enqueuing, "change.read": changes.reading})
+        d1.spawn(enq2_id, enq2_eff)
+        await asyncio.wait_for(_wait_tasks(d1), timeout=2.0)
+        assert land_calls == [h1]
+        assert d1.state[pr_id].open and d1.state[pr_id].landed_seq >= seq2 and d1.state[pr_id].verified is True
+        assert d1.state["lane-ops"].run is None and d1.state["lane-a"].run is None
+        assert Log(db1).replay(rebuild=True) == d1.state
+    finally:
+        await _close(d1)
+
+    # 2. Live lane: late receipts from attempt #1 never disturb same-head attempt #2 or clobber new-head H2!
+    db2 = tmp_path / "seq-live.db"
+    d2 = Daemon(Log(db2), _noop_executors(), now=lambda: clock[0])
+    try:
+        pr_id = await _setup_live_approved_pending_enqueue(d2, head=h1)
+        seq1 = d2.state[pr_id].enqueue_seq
+        d2.submit("decision.undone", f"{pr_id}@{h1[:7]}", {})
+        d2.submit("decision.answered", f"{pr_id}@{h1[:7]}", {"answer": "Merge", "head": h1, "source": "slack"})
+        seq2 = d2.state[pr_id].enqueue_seq
+        while d2.state["lane-a"].run:
+            d2.submit("run.ended", d2.state["lane-a"].run, {"outcome": "ok"})
+        d2.log.db.execute("delete from outbox")
+
+        for payload in (
+            {"head": h1, "seq": seq1},
+            {"head": h1, "seq": seq1, "stale": True},
+            {"head": h1, "seq": seq1, "error": "500"},
+            {"head": h1, "seq": seq1, "held": "conflicts", "holder": changes.CONFLICT},
+        ):
+            d2.submit("change.landing", pr_id, payload)
+        assert d2.state[pr_id].queued == h1 and d2.state[pr_id].ready is True and d2.state[pr_id].landed_seq < seq2
+        assert d2.state["lane-a"].run is None and not any(e.kind == "withdraw" for _, e in d2.log.pending())
+
+        # Move to H2 and re-enqueue H2: late ok receipt for H1 MUST NOT emit withdraw (would kill H2 auto-merge)!
+        d2.submit(
+            "github",
+            "o/r",
+            {
+                "guid": "mv-h2",
+                "event": "pull_request",
+                "action": "synchronize",
+                "numbers": [2],
+                "head": h2,
+                "state": "open",
+            },
+        )
+        d2.submit(
+            "change.read",
+            pr_id,
+            {
+                "asked": h2,
+                "head": h2,
+                "state": "open",
+                "title": "feat",
+                "body": "",
+                "base": "main",
+                "branch": "feat",
+                "files": ["app.py"],
+                "comments": [],
+                "checks": {"ci": "success"},
+            },
+        )
+        d2.submit("change.graded", pr_id, {"head": h2, "read": h2, "kind": None, "verdict": "green"})
+        d2.submit(
+            "judge.answered",
+            pr_id,
+            {
+                "question": "compatible",
+                "tap": d2.state[pr_id].tap["seq"],
+                "approved": h1,
+                "head": h2,
+                "compatible": True,
+            },
+        )
+        assert d2.state[pr_id].queued == h2
+        d2.log.db.execute("delete from outbox")
+        d2.submit("change.landing", pr_id, {"head": h1, "seq": seq1})
+        assert d2.state[pr_id].queued == h2 and not any(e.kind == "withdraw" for _, e in d2.log.pending())
+        assert Log(db2).replay(rebuild=True) == d2.state
+    finally:
+        await _close(d2)
+
+
+@pytest.mark.parametrize(
+    "mode", ["land_timeout", "executor_timeout", "land_error", "stale_while_queued", "held_while_queued"]
+)
+async def test_123234_error_stale_held_timeout_never_prove_absence_and_dequeued_confirms_via_fresh_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    head, clock = "a" * 40, [1000.0]
+    gql_state: dict[str, Any] = {
+        "state": "OPEN",
+        "head": head,
+        "in_mq": False,
+        "auto": {"enabledAt": "2026-12-11T00:00:00Z"},
+    }
+
+    async def fake_gh(*argv: str) -> str:
+        return _gql_pr(argv[-1], **gql_state)
+
+    async def custom_land(self: Repo, change: Change, admin: bool = False) -> str | None:
+        if mode == "land_timeout":
+            raise TimeoutError("gh pr merge timed out after GitHub enabled auto-merge")
+        if mode == "land_error":
+            raise RuntimeError("502 Bad Gateway after GitHub enabled auto-merge")
+        if mode == "held_while_queued":
+            return "It conflicts with main and needs a rebase."
+        return None
+
+    async def timeout_executor(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        raise TimeoutError("enqueue executor timed out")
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+    monkeypatch.setattr(Repo, "land", custom_land)
+
+    db_path = tmp_path / f"never-absent-{mode}.db"
+    d = Daemon(Log(db_path), _noop_executors(), now=lambda: clock[0])
+    try:
+        pr_id = await _setup_live_approved_pending_enqueue(d, head=head)
+        enq_id, enq_eff = next((eid, e) for eid, e in d.log.pending() if e.kind == "enqueue")
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+
+        rep = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})
+        crun = next(r.id for r in d.state.live(Run) if r.about == rep["cleanup"])
+        d.submit("run.ended", crun, {"outcome": "ok"})
+        while d.state["lane-ops"].run:
+            d.submit("run.ended", d.state["lane-ops"].run, {"outcome": "ok"})
+
+        if mode == "stale_while_queued":
+            # Red check before enqueue executes makes enqueue return stale=True even though GitHub still has auto-merge!
+            d.submit(
+                "github",
+                "o/r",
+                {"guid": "red-1", "event": "check_run", "numbers": [2], "head": head, "check": {"ci": "failure"}},
+            )
+            assert d.state[pr_id].fresh is False
+
+        # Unsettled dequeued webhook MUST NOT close or emit a racing read!
+        d.log.db.execute("delete from outbox")
+        d.submit(
+            "github",
+            "o/r",
+            {
+                "guid": "deq-unsettled",
+                "event": "pull_request",
+                "action": "dequeued",
+                "numbers": [2],
+                "head": head,
+                "state": "open",
+            },
+        )
+        assert d.state[pr_id].open and not any(e.kind == "change.read" for _, e in d.log.pending())
+
+        enq_exec = timeout_executor if mode == "executor_timeout" else changes.enqueuing
+        d.executors = _noop_executors(**{"enqueue": enq_exec, "change.read": changes.reading})
+        d.spawn(enq_id, enq_eff)
+        await asyncio.wait_for(_wait_tasks(d), timeout=2.0)
+
+        # Current attempt settled, fresh read saw auto-merge STILL enabled -> PR stays OPEN & MONITORED!
+        assert d.state[pr_id].open and d.state[pr_id].queued == head
+        assert d.state[pr_id].landed_seq >= d.state[pr_id].enqueue_seq
+        assert d.state[pr_id].verified is True and changes.queue_status(d.state[pr_id]) == "monitored"
+        assert d.state["lane-ops"].run is None and d.state["lane-a"].run is None
+        assert not any(e.kind in ("enqueue", "withdraw") for _, e in d.log.pending())
+
+        # Delayed/stale dequeued webhook while auto-merge is STILL enabled on GitHub -> fresh read keeps it monitored!
+        d.submit(
+            "github",
+            "o/r",
+            {
+                "guid": "deq-still-auto",
+                "event": "pull_request",
+                "action": "dequeued",
+                "numbers": [2],
+                "head": head,
+                "state": "open",
+            },
+        )
+        await asyncio.wait_for(_wait_tasks(d), timeout=2.0)
+        assert d.state[pr_id].open and d.state[pr_id].verified is True
+        assert d.state["lane-ops"].run is None and d.state["lane-a"].run is None
+
+        # Genuine dequeue (both merge queue and auto-merge disabled) -> dequeued webhook triggers fresh read -> closes!
+        gql_state |= {"in_mq": False, "auto": None}
+        d.submit(
+            "github",
+            "o/r",
+            {
+                "guid": "deq-real",
+                "event": "pull_request",
+                "action": "dequeued",
+                "numbers": [2],
+                "head": head,
+                "state": "open",
+            },
+        )
+        await asyncio.wait_for(_wait_tasks(d), timeout=2.0)
+        assert not d.state[pr_id].open and d.state[pr_id].queued is None
+        assert d.state["lane-ops"].run is not None and d.state["lane-a"].run is None
+        assert not any(e.kind in ("enqueue", "withdraw") for _, e in d.log.pending())
+        assert Log(db_path).replay(rebuild=True) == d.state
+    finally:
+        await _close(d)
+
+
+async def test_123234_out_of_order_reads_and_pre_stop_absent_read_ignored(tmp_path: Path) -> None:
+    h1, h2, clock = "1" * 40, "2" * 40, [1000.0]
+    db_path = tmp_path / "ooo-reads.db"
+    d = Daemon(Log(db_path), _noop_executors(), now=lambda: clock[0])
+    try:
+        pr_id = await _setup_live_approved_pending_enqueue(d, head=h1)
+        d.submit("change.landing", pr_id, {"head": h1, "seq": d.state[pr_id].enqueue_seq})
+        pre_stop_seq = d.state.seq
+        assert pre_stop_seq >= d.state[pr_id].landed_seq
+
+        rep = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})
+        crun = next(r.id for r in d.state.live(Run) if r.about == rep["cleanup"])
+        d.submit("run.ended", crun, {"outcome": "ok"})
+        while d.state["lane-ops"].run:
+            d.submit("run.ended", d.state["lane-ops"].run, {"outcome": "ok"})
+        d.log.db.execute("delete from outbox")
+
+        base = {
+            "asked": h1,
+            "head": h1,
+            "state": "open",
+            "title": "feat",
+            "body": "",
+            "base": "main",
+            "branch": "feat",
+            "files": ["app.py"],
+            "comments": [],
+            "checks": {"ci": "success"},
+        }
+
+        # 1. Pre-Stop absent read (read_seq >= landed_seq but < stopped_seq) MUST NOT close!
+        d.submit("change.read", pr_id, base | {"queued": False, "read_seq": pre_stop_seq})
+        assert d.state[pr_id].open and d.state[pr_id].queued == h1 and d.state["lane-ops"].run is None
+
+        # 2. Apply newer post-Stop positive read (read_seq = s2) -> monitored.
+        s1 = d.state.seq
+        d.submit("reacted", "noop", {})
+        s2 = d.state.seq
+        assert s2 > s1 >= d.state["lane-a"].stopped_seq
+        d.submit("change.read", pr_id, base | {"queued": True, "read_seq": s2})
+        assert d.state[pr_id].open and d.state[pr_id].verified is True and d.state[pr_id].read_seq == s2
+
+        # 3. Older out-of-order reads (read_seq = s1 < s2) are COMPLETELY ignored:
+        #    absent, unknown, gone, drifted head, or failed read cannot overwrite newer s2!
+        d.submit("change.read", pr_id, base | {"queued": False, "checks": {"ci": "failure"}, "read_seq": s1})
+        d.submit("change.read", pr_id, base | {"queued": None, "read_seq": s1})
+        d.submit("change.read", pr_id, base | {"head": h2, "queued": False, "read_seq": s1})
+        d.submit("change.read", pr_id, {"asked": h1, "head": h1, "gone": True, "read_seq": s1})
+        d.submit(
+            "effect.failed",
+            "old-read.0",
+            {"kind": "change.read", "change": pr_id, "head": h1, "read_seq": s1, "error": "503"},
+        )
+        chg = d.state[pr_id]
+        assert chg.open and chg.head == h1 and chg.queued == h1 and chg.verified is True
+        assert chg.checks == {"ci": "success"} and chg.unverified is None and chg.read_seq == s2
+        assert d.state["lane-ops"].run is None and d.state["lane-a"].run is None
+
+        # 4. Newer read failure (read_seq = s4) flips to unknown and alerts once; older s3 positive read is ignored!
+        s3 = d.state.seq
+        d.submit("reacted", "noop2", {})
+        s4 = d.state.seq
+        d.submit(
+            "effect.failed",
+            "new-read.0",
+            {"kind": "change.read", "change": pr_id, "head": h1, "read_seq": s4, "error": "503"},
+        )
+        assert (
+            d.state[pr_id].verified is False and d.state[pr_id].read_seq == s4 and d.state["lane-ops"].run is not None
+        )
+        d.submit("run.ended", d.state["lane-ops"].run, {"outcome": "ok"})
+        d.submit("change.read", pr_id, base | {"queued": True, "read_seq": s3})
+        assert d.state[pr_id].verified is False and d.state[pr_id].read_seq == s4 and d.state["lane-ops"].run is None
+
+        # 5. Fresh read >= s4 confirms removal -> closes and notifies owner once!
+        d.submit("change.read", pr_id, base | {"queued": False, "read_seq": d.state.seq})
+        assert not d.state[pr_id].open and d.state[pr_id].queued is None and d.state["lane-ops"].run is not None
+        assert Log(db_path).replay(rebuild=True) == d.state
+    finally:
+        await _close(d)
+
+
+@pytest.mark.parametrize("stopped_before_upgrade", [True, False])
+async def test_123234_pending_legacy_outbox_enqueue_on_upgrade_and_stale_withdraw_after_reenqueue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped_before_upgrade: bool
+) -> None:
+    h1, h2, clock = "a" * 40, "b" * 40, [1000.0]
+    gql_state: dict[str, Any] = {"state": "OPEN", "head": h1, "in_mq": False, "auto": None}
+    land_calls: list[str] = []
+    withdraw_calls: list[str] = []
+
+    async def fake_gh(*argv: str) -> str:
+        return _gql_pr(argv[-1], **gql_state)
+
+    async def fake_land(self: Repo, change: Change, admin: bool = False) -> str | None:
+        land_calls.append(change.head)
+        gql_state["auto"] = {"enabledAt": "2026-12-11T00:00:00Z"}
+        return None
+
+    async def fake_withdraw(self: Repo, change: Change) -> None:
+        withdraw_calls.append(change.head)
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+    monkeypatch.setattr(Repo, "land", fake_land)
+    monkeypatch.setattr(Repo, "withdraw", fake_withdraw)
+
+    # 1. Pending legacy outbox enqueue (no "seq" in outbox data, pre-upgrade saved Change/Lane without new fields).
+    db_upg = tmp_path / f"legacy-enq-{stopped_before_upgrade}.db"
+    d1 = Daemon(Log(db_upg), _noop_executors(), now=lambda: clock[0])
+    try:
+        pr_id = await _setup_live_approved_pending_enqueue(d1, head=h1)
+        enq_id, enq_eff = next((eid, e) for eid, e in d1.log.pending() if e.kind == "enqueue")
+        for t in list(d1.running):
+            t.cancel()
+        if d1.running:
+            await asyncio.gather(*list(d1.running), return_exceptions=True)
+
+        if stopped_before_upgrade:
+            rep = d1.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})
+            crun = next(r.id for r in d1.state.live(Run) if r.about == rep["cleanup"])
+            d1.submit("run.ended", crun, {"outcome": "ok"})
+            while d1.state["lane-ops"].run:
+                d1.submit("run.ended", d1.state["lane-ops"].run, {"outcome": "ok"})
+
+        # Emulate pre-upgrade DB: strip new fields from saved Change/Lane/schema and strip "seq" from outbox enqueue.
+        saved_pr = json.loads(d1.log.db.execute("select data from subjects where id = ?", (pr_id,)).fetchone()[0])
+        for f in ("verified", "unverified", "drifted", "enqueue_seq", "landed_seq", "read_seq"):
+            saved_pr.pop(f, None)
+        saved_lane = json.loads(d1.log.db.execute("select data from subjects where id = ?", ("lane-a",)).fetchone()[0])
+        saved_lane.pop("stopped_seq", None)
+        saved_schema = json.loads(d1.log.db.execute("select value from state where key = 'schema'").fetchone()[0])
+        for f in ("verified", "unverified", "drifted", "enqueue_seq", "landed_seq", "read_seq"):
+            saved_schema["Change"].pop(f, None)
+        saved_schema["Lane"].pop("stopped_seq", None)
+        legacy_outbox_data = json.dumps({"change": pr_id, "head": h1})
+        with d1.log.db:
+            d1.log.db.execute("delete from outbox")
+            d1.log.db.execute("insert into outbox values (?, 'enqueue', ?)", (enq_id, legacy_outbox_data))
+            d1.log.db.execute("update subjects set data = ? where id = ?", (json.dumps(saved_pr), pr_id))
+            d1.log.db.execute("update subjects set data = ? where id = ?", (json.dumps(saved_lane), "lane-a"))
+            d1.log.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved_schema),))
+    finally:
+        await _close(d1)
+
+    d2 = Daemon(
+        Log(db_upg),
+        _noop_executors(
+            **{"enqueue": changes.enqueuing, "withdraw": changes.enqueuing, "change.read": changes.reading}
+        ),
+        now=lambda: clock[0],
+    )
+    try:
+        assert d2.state[pr_id].enqueue_seq == 0 and d2.state[pr_id].landed_seq == 0
+        d2.started()
+        assert d2.state[pr_id].enqueue_seq > 0 and d2.state[pr_id].landed_seq < d2.state[pr_id].enqueue_seq
+        if not stopped_before_upgrade:
+            rep = d2.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})
+            crun = next(r.id for r in d2.state.live(Run) if r.about == rep["cleanup"])
+            d2.submit("run.ended", crun, {"outcome": "ok"})
+            while d2.state["lane-ops"].run:
+                d2.submit("run.ended", d2.state["lane-ops"].run, {"outcome": "ok"})
+            # Stop must not emit a racing read while legacy enqueue is unsettled.
+            assert not any(e.kind == "change.read" for _, e in d2.log.pending())
+
+        # Pre-settle absent read MUST NOT close PR while legacy outbox enqueue is still pending!
+        k, s, pre_absent = await changes.reading("pre", Effect("change.read", {"change": pr_id, "head": h1}), d2.state)
+        assert pre_absent["queued"] is False
+        d2.submit(k, s, pre_absent)
+        assert d2.state[pr_id].open and d2.state[pr_id].queued == h1 and d2.state["lane-ops"].run is None
+
+        # Resume executes legacy outbox enqueue -> lands, settles, reads fresh -> monitored!
+        d2.resume()
+        await asyncio.wait_for(_wait_tasks(d2), timeout=2.0)
+        assert land_calls == [h1]
+        assert d2.state[pr_id].open and d2.state[pr_id].landed_seq >= d2.state[pr_id].enqueue_seq
+        assert d2.state[pr_id].verified is True and d2.state["lane-ops"].run is None
+
+        # Later genuine dequeue closes cleanly!
+        gql_state |= {"in_mq": False, "auto": None}
+        _advance_clock(d2, clock, d2.state[pr_id].wait.deadline)
+        d2.submit("deadline.fired", pr_id, {"deadline": clock[0]})
+        await asyncio.wait_for(_wait_tasks(d2), timeout=2.0)
+        assert not d2.state[pr_id].open and d2.state["lane-ops"].run is not None and d2.state["lane-a"].run is None
+    finally:
+        await _close(d2)
+
+    if not stopped_before_upgrade:
+        return
+
+    # 2. Stale withdraw after re-enqueue (same head H1 + new head H2, live + stopped + restart + legacy outbox)!
+    db_wd = tmp_path / "stale-withdraw.db"
+    d3 = Daemon(Log(db_wd), _noop_executors(), now=lambda: clock[0])
+    try:
+        pr_id = await _setup_live_approved_pending_enqueue(d3, head=h1)
+        d3.submit("change.landing", pr_id, {"head": h1, "seq": d3.state[pr_id].enqueue_seq})
+        d3.log.db.execute("delete from outbox")
+
+        # Undo emits withdraw (held pending in outbox), then re-approve re-enqueues SAME head H1!
+        d3.submit("decision.undone", f"{pr_id}@{h1[:7]}", {})
+        wd1_id, wd1_eff = next((eid, e) for eid, e in d3.log.pending() if e.kind == "withdraw")
+        d3.submit("decision.answered", f"{pr_id}@{h1[:7]}", {"answer": "Merge", "head": h1, "source": "slack"})
+        enq2_id, enq2_eff = next((eid, e) for eid, e in d3.log.pending() if e.kind == "enqueue")
+        for t in list(d3.running):
+            t.cancel()
+        if d3.running:
+            await asyncio.gather(*list(d3.running), return_exceptions=True)
+
+        # Executing stale withdraw (new seq AND legacy outbox form without "seq") MUST NOT call Repo.withdraw!
+        d3.executors = _noop_executors(**{"withdraw": changes.enqueuing, "enqueue": changes.enqueuing})
+        d3.spawn(wd1_id, wd1_eff)
+        d3.spawn(wd1_id, Effect("withdraw", {"change": pr_id, "head": h1}))
+        await asyncio.wait_for(_wait_tasks(d3), timeout=2.0)
+        assert withdraw_calls == [] and d3.state[pr_id].queued == h1 and d3.state.defects == {}
+
+        # Move to H2 (emits withdraw for H1, held pending), then approve & re-enqueue H2 -> Stop -> restart!
+        d3.log.db.execute("delete from outbox")
+        d3.submit("change.landing", pr_id, {"head": h1, "seq": enq2_eff.data["seq"]})
+        d3.submit(
+            "github",
+            "o/r",
+            {
+                "guid": "mv2",
+                "event": "pull_request",
+                "action": "synchronize",
+                "numbers": [2],
+                "head": h2,
+                "state": "open",
+            },
+        )
+        wd2_id, wd2_eff = next((eid, e) for eid, e in d3.log.pending() if e.kind == "withdraw")
+        d3.submit(
+            "change.read",
+            pr_id,
+            {
+                "asked": h2,
+                "head": h2,
+                "state": "open",
+                "title": "feat",
+                "body": "",
+                "base": "main",
+                "branch": "feat",
+                "files": ["app.py"],
+                "comments": [],
+                "checks": {"ci": "success"},
+            },
+        )
+        d3.submit("change.graded", pr_id, {"head": h2, "read": h2, "kind": None, "verdict": "green"})
+        d3.submit(
+            "judge.answered",
+            pr_id,
+            {
+                "question": "compatible",
+                "tap": d3.state[pr_id].tap["seq"],
+                "approved": h1,
+                "head": h2,
+                "compatible": True,
+            },
+        )
+        assert d3.state[pr_id].queued == h2
+        enq3_id, enq3_eff = next(
+            (eid, e) for eid, e in d3.log.pending() if e.kind == "enqueue" and e.data["head"] == h2
+        )
+        for t in list(d3.running):
+            t.cancel()
+        if d3.running:
+            await asyncio.gather(*list(d3.running), return_exceptions=True)
+
+        rep = d3.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})
+        crun = next(r.id for r in d3.state.live(Run) if r.about == rep["cleanup"])
+        d3.submit("run.ended", crun, {"outcome": "ok"})
+        while d3.state["lane-ops"].run:
+            d3.submit("run.ended", d3.state["lane-ops"].run, {"outcome": "ok"})
+        # Keep stale withdraw (wd2) and current enqueue (enq3) in outbox across restart!
+        with d3.log.db:
+            d3.log.db.execute("delete from outbox")
+            d3.log.db.execute("insert into outbox values (?, 'withdraw', ?)", (wd2_id, json.dumps(wd2_eff.data)))
+            d3.log.db.execute("insert into outbox values (?, 'enqueue', ?)", (enq3_id, json.dumps(enq3_eff.data)))
+    finally:
+        await _close(d3)
+
+    gql_state = {"state": "OPEN", "head": h2, "in_mq": False, "auto": None}
+    land_calls.clear()
+    d4 = Daemon(
+        Log(db_wd),
+        _noop_executors(
+            **{"withdraw": changes.enqueuing, "enqueue": changes.enqueuing, "change.read": changes.reading}
+        ),
+        now=lambda: clock[0],
+    )
+    try:
+        d4.started()
+        d4.resume()
+        await asyncio.wait_for(_wait_tasks(d4), timeout=2.0)
+        assert withdraw_calls == [] and land_calls == [h2]
+        assert d4.state[pr_id].open and d4.state[pr_id].queued == h2 and d4.state[pr_id].verified is True
+        assert d4.state["lane-ops"].run is None and d4.state["lane-a"].run is None and d4.state.defects == {}
+        assert Log(db_wd).replay(rebuild=True) == d4.state
+    finally:
+        await _close(d4)
