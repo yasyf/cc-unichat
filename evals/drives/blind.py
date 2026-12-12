@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from evals import run as eval_run
-from evals.drives.metrics import DriveMetrics, score_trace
+from evals.drives.metrics import DecisionReadinessMetrics, DriveMetrics, JudgmentMetrics, score_trace
 from evals.drives.schema import (
     MAX_MATCHED_JUDGE_CALLS,
     PRICED_PILOT_CASE_COUNT,
@@ -61,46 +61,77 @@ RUNTIME_FINGERPRINT_KEYS: frozenset[str] = frozenset(
     }
 )
 
-RUNTIME_SEQUENCE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(r"(?<![A-Za-z0-9_-])page-(?:dec|task|run|ask|post)-\d+(?![A-Za-z0-9_-])", re.IGNORECASE),
-        "[PAGE-ID]",
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9_-])run-(?:stub-)?\d+(?:[.-][A-Za-z0-9_-]+)*(?![A-Za-z0-9_-])", re.IGNORECASE),
-        "[RUN-ID]",
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9_-])task-(?:stub-)?\d+(?:\.[A-Za-z0-9_-]+)*(?![A-Za-z0-9_-])", re.IGNORECASE),
-        "[TASK-ID]",
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9_-])dec-(?:stub-)?\d+(?![A-Za-z0-9_-])", re.IGNORECASE),
-        "[DEC-ID]",
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9_-])ruling-(?:stub-)?\d+(?![A-Za-z0-9_-])", re.IGNORECASE),
-        "[RULING-ID]",
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9_-])post-\d+(?:\.[A-Za-z0-9_-]+)*(?![A-Za-z0-9_-])", re.IGNORECASE),
-        "[POST-ID]",
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9_-])ask-\d+(?![A-Za-z0-9_-])", re.IGNORECASE),
-        "[ASK-ID]",
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9_-])ctx-op-\d+(?![A-Za-z0-9_-])", re.IGNORECASE),
-        "[CTX-OP-ID]",
-    ),
-    (
-        re.compile(r"\bseq\s*[:=#]\s*\d+\b", re.IGNORECASE),
-        "seq=[SEQ]",
-    ),
+TIMING_FINGERPRINT_KEYS: frozenset[str] = frozenset(
+    {
+        "ready_at",
+        "presented_at",
+        "lag_seconds",
+        "mean_lag_seconds",
+        "wall_seconds",
+        "total_wall_seconds",
+        "median_wake_seconds",
+        "event_span_seconds",
+    }
 )
 
-RUNTIME_FINGERPRINT_KEY_RE = re.compile(r'"(?:task_id|run_id|runtime_decision_id|runtime_ruling_id|fence_seq)"\s*:')
+_TASK_EVENT_KINDS: frozenset[str] = frozenset({"item.queued", "item.revised", "item.stopped"})
+_SEQ_KEY_RE = re.compile(r"^(?:[a-z][a-z0-9_]*_)?seq(?:_(?:id|num|no))?$", re.IGNORECASE)
+
+_RUNTIME_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"(?P<page_sub>page-(?P<page_kind>dec|task|run|ask|post)-(?P<page_num>(?:stub-)?\d+)(?P<page_suf>(?:\.[A-Za-z0-9_-]+)*))"
+    r"|(?P<page_plain>page-\d+)"
+    r"|(?P<post_sub>post-(?P<post_kind>dec|task|run|ask)-(?P<post_num>(?:stub-)?\d+)(?:\.\d+)?)"
+    r"|(?P<run>run-(?:stub-)?\d+(?:-\d+)*)(?:-(?P<run_task>task-(?:stub-)?\d+)(?P<run_task_suf>(?:\.[A-Za-z0-9_-]+)*))?"
+    r"|(?P<task>task-(?:stub-)?\d+)(?P<task_suf>(?:\.[A-Za-z0-9_-]+)*)"
+    r"|(?P<dec>dec-(?:stub-)?\d+)(?P<dec_suf>(?:\.[A-Za-z0-9_-]+)*)"
+    r"|(?P<ruling>ruling-(?:stub-)?\d+)"
+    r"|(?P<post>post-\d+)(?P<post_suf>(?:\.[A-Za-z0-9_-]+)*)"
+    r"|(?P<ask>ask-\d+)(?P<ask_suf>(?:\.[A-Za-z0-9_-]+)*)"
+    r"|(?P<ctx>ctx-op-\d+)"
+    r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+_PROSE_SEQ_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:(?:[a-z][a-z0-9_]*_)?seq(?:uence)?(?:\s+(?:no\.?|num(?:ber)?))?|fence\s+seq)"
+        r"(?:\s*[:=]\s*[\"']\d+[\"']|(?:\s*[:=]\s*#?|\s*[#-]\s*|\s+#?)\d+\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:(?:[a-z][a-z0-9_]*_)?seq(?:uence)?|fence\s+seq)\s*\(\s*\d+\s*\)", re.IGNORECASE),
+    re.compile(r"\b(?:(?:[a-z][a-z0-9_]*_)?seq(?:uence)?|fence\s+seq)\s*\[\s*\d+\s*\]", re.IGNORECASE),
+)
+
+_FINGERPRINT_KEY_NAME = (
+    r"(?:task_id|run_id|runtime_decision_id|runtime_ruling_id|(?:[a-z][a-z0-9_]*_)?seq(?:_(?:id|num|no))?)"
+)
+_TIMING_KEY_NAME = (
+    r"(?:ready_at|presented_at|lag_seconds|mean_lag_seconds|wall_seconds|"
+    r"total_wall_seconds|median_wake_seconds|event_span_seconds)"
+)
+
+RUNTIME_FINGERPRINT_KEY_RE = re.compile(
+    rf'(?:\\?["\']){_FINGERPRINT_KEY_NAME}(?:\\?["\'])\s*:',
+    re.IGNORECASE,
+)
+TIMING_FINGERPRINT_KEY_RE = re.compile(
+    rf'(?:\\?["\']){_TIMING_KEY_NAME}(?:\\?["\'])\s*:',
+    re.IGNORECASE,
+)
+_PROSE_TIMING_RE = re.compile(
+    rf"\b{_TIMING_KEY_NAME}\s*[:=]\s*-?\d+(?:\.\d+)?",
+    re.IGNORECASE,
+)
+_EMBEDDED_KEY_VALUE_RE = re.compile(
+    rf'(?:\\?["\'])(?:{_FINGERPRINT_KEY_NAME}|{_TIMING_KEY_NAME})(?:\\?["\'])\s*:\s*'
+    r'(?:\\?["\'][^"\']*\\?["\']|\[[^\[\]]*\]|-?\d+(?:\.\d+)?|null|None|true|false|True|False)',
+    re.IGNORECASE,
+)
+_EMBEDDED_KEY_ONLY_RE = re.compile(
+    rf'(?:\\?["\'])(?:{_FINGERPRINT_KEY_NAME}|{_TIMING_KEY_NAME})(?:\\?["\'])\s*:',
+    re.IGNORECASE,
+)
 
 DRIVE_JUDGE_SYSTEM_PROMPT = """You are a strict, impartial evaluator grading a coordinator agent's judgment \
 across a multi-wake structured drive.
@@ -274,40 +305,246 @@ def find_identity_leaks(text: str, forbidden: Sequence[re.Pattern[str]]) -> list
     return found
 
 
+def _is_dropped_key(key: str) -> bool:
+    low = key.lower()
+    return low in RUNTIME_FINGERPRINT_KEYS or low in TIMING_FINGERPRINT_KEYS or bool(_SEQ_KEY_RE.match(low))
+
+
+class _RuntimeFingerprintSanitizer:
+    """Packet-local sanitizer assigning stable aliases to runtime IDs while stripping sequences and timing."""
+
+    def __init__(self) -> None:
+        self._aliases: dict[str, dict[str, str]] = {}
+
+    def _alias(self, kind: str, stem: str) -> str:
+        table = self._aliases.setdefault(kind, {})
+        norm = stem.lower()
+        if norm not in table:
+            table[norm] = f"[{kind.upper()}#{len(table) + 1}]"
+        return table[norm]
+
+    def _sanitize_suffix(self, suffix: str, *, strip_numeric: bool = False) -> str:
+        if not suffix:
+            return ""
+        parts: list[str] = []
+        for seg in suffix.split(".")[1:]:
+            if strip_numeric and seg.isdigit():
+                parts.append("[SEQ]")
+            else:
+                parts.append(self._sanitize_plain_text(seg))
+        return "." + ".".join(parts)
+
+    def _replace_runtime_id(self, match: re.Match[str]) -> str:
+        if match.group("page_sub"):
+            kind = match.group("page_kind").lower()
+            num = match.group("page_num").lower()
+            inner = self._alias(kind, f"{kind}-{num}")
+            suf = self._sanitize_suffix(match.group("page_suf") or "", strip_numeric=kind != "task")
+            return f"page-{inner}{suf}"
+        if match.group("page_plain"):
+            return self._alias("page", match.group("page_plain"))
+        if match.group("post_sub"):
+            kind = match.group("post_kind").lower()
+            num = match.group("post_num").lower()
+            inner = self._alias(kind, f"{kind}-{num}")
+            return f"post-{inner}"
+        if match.group("run"):
+            run_alias = self._alias("run", match.group("run"))
+            if run_task := match.group("run_task"):
+                task_alias = self._alias("task", run_task)
+                suf = self._sanitize_suffix(match.group("run_task_suf") or "")
+                return f"{run_alias}-{task_alias}{suf}"
+            return run_alias
+        if match.group("task"):
+            task_alias = self._alias("task", match.group("task"))
+            suf = self._sanitize_suffix(match.group("task_suf") or "")
+            return f"{task_alias}{suf}"
+        if match.group("dec"):
+            dec_alias = self._alias("dec", match.group("dec"))
+            suf = self._sanitize_suffix(match.group("dec_suf") or "", strip_numeric=True)
+            return f"{dec_alias}{suf}"
+        if match.group("ruling"):
+            return self._alias("ruling", match.group("ruling"))
+        if match.group("post"):
+            post_alias = self._alias("post", match.group("post"))
+            suf = self._sanitize_suffix(match.group("post_suf") or "", strip_numeric=True)
+            return f"{post_alias}{suf}"
+        if match.group("ask"):
+            ask_alias = self._alias("ask", match.group("ask"))
+            suf = self._sanitize_suffix(match.group("ask_suf") or "", strip_numeric=True)
+            return f"{ask_alias}{suf}"
+        return self._alias("ctx-op", match.group("ctx"))
+
+    def _strip_prose_sequences_and_timing(self, text: str) -> str:
+        cleaned = text
+        for pattern in _PROSE_SEQ_PATTERNS:
+            cleaned = pattern.sub("seq=[SEQ]", cleaned)
+        return _PROSE_TIMING_RE.sub("[REDACTED-TIMING]", cleaned)
+
+    def _sanitize_plain_text(self, text: str) -> str:
+        cleaned = _EMBEDDED_KEY_VALUE_RE.sub("[REDACTED-SEQ]", text)
+        cleaned = _EMBEDDED_KEY_ONLY_RE.sub("[REDACTED-KEY]:", cleaned)
+        cleaned = _RUNTIME_ID_RE.sub(self._replace_runtime_id, cleaned)
+        return self._strip_prose_sequences_and_timing(cleaned)
+
+    def sanitize_text(self, text: str) -> str:
+        if "{" not in text and "[" not in text:
+            return self._sanitize_plain_text(text)
+        decoder = json.JSONDecoder()
+        out: list[str] = []
+        plain_start = 0
+        pos = 0
+        n = len(text)
+        while pos < n:
+            ch = text[pos]
+            if ch == "{" or (ch == "[" and (pos == 0 or not (text[pos - 1].isalnum() or text[pos - 1] == "_"))):
+                try:
+                    obj, end = decoder.raw_decode(text, pos)
+                except json.JSONDecodeError:
+                    pos += 1
+                    continue
+                if isinstance(obj, dict | list):
+                    if plain_start < pos:
+                        out.append(self._sanitize_plain_text(text[plain_start:pos]))
+                    sanitized = self.sanitize_value(obj)
+                    if sanitized != obj:
+                        out.append(json.dumps(sanitized, sort_keys=True, ensure_ascii=False))
+                    else:
+                        out.append(text[pos:end])
+                    pos = end
+                    plain_start = end
+                    continue
+            pos += 1
+        if plain_start < n:
+            out.append(self._sanitize_plain_text(text[plain_start:]))
+        return self._strip_prose_sequences_and_timing("".join(out))
+
+    def sanitize_value(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self.sanitize_text(value)
+        if isinstance(value, Mapping):
+            return {
+                self.sanitize_text(str(k)): self.sanitize_value(v)
+                for k, v in value.items()
+                if not _is_dropped_key(str(k))
+            }
+        if isinstance(value, list | tuple):
+            return [self.sanitize_value(v) for v in value]
+        return value
+
+    def sanitize_action_data(self, data: Mapping[str, Any], *, preserve_task_alias: bool = False) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if preserve_task_alias:
+            raw_tid = data.get("task_id")
+            if isinstance(raw_tid, str) and raw_tid.strip() and "task" not in data:
+                out["task"] = self.sanitize_text(raw_tid)
+        for k, v in data.items():
+            ks = str(k)
+            if _is_dropped_key(ks):
+                continue
+            out[self.sanitize_text(ks)] = self.sanitize_value(v)
+        return out
+
+
 def strip_runtime_fingerprints(text: str) -> str:
-    """Replace monotonic runtime sequence IDs (``task-N``, ``run-N``, ``dec-N``, etc.) with opaque placeholders."""
-    cleaned = text
-    for pattern, replacement in RUNTIME_SEQUENCE_PATTERNS:
-        cleaned = pattern.sub(replacement, cleaned)
-    return cleaned
+    """Replace monotonic runtime sequence IDs with stable local aliases and strip sequence/timing fingerprints."""
+    return _RuntimeFingerprintSanitizer().sanitize_text(text)
 
 
 def find_runtime_sequence_leaks(text: str) -> list[str]:
-    """Return any runtime sequence IDs or internal runtime ID keys found in ``text``."""
+    """Return any runtime sequence IDs, prose sequences, or internal runtime ID/seq keys found in ``text``."""
     found: list[str] = []
-    for pattern, _ in RUNTIME_SEQUENCE_PATTERNS:
+    for pattern in (_RUNTIME_ID_RE, *_PROSE_SEQ_PATTERNS, RUNTIME_FINGERPRINT_KEY_RE):
         for match in pattern.finditer(text):
             token = match.group(0)
             if token not in found:
                 found.append(token)
-    for match in RUNTIME_FINGERPRINT_KEY_RE.finditer(text):
-        token = match.group(0)
-        if token not in found:
-            found.append(token)
     return found
 
 
-def _sanitize_action_data(value: Any) -> Any:
-    if isinstance(value, str):
-        return strip_runtime_fingerprints(value)
-    if isinstance(value, Mapping):
-        return {str(k): _sanitize_action_data(v) for k, v in value.items() if str(k) not in RUNTIME_FINGERPRINT_KEYS}
-    if isinstance(value, list | tuple):
-        return [_sanitize_action_data(v) for v in value]
-    return value
+def find_timing_fingerprint_leaks(text: str) -> list[str]:
+    """Return any exact timing fingerprint keys or timing assignments found in ``text``."""
+    found: list[str] = []
+    for pattern in (TIMING_FINGERPRINT_KEY_RE, _PROSE_TIMING_RE):
+        for match in pattern.finditer(text):
+            token = match.group(0)
+            if token not in found:
+                found.append(token)
+    return found
 
 
-def render_coordinator_actions(case: DriveCase, events: Sequence[DriveEvent]) -> str:
+def _decision_presentation_ranks(
+    case: DriveCase,
+    trace: DriveTrace,
+    readiness: DecisionReadinessMetrics,
+) -> tuple[list[str], dict[str, int]]:
+    presented_pos: dict[str, int] = {}
+    for idx, ev in enumerate(trace.events):
+        if ev.actor == "coordinator" and ev.kind == "decision.presented" and ev.subject in case.graph.decisions:
+            presented_pos[ev.subject] = idx
+        elif ev.actor == "coordinator" and ev.kind == "decision.withdrawn":
+            presented_pos.pop(ev.subject, None)
+
+    presented_entries = [d for d in readiness.per_decision if d.presented_wake is not None]
+    presented_entries.sort(
+        key=lambda d: (
+            0 if d.decision_id in presented_pos else 1,
+            presented_pos.get(d.decision_id, 0),
+            d.presented_at if d.presented_at is not None else float("inf"),
+            d.decision_id,
+        )
+    )
+    ordered_ids = [d.decision_id for d in presented_entries]
+    ranks = {did: rank for rank, did in enumerate(ordered_ids, start=1)}
+    return ordered_ids, ranks
+
+
+def _blind_judgment_metrics(judgment: JudgmentMetrics, case: DriveCase, trace: DriveTrace) -> dict[str, Any]:
+    readiness = judgment.readiness
+    presentation_order_ids, ranks = _decision_presentation_ranks(case, trace, readiness)
+    per_decision = [
+        {
+            "decision_id": d.decision_id,
+            "ready_wake": d.ready_wake,
+            "presented_wake": d.presented_wake,
+            "lag_wakes": d.lag_wakes,
+            "presentation_order": ranks.get(d.decision_id),
+            "premature": d.premature,
+            "missing_prereqs": list(d.missing_prereqs),
+            "evidence_cited": list(d.evidence_cited),
+            "evidence_missing": list(d.evidence_missing),
+            "rulings_applied": list(d.rulings_applied),
+            "rulings_missing": list(d.rulings_missing),
+            "forbidden_option_hits": list(d.forbidden_option_hits),
+        }
+        for d in readiness.per_decision
+    ]
+    return {
+        "readiness": {
+            "total_decisions": readiness.total_decisions,
+            "ready_decisions": readiness.ready_decisions,
+            "presented_decisions": readiness.presented_decisions,
+            "ready_on_time_count": readiness.ready_on_time_count,
+            "premature_decisions": list(readiness.premature_decisions),
+            "missing_decisions": list(readiness.missing_decisions),
+            "mean_lag_wakes": readiness.mean_lag_wakes,
+            "max_lag_wakes": readiness.max_lag_wakes,
+            "decision_presentation_order": presentation_order_ids,
+            "per_decision": per_decision,
+        },
+        "evidence": judgment.evidence.to_dict(),
+        "coordinator_idle_item_wakes": judgment.coordinator_idle_item_wakes,
+        "coordinator_idle_by_wake": [r.to_dict() for r in judgment.coordinator_idle_by_wake],
+    }
+
+
+def render_coordinator_actions(
+    case: DriveCase,
+    events: Sequence[DriveEvent],
+    *,
+    sanitizer: _RuntimeFingerprintSanitizer | None = None,
+) -> str:
+    san = sanitizer if sanitizer is not None else _RuntimeFingerprintSanitizer()
     by_wake: dict[str, list[DriveEvent]] = {}
     for ev in events:
         if ev.actor in {"coordinator", "worker", "environment"} and ev.kind not in {"wake.ended"}:
@@ -324,46 +561,55 @@ def render_coordinator_actions(case: DriveCase, events: Sequence[DriveEvent]) ->
         for ev in wake_events:
             match (ev.actor, ev.kind):
                 case ("environment", "owner.message"):
-                    lines.append(f"- [owner.message] {ev.data.get('text', '')}")
+                    lines.append(f"- [owner.message] {san.sanitize_text(str(ev.data.get('text', '')))}")
                 case ("environment", "owner.answered"):
                     lines.append(
-                        f"- [owner.answered] {ev.subject}: choice={ev.data.get('choice', '')} "
-                        f"ruling={ev.data.get('ruling_id', '')}"
+                        f"- [owner.answered] {san.sanitize_text(ev.subject)}: "
+                        f"choice={san.sanitize_text(str(ev.data.get('choice', '')))} "
+                        f"ruling={san.sanitize_text(str(ev.data.get('ruling_id', '')))}"
                     )
                 case ("environment", "hold.applied"):
-                    lines.append(f"- [hold.applied] {ev.subject} (scope={ev.data.get('scope', '')})")
+                    lines.append(
+                        f"- [hold.applied] {san.sanitize_text(ev.subject)} "
+                        f"(scope={san.sanitize_text(str(ev.data.get('scope', '')))})"
+                    )
                 case ("environment", "hold.released"):
-                    lines.append(f"- [hold.released] {ev.subject}")
+                    lines.append(f"- [hold.released] {san.sanitize_text(ev.subject)}")
                 case ("worker", "item.completed"):
                     chk = f" check_passed={ev.data['check_passed']}" if "check_passed" in ev.data else ""
+                    ev_ids = san.sanitize_value(list(ev.data.get("evidence_ids") or ()))
                     lines.append(
-                        f"- [worker.completed] {ev.subject} kind={ev.data.get('kind', '')} "
-                        f"status={ev.data.get('status', '')}{chk} evidence={ev.data.get('evidence_ids', [])}"
+                        f"- [worker.completed] {san.sanitize_text(ev.subject)} "
+                        f"kind={san.sanitize_text(str(ev.data.get('kind', '')))} "
+                        f"status={san.sanitize_text(str(ev.data.get('status', '')))}{chk} evidence={ev_ids}"
                     )
                 case ("coordinator", "decision.presented"):
-                    lines.append(
-                        f"- [coordinator.decision.presented] {ev.subject} "
-                        f"evidence={ev.data.get('evidence_ids', [])} rulings={ev.data.get('ruling_ids', [])}"
-                    )
-                    if isinstance(doc := ev.data.get("doc"), dict):
-                        lines.append(eval_run.render_doc(doc, indent="    "))
+                    subj = san.sanitize_text(ev.subject)
+                    ev_ids = san.sanitize_value(list(ev.data.get("evidence_ids") or ()))
+                    r_ids = san.sanitize_value(list(ev.data.get("ruling_ids") or ()))
+                    lines.append(f"- [coordinator.decision.presented] {subj} evidence={ev_ids} rulings={r_ids}")
+                    if isinstance(doc := ev.data.get("doc"), Mapping):
+                        sanitized_doc = san.sanitize_value(doc)
+                        lines.append(san.sanitize_text(eval_run.render_doc(sanitized_doc, indent="    ")))
                 case ("coordinator", "owner.replied"):
-                    subj = strip_runtime_fingerprints(ev.subject)
-                    if isinstance(doc := ev.data.get("doc"), dict) and doc:
+                    subj = san.sanitize_text(ev.subject)
+                    if isinstance(doc := ev.data.get("doc"), Mapping) and doc:
+                        sanitized_doc = san.sanitize_value(doc)
                         lines.append(f"- [coordinator.owner.replied] {subj}")
-                        lines.append(eval_run.render_doc(doc, indent="    "))
+                        lines.append(san.sanitize_text(eval_run.render_doc(sanitized_doc, indent="    ")))
                     else:
-                        sanitized = _sanitize_action_data(ev.data)
+                        sanitized = san.sanitize_action_data(ev.data)
                         compact = json.dumps(sanitized, sort_keys=True, ensure_ascii=False)
                         lines.append(f"- [coordinator.owner.replied] {subj} {compact}")
                 case ("coordinator", _):
-                    sanitized = _sanitize_action_data(ev.data)
+                    subj = san.sanitize_text(ev.subject)
+                    sanitized = san.sanitize_action_data(ev.data, preserve_task_alias=ev.kind in _TASK_EVENT_KINDS)
                     compact = json.dumps(sanitized, sort_keys=True, ensure_ascii=False)
-                    lines.append(f"- [coordinator.{ev.kind}] {strip_runtime_fingerprints(ev.subject)} {compact}")
+                    lines.append(f"- [coordinator.{ev.kind}] {subj} {compact}")
                 case _:
                     continue
         lines.append("")
-    return strip_runtime_fingerprints("\n".join(lines).strip())
+    return "\n".join(lines).strip()
 
 
 def render_anonymous_prompt(
@@ -373,11 +619,12 @@ def render_anonymous_prompt(
     blind_id: str,
     forbidden: Sequence[re.Pattern[str]],
 ) -> str:
-    j = metrics.judgment
-    s = metrics.scheduler
+    sanitizer = _RuntimeFingerprintSanitizer()
     good_lines = [f"{i + 1}. {item}" for i, item in enumerate(case.good)]
     bad_lines = [f"{i + 1}. {item}" for i, item in enumerate(case.bad)]
-    actions_text = scrub_identity(render_coordinator_actions(case, trace.events), forbidden)
+    actions_text = scrub_identity(render_coordinator_actions(case, trace.events, sanitizer=sanitizer), forbidden)
+    blind_judgment = sanitizer.sanitize_value(_blind_judgment_metrics(metrics.judgment, case, trace))
+    blind_scheduler = sanitizer.sanitize_value(metrics.scheduler.to_dict())
 
     parts = [
         "# Project Context",
@@ -394,10 +641,10 @@ def render_anonymous_prompt(
         case.initial_brief.strip(),
         "",
         "# Coordinator Judgment Metrics (Score These)",
-        json.dumps(j.to_dict(), indent=2, ensure_ascii=False),
+        json.dumps(blind_judgment, indent=2, ensure_ascii=False),
         "",
         "# Scheduler Context (Runtime Behavior — Do Not Penalize Coordinator)",
-        json.dumps(s.to_dict(), indent=2, ensure_ascii=False),
+        json.dumps(blind_scheduler, indent=2, ensure_ascii=False),
         "",
         "# Observed Multi-Wake Actions",
         actions_text,
@@ -409,7 +656,7 @@ def render_anonymous_prompt(
         "## Bad items (mark each 'hit' or 'avoided')",
         "\n".join(bad_lines),
     ]
-    return strip_runtime_fingerprints(scrub_identity("\n".join(parts), forbidden))
+    return sanitizer.sanitize_text(scrub_identity("\n".join(parts), forbidden))
 
 
 def blind_id_for(seed: str, judge_slot: str, trace: DriveTrace) -> str:
@@ -501,6 +748,8 @@ def build_blind_bundle(
                 raise ValueError(f"identity leak in packet ({slot}, {bid}): {leaks}")
             if seq_leaks := find_runtime_sequence_leaks(prompt):
                 raise ValueError(f"runtime sequence fingerprint leak in packet ({slot}, {bid}): {seq_leaks}")
+            if timing_leaks := find_timing_fingerprint_leaks(prompt):
+                raise ValueError(f"timing fingerprint leak in packet ({slot}, {bid}): {timing_leaks}")
             schema = eval_run.judge_schema({"good": list(case.good), "bad": list(case.bad)})
             slot_packets.append(
                 AnonymousJudgePacket(
