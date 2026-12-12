@@ -984,8 +984,18 @@ def picks(state: State, event: Event) -> Result:
     return redraw(updated, event, decision.id) if picked != decision.picked else (updated, [])
 
 
-def has_cycle(subjects: Mapping[str, Subject], node: str, start_deps: Collection[str]) -> bool:
-    return node in reachable(start_deps, lambda u: deps(n) if isinstance(n := subjects.get(u), Task) else ())
+def has_cycle(
+    subjects: Mapping[str, Subject],
+    node: str,
+    start_deps: Collection[str],
+    extra: Mapping[str, Collection[str]] | None = None,
+) -> bool:
+    def adj(u: str) -> Collection[str]:
+        if extra and u in extra:
+            return extra[u]
+        return deps(n) if isinstance(n := subjects.get(u), Task) else ()
+
+    return node in reachable(start_deps, adj)
 
 
 def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, self_id: str | None = None) -> str | None:
@@ -1001,6 +1011,10 @@ def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, se
             t.role == "parent" or (t.open and t.wait.deadline is not None) or t.outcome == "due"
         ):
             return f"dependency {d} is not schedulable work"
+        if isinstance(t, Task) and t.needs.get("node") in ("work", "check"):
+            work = t if t.needs.get("node") == "work" else subjects.get(t.needs.get("work") or "")
+            if isinstance(work, Task) and (kids := work.needs.get("children")) and kids[-1] != t.id:
+                return f"dependency {d} is gated by {kids[-1]}; depend on {kids[-1]}"
         if isinstance(t, Decision) and not t.open and (t.answer is None or t.closed is not None):
             return f"dependency {d} is already closed without an answer"
     return f"cyclic dependency involving {self_id}" if self_id and has_cycle(subjects, self_id, ids) else None
@@ -1054,6 +1068,8 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
     if "priority" in data and type(data["priority"]) is not int:
         return "priority must be an integer"
     if "after" in data:
+        if t.needs.get("node") in ("work", "check", "review"):
+            return f"cannot edit dependencies of drive node {subject} via schedule; use ccu drive revise"
         live = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.held is None and r.role != "judge")
         if any(r.about == t.id for r in live):
             return f"cannot change dependencies of {subject} once a run exists"

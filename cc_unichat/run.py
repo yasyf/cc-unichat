@@ -192,6 +192,15 @@ def projection(state: State, about: str) -> dict[str, Any]:
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     ev = hosts.dep_evidence(state, subject) if isinstance(subject, Task) else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
+    if isinstance(subject, Task) and subject.needs.get("node") == "work":
+        if crit := subject.needs.get("criteria"):
+            out["criteria"] = list(crit)
+        if chks := [
+            {"id": c.needs.get("check_id", c.id), "command": c.needs["command"], "host": c.needs.get("host", BOX)}
+            for c in reduce.child_nodes(state, subject)
+            if c.needs.get("node") == "check" and "command" in c.needs
+        ]:
+            out["checks"] = chks
     if isinstance(subject, Task) and (subject.needs.get("failures") or subject.needs.get("history")):
         n = subject.needs
         r = n.get("reworks", 0)
