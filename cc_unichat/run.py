@@ -157,7 +157,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
     seen, lane = {s.id for s in line}, next((s.id for s in line if isinstance(s, Lane)), None)
     work = [s for s in state.subjects.values() if s.open and lane and getattr(s, "lane", None) == lane]
     asks = {a.id for a in state.live(Ask) if a.lane == lane}
-    all_tasks = [t for t in state.of(Task) if t.ask in asks and t.id not in seen]
+    all_tasks = [
+        t for t in state.of(Task) if (t.ask in asks or (t.lane == lane and t.needs.get("stop"))) and t.id not in seen
+    ]
     owners = [r for r in state.of(Run) if r.about == lane and r.role == "owner" and r.outcome == "ok"]
     last = max(owners, key=lambda r: r.finished or 0.0) if owners else None
     after = (last.started or 0.0) if last else 0.0
@@ -187,10 +189,15 @@ def projection(state: State, about: str) -> dict[str, Any]:
     if isinstance(subject, Task) and isinstance(tgt := state.subjects.get(subject.needs.get("stop") or ""), Task):
         tr = sorted((r for r in state.of(Run) if r.about == tgt.id and r.role != "judge"), key=lambda r: seq(r.id))
         trows = [{k: getattr(r, k) for k in ("id", "outcome", "host", "workspace", "result")} for r in tr]
+        rels = hosts.stop_releases(state, tgt.id, live=False)
+        unrel = [{"id": rel.id, "workspace": rel.workspace, "tries": rel.tries} for rel in rels]
         base = {"task": tgt.id, "why": tgt.why, "outcome": (tr[-1].outcome or tgt.outcome) if tr else tgt.outcome}
         picked = {k: next((v for r in reversed(tr) if (v := getattr(r, k))), None) for k in ("host", "workspace")}
-        unc = tgt.outcome == "lost" or any(r.outcome == "lost" or r.open for r in tr)
-        out["stop_target"] = base | picked | {"uncertain": unc, "runs": trows}
+        picked["workspace"] = picked["workspace"] or next((r.workspace for r in reversed(rels) if r.workspace), None)
+        unc = tgt.outcome == "lost" or any(r.outcome == "lost" or r.open for r in tr) or bool(unrel)
+        out["stop_target"] = (
+            base | picked | {"uncertain": unc, "runs": trows} | ({"unreleased": unrel} if unrel else {})
+        )
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
@@ -567,13 +574,17 @@ def detach(
     gate: Path,
     env: Mapping[str, str] | None = None,
     trees: Sequence[Path] = (),
+    *,
+    term_exit: bool = True,
 ) -> int:
     if gate.exists():
         return int(gate.read_text())
     claim = 'set -C; { echo $$ > "$0"; } 2> /dev/null || exit 0; set +C'
     tidy = "".join(f"git -C {shlex.quote(str(t))} worktree remove --force {shlex.quote(str(t))}; " for t in trees)
     tidy += f"rmdir {shlex.quote(str(trees[0].parent))}; " if trees else ""
-    script = f"{claim}; tidy() {{ :; {tidy}}}; trap 'tidy; exit 143' TERM; \"$@\"; echo '{EXIT}'$?'}}'; tidy"
+    end = f"end() {{ tidy; echo '{EXIT}'\"$1\"'}}'; }}; "
+    on_term = "end 143; exit 143" if term_exit else "tidy; exit 143"
+    script = f"{claim}; tidy() {{ :; {tidy}}}; {end}trap '{on_term}' TERM; \"$@\"; echo '{EXIT}'$?'}}'; tidy"
     fed = stream.with_suffix(".in")
     fed.write_bytes(stdin)
     with fed.open("rb") as feed, stream.open("ab") as out, stream.with_suffix(".log").open("ab") as log:
@@ -733,7 +744,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
             local = await environment(data["run"], data["role"])
             local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
-        pid = detach(argv, stream, stdin, gate, None if sprite else local, trees)
+        pid = detach(argv, stream, stdin, gate, None if sprite else local, trees, term_exit=not sprite)
     except Exception as error:
         if not gate.exists() and (made := HOME / "checkouts" / id).exists():
             shutil.rmtree(made)
@@ -918,12 +929,19 @@ def silent(stream: Path) -> str | None:
 
 
 def ending(
-    result: Mapping[str, Any] | None, code: int | None, offset: int, why: str | None = None, stream: Path | None = None
+    result: Mapping[str, Any] | None,
+    code: int | None,
+    offset: int,
+    why: str | None = None,
+    stream: Path | None = None,
+    *,
+    status: str | None = None,
 ) -> dict[str, Any]:
+    extra = {"status": status} if status else {}
     if result is None:
         if code is not None and stream and (never := silent(stream)):
-            return {"outcome": "unstarted", "offset": offset, "result": f"unstarted: {never}"}
-        return {"outcome": "lost", "offset": offset} | ({"result": why} if why else {})
+            return {"outcome": "unstarted", "offset": offset, "result": f"unstarted: {never}"} | extra
+        return {"outcome": "lost", "offset": offset} | ({"result": why} if why else {}) | extra
     usage = result.get("modelUsage", {})
     fields = {"input": "inputTokens", "output": "outputTokens", "cache_read": "cacheReadInputTokens"}
     fields |= {"cache_write": "cacheCreationInputTokens"}
@@ -934,16 +952,27 @@ def ending(
     out |= {"model": max(usage, key=lambda m: usage[m].get("costUSD", 0.0), default=None)}
     last = codex.token_usage(HOME / "codex", sid, kind="last") if (sid := result.get("session_id")) else {}
     out |= {"context": last["input_tokens"]} if last else {}
-    text = result.get("result") or (why if code is None else None)
-    return out | {"session": result.get("session_id"), "result": text, "offset": offset}
+    text = why if code is None and why else result.get("result")
+    out |= {"why": why or ""} if code is None else {}
+    return out | {"session": result.get("session_id"), "result": text, "offset": offset} | extra
 
 
 def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | None:
     _, _, result, exited, _, paid, size, _ = info
     if exited is None:
         return None
-    out = ending(result, exited["code"], size, exited.get("why"), stream)
+    code = exited["code"]
+    out = ending(result, code, size, exited.get("why"), stream, status=exited.get("status"))
+    out |= {"code": code} if result is None and code is not None else {}
     return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
+
+
+def settled_exit(run: Run, info: Spool, stream: Path, st: Mapping[str, str]) -> Outcome | None:
+    if (done := ended_from(run, info, stream)) is None:
+        return None
+    ex = info[3]
+    ok = bool(st) and (ex.get("code") is not None or ex.get("status") == "CANCELLED" or ex.get("why") == st["result"])
+    return (done[0], done[1], {**done[2], **st}) if ok else done
 
 
 async def cursor_paid(client: CursorCloud, head: Mapping[str, Any], rid: str | None) -> dict[str, Any]:
@@ -970,13 +999,13 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
         return done
     paid = await cursor_paid(client, head, rid)
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
-    why = None if code is not None else (res or f"lost: cursor run {rid or aid} ended with status {status}")
+    why = None if code is not None else f"lost: cursor run {rid or aid} ended with status {status}"
     rec = {"type": "result", "subtype": "success" if code == 0 else "error", "is_error": code != 0}
     rec |= {"result": res or why, "session_id": aid} | paid
-    exit_line = json.dumps({"type": "ccu.exit", "code": code, "why": why}) if why else EXIT + f"{json.dumps(code)}}}"
+    ex = {"type": "ccu.exit", "code": code} | ({"why": why} if why else {}) | ({"status": status} if status else {})
     with path.open("a") as out:
-        out.write(json.dumps(rec) + "\n" + exit_line + "\n")
-    return "run.ended", run.id, ending(rec, code, path.stat().st_size, why)
+        out.write(json.dumps(rec) + "\n" + json.dumps(ex) + "\n")
+    return "run.ended", run.id, ending(rec, code, path.stat().st_size, why, status=status)
 
 
 STEP_PROBE_TIMEOUT = 30.0
@@ -1065,10 +1094,16 @@ class Host:
         with open(stream, "rb") as spool, watched(spool) as wake:
             return await appended(spool, run, offset, wake)
 
-    async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
-        if await ours(run.pid, stream):
-            with suppress(ProcessLookupError):
-                os.killpg(run.pid, signal.SIGTERM)
+    async def stop(self, run: Run, stream: Path, info: Spool, state: State, st: Mapping[str, str]) -> Outcome:
+        alive = await kill_ours(run, stream)
+        if not st:
+            return closed(stream, run.id, info[2], why=NO_HEARTBEAT)
+        if alive:
+            return None
+        fresh = inspect_stream(stream)
+        return settled_exit(run, fresh, stream, st) or await self.missing(
+            run, stream, fresh, "", run.pid or read_pid(stream.with_suffix(".pid")), state
+        )
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         return {"host": head.get("host"), "workspace": head.get("workspace")}
@@ -1122,11 +1157,41 @@ class BoxHost(Host):
                 )
             gate.unlink(missing_ok=True)
             argv = remote("step", "attach", head["host"], head["step"], "--offset", str(size - skip))
-            return "run.alive", run.id, {"pid": detach(argv, stream, b"", gate)} | step
+            return "run.alive", run.id, {"pid": detach(argv, stream, b"", gate, term_exit=False)} | step
 
         task = ATTACHING[run.id] = asyncio.create_task(reattach())
         task.add_done_callback(lambda _: ATTACHING.pop(run.id, None))
         return await asyncio.shield(task)
+
+    async def stop(self, run: Run, stream: Path, info: Spool, state: State, st: Mapping[str, str]) -> Outcome:
+        await kill_ours(run, stream)
+        if not run.open:
+            return None
+        if not st:
+            return closed(stream, run.id, info[2], why=NO_HEARTBEAT)
+        if done := settled_exit(run, fresh := inspect_stream(stream), stream, st):
+            return done
+        head, result = fresh[0], fresh[2]
+        box_host, ws, step = (
+            head.get("host") or run.host or "?",
+            head.get("workspace") or run.workspace,
+            head.get("step"),
+        )
+        try:
+            present = bool(ws and await box_present(ws))
+        except Exception as err:
+            return closed(stream, run.id, result, why=f"lost: box {box_host} ({ws or '?'}) check failed: {err!r}")
+        if not present:
+            return settled_exit(run, inspect_stream(stream), stream, st) or closed(
+                stream, run.id, result, why=f"lost: box {box_host} ({ws or '?'}) is gone"
+            )
+        kind, detail = await step_state(box_host, step) if step else ("unknown", "no step")
+        if kind == "ended" and detail.lstrip("-").isdigit():
+            with stream.open("a") as out:
+                out.write(f"{EXIT}{int(detail)}}}\n")
+            return settled_exit(run, inspect_stream(stream), stream, st)
+        state_why = "still running" if kind == "running" else f"state {kind} ({detail})"
+        return closed(stream, run.id, result, why=f"lost: remote step {step or '?'} on {box_host} ({ws}) {state_why}")
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         workspace = head.get("workspace")
@@ -1176,15 +1241,29 @@ class CursorHost(Host):
             pass
         return await cursor_settle(client, stream, head, run, progress=progress, offset=saw)
 
-    async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
-        aid, client = head["agent_id"], cursor_client()
+    async def stop(self, run: Run, stream: Path, info: Spool, state: State, st: Mapping[str, str]) -> Outcome:
+        head, aid, client = info[0], info[0]["agent_id"], cursor_client()
         rid = head.get("run_id") or ((found := await client.agent(aid)) and found["run"]["id"])
         streams = [o.stream for o in state.live(Run) if o.id != run.id and o.host == f"{CURSOR}:{aid}" and o.stream]
         siblings = {str(r) for s in streams if (r := header(Path(s))[0].get("run_id"))}
         if siblings and rid in {*siblings, None}:
-            return None
-        await client.cancel(aid, rid)
-        return await cursor_paid(client, head, rid)
+            return closed(
+                stream, run.id, info[2], why=f"lost: cursor agent {aid} owned by live sibling" if st else NO_HEARTBEAT
+            )
+        res = await client.cancel(aid, rid)
+        if st and res.get("_code") == 409:
+            return await cursor_settle(client, stream, head, run, found=info[2])
+        if st and (status := res.get("status")) and status != "CANCELLED":
+            return (
+                await cursor_settle(client, stream, head, run, status=status, result=res.get("result"))
+                if status in TERMINAL
+                else None
+            )
+        paid = await cursor_paid(client, head, rid) or info[2]
+        kind, subject, data = closed(
+            stream, run.id, paid, why=st["result"] if st else NO_HEARTBEAT, status="CANCELLED" if st else None
+        )
+        return kind, subject, ({**data, **st} if st else data)
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         aid, host_name = head["agent_id"], head["host"]
@@ -1248,7 +1327,9 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
                 case "result":
                     result = event
                 case "ccu.exit":
-                    out = ending(result, event["code"], offset, event.get("why"), Path(spool.name))
+                    code = event["code"]
+                    out = ending(result, code, offset, event.get("why"), Path(spool.name), status=event.get("status"))
+                    out |= {"code": code} if result is None and code is not None else {}
                     return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
                 case _:
                     progress = summary(event) or progress
@@ -1312,19 +1393,28 @@ def inspect_stream(stream: Path) -> Spool:
     return head, skip, result, exited, progress, paid, len(raw), last_id
 
 
+NO_HEARTBEAT = "stopped: no heartbeat through its checks"
+
+
 @executor("run.stop")
 async def stop(id: str, effect: Effect, state: State) -> Outcome:
     run = state[effect.data["run"]]
-    extra = reduce.stopped_outcome(state, run) or {"result": "stopped: no heartbeat through its checks"}
+    st = reduce.stopped_outcome(state, run)
     if not run.stream:
-        return "run.ended", run.id, {"outcome": "lost", **extra}
+        return "run.ended", run.id, {"outcome": "lost", **(st or {"result": NO_HEARTBEAT})}
     stream, info = (p := Path(run.stream)), inspect_stream(p)
-    done = ended_from(run, info, stream)
-    if done and done[2]["outcome"] == "lost" and (w := str(done[2].get("result") or "")) and w != extra["result"]:
-        return done
-    paid = await host_driver(info[0]).stop(run, stream, info[0], state) or info[2]
-    kind, subject, data = closed(stream, run.id, paid, why=extra["result"])
-    return kind, subject, {**data, **extra}
+    return settled_exit(run, info, stream, st) or await host_driver(info[0]).stop(run, stream, info, state, st)
+
+
+async def kill_ours(run: Run, stream: Path) -> bool:
+    pids = {run.pid, *(read_pid(g) for g in stream.parent.glob(f"{stream.stem}*.pid"))} - {None}
+    hit = False
+    for pid in pids:
+        if await ours(pid, stream):
+            hit = True
+            with suppress(ProcessLookupError):
+                os.killpg(pid, signal.SIGTERM)
+    return hit
 
 
 async def ours(pid: int | None, stream: Path) -> bool:
@@ -1335,11 +1425,13 @@ async def ours(pid: int | None, stream: Path) -> bool:
     return not code and any(str(g) in shown for g in gates)
 
 
-def closed(stream: Path, run: str, result: dict[str, Any] | None, *, why: str | None = None) -> Outcome:
-    line = json.dumps({"type": "ccu.exit", "code": None, "why": why}) if why else EXIT + "null}"
+def closed(
+    stream: Path, run: str, result: dict[str, Any] | None, *, why: str | None = None, status: str | None = None
+) -> Outcome:
+    ex = {"type": "ccu.exit", "code": None} | ({"why": why} if why else {}) | ({"status": status} if status else {})
     with stream.open("a") as out:
-        out.write(line + "\n")
-    return "run.ended", run, ending(result, None, stream.stat().st_size, why)
+        out.write(json.dumps(ex) + "\n")
+    return "run.ended", run, ending(result, None, stream.stat().st_size, why, status=status)
 
 
 @executor("run.check")

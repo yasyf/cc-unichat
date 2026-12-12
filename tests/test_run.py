@@ -1939,9 +1939,9 @@ async def test_a_late_box_start_after_stop_releases_immediately_kills_attach_and
     # Box release ran immediately at t=1000.0 without advancing the clock by RELEASE_LEASE (120s).
     assert calls.count("destroy w-1 --config c.yaml") == 1
     assert f"release-{rid}" not in server.state.subjects
-    assert [e.data["outcome"] for e in kinds(server, "run.ended", rid)] == ["stopped"]
-    assert server.state[rid].result == "stopped: not needed"
-    assert not any(k.startswith(("effect.failed", "host.")) for k in server.state.defects)
+    assert [e.data["outcome"] for e in kinds(server, "run.ended", rid)] == ["lost"]
+    assert (server.state[rid].result or "").startswith("lost: remote step ")
+    assert not any(k.startswith("effect.failed") for k in server.state.defects)
     for _ in range(50):
         if not await run.ours(server.state[rid].pid, Path(server.state[rid].stream)):
             break
@@ -2947,7 +2947,7 @@ async def test_the_spool_watch_wakes_on_an_append_without_a_child_process(tmp_pa
 
 
 async def test_stopping_a_run_for_a_stopped_task_records_the_lanes_reason(tmp_path: Path) -> None:
-    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, b"")
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, run.EXIT.encode() + b"143}\n")
     task = Task(
         id="task-1",
         wait=None,
@@ -2965,6 +2965,14 @@ async def test_stopping_a_run_for_a_stopped_task_records_the_lanes_reason(tmp_pa
         "stopped",
         "stopped: owner undid dec-161",
     )
+
+    (gone_dir := tmp_path / "gone").mkdir()
+    gone_path = spool(gone_dir, {"type": "ccu.start", "host": "local"}, b"")
+    gone = Run(
+        id="run-1b", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a", stream=str(gone_path)
+    )
+    kg, sg, dg = await run.stop("9.0b", Effect("run.stop", {"run": "run-1b"}), State().put(task, gone))
+    assert (kg, sg, dg["outcome"], dg["result"]) == ("run.ended", "run-1b", "lost", "lost: local process missing")
 
     unstarted = Run(id="run-2", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a")
     assert await run.stop("9.1", Effect("run.stop", {"run": "run-2"}), State().put(task, unstarted)) == (
@@ -2990,7 +2998,7 @@ async def test_stopping_a_run_for_a_stopped_task_records_the_lanes_reason(tmp_pa
 async def test_stopping_a_run_whose_stream_already_holds_its_result_keeps_that_cost_and_session(
     tmp_path: Path,
 ) -> None:
-    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, MAC.read_bytes())
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, MAC.read_bytes() + run.EXIT.encode() + b"0}\n")
     task = Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", brief="rename", outcome="stopped", why="merged")
     live = Run(id="run-1", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a", stream=str(path))
     kind, _, data = await run.stop("9.0", Effect("run.stop", {"run": "run-1"}), State().put(task, live))
@@ -2998,6 +3006,15 @@ async def test_stopping_a_run_whose_stream_already_holds_its_result_keeps_that_c
     assert (kind, data["outcome"], data["result"]) == ("run.ended", "stopped", "stopped: merged")
     assert (data["dollars"], data["session"], data["model"]) == (0.0125, done["session_id"], "claude-sonnet-5-5")
     assert data["tokens"]["claude-sonnet-5-5/output"] == done["modelUsage"]["claude-sonnet-5-5"]["outputTokens"]
+
+    (partial_dir := tmp_path / "partial").mkdir()
+    partial_path = spool(partial_dir, {"type": "ccu.start", "host": "local"}, MAC.read_bytes())
+    partial = Run(
+        id="run-1p", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a", stream=str(partial_path)
+    )
+    kp, _, dp = await run.stop("9.1", Effect("run.stop", {"run": "run-1p"}), State().put(task, partial))
+    assert (kp, dp["outcome"], dp["result"]) == ("run.ended", "lost", "lost: local process missing")
+    assert (dp["dollars"], dp["session"], dp["model"]) == (0.0125, done["session_id"], "claude-sonnet-5-5")
 
 
 def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path) -> None:

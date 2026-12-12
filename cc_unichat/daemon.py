@@ -245,8 +245,9 @@ class Daemon:
             self.log.drop(id)
             return
         if kind == "run.ended" and (r := self.state[subject]).open and (st := reduce.stopped_outcome(self.state, r)):
-            res = str(data.get("result") or "")
-            if data.get("outcome") != "lost" or res in ("", st["result"]) or res.endswith("status CANCELLED"):
+            why = data["why"] if "why" in data else data.get("result")
+            ok = data.get("outcome") != "lost" or data.get("code") is not None or data.get("status") == "CANCELLED"
+            if ok or why == st["result"]:
                 data = {**data, **st}
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 

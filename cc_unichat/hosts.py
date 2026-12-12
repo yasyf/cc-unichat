@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from . import config
-from .model import Lane, Run, State, Task
+from .model import Lane, Release, Run, State, Task
 
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
@@ -27,10 +27,22 @@ VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
 SSE = tuple[str | None, str, dict[str, Any]]
 
 
+def stop_releases(state: State, tid: str, *, live: bool = True) -> list[Release]:
+    rids = {r.id for r in state.of(Run) if r.about == tid and r.role != "judge"}
+    rels = state.live(Release) if live else state.of(Release)
+    return sorted((r for r in rels if r.id.removeprefix("release-").partition(".")[0] in rids), key=lambda r: r.id)
+
+
+def stop_blockers(state: State, tid: str) -> list[str]:
+    runs = [r.id for r in state.live(Run) if r.about == tid and r.role != "judge"]
+    return [*runs, *(rel.id for rel in stop_releases(state, tid))]
+
+
 def queued(state: State) -> list[Task]:
     busy = {r.about for r in state.live(Run) if r.role != "judge"}
     ok = (t for t in state.live(Task) if t.wait.deadline is None and t.role != "parent" and t.id not in busy)
-    return sorted((t for t in ok if t.needs.get("stop") not in busy), key=lambda t: (t.rank, t.lane == META, seq(t.id)))
+    ready = (t for t in ok if not ((st := t.needs.get("stop")) and stop_blockers(state, st)))
+    return sorted(ready, key=lambda t: (t.rank, t.lane == META, seq(t.id)))
 
 
 def seq(id: str) -> int:
@@ -243,9 +255,11 @@ class CursorCloud:
                 if ev["data"] or "event" in ev:
                     yield ev.get("id"), ev.get("event", "message"), parse_json("\n".join(ev["data"]))
 
-    async def cancel(self, aid: str, rid: str | None = None) -> None:
+    async def cancel(self, aid: str, rid: str | None = None) -> dict[str, Any]:
         if rid := rid or (await self.call("GET", f"/v1/agents/{aid}")).json().get("latestRunId"):
-            await self.call("POST", f"/v1/agents/{aid}/runs/{rid}/cancel", ok=(409,))
+            r = await self.call("POST", f"/v1/agents/{aid}/runs/{rid}/cancel", ok=(409,))
+            return parse_json(r.content) | {"_code": r.status_code}
+        return {}
 
     async def archive(self, aid: str) -> None:
         await self.call("POST", f"/v1/agents/{aid}/archive")

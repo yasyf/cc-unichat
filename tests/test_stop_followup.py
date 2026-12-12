@@ -17,7 +17,7 @@ from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
 from cc_unichat.model import Ask, Effect, Event, Release, Run, State, Task, until
-from cc_unichat.reduce import CHECK_LEASE, CHECKBACK_WHY, HEARTBEAT_LIMIT, RUN_LEASE, live_by
+from cc_unichat.reduce import CHECK_LEASE, CHECKBACK_WHY, HEARTBEAT_LIMIT, RUN_LEASE
 from cc_unichat.sim import Scenario, play
 from cc_unichat.sim.grade import dangling, grade, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
@@ -275,8 +275,10 @@ async def test_explicit_followup_survives_coordinator_crash_before_and_after_rea
     assert not server.state[t_spike].open and server.state[t_spike].why == "You cancelled the benchmark spike."
     assert any(e.kind == "run.stop" and e.data["run"] == r_spike for _, e in server.log.pending())
 
-    # Follow-up launches strictly once r_spike exits.
+    # Follow-up waits for pending release after r_spike exits, then launches strictly once released.
     server.submit("run.ended", r_spike, {"outcome": "stopped"})
+    assert server.state[ft_id].wait == until(f"release-{r_spike}") and live_runs_for(server.state, ft_id) == []
+    server.submit("host.released", f"release-{r_spike}", {"host": "m-1", "workspace": "w-1"})
     ft_run = live_runs_for(server.state, ft_id)[0]
     assert ft_run.role == "operator" and ft_run.open
 
@@ -575,17 +577,18 @@ async def test_restart_and_durable_exactly_once_replay_even_with_raw_duplicate_s
         timeline.append(("stop", effect.data["run"]))
         return "run.ended", effect.data["run"], {"outcome": "stopped"}
 
-    execs = {
-        k: noop_exec
-        for k in ("run.follow", "run.check", "host.release", "judge", "publish", "react", "status", "title")
-    }
-    restarted = Daemon(Log(db), execs | {"run.start": fake_start, "run.stop": fake_stop})
+    async def fake_release(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        timeline.append(("release", effect.data["release"]))
+        return "host.released", effect.data["release"], {"host": "m-1", "workspace": "w-1"}
+
+    execs = {k: noop_exec for k in ("run.follow", "run.check", "judge", "publish", "react", "status", "title")}
+    restarted = Daemon(Log(db), execs | {"run.start": fake_start, "run.stop": fake_stop, "host.release": fake_release})
     restarted.started()
     restarted.resume()
     while pending := [t for t in restarted.running if not t.done()]:
         await asyncio.gather(*pending)
 
-    assert timeline == [("stop", r_spike), ("start", ft_id), ("start", "lane-a")]
+    assert timeline == [("stop", r_spike), ("release", f"release-{r_spike}"), ("start", ft_id), ("start", "lane-a")]
     assert r_old not in [x for _, x in timeline] and owner_done not in [x for _, x in timeline]
     assert not restarted.state[ft_id].open and restarted.state[ft_id].outcome == "ok"
     assert len(followups_for(restarted.state, t_spike)) == 1
@@ -623,8 +626,8 @@ async def test_closed_ask_followup_and_late_launch_cleanup_preserved(tmp_path: P
     server.submit("run.ended", ft_run, {"outcome": "ok", "result": "clean"})
     server.submit("run.ended", server.state["lane-a"].run, {"outcome": "ok"})
 
-    # 2. Stopping a task under an already-closed ask reuses/reopens the ORIGINAL ask retaining all metadata
-    # (never mints a detached ask, never misattributes worker brief to ask.words, never wakes lane coordinator).
+    # 2. Stopping a task under an already-closed ask preserves follow-up via existing lane owner without
+    # reopening the closed ask, minting a detached ask, or leaving a phantom OWNER wait.
     t_straggler = f"task-{server.submit('task', 'ask-2', {'brief': 'straggler', 'role': 'builder'}).seq}"
     r_straggler = live_runs_for(server.state, t_straggler)[0].id
     server.submit(
@@ -649,14 +652,15 @@ async def test_closed_ask_followup_and_late_launch_cleanup_preserved(tmp_path: P
     ft_closed = server.state[res["task"]]
     assert isinstance(ft_closed, Task) and ft_closed.open and ft_closed.role == "operator"
     assert ft_closed.ask == "ask-2" and {a.id for a in server.state.of(Ask)} == asks_before
-    reopened_ask = server.state["ask-2"]
-    assert reopened_ask.open and reopened_ask.words == "run spikes" and reopened_ask.source == "C1/1.0"
-    assert reopened_ask.deliverable == "Tear down all spike EC2."
-    assert reopened_ask.wait == until(ft_closed.id) and server.state["lane-a"].run is None
+    closed_ask = server.state["ask-2"]
+    assert not closed_ask.open and closed_ask.words == "run spikes" and closed_ask.source == "C1/1.0"
+    assert closed_ask.deliverable == "Tear down all spike EC2."
+    assert server.state["lane-a"].open and ft_closed.id in server.state["lane-a"].wait.until
+    assert server.state["lane-a"].run is None
     assert ft_closed.wait == until(r_straggler) and live_runs_for(server.state, ft_closed.id) == []
     assert any(t["id"] == ft_closed.id for t in run.projection(server.state, "lane-a")["tasks"])
 
-    # Repeat stop --followup under the reopened ask points recovery to ask-2.
+    # Repeat stop --followup under the closed ask points recovery to ask-2.
     rep = server.answer(
         {"kind": "task.stopped", "subject": t_straggler, "data": {"why": "again", "followup": "Another cleanup."}},
         local=True,
@@ -697,7 +701,7 @@ async def test_child_ask_followup_preserves_parent_linkage_metadata_and_stopped_
     assert server.state["lane-child"].run is None and server.state["lane-a"].run is None
     asks_before = {a.id for a in server.state.of(Ask)}
 
-    # Stop t_child with --followup: must reopen child_ask retaining metadata + parent visibility, without waking lanes.
+    # Stop t_child with --followup: preserves follow-up in lane-child retaining metadata without reopening closed ask.
     ft_id = server.answer(
         {
             "kind": "task.stopped",
@@ -708,40 +712,36 @@ async def test_child_ask_followup_preserves_parent_linkage_metadata_and_stopped_
     )["task"]
     assert {a.id for a in server.state.of(Ask)} == asks_before
     c_ask = server.state[child_ask]
-    assert c_ask.open and c_ask.parent == "ask-2" and c_ask.origin == "ask-2"
+    assert not c_ask.open and c_ask.parent == "ask-2" and c_ask.origin == "ask-2"
     assert c_ask.words == "run spikes" and c_ask.brief == "investigate child spike"
     assert c_ask.deliverable == "child verified" and c_ask.source == child_ask
     assert server.state[ft_id].ask == child_ask and server.state[ft_id].wait == until(r_child)
     assert live_runs_for(server.state, ft_id) == []
-    assert child_ask in server.state["ask-2"].wait.until
-    kids, _ = live_by(server.state)
-    assert any(s.id == child_ask for s in kids["ask-2"]) and any(s.id == ft_id for s in kids[child_ask])
+    assert server.state["lane-child"].open and ft_id in server.state["lane-child"].wait.until
     assert pages.owner_words(server.state, c_ask) == "run spikes"
     assert server.state["lane-child"].run is None and server.state["lane-a"].run is None
 
-    # Replay (incremental and full rebuild) preserves exact linkage, parent wait, and stop ordering.
+    # Replay (incremental and full rebuild) preserves exact linkage, lane ownership, and stop ordering.
     for st in (Log(db).replay(), Log(db).replay(rebuild=True)):
         assert (
-            st[child_ask].open and st[child_ask].parent == "ask-2" and st[child_ask].brief == "investigate child spike"
+            not st[child_ask].open
+            and st[child_ask].parent == "ask-2"
+            and st[child_ask].brief == "investigate child spike"
         )
-        assert child_ask in st["ask-2"].wait.until and st[ft_id].wait == until(r_child)
+        assert st["lane-child"].open and ft_id in st["lane-child"].wait.until and st[ft_id].wait == until(r_child)
         assert live_runs_for(st, ft_id) == [] and dangling(st) == [] and stalled(st) == []
 
-    # After r_child exits, ft runs and finishes -> wakes child lane; closing child_ask wakes parent lane.
+    # After r_child exits, ft runs and finishes -> wakes child lane, which closes cleanly with no phantom OWNER wait.
     server.submit("run.ended", r_child, {"outcome": "stopped"})
     ft_run = live_runs_for(server.state, ft_id)[0].id
     server.submit("run.ended", ft_run, {"outcome": "ok", "result": "box cleaned"})
     child_owner2 = server.state["lane-child"].run
     assert child_owner2 is not None
+    assert any(r["task"] == ft_id for r in run.projection(server.state, "lane-child").get("returns", ()))
     server.submit("run.ended", child_owner2, {"outcome": "ok"})
+    assert not server.state[child_ask].open and not server.state["lane-child"].open
 
-    # Now close BOTH child_ask AND parent ask-2 (so parent lane-a is completely closed/idle).
-    server.submit(
-        "say", child_ask, {"doc": {"title": "Done", "blocks": [{"kind": "text", "text": "Done."}]}, "done": True}
-    )
-    server.submit("post.published", f"post-{server.state.seq}", {"ref": "web/lane-child/2"})
-    if p_run := server.state["lane-a"].run:
-        server.submit("run.ended", p_run, {"outcome": "ok"})
+    # Now close parent ask-2 as well (so parent lane-a is completely closed/idle).
     t_child2 = f"task-{server.submit('task', child_ask, {'brief': 'late child', 'role': 'builder'}).seq}"
     r_child2 = live_runs_for(server.state, t_child2)[0].id
     server.submit("run.ended", r_child2, {"outcome": "ok"})
@@ -753,7 +753,7 @@ async def test_child_ask_followup_preserves_parent_linkage_metadata_and_stopped_
     server.submit("post.published", f"post-{server.state.seq}", {"ref": "C1/9.0"})
     assert not server.state["ask-2"].open and not server.state["lane-a"].open and server.state["lane-a"].run is None
 
-    # Stop t_child2 with --followup: reopens child_ask retaining parent link, does NOT revive closed parent lane-a.
+    # Stop t_child2 with --followup: keeps child_ask closed, runs in lane-child, never revives closed parent lane-a.
     ft2 = server.answer(
         {
             "kind": "task.stopped",
@@ -762,26 +762,20 @@ async def test_child_ask_followup_preserves_parent_linkage_metadata_and_stopped_
         },
         local=True,
     )["task"]
-    assert server.state[child_ask].open and server.state[child_ask].parent == "ask-2"
+    assert not server.state[child_ask].open and server.state[child_ask].parent == "ask-2"
     assert not server.state["ask-2"].open and not server.state["lane-a"].open
     assert server.state["lane-a"].run is None and server.state["lane-a"].pending == ()
     assert server.state["lane-child"].run is None and len(live_runs_for(server.state, ft2)) == 1
     for st in (Log(db).replay(), Log(db).replay(rebuild=True)):
-        assert st[child_ask].open and st[child_ask].parent == "ask-2"
+        assert not st[child_ask].open and st[child_ask].parent == "ask-2"
         assert not st["ask-2"].open and not st["lane-a"].open and st["lane-a"].run is None
         assert dangling(st) == [] and stalled(st) == []
 
-    # Review 115003 B regression through completion: finish ft2, re-close child_ask via say --done, and end child lane.
+    # Complete ft2 and child lane turn without reopening child_ask -> child lane closes cleanly, parent stays closed.
     ft2_run = live_runs_for(server.state, ft2)[0].id
     server.submit("run.ended", ft2_run, {"outcome": "ok", "result": "child teardown verified"})
     c_owner = server.state["lane-child"].run
     assert c_owner is not None and not server.state["ask-2"].open and not server.state["lane-a"].open
-    server.submit(
-        "say",
-        child_ask,
-        {"doc": {"title": "Cleanup done", "blocks": [{"kind": "text", "text": "Done."}]}, "done": True},
-    )
-    server.submit("post.published", f"post-{server.state.seq}", {"ref": "web/lane-child/3"})
     server.submit("run.ended", c_owner, {"outcome": "ok"})
     assert not server.state[child_ask].open and not server.state["lane-child"].open
     assert not server.state["ask-2"].open and not server.state["lane-a"].open
@@ -790,32 +784,6 @@ async def test_child_ask_followup_preserves_parent_linkage_metadata_and_stopped_
         and server.state["lane-a"].pending == ()
         and server.state["lane-a"].held == ()
     )
-
-    # Also verify forward-to-parent --done on a reopened child of a closed parent never revives the closed parent.
-    t_child3 = f"task-{server.submit('task', child_ask, {'brief': 'third child', 'role': 'builder'}).seq}"
-    server.submit("run.ended", live_runs_for(server.state, t_child3)[0].id, {"outcome": "ok"})
-    if c_run := server.state["lane-child"].run:
-        server.submit("run.ended", c_run, {"outcome": "ok"})
-    ft3 = server.answer(
-        {
-            "kind": "task.stopped",
-            "subject": t_child3,
-            "data": {"why": "Third cleanup.", "followup": "Audit third child.", "role": "operator"},
-        },
-        local=True,
-    )["task"]
-    server.submit("run.ended", live_runs_for(server.state, ft3)[0].id, {"outcome": "ok"})
-    c_owner3 = server.state["lane-child"].run
-    assert c_owner3 is not None
-    server.submit(
-        "task",
-        child_ask,
-        {"brief": "child cleanup done", "role": "parent", "needs": {"fyi": True, "ref": child_ask, "done": True}},
-    )
-    server.submit("run.ended", c_owner3, {"outcome": "ok"})
-    assert not server.state[child_ask].open and not server.state["lane-child"].open
-    assert not server.state["ask-2"].open and not server.state["lane-a"].open
-    assert server.state["lane-a"].run is None and server.state["lane-a"].pending == ()
     for st in (Log(db).replay(), Log(db).replay(rebuild=True)):
         assert not st[child_ask].open and not st["ask-2"].open and not st["lane-a"].open and st["lane-a"].run is None
         assert dangling(st) == [] and stalled(st) == []
@@ -889,6 +857,8 @@ async def test_followup_ordering_across_queued_checkback_held_delayed_launch_and
         assert dl is not None and live_runs_for(server.state, ft_del) == []
         server.submit("deadline.fired", r_del, {"deadline": dl})
     assert not server.state[r_del].open and server.state[r_del].outcome == "lost"
+    assert server.state[ft_del].wait == until(f"release-{r_del}") and live_runs_for(server.state, ft_del) == []
+    server.submit("host.released", f"release-{r_del}", {"host": "m-del", "workspace": None})
     assert len(live_runs_for(server.state, ft_del)) == 1
     server.submit("run.ended", live_runs_for(server.state, ft_del)[0].id, {"outcome": "ok"})
     server.submit("run.ended", server.state["lane-a"].run, {"outcome": "ok"})
@@ -1187,7 +1157,12 @@ async def test_review_115003_a_inflight_launch_waits_for_start_stop_exit_and_pas
             await launch_gate.wait()
             stream = tmp_path / "runs" / f"{id}.jsonl"
             stream.parent.mkdir(parents=True, exist_ok=True)
-            stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+            stream.write_text(
+                json.dumps({"type": "ccu.start", "host": "local"})
+                + "\n"
+                + json.dumps({"type": "ccu.exit", "code": 143})
+                + "\n"
+            )
             timeline.append(f"start.done:{rid}")
             return (
                 "run.started",
@@ -1438,6 +1413,8 @@ async def test_review_115003_a_run_held_failed_launch_restart_and_loss_after_sto
         assert dl is not None and live_runs_for(server.state, ft_stuck) == []
         server.submit("deadline.fired", r_stuck, {"deadline": dl})
     assert not server.state[r_stuck].open and server.state[r_stuck].outcome == "lost"
+    assert server.state[ft_stuck].wait == until(f"release-{r_stuck}") and live_runs_for(server.state, ft_stuck) == []
+    server.submit("host.released", f"release-{r_stuck}", {"host": "m-stuck", "workspace": "w-stuck"})
     ft_stuck_run = live_runs_for(server.state, ft_stuck)[0].id
     stgt_stuck = run.projection(server.state, ft_stuck)["stop_target"]
     assert stgt_stuck["outcome"] == "lost" and stgt_stuck["uncertain"] is True
@@ -1504,6 +1481,8 @@ async def test_cleanup_followup_input_delivers_target_context_and_lost_uncertain
         local=True,
     )["task"]
     server.submit("run.ended", r2, {"outcome": "stopped", "result": "stopped: Hand cleanup to implement."})
+    assert server.state[ft_impl].wait == until(f"release-{r2}") and live_runs_for(server.state, ft_impl) == []
+    server.submit("host.released", f"release-{r2}", {"host": "m-2", "workspace": "w-2"})
     ft_run_id = live_runs_for(server.state, ft_impl)[0].id
     start_id, start_eff = next(
         (i, e) for i, e in server.log.pending() if e.kind == "run.start" and e.data["run"] == ft_run_id
@@ -1638,14 +1617,14 @@ async def test_probe_e_stop_during_launch_then_run_held_with_claim_releases_once
     assert f"release-{r1}.{held_seq}" not in server.state.subjects
     assert rels[0].open and rels[0].workspace == "w-1" and rels[0].stream == str(stream_path)
     assert destroys == ["w-1"]
-    ft1_run = live_runs_for(server.state, ft1)[0]
-    assert ft1_run.held is not None and ft1_run.wait == until(BUDGET)
+    assert server.state[ft1].wait == until(f"release-{r1}") and live_runs_for(server.state, ft1) == []
     await close_daemon(server)
 
-    # Restart + replay (incremental and rebuild=True) preserve the single durable Release.
+    # Restart + replay (incremental and rebuild=True) preserve the single durable Release and follow-up wait.
     for st in (Log(db).replay(), Log(db).replay(rebuild=True)):
         assert [r.id for r in st.of(Release)] == [f"release-{r1}"]
         assert st[f"release-{r1}"].workspace == "w-1" and st[r1].stream == str(stream_path) and not st[r1].open
+        assert st[ft1].wait == until(f"release-{r1}") and live_runs_for(st, ft1) == []
         assert dangling(st) == [] and stalled(st) == []
 
     base = {
@@ -1670,7 +1649,7 @@ async def test_probe_e_stop_during_launch_then_run_held_with_claim_releases_once
     await settle_daemon(restarted)
     assert [r.id for r in restarted.state.of(Release)] == [f"release-{r1}"]
 
-    # Retry succeeds -> host.released drops the single Release.
+    # Retry succeeds -> host.released drops the single Release and dispatches ft1 (into budget gate).
     fail_destroy[0] = False
     present.clear()
     clock[0] = restarted.state[f"release-{r1}"].wait.deadline
@@ -1678,6 +1657,8 @@ async def test_probe_e_stop_during_launch_then_run_held_with_claim_releases_once
     await settle_daemon(restarted)
     assert list(restarted.state.of(Release)) == []
     assert destroys == ["w-1", "w-1"]
+    ft1_run = live_runs_for(restarted.state, ft1)[0]
+    assert ft1_run.held is not None and ft1_run.wait == until(BUDGET)
 
     # Reassignment hazard: w-1 is reassigned to a new in-flight run (not yet run.started so workspace_held is False).
     # Duplicate run.held, late run.ended, and late run.started for r1 must ALL be no-ops (no double destroy).

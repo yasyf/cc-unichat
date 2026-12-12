@@ -679,10 +679,56 @@ async def test_execute_reclassifies_confirmed_exit_preserves_loss_reason_on_stop
 ) -> None:
     for case, follow_data, want_outcome, want_result in (
         (
-            "confirmed",
-            {"outcome": "lost", "tokens": {"opus/input": 1200, "opus/output": 300}, "dollars": 0.042},
+            "confirmed-exit",
+            {
+                "outcome": "failed",
+                "result": "interrupted",
+                "tokens": {"opus/input": 1200, "opus/output": 300},
+                "dollars": 0.042,
+            },
             "stopped",
             "stopped: superseded",
+        ),
+        (
+            "confirmed-code",
+            {
+                "outcome": "lost",
+                "code": 143,
+                "tokens": {"opus/input": 1200, "opus/output": 300},
+                "dollars": 0.042,
+            },
+            "stopped",
+            "stopped: superseded",
+        ),
+        (
+            "confirmed-cursor-cancelled",
+            {
+                "outcome": "lost",
+                "result": "partial edits pushed",
+                "status": "CANCELLED",
+                "tokens": {"opus/input": 1200, "opus/output": 300},
+                "dollars": 0.042,
+            },
+            "stopped",
+            "stopped: superseded",
+        ),
+        (
+            "empty-reason-stays-lost",
+            {"outcome": "lost", "tokens": {"opus/input": 1200, "opus/output": 300}, "dollars": 0.042},
+            "lost",
+            None,
+        ),
+        (
+            "cursor-expired-spoof-stays-lost",
+            {
+                "outcome": "lost",
+                "result": "saw status CANCELLED",
+                "status": "EXPIRED",
+                "tokens": {"opus/input": 1200, "opus/output": 300},
+                "dollars": 0.042,
+            },
+            "lost",
+            "saw status CANCELLED",
         ),
         (
             "lost-reason",
@@ -742,7 +788,7 @@ async def test_execute_reclassifies_confirmed_exit_preserves_loss_reason_on_stop
 
         [first] = [e for e in daemon.log.events() if e.kind == "run.ended" and e.subject == run_id]
         assert first.data["outcome"] == want_outcome
-        assert first.data["result"] == want_result
+        assert first.data.get("result") == want_result
         assert first.data["tokens"] == {"opus/input": 1200, "opus/output": 300}
         assert first.data["dollars"] == pytest.approx(0.042)
 
