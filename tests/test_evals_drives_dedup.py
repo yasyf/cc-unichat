@@ -227,12 +227,15 @@ def test_dedup_key_exact_ordered_bytes_dict_order_no_label_stripping_and_history
     )
 
     # Identical model-visible payloads (without order_id label) produce identical paired cross-order dedup keys
+    # within the SAME independent repeat, while different repeats stay isolated!
     vis_a = {k: v for k, v in wi_a.items() if k != "order_id"}
     vis_b = {k: v for k, v in wi_b.items() if k != "order_id"}
     key_a = wake_dedup_key(case_id=case.id, config=cfg, wake_input=vis_a, repeat=1, order_id="order-a")
-    key_b = wake_dedup_key(case_id=case.id, config=cfg, wake_input=vis_b, repeat=2, order_id="order-b")
+    key_b = wake_dedup_key(case_id=case.id, config=cfg, wake_input=vis_b, repeat=1, order_id="order-b")
+    key_rep2_b = wake_dedup_key(case_id=case.id, config=cfg, wake_input=vis_b, repeat=2, order_id="order-b")
     assert key_a.startswith(f"{DEDUP_KEY_VERSION}:")
     assert key_a == key_b
+    assert key_a != key_rep2_b
 
     # 2. Dict key order (top-level AND nested) MUST affect digest and dedup key (never sort_keys=True!)
     d1 = {"first": 1, "second": {"x": 10, "y": 20}}
@@ -428,14 +431,14 @@ def test_dedup_isolation_config_coordinator_prompt_runtime_repeat_smoke_and_reve
     assert (
         dedup.lookup(case_id=case.id, config=astra_med, wake_input=wi, history=(), repeat=1, order_id="order-a") is None
     )
-    # Genuine repeats MUST MISS: (order-a, repeat=2), (order-b, repeat=1), (order-a, repeat=3), (order-b, repeat=3)
-    for oid, rep in (("order-a", 2), ("order-b", 1), ("order-a", 3), ("order-b", 3), ("order-b", 4)):
+    # Isolated repeats MUST MISS: (order-a, repeat=2), (order-b, repeat=2), (order-a, repeat=3), (order-b, repeat=3)
+    for oid, rep in (("order-a", 2), ("order-b", 2), ("order-a", 3), ("order-b", 3), ("order-b", 4)):
         assert (
             dedup.lookup(case_id=case.id, config=astra_med, wake_input=wi, history=(), repeat=rep, order_id=oid) is None
         )
 
-    # Paired cross-order (order-b, repeat=2) hits with exact measured source_usage
-    hit = dedup.lookup(case_id=case.id, config=astra_med, wake_input=wi, history=(), repeat=2, order_id="order-b")
+    # Paired cross-order within the SAME repeat (order-b, repeat=1) hits with exact measured source_usage
+    hit = dedup.lookup(case_id=case.id, config=astra_med, wake_input=wi, history=(), repeat=1, order_id="order-b")
     assert hit is not None
     assert hit.source_order_id == "order-a"
     assert hit.source_repeat == 1
@@ -444,7 +447,7 @@ def test_dedup_isolation_config_coordinator_prompt_runtime_repeat_smoke_and_reve
     # Different config / coordinator / prompt / runtime_rev ALL miss
     for other in all_cfgs[1:]:
         assert (
-            dedup.lookup(case_id=case.id, config=other, wake_input=wi, history=(), repeat=2, order_id="order-b") is None
+            dedup.lookup(case_id=case.id, config=other, wake_input=wi, history=(), repeat=1, order_id="order-b") is None
         )
     assert (
         dedup.lookup(
@@ -452,7 +455,7 @@ def test_dedup_isolation_config_coordinator_prompt_runtime_repeat_smoke_and_reve
             config=astra_med,
             wake_input=wi,
             history=(),
-            repeat=2,
+            repeat=1,
             order_id="order-b",
             coordinator_id="other-coord",
         )
@@ -464,7 +467,7 @@ def test_dedup_isolation_config_coordinator_prompt_runtime_repeat_smoke_and_reve
             config=astra_med,
             wake_input=wi,
             history=(),
-            repeat=2,
+            repeat=1,
             order_id="order-b",
             system_prompt="different-system-prompt",
         )
@@ -476,21 +479,21 @@ def test_dedup_isolation_config_coordinator_prompt_runtime_repeat_smoke_and_reve
             config=astra_med,
             wake_input=wi,
             history=(),
-            repeat=2,
+            repeat=1,
             order_id="order-b",
             runtime_rev="rt:other",
         )
         is None
     )
 
-    # Reverse order: recording (order-b, repeat=2) FIRST lets (order-a, repeat=1) reuse from order-b
+    # Reverse order: recording (order-b, repeat=1) FIRST lets (order-a, repeat=1) reuse from order-b
     rev_dedup = WakeDeduplicator()
     rev_dedup.record(
         case_id=case.id,
         config=astra_med,
         wake_input=wi,
         history=(),
-        repeat=2,
+        repeat=1,
         order_id="order-b",
         trace_id="scored-b",
         wake_id=case.wakes[0].id,
@@ -502,11 +505,11 @@ def test_dedup_isolation_config_coordinator_prompt_runtime_repeat_smoke_and_reve
     )
     assert rev_hit is not None
     assert rev_hit.source_order_id == "order-b"
-    assert rev_hit.source_repeat == 2
+    assert rev_hit.source_repeat == 1
     assert rev_hit.source_trace_id == "scored-b"
 
 
-def test_dedup_cache_invalidation_attributed_vs_incremental_costs_stop_bounds_and_no_inferred_values() -> None:
+def test_dedup_attributed_vs_incremental_costs_stop_bounds_and_no_inferred_values() -> None:
     tq = load_drive_cases(["twelve-questions"])[0]
     cfg = _resolved_cfg("astra-medium")
     wi = {"now": tq.wakes[0].now, "events": []}
@@ -526,11 +529,11 @@ def test_dedup_cache_invalidation_attributed_vs_incremental_costs_stop_bounds_an
         source_usage=usage_1usd,
     )
     # Cloning protects cached actions from mutation
-    hit1 = dedup.lookup(case_id=tq.id, config=cfg, wake_input=wi, history=(), repeat=2, order_id="order-b")
+    hit1 = dedup.lookup(case_id=tq.id, config=cfg, wake_input=wi, history=(), repeat=1, order_id="order-b")
     assert hit1 is not None
     mutated = hit1.cloned_actions()
     mutated[0][2]["nested"]["k"] = 999
-    hit2 = dedup.lookup(case_id=tq.id, config=cfg, wake_input=wi, history=(), repeat=2, order_id="order-b")
+    hit2 = dedup.lookup(case_id=tq.id, config=cfg, wake_input=wi, history=(), repeat=1, order_id="order-b")
     assert hit2 is not None and hit2.cloned_actions()[0][2]["nested"]["k"] == 1
 
     # Unused cache persistence and invalidation APIs are deleted
@@ -608,13 +611,14 @@ def test_dedup_cache_invalidation_attributed_vs_incremental_costs_stop_bounds_an
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=prov_b_partial,
         reused_wake_ids={tq.wakes[0].id},
         source_trace_id=tr_a.trace_id,
         dollars_per_wake=1.0,
     )
     assert DriveTrace.from_dict(json.loads(json.dumps(tr_b_partial.to_dict()))) == tr_b_partial
+    validate_traces_provenance([tr_a, tr_b_partial])
 
     m_a = score_trace(tq, tr_a)
     m_b = score_trace(tq, tr_b_partial)
@@ -633,13 +637,13 @@ def test_dedup_cache_invalidation_attributed_vs_incremental_costs_stop_bounds_an
     assert m_b.cost_time.incremental_dollars == 3.0
     assert m_b.cost_time.incremental_input_tokens == 15_000
 
-    # Stop bounds use attributed source wake wall time (reused 2000s + independent 800s >= 2700s -> max_wall_seconds)
+    # Stop bounds use attributed source wake wall time (reused 2000s + independent 900s >= 2700s -> max_wall_seconds)
     tr_b_slow = _synthetic_trace(
         tq,
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=prov_b_partial,
         reused_wake_ids={tq.wakes[0].id},
         source_trace_id=tr_a.trace_id,
@@ -653,7 +657,7 @@ def test_dedup_cache_invalidation_attributed_vs_incremental_costs_stop_bounds_an
     assert m_slow.cost_time.stop_limit_reached is True
     assert m_slow.cost_time.stop_reasons == ("max_wall_seconds",)
 
-    # No inferred values when source_usage is omitted on a reused wake
+    # No inferred values when source_usage is omitted on a reused wake, and stop refuses false safe-to-continue
     prov_b_full = build_trace_provenance(
         config_key=ck,
         wakes=[
@@ -678,7 +682,7 @@ def test_dedup_cache_invalidation_attributed_vs_incremental_costs_stop_bounds_an
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=prov_b_full,
         reused_wake_ids={w.id for w in tq.wakes},
         source_trace_id=tr_a.trace_id,
@@ -690,7 +694,10 @@ def test_dedup_cache_invalidation_attributed_vs_incremental_costs_stop_bounds_an
     assert m_no_usage.cost_time.input_tokens is None
     assert m_no_usage.cost_time.total_dollars is None
     assert m_no_usage.cost_time.incremental_wall_seconds == 0.0
+    assert m_no_usage.cost_time.incremental_input_tokens == 0
     assert m_no_usage.cost_time.incremental_dollars == 0.0
+    assert m_no_usage.cost_time.stop_limit_reached is True
+    assert m_no_usage.cost_time.stop_reasons == ("unknown_wall_seconds",)
 
     # Incremental payment on a reused wake MUST be rejected loudly
     for bad_field, bad_val in (("dollars", 0.5), ("input_tokens", 100), ("wall_seconds", 5.0)):
@@ -755,7 +762,7 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=_reused_prov("does-not-exist", partial=False),
         reused_wake_ids={w.id for w in case.wakes},
         source_trace_id="does-not-exist",
@@ -765,7 +772,7 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=_reused_prov("does-not-exist", partial=True),
         reused_wake_ids={case.wakes[0].id},
         source_trace_id="does-not-exist",
@@ -778,13 +785,28 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
         with pytest.raises(ValueError, match="missing source trace"):
             build_blind_bundle(cases_by_id, [bad])
 
+    # Cross-repeat reuse (repeat=2 referencing repeat=1) MUST be rejected before output
+    tr_cross_repeat = _synthetic_trace(
+        case,
+        "order-b",
+        cfg.name,
+        cfg.model,
+        repeat=2,
+        provenance=_reused_prov(tr_a.trace_id, src_rep=1, partial=True),
+        reused_wake_ids={case.wakes[0].id},
+        source_repeat=1,
+        source_trace_id=tr_a.trace_id,
+    )
+    with pytest.raises(ValueError, match="cannot reuse across repeats"):
+        validate_traces_provenance([tr_a, tr_cross_repeat])
+
     # Missing source wake
     tr_missing_wake = _synthetic_trace(
         case,
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=_reused_prov(tr_a.trace_id, partial=True, src_wake_override="w99-nonexistent"),
         reused_wake_ids={case.wakes[0].id},
         source_trace_id=tr_a.trace_id,
@@ -794,13 +816,13 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
         validate_traces_provenance([tr_a, tr_missing_wake])
 
     # 2. Cyclic provenance: self-cycle and mutual 2-cycle rejected before output
-    self_id = f"syn-{case.id}-order-b-{cfg.name}-rep2"
+    self_id = f"syn-{case.id}-order-b-{cfg.name}-rep1"
     tr_self_cycle = _synthetic_trace(
         case,
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=_reused_prov(self_id, partial=True),
         reused_wake_ids={case.wakes[0].id},
         source_trace_id=self_id,
@@ -809,17 +831,17 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
         validate_traces_provenance([tr_self_cycle])
 
     id_a = f"syn-{case.id}-order-a-{cfg.name}-rep1"
-    id_b = f"syn-{case.id}-order-b-{cfg.name}-rep2"
+    id_b = f"syn-{case.id}-order-b-{cfg.name}-rep1"
     cyc_a = _synthetic_trace(
         case,
         "order-a",
         cfg.name,
         cfg.model,
         repeat=1,
-        provenance=_reused_prov(id_b, src_order="order-b", src_rep=2, partial=True),
+        provenance=_reused_prov(id_b, src_order="order-b", src_rep=1, partial=True),
         reused_wake_ids={case.wakes[0].id},
         source_order_id="order-b",
-        source_repeat=2,
+        source_repeat=1,
         source_trace_id=id_b,
     )
     cyc_b = _synthetic_trace(
@@ -827,7 +849,7 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=_reused_prov(id_a, src_order="order-a", src_rep=1, partial=True),
         reused_wake_ids={case.wakes[0].id},
         source_order_id="order-a",
@@ -843,7 +865,7 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=_reused_prov(tr_a.trace_id, partial=True, dkey_ch="9"),
         reused_wake_ids={case.wakes[0].id},
         source_trace_id=tr_a.trace_id,
@@ -856,7 +878,7 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=_reused_prov(tr_a.trace_id, partial=True),
         reused_wake_ids={case.wakes[0].id},
         source_trace_id=tr_a.trace_id,
@@ -870,7 +892,7 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=_reused_prov(tr_a.trace_id, partial=True),
         reused_wake_ids={case.wakes[0].id},
         source_trace_id=tr_a.trace_id,
@@ -882,8 +904,10 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
     # 4. Inconsistent kinds/counts/actions
     for bad_prov_patch in (
         {"observation_kind": "independent", "reused_wakes": 1, "independent_wakes": 3},
+        {"observation_kind": "independent", "reused_from_trace_id": "other-trace"},
         {"observation_kind": "reused", "reused_wakes": 3, "independent_wakes": 1},
         {"observation_kind": "partial_prefix_reuse", "reused_wakes": 0, "independent_wakes": 4},
+        {"observation_kind": "partial_prefix_reuse", "reused_wakes": 4, "independent_wakes": 0},
         {"total_wakes": 99},
     ):
         tampered = replace(tr_a, provenance={**tr_a.provenance, **bad_prov_patch})  # type: ignore[arg-type]
@@ -905,7 +929,7 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=_reused_prov(tr_a_act.trace_id, partial=True),
         reused_wake_ids={case.wakes[0].id},
         source_trace_id=tr_a_act.trace_id,
@@ -921,7 +945,7 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=_reused_prov(tr_a.trace_id, partial=False),
         reused_wake_ids={w.id for w in case.wakes},
         source_trace_id=tr_a.trace_id,
@@ -939,13 +963,13 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
     with pytest.raises(ValueError, match="only identical judge inputs may share verdicts"):
         build_blind_bundle(cases_by_id, [tr_a, tr_b_diff_sched])
 
-    # Unverified judge reuse in BlindKey (missing or mismatched judge_input_digest) MUST fail unseal_and_compare!
+    # Unverified judge reuse in BlindKey (missing or mismatched judge_input_digest) MUST fail BEFORE verdict!
     tr_b_valid_full = _synthetic_trace(
         case,
         "order-b",
         cfg.name,
         cfg.model,
-        repeat=2,
+        repeat=1,
         provenance=_reused_prov(tr_a.trace_id, partial=False),
         reused_wake_ids={w.id for w in case.wakes},
         source_trace_id=tr_a.trace_id,
@@ -954,25 +978,80 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
     assert len(valid_bundle.blind_key.reused_entries) == 1
     assert valid_bundle.blind_key.reused_entries[0].judge_input_digest
 
-    verdicts: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
-    for entry in valid_bundle.blind_key.entries:
-        verdicts[entry.judge_slot][entry.blind_id] = _make_verdict(case, 8)
-
+    bad_verdicts: dict[str, dict[str, dict[str, Any]]] = {
+        "judge-a": {
+            e.blind_id: {"invalid": "verdict"} for e in valid_bundle.blind_key.entries if e.judge_slot == "judge-a"
+        },
+        "judge-b": {},
+    }
     for bad_digest in ("", "0" * 64):
         tampered_key = replace(
             valid_bundle.blind_key,
             reused_entries=(replace(valid_bundle.blind_key.reused_entries[0], judge_input_digest=bad_digest),),
         )
         with pytest.raises(ValueError, match="unverified judge reuse"):
-            unseal_and_compare(tampered_key, verdicts, cases_by_id, (cfg.name,))
+            unseal_and_compare(tampered_key, bad_verdicts, cases_by_id, (cfg.name,))
 
     missing_src_key = replace(valid_bundle.blind_key, entries=())
     with pytest.raises(ValueError, match="missing source"):
-        unseal_and_compare(missing_src_key, {"judge-a": {}, "judge-b": {}}, cases_by_id, (cfg.name,))
+        unseal_and_compare(missing_src_key, bad_verdicts, cases_by_id, (cfg.name,))
 
-    # Cyclic partial_prefix_reuse entries in BlindKey MUST fail unseal_and_compare before output
-    tr_b_indep = _synthetic_trace(case, "order-b", cfg.name, cfg.model, repeat=2, provenance=_indep_prov())
-    cyc_key_bundle = build_blind_bundle(cases_by_id, [tr_a, tr_b_indep], seed="cyc-key-seed")
+    # Impossible reused counts on ReusedTraceEntry rejected BEFORE verdict
+    for bad_r_wakes, bad_t_wakes in ((3, 4), (0, 0), (5, 4)):
+        bad_reused_key = replace(
+            valid_bundle.blind_key,
+            reused_entries=(
+                replace(
+                    valid_bundle.blind_key.reused_entries[0],
+                    reused_wakes=bad_r_wakes,
+                    total_wakes=bad_t_wakes,
+                ),
+            ),
+        )
+        with pytest.raises(ValueError, match="impossible"):
+            unseal_and_compare(bad_reused_key, bad_verdicts, cases_by_id, (cfg.name,))
+
+    # Shared provenance validator on BlindKeyEntry: reject inconsistent independent/source,
+    # impossible partial counts, cross-repeat reuse, and cycles BEFORE verdict validation!
+    tr_b_indep = _synthetic_trace(case, "order-b", cfg.name, cfg.model, repeat=1, provenance=_indep_prov())
+    pair_bundle = build_blind_bundle(cases_by_id, [tr_a, tr_b_indep], seed="pair-prov-seed")
+    pair_bad_verdicts = {
+        "judge-a": {
+            e.blind_id: {"invalid": "verdict"} for e in pair_bundle.blind_key.entries if e.judge_slot == "judge-a"
+        },
+        "judge-b": {},
+    }
+
+    # Inconsistent independent entry carrying source metadata -> rejected BEFORE verdict
+    indep_with_src = tuple(
+        replace(e, reused_from_trace_id=tr_a.trace_id) if e.trace_id == tr_b_indep.trace_id else e
+        for e in pair_bundle.blind_key.entries
+    )
+    with pytest.raises(ValueError, match="independent trace"):
+        unseal_and_compare(
+            replace(pair_bundle.blind_key, entries=indep_with_src), pair_bad_verdicts, cases_by_id, (cfg.name,)
+        )
+
+    # Impossible partial_prefix_reuse counts (reused==total, reused>total, 0, total<=1) rejected BEFORE verdict
+    for bad_r, bad_t in ((4, 4), (5, 4), (0, 4), (1, 1), (1, 0), (-1, 4)):
+        imp_partial = tuple(
+            replace(
+                e,
+                observation_kind="partial_prefix_reuse",
+                reused_wakes=bad_r,
+                total_wakes=bad_t,
+                reused_from_trace_id=tr_a.trace_id,
+            )
+            if e.trace_id == tr_b_indep.trace_id
+            else e
+            for e in pair_bundle.blind_key.entries
+        )
+        with pytest.raises(ValueError, match="impossible"):
+            unseal_and_compare(
+                replace(pair_bundle.blind_key, entries=imp_partial), pair_bad_verdicts, cases_by_id, (cfg.name,)
+            )
+
+    # Cyclic partial_prefix_reuse entries in BlindKey -> rejected BEFORE verdict
     cyc_entries = tuple(
         replace(
             e,
@@ -980,210 +1059,224 @@ def test_provenance_rejects_missing_cyclic_mismatched_inconsistent_and_unverifie
             reused_wakes=1,
             reused_from_trace_id=tr_b_indep.trace_id if e.trace_id == tr_a.trace_id else tr_a.trace_id,
         )
-        for e in cyc_key_bundle.blind_key.entries
+        for e in pair_bundle.blind_key.entries
     )
-    with pytest.raises(ValueError, match="cyclic blind key"):
+    with pytest.raises(ValueError, match="cyclic provenance"):
         unseal_and_compare(
-            replace(cyc_key_bundle.blind_key, entries=cyc_entries),
+            replace(pair_bundle.blind_key, entries=cyc_entries), pair_bad_verdicts, cases_by_id, (cfg.name,)
+        )
+
+    # Cross-repeat partial_prefix_reuse in BlindKey -> rejected BEFORE verdict
+    tr_b_rep2 = _synthetic_trace(case, "order-b", cfg.name, cfg.model, repeat=2, provenance=_indep_prov())
+    xrep_bundle = build_blind_bundle(cases_by_id, [tr_a, tr_b_rep2], seed="xrep-key-seed")
+    xrep_entries = tuple(
+        replace(e, observation_kind="partial_prefix_reuse", reused_wakes=1, reused_from_trace_id=tr_a.trace_id)
+        if e.trace_id == tr_b_rep2.trace_id
+        else e
+        for e in xrep_bundle.blind_key.entries
+    )
+    with pytest.raises(ValueError, match="cannot reuse across repeats"):
+        unseal_and_compare(
+            replace(xrep_bundle.blind_key, entries=xrep_entries),
             {"judge-a": {}, "judge-b": {}},
             cases_by_id,
             (cfg.name,),
         )
 
 
-def test_blind_unseal_distinguishes_conditional_shared_prefix_spread_exposes_dependence_and_leaves_undecided() -> None:
+def test_blind_unseal_paired_repeats_shared_opening_variation_and_negative_controls() -> None:
     cases = load_drive_cases()
     cases_by_id = {c.id: c for c in cases}
     resolved = resolve_target_configs(TARGET_CONFIGS)
     cfg_by_name = {t.config.name: t.config for t in resolved}
 
-    # 3 cases have partial_prefix_reuse (reused w1, diverged w2..w4); twelve-questions is 100% reused.
-    traces: list[DriveTrace] = []
-    for case in cases:
-        for cfg_name in TARGET_CONFIGS:
-            cfg = cfg_by_name[cfg_name]
-            ck = config_isolation_key(cfg)
-            prov_a = build_trace_provenance(
-                config_key=ck,
-                wakes=[
-                    WakeProvenance(w.id, w.index, f"{DEDUP_KEY_VERSION}:{'1' * 64}", "2" * 64, "3" * 64, False)
-                    for w in case.wakes
-                ],
-            )
-            tr_a = _synthetic_trace(case, "order-a", cfg.name, cfg.model, repeat=1, provenance=prov_a)
-            traces.append(tr_a)
+    def _build_repeat_traces(rep: int, *, full_reuse_tq: bool = False) -> list[DriveTrace]:
+        out: list[DriveTrace] = []
+        dch = str(rep)
+        for case in cases:
+            for cfg_name in TARGET_CONFIGS:
+                cfg = cfg_by_name[cfg_name]
+                ck = config_isolation_key(cfg)
+                prov_a = build_trace_provenance(
+                    config_key=ck,
+                    wakes=[
+                        WakeProvenance(w.id, w.index, f"{DEDUP_KEY_VERSION}:{dch * 64}", "2" * 64, "3" * 64, False)
+                        for w in case.wakes
+                    ],
+                )
+                tr_a = _synthetic_trace(case, "order-a", cfg.name, cfg.model, repeat=rep, provenance=prov_a)
+                out.append(tr_a)
 
-            is_full = case.id == "twelve-questions"
-            prov_b = build_trace_provenance(
-                config_key=ck,
-                wakes=[
-                    WakeProvenance(
-                        w.id,
-                        w.index,
-                        f"{DEDUP_KEY_VERSION}:{'1' * 64}",
-                        "2" * 64,
-                        "3" * 64,
-                        reused=True if is_full else (w.index == 1),
-                        source_order_id="order-a" if (is_full or w.index == 1) else None,
-                        source_repeat=1 if (is_full or w.index == 1) else None,
-                        source_trace_id=tr_a.trace_id if (is_full or w.index == 1) else None,
-                        source_wake_id=w.id if (is_full or w.index == 1) else None,
-                        reason="reused from order-a" if (is_full or w.index == 1) else "diverged",
-                    )
-                    for w in case.wakes
-                ],
-            )
-            reused_wids = {w.id for w in case.wakes} if is_full else {case.wakes[0].id}
-            tr_b = _synthetic_trace(
-                case,
-                "order-b",
-                cfg.name,
-                cfg.model,
-                repeat=2,
-                provenance=prov_b,
-                reused_wake_ids=reused_wids,
-                source_trace_id=tr_a.trace_id,
-            )
-            traces.append(tr_b)
-
-    report = summarize_order_execution(traces, cases=[c.id for c in cases], configs=TARGET_CONFIGS)
-    assert report["total_runs"] == 24
-    assert report["independent_runs"] == 12
-    assert report["partial_prefix_reuse_runs"] == 9
-    assert report["fully_reused_runs"] == 3
-    assert [s["case_id"] for s in report["single_order_cases"]] == ["twelve-questions"]
-
-    bundle = build_blind_bundle(cases_by_id, traces, seed="dedup-dependence-seed")
-    assert len(bundle.packets_by_judge["judge-a"]) == 21
-    assert len(bundle.blind_key.reused_entries) == 3
-    assert BlindKey.from_dict(json.loads(json.dumps(bundle.blind_key.to_dict()))) == bundle.blind_key
-
-    forbidden = build_forbidden_regexes([t.trace_id for t in traces])
-    for slot in ("judge-a", "judge-b"):
-        for pkt in bundle.packets_by_judge[slot]:
-            assert find_identity_leaks(pkt.prompt, forbidden) == []
-
-    # Huge gap between astra (9/7) and carbon (2/2), yet ZERO independent repeat pairs (only conditional shared-prefix)!
-    score_table: dict[tuple[str, int], int] = {
-        ("astra-medium", 1): 9,
-        ("astra-medium", 2): 7,
-        ("fable-high", 1): 8,
-        ("fable-high", 2): 6,
-        ("carbon-xhigh", 1): 2,
-        ("carbon-xhigh", 2): 2,
-    }
-    verdicts: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
-    for entry in bundle.blind_key.entries:
-        verdicts[entry.judge_slot][entry.blind_id] = _make_verdict(
-            cases_by_id[entry.case_id], score_table[(entry.config, entry.repeat)]
-        )
-
-    compared = unseal_and_compare(bundle.blind_key, verdicts, cases_by_id, TARGET_CONFIGS)
-    assert compared["judge_calls"] == 42
-    assert compared["judged_runs"] == 21
-    assert compared["independent_runs"] == 12
-    assert compared["partial_prefix_reuse_runs"] == 9
-    assert compared["reused_runs"] == 3
-    assert compared["independent_repeat_pairs"] == 0
-    assert compared["conditional_shared_prefix_pairs"] == 9
-    assert compared["single_order_pairs"] == 3
-    assert compared["has_dependence"] is True
-    assert compared["has_shared_prefix_dependence"] is True
-    assert compared["overall_run_spread"] is None
-    assert compared["overall_conditional_shared_prefix_spread"] == pytest.approx(4.0 / 3.0, abs=1e-4)
-    assert compared["status"] == "undecided"
-    assert compared["winner"] is None
-    assert [s["case_id"] for s in compared["single_order_cases"]] == ["twelve-questions"]
-
-    by_pair = {tuple(p["pair"]): p for p in compared["pairwise"]}
-    af = by_pair[("astra-medium", "fable-high")]
-    assert af["mean_score_a"] == 8.25
-    assert af["mean_score_b"] == 7.25
-    assert af["run_spread"] is None
-    assert af["conditional_shared_prefix_spread"] == 2.0
-    assert af["has_shared_prefix_dependence"] is True
-    assert af["supported_by_independent_evidence"] is False
-    assert af["noise_threshold"] is None
-    assert af["status"] == "undecided"
-    assert af["winner"] is None
-    assert "pending policy" in af["undecided_reason"]
-
-    # Even (astra, carbon) with huge gap 6.25 MUST stay undecided (conditional spread cannot decide!)
-    ac = by_pair[("astra-medium", "carbon-xhigh")]
-    assert ac["mean_gap"] == 6.25
-    assert ac["run_spread"] is None
-    assert ac["conditional_shared_prefix_spread"] == 1.0
-    assert ac["supported_by_independent_evidence"] is False
-    assert ac["status"] == "undecided"
-    assert ac["winner"] is None
-
-    # Now make astra & carbon 100% independent across all 4 cases while fable retains 1 partial_prefix_reuse:
-    # (astra, carbon) MUST decide cleanly under existing threshold; pairs with fable MUST stay undecided!
-    mixed_indep: list[DriveTrace] = []
-    for case in cases:
-        for cfg_name in TARGET_CONFIGS:
-            cfg = cfg_by_name[cfg_name]
-            ck = config_isolation_key(cfg)
-            prov_a = build_trace_provenance(
-                config_key=ck,
-                wakes=[
-                    WakeProvenance(w.id, w.index, f"{DEDUP_KEY_VERSION}:{'4' * 64}", "5" * 64, "6" * 64, False)
-                    for w in case.wakes
-                ],
-            )
-            tr_a = _synthetic_trace(case, "order-a", cfg.name, cfg.model, repeat=1, provenance=prov_a)
-            mixed_indep.append(tr_a)
-            if cfg_name == "fable-high" and case.id == "shared-ruling":
+                is_full = full_reuse_tq and case.id == "twelve-questions"
                 prov_b = build_trace_provenance(
                     config_key=ck,
                     wakes=[
                         WakeProvenance(
                             w.id,
                             w.index,
-                            f"{DEDUP_KEY_VERSION}:{'4' * 64}",
-                            "5" * 64,
-                            "6" * 64,
-                            reused=(w.index == 1),
-                            source_order_id="order-a" if w.index == 1 else None,
-                            source_repeat=1 if w.index == 1 else None,
-                            source_trace_id=tr_a.trace_id if w.index == 1 else None,
-                            source_wake_id=w.id if w.index == 1 else None,
+                            f"{DEDUP_KEY_VERSION}:{dch * 64}",
+                            "2" * 64,
+                            "3" * 64,
+                            reused=True if is_full else (w.index == 1),
+                            source_order_id="order-a" if (is_full or w.index == 1) else None,
+                            source_repeat=rep if (is_full or w.index == 1) else None,
+                            source_trace_id=tr_a.trace_id if (is_full or w.index == 1) else None,
+                            source_wake_id=w.id if (is_full or w.index == 1) else None,
+                            reason="reused from order-a" if (is_full or w.index == 1) else "diverged",
                         )
                         for w in case.wakes
                     ],
                 )
+                reused_wids = {w.id for w in case.wakes} if is_full else {case.wakes[0].id}
                 tr_b = _synthetic_trace(
                     case,
                     "order-b",
                     cfg.name,
                     cfg.model,
-                    repeat=2,
+                    repeat=rep,
                     provenance=prov_b,
-                    reused_wake_ids={case.wakes[0].id},
+                    reused_wake_ids=reused_wids,
+                    source_repeat=rep,
                     source_trace_id=tr_a.trace_id,
                 )
-            else:
-                tr_b = _synthetic_trace(case, "order-b", cfg.name, cfg.model, repeat=2, provenance=prov_a)
-            mixed_indep.append(tr_b)
+                out.append(tr_b)
+        return out
 
-    mbundle = build_blind_bundle(cases_by_id, mixed_indep, seed="partial-dep-seed")
-    mverdicts: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
-    for entry in mbundle.blind_key.entries:
-        mverdicts[entry.judge_slot][entry.blind_id] = _make_verdict(
-            cases_by_id[entry.case_id], score_table[(entry.config, entry.repeat)]
+    # Negative control 1: shared variation alone (1 independent repeat with BOTH orders sharing w1).
+    # Huge planted gap (astra=9/7 -> 8.0 vs carbon=2/2 -> 2.0) MUST stay undecided (< 2 independent repeats)!
+    rep1_traces = _build_repeat_traces(1, full_reuse_tq=True)
+    report1 = summarize_order_execution(rep1_traces, cases=[c.id for c in cases], configs=TARGET_CONFIGS)
+    assert report1["total_runs"] == 24
+    assert report1["independent_runs"] == 12
+    assert report1["partial_prefix_reuse_runs"] == 9
+    assert report1["fully_reused_runs"] == 3
+    assert [s["case_id"] for s in report1["single_order_cases"]] == ["twelve-questions"]
+
+    bundle1 = build_blind_bundle(cases_by_id, rep1_traces, seed="rep1-shared-var-only")
+    assert len(bundle1.packets_by_judge["judge-a"]) == 21
+    assert len(bundle1.blind_key.reused_entries) == 3
+    assert BlindKey.from_dict(json.loads(json.dumps(bundle1.blind_key.to_dict()))) == bundle1.blind_key
+    forbidden = build_forbidden_regexes([t.trace_id for t in rep1_traces])
+    for slot in ("judge-a", "judge-b"):
+        for pkt in bundle1.packets_by_judge[slot]:
+            assert find_identity_leaks(pkt.prompt, forbidden) == []
+
+    order_scores: dict[tuple[str, str], int] = {
+        ("astra-medium", "order-a"): 9,
+        ("astra-medium", "order-b"): 7,
+        ("fable-high", "order-a"): 8,
+        ("fable-high", "order-b"): 6,
+        ("carbon-xhigh", "order-a"): 2,
+        ("carbon-xhigh", "order-b"): 2,
+    }
+    verdicts1: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
+    for entry in bundle1.blind_key.entries:
+        verdicts1[entry.judge_slot][entry.blind_id] = _make_verdict(
+            cases_by_id[entry.case_id], order_scores[(entry.config, entry.order_id)]
         )
-    mcmp = unseal_and_compare(mbundle.blind_key, mverdicts, cases_by_id, TARGET_CONFIGS)
-    mpairs = {tuple(p["pair"]): p for p in mcmp["pairwise"]}
-    # (astra, carbon) has 8/8 independent pairs: gap=6.0 > 2*(0 + 1.0)=2.0 -> decided!
-    assert mpairs[("astra-medium", "carbon-xhigh")]["supported_by_independent_evidence"] is True
-    assert mpairs[("astra-medium", "carbon-xhigh")]["run_spread"] == 1.0
-    assert mpairs[("astra-medium", "carbon-xhigh")]["status"] == "decided"
-    assert mpairs[("astra-medium", "carbon-xhigh")]["winner"] == "astra-medium"
-    # (carbon, fable) has 1 shared-prefix pair on fable -> unsupported -> undecided pending policy!
-    assert mpairs[("carbon-xhigh", "fable-high")]["supported_by_independent_evidence"] is False
-    assert mpairs[("carbon-xhigh", "fable-high")]["has_shared_prefix_dependence"] is True
-    assert mpairs[("carbon-xhigh", "fable-high")]["status"] == "undecided"
-    assert mpairs[("carbon-xhigh", "fable-high")]["winner"] is None
+
+    cmp1 = unseal_and_compare(bundle1.blind_key, verdicts1, cases_by_id, TARGET_CONFIGS)
+    assert cmp1["judge_calls"] == 42
+    assert cmp1["independent_repeats"] == 1
+    assert cmp1["paired_observations"] == 12
+    assert cmp1["both_repeats_complete"] is False
+    assert cmp1["premature_stop_blocked"] is True
+    assert cmp1["independent_repeat_pairs"] == 0
+    assert cmp1["conditional_shared_prefix_pairs"] == 9
+    assert cmp1["single_order_pairs"] == 3
+    assert cmp1["overall_run_spread"] is None
+    assert cmp1["overall_conditional_shared_prefix_spread"] == pytest.approx(4.0 / 3.0, abs=1e-4)
+    assert cmp1["status"] == "undecided"
+    assert cmp1["winner"] is None
+    assert [s["case_id"] for s in cmp1["single_order_cases"]] == ["twelve-questions"]
+
+    by_pair1 = {tuple(p["pair"]): p for p in cmp1["pairwise"]}
+    ac1 = by_pair1[("astra-medium", "carbon-xhigh")]
+    assert ac1["mean_score_a"] == 8.25
+    assert ac1["mean_score_b"] == 2.0
+    assert ac1["mean_gap"] == 6.25
+    assert ac1["run_spread"] is None
+    assert ac1["conditional_shared_prefix_spread"] == 1.0
+    assert ac1["supported_by_independent_evidence"] is False
+    assert ac1["noise_threshold"] is None
+    assert ac1["status"] == "undecided"
+    assert ac1["winner"] is None
+    assert "insufficient independent repeat evidence" in ac1["undecided_reason"]
+
+    # Now add independent Repeat 2 (all 4 cases, both orders sharing w1 within each repeat, isolated across repeats!):
+    # Each repeat contributes 1 paired observation; planted clear gap names intended winner DESPITE shared first turn!
+    two_rep_traces = [*_build_repeat_traces(1), *_build_repeat_traces(2)]
+    report2 = summarize_order_execution(two_rep_traces, cases=[c.id for c in cases], configs=TARGET_CONFIGS)
+    assert report2["total_runs"] == 48
+    assert report2["independent_runs"] == 24
+    assert report2["partial_prefix_reuse_runs"] == 24
+    assert report2["fully_reused_runs"] == 0
+    assert report2["single_order_cases"] == []
+
+    bundle2 = build_blind_bundle(cases_by_id, two_rep_traces, seed="paired-2rep-seed")
+    assert len(bundle2.packets_by_judge["judge-a"]) == 48
+    verdicts2: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
+    # Astra: rep1 (10,8)->9.0, rep2 (10,8)->9.0 (shared opening variation=2.0, independent repeat spread=0.0)
+    # Fable: rep1 (6,4)->5.0, rep2 (6,4)->5.0 (shared opening variation=2.0, independent repeat spread=0.0)
+    # Carbon: rep1 (2,2)->2.0, rep2 (2,2)->2.0 (shared opening variation=0.0, independent repeat spread=0.0)
+    planted_scores: dict[tuple[str, str], int] = {
+        ("astra-medium", "order-a"): 10,
+        ("astra-medium", "order-b"): 8,
+        ("fable-high", "order-a"): 6,
+        ("fable-high", "order-b"): 4,
+        ("carbon-xhigh", "order-a"): 2,
+        ("carbon-xhigh", "order-b"): 2,
+    }
+    for entry in bundle2.blind_key.entries:
+        verdicts2[entry.judge_slot][entry.blind_id] = _make_verdict(
+            cases_by_id[entry.case_id], planted_scores[(entry.config, entry.order_id)]
+        )
+    cmp2 = unseal_and_compare(bundle2.blind_key, verdicts2, cases_by_id, TARGET_CONFIGS)
+    assert cmp2["independent_repeats"] == 2
+    assert cmp2["paired_observations"] == 24
+    assert cmp2["both_repeats_complete"] is True
+    assert cmp2["full_pilot_complete"] is True
+    assert cmp2["overall_run_spread"] == 0.0
+    assert cmp2["overall_conditional_shared_prefix_spread"] == pytest.approx(4.0 / 3.0, abs=1e-4)
+    assert cmp2["status"] == "decided"
+    assert cmp2["winner"] == "astra-medium"
+    af2 = {tuple(p["pair"]): p for p in cmp2["pairwise"]}[("astra-medium", "fable-high")]
+    assert af2["mean_score_a"] == 9.0
+    assert af2["mean_score_b"] == 5.0
+    assert af2["mean_gap"] == 4.0
+    assert af2["run_spread"] == 0.0
+    assert af2["conditional_shared_prefix_spread"] == 2.0
+    assert af2["noise_threshold"] == 0.0
+    assert af2["supported_by_independent_evidence"] is True
+    assert af2["status"] == "decided"
+    assert af2["winner"] == "astra-medium"
+
+    # Identical arms -> NO WINNER (undecided)
+    tied_verdicts: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
+    for entry in bundle2.blind_key.entries:
+        tied_verdicts[entry.judge_slot][entry.blind_id] = _make_verdict(cases_by_id[entry.case_id], 9)
+    cmp_tie = unseal_and_compare(bundle2.blind_key, tied_verdicts, cases_by_id, TARGET_CONFIGS)
+    assert cmp_tie["status"] == "undecided"
+    assert cmp_tie["winner"] is None
+    assert all(p["mean_gap"] == 0.0 and p["status"] == "undecided" and p["winner"] is None for p in cmp_tie["pairwise"])
+
+    # Negative control 2: insufficient independent evidence (Repeat 1 complete, Repeat 2 missing 1 order)
+    incomplete_traces = [
+        t for t in two_rep_traces if not (t.repeat == 2 and t.order_id == "order-b" and t.case_id == "shared-ruling")
+    ]
+    inc_bundle = build_blind_bundle(cases_by_id, incomplete_traces, seed="incomplete-rep2")
+    inc_verdicts: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
+    for entry in inc_bundle.blind_key.entries:
+        inc_verdicts[entry.judge_slot][entry.blind_id] = _make_verdict(
+            cases_by_id[entry.case_id], planted_scores[(entry.config, entry.order_id)]
+        )
+    cmp_inc = unseal_and_compare(inc_bundle.blind_key, inc_verdicts, cases_by_id, TARGET_CONFIGS)
+    assert cmp_inc["complete_repeats"] == [1]
+    assert cmp_inc["incomplete_repeats"] == [2]
+    assert cmp_inc["both_repeats_complete"] is False
+    assert cmp_inc["status"] == "incomplete"
+    assert cmp_inc["winner"] is None
+    assert all(p["status"] == "incomplete" and p["winner"] is None for p in cmp_inc["pairwise"])
 
 
 def test_concurrent_duplicate_inputs_cannot_dispatch_twice_in_deduplicator() -> None:
@@ -1225,7 +1318,7 @@ def test_concurrent_duplicate_inputs_cannot_dispatch_twice_in_deduplicator() -> 
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(_run_one, "order-a", 1)
         assert entered.wait(timeout=5.0)
-        f2 = pool.submit(_run_one, "order-b", 2)
+        f2 = pool.submit(_run_one, "order-b", 1)
         # Give thread 2 a moment to block on the in-flight key before releasing thread 1
         threading.Event().wait(0.05)
         release.set()
@@ -1273,7 +1366,7 @@ def test_concurrent_duplicate_inputs_cannot_dispatch_twice_in_deduplicator() -> 
             config=cfg,
             wake_input=wi,
             history=(),
-            repeat=2,
+            repeat=1,
             order_id="order-b",
             trace_id="t-b",
             wake_id=case.wakes[0].id,
@@ -1287,12 +1380,12 @@ def test_concurrent_duplicate_inputs_cannot_dispatch_twice_in_deduplicator() -> 
     assert err_calls == ["order-a", "order-b"]
     assert rec_hit is None and rec_usage == usage and rec_actions == [("ruling", case.lane, {"words": "recovered"})]
 
-    # Concurrent genuine repeats (order-a@1 and order-a@2) BOTH dispatch independently without blocking or reusing
+    # Concurrent isolated repeats (order-a@1 and order-b@2) BOTH dispatch independently without blocking or reusing
     rep_dedup = WakeDeduplicator()
     rep_barrier = threading.Barrier(2, timeout=5.0)
     rep_calls: list[int] = []
 
-    def _run_repeat(rep_num: int) -> Any:
+    def _run_repeat(rep_num: int, oid: str) -> Any:
         def _dispatch() -> tuple[list[tuple[str, str, dict[str, Any]]], WakeUsage]:
             rep_barrier.wait()
             with lock:
@@ -1305,15 +1398,15 @@ def test_concurrent_duplicate_inputs_cannot_dispatch_twice_in_deduplicator() -> 
             wake_input=wi,
             history=(),
             repeat=rep_num,
-            order_id="order-a",
-            trace_id=f"rep-{rep_num}",
+            order_id=oid,
+            trace_id=f"rep-{rep_num}-{oid}",
             wake_id=case.wakes[0].id,
             dispatch=_dispatch,
         )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        r1 = pool.submit(_run_repeat, 1)
-        r2 = pool.submit(_run_repeat, 2)
+        r1 = pool.submit(_run_repeat, 1, "order-a")
+        r2 = pool.submit(_run_repeat, 2, "order-b")
         out1, out2 = r1.result(timeout=5.0), r2.result(timeout=5.0)
     assert sorted(rep_calls) == [1, 2]
     assert out1[2] is None and out2[2] is None
@@ -1385,7 +1478,7 @@ def test_combined_twelve_questions_40s_4usd_attributed_3usd_incremental_and_stop
         tq,
         "order-b",
         cfg,
-        repeat=2,
+        repeat=1,
         coordinator=coord,
         store_path=tmp_path / "tq-b.db",
         wave_mode="order_policy",
@@ -1429,7 +1522,7 @@ def test_combined_twelve_questions_40s_4usd_attributed_3usd_incremental_and_stop
         tq,
         "order-b",
         cfg,
-        repeat=2,
+        repeat=1,
         store_path=tmp_path / "slow-b.db",
         wave_mode="order_policy",
         wake_streams=streams,
@@ -1476,7 +1569,7 @@ def test_combined_dedup_synthetic_duplicate_order_zero_dispatches_attributed_cos
         dup_case,
         "order-b",
         cfg,
-        repeat=2,
+        repeat=1,
         coordinator=coord,
         store_path=tmp_path / "dup-b.db",
         wave_mode="order_policy",
@@ -1532,7 +1625,7 @@ def test_combined_dedup_all_four_gold_cases_reverse_order_and_multi_wake_prefix_
             case,
             "order-b",
             cfg,
-            repeat=2,
+            repeat=1,
             coordinator=coord,
             store_path=tmp_path / f"{case.id}-b.db",
             wave_mode="order_policy",
@@ -1558,7 +1651,7 @@ def test_combined_dedup_all_four_gold_cases_reverse_order_and_multi_wake_prefix_
     assert report["reused_wakes"] == 4
     assert report["independent_wakes"] == 28
 
-    # Reverse order: run order-b (repeat=2) FIRST, then order-a (repeat=1) SECOND
+    # Reverse order: run order-b (repeat=1) FIRST, then order-a (repeat=1) SECOND
     tq = load_drive_cases(["twelve-questions"])[0]
     rev_dedup = WakeDeduplicator()
     rev_dispatched: list[tuple[str, str]] = []
@@ -1568,7 +1661,7 @@ def test_combined_dedup_all_four_gold_cases_reverse_order_and_multi_wake_prefix_
         tq,
         "order-b",
         cfg,
-        repeat=2,
+        repeat=1,
         coordinator=rev_coord,
         store_path=tmp_path / "rev-b.db",
         wave_mode="order_policy",
@@ -1621,7 +1714,7 @@ def test_combined_dedup_all_four_gold_cases_reverse_order_and_multi_wake_prefix_
         pref_case,
         "order-b",
         cfg,
-        repeat=2,
+        repeat=1,
         coordinator=pref_coord,
         store_path=tmp_path / "p-b.db",
         deduplicator=pref_dedup,
@@ -1647,26 +1740,36 @@ def test_combined_isolation_coordinator_prompt_runtime_genuine_repeat_smoke_and_
     # Populate scored repeat=1
     run_scripted_drive_offline(sr, "order-a", astra_med, repeat=1, store_path=tmp_path / "a1.db", deduplicator=dedup)
 
-    # Genuine repeat (order-a@2), different config, coordinator, prompt, and runtime revision must all miss
+    # Isolated repeats (order-a@2, order-b@3), different config, coordinator, prompt, and runtime revision must all miss
     for label, kwargs in (
-        ("genuine-repeat", {"order_id": "order-a", "config": astra_med, "repeat": 2}),
-        ("diff-config", {"order_id": "order-b", "config": fable_high, "repeat": 2}),
+        ("isolated-repeat-a", {"order_id": "order-a", "config": astra_med, "repeat": 2}),
+        ("isolated-repeat-b", {"order_id": "order-b", "config": astra_med, "repeat": 3}),
+        ("diff-config", {"order_id": "order-b", "config": fable_high, "repeat": 1}),
         (
             "diff-coordinator",
             {
                 "order_id": "order-b",
                 "config": astra_med,
-                "repeat": 2,
+                "repeat": 1,
                 "coordinator": make_scripted_gold_coordinator(include_forbidden_option=True),
             },
         ),
-        ("diff-prompt", {"order_id": "order-b", "config": astra_med, "repeat": 2, "system_prompt": "custom"}),
-        ("diff-runtime", {"order_id": "order-b", "config": astra_med, "repeat": 2, "runtime_rev": "rt:other"}),
+        ("diff-prompt", {"order_id": "order-b", "config": astra_med, "repeat": 1, "system_prompt": "custom"}),
+        ("diff-runtime", {"order_id": "order-b", "config": astra_med, "repeat": 1, "runtime_rev": "rt:other"}),
     ):
         res = run_scripted_drive_offline(sr, store_path=tmp_path / f"iso-{label}.db", deduplicator=dedup, **kwargs)
         assert res.provenance is not None and res.provenance.reused_wakes == 0, f"{label} leaked cache hit"
 
-    # Concurrent offline runs of (order-a@1, order-b@2) sharing one WakeDeduplicator CANNOT dispatch w1 twice!
+    # Pairing order-b@2 with already-recorded order-a@2 reuses ONLY from repeat 2 (never repeat 1!)
+    rep2_b = run_scripted_drive_offline(
+        sr, "order-b", astra_med, repeat=2, store_path=tmp_path / "iso-rep2-b.db", deduplicator=dedup
+    )
+    assert rep2_b.provenance is not None
+    assert rep2_b.provenance.reused_wakes == 1
+    assert rep2_b.provenance.reused_from_repeat == 2
+    assert rep2_b.provenance.reused_from_order_id == "order-a"
+
+    # Concurrent offline runs of (order-a@1, order-b@1) sharing one WakeDeduplicator CANNOT dispatch w1 twice!
     conc_dedup = WakeDeduplicator()
     conc_dispatched: list[tuple[str, str]] = []
     conc_lock = threading.Lock()
@@ -1700,7 +1803,7 @@ def test_combined_isolation_coordinator_prompt_runtime_genuine_repeat_smoke_and_
             tq,
             "order-b",
             astra_med,
-            repeat=2,
+            repeat=1,
             coordinator=conc_coord,
             store_path=tmp_path / "conc-b.db",
             wake_streams=streams,

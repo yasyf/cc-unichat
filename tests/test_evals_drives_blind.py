@@ -244,16 +244,17 @@ def test_unseal_and_compare_applies_post_repeat_2_pairwise_noise_threshold_and_u
     resolved = resolve_target_configs(TARGET_CONFIGS)
     model_by_cfg = {t.config.name: t.config.model for t in resolved}
 
-    # Full priced 24 matched runs (12 order-a repeat 1 + 12 order-b repeat 2 -> 48 judge calls)
+    # Full 2 independent paired repeats (each repeat has BOTH order-a and order-b across 4 cases x 3 configs)
     traces = [
         synthetic_trace_for_config(case, oid, cfg, model_by_cfg[cfg], repeat=rep)
-        for rep, oid in ((1, "order-a"), (2, "order-b"))
+        for rep in (1, 2)
+        for oid in ("order-a", "order-b")
         for case in cases
         for cfg in TARGET_CONFIGS
     ]
-    assert len(traces) == 24
-    bundle = build_blind_bundle(cases_by_id, traces, seed="full-24-seed")
-    assert sum(len(pkts) for pkts in bundle.packets_by_judge.values()) == 48
+    assert len(traces) == 48
+    bundle = build_blind_bundle(cases_by_id, traces, seed="full-paired-48-seed")
+    assert sum(len(pkts) for pkts in bundle.packets_by_judge.values()) == 96
 
     # Case 1: Clear pairwise separation > 2 * (judge |delta| + run spread)
     # Astra: rep1 (9,8)->8.5, rep2 (9,9)->9.0 => mean=8.75, spread=0.5, judge_deltas=[1,0]
@@ -280,7 +281,9 @@ def test_unseal_and_compare_applies_post_repeat_2_pairwise_noise_threshold_and_u
         verdicts[entry.judge_slot][entry.blind_id] = make_verdict(cases_by_id[entry.case_id], score)
 
     compared = unseal_and_compare(bundle.blind_key, verdicts, cases_by_id, TARGET_CONFIGS)
-    assert compared["judge_calls"] == 48
+    assert compared["judge_calls"] == 96
+    assert compared["independent_repeats"] == 2
+    assert compared["paired_observations"] == 24
     assert compared["both_repeats_complete"] is True
     assert compared["full_pilot_complete"] is True
     assert compared["premature_stop_blocked"] is False
@@ -288,7 +291,7 @@ def test_unseal_and_compare_applies_post_repeat_2_pairwise_noise_threshold_and_u
     assert compared["status"] == "decided"
     assert compared["winner"] == "astra-medium"
     assert len(compared["agreement"]) == 1
-    assert compared["agreement"][0]["shared_runs"] == 24
+    assert compared["agreement"][0]["shared_runs"] == 48
     by_pair = {tuple(p["pair"]): p for p in compared["pairwise"]}
     af = by_pair[("astra-medium", "fable-high")]
     assert af["mean_gap"] == 2.5
@@ -396,9 +399,9 @@ def test_blind_bundle_rejects_duplicate_cells_and_smoke_traces() -> None:
         events=t1.events,
     )
     smoke = synthetic_trace_for_config(case, "order-a", "astra-medium", "gpt-6.3-astra", repeat=0)
-    wrong_order_rep1 = synthetic_trace_for_config(case, "order-b", "astra-medium", "gpt-6.3-astra", repeat=1)
-    wrong_order_rep2 = synthetic_trace_for_config(case, "order-a", "astra-medium", "gpt-6.3-astra", repeat=2)
-    third_repeat = synthetic_trace_for_config(case, "order-a", "astra-medium", "gpt-6.3-astra", repeat=3)
+    unknown_order = replace(t1, trace_id="unknown-order", order_id="order-z")
+    paired_order_b = synthetic_trace_for_config(case, "order-b", "astra-medium", "gpt-6.3-astra", repeat=1)
+    rep2_order_a = synthetic_trace_for_config(case, "order-a", "astra-medium", "gpt-6.3-astra", repeat=2)
 
     with pytest.raises(ValueError, match="duplicate trace_id"):
         build_blind_bundle(cases_by_id, [t1, t1])
@@ -406,17 +409,16 @@ def test_blind_bundle_rejects_duplicate_cells_and_smoke_traces() -> None:
         build_blind_bundle(cases_by_id, [t1, t1_dup_cell])
     with pytest.raises(ValueError, match="smoke/non-pilot"):
         build_blind_bundle(cases_by_id, [smoke])
-    with pytest.raises(ValueError, match="repeat 1 must use 'order-a'"):
-        build_blind_bundle(cases_by_id, [wrong_order_rep1])
-    with pytest.raises(ValueError, match="repeat 2 must use 'order-b'"):
-        build_blind_bundle(cases_by_id, [wrong_order_rep2])
-    with pytest.raises(ValueError, match="no automatic third repeat"):
-        build_blind_bundle(cases_by_id, [third_repeat])
+    with pytest.raises(ValueError, match="unknown order_id"):
+        build_blind_bundle(cases_by_id, [unknown_order])
 
-    # Max 48 matched judging calls (24 traces x 2 judges): 25 traces -> 50 calls must be rejected
-    too_many = [replace(t1, trace_id=f"overflow-{i}") for i in range(25)]
-    with pytest.raises(ValueError, match="exceed priced max 48"):
-        build_blind_bundle(cases_by_id, too_many)
+    # Paired orders within the same repeat AND independent repeats for the same order are accepted
+    paired_bundle = build_blind_bundle(cases_by_id, [t1, paired_order_b, rep2_order_a], seed="paired-ok")
+    assert len(paired_bundle.packets_by_judge["judge-a"]) == 3
+
+    # Optional max_judge_calls cap is enforced when explicitly supplied
+    with pytest.raises(ValueError, match="exceed max 4"):
+        build_blind_bundle(cases_by_id, [t1, paired_order_b, rep2_order_a], max_judge_calls=4)
 
     # Verify unseal_and_compare rejects duplicate verdicts for the same (case, order, config, repeat)
     single_bundle = build_blind_bundle(cases_by_id, [t1], seed="dup-verdict-seed")
@@ -441,11 +443,10 @@ def test_blind_bundle_rejects_duplicate_cells_and_smoke_traces() -> None:
             TARGET_CONFIGS,
         )
 
-    # Verify unseal_and_compare also rejects smoke (repeat=0), third repeat (repeat=3), and wrong order pairing
+    # Verify unseal_and_compare rejects smoke (repeat=0) and unknown order_id BEFORE verdict validation
     for bad_entry, pattern in (
         (replace(orig_entries[0], blind_id="cand-smoke", repeat=0), "smoke/non-pilot"),
-        (replace(orig_entries[0], blind_id="cand-rep3", repeat=3), "no automatic third repeat"),
-        (replace(orig_entries[0], blind_id="cand-wrong-ord", repeat=1, order_id="order-b"), "must use 'order-a'"),
+        (replace(orig_entries[0], blind_id="cand-bad-ord", order_id="order-z"), "unknown order_id"),
     ):
         bad_key = BlindKey(
             seed=single_bundle.blind_key.seed,
@@ -455,7 +456,7 @@ def test_blind_bundle_rejects_duplicate_cells_and_smoke_traces() -> None:
         with pytest.raises(ValueError, match=pattern):
             unseal_and_compare(
                 bad_key,
-                {"judge-a": {bad_entry.blind_id: sample_verdict}, "judge-b": {}},
+                {"judge-a": {bad_entry.blind_id: {"invalid": "verdict"}}, "judge-b": {}},
                 cases_by_id,
                 TARGET_CONFIGS,
             )

@@ -305,6 +305,22 @@ def extract_option_texts(data: Mapping[str, Any]) -> list[str]:
     return texts
 
 
+def _resolve_wake_dollars(usage: WakeUsage, model: str, price_map: Mapping[str, eval_run.Price]) -> float | None:
+    if usage.dollars is not None:
+        return usage.dollars
+    if (usage.input_tokens or 0) or (usage.output_tokens or 0):
+        return eval_run.compute_dollars(
+            model,
+            price_map,
+            usage.input_tokens or 0,
+            usage.cached_input_tokens or 0,
+            usage.cache_write_tokens or 0,
+            usage.output_tokens or 0,
+            usage.first_call_input_tokens,
+        )
+    return None
+
+
 def score_trace(
     case: DriveCase,
     trace: DriveTrace,
@@ -585,22 +601,8 @@ def score_trace(
                         attr_output_tokens += src_usage.output_tokens
                     else:
                         missing_attributed_tokens = True
-                    if src_usage.dollars is not None:
-                        attributed_dollars.append(src_usage.dollars)
-                    elif (src_usage.input_tokens or 0) or (src_usage.output_tokens or 0):
-                        computed = eval_run.compute_dollars(
-                            trace.model,
-                            price_map,
-                            src_usage.input_tokens or 0,
-                            src_usage.cached_input_tokens or 0,
-                            src_usage.cache_write_tokens or 0,
-                            src_usage.output_tokens or 0,
-                            src_usage.first_call_input_tokens,
-                        )
-                        if computed is not None:
-                            attributed_dollars.append(computed)
-                        else:
-                            missing_attributed_dollars = True
+                    if (src_dollars := _resolve_wake_dollars(src_usage, trace.model, price_map)) is not None:
+                        attributed_dollars.append(src_dollars)
                     else:
                         missing_attributed_dollars = True
                 else:
@@ -613,41 +615,20 @@ def score_trace(
                         missing_attributed_wall = True
                         missing_incremental_wall = True
                     if usage.input_tokens is not None and usage.output_tokens is not None:
-                        in_tok = usage.input_tokens
-                        cache_tok = usage.cached_input_tokens or 0
-                        cw_tok = usage.cache_write_tokens or 0
-                        out_tok = usage.output_tokens
-                        attr_input_tokens += in_tok
-                        attr_cached_tokens += cache_tok
-                        attr_cache_write_tokens += cw_tok
-                        attr_output_tokens += out_tok
-                        incr_input_tokens += in_tok
-                        incr_cached_tokens += cache_tok
-                        incr_cache_write_tokens += cw_tok
-                        incr_output_tokens += out_tok
+                        attr_input_tokens += usage.input_tokens
+                        attr_cached_tokens += usage.cached_input_tokens or 0
+                        attr_cache_write_tokens += usage.cache_write_tokens or 0
+                        attr_output_tokens += usage.output_tokens
+                        incr_input_tokens += usage.input_tokens
+                        incr_cached_tokens += usage.cached_input_tokens or 0
+                        incr_cache_write_tokens += usage.cache_write_tokens or 0
+                        incr_output_tokens += usage.output_tokens
                     else:
-                        in_tok = cache_tok = cw_tok = out_tok = 0
                         missing_attributed_tokens = True
                         missing_incremental_tokens = True
-                    if usage.dollars is not None:
-                        attributed_dollars.append(usage.dollars)
-                        incremental_dollars_list.append(usage.dollars)
-                    elif in_tok or out_tok:
-                        computed = eval_run.compute_dollars(
-                            trace.model,
-                            price_map,
-                            in_tok,
-                            cache_tok,
-                            cw_tok,
-                            out_tok,
-                            usage.first_call_input_tokens,
-                        )
-                        if computed is not None:
-                            attributed_dollars.append(computed)
-                            incremental_dollars_list.append(computed)
-                        else:
-                            missing_attributed_dollars = True
-                            missing_incremental_dollars = True
+                    if (indep_dollars := _resolve_wake_dollars(usage, trace.model, price_map)) is not None:
+                        attributed_dollars.append(indep_dollars)
+                        incremental_dollars_list.append(indep_dollars)
                     else:
                         missing_attributed_dollars = True
                         missing_incremental_dollars = True

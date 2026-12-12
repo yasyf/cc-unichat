@@ -193,20 +193,11 @@ def coordinator_identity(coordinator: Any, *, coordinator_id: str | None = None)
     return None
 
 
-def repeat_dedup_scope(
-    repeat: int,
-    order_id: str | None = None,
-    *,
-    paired_orders: Sequence[str] = REQUIRED_ORDERS,
-) -> str:
-    """Scope repeat numbers so paired cross-order runs share a bucket while genuine repeats stay isolated."""
+def repeat_dedup_scope(repeat: int, order_id: str | None = None) -> str:
+    """Scope dedup buckets strictly to one independent repeat so its two orders share identical inputs once."""
+    del order_id
     if repeat < 1:
         return f"smoke:{repeat}"
-    if order_id is not None and paired_orders:
-        expected = paired_orders[(repeat - 1) % len(paired_orders)]
-        if order_id == expected:
-            return f"paired:{(repeat - 1) // len(paired_orders) + 1}"
-        return f"unpaired:{order_id}:rep{repeat}"
     return f"repeat:{repeat}"
 
 
@@ -400,6 +391,53 @@ class WakeProvenance:
         return wp
 
 
+def _validate_kind_and_counts(
+    label: str,
+    observation_kind: str,
+    total_wakes: int,
+    reused_wakes: int,
+    *,
+    has_source: bool,
+    source_trace_id: str | None = None,
+    require_source_trace: bool = False,
+) -> None:
+    if observation_kind not in VALID_OBSERVATION_KINDS:
+        raise ValueError(
+            f"{label}: invalid observation_kind {observation_kind!r}; expected one of {sorted(VALID_OBSERVATION_KINDS)}"
+        )
+    if total_wakes < 0 or reused_wakes < 0 or reused_wakes > total_wakes:
+        raise ValueError(f"{label}: impossible wake counts reused_wakes={reused_wakes}, total_wakes={total_wakes}")
+    indep_wakes = total_wakes - reused_wakes
+    if observation_kind == "independent":
+        if reused_wakes != 0 or has_source:
+            raise ValueError(f"{label}: independent trace cannot carry reused_wakes={reused_wakes} or source metadata")
+    elif observation_kind == "partial_prefix_reuse":
+        if total_wakes < 2 or reused_wakes <= 0 or indep_wakes <= 0:
+            raise ValueError(
+                f"{label}: impossible partial_prefix_reuse counts (reused={reused_wakes}, total={total_wakes})"
+            )
+        if require_source_trace and not source_trace_id:
+            raise ValueError(f"{label}: partial_prefix_reuse missing source_trace_id")
+    else:
+        if total_wakes <= 0 or reused_wakes != total_wakes:
+            raise ValueError(
+                f"{label}: impossible reused counts reused_wakes={reused_wakes}, total_wakes={total_wakes}"
+            )
+        if require_source_trace and not source_trace_id:
+            raise ValueError(f"{label}: reused trace missing source_trace_id")
+
+
+def _single_source_summary(reused_wakes: Sequence[WakeProvenance]) -> tuple[str | None, int | None, str | None]:
+    ords = list(dict.fromkeys(w.source_order_id for w in reused_wakes if w.source_order_id is not None))
+    reps = list(dict.fromkeys(w.source_repeat for w in reused_wakes if w.source_repeat is not None))
+    trs = list(dict.fromkeys(w.source_trace_id for w in reused_wakes if w.source_trace_id is not None))
+    return (
+        ords[0] if len(ords) == 1 else None,
+        reps[0] if len(reps) == 1 else None,
+        trs[0] if len(trs) == 1 else None,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class TraceProvenance:
     """Run-level deduplication provenance distinguishing independent runs from full or prefix reuse."""
@@ -427,31 +465,18 @@ class TraceProvenance:
         return self.observation_kind == "reused"
 
     def validate(self) -> None:
-        if self.observation_kind not in VALID_OBSERVATION_KINDS:
-            raise ValueError(
-                f"invalid observation_kind {self.observation_kind!r}; expected one of {sorted(VALID_OBSERVATION_KINDS)}"
-            )
-        if min(self.total_wakes, self.independent_wakes, self.reused_wakes) < 0:
-            raise ValueError("provenance wake counts must be non-negative")
-        if self.independent_wakes + self.reused_wakes != self.total_wakes:
+        if self.independent_wakes < 0 or self.independent_wakes + self.reused_wakes != self.total_wakes:
             raise ValueError(
                 f"inconsistent provenance counts: {self.independent_wakes} + {self.reused_wakes} != {self.total_wakes}"
             )
-        if self.observation_kind == "independent" and (
-            self.reused_wakes != 0
-            or any(
-                v is not None for v in (self.reused_from_order_id, self.reused_from_repeat, self.reused_from_trace_id)
-            )
-        ):
-            raise ValueError("observation_kind='independent' incompatible with reused wakes or source metadata")
-        if self.observation_kind == "reused" and (
-            self.independent_wakes != 0 or self.total_wakes == 0 or self.first_divergent_wake is not None
-        ):
-            raise ValueError(
-                "observation_kind='reused' requires total_wakes > 0, independent_wakes == 0, no divergence"
-            )
-        if self.observation_kind == "partial_prefix_reuse" and (self.reused_wakes == 0 or self.independent_wakes == 0):
-            raise ValueError("observation_kind='partial_prefix_reuse' requires both reused and independent wakes")
+        has_src = any(
+            v is not None for v in (self.reused_from_order_id, self.reused_from_repeat, self.reused_from_trace_id)
+        )
+        _validate_kind_and_counts(
+            "provenance", self.observation_kind, self.total_wakes, self.reused_wakes, has_source=has_src
+        )
+        if self.observation_kind == "reused" and self.first_divergent_wake is not None:
+            raise ValueError("observation_kind='reused' cannot have first_divergent_wake")
         if self.reused_wakes > 0 and not self.wakes:
             raise ValueError(f"provenance claims {self.reused_wakes} reused wake(s) without per-wake records")
         if self.wakes:
@@ -465,15 +490,11 @@ class TraceProvenance:
             expected_div = next((w.wake_id for w in self.wakes if not w.reused), None)
             if self.first_divergent_wake != expected_div:
                 raise ValueError(f"first_divergent_wake={self.first_divergent_wake!r} disagrees with {expected_div!r}")
-            src_ord = list(dict.fromkeys(w.source_order_id for w in reused_w if w.source_order_id is not None))
-            src_rep = list(dict.fromkeys(w.source_repeat for w in reused_w if w.source_repeat is not None))
-            src_tr = list(dict.fromkeys(w.source_trace_id for w in reused_w if w.source_trace_id is not None))
-            expected_src = (
-                src_ord[0] if len(src_ord) == 1 else None,
-                src_rep[0] if len(src_rep) == 1 else None,
-                src_tr[0] if len(src_tr) == 1 else None,
-            )
-            if (self.reused_from_order_id, self.reused_from_repeat, self.reused_from_trace_id) != expected_src:
+            if (
+                self.reused_from_order_id,
+                self.reused_from_repeat,
+                self.reused_from_trace_id,
+            ) != _single_source_summary(reused_w):
                 raise ValueError("provenance reused_from summary disagrees with wakes")
 
     def to_dict(self) -> dict[str, Any]:
@@ -507,29 +528,24 @@ def build_trace_provenance(
     reused_list = [w for w in wake_tuple if w.reused]
     indep_list = [w for w in wake_tuple if not w.reused]
     reused_count, indep_count = len(reused_list), len(indep_list)
-
-    src_orders = list(dict.fromkeys(w.source_order_id for w in reused_list if w.source_order_id is not None))
-    src_repeats = list(dict.fromkeys(w.source_repeat for w in reused_list if w.source_repeat is not None))
-    src_traces = list(dict.fromkeys(w.source_trace_id for w in reused_list if w.source_trace_id is not None))
-    single_ord = src_orders[0] if len(src_orders) == 1 else None
-    single_rep = src_repeats[0] if len(src_repeats) == 1 else None
-    single_tr = src_traces[0] if len(src_traces) == 1 else None
-    src_label = single_ord or ", ".join(src_orders) or "prior order"
+    single_ord, single_rep, single_tr = _single_source_summary(reused_list)
+    src_label = (
+        single_ord
+        or ", ".join(dict.fromkeys(w.source_order_id for w in reused_list if w.source_order_id))
+        or "prior order"
+    )
 
     if reused_count == 0:
-        obs_kind = "independent"
-        first_div = wake_tuple[0].wake_id if wake_tuple else None
+        obs_kind, first_div = "independent", (wake_tuple[0].wake_id if wake_tuple else None)
         reason = f"all {total} wake(s) dispatched independently"
     elif indep_count == 0:
-        obs_kind = "reused"
-        first_div = None
+        obs_kind, first_div = "reused", None
         reason = (
             f"all {total} wake(s) matched exact model-visible inputs and ordered history of {src_label}; "
             "0 independent dispatches"
         )
     else:
-        obs_kind = "partial_prefix_reuse"
-        first_div = indep_list[0].wake_id
+        obs_kind, first_div = "partial_prefix_reuse", indep_list[0].wake_id
         reason = (
             f"reused {reused_count}/{total} shared-prefix wake(s) from {src_label}; "
             f"diverged at {first_div} with {indep_count} independent wake(s)"
@@ -600,7 +616,7 @@ class WakeDeduplicator:
         with self._lock:
             return dict(self._entries)
 
-    def _resolve_keys(
+    def _resolve_scope(
         self,
         *,
         case_id: str,
@@ -609,20 +625,23 @@ class WakeDeduplicator:
         history: Sequence[HistoryStep],
         repeat: int,
         order_id: str,
-        system_prompt: str | None,
-        role: str,
-        project_context: str,
-        coordinator_id: str,
-        runtime_rev: str | None,
-        pkg_dir: Path | None,
-    ) -> tuple[str, str, str]:
+        coordinator_id: str | None,
+        system_prompt: str | None = None,
+        role: str = "owner",
+        project_context: str = "",
+        runtime_rev: str | None = None,
+        pkg_dir: Path | None = None,
+    ) -> tuple[str, str, str, str] | None:
+        cleaned_coord = coordinator_id.strip() if isinstance(coordinator_id, str) else ""
+        if repeat < 1 or not cleaned_coord:
+            return None
         rev = runtime_rev if runtime_rev is not None else runtime_revision(pkg_dir)
         cfg_key = config_isolation_key(
             config,
             system_prompt=system_prompt,
             role=role,
             project_context=project_context,
-            coordinator_id=coordinator_id,
+            coordinator_id=cleaned_coord,
             runtime_rev=rev,
             pkg_dir=pkg_dir,
         )
@@ -635,7 +654,7 @@ class WakeDeduplicator:
             order_id=order_id,
             config_key=cfg_key,
         )
-        return rev, cfg_key, key
+        return cleaned_coord, rev, cfg_key, key
 
     def _eligible_entry(
         self, key: str, *, case_id: str, order_id: str, repeat: int, rev: str
@@ -646,49 +665,10 @@ class WakeDeduplicator:
         if (
             entry.case_id != case_id
             or entry.runtime_revision != rev
+            or entry.source_repeat != repeat
             or entry.source_order_id == order_id
-            or entry.source_repeat == repeat
         ):
             return None
-        return entry
-
-    def _store_entry_locked(
-        self,
-        *,
-        key: str,
-        case_id: str,
-        cfg_key: str,
-        config: eval_run.ModelConfig,
-        coordinator_id: str,
-        rev: str,
-        order_id: str,
-        repeat: int,
-        trace_id: str,
-        wake_id: str,
-        wake_input: Mapping[str, Any] | bytes | str,
-        history: Sequence[HistoryStep],
-        actions: Sequence[tuple[str, str, Mapping[str, Any]]],
-        source_usage: WakeUsage | None,
-    ) -> CachedWakeEntry:
-        if key in self._entries:
-            return self._entries[key]
-        entry = CachedWakeEntry(
-            dedup_key=key,
-            case_id=case_id,
-            config_key=cfg_key,
-            config_name=config.name,
-            coordinator_id=coordinator_id,
-            runtime_revision=rev,
-            source_order_id=order_id,
-            source_repeat=repeat,
-            source_trace_id=trace_id,
-            source_wake_id=wake_id,
-            wake_input_digest=wake_input_digest(wake_input),
-            history_digest=history_digest(history),
-            actions=tuple((str(k), str(s), copy.deepcopy(dict(d))) for k, s, d in actions),
-            source_usage=source_usage if source_usage is not None else WakeUsage(),
-        )
-        self._entries[key] = entry
         return entry
 
     def lookup(
@@ -700,33 +680,57 @@ class WakeDeduplicator:
         history: Sequence[HistoryStep],
         repeat: int,
         order_id: str,
-        system_prompt: str | None = None,
-        role: str = "owner",
-        project_context: str = "",
         coordinator_id: str | None = "default",
-        runtime_rev: str | None = None,
-        pkg_dir: Path | None = None,
+        **scope: Any,
     ) -> CachedWakeEntry | None:
         """Return a prior independent wake entry matching exact inputs, history, prompt, runtime, and repeat."""
-        cleaned_coord = coordinator_id.strip() if isinstance(coordinator_id, str) else ""
-        if repeat < 1 or not cleaned_coord:
-            return None
-        rev, _, key = self._resolve_keys(
+        resolved = self._resolve_scope(
             case_id=case_id,
             config=config,
             wake_input=wake_input,
             history=history,
             repeat=repeat,
             order_id=order_id,
-            system_prompt=system_prompt,
-            role=role,
-            project_context=project_context,
-            coordinator_id=cleaned_coord,
-            runtime_rev=runtime_rev,
-            pkg_dir=pkg_dir,
+            coordinator_id=coordinator_id,
+            **scope,
         )
+        if resolved is None:
+            return None
+        _, rev, _, key = resolved
         with self._lock:
             return self._eligible_entry(key, case_id=case_id, order_id=order_id, repeat=repeat, rev=rev)
+
+    def _make_entry(
+        self,
+        resolved: tuple[str, str, str, str],
+        case_id: str,
+        config: eval_run.ModelConfig,
+        order_id: str,
+        repeat: int,
+        trace_id: str,
+        wake_id: str,
+        wake_input: Mapping[str, Any] | bytes | str,
+        history: Sequence[HistoryStep],
+        actions: Sequence[tuple[str, str, Mapping[str, Any]]],
+        source_usage: WakeUsage | None,
+    ) -> CachedWakeEntry:
+        cleaned_coord, rev, cfg_key, key = resolved
+        return CachedWakeEntry(
+            dedup_key=key,
+            case_id=case_id,
+            config_key=cfg_key,
+            config_name=config.name,
+            coordinator_id=cleaned_coord,
+            runtime_revision=rev,
+            source_order_id=order_id,
+            source_repeat=repeat,
+            source_trace_id=trace_id,
+            source_wake_id=wake_id,
+            wake_input_digest=wake_input_digest(wake_input),
+            history_digest=history_digest(history),
+            actions=tuple((str(k), str(s), copy.deepcopy(dict(d))) for k, s, d in actions),
+            source_usage=source_usage if source_usage is not None else WakeUsage(),
+        )
 
     def record(
         self,
@@ -741,48 +745,27 @@ class WakeDeduplicator:
         wake_id: str,
         actions: Sequence[tuple[str, str, Mapping[str, Any]]],
         source_usage: WakeUsage | None = None,
-        system_prompt: str | None = None,
-        role: str = "owner",
-        project_context: str = "",
         coordinator_id: str | None = "default",
-        runtime_rev: str | None = None,
-        pkg_dir: Path | None = None,
+        **scope: Any,
     ) -> CachedWakeEntry | None:
         """Record an independently dispatched wake and its measured usage for cross-order reuse."""
-        cleaned_coord = coordinator_id.strip() if isinstance(coordinator_id, str) else ""
-        if repeat < 1 or not cleaned_coord:
-            return None
-        rev, cfg_key, key = self._resolve_keys(
+        resolved = self._resolve_scope(
             case_id=case_id,
             config=config,
             wake_input=wake_input,
             history=history,
             repeat=repeat,
             order_id=order_id,
-            system_prompt=system_prompt,
-            role=role,
-            project_context=project_context,
-            coordinator_id=cleaned_coord,
-            runtime_rev=runtime_rev,
-            pkg_dir=pkg_dir,
+            coordinator_id=coordinator_id,
+            **scope,
+        )
+        if resolved is None:
+            return None
+        entry = self._make_entry(
+            resolved, case_id, config, order_id, repeat, trace_id, wake_id, wake_input, history, actions, source_usage
         )
         with self._lock:
-            return self._store_entry_locked(
-                key=key,
-                case_id=case_id,
-                cfg_key=cfg_key,
-                config=config,
-                coordinator_id=cleaned_coord,
-                rev=rev,
-                order_id=order_id,
-                repeat=repeat,
-                trace_id=trace_id,
-                wake_id=wake_id,
-                wake_input=wake_input,
-                history=history,
-                actions=actions,
-                source_usage=source_usage,
-            )
+            return self._entries.setdefault(entry.dedup_key, entry)
 
     def dispatch_or_reuse(
         self,
@@ -796,33 +779,24 @@ class WakeDeduplicator:
         trace_id: str,
         wake_id: str,
         dispatch: Callable[[], tuple[Sequence[tuple[str, str, Mapping[str, Any]]], WakeUsage]],
-        system_prompt: str | None = None,
-        role: str = "owner",
-        project_context: str = "",
         coordinator_id: str | None = "default",
-        runtime_rev: str | None = None,
-        pkg_dir: Path | None = None,
+        **scope: Any,
     ) -> tuple[list[tuple[str, str, dict[str, Any]]], WakeUsage, CachedWakeEntry | None]:
         """Single-flight dispatch-or-reuse so concurrent duplicate inputs cannot dispatch twice."""
-        cleaned_coord = coordinator_id.strip() if isinstance(coordinator_id, str) else ""
-        if repeat < 1 or not cleaned_coord:
-            raw_actions, usage = dispatch()
-            return [(str(k), str(s), copy.deepcopy(dict(d))) for k, s, d in raw_actions], usage, None
-
-        rev, cfg_key, key = self._resolve_keys(
+        resolved = self._resolve_scope(
             case_id=case_id,
             config=config,
             wake_input=wake_input,
             history=history,
             repeat=repeat,
             order_id=order_id,
-            system_prompt=system_prompt,
-            role=role,
-            project_context=project_context,
-            coordinator_id=cleaned_coord,
-            runtime_rev=runtime_rev,
-            pkg_dir=pkg_dir,
+            coordinator_id=coordinator_id,
+            **scope,
         )
+        if resolved is None:
+            raw_actions, usage = dispatch()
+            return [(str(k), str(s), copy.deepcopy(dict(d))) for k, s, d in raw_actions], usage, None
+        _, rev, _, key = resolved
 
         with self._cond:
             while key in self._in_flight:
@@ -839,23 +813,11 @@ class WakeDeduplicator:
         try:
             raw_actions, usage = dispatch()
             cloned = [(str(k), str(s), copy.deepcopy(dict(d))) for k, s, d in raw_actions]
+            entry = self._make_entry(
+                resolved, case_id, config, order_id, repeat, trace_id, wake_id, wake_input, history, cloned, usage
+            )
             with self._cond:
-                self._store_entry_locked(
-                    key=key,
-                    case_id=case_id,
-                    cfg_key=cfg_key,
-                    config=config,
-                    coordinator_id=cleaned_coord,
-                    rev=rev,
-                    order_id=order_id,
-                    repeat=repeat,
-                    trace_id=trace_id,
-                    wake_id=wake_id,
-                    wake_input=wake_input,
-                    history=history,
-                    actions=cloned,
-                    source_usage=usage,
-                )
+                self._entries.setdefault(entry.dedup_key, entry)
             return cloned, usage, None
         finally:
             with self._cond:
@@ -931,12 +893,121 @@ def trace_provenance(trace: DriveTrace) -> TraceProvenance:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ProvenanceNode:
+    """Normalized trace-level provenance record shared by dedup and blind-unseal validation."""
+
+    trace_id: str
+    case_id: str
+    config: str
+    model: str
+    order_id: str
+    repeat: int
+    observation_kind: str
+    total_wakes: int
+    reused_wakes: int
+    source_trace_id: str | None = None
+    source_order_id: str | None = None
+    source_repeat: int | None = None
+    judge_input_digest: str = ""
+
+
+def validate_provenance_records(
+    nodes: Sequence[ProvenanceNode],
+    *,
+    allow_smoke: bool = False,
+    require_judge_digest_for_reused: bool = False,
+) -> dict[str, ProvenanceNode]:
+    """Sole provenance validator shared by dedup trace checks and blind unsealing."""
+    by_id: dict[str, ProvenanceNode] = {}
+    for node in nodes:
+        if node.trace_id in by_id:
+            raise ValueError(f"duplicate trace_id in provenance validation: {node.trace_id!r}")
+        by_id[node.trace_id] = node
+
+    edges: dict[str, str] = {}
+    for node in nodes:
+        if not allow_smoke and node.repeat < 1:
+            raise ValueError(
+                f"trace {node.trace_id!r} has repeat={node.repeat}; smoke/non-pilot traces must not enter scoring"
+            )
+        if node.order_id not in REQUIRED_ORDERS:
+            raise ValueError(f"trace {node.trace_id!r} has unknown order_id {node.order_id!r}")
+        has_src = any(v is not None for v in (node.source_trace_id, node.source_order_id, node.source_repeat))
+        _validate_kind_and_counts(
+            f"trace {node.trace_id!r}",
+            node.observation_kind,
+            node.total_wakes,
+            node.reused_wakes,
+            has_source=has_src,
+            source_trace_id=node.source_trace_id,
+            require_source_trace=True,
+        )
+        if node.source_trace_id is not None:
+            if node.source_trace_id == node.trace_id:
+                raise ValueError(f"cyclic provenance: trace {node.trace_id!r} references itself")
+            if node.source_trace_id not in by_id:
+                raise ValueError(
+                    f"reused trace {node.trace_id!r} references missing source trace {node.source_trace_id!r}"
+                )
+            edges[node.trace_id] = node.source_trace_id
+
+    color: dict[str, int] = {}
+    for start in edges:
+        if color.get(start, 0) != 0:
+            continue
+        path, cur = [], start
+        while cur is not None and cur in edges:
+            st = color.get(cur, 0)
+            if st == 1:
+                raise ValueError(f"cyclic provenance detected involving {cur!r}")
+            if st == 2:
+                break
+            color[cur] = 1
+            path.append(cur)
+            cur = edges[cur]
+        for tid in path:
+            color[tid] = 2
+
+    for node in nodes:
+        if node.source_trace_id is None:
+            continue
+        src = by_id[node.source_trace_id]
+        if src.repeat < 1:
+            raise ValueError(f"reused trace {node.trace_id!r} cannot reuse from smoke source {src.trace_id!r}")
+        if src.observation_kind != "independent":
+            raise ValueError(
+                f"chained or non-independent reuse: {node.trace_id!r} -> {src.trace_id!r} ({src.observation_kind})"
+            )
+        if (src.case_id, src.config, src.model) != (node.case_id, node.config, node.model):
+            raise ValueError(f"mismatched source provenance for {node.trace_id!r} vs {src.trace_id!r}")
+        if src.order_id == node.order_id:
+            raise ValueError(f"reused trace {node.trace_id!r} cannot reuse from same order {node.order_id!r}")
+        if src.repeat != node.repeat:
+            raise ValueError(
+                f"reused trace {node.trace_id!r} (repeat={node.repeat}) cannot reuse across repeats "
+                f"from {src.trace_id!r} (repeat={src.repeat})"
+            )
+        if node.source_order_id is not None and node.source_order_id != src.order_id:
+            raise ValueError(f"mismatched source_order_id for {node.trace_id!r}")
+        if node.source_repeat is not None and node.source_repeat != src.repeat:
+            raise ValueError(f"mismatched source_repeat for {node.trace_id!r}")
+        if require_judge_digest_for_reused and node.observation_kind == "reused":
+            if not node.judge_input_digest or node.judge_input_digest != src.judge_input_digest:
+                raise ValueError(
+                    f"unverified judge reuse: {node.trace_id!r} judge_input_digest != source {src.trace_id!r}; "
+                    "only identical judge inputs may share verdicts"
+                )
+    return by_id
+
+
 def validate_traces_provenance(traces: Sequence[DriveTrace]) -> dict[str, TraceProvenance]:
-    """Validate provenance across all traces before output: missing, cyclic, mismatched, or inconsistent."""
+    """Validate trace-level and per-wake provenance across all traces using the shared validator."""
     by_id: dict[str, DriveTrace] = {}
     prov_by_id: dict[str, TraceProvenance] = {}
     ended_map: dict[tuple[str, str], DriveEvent] = {}
     wp_map: dict[tuple[str, str], WakeProvenance] = {}
+    nodes: list[ProvenanceNode] = []
 
     for tr in traces:
         if tr.trace_id in by_id:
@@ -948,34 +1019,24 @@ def validate_traces_provenance(traces: Sequence[DriveTrace]) -> dict[str, TraceP
             ended_map[(tr.trace_id, ev.wake_id)] = ev
         for wp in prov.wakes:
             wp_map[(tr.trace_id, wp.wake_id)] = wp
+        nodes.append(
+            ProvenanceNode(
+                trace_id=tr.trace_id,
+                case_id=tr.case_id,
+                config=tr.config,
+                model=tr.model,
+                order_id=tr.order_id,
+                repeat=tr.repeat,
+                observation_kind=prov.observation_kind,
+                total_wakes=prov.total_wakes,
+                reused_wakes=prov.reused_wakes,
+                source_trace_id=prov.reused_from_trace_id,
+                source_order_id=prov.reused_from_order_id,
+                source_repeat=prov.reused_from_repeat,
+            )
+        )
 
-    edges: dict[tuple[str, str], tuple[str, str]] = {}
-    for tr in traces:
-        for wp in prov_by_id[tr.trace_id].wakes:
-            if not wp.reused:
-                continue
-            assert wp.source_trace_id is not None and wp.source_wake_id is not None
-            if wp.source_trace_id == tr.trace_id:
-                raise ValueError(f"cyclic provenance: trace {tr.trace_id!r} wake {wp.wake_id!r} references itself")
-            edges[(tr.trace_id, wp.wake_id)] = (wp.source_trace_id, wp.source_wake_id)
-
-    color: dict[tuple[str, str], int] = {}
-    for start in edges:
-        if color.get(start, 0) != 0:
-            continue
-        path: list[tuple[str, str]] = []
-        node: tuple[str, str] | None = start
-        while node is not None and node in edges:
-            st = color.get(node, 0)
-            if st == 1:
-                raise ValueError(f"cyclic provenance detected involving {node!r}")
-            if st == 2:
-                break
-            color[node] = 1
-            path.append(node)
-            node = edges[node]
-        for p in path:
-            color[p] = 2
+    validate_provenance_records(nodes, allow_smoke=True)
 
     for tr in traces:
         prov = prov_by_id[tr.trace_id]
@@ -988,12 +1049,7 @@ def validate_traces_provenance(traces: Sequence[DriveTrace]) -> dict[str, TraceP
                 and wp.source_order_id is not None
                 and wp.source_repeat is not None
             )
-            src_trace = by_id.get(wp.source_trace_id)
-            if src_trace is None:
-                raise ValueError(
-                    f"reused trace {tr.trace_id!r} wake {wp.wake_id!r} references missing source trace "
-                    f"{wp.source_trace_id!r}"
-                )
+            src_trace = by_id[wp.source_trace_id]
             src_prov = prov_by_id[src_trace.trace_id]
             src_wp = wp_map.get((src_trace.trace_id, wp.source_wake_id))
             if src_wp is None:
@@ -1006,18 +1062,6 @@ def validate_traces_provenance(traces: Sequence[DriveTrace]) -> dict[str, TraceP
                     f"reused trace {tr.trace_id!r} wake {wp.wake_id!r} references non-independent source wake "
                     f"{src_trace.trace_id!r}/{wp.source_wake_id!r}"
                 )
-            if (src_trace.case_id, src_trace.config, src_trace.model, src_trace.order_id, src_trace.repeat) != (
-                tr.case_id,
-                tr.config,
-                tr.model,
-                wp.source_order_id,
-                wp.source_repeat,
-            ):
-                raise ValueError(f"mismatched source provenance for {tr.trace_id!r}/{wp.wake_id!r}")
-            if src_trace.order_id == tr.order_id:
-                raise ValueError(f"reused trace {tr.trace_id!r} cannot reuse from same order {tr.order_id!r}")
-            if src_trace.repeat < 1 or src_trace.repeat == tr.repeat:
-                raise ValueError(f"reused trace {tr.trace_id!r} has invalid source repeat {src_trace.repeat}")
             for label, a, b in (
                 ("config_key", prov.config_key, src_prov.config_key),
                 ("dedup_key", wp.dedup_key, src_wp.dedup_key),
@@ -1197,42 +1241,65 @@ def summarize_order_execution(
     cases: Sequence[str] | None = None,
     configs: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Validate provenance and summarize independent vs reused execution across orders."""
+    """Validate provenance and summarize independent vs reused execution across orders and repeats."""
     trace_list = [t for t in traces if t.repeat >= 1]
     prov_by_id = validate_traces_provenance(trace_list)
     order_tuple = tuple(planned_orders)
     case_ids = tuple(cases) if cases is not None else tuple(sorted({t.case_id for t in trace_list}))
     config_ids = tuple(configs) if configs is not None else tuple(sorted({t.config for t in trace_list}))
 
-    by_cell = {(t.case_id, t.config, t.order_id): (t, prov_by_id[t.trace_id]) for t in trace_list}
+    by_cell: dict[tuple[str, str, str], list[tuple[DriveTrace, TraceProvenance]]] = {}
+    for tr in trace_list:
+        by_cell.setdefault((tr.case_id, tr.config, tr.order_id), []).append((tr, prov_by_id[tr.trace_id]))
+
+    def _trace_detail(tr: DriveTrace, p: TraceProvenance) -> dict[str, Any]:
+        return {
+            "trace_id": tr.trace_id,
+            "repeat": tr.repeat,
+            "observation_kind": p.observation_kind,
+            "total_wakes": p.total_wakes,
+            "independent_wakes": p.independent_wakes,
+            "reused_wakes": p.reused_wakes,
+            "first_divergent_wake": p.first_divergent_wake,
+            "reused_from_order_id": p.reused_from_order_id,
+            "reused_from_trace_id": p.reused_from_trace_id,
+            "reason": p.reason,
+        }
 
     def _cell_status(cid: str, cfg: str, oid: str) -> OrderCellStatus:
-        pair = by_cell.get((cid, cfg, oid))
-        if pair is None:
+        items = by_cell.get((cid, cfg, oid))
+        if not items:
             return OrderCellStatus(
                 status="missing",
                 reason="not executed",
                 detail={"status": "not_executed", "reason": f"{oid} was not executed"},
             )
-        tr, prov = pair
-        detail = {
-            "trace_id": tr.trace_id,
-            "repeat": tr.repeat,
-            "observation_kind": prov.observation_kind,
-            "total_wakes": prov.total_wakes,
-            "independent_wakes": prov.independent_wakes,
-            "reused_wakes": prov.reused_wakes,
-            "first_divergent_wake": prov.first_divergent_wake,
-            "reused_from_order_id": prov.reused_from_order_id,
-            "reused_from_trace_id": prov.reused_from_trace_id,
-            "reason": prov.reason,
-        }
+        items_sorted = sorted(items, key=lambda pair: pair[0].repeat)
+        any_indep = any(p.is_independent_observation for _t, p in items_sorted)
+        reused_w = sum(p.reused_wakes for _t, p in items_sorted)
+        total_w = sum(p.total_wakes for _t, p in items_sorted)
+        first_div = next((p.first_divergent_wake for _t, p in items_sorted if p.first_divergent_wake), None)
+        tr0, prov0 = items_sorted[0]
+        if len(items_sorted) == 1:
+            detail, reason = _trace_detail(tr0, prov0), prov0.reason
+        else:
+            detail = {
+                "repeats": [_trace_detail(tr, p) for tr, p in items_sorted],
+                "total_wakes": total_w,
+                "reused_wakes": reused_w,
+            }
+            n_indep = sum(1 for _t, p in items_sorted if p.is_independent_observation)
+            reason = (
+                prov0.reason
+                if all(p.reason == prov0.reason for _t, p in items_sorted)
+                else f"{n_indep}/{len(items_sorted)} repeats independent"
+            )
         return OrderCellStatus(
-            status="independent" if prov.is_independent_observation else "reused",
-            reason=prov.reason,
-            reused_wakes=prov.reused_wakes,
-            total_wakes=prov.total_wakes,
-            first_divergent_wake=prov.first_divergent_wake,
+            status="independent" if any_indep else "reused",
+            reason=reason,
+            reused_wakes=reused_w,
+            total_wakes=total_w,
+            first_divergent_wake=first_div,
             detail=detail,
         )
 
@@ -1243,18 +1310,17 @@ def summarize_order_execution(
         cell_status=_cell_status,
     )
 
+    provs = list(prov_by_id.values())
     return {
         "planned_orders": list(order_tuple),
         "cases": case_reports,
         "single_order_cases": single_order_cases,
         "total_runs": len(trace_list),
-        "independent_runs": sum(1 for _t, p in by_cell.values() if p.observation_kind == "independent"),
-        "partial_prefix_reuse_runs": sum(
-            1 for _t, p in by_cell.values() if p.observation_kind == "partial_prefix_reuse"
-        ),
-        "fully_reused_runs": sum(1 for _t, p in by_cell.values() if p.observation_kind == "reused"),
-        "total_wakes": sum(p.total_wakes for _t, p in by_cell.values()),
-        "independent_wakes": sum(p.independent_wakes for _t, p in by_cell.values()),
-        "reused_wakes": sum(p.reused_wakes for _t, p in by_cell.values()),
+        "independent_runs": sum(1 for p in provs if p.observation_kind == "independent"),
+        "partial_prefix_reuse_runs": sum(1 for p in provs if p.observation_kind == "partial_prefix_reuse"),
+        "fully_reused_runs": sum(1 for p in provs if p.observation_kind == "reused"),
+        "total_wakes": sum(p.total_wakes for p in provs),
+        "independent_wakes": sum(p.independent_wakes for p in provs),
+        "reused_wakes": sum(p.reused_wakes for p in provs),
         "live_execution_authorized": False,
     }

@@ -698,8 +698,10 @@ def test_combined_staged_pilot_smoke_and_24_paired_runs_through_blind_pipeline(t
         }
     compared = unseal_and_compare(bundle.blind_key, verdicts, cases_by_id, TARGET_CONFIGS)
     assert compared["judge_calls"] == 48
-    assert compared["both_repeats_complete"] is True
-    assert compared["full_pilot_complete"] is True
+    # Unpaired 1-order-per-repeat layout cannot form paired observations per independent repeat
+    assert compared["both_repeats_complete"] is False
+    assert compared["status"] == "incomplete"
+    assert compared["winner"] is None
     assert compared["automatic_third_repeat"] is False
 
 

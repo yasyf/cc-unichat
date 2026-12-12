@@ -2678,13 +2678,12 @@ def cmd_drives_check_gold(args: argparse.Namespace) -> int:
     results = []
     traces = []
     for oid in orders_to_run:
-        rep = 1 if oid == "order-a" else 2
         for case in cases:
             res = drives.run_scripted_drive_offline(
                 case,
                 oid,
                 cfg,
-                repeat=rep,
+                repeat=1,
                 wave_mode=args.wave_mode,
                 deduplicator=deduplicator,
             )
