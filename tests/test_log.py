@@ -1475,3 +1475,41 @@ def test_dropped_lane_canvas_fields_and_historical_canvas_events_load_replay_and
     assert rebuilt.defects == {"effect.failed:canvas": 2}
     assert rebuilt["page-lane-a"].title == "Ship it" and rebuilt["dec-5"].open and rebuilt["post-5"].ref
     assert len(Log(db_path).events()) == 11
+
+
+def test_old_release_rows_without_workspace_load_with_none_and_refresh_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "old-release.db"
+    events = Log(db_path)
+    state, _ = events.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "ship", "channel": "C1"})
+    state, _ = events.append(
+        state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    state, _ = events.append(state, 3.0, "task", "ask-1", {"brief": "build"})
+    state, _ = events.append(
+        state, 4.0, "run.started", "run-3", {"host": "m-1", "workspace": "w-1", "stream": "/s/3.jsonl", "pid": 7}
+    )
+    state, _ = events.append(state, 5.0, "run.ended", "run-3", {"outcome": "ok"})
+    assert state["release-run-3"].open and state["release-run-3"].workspace == "w-1"
+
+    saved = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved["Release"].pop("workspace")
+    events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved, sort_keys=True),))
+    raw_rel = json.loads(events.db.execute("select data from subjects where id = ?", ("release-run-3",)).fetchone()[0])
+    raw_rel.pop("workspace")
+    events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_rel), "release-run-3"))
+    events.db.close()
+
+    old_recorded = json.loads(schema.PATH.read_text())
+    old_recorded["Release"].pop("workspace")
+    assert schema.check(old_recorded, schema.current()) == ([], ["Release.workspace"])
+
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        reopened = Log(db_path)
+        loaded = reopened.replay()
+        assert loaded["release-run-3"].open and loaded["release-run-3"].workspace is None
+        refreshed = json.loads(reopened.db.execute("select value from state where key = 'schema'").fetchone()[0])
+        assert refreshed["Release"]["workspace"] == "str | None"
+        reopened.db.close()

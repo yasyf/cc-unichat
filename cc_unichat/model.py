@@ -176,6 +176,7 @@ class Run(Subject):
 class Release(Subject):
     stream: str
     tries: int = 0
+    workspace: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
