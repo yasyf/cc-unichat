@@ -9,10 +9,11 @@ from dataclasses import replace
 from typing import Any
 
 from . import hosts, reduce
-from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, latest_run, parse_json, seq
+from .hosts import BOX, CURSOR, JOB, PROFILES, VALID_REF, VALID_REPO, latest_run, parse_json, seq
 from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n```", re.S)
 TASK_ROLES = frozenset(r for r in PROFILES["role"] if r not in ("owner", "side"))
 FORBIDDEN_REV = frozenset({"owner", "side", "parent", JOB})
@@ -51,6 +52,10 @@ class DriveError(ValueError):
     def __init__(self, issues: Sequence[tuple[str, str, str]]) -> None:
         self.issues = tuple(issues)
         super().__init__("drive preflight failed:\n" + "\n".join(f"- [{i}] ({c}): {m}" for i, c, m in self.issues))
+
+
+class RevisionError(ValueError):
+    """Raised when a pinned revision is invalid or unavailable."""
 
 
 def text(v: Any) -> str | None:
@@ -235,8 +240,9 @@ def validate_fields(
         want_rev = chk(False, loc, "verify must be true or reviewer role string")
     review = None
     if want_rev and chk(rrole in PROFILES["role"] and rrole not in FORBIDDEN_REV, loc, f"invalid reviewer {rrole!r}"):
-        fp = digest(dict(role=rrole, criteria=unchecked, checks=[j["fp"] for j in jobs]))
-        review = dict(role=rrole, criteria=tuple(unchecked), fp=fp)
+        if chk(PROFILES["role"][rrole].get("host") != CURSOR, loc, f"unsupported Cursor reviewer {rrole!r}"):
+            fp = digest(dict(role=rrole, criteria=unchecked, checks=[j["fp"] for j in jobs]))
+            review = dict(role=rrole, criteria=tuple(unchecked), fp=fp)
     res = [r.strip() for r in raw_res] if ok_res and raw_res else []
     return dict(role=role, crit=crit, checks=jobs, review=review, mr=mr, bs=bs, resources=res)
 

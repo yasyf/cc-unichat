@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import tomllib
 import uuid
@@ -50,7 +51,19 @@ LANE_QUIET = frozenset({"pending", "held", "run", "wait", "asks"})
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued checks".split())
 PLUGIN = Path(__file__).with_name("plugin")
-VERIFY_RULES = "Verify the artifact strictly against the provided criteria and return only a json:ccu-verdict block."
+REVIEW_BASE = "refs/worktree/review-base"
+VERIFY_RULES = (
+    "Verify the artifact and checked-out revision (when provided) strictly against the provided criteria. "
+    f"When a checkout is present, inspect the full change with `git diff {REVIEW_BASE}..HEAD` "
+    f"and `git log {REVIEW_BASE}..HEAD`, and return only a json:ccu-verdict block."
+)
+ISOLATED_ENV = frozenset(
+    "PATH HOME USER LOGNAME SHELL TERM LANG LC_ALL LC_CTYPE TMPDIR TEMP TMP TZ "
+    "XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME".split()
+)
+ISOLATED_BLOCKED = tuple("CCU_ HOOKS_ CAPT_HOOK_ CLAUDECODE CLAUDE_CODE_SESSION SLACK_ AWS_ GH_ GITHUB_".split())
+ISOLATED_SUFFIX = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+ISOLATED_DROP_KEYS = frozenset("GIT_ASKPASS SSH_AUTH_SOCK".split())
 Spool = tuple[dict[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
 
 
@@ -302,17 +315,20 @@ def command(
         inst = None if isolated else (codex.instructions_file(p) if (p := profile.get("instructions")) else None)
         mcp = [] if isolated else [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]
         cfg = [*profile.get("codex_config", ()), *mcp]
-        return codex.argv(picked, profile["effort"], rules, resume=resume, instructions=inst, config=cfg), b""
+        return codex.argv(
+            picked, profile["effort"], rules, resume=resume, instructions=inst, config=cfg, hooks=not isolated
+        ), b""
     excluded = [str(Path.home() / ".claude" / "CLAUDE.md"), str(HOME / "checkouts/**")]
     extra = {"claudeMdExcludes": excluded} if local else {}
     tools = [",".join(names) for names in (session["disallowed"], session["denied"]) if names]
     denied = [arg for names in tools for arg in ("--disallowedTools", names)]
     argv = ["claude", "-p", *session["args"], *denied, "--model", profile["model"], "--effort", profile["effort"]]
-    argv += ["--strict-mcp-config"] if profile.get("strict_mcp", True) else []
+    argv += ["--strict-mcp-config"] if isolated or profile.get("strict_mcp", True) else []
     if (role != "owner" or root) and (advisor := (model if model and role == "owner" else profile.get("advisor"))):
         argv += ["--advisor", advisor]
     argv += ["--plugin-dir", str(PLUGIN)] if not isolated and profile.get("plugin") else []
-    argv += ["--settings", json.dumps(session["settings"] | extra), *profile.get("args", ())]
+    settings = session["settings"] | extra | ({"enabledPlugins": {}} if isolated else {})
+    argv += ["--settings", json.dumps(settings), *profile.get("args", ())]
     mcp_cfg = {} if isolated else profile.get("mcp", {})
     argv += ["--mcp-config", json.dumps({"mcpServers": mcp_cfg}), *(("--resume", resume) * bool(resume))]
     return [*session["prelude"], str(len(lead := rules.encode())), *argv], lead
@@ -334,12 +350,45 @@ async def inherited_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)}
 
 
+def isolated_env_parts(role: str, *, local: bool) -> tuple[frozenset[str], dict[str, str]]:
+    session, profile = PROFILES["session"], PROFILES["role"][role]
+    blocked = config.kept() | set(config.settings()["secrets"])
+    allow = ISOLATED_ENV - blocked
+    extra = (
+        {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if local and codex.is_codex(profile["model"]) else {}
+    )
+    merged = session["env"] | profile.get("env", {}) | extra
+    over = {
+        k: v
+        for k, v in merged.items()
+        if k not in (blocked | ISOLATED_DROP_KEYS)
+        and not k.startswith(ISOLATED_BLOCKED)
+        and not k.endswith(ISOLATED_SUFFIX)
+    }
+    return allow, over
+
+
+def isolated_exec(role: str) -> str:
+    allow, over = isolated_env_parts(role, local=False)
+    extra = " ".join(shlex.quote(f"{k}={v}") for k, v in over.items())
+    return (
+        "unset IFS; _n=$#; "
+        f"for _k in {' '.join(sorted(allow))}; do "
+        """eval '[ -n "${'"$_k"'+x}" ] && set -- "$@" "'"$_k"'=$'"$_k"'"'; """
+        "done; "
+        + (f'set -- "$@" {extra}; ' if extra else "")
+        + 'while [ "$_n" -gt 0 ]; do set -- "$@" "$1"; shift; _n=$((_n - 1)); done; '
+        'exec env -i "$@"'
+    )
+
+
 async def environment(run: str, role: str, *, isolated: bool = False) -> dict[str, str]:
-    inherited = await inherited_env()
+    if isolated:
+        allow, over = isolated_env_parts(role, local=True)
+        return {k: v for k, v in os.environ.items() if k in allow} | over
     session, profile = PROFILES["session"], PROFILES["role"][role]
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if codex.is_codex(profile["model"]) else {}
-    if isolated:
-        return inherited | session["env"] | profile.get("env", {}) | extra
+    inherited = await inherited_env()
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
     hooks = {
@@ -439,9 +488,11 @@ JOB_PY = (
 )
 
 
-def box_script(command: str, ref: str | None = None, repo: str | None = None) -> str:
+def box_script(
+    command: str, ref: str | None = None, repo: str | None = None, *, sha: str | None = None, review: bool = False
+) -> str:
     hosts = PROFILES["hosts"]
-    if repo is None and ref is None:
+    if repo is None and ref is None and sha is None:
         return command
     checkout, baked = hosts.get("box_checkout", ""), hosts.get("box_repo", "")
     if repo is None or (baked and repo.lower() == baked.lower()):
@@ -450,9 +501,58 @@ def box_script(command: str, ref: str | None = None, repo: str | None = None) ->
         at = f"cd {checkout}"
     else:
         tree, url = f"~/box/{shlex.quote(repo.rpartition('/')[2])}", shlex.quote(f"https://github.com/{repo}")
-        at = f"git init -q {tree} && cd {tree} && git remote add origin {url}"
+        clean = f"rm -rf {tree} && " if sha is not None else ""
+        at = f"{clean}git init -q {tree} && cd {tree} && git remote add origin {url}"
+    if sha is not None:
+        qsha, flags = shlex.quote(sha), "-q --no-tags --update-shallow"
+        clear = 'rm -f "$(git rev-parse --git-path FETCH_HEAD)"'
+        probe = (
+            f'_p=$(mktemp -d) && {{ git -C "$_p" init -q && '
+            f'git -C "$_p" fetch -q --depth 1 --update-shallow "$(git remote get-url origin)" {qsha} && '
+            f'[ "$(git -C "$_p" rev-parse --verify -q "FETCH_HEAD^{{commit}}")" = {qsha} ]; '
+            '_rc=$?; rm -rf "$_p"; [ "$_rc" -eq 0 ]; }'
+        )
+        fopts = flags if review else f"{flags} --depth 1"
+        direct = (
+            f"{{ if git cat-file -e {qsha}^{{commit}} 2>/dev/null; then {probe}; else "
+            f"{clear} && git fetch {fopts} origin {qsha} && "
+            f'[ "$(git rev-parse --verify -q "FETCH_HEAD^{{commit}}")" = {qsha} ]; fi; }}'
+        )
+        fb = (
+            f"{clear} && git fetch {flags} origin {shlex.quote(ref)} && "
+            f'[ "$(git rev-parse --verify -q {qsha}^{{commit}})" = {qsha} ] && '
+            f"git merge-base --is-ancestor {qsha}^{{commit}} FETCH_HEAD"
+            if ref and not drive.FULL_SHA.fullmatch(ref)
+            else ""
+        )
+        got = f"{{ {{ {direct}; }} || {{ {fb}; }}; }}" if fb else direct
+        detach_head = (
+            f"git update-ref --no-deref HEAD {qsha} && git reset -q --hard {qsha} && "
+            f'[ "$(git rev-parse --verify -q HEAD)" = {qsha} ] && ! git symbolic-ref -q HEAD >/dev/null'
+        )
+        if review:
+            qbase = shlex.quote(REVIEW_BASE)
+            head = (
+                f'{clear} && if [ "$(git rev-parse --is-shallow-repository)" = true ]; then '
+                f"git fetch {flags} --unshallow origin HEAD; else git fetch {flags} origin HEAD; fi && "
+                '_tip=$(git rev-parse --verify -q "FETCH_HEAD^{commit}") && [ -n "$_tip" ]'
+            )
+            base = (
+                f'_base=$(git merge-base "$_tip" {qsha}^{{commit}}) && [ -n "$_base" ] && '
+                'git rev-parse --verify -q "$_base^{commit}" >/dev/null && '
+                f'_rev=$(git rev-list "$_base..{qsha}") && '
+                '{ [ "$(git rev-parse --is-shallow-repository)" != true ] || [ -z "$_rev" ] || '
+                '{ _sh=$(git rev-parse --git-path shallow) && [ -f "$_sh" ] && '
+                '! printf "%s\\n" "$_rev" | grep -Fxf "$_sh" >/dev/null; }; } && '
+                f'git update-ref {qbase} "$_base"'
+            )
+            fetch = f"git update-ref -d {qbase} && {head} && {got} && {base} && {detach_head}"
+        else:
+            fetch = f"{got} && {detach_head}"
+        return f"{{ {at} && {fetch}; }} </dev/null && {{\n{command}\n}}"
     fetch = f"git fetch -q --depth 1 origin {shlex.quote(ref or 'HEAD')} && git checkout -q FETCH_HEAD"
-    return f"{at} && {fetch} && {command}"
+    body = f"{{\n{command}\n}}" if any(c in command for c in ";\n|&") else command
+    return f"{at} && {fetch} && {body}"
 
 
 async def keyed(machine: str, only: list[str] | None = None) -> None:
@@ -564,30 +664,196 @@ async def output(*argv: str) -> bytes:
     return said.encode()
 
 
-async def fetched(tree: Path) -> str:
+async def fetched(clone: Path) -> str:
     said = ""
     for _ in range(3):
-        code, said = await spawned("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", "HEAD")
-        if not code:
-            return "FETCH_HEAD"
+        try:
+            return await context.fetch(clone, "HEAD", track=False)
+        except RuntimeError as error:
+            said = str(error)
     now, why = time.strftime("%Y-%m-%d %H:%M:%S %Z"), f" ({s})" if (s := " ".join(said.split())) else ""
-    print(f"{now} ccu: warning: fetch failed for {tree}{why}; using origin/HEAD", file=sys.stderr, flush=True)
+    print(f"{now} ccu: warning: fetch failed for {clone}{why}; using origin/HEAD", file=sys.stderr, flush=True)
     return "origin/HEAD"
 
 
-async def checkout(id: str, clone: Path, name: str, ref: str | None = None) -> Path:
+def find_repo(repo_name: str) -> Any:
+    return REPOS.get(repo_name) or next((r for k, r in REPOS.items() if k.lower() == repo_name.lower()), None)
+
+
+async def fetch_sha(clone: Path, name: str, sha: str, ref: str | None = None) -> str:
+    async def git(*a: str) -> tuple[int, str]:
+        return await spawned("git", "-C", str(clone), *a)
+
+    ok = False
+    if ref and not drive.FULL_SHA.fullmatch(ref):
+        with suppress(RuntimeError):
+            tip = await context.fetch(clone, ref, track=False)
+            ok = tip == sha or not (await git("merge-base", "--is-ancestor", f"{sha}^{{commit}}", tip))[0]
+    if not ok:
+        if (await git("cat-file", "-e", f"{sha}^{{commit}}"))[0]:
+            with suppress(RuntimeError):
+                ok = await context.fetch(clone, sha, track=False) == sha
+        else:
+            c_ls, listed = await git("ls-remote", "origin")
+            ok = not c_ls and any(line.split()[0] == sha for line in listed.splitlines() if line.strip())
+            if not ok and not (u := await git("remote", "get-url", "origin"))[0] and u[1].strip():
+                with tempfile.TemporaryDirectory() as probe:
+                    await spawned("git", "-C", probe, "init", "-q")
+                    ok = not (await spawned("git", "-C", probe, "fetch", "-q", "--depth", "1", u[1].strip(), sha))[0]
+    if not ok or await git("rev-parse", "--verify", "-q", f"{sha}^{{commit}}") != (0, f"{sha}\n"):
+        raise drive.RevisionError(f"revision {sha} is unavailable in {name}")
+    return sha
+
+
+async def drop_trees(trees: Sequence[Path], clone: Path | None = None) -> None:
+    for tree in trees:
+        if clone is not None and tree.resolve() == clone.resolve():
+            continue
+        if clone is not None or tree.exists():
+            await spawned("git", "-C", str(clone or tree), "worktree", "remove", "--force", str(tree))
+            if tree.exists():
+                shutil.rmtree(tree, ignore_errors=True)
+        with suppress(OSError):
+            tree.parent.rmdir()
+
+
+async def checkout(id: str, clone: Path, name: str, ref: str | None = None, *, sha: str | None = None) -> Path:
+    err_cls = drive.RevisionError if sha is not None else RuntimeError
+    target = (
+        await fetch_sha(clone, name, sha, ref)
+        if sha is not None
+        else await context.fetch(clone, ref, track=False)
+        if ref
+        else await fetched(clone)
+    )
+    c_exp, exp = await spawned("git", "-C", str(clone), "rev-parse", "--verify", "-q", f"{target}^{{commit}}")
+    c_dir, cdir = await spawned("git", "-C", str(clone), "rev-parse", "--absolute-git-dir")
+    if c_exp or not (expected := exp.strip()) or c_dir or not cdir.strip():
+        raise err_cls(f"revision {target} is unavailable in {name}")
     tree = HOME / "checkouts" / id / name.rpartition("/")[2]
-    if tree.exists():
-        await output("git", "-C", str(clone), "worktree", "remove", "--force", str(tree))
-    await output("git", "-C", str(clone), "worktree", "add", "-q", "--detach", "--no-checkout", str(tree))
-    if ref:
-        await output("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", ref)
-    await output("git", "-C", str(tree), "reset", "-q", "--hard", "FETCH_HEAD" if ref else await fetched(tree))
+    existed = tree.exists()
+    code, said = await spawned("git", "-C", str(clone), "worktree", "remove", "--force", str(tree))
+    if existed and code:
+        raise err_cls(f"worktree remove failed for {tree}: {said.strip()}")
+    head_ok = not (await spawned("git", "-C", str(clone), "rev-parse", "--verify", "-q", "HEAD"))[0]
+    try:
+        add = ("worktree", "add", "-q", "--detach", "--no-checkout", str(tree), *(() if head_ok else (expected,)))
+        await output("git", "-C", str(clone), *add)
+        if not (tree / ".git").is_file() or tree.resolve() == clone.resolve():
+            raise RuntimeError(f"worktree {tree} is not an isolated checkout of {name}")
+        info = (await output("git", "-C", str(tree), "rev-parse", "--show-toplevel", "--absolute-git-dir")).decode()
+        parts = info.splitlines()
+        if (
+            len(parts) != 2
+            or Path(parts[0]).resolve() != tree.resolve()
+            or Path(parts[1]).resolve() == Path(cdir.strip()).resolve()
+        ):
+            raise RuntimeError(f"worktree {tree} resolved to unexpected root")
+        await output("git", "-C", str(tree), "reset", "-q", "--hard", expected)
+        got = await spawned("git", "-C", str(tree), "rev-parse", "--verify", "-q", "HEAD")
+        sym = await spawned("git", "-C", str(tree), "symbolic-ref", "-q", "HEAD")
+        if got != (0, f"{expected}\n") or sym[0] == 0:
+            raise RuntimeError(f"checkout HEAD mismatch for {name}: expected detached {expected}")
+    except BaseException as error:
+        await drop_trees((tree,), clone)
+        if isinstance(error, Exception) and not isinstance(error, err_cls):
+            raise err_cls(f"checkout failed for {name}@{expected}: {error}") from error
+        raise
+    return tree
+
+
+async def local_checkout(
+    id: str, repo_name: str, ref: str | None = None, *, sha: str | None = None, for_what: str
+) -> Path:
+    if not ((target := find_repo(repo_name)) and target.clone):
+        raise (drive.RevisionError if sha else RuntimeError)(
+            f"{repo_name} has no local clone configured for {for_what}"
+        )
+    return await checkout(id, target.clone, target.name, ref, sha=sha)
+
+
+async def fetch_default(repo_dir: Path) -> str | None:
+    g = ("git", "-C", str(repo_dir))
+    unsh = ("--unshallow",) if await spawned(*g, "rev-parse", "--is-shallow-repository") == (0, "true\n") else ()
+    into = f"refs/ccu/fetch/{uuid.uuid4().hex}"
+    try:
+        opts = ("-q", "--no-tags", "--no-write-fetch-head", "--refmap=", *unsh, "--update-shallow")
+        code, _ = await spawned(*g, "fetch", *opts, "origin", f"+HEAD:{into}")
+        c_tip, tip = await spawned(*g, "rev-parse", "--verify", "-q", f"{into}^{{commit}}") if not code else (1, "")
+    finally:
+        await spawned(*g, "update-ref", "-d", into)
+    return tip.strip() if not code and not c_tip and tip.strip() else None
+
+
+async def review_base(tree: Path, name: str, sha: str, *, tip: str | None = None) -> str:
+    async def git(*a: str) -> tuple[int, str]:
+        return await spawned("git", "-C", str(tree), *a)
+
+    if not (dtip := tip or await fetch_default(tree)):
+        raise drive.RevisionError(f"default branch HEAD is unavailable in {name}")
+    c_mb, mb = await git("merge-base", dtip, f"{sha}^{{commit}}")
+    base = mb.strip()
+    if c_mb or not base or await git("rev-parse", "--verify", "-q", f"{base}^{{commit}}") != (0, f"{base}\n"):
+        raise drive.RevisionError(f"verified merge base for {sha} against default branch is unavailable in {name}")
+    c_rl, commits = await git("rev-list", f"{base}..{sha}")
+    if c_rl:
+        raise drive.RevisionError(f"commit history for {base}..{sha} is incomplete in {name}")
+    if await git("rev-parse", "--is-shallow-repository") == (0, "true\n"):
+        c_sh, sh_path = await git("rev-parse", "--path-format=absolute", "--git-path", "shallow")
+        sh_file = Path(sh_path.strip()) if not c_sh and sh_path.strip() else None
+        if sh_file is None or not sh_file.is_file():
+            raise drive.RevisionError(f"shallow boundary metadata is unavailable in {name}")
+        if set(commits.splitlines()) & set(sh_file.read_text().splitlines()):
+            raise drive.RevisionError(f"shallow history for {base}..{sha} is incomplete in {name}")
+    if (await git("update-ref", REVIEW_BASE, base))[0]:
+        raise drive.RevisionError(f"failed to record {REVIEW_BASE} in {name}")
+    return base
+
+
+async def review_checkout(id: str, rev: Mapping[str, str]) -> Path:
+    repo_name, sha = rev["repo"], rev["sha"]
+    if not ((target := find_repo(repo_name)) and target.clone):
+        raise drive.RevisionError(f"{repo_name} has no local clone configured for isolated review")
+    if not (dtip := await fetch_default(target.clone)):
+        raise drive.RevisionError(f"default branch HEAD is unavailable in {repo_name}")
+    tree = await checkout(id, target.clone, target.name, rev.get("branch"), sha=sha)
+    try:
+        await review_base(tree, repo_name, sha, tip=dtip)
+    except BaseException:
+        await drop_trees((tree,), target.clone)
+        raise
     return tree
 
 
 async def checkouts(id: str) -> list[Path]:
-    return [await checkout(id, r.clone, r.name) for r in REPOS.values() if r.clone]
+    made: list[Path] = []
+    try:
+        for r in REPOS.values():
+            if r.clone:
+                made.append(await checkout(id, r.clone, r.name))
+    except BaseException:
+        await drop_trees(made)
+        raise
+    return made
+
+
+def pinned_revision(state: State, task: Task) -> tuple[bool, dict[str, str] | None, str | None]:
+    if fn := getattr(drive, "work_revision", None):
+        return fn(state, task)
+    if (node := task.needs.get("node")) not in ("check", "review"):
+        return False, None, None
+    if err := drive.text(task.needs.get("rev_error")):
+        return True, None, err
+    raw_sha = drive.text(task.needs.get("ref"))
+    rp = drive.text(task.needs.get("repo")) or (task.repo if node == "check" else None)
+    br = drive.text(task.needs.get("branch"))
+    if raw_sha and drive.FULL_SHA.fullmatch(raw_sha) and rp and hosts.VALID_REPO.fullmatch(rp):
+        if br is not None and (not hosts.VALID_REF.fullmatch(br) or ".." in br):
+            return True, None, f"invalid pinned branch {br!r} for {task.id}"
+        return True, {"repo": rp, "sha": raw_sha.lower()} | ({"branch": br} if br else {}), None
+    if node == "review" and any(task.needs.get(k) is not None for k in ("ref", "repo", "branch")):
+        return True, None, f"invalid pinned revision for {task.id}"
+    return False, None, None
 
 
 def detach(
@@ -623,17 +889,19 @@ async def start_job(
     id: str, data: Mapping[str, Any], state: State, stream: Path, gate: Path, head: dict[str, Any]
 ) -> Outcome:
     task: Task = state[data["about"]]
-    kind, ref, cmd = task.needs.get("host", BOX), task.needs.get("ref"), task.needs["command"]
-    step = "ccu-" + id.replace(".", "-")
+    req, rev, err = pinned_revision(state, task)
+    if req and (err or rev is None):
+        return "run.ended", data["run"], {"outcome": "failed", "result": err or f"missing revision for {task.id}"}
+    repo_name, ref, sha = (
+        (rev["repo"], rev.get("branch"), rev["sha"]) if rev else (task.repo, task.needs.get("ref"), None)
+    )
+    kind, cmd = task.needs.get("host", BOX), task.needs["command"]
+    step, trees = "ccu-" + id.replace(".", "-"), []
     try:
         if kind == "local":
-            trees: list[Path] = []
-            if task.repo and not gate.exists():
-                target = REPOS.get(task.repo)
-                if not (target and target.clone):
-                    raise RuntimeError(f"{task.repo} has no local clone configured for --host local")
-                trees = [await checkout(id, target.clone, target.name, ref)]
-            elif ref and not task.repo:
+            if repo_name and not gate.exists():
+                trees = [await local_checkout(id, repo_name, ref, sha=sha, for_what="--host local")]
+            elif (ref or sha) and not repo_name:
                 raise ValueError("--ref with --host local requires --repo")
             head = {"type": "ccu.start", "host": "local"}
             if not gate.exists():
@@ -648,12 +916,16 @@ async def start_job(
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
             await keyed(head["host"], PROFILES["hosts"].get("box_keys"))
-        script = box_script(cmd, ref=ref, repo=task.repo)
+        script = box_script(cmd, ref=ref, repo=repo_name, **({"sha": sha} if sha else {}))
         argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
         pid = detach(argv, stream, b"", gate)
     except Exception as error:
         if "workspace" in head:
             await output(*remote("destroy", head["workspace"]))
+        if not gate.exists():
+            await drop_trees(trees)
+        if isinstance(error, drive.RevisionError):
+            return "run.ended", data["run"], {"outcome": "failed", "result": str(error)}
         return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
@@ -674,10 +946,16 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     profile, read = PROFILES["role"][data["role"]], len(state[data["run"]].inbox)
     bound = lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
     found: tuple[str, dict[str, Any]] | None = None
+    trees: list[Path] = []
     try:
         isolated = isinstance(sub := state.subjects.get(data["about"]), Task) and bool(sub.needs.get("isolated"))
+        rev_req, rev, rev_err = pinned_revision(state, sub) if isolated else (False, None, None)
+        if rev_req and (rev_err or rev is None):
+            raise drive.RevisionError(rev_err or f"missing pinned work revision for {sub.id}")
         project_rules = "" if isolated else (await context.rules_for(bound.context) if bound and bound.context else "")
         if profile["host"] == CURSOR:
+            if isolated:
+                raise drive.RevisionError(f"unsupported Cursor reviewer {data['role']!r}")
             if not head.get("agent_id"):
                 await remember_secrets()
                 task, client = state[data["about"]], cursor_client()
@@ -748,8 +1026,13 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         argv, lead = command(
             data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork, isolated=isolated
         )
-        want_trees = not isolated and not sprite and profile.get("checkout") and not gate.exists()
-        trees = await checkouts(id) if want_trees else []
+        trees = (
+            [await review_checkout(id, rev)]
+            if isolated and rev and not sprite and not gate.exists()
+            else await checkouts(id)
+            if not isolated and not sprite and profile.get("checkout") and not gate.exists()
+            else []
+        )
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
@@ -763,7 +1046,14 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head = {"type": "ccu.start", "host": c["machine"], "workspace": c["workspace"], "step": step}
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
-        if sprite:
+        if sprite and isolated:
+            await keyed(head["host"], PROFILES["hosts"].get("box_keys") if rev else [])
+            go = isolated_exec(data["role"])
+            if rev:
+                go = box_script(go, ref=rev.get("branch"), repo=rev["repo"], sha=rev["sha"], review=True)
+            step_cmd = remote("step", "--id", head["step"], "--stdin", head["host"])
+            argv = [*step_cmd, "--", "sh", "-c", go, "_", *argv]
+        elif sprite:
             said = await output(*remote("keys", "push", head["host"]))
             try:
                 pushed(head["host"], said)
@@ -773,13 +1063,13 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
                 await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
                 await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
-            base_env = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
-            extra = {} if isolated else base_env
+            extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local = {} if sprite else await environment(data["run"], data["role"], isolated=isolated)
-        local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
+        if not isolated:
+            local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
         pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees)
     except Exception as error:
         prior_ws = {
@@ -787,10 +1077,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         }
         if "workspace" in head and head["workspace"] not in prior_ws:
             await output(*remote("destroy", head["workspace"]))
-        if not gate.exists() and (made := HOME / "checkouts" / id).exists():
-            shutil.rmtree(made)
-            for target in (r for r in REPOS.values() if r.clone):
-                await output("git", "-C", str(target.clone), "worktree", "prune")
+        if not gate.exists():
+            await drop_trees(trees)
+        if isinstance(error, drive.RevisionError):
+            return "run.ended", data["run"], {"outcome": "failed", "result": str(error)}
         outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
