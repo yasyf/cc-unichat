@@ -1268,6 +1268,51 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
         queue.close()
 
 
+def stream_result(events: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    last = next((e for e in reversed(events) if e.get("type") == "result"), None)
+    head = events[0] if events and events[0].get("type") == "ccu.start" else {}
+    ok_claude = last and last.get("subtype") == "success" and not last.get("is_error") and "exit" not in last
+    codex_run = codex.is_codex(head.get("model") or "") or any(e.get("type") == "thread.started" for e in events)
+    if not ok_claude or codex_run or head.get("driver") in (CURSOR, BOX):
+        return last
+
+    def blocks(c: Any, kind: str) -> list[Any]:
+        bs = [b for b in c if isinstance(b, Mapping) and b.get("type") == kind] if isinstance(c, list) else []
+        raw = [c] if isinstance(c, str) else [b.get("text") for b in bs]
+        return [t for s in raw if isinstance(s, str) and (t := s.strip())] if kind == "text" else bs
+
+    top = [e for e in events if not e.get("parent_tool_use_id") and not e.get("isSidechain")]
+    msgs: dict[Any, list[Any]] = {}
+    for i, e in enumerate(top):
+        if e.get("type") == "assistant" and isinstance(m := e.get("message"), Mapping):
+            key = (0, mid) if isinstance(mid := m.get("id"), str) and mid else (1, i)
+            row = msgs.setdefault(key, [i, False, False, {}])
+            row[1] |= m.get("stop_reason") == "tool_use" or bool(blocks(m.get("content"), "tool_use"))
+            row[2] |= m.get("stop_reason") == "end_turn"
+            row[3] |= {k: t for t in blocks(m.get("content"), "text") if (k := " ".join(t.split())) not in row[3]}
+    asst = {i: (tool, done, "\n\n".join(parts.values())) for i, tool, done, parts in msgs.values()}
+    finals, pending = {}, ""
+    for i, e in enumerate(top):
+        emit: tuple[Any, ...] = ()
+        match e.get("type"):
+            case "assistant" if i in asst:
+                is_tool, done, body = asst[i]
+                emit, pending = (body,) if done and not is_tool else (), "" if is_tool or done else (body or pending)
+            case "system" if e.get("subtype") == "task_notification":
+                emit, pending = (pending,), ""
+            case "user" if isinstance(m := e.get("message"), Mapping):
+                if (tr := blocks(c := m.get("content"), "tool_result")) or blocks(c, "text"):
+                    emit, pending = () if tr else (pending,), ""
+            case "result":
+                ok = e.get("subtype") == "success" and not e.get("is_error")
+                emit, pending = (pending, e.get("result")) if ok else (), ""
+        for s in emit:
+            if isinstance(s, str) and (clean := s.strip()):
+                finals.setdefault(" ".join(clean.split()), clean)
+    same = len(finals) == 1 and isinstance(raw := last.get("result"), str) and " ".join(raw.split()) in finals
+    return last if not finals or same else dict(last) | {"result": "\n\n".join(finals.values())}
+
+
 def paid_map(events: Sequence[Mapping[str, Any]]) -> dict[Any, tuple[float, dict[str, int]]]:
     msgs = (e["message"] for e in events if e.get("type") == "assistant" and e["message"].get("usage"))
     return {m.get("id"): cost(m) for m in msgs}
@@ -1277,21 +1322,21 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
     loop, progress, held = asyncio.get_running_loop(), None, b""
     since, start, tr = loop.time(), offset, codex.Translator()
     spool.seek(0)
-    prior = [tr.translate(parse_json(line)) for line in spool.read(offset).splitlines()]
-    result, paid = next((e for e in reversed(prior) if e.get("type") == "result"), None), paid_map(prior)
+    seen = [tr.translate(parse_json(line)) for line in spool.read(offset).splitlines()]
+    result, paid = any(e.get("type") == "result" for e in seen), paid_map(seen)
     while True:
         *lines, held = (held + spool.read()).split(b"\n")
         for line in lines:
             offset += len(line) + 1
-            event = tr.translate(parse_json(line))
+            seen.append(event := tr.translate(parse_json(line)))
             if event.get("type") == "assistant" and event["message"].get("usage"):
                 paid[event["message"].get("id")] = cost(event["message"])
             match event.get("type"):
                 case "result":
-                    result = event
+                    result = True
                 case "ccu.exit":
-                    out = ending(result, event["code"], offset, event.get("why"), Path(spool.name))
-                    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
+                    out = ending(res := stream_result(seen), event["code"], offset, event.get("why"), Path(spool.name))
+                    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if res and paid else {})
                 case _:
                     progress = summary(event) or progress
         window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
@@ -1339,12 +1384,10 @@ def inspect_stream(stream: Path) -> Spool:
     tr = codex.Translator(head.get("model") or "")
     events = [tr.translate(parse_json(line)) for line in raw.splitlines()]
     rev = list(reversed(events))
-    result = next((e for e in rev if e.get("type") == "result"), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
-    paid = paid_map(events)
     progress = next((s for s in map(summary, rev) if s), None)
     last_id = next((e["event_id"] for e in rev if e.get("event_id")), None)
-    return head, skip, result, exited, progress, paid, len(raw), last_id
+    return head, skip, stream_result(events), exited, progress, paid_map(events), len(raw), last_id
 
 
 @executor("run.stop")

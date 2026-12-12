@@ -5766,3 +5766,746 @@ async def test_appended_emits_alive_on_step_change_with_step_floor_and_keeps_ali
         kind2, _, data2 = await asyncio.wait_for(task2, 0.5)
     assert kind2 == "run.alive" and data2["progress"] == "Grep ALIVE"
     assert loop.time() - t_change < 0.25
+
+
+def claude_lines(*events: dict[str, Any]) -> bytes:
+    return b"".join((json.dumps(e) + "\n").encode() for e in events)
+
+
+def write_spool(parent: Path, name: str, head: dict[str, Any], body: bytes) -> Path:
+    (sub := parent / name).mkdir(parents=True, exist_ok=True)
+    return spool(sub, head, body)
+
+
+def claude_usage(out_tokens: int = 10, cost_usd: float = 0.02) -> dict[str, Any]:
+    return {
+        "input_tokens": 5,
+        "output_tokens": out_tokens,
+        "cache_read_input_tokens": 100,
+        "cache_creation_input_tokens": 20,
+    }
+
+
+def claude_result_event(text: str, *, index: int = 0, ok: bool = True, cost_usd: float = 0.05) -> dict[str, Any]:
+    return {
+        "type": "result",
+        "subtype": "success" if ok else "error",
+        "is_error": not ok,
+        "result": text,
+        "session_id": "sess-review-1",
+        "total_cost_usd": cost_usd,
+        "result_index": index,
+        "modelUsage": {
+            "claude-opus-5-5": {
+                "inputTokens": 25,
+                "outputTokens": 120,
+                "cacheReadInputTokens": 400,
+                "cacheCreationInputTokens": 80,
+                "costUSD": cost_usd,
+            }
+        },
+    }
+
+
+def review_background_ack_events(findings: str, ack: str, *, boundary: str = "both") -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = [
+        {
+            "type": "system",
+            "subtype": "init",
+            "cwd": "/private/secret/cwd",
+            "apiKeySource": "PRIVATE_API_KEY_SOURCE",
+            "messaging_socket_path": "/tmp/private.sock",
+            "claude_code_version": "2.1.326",
+        },
+        {
+            "type": "system",
+            "subtype": "hook_response",
+            "hook_event": "SessionStart",
+            "stdout": "PRIVATE_HOOK_STDOUT",
+            "output": "PRIVATE_HOOK_OUTPUT",
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_1",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "thinking", "thinking": "PRIVATE_THOUGHT_1"}],
+            },
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_1",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "text", "text": "PROGRESS_LAUNCHING_WATCHER"}],
+            },
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_1",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_bg",
+                        "name": "Bash",
+                        "input": {"command": "watch-cleanup", "run_in_background": True},
+                    }
+                ],
+                "model": "claude-opus-5-5",
+                "usage": claude_usage(12),
+            },
+        },
+        {
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "bg_watcher",
+            "tool_use_id": "toolu_bg",
+            "is_backgrounded": True,
+        },
+        {
+            "type": "user",
+            "parent_tool_use_id": None,
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_bg", "content": "TOOL_OUTPUT_BG_STARTED"}],
+            },
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_sub",
+            "message": {
+                "id": "msg_sub_1",
+                "role": "assistant",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "SUBAGENT_PRIVATE_VERDICT"}],
+            },
+        },
+        {
+            "type": "user",
+            "parent_tool_use_id": "toolu_sub",
+            "message": {"role": "user", "content": "SUBAGENT_USER_TURN"},
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "isSidechain": True,
+            "message": {
+                "id": "msg_side_1",
+                "role": "assistant",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "SIDECHAIN_PRIVATE_NOTE"}],
+            },
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_2",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [
+                    {"type": "thinking", "thinking": "PRIVATE_THOUGHT_2"},
+                    {"type": "text", "text": "PROGRESS_RUNNING_TESTS"},
+                    {"type": "tool_use", "id": "toolu_probe", "name": "Bash", "input": {"command": "pytest"}},
+                ],
+                "model": "claude-opus-5-5",
+                "usage": claude_usage(20),
+            },
+        },
+        {
+            "type": "user",
+            "parent_tool_use_id": None,
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_probe", "content": "TOOL_OUTPUT_3_FAILED"}],
+            },
+            "tool_use_result": {"stdout": "TOOL_OUTPUT_RAW_STDOUT"},
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_3",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [
+                    {"type": "thinking", "thinking": "PRIVATE_THOUGHT_FINDINGS"},
+                    {"type": "redacted_thinking", "data": "PRIVATE_REDACTED"},
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_3",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "text", "text": findings}],
+                "model": "claude-opus-5-5",
+                "usage": claude_usage(90),
+            },
+        },
+    ]
+    if boundary == "result":
+        events.append(claude_result_event(findings, index=0, cost_usd=0.04))
+    if boundary in ("both", "system"):
+        events.append(
+            {
+                "type": "system",
+                "subtype": "task_notification",
+                "task_id": "bg_watcher",
+                "tool_use_id": "toolu_bg",
+                "status": "completed",
+                "summary": "PRIVATE_WATCHER_SUMMARY",
+            }
+        )
+    if boundary in ("both", "user"):
+        events.append(
+            {
+                "type": "user",
+                "parent_tool_use_id": None,
+                "message": {
+                    "role": "user",
+                    "content": (
+                        "<task-notification><task-id>bg_watcher</task-id>PRIVATE_NOTIFICATION_BODY</task-notification>"
+                    ),
+                },
+            }
+        )
+    events.extend(
+        [
+            {
+                "type": "assistant",
+                "parent_tool_use_id": None,
+                "message": {
+                    "id": "msg_4",
+                    "role": "assistant",
+                    "stop_reason": None,
+                    "content": [
+                        {"type": "thinking", "thinking": "PRIVATE_THOUGHT_ACK"},
+                        {"type": "text", "text": ack},
+                    ],
+                    "model": "claude-opus-5-5",
+                    "usage": claude_usage(18),
+                },
+            },
+            claude_result_event(ack, index=1 if boundary == "result" else 0, cost_usd=0.05),
+            {"type": "ccu.exit", "code": 0},
+        ]
+    )
+    return events
+
+
+@pytest.mark.parametrize("boundary", ["both", "system", "user", "result"])
+async def test_local_review_preserves_substantive_findings_before_background_acknowledgement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    findings = (
+        "Reject.\n\n"
+        "1. Missing offset replay preserves only the trailing line.\n"
+        "2. Subagent messages leak when parent_tool_use_id is ignored.\n"
+        "3. Duplicate deliveries repeat the verdict twice."
+    )
+    ack = "Background watcher finished cleanly; the reject verdict and three findings above stand."
+    expected = f"{findings}\n\n{ack}"
+    body = claude_lines(*review_background_ack_events(findings, ack, boundary=boundary))
+    path = write_spool(tmp_path, boundary, {"type": "ccu.start", "host": "local"}, body)
+    review_run = Run(
+        id="run-7", wait=Wait(deadline=1.0), role="review", about="task-7", lane="lane-a", stream=str(path)
+    )
+
+    info = run.inspect_stream(path)
+    inspected = run.ended_from(review_run, info, path)
+    assert inspected is not None
+    kind, subject, data = inspected
+    assert (kind, subject, data["outcome"], data["result"]) == ("run.ended", "run-7", "ok", expected)
+    assert data["dollars"] == pytest.approx(0.05)
+    assert data["session"] == "sess-review-1"
+    assert data["model"] == "claude-opus-5-5"
+    assert data["context"] == 125
+
+    for forbidden in (
+        "PRIVATE_",
+        "PROGRESS_",
+        "TOOL_OUTPUT_",
+        "SUBAGENT_",
+        "SIDECHAIN_",
+        "task-notification",
+        "ccu.start",
+    ):
+        assert forbidden not in data["result"]
+
+    async def never() -> None:
+        raise AssertionError("complete stream should not wait")
+
+    with path.open("rb") as fh:
+        streamed = await run.appended(fh, review_run, 0, never)
+    assert streamed == inspected
+
+    monkeypatch.setattr(run, "HOME", tmp_path / f"home-{boundary}")
+    run.HOME.mkdir(parents=True, exist_ok=True)
+    log, state = Log(run.HOME / "log.db"), State()
+    state, _ = log.append(state, 1.0, "owner.said", "C1/1.0", {"text": "review diff", "channel": "C1"})
+    state, _ = log.append(state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"})
+    state, _ = log.append(state, 3.0, "task", "ask-1", {"brief": "review", "role": "review"})
+    state, _ = log.append(state, 4.0, "run.ended", "run-2", {"outcome": "ok", "result": "queued review"})
+    review_id = next(r.id for r in state.live(Run) if r.role == "review")
+    state, outbox = log.append(state, 5.0, "run.ended", review_id, data)
+    log.db.close()
+
+    wake_effect = next(eff for _, eff in outbox if eff.kind == "run.start" and eff.data["role"] == "owner")
+    payload = json.loads(run.prompt(state, wake_effect.data))
+    assert payload["events"][0]["data"]["result"] == expected
+    assert payload["projection"]["returns"] == [
+        {"task": "task-3", "run": review_id, "outcome": "ok", "result": expected}
+    ]
+
+
+async def test_local_review_preserves_initial_findings_and_revised_verdict_without_intermediate_progress(
+    tmp_path: Path,
+) -> None:
+    initial = "Reject.\n\n1. Blocker A.\n2. Blocker B.\n3. Blocker C."
+    revised = "Revised verdict: Blocker B is cleared after checking the background probe; Blockers A and C still block."
+    events = [
+        {"type": "system", "subtype": "init", "claude_code_version": "2.1.326"},
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_1",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [
+                    {"type": "text", "text": "PROGRESS_INITIAL_SCAN"},
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.py"}},
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "parent_tool_use_id": None,
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "TOOL_A"}]},
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_2",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "text", "text": initial}],
+            },
+        },
+        {"type": "system", "subtype": "task_notification", "task_id": "bg_probe", "status": "completed"},
+        {
+            "type": "user",
+            "parent_tool_use_id": None,
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "<task-notification>probe done</task-notification>"}],
+            },
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_3",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [
+                    {"type": "thinking", "thinking": "PRIVATE_RECHECK_THOUGHT"},
+                    {"type": "text", "text": "PROGRESS_READING_PROBE_OUTPUT"},
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_3",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "probe.log"}}],
+            },
+        },
+        {
+            "type": "user",
+            "parent_tool_use_id": None,
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "TOOL_OUTPUT_PROBE_PASS"}],
+            },
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_4",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [
+                    {"type": "thinking", "thinking": "PRIVATE_REVISED_THOUGHT"},
+                    {"type": "text", "text": revised},
+                ],
+            },
+        },
+        claude_result_event(revised),
+        {"type": "ccu.exit", "code": 0},
+    ]
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, claude_lines(*events))
+    review_run = Run(id="run-9", wait=Wait(deadline=1.0), role="review", about="task-9", stream=str(path))
+    ended = run.ended_from(review_run, run.inspect_stream(path), path)
+    assert ended is not None
+    assert ended[2]["outcome"] == "ok"
+    assert ended[2]["result"] == f"{initial}\n\n{revised}"
+    for forbidden in ("PROGRESS_", "PRIVATE_", "TOOL_"):
+        assert forbidden not in ended[2]["result"]
+
+
+def test_ordinary_single_answer_and_interleaved_notifications_preserve_exact_boundaries(tmp_path: Path) -> None:
+    mac_path = write_spool(
+        tmp_path, "mac", {"type": "ccu.start", "host": "local"}, MAC.read_bytes() + (run.EXIT + "0}\n").encode()
+    )
+    sprite_path = write_spool(
+        tmp_path, "sprite", {"type": "ccu.start", "host": "local"}, SPRITE.read_bytes() + (run.EXIT + "0}\n").encode()
+    )
+    assert run.inspect_stream(mac_path)[2]["result"] == "done"
+    assert run.inspect_stream(sprite_path)[2]["result"] == "finished"
+
+    # Interleaved task_notification between a tool-calling message's text line and tool_use line must not leak progress.
+    interleaved_tool = [
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_1",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "text", "text": "PROGRESS_BEFORE_TOOL"}],
+            },
+        },
+        {"type": "system", "subtype": "task_notification", "task_id": "bg_1", "status": "completed"},
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_1",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest"}}],
+            },
+        },
+        {
+            "type": "user",
+            "parent_tool_use_id": None,
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+                    {"type": "text", "text": "<system-reminder>keep going</system-reminder>"},
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_2",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "text", "text": "Approve. All checks green."}],
+            },
+        },
+        claude_result_event("Approve. All checks green."),
+        {"type": "ccu.exit", "code": 0},
+    ]
+    p_tool = write_spool(
+        tmp_path, "interleaved-tool", {"type": "ccu.start", "host": "local"}, claude_lines(*interleaved_tool)
+    )
+    assert run.inspect_stream(p_tool)[2]["result"] == "Approve. All checks green."
+
+    # Interleaved task_notification between two text lines of the same final answer keeps it whole and ordered.
+    interleaved_final = [
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_3",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "text", "text": "Reject. Blockers:"}],
+            },
+        },
+        {"type": "system", "subtype": "task_notification", "task_id": "bg_1", "status": "completed"},
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_3",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "text", "text": "1. A\n2. B\n3. C"}],
+            },
+        },
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_4",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "text", "text": "Watcher done; blockers stand."}],
+            },
+        },
+        claude_result_event("Watcher done; blockers stand."),
+        {"type": "ccu.exit", "code": 0},
+    ]
+    p_final = write_spool(
+        tmp_path, "interleaved-final", {"type": "ccu.start", "host": "local"}, claude_lines(*interleaved_final)
+    )
+    assert (
+        run.inspect_stream(p_final)[2]["result"]
+        == "Reject. Blockers:\n\n1. A\n2. B\n3. C\n\nWatcher done; blockers stand."
+    )
+
+
+async def test_local_review_result_is_identical_across_restart_and_offset_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 0.05)
+    monkeypatch.setattr(run, "STEP", 0.05)
+    findings = "Reject.\n\n1. Finding one.\n2. Finding two.\n3. Finding three."
+    ack = "Watcher exited 0; verdict unchanged."
+    events = review_background_ack_events(findings, ack, boundary="both")
+    head = (json.dumps({"type": "ccu.start", "host": "local"}) + "\n").encode()
+    raw_lines = [head, *((json.dumps(e) + "\n").encode() for e in events)]
+    path = tmp_path / "spool.jsonl"
+    path.write_bytes(b"".join(raw_lines))
+
+    review_run = Run(id="run-11", wait=Wait(deadline=1.0), role="review", about="task-11", stream=str(path))
+    expected = run.ended_from(review_run, run.inspect_stream(path), path)
+    assert expected is not None and expected[2]["result"] == f"{findings}\n\n{ack}"
+
+    async def never() -> None:
+        raise AssertionError("complete stream should not wait")
+
+    # Replay appended() from every line boundary across the stream.
+    offset = 0
+    for chunk in raw_lines[:-1]:
+        with path.open("rb") as fh:
+            replayed = await run.appended(fh, review_run, offset, never)
+        assert replayed == expected
+        offset += len(chunk)
+
+    # Simulate live follow pausing after substantive findings, then daemon restart completing the run.
+    split_at = next(i for i, e in enumerate(events) if e.get("subtype") == "task_notification") + 1
+    partial = tmp_path / "partial.jsonl"
+    partial.write_bytes(b"".join(raw_lines[:split_at]))
+    live_run = Run(id="run-12", wait=Wait(deadline=1.0), role="review", about="task-12", stream=str(partial))
+
+    async def stall() -> None:
+        await asyncio.sleep(5)
+
+    with partial.open("rb") as fh:
+        alive_kind, _, alive_data = await run.appended(fh, live_run, 0, stall)
+    assert alive_kind == "run.alive" and alive_data["offset"] == partial.stat().st_size
+
+    with partial.open("ab") as out:
+        out.write(b"".join(raw_lines[split_at:]))
+    resumed_follow = await run.follow(
+        "12.1",
+        Effect("run.follow", {"run": "run-12", "stream": str(partial), "offset": alive_data["offset"]}),
+        State().put(live_run),
+    )
+    resumed_check = await run.check("12.2", Effect("run.check", {"run": "run-12"}), State().put(live_run))
+    assert resumed_follow[2]["result"] == f"{findings}\n\n{ack}"
+    assert resumed_check == resumed_follow
+
+
+def test_local_review_deduplicates_replayed_messages_notifications_and_results(tmp_path: Path) -> None:
+    findings = "Reject.\n\n1. Finding one.\n2. Finding two.\n3. Finding three."
+    ack = "Watcher finished cleanly; verdict stands."
+    msg_findings = {
+        "type": "assistant",
+        "parent_tool_use_id": None,
+        "message": {
+            "id": "msg_3",
+            "role": "assistant",
+            "stop_reason": None,
+            "content": [{"type": "text", "text": findings}],
+        },
+    }
+    notify = {"type": "system", "subtype": "task_notification", "task_id": "bg_1", "status": "completed"}
+    msg_ack = {
+        "type": "assistant",
+        "parent_tool_use_id": None,
+        "message": {
+            "id": "msg_4",
+            "role": "assistant",
+            "stop_reason": None,
+            "content": [{"type": "text", "text": ack}],
+        },
+    }
+    msg_ack_dup_id = {
+        "type": "assistant",
+        "parent_tool_use_id": None,
+        "message": {
+            "id": "msg_5",
+            "role": "assistant",
+            "stop_reason": None,
+            "content": [{"type": "text", "text": f"  {ack}  "}],
+        },
+    }
+    res = claude_result_event(ack)
+    duped = [
+        msg_findings,
+        msg_findings,
+        notify,
+        notify,
+        msg_ack,
+        msg_findings,
+        notify,
+        msg_ack,
+        msg_ack_dup_id,
+        res,
+        res,
+        {"type": "ccu.exit", "code": 0},
+    ]
+    p_duped = write_spool(tmp_path, "duped", {"type": "ccu.start", "host": "local"}, claude_lines(*duped))
+    assert run.inspect_stream(p_duped)[2]["result"] == f"{findings}\n\n{ack}"
+
+    # When the follow-up repeats the exact findings verbatim, output appears once.
+    same_ack = [
+        msg_findings,
+        notify,
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_4",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "text", "text": findings}],
+            },
+        },
+        claude_result_event(findings),
+        {"type": "ccu.exit", "code": 0},
+    ]
+    p_same = write_spool(tmp_path, "same", {"type": "ccu.start", "host": "local"}, claude_lines(*same_ack))
+    assert run.inspect_stream(p_same)[2]["result"] == findings
+
+
+def test_normal_worker_results_and_size_limits_preserved(tmp_path: Path) -> None:
+    # Codex stream with intermediate agent_message before command_execution keeps only final turn.completed result.
+    codex_events = [
+        {"type": "thread.started", "thread_id": "t-1"},
+        {"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "Checking files..."}},
+        {"type": "item.started", "item": {"id": "i2", "type": "command_execution", "command": "ls"}},
+        {
+            "type": "item.completed",
+            "item": {"id": "i2", "type": "command_execution", "aggregated_output": "a.py", "exit_code": 0},
+        },
+        {"type": "item.completed", "item": {"id": "i3", "type": "agent_message", "text": "All done."}},
+        {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 10}},
+        {"type": "ccu.exit", "code": 0},
+    ]
+    p_codex = write_spool(
+        tmp_path,
+        "codex",
+        {"type": "ccu.start", "host": "local", "model": "gpt-6.3-astra"},
+        claude_lines(*codex_events),
+    )
+    assert run.inspect_stream(p_codex)[2]["result"] == "All done."
+
+    # Cursor stream remains untouched.
+    cursor_events = [
+        {"type": "cursor.assistant", "text": "Intermediate cursor note."},
+        claude_result_event("Cursor final answer."),
+        {"type": "ccu.exit", "code": 0},
+    ]
+    p_cursor = write_spool(
+        tmp_path,
+        "cursor",
+        {"type": "ccu.start", "driver": "cursor", "host": "cursor:bc-1", "agent_id": "bc-1"},
+        claude_lines(*cursor_events),
+    )
+    assert run.inspect_stream(p_cursor)[2]["result"] == "Cursor final answer."
+
+    # Local JOB_PY result preserves exact exit-carrying payload and 32,000-char tail cap.
+    job_tail = "z" * 32000
+    job_events = [
+        {"type": "job.out", "text": "line 1"},
+        {"type": "result", "subtype": "success", "is_error": False, "result": job_tail, "exit": 0},
+        {"type": "ccu.exit", "code": 0},
+    ]
+    p_job = write_spool(tmp_path, "job", {"type": "ccu.start", "host": "local"}, claude_lines(*job_events))
+    assert run.inspect_stream(p_job)[2]["result"] == job_tail and len(run.inspect_stream(p_job)[2]["result"]) == 32000
+
+    # Failed Claude run keeps its error result and failed outcome rather than burying the error.
+    failed_events = [
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_1",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "text", "text": "Early note"}],
+            },
+        },
+        {"type": "system", "subtype": "task_notification", "task_id": "bg_1", "status": "completed"},
+        claude_result_event("API error 500", ok=False),
+        {"type": "ccu.exit", "code": 1},
+    ]
+    p_fail = write_spool(tmp_path, "fail", {"type": "ccu.start", "host": "local"}, claude_lines(*failed_events))
+    fail_run = Run(id="run-13", wait=Wait(deadline=1.0), role="review", about="task-13", stream=str(p_fail))
+    fail_end = run.ended_from(fail_run, run.inspect_stream(p_fail), p_fail)
+    assert fail_end is not None and (fail_end[2]["outcome"], fail_end[2]["result"]) == ("failed", "API error 500")
+
+    # Lost run with no result event still yields result=None and outcome=lost.
+    no_res = [
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_1",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "text", "text": "Partial"}],
+            },
+        },
+        {"type": "ccu.exit", "code": None, "why": "lost: process exited"},
+    ]
+    p_lost = write_spool(tmp_path, "lost", {"type": "ccu.start", "host": "local"}, claude_lines(*no_res))
+    lost_run = Run(id="run-14", wait=Wait(deadline=1.0), role="review", about="task-14", stream=str(p_lost))
+    lost_end = run.ended_from(lost_run, run.inspect_stream(p_lost), p_lost)
+    assert run.inspect_stream(p_lost)[2] is None
+    assert lost_end is not None and (lost_end[2]["outcome"], lost_end[2]["result"]) == ("lost", "lost: process exited")
+
+    # Empty trailing acknowledgement still preserves substantive findings.
+    empty_ack = [
+        {
+            "type": "assistant",
+            "parent_tool_use_id": None,
+            "message": {
+                "id": "msg_3",
+                "role": "assistant",
+                "stop_reason": None,
+                "content": [{"type": "text", "text": "Reject.\n\n1. A\n2. B\n3. C"}],
+            },
+        },
+        {"type": "system", "subtype": "task_notification", "task_id": "bg_1", "status": "completed"},
+        claude_result_event(""),
+        {"type": "ccu.exit", "code": 0},
+    ]
+    p_empty = write_spool(tmp_path, "empty-ack", {"type": "ccu.start", "host": "local"}, claude_lines(*empty_ack))
+    assert run.inspect_stream(p_empty)[2]["result"] == "Reject.\n\n1. A\n2. B\n3. C"
