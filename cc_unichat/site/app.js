@@ -567,25 +567,6 @@ function renderDocs(host = document) {
   for (const el of host.querySelectorAll('cc-page[data-doc]')) if (docs.has(el.dataset.doc)) syncCcPage(el, docs.get(el.dataset.doc), {});
 }
 
-function decisionRecord(id) {
-  const live = view?.decisions?.[id] ?? fetchedOf(id, 'decision');
-  const pg = view?.pages?.[`page-${id}`] ?? fetchedOf(`page-${id}`, 'page');
-  const pgDec = pg ? Object.values(pg.rows ?? {}).flatMap((r) => r.decisions ?? []).find((d) => d.id === id) : null;
-  const listed = view?.listed?.find((p) => p.id === `page-${id}` || p.about === id);
-  const picked = live?.picked?.length ? live.picked : pgDec?.picked?.length ? pgDec.picked : null;
-  const options = (live?.options ?? pgDec?.options ?? []).map((o) => typeof o === 'string' ? o : o.label);
-  let answeredAt = live?.answered_at ?? live?.closed_at ?? pgDec?.answered_at ?? pgDec?.closed_at ?? pgDec?.answered?.at ?? listed?.answered_at ?? listed?.closed_at ?? null;
-  if (answeredAt == null) {
-    for (let i = moments.length - 1; i >= 0; i -= 1) {
-      if (moments[i].kind === 'decision.answered' && moments[i].subject === id) {
-        answeredAt = moments[i].at;
-        break;
-      }
-    }
-  }
-  return { picked, options, answeredAt };
-}
-
 function formatWhen(at) {
   const day = dayOf(at);
   const today = view?.cost?.day ?? dayOf(Date.now() / 1000);
@@ -601,49 +582,32 @@ function formatTimeRange(from, to) {
   return clock(from) === end ? start : `${start} – ${end}`;
 }
 
-function closedSummary(text, closedAt = null) {
-  if (!text) return '';
-  if (closedAt == null || /\b\d{1,2}:\d{2}\s*[AP]M\b/i.test(text)) return text;
-  if (/^Closed:\s*/i.test(text)) return `Closed ${formatWhen(closedAt)}: ${text.replace(/^Closed:\s*/i, '')}`;
-  return `${text} · ${formatWhen(closedAt)}`;
-}
-
 function withdrawnDetail(text, closedAt = null) {
   if (!text) return closedAt != null ? formatWhen(closedAt) : '';
   const match = text.match(/^Closed(?:\s+((?:[A-Z][a-z]{2}\s+\d{1,2}\s+)?\d{1,2}:\d{2}\s*[AP]M))?:\s*(.*)$/i);
-  if (!match) return closedSummary(text, closedAt);
+  if (!match) return [text, closedAt != null && !/\b\d{1,2}:\d{2}\s*[AP]M\b/i.test(text) ? formatWhen(closedAt) : ''].filter(Boolean).join(' · ');
   const time = match[1]?.trim() || (closedAt != null ? formatWhen(closedAt) : '');
-  const rawReason = match[2]?.trim() || '';
-  const reason = /^withdrawn$/i.test(rawReason) ? '' : rawReason;
+  const reason = /^withdrawn$/i.test(match[2].trim()) ? '' : match[2].trim();
   return [reason, time].filter(Boolean).join(' · ');
 }
 
-function answeredSummary(id, answer, answeredAt = null, record = null) {
-  const rec = decisionRecord(id);
-  const picked = record?.picked?.length ? record.picked : rec.picked;
-  const options = record?.options?.length ? record.options.map((o) => typeof o === 'string' ? o : o.label) : rec.options;
-  const choice = picked?.length ? picked.join(', ') : (answer && options.includes(answer) ? answer : null);
-  const when = answeredAt ?? rec.answeredAt;
-  const time = when != null ? formatWhen(when) : null;
-  if (choice) return { picked: choice, time, label: time ? `${choice} · ${time}` : choice };
-  return { picked: null, time, label: time ? `answered ${time}` : 'answered' };
-}
-
-function answeredLine(ans) {
-  return ans.picked ? (ans.time ? `Answered ${ans.time}: ${ans.picked}` : `Answered: ${ans.picked}`) : ans.label;
+function answeredText(answer, at = null, full = false) {
+  const choice = answer && answer !== 'answered' ? answer : null;
+  const time = at != null ? formatWhen(at) : null;
+  if (!choice) return time ? `answered ${time}` : 'answered';
+  return full ? (time ? `Answered ${time}: ${choice}` : `Answered: ${choice}`) : (time ? `${choice} · ${time}` : choice);
 }
 
 function subjectRow(item) {
   const status = item.status ?? (item.open ? 'working' : 'done');
   const dot = statusDot(status);
-  const ans = item.answer ? answeredSummary(item.id, item.answer, item.answered_at ?? item.closed_at, item) : null;
   const note = status === 'failed' || status === 'held' || status === 'stopped'
     ? item.reason
     : status === 'working'
       ? item.progress
-      : ans
-        ? answeredLine(ans)
-        : closedSummary(item.closed, item.closed_at);
+      : item.answer
+        ? answeredText(item.answer, item.answered_at ?? item.closed_at, true)
+        : (item.closed ?? '');
   const attempts = (item.attempts ?? []).map((a, i) => attemptNoteHTML(a, `${item.id}-att-${i}`)).join('');
   const brief = item.brief && item.brief !== item.title ? `<details class="brief-disclosure" data-key="brief-${esc(item.id)}"><summary>Full brief</summary>${markdown(item.brief, `brief-${item.id}`)}</details>` : '';
   const rawTitle = plainLabel(item.title);
@@ -727,15 +691,14 @@ function renderHostedCard(card) {
       const chosen = picks.includes(label);
       return `<button class="choice ${rec ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" disabled><span class="choice-top"><span class="choice-label">${esc(label)}</span><kbd>${i + 1}</kbd></span>${rec ? `<span class="recommendation">Recommended${card.reason ? ` — ${inline(card.reason)}` : ''}</span>` : ''}${o.detail ? `<span class="choice-detail">${inline(o.detail)}</span>` : ''}${o.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(o.cost)}</span>` : ''}</button>`;
     }).join('');
-    const ans = card.answered ? answeredSummary(id, card.answered.label, card.answered_at ?? card.answered.at, card) : null;
-    const outcome = ans
-      ? `<p class="answered">${esc(answeredLine(ans))}</p>`
+    const outcome = card.answered
+      ? `<p class="answered">${esc(answeredText(card.answered.label, card.answered_at ?? card.answered.at ?? card.closed_at, true))}</p>`
       : card.closed
-        ? `<p class="answered">${esc(closedSummary(card.closed, card.closed_at ?? decisionRecord(id).answeredAt))}</p>`
+        ? `<p class="answered">${esc(card.closed)}</p>`
         : '';
     return `<article class="focus-card embedded-card" data-key="card-${esc(id)}"><div class="card-body">${primary ? '' : `<div class="card-top"><span class="type-label">Decision</span></div><h3 class="card-title">${esc(card.title)}</h3>`}${story ? `<div class="card-story">${story}</div>` : ''}<section class="decision-actions"><div class="choices">${buttons}</div>${outcome}</section></div></article>`;
   }
-  return `<article class="embedded-change">${subjectRow({ id, title: card.title, status: card.status ?? (card.answered || card.closed ? 'done' : 'waiting on you'), answer: card.answered?.label, answered_at: card.answered_at ?? card.answered?.at, closed: card.closed, closed_at: card.closed_at, picked: card.picked, options: card.options })}</article>`;
+  return `<article class="embedded-change">${subjectRow({ id, title: card.title, status: card.status ?? (card.answered || card.closed ? 'done' : 'waiting on you'), answer: card.answered?.label, answered_at: card.answered_at ?? card.answered?.at, closed: card.closed, closed_at: card.closed_at })}</article>`;
 }
 
 const CC_PAGE_STYLE = `
@@ -1371,15 +1334,13 @@ function sidebarPagesHTML() {
     return link(`#/page/${encodeURIComponent(p.id)}`, `<span>${esc(label)}</span>`, `collection-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, label);
   };
   const answeredLink = (p) => {
-    const decId = p.id.startsWith('page-') ? p.id.slice(5) : p.about;
     const label = pageLabel(p);
-    const sub = answeredSummary(decId, p.answer, p.answered_at ?? p.closed_at).label;
+    const sub = answeredText(p.answer, p.answered_at ?? p.closed_at);
     return link(`#/page/${encodeURIComponent(p.id)}`, `<span class="nav-answered-title">${esc(label)}</span>${sub ? `<small class="nav-answered-pick">${esc(sub)}</small>` : ''}`, `collection-link answered-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, sub ? `${label} — ${sub}` : label);
   };
   const withdrawnLink = (p) => {
-    const decId = p.id.startsWith('page-') ? p.id.slice(5) : p.about;
     const label = pageLabel(p);
-    const sub = withdrawnDetail(p.closed, p.closed_at ?? decisionRecord(decId).answeredAt);
+    const sub = withdrawnDetail(p.closed, p.closed_at);
     return link(`#/page/${encodeURIComponent(p.id)}`, `<span class="nav-answered-title">${esc(label)}</span>${sub ? `<small class="nav-answered-pick">${esc(sub)}</small>` : ''}`, `collection-link answered-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, sub ? `${label} — ${sub}` : label);
   };
   const groupByProject = (list, keyPrefix, renderItem, { foldHeadingPage = false } = {}) => {
@@ -1489,12 +1450,11 @@ function choices(item) {
   const options = item.options ?? decision?.options ?? [];
   const pending = receipts.has(item.id) && !receipts.get(item.id).error;
   const closed = decision && !decision.open;
-  const ans = closed && decision.answer ? answeredSummary(item.id, decision.answer, decision.answered_at ?? decision.closed_at, decision) : null;
   const undoButton = canUndo(decision) ? ` <button class="text-button" data-undo="${esc(item.id)}">Undo <kbd>u</kbd></button>` : '';
-  const outcome = ans
-    ? `<p class="answered">${esc(answeredLine(ans))}${undoButton}</p>`
+  const outcome = closed && decision.answer
+    ? `<p class="answered">${esc(answeredText(decision.answer, decision.answered_at ?? decision.closed_at, true))}${undoButton}</p>`
     : closed && decision.closed
-      ? `<p class="answered">${esc(closedSummary(decision.closed, decision.closed_at ?? decisionRecord(item.id).answeredAt))}</p>`
+      ? `<p class="answered">${esc(decision.closed)}</p>`
       : '';
   return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices ${item.kind === 'change' ? 'change-choices' : ''}">${options.map((label, i) => {
     const detail = block?.options.find((o) => o.label === label);
@@ -2849,7 +2809,7 @@ function renderCcPages() {
       });
     const pageDec = pageDecisionId(page);
     const listed = pageDec ? view.listed?.find((p) => p.id === page.id) : null;
-    const settled = listed?.answer ? answeredLine(answeredSummary(pageDec, listed.answer, listed.answered_at, listed)) : listed?.closed ? closedSummary(listed.closed, listed.closed_at) : null;
+    const settled = listed?.answer ? answeredText(listed.answer, listed.answered_at ?? listed.closed_at, true) : (listed?.closed ?? null);
     const glance = settled && page.glance ? { ...page.glance, status: settled } : page.glance;
     const doc = { title: pageLabel(page), ...(page.summary ? { summary: page.summary } : {}), ...(glance ? { glance } : {}), blocks };
     const rowsMap = { all: { runs: view.runs.map(toCcRunRow) }, ...headingPageRows(page.rows) };

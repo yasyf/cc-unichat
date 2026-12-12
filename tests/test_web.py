@@ -3813,8 +3813,6 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "const expandedUpdates = new Set();",
             "const docPage = () => '';",
             "const pageLabel = (p) => p.title;",
-            "const answeredSummary = () => ({ label: '' });",
-            "const answeredLine = () => '';",
             "const markdown = () => '';",
             "const actionReceipt = () => '';",
             "const runChip = () => '';",
@@ -3838,7 +3836,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
                     "inline",
                     "formatWhen",
                     "formatTimeRange",
-                    "closedSummary",
+                    "answeredText",
                     "subjectRow",
                     "toCcRunRow",
                     "collectionName",
@@ -4568,8 +4566,6 @@ def test_site_finished_test_work_leaves_now_and_history() -> None:
             "const expandedHeadings = new Set();",
             "const wordsDisclosure = () => '';",
             "const pageLabel = (p) => p.title;",
-            "const answeredSummary = () => ({ label: '' });",
-            "const answeredLine = () => '';",
             "const markdown = () => '';",
             helpers,
             lookups,
@@ -4587,7 +4583,7 @@ def test_site_finished_test_work_leaves_now_and_history() -> None:
                     "inline",
                     "formatWhen",
                     "formatTimeRange",
-                    "closedSummary",
+                    "answeredText",
                     "subjectRow",
                     "collectionName",
                     "projectFor",
@@ -4711,8 +4707,6 @@ def test_site_finished_proof_lane_leaves_now() -> None:
             "const expandedHeadings = new Set();",
             "const wordsDisclosure = () => '';",
             "const pageLabel = (p) => p.title;",
-            "const answeredSummary = () => ({ label: '' });",
-            "const answeredLine = () => '';",
             "const markdown = () => '';",
             helpers,
             lookups,
@@ -4730,7 +4724,7 @@ def test_site_finished_proof_lane_leaves_now() -> None:
                     "inline",
                     "formatWhen",
                     "formatTimeRange",
-                    "closedSummary",
+                    "answeredText",
                     "subjectRow",
                     "collectionName",
                     "projectFor",
@@ -4990,3 +4984,162 @@ def test_site_post_titles_and_progress_word_clip() -> None:
     assert long_step.startswith(prefix) and long_step[len(prefix)] == " "
     assert got["shortOut"] == short_step
     assert len(got["boundaryOut"]) == 101 and got["boundaryOut"] == ("a" * 90 + " " + "b" * 9 + "…")
+
+
+def test_site_decision_labels_reuse_server_fields_and_preserve_older_inputs() -> None:
+    site = (web.SITE / "app.js").read_text()
+    css = (web.SITE / "app.css").read_text()
+
+    for dead in (
+        "CEILING_LABELS",
+        "humanizeFailure",
+        "embeddedCard",
+        "renderVisuals",
+        "closedSummary",
+        "decisionRecord",
+    ):
+        assert dead not in site
+    for dead_css in (".visual-host", ".visual-expand", ".page-gallery", ".cost-grid", ".run-facts"):
+        assert dead_css not in css
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        body = site.split(prefix, 1)[1].split("\n}\n", 1)[0]
+        return f"{prefix}{body}\n}}"
+
+    helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
+    lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
+    humanizers = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
+    script = "\n".join(
+        [
+            "const sameDay = Date.parse('2026-12-10T15:45:00-08:00') / 1000;",
+            "const otherDay = Date.parse('2026-12-09T11:20:00-08:00') / 1000;",
+            "let view = {",
+            "  zone: 'America/Los_Angeles',",
+            "  cost: { day: '2026-12-10' },",
+            "  links: {}, asks: {}, tasks: {}, changes: {}, runs: [], citations: {},",
+            "  queue: [], lanes: [], priorities: [], projects: [],",
+            "  pages: { cost: { id: 'cost', title: 'Where the money goes' } },",
+            "  decisions: {",
+            "    'dec-opt': {",
+            "      id: 'dec-opt', open: false, answer: 'Wait for Friday',",
+            "      answered_at: sameDay, closed_at: null, options: ['Ship today', 'Wait for Friday'],",
+            "      doc: { blocks: [{ kind: 'options',",
+            "        options: [{ label: 'Ship today' }, { label: 'Wait for Friday' }] }] },",
+            "    },",
+            "    'dec-free': {",
+            "      id: 'dec-free', open: false, answer: 'answered',",
+            "      answered_at: otherDay, closed_at: null, options: ['Yes', 'No'],",
+            "      doc: { blocks: [{ kind: 'options', options: [{ label: 'Yes' }, { label: 'No' }] }] },",
+            "    },",
+            "    'dec-closed': {",
+            "      id: 'dec-closed', open: false, answer: null, answered_at: null,",
+            "      closed_at: sameDay, closed: 'Closed 3:45 PM: No longer needed',",
+            "      options: ['Yes', 'No'], doc: { blocks: [] },",
+            "    },",
+            "  },",
+            "  listed: [",
+            "    { id: 'page-dec-old', title: 'Archived choice', about: 'dec-old', lane: null,",
+            "      open: false, answer: 'Option A, Option B', answered_at: sameDay, closed_at: null },",
+            "    { id: 'page-dec-bare', title: 'Free reply', about: 'dec-bare', lane: null,",
+            "      open: false, answer: 'answered', answered_at: null, closed_at: null },",
+            "    { id: 'page-dec-wd', title: 'Dropped item', about: 'dec-wd', lane: null,",
+            "      open: false, answer: null, answered_at: null, closed_at: sameDay,",
+            "      closed: 'Closed 3:45 PM: Superseded' },",
+            "    { id: 'page-dec-wd-bare', title: 'Bare drop', about: 'dec-wd-bare', lane: null,",
+            "      open: false, answer: null, answered_at: null, closed_at: null,",
+            "      closed: 'Closed Dec 9 11:20 AM: withdrawn' },",
+            "  ],",
+            "};",
+            "let moments = [];",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "const location = { hash: '#/queue' };",
+            "const lastRunProgress = new Map();",
+            "const lastTaskProgress = new Map();",
+            "const receipts = new Map();",
+            "const markdown = () => '';",
+            "const focusCard = () => '';",
+            "const embeddedChange = () => '';",
+            "const fetchItem = () => {};",
+            helpers,
+            lookups,
+            humanizers,
+            *(
+                fn(name)
+                for name in (
+                    "safeHref",
+                    "link",
+                    "decodeSlack",
+                    "shortUrl",
+                    "slackLink",
+                    "inline",
+                    "formatWhen",
+                    "withdrawnDetail",
+                    "answeredText",
+                    "subjectRow",
+                    "optionComparison",
+                    "isPrimaryDecision",
+                    "pageDecisionId",
+                    "pageCardTitle",
+                    "pageLabel",
+                    "renderHostedCard",
+                    "pageGroupName",
+                    "sidebarPagesHTML",
+                    "actionReceipt",
+                    "choices",
+                )
+            ),
+            "console.log(JSON.stringify({",
+            "  sameChoice: answeredText('Wait for Friday', sameDay),",
+            "  sameChoiceFull: answeredText('Wait for Friday', sameDay, true),",
+            "  otherChoiceFull: answeredText('Wait for Friday', otherDay, true),",
+            "  noTimeChoice: answeredText('Wait for Friday', null),",
+            "  noTimeChoiceFull: answeredText('Wait for Friday', null, true),",
+            "  freeWithTime: answeredText('answered', sameDay, true),",
+            "  freeNoTime: answeredText('answered', null, true),",
+            "  wdReasonTime: withdrawnDetail('Closed 3:45 PM: No longer needed'),",
+            "  wdBareWithdrawn: withdrawnDetail('Closed Dec 9 11:20 AM: withdrawn'),",
+            "  wdLegacyClosedAt: withdrawnDetail('Closed: Legacy reason', sameDay),",
+            "  wdLegacyPlain: withdrawnDetail('Legacy plain', sameDay),",
+            "  wdLegacyNoTime: withdrawnDetail('Closed: Legacy reason', null),",
+            "  sidebar: sidebarPagesHTML(),",
+            "  choicesOpt: choices({ id: 'dec-opt', kind: 'decision', options: ['Ship today', 'Wait for Friday'] }),",
+            "  choicesFree: choices({ id: 'dec-free', kind: 'decision', options: ['Yes', 'No'] }),",
+            "  choicesClosed: choices({ id: 'dec-closed', kind: 'decision', options: ['Yes', 'No'] }),",
+            "  hostedLegacyAt: renderHostedCard({",
+            "    id: 'dec-legacy-card', kind: 'decision', title: 'Legacy card',",
+            "    options: [{ label: 'Keep' }, { label: 'Drop' }], answered: { label: 'Keep', at: sameDay },",
+            "  }),",
+            "  hostedClosed: renderHostedCard({",
+            "    id: 'dec-closed-card', kind: 'decision', title: 'Closed card',",
+            "    options: [{ label: 'Keep' }, { label: 'Drop' }], closed: 'Closed 3:45 PM: Done elsewhere',",
+            "  }),",
+            "  rowClosed: subjectRow({ id: 'dec-r', title: 'Row', status: 'done', closed: 'Closed: Withdrawn.' }),",
+            "}));",
+        ]
+    )
+    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True)
+    got = json.loads(proc.stdout)
+
+    assert got["sameChoice"] == "Wait for Friday · 3:45 PM"
+    assert got["sameChoiceFull"] == "Answered 3:45 PM: Wait for Friday"
+    assert got["otherChoiceFull"] == "Answered Dec 9, 11:20 AM: Wait for Friday"
+    assert got["noTimeChoice"] == "Wait for Friday"
+    assert got["noTimeChoiceFull"] == "Answered: Wait for Friday"
+    assert got["freeWithTime"] == "answered 3:45 PM"
+    assert got["freeNoTime"] == "answered"
+    assert got["wdReasonTime"] == "No longer needed · 3:45 PM"
+    assert got["wdBareWithdrawn"] == "Dec 9 11:20 AM"
+    assert got["wdLegacyClosedAt"] == "Legacy reason · 3:45 PM"
+    assert got["wdLegacyPlain"] == "Legacy plain · 3:45 PM"
+    assert got["wdLegacyNoTime"] == "Legacy reason"
+    assert "Option A, Option B · 3:45 PM" in got["sidebar"]
+    assert '<small class="nav-answered-pick">answered</small>' in got["sidebar"]
+    assert "Superseded · 3:45 PM" in got["sidebar"]
+    assert '<small class="nav-answered-pick">Dec 9 11:20 AM</small>' in got["sidebar"]
+    assert "Answered 3:45 PM: Wait for Friday" in got["choicesOpt"]
+    assert "answered Dec 9, 11:20 AM" in got["choicesFree"]
+    assert "Closed 3:45 PM: No longer needed" in got["choicesClosed"]
+    assert "Answered 3:45 PM: Keep" in got["hostedLegacyAt"]
+    assert "Closed 3:45 PM: Done elsewhere" in got["hostedClosed"]
+    assert "Closed: Withdrawn." in got["rowClosed"]
