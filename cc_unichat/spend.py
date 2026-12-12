@@ -13,7 +13,7 @@ from .changes import Approval, Change, PastQueue, read, setting
 from .hosts import LOCAL, META, PROFILES, capped, holds, local, queued, running, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
-from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
+from .reduce import AFTER, HANDLERS, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
 
 BUDGET, DEFAULT, RAISE, KEEP = "budget", PROFILES["budget"], "Raise", "Keep the stop"
 RANKS = {"0": "incident", "1": "priority", "2": "other", "meta": "meta"}
@@ -145,24 +145,34 @@ def answers_owner(state: State, run: Run) -> bool:
     return any(not any(p.ref for p in reduce.told(state, ask)) for ask in said)
 
 
+def late_usage(run: Run, data: Mapping[str, Any]) -> dict[str, Any]:
+    paid = (data.get("dollars") or 0) > 0 or any(v > 0 for v in (data.get("tokens") or {}).values())
+    if run.open or run.dollars > 0 or any(v > 0 for v in run.tokens.values()) or not paid:
+        return {}
+    return {k: data[k] for k in ("dollars", "tokens", "session", "model") if data.get(k) is not None}
+
+
 def record(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
-    was = before.subjects.get(event.subject)
-    if event.kind in ("run.alive", "run.ended", "deadline.fired") and isinstance(was, Run):
-        dollars, tokens = event.data.get("dollars", was.dollars), Counter(event.data.get("tokens", was.tokens))
-        session = event.data.get("session") if event.kind == "run.ended" and event.data.get("tokens") else None
-        for earlier in [r for r in before.of(Run) if session is not None and r.session == session]:
+    was, d = before.subjects.get(event.subject), event.data
+    if event.kind in ("run.alive", "run.ended", "deadline.fired", "run.usage") and isinstance(was, Run):
+        late = event.kind == "run.usage"
+        if not (cur := state.subjects.get(was.id) if (bool(late_usage(was, d)) if late else was.open) else None):
+            return state, effects
+        dollars = was.dollars if d.get("dollars") is None else d["dollars"]
+        tokens = Counter(was.tokens if d.get("tokens") is None else d["tokens"])
+        session = d.get("session") if (late or event.kind == "run.ended") and d.get("tokens") else None
+        for earlier in [r for r in before.of(Run) if session is not None and r.session == session and r.id != was.id]:
             dollars -= earlier.dollars
             tokens.subtract(earlier.tokens)
-        cur = state.subjects.get(was.id) if was.open else None
-        return (state.put(replace(cur, dollars=dollars, tokens=dict(tokens))) if cur else state), effects
-    if event.kind not in ("judge.answered", "post.rewritten"):
-        return state, effects
-    lane = lane_of(state, event.subject)
-    for n, call in enumerate(event.data.get("spent", [])):
-        tokens = {f"{call['model']}/{KINDS.get(kind, kind)}": count for kind, count in call["tokens"].items()}
-        run = Run(id=f"run-{event.seq}.jev{n}", wait=None, role="judge", about=event.subject, lane=lane)
-        fields = dict(model=call["model"], tokens=tokens, dollars=call["dollars"], outcome="ok", finished=event.at)
-        state = state.put(replace(run, started=event.at, **fields))
+        extra = {k: getattr(cur, k) or d.get(k) for k in (("model", "session") if late else ())}
+        return state.put(replace(cur, dollars=dollars, tokens=dict(tokens), **extra)), effects
+    if event.kind in ("judge.answered", "post.rewritten") and (calls := d.get("spent")):
+        lane = lane_of(state, event.subject)
+        for n, call in enumerate(calls):
+            tokens = {f"{call['model']}/{KINDS.get(kind, kind)}": count for kind, count in call["tokens"].items()}
+            run = Run(id=f"run-{event.seq}.jev{n}", wait=None, role="judge", about=event.subject, lane=lane)
+            fields = dict(model=call["model"], tokens=tokens, dollars=call["dollars"], outcome="ok", finished=event.at)
+            state = state.put(replace(run, started=event.at, **fields))
     return state, effects
 
 
@@ -247,6 +257,7 @@ def unlaunched(state: State, event: Event) -> Result:
     return state.put(replace(run, held=dict(event.data), started=None)), []
 
 
+HANDLERS["run.usage"] = lambda s, _: (s, [])
 AFTER.extend([record, gate])
 WAKE[Budget] = lambda s, e, p: (s.put(replace(p, wait=Wait(deadline=bounds(e.at, p.zone)[1]))), [])
 
