@@ -230,7 +230,7 @@ class Daemon:
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         closed = outcome is not None and outcome[0] == "run.ended" and not self.state[outcome[1]].open
-        if outcome is None or (closed and not (outcome[2].get("stream") and outcome[2].get("workspace"))):
+        if outcome is None or (closed and not outcome[2].get("workspace")):
             self.log.drop(id)
             return
         kind, subject, data = outcome
