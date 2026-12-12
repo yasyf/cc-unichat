@@ -39,7 +39,7 @@ FORBIDDEN_VERIFIER = frozenset(
     "brief ledger editorial instructions coordinator_notes notes events projection rulings lineage open tasks runs "
     "deliverables advances pick words".split()
 )
-RUNTIME_NEEDS = ("reworks", "failures", "history", "fence_seq", "stale_upstreams", "yielded_run")
+RUNTIME_NEEDS = ("reworks", "failures", "history", "fence_seq", "yielded_run")
 MUTABLE_NEEDS = ("criteria", "pool_limit", "limits", "spec")
 Chk = Callable[..., bool]
 
@@ -623,13 +623,13 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
 
     runs = [r for r in subjects.values() if isinstance(r, Run) and r.role != "judge"]
     started_about = {r.about for r in runs if r.held is None or r.started or r.finished}
-    running = {
-        r.about
+    unfenced = [
+        r
         for r in runs
-        if r.open
-        and r.held is None
-        and not (isinstance(t := subjects.get(r.about), Task) and seq(r.id) < t.needs.get("fence_seq", 0))
-    }
+        if not (isinstance(t := subjects.get(r.about), Task) and seq(r.id) < t.needs.get("fence_seq", 0))
+    ]
+    running = {r.about for r in unfenced if r.open and r.held is None}
+    consumed = {r.about for r in unfenced if r.held is None or r.started or r.finished}
     by_dep: dict[str, list[str]] = {}
     for t in subjects.values():
         if isinstance(t, Task):
@@ -739,15 +739,28 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
                     chk(False, iid, f"cannot {verb} running {lbl} on item {iid!r}", "running")
             if dirty or new_g != old_g:
                 desc = hosts.reachable((old_g,), lambda u: by_dep.get(u, ())) - {old_g, *old_kids}
-                if hit := sorted(tid for tid in desc if tid in running):
-                    names = [
-                        f"{st.needs['item']} ({tid})"
-                        if isinstance(st := subjects.get(tid), Task) and st.needs.get("item")
-                        else tid
-                        for tid in hit
-                    ]
-                    msg = f"cannot edit item {iid!r}: affects running successor(s) {', '.join(names)}"
-                    chk(False, iid, msg, "running")
+                done = [
+                    tid
+                    for tid in sorted(desc)
+                    if tid not in running
+                    and (
+                        tid in consumed
+                        or (isinstance(st := subjects.get(tid), Task) and not st.open and st.outcome == "ok")
+                    )
+                ]
+                for code, kind_lbl, hit in (
+                    ("running", "running", sorted(tid for tid in desc if tid in running)),
+                    ("started", "completed or started", done),
+                ):
+                    if hit:
+                        names = [
+                            f"{st.needs['item']} ({tid})"
+                            if isinstance(st := subjects.get(tid), Task) and st.needs.get("item")
+                            else tid
+                            for tid in hit
+                        ]
+                        msg = f"cannot edit item {iid!r}: affects {kind_lbl} successor(s) {', '.join(names)}"
+                        chk(False, iid, msg, code)
 
         plans.append(dict(ask_id=aid, live=live, started=started, drop=drop_ids, compiled=compiled))
     if issues:
@@ -818,7 +831,7 @@ def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: 
                 roots.add(new_g)
 
     for old_g, (wid, new_g) in gate_changes.items():
-        for t in [t for t in state.of(Task) if old_g in t.after and t.needs.get("work") != wid]:
+        for t in [t for t in state.live(Task) if old_g in t.after and t.needs.get("work") != wid]:
             na = tuple(dict.fromkeys(new_g if d == old_g else d for d in t.after))
             al = list(dict.fromkeys(new_g if d == old_g else d for d in (t.needs.get("always_after") or ())))
             state = state.put(replace(t, after=na, needs={**t.needs, "always_after": al} if al else t.needs))

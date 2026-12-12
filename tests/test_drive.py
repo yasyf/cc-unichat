@@ -2360,3 +2360,101 @@ def test_compiled_started_comparison_preserves_live_rework_round_and_pending_cri
     assert [e.data["about"] for e in eff_w1 if e.kind == "run.start"] == [f"{w}.check.c2"]
     assert story.state[over].open and story.state[sib].open
     assert dangling(story.state) == [] and stalled(story.state) == []
+
+
+def test_revise_refuses_invalidating_completed_or_reworking_successors_without_stale_upstreams() -> None:
+    story = setup_lane_story(caps=10, job_caps=10)
+    story("lane.asked", "lane-a", text="Decision for undo case")
+    dec_ask = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
+    story("decide", dec_ask, doc=ASKED)
+    dec_id = f"dec-{story.state.seq}"
+
+    defn = {
+        "deliverable": "Protect completed and started successors against stale_upstreams",
+        "kinds": {"shared": {"worker": "builder"}},
+        "items": [
+            {"id": "a", "kind": "shared", "brief": "Upstream A"},
+            {"id": "b", "worker": "builder", "brief": "Completed B", "after": ["a"]},
+            {"id": "hold", "worker": "builder", "brief": "Holds C queued"},
+            {"id": "c", "worker": "builder", "brief": "Queued C", "after": ["b", "hold"]},
+            {"id": "e_up", "worker": "builder", "brief": "External upstream"},
+            {"id": "u_up", "worker": "builder", "brief": "Undo upstream"},
+            {"id": "u_down", "worker": "builder", "brief": "Undo downstream", "after": ["u_up", dec_id]},
+        ],
+    }
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    ask_id = story.state[f"task-{s}.a"].ask
+    a, b, e_up, u_up, u_down = (f"task-{s}.{x}" for x in ("a", "b", "e_up", "u_up", "u_down"))
+
+    # Complete a and b while c stays queued on hold.
+    story("run.ended", live_run(story.state, a), outcome="ok", result="a ok")
+    story("run.ended", live_run(story.state, b), outcome="ok", result="b ok")
+    assert not story.state[b].open and story.state[b].outcome == "ok"
+
+    # 1. Direct and kind edits adding checks/criteria to a are REFUSED because b already completed!
+    for bad in (
+        {"items": [{"id": "a", "checks": [{"id": "c1", "command": "echo late"}]}]},
+        {"kinds": {"shared": {"criteria": [{"text": "Late criterion"}]}}},
+    ):
+        err = drive.revise_rule(story.state.subjects, ask_id, {"revise": bad})
+        assert err and "(started)" in err and "b" in err and b in err, (bad, err)
+    assert story.state[b].after == (a,)
+    assert "stale_upstreams" not in story.state[b].needs
+
+    # Priority-only edit on a does not change gate or checks -> ALLOWED.
+    story("drive.revised", ask_id, revise={"items": [{"id": "a", "priority": 4}]})
+    assert story.state[a].priority == 4 and "stale_upstreams" not in story.state[b].needs
+
+    # 2. External completed task depending on e_up also blocks editing e_up's checks.
+    story("run.ended", live_run(story.state, e_up), outcome="ok", result="e_up ok")
+    story("task", ask_id, brief="External consumer", after=[e_up])
+    ext_b = f"task-{story.state.seq}"
+    story("run.ended", live_run(story.state, ext_b), outcome="ok", result="ext ok")
+    err_ext = drive.revise_rule(story.state.subjects, ask_id, {"revise": {"items": [{"id": "e_up", "verify": True}]}})
+    assert err_ext and "(started)" in err_ext and ext_b in err_ext
+
+    # 3. Downstream task reopened/fenced by decision.undone (open, only fenced runs) allows upstream check edit!
+    story("run.ended", live_run(story.state, u_up), outcome="ok", result="u_up ok")
+    story("decision.answered", dec_id, answer="Merge")
+    assert live_run(story.state, u_down)
+    story("decision.undone", dec_id)
+    assert story.state[u_down].open
+    story("drive.revised", ask_id, revise={"items": [{"id": "u_up", "checks": [{"id": "c1", "command": "echo u"}]}]})
+    assert story.state[u_down].after == (f"{u_up}.check.c1", dec_id)
+    assert "stale_upstreams" not in story.state[u_down].needs
+
+    # 4. Downstream task in rework (waiting on cap, not currently running) blocks upstream check edit.
+    story2 = setup_lane_story(caps=1, job_caps=10)
+    story2(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Rework successor guard",
+            "items": [
+                {"id": "up", "worker": "builder", "brief": "Upstream", "priority": 5},
+                {
+                    "id": "rw",
+                    "worker": "builder",
+                    "brief": "Reworkable downstream",
+                    "after": ["up"],
+                    "checks": [{"id": "chk", "command": "pytest"}],
+                    "max_rework": 1,
+                },
+                {"id": "blocker", "worker": "builder", "brief": "Holds cap", "priority": 1},
+            ],
+        },
+    )
+    s2 = story2.state.seq
+    up2, rw2, chk2 = f"task-{s2}.up", f"task-{s2}.rw", f"task-{s2}.rw.check.chk"
+    story2("run.ended", live_run(story2.state, up2), outcome="ok", result="up ok")
+    story2("run.ended", live_run(story2.state, rw2), outcome="ok", result="rw round 0")
+    # Now blocker took the sole worker cap slot while chk2 runs and fails -> rw2 reworks but is NOT running!
+    story2("run.ended", live_run(story2.state, chk2), outcome="failed", result="fail")
+    assert story2.state[rw2].open and story2.state[rw2].needs["reworks"] == 1
+    assert not any(r.about == rw2 and r.open and r.held is None for r in story2.state.live(Run))
+    err_rw = drive.revise_rule(story2.state.subjects, "lane-a", {"revise": {"items": [{"id": "up", "verify": True}]}})
+    assert err_rw and "(started)" in err_rw and rw2 in err_rw
+    assert dangling(story.state) == [] and stalled(story.state) == []
+    assert dangling(story2.state) == [] and stalled(story2.state) == []
