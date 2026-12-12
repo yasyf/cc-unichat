@@ -482,7 +482,11 @@ def settle(state: State, lane_id: str, event: Event) -> Result:
     state = state.put(replace(lane, wait=until(lane.run) if lane.run else OWNER))
     for ask in (state[a.id] for a in asks):
         on = waiting(state, ask) | ({lane.run} if lane.run else set())
-        state = state.put(replace(ask, wait=until(*on) if on else OWNER))
+        if ask.wait.deadline is not None:
+            wait = Wait(until=frozenset(on), deadline=ask.wait.deadline)
+        else:
+            wait = until(*on) if on else OWNER
+        state = state.put(replace(ask, wait=wait))
     return state, effects
 
 
