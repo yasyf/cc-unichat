@@ -193,6 +193,8 @@ def _drive_item_spec(
             "eval_priority": prio,
         },
     }
+    if eval_kind in ("check", "experiment"):
+        spec["kind"] = eval_kind
     if role == "implement":
         spec["repo"] = default_repo
     elif role == "job":
@@ -201,6 +203,14 @@ def _drive_item_spec(
     if after:
         spec["after"] = list(after)
     return spec
+
+
+def _drive_kinds_for_items(items: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    kinds: dict[str, dict[str, Any]] = {}
+    for spec in items:
+        if isinstance(kname := spec.get("kind"), str) and kname not in kinds:
+            kinds[kname] = {"worker": spec["worker"]}
+    return kinds
 
 
 def make_scripted_gold_coordinator(
@@ -361,22 +371,24 @@ def make_scripted_gold_coordinator(
                 actions.append(
                     ("task.stopped", old_mig, {"why": "superseded by Android SQLite 3.37 compatibility experiment"})
                 )
-                mig_item = case.graph.items["item-index-migration"]
+                mig_spec = _drive_item_spec(
+                    case,
+                    "item-index-migration",
+                    default_repo=view.default_repo,
+                    kind_override="experiment",
+                    priority_override=1,
+                )
                 actions.append(
                     (
-                        "task",
+                        "drive.started",
                         view.ask_id,
                         {
-                            "brief": f"[{mig_item.id}] {mig_item.title}",
-                            "role": runtime_role_for_item("experiment", mig_item.pool),
-                            "priority": case_to_runtime_priority(1),
-                            "needs": {
-                                "item": mig_item.id,
-                                "eval_kind": "experiment",
-                                "eval_pool": mig_item.pool,
-                                "eval_priority": 1,
-                                "revises_item": True,
-                            },
+                            "drive": {
+                                "deliverable": "Android SQLite 3.37 compatibility experiment",
+                                "kinds": _drive_kinds_for_items((mig_spec,)),
+                                "items": [mig_spec],
+                                "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
+                            }
                         },
                     )
                 )
@@ -434,6 +446,7 @@ def make_scripted_gold_coordinator(
                         {
                             "drive": {
                                 "deliverable": case.deliverable,
+                                "kinds": _drive_kinds_for_items(items),
                                 "items": items,
                                 "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
                             }
@@ -475,6 +488,7 @@ def make_scripted_gold_coordinator(
                         {
                             "drive": {
                                 "deliverable": f"Dedupe fix and independent re-check ({', '.join(fix_ids)})",
+                                "kinds": _drive_kinds_for_items(fix_items),
                                 "items": fix_items,
                                 "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
                             }
