@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -9,7 +10,8 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, drive, hosts, pages, run, spend
+from cc_unichat import cli, drive, hosts, pages, reduce, run, spend
+from cc_unichat.changes import Change
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
@@ -2138,3 +2140,941 @@ async def test_review_118032_malformed_kind_list_readable_refusal_and_invalid_la
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def test_reply_parsing_formatted_forms_and_conflicting_evidence_rejected() -> None:
+    sha_a, sha_b = "a" * 40, "b" * 40
+    sha_a_up = sha_a.upper()
+    assert "branch: <branch>" in run.told("implement") and "head: <40-char sha>" in run.told("implement")
+
+    def start_work(role: str = "implement", repo: str | None = "acme/app") -> tuple[Story, str, str, str]:
+        story = setup_lane_story()
+        item: dict[str, Any] = {
+            "id": "w",
+            "worker": role,
+            "brief": "Implement change",
+            "criteria": [{"text": "Verified"}],
+            "checks": [{"id": "u", "command": "echo ok", "host": "local"}],
+            "verify": True,
+            "max_rework": 2,
+        }
+        if repo is not None:
+            item["repo"] = repo
+        story("drive.started", "lane-a", drive={"deliverable": "Revision reply forms", "items": [item]})
+        s = story.state.seq
+        return story, f"task-{s}.w", f"task-{s}.w.check.u", f"task-{s}.w.review"
+
+    good_cases = [
+        (f"Done.\n\n- head: {sha_a}\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"head: `{sha_a}`\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"Head SHA: {sha_a}\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"head_sha: {sha_a}\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"* **head**: `{sha_a}`\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"* **head:** `{sha_a}`\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"- _**head**_: `{sha_a}`\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"* _**head**: `{sha_a}`_\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"- ***head***: `{sha_a}`\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"- ***head**: `{sha_a}`*\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"`branch: feat/work` and `head: {sha_a}`\n", {"repo": "acme/app", "sha": sha_a, "branch": "feat/work"}),
+        (
+            f"`branch: feat/work` and `head: {sha_a}` (`repo: acme/other`).\n",
+            {"repo": "acme/other", "sha": sha_a, "branch": "feat/work"},
+        ),
+        (
+            f"`branch: feat/work` and `head: {sha_a}` (and `repo: acme/other`)\n",
+            {"repo": "acme/other", "sha": sha_a, "branch": "feat/work"},
+        ),
+        (
+            f"`branch: feat/work`\n`head: {sha_a}`\n`repo: acme/other`\n",
+            {"repo": "acme/other", "sha": sha_a, "branch": "feat/work"},
+        ),
+        (f"branch: _feat/work and head: {sha_a}\n", {"repo": "acme/app", "sha": sha_a, "branch": "_feat/work"}),
+        (
+            f"Updated parser so `branch: <branch>` and `head: <40-char sha>` work.\n\n"
+            f"Head SHA: {sha_a_up}\n* **head**: `{sha_a}`\n",
+            {"repo": "acme/app", "sha": sha_a},
+        ),
+        (f"`head: {sha_a}` and `head: {sha_a_up}`\n", {"repo": "acme/app", "sha": sha_a}),
+    ]
+    for reply, want in good_cases:
+        story, w, c, r = start_work()
+        story("run.ended", live_run(story.state, w), outcome="ok", result=reply)
+        assert drive.work_revision(story.state, story.state[c]) == (True, want, None), reply
+        assert drive.work_revision(story.state, story.state[r]) == (True, want, None), reply
+        assert story.state[c].needs["ref"] == story.state[r].needs["ref"] == want["sha"]
+        assert story.state[c].needs["repo"] == story.state[r].needs["repo"] == want["repo"]
+        assert story.state[c].needs.get("branch") == story.state[r].needs.get("branch") == want.get("branch")
+        assert drive.verifier_input(story.state, story.state[r])["revision"] == want
+        assert story.state[w].needs["reworks"] == 0
+
+    bad_texts = [
+        json.dumps({"repo": "acme/app", "branch": "feat/x", "head": sha_a}),
+        json.dumps({"head_sha": sha_a}),
+        json.dumps({"sha": sha_a}),
+        json.dumps({"commit": sha_a}),
+        json.dumps({"revision": {"repo": "acme/app", "head": sha_a}}),
+        f"sha: {sha_a}\n",
+        f"commit: {sha_a}\n",
+        f"head: {sha_a}\nhead: {sha_b}\n",
+        f"Head SHA: {sha_a}\nhead: {sha_b}\n",
+        f"`head: {sha_a}` and `head: {sha_b}`\n",
+        f"repo: acme/a\nrepo: acme/b\nhead: {sha_a}\n",
+        f"branch: feat/a\nbranch: feat/b\nhead: {sha_a}\n",
+        f"head: `{sha_a}\n",
+        f"head: {sha_a}`\n",
+        f"head: ``{sha_a}``\n",
+        f"**head: {sha_a}\n",
+        f"head**: {sha_a}\n",
+        f"head:** {sha_a}\n",
+        f"head: {sha_a}.\n",
+        f"head: {sha_a} extra\n",
+        f"head: {sha_a} (draft)\n",
+    ]
+    for bad in bad_texts:
+        s_bad, w, c, r = start_work("implement")
+        s_bad("run.ended", live_run(s_bad.state, w), outcome="ok", result=bad)
+        for nid in (c, r):
+            req, rev, err = drive.work_revision(s_bad.state, s_bad.state[nid])
+            assert req and rev is None and err, (bad, nid, rev, err)
+            assert "ref" not in s_bad.state[nid].needs and "rev_error" in s_bad.state[nid].needs
+        with pytest.raises(drive.RevisionError):
+            drive.verifier_input(s_bad.state, s_bad.state[r])
+
+    # Single PR A with mismatched reply B (plain or formatted) or malformed reply SHA is rejected.
+    for bad_reply in (
+        f"head: {sha_b}\n",
+        f"- head: {sha_b}\n",
+        f"head: `{sha_b}`\n",
+        f"Head SHA: {sha_b}\n",
+        f"* **head**: `{sha_b}`\n",
+        f"`branch: feat/work` and `head: {sha_b}`\n",
+        "head: abc1234\n",
+        f"head: `{sha_a}\n",
+    ):
+        story, w, c, r = start_work("builder")
+        w_run = live_run(story.state, w)
+        story("change.reported", "acme/app#7", run=w_run, head=sha_a)
+        story("run.ended", w_run, outcome="ok", result=bad_reply)
+        for nid in (c, r):
+            req, rev, err = drive.work_revision(story.state, story.state[nid])
+            assert req and rev is None and err, (bad_reply, nid, rev, err)
+            assert "ref" not in story.state[nid].needs and "rev_error" in story.state[nid].needs
+        with pytest.raises(drive.RevisionError):
+            drive.verifier_input(story.state, story.state[r])
+
+    # Reserved revision keys cannot be injected via user needs in drive preflight.
+    for key in ("pinned", "reported", "repo", "branch", "rev_error"):
+        bad_drive = {
+            "deliverable": "Spoof pin",
+            "items": [{"id": "w", "worker": "builder", "brief": "Work", "needs": {key: "spoof"}}],
+        }
+        with pytest.raises(drive.DriveError) as exc:
+            drive.compile_drive(bad_drive)
+        assert key in str(exc.value)
+
+
+def test_stacked_prs_selection_conflicts_end_to_end_and_replay(tmp_path: Path) -> None:
+    sha_a, sha_b, sha_c = "a" * 40, "b" * 40, "c" * 40
+    defn = {
+        "deliverable": "Stacked PR selection without unnecessary rework",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "builder",
+                "repo": "acme/app",
+                "brief": "Open stacked PRs A and B and report final head B",
+                "criteria": [{"text": "Matches stacked head B"}],
+                "checks": [{"id": "unit", "command": "pytest -q", "host": "local"}],
+                "verify": True,
+                "max_rework": 2,
+            },
+            {"id": "down", "worker": "research", "brief": "Consume verified stacked PR", "after": ["impl"]},
+        ],
+    }
+
+    db = tmp_path / "stacked.db"
+    log, state, at = Log(db), State(), 100.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    step("drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    w_id, c_id, rev_id, down_id = (
+        f"task-{s}.impl",
+        f"task-{s}.impl.check.unit",
+        f"task-{s}.impl.review",
+        f"task-{s}.down",
+    )
+
+    w_run = live_run(state, w_id)
+    for num, head, br in ((7, sha_a, "feat/part-a"), (8, sha_b, "feat/part-b")):
+        step("change.reported", f"acme/app#{num}", {"run": w_run, "head": head})
+        step(
+            "github",
+            "acme/app",
+            {
+                "guid": f"g-pr-{num}",
+                "event": "pull_request",
+                "action": "synchronize",
+                "state": "open",
+                "numbers": [num],
+                "head": head,
+                "branch": br,
+            },
+        )
+
+    eff_w = step(
+        "run.ended",
+        w_run,
+        {"outcome": "ok", "result": f"Opened stacked PRs #7 and #8.\n\nHead SHA: {sha_b}\nhead: {sha_b}\n"},
+    )
+    want = {"repo": "acme/app", "sha": sha_b, "branch": "feat/part-b"}
+    assert drive.work_revision(state, state[c_id]) == (True, want, None)
+    assert drive.work_revision(state, state[rev_id]) == (True, want, None)
+    assert state[w_id].needs["pinned"] == {"repo": "acme/app", "ref": sha_b, "branch": "feat/part-b"}
+    assert "reported" not in state[w_id].needs
+    assert state[c_id].needs["ref"] == state[rev_id].needs["ref"] == sha_b
+    assert state[c_id].needs["branch"] == state[rev_id].needs["branch"] == "feat/part-b"
+    assert [e.data["about"] for e in eff_w if e.kind == "run.start"] == [c_id]
+
+    step("run.ended", live_run(state, c_id), {"outcome": "ok", "result": f"verified {sha_b}"})
+    rev_run = live_run(state, rev_id)
+    prompt_body = json.loads(run.prompt(state, {"run": rev_run, "about": rev_id, "role": "review"}).decode())
+    assert prompt_body["revision"] == want
+    assert drive.verifier_input(state, state[rev_id], revision={"commit": "commit B"})["revision"] == want | {
+        "commit": "commit B"
+    }
+    verdict = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": f"verified part-b at {sha_b[:12]}"}}}
+    eff_r = step("run.ended", rev_run, {"outcome": "ok", "verdict": verdict})
+    assert state[rev_id].outcome == "ok" and [e.data["about"] for e in eff_r if e.kind == "run.start"] == [down_id]
+    assert state[w_id].needs["reworks"] == 0
+    assert len([r for r in state.of(Run) if r.about == w_id]) == 1
+    assert Log(db).replay() == state and Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+    def run_stacked(prs: list[tuple[str, str, str | None]], reply: str) -> tuple[Story, str, str]:
+        story = setup_lane_story()
+        story("drive.started", "lane-a", drive=defn)
+        sn = story.state.seq
+        w, c, r = f"task-{sn}.impl", f"task-{sn}.impl.check.unit", f"task-{sn}.impl.review"
+        wr = live_run(story.state, w)
+        for idx, (pr, h, br) in enumerate(prs):
+            story("change.reported", pr, run=wr, head=h)
+            if br:
+                rp, num = pr.split("#")
+                story(
+                    "github",
+                    rp,
+                    guid=f"g-edge-{idx}",
+                    event="pull_request",
+                    action="synchronize",
+                    state="open",
+                    numbers=[int(num)],
+                    head=h,
+                    branch=br,
+                )
+        story("run.ended", wr, outcome="ok", result=reply)
+        return story, c, r
+
+    # Valid disambiguations: formatted stacked head B, cross-repo diff heads, cross-repo same head with repo:,
+    # exact canonical repo casing preserved from matched PR.
+    for prs, reply, exp in (
+        (
+            [("acme/app#7", sha_a, "feat/part-a"), ("acme/app#8", sha_b, "feat/part-b")],
+            f"* **head**: `{sha_b}`\n",
+            {"repo": "acme/app", "sha": sha_b, "branch": "feat/part-b"},
+        ),
+        (
+            [("acme/app#7", sha_a, None), ("acme/other#8", sha_b, None)],
+            f"head: {sha_b}\n",
+            {"repo": "acme/other", "sha": sha_b},
+        ),
+        (
+            [("acme/app#7", sha_a, None), ("acme/other#8", sha_a, None)],
+            f"repo: acme/other\nhead: {sha_a}\n",
+            {"repo": "acme/other", "sha": sha_a},
+        ),
+        (
+            [("acme/app#7", sha_a, "feat/part-a")],
+            f"repo: ACME/APP\nhead: {sha_a}\n",
+            {"repo": "acme/app", "sha": sha_a, "branch": "feat/part-a"},
+        ),
+    ):
+        st, c, r = run_stacked(prs, reply)
+        assert drive.work_revision(st.state, st.state[c]) == (True, exp, None), (prs, reply)
+        assert drive.work_revision(st.state, st.state[r]) == (True, exp, None), (prs, reply)
+
+    # Rejections: ambiguous multi-PR without head:, repo: alone across diff heads, same sha across two repos without
+    # repo:, head C not in {A, B}, cross-PR branch/repo mismatch, malformed short-SHA PR alongside valid PR.
+    for prs, reply in (
+        ([("acme/app#7", sha_a, None), ("acme/app#8", sha_b, None)], "Opened #7 and #8"),
+        ([("acme/app#7", sha_a, None), ("acme/app#8", sha_b, None)], "branch: feat/b\n"),
+        ([("acme/app#7", sha_a, None), ("acme/other#8", sha_a, None)], "Opened two repos"),
+        ([("acme/app#7", sha_a, None), ("acme/other#8", sha_a, None)], f"head: {sha_a}\n"),
+        ([("acme/app#7", sha_a, None), ("acme/other#8", sha_b, None)], "repo: acme/other\n"),
+        ([("acme/app#7", sha_a, "feat/part-a"), ("acme/app#8", sha_b, "feat/part-b")], f"head: {sha_c}\n"),
+        (
+            [("acme/app#7", sha_a, "feat/part-a"), ("acme/app#8", sha_b, "feat/part-b")],
+            f"branch: feat/part-a\nhead: {sha_b}\n",
+        ),
+        ([("acme/app#7", sha_a, None), ("acme/other#8", sha_b, None)], f"repo: acme/app\nhead: {sha_b}\n"),
+        ([("acme/app#7", "abc1234", None), ("acme/app#8", sha_b, None)], f"head: {sha_b}\n"),
+    ):
+        st, c, r = run_stacked(prs, reply)
+        for nid in (c, r):
+            req, rev, err = drive.work_revision(st.state, st.state[nid])
+            assert req and rev is None and err, (prs, reply, nid, rev, err)
+            assert "ref" not in st.state[nid].needs and "rev_error" in st.state[nid].needs
+
+
+def test_frozen_pin_survives_external_push_retries_drive_revise_rework_and_preserves_research(
+    tmp_path: Path,
+) -> None:
+    sha0, sha1, sha2 = "0" * 40, "1" * 40, "2" * 40
+    defn = {
+        "deliverable": "Freeze revision once per work attempt and preserve plain research",
+        "kinds": {
+            "code": {
+                "worker": "builder",
+                "repo": "acme/app",
+                "criteria": [{"text": "Matches checked revision"}],
+                "checks": [
+                    {"id": "c1", "command": "echo c1", "host": "local"},
+                    {"id": "c2", "command": "echo c2", "host": "local"},
+                ],
+                "verify": True,
+                "max_rework": 2,
+            }
+        },
+        "items": [
+            {"id": "impl", "kind": "code", "brief": "Update PR #7"},
+            {
+                "id": "res_plain",
+                "worker": "research",
+                "brief": "Plain research with no repo",
+                "criteria": [{"text": "Evidence cited"}],
+            },
+            {
+                "id": "res_repo",
+                "worker": "research",
+                "repo": "acme/app",
+                "brief": "Research against repo without code push",
+                "criteria": [{"text": "Repo facts cited"}],
+            },
+            {
+                "id": "bld_plain",
+                "worker": "builder",
+                "brief": "Non-repo builder with no revision",
+                "criteria": [{"text": "Done"}],
+            },
+        ],
+    }
+
+    db = tmp_path / "pin.db"
+    log, state, at = Log(db), State(), 100.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    step("drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    ask_id = f"ask-{s}"
+    w_id, c1_id, c2_id, rev_id = (
+        f"task-{s}.impl",
+        f"task-{s}.impl.check.c1",
+        f"task-{s}.impl.check.c2",
+        f"task-{s}.impl.review",
+    )
+
+    # Plain research (with and without repo, even if reporting a PR) and non-repo builder stay unpinned.
+    for iid in ("res_plain", "res_repo", "bld_plain"):
+        tw, tr = f"task-{s}.{iid}", f"task-{s}.{iid}.review"
+        r_run = live_run(state, tw)
+        if iid == "res_repo":
+            step("change.reported", "acme/app#55", {"run": r_run, "head": sha0})
+            assert "reported" not in state[tw].needs
+        step("run.ended", r_run, {"outcome": "ok", "result": f"Plain findings for {iid}"})
+        assert "pinned" not in state[tw].needs
+        assert drive.work_revision(state, state[tr]) == (False, None, None)
+        vin = drive.verifier_input(state, state[tr])
+        assert "revision" not in vin
+        assert set(vin) == {"artifact", "criteria", "verdict_format"}
+        step(
+            "run.ended",
+            live_run(state, tr),
+            {"outcome": "ok", "verdict": {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "ok now"}}}},
+        )
+
+    # Worker reports PR #7 at sha1 and finishes -> checks and review freeze exact sha1.
+    w_run0 = live_run(state, w_id)
+    step("change.reported", "acme/app#7", {"run": w_run0, "head": sha1})
+    step("run.ended", w_run0, {"outcome": "ok", "result": "Opened PR #7"})
+    for nid in (c1_id, c2_id, rev_id):
+        assert drive.work_revision(state, state[nid]) == (True, {"repo": "acme/app", "sha": sha1}, None)
+        assert state[nid].needs["ref"] == sha1 and state[nid].needs["repo"] == "acme/app"
+
+    step("run.ended", live_run(state, c1_id), {"outcome": "ok", "result": "c1 ok"})
+
+    # External push mutates Change acme/app#7 from sha1 -> sha2 BETWEEN c1 and c2/review (webhook + change.read)!
+    step(
+        "github",
+        "acme/app",
+        {
+            "guid": "g-push-v2",
+            "event": "pull_request",
+            "action": "synchronize",
+            "state": "open",
+            "numbers": [7],
+            "head": sha2,
+            "branch": "feat/pin",
+        },
+    )
+    step(
+        "change.read",
+        "acme/app#7",
+        {
+            "asked": sha2,
+            "head": sha2,
+            "title": "PR #7",
+            "body": "",
+            "state": "open",
+            "base": "main",
+            "branch": "feat/pin",
+            "files": ["app.py"],
+            "comments": [],
+            "checks": {},
+            "node": "PR_7",
+            "home": "acme/app",
+        },
+    )
+    assert state["acme/app#7"].head == sha2 and state["acme/app#7"].run == w_run0
+
+    # c2 fails unstarted and retries -> retry STILL retains frozen sha1, NEVER mutated sha2!
+    step("run.ended", live_run(state, c2_id), {"outcome": "unstarted", "result": "box hiccup"})
+    assert drive.work_revision(state, state[c2_id]) == (True, {"repo": "acme/app", "sha": sha1}, None)
+    step("run.ended", live_run(state, c2_id), {"outcome": "ok", "result": "c2 ok"})
+
+    # SQLite persisted reload AND seq-0 rebuild preserve frozen sha1!
+    assert Log(db).replay() == state and Log(db).replay(rebuild=True) == state
+    assert state[rev_id].needs["ref"] == sha1 and state[rev_id].needs["repo"] == "acme/app"
+
+    # Review retries after lost -> STILL retains frozen sha1!
+    step("run.ended", live_run(state, rev_id), {"outcome": "lost", "result": "lost process"})
+    assert drive.work_revision(state, state[rev_id]) == (True, {"repo": "acme/app", "sha": sha1}, None)
+    assert drive.verifier_input(state, state[rev_id])["revision"] == {"repo": "acme/app", "sha": sha1}
+    verdict_ok = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": f"verified v1 at {sha1[:12]}"}}}
+    step("run.ended", live_run(state, rev_id), {"outcome": "ok", "verdict": verdict_ok})
+    assert state[rev_id].outcome == "ok"
+
+    # drive.revised amending kind criteria AND adding a new check c3 reopens review and pins BOTH c3 and review to sha1!
+    step(
+        "drive.revised",
+        ask_id,
+        {
+            "revise": {
+                "kinds": {
+                    "code": {
+                        "criteria": [{"text": "Stricter v2 check"}],
+                        "checks": [
+                            {"id": "c1", "command": "echo c1", "host": "local"},
+                            {"id": "c2", "command": "echo c2", "host": "local"},
+                            {"id": "c3", "command": "echo c3", "host": "local"},
+                        ],
+                    }
+                }
+            }
+        },
+    )
+    c3_id = f"task-{s}.impl.check.c3"
+    assert state[c3_id].open and state[rev_id].open
+    assert drive.work_revision(state, state[c3_id]) == (True, {"repo": "acme/app", "sha": sha1}, None)
+    assert drive.work_revision(state, state[rev_id]) == (True, {"repo": "acme/app", "sha": sha1}, None)
+    step("run.ended", live_run(state, c3_id), {"outcome": "ok", "result": "c3 ok"})
+
+    # Review rejects (reworkable) -> work AND all children (c1, c2, c3, review) reopen and clear old sha1 pins!
+    verdict_bad = {"passed": False, "criteria": {"c1": {"passed": False, "evidence": "needs v2 value instead of v1"}}}
+    step("run.ended", live_run(state, rev_id), {"outcome": "ok", "verdict": verdict_bad})
+    assert state[w_id].open and state[w_id].needs["reworks"] == 1
+    assert "pinned" not in state[w_id].needs and "reported" not in state[w_id].needs
+    for nid in (c1_id, c2_id, c3_id, rev_id):
+        assert state[nid].open and not (set(state[nid].needs) & drive.PIN_KEYS), nid
+
+    # Round 1 reports sha2 -> all checks and review repin to sha2 while Change.run stays with original opener w_run0!
+    w_run1 = live_run(state, w_id)
+    step("change.reported", "acme/app#7", {"run": w_run1, "head": sha2})
+    assert state["acme/app#7"].run == w_run0
+    step("run.ended", w_run1, {"outcome": "ok", "result": "Updated PR #7 to v2"})
+    want2 = {"repo": "acme/app", "sha": sha2, "branch": "feat/pin"}
+    for nid in (c1_id, c2_id, c3_id, rev_id):
+        assert drive.work_revision(state, state[nid]) == (True, want2, None), nid
+    assert drive.verifier_input(state, state[rev_id])["revision"] == want2
+    assert Log(db).replay() == state and Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+    # External push between change.reported(sha1) and work run.ended(ok) STILL freezes sha1, not sha2!
+    story_mid = setup_lane_story()
+    story_mid("drive.started", "lane-a", drive=defn)
+    sm = story_mid.state.seq
+    wm, cm, rm = f"task-{sm}.impl", f"task-{sm}.impl.check.c1", f"task-{sm}.impl.review"
+    wm_run = live_run(story_mid.state, wm)
+    story_mid("change.reported", "acme/app#9", run=wm_run, head=sha1)
+    story_mid(
+        "github",
+        "acme/app",
+        guid="g-mid-push",
+        event="pull_request",
+        action="synchronize",
+        state="open",
+        numbers=[9],
+        head=sha2,
+        branch="feat/pin",
+    )
+    assert story_mid.state["acme/app#9"].head == sha2
+    story_mid("run.ended", wm_run, outcome="ok", result="Reported #9")
+    assert drive.work_revision(story_mid.state, story_mid.state[cm]) == (True, {"repo": "acme/app", "sha": sha1}, None)
+    assert drive.work_revision(story_mid.state, story_mid.state[rm]) == (True, {"repo": "acme/app", "sha": sha1}, None)
+
+
+def test_webhook_before_report_same_head_multiple_prs_and_stale_evidence_rejected() -> None:
+    sha0, sha1, sha2 = "0" * 40, "1" * 40, "2" * 40
+
+    def start_work() -> tuple[Story, str, str, str]:
+        story = setup_lane_story()
+        defn = {
+            "deliverable": "Revision evidence rules",
+            "items": [
+                {
+                    "id": "w",
+                    "worker": "builder",
+                    "repo": "acme/app",
+                    "brief": "Work item",
+                    "criteria": [{"text": "Verified"}],
+                    "checks": [{"id": "u", "command": "echo ok", "host": "local"}],
+                    "verify": True,
+                    "max_rework": 0,
+                }
+            ],
+        }
+        story("drive.started", "lane-a", drive=defn)
+        s = story.state.seq
+        return story, f"task-{s}.w", f"task-{s}.w.check.u", f"task-{s}.w.review"
+
+    def open_other_pr(story: Story, pr: str, head: str) -> str:
+        story("lane.asked", "lane-a", text="other")
+        ask_id = f"ask-{story.state.seq}"
+        if story.state["lane-a"].run:
+            story("run.ended", story.state["lane-a"].run, outcome="ok")
+        story("task", ask_id, brief="other task")
+        other_run = f"run-{story.state.seq}"
+        story("change.reported", pr, run=other_run, head=head)
+        return other_run
+
+    # 1. Webhook updates PR head BEFORE worker calls ccu change -> accepted, Change.run stays with original owner.
+    s_wh, w, c, r = start_work()
+    owner_run = open_other_pr(s_wh, "acme/app#7", sha0)
+    s_wh(
+        "github",
+        "acme/app",
+        guid="g-before",
+        event="pull_request",
+        action="synchronize",
+        state="open",
+        numbers=[7],
+        head=sha1,
+        branch="feat/wh",
+    )
+    w_run = live_run(s_wh.state, w)
+    s_wh("change.reported", "acme/app#7", run=w_run, head=sha1)
+    assert s_wh.state["acme/app#7"].run == owner_run
+    s_wh("run.ended", w_run, outcome="ok", result="Updated PR #7 after push")
+    want_wh = {"repo": "acme/app", "sha": sha1, "branch": "feat/wh"}
+    assert drive.work_revision(s_wh.state, s_wh.state[c]) == (True, want_wh, None)
+    assert drive.work_revision(s_wh.state, s_wh.state[r]) == (True, want_wh, None)
+
+    # 2. Same-head report on existing PR (no webhook) -> accepted, Change.run preserved.
+    s_same, w, c, r = start_work()
+    owner_run = open_other_pr(s_same, "acme/app#7", sha1)
+    w_run = live_run(s_same.state, w)
+    s_same("change.reported", "acme/app#7", run=w_run, head=sha1)
+    assert s_same.state["acme/app#7"].run == owner_run
+    s_same("run.ended", w_run, outcome="ok", result="Confirmed PR #7")
+    assert drive.work_revision(s_same.state, s_same.state[c]) == (True, {"repo": "acme/app", "sha": sha1}, None)
+
+    # 3. Other PR updated later cannot hijack worker's reported PR.
+    s_other, w, c, _ = start_work()
+    open_other_pr(s_other, "acme/app#7", sha0)
+    w_run = live_run(s_other.state, w)
+    s_other("change.reported", "acme/app#8", run=w_run, head=sha1)
+    s_other(
+        "github",
+        "acme/app",
+        guid="g-other-newer",
+        event="pull_request",
+        action="synchronize",
+        state="open",
+        numbers=[7],
+        head=sha2,
+        branch="feat/other",
+    )
+    s_other("run.ended", w_run, outcome="ok", result="Opened PR #8")
+    assert drive.work_revision(s_other.state, s_other.state[c]) == (True, {"repo": "acme/app", "sha": sha1}, None)
+
+    # 4. Same worker updates same PR twice -> latest wins; two PRs at SAME (repo, head) -> unambiguous.
+    s_upd, w, c, _ = start_work()
+    w_run = live_run(s_upd.state, w)
+    s_upd("change.reported", "acme/app#7", run=w_run, head=sha1)
+    s_upd("change.reported", "acme/app#7", run=w_run, head=sha2)
+    s_upd("run.ended", w_run, outcome="ok", result="Amended PR #7")
+    assert drive.work_revision(s_upd.state, s_upd.state[c]) == (True, {"repo": "acme/app", "sha": sha2}, None)
+
+    s_dup, w, c, _ = start_work()
+    w_run = live_run(s_dup.state, w)
+    s_dup("change.reported", "acme/app#7", run=w_run, head=sha1)
+    s_dup("change.reported", "acme/app#8", run=w_run, head=sha1)
+    s_dup("run.ended", w_run, outcome="ok", result="Mirror PRs at same commit")
+    assert drive.work_revision(s_dup.state, s_dup.state[c]) == (True, {"repo": "acme/app", "sha": sha1}, None)
+
+    # 5. Reject non-head (--hold), operator hold refusal, closed PR same-head, lost attempt, and other-task PR reports.
+    s_nh, w, c, _ = start_work()
+    open_other_pr(s_nh, "acme/app#7", sha1)
+    w_run = live_run(s_nh.state, w)
+    s_nh("change.reported", "acme/app#7", run=w_run, ready=False, why="holding")
+    s_nh("run.ended", w_run, outcome="ok", result="Held #7")
+    assert drive.work_revision(s_nh.state, s_nh.state[c])[1] is None
+
+    s_ref, w, c, _ = start_work()
+    open_other_pr(s_ref, "acme/app#7", sha1)
+    s_ref("change.reported", "acme/app#7", run=None, ready=False, why="operator hold")
+    w_run = live_run(s_ref.state, w)
+    s_ref("change.reported", "acme/app#7", run=w_run, head=sha1, ready=True)
+    s_ref("run.ended", w_run, outcome="ok", result="Tried releasing #7")
+    assert drive.work_revision(s_ref.state, s_ref.state[c])[1] is None
+
+    s_cls, w, c, _ = start_work()
+    open_other_pr(s_cls, "acme/app#7", sha1)
+    s_cls(
+        "github",
+        "acme/app",
+        guid="g-close",
+        event="pull_request",
+        action="closed",
+        state="merged",
+        numbers=[7],
+        head=sha1,
+    )
+    w_run = live_run(s_cls.state, w)
+    s_cls("change.reported", "acme/app#7", run=w_run, head=sha1)
+    s_cls("run.ended", w_run, outcome="ok", result="Reported closed #7")
+    assert drive.work_revision(s_cls.state, s_cls.state[c])[1] is None
+
+    s_lost, w, c, _ = start_work()
+    w_run0 = live_run(s_lost.state, w)
+    s_lost("change.reported", "acme/app#7", run=w_run0, head=sha1)
+    s_lost("run.ended", w_run0, outcome="lost", result="host lost")
+    w_run1 = live_run(s_lost.state, w)
+    assert w_run1 != w_run0
+    s_lost("run.ended", w_run1, outcome="ok", result="Finished without reporting")
+    assert drive.work_revision(s_lost.state, s_lost.state[c])[1] is None
+
+    s_ot, w, c, _ = start_work()
+    open_other_pr(s_ot, "acme/app#7", sha1)
+    s_ot("run.ended", live_run(s_ot.state, w), outcome="ok", result="Done")
+    assert drive.work_revision(s_ot.state, s_ot.state[c])[1] is None
+
+
+def test_deferred_closed_pr_reads_supply_latest_revision_across_orders_boundaries_and_replay(
+    tmp_path: Path,
+) -> None:
+    sha0, sha_a, sha_b, sha_ext = "0" * 40, "a" * 40, "b" * 40, "e" * 40
+    defn = {
+        "deliverable": "Deferred closed-PR revision evidence",
+        "items": [
+            {
+                "id": "w",
+                "worker": "builder",
+                "repo": "acme/app",
+                "brief": "Update reused PR #7",
+                "criteria": [{"text": "Verified"}],
+                "checks": [{"id": "u", "command": "echo ok", "host": "local"}],
+                "verify": True,
+                "max_rework": 0,
+            }
+        ],
+    }
+
+    def read_payload(
+        report: dict[str, Any],
+        *,
+        head: str | None = None,
+        node: str = "PR_new",
+        state: str = "open",
+        branch: str = "feat/new",
+        home: str = "acme/app",
+        gone: bool = False,
+    ) -> dict[str, Any]:
+        if gone:
+            return {"asked": report["head"], "head": report["head"], "gone": True, "report": report}
+        h = head or report["head"]
+        return {
+            "asked": report["head"],
+            "head": h,
+            "title": "Reused PR #7",
+            "body": "",
+            "state": state,
+            "base": "main",
+            "branch": branch,
+            "files": ["app.py"],
+            "comments": [],
+            "checks": {"ci": "success"},
+            "node": node,
+            "home": home,
+            "report": report,
+        }
+
+    def setup_closed_pr(
+        *,
+        old_status: str = "merged",
+        old_home: str = "acme/app-archived",
+        old_node: str = "PR_old",
+        db: Path | None = None,
+    ) -> tuple[Any, Callable[[], State], str, str, str, str, str]:
+        if db is not None:
+            log, state, at = Log(db), State(), 100.0
+
+            def emit(kind: str, subject: str, **data: Any) -> list[Effect]:
+                nonlocal state, at
+                at += 1.0
+                state, out = log.append(state, at, kind, subject, data)
+                return [e for _, e in out]
+
+            def get_state() -> State:
+                return state
+
+            emit("budget.configured", spend.BUDGET, **(spend.DEFAULT | {"caps": 10, "job_caps": 10}))
+            emit("lane.configured", "lane-a", channel="C1")
+        else:
+            story = setup_lane_story()
+            emit = story
+
+            def get_state() -> State:
+                return story.state
+
+        emit("lane.asked", "lane-a", text="old work")
+        old_ask = f"ask-{get_state().seq}"
+        if get_state()["lane-a"].run:
+            emit("run.ended", get_state()["lane-a"].run, outcome="ok")
+        emit("task", old_ask, brief="old PR task")
+        old_run = f"run-{get_state().seq}"
+        emit("change.reported", "acme/app#7", run=old_run, head=sha0)
+        if old_node:
+            emit(
+                "change.read",
+                "acme/app#7",
+                asked=sha0,
+                head=sha0,
+                title="Old PR #7",
+                body="",
+                state="open",
+                base="main",
+                branch="old/branch",
+                files=["old.py"],
+                comments=[],
+                checks={"ci": "success"},
+                node=old_node,
+                home=old_home,
+            )
+        emit(
+            "github",
+            old_home if old_node else "acme/app",
+            guid="g-close-old",
+            event="pull_request",
+            action="closed",
+            state=old_status,
+            numbers=[7],
+            head=sha0,
+        )
+        assert not get_state()["acme/app#7"].open
+        emit("drive.started", "lane-a", drive=defn)
+        s = get_state().seq
+        w, c, r = f"task-{s}.w", f"task-{s}.w.check.u", f"task-{s}.w.review"
+        return emit, get_state, w, c, r, live_run(get_state(), w), old_run
+
+    # 1. Single valid report on merged/closed PR supplies evidence BEFORE completion using reported repo (not old home),
+    #    preserving merge gating and replay determinism when deferred read arrives after completion.
+    for old_status in ("merged", "closed"):
+        db = tmp_path / f"single-{old_status}.db"
+        emit, get_state, w, c, r, w_run, _ = setup_closed_pr(old_status=old_status, db=db)
+        eff = emit("change.reported", "acme/app#7", run=w_run, head=sha_a)
+        [read_eff] = [e for e in eff if e.kind == "change.read"]
+        assert read_eff.data["report"]["head"] == sha_a
+        emit("run.ended", w_run, outcome="ok", result="Opened reused PR #7")
+        want_pre = {"repo": "acme/app", "sha": sha_a}
+        assert drive.work_revision(get_state(), get_state()[c]) == (True, want_pre, None)
+        assert drive.work_revision(get_state(), get_state()[r]) == (True, want_pre, None)
+        pin_before = dict(get_state()[w].needs["pinned"])
+
+        emit("change.read", "acme/app#7", **read_payload(read_eff.data["report"], branch="feat/a"))
+        new = next(ch for ch in get_state().of(Change) if ch.id != "acme/app#7")
+        assert (new.open, new.run, new.head, new.repo, new.approved, new.marked, new.queued) == (
+            True,
+            w_run,
+            sha_a,
+            "acme/app",
+            None,
+            None,
+            None,
+        )
+        assert get_state()[w].needs["pinned"] == pin_before
+        assert drive.work_revision(get_state(), get_state()[c]) == (True, want_pre, None)
+        assert Log(db).replay() == get_state() and Log(db).replay(rebuild=True) == get_state()
+
+    # 2. Report A then B: test BOTH read orders across ALL 6 completion boundaries + replay!
+    cases = [
+        ("B_then_A_before_end", ["read_b", "read_a", "end"], True),
+        ("A_then_B_before_end", ["read_a", "read_b", "end"], True),
+        ("A_then_end_then_B", ["read_a", "end", "read_b"], False),
+        ("B_then_end_then_A", ["read_b", "end", "read_a"], True),
+        ("end_then_B_then_A", ["end", "read_b", "read_a"], False),
+        ("end_then_A_then_B", ["end", "read_a", "read_b"], False),
+    ]
+    for name, schedule, expects_branch in cases:
+        db = tmp_path / f"order-{name}.db"
+        emit, get_state, w, c, r, w_run, _ = setup_closed_pr(db=db)
+        [eff_a] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_a) if e.kind == "change.read"]
+        [eff_b] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_b) if e.kind == "change.read"]
+        pin_at_end: dict[str, Any] | None = None
+        for step_name in schedule:
+            if step_name == "read_a":
+                emit("change.read", "acme/app#7", **read_payload(eff_a.data["report"], branch="feat/a"))
+            elif step_name == "read_b":
+                emit("change.read", "acme/app#7", **read_payload(eff_b.data["report"], branch="feat/b"))
+            else:
+                emit("run.ended", w_run, outcome="ok", result="Updated PR #7 to B")
+                pin_at_end = dict(get_state()[w].needs["pinned"])
+        want = {"repo": "acme/app", "sha": sha_b} | ({"branch": "feat/b"} if expects_branch else {})
+        assert drive.work_revision(get_state(), get_state()[c]) == (True, want, None), name
+        assert drive.work_revision(get_state(), get_state()[r]) == (True, want, None), name
+        assert get_state()[w].needs["pinned"] == pin_at_end, name
+        new = next(ch for ch in get_state().of(Change) if ch.id != "acme/app#7")
+        assert (new.open, new.head, new.run) == (True, sha_b, w_run), name
+        assert Log(db).replay() == get_state() and Log(db).replay(rebuild=True) == get_state(), name
+
+    # 2b. Report A -> B -> A with out-of-order reads (read A1, read B, end, read A2) keeps latest A!
+    emit, get_state, w, c, _, w_run, _ = setup_closed_pr()
+    [eff_a1] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_a) if e.kind == "change.read"]
+    [eff_b] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_b) if e.kind == "change.read"]
+    [eff_a2] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_a) if e.kind == "change.read"]
+    emit("change.read", "acme/app#7", **read_payload(eff_a1.data["report"], branch="feat/a"))
+    emit("change.read", "acme/app#7", **read_payload(eff_b.data["report"], branch="feat/b"))
+    emit("run.ended", w_run, outcome="ok", result="Reverted back to A")
+    assert drive.work_revision(get_state(), get_state()[c]) == (
+        True,
+        {"repo": "acme/app", "sha": sha_a, "branch": "feat/a"},
+        None,
+    )
+    emit("change.read", "acme/app#7", **read_payload(eff_a2.data["report"], branch="feat/a"))
+    assert drive.work_revision(get_state(), get_state()[c]) == (
+        True,
+        {"repo": "acme/app", "sha": sha_a, "branch": "feat/a"},
+        None,
+    )
+
+    # 3. Deferred read rejections clear unconfirmed evidence; external push on brand-new PR preserves sha_a.
+    for kind in ("gone", "old_node_same_head", "old_node_diff_head", "legacy_non_open", "hold_refusal"):
+        emit, get_state, w, c, _, w_run, _ = setup_closed_pr(old_node="" if kind == "legacy_non_open" else "PR_old")
+        if kind == "hold_refusal":
+            emit("task", get_state()[w].ask, brief="holder")
+            holder_run = f"run-{get_state().seq}"
+            h_effs = emit("change.reported", "acme/app#7", run=holder_run, head=sha_a, ready=False, why="hold")
+            [heff] = [e for e in h_effs if e.kind == "change.read"]
+            w_effs = emit("change.reported", "acme/app#7", run=w_run, head=sha_b, ready=True)
+            [weff] = [e for e in w_effs if e.kind == "change.read"]
+            emit("change.read", "acme/app#7", **read_payload(heff.data["report"]))
+            emit("change.read", "acme/app#7", **read_payload(weff.data["report"]))
+        else:
+            w_effs = emit("change.reported", "acme/app#7", run=w_run, head=sha_a)
+            [weff] = [e for e in w_effs if e.kind == "change.read"]
+            rep = weff.data["report"]
+            if kind == "gone":
+                emit("change.read", "acme/app#7", **read_payload(rep, gone=True))
+            elif kind == "old_node_same_head":
+                emit("change.read", "acme/app#7", **read_payload(rep, node="PR_old", head=sha_a))
+            elif kind == "old_node_diff_head":
+                emit("change.read", "acme/app#7", **read_payload(rep, node="PR_old", head=sha0))
+            else:
+                emit("change.read", "acme/app#7", **read_payload(rep, node="PR_legacy", state="merged", head=sha_a))
+        emit("run.ended", w_run, outcome="ok", result="Done")
+        assert drive.work_revision(get_state(), get_state()[c])[1] is None, kind
+
+    emit, get_state, w, c, _, w_run, _ = setup_closed_pr()
+    [weff] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_a) if e.kind == "change.read"]
+    emit("change.read", "acme/app#7", **read_payload(weff.data["report"], head=sha_ext, node="PR_new", state="open"))
+    emit("run.ended", w_run, outcome="ok", result="Reported sha_a before external push")
+    assert drive.work_revision(get_state(), get_state()[c]) == (True, {"repo": "acme/app", "sha": sha_a}, None)
+
+    # 4. Isolation: stopped lane, stopped task, fenced run, lost attempt, peer-owned reopened PR, and selective drop.
+    emit, get_state, w, _, _, w_run, _ = setup_closed_pr()
+    emit("lane.stopped", "lane-a", why="stop lane")
+    emit("change.reported", "acme/app#7", run=w_run, head=sha_a)
+    assert "reported" not in get_state()[w].needs
+
+    emit, get_state, w, _, _, w_run, _ = setup_closed_pr()
+    emit("task.stopped", w, why="stop task")
+    emit("change.reported", "acme/app#7", run=w_run, head=sha_a)
+    assert "reported" not in get_state()[w].needs
+
+    emit, get_state, w, _, _, w_run, _ = setup_closed_pr()
+    [eff_f] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_a) if e.kind == "change.read"]
+    st_f, _ = reduce.fence_task(get_state(), reduce.Event(get_state().seq + 1, 999.0, "test", w, {}), get_state()[w])
+    assert "reported" not in st_f[w].needs
+    ev_rep = reduce.Event(st_f.seq + 1, 1000.0, "change.reported", "acme/app#7", {"run": w_run, "head": sha_b})
+    st_f, _ = reduce.applied(st_f, ev_rep)
+    assert "reported" not in st_f[w].needs
+    ev_rd = reduce.Event(st_f.seq + 1, 1001.0, "change.read", "acme/app#7", read_payload(eff_f.data["report"]))
+    st_f, _ = reduce.applied(st_f, ev_rd)
+    assert "reported" not in st_f[w].needs
+
+    emit, get_state, w, c, _, w_run0, _ = setup_closed_pr()
+    [eff_lost] = [e for e in emit("change.reported", "acme/app#7", run=w_run0, head=sha_a) if e.kind == "change.read"]
+    emit("run.ended", w_run0, outcome="lost", result="lost host")
+    w_run1 = live_run(get_state(), w)
+    assert w_run1 != w_run0
+    emit("change.read", "acme/app#7", **read_payload(eff_lost.data["report"]))
+    emit("run.ended", w_run1, outcome="ok", result="Finished without reporting")
+    assert drive.work_revision(get_state(), get_state()[c])[1] is None
+
+    emit, get_state, w, c, _, w_run, _ = setup_closed_pr()
+    emit("task", get_state()[w].ask, brief="peer opener")
+    peer_run = f"run-{get_state().seq}"
+    [peff] = [e for e in emit("change.reported", "acme/app#7", run=peer_run, head=sha_a) if e.kind == "change.read"]
+    emit("change.read", "acme/app#7", **read_payload(peff.data["report"], branch="feat/peer"))
+    new = next(ch for ch in get_state().of(Change) if ch.id != "acme/app#7")
+    assert new.run == peer_run and "reported" not in get_state()[w].needs
+    emit("change.reported", "acme/app#7", run=w_run, head=sha_b)
+    assert get_state()[new.id].run == peer_run and get_state()[new.id].head == sha_b
+    emit("run.ended", w_run, outcome="ok", result="Updated peer PR")
+    assert drive.work_revision(get_state(), get_state()[c]) == (
+        True,
+        {"repo": "acme/app", "sha": sha_b, "branch": "feat/peer"},
+        None,
+    )
+
+    emit, get_state, w, c, _, w_run, _ = setup_closed_pr()
+    [deff] = [e for e in emit("change.reported", "acme/app#7", run=w_run, head=sha_a) if e.kind == "change.read"]
+    emit("change.reported", "acme/app#8", run=w_run, head=sha_b)
+    assert set(get_state()[w].needs["reported"]["changes"]) == {"acme/app#7", "acme/app#8"}
+    emit("change.read", "acme/app#7", **read_payload(deff.data["report"], gone=True))
+    assert set(get_state()[w].needs["reported"]["changes"]) == {"acme/app#8"}
+    emit("run.ended", w_run, outcome="ok", result="Kept #8 after #7 gone")
+    assert drive.work_revision(get_state(), get_state()[c]) == (True, {"repo": "acme/app", "sha": sha_b}, None)
