@@ -517,6 +517,176 @@ def test_a_late_start_of_a_cursor_run_cancels_it_and_releases_it_for_archiving()
     assert released == [Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})]
 
 
+@pytest.mark.anyio
+async def test_late_cursor_start_orders_cancel_before_spaced_archive_and_protects_shared_live_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    clock = [1000.0]
+    calls: list[tuple[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append((req.method, req.url.path))
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                return httpx.Response(201, json={"agent": {"id": "bc-late"}, "run": {"id": "cr-late"}})
+            case ("POST", "/v1/agents/bc-late/runs/cr-late/cancel"):
+                return httpx.Response(200, json={"status": "CANCELLED"})
+            case ("GET", "/v1/agents/bc-late/usage"):
+                return httpx.Response(200, json={"totalUsage": {"inputTokens": 100, "outputTokens": 50}})
+            case ("POST", "/v1/agents/bc-late/archive"):
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+            case ("POST", "/v1/agents/bc-shared/runs/cr-stale/cancel"):
+                return httpx.Response(200, json={"status": "CANCELLED"})
+            case ("GET", "/v1/agents/bc-shared/usage"):
+                return httpx.Response(200, json={"totalUsage": {"inputTokens": 10, "outputTokens": 5}})
+            case ("GET", "/v1/agents/bc-shared"):
+                return httpx.Response(200, json={"id": "bc-shared", "latestRunId": "cr-live"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def gated_start(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        outcome = await EXECUTORS["run.start"](id, effect, state)
+        started.set()
+        await gate.wait()
+        return outcome
+
+    configure(tmp_path, monkeypatch, handler)
+    home = tmp_path / "home"
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": gated_start,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(home / "log.db"), executors, now=lambda: clock[0])
+    daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+    await settle(daemon)
+    tid = f"task-{daemon.submit('task', 'ask-1', {'brief': 'fix it', 'role': 'implement', 'repo': 'o/r'}).seq}"
+    rid = next(r.id for r in daemon.state.live(Run) if r.about == tid)
+    await asyncio.wait_for(started.wait(), 5.0)
+
+    daemon.submit("task.stopped", tid, {"why": "superseded"})
+    while daemon.state[rid].open:
+        await asyncio.sleep(0.01)
+    assert [e.data["outcome"] for e in daemon.log.events() if e.kind == "run.ended" and e.subject == rid] == ["stopped"]
+
+    gate.set()
+    await settle(daemon)
+
+    # Cancel + usage ran immediately; archive is spaced by RELEASE_LEASE (never concurrent with cancel).
+    assert calls == [
+        ("POST", "/v1/agents"),
+        ("POST", "/v1/agents/bc-late/runs/cr-late/cancel"),
+        ("GET", "/v1/agents/bc-late/usage"),
+    ]
+    assert daemon.state[f"release-{rid}"].wait.deadline == 1000.0 + RELEASE_LEASE
+    assert [e.data["outcome"] for e in daemon.log.events() if e.kind == "run.ended" and e.subject == rid] == ["stopped"]
+
+    clock[0] = 1000.0 + RELEASE_LEASE
+    daemon.drain()
+    await settle(daemon)
+    assert calls == [
+        ("POST", "/v1/agents"),
+        ("POST", "/v1/agents/bc-late/runs/cr-late/cancel"),
+        ("GET", "/v1/agents/bc-late/usage"),
+        ("POST", "/v1/agents/bc-late/archive"),
+    ]
+    assert f"release-{rid}" not in daemon.state.subjects
+
+    # Shared Cursor agent: a late start on a shared agent never archives while a sibling is live,
+    # cancels only its own distinct run_id, and never cancels the live sibling's run_id.
+    calls.clear()
+    live_stream = tmp_path / "shared-live.jsonl"
+    live_stream.write_text(
+        json.dumps(
+            {
+                "type": "ccu.start",
+                "driver": CURSOR,
+                "host": f"{CURSOR}:bc-shared",
+                "agent_id": "bc-shared",
+                "run_id": "cr-live",
+            }
+        )
+        + "\n"
+    )
+    stale_stream = tmp_path / "shared-stale.jsonl"
+    stale_stream.write_text(
+        json.dumps(
+            {
+                "type": "ccu.start",
+                "driver": CURSOR,
+                "host": f"{CURSOR}:bc-shared",
+                "agent_id": "bc-shared",
+                "run_id": "cr-stale",
+            }
+        )
+        + "\n"
+    )
+    same_stream = tmp_path / "shared-same.jsonl"
+    same_stream.write_text(
+        json.dumps({"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:bc-shared", "agent_id": "bc-shared"})
+        + "\n"
+    )
+    live_sib = Run(
+        id="run-live",
+        wait=Wait(deadline=2000.0),
+        role="implement",
+        about="task-live",
+        lane="lane-a",
+        host=f"{CURSOR}:bc-shared",
+        stream=str(live_stream),
+    )
+    late_distinct = Run(
+        id="run-late-a",
+        wait=None,
+        role="implement",
+        about=tid,
+        lane="lane-a",
+        outcome="stopped",
+    )
+    late_same = Run(
+        id="run-late-b",
+        wait=None,
+        role="implement",
+        about=tid,
+        lane="lane-a",
+        outcome="stopped",
+    )
+    daemon.state = daemon.state.put(live_sib, late_distinct, late_same)
+    daemon.submit(
+        "run.started", "run-late-a", {"host": f"{CURSOR}:bc-shared", "stream": str(stale_stream), "pid": None}
+    )
+    daemon.submit("run.started", "run-late-b", {"host": f"{CURSOR}:bc-shared", "stream": str(same_stream), "pid": None})
+    await settle(daemon)
+    assert daemon.state["release-run-late-a"].wait.deadline == clock[0] + RELEASE_LEASE
+    assert daemon.state["release-run-late-b"].wait.deadline == clock[0] + RELEASE_LEASE
+    clock[0] += RELEASE_LEASE
+    daemon.drain()
+    await settle(daemon)
+    assert "release-run-late-a" not in daemon.state.subjects
+    assert "release-run-late-b" not in daemon.state.subjects
+    assert calls == [
+        ("POST", "/v1/agents/bc-shared/runs/cr-stale/cancel"),
+        ("GET", "/v1/agents/bc-shared/usage"),
+        ("GET", "/v1/agents/bc-shared"),
+    ]
+    assert not [e for e in daemon.log.events() if e.kind == "run.ended" and e.subject in ("run-late-a", "run-late-b")]
+    daemon.log.db.close()
+
+
 def test_cli_task_enforces_repo_for_implement_and_rejects_removed_host_option(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

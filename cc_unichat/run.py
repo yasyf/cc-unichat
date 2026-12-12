@@ -1046,7 +1046,8 @@ async def kept(state: State, about: str) -> dict[str, Any] | None:
     or, once that step ended unfinished, its session to resume on the same box."""
     ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
     last = max(ended, key=lambda r: r.finished, default=None)
-    if not (last and last.outcome == "lost" and last.host and last.stream):
+    busy = {r.workspace for r in state.of(Run) if r.workspace and (r.open or f"release-{r.id}" in state.subjects)}
+    if not (last and last.outcome == "lost" and last.host and last.stream) or last.workspace in busy:
         return None
     with suppress(Exception):
         if not any(w.get("name") == last.workspace for w in await box_workspaces()):
@@ -1054,8 +1055,7 @@ async def kept(state: State, about: str) -> dict[str, Any] | None:
     if not (step := header(stream := Path(last.stream))[0].get("step")):
         return None
     at = {"host": last.host, "workspace": last.workspace, "step": step, "session": None}
-    status, code = await step_state(last.host, step)
-    if status != "ended" or code == "0":
+    if (st := await step_state(last.host, step))[0] != "ended" or st[1] == "0":
         return at
     lines = stream.read_bytes().splitlines()
     session = next((s for line in lines if isinstance(s := parse_json(line).get("session_id"), str)), None)
@@ -1080,7 +1080,8 @@ class Host:
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         if await ours(run.pid, stream):
-            os.killpg(run.pid, signal.SIGTERM)
+            with suppress(ProcessLookupError):
+                os.killpg(run.pid, signal.SIGTERM)
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         return {"host": head.get("host"), "workspace": head.get("workspace")}
