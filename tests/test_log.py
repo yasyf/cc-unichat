@@ -1610,3 +1610,87 @@ def test_budget_meta_still_blocked_raise_card_and_source_dedup_survive_restart_a
         assert check == state and not check.defects
         assert ceiling(check, "meta", t0 + 26.0) == pytest.approx(350.0)
     events.db.close()
+
+
+def test_budget_meta_multistep_raise_survives_replay_restart_undo_and_midnight(tmp_path: Path) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from cc_unichat.hosts import META
+    from cc_unichat.model import Post, until
+    from cc_unichat.spend import Raise, bounds, ceiling, ceiling_refusal
+
+    la = "America/Los_Angeles"
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    t0 = datetime(2026, 12, 11, 23, 50, tzinfo=ZoneInfo(la)).timestamp()
+    midnight = bounds(t0, la)[1]
+    db_path = tmp_path / "meta-multistep.db"
+    events, state = Log(db_path), State()
+
+    def publish_open(cur: State, at: float) -> State:
+        for i, p in enumerate(p for p in cur.live(Post) if p.wait and p.wait.deadline):
+            cur, _ = events.append(cur, at + 0.1 * (i + 1), "post.published", p.id, {"ref": f"web/lane-meta/{p.id}"})
+        return cur
+
+    state, _ = events.append(state, t0, "budget.configured", BUDGET, cfg)
+    state, _ = events.append(
+        state, t0 + 1.0, "budget.ceiling", BUDGET, {"ceiling": 1300.0, "source": "auth-1300", "day": "2026-12-11"}
+    )
+    state, _ = events.append(state, t0 + 2.0, "lane.asked", META, {"text": "meta work"})
+    meta_ask = f"ask-{state.seq}"
+    owner_run = state[META].run
+    assert owner_run is not None
+    state, _ = events.append(state, t0 + 3.0, "run.alive", owner_run, {"progress": "busy", "dollars": 1400.0})
+    state, _ = events.append(state, t0 + 4.0, "task", meta_ask, {"brief": "queued work"})
+    held_run = f"run-{state.seq}"
+    state = publish_open(state, t0 + 5.0)
+
+    # Lower to $400: opens ONE card ($925 still waiting). Approve -> $925 + ONE fresh card ($1,450 starts).
+    state, _ = events.append(
+        state, t0 + 10.0, "budget.ceiling", BUDGET, {"ceiling": 400.0, "source": "auth-400", "day": "2026-12-11"}
+    )
+    state = publish_open(state, t0 + 11.0)
+    card400 = next(r for r in state.live(Raise) if r.key == "meta")
+    assert "start now" not in card400.doc["blocks"][1]["options"][0]["detail"].lower()
+    state, _ = events.append(state, t0 + 20.0, "decision.answered", card400.id, {"answer": card400.label})
+    state = publish_open(state, t0 + 21.0)
+    # Same-day restart (budget.configured) while at $925 with fresh actionable card open.
+    state, _ = events.append(state, t0 + 25.0, "budget.configured", BUDGET, cfg)
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        assert ceiling(check, "meta", t0 + 25.0) == pytest.approx(925.0)
+        assert check[held_run].held is not None and check[held_run].wait == until(BUDGET)
+        live_cards = [r for r in check.live(Raise) if r.key == "meta" and r.day == "2026-12-11"]
+        assert len(live_cards) == 1 and live_cards[0].id != card400.id
+        assert live_cards[0].doc["blocks"][1]["options"][0]["detail"] == "Waiting runs start now."
+
+    # Approve second $525 increment -> $1,450 releases held work across replay and rebuild.
+    card925 = next(r for r in state.live(Raise) if r.key == "meta")
+    state, _ = events.append(state, t0 + 30.0, "decision.answered", card925.id, {"answer": card925.label})
+    state = publish_open(state, t0 + 31.0)
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        assert ceiling(check, "meta", t0 + 30.0) == pytest.approx(1450.0)
+        assert check[held_run].held is None
+        assert [r for r in check.live(Raise) if r.key == "meta"] == []
+
+    # Subsequent lower ceiling ($350) invalidates prior approvals & source dedup still refuses auth-1300/auth-400.
+    state, _ = events.append(
+        state, t0 + 35.0, "budget.ceiling", BUDGET, {"ceiling": 350.0, "source": "auth-350", "day": "2026-12-11"}
+    )
+    state = publish_open(state, t0 + 35.5)
+    for old_src, old_amt in (("auth-1300", 1300.0), ("auth-400", 400.0)):
+        bad = {"ceiling": old_amt, "source": old_src, "day": "2026-12-11"}
+        assert ceiling_refusal(state, BUDGET, bad, t0 + 36.0) is not None
+        state, _ = events.append(state, t0 + 36.0, "budget.ceiling", BUDGET, bad)
+    state, _ = events.append(state, t0 + 37.0, "decision.undone", card925.id, {})
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        assert ceiling(check, "meta", t0 + 37.0) == pytest.approx(350.0)
+
+    # Midnight Pacific restores $525 baseline across replay and rebuild.
+    state, _ = events.append(state, midnight, "deadline.fired", BUDGET, {"deadline": midnight})
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        assert ceiling(check, "meta", midnight) == pytest.approx(525.0)
+    events.db.close()
