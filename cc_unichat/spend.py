@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import LOCAL, META, PROFILES, capped, holds, local, queued, running, seq
+from .hosts import LOCAL, META, PROFILES, capped, holds, lane_of_run, local, queued, running, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -183,6 +183,16 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
         return state, effects
     stopping, released = set(), []
     for run in sorted(held, key=lambda r: (rank(state, r), lane_of(state, r.id) == META, seq(r.id))):
+        if reduce.lane_stopped(state, lid := lane_of_run(state, run)):
+            state, stopping = state.put(reduce.stop_run(run, state[lid].stopped, event.at)), stopping | {run.id}
+            continue
+        if isinstance(task := state.subjects.get(run.about), Task) and task.needs.get("cleanup_for"):
+            if not task.open:
+                state, stopping = state.put(reduce.stop_run(run, task.why or "stopped", event.at)), stopping | {run.id}
+                continue
+            if blks := reduce.cleanup_wait_ids(state, task):
+                state, stopping = state.put(replace(run, wait=until(*blks))), stopping | {run.id}
+                continue
         if (why := stopped(state, run, event.at)) is None:
             if run.role == "judge":
                 about, state = state.subjects.get(run.about), state.drop(run.id)
@@ -246,9 +256,17 @@ def configured(state: State, event: Event) -> Result:
 def unlaunched(state: State, event: Event) -> Result:
     run, rel = state[event.subject], []
     if c := reduce.claimed_ws(state, run, event.data):
-        state, rel = reduce.release(state, event, f"{run.id}.{event.seq}", c[0], ws=c[1])
-        state = state.put(run := replace(run, handed=run.handed | {c[1]}))
-    if not run.open or run.held is not None or not state[run.about].open:
+        state = state.put(run := reduce.hand_off(run, c[1]))
+        state, rel = reduce.tracked_release(state, event, f"{run.id}.{event.seq}", c[0], c[1])
+        run = state[run.id]
+        state, told = reduce.ensure_cleanup(state, event, lane_of_run(state, run))
+        rel = [*rel, *told]
+    if (
+        not run.open
+        or run.held is not None
+        or not state[run.about].open
+        or reduce.lane_stopped(state, lane_of_run(state, run))
+    ):
         return state, rel
     held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace")}
     return state.put(replace(run, held=held, started=None)), rel

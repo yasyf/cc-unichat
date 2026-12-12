@@ -420,6 +420,23 @@ def offer(change: Change) -> dict[str, Any]:
 
 def advance(state: State, event: Event, change: Change, effects: list[Effect], tell: bool = False) -> Result:
     prior, updated = state.subjects.get(change.id), None
+    if reduce.lane_stopped(state, change.lane):
+        dropped = (
+            change.status != "open"
+            or not change.queued
+            or change.queued != change.head
+            or (event.kind == "github" and event.data.get("action") == "dequeued")
+            or (event.kind == "change.landing" and bool(event.data.keys() & {"error", "held", "stale"}))
+        )
+        out = replace(
+            change,
+            wait=None if dropped else Wait(deadline=max(change.active, event.at) + IDLE),
+            queued=None if dropped else change.queued,
+        )
+        state = state.put(out)
+        if dropped and (prior is None or prior.open):
+            return reduce.notify_cleanup(state, event, change.lane)
+        return state, [e for e in effects if e.kind == "change.read"]
     bypass = state.subjects.get(change.bypass) if change.bypass else None
     if bypass is not None and bypass.open and (bypass.head != change.head or change.status != "open"):
         why = f"the PR {change.status}" if change.status != "open" else "the PR changed"
@@ -779,6 +796,8 @@ HOLD_CARD = "an approval card is withdrawn by holding its change: ccu change PR 
 
 
 def say_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
+    if data.get("done") and isinstance(a := subjects.get(id), reduce.Ask) and a.stopped is not None:
+        return f"{id} was stopped and cannot be marked done"
     w = subjects.get(data.get("withdraws") or "")
     target = subjects.get(w.about) if isinstance(w, Post) else w
     if msg := unaddressed(subjects, id, data) or (HOLD_CARD if isinstance(target, Approval) else None):
@@ -855,6 +874,8 @@ def untapped(state: State, event: Event) -> Result:
     approval = state.subjects.get(event.subject)
     if not isinstance(approval, Approval | PastQueue):
         return core_undone(state, event)
+    if reduce.lane_stopped(state, approval.lane):
+        return state, []
     change = state[approval.change]
     current = approval.head == change.head if isinstance(approval, PastQueue) else approval.id == change.approval
     if approval.open or approval.answer is None or approval.closed is not None or not current or not change.open:

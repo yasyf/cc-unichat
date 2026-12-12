@@ -114,6 +114,10 @@
       "default": true,
       "type": "str | None"
     },
+    "stopped": {
+      "default": true,
+      "type": "str | None"
+    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -650,6 +654,10 @@
       "default": false,
       "type": "str"
     },
+    "cleanup_owner": {
+      "default": true,
+      "type": "str | None"
+    },
     "context": {
       "default": true,
       "type": "str | None"
@@ -693,6 +701,18 @@
     "run": {
       "default": true,
       "type": "str | None"
+    },
+    "stopped": {
+      "default": true,
+      "type": "str | None"
+    },
+    "stopped_at": {
+      "default": true,
+      "type": "float | None"
+    },
+    "stopped_seq": {
+      "default": true,
+      "type": "int | None"
     },
     "title": {
       "default": true,
@@ -1080,6 +1100,10 @@
     }
   },
   "Release": {
+    "gen": {
+      "default": true,
+      "type": "int"
+    },
     "id": {
       "default": false,
       "type": "str"
@@ -1164,6 +1188,10 @@
       "default": true,
       "type": "list[str] | None"
     },
+    "claims": {
+      "default": true,
+      "type": "Mapping[str, str]"
+    },
     "context": {
       "default": true,
       "type": "int"
@@ -1203,6 +1231,10 @@
     "lapses": {
       "default": true,
       "type": "int"
+    },
+    "late_local": {
+      "default": true,
+      "type": "bool"
     },
     "model": {
       "default": true,
