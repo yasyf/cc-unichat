@@ -295,8 +295,9 @@ def slotless(state: State, task: Task) -> list[Run]:
 
 
 def installed() -> bool:
-    pinned = json.loads((SITE / "package.json").read_text())["dependencies"]["cc-ui"].rpartition("#v")[2]
-    return (got := MODULES / "cc-ui/package.json").is_file() and json.loads(got.read_text())["version"] == pinned
+    _, tag, ver = json.loads(raw := (SITE / "package.json").read_text())["dependencies"]["cc-ui"].rpartition("#v")
+    g, p = MODULES / "cc-ui/package.json", MODULES / "cc-ui/.pin"
+    return g.is_file() and (json.loads(g.read_text())["version"] == ver if tag else p.exists() and p.read_text() == raw)
 
 
 async def install() -> None:
@@ -309,6 +310,7 @@ async def install() -> None:
         for name in ("package.json", "bun.lock"):
             shutil.copy2(SITE / name, root / name)
         await anyio.run_process(["bun", "install", "--frozen-lockfile"], cwd=root, stdout=subprocess.DEVNULL)
+        shutil.copy2(root / "package.json", root / "node_modules/cc-ui/.pin")
         if installed():
             return
         with contextlib.suppress(FileNotFoundError):
