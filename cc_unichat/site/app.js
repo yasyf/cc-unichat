@@ -534,7 +534,7 @@ const docs = new Map();
 // Every doc block, post and body text is drawn by cc-ui: a headless <cc-page> stands where it goes and
 // renderDocs hands it its doc once the screen is patched.
 function docPage(doc, key, { choices = true } = {}) {
-  const blocks = (doc?.blocks ?? []).flatMap((b) => b.kind === 'text' ? prose(b.text) : b.kind === 'visual' ? [diagram(b.visual, b.source, b.caption)] : b.kind === 'options' && !choices ? [] : [b]);
+  const blocks = (doc?.blocks ?? []).filter((b) => !(b.kind === 'options' && !choices) && (b.kind !== 'text' || String(b.text ?? '').trim()));
   if (!blocks.length) return '';
   docs.set(key, { title: doc?.title || 'Post', blocks });
   return `<cc-page headless class="doc-page" data-doc="${esc(key)}" data-key="doc-${esc(key)}" data-preserve></cc-page>`;
