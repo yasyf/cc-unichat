@@ -1573,6 +1573,296 @@ async def test_a_local_job_guards_descendant_clone_pushes(tmp_path: Path, monkey
     assert list(user_home.iterdir()) == []
 
 
+def write_script(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("hook_body", "expected_why"),
+    [
+        pytest.param('echo "LEAKED_STDERR_SECRET_999" >&2; exit 129', "exit 129", id="unsupported-subcommand"),
+        pytest.param("exit 0", "inactive", id="silently-ignores-configured-hooks"),
+    ],
+)
+async def test_local_worker_and_job_fail_closed_on_unsupported_path_git_without_orphans_or_retry_loops(
+    fakes: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hook_body: str,
+    expected_why: str,
+) -> None:
+    real_git = shutil.which("git")
+    assert real_git
+    user_home = tmp_path / "user-home"
+    user_home.mkdir()
+    public, _ = seed_public_and_private_repos(
+        tmp_path, os.environ | {f"GIT_{w}_{k}": "t" for w in ("AUTHOR", "COMMITTER") for k in ("NAME", "EMAIL")}
+    )
+    local_clone = tmp_path / "local-clone"
+    subprocess.run([real_git, "clone", "-q", str(public), str(local_clone)], check=True)
+    monkeypatch.setattr(run, "REPOS", {"o/pub": Repo("o/pub", {}, local_clone)})
+
+    old_bin = tmp_path / "old-git-bin"
+    fake_git = write_script(
+        old_bin / "git",
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "--version" ]; then echo "git version 2.99.0"; exit 0; fi\n'
+        '  if [ "$arg" = "hook" ]; then ' + hook_body + "; fi\n"
+        "done\n"
+        f'exec {shlex.quote(real_git)} "$@"\n',
+    )
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'http.extraheader'='Bearer PRIOR_SECRET_TOKEN_888'")
+    monkeypatch.setenv("PATH", f"{old_bin}{os.pathsep}{os.environ['PATH']}")
+
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    ask = Ask(id="ask-1", wait=OWNER, words="check", source="C1/1", lane="lane-a")
+    op_task = Task(id="task-1", wait=OWNER, ask="ask-1", lane="lane-a", brief="op", role="operator")
+    op_run = Run(id="run-1", wait=OWNER, about="task-1", lane="lane-a", role="operator")
+    state = State().put(lane, ask, op_task, op_run)
+    op_eff = Effect("run.start", {"run": "run-1", "about": "task-1", "role": "operator", "lane": "lane-a"})
+
+    kind, subject, data = await run.start("1.0", op_eff, state)
+    assert (kind, subject, data["outcome"]) == ("run.ended", "run-1", "unstarted")
+    assert str(fake_git) in data["result"] and expected_why in data["result"]
+    assert "LEAKED_STDERR_SECRET_999" not in data["result"] and "PRIOR_SECRET_TOKEN_888" not in data["result"]
+    assert list((run.HOME / "runs").iterdir()) == []
+    assert not (run.HOME / "checkouts").exists()
+    assert list(fakes.iterdir()) == []
+
+    # Bounded retry in reducer: one retry, then task closes unstarted with no further run.start effects.
+    s1, effs1 = reduce.reduce(state, Event(10, 1.0, kind, subject, data))
+    starts1 = [e for e in effs1 if e.kind == "run.start" and e.data["role"] == "operator"]
+    assert len(starts1) == 1
+    k2, subj2, d2 = await run.start("10.0", starts1[0], s1)
+    assert (k2, d2["outcome"]) == ("run.ended", "unstarted")
+    s2, effs2 = reduce.reduce(s1, Event(11, 2.0, k2, subj2, d2))
+    assert not s2["task-1"].open and s2["task-1"].outcome == "unstarted"
+    assert not [e for e in effs2 if e.kind == "run.start" and e.data["role"] == "operator"]
+
+    # Owner turn also fails closed without mutating SENT and stops after bounded retry.
+    owner_run = Run(id="run-3", wait=OWNER, about="lane-a", lane="lane-a", role="owner", asks=frozenset({"ask-1"}))
+    ostate = State().put(replace(lane, run="run-3"), ask, owner_run)
+    o_eff = Effect("run.start", {"run": "run-3", "about": "lane-a", "role": "owner", "lane": "lane-a", "events": []})
+    ok1, osubj1, od1 = await run.start("2.0", o_eff, ostate)
+    assert (ok1, osubj1, od1["outcome"]) == ("run.ended", "run-3", "unstarted")
+    assert "lane-a" not in run.SENT
+    os1, oeffs1 = reduce.reduce(ostate, Event(20, 3.0, ok1, osubj1, od1))
+    ostarts = [e for e in oeffs1 if e.kind == "run.start" and e.data["role"] == "owner"]
+    assert len(ostarts) == 1
+    ok2, osubj2, od2 = await run.start("20.0", ostarts[0], os1)
+    os2, oeffs2 = reduce.reduce(os1, Event(21, 4.0, ok2, osubj2, od2))
+    assert os2.defects.get("turn.failed") == 1
+    assert not [e for e in oeffs2 if e.kind == "run.start" and e.data["role"] == "owner"]
+
+    # Local job with repo checkout also fails closed before checkout or spawn, and retries are bounded.
+    marker = tmp_path / "job-ran"
+    job_task = Task(
+        id="task-2",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="job",
+        role=run.JOB,
+        repo="o/pub",
+        needs={"command": f"touch {shlex.quote(str(marker))}", "host": "local"},
+    )
+    job_run = Run(id="run-2", wait=OWNER, about="task-2", lane="lane-a", role=run.JOB)
+    jstate = State().put(lane, ask, job_task, job_run)
+    jeff = Effect("run.start", {"run": "run-2", "about": "task-2", "role": run.JOB, "lane": "lane-a"})
+    jk, jsubj, jd = await run.start("3.0", jeff, jstate)
+    assert (jk, jsubj, jd["outcome"]) == ("run.ended", "run-2", "unstarted")
+    assert str(fake_git) in jd["result"] and "LEAKED_STDERR_SECRET_999" not in jd["result"]
+    assert not marker.exists() and not (run.HOME / "checkouts").exists()
+    assert list((run.HOME / "runs").iterdir()) == []
+    js1, jeffs1 = reduce.reduce(jstate, Event(30, 5.0, jk, jsubj, jd))
+    jstarts = [e for e in jeffs1 if e.kind == "run.start" and e.data["role"] == run.JOB]
+    assert len(jstarts) == 1
+    jk2, jsubj2, jd2 = await run.start("30.0", jstarts[0], js1)
+    js2, jeffs2 = reduce.reduce(js1, Event(31, 6.0, jk2, jsubj2, jd2))
+    assert not js2["task-2"].open and js2["task-2"].outcome == "unstarted"
+    assert not [e for e in jeffs2 if e.kind == "run.start" and e.data["role"] == run.JOB]
+
+
+async def test_mac_verification_covers_distinct_usr_bin_git_and_tracks_developer_dir_changes(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_git = shutil.which("git")
+    assert real_git
+    user_home = tmp_path / "user-home"
+    user_home.mkdir()
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    # Distinct PATH git (always supported, like Homebrew 2.56) and synthetic /usr/bin/git shim (follows DEVELOPER_DIR).
+    path_bin = tmp_path / "hb-bin"
+    write_script(path_bin / "git", f'#!/bin/sh\nexec {shlex.quote(real_git)} "$@"\n')
+    mac_git = write_script(
+        tmp_path / "mac-usr-bin" / "git",
+        "#!/bin/sh\n"
+        'if [ "$DEVELOPER_DIR" = "xcode-2.54" ]; then\n'
+        f'  exec {shlex.quote(real_git)} "$@"\n'
+        "fi\n"
+        'echo "tools-secret-stderr" >&2\n'
+        "exit 129\n",
+    )
+    monkeypatch.setenv("PATH", f"{path_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(run, "MAC_GIT", str(mac_git))
+
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    ask = Ask(id="ask-1", wait=OWNER, words="mac check", source="C1/1", lane="lane-a")
+    job_task = Task(
+        id="task-1",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="mac check",
+        role=run.JOB,
+        needs={"command": "echo ok", "host": "local"},
+    )
+    job_run = Run(id="run-1", wait=OWNER, about="task-1", lane="lane-a", role=run.JOB)
+    op_task = Task(id="task-op", wait=OWNER, ask="ask-1", lane="lane-a", brief="op", role="find")
+    op_run = Run(id="run-op", wait=OWNER, about="task-op", lane="lane-a", role="find")
+    state = State().put(lane, ask, job_task, job_run, op_task, op_run)
+    eff = Effect("run.start", {"run": "run-1", "about": "task-1", "role": run.JOB, "lane": "lane-a"})
+    op_eff = Effect("run.start", {"run": "run-op", "about": "task-op", "role": "find", "lane": "lane-a"})
+
+    # On macOS with Command Line Tools 2.50.1 selected, distinct /usr/bin/git fails closed even though PATH git passes.
+    monkeypatch.setattr(run.sys, "platform", "darwin")
+    monkeypatch.setenv("DEVELOPER_DIR", "clt-2.50.1")
+    kind, _, data = await run.start("1.0", eff, state)
+    assert kind == "run.ended" and data["outcome"] == "unstarted"
+    assert str(mac_git) in data["result"] and "exit 129" in data["result"]
+    assert "tools-secret-stderr" not in data["result"]
+    wk, _, wd = await run.start("1.5", op_eff, state)
+    assert wk == "run.ended" and wd["outcome"] == "unstarted" and str(mac_git) in wd["result"]
+    assert list(fakes.iterdir()) == []
+
+    # Switching developer tool selection to Xcode 2.54+ allows the next launch without restarting.
+    monkeypatch.setenv("DEVELOPER_DIR", "xcode-2.54")
+    kind2, _, data2 = await run.start("2.0", eff, state)
+    assert kind2 == "run.started" and data2["host"] == "local"
+    end_k, _, end_d = await run.follow(
+        "2.1",
+        Effect("run.follow", {"run": "run-1", "stream": data2["stream"], "offset": 0}),
+        state.put(replace(job_run, stream=data2["stream"], pid=data2["pid"], host="local")),
+    )
+    assert (end_k, end_d["outcome"]) == ("run.ended", "ok")
+    wk2, _, wd2 = await run.start("2.5", op_eff, state)
+    assert wk2 == "run.started" and wd2["host"] == "local"
+    wend_k, _, wend_d = await run.follow(
+        "2.6",
+        Effect("run.follow", {"run": "run-op", "stream": wd2["stream"], "offset": 0}),
+        state.put(replace(op_run, stream=wd2["stream"], pid=wd2["pid"], host="local")),
+    )
+    assert (wend_k, wend_d["outcome"]) == ("run.ended", "ok")
+
+    # On Linux, an unsupported MAC_GIT is not consulted when effective PATH git is supported.
+    monkeypatch.setattr(run.sys, "platform", "linux")
+    monkeypatch.setenv("DEVELOPER_DIR", "clt-2.50.1")
+    kind3, _, data3 = await run.start("3.0", eff, state)
+    assert kind3 == "run.started" and data3["host"] == "local"
+    end_k3, _, end_d3 = await run.follow(
+        "3.1",
+        Effect("run.follow", {"run": "run-1", "stream": data3["stream"], "offset": 0}),
+        state.put(replace(job_run, stream=data3["stream"], pid=data3["pid"], host="local")),
+    )
+    assert (end_k3, end_d3["outcome"]) == ("run.ended", "ok")
+
+    # On macOS when PATH resolves directly to /usr/bin/git (same realpath) and it is supported, launch passes.
+    monkeypatch.setattr(run.sys, "platform", "darwin")
+    monkeypatch.setenv("DEVELOPER_DIR", "xcode-2.54")
+    monkeypatch.setenv("PATH", f"{mac_git.parent}{os.pathsep}{os.environ['PATH']}")
+    kind4, _, data4 = await run.start("4.0", eff, state)
+    assert kind4 == "run.started" and data4["host"] == "local"
+    end_k4, _, end_d4 = await run.follow(
+        "4.1",
+        Effect("run.follow", {"run": "run-1", "stream": data4["stream"], "offset": 0}),
+        state.put(replace(job_run, stream=data4["stream"], pid=data4["pid"], host="local")),
+    )
+    assert (end_k4, end_d4["outcome"]) == ("run.ended", "ok")
+
+
+async def test_verify_push_guard_fails_closed_on_missing_disabled_tampered_and_broken_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "ccu-home"
+    user_home = tmp_path / "user-home"
+    user_home.mkdir()
+    base = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(user_home),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_PARAMETERS": changes.push_guard(home),
+    }
+    await run.verify_push_guard(base, home)
+
+    # 1. Missing git on launch PATH.
+    empty_path = tmp_path / "empty-bin"
+    empty_path.mkdir()
+    with pytest.raises(RuntimeError, match="no git found on launch PATH"):
+        await run.verify_push_guard(base | {"PATH": str(empty_path)}, home)
+
+    # 2. Disabled hook in user global git config.
+    (user_home / ".gitconfig").write_text('[hook "ccu-history"]\n\tenabled = false\n')
+    with pytest.raises(RuntimeError, match="disabled"):
+        await run.verify_push_guard(base, home)
+    (user_home / ".gitconfig").unlink()
+
+    # 3. Missing or non-executable hook script.
+    script = home / "pre-push"
+    script.chmod(0o644)
+    with pytest.raises(RuntimeError, match="missing or not executable"):
+        await run.verify_push_guard(base, home)
+    script.chmod(0o755)
+
+    # 4. Tampered hook.ccu-history.command (empty or pointing elsewhere).
+    bad_cmd = "'hook.ccu-history.event'='pre-push' 'hook.ccu-history.command'='/bin/true'"
+    with pytest.raises(RuntimeError, match="hook.ccu-history.command mismatch"):
+        await run.verify_push_guard(base | {"GIT_CONFIG_PARAMETERS": bad_cmd}, home)
+    empty_cmd = "'hook.ccu-history.event'='pre-push' 'hook.ccu-history.command'=''"
+    with pytest.raises(RuntimeError, match="hook.ccu-history.command mismatch"):
+        await run.verify_push_guard(base | {"GIT_CONFIG_PARAMETERS": empty_cmd}, home)
+
+    # 5. Malformed GIT_CONFIG_PARAMETERS with secret token never leaks the token.
+    malformed = "'http.extraheader'='Bearer SECRET_TOKEN_XYZ"
+    with pytest.raises(RuntimeError, match="exit 128") as exc_info:
+        await run.verify_push_guard(base | {"GIT_CONFIG_PARAMETERS": malformed}, home)
+    assert "SECRET_TOKEN_XYZ" not in str(exc_info.value)
+
+    # 6. Non-executable MAC_GIT on macOS fails closed with PermissionError.
+    non_exec = tmp_path / "non-exec-git"
+    non_exec.write_text("#!/bin/sh\nexit 0\n")
+    non_exec.chmod(0o644)
+    monkeypatch.setattr(run.sys, "platform", "darwin")
+    monkeypatch.setattr(run, "MAC_GIT", str(non_exec))
+    with pytest.raises(RuntimeError, match="PermissionError"):
+        await run.verify_push_guard(base, home)
+    monkeypatch.setattr(run.sys, "platform", "linux")
+
+    # 7. Invalid UTF-8 stdout on exit 0 fails closed with UnicodeDecodeError without leaking raw bytes.
+    bad_utf8_bin = tmp_path / "utf8-bin"
+    write_script(
+        bad_utf8_bin / "git",
+        f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'\\xff\\xfeSECRET_BIN_BYTES\\n')\n",
+    )
+    with pytest.raises(RuntimeError, match="UnicodeDecodeError") as utf8_exc:
+        await run.verify_push_guard(base | {"PATH": str(bad_utf8_bin)}, home)
+    assert "SECRET_BIN_BYTES" not in str(utf8_exc.value)
+
+    # 8. Hanging git times out cleanly with TimeoutError.
+    hang_bin = tmp_path / "hang-bin"
+    write_script(hang_bin / "git", f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+    monkeypatch.setattr(run, "GUARD_TIMEOUT", 0.2)
+    with pytest.raises(RuntimeError, match="TimeoutError"):
+        await run.verify_push_guard(base | {"PATH": str(hang_bin)}, home)
+
+
 @pytest.mark.parametrize(
     ("failure", "why"),
     [
