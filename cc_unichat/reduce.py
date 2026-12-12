@@ -95,9 +95,13 @@ def workspace_held(s: State, ws: str | None) -> bool:
     return any(not r.open and r.outcome == "lost" and r.workspace == ws and ws not in r.handed for _, r in by.values())
 
 
-def release_ws(s: State, rel: model.Release) -> str | None:
-    r = None if rel.workspace else s.subjects.get(rel.id.removeprefix("release-"))
-    return rel.workspace or (r.workspace if isinstance(r, Run) else None)
+def release_ws(s: State, sub: Subject | None) -> str | None:
+    if isinstance(sub, model.Release):
+        return sub.workspace or release_ws(s, s.subjects.get(sub.id.removeprefix("release-")))
+    if not isinstance(sub, Run):
+        return None
+    ws = a[i] if (a := sub.attach) and "attach" in a and (i := a.index("attach") + 1) < len(a) else ""
+    return sub.workspace or (ws if isinstance(ws, str) and ws and not ws.startswith("-") else None)
 
 
 def release(state: State, event: Event, id: str, stream: str, tries: int = 0, ws: str | None = None) -> Result:
@@ -106,9 +110,13 @@ def release(state: State, event: Event, id: str, stream: str, tries: int = 0, ws
         if ws and isinstance(own := state.subjects.get(rid[8:].partition(".")[0]), Run):
             if (ret := retained(state, own.about, own.id)) and ret.workspace == ws:
                 state = state.put(replace(ret, handed=ret.handed | {ws}))
-        dup = bool(ws) and any(release_ws(state, rel) == ws for rel in state.live(model.Release))
-        if rid in state.subjects or workspace_held(state, ws) or dup:
+        old = [rel for rel in state.live(model.Release) if release_ws(state, rel) == ws] if ws else []
+        kept, h = (d := event.data).get("kept"), event.data.get("host")
+        hs = [r.host for x in old if isinstance(r := state.subjects.get(x.id[8:].partition(".")[0]), Run) and r.host]
+        fresh = d.get("workspace") == ws and (kept is False or (kept is None and bool(h and hs) and h not in hs))
+        if rid in state.subjects or workspace_held(state, ws) or (old and not fresh):
             return state, []
+        state = state.drop(*(rel.id for rel in old)) if old else state
     wait = Wait(deadline=event.at + RELEASE_LEASE)
     held = model.Release(id=rid, wait=wait, stream=stream, tries=tries, workspace=ws, seq=event.seq)
     return state.put(held), [Effect("host.release", {"release": held.id, "stream": stream})]
@@ -565,8 +573,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     state, effects = settle(deliver(state, t.lane, event, t.ask, wake=not rest), t.lane, event)
             state, more = schedule(state, event)
             busy = state[t.id].open or any(r.about == t.id and r.role != "judge" for r in state.live(Run))
-            rel_ws = claimed[1] if claimed else run.workspace
-            own = run.stream is not None and holds(run) and not kept
+            rel_ws, own = claimed[1] if claimed else run.workspace, run.stream is not None and holds(run) and not kept
             state, r1 = release(state, event, run.id, run.stream, ws=rel_ws) if own else (state, [])
             state, r2 = (state, []) if busy else hand_retained(state, event, t.id, run.id, rel_ws)
             return state, [*effects, *more, *r1, *r2]
@@ -655,10 +662,8 @@ def started(state: State, event: Event) -> Result:
     can_rel = not run.open and holds(run) and not (ws and (ws in run.handed or same_retained(state, run, ws, data)))
     seen = frozenset() if run.open else run.handed | ({ws} if ws else frozenset())
     run = replace(run, **kept, pid=data.get("pid"), wait=lease, read=max(run.read, data.get("read", 0)), handed=seen)
-    state, rel = state.put(run), []
-    if can_rel:
-        state, rel = release(state, event, run.id, data["stream"], ws=ws)
-    elif run.open and ws and host(run) == "remote":
+    state, rel = release(state.put(run), event, run.id, data["stream"], ws=ws) if can_rel else (state.put(run), [])
+    if run.open and ws and host(run) == "remote":
         state, rel = hand_retained(state, event, run.about, run.id, ws)
     stop = [Effect("run.stop", {"run": run.id}), *([] if host(run) == CURSOR else rel)]
     return state, stop if stopped else [*([follow(run, 0)] if fresh else []), *rel]
@@ -987,8 +992,9 @@ def released(state: State, event: Event) -> Result:
     if not (isinstance(rel := state.subjects.get(event.subject), model.Release) and rel.open):
         return state, []
     clear = bool(ws := release_ws(state, rel)) and not event.data.get("shared") and not workspace_held(state, ws)
-    same = [r.id for r in state.live(model.Release) if release_ws(state, r) == ws] if clear else []
-    return state.drop(event.subject, *same), []
+    same = [r for r in state.live(model.Release) if release_ws(state, r) == ws] if clear else []
+    drop = [r.id for r in same if r.seq < rel.seq or (rel.stream and r.stream == rel.stream)]
+    return state.drop(event.subject, *drop), []
 
 
 HANDLERS |= dict.fromkeys(

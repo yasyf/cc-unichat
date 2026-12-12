@@ -615,8 +615,7 @@ def header(stream: Path) -> tuple[dict[str, Any], int]:
 
 
 def box_claim(head: Mapping[str, Any], state: State, run: Run, found: Any = None) -> tuple[str | None, bool]:
-    ws, job = head.get("workspace"), run.role == JOB
-    reused = not job and bool(found or head.get("kept"))
+    ws, reused = head.get("workspace"), run.role != JOB and bool(found or head.get("kept"))
     return (ws if host_driver(head) is BOX_HOST and isinstance(ws, str) and ws and not reused else None), reused
 
 
@@ -629,10 +628,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         return "run.held", me.id, dict(data) | ({"stream": str(stream), "workspace": ws, "kept": False} if ws else {})
     stream.parent.mkdir(parents=True, exist_ok=True)
     is_job, step, had_head = me.role == JOB, "ccu-" + id.replace(".", "-"), bool(head)
-    profile = None if is_job else PROFILES["role"][me.role]
-    read = 0 if is_job else len(me.inbox)
+    profile, read = (None, 0) if is_job else (PROFILES["role"][me.role], len(me.inbox))
     bound = None if is_job else lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
-    found: dict[str, Any] | None = None
+    found, fork, stdin, trees = None, None, b"", []
     try:
         project_rules = await context.rules_for(bound.context) if bound and bound.context else ""
         if profile and profile["host"] == CURSOR:
@@ -684,19 +682,16 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             task: Task = state[data["about"]]
             sprite, ref, cmd = task.needs.get("host", BOX) != "local", task.needs.get("ref"), task.needs["command"]
             local = {} if sprite else await inherited_env({"CCU_RUN": data["run"]}, verify=not gate.exists())
-            trees: list[Path] = []
             if not sprite and task.repo and not gate.exists():
                 if not ((target := REPOS.get(task.repo)) and target.clone):
                     raise RuntimeError(f"{task.repo} has no local clone configured for --host local")
                 trees = [await checkout(id, target.clone, target.name, ref)]
             elif not sprite and ref and not task.repo:
                 raise ValueError("--ref with --host local requires --repo")
-            fork, stdin = None, b""
         else:
             sprite, owner = profile["host"] == "remote", data["role"] == "owner"
             local = {} if sprite else await environment(data["run"], data["role"], verify=not gate.exists())
-            resuming = not sprite and profile.get("resume", True)
-            since = bound.curated if owner and bound else 0.0
+            resuming, since = not sprite and profile.get("resume", True), bound.curated if owner and bound else 0.0
             prior = warm_run(state, data["about"], time.time(), since=since) if resuming else None
             resume, events_only, changed = prior.session if prior else None, False, None
             if owner:
@@ -763,8 +758,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             for target in (r for r in REPOS.values() if r.clone):
                 await output("git", "-C", str(target.clone), "worktree", "prune")
         ws, reused = box_claim(head, state, me, found)
-        disk = header(stream)[0] if ws else {}
-        ok = host_driver(disk) is BOX_HOST and disk.get("workspace") == ws
+        ok = bool(ws) and host_driver(d := header(stream)[0]) is BOX_HOST and d.get("workspace") == ws
         out = {"outcome": "lost" if reused else "unstarted", "result": f"{type(error).__name__}: {error}"}
         claim = {"stream": str(stream) if ok else "", "workspace": ws, "kept": False} if ws else {}
         return "run.ended", me.id, out | claim
@@ -1154,16 +1148,15 @@ class BoxHost(Host):
         return await asyncio.shield(task)
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
-        workspace = head.get("workspace")
-        if workspace and not reduce.workspace_held(state, workspace):
+        if (ws := head.get("workspace")) and not reduce.workspace_held(state, ws):
             try:
-                await output(*remote("destroy", workspace))
+                await output(*remote("destroy", ws))
             except Exception as error:
                 with suppress(Exception):
-                    if isinstance(error, RuntimeError) and not await box_present(workspace):
-                        return {"host": head.get("host"), "workspace": workspace}
-                raise RuntimeError(f"destroy {workspace}: {error}") from error
-        return {"host": head.get("host"), "workspace": workspace}
+                    if isinstance(error, RuntimeError) and not await box_present(ws):
+                        return {"host": head.get("host"), "workspace": ws}
+                raise RuntimeError(f"destroy {ws}: {error}") from error
+        return {"host": head.get("host"), "workspace": ws}
 
 
 class CursorHost(Host):
@@ -1292,13 +1285,18 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
 async def release(id: str, effect: Effect, state: State) -> Outcome:
     raw, rid = effect.data["stream"], effect.data["release"]
     rel, r = state.subjects.get(rid), state.subjects.get(rid.removeprefix("release-"))
-    run_ws = r.workspace if isinstance(r, Run) else None
-    want = (rel.workspace if isinstance(rel, Release) else None) or run_ws
-    stream, head = (Path(raw), header(Path(raw))[0]) if raw else (Path(), {"workspace": want, "step": ""})
-    wrong = head.get("workspace") != want or (run_ws and run_ws != want) or host_driver(head) is not BOX_HOST
-    if (not raw and not want) or (want and wrong):
-        raise RuntimeError(f"release target mismatch: {head.get('workspace')!r} != {want!r}")
-    return "host.released", rid, await host_driver(head).release(stream, head, state)
+    run_ws, want = (rw := reduce.release_ws(state, r)), reduce.release_ws(state, rel) or rw
+    stream, head = Path(raw), header(Path(raw))[0] if raw else ({"workspace": want, "step": ""} if want else {})
+    drv = host_driver(head)
+    ws = head.get("workspace") if drv is BOX_HOST else head.get("agent_id") if drv is CURSOR_HOST else None
+    bad = not (isinstance(ws, str) and ws) or (isinstance(rel, Release) and rel.stream != raw)
+    bad |= (drv is CURSOR_HOST and (bool(want) or not head.get("host"))) or (bool(want) and ws != want)
+    if isinstance(r, Run):
+        bad |= (bool(r.stream) and r.stream != raw) or (bool(raw) and bool(r.host) and head.get("host") != r.host)
+        bad |= not hosts.holds(r) or (hosts.host(r) == CURSOR) != (drv is CURSOR_HOST)
+    if bad or (want and run_ws and run_ws != want):
+        raise RuntimeError(f"release target mismatch: {ws!r} != {want!r}")
+    return "host.released", rid, await drv.release(stream, head, state)
 
 
 def read_pid(path: Path) -> int | None:

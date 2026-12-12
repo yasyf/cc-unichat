@@ -2641,7 +2641,7 @@ async def test_a_release_whose_destroy_fails_counts_only_once_the_workspace_is_g
         await run.release("9.1", effect, State())
 
 
-async def test_release_rejects_mismatched_or_missing_stream_header_preserves_unknown_target_and_skips_shared(
+async def test_release_rejects_mismatched_or_missing_stream_header_fails_closed_on_unknown_and_skips_shared(
     fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     (wrong_dir := tmp_path / "wrong").mkdir()
@@ -2665,11 +2665,17 @@ async def test_release_rejects_mismatched_or_missing_stream_header_preserves_unk
         )
     assert not (fakes / "cc-remote").exists()
 
-    # Unknown target (run absent or workspace=None) with missing stream preserves prior LOCAL_HOST no-op behavior.
+    # Unknown target (run absent or legacy workspace=None) with missing/empty stream must fail closed, never no-op.
     unknown_eff = Effect("host.release", {"release": "release-run-6", "stream": str(missing)})
-    unknown_out = ("host.released", "release-run-6", {"host": None, "workspace": None})
-    assert await run.release("9.1a", unknown_eff, State()) == unknown_out
-    assert await run.release("9.1b", unknown_eff, State().put(replace(missing_run, workspace=None))) == unknown_out
+    with pytest.raises(RuntimeError, match="release target mismatch"):
+        await run.release("9.1a", unknown_eff, State())
+    with pytest.raises(RuntimeError, match="release target mismatch"):
+        await run.release("9.1b", unknown_eff, State().put(replace(missing_run, workspace=None)))
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("")
+    empty_eff = Effect("host.release", {"release": "release-run-6", "stream": str(empty)})
+    with pytest.raises(RuntimeError, match="release target mismatch"):
+        await run.release("9.1c", empty_eff, State().put(replace(missing_run, workspace=None, stream=str(empty))))
     assert not (fakes / "cc-remote").exists()
 
     (good_dir := tmp_path / "good").mkdir()

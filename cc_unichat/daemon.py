@@ -166,8 +166,7 @@ def release_match(state: State, id: str, effect: Effect, *, current: bool) -> Re
     rel = state.subjects.get(effect.data["release"])
     if not (isinstance(rel, Release) and rel.open and rel.stream == effect.data["stream"]):
         return None
-    head = id.partition(".")[0]
-    return None if current and rel.seq and head.isdigit() and int(head) != rel.seq else rel
+    return None if current and rel.seq and (h := id.partition(".")[0]).isdigit() and int(h) != rel.seq else rel
 
 
 def release_key(state: State, rel: Release, effect: Effect) -> str:
@@ -243,8 +242,7 @@ class Daemon:
             return await self.run_effect(id, effect)
         if (rel := release_match(self.state, id, effect, current=True)) is None:
             return self.log.drop(id)
-        lock = self.releasing.setdefault(release_key(self.state, rel, effect), asyncio.Lock())
-        async with lock:
+        async with self.releasing.setdefault(release_key(self.state, rel, effect), asyncio.Lock()):
             if (rel := release_match(self.state, id, effect, current=True)) is None:
                 return self.log.drop(id)
             await self.run_effect(id, effect, rel=rel)
@@ -255,12 +253,10 @@ class Daemon:
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
-        cur = None if rel is None else release_match(self.state, id, effect, current=False)
-        stale = rel is not None and (
-            cur is None or cur.workspace != rel.workspace or (cur.seq != rel.seq and cur.tries <= rel.tries)
-        )
+        cur = release_match(self.state, id, effect, current=False) if rel else None
+        same = cur and cur.workspace == rel.workspace and (cur.seq == rel.seq or cur.tries > rel.tries)
         closed = outcome is not None and outcome[0] == "run.ended" and not (sub := self.state[outcome[1]]).open
-        if stale or outcome is None or (closed and not reduce.claimed_ws(self.state, sub, outcome[2])):
+        if (rel and not same) or outcome is None or (closed and not reduce.claimed_ws(self.state, sub, outcome[2])):
             return self.log.drop(id)
         kind, subject, data = outcome
         if kind == "run.ended" and self.state[subject].open:
