@@ -6,7 +6,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, replace
 from typing import Any
 
-from . import model, prcard
+from . import hosts, model, prcard
 from .doc import Change, Doc
 from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
@@ -491,7 +491,7 @@ def fence_task(
     live = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     held, active = [r.id for r in live if r.held is not None], [r for r in live if r.held is None]
     stopped = [replace(r, lapses=max(r.lapses, 1), wait=Wait(deadline=event.at + CHECK_LEASE)) for r in active]
-    needs = {**task.needs, "fence_seq": event.seq}
+    needs = {k: v for k, v in task.needs.items() if k != "handoff" or close is not None} | {"fence_seq": event.seq}
     kw = (
         dict(wait=None, outcome=close, why=close)
         if close is not None
@@ -502,21 +502,63 @@ def fence_task(
     return state, [Effect("run.stop", {"run": r.id}) for r in active]
 
 
+def teardown_started(state: State, td: Task) -> bool:
+    if not td.open:
+        return True
+    gen = td.needs.get("gen_seq", 0)
+    return any(
+        r.about == td.id
+        and r.role != "judge"
+        and r.held is None
+        and seq(r.id) >= gen
+        and (r.open or r.outcome != "unstarted")
+        for r in state.of(Run)
+    )
+
+
 def fence_dependents(state: State, event: Event, roots: Collection[str], *, reopen: bool = True) -> Result:
-    seen, frontier, ordered, effects = set(roots), set(roots), [], []
+    seen, frontier, reached, effects = set(roots), set(roots), [], []
     while frontier:
         nxt = [t for t in state.of(Task) if t.id not in seen and any(d in frontier for d in deps(t))]
         frontier = {t.id for t in nxt}
         seen |= frontier
-        ordered.extend(sorted(nxt, key=lambda t: (seq(t.id), t.id)))
-    reopened: set[str] = set()
+        reached.extend(nxt)
+    gens = hosts.generations(state)
+    ordered = sorted(reached, key=lambda t: (gens[t.id], seq(t.id), t.id))
+    started_tds = [
+        (hosts.teardown_creators(td), hosts.ancestors(state, td.id))
+        for td in state.of(Task)
+        if reopen and hosts.teardown_creators(td) and teardown_started(state, td)
+    ]
+    invalidated: set[str] = set(roots)
     for t in ordered:
         cur = state[t.id]
-        al = cur.needs.get("always_after") or ()
-        if cur.open or (reopen and (not al or any(d in reopened for d in al))):
-            if not cur.open:
-                reopened.add(cur.id)
+        if not any(d in invalidated for d in deps(cur)):
+            continue
+        if reopen and started_tds:
+            t_anc = hosts.ancestors(state, cur.id)
+            if any(
+                cur.id in td_anc and any(c in t_anc and c not in invalidated for c in cs) for cs, td_anc in started_tds
+            ):
+                if cur.open:
+                    state, more = fence_task(state, event, cur, close="stopped")
+                    state = state.put(replace(state[cur.id], why="resource already torn down"))
+                    if cur.needs.get("node") == "work":
+                        state, ce = close_item_nodes(
+                            state, event, state[cur.id], "stopped", "resource already torn down"
+                        )
+                        more += ce
+                    effects += more
+                else:
+                    stale = dict(cur.needs.get("stale_upstreams") or {}) | dict.fromkeys(roots, event.seq)
+                    state = state.put(replace(cur, needs={**cur.needs, "stale_upstreams": stale}))
+                continue
+        creators = hosts.teardown_creators(cur)
+        if cur.open or (reopen and (not creators or any(c in invalidated for c in creators))):
+            invalidated.add(cur.id)
             state, more = fence_task(state, event, cur)
+            if reopen and creators and any(c in invalidated for c in creators):
+                state = state.put(replace(state[cur.id], needs={**state[cur.id].needs, "gen_seq": event.seq}))
             effects += more
         else:
             stale = dict(cur.needs.get("stale_upstreams") or {}) | dict.fromkeys(roots, event.seq)
@@ -560,6 +602,12 @@ def rework_or_fail(
                 state.put(replace(state[child.id], needs={**state[child.id].needs, "round": rnd + 1})),
                 effects + more,
             )
+        for td in sorted(state.of(Task), key=lambda t: (seq(t.id), t.id)):
+            if not td.open and work.id in hosts.teardown_creators(td):
+                for nt in (td, *item_nodes(state, td)):
+                    state, more = fence_task(state, event, state[nt.id])
+                    effects += more
+                state = state.put(replace(state[td.id], needs={**state[td.id].needs, "gen_seq": event.seq}))
         return sync_waits(state)[0], effects
     if not work.needs.get("block_successors", True):
         return complete_task(state, event, replace(node, needs={**node.needs, "advised": failures}), "ok")
@@ -620,9 +668,12 @@ def sync_waits(state: State) -> tuple[State, list[Task]]:
         waiting, failed = blockers(state, t)
         if waiting or failed:
             drop_held.extend(r.id for r in live if r.held is not None)
-            if not any(r.held is None for r in live) and t.wait != (want := OWNER if failed else until(*waiting)):
+            al = set(t.needs.get("always_after") or ())
+            al_wait = [d for d in waiting if d in al]
+            want = until(*al_wait) if al_wait and failed else OWNER if failed else until(*waiting)
+            if not any(r.held is None for r in live) and t.wait != want:
                 updates.append(nt := replace(t, wait=want))
-                if failed:
+                if failed and not al_wait:
                     newly_blocked.append(nt)
         elif not live and any(not isinstance(s := state.subjects.get(i), Run) or not s.open for i in t.wait.until):
             updates.append(replace(t, wait=OWNER))
@@ -631,13 +682,115 @@ def sync_waits(state: State) -> tuple[State, list[Task]]:
     return state, newly_blocked
 
 
+def teardown_meta(state: State, td: Task) -> tuple[list[str], list[str], list[str]]:
+    creators, resources, owners, item = list(hosts.teardown_creators(td)), [], [], td.needs.get("item")
+    for cid in creators:
+        if not isinstance(c := state.subjects.get(cid), Task):
+            continue
+        ctd = c.needs.get("teardown") if isinstance(c.needs.get("teardown"), Mapping) else {}
+        for res in c.needs.get("resources") or ():
+            rtd = res["teardown"] if isinstance(res, Mapping) and isinstance(res.get("teardown"), Mapping) else ctd
+            if item is not None and rtd.get("item") != item:
+                continue
+            lbl = res.strip() if isinstance(res, str) else str(res.get("name") or res.get("kind") or "resource")
+            if lbl and lbl not in resources:
+                resources.append(lbl)
+            if isinstance(ow := rtd.get("owner"), str) and (who := ow.strip()) and who not in owners:
+                owners.append(who)
+    return creators, resources, owners
+
+
+def handoff_blocked_teardowns(state: State, event: Event) -> Result:
+    effects: list[Effect] = []
+    while True:
+        found = False
+        for td in sorted(state.live(Task), key=lambda t: (seq(t.id), t.id)):
+            if td.wait.deadline is not None or td.role == "parent" or lane_stopped(state, td.lane):
+                continue
+            al = set(td.needs.get("always_after") or ())
+            if not al or not hosts.teardown_creators(td):
+                continue
+            if any(r.about == td.id and r.role != "judge" and r.held is None for r in state.live(Run)):
+                continue
+            if not all(hosts.dep_state(state, d, always=True) == "ready" for d in al):
+                continue
+            if not (term := [d for d in deps(td) if d not in al and hosts.terminal_dep(state, d)]):
+                continue
+            found = True
+            creators, resources, owners = teardown_meta(state, td)
+            blk = hosts.blocked_by(state, td)
+            term_blk = {d: blk.get(d, hosts.dep_state(state, d)) for d in term}
+            why_blk = ", ".join(f"{d} ({st})" for d, st in term_blk.items())
+            why = f"gated teardown blocked by {why_blk}; handed off"
+            hid = f"{td.id}.handoff" if f"{td.id}.handoff" not in state.subjects else f"{td.id}.handoff.{event.seq}"
+            target = next(
+                (o for o in owners if isinstance(ln := state.subjects.get(o), Lane) and ln.stopped is None),
+                td.lane,
+            )
+            ext = next((o for o in owners if o != target and surviving_owner(state, td.lane, o)), None)
+            state, ce = close_item_nodes(state, event, td, "handed_off", why)
+            held = [r.id for r in state.live(Run) if r.about == td.id and r.role != "judge" and r.held is not None]
+            closed = replace(
+                state[td.id], wait=None, outcome="handed_off", why=why, needs={**state[td.id].needs, "handoff": hid}
+            )
+            state = state.drop(*held).put(closed) if held else state.put(closed)
+            res_txt = ", ".join(resources) or ", ".join(creators) or td.id
+            brief = (
+                f"Surviving cleanup handoff for {td.id} ({res_txt}): gated teardown did not run because "
+                f"{why_blk}. Verify resource state and perform safe teardown without running unapproved gated actions."
+            )
+            h_needs: dict[str, Any] = {
+                "cleanup_handoff": td.id,
+                "creators": creators,
+                "blocked_by": term_blk,
+                "resources": resources,
+            }
+            if ext:
+                h_needs["handoff_owner"] = ext
+            if target == td.lane and "pool_limit" in td.needs:
+                h_needs["pool_limit"] = td.needs["pool_limit"]
+            if target == td.lane:
+                aid = td.ask
+            else:
+                aid = f"ask-handoff-{td.id}.{target}"
+                ask = state.subjects.get(aid) or Ask(
+                    id=aid, wait=OWNER, words=f"Cleanup handoff for {td.id}", source=aid, lane=target
+                )
+                state = state.put(replace(ask, wait=OWNER, stopped=None) if not ask.open else ask)
+            rank = state[target].rank if target in state.subjects else td.rank
+            ht = Task(
+                id=hid,
+                wait=OWNER,
+                ask=aid,
+                lane=target,
+                rank=rank,
+                role="operator",
+                brief=brief,
+                needs=h_needs,
+                priority=td.priority,
+            )
+            state = state.put(ht)
+            extra = {"to": ext} if ext and ext != "operator" else {}
+            effects += [*ce, Effect("operator.tell", {"about": td.id, "lane": target, "text": brief, **extra})]
+            if target != td.lane and target in state.subjects:
+                state, woken = settle(deliver(state, target, event, aid), target, event)
+                effects += woken
+            if td.lane in state.subjects:
+                state, settled = settle(state, td.lane, event)
+                effects += settled
+        if not found:
+            break
+        state, _ = sync_waits(state)
+    return state, effects
+
+
 def schedule(state: State, event: Event) -> Result:
     state, _ = sync_waits(state)
-    effects: list[Effect] = []
+    state, effects = handoff_blocked_teardowns(state, event)
     for task in queued(state):
-        hosts, cap = running(state, task)
-        if capped(task.role) and len(hosts) >= cap:
-            want = until(*hosts) if hosts else OWNER
+        busy, cap = running(state, task)
+        if capped(task.role) and len(busy) >= cap:
+            want = until(*busy) if busy else OWNER
             if task.wait != want:
                 state = state.put(replace(task, wait=want))
             continue

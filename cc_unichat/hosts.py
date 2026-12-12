@@ -120,6 +120,28 @@ def failed_ancestor(state: State, task: Task) -> bool:
     return False
 
 
+def ancestors(state: State, task_id: str) -> set[str]:
+    seen, stack = set(), [task_id]
+    while stack:
+        if isinstance(t := state.subjects.get(stack.pop()), Task):
+            for d in deps(t):
+                if d not in seen:
+                    seen.add(d)
+                    stack.append(d)
+    return seen
+
+
+def teardown_creators(task: Task) -> tuple[str, ...]:
+    return tuple(task.needs.get("creators") or task.needs.get("always_after") or ())
+
+
+def terminal_dep(state: State, dep_id: str) -> bool:
+    st = dep_state(state, dep_id)
+    if st == "ready":
+        return False
+    return st != "waiting" or (isinstance(s := state.subjects.get(dep_id), Task) and failed_ancestor(state, s))
+
+
 def runnable(state: State, task: Task) -> bool:
     return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
 

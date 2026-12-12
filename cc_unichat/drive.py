@@ -490,6 +490,8 @@ def compile_drive(
         specs.append({"id": iid, "work_id": wid, "gate_id": gid, "task": tf, "checks": cjobs, "review": rev})
 
     always_map: dict[str, list[str]] = {i: [] for i, _ in entries}
+    creator_map: dict[str, list[str]] = {i: [] for i, _ in entries}
+    work_ids = {sp["id"]: sp["work_id"] for sp in specs}
     for iid, rlist, itd in res_checks:
         down = reachable(iid, succs)
         for i, res in enumerate(rlist):
@@ -512,6 +514,8 @@ def compile_drive(
                 else None
             )
             if chk(err is None, iid, f"resource {lbl!r} lacks teardown ({err})", "missing_teardown") and tdi:
+                if work_ids[iid] not in creator_map[tdi]:
+                    creator_map[tdi].append(work_ids[iid])
                 span = ({iid} | (down & reachable(tdi, prereqs))) - {tdi}
                 for u, _ in entries:
                     if u in span and gates[u] not in always_map[tdi]:
@@ -527,10 +531,11 @@ def compile_drive(
         raise DriveError(issues)
 
     for sp in specs:
-        iid, always = sp["id"], tuple(always_map[sp["id"]])
+        iid, always, creators = sp["id"], tuple(always_map[sp["id"]]), tuple(creator_map[sp["id"]])
         sp["deps"] = tuple(dict.fromkeys([*(gates[d] for d in prereqs[iid]), *ext_deps[iid], *always]))
         if always:
-            sp["task"] = {**sp["task"], "needs": {**sp["task"]["needs"], "always_after": list(always)}}
+            extra = {"always_after": list(always)} | ({"creators": list(creators)} if creators else {})
+            sp["task"] = {**sp["task"], "needs": {**sp["task"]["needs"], **extra}}
     gen0 = [sp["id"] for sp in specs if not sp["deps"] and sp["task"]["role"] in TASK_ROLES]
     return {"deliverable": deliverable, "kinds": kinds, "items": specs, "first_generation": gen0, "limits": limits}
 
