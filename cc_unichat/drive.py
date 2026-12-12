@@ -25,8 +25,7 @@ KIND_KEYS = frozenset(
 )
 ITEM_KEYS = KIND_KEYS | frozenset("id brief kind after priority advances pick group needs".split())
 SPEC_KEYS = KIND_KEYS | frozenset(("kind", "after", "needs"))
-STARTED_KIND_KEYS = frozenset(("criteria", "checks", "verify"))
-STARTED_EDIT_KEYS = STARTED_KIND_KEYS | frozenset(("id", "priority"))
+LOCKED_NEEDS = ("kind", "command", "host", "ref", "max_rework", "block_successors", "resources", "teardown")
 RESERVED_NEEDS = frozenset(
     "after always_after pool_limit command host ref yield for yielded_run follow fyi done cleanup_for unresolved "
     "external_cloud drive item node order round reworks max_rework block_successors gate children checks review "
@@ -583,6 +582,20 @@ def dead_item(
     return item
 
 
+def locked_view(src: Task | Mapping[str, Any]) -> dict[str, Any]:
+    get = src.get if isinstance(src, Mapping) else lambda k: getattr(src, k)
+    needs = get("needs")
+    return walk(
+        {
+            "worker": get("role"),
+            "after": (needs.get("spec") or {}).get("after"),
+            "needs": {k: v for k, v in needs.items() if k not in RESERVED_NEEDS},
+            **{k: get(k) for k in ("brief", "repo", "effort", "group", "advances", "pick")},
+            **{k: needs.get(k) for k in LOCKED_NEEDS},
+        }
+    )
+
+
 def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, local: bool = True) -> dict[str, Any]:
     lane, ask = target_lane(subjects, subject)
     if not isinstance(raw, Mapping):
@@ -590,10 +603,10 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
     issues, chk = checker()
     chk(not (ex := sorted(set(raw) - REVISE_KEYS)), "revise", f"unknown field(s): {', '.join(ex)}")
     chk(any(k in raw for k in REVISE_KEYS), "revise", f"revise needs one of {', '.join(sorted(REVISE_KEYS))}")
-    old_kinds = {k: dict(v.get("fields", v)) for k, v in lane.kinds.items()}
-    new_kinds, deleted_kinds = dict(old_kinds), set()
+    new_kinds = {k: dict(v.get("fields", v)) for k, v in lane.kinds.items()}
+    deleted_kinds: set[str] = set()
     if "kinds" in raw:
-        new_kinds, deleted_kinds = merge_kinds(old_kinds, raw["kinds"], chk, local=local, patch=True)
+        new_kinds, deleted_kinds = merge_kinds(new_kinds, raw["kinds"], chk, local=local, patch=True)
     needs_drive = any(k in raw for k in ("items", "drop", "limits", "deliverable"))
     active, target_ask = drive_asks(subjects, lane.id), None
     if ask is not None:
@@ -663,10 +676,6 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
                 elif iid in dead:
                     chk(False, iid, f"cannot edit closed item {iid!r} ({dead[iid].outcome})", "started")
                 elif iid in live:
-                    if iid in started:
-                        chk(not (ex := sorted(set(p) - ITEM_KEYS)), iid, f"unknown field(s): {', '.join(ex)}")
-                        bad = sorted((set(p) & ITEM_KEYS) - STARTED_EDIT_KEYS)
-                        chk(not bad, iid, f"started item {iid!r} cannot edit {', '.join(bad)}", "started")
                     patches[iid] = p
                 else:
                     added.append(p)
@@ -681,26 +690,16 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
             if iid in dead:
                 merged_items.append(dead_item(subjects, w, kept_ids, lane.id, dead))
                 continue
-            old_item = {"id": iid, "brief": w.brief, "priority": w.priority} | dict(w.needs.get("spec") or {})
-            old_item |= {k: v for k, v in (("group", w.group), ("advances", w.advances), ("pick", w.pick)) if v}
-            new_item = dict(old_item)
+            item = {"id": iid, "brief": w.brief, "priority": w.priority} | dict(w.needs.get("spec") or {})
+            item |= {k: v for k, v in (("group", w.group), ("advances", w.advances), ("pick", w.pick)) if v}
             for k, v in (patches.get(iid) or {}).items():
                 if k == "kind" and v is None:
-                    new_item.pop("kind", None)
+                    item.pop("kind", None)
                 elif k != "id":
-                    new_item[k] = [] if k == "after" and v is None else v
-            kn = new_item.get("kind")
-            if kn is not None and not isinstance(kn, str):
-                chk(False, iid, f"kind must be string, not {kn!r}")
-            elif isinstance(kn, str) and kn in deleted_kinds:
+                    item[k] = [] if k == "after" and v is None else v
+            if isinstance(kn := item.get("kind"), str) and kn in deleted_kinds:
                 chk(False, iid, f"cannot remove kind {kn!r} used by item {iid!r}")
-            if iid in started and "kinds" in raw and isinstance(kn, str):
-                ks0, ks1 = old_kinds.get(kn, {}), new_kinds.get(kn, {})
-                b0 = walk({k: old_item.get(k, ks0.get(k)) for k in KIND_KEYS if k in old_item or k in ks0})
-                b1 = walk({k: new_item.get(k, ks1.get(k)) for k in KIND_KEYS if k in new_item or k in ks1})
-                if bad := sorted(k for k in (KIND_KEYS - STARTED_KIND_KEYS) if b0.get(k) != b1.get(k)):
-                    chk(False, iid, f"started item {iid!r} cannot edit {', '.join(bad)} via kind {kn!r}", "started")
-            merged_items.append(new_item)
+            merged_items.append(item)
         merged_items.extend(dict(p) for p in added)
         if issues:
             raise DriveError(issues)
@@ -723,6 +722,10 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
             if (iid := sp["id"]) not in kept_live:
                 continue
             work = kept_live[iid]
+            if iid in started:
+                old_l, new_l = locked_view(work), locked_view(sp["task"])
+                if bad := sorted(k for k in old_l if old_l[k] != new_l[k]):
+                    chk(False, iid, f"started item {iid!r} cannot edit {', '.join(bad)}", "started")
             old_kids, old_g = work_kids(work), work_gate(work)
             steps, removed, dirty, new_g = plan_children(subjects, work, sp, compiled["limits"], old_kids)
             affected = [

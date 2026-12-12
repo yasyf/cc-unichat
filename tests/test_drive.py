@@ -2229,3 +2229,134 @@ def test_whole_definition_compile_dead_items_freeze_gates_preserve_teardown_and_
     eff_ext = story("run.ended", live_run(story.state, ext_t), outcome="ok", result="ext ok")
     assert any(e.kind == "run.start" and e.data["about"] == td1 for e in eff_ext)
     assert dangling(story.state) == [] and stalled(story.state) == []
+
+
+def test_compiled_started_comparison_preserves_live_rework_round_and_pending_criteria_edits() -> None:
+    story = setup_lane_story(caps=10, job_caps=10)
+    defn = {
+        "deliverable": "Unified started-item comparison and live round preservation",
+        "kinds": {
+            "k1": {"worker": "builder", "repo": "acme/a", "checks": [{"id": "c1", "command": "echo c1"}]},
+            "k2": {"worker": "builder", "repo": "acme/a", "checks": [{"id": "c1", "command": "echo c1"}]},
+        },
+        "items": [
+            {
+                "id": "w",
+                "kind": "k1",
+                "brief": "Reworkable item",
+                "group": "g1",
+                "advances": "adv1",
+                "pick": "p1",
+                "needs": {"tag": "v1"},
+                "max_rework": 2,
+                "criteria": [{"text": "V1", "check": "c1"}],
+            },
+            {"id": "over", "kind": "k1", "repo": "acme/custom", "brief": "Overrides repo"},
+            {"id": "j", "worker": "job", "brief": "Running job", "command": "echo 1", "host": "box"},
+            {"id": "td", "worker": "operator", "brief": "Cleanup", "after": ["w"]},
+            {"id": "sib", "worker": "builder", "brief": "Sibling"},
+        ],
+    }
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    ask_id = story.state[f"task-{s}.w"].ask
+    w, w_c1, over, j, sib = (f"task-{s}.{x}" for x in ("w", "w.check.c1", "over", "j", "sib"))
+
+    # Drive w into rework round 1 so w is running again with reworks=1, failures, history!
+    story("run.ended", live_run(story.state, w), outcome="ok", result="attempt 0")
+    story("run.ended", live_run(story.state, w_c1), outcome="failed", result="lint broke")
+    w_r1 = live_run(story.state, w)
+    assert story.state[w].needs["reworks"] == 1 and story.state[w].needs["history"]
+
+    # 1. Every immutable field on a started item is rejected by the single compiled-output comparison.
+    for field, patch in (
+        ("brief", {"items": [{"id": "w", "brief": "Changed"}]}),
+        ("worker", {"items": [{"id": "w", "worker": "research"}]}),
+        ("repo", {"items": [{"id": "w", "repo": "acme/other"}]}),
+        ("effort", {"items": [{"id": "w", "effort": "high"}]}),
+        ("after", {"items": [{"id": "w", "after": []}]}),
+        ("kind", {"items": [{"id": "w", "kind": "k2"}]}),
+        (
+            "kind",
+            {
+                "items": [
+                    {
+                        "id": "w",
+                        "kind": None,
+                        "worker": "builder",
+                        "repo": "acme/a",
+                        "checks": [{"id": "c1", "command": "echo c1"}],
+                    }
+                ]
+            },
+        ),
+        ("group", {"items": [{"id": "w", "group": "g2"}]}),
+        ("advances", {"items": [{"id": "w", "advances": "adv2"}]}),
+        ("pick", {"items": [{"id": "w", "pick": "p2"}]}),
+        ("needs", {"items": [{"id": "w", "needs": {"tag": "v2"}}]}),
+        ("needs", {"items": [{"id": "w", "needs": None}]}),
+        ("max_rework", {"items": [{"id": "w", "max_rework": 1}]}),
+        ("block_successors", {"items": [{"id": "w", "block_successors": False}]}),
+        ("resources", {"items": [{"id": "w", "resources": ["vm"], "teardown": "td"}]}),
+        ("command", {"items": [{"id": "j", "command": "echo 2"}]}),
+        ("host", {"items": [{"id": "j", "host": "local"}]}),
+        ("ref", {"items": [{"id": "j", "ref": "main"}]}),
+        ("repo", {"kinds": {"k1": {"repo": "acme/b"}}}),
+    ):
+        # Include a valid earlier sibling edit to confirm atomic invalid-last behavior.
+        rev = {"items": [{"id": "sib", "priority": 9}, *patch.get("items", [])]} | (
+            {"kinds": patch["kinds"]} if "kinds" in patch else {}
+        )
+        err = drive.revise_rule(story.state.subjects, ask_id, {"revise": rev})
+        assert err and "(started)" in err and field in err, (field, patch, err)
+
+    # 2. Started item overriding a kind field (over overrides repo) allows kind repo edit once w also overrides repo?
+    #    Test on a second drive where the only started item of k2 overrides repo:
+    story("lane.asked", "lane-a", text="Override ask")
+    ask2 = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
+    story(
+        "drive.started",
+        ask2,
+        drive={
+            "deliverable": "Override kind test",
+            "items": [
+                {"id": "o1", "kind": "k2", "repo": "acme/fixed", "brief": "Pinned repo"},
+                {"id": "u1", "kind": "k2", "brief": "Unstarted follower", "after": ["o1"]},
+            ],
+        },
+    )
+    s2 = story.state.seq
+    story("drive.revised", ask2, revise={"kinds": {"k2": {"repo": "acme/new"}}})
+    assert story.state[f"task-{s2}.o1"].repo == "acme/fixed"
+    assert story.state[f"task-{s2}.u1"].repo == "acme/new"
+
+    # 3. Pending criteria/checks/verify/priority edit on w in live rework round 1 succeeds without interrupting w_r1,
+    #    preserves reworks/failures/history, and runs the new check + review when round 1 finishes.
+    old_hist = list(story.state[w].needs["history"])
+    old_fails = list(story.state[w].needs["failures"])
+    eff_rev = story(
+        "drive.revised",
+        ask_id,
+        revise={
+            "items": [
+                {
+                    "id": "w",
+                    "priority": 6,
+                    "criteria": [{"text": "V2 check", "check": "c2"}, {"text": "V2 review"}],
+                    "checks": [{"id": "c2", "command": "echo c2"}],
+                }
+            ]
+        },
+    )
+    assert not any(e.kind == "run.stop" for e in eff_rev)
+    assert story.state[w_r1].open and not hosts.run_fenced(story.state, story.state[w_r1])
+    assert story.state[w].priority == 6
+    assert story.state[w].needs["reworks"] == 1
+    assert story.state[w].needs["history"] == old_hist
+    assert story.state[w].needs["failures"] == old_fails
+    assert story.state[w].needs["children"] == [f"{w}.check.c2", f"{w}.review"]
+    eff_w1 = story("run.ended", w_r1, outcome="ok", result="attempt 1")
+    assert [e.data["about"] for e in eff_w1 if e.kind == "run.start"] == [f"{w}.check.c2"]
+    assert story.state[over].open and story.state[sib].open
+    assert dangling(story.state) == [] and stalled(story.state) == []
