@@ -2138,3 +2138,406 @@ async def test_review_118032_malformed_kind_list_readable_refusal_and_invalid_la
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def _decision_doc() -> dict[str, Any]:
+    return {
+        "title": "Which storage engine should we build?",
+        "blocks": [
+            {
+                "kind": "story",
+                "happened": "Benchmarks finished: Engine A hit 11ms p99 ($40/mo), Engine B hit 24ms ($12/mo).",
+                "matters": "Downstream implementation locks in the on-disk format.",
+            },
+            {
+                "kind": "table",
+                "columns": ["Engine", "p99", "Cost"],
+                "rows": [["Engine A", "11ms", "$40/mo"], ["Engine B", "24ms", "$12/mo"]],
+            },
+            {
+                "kind": "options",
+                "options": [
+                    {"label": "Engine A", "cost": "$40/mo"},
+                    {"label": "Engine B", "cost": "$12/mo"},
+                ],
+                "recommended": "Engine A",
+                "reason": "Meets the 15ms p99 SLA with headroom.",
+            },
+        ],
+    }
+
+
+def _verdict(passed: bool, cid: str = "c1", evidence: str = "verified concrete measurements") -> str:
+    payload = {"passed": passed, "criteria": {cid: {"passed": passed, "evidence": evidence}}}
+    return f"```json:ccu-verdict\n{json.dumps(payload)}\n```"
+
+
+def test_coordinator_posted_card_scheduling_race_with_predeclared_dependents() -> None:
+    doc = _decision_doc()
+
+    # Schema rejects card marker on items, kinds, and needs (no compiler support or code-posted cards).
+    for bad in (
+        {
+            "deliverable": "No kind card",
+            "kinds": {"c": {"worker": "research", "card": True}},
+            "items": [{"id": "a", "kind": "c", "brief": "A"}],
+        },
+        {
+            "deliverable": "No needs card",
+            "items": [{"id": "a", "worker": "research", "brief": "A", "needs": {"card": True}}],
+        },
+    ):
+        with pytest.raises(drive.DriveError) as exc:
+            drive.compile_drive(bad)
+        assert any(c == "schema" for _, c, _ in exc.value.issues)
+
+    # 1. Pre-declared dependent with free slot: coordinator wake is suppressed and impl dispatches in same event.
+    s1 = setup_lane_story(caps=10, job_caps=10)
+    s1(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Predeclared dependent free slot",
+            "items": [
+                {"id": "draft", "worker": "research", "brief": "Draft card", "criteria": [{"text": "Concise"}]},
+                {"id": "impl", "worker": "builder", "brief": "Implement pick", "after": ["draft"]},
+            ],
+        },
+    )
+    seq1 = s1.state.seq
+    ask1, draft1, impl1 = f"ask-{seq1}", f"task-{seq1}.draft", f"task-{seq1}.impl"
+    s1("run.ended", live_run(s1.state, draft1), outcome="ok", result=json.dumps(doc))
+    eff1 = s1("run.ended", live_run(s1.state, f"{draft1}.review"), outcome="ok", result=_verdict(True))
+    assert s1.state["lane-a"].run is None
+    assert [e.data["about"] for e in eff1 if e.kind == "run.start"] == [impl1]
+    s1("decide", ask1, doc=doc, opens=True)
+    dec1 = f"dec-{s1.state.seq}"
+    err1 = drive.revise_rule(s1.state.subjects, ask1, {"revise": {"items": [{"id": "impl", "after": ["draft", dec1]}]}})
+    assert err1 and "(started)" in err1 and "cannot edit after" in err1
+
+    # 2. Pre-declared dependent with limits.workers=1: draft frees its own slot and gen-1 impl beats gen-0 sib.
+    s2 = setup_lane_story(caps=10, job_caps=10)
+    s2(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Predeclared dependent workers=1",
+            "limits": {"workers": 1},
+            "items": [
+                {"id": "draft", "worker": "research", "brief": "Draft card", "priority": 5},
+                {"id": "sib", "worker": "builder", "brief": "Gen-0 sibling"},
+                {"id": "impl", "worker": "builder", "brief": "Gen-1 dependent", "after": ["draft"]},
+            ],
+        },
+    )
+    seq2 = s2.state.seq
+    draft2, impl2 = f"task-{seq2}.draft", f"task-{seq2}.impl"
+    eff2 = s2("run.ended", live_run(s2.state, draft2), outcome="ok", result=json.dumps(doc))
+    assert s2.state["lane-a"].run is None
+    assert [e.data["about"] for e in eff2 if e.kind == "run.start"] == [impl2]
+
+    # 3. Multi-gated pre-declared dependent (after: [draft, hold]): draft still suppresses wake; only external
+    # intervention before hold finishes avoids premature dispatch.
+    s3 = setup_lane_story(caps=10, job_caps=10)
+    s3(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Multi-gated predeclared dependent",
+            "items": [
+                {"id": "draft", "worker": "research", "brief": "Draft card"},
+                {"id": "hold", "worker": "builder", "brief": "Other prerequisite"},
+                {"id": "impl", "worker": "builder", "brief": "Dependent", "after": ["draft", "hold"]},
+            ],
+        },
+    )
+    seq3 = s3.state.seq
+    ask3, draft3, hold3, impl3 = f"ask-{seq3}", f"task-{seq3}.draft", f"task-{seq3}.hold", f"task-{seq3}.impl"
+    s3("run.ended", live_run(s3.state, draft3), outcome="ok", result=json.dumps(doc))
+    assert s3.state["lane-a"].run is None and not any(r.about == impl3 for r in s3.state.live(Run))
+    # External coordinator action before hold ends wins the race:
+    s3("decide", ask3, doc=doc, opens=True)
+    dec3 = f"dec-{s3.state.seq}"
+    s3("drive.revised", ask3, revise={"items": [{"id": "impl", "after": ["draft", "hold", dec3]}]})
+    s3("run.ended", live_run(s3.state, hold3), outcome="ok", result="hold done")
+    assert hosts.blocked_by(s3.state, s3.state[impl3]) == {dec3: "open"}
+    assert not any(r.about == impl3 for r in s3.state.live(Run))
+    eff3 = s3("decision.answered", dec3, answer="Engine A")
+    assert any(e.kind == "run.start" and e.data["about"] == impl3 for e in eff3)
+    assert dangling(s3.state) == [] and stalled(s3.state) == []
+
+
+@pytest.mark.anyio
+async def test_coordinator_posted_card_deferred_dependents_and_measured_gaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = _decision_doc()
+    now_t = [100.0]
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+
+    # Part 1: Full deferred-dependents workflow (a) -> (b) -> (c) over real Daemon + Log + CLI.
+    home1 = tmp_path / "main"
+    home1.mkdir()
+    monkeypatch.setattr(run, "HOME", home1)
+    monkeypatch.setattr(cli, "HOME", home1)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    monkeypatch.delenv("CCU_RUN", raising=False)
+
+    daemon = Daemon(Log(home1 / "log.db"), execs, now=lambda: now_t[0])
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        defn = {
+            "deliverable": "Benchmark engines, ask owner, implement pick",
+            "items": [
+                {"id": "parallel", "worker": "builder", "brief": "Unrelated long-running work"},
+                {
+                    "id": "up_rev",
+                    "worker": "research",
+                    "brief": "Benchmark Engine A vs Engine B",
+                    "criteria": [{"text": "Cite measured p99 and cost"}],
+                    "max_rework": 1,
+                },
+                {
+                    "id": "up_chk",
+                    "worker": "builder",
+                    "brief": "Measure migration time",
+                    "criteria": [{"text": "Smoke passes", "check": "smoke"}],
+                    "checks": [{"id": "smoke", "command": "pytest -q tests/smoke"}],
+                },
+                {"id": "up_plain", "worker": "research", "brief": "Confirm p99 SLA"},
+                {
+                    "id": "draft",
+                    "worker": "research",
+                    "brief": "Draft decision doc from up_rev, up_chk, and up_plain",
+                    "after": ["up_rev", "up_chk", "up_plain"],
+                    "checks": [{"id": "valid", "command": "ccu check decide - < draft.json"}],
+                    "criteria": [
+                        {"text": "Valid decide JSON", "check": "valid"},
+                        {"text": "Concise story and options table"},
+                    ],
+                    "max_rework": 1,
+                },
+            ],
+        }
+        st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        ask_id = st["ask"]
+        par, up_rev, up_chk, up_plain, draft = (
+            st["tasks"][k] for k in ("parallel", "up_rev", "up_chk", "up_plain", "draft")
+        )
+        par_run = live_run(daemon.state, par)
+
+        # (a) Complete upstreams: up_rev reworks once, up_chk passes check, up_plain completes directly.
+        now_t[0] = 105.0
+        daemon.submit("run.ended", live_run(daemon.state, up_rev), {"outcome": "ok", "result": "UP_REV_ROUND0_BAD"})
+        now_t[0] = 106.0
+        daemon.submit(
+            "run.ended",
+            live_run(daemon.state, f"{up_rev}.review"),
+            {"outcome": "ok", "result": _verdict(False, "c1", "missing p99 numbers")},
+        )
+        now_t[0] = 107.0
+        daemon.submit(
+            "run.ended",
+            live_run(daemon.state, up_rev),
+            {"outcome": "ok", "result": "UP_REV_ROUND1_GOOD: A=11ms/$40, B=24ms/$12"},
+        )
+        now_t[0] = 108.0
+        daemon.submit(
+            "run.ended",
+            live_run(daemon.state, f"{up_rev}.review"),
+            {"outcome": "ok", "result": _verdict(True, "c1", "p99 and cost verified")},
+        )
+        daemon.submit(
+            "run.ended", live_run(daemon.state, up_chk), {"outcome": "ok", "result": "UP_CHK_WORK: migration 200ms"}
+        )
+        daemon.submit("run.ended", live_run(daemon.state, f"{up_chk}.check.smoke"), {"outcome": "ok", "result": "ok"})
+        daemon.submit(
+            "run.ended", live_run(daemon.state, up_plain), {"outcome": "ok", "result": "UP_PLAIN_WORK: SLA 15ms p99"}
+        )
+
+        # Inspect draft's prompt on 27ae362 baseline: Gap 1 drops gated upstream work results.
+        r_draft0 = live_run(daemon.state, draft)
+        p_draft = json.loads(run.prompt(daemon.state, {"run": r_draft0, "about": draft, "role": "research"}).decode())
+        ev_dump = json.dumps(p_draft["projection"].get("evidence", []))
+        assert "UP_PLAIN_WORK: SLA 15ms p99" in ev_dump
+        assert "UP_REV_ROUND1_GOOD" not in ev_dump
+        assert "UP_CHK_WORK" not in ev_dump
+
+        # draft fails check round 0, reworks round 1 with doc, passes check + review normally.
+        now_t[0] = 110.0
+        daemon.submit("run.ended", r_draft0, {"outcome": "ok", "result": json.dumps({"title": "BAD_DRAFT_R0"})})
+        daemon.submit(
+            "run.ended",
+            live_run(daemon.state, f"{draft}.check.valid"),
+            {"outcome": "failed", "result": "missing options block"},
+        )
+        now_t[0] = 112.0
+        daemon.submit("run.ended", live_run(daemon.state, draft), {"outcome": "ok", "result": json.dumps(doc)})
+        daemon.submit(
+            "run.ended",
+            live_run(daemon.state, f"{draft}.check.valid"),
+            {"outcome": "ok", "result": '{"ok": true, "kind": "decide"}'},
+        )
+        r_draft_rev = live_run(daemon.state, f"{draft}.review")
+        v_in = json.loads(
+            run.prompt(daemon.state, {"run": r_draft_rev, "about": f"{draft}.review", "role": "review"}).decode()
+        )
+        assert v_in["artifact"] == doc
+        assert v_in["checks"] == [{"id": "valid", "outcome": "ok", "result": '{"ok": true, "kind": "decide"}'}]
+
+        # (b) draft.review passing wakes coordinator even while parallel is still running.
+        now_t[0] = 113.0
+        daemon.submit(
+            "run.ended", r_draft_rev, {"outcome": "ok", "result": _verdict(True, "c2", "concise card verified")}
+        )
+        owner_run = daemon.state["lane-a"].run
+        assert owner_run is not None and daemon.state[par_run].open
+        owner_eff = next(e for _, e in daemon.log.pending() if e.kind == "run.start" and e.data["run"] == owner_run)
+        p_owner = json.loads(run.prompt(daemon.state, owner_eff.data, resumed=False).decode())
+        assert doc["title"] in json.dumps(p_owner["events"])
+        assert doc["title"] in json.dumps(p_owner["projection"].get("returns", []))
+
+        # Coordinator posts via normal ccu decide and adds deferred dependents via ccu drive revise.
+        async with await daemon.listen(home1 / "ccu.sock"):
+            runner = CliRunner()
+            r_chk = await asyncio.to_thread(runner.invoke, cli.main, ["check", "decide", json.dumps(doc)])
+            assert r_chk.exit_code == 0 and json.loads(r_chk.output) == {"ok": True, "kind": "decide"}
+
+            r_dec = await asyncio.to_thread(
+                runner.invoke, cli.main, ["decide", ask_id, json.dumps(doc)], env={"CCU_RUN": owner_run}
+            )
+            assert r_dec.exit_code == 0, r_dec.output
+            dec_id = json.loads(r_dec.output)["decision"]
+            assert isinstance(daemon.state[dec_id], Decision) and daemon.state[dec_id].open
+
+            # (c) Add deferred dependent items with after: ["draft", dec_id] (zero race).
+            rev_spec = {
+                "items": [
+                    {
+                        "id": "impl",
+                        "worker": "builder",
+                        "brief": "Implement chosen engine",
+                        "after": ["draft", dec_id],
+                        "resources": ["sandbox-vm"],
+                        "teardown": "td",
+                    },
+                    {"id": "td", "worker": "operator", "brief": "Destroy sandbox-vm", "after": ["impl"]},
+                ]
+            }
+            r_rev = await asyncio.to_thread(
+                runner.invoke,
+                cli.main,
+                ["drive", "revise", ask_id, "-"],
+                input=json.dumps(rev_spec),
+                env={"CCU_RUN": owner_run},
+            )
+            assert r_rev.exit_code == 0, r_rev.output
+            rev_out = json.loads(r_rev.output)
+            impl, td = rev_out["tasks"]["impl"], rev_out["tasks"]["td"]
+
+            assert daemon.state[par_run].open and not hosts.run_fenced(daemon.state, daemon.state[par_run])
+            assert daemon.state[impl].after == (f"{draft}.review", dec_id)
+            assert daemon.state[impl].wait == until(dec_id)
+            assert hosts.blocked_by(daemon.state, daemon.state[impl]) == {dec_id: "open"}
+            assert not any(r.about in (impl, td) for r in daemon.state.of(Run))
+            assert hosts.generations(daemon.state)[impl] > hosts.generations(daemon.state)[draft]
+
+            # Finish owner turn and parallel work; impl stays waiting on dec_id.
+            daemon.submit("run.ended", owner_run, {"outcome": "ok"})
+            daemon.submit("run.ended", par_run, {"outcome": "ok", "result": "parallel ok"})
+            if daemon.state["lane-a"].run:
+                daemon.submit("run.ended", daemon.state["lane-a"].run, {"outcome": "ok"})
+            assert not any(r.about == impl for r in daemon.state.of(Run))
+            assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+
+            # Answer releases impl with decision answer; undo fences impl; re-answer restarts fresh.
+            daemon.submit("decision.answered", dec_id, {"answer": "Engine A"})
+            r_impl1 = live_run(daemon.state, impl)
+            p_impl1 = json.loads(run.prompt(daemon.state, {"run": r_impl1, "about": impl, "role": "builder"}).decode())
+            assert any(e["id"] == dec_id and e["answer"] == "Engine A" for e in p_impl1["projection"]["evidence"])
+
+            daemon.submit("decision.undone", dec_id, {})
+            assert hosts.run_fenced(daemon.state, daemon.state[r_impl1]) and daemon.state[impl].wait == until(dec_id)
+            daemon.submit("run.ended", r_impl1, {"outcome": "stopped"})
+            daemon.submit("decision.answered", dec_id, {"answer": "Engine B"})
+            r_impl2 = live_run(daemon.state, impl)
+            p_impl2 = json.loads(run.prompt(daemon.state, {"run": r_impl2, "about": impl, "role": "builder"}).decode())
+            assert any(e["id"] == dec_id and e["answer"] == "Engine B" for e in p_impl2["projection"]["evidence"])
+            assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+
+        assert Log(home1 / "log.db").replay(rebuild=True) == daemon.state
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+    # Part 2: Intervening sibling wake while draft.review is running drains lane.held (Gap 2 on 27ae362).
+    home2 = tmp_path / "intervening"
+    home2.mkdir()
+    monkeypatch.setattr(run, "HOME", home2)
+    t2 = [200.0]
+    d2 = Daemon(Log(home2 / "log.db"), execs, now=lambda: t2[0])
+    try:
+        d2.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d2.submit("lane.configured", "lane-a", {"channel": "C1"})
+        st2 = d2.answer(
+            {
+                "kind": "drive.started",
+                "subject": "lane-a",
+                "data": {
+                    "drive": {
+                        "deliverable": "Intervening wake test",
+                        "items": [
+                            {"id": "sib", "worker": "find", "brief": "Fast sibling"},
+                            {
+                                "id": "draft",
+                                "worker": "research",
+                                "brief": "Draft decision doc",
+                                "criteria": [{"text": "Concise"}],
+                            },
+                        ],
+                    }
+                },
+            }
+        )
+        sib2, draft2 = st2["tasks"]["sib"], st2["tasks"]["draft"]
+        t2[0] = 210.0
+        d2.submit("run.ended", live_run(d2.state, draft2), {"outcome": "ok", "result": json.dumps(doc)})
+        t2[0] = 220.0
+        d2.submit("run.ended", live_run(d2.state, sib2), {"outcome": "ok", "result": "sib done"})
+        o1 = d2.state["lane-a"].run
+        assert o1 is not None
+        t2[0] = 225.0
+        d2.submit("run.ended", o1, {"outcome": "ok", "result": "handled sib"})
+        t2[0] = 230.0
+        d2.submit(
+            "run.ended",
+            live_run(d2.state, f"{draft2}.review"),
+            {"outcome": "ok", "result": _verdict(True, "c1", "concise verified")},
+        )
+        o2 = d2.state["lane-a"].run
+        assert o2 is not None
+        o2_eff = next(e for _, e in d2.log.pending() if e.kind == "run.start" and e.data["run"] == o2)
+        p_o2_cold = json.loads(run.prompt(d2.state, o2_eff.data, resumed=False).decode())
+        p_o2_warm = json.loads(run.prompt(d2.state, o2_eff.data, resumed=True).decode())
+        # Baseline Gap 2 on 27ae362: o2 wake events and cold returns omit draft's doc.
+        assert doc["title"] not in json.dumps(p_o2_cold["events"])
+        assert doc["title"] not in json.dumps(p_o2_warm["events"])
+        assert doc["title"] not in json.dumps(p_o2_cold["projection"].get("returns", []))
+    finally:
+        for t in list(d2.running):
+            t.cancel()
+        if d2.running:
+            await asyncio.gather(*list(d2.running), return_exceptions=True)
+        if d2.timer:
+            d2.timer.cancel()
+        d2.log.db.close()
