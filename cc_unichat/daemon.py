@@ -10,7 +10,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, contract, doc, hosts, picture, prcard, reduce, spend
+from . import changes, clock, context, doc, hosts, picture, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -21,7 +21,7 @@ Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
-    "say decide page task task.updated task.stopped task.evidence ruling change.reported lane.configured context.put "
+    "say decide page task task.updated task.stopped ruling change.reported lane.configured context.put "
     "lane.asked ask.deliverable curated problem tell".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
@@ -48,7 +48,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         parent_reply = target.role == "parent" and state[target.lane].parent == lane
         ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
         return None if ok else f"{subject} is outside this run's lane"
-    if kind in ("task.updated", "task.evidence"):
+    if kind == "task.updated":
         if not isinstance(target := subjects.get(subject), Task):
             return f"{subject} is not a task"
         if not ((local and not data.get("run")) or bool(lane and lane == target.lane)):
@@ -311,8 +311,6 @@ class Daemon:
                     extra: dict[str, Any] = {"runs": runs, "generation": gen}
                     if found.open and (blk := hosts.blocked_by(self.state, found)):
                         extra["blocked_by"] = blk
-                    if cs := contract.summary(self.state, found):
-                        extra["contract"] = cs
                     return asdict(found) | extra
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
@@ -358,13 +356,6 @@ class Daemon:
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
-        if kind == "task.evidence":
-            spec = contract.check_spec(state[subject], data["check"])
-            return {
-                "seq": state.seq,
-                "check": data["check"],
-                "result": contract.check_result(state, state[subject], spec) if spec else {},
-            }
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
