@@ -529,7 +529,7 @@ def fence_dependents(state: State, event: Event, roots: Collection[str], *, reop
 
 
 def child_nodes(state: State, work: Task, after_id: str | None = None) -> list[Task]:
-    ids = [*(work.needs.get("checks") or ()), *([r] if (r := work.needs.get("review")) else ())]
+    ids = list(work.needs.get("children") or ())
     ids = ids[ids.index(after_id) + 1 :] if after_id in ids else ids
     return [t for i in ids if isinstance(t := state.subjects.get(i), Task)]
 
