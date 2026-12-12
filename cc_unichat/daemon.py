@@ -201,26 +201,17 @@ class Daemon:
             raise RuntimeError(STARTING)
         if done is None and kind not in ("deadline.fired", "daemon.started", "host.woke"):
             self.drain()
-        return self.append(kind, subject, data, done, queued)
+        return self.append(Event(0, self.now(), kind, subject, data), done, queued)
 
-    def append(
-        self,
-        kind: str,
-        subject: str,
-        data: Mapping[str, Any],
-        done: str | None,
-        queued: int | None,
-        at: float | None = None,
-    ) -> State:
-        now = self.now() if at is None else at
-        if (drift := now - time.monotonic()) - self.drift > SLEPT:
+    def append(self, event: Event, done: str | None = None, queued: int | None = None) -> State:
+        if (drift := event.at - time.monotonic()) - self.drift > SLEPT:
             self.drift = drift
-            self.append("host.woke", "host", {}, None, None, at=now)
+            self.append(Event(0, event.at, "host.woke", "host", {}))
         self.drift = drift
         before = self.state
-        self.state, outbox = self.log.append(before, now, kind, subject, data, done, queued)
+        self.state, outbox = self.log.append(before, event.at, event.kind, event.subject, event.data, done, queued)
         for watch in self.watchers:
-            watch(before, self.state, Event(self.state.seq, now, kind, subject, data))
+            watch(before, self.state, Event(self.state.seq, event.at, event.kind, event.subject, event.data))
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
@@ -346,8 +337,7 @@ class Daemon:
                 return {"refused": NAMELESS.format(subject)}
             subject = found
         at = self.now()
-        why = refusal(self.state, {**request, "subject": subject, "data": data}, local=local, at=at)
-        if why is not None:
+        if (why := refusal(self.state, {**request, "subject": subject, "data": data}, local=local, at=at)) is not None:
             return {"refused": why}
         trial = Event(self.state.seq + 1, at, kind, subject, json.loads(json.dumps(data)))
         try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
@@ -357,7 +347,7 @@ class Daemon:
             refused = {"signature": f"{kind}:{type(error).__name__}", "kind": kind, "data": data, "error": detail}
             self.submit("tool.refused", subject, refused)
             return {"refused": f"{kind} {subject} cannot be applied: {detail}"}
-        state = self.append(kind, subject, data, None, None, at=at)
+        state = self.append(Event(0, at, kind, subject, data))
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}

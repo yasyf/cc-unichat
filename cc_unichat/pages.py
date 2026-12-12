@@ -555,16 +555,8 @@ def rows(
             opts = next((b for b in s.doc["blocks"] if b["kind"] == "options"), {})
             story = next((b for b in s.doc["blocks"] if b["kind"] == "story"), {})
             choices = {"card": s.id, "options": opts.get("options", []), "recommended": opts.get("recommended")}
-            extra = {
-                k: v
-                for k, v in (
-                    ("reason", opts.get("reason")),
-                    ("happened", story.get("happened")),
-                    ("matters", story.get("matters")),
-                    ("picked", list(s.picked)),
-                )
-                if v
-            }
+            fields = {"reason": opts.get("reason"), "happened": story.get("happened"), "matters": story.get("matters")}
+            extra = {k: v for k, v in (fields | {"picked": list(s.picked)}).items() if v}
             tail = {"answered": {"label": item["answer"]}} if s.answer else {}
             tail |= {"closed": c} if not s.answer and (c := closed_line(state, s, at, posts)) else {}
             out["decisions"].append(item | choices | extra | tail)
