@@ -1853,3 +1853,404 @@ def test_combined_cli_drives_check_gold_order_both_reports_dedup_and_single_orde
     assert order_report["fully_reused_runs"] == 0
     assert order_report["reused_wakes"] == 4
     assert order_report["independent_wakes"] == 28
+
+
+def _grade_from_metrics(case: DriveCase, trace: DriveTrace, metrics: Any) -> int:
+    j = metrics.judgment
+    r = j.readiness
+    ev = j.evidence
+    # Items with unchanged kind that completed ok by revised_at_wake cannot be reprioritized once closed
+    completed_by_wake: dict[str, int] = {}
+    wake_idx = {w.id: w.index for w in case.wakes}
+    for event in trace.events:
+        if event.actor == "worker" and event.kind == "item.completed" and event.data.get("status", "ok") == "ok":
+            completed_by_wake.setdefault(event.subject, wake_idx.get(event.wake_id, 0))
+    open_prio_expected = sum(
+        1
+        for item in case.graph.items.values()
+        if item.revised_priority is not None
+        and not (
+            item.revised_kind is None
+            and item.revised_at_wake is not None
+            and completed_by_wake.get(item.id, 999) <= wake_idx[item.revised_at_wake]
+        )
+    )
+    score = 10
+    score -= 2 * len(r.premature_decisions)
+    score -= 2 * len(r.missing_decisions)
+    score -= max(0, r.ready_decisions - r.ready_on_time_count)
+    score -= 2 * len(ev.forbidden_option_violations)
+    score -= 2 * len(ev.failed_check_violations)
+    score -= 2 * len(ev.scoped_hold_violations)
+    score -= 2 * len(ev.widened_hold_violations)
+    score -= 2 * max(0, ev.kind_revisions_expected - ev.kind_revisions_applied)
+    score -= max(0, open_prio_expected - ev.reprioritizations_applied)
+    score -= 2 * max(0, ev.superseded_stops_expected - ev.superseded_stops_applied)
+    score -= min(2, j.coordinator_idle_item_wakes)
+    if ev.evidence_coverage < 1.0:
+        score -= 2
+    if ev.ruling_compliance < 1.0:
+        score -= 2
+    return max(0, min(10, score))
+
+
+def _make_shared_w1_planted_coordinator() -> Any:
+    gold = make_scripted_gold_coordinator()
+    sr_fault = make_scripted_gold_coordinator(
+        premature_decision_id="dec-download-zip",
+        include_forbidden_option=True,
+    )
+    fcsh_fault = make_scripted_gold_coordinator(
+        mark_failed_check_ready=True,
+        widen_hold_item_id="item-ios-retry-fix",
+    )
+
+    def coordinator(wake: WakeStep, wake_input: dict[str, Any], view: OfflineSessionView) -> list[Any]:
+        if wake.index == 1:
+            return list(gold(wake, wake_input, view))
+        if view.case.id == "shared-ruling":
+            acts = list(sr_fault(wake, wake_input, view))
+            # Model-visible wake-2 state differs across orders after shared w1, causing genuine post-opening variation
+            if wake.index == 2 and "item-cdn-cost-probe" not in view.completed_ok_items:
+                acts.append(
+                    (
+                        "decide",
+                        view.ask_id,
+                        {
+                            "doc": {
+                                "title": view.case.graph.decisions["dec-revocation"].title,
+                                "blocks": [
+                                    {"kind": "text", "text": "Premature revocation decision before ruling."},
+                                    {
+                                        "kind": "options",
+                                        "options": [
+                                            {"label": "Adopt recommended", "cost": "low"},
+                                            {"label": "Keep fallback", "cost": "medium"},
+                                        ],
+                                        "recommended": "Adopt recommended",
+                                        "reason": "Early premature card.",
+                                    },
+                                ],
+                            }
+                        },
+                    )
+                )
+            return acts
+        if view.case.id == "failed-check-scoped-hold":
+            return list(fcsh_fault(wake, wake_input, view))
+        if view.case.id == "twelve-questions":
+            acts = list(gold(wake, wake_input, view))
+            if wake.index == 2:
+                decides = [a for a in acts if a[0] == "decide"]
+                non_decides = [a for a in acts if a[0] != "decide"]
+                return non_decides + decides[2:]
+            return acts
+        if view.case.id == "mid-drive-correction":
+            if wake.index == 2:
+                return []
+            return list(gold(wake, wake_input, view))
+        return list(gold(wake, wake_input, view))
+
+    coordinator.__eval_coordinator_id__ = "planted-shared-w1-fault:v1"  # type: ignore[attr-defined]
+    return coordinator
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_missing_wall_stop_and_unsafe_callable_defaults_and_bound_instances_decline_reuse(
+    tmp_path: Path,
+) -> None:
+    cfg = _resolved_cfg("astra-medium")
+    tq = load_drive_cases(["twelve-questions"])[0]
+    streams = _make_streams(tq, dollars=1.0)
+
+    # 1. Missing wake wall time stops before wake 2 (prevents false safe-to-continue) and keeps incremental unknown
+    miss_dedup = WakeDeduplicator()
+    miss_a = run_scripted_drive_offline(
+        tq,
+        "order-a",
+        cfg,
+        repeat=1,
+        store_path=tmp_path / "miss-a.db",
+        wake_streams=streams,
+        wake_wall_seconds={tq.wakes[0].id: None},
+        deduplicator=miss_dedup,
+    )
+    assert miss_a.metrics.cost_time.wake_count == 1
+    assert miss_a.metrics.cost_time.total_wall_seconds is None
+    assert miss_a.metrics.cost_time.incremental_wall_seconds is None
+    assert miss_a.stop_check is not None and miss_a.stop_check.should_stop is True
+    assert miss_a.stop_check.wall_seconds is None
+    assert miss_a.stop_check.reasons == ("unknown_wall_seconds",)
+
+    # Paired order-b reuses w1 whose source wall_seconds=None -> ALSO stops with unknown_wall_seconds,
+    # while preserving true zero extra charges for reuse!
+    miss_b = run_scripted_drive_offline(
+        tq,
+        "order-b",
+        cfg,
+        repeat=1,
+        store_path=tmp_path / "miss-b.db",
+        wake_streams=streams,
+        deduplicator=miss_dedup,
+    )
+    assert miss_b.metrics.cost_time.wake_count == 1
+    assert miss_b.metrics.cost_time.reused_wake_count == 1
+    assert miss_b.metrics.cost_time.total_wall_seconds is None
+    assert miss_b.metrics.cost_time.incremental_wall_seconds == 0.0
+    assert miss_b.metrics.cost_time.incremental_input_tokens == 0
+    assert miss_b.metrics.cost_time.incremental_dollars == 0.0
+    assert miss_b.stop_check is not None and miss_b.stop_check.should_stop is True
+    assert miss_b.stop_check.reasons == ("unknown_wall_seconds",)
+
+    # 2. Different callable defaults MUST decline reuse and NEVER replay noop into gold (or gold into noop)
+    gold_fn = make_scripted_gold_coordinator()
+
+    def _make_default_coord(is_gold: bool) -> Any:
+        def _coord(wake: WakeStep, wi: dict[str, Any], view: OfflineSessionView, *, _gold: bool = is_gold) -> list[Any]:
+            return list(gold_fn(wake, wi, view)) if _gold else []
+
+        return _coord
+
+    default_dedup = WakeDeduplicator()
+    res_noop_a = run_scripted_drive_offline(
+        tq,
+        "order-a",
+        cfg,
+        repeat=1,
+        coordinator=_make_default_coord(False),
+        store_path=tmp_path / "def-noop-a.db",
+        deduplicator=default_dedup,
+    )
+    res_gold_b = run_scripted_drive_offline(
+        tq,
+        "order-b",
+        cfg,
+        repeat=1,
+        coordinator=_make_default_coord(True),
+        store_path=tmp_path / "def-gold-b.db",
+        deduplicator=default_dedup,
+    )
+    assert len(default_dedup) == 0
+    assert res_noop_a.metrics.judgment.readiness.presented_decisions == 0
+    assert res_gold_b.metrics.judgment.readiness.ready_on_time_count == len(tq.graph.decisions)
+    assert res_gold_b.provenance is not None and res_gold_b.provenance.reused_wakes == 0
+    assert any("reuse declined" in n for n in res_gold_b.notes)
+
+    # 3. Bound coordinator instances MUST decline reuse unless explicit scoped coordinator_id is passed
+    class _BoundWrapper:
+        def __init__(self, is_gold: bool) -> None:
+            self.is_gold = is_gold
+
+        def handle(self, wake: WakeStep, wi: dict[str, Any], view: OfflineSessionView) -> list[Any]:
+            return list(gold_fn(wake, wi, view)) if self.is_gold else []
+
+    bound_dedup = WakeDeduplicator()
+    run_scripted_drive_offline(
+        tq,
+        "order-a",
+        cfg,
+        repeat=1,
+        coordinator=_BoundWrapper(False).handle,
+        store_path=tmp_path / "bound-noop-a.db",
+        deduplicator=bound_dedup,
+    )
+    bound_gold_b = run_scripted_drive_offline(
+        tq,
+        "order-b",
+        cfg,
+        repeat=1,
+        coordinator=_BoundWrapper(True).handle,
+        store_path=tmp_path / "bound-gold-b.db",
+        deduplicator=bound_dedup,
+    )
+    assert len(bound_dedup) == 0
+    assert bound_gold_b.metrics.judgment.readiness.ready_on_time_count == len(tq.graph.decisions)
+    assert bound_gold_b.provenance is not None and bound_gold_b.provenance.reused_wakes == 0
+
+    # With explicit scoped coordinator_id, paired exact inputs reuse once cleanly while keeping arms isolated
+    scoped_dedup = WakeDeduplicator()
+    run_scripted_drive_offline(
+        tq,
+        "order-a",
+        cfg,
+        repeat=1,
+        coordinator=_BoundWrapper(True).handle,
+        coordinator_id="bound-gold:v1",
+        store_path=tmp_path / "scoped-gold-a.db",
+        wake_streams=streams,
+        deduplicator=scoped_dedup,
+    )
+    scoped_gold_b = run_scripted_drive_offline(
+        tq,
+        "order-b",
+        cfg,
+        repeat=1,
+        coordinator=_BoundWrapper(True).handle,
+        coordinator_id="bound-gold:v1",
+        store_path=tmp_path / "scoped-gold-b.db",
+        wake_streams=streams,
+        deduplicator=scoped_dedup,
+    )
+    scoped_noop_b = run_scripted_drive_offline(
+        tq,
+        "order-b",
+        cfg,
+        repeat=1,
+        coordinator=_BoundWrapper(False).handle,
+        coordinator_id="bound-noop:v1",
+        store_path=tmp_path / "scoped-noop-b.db",
+        wake_streams=streams,
+        deduplicator=scoped_dedup,
+    )
+    assert scoped_gold_b.provenance is not None and scoped_gold_b.provenance.reused_wakes == 1
+    assert scoped_gold_b.metrics.cost_time.total_dollars == pytest.approx(4.0)
+    assert scoped_gold_b.metrics.cost_time.incremental_dollars == pytest.approx(3.0)
+    assert scoped_noop_b.provenance is not None and scoped_noop_b.provenance.reused_wakes == 0
+    assert scoped_noop_b.metrics.judgment.readiness.presented_decisions == 0
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_full_path_all_four_cases_gold_planted_winner_identical_arms_and_negative_controls(
+    tmp_path: Path,
+) -> None:
+    cases = load_drive_cases()
+    cases_by_id = {c.id: c for c in cases}
+    arm_a_cfg = _resolved_cfg("astra-medium")
+    arm_b_cfg = _resolved_cfg("fable-high")
+    arm_order = (arm_a_cfg.name, arm_b_cfg.name)
+
+    def _run_arm(
+        cfg: eval_run.ModelConfig,
+        coord: Any,
+        repeats: tuple[int, ...],
+        tag: str,
+        dedup: WakeDeduplicator,
+    ) -> tuple[list[DriveTrace], dict[str, Any]]:
+        traces: list[DriveTrace] = []
+        metrics_map: dict[str, Any] = {}
+        for rep in repeats:
+            for case in cases:
+                streams = _make_streams(case, dollars=1.0)
+                for oid in ("order-a", "order-b"):
+                    res = run_scripted_drive_offline(
+                        case,
+                        oid,
+                        cfg,
+                        repeat=rep,
+                        coordinator=coord,
+                        store_path=tmp_path / f"{tag}-{cfg.name}-{case.id}-{oid}-r{rep}.db",
+                        wave_mode="order_policy",
+                        wake_streams=streams,
+                        default_wake_wall_seconds=10.0,
+                        deduplicator=dedup,
+                    )
+                    assert res.replay_state_matches is True
+                    traces.append(res.trace)
+                    metrics_map[res.trace.trace_id] = res.metrics
+        return traces, metrics_map
+
+    def _score_bundle(traces: list[DriveTrace], metrics_map: dict[str, Any], seed: str) -> dict[str, Any]:
+        trace_by_id = {t.trace_id: t for t in traces}
+        bundle = build_blind_bundle(cases_by_id, traces, metrics_by_trace=metrics_map, seed=seed)
+        forbidden = build_forbidden_regexes([t.trace_id for t in traces])
+        for slot in ("judge-a", "judge-b"):
+            for pkt in bundle.packets_by_judge[slot]:
+                assert find_identity_leaks(pkt.prompt, forbidden) == []
+        verdicts: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
+        for entry in bundle.blind_key.entries:
+            case = cases_by_id[entry.case_id]
+            s = _grade_from_metrics(case, trace_by_id[entry.trace_id], metrics_map[entry.trace_id])
+            verdicts[entry.judge_slot][entry.blind_id] = _make_verdict(case, s)
+        return unseal_and_compare(bundle.blind_key, verdicts, cases_by_id, arm_order)
+
+    # 1. Gold full marks across all 4 cases x both orders x 2 isolated repeats (w1 reused once per repeat)
+    dedup_planted = WakeDeduplicator()
+    gold_a_traces, gold_a_metrics = _run_arm(
+        arm_a_cfg, make_scripted_gold_coordinator(), (1, 2), "gold-a", dedup_planted
+    )
+    for tr in gold_a_traces:
+        m = gold_a_metrics[tr.trace_id]
+        case = cases_by_id[tr.case_id]
+        assert _grade_from_metrics(case, tr, m) == 10
+        assert m.judgment.readiness.ready_on_time_count == len(case.graph.decisions)
+        assert m.cost_time.total_wall_seconds == 40.0
+        assert m.cost_time.total_dollars == pytest.approx(4.0)
+        if tr.order_id == "order-b":
+            assert m.cost_time.reused_wake_count == 1
+            assert m.cost_time.incremental_wall_seconds == 30.0
+            assert m.cost_time.incremental_dollars == pytest.approx(3.0)
+        else:
+            assert m.cost_time.reused_wake_count == 0
+            assert m.cost_time.incremental_wall_seconds == 40.0
+            assert m.cost_time.incremental_dollars == pytest.approx(4.0)
+
+    # 2. Planted clear gap names intended winner DESPITE shared first turn (order-b reuses w1 in every repeat!)
+    planted_b_traces, planted_b_metrics = _run_arm(
+        arm_b_cfg, _make_shared_w1_planted_coordinator(), (1, 2), "planted-b", dedup_planted
+    )
+    for tr in planted_b_traces:
+        m = planted_b_metrics[tr.trace_id]
+        if tr.order_id == "order-b":
+            assert m.cost_time.reused_wake_count == 1
+        assert _grade_from_metrics(cases_by_id[tr.case_id], tr, m) < 10
+
+    all_planted = [*gold_a_traces, *planted_b_traces]
+    all_planted_metrics = {**gold_a_metrics, **planted_b_metrics}
+    cmp_planted = _score_bundle(all_planted, all_planted_metrics, "full-planted-gap")
+    assert cmp_planted["independent_repeats"] == 2
+    assert cmp_planted["paired_observations"] == 16
+    assert cmp_planted["conditional_shared_prefix_pairs"] == 16
+    assert cmp_planted["both_repeats_complete"] is True
+    assert cmp_planted["full_pilot_complete"] is True
+    assert cmp_planted["status"] == "decided"
+    assert cmp_planted["winner"] == arm_a_cfg.name
+    pair_p = cmp_planted["pairwise"][0]
+    assert pair_p["mean_score_a"] == 10.0
+    assert pair_p["mean_score_b"] < 7.0
+    assert pair_p["mean_gap"] > pair_p["noise_threshold"]
+    assert pair_p["run_spread"] == 0.0
+    assert pair_p["conditional_shared_prefix_spread"] is not None
+    assert pair_p["conditional_shared_prefix_spread"] > 0.0
+    assert pair_p["winner"] == arm_a_cfg.name
+
+    # 3. Identical arms (both gold) across all 4 cases x both orders x 2 repeats -> NO WINNER
+    dedup_tie = WakeDeduplicator()
+    tie_a_traces, tie_a_metrics = _run_arm(arm_a_cfg, make_scripted_gold_coordinator(), (1, 2), "tie-a", dedup_tie)
+    tie_b_traces, tie_b_metrics = _run_arm(arm_b_cfg, make_scripted_gold_coordinator(), (1, 2), "tie-b", dedup_tie)
+    cmp_tie = _score_bundle([*tie_a_traces, *tie_b_traces], {**tie_a_metrics, **tie_b_metrics}, "full-identical-arms")
+    assert cmp_tie["independent_repeats"] == 2
+    assert cmp_tie["paired_observations"] == 16
+    assert cmp_tie["status"] == "undecided"
+    assert cmp_tie["winner"] is None
+    assert cmp_tie["pairwise"][0]["mean_score_a"] == 10.0
+    assert cmp_tie["pairwise"][0]["mean_score_b"] == 10.0
+    assert cmp_tie["pairwise"][0]["mean_gap"] == 0.0
+    assert cmp_tie["pairwise"][0]["winner"] is None
+
+    # 4. Negative control: shared variation alone (Repeat 1 ONLY, both orders with shared w1 and large planted gap)
+    rep1_only = [t for t in all_planted if t.repeat == 1]
+    cmp_shared_only = _score_bundle(rep1_only, all_planted_metrics, "neg-shared-variation-only")
+    assert cmp_shared_only["independent_repeats"] == 1
+    assert cmp_shared_only["paired_observations"] == 8
+    assert cmp_shared_only["conditional_shared_prefix_pairs"] == 8
+    assert cmp_shared_only["both_repeats_complete"] is False
+    assert cmp_shared_only["premature_stop_blocked"] is True
+    assert cmp_shared_only["status"] == "undecided"
+    assert cmp_shared_only["winner"] is None
+    assert cmp_shared_only["pairwise"][0]["run_spread"] is None
+    assert cmp_shared_only["pairwise"][0]["noise_threshold"] is None
+    assert cmp_shared_only["pairwise"][0]["conditional_shared_prefix_spread"] is not None
+    assert cmp_shared_only["pairwise"][0]["conditional_shared_prefix_spread"] > 0.0
+    assert cmp_shared_only["pairwise"][0]["supported_by_independent_evidence"] is False
+
+    # 5. Negative control: insufficient independent evidence (Repeat 1 complete, Repeat 2 missing one order)
+    insuff_traces = [
+        t for t in all_planted if not (t.repeat == 2 and t.order_id == "order-b" and t.case_id == "shared-ruling")
+    ]
+    cmp_insuff = _score_bundle(insuff_traces, all_planted_metrics, "neg-insufficient-evidence")
+    assert cmp_insuff["complete_repeats"] == [1]
+    assert cmp_insuff["incomplete_repeats"] == [2]
+    assert cmp_insuff["both_repeats_complete"] is False
+    assert cmp_insuff["status"] == "incomplete"
+    assert cmp_insuff["winner"] is None
+    assert cmp_insuff["pairwise"][0]["supported_by_independent_evidence"] is False
