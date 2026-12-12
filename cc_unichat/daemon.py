@@ -337,7 +337,8 @@ class Daemon:
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
             subject = found
-        if why := refusal(self.state, {**request, "subject": subject, "data": data}, local=local, at=self.now()):
+        why = refusal(self.state, {**request, "subject": subject, "data": data}, local=local, at=self.now())
+        if why is not None:
             return {"refused": why}
         trial = Event(self.state.seq + 1, self.now(), kind, subject, json.loads(json.dumps(data)))
         try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
