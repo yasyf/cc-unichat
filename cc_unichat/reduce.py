@@ -582,7 +582,7 @@ def finish_task_run(
         cid = task.needs.get("check_id", task.id)
         fail = [{"id": cid, "kind": "check", "status": outcome, "detail": text or outcome}]
         return rework_or_fail(state, event, task, text or f"check {cid} {outcome}", fail, reworkable=True)
-    if run.role != task.role or outcome != "ok":
+    if run.role != task.role:
         detail = text or f"reviewer {run.id} ended {outcome}"
         return rework_or_fail(
             state,
@@ -595,6 +595,13 @@ def finish_task_run(
     from . import drive
 
     ok, reworkable, summary, fails = drive.evaluate_verdict(task, data, text)
+    if outcome != "ok":
+        if not ok and reworkable:
+            return rework_or_fail(state, event, task, summary, fails, reworkable=True)
+        detail = text or f"reviewer {run.id} ended {outcome}"
+        state, ce = close_item_nodes(state, event, task, outcome, detail)
+        state, more = complete_task(state, event, task, outcome, why=detail)
+        return state, [*ce, *more]
     if ok:
         return complete_task(state, event, replace(task, needs={**task.needs, "verdict": summary}), "ok")
     return rework_or_fail(state, event, task, summary, fails, reworkable=reworkable)
@@ -681,19 +688,8 @@ def retried(state: State, event: Event, run: Run) -> State:
 
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data = event.data
-    text = data.get("result") if data.get("result") is not None else reason
-    t = state.subjects.get(run.about)
-    infra_rev = (
-        outcome == "failed"
-        and isinstance(t, Task)
-        and t.open
-        and not run_fenced(state, run)
-        and t.needs.get("node") == "review"
-        and run.role == t.role
-        and not data.get("verdict")
-    )
-    outcome = "lost" if infra_rev else outcome
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
+    text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
     state = state.put(replace(run, finished=event.at, context=data.get("context", run.context)))
     match run.role:
@@ -726,10 +722,15 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     tried = [r.outcome for r in state.of(Run) if r.about == task.id and not run_fenced(state, r)].count(
                         outcome
                     )
-                    lost = outcome == "lost"
-                    kept = lost and host(run) == "remote" and not infra_rev
+                    lost, rev_retry = outcome == "lost", False
+                    if outcome == "failed" and task.needs.get("node") == "review" and run.role == task.role:
+                        from . import drive
+
+                        ok, reworkable, _, _ = drive.evaluate_verdict(task, data, text)
+                        rev_retry = not (not ok and reworkable)
+                    kept = lost and host(run) == "remote"
                     state = state.defect(f"host.lost:{host(run)}") if lost else state
-                    if tried == 1 and (outcome == "unstarted" or lost):
+                    if tried == 1 and (outcome == "unstarted" or lost or rev_retry):
                         state = state.put(replace(task, wait=OWNER))
                     else:
                         state, effects = finish_task_run(state, event, task, run, outcome, text, data)

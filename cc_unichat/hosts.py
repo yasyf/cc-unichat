@@ -53,16 +53,18 @@ def run_fenced(state: State, run: Run) -> bool:
     return isinstance(t := state.subjects.get(run.about), Task) and seq(run.id) < t.needs.get("fence_seq", 0)
 
 
-def latest_run(state: State, task_id: str) -> Run | None:
-    if not isinstance(t := state.subjects.get(task_id), Task) or t.open:
-        return None
+def task_runs(state: State, task_id: str, *, allow_open: bool = False) -> list[Run]:
+    if not isinstance(t := state.subjects.get(task_id), Task) or (t.open and not allow_open):
+        return []
     fence = t.needs.get("fence_seq", 0)
-    runs = [
-        r
-        for r in state.of(Run)
-        if r.about == task_id and r.role != "judge" and r.finished is not None and seq(r.id) >= fence
-    ]
-    return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
+    return sorted(
+        (
+            r
+            for r in state.of(Run)
+            if r.about == task_id and r.role != "judge" and r.finished is not None and seq(r.id) >= fence
+        ),
+        key=lambda r: (r.finished or 0.0, seq(r.id)),
+    )
 
 
 def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
@@ -141,6 +143,10 @@ def queued(state: State) -> list[Task]:
     )
 
 
+def attempt_rows(runs: list[Run]) -> list[dict[str, Any]]:
+    return [{"run": r.id, "outcome": r.outcome, "result": r.result} for r in runs]
+
+
 def node_result(task: Task, run: Run | None, fail_out: str) -> tuple[str | None, str | None, bool]:
     advised = task.needs.get("advised")
     out = fail_out if advised and task.outcome == "ok" else task.outcome
@@ -148,7 +154,9 @@ def node_result(task: Task, run: Run | None, fail_out: str) -> tuple[str | None,
     return out, run.result if run and run.result is not None else (task.why or detail), bool(advised)
 
 
-def item_results(state: State, node: Task) -> tuple[Task, Run | None, list[dict[str, Any]], int] | None:
+def item_results(
+    state: State, node: Task, *, include_attempts: bool = False
+) -> tuple[Task, list[Run], list[dict[str, Any]], int] | None:
     kind = node.needs.get("node")
     gated = kind in ("check", "review")
     work = state.subjects.get(node.needs.get("work") or "") if gated else node
@@ -162,12 +170,13 @@ def item_results(state: State, node: Task) -> tuple[Task, Run | None, list[dict[
         if node.id not in cids:
             return None
         cids = cids[: cids.index(node.id) + 1]
-    checks: list[dict[str, Any]] = []
+    allow_open, checks = include_attempts and node.open, []
     for cid in cids:
         c = state.subjects.get(cid)
-        if not isinstance(c, Task) or c.open or c.needs.get("round", 0) != rnd:
+        if not isinstance(c, Task) or (c.open and not allow_open) or c.needs.get("round", 0) != rnd:
             continue
-        cr = latest_run(state, c.id)
+        cruns = task_runs(state, c.id, allow_open=allow_open)
+        cr = cruns[-1] if cruns else None
         out, res, adv = node_result(c, cr, "failed")
         if cr is None and not adv:
             continue
@@ -178,16 +187,20 @@ def item_results(state: State, node: Task) -> tuple[Task, Run | None, list[dict[
             "run": cr.id if cr else None,
             "result": res,
         }
-        checks.append(row | ({"advised": True} if adv else {}))
-    return work, latest_run(state, work.id), checks, len(cids)
+        row |= ({"advised": True} if adv else {}) | (
+            {"attempts": attempt_rows(cruns)} if include_attempts and len(cruns) > 1 else {}
+        )
+        checks.append(row)
+    return work, task_runs(state, work.id, allow_open=allow_open), checks, len(cids)
 
 
 def verified_evidence(state: State, dep: Task, *, allow_unverified: bool = False) -> dict[str, Any] | None:
-    if (got := item_results(state, dep)) is None or got[1] is None:
+    if (got := item_results(state, dep, include_attempts=allow_unverified)) is None or not got[1]:
         return None
-    work, wrun, checks, expected = got
-    kind = dep.needs.get("node")
-    rev_run = latest_run(state, dep.id) if kind == "review" else None
+    work, wruns, checks, expected = got
+    wrun, kind = wruns[-1], dep.needs.get("node")
+    rruns = task_runs(state, dep.id, allow_open=allow_unverified and dep.open) if kind == "review" else []
+    rev_run = rruns[-1] if rruns else None
     rev_out, rev_res, dep_adv = node_result(dep, rev_run, "failed" if kind == "check" else "rejected")
     work_ok, dep_ok = work.outcome == "ok" and wrun.outcome == "ok", dep.outcome == "ok" and not dep_adv
     checks_ok = len(checks) == expected and all(c["outcome"] == "ok" and not c.get("advised") for c in checks)
@@ -197,6 +210,7 @@ def verified_evidence(state: State, dep: Task, *, allow_unverified: bool = False
     verified = work_ok and dep_ok and checks_ok and rev_ok
     if not (work_ok and (dep_ok or dep_adv) and checks_ready and rev_ready) and not allow_unverified:
         return None
+    has_multi = allow_unverified and (len(wruns) > 1 or any("attempts" in c for c in checks) or len(rruns) > 1)
     row: dict[str, Any] = {
         "id": work.id,
         "kind": "task",
@@ -206,9 +220,11 @@ def verified_evidence(state: State, dep: Task, *, allow_unverified: bool = False
         "run": wrun.id,
         "result": wrun.result,
     }
+    if allow_unverified and len(wruns) > 1:
+        row["attempts"] = attempt_rows(wruns)
     if dep.id != work.id:
         row |= {"gate": dep.id} | ({"checks": checks} if checks else {})
-        if not verified and rev_out != "ok":
+        if not verified and rev_out not in (None, "ok"):
             row["gate_outcome"] = rev_out
     if kind == "review" and (rev_run is not None or dep_adv):
         rev: dict[str, Any] = {
@@ -218,8 +234,11 @@ def verified_evidence(state: State, dep: Task, *, allow_unverified: bool = False
             "run": rev_run.id if rev_run else None,
         }
         rev |= {k: v for k, v in (("verdict", dep.needs.get("verdict")), ("result", rev_res)) if v is not None}
-        row["review"] = rev | ({"advised": True} if dep_adv else {})
-    return row if verified else row | {"unverified": True}
+        rev |= ({"advised": True} if dep_adv else {}) | (
+            {"attempts": attempt_rows(rruns)} if allow_unverified and len(rruns) > 1 else {}
+        )
+        row["review"] = rev
+    return row | {"unverified": True} if (not verified or has_multi) else row
 
 
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
@@ -227,7 +246,7 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
     always = set(task.needs.get("always_after") or ())
     for d in deps(task):
         match state.subjects.get(d):
-            case Task(wait=None) as dep:
+            case Task() as dep if not dep.open or (d in always and failed_ancestor(state, dep)):
                 if row := verified_evidence(state, dep, allow_unverified=d in always):
                     rows.append(row)
             case Decision(wait=None, answer=str() as ans, closed=None) as dec:

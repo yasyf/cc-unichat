@@ -72,7 +72,8 @@ def scrub(v: Any) -> Any:
 
 def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
     """Build isolated reviewer input: artifact, criteria, and check results only."""
-    work, last, rows, _ = item_results(state, review_task) or (None, None, [], 0)
+    work, wruns, rows, _ = item_results(state, review_task) or (None, [], [], 0)
+    last = wruns[-1] if wruns else None
     raw = last.result if last and last.outcome == "ok" and work and work.outcome == "ok" else None
     if isinstance(raw, str):
         try:
