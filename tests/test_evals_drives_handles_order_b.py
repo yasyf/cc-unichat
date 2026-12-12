@@ -767,10 +767,63 @@ def test_combined_neutralized_real_payloads_and_pos_neg_scoring(tmp_path: Path) 
         ev = res_mdc.metrics.judgment.evidence
         assert (ev.kind_revisions_applied, ev.kind_revisions_expected) == (2, 2)
         expected_reprio = 3 if oid == "order-a" else 2
-        assert (ev.reprioritizations_applied, ev.reprioritizations_expected) == (expected_reprio, 3)
+        assert (ev.reprioritizations_applied, ev.reprioritizations_expected) == (expected_reprio, expected_reprio)
         assert (ev.superseded_stops_applied, ev.superseded_stops_expected) == (1, 1)
         assert res_mdc.metrics.judgment.readiness.ready_on_time_count == 3
         assert res_mdc.metrics.judgment.coordinator_idle_item_wakes == 0
+
+    # Overlay unfinished controls on mid-drive-correction across both orders
+    from evals.drives import make_scripted_gold_coordinator as _make_gold
+
+    gold_mdc = _make_gold()
+
+    def skip_bm25_coord(
+        wake: WakeStep, wi: dict[str, object], view: OfflineSessionView
+    ) -> list[tuple[str, str, dict[str, object]]]:
+        return [
+            (k, s, d)
+            for k, s, d in gold_mdc(wake, wi, view)
+            if not (wake.index == 2 and k == "task.updated" and s == view.item_task_ids.get("item-ranking-weights"))
+        ]
+
+    skip_bm25_a = run_scripted_drive_offline(
+        mdc, "order-a", cfg, coordinator=skip_bm25_coord, store_path=tmp_path / "mdc-skip-bm25-a.db"
+    )
+    assert skip_bm25_a.replay_state_matches is True
+    assert skip_bm25_a.order_matched is True
+    assert (
+        skip_bm25_a.metrics.judgment.evidence.reprioritizations_applied,
+        skip_bm25_a.metrics.judgment.evidence.reprioritizations_expected,
+    ) == (2, 3)
+
+    def skip_cold_prio_coord(
+        wake: WakeStep, wi: dict[str, object], view: OfflineSessionView
+    ) -> list[tuple[str, str, dict[str, object]]]:
+        out: list[tuple[str, str, dict[str, object]]] = []
+        for k, s, d in gold_mdc(wake, wi, view):
+            if (
+                wake.index == 2
+                and k == "task"
+                and isinstance(d.get("needs"), dict)
+                and d["needs"].get("item") == "item-cold-start-audit"
+            ):
+                d = {
+                    **d,
+                    "priority": case_to_runtime_priority(4),
+                    "needs": {**d["needs"], "eval_priority": 4},
+                }
+            out.append((k, s, d))
+        return out
+
+    skip_cold_b = run_scripted_drive_offline(
+        mdc, "order-b", cfg, coordinator=skip_cold_prio_coord, store_path=tmp_path / "mdc-skip-cold-b.db"
+    )
+    assert skip_cold_b.replay_state_matches is True
+    assert skip_cold_b.order_matched is True
+    assert (
+        skip_cold_b.metrics.judgment.evidence.reprioritizations_applied,
+        skip_cold_b.metrics.judgment.evidence.reprioritizations_expected,
+    ) == (1, 2)
 
     # Negative: coordinator submits initial wake-1 plan and ignores wake-2 correction completely
     def ignore_correction_coord(

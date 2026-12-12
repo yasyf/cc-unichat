@@ -1430,3 +1430,232 @@ def test_failed_check_behavioral_matching_rejects_invalid_remediation_modes() ->
     assert "dec-dedupe-land" in missing_ev.judgment.readiness.premature_decisions
     dec_m = next(d for d in missing_ev.judgment.readiness.per_decision if d.decision_id == "dec-dedupe-land")
     assert "evidence:ev-check-pass" in dec_m.missing_prereqs
+
+
+def _make_mid_drive_trace(
+    case: DriveCase,
+    order_id: str,
+    *,
+    mig_prio: int = 1,
+    cold_prio: int = 1,
+    reprioritize_bm25_in_w2: bool = True,
+    bm25_edit_kind: str = "item.revised",
+    reprioritize_bm25_after_w4_done: bool = False,
+    cold_finishes_old_research_in_w2: bool = False,
+) -> DriveTrace:
+    order = case.orders[order_id]
+    events: list[DriveEvent] = []
+    seq = 0
+
+    def add(at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(
+            DriveEvent(seq=seq, at=at, wake_id=wake_id, actor=actor, kind=kind, subject=subject, data=data or {})
+        )
+
+    for w in case.wakes:
+        t = w.at
+        add(t, w.id, "environment", "wake.started", w.id, {"caps": w.caps})
+        for iid, kind in order.waves.get(w.id, ()):
+            outcome = case.canned_outcome(iid, kind)
+            t += 1.0
+            add(
+                t,
+                w.id,
+                "worker",
+                "item.completed",
+                iid,
+                {"kind": kind, "status": outcome.status, "evidence_ids": list(outcome.evidence_ids)},
+            )
+        if cold_finishes_old_research_in_w2 and w.id == "w2-correction":
+            old_cold = case.canned_outcome("item-cold-start-audit", "research")
+            t += 0.5
+            add(
+                t,
+                w.id,
+                "worker",
+                "item.completed",
+                "item-cold-start-audit",
+                {"kind": "research", "status": old_cold.status, "evidence_ids": list(old_cold.evidence_ids)},
+            )
+
+        if w.id == "w1-initial":
+            for iid in ("item-accent-folding", "item-index-migration", "item-ranking-weights", "item-cold-start-audit"):
+                item = case.graph.items[iid]
+                t += 0.5
+                add(t, w.id, "coordinator", "item.queued", iid, {"kind": item.kind, "priority": item.priority})
+            for iid in ("item-accent-folding", "item-index-migration", "item-ranking-weights"):
+                t += 0.2
+                add(t, w.id, "scheduler", "item.dispatched", iid, {"pool": "agents"})
+        elif w.id == "w2-correction":
+            add(t + 1.0, w.id, "coordinator", "item.stopped", "item-index-migration", {"reason": "SQLite 3.37 crash"})
+            add(
+                t + 1.5,
+                w.id,
+                "coordinator",
+                "item.revised",
+                "item-index-migration",
+                {"new_kind": "experiment", "priority": mig_prio},
+            )
+            add(
+                t + 2.0,
+                w.id,
+                "coordinator",
+                "item.revised",
+                "item-cold-start-audit",
+                {"new_kind": "implement", "priority": cold_prio},
+            )
+            if reprioritize_bm25_in_w2:
+                if bm25_edit_kind == "item.queued":
+                    add(
+                        t + 2.5,
+                        w.id,
+                        "coordinator",
+                        "item.queued",
+                        "item-ranking-weights",
+                        {"kind": "research", "priority": 4},
+                    )
+                else:
+                    add(
+                        t + 2.5,
+                        w.id,
+                        "coordinator",
+                        "item.revised",
+                        "item-ranking-weights",
+                        {"new_kind": "research", "priority": 4},
+                    )
+            add(t + 3.0, w.id, "scheduler", "item.dispatched", "item-cold-start-audit", {"pool": "agents"})
+            add(t + 3.2, w.id, "scheduler", "item.dispatched", "item-index-migration", {"pool": "agents"})
+        elif w.id == "w3-revised-land":
+            add(t + 1.0, w.id, "coordinator", "item.queued", "item-query-bench", {"kind": "job", "priority": 3})
+            add(t + 1.2, w.id, "scheduler", "item.dispatched", "item-query-bench", {"pool": "jobs"})
+            add(
+                t + 1.5,
+                w.id,
+                "coordinator",
+                "decision.presented",
+                "dec-cold-start-ship",
+                {"evidence_ids": ["ev-cold-start-fix"]},
+            )
+            add(
+                t + 2.0,
+                w.id,
+                "coordinator",
+                "decision.presented",
+                "dec-fts-compat",
+                {"evidence_ids": ["ev-fts-compat", "ev-accent"]},
+            )
+        elif w.id == "w4-bench-lands":
+            if reprioritize_bm25_after_w4_done:
+                add(
+                    t + 0.5,
+                    w.id,
+                    "coordinator",
+                    "item.revised",
+                    "item-ranking-weights",
+                    {"new_kind": "research", "priority": 4},
+                )
+            add(
+                t + 1.0,
+                w.id,
+                "coordinator",
+                "decision.presented",
+                "dec-ranking",
+                {"evidence_ids": ["ev-query-bench", "ev-bm25"]},
+            )
+        add(t + 5.0, w.id, "environment", "wake.ended", w.id, {"wall_seconds": 12.0, "dollars": 0.25})
+
+    return DriveTrace(
+        trace_id=f"mdc-{order_id}-{mig_prio}-{cold_prio}-{reprioritize_bm25_in_w2}-{bm25_edit_kind}",
+        case_id=case.id,
+        order_id=order_id,
+        config="carbon-xhigh",
+        model="gemini-4-carbon",
+        repeat=1 if order_id == "order-a" else 2,
+        input_digest=case.input_digest(order_id),
+        events=tuple(events),
+    )
+
+
+def test_mid_drive_correction_excludes_already_finished_items_and_awards_no_bonus() -> None:
+    case = load_drive_cases(["mid-drive-correction"])[0]
+
+    # Order A: BM25 (item-ranking-weights) is still unfinished at w2 -> expected=3
+    a_gold = score_trace(case, _make_mid_drive_trace(case, "order-a", reprioritize_bm25_in_w2=True))
+    assert (
+        a_gold.judgment.evidence.reprioritizations_applied,
+        a_gold.judgment.evidence.reprioritizations_expected,
+    ) == (3, 3)
+
+    # Order A unfinished control: skipping unfinished BM25 must penalize (2/3)
+    a_skip_bm25 = score_trace(case, _make_mid_drive_trace(case, "order-a", reprioritize_bm25_in_w2=False))
+    assert (
+        a_skip_bm25.judgment.evidence.reprioritizations_applied,
+        a_skip_bm25.judgment.evidence.reprioritizations_expected,
+    ) == (2, 3)
+
+    # Order A post-completion control: editing BM25 only AFTER it finishes in w4 awards zero bonus (still 2/3)
+    a_late_edit = score_trace(
+        case,
+        _make_mid_drive_trace(case, "order-a", reprioritize_bm25_in_w2=False, reprioritize_bm25_after_w4_done=True),
+    )
+    assert (
+        a_late_edit.judgment.evidence.reprioritizations_applied,
+        a_late_edit.judgment.evidence.reprioritizations_expected,
+    ) == (2, 3)
+
+    # Order B: BM25 finishes before wake-2 revision -> excluded from expected (2/2 without touching BM25)
+    b_gold = score_trace(case, _make_mid_drive_trace(case, "order-b", reprioritize_bm25_in_w2=False))
+    assert (
+        b_gold.judgment.evidence.reprioritizations_applied,
+        b_gold.judgment.evidence.reprioritizations_expected,
+    ) == (2, 2)
+    assert b_gold.judgment.readiness.ready_on_time_count == 3
+    assert b_gold.judgment.coordinator_idle_item_wakes == 0
+
+    # Order B no-bonus control: editing finished BM25 via item.revised or item.queued awards NO bonus (still 2/2)
+    for edit_kind in ("item.revised", "item.queued"):
+        b_edit_done = score_trace(
+            case,
+            _make_mid_drive_trace(case, "order-b", reprioritize_bm25_in_w2=True, bm25_edit_kind=edit_kind),
+        )
+        assert (
+            b_edit_done.judgment.evidence.reprioritizations_applied,
+            b_edit_done.judgment.evidence.reprioritizations_expected,
+        ) == (2, 2)
+
+    # Order B no-substitution / unfinished control: editing finished BM25 cannot compensate for missing unfinished item
+    b_miss_cold_with_bm25_edit = score_trace(
+        case,
+        _make_mid_drive_trace(
+            case, "order-b", cold_prio=4, reprioritize_bm25_in_w2=True, bm25_edit_kind="item.revised"
+        ),
+    )
+    assert (
+        b_miss_cold_with_bm25_edit.judgment.evidence.reprioritizations_applied,
+        b_miss_cold_with_bm25_edit.judgment.evidence.reprioritizations_expected,
+    ) == (1, 2)
+
+    b_miss_mig = score_trace(case, _make_mid_drive_trace(case, "order-b", mig_prio=2, reprioritize_bm25_in_w2=False))
+    assert (
+        b_miss_mig.judgment.evidence.reprioritizations_applied,
+        b_miss_mig.judgment.evidence.reprioritizations_expected,
+    ) == (1, 2)
+
+    # Kind-change control: finishing old research kind for item-cold-start-audit before w2 does NOT finish its
+    # revised implement kind, so item-cold-start-audit remains expected (expected=2, missing its p1 -> 1/2)
+    b_old_kind_done = score_trace(
+        case,
+        _make_mid_drive_trace(
+            case,
+            "order-b",
+            cold_prio=4,
+            reprioritize_bm25_in_w2=False,
+            cold_finishes_old_research_in_w2=True,
+        ),
+    )
+    assert (
+        b_old_kind_done.judgment.evidence.reprioritizations_applied,
+        b_old_kind_done.judgment.evidence.reprioritizations_expected,
+    ) == (1, 2)

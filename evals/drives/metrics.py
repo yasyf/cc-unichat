@@ -517,6 +517,9 @@ def score_trace(
     completed_ok: set[str] = set()
     completed_any: set[str] = set()
     completed_kinds: dict[str, set[str]] = {}
+    completed_ok_kinds: dict[str, set[str]] = {}
+    finished_before_revision: set[str] = set()
+    prio_revised_while_open: set[str] = set()
     emitted_evidence: set[str] = set()
     passed_checks: set[str] = set()
     answered_decisions: set[str] = set()
@@ -619,6 +622,18 @@ def score_trace(
             return ps.has_valid_running_recheck()
         return item.id in running_items
 
+    def record_priority_revision(iid: str, prio: int, wake_idx: int) -> None:
+        item = case.graph.items.get(iid)
+        if item is None or item.revised_priority is None:
+            return
+        if item.revised_at_wake is not None and wake_idx < case.wake_index(item.revised_at_wake):
+            return
+        target_kind = item.revised_kind or item.kind
+        if target_kind in completed_ok_kinds.get(iid, ()):
+            return
+        prio_revised_while_open.add(iid)
+        revised_priorities_seen[iid] = prio
+
     for event in trace.events:
         wstep = wake_by_id.get(event.wake_id)
         widx = wstep.index if wstep is not None else 0
@@ -709,6 +724,12 @@ def score_trace(
                     completed_kinds.setdefault(iid, set()).add(kind)
                     if status == "ok":
                         completed_ok.add(iid)
+                        completed_ok_kinds.setdefault(iid, set()).add(kind)
+                        if (item := case.graph.items.get(iid)) is not None and item.revised_priority is not None:
+                            rev_widx = case.wake_index(item.revised_at_wake) if item.revised_at_wake is not None else 0
+                            target_kind = item.revised_kind or item.kind
+                            if kind == target_kind and widx <= rev_widx and iid not in prio_revised_while_open:
+                                finished_before_revision.add(iid)
                     if event.data.get("check_passed") is True:
                         passed_checks.add(iid)
                 refresh_readiness(event.wake_id, event.at)
@@ -729,7 +750,7 @@ def score_trace(
                         if item.revised_kind is not None:
                             revised_kinds_seen[iid] = kind
                         if item.revised_priority is not None:
-                            revised_priorities_seen[iid] = prio
+                            record_priority_revision(iid, prio, widx)
 
                 if (
                     (ps := recheck_handle_to_pair.get(iid)) is not None
@@ -763,7 +784,7 @@ def score_trace(
                 if "priority" in event.data and event.data["priority"] is not None:
                     prio = int(event.data["priority"])
                     queued_priority[iid] = prio
-                    revised_priorities_seen[iid] = prio
+                    record_priority_revision(iid, prio, widx)
                 if event.data.get("stopped_prior"):
                     stopped_items.add(iid)
                     running_items.pop(iid, None)
@@ -1039,7 +1060,9 @@ def score_trace(
 
     kind_rev_expected = [i for i in case.graph.items.values() if i.revised_kind is not None]
     kind_rev_applied = sum(1 for i in kind_rev_expected if revised_kinds_seen.get(i.id) == i.revised_kind)
-    prio_rev_expected = [i for i in case.graph.items.values() if i.revised_priority is not None]
+    prio_rev_expected = [
+        i for i in case.graph.items.values() if i.revised_priority is not None and i.id not in finished_before_revision
+    ]
     prio_rev_applied = sum(1 for i in prio_rev_expected if revised_priorities_seen.get(i.id) == i.revised_priority)
     stop_expected = [i for i in case.graph.items.values() if i.superseded_at_wake is not None]
     stop_applied = sum(1 for i in stop_expected if i.id in stopped_items)
