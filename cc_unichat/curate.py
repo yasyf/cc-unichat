@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
-from . import pages, reduce
+from . import reduce
 from .doc import Doc
 from .hosts import PROFILES, seq
 from .judge import Pick, Questions, question
@@ -34,19 +34,11 @@ def shown(state: State, lane: str, *, folded: bool = False) -> list[Post]:
     return sorted((p for p in kept if not isinstance(state.subjects.get(p.about), Decision)), key=post_key)
 
 
-def fold_blocked(subjects: Mapping[str, Subject], post: Post, folding: tuple[str, ...] = ()) -> str | None:
-    if reduce.root_blocked(subjects, post, folding):
-        return f"{post.id} is a thread root whose only covering post is in its own thread"
-    refs = (*Doc.of(post.doc).refs, *([a.about] if isinstance(a := subjects.get(post.about), pages.Page) else ()))
-    cid = next((t for t in refs if isinstance(d := subjects.get(t), Decision) and d.open), None)
-    return f"{post.id} carries open decision {cid}'s buttons" if cid else None
-
-
 def picks(state: State, posts: list[Post]) -> Questions:
     return {
         p.id: Pick(ASK.format(id=p.id), {"keep": KEEP} | {q.id: f"Fold it as replaced by `posts.{q.id}`." for q in ls})
         for i, p in enumerate(posts[:-1])
-        if not (p.kept or fold_blocked(state.subjects, p))
+        if not (p.kept or reduce.fold_blocked(state.subjects, p))
         and (ls := [q for q in posts[i + 1 :] if reduce.valid_cover(state, p, q.id)])
     }
 
@@ -72,7 +64,7 @@ def refused(subjects: Mapping[str, Subject], lane: str, data: Mapping[str, Any])
             return f"{id} is the card for {card.id}, which keeps its card form"
         if lane_of(State(subjects=subjects), post.about) != lane:
             return f"{id} is not in {lane}"
-        if id in fold and (why := fold_blocked(subjects, post, fold)):
+        if id in fold and (why := reduce.fold_blocked(subjects, post, fold)):
             return why
     return None
 
@@ -123,13 +115,9 @@ WAKE[Curation] = wake
 
 
 def picked(state: State, data: Mapping[str, Any], answers: Mapping[str, bool | str]) -> dict[str, Any]:
-    posts = {p.id: p for p in shown(state, state[data["about"]].lane) if post_place(p) == data["thread"]}
-    ok = {i for i, p in posts.items() if not (p.kept or fold_blocked(state.subjects, p))}
-    raw = {i: g for i, g in answers.items() if i in ok and isinstance(g, str) and g in posts}
-    covers = {}
-    for id in (i for i in posts if i in raw):
-        if c := reduce.valid_cover(state, posts[id], reduce.follow_cover(state, id, raw[id], raw)):
-            covers[id] = c
+    qs = picks(state, [p for p in shown(state, state[data["about"]].lane) if post_place(p) == data["thread"]])
+    raw = {i: g for i, g in answers.items() if i in qs and isinstance(g, str) and g != "keep" and g in qs[i].options}
+    covers = {i: c for i in qs if i in raw and (c := reduce.follow_cover(state, i, raw[i], raw)) in qs[i].options}
     return {"fold": list(covers), "covers": covers}
 
 

@@ -1218,13 +1218,13 @@ def test_open_decision_ref_posts_stay_unfolded_across_auto_and_manual_paths_unti
 
     # Shared guard blocks folding posts that carry open decision controls across both auto and manual paths.
     for pid in (with_ref, page_post):
-        why = curate.fold_blocked(story.state.subjects, story.state[pid])
+        why = reduce.fold_blocked(story.state.subjects, story.state[pid])
         assert why is not None and dec_id in why
         assert curate.refused(story.state.subjects, "lane-a", {"fold": [pid]}) == why
         assert curate.refused(story.state.subjects, "lane-a", {"keep": [pid]}) is None
 
     req = {"kind": "curated", "subject": "lane-a", "data": {"fold": [with_ref], "covers": {with_ref: later}}}
-    assert refusal(story.state, req) == curate.fold_blocked(story.state.subjects, story.state[with_ref])
+    assert refusal(story.state, req) == reduce.fold_blocked(story.state.subjects, story.state[with_ref])
     assert [
         e for e in story("curated", "lane-a", fold=[with_ref], covers={with_ref: later}) if e.kind == "publish"
     ] == []
@@ -1235,6 +1235,13 @@ def test_open_decision_ref_posts_stay_unfolded_across_auto_and_manual_paths_unti
     ] == []
     assert story.state.defects == {"curated:PermissionError": 2}
     assert not story.state[with_ref].folded and not story.state[page_post].folded
+    _, tidy_blocked = reduce.tidy(
+        story.state,
+        Event(story.state.seq + 1, story.at, "curated", "lane-a", {}),
+        (with_ref, page_post),
+        {with_ref: later, page_post: later_page_reply},
+    )
+    assert tidy_blocked == []
 
     # Automated picks exclude with_ref and page_post, while earlier can still be covered by with_ref.
     thread_data = {"about": "curate-lane-a", "thread": KEY}
@@ -1273,7 +1280,7 @@ def test_open_decision_ref_posts_stay_unfolded_across_auto_and_manual_paths_unti
     # Answering the decision removes the buttons and re-enables folding on both paths.
     story("decision.answered", dec_id, answer="a")
     for pid in (with_ref, page_post):
-        assert curate.fold_blocked(story.state.subjects, story.state[pid]) is None
+        assert reduce.fold_blocked(story.state.subjects, story.state[pid]) is None
         assert curate.refused(story.state.subjects, "lane-a", {"fold": [pid]}) is None
     assert list(curate.ask(story.state, thread_data)[1]) == [with_ref]
     assert curate.picked(story.state, thread_data, {with_ref: later}) == {
@@ -1284,7 +1291,7 @@ def test_open_decision_ref_posts_stay_unfolded_across_auto_and_manual_paths_unti
 
     # Undoing the answer reopens the decision and re-protects unfolded posts on both paths.
     story("decision.undone", dec_id)
-    assert curate.fold_blocked(story.state.subjects, story.state[with_ref]) is not None
+    assert reduce.fold_blocked(story.state.subjects, story.state[with_ref]) is not None
     assert curate.refused(story.state.subjects, "lane-a", {"fold": [with_ref]}) is not None
     assert curate.ask(story.state, thread_data)[1] == {}
     assert curate.picked(story.state, thread_data, {with_ref: later}) == {"fold": [], "covers": {}}
