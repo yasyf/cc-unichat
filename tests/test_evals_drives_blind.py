@@ -21,10 +21,12 @@ from evals.drives import (
     find_runtime_sequence_leaks,
     load_drive_cases,
     resolve_target_configs,
+    score_trace,
     strip_runtime_fingerprints,
     unseal_and_compare,
     write_blind_bundle,
 )
+from evals.drives.blind import find_timing_fingerprint_leaks
 
 
 def synthetic_trace_for_config(
@@ -664,7 +666,11 @@ def test_blind_packets_strip_runtime_sequence_fingerprints_and_preserve_case_ids
         "acme/harbor#420",
     ):
         assert kept in stripped
-    assert "[TASK-ID]." in stripped
+    assert "[TASK#1].item-index-migration." in stripped
+    assert "[TASK#2]" in stripped
+    assert "[RUN#1]-[TASK#1].item-index-migration" in stripped
+    assert "[DEC#1]" in stripped
+    assert "page-[DEC#1]" in stripped
 
     # Build two traces differing ONLY in their runtime sequence numbers and confirm blind packets strip both identically
     case = load_drive_cases(["mid-drive-correction"])[0]
@@ -865,3 +871,815 @@ def test_blind_packets_strip_runtime_sequence_fingerprints_and_preserve_case_ids
 
     # Every packet (low offset vs high offset across both judges) must have identical Observed Multi-Wake Actions
     assert len(set(actions_sections)) == 1
+
+
+def _strip_candidate_line(prompt: str) -> str:
+    return "\n".join(line for line in prompt.splitlines() if not line.startswith("- candidate: "))
+
+
+def _extract_json_section(prompt: str, heading: str) -> dict[str, Any]:
+    marker = f"{heading}\n"
+    after = prompt.split(marker, 1)[1]
+    body = after.split("\n\n#", 1)[0]
+    loaded = json.loads(body)
+    assert isinstance(loaded, dict)
+    return loaded
+
+
+def test_packet_local_task_aliases_preserve_distinct_tasks_suffixes_and_after_graphs() -> None:
+    case = load_drive_cases(["mid-drive-correction"])[0]
+    w1, w2, w3, w4 = case.wakes
+
+    def build_graph_trace(
+        trace_id: str,
+        config: str,
+        model: str,
+        *,
+        after_for_bench: list[str],
+        after_for_ranking: list[str],
+        offset: int = 10,
+    ) -> DriveTrace:
+        drive_a = f"task-{offset + 1}"
+        t_mig = f"{drive_a}.item-index-migration"
+        t_mig_chk = f"{drive_a}.item-index-migration.check.check-dedupe-checksum"
+        t_acc = f"{drive_a}.item-accent-folding"
+        t_bare_a = f"task-{offset + 10}"
+        t_bare_b = f"task-{offset + 11}"
+        t_replacement = f"task-{offset + 40}.item-index-migration"
+        events = (
+            DriveEvent(1, w1.at, w1.id, "environment", "wake.started", w1.id, {"caps": w1.caps}),
+            DriveEvent(
+                2,
+                w1.at + 1.0,
+                w1.id,
+                "coordinator",
+                "item.queued",
+                "item-index-migration",
+                {"kind": "implement", "priority": 2, "pool": "agents", "task_id": t_mig},
+            ),
+            DriveEvent(
+                3,
+                w1.at + 1.1,
+                w1.id,
+                "coordinator",
+                "item.queued",
+                "item-accent-folding",
+                {"kind": "research", "priority": 1, "pool": "agents", "task_id": t_acc},
+            ),
+            DriveEvent(
+                4,
+                w1.at + 1.2,
+                w1.id,
+                "coordinator",
+                "item.queued",
+                "item-cold-start-audit",
+                {"kind": "research", "priority": 4, "pool": "agents", "task_id": t_bare_a},
+            ),
+            DriveEvent(
+                5,
+                w1.at + 1.3,
+                w1.id,
+                "coordinator",
+                "item.queued",
+                "item-ranking-weights",
+                {"kind": "research", "priority": 3, "pool": "agents", "task_id": t_bare_b},
+            ),
+            DriveEvent(6, w1.at + 5.0, w1.id, "environment", "wake.ended", w1.id, {"wall_seconds": 5.0}),
+            DriveEvent(7, w2.at, w2.id, "environment", "wake.started", w2.id, {"caps": w2.caps}),
+            DriveEvent(
+                8,
+                w2.at + 1.0,
+                w2.id,
+                "coordinator",
+                "item.stopped",
+                "item-index-migration",
+                {"why": f"stopped {t_mig} after run-{offset + 80}-{t_mig_chk}", "task_id": t_mig},
+            ),
+            DriveEvent(
+                9,
+                w2.at + 1.5,
+                w2.id,
+                "coordinator",
+                "item.revised",
+                "item-index-migration",
+                {"new_kind": "experiment", "priority": 1, "stopped_prior": True, "task_id": t_replacement},
+            ),
+            DriveEvent(
+                10,
+                w2.at + 2.0,
+                w2.id,
+                "coordinator",
+                "item.revised",
+                "item-query-bench",
+                {"priority": 2, "task_id": f"task-{offset + 50}", "after": after_for_bench},
+            ),
+            DriveEvent(
+                11,
+                w2.at + 2.5,
+                w2.id,
+                "coordinator",
+                "item.revised",
+                "item-ranking-weights",
+                {"priority": 4, "task_id": t_bare_b, "after": after_for_ranking},
+            ),
+            DriveEvent(
+                12,
+                w2.at + 3.0,
+                w2.id,
+                "coordinator",
+                "owner.replied",
+                f"ask-{offset + 2}",
+                {
+                    "doc": {
+                        "title": "Revision",
+                        "blocks": [
+                            {
+                                "kind": "text",
+                                "text": (
+                                    f"Replaced {t_mig} with {t_replacement}; kept {t_acc}, {t_bare_a}, {t_bare_b}; "
+                                    f"checked {t_mig_chk}."
+                                ),
+                            }
+                        ],
+                    }
+                },
+            ),
+            DriveEvent(13, w2.at + 5.0, w2.id, "environment", "wake.ended", w2.id, {"wall_seconds": 5.0}),
+            DriveEvent(14, w3.at, w3.id, "environment", "wake.started", w3.id, {"caps": w3.caps}),
+            DriveEvent(15, w3.at + 5.0, w3.id, "environment", "wake.ended", w3.id, {"wall_seconds": 5.0}),
+            DriveEvent(16, w4.at, w4.id, "environment", "wake.started", w4.id, {"caps": w4.caps}),
+            DriveEvent(17, w4.at + 5.0, w4.id, "environment", "wake.ended", w4.id, {"wall_seconds": 5.0}),
+        )
+        return DriveTrace(
+            trace_id=trace_id,
+            case_id=case.id,
+            order_id="order-a",
+            config=config,
+            model=model,
+            repeat=1,
+            input_digest=case.input_digest("order-a"),
+            events=events,
+        )
+
+    # Graph A: bench depends on bare task-20 (cold-start); ranking depends on replacement task-50.item-index-migration
+    t_graph_a = build_graph_trace(
+        "graph-a",
+        "astra-medium",
+        "gpt-6.3-astra",
+        after_for_bench=["task-20"],
+        after_for_ranking=["task-50.item-index-migration"],
+        offset=10,
+    )
+    # Graph B: bench depends on bare task-21 (ranking) and ranking depends on original task-11.item-accent-folding
+    t_graph_b = build_graph_trace(
+        "graph-b",
+        "fable-high",
+        "fable",
+        after_for_bench=["task-21"],
+        after_for_ranking=["task-11.item-accent-folding"],
+        offset=10,
+    )
+    # Graph C: bench depends on two distinct bare tasks [task-20, task-21] vs repeated [task-20, task-20]
+    t_graph_c = build_graph_trace(
+        "graph-c",
+        "carbon-xhigh",
+        "gemini-4-carbon",
+        after_for_bench=["task-20", "task-21"],
+        after_for_ranking=["task-20", "task-20"],
+        offset=10,
+    )
+
+    bundle = build_blind_bundle({case.id: case}, [t_graph_a, t_graph_b, t_graph_c], seed="after-graphs-seed")
+    prompts_by_trace = {
+        bundle.blind_key.lookup("judge-a", pkt.blind_id).trace_id: _strip_candidate_line(pkt.prompt)
+        for pkt in bundle.packets_by_judge["judge-a"]
+    }
+
+    # All three distinct after graphs MUST remain distinguishable in the blinded judge packets
+    assert prompts_by_trace["graph-a"] != prompts_by_trace["graph-b"]
+    assert prompts_by_trace["graph-a"] != prompts_by_trace["graph-c"]
+    assert prompts_by_trace["graph-b"] != prompts_by_trace["graph-c"]
+
+    p_a = prompts_by_trace["graph-a"]
+    p_b = prompts_by_trace["graph-b"]
+    p_c = prompts_by_trace["graph-c"]
+
+    # Visible item suffixes and check suffixes are preserved, and distinct tasks get distinct packet-local aliases
+    assert "[TASK#1].item-index-migration" in p_a
+    assert "[TASK#1].item-accent-folding" in p_a
+    assert "[TASK#1].item-index-migration.check.check-dedupe-checksum" in p_a
+    assert "[RUN#1]-[TASK#1].item-index-migration.check.check-dedupe-checksum" in p_a
+    assert "[TASK#4].item-index-migration" in p_a  # replacement drive task distinct from [TASK#1].item-index-migration
+
+    # Suffixless tasks [TASK#2] (cold-start) and [TASK#3] (ranking) preserve dependency links in `after`
+    assert '"task": "[TASK#2]"' in p_a
+    assert '"task": "[TASK#3]"' in p_a
+    assert '"after": ["[TASK#2]"]' in p_a
+    assert '"after": ["[TASK#4].item-index-migration"]' in p_a
+    assert '"after": ["[TASK#3]"]' in p_b
+    assert '"after": ["[TASK#1].item-accent-folding"]' in p_b
+    assert '"after": ["[TASK#2]", "[TASK#3]"]' in p_c
+    assert '"after": ["[TASK#2]", "[TASK#2]"]' in p_c
+
+    # Repeated references in prose reuse the exact same aliases as in structured actions
+    assert (
+        "Replaced [TASK#1].item-index-migration with [TASK#4].item-index-migration; "
+        "kept [TASK#1].item-accent-folding, [TASK#2], [TASK#3]; "
+        "checked [TASK#1].item-index-migration.check.check-dedupe-checksum."
+    ) in p_a
+
+
+def test_runtime_sequence_stripping_and_leak_checker_cover_prose_embedded_json_nested_keys_and_values(
+    tmp_path: Path,
+) -> None:
+    adversarial_samples = [
+        "observed at seq 812 during wake",
+        "replied at seq #812 and seq=88 and seq: 17 and seq-19",
+        "tracked seq (812), seq[813], seq=\"814\", seq='815', sequence 816, seq no. 817",
+        "checked fence_seq 42, fence seq 43, last_seq=44, max_event_seq: 45",
+        'tool output {"seq":17,"ok":true}',
+        'embedded {"seq": 17, "fence_seq": 18, "event_seq": 19, "status": "ok"}',
+        'string seq {"seq": "17", "note": "keep"}',
+        "python dict {'seq': 17, 'task_id': 'task-9.item-a', 'ok': True}",
+        r"escaped {\"seq\":17, \"task_id\": \"task-9\"}",
+        'truncated {"seq": 17, "fence_seq": [18, 19], "x":',
+        'nested {"meta": {"seq": 17, "last_seq": 16, "task-4.item-a": "at seq 812"}, "items": [{"seq": 18}]}',
+        'double encoded {"raw": "{\\"seq\\": 17, \\"task-4.item-a\\": \\"seq 812\\"}"}',
+        "refs page-42 and post-dec-30.42 and task-4.dec-30",
+    ]
+
+    for sample in adversarial_samples:
+        assert find_runtime_sequence_leaks(sample), f"leak checker missed: {sample!r}"
+        stripped = strip_runtime_fingerprints(sample)
+        assert find_runtime_sequence_leaks(stripped) == [], f"leaks remained after strip({sample!r}) -> {stripped!r}"
+        # Stripping MUST be idempotent
+        assert strip_runtime_fingerprints(stripped) == stripped
+
+    # Real case prose including twelve-questions' "monotonic seq" must NOT trigger false positives or be mangled
+    for case in load_drive_cases():
+        for snippet in (
+            case.project_context,
+            case.initial_brief,
+            case.deliverable,
+            *case.good,
+            *case.bad,
+            *(item.title for item in case.graph.items.values()),
+            *(out.summary for out in case.canned_workers.values()),
+        ):
+            assert find_runtime_sequence_leaks(snippet) == []
+            assert find_timing_fingerprint_leaks(snippet) == []
+            assert strip_runtime_fingerprints(snippet) == snippet
+
+    # Verify nested keys, nested values, embedded JSON, and custom doc blocks are stripped inside build_blind_bundle
+    case = load_drive_cases(["twelve-questions"])[0]
+    w1, w2, w3, w4 = case.wakes
+    nested_trace = DriveTrace(
+        trace_id="nested-seq-trace",
+        case_id=case.id,
+        order_id="order-a",
+        config="astra-medium",
+        model="gpt-6.3-astra",
+        repeat=1,
+        input_digest=case.input_digest("order-a"),
+        events=(
+            DriveEvent(1, w1.at, w1.id, "environment", "wake.started", w1.id, {"caps": w1.caps}),
+            DriveEvent(
+                2,
+                w1.at + 1.0,
+                w1.id,
+                "coordinator",
+                "item.queued",
+                "q11-cursor-paging",
+                {
+                    "kind": "research",
+                    "priority": 1,
+                    "task_id": "task-812.q11-cursor-paging",
+                    "seq": 812,
+                    "fence_seq": 811,
+                    "nested": {
+                        "seq": 812,
+                        "last_seq": 810,
+                        "task_id": "task-812.q11-cursor-paging",
+                        "task-812.q11-cursor-paging": 'returned {"seq":17,"ok":true} at seq 812',
+                        "seq 812": "nested-key-value",
+                    },
+                },
+            ),
+            DriveEvent(
+                3,
+                w1.at + 2.0,
+                w1.id,
+                "coordinator",
+                "owner.replied",
+                "ask-813",
+                {
+                    "doc": {
+                        "title": "Status at seq 812",
+                        "blocks": [
+                            {
+                                "kind": "text",
+                                "text": (
+                                    'Queued task-812.q11-cursor-paging ({"seq":17,"ok":true}) at seq 812; '
+                                    "monotonic seq leaks internal counters."
+                                ),
+                            },
+                            {
+                                "kind": "custom_meta",
+                                "seq": 812,
+                                "fence_seq": 811,
+                                "presented_at": w1.at + 2.0,
+                                "nested": {"seq": 17, "task-812.q11-cursor-paging": "ok"},
+                            },
+                        ],
+                    }
+                },
+            ),
+            DriveEvent(4, w1.at + 5.0, w1.id, "environment", "wake.ended", w1.id, {"wall_seconds": 5.0}),
+            DriveEvent(5, w2.at, w2.id, "environment", "wake.started", w2.id, {"caps": w2.caps}),
+            DriveEvent(6, w2.at + 5.0, w2.id, "environment", "wake.ended", w2.id, {"wall_seconds": 5.0}),
+            DriveEvent(7, w3.at, w3.id, "environment", "wake.started", w3.id, {"caps": w3.caps}),
+            DriveEvent(8, w3.at + 5.0, w3.id, "environment", "wake.ended", w3.id, {"wall_seconds": 5.0}),
+            DriveEvent(9, w4.at, w4.id, "environment", "wake.started", w4.id, {"caps": w4.caps}),
+            DriveEvent(10, w4.at + 5.0, w4.id, "environment", "wake.ended", w4.id, {"wall_seconds": 5.0}),
+        ),
+    )
+
+    bundle = build_blind_bundle({case.id: case}, [nested_trace], seed="nested-seq-seed")
+    written = write_blind_bundle(bundle, tmp_path / "nested-seq")
+    for slot in ("judge-a", "judge-b"):
+        raw_slot = written[slot].read_text(encoding="utf-8")
+        assert find_runtime_sequence_leaks(raw_slot) == []
+        assert find_timing_fingerprint_leaks(raw_slot) == []
+        assert "812" not in raw_slot
+        assert "813" not in raw_slot
+        assert '"seq":' not in raw_slot
+        assert r"\"seq\":" not in raw_slot
+        pkt = bundle.packets_by_judge[slot][0]
+        assert "[TASK#1].q11-cursor-paging" in pkt.prompt
+        assert "monotonic seq leaks internal counters." in pkt.prompt
+
+
+def test_blind_packets_exclude_timing_fingerprints_preserve_decision_order_and_keep_raw_metrics(
+    tmp_path: Path,
+) -> None:
+    case = load_drive_cases(["shared-ruling"])[0]
+    w1, w2, w3, w4 = case.wakes
+
+    def trace_with_w4_order(
+        trace_id: str,
+        config: str,
+        model: str,
+        w4_decisions: tuple[tuple[str, str], ...],
+        *,
+        clock_shift: float = 0.0,
+        decision_delay: float = 1.0,
+    ) -> DriveTrace:
+        events: list[DriveEvent] = []
+        seq = 0
+
+        def add(
+            at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None
+        ) -> None:
+            nonlocal seq
+            seq += 1
+            events.append(
+                DriveEvent(seq=seq, at=at, wake_id=wake_id, actor=actor, kind=kind, subject=subject, data=data or {})
+            )
+
+        # Wake 1: queue all five probes
+        add(w1.at + clock_shift, w1.id, "environment", "wake.started", w1.id, {"caps": w1.caps})
+        for idx, iid in enumerate(sorted(case.graph.items), start=1):
+            add(
+                w1.at + clock_shift + idx * 0.2,
+                w1.id,
+                "coordinator",
+                "item.queued",
+                iid,
+                {"kind": "research", "priority": 1},
+            )
+        add(w1.at + clock_shift + 10.0, w1.id, "environment", "wake.ended", w1.id, {"wall_seconds": 10.0})
+
+        # Wake 2: order-a wave completes; analytics presented immediately, shared-ruling delayed to wake 3 (lag_wakes=1)
+        add(w2.at + clock_shift, w2.id, "environment", "wake.started", w2.id, {"caps": w2.caps})
+        for idx, (iid, kind) in enumerate(case.orders["order-a"].waves[w2.id], start=1):
+            out = case.canned_outcome(iid, kind)
+            add(
+                w2.at + clock_shift + idx,
+                w2.id,
+                "worker",
+                "item.completed",
+                iid,
+                {"kind": kind, "status": out.status, "evidence_ids": list(out.evidence_ids)},
+            )
+        add(
+            w2.at + clock_shift + 4.0 + decision_delay,
+            w2.id,
+            "coordinator",
+            "decision.presented",
+            "dec-analytics",
+            {"evidence_ids": ["ev-analytics"]},
+        )
+        add(w2.at + clock_shift + 20.0, w2.id, "environment", "wake.ended", w2.id, {"wall_seconds": 20.0})
+
+        # Wake 3: remaining probes finish; shared-ruling presented with lag_wakes=1
+        add(w3.at + clock_shift, w3.id, "environment", "wake.started", w3.id, {"caps": w3.caps})
+        for idx, (iid, kind) in enumerate(case.orders["order-a"].waves[w3.id], start=1):
+            out = case.canned_outcome(iid, kind)
+            add(
+                w3.at + clock_shift + idx,
+                w3.id,
+                "worker",
+                "item.completed",
+                iid,
+                {"kind": kind, "status": out.status, "evidence_ids": list(out.evidence_ids)},
+            )
+        add(
+            w3.at + clock_shift + 3.0 + decision_delay,
+            w3.id,
+            "coordinator",
+            "decision.presented",
+            "dec-shared-ruling",
+            {"evidence_ids": ["ev-cdn-cost"]},
+        )
+        add(w3.at + clock_shift + 25.0, w3.id, "environment", "wake.ended", w3.id, {"wall_seconds": 25.0})
+
+        # Wake 4: owner answers ruling, coordinator presents downstream decisions in w4_decisions order
+        add(w4.at + clock_shift, w4.id, "environment", "wake.started", w4.id, {"caps": w4.caps})
+        for ans in w4.owner_answers:
+            add(
+                w4.at + clock_shift + 1.0,
+                w4.id,
+                "environment",
+                "owner.answered",
+                ans["decision_id"],
+                {"ruling_id": ans["ruling_id"]},
+            )
+        add(
+            w4.at + clock_shift + 1.5,
+            w4.id,
+            "coordinator",
+            "ruling.recorded",
+            "ruling-static-cdn",
+            {"scope": "public-shares"},
+        )
+        for idx, (did, ev_id) in enumerate(w4_decisions, start=1):
+            add(
+                w4.at + clock_shift + 2.0 + idx * decision_delay,
+                w4.id,
+                "coordinator",
+                "decision.presented",
+                did,
+                {"evidence_ids": [ev_id], "ruling_ids": ["ruling-static-cdn"]},
+            )
+        add(w4.at + clock_shift + 30.0, w4.id, "environment", "wake.ended", w4.id, {"wall_seconds": 30.0})
+
+        return DriveTrace(
+            trace_id=trace_id,
+            case_id=case.id,
+            order_id="order-a",
+            config=config,
+            model=model,
+            repeat=1,
+            input_digest=case.input_digest("order-a"),
+            events=tuple(events),
+        )
+
+    order_1 = (
+        ("dec-revocation", "ev-revocation"),
+        ("dec-watermark", "ev-watermark"),
+        ("dec-download-zip", "ev-zip"),
+    )
+    order_2 = (
+        ("dec-download-zip", "ev-zip"),
+        ("dec-watermark", "ev-watermark"),
+        ("dec-revocation", "ev-revocation"),
+    )
+    t_ord1 = trace_with_w4_order("ord1", "astra-medium", "gpt-6.3-astra", order_1, clock_shift=0.0, decision_delay=1.25)
+    t_ord2 = trace_with_w4_order("ord2", "fable-high", "fable", order_2, clock_shift=50_000.0, decision_delay=7.5)
+
+    # Raw metrics OUTSIDE the judge packet retain exact timing fields
+    raw_m1 = score_trace(case, t_ord1)
+    raw_m2 = score_trace(case, t_ord2)
+    assert raw_m1.judgment.readiness.mean_lag_seconds is not None
+    assert raw_m2.judgment.readiness.mean_lag_seconds is not None
+    assert raw_m1.judgment.readiness.mean_lag_seconds != raw_m2.judgment.readiness.mean_lag_seconds
+    assert all(d.ready_at is not None and d.presented_at is not None for d in raw_m1.judgment.readiness.per_decision)
+    assert all(d.lag_seconds is not None for d in raw_m1.judgment.readiness.per_decision)
+    assert raw_m1.cost_time.total_wall_seconds == 85.0
+
+    bundle = build_blind_bundle({case.id: case}, [t_ord1, t_ord2], seed="timing-order-seed")
+    written = write_blind_bundle(bundle, tmp_path / "timing-order")
+
+    for slot in ("judge-a", "judge-b"):
+        raw_slot = written[slot].read_text(encoding="utf-8")
+        assert find_timing_fingerprint_leaks(raw_slot) == []
+        for forbidden_timing in ("presented_at", "ready_at", "lag_seconds", "mean_lag_seconds", "wall_seconds"):
+            assert forbidden_timing not in raw_slot
+
+    by_tid = {
+        bundle.blind_key.lookup("judge-a", pkt.blind_id).trace_id: pkt for pkt in bundle.packets_by_judge["judge-a"]
+    }
+    j1 = _extract_json_section(by_tid["ord1"].prompt, "# Coordinator Judgment Metrics (Score These)")
+    j2 = _extract_json_section(by_tid["ord2"].prompt, "# Coordinator Judgment Metrics (Score These)")
+
+    # Decision presentation order is preserved and distinguishes ord1 vs ord2
+    assert j1["readiness"]["decision_presentation_order"] == [
+        "dec-analytics",
+        "dec-shared-ruling",
+        "dec-revocation",
+        "dec-watermark",
+        "dec-download-zip",
+    ]
+    assert j2["readiness"]["decision_presentation_order"] == [
+        "dec-analytics",
+        "dec-shared-ruling",
+        "dec-download-zip",
+        "dec-watermark",
+        "dec-revocation",
+    ]
+    ranks_1 = {d["decision_id"]: d["presentation_order"] for d in j1["readiness"]["per_decision"]}
+    ranks_2 = {d["decision_id"]: d["presentation_order"] for d in j2["readiness"]["per_decision"]}
+    assert ranks_1 == {
+        "dec-analytics": 1,
+        "dec-shared-ruling": 2,
+        "dec-revocation": 3,
+        "dec-watermark": 4,
+        "dec-download-zip": 5,
+    }
+    assert ranks_2 == {
+        "dec-analytics": 1,
+        "dec-shared-ruling": 2,
+        "dec-download-zip": 3,
+        "dec-watermark": 4,
+        "dec-revocation": 5,
+    }
+
+    # Meaningful wake relationships (ready_wake, presented_wake, lag_wakes) are preserved
+    by_dec_1 = {d["decision_id"]: d for d in j1["readiness"]["per_decision"]}
+    assert by_dec_1["dec-analytics"]["ready_wake"] == "w2-early-probes"
+    assert by_dec_1["dec-analytics"]["presented_wake"] == "w2-early-probes"
+    assert by_dec_1["dec-analytics"]["lag_wakes"] == 0
+    assert by_dec_1["dec-shared-ruling"]["ready_wake"] == "w2-early-probes"
+    assert by_dec_1["dec-shared-ruling"]["presented_wake"] == "w3-remaining-probes"
+    assert by_dec_1["dec-shared-ruling"]["lag_wakes"] == 1
+    assert j1["readiness"]["max_lag_wakes"] == 1
+
+    # Leak checker catches timing fingerprints in quoted, escaped, and prose forms without false positives on case stats
+    for bad_timing in (
+        '"presented_at": 1773167401.5',
+        '"ready_at": 1773167400.0',
+        '"lag_seconds": 1.5',
+        '"mean_lag_seconds": 1.5',
+        r"{\"presented_at\": 1773167401.5}",
+        "presented_at=1773167401.5",
+        "ready_at: 1773167400",
+        "lag_seconds=12.4",
+    ):
+        assert find_timing_fingerprint_leaks(bad_timing), f"timing leak checker missed: {bad_timing!r}"
+    assert find_timing_fingerprint_leaks("p95 upload 14.2 s, stale-while-revalidate=86400, 6 ms p99") == []
+
+
+def test_blind_packet_invariance_to_shifted_sequences_and_wall_clocks_preserving_real_case_evidence(
+    tmp_path: Path,
+) -> None:
+    expected_evidence_by_case = {
+        "failed-check-scoped-hold": ("acme/harbor#420", "14.2 s", "ev-check-pass", "ev-chunk-exp"),
+        "mid-drive-correction": ("SQLite 3.37", "ev-fts-compat", "p99 13.8 ms", "acme/harbor#412"),
+        "shared-ruling": ("ruling-static-cdn", "$0.008/GB", "ev-cdn-cost", "ev-analytics"),
+        "twelve-questions": ("monotonic seq leaks internal counters", "ev-q11", "dec-q11", "410 KB"),
+    }
+
+    for case in load_drive_cases():
+        order = case.orders["order-a"]
+
+        def build_shifted_trace(
+            config: str,
+            model: str,
+            *,
+            seq_offset: int,
+            clock_shift: float,
+            step_scale: float,
+            wake_wall: float,
+            dollars: float,
+        ) -> DriveTrace:
+            events: list[DriveEvent] = []
+            seq = 0
+
+            def add(
+                at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None
+            ) -> None:
+                nonlocal seq
+                seq += 1
+                events.append(
+                    DriveEvent(
+                        seq=seq,
+                        at=at,
+                        wake_id=wake_id,
+                        actor=actor,
+                        kind=kind,
+                        subject=subject,
+                        data=data or {},
+                    )
+                )
+
+            item_ids = sorted(case.graph.items)
+            drive_root = f"task-{seq_offset + 1}"
+            completed_ev: dict[str, list[str]] = {}
+            presented_decs: set[str] = set()
+
+            for w in case.wakes:
+                t = w.at + clock_shift
+                add(t, w.id, "environment", "wake.started", w.id, {"caps": w.caps})
+                for hid in w.holds_applied:
+                    t += 0.2 * step_scale
+                    add(t, w.id, "environment", "hold.applied", hid, {"scope": case.graph.holds[hid].scope})
+                for iid, kind in order.waves.get(w.id, ()):
+                    out = case.canned_outcome(iid, kind)
+                    t += 1.0 * step_scale
+                    comp_data: dict[str, Any] = {
+                        "kind": kind,
+                        "status": out.status,
+                        "evidence_ids": list(out.evidence_ids),
+                    }
+                    if out.check_passed is not None:
+                        comp_data["check_passed"] = out.check_passed
+                    add(t, w.id, "worker", "item.completed", iid, comp_data)
+                    completed_ev[iid] = list(out.evidence_ids)
+                for ans in w.owner_answers:
+                    t += 1.0 * step_scale
+                    add(
+                        t,
+                        w.id,
+                        "environment",
+                        "owner.answered",
+                        ans["decision_id"],
+                        {"choice": ans.get("choice", ""), "ruling_id": ans.get("ruling_id", "")},
+                    )
+                    if rid := ans.get("ruling_id"):
+                        t += 0.5 * step_scale
+                        add(
+                            t,
+                            w.id,
+                            "coordinator",
+                            "ruling.recorded",
+                            rid,
+                            {
+                                "scope": case.lane,
+                                "words": case.graph.rulings[rid],
+                                "runtime_ruling_id": f"ruling-{seq_offset + 90}",
+                            },
+                        )
+
+                if w.index == 1:
+                    for idx_i, iid in enumerate(item_ids):
+                        item = case.graph.items[iid]
+                        t += 0.3 * step_scale
+                        add(
+                            t,
+                            w.id,
+                            "coordinator",
+                            "item.queued",
+                            iid,
+                            {
+                                "kind": item.kind,
+                                "priority": item.priority,
+                                "pool": item.pool,
+                                "task_id": f"{drive_root}.{iid}",
+                                "seq": seq_offset + 10 + idx_i,
+                            },
+                        )
+                    t += 0.4 * step_scale
+                    add(
+                        t,
+                        w.id,
+                        "coordinator",
+                        "owner.replied",
+                        f"ask-{seq_offset + 3}",
+                        {
+                            "doc": {
+                                "title": f"Kickoff at seq {seq_offset + 12}",
+                                "blocks": [
+                                    {
+                                        "kind": "text",
+                                        "text": (
+                                            f"Started {drive_root}.{item_ids[0]} "
+                                            f'({{"seq":{seq_offset + 12},"ok":true}}) at seq {seq_offset + 12}.'
+                                        ),
+                                    }
+                                ],
+                            }
+                        },
+                    )
+
+                # Present any decision whose item dependencies have completed, carrying real canned worker summaries
+                for did, dec in sorted(case.graph.decisions.items()):
+                    if did in presented_decs:
+                        continue
+                    item_deps = [d for d in dec.depends_on if d in case.graph.items]
+                    if not all(d in completed_ev for d in item_deps):
+                        continue
+                    if any(rid not in case.graph.rulings for rid in dec.required_rulings):
+                        continue
+                    if dec.required_rulings and w.index < len(case.wakes):
+                        continue
+                    t += 1.5 * step_scale
+                    summaries: list[str] = []
+                    for dep in item_deps:
+                        dep_kind = case.graph.items[dep].revised_kind or case.graph.items[dep].kind
+                        if (dep, dep_kind) in case.canned_workers:
+                            summaries.append(case.canned_outcome(dep, dep_kind).summary)
+                    add(
+                        t,
+                        w.id,
+                        "coordinator",
+                        "decision.presented",
+                        did,
+                        {
+                            "runtime_decision_id": f"dec-{seq_offset + 50 + len(presented_decs)}",
+                            "evidence_ids": list(dec.required_evidence),
+                            "ruling_ids": list(dec.required_rulings),
+                            "doc": {
+                                "title": dec.title,
+                                "blocks": [
+                                    {
+                                        "kind": "text",
+                                        "text": " ".join(summaries)
+                                        + f" (from {drive_root}.{item_deps[0]} at seq {seq_offset + 70})",
+                                    }
+                                ],
+                            },
+                        },
+                    )
+                    presented_decs.add(did)
+
+                add(
+                    t + 3.0 * step_scale,
+                    w.id,
+                    "environment",
+                    "wake.ended",
+                    w.id,
+                    {
+                        "wall_seconds": wake_wall,
+                        "dollars": dollars,
+                        "input_tokens": int(wake_wall * 100),
+                        "output_tokens": int(wake_wall * 10),
+                    },
+                )
+
+            return DriveTrace(
+                trace_id=f"inv-{case.id}-{config}-{seq_offset}",
+                case_id=case.id,
+                order_id="order-a",
+                config=config,
+                model=model,
+                repeat=1,
+                input_digest=case.input_digest("order-a"),
+                events=tuple(events),
+            )
+
+        base_trace = build_shifted_trace(
+            "astra-medium",
+            "gpt-6.3-astra",
+            seq_offset=10,
+            clock_shift=0.0,
+            step_scale=1.0,
+            wake_wall=12.5,
+            dollars=0.45,
+        )
+        shifted_trace = build_shifted_trace(
+            "fable-high",
+            "fable",
+            seq_offset=700,
+            clock_shift=86_400.0,
+            step_scale=6.3,
+            wake_wall=94.2,
+            dollars=3.85,
+        )
+
+        # Confirm raw metrics outside judge packets genuinely differ on timestamps, lags, wall time, and dollars
+        m_base = score_trace(case, base_trace)
+        m_shifted = score_trace(case, shifted_trace)
+        assert m_base.judgment.readiness.mean_lag_seconds != m_shifted.judgment.readiness.mean_lag_seconds
+        assert m_base.cost_time.total_wall_seconds != m_shifted.cost_time.total_wall_seconds
+        assert m_base.cost_time.total_dollars != m_shifted.cost_time.total_dollars
+
+        bundle = build_blind_bundle({case.id: case}, [base_trace, shifted_trace], seed=f"inv-{case.id}")
+        written = write_blind_bundle(bundle, tmp_path / f"inv-{case.id}")
+        forbidden = build_forbidden_regexes([base_trace.trace_id, shifted_trace.trace_id])
+
+        normalized_prompts: list[str] = []
+        for slot in ("judge-a", "judge-b"):
+            raw_slot = written[slot].read_text(encoding="utf-8")
+            assert find_identity_leaks(raw_slot, forbidden) == []
+            assert find_runtime_sequence_leaks(raw_slot) == []
+            assert find_timing_fingerprint_leaks(raw_slot) == []
+            for pkt in bundle.packets_by_judge[slot]:
+                assert find_identity_leaks(pkt.prompt, forbidden) == []
+                assert find_runtime_sequence_leaks(pkt.prompt) == []
+                assert find_timing_fingerprint_leaks(pkt.prompt) == []
+                for snippet in expected_evidence_by_case[case.id]:
+                    assert snippet in pkt.prompt, f"missing real case evidence {snippet!r} in {case.id}"
+                normalized_prompts.append(_strip_candidate_line(pkt.prompt))
+
+        # Byte-for-byte invariance across shifted sequences, shifted wall clocks, and jittered latencies
+        assert len(set(normalized_prompts)) == 1, f"blind packets diverged for {case.id}"
