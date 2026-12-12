@@ -750,25 +750,39 @@ def task(state: State, event: Event) -> Result:
     if "at" in data:
         asked = Effect("judge", {"question": "checkback_note", "about": id})
         return state.put(Task(id=id, wait=Wait(deadline=data["at"]), **fields)), [asked]
-    state, effects = schedule(state.put(Task(id=id, wait=OWNER, **fields)), event)
+    stop_runs = [r.id for r in state.live(Run) if r.about == fields["needs"].get("stop") and r.role != "judge"]
+    state, effects = schedule(state.put(Task(id=id, wait=until(*stop_runs) if stop_runs else OWNER, **fields)), event)
     judged = state[ask.lane].context and fields["role"] != JOB
     return state, [*effects, *([Effect("judge", {"question": "advice", "about": id})] if judged else [])]
 
 
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
-    if not (task := state[event.subject]).open:
+    target, data, runs, more = state[event.subject], event.data, [], []
+    follow = "" if (parent := target.role == "parent") else str(data.get("followup") or "").strip()
+    fresh = bool(follow) and not any(t.needs.get("stop") == target.id for t in state.of(Task))
+    if not target.open and not fresh:
         return state, []
-    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
-    lease = Wait(deadline=event.at + CHECK_LEASE)
-    stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
-    out = "answered" if (parent_task := task.role == "parent") else "stopped"
-    state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
-    left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
-    if parent_task or (state[task.lane].run is None and left):
-        state = deliver(state, task.lane, event, task.ask)
-    state, effects = settle(state, task.lane, event)
-    return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+    if target.open:
+        runs = [r for r in state.live(Run) if r.about == target.id and r.role != "judge"]
+        lease = Wait(deadline=event.at + CHECK_LEASE)
+        stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
+        out = "answered" if parent else "stopped"
+        state = state.put(replace(target, wait=None, outcome=out, why=data["why"]), *stopped)
+    ask = state.subjects.get(target.ask)
+    if fresh:
+        opened = (replace(ask, front=None, wait=OWNER),) if isinstance(ask, Ask) and not ask.open else ()
+        tdata = {"brief": follow, "needs": {"stop": target.id}} | {k: data[k] for k in ("role", "repo") if data.get(k)}
+        state, more = task(state.put(*opened), replace(event, subject=target.ask, data=tdata))
+    elif parent or (state[target.lane].run is None and isinstance(ask, Ask) and ask.open and not waiting(state, ask)):
+        state = deliver(state, target.lane, event, target.ask)
+    state, effects = settle(state, target.lane, event)
+    while fresh and isinstance(ask, Ask) and isinstance(up := state.subjects.get(ask.parent or ""), Ask) and up.open:
+        if up.front is None and up.lane in state.subjects:
+            on = waiting(state, up) | ({r} if (r := state[up.lane].run) else set())
+            state = state.put(replace(up, wait=until(*on) if on else OWNER))
+        ask = up
+    return state, [*more, *effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 
 
 @on("judge:checkback")

@@ -397,9 +397,13 @@ def deliverable(ask: str, text: str) -> None:
 @main.command()
 @click.argument("task")
 @click.argument("why")
-def stop(task: str, why: str) -> None:
+@click.option("--followup", help="Queue follow-up work for this task's ask once it exits (BRIEF, or - from stdin).")
+@click.option("--role", type=click.Choice(TASK_ROLES), help="Assignee role for --followup (defaults to builder).")
+@click.option("--repo", help="The repository an implement follow-up changes, such as acme/app.")
+def stop(task: str, why: str, **kw: Any) -> None:
     """Stop a task your lane queued at once; its run never reads WHY. The owner does, so address them as "you"."""
-    send("task.stopped", task, why=why)
+    kw["followup"] = click.open_file("-").read() if kw["followup"] == "-" else kw["followup"]
+    send("task.stopped", task, why=why, **{k: v for k, v in kw.items() if v is not None})
 
 
 @main.command()
