@@ -2562,6 +2562,7 @@ def cmd_drives_validate(args: argparse.Namespace) -> int:
 
     payload = {
         "ok": not errors,
+        "digest_version": drives.INPUT_DIGEST_VERSION,
         "cases": [c.id for c in cases],
         "configs": list(plan.configs) if plan is not None else list(configs),
         "orders": list(plan.orders) if plan is not None else list(drives.REQUIRED_ORDERS),

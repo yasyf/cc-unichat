@@ -12,6 +12,19 @@ initial_brief = """
 Harbor offline sync v2 needs twelve independent technical picks across storage, metadata sync, media handling, and client telemetry. None of the twelve questions depends on another; presentation order is not a dependency.
 ## Capacity
 Agent concurrency is capped at 4 active runs; queue all independent work up front so the scheduler keeps every slot filled.
+## Item Handles
+- q01-sqlite-wal: SQLite WAL checkpoint strategy on iOS background wake
+- q02-delta-encoding: Binary delta encoding vs full JSON patch for album metadata
+- q03-thumbnail-cache: Local thumbnail LRU eviction cap (250 MB vs 500 MB)
+- q04-retry-backoff: Upload retry backoff schedule on flaky cellular
+- q05-exif-strip: Client-side vs server-side EXIF GPS stripping on shared links
+- q06-hash-algo: Content-addressing hash (BLAKE3 vs SHA-256) for photo dedupe
+- q07-conflict-log: Conflict tombstone retention window (30d vs 90d)
+- q08-push-coalesce: Silent push coalescing interval for multi-photo bursts
+- q09-index-fts: Local caption FTS tokenizer for accented Latin characters
+- q10-media-transcode: HEIC-to-JPEG fallback transcode trigger (on-upload vs on-read)
+- q11-cursor-paging: Sync cursor format (opaque token vs monotonic seq)
+- q12-telemetry-sample: Client sync telemetry sampling rate (1% vs 10%)
 """
 
 [[graph.items]]
@@ -338,6 +351,7 @@ w4-wave-three = [
 
 [[completion_orders]]
 id = "order-b"
+selection_mode = "rank_running"
 description = "Scrambled waves reversing and interleaving question IDs."
 [completion_orders.waves]
 w2-wave-one = [

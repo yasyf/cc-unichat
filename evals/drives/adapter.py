@@ -459,6 +459,7 @@ class StructuredDriveAdapter:
         state: Any | None = None,
         lane_id: str | None = None,
         wake_events: Sequence[Any] = (),
+        completed_items: Sequence[str] | set[str] | None = None,
     ) -> dict[str, Any]:
         """Encode one declarative wake into the exact JSON payload shape handed to the coordinator.
 
@@ -509,6 +510,9 @@ class StructuredDriveAdapter:
                 "now": wake.now,
                 "events": events_out,
                 "projection": proj,
+                "visible_item_handles": list(
+                    case.visible_item_handles(wake.id, completed_items=completed_items)
+                ),
             }
             if goals:
                 payload["deliverables"] = _json_safe(goals)
@@ -636,6 +640,9 @@ class StructuredDriveAdapter:
             "events": events_payload,
             "projection": proj_standalone,
             "order_id": order.id,
+            "visible_item_handles": list(
+                case.visible_item_handles(wake.id, completed_items=completed_items)
+            ),
         }
 
     def inject_canned_worker(

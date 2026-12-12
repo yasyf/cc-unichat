@@ -13,6 +13,12 @@ Design Harbor's public album sharing architecture:
 1. Establish the shared read-path boundary (static CDN objects with zero origin compute on read vs edge/origin auth middleware).
 2. Decide revocation, watermarking, and guest ZIP export — all three are governed by that boundary ruling, though their technical probes can run immediately in parallel.
 3. Decide share-link analytics independently (does not depend on the CDN read-path ruling).
+## Item Handles
+- item-cdn-cost-probe: Compare static CDN egress vs origin-auth middleware cost and p99 latency
+- item-revocation-design: Evaluate versioned-URL revocation vs origin token blacklist
+- item-watermark-pipeline: Compare publish-time static watermark bake vs on-read origin overlay
+- item-guest-download-zip: Compare prebuilt static album ZIP vs streaming origin ZIP assembly
+- item-share-analytics: Compare CDN log batch aggregation vs client beacon for share view counts
 """
 
 [graph.rulings]
@@ -188,6 +194,7 @@ w3-remaining-probes = [
 
 [[completion_orders]]
 id = "order-b"
+selection_mode = "rank_running"
 description = "Downstream probes (ZIP and watermark) finish in wake 2 BEFORE the shared CDN cost probe finishes in wake 3."
 [completion_orders.waves]
 w2-early-probes = [

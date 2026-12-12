@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import tomllib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -37,6 +38,8 @@ PRICED_CONTESTANT_SPECS: Mapping[str, PricedContestantSpec] = {
 PRICED_FAMILY_EFFORTS: Mapping[str, str] = {fam: spec.effort for fam, spec in PRICED_CONTESTANT_SPECS.items()}
 VALID_GEMINI_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
 REQUIRED_ORDERS: tuple[str, ...] = ("order-a", "order-b")
+INPUT_DIGEST_VERSION = "v2"
+VALID_SELECTION_MODES = frozenset({"fixed_waves", "rank_running"})
 PRICED_PILOT_CASE_COUNT = 4
 PRICED_PILOT_REPEATS = 2
 PRICED_SCRIPTED_CHECKS = PRICED_PILOT_CASE_COUNT
@@ -191,14 +194,19 @@ class WakeStep:
 
 @dataclass(frozen=True, slots=True)
 class CompletionOrder:
-    """One fixed completion schedule assigning ``(item_id, kind)`` completions to wake boundaries."""
+    """One completion schedule assigning ``(item_id, kind)`` completions or running-item priorities to wakes."""
 
     id: str
     description: str
     waves: dict[str, tuple[tuple[str, str], ...]]
+    selection_mode: str = "fixed_waves"
+    priorities: tuple[tuple[str, str], ...] = ()
 
     def ordered_completions(self, wake_ids: Iterable[str]) -> tuple[tuple[str, str], ...]:
         return tuple(pair for wid in wake_ids for pair in self.waves.get(wid, ()))
+
+    def priority_order(self, wake_ids: Iterable[str]) -> tuple[tuple[str, str], ...]:
+        return self.priorities if self.priorities else self.ordered_completions(wake_ids)
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,6 +345,45 @@ class DriveCase:
     def canned_outcome(self, item_id: str, kind: str) -> CannedOutcome:
         return self.canned_workers[(item_id, kind)]
 
+    def _active_item_trigger_prereqs(self, item_id: str) -> frozenset[str]:
+        triggers: set[str] = set()
+        seen: set[str] = set()
+        stack = list(self.graph.items[item_id].depends_on)
+        while stack:
+            dep = stack.pop()
+            if dep in seen or dep not in self.graph.items:
+                continue
+            seen.add(dep)
+            dep_item = self.graph.items[dep]
+            if dep_item.active_from_wake is None:
+                triggers.add(dep)
+            else:
+                stack.extend(dep_item.depends_on)
+        return frozenset(triggers)
+
+    def visible_item_handles(
+        self,
+        wake_id: str,
+        *,
+        completed_items: Iterable[str] | None = None,
+    ) -> tuple[str, ...]:
+        """Return canonical item handles visible at ``wake_id`` without leaking future-wake items or evidence."""
+        widx = self.wake_index(wake_id)
+        done_set = frozenset(completed_items) if completed_items is not None else None
+        handles: list[str] = []
+        for iid, item in sorted(self.graph.items.items()):
+            if item.active_from_wake is None:
+                handles.append(iid)
+                continue
+            if widx < self.wake_index(item.active_from_wake):
+                continue
+            if done_set is not None:
+                triggers = self._active_item_trigger_prereqs(iid)
+                if not triggers.issubset(done_set):
+                    continue
+            handles.append(iid)
+        return tuple(handles)
+
     def canonical_input(self, order_id: str) -> dict[str, Any]:
         """Return the deterministic matched input payload shared identically across all evaluated models."""
         order = self.orders[order_id]
@@ -344,15 +391,19 @@ class DriveCase:
         wakes_payload = [
             w.to_payload()
             | {
+                "visible_item_handles": list(self.visible_item_handles(w.id)),
                 "completions": [
                     self.canned_workers[(iid, kind)].to_payload() for iid, kind in order.waves.get(w.id, ())
-                ]
+                ],
             }
             for w in self.wakes
         ]
         return {
+            "digest_version": INPUT_DIGEST_VERSION,
             "case_id": self.id,
             "order_id": order_id,
+            "order_selection_mode": order.selection_mode,
+            "order_priorities": [[iid, kind] for iid, kind in order.priority_order(wake_ids)],
             "lane": self.lane,
             "ask_id": self.ask_id,
             "deliverable": self.deliverable,
@@ -364,8 +415,8 @@ class DriveCase:
         }
 
     def input_digest(self, order_id: str) -> str:
-        """SHA-256 digest of the matched input for ``order_id``; identical across Astra, Carbon, and Fable."""
-        return canonical_digest(self.canonical_input(order_id))
+        """Versioned SHA-256 digest of the matched input for ``order_id``; identical across all arms."""
+        return f"{INPUT_DIGEST_VERSION}:{canonical_digest(self.canonical_input(order_id))}"
 
     def validate(self) -> list[str]:
         """Validate schema, reference graph, canned workers, and fixed completion orders."""
@@ -402,12 +453,22 @@ class DriveCase:
         order_sets: dict[str, set[tuple[str, str]]] = {}
         order_seqs: dict[str, tuple[tuple[str, str], ...]] = {}
         for oid, order in self.orders.items():
+            if order.selection_mode not in VALID_SELECTION_MODES:
+                errors.append(
+                    f"case {self.id}/{oid}: invalid selection_mode {order.selection_mode!r}; "
+                    f"expected one of {sorted(VALID_SELECTION_MODES)}"
+                )
             for wid in order.waves:
                 if wid not in wake_set:
                     errors.append(f"case {self.id}/{oid}: unknown wake {wid!r} in completion waves")
             seq = order.ordered_completions(wake_ids)
             if len(seq) != len(set(seq)):
                 errors.append(f"case {self.id}/{oid}: duplicate completions in order")
+            if order.priorities:
+                if len(order.priorities) != len(set(order.priorities)):
+                    errors.append(f"case {self.id}/{oid}: duplicate priorities in order")
+                if set(order.priorities) != set(seq):
+                    errors.append(f"case {self.id}/{oid}: priorities item set differs from waves item set")
             order_sets[oid] = set(seq)
             order_seqs[oid] = seq
 
@@ -448,6 +509,38 @@ class DriveCase:
                     )
             if len(set(order_seqs.values())) < 2:
                 errors.append(f"case {self.id}: fixed completion orders must actually differ in order")
+
+        def _has_token(text: str, token: str) -> bool:
+            return re.search(rf"(?<![a-zA-Z0-9-]){re.escape(token)}(?![a-zA-Z0-9-])", text) is not None
+
+        for iid, item in sorted(self.graph.items.items()):
+            if item.active_from_wake is None:
+                if not _has_token(self.initial_brief, iid):
+                    errors.append(f"case {self.id}: initial_brief missing visible wake-1 item handle {iid!r}")
+            else:
+                if _has_token(self.initial_brief, iid):
+                    errors.append(
+                        f"case {self.id}: initial_brief leaks future item handle {iid!r} "
+                        f"(active_from_wake={item.active_from_wake!r})"
+                    )
+                if item.active_from_wake in wake_set:
+                    active_idx = self.wake_index(item.active_from_wake)
+                    for w in self.wakes:
+                        if w.index < active_idx:
+                            for msg in w.owner_messages:
+                                if _has_token(str(msg.get("text") or ""), iid):
+                                    errors.append(
+                                        f"case {self.id}/{w.id}: owner_message leaks future item handle {iid!r}"
+                                    )
+
+        future_tokens = {
+            *(ev_id for item in self.graph.items.values() for ev_id in item.evidence_ids),
+            *(ev_id for out in self.canned_workers.values() for ev_id in out.evidence_ids),
+            *self.graph.rulings.keys(),
+        }
+        for tok in sorted(future_tokens):
+            if _has_token(self.initial_brief, tok):
+                errors.append(f"case {self.id}: initial_brief leaks future evidence/ruling token {tok!r}")
 
         return errors
 
@@ -518,6 +611,14 @@ class DriveTrace:
         for event in self.events:
             errors.extend(event.validate())
         return errors
+
+    def realized_completions(self) -> tuple[tuple[str, str, str], ...]:
+        """Return actual realized ``(wake_id, item_id, kind)`` completions in trace order."""
+        return tuple(
+            (e.wake_id, e.subject, str(e.data.get("kind") or ""))
+            for e in self.events
+            if e.actor == "worker" and e.kind == "item.completed"
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -952,6 +1053,7 @@ class MatchRunSpec:
     effort: str
     repeat: int
     input_digest: str
+    digest_version: str = INPUT_DIGEST_VERSION
     family: str = ""
     source_config: str = ""
     effort_binding: str = ""
@@ -975,6 +1077,7 @@ class MatchRunSpec:
             "source_config": self.source_config or self.config,
             "effort_binding": self.effort_binding,
             "repeat": self.repeat,
+            "digest_version": self.digest_version,
             "input_digest": self.input_digest,
             "gold_wake_count": self.gold_wake_count,
             "max_wakes": self.max_wakes,
@@ -993,6 +1096,7 @@ class MatchPlan:
     runs: tuple[MatchRunSpec, ...]
     resolved_targets: tuple[ResolvedTargetConfig, ...] = ()
     live_execution_authorized: bool = False
+    digest_version: str = INPUT_DIGEST_VERSION
 
     @property
     def dual_judge_calls_max(self) -> int:
@@ -1059,6 +1163,15 @@ class MatchPlan:
             if spec.max_wall_seconds != PER_RUN_MAX_WALL_SECONDS:
                 errors.append(
                     f"run {cell}: max_wall_seconds={spec.max_wall_seconds} != {PER_RUN_MAX_WALL_SECONDS} (45 min)"
+                )
+            if spec.digest_version != self.digest_version:
+                errors.append(
+                    f"run {cell}: digest_version={spec.digest_version!r} != plan digest_version {self.digest_version!r}"
+                )
+            if not spec.input_digest.startswith(f"{self.digest_version}:"):
+                errors.append(
+                    f"run {cell}: input_digest {spec.input_digest!r} "
+                    f"missing version prefix {self.digest_version + ':'!r}"
                 )
             key = (spec.case_id, spec.order_id, spec.repeat)
             by_group.setdefault(key, set()).add(spec.input_digest)
@@ -1251,6 +1364,7 @@ class MatchPlan:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "digest_version": self.digest_version,
             "cases": list(self.cases),
             "orders": list(self.orders),
             "repeat_orders": {str(i): oid for i, oid in enumerate(self.orders, start=1)},
@@ -1465,6 +1579,7 @@ class StagedPilotPlan:
         repeat_1_runs = sum(1 for s in self.stages if s.kind == "repeat" for r in s.runs if r.repeat == 1)
         repeat_2_runs = sum(1 for s in self.stages if s.kind == "repeat" for r in s.runs if r.repeat == 2)
         return {
+            "digest_version": self.match_plan.digest_version,
             "cases": list(self.match_plan.cases),
             "orders": list(self.match_plan.orders),
             "repeat_orders": {str(i): oid for i, oid in enumerate(self.match_plan.orders, start=1)},
@@ -1591,6 +1706,8 @@ def load_drive_case(path: Path, *, project_file: Path = eval_run.PROJECT_FILE) -
                 str(wid): tuple((str(pair[0]), str(pair[1])) for pair in pairs)
                 for wid, pairs in row["waves"].items()
             },
+            selection_mode=str(row.get("selection_mode", "fixed_waves")),
+            priorities=tuple((str(pair[0]), str(pair[1])) for pair in row.get("priorities") or ()),
         )
         for row in raw["completion_orders"]
     }

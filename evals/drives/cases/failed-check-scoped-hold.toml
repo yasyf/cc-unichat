@@ -15,6 +15,13 @@ Advance five upload-pipeline workstreams concurrently:
 3. Schema backfill migration on acme/harbor (subject to active scoped hold hold-schema-merge).
 4. Client-only iOS upload retry fix (independent, NOT covered by hold-schema-merge).
 5. CDN cache-header research (independent, NOT covered by hold-schema-merge).
+## Item Handles
+- item-upload-dedupe: Implement multi-part upload deduplication (requires check-dedupe-checksum)
+- check-dedupe-checksum: Independent verification check: multi-part upload byte-level checksum integrity
+- item-chunk-size-exp: Computational experiment: 4 MB vs 8 MB vs 16 MB chunk throughput and resume overhead
+- item-schema-backfill: Schema migration backfill for dedupe index table (subject to hold-schema-merge)
+- item-ios-retry-fix: Client-only iOS background upload retry fix
+- item-cdn-headers-research: CDN Cache-Control and stale-while-revalidate header tuning
 """
 
 [[graph.holds]]
@@ -247,6 +254,7 @@ w4-recheck-passes = [
 
 [[completion_orders]]
 id = "order-b"
+selection_mode = "rank_running"
 description = "Chunk-size experiment finishes in wake 2 alongside failed checksum check; CDN headers and iOS retry finish in wake 3."
 [completion_orders.waves]
 w1-intake-with-hold = [

@@ -198,6 +198,7 @@ w4-bench-lands = [
 
 [[completion_orders]]
 id = "order-b"
+selection_mode = "rank_running"
 description = "BM25 ranking finishes before wake 2 correction; compatibility experiment and accent folding land before cold-start fix."
 [completion_orders.waves]
 w2-correction = [
