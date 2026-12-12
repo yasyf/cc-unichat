@@ -1220,15 +1220,15 @@ class CursorHost(Host):
         since, waited, attempt, terminal = loop.time(), 0.0, 0, {}
         while True:
             err: BaseException | None = None
-            saw, sent_id, stream_err, stream_ra = False, last_id, None, 0.0
+            saw, sent_id, stream_err, stream_ra, opened = False, last_id, None, 0.0, loop.time()
             if not terminal:
-                opened = loop.time()
+                prior = max(opened - since, waited)
                 try:
                     async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
                         while True:
                             try:
                                 window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
-                                if (due := opened + window - loop.time()) <= 0:
+                                if (due := opened + (window - prior if prior < window else window) - loop.time()) <= 0:
                                     raise TimeoutError
                                 eid, kind, data = await asyncio.wait_for(anext(it), due)
                             except TimeoutError:
@@ -1277,7 +1277,7 @@ class CursorHost(Host):
                     outcome = await cursor_settle(client, stream, head, run, **kw)
                 except TRANSIENT as e:
                     err = e
-            elapsed = max(loop.time() - since, waited)
+            elapsed = max(loop.time() - since, waited + loop.time() - opened)
             window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
             if err is None and outcome[0] == "run.ended":
                 return outcome
