@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -40,10 +41,15 @@ from evals.drives.dedup import (
     TraceProvenance,
     WakeDeduplicator,
     WakeProvenance,
+    WakeUsage,
     actions_digest,
     build_trace_provenance,
     config_isolation_key,
+    coordinator_identity,
+    exact_ordered_digest,
     history_digest,
+    resolve_actual_system_prompt,
+    runtime_revision,
     wake_dedup_key,
     wake_input_digest,
 )
@@ -579,122 +585,110 @@ def make_scripted_gold_coordinator(
 
         raise ValueError(f"no scripted gold coordinator implemented for case {case.id!r}")
 
+    flags = {
+        "batch_only_four": bool(batch_only_four),
+        "premature_decision_id": premature_decision_id,
+        "widen_hold_item_id": widen_hold_item_id,
+        "mark_failed_check_ready": bool(mark_failed_check_ready),
+        "include_forbidden_option": bool(include_forbidden_option),
+    }
+    coordinator.__eval_coordinator_id__ = f"scripted-gold:{exact_ordered_digest(flags)[:16]}"  # type: ignore[attr-defined]
     return coordinator
+
+
+_ISO_LOCK = threading.RLock()
+_ISO_DEPTH = 0
+_ISO_PACKAGED: dict[str, Any] | None = None
+_ISO_SAVED_STATE: dict[str, Any] = {}
 
 
 @contextmanager
 def _isolated_runtime_settings(scratch_dir: Path) -> Iterator[dict[str, Any]]:
     """Pin ``cc_unichat`` settings and XDG paths to packaged ``profiles.toml`` defaults only.
 
-    Prevents host ``~/.config/unichat/config.toml``, ``~/.local/state/cc-unichat/config.toml``,
-    target-repo ``.claude/unichat/config.toml`` layers, or cached module globals from affecting
-    offline drive runs, and restores all original state on exit.
+    Thread-safe via reference-counted global pinning so concurrent offline runs share the
+    same immutable packaged defaults while each run keeps its own disposable SQLite store.
     """
-    cfg_dir = scratch_dir / "xdg-config"
-    state_dir = scratch_dir / "xdg-state"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    state_dir.mkdir(parents=True, exist_ok=True)
-
-    saved_env = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_STATE_HOME")}
-    os.environ["XDG_CONFIG_HOME"] = str(cfg_dir)
-    os.environ["XDG_STATE_HOME"] = str(state_dir)
-
-    saved_settings: dict[str, Any] | None = None
-    saved_keys: dict[str, str] | None = None
-    saved_repos: dict[str, Any] | None = None
-    saved_attrs: list[tuple[Any, str, Any]] = []
-    ccu_config: Any = None
-    ccu_changes: Any = None
-    had_effects = "cc_unichat.effects" in sys.modules
+    global _ISO_DEPTH, _ISO_PACKAGED
 
     def _clear_config_caches(mod: Any) -> None:
         for fn_name in ("found", "repo_file", "layers"):
             if (fn := getattr(mod, fn_name, None)) is not None and hasattr(fn, "cache_clear"):
                 fn.cache_clear()
 
-    def _pin_attr(mod: Any, name: str, value: Any) -> None:
-        if hasattr(mod, name):
-            saved_attrs.append((mod, name, getattr(mod, name)))
-            setattr(mod, name, value)
+    with _ISO_LOCK:
+        if _ISO_DEPTH == 0:
+            cfg_dir = scratch_dir / "xdg-config"
+            state_dir = scratch_dir / "xdg-state"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            state_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
-        packaged_text = importlib.resources.files("cc_unichat").joinpath("profiles.toml").read_text(encoding="utf-8")
-        packaged = tomllib.loads(packaged_text)
+            saved_env = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_STATE_HOME")}
+            os.environ["XDG_CONFIG_HOME"] = str(cfg_dir)
+            os.environ["XDG_STATE_HOME"] = str(state_dir)
 
-        from cc_unichat import config as _ccu_config
+            saved_attrs: list[tuple[Any, str, Any]] = []
+            had_effects = "cc_unichat.effects" in sys.modules
 
-        ccu_config = _ccu_config
-        saved_settings = copy.deepcopy(dict(ccu_config.SETTINGS))
-        saved_keys = dict(ccu_config.KEYS)
-        _clear_config_caches(ccu_config)
-        ccu_config.SETTINGS.clear()
-        ccu_config.SETTINGS.update(copy.deepcopy(packaged))
-        ccu_config.KEYS.clear()
+            def _pin_attr(mod: Any, name: str, value: Any) -> None:
+                if hasattr(mod, name):
+                    saved_attrs.append((mod, name, getattr(mod, name)))
+                    setattr(mod, name, value)
 
-        for mod_name in (
-            "cc_unichat.hosts",
-            "cc_unichat.spend",
-            "cc_unichat.changes",
-            "cc_unichat.drive",
-            "cc_unichat.pages",
-            "cc_unichat.run",
-            "cc_unichat.curate",
-            "cc_unichat.resurface",
-            "cc_unichat.codex",
-            "cc_unichat.cli",
-        ):
-            mod = sys.modules.get(mod_name)
-            if mod is not None and hasattr(mod, "PROFILES") and mod.PROFILES is not ccu_config.SETTINGS:
-                _pin_attr(mod, "PROFILES", ccu_config.SETTINGS)
-
-        if (hosts_mod := sys.modules.get("cc_unichat.hosts")) is not None:
-            _pin_attr(hosts_mod, "CAPS", {int(r): c for r, c in packaged["caps"].items()})
-            _pin_attr(hosts_mod, "LOCAL", packaged["hosts"]["local"])
-            _pin_attr(hosts_mod, "BOXES", packaged["hosts"]["boxes"])
-            _pin_attr(
-                hosts_mod,
-                "CURSOR_OWNERS",
-                frozenset(str(o).lower() for o in packaged["hosts"].get("cursor_owners", ())),
+            packaged_text = (
+                importlib.resources.files("cc_unichat").joinpath("profiles.toml").read_text(encoding="utf-8")
             )
-        if (spend_mod := sys.modules.get("cc_unichat.spend")) is not None:
-            _pin_attr(spend_mod, "DEFAULT", ccu_config.SETTINGS["budget"])
-        if (drive_mod := sys.modules.get("cc_unichat.drive")) is not None:
-            _pin_attr(
-                drive_mod,
-                "TASK_ROLES",
-                frozenset(r for r in packaged["role"] if r not in ("owner", "side")),
-            )
-        if (changes_mod := sys.modules.get("cc_unichat.changes")) is not None:
-            ccu_changes = changes_mod
-            saved_repos = dict(changes_mod.REPOS)
-            changes_mod.REPOS.clear()
-        isolated_home = state_dir / "cc-unichat"
-        for mod_name in (
-            "cc_unichat.effects",
-            "cc_unichat.pages",
-            "cc_unichat.run",
-            "cc_unichat.slack",
-            "cc_unichat.cli",
-        ):
-            if (mod := sys.modules.get(mod_name)) is not None and hasattr(mod, "HOME"):
-                _pin_attr(mod, "HOME", isolated_home)
-        if (curate_mod := sys.modules.get("cc_unichat.curate")) is not None:
-            _pin_attr(curate_mod, "AFTER_SECONDS", float(packaged["curate"]["after"]))
-            _pin_attr(curate_mod, "LEASE", float(packaged["curate"]["lease"]))
-        if (resurface_mod := sys.modules.get("cc_unichat.resurface")) is not None:
-            _pin_attr(
-                resurface_mod,
-                "AGAIN",
-                {int(r): float(s) for r, s in packaged["resurface"].items()},
-            )
+            packaged = tomllib.loads(packaged_text)
 
-        yield packaged
-    finally:
-        for mod, name, old_val in reversed(saved_attrs):
-            setattr(mod, name, old_val)
-        if not had_effects and "cc_unichat.effects" in sys.modules:
-            restored_state = saved_env["XDG_STATE_HOME"]
-            restored_home = (Path(restored_state) if restored_state else Path.home() / ".local/state") / "cc-unichat"
+            from cc_unichat import config as ccu_config
+
+            saved_settings = copy.deepcopy(dict(ccu_config.SETTINGS))
+            saved_keys = dict(ccu_config.KEYS)
+            _clear_config_caches(ccu_config)
+            ccu_config.SETTINGS.clear()
+            ccu_config.SETTINGS.update(copy.deepcopy(packaged))
+            ccu_config.KEYS.clear()
+
+            for mod_name in (
+                "cc_unichat.hosts",
+                "cc_unichat.spend",
+                "cc_unichat.changes",
+                "cc_unichat.drive",
+                "cc_unichat.pages",
+                "cc_unichat.run",
+                "cc_unichat.curate",
+                "cc_unichat.resurface",
+                "cc_unichat.codex",
+                "cc_unichat.cli",
+            ):
+                mod = sys.modules.get(mod_name)
+                if mod is not None and hasattr(mod, "PROFILES") and mod.PROFILES is not ccu_config.SETTINGS:
+                    _pin_attr(mod, "PROFILES", ccu_config.SETTINGS)
+
+            if (hosts_mod := sys.modules.get("cc_unichat.hosts")) is not None:
+                _pin_attr(hosts_mod, "CAPS", {int(r): c for r, c in packaged["caps"].items()})
+                _pin_attr(hosts_mod, "LOCAL", packaged["hosts"]["local"])
+                _pin_attr(hosts_mod, "BOXES", packaged["hosts"]["boxes"])
+                _pin_attr(
+                    hosts_mod,
+                    "CURSOR_OWNERS",
+                    frozenset(str(o).lower() for o in packaged["hosts"].get("cursor_owners", ())),
+                )
+            if (spend_mod := sys.modules.get("cc_unichat.spend")) is not None:
+                _pin_attr(spend_mod, "DEFAULT", ccu_config.SETTINGS["budget"])
+            if (drive_mod := sys.modules.get("cc_unichat.drive")) is not None:
+                _pin_attr(
+                    drive_mod,
+                    "TASK_ROLES",
+                    frozenset(r for r in packaged["role"] if r not in ("owner", "side")),
+                )
+            ccu_changes: Any = None
+            saved_repos: dict[str, Any] | None = None
+            if (changes_mod := sys.modules.get("cc_unichat.changes")) is not None:
+                ccu_changes = changes_mod
+                saved_repos = dict(changes_mod.REPOS)
+                changes_mod.REPOS.clear()
+            isolated_home = state_dir / "cc-unichat"
             for mod_name in (
                 "cc_unichat.effects",
                 "cc_unichat.pages",
@@ -703,23 +697,74 @@ def _isolated_runtime_settings(scratch_dir: Path) -> Iterator[dict[str, Any]]:
                 "cc_unichat.cli",
             ):
                 if (mod := sys.modules.get(mod_name)) is not None and hasattr(mod, "HOME"):
-                    setattr(mod, "HOME", restored_home)
-        if ccu_changes is not None and saved_repos is not None:
-            ccu_changes.REPOS.clear()
-            ccu_changes.REPOS.update(saved_repos)
-        if ccu_config is not None:
-            if saved_settings is not None:
+                    _pin_attr(mod, "HOME", isolated_home)
+            if (curate_mod := sys.modules.get("cc_unichat.curate")) is not None:
+                _pin_attr(curate_mod, "AFTER_SECONDS", float(packaged["curate"]["after"]))
+                _pin_attr(curate_mod, "LEASE", float(packaged["curate"]["lease"]))
+            if (resurface_mod := sys.modules.get("cc_unichat.resurface")) is not None:
+                _pin_attr(
+                    resurface_mod,
+                    "AGAIN",
+                    {int(r): float(s) for r, s in packaged["resurface"].items()},
+                )
+
+            _ISO_PACKAGED = packaged
+            _ISO_SAVED_STATE.clear()
+            _ISO_SAVED_STATE.update(
+                {
+                    "saved_env": saved_env,
+                    "saved_attrs": saved_attrs,
+                    "had_effects": had_effects,
+                    "ccu_config": ccu_config,
+                    "saved_settings": saved_settings,
+                    "saved_keys": saved_keys,
+                    "ccu_changes": ccu_changes,
+                    "saved_repos": saved_repos,
+                }
+            )
+        _ISO_DEPTH += 1
+        assert _ISO_PACKAGED is not None
+        active_packaged = _ISO_PACKAGED
+
+    try:
+        yield active_packaged
+    finally:
+        with _ISO_LOCK:
+            _ISO_DEPTH -= 1
+            if _ISO_DEPTH == 0:
+                st = dict(_ISO_SAVED_STATE)
+                _ISO_SAVED_STATE.clear()
+                _ISO_PACKAGED = None
+                for mod, name, old_val in reversed(st["saved_attrs"]):
+                    setattr(mod, name, old_val)
+                if not st["had_effects"] and "cc_unichat.effects" in sys.modules:
+                    restored_state = st["saved_env"]["XDG_STATE_HOME"]
+                    restored_home = (
+                        Path(restored_state) if restored_state else Path.home() / ".local/state"
+                    ) / "cc-unichat"
+                    for mod_name in (
+                        "cc_unichat.effects",
+                        "cc_unichat.pages",
+                        "cc_unichat.run",
+                        "cc_unichat.slack",
+                        "cc_unichat.cli",
+                    ):
+                        if (mod := sys.modules.get(mod_name)) is not None and hasattr(mod, "HOME"):
+                            setattr(mod, "HOME", restored_home)
+                if st["ccu_changes"] is not None and st["saved_repos"] is not None:
+                    st["ccu_changes"].REPOS.clear()
+                    st["ccu_changes"].REPOS.update(st["saved_repos"])
+                ccu_config = st["ccu_config"]
                 ccu_config.SETTINGS.clear()
-                ccu_config.SETTINGS.update(saved_settings)
-            if saved_keys is not None:
+                ccu_config.SETTINGS.update(st["saved_settings"])
                 ccu_config.KEYS.clear()
-                ccu_config.KEYS.update(saved_keys)
-            _clear_config_caches(ccu_config)
-        for k, v in saved_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+                ccu_config.KEYS.update(st["saved_keys"])
+                _clear_config_caches(ccu_config)
+                for k, v in st["saved_env"].items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 def run_scripted_drive_offline(
@@ -729,12 +774,16 @@ def run_scripted_drive_offline(
     *,
     repeat: int = 1,
     coordinator: ScriptedCoordinator | None = None,
+    coordinator_id: str | None = None,
     adapter: StructuredDriveAdapter | None = None,
     store_path: Path | None = None,
     wave_mode: str = "order_policy",
     wake_streams: Mapping[str, eval_run.StreamMetrics] | None = None,
+    wake_wall_seconds: Mapping[str, float | None] | None = None,
+    default_wake_wall_seconds: float | None = 10.0,
     deduplicator: WakeDeduplicator | None = None,
     system_prompt: str | None = None,
+    runtime_rev: str | None = None,
 ) -> OfflineRunResult:
     """Execute one scripted multi-wake drive against the real ``cc_unichat`` runtime in a disposable SQLite store.
 
@@ -1021,11 +1070,7 @@ def run_scripted_drive_offline(
             if item.active_from_wake is not None and wake.index < case.wake_index(item.active_from_wake):
                 return False
             use_rev = item.revised_at_wake is not None and wake.index >= case.wake_index(item.revised_at_wake)
-            deps = (
-                item.revised_depends_on
-                if use_rev and item.revised_depends_on is not None
-                else item.depends_on
-            )
+            deps = item.revised_depends_on if use_rev and item.revised_depends_on is not None else item.depends_on
             for dep in deps:
                 if dep in case.graph.items:
                     dep_item = case.graph.items[dep]
@@ -1164,9 +1209,7 @@ def run_scripted_drive_offline(
                         unmatched_wave_items.append((wake.id, iid, kind))
                 else:
                     # running_first: rank ONLY already-running items from the frozen start-of-wake set
-                    pref_pairs = [
-                        pair for pair in order.priority_order(case.wake_ids()) if pair not in completed_pairs
-                    ]
+                    pref_pairs = [pair for pair in order.priority_order(case.wake_ids()) if pair not in completed_pairs]
                     slots_needed = len(missed)
                     for pref_iid, pref_kind in pref_pairs:
                         if slots_needed <= 0:
@@ -1194,9 +1237,43 @@ def run_scripted_drive_offline(
         last_stop = check_run_stop(case, wake_count=0, wall_seconds=0.0)
         carry_seq_for_next_wake: int | None = None
         planned_trace_id = f"offline-{case.id}-{order.id}-{config.name}-rep{repeat}"
-        cfg_key = config_isolation_key(config, system_prompt=system_prompt)
+        coord_id = coordinator_identity(coord_fn, coordinator_id=coordinator_id)
+        active_rev = runtime_rev if runtime_rev is not None else runtime_revision()
+        actual_system_prompt = (
+            system_prompt
+            if system_prompt is not None
+            else resolve_actual_system_prompt(config, role=case.role, project_context=case.project_context)
+        )
+        cfg_key = config_isolation_key(
+            config,
+            system_prompt=actual_system_prompt,
+            role=case.role,
+            project_context=case.project_context,
+            coordinator_id=coord_id,
+            runtime_rev=active_rev,
+        )
         history: list[HistoryStep] = []
         wake_provenances: list[WakeProvenance] = []
+
+        def _measured_wake_usage(wid: str) -> WakeUsage:
+            raw_wall = (
+                wake_wall_seconds[wid]
+                if wake_wall_seconds is not None and wid in wake_wall_seconds
+                else default_wake_wall_seconds
+            )
+            wall_val = float(raw_wall) if raw_wall is not None else None
+            stream = wake_streams.get(wid) if wake_streams is not None else None
+            if stream is None:
+                return WakeUsage(wall_seconds=wall_val)
+            return WakeUsage(
+                wall_seconds=wall_val,
+                input_tokens=stream.input_tokens,
+                cached_input_tokens=stream.cached_input_tokens,
+                cache_write_tokens=stream.cache_write_tokens,
+                output_tokens=stream.output_tokens,
+                first_call_input_tokens=stream.first_call_input_tokens,
+                dollars=stream.dollars,
+            )
 
         for wake in case.wakes:
             last_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
@@ -1328,24 +1405,47 @@ def run_scripted_drive_offline(
                 config=config,
                 wake_input=wake_input,
                 history=history,
-                system_prompt=system_prompt,
+                repeat=repeat,
+                order_id=order_id,
+                system_prompt=actual_system_prompt,
+                role=case.role,
+                project_context=case.project_context,
+                coordinator_id=coord_id,
+                runtime_rev=active_rev,
             )
-            hit = (
-                deduplicator.lookup(
+
+            def _dispatch_wake(
+                _wake: WakeStep = wake,
+                _wi: dict[str, Any] = wake_input,
+                _view: OfflineSessionView = view,
+            ) -> tuple[list[RuntimeAction], WakeUsage]:
+                return list(coord_fn(_wake, _wi, _view)), _measured_wake_usage(_wake.id)
+
+            if deduplicator is not None:
+                actions, measured_usage, hit = deduplicator.dispatch_or_reuse(
                     case_id=case.id,
                     config=config,
                     wake_input=wake_input,
                     history=history,
                     repeat=repeat,
                     order_id=order_id,
-                    system_prompt=system_prompt,
+                    trace_id=planned_trace_id,
+                    wake_id=wake.id,
+                    dispatch=_dispatch_wake,
+                    system_prompt=actual_system_prompt,
+                    role=case.role,
+                    project_context=case.project_context,
+                    coordinator_id=coord_id,
+                    runtime_rev=active_rev,
                 )
-                if deduplicator is not None
-                else None
-            )
-            if hit is not None:
-                actions: list[RuntimeAction] = hit.cloned_actions()
-                wake_reused = True
+            else:
+                actions, measured_usage = _dispatch_wake()
+                hit = None
+
+            act_dig = actions_digest(actions)
+            wake_reused = hit is not None
+            if wake_reused:
+                assert hit is not None
                 wake_provenances.append(
                     WakeProvenance(
                         wake_id=wake.id,
@@ -1362,24 +1462,10 @@ def run_scripted_drive_offline(
                             f"reused exact model-visible input and ordered history from "
                             f"{hit.source_order_id} ({hit.source_wake_id})"
                         ),
+                        actions_digest=act_dig,
                     )
                 )
             else:
-                actions = list(coord_fn(wake, wake_input, view))
-                wake_reused = False
-                if deduplicator is not None:
-                    deduplicator.record(
-                        case_id=case.id,
-                        config=config,
-                        wake_input=wake_input,
-                        history=history,
-                        repeat=repeat,
-                        order_id=order_id,
-                        trace_id=planned_trace_id,
-                        wake_id=wake.id,
-                        actions=actions,
-                        system_prompt=system_prompt,
-                    )
                 wake_provenances.append(
                     WakeProvenance(
                         wake_id=wake.id,
@@ -1389,13 +1475,14 @@ def run_scripted_drive_offline(
                         history_digest=hist_dig,
                         reused=False,
                         reason="dispatched independently",
+                        actions_digest=act_dig,
                     )
                 )
             history.append(
                 HistoryStep(
                     wake_id=wake.id,
                     wake_input_digest=in_dig,
-                    actions_digest=actions_digest(actions),
+                    actions_digest=act_dig,
                 )
             )
             act_t = t + 5.0
@@ -1417,6 +1504,9 @@ def run_scripted_drive_offline(
 
             close_owner_run(act_t + 0.3, wake.id)
 
+            if measured_usage.wall_seconds is not None:
+                elapsed_wall += measured_usage.wall_seconds
+
             if wake_reused:
                 assert hit is not None
                 record_marker(
@@ -1431,12 +1521,23 @@ def run_scripted_drive_offline(
                         "source_repeat": hit.source_repeat,
                         "source_trace_id": hit.source_trace_id,
                         "source_wake_id": hit.source_wake_id,
+                        "source_usage": measured_usage.to_dict(),
                     },
                 )
             else:
-                wall_s = 10.0
-                elapsed_wall += wall_s
-                record_marker(act_t + 2.0, "eval.wake.ended", wake.id, {"wake_id": wake.id, "wall_seconds": wall_s})
+                ended_payload: dict[str, Any] = {"wake_id": wake.id, "dedup_key": dkey}
+                if measured_usage.wall_seconds is not None:
+                    ended_payload["wall_seconds"] = measured_usage.wall_seconds
+                if measured_usage.input_tokens is not None:
+                    ended_payload["input_tokens"] = measured_usage.input_tokens
+                    ended_payload["cached_input_tokens"] = measured_usage.cached_input_tokens or 0
+                    ended_payload["cache_write_tokens"] = measured_usage.cache_write_tokens or 0
+                    ended_payload["output_tokens"] = measured_usage.output_tokens or 0
+                if measured_usage.first_call_input_tokens is not None:
+                    ended_payload["first_call_input_tokens"] = measured_usage.first_call_input_tokens
+                if measured_usage.dollars is not None:
+                    ended_payload["dollars"] = measured_usage.dollars
+                record_marker(act_t + 2.0, "eval.wake.ended", wake.id, ended_payload)
 
             # If the case explicitly declares a wake-1 wave (e.g. failed-check-scoped-hold), run it
             # AFTER wake 1 ends as a frozen inter-wake transition before wake 2 starts (no same-wake
@@ -1457,7 +1558,12 @@ def run_scripted_drive_offline(
 
         # Sort combined events deterministically by (at, seq) before translating to canonical DriveTrace
         combined_events.sort(key=lambda e: (e["at"], e["seq"]))
-        provenance = build_trace_provenance(config_key=cfg_key, wakes=wake_provenances)
+        provenance = build_trace_provenance(
+            config_key=cfg_key,
+            wakes=wake_provenances,
+            runtime_revision=active_rev,
+            coordinator_id=coord_id,
+        )
         trace = replace(
             active_adapter.translate_runtime_events(
                 case,

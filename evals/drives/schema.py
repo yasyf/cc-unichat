@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -639,7 +640,7 @@ class DriveTrace:
             "notes": list(self.notes),
         }
         if self.provenance is not None:
-            payload["provenance"] = json.loads(json.dumps(self.provenance, ensure_ascii=False))
+            payload["provenance"] = copy.deepcopy(self.provenance)
         return payload
 
     @classmethod
@@ -655,7 +656,7 @@ class DriveTrace:
             input_digest=str(raw["input_digest"]),
             events=tuple(DriveEvent.from_dict(e) for e in raw.get("events") or ()),
             notes=tuple(str(n) for n in raw.get("notes") or ()),
-            provenance=json.loads(json.dumps(raw_prov, ensure_ascii=False)) if isinstance(raw_prov, Mapping) else None,
+            provenance=copy.deepcopy(dict(raw_prov)) if isinstance(raw_prov, Mapping) else None,
         )
 
 

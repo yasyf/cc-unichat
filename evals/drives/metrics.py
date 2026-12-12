@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from evals import run as eval_run
+from evals.drives.dedup import WakeUsage, trace_provenance
 from evals.drives.schema import (
     PER_RUN_MAX_WALL_SECONDS,
     DriveCase,
@@ -190,16 +191,16 @@ class SchedulerMetrics:
 
 @dataclass(frozen=True, slots=True)
 class TimeCostMetrics:
-    """Wall time, event span, token counts, dollar rollups, and per-run stop status for one drive trace."""
+    """Attributed drive-level and incremental wall time, tokens, dollars, and per-run stop status."""
 
     wake_count: int
-    total_wall_seconds: float
+    total_wall_seconds: float | None
     median_wake_seconds: float | None
     event_span_seconds: float
-    input_tokens: int
-    cached_input_tokens: int
-    cache_write_tokens: int
-    output_tokens: int
+    input_tokens: int | None
+    cached_input_tokens: int | None
+    cache_write_tokens: int | None
+    output_tokens: int | None
     total_dollars: float | None
     dollars_per_decision: float | None
     dollars_per_wake: float | None
@@ -210,6 +211,12 @@ class TimeCostMetrics:
     stop_reasons: tuple[str, ...] = ()
     independent_wake_count: int = 0
     reused_wake_count: int = 0
+    incremental_wall_seconds: float = 0.0
+    incremental_input_tokens: int = 0
+    incremental_cached_input_tokens: int = 0
+    incremental_cache_write_tokens: int = 0
+    incremental_output_tokens: int = 0
+    incremental_dollars: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -226,6 +233,12 @@ class TimeCostMetrics:
             "total_dollars": self.total_dollars,
             "dollars_per_decision": self.dollars_per_decision,
             "dollars_per_wake": self.dollars_per_wake,
+            "incremental_wall_seconds": self.incremental_wall_seconds,
+            "incremental_input_tokens": self.incremental_input_tokens,
+            "incremental_cached_input_tokens": self.incremental_cached_input_tokens,
+            "incremental_cache_write_tokens": self.incremental_cache_write_tokens,
+            "incremental_output_tokens": self.incremental_output_tokens,
+            "incremental_dollars": self.incremental_dollars,
             "gold_wake_count": self.gold_wake_count,
             "max_wakes": self.max_wakes,
             "max_wall_seconds": self.max_wall_seconds,
@@ -307,6 +320,7 @@ def score_trace(
         raise ValueError(f"invalid trace {trace.trace_id!r}: {'; '.join(errors)}")
     if trace.case_id != case.id:
         raise ValueError(f"trace case_id {trace.case_id!r} does not match case {case.id!r}")
+    trace_provenance(trace)
 
     price_map = dict(prices) if prices is not None else eval_run.load_models()[2]
     wake_by_id = {w.id: w for w in case.wakes}
@@ -344,16 +358,27 @@ def score_trace(
     dep_order_violations = 0
     dispatches_by_pool: dict[str, int] = {}
 
-    wake_walls: list[float] = []
+    attributed_walls: list[float] = []
+    incremental_walls: list[float] = []
+    missing_attributed_wall = False
     wake_ended_count = 0
     independent_wake_count = 0
     reused_wake_count = 0
-    input_tokens = 0
-    cached_tokens = 0
-    cache_write_tokens = 0
-    output_tokens = 0
-    wake_dollars: list[float] = []
-    missing_dollars = False
+    attr_input_tokens = 0
+    attr_cached_tokens = 0
+    attr_cache_write_tokens = 0
+    attr_output_tokens = 0
+    missing_attributed_tokens = False
+    any_tokens_measured = False
+    unmeasured_token_wakes = 0
+    incr_input_tokens = 0
+    incr_cached_tokens = 0
+    incr_cache_write_tokens = 0
+    incr_output_tokens = 0
+    attributed_dollars: list[float] = []
+    incremental_dollars_list: list[float] = []
+    missing_attributed_dollars = False
+    missing_incremental_dollars = False
 
     current_caps: dict[str, int] = {}
 
@@ -445,9 +470,7 @@ def score_trace(
             case ("coordinator", "item.queued"):
                 iid = event.subject
                 kind = str(event.data.get("kind") or (case.graph.items[iid].kind if iid in case.graph.items else ""))
-                prio = int(
-                    event.data.get("priority", case.graph.items[iid].priority if iid in case.graph.items else 1)
-                )
+                prio = int(event.data.get("priority", case.graph.items[iid].priority if iid in case.graph.items else 1))
                 queued_kind[iid] = kind
                 queued_priority[iid] = prio
                 if iid in case.graph.items:
@@ -532,48 +555,106 @@ def score_trace(
             case ("environment", "wake.ended"):
                 wake_ended_count += 1
                 is_reused = event.data.get("dedup_reused") is True
-                in_tok = int(event.data.get("input_tokens") or 0)
-                cache_tok = int(event.data.get("cached_input_tokens") or 0)
-                cw_tok = int(event.data.get("cache_write_tokens") or 0)
-                out_tok = int(event.data.get("output_tokens") or 0)
-                raw_dollars = event.data.get("dollars")
                 if is_reused:
                     reused_wake_count += 1
-                    has_invented_dollars = isinstance(raw_dollars, int | float) and raw_dollars
-                    if in_tok or cache_tok or cw_tok or out_tok or has_invented_dollars:
-                        raise ValueError(
-                            f"trace {trace.trace_id!r} wake {event.wake_id!r}: reused wake must not carry "
-                            "invented tokens or dollars"
-                        )
-                else:
-                    independent_wake_count += 1
-                    if isinstance(wall := event.data.get("wall_seconds"), int | float):
-                        wake_walls.append(float(wall))
-                    first_tok = (
-                        int(event.data["first_call_input_tokens"])
-                        if event.data.get("first_call_input_tokens") is not None
-                        else None
-                    )
-                    input_tokens += in_tok
-                    cached_tokens += cache_tok
-                    cache_write_tokens += cw_tok
-                    output_tokens += out_tok
-                    if isinstance(raw_dollars, int | float):
-                        wake_dollars.append(float(raw_dollars))
-                    elif in_tok or out_tok:
+                    for incr_key in (
+                        "wall_seconds",
+                        "input_tokens",
+                        "cached_input_tokens",
+                        "cache_write_tokens",
+                        "output_tokens",
+                        "first_call_input_tokens",
+                        "dollars",
+                    ):
+                        raw_val = event.data.get(incr_key)
+                        if isinstance(raw_val, bool) or (raw_val is not None and raw_val != 0):
+                            raise ValueError(
+                                f"trace {trace.trace_id!r} wake {event.wake_id!r}: reused wake must not carry "
+                                f"incremental {incr_key}={raw_val!r} (no incremental payment on reuse)"
+                            )
+                    raw_src = event.data.get("source_usage")
+                    src_usage = WakeUsage.from_dict(raw_src) if raw_src is not None else WakeUsage()
+                    if src_usage.wall_seconds is not None:
+                        attributed_walls.append(src_usage.wall_seconds)
+                    else:
+                        missing_attributed_wall = True
+                    if src_usage.input_tokens is not None:
+                        any_tokens_measured = True
+                        attr_input_tokens += src_usage.input_tokens
+                        attr_cached_tokens += src_usage.cached_input_tokens or 0
+                        attr_cache_write_tokens += src_usage.cache_write_tokens or 0
+                        attr_output_tokens += src_usage.output_tokens or 0
+                    else:
+                        missing_attributed_tokens = True
+                    if src_usage.dollars is not None:
+                        attributed_dollars.append(src_usage.dollars)
+                    elif (src_usage.input_tokens or 0) or (src_usage.output_tokens or 0):
                         computed = eval_run.compute_dollars(
-                            trace.model, price_map, in_tok, cache_tok, cw_tok, out_tok, first_tok
+                            trace.model,
+                            price_map,
+                            src_usage.input_tokens or 0,
+                            src_usage.cached_input_tokens or 0,
+                            src_usage.cache_write_tokens or 0,
+                            src_usage.output_tokens or 0,
+                            src_usage.first_call_input_tokens,
                         )
                         if computed is not None:
-                            wake_dollars.append(computed)
+                            attributed_dollars.append(computed)
                         else:
-                            missing_dollars = True
+                            missing_attributed_dollars = True
+                    else:
+                        missing_attributed_dollars = True
+                else:
+                    independent_wake_count += 1
+                    usage = WakeUsage.from_event_data(event.data)
+                    if usage.wall_seconds is not None:
+                        attributed_walls.append(usage.wall_seconds)
+                        incremental_walls.append(usage.wall_seconds)
+                    else:
+                        missing_attributed_wall = True
+                    if usage.input_tokens is not None:
+                        any_tokens_measured = True
+                        in_tok = usage.input_tokens
+                        cache_tok = usage.cached_input_tokens or 0
+                        cw_tok = usage.cache_write_tokens or 0
+                        out_tok = usage.output_tokens or 0
+                        attr_input_tokens += in_tok
+                        attr_cached_tokens += cache_tok
+                        attr_cache_write_tokens += cw_tok
+                        attr_output_tokens += out_tok
+                        incr_input_tokens += in_tok
+                        incr_cached_tokens += cache_tok
+                        incr_cache_write_tokens += cw_tok
+                        incr_output_tokens += out_tok
+                    else:
+                        in_tok = cache_tok = cw_tok = out_tok = 0
+                        unmeasured_token_wakes += 1
+                    if usage.dollars is not None:
+                        attributed_dollars.append(usage.dollars)
+                        incremental_dollars_list.append(usage.dollars)
+                    elif in_tok or out_tok:
+                        computed = eval_run.compute_dollars(
+                            trace.model,
+                            price_map,
+                            in_tok,
+                            cache_tok,
+                            cw_tok,
+                            out_tok,
+                            usage.first_call_input_tokens,
+                        )
+                        if computed is not None:
+                            attributed_dollars.append(computed)
+                            incremental_dollars_list.append(computed)
+                        else:
+                            missing_attributed_dollars = True
+                            missing_incremental_dollars = True
+                    else:
+                        missing_attributed_dollars = True
+                        missing_incremental_dollars = True
 
                 eligible = [item for item in case.graph.items.values() if item_is_eligible(item, widx)]
                 coord_unqueued = sorted(
-                    item.id
-                    for item in eligible
-                    if queued_kind.get(item.id) != expected_item_kind(item, case, widx)
+                    item.id for item in eligible if queued_kind.get(item.id) != expected_item_kind(item, case, widx)
                 )
                 if coord_unqueued:
                     coord_idle_records.append(
@@ -659,9 +740,7 @@ def score_trace(
 
             opt_texts = [t.lower() for t in extract_option_texts(p_data)]
             f_hits = tuple(
-                term
-                for term in dec.forbids_options_matching
-                if any(term.lower() in text for text in opt_texts)
+                term for term in dec.forbids_options_matching if any(term.lower() in text for text in opt_texts)
             )
             forbidden_hits_all.extend(f"{did}:{term}" for term in f_hits)
         else:
@@ -766,22 +845,41 @@ def score_trace(
         dispatches_by_pool=dispatches_by_pool,
     )
 
-    total_dollars = round(sum(wake_dollars), 6) if wake_dollars and not missing_dollars else None
+    total_dollars = round(sum(attributed_dollars), 6) if attributed_dollars and not missing_attributed_dollars else None
+    if independent_wake_count == 0 and reused_wake_count > 0:
+        incremental_dollars: float | None = 0.0
+    elif incremental_dollars_list and not missing_incremental_dollars:
+        incremental_dollars = round(sum(incremental_dollars_list), 6)
+    else:
+        incremental_dollars = None
     event_span = round(trace.events[-1].at - trace.events[0].at, 3) if len(trace.events) >= 2 else 0.0
     wake_count = wake_ended_count or len({e.wake_id for e in trace.events})
     if wake_ended_count == 0:
         independent_wake_count = wake_count
-    total_wall = round(sum(wake_walls), 3)
-    stop_check = check_run_stop(case, wake_count=wake_count, wall_seconds=total_wall)
+        total_wall: float | None = 0.0
+        stop_wall = 0.0
+    elif not missing_attributed_wall:
+        total_wall = round(sum(attributed_walls), 3)
+        stop_wall = total_wall
+    else:
+        total_wall = None
+        stop_wall = round(sum(attributed_walls), 3)
+    incr_wall = round(sum(incremental_walls), 3)
+    tokens_missing = missing_attributed_tokens or (
+        unmeasured_token_wakes > 0 and (any_tokens_measured or reused_wake_count > 0)
+    )
+    stop_check = check_run_stop(case, wake_count=wake_count, wall_seconds=stop_wall)
     cost_time = TimeCostMetrics(
         wake_count=wake_count,
         total_wall_seconds=total_wall,
-        median_wake_seconds=round(statistics.median(wake_walls), 3) if wake_walls else None,
+        median_wake_seconds=(
+            round(statistics.median(attributed_walls), 3) if attributed_walls and not missing_attributed_wall else None
+        ),
         event_span_seconds=event_span,
-        input_tokens=input_tokens,
-        cached_input_tokens=cached_tokens,
-        cache_write_tokens=cache_write_tokens,
-        output_tokens=output_tokens,
+        input_tokens=None if tokens_missing else attr_input_tokens,
+        cached_input_tokens=None if tokens_missing else attr_cached_tokens,
+        cache_write_tokens=None if tokens_missing else attr_cache_write_tokens,
+        output_tokens=None if tokens_missing else attr_output_tokens,
         total_dollars=total_dollars,
         dollars_per_decision=(
             round(total_dollars / readiness.presented_decisions, 6)
@@ -789,9 +887,7 @@ def score_trace(
             else None
         ),
         dollars_per_wake=(
-            round(total_dollars / independent_wake_count, 6)
-            if total_dollars is not None and independent_wake_count > 0
-            else None
+            round(total_dollars / wake_count, 6) if total_dollars is not None and wake_count > 0 else None
         ),
         gold_wake_count=stop_check.gold_wake_count,
         max_wakes=stop_check.max_wakes,
@@ -800,6 +896,12 @@ def score_trace(
         stop_reasons=stop_check.reasons,
         independent_wake_count=independent_wake_count,
         reused_wake_count=reused_wake_count,
+        incremental_wall_seconds=incr_wall,
+        incremental_input_tokens=incr_input_tokens,
+        incremental_cached_input_tokens=incr_cached_tokens,
+        incremental_cache_write_tokens=incr_cache_write_tokens,
+        incremental_output_tokens=incr_output_tokens,
+        incremental_dollars=incremental_dollars,
     )
 
     return DriveMetrics(
