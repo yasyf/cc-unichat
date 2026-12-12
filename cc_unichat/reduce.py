@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import CURSOR, JOB, capped, holds, host, queued, running, seq
+from .hosts import BOX, CURSOR, JOB, capped, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -70,8 +70,22 @@ def start(ev: Event, role: str, about: str, lane: str | None, name: str | None =
     return run, Effect("run.start", {"run": run.id, "role": role, "about": about, "lane": lane, **kw})
 
 
-def release(state: State, event: Event, id: str, stream: str, tries: int = 0) -> Result:
-    held = model.Release(id=f"release-{id}", wait=Wait(deadline=event.at + RELEASE_LEASE), stream=stream, tries=tries)
+def retained(s: State, tid: str) -> Run | None:
+    rs = (r for r in s.of(Run) if r.about == tid and not r.open and r.stream and host(r) == "remote")
+    r = max(rs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
+    return r if r and r.outcome == "lost" and r.workspace else None
+
+
+def workspace_held(s: State, ws: str | None) -> bool:
+    live = (r.workspace for r in s.live(Run))
+    return bool(ws) and (ws in live or any((k := retained(s, t.id)) and k.workspace == ws for t in s.live(Task)))
+
+
+def release(state: State, event: Event, id: str, stream: str, tries: int = 0, ws: str | None = None) -> Result:
+    rid = id if id.startswith("release-") else f"release-{id}"
+    if not tries and (rid in state.subjects or workspace_held(state, ws)):
+        return state, []
+    held = model.Release(id=rid, wait=Wait(deadline=event.at + RELEASE_LEASE), stream=stream, tries=tries, workspace=ws)
     return state.put(held), [Effect("host.release", {"release": held.id, "stream": stream})]
 
 
@@ -479,6 +493,14 @@ def retried(state: State, event: Event, run: Run) -> State:
 
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data = event.data
+    stream, ws = data.get("stream"), data.get("workspace")
+    ok = run.stream is None and host(run) in ("remote", BOX)
+    claimed = (stream, ws) if ok and isinstance(stream, str) and stream and isinstance(ws, str) and ws else None
+    if not run.open:
+        if not claimed:
+            return state, []
+        return release(state.put(replace(run, stream=claimed[0])), event, run.id, claimed[0], ws=claimed[1])
+    run = replace(run, stream=claimed[0]) if claimed else run
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
@@ -497,26 +519,22 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
             return settle(retried(state, event, run), run.lane, event)
         case _:
-            task, effects, kept = state[run.about], [], False
-            if task.open:
-                tried = [r.outcome for r in state.of(Run) if r.about == task.id].count(outcome)
-                lost = outcome == "lost"
-                kept = lost and host(run) == "remote"
+            t, effects, kept = state[run.about], [], False
+            if t.open:
+                tried = [r.outcome for r in state.of(Run) if r.about == t.id].count(outcome)
+                lost, retry = outcome == "lost", tried == 1 and outcome in ("unstarted", "lost")
+                kept = lost and retry and host(run) == "remote" and bool(run.workspace)
                 state = state.defect(f"host.lost:{host(run)}") if lost else state
-                if tried == 1 and (outcome == "unstarted" or lost):
-                    state = state.put(replace(task, wait=OWNER))
-                else:
-                    state = state.put(replace(task, wait=None, outcome=outcome))
-                    batch = task.needs.get("batch") and outcome == "ok"
-                    rest = batch and any(t.ask == task.ask for t in state.live(Task))
-                    if not ((caller := state.subjects.get(task.needs.get("follow"))) and caller.open):
-                        state = deliver(state, task.lane, event, task.ask, wake=not rest)
-                        state, effects = settle(state, task.lane, event)
+                state = state.put(replace(t, wait=OWNER if retry else None, outcome=None if retry else outcome))
+                if not retry and not ((c := state.subjects.get(t.needs.get("follow"))) and c.open):
+                    rest = outcome == "ok" and t.needs.get("batch") and any(x.ask == t.ask for x in state.live(Task))
+                    state, effects = settle(deliver(state, t.lane, event, t.ask, wake=not rest), t.lane, event)
             state, more = schedule(state, event)
-            if run.stream is None or not holds(run) or kept:
-                return state, [*effects, *more]
-            state, released = release(state, event, run.id, run.stream)
-            return state, [*effects, *more, *released]
+            busy = state[t.id].open or any(r.about == t.id and r.role != "judge" for r in state.live(Run))
+            r = run if run.stream and holds(run) and not kept else None if busy else retained(state, t.id)
+            rel_ws = claimed[1] if r is run and claimed else r.workspace if r else None
+            state, rel = release(state, event, r.id, r.stream, ws=rel_ws) if r else (state, [])
+            return state, [*effects, *more, *rel]
 
 
 @on("owner.said")
@@ -571,7 +589,7 @@ def fired(state: State, event: Event) -> Result:
             return returned(state, event, subject, [f"it could not be delivered after {subject.tries} tries"])
         case model.Release():
             state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
-            return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
+            return release(state, event, subject.id, subject.stream, subject.tries + 1, subject.workspace)
         case model.Undo():
             return sync_posts(state.put(replace(subject, wait=None)), event, live_cards(state, subject.decision))
         case Task() if not state[subject.ask].open:
@@ -596,7 +614,8 @@ def started(state: State, event: Event) -> Result:
     fresh, stopped = run.stream is None and data.get("stream") is not None, not run.open or task_stopped(state, run)
     kept = {k: data[k] for k in ("host", "attach", "model", "stream", *(["workspace"] * run.open)) if k in data}
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open else None
-    state, rel = (state, []) if run.open or not holds(run) else release(state, event, run.id, data["stream"])
+    ws = data.get("workspace")
+    state, rel = (state, []) if run.open or not holds(run) else release(state, event, run.id, data["stream"], ws=ws)
     run = replace(run, **kept, pid=data.get("pid"), wait=lease, read=max(run.read, data.get("read", 0)))
     stop = [Effect("run.stop", {"run": run.id}), *([] if host(run) == CURSOR else rel)]
     return state.put(run), stop if stopped else [follow(run, 0)] if fresh else []
@@ -652,7 +671,7 @@ def alive(state: State, event: Event) -> Result:
 
 
 HANDLERS["box.ran"] = lambda s, e: (s.defect("box.failed") if e.data["exit"] is None else s, [])
-HANDLERS["run.ended"] = lambda s, e: ended(s, e, r, e.data["outcome"]) if (r := s[e.subject]).open else (s, [])
+HANDLERS["run.ended"] = lambda s, e: ended(s, e, s[e.subject], e.data["outcome"])
 
 
 def label(state: State, doc: Mapping[str, Any]) -> str:
@@ -768,7 +787,9 @@ def stop_task(state: State, event: Event) -> Result:
     if parent_task or (state[task.lane].run is None and left):
         state = deliver(state, task.lane, event, task.ask)
     state, effects = settle(state, task.lane, event)
-    return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+    r = None if runs else retained(state, task.id)
+    state, rel = release(state, event, r.id, r.stream, ws=r.workspace) if r else (state, [])
+    return state, [*effects, *rel, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 
 
 @on("judge:checkback")
