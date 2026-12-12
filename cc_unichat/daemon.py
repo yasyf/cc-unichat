@@ -104,15 +104,11 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
 
 
 async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
-    parts: list[tuple[str, Mapping[str, Any]]] = [("", raw)]
-    if isinstance(thread := raw.get("thread"), Mapping):
-        parts.append(("thread.", thread))
-    parsed: list[tuple[str, doc.Doc]] = []
-    for prefix, part in parts:
-        try:
-            parsed.append((prefix, doc.Doc.of(part)))
-        except doc.DocError as error:
-            return [str(error)]
+    parts = [("", raw), *((("thread.", t),) if isinstance(t := raw.get("thread"), Mapping) else ())]
+    try:
+        parsed = [(prefix, doc.Doc.of(part)) for prefix, part in parts]
+    except doc.DocError as error:
+        return [str(error)]
     found: list[str] = []
     for prefix, item in parsed:
         for i, block in enumerate(item.blocks):
@@ -327,7 +323,7 @@ class Daemon:
             return {"events": [asdict(e) for e in got]}
         self.flush()
         self.drain()
-        if kind == "task" and ((request.get("data") or {}).get("needs") or {}).get("fyi"):
+        if kind == "task" and (data.get("needs") or {}).get("fyi"):
             subject = found.id if (found := reduce.owning(self.state, subject)) else subject
         if kind == "task" and data.get("role") == hosts.JOB:
             if (t := changes.task_of(self.state.subjects, data.get("run"))) is not None:

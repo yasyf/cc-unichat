@@ -146,8 +146,6 @@ def rewritten(state: State, event: Event) -> Result:
         return state, []
     try:
         d, o = Doc.of(n), Doc.of(w)
-        if not isinstance(d.title, str):
-            raise DocError("title must be text")
         a, b = ([s for k in x.blocks if isinstance(k, Text) and REF.fullmatch(s := k.text.strip())] for x in (d, o))
         gen = not o.title.strip() and bool(d.title.strip()) and "\n" not in d.title
         keep = n.get("title") == w.get("title") or gen
