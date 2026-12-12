@@ -382,7 +382,8 @@ def compile_drive(
         lim = limits.get("jobs" if role == JOB else "workers")
         needs = bneeds | {"item": iid, "node": "work", "order": idx, "reworks": 0}
         needs |= {"max_rework": mr if ok_mr else DEFAULT_REWORK, "block_successors": bs if ok_bs else True}
-        needs |= {"pool_limit": lim} if lim else {}
+        dlims = {k: limits[k] for k in ("jobs", "workers") if k in limits}
+        needs |= ({"pool_limit": lim} if lim else {}) | ({"limits": dlims} if dlims else {})
         if role == JOB and text(cmd):
             needs |= {"command": cmd.strip(), "host": hk or BOX} | ({"ref": ref} if ref else {})
         if kspec:
@@ -439,7 +440,12 @@ def sync_nodes(
     limits: Mapping[str, int] | None = None,
     fencing: bool = False,
 ) -> tuple[State, list[Any], bool, str]:
-    effects, item, dirty, prev, lims = [], work.needs["item"], False, work.id, limits or {}
+    effects, item, dirty, prev = [], work.needs["item"], False, work.id
+    lims = dict(limits or work.needs.get("limits") or {})
+    if not lims:
+        for t in (work, *reduce.child_nodes(state, work)):
+            if (v := t.needs.get("pool_limit")) is not None:
+                lims.setdefault("jobs" if t.role == JOB else "workers", int(v))
     base = {"item": item, "order": work.needs.get("order", 0), "work": work.id}
     base_kw = dict(ask=work.ask, lane=work.lane, rank=work.rank, priority=work.priority)
     children = [f"{work.id}{s}" for s, *_ in nodes]
