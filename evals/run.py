@@ -110,6 +110,8 @@ CCU_BOOL_FLAGS: dict[str, frozenset[str]] = {
     "say": frozenset({"--done", "--apart"}),
     "decide": frozenset({"--apart"}),
     "task": frozenset({"--batch"}),
+    "job": frozenset({"--yield"}),
+    "schedule": frozenset({"--clear-after"}),
     "change": frozenset({"--ready"}),
     "lane": frozenset({"--fresh"}),
     "show": frozenset({"--list", "--json"}),
@@ -121,7 +123,12 @@ CCU_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "say": frozenset({"--to", "--withdraws", "--eta", "--ledger"}),
     "decide": frozenset({"--replace", "--ledger"}),
     "page": frozenset({"--page"}),
-    "task": frozenset({"--at", "--eta", "--role", "--repo", "--effort", "--advances", "--pick", "--ledger"}),
+    "task": frozenset(
+        {"--at", "--eta", "--role", "--repo", "--effort", "--after", "--priority", "--advances", "--pick", "--ledger"}
+    ),
+    "job": frozenset({"--repo", "--ref", "--host", "--title", "--after", "--priority"}),
+    "schedule": frozenset({"--priority", "--after", "--ledger"}),
+    "stop-lane": frozenset({"--owner"}),
     "ask": frozenset({"--parent", "--from", "--deliverable", "--ledger"}),
     "change": frozenset({"--head", "--hold", "--lead", "--staging", "--stored", "--port-of", "--past-queue"}),
     "ruling": frozenset({"--supersedes", "--source"}),
@@ -129,6 +136,9 @@ CCU_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "curate": frozenset({"--fold", "--keep"}),
     "tell": frozenset({"--to"}),
     "context put": frozenset({"--name", "--lane", "--read", "--by"}),
+    "drive start": frozenset({"--ledger"}),
+    "drive revise": frozenset({"--ledger"}),
+    "drive stop": frozenset({"--owner"}),
 }
 
 PAD_LANES = (
@@ -1145,8 +1155,8 @@ def parse_ccu_call(call: StubCall) -> ParsedCcu | None:
     rest = list(call.argv[1:])
     if "--help" in rest or "-h" in rest:
         return None
-    if rest[0] == "context" and len(rest) >= 2 and not rest[1].startswith("-"):
-        subcmd = f"context {rest[1]}"
+    if rest[0] in ("context", "drive") and len(rest) >= 2 and not rest[1].startswith("-"):
+        subcmd = f"{rest[0]} {rest[1]}"
         tokens = rest[2:]
     else:
         subcmd = rest[0]
@@ -1160,7 +1170,7 @@ def parse_ccu_call(call: StubCall) -> ParsedCcu | None:
     after_dash = False
     while i < len(tokens):
         tok = tokens[i]
-        if after_dash:
+        if after_dash or (subcmd == "job" and len(pos) >= 2):
             pos.append(tok)
             i += 1
             continue
