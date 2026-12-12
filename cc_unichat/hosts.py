@@ -138,16 +138,101 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
     return out
 
 
+def ancestors(state: State, task_id: str) -> set[str]:
+    if not isinstance(t := state.subjects.get(task_id), Task):
+        return set()
+    return reachable(deps(t), lambda u: deps(n) if isinstance(n := state.subjects.get(u), Task) else ())
+
+
+def handoff_of(task: Task) -> str | None:
+    ref = task.needs.get("handoff_of")
+    return ref if isinstance(ref, str) and ref else None
+
+
+def is_cleanup(task: Task) -> bool:
+    return bool(task.needs.get("always_after")) and handoff_of(task) is None
+
+
+def teardown_creators(state: State, td: Task) -> tuple[str, ...]:
+    if not is_cleanup(td) or not (item := td.needs.get("item")):
+        return ()
+    anc = ancestors(state, td.id)
+    found = [
+        t.id
+        for t in state.of(Task)
+        if t.id in anc and t.ask == td.ask and t.needs.get("node") == "work" and t.needs.get("teardown") == item
+    ]
+    return tuple(sorted(found, key=lambda i: (seq(i), i)))
+
+
+def cleanup_state(state: State, td: Task, *, before: int | None = None) -> tuple[set[str], set[str]]:
+    if not (cs := teardown_creators(state, td)):
+        return set(), set()
+    bad = {h["run"] for h in td.needs.get("history") or () if isinstance(h, Mapping) and h.get("run")}
+    if (last := latest_run(state, td.id)) and any(
+        isinstance(c := state.subjects.get(k), Task) and c.outcome in ("rejected", "failed", "stopped")
+        for k in td.needs.get("children") or ()
+    ):
+        bad.add(last.id)
+    attempts: list[tuple[int, bool, Collection[str]]] = [
+        (seq(r.id), not r.open and r.outcome == "ok" and r.id not in bad, cs)
+        for r in state.of(Run)
+        if r.about == td.id and r.role != "judge" and r.held is None and (r.open or r.outcome != "unstarted")
+    ]
+    for ht in state.of(Task):
+        if handoff_of(ht) == td.id:
+            hc = ht.needs.get("creators")
+            sc = [c for c in hc if c in cs] if isinstance(hc, list | tuple) and hc else cs
+            attempts.append((seq(ht.id), not ht.open and ht.outcome == "ok", sc))
+    torn, cleaned = set(), set()
+    for cid in cs:
+        life = int(c.needs.get("fence_seq", 0)) if isinstance(c := state.subjects.get(cid), Task) else 0
+        for s, ok, sc in attempts:
+            if cid in sc and s >= life and (before is None or s < before):
+                torn.add(cid)
+                if ok:
+                    cleaned.add(cid)
+    return torn, cleaned
+
+
+def uncleaned_creators(state: State, td: Task) -> list[str]:
+    cleaned = cleanup_state(state, td)[1]
+    return [c for c in teardown_creators(state, td) if c not in cleaned]
+
+
+def unsettled_handoffs(state: State, td: Task) -> list[Task]:
+    hts = (t for t in state.of(Task) if handoff_of(t) == td.id and (t.open or t.outcome != "ok"))
+    return sorted(hts, key=lambda t: (seq(t.id), t.id))
+
+
+def live_cleanup_runs(state: State, task: Task) -> list[str]:
+    live = [r for r in state.live(Run) if r.role != "judge" and r.held is None]
+    if is_cleanup(task):
+        return [r.id for r in live if r.about == task.id]
+    life = int(task.needs.get("fence_seq", 0))
+    return [
+        r.id
+        for r in live
+        if isinstance(td := state.subjects.get(r.about), Task)
+        and task.id in teardown_creators(state, td)
+        and seq(r.id) < life
+    ]
+
+
 def failed_ancestor(state: State, task: Task) -> bool:
     def adj(u: str) -> list[str]:
         return blockers(state, t)[0] if isinstance(t := state.subjects.get(u), Task) else []
 
     nodes = {task.id} | reachable(blockers(state, task)[0], adj)
+    live = {r.about for r in state.live(Run) if r.role != "judge" and r.held is None}
+    if nodes & live:
+        return False
     return any(blockers(state, s)[1] for i in nodes if isinstance(s := state.subjects.get(i), Task))
 
 
 def runnable(state: State, task: Task) -> bool:
-    return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
+    ok = task.open and task.wait.deadline is None and task.role != "parent"
+    return ok and not any(blockers(state, task)) and not live_cleanup_runs(state, task)
 
 
 def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]:
@@ -162,8 +247,14 @@ def queued(state: State) -> list[Task]:
 
 
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
+    stale: set[str] = set()
+    if is_cleanup(task):
+        before = None if task.open else (seq(last.id) if (last := latest_run(state, task.id)) else None)
+        stale = cleanup_state(state, task, before=before)[1]
     rows: list[dict[str, Any]] = []
     for d in deps(task):
+        if stale and (d in stale or bool(ancestors(state, d) & stale)):
+            continue
         match state.subjects.get(d):
             case Task(wait=None) as dep:
                 last = latest_run(state, dep.id)
