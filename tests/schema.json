@@ -1103,6 +1103,10 @@
     "wait": {
       "default": false,
       "type": "Wait | None"
+    },
+    "workspace": {
+      "default": true,
+      "type": "str | None"
     }
   },
   "Ruling": {
