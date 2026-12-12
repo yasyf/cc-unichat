@@ -1436,7 +1436,7 @@ def test_budget_meta_day_survives_replay_restart_and_midnight_reset_for_both_rai
 
     from cc_unichat.hosts import META
     from cc_unichat.model import Post
-    from cc_unichat.spend import Raise, ceiling
+    from cc_unichat.spend import Raise, ceiling, ceiling_refusal
 
     la = "America/Los_Angeles"
     cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
@@ -1508,13 +1508,12 @@ def test_budget_meta_day_survives_replay_restart_and_midnight_reset_for_both_rai
         live_raises = [r for r in check.live(Raise) if r.key == "meta" and r.day == "2026-12-11"]
         assert len(live_raises) == 1 and live_raises[0].id != prior_raise.id
 
-    # Answering the new Raise card (+525 -> 1825) and repeating the same 1300 base must preserve 1825 through replay.
+    # Answering the new Raise card (+525 -> 1825) keeps repeating 1300 refused and preserves 1825 on replay.
     new_raise = next(r for r in state.live(Raise) if r.key == "meta" and r.day == "2026-12-11")
     state, _ = events.append(state, t0 + 200.0, "decision.answered", new_raise.id, {"answer": new_raise.label})
     state = publish_open(state, t0 + 201.0)
-    state, _ = events.append(
-        state, t0 + 210.0, "budget.ceiling", BUDGET, {"ceiling": 1300.0, "source": "auth-1-retry", "day": "2026-12-11"}
-    )
+    retry = {"ceiling": 1300.0, "source": "auth-1-retry", "day": "2026-12-11"}
+    assert ceiling_refusal(state, BUDGET, retry, t0 + 210.0) is not None
     for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
         assert check == state and not check.defects
         assert ceiling(check, "meta", t0 + 210.0) == pytest.approx(1825.0)

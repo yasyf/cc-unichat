@@ -268,11 +268,9 @@ def configured(state: State, event: Event) -> Result:
 @on("budget.ceiling")
 def meta_ceiling(state: State, event: Event) -> Result:
     day, amt, src = event.data["day"], float(event.data["ceiling"]), event.data["source"].strip()
-    base, after = day_raises(state, "meta", day)
-    if base and base.amount == amt:
-        return state, []
+    after = day_raises(state, "meta", day)[1]
     doc = {"title": f"Meta ceiling ${amt:,.2f} on {day}", "blocks": []}
-    info = dict(ask=None, lane=META, doc=doc, key="meta", day=day, amount=amt, label="", closed=src, closed_at=event.at)
+    info = dict(ask=None, lane="", doc=doc, key="meta", day=day, amount=amt, label="", closed=src, closed_at=event.at)
     state, effects = state.put(Raise(id=f"dec-{event.seq}.meta", wait=None, **info)), []
     for r in after:
         if r.open:

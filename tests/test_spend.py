@@ -838,10 +838,13 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
     assert ceiling(story.state, "meta", story.at) == pytest.approx(1575.0)
     assert reduce.undo_until(story.state, raise1.id) is not None
 
-    # Finding 1: repeating same latest dated base $1050 after owner raised it to $1575 is refused and ignored.
+    # Finding 1: repeating same latest dated base $1050 after owner raised it to $1575 is refused by the daemon.
+    from cc_unichat import daemon
+
     repeat_data = {"ceiling": 1050.0, "source": "auth-1050-retry", "day": "2026-12-11"}
     assert ceiling_refusal(story.state, BUDGET, repeat_data, story.at) is not None
-    story("budget.ceiling", BUDGET, **repeat_data)
+    req = {"kind": "budget.ceiling", "subject": BUDGET, "data": repeat_data}
+    assert daemon.refusal(story.state, req, local=True, at=story.at) is not None
     assert ceiling(story.state, "meta", story.at) == pytest.approx(1575.0)
     assert reduce.undo_until(story.state, raise1.id) is not None
     story("task", meta_ask, brief="still under 1575")
@@ -892,3 +895,10 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
     for row in page_view2["rows"].values():
         assert not ({override1, override2} & {i["id"] for i in row["items"]})
         assert not ({override1, override2} & {d["id"] for d in row["decisions"]})
+
+    # Explicit same-day lowering (including below the $525 default) replaces the active base immediately.
+    story("budget.ceiling", BUDGET, ceiling=400.0, source="auth-lower", day="2026-12-11")
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(400.0)
+    story("task", meta_ask, brief="held at 400")
+    held_low = story.state[f"run-{story.state.seq}"]
+    assert held_low.held is not None and held_low.wait == until(BUDGET)
