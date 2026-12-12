@@ -1559,3 +1559,231 @@ async def test_implement_guidance_delivers_rebase_instruction_independently_of_o
     assert len(sent_prompts) == 1
     assert sent_prompts[0].startswith(run.told("implement") + "\n\n{")
     assert sent_prompts[0].count(expected) == 1
+
+
+@pytest.mark.anyio
+async def test_late_cursor_stop_records_paid_usage_once_across_repeated_callbacks_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_started, allow_create = asyncio.Event(), asyncio.Event()
+    usage_reply: dict[str, Any] = {
+        "runs": [
+            {
+                "id": "cr-late",
+                "usage": {"inputTokens": 314_169, "outputTokens": 94_251, "cacheReadTokens": 8_325_621},
+                "cost": {"chargedCents": 578.86},
+            }
+        ]
+    }
+    archived: list[str] = []
+    now = [1000.0]
+
+    class GatedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, req: httpx.Request) -> httpx.Response:
+            match (req.method, req.url.path):
+                case ("POST", "/v1/agents"):
+                    create_started.set()
+                    await allow_create.wait()
+                    return httpx.Response(201, json={"agent": {"id": "bc-late"}, "run": {"id": "cr-late"}})
+                case ("POST", "/v1/agents/bc-late/runs/cr-late/cancel"):
+                    return httpx.Response(200, json={"status": "CANCELLED"})
+                case ("GET", "/v1/agents/bc-late/usage"):
+                    assert req.url.params["runId"] == "cr-late"
+                    return httpx.Response(200, json=usage_reply)
+                case ("POST", "/v1/agents/bc-late/archive"):
+                    archived.append(req.url.path)
+                    return httpx.Response(200, json={"status": "ARCHIVED"})
+            raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(changes, "REPOS", {"o/r": changes.Repo("o/r", config={"cursor_env": "env-1"})})
+    monkeypatch.setattr(run, "cursor_client", lambda: CursorCloud("test-key", transport=GatedTransport()))
+
+    async def no_secrets(*, fresh: bool = False) -> list[str]:
+        return []
+
+    monkeypatch.setattr(run, "remember_secrets", no_secrets)
+    home = tmp_path / "home"
+    home.mkdir()
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    db = home / "log.db"
+    daemon = Daemon(Log(db), executors, now=lambda: now[0])
+    daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "fix it", "role": "implement", "repo": "o/r"})
+    await create_started.wait()
+    run_id = next(r.id for r in daemon.state.of(Run) if r.role == "implement")
+    task_id = daemon.state[run_id].about
+
+    now[0] = 1010.0
+    daemon.submit("task.stopped", task_id, {"why": "superseded"})
+    for _ in range(10):
+        await asyncio.sleep(0)
+    closed_before = daemon.state[run_id]
+    assert not closed_before.open and closed_before.outcome == "stopped" and closed_before.dollars == 0.0
+    finished_at = closed_before.finished
+
+    now[0] = 1020.0
+    allow_create.set()
+    await settle(daemon)
+
+    got = daemon.state[run_id]
+    expected_tokens = {
+        "gemini-4-neon/input": 314_169,
+        "gemini-4-neon/output": 94_251,
+        "gemini-4-neon/cache_read": 8_325_621,
+    }
+    assert not got.open and got.wait is None and got.outcome == "stopped" and got.result == "stopped: superseded"
+    assert got.finished == finished_at and got.session is None and got.usage_key == "bc-late:cr-late"
+    assert got.dollars == pytest.approx(5.7886) and got.tokens == expected_tokens
+    assert [e.kind for e in daemon.log.events() if e.subject == run_id] == ["run.ended", "run.started", "run.usage"]
+    summary = spend.summary(daemon.state, now[0])
+    assert summary["dollars"] == pytest.approx(5.7886)
+    assert summary["by"]["lane"]["lane-a"] == pytest.approx(5.7886)
+    assert summary["by"]["model"]["gemini-4-neon"] == pytest.approx(5.7886)
+    snap = web.project(daemon.state, now[0])
+    assert snap["cost"]["dollars"] == pytest.approx(5.7886)
+    hist = [m for m in web.history(daemon.log.events(), daemon.state) if m["subject"] == run_id]
+    assert len(hist) == 1 and hist[0]["dollars"] == pytest.approx(5.7886)
+
+    release = daemon.state[f"release-{run_id}"]
+    assert release.open and release.wait.deadline == 1020.0 + RELEASE_LEASE and archived == []
+
+    # Repeated/older callback does not duplicate or recharge.
+    await daemon.execute("dup.0", Effect("run.stop", {"run": run_id}))
+    assert [e.kind for e in daemon.log.events() if e.subject == run_id] == ["run.ended", "run.started", "run.usage"]
+    assert daemon.state[run_id].dollars == pytest.approx(5.7886) and daemon.state[run_id].tokens == expected_tokens
+
+    # Releasing after RELEASE_LEASE archives the agent as usual.
+    now[0] = release.wait.deadline
+    daemon.submit("deadline.fired", release.id, {"deadline": release.wait.deadline})
+    await settle(daemon)
+    assert archived == ["/v1/agents/bc-late/archive"]
+    assert daemon.log.pending() == []
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
+
+    for rebuild in (False, True):
+        replayed = Log(db)
+        try:
+            st = replayed.replay(rebuild=rebuild)
+            assert not st[run_id].open and st[run_id].outcome == "stopped" and st[run_id].finished == finished_at
+            assert st[run_id].session is None and st[run_id].usage_key == "bc-late:cr-late"
+            assert st[run_id].dollars == pytest.approx(5.7886) and st[run_id].tokens == expected_tokens
+        finally:
+            replayed.db.close()
+
+
+@pytest.mark.anyio
+async def test_cursor_reused_agent_distinguishes_per_run_id_from_cumulative_total_without_speculative_charges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    usage_by_rid: dict[str | None, dict[str, Any]] = {
+        "cr-1": {
+            "runs": [{"id": "cr-1", "usage": {"inputTokens": 100}, "cost": {"chargedCents": 100.0}}],
+            "totalUsage": {"inputTokens": 100},
+            "cost": {"chargedCents": 100.0},
+        },
+        "cr-2": {
+            "runs": [
+                {"id": "cr-1", "usage": {"inputTokens": 100}, "cost": {"chargedCents": 100.0}},
+                {"id": "cr-2", "usage": {"inputTokens": 60}, "cost": {"chargedCents": 60.0}},
+            ],
+            "totalUsage": {"inputTokens": 160},
+            "cost": {"chargedCents": 160.0},
+        },
+        "cr-3": {"runs": [{"runId": "cr-3", "usage": {"inputTokens": 140}, "cost": {"chargedCents": 140.0}}]},
+        "cr-missing": {
+            "runs": [{"id": "cr-1", "usage": {"inputTokens": 100}, "cost": {"chargedCents": 100.0}}],
+            "totalUsage": {"inputTokens": 999},
+            "cost": {"chargedCents": 999.0},
+        },
+        "cr-empty": {"runs": [], "totalUsage": {"inputTokens": 999}, "cost": {"chargedCents": 999.0}},
+        "cr-total": {"totalUsage": {"inputTokens": 250}, "cost": {"chargedCents": 250.0}},
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path == "/v1/agents/bc-reuse/usage":
+            return httpx.Response(200, json=usage_by_rid[req.url.params.get("runId")])
+        if req.method == "POST" and req.url.path.endswith("/cancel"):
+            return httpx.Response(200, json={"status": "CANCELLED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, handler)
+    client = run.cursor_client()
+    head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:bc-reuse", "agent_id": "bc-reuse", "model": "gem"}
+
+    # Missing or empty matching runId in runs list never speculatively charges another run or totalUsage.
+    assert await client.usage("bc-reuse", "cr-missing") == ({}, 0.0, True)
+    assert await client.usage("bc-reuse", "cr-empty") == ({}, 0.0, True)
+
+    # Reused Cursor agent: per-runId cr-1 ($1.00) + cr-2 ($0.60) sum to $1.60 without subtracting cr-1 from cr-2.
+    story = routed()
+    story("run.ended", "run-2", outcome="ok")
+    for rid, expected_d, expected_in in (("cr-1", 1.00, 100), ("cr-2", 0.60, 60)):
+        story("task", "ask-1", brief=f"work {rid}", role="implement", repo="o/r")
+        run_id = next(r.id for r in story.state.live(Run) if r.role == "implement")
+        stream = tmp_path / f"{rid}.jsonl"
+        stream.write_text(json.dumps(head | {"run_id": rid}) + "\n")
+        _, _, end_data = await run.cursor_settle(
+            client, stream, head | {"run_id": rid}, story.state[run_id], status="FINISHED", result="ok"
+        )
+        assert end_data["session"] == "bc-reuse" and end_data["usage_key"] == f"bc-reuse:{rid}"
+        story("run.ended", run_id, **end_data)
+        assert story.state[run_id].dollars == pytest.approx(expected_d)
+        assert story.state[run_id].tokens["gem/input"] == expected_in
+    assert spend.summary(story.state, story.at)["dollars"] == pytest.approx(1.60)
+
+    # Agent-wide totalUsage fallback ($2.50, no runs list) subtracts prior bc-reuse:* runs -> +$0.90, total $2.50.
+    story("task", "ask-1", brief="fallback total", role="implement", repo="o/r")
+    run_tot = next(r.id for r in story.state.live(Run) if r.role == "implement")
+    stream_tot = tmp_path / "cr-total.jsonl"
+    stream_tot.write_text(json.dumps(head | {"run_id": "cr-total"}) + "\n")
+    _, _, tot_data = await run.cursor_settle(
+        client, stream_tot, head | {"run_id": "cr-total"}, story.state[run_tot], status="FINISHED", result="ok"
+    )
+    assert tot_data["session"] == "bc-reuse" and "usage_key" not in tot_data
+    story("run.ended", run_tot, **tot_data)
+    assert story.state[run_tot].dollars == pytest.approx(0.90)
+    assert story.state[run_tot].tokens == {"gem/input": 90}
+    assert spend.summary(story.state, story.at)["dollars"] == pytest.approx(2.50)
+
+    # Out-of-order late stop for distinct per-runId cr-3 ($1.40) adds cr-3 once without subtracting cr-1/cr-2.
+    story("task", "ask-1", brief="late cr-3", role="implement", repo="o/r")
+    run_late = next(r.id for r in story.state.live(Run) if r.role == "implement")
+    stream_late = tmp_path / "cr-3.jsonl"
+    stream_late.write_text(json.dumps(head | {"run_id": "cr-3"}) + "\n")
+    story("run.started", run_late, stream=str(stream_late), pid=None, host=f"{CURSOR}:bc-reuse", model="gem")
+    story("run.ended", run_late, outcome="stopped")
+    _, _, stop_data = await run.stop("9.0", Effect("run.stop", {"run": run_late}), story.state)
+    paid = {k: stop_data[k] for k in spend.USAGE_FIELDS if stop_data.get(k) is not None}
+    assert paid["usage_key"] == "bc-reuse:cr-3"
+    assert spend.usage_update(story.state, story.state[run_late], paid, late=True) is not None
+    story("run.usage", run_late, **paid)
+    assert story.state[run_late].dollars == pytest.approx(1.40)
+    assert story.state[run_late].tokens == {"gem/input": 140}
+    assert spend.summary(story.state, story.at)["dollars"] == pytest.approx(3.90)
+    # Repeated stop for cr-3 is idempotent.
+    assert spend.usage_update(story.state, story.state[run_late], paid, late=True) is None

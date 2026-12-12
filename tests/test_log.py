@@ -1425,3 +1425,50 @@ def test_rebuild_replays_old_decision_answered_events_without_window_state(tmp_p
     assert "undo-dec-3" not in rebuilt.subjects
     assert reduce.undo_until(rebuilt, "dec-3") is None
     assert reduce.RULES["decision.undone"](rebuilt.subjects, "dec-3", {}) == reduce.UNDO_PASSED
+
+
+def test_old_run_rows_without_usage_key_load_cleanly_and_deduplicate_resumed_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "old-run-usage-key.db"
+    events, state = Log(db_path), State()
+    state, _ = events.append(state, 1.0, "owner.said", "C1/1.0", {"text": "work", "channel": "C1"})
+    state, _ = events.append(
+        state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    state, _ = events.append(
+        state,
+        3.0,
+        "run.ended",
+        "run-2",
+        {"outcome": "ok", "dollars": 1.0, "tokens": {"opus/input": 100}, "session": "s-old"},
+    )
+    raw_schema = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    raw_schema["Run"].pop("usage_key")
+    events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(raw_schema),))
+    raw_run = json.loads(events.db.execute("select data from subjects where id = ?", ("run-2",)).fetchone()[0])
+    raw_run.pop("usage_key")
+    events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_run), "run-2"))
+    events.db.close()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        reopened = Log(db_path)
+        loaded = reopened.replay()
+        assert loaded["run-2"].session == "s-old" and loaded["run-2"].usage_key is None
+        reopened.db.close()
+
+    live = Log(db_path)
+    state, _ = live.append(loaded, 4.0, "owner.said", "C1/2.0", {"text": "more", "channel": "C1"})
+    state, _ = live.append(
+        state, 5.0, "judge.answered", "ask-4", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    state, _ = live.append(
+        state,
+        6.0,
+        "run.ended",
+        "run-5",
+        {"outcome": "ok", "dollars": 1.75, "tokens": {"opus/input": 175}, "session": "s-old"},
+    )
+    assert state["run-5"].dollars == pytest.approx(0.75) and state["run-5"].tokens == {"opus/input": 75}
+    live.db.close()

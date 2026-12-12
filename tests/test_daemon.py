@@ -744,6 +744,111 @@ async def test_execute_reclassifies_lost_on_stopped_task_and_drops_second_run_en
     daemon.log.db.close()
 
 
+async def test_execute_reconciles_partial_heartbeat_and_resumer_without_duplicate_run_ended(tmp_path: Path) -> None:
+    fakes = Fakes()
+    replies = iter(
+        [
+            {"outcome": "lost", "result": "lost: empty", "dollars": 0.0, "tokens": {"opus/input": 0}},
+            {
+                "outcome": "stopped",
+                "result": "stopped: late",
+                "dollars": 1.40,
+                "tokens": {"opus/input": 140},
+                "session": "s-partial",
+            },
+            {
+                "outcome": "stopped",
+                "result": "stopped: older",
+                "dollars": 1.20,
+                "tokens": {"opus/input": 120},
+                "session": "s-partial",
+            },
+            {
+                "outcome": "stopped",
+                "result": "stopped: stale after resumer",
+                "dollars": 1.40,
+                "tokens": {"opus/input": 140},
+                "session": "s-resumed",
+            },
+        ]
+    )
+
+    async def start_run(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "ready"}
+        return None
+
+    async def noop_run(id: str, effect: Effect, state: State) -> Outcome:
+        return None
+
+    async def stop_run(id: str, effect: Effect, state: State) -> Outcome:
+        return ("run.ended", effect.data["run"], next(replies)) if id.startswith("late.") else None
+
+    daemon = fakes.daemon(
+        tmp_path, **{"run.start": start_run, "run.follow": noop_run, "run.check": noop_run, "run.stop": stop_run}
+    )
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    task_1 = f"task-{daemon.submit('task', 'ask-1', {'brief': 'work', 'role': 'operator'}).seq}"
+    await settle(daemon)
+    run_id = next(r.id for r in daemon.state.live(Run) if r.about == task_1)
+    daemon.submit("run.started", run_id, {"stream": "/s/1.jsonl", "pid": 5, "host": "local"})
+    daemon.submit(
+        "run.alive", run_id, {"offset": 5, "dollars": 0.30, "tokens": {"opus/input": 30}, "session": "s-partial"}
+    )
+    while daemon.state[run_id].open:
+        daemon.submit("deadline.fired", run_id, {"deadline": daemon.state[run_id].wait.deadline})
+    await settle(daemon)
+    assert daemon.state[run_id].outcome == "lost" and daemon.state[run_id].session is None
+    assert daemon.state[run_id].dollars == pytest.approx(0.30)
+    finished = daemon.state[run_id].finished
+
+    # Zero-usage late run.ended does not emit run.usage.
+    await daemon.execute("late.0", Effect("run.stop", {"run": run_id}))
+    assert "run.usage" not in [e.kind for e in daemon.log.events() if e.subject == run_id]
+    assert daemon.state[run_id].dollars == pytest.approx(0.30)
+
+    # Final $1.40 brings partial $0.30 to $1.40 via run.usage without duplicate run.ended or reviving session.
+    await daemon.execute("late.1", Effect("run.stop", {"run": run_id}))
+    assert [e.kind for e in daemon.log.events() if e.subject == run_id and e.kind in ("run.ended", "run.usage")] == [
+        "run.usage"
+    ]
+    got = daemon.state[run_id]
+    assert not got.open and got.outcome == "lost" and got.finished == finished and got.session is None
+    assert got.dollars == pytest.approx(1.40) and got.tokens == {"opus/input": 140}
+
+    # Older/repeated report emits no event and does not overwrite.
+    await daemon.execute("late.2", Effect("run.stop", {"run": run_id}))
+    assert [e.kind for e in daemon.log.events() if e.subject == run_id and e.kind == "run.usage"] == ["run.usage"]
+    assert daemon.state[run_id].dollars == pytest.approx(1.40)
+
+    # Real loss path clearing session, then resumer $2 before late report $1.40: total $2.00, never $2.30 or $1.40.
+    task_a = f"task-{daemon.submit('task', 'ask-1', {'brief': 'resumed attempt', 'role': 'operator'}).seq}"
+    await settle(daemon)
+    run_a = next(r.id for r in daemon.state.live(Run) if r.about == task_a)
+    daemon.submit("run.started", run_a, {"stream": "/s/a.jsonl", "pid": 6, "host": "local"})
+    daemon.submit(
+        "run.alive", run_a, {"offset": 5, "dollars": 0.30, "tokens": {"opus/input": 30}, "session": "s-resumed"}
+    )
+    while daemon.state[run_a].open:
+        daemon.submit("deadline.fired", run_a, {"deadline": daemon.state[run_a].wait.deadline})
+    await settle(daemon)
+    run_b = next(r.id for r in daemon.state.live(Run) if r.about == task_a)
+    daemon.submit(
+        "run.ended",
+        run_b,
+        {"outcome": "ok", "dollars": 2.00, "tokens": {"opus/input": 200}, "session": "s-resumed"},
+    )
+    await daemon.execute("late.3", Effect("run.stop", {"run": run_a}))
+    await settle(daemon)
+    assert "run.usage" not in [e.kind for e in daemon.log.events() if e.subject == run_a]
+    assert daemon.state[run_a].dollars == pytest.approx(0.30) and daemon.state[run_b].dollars == pytest.approx(1.70)
+    assert daemon.state[run_a].dollars + daemon.state[run_b].dollars == pytest.approx(2.00)
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
+
+
 async def test_say_and_decide_refuse_invalid_visuals_without_appending_an_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
