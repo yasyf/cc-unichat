@@ -24,7 +24,9 @@ from evals.drives.blind import (
     build_blind_bundle,
     build_forbidden_regexes,
     find_identity_leaks,
+    find_runtime_sequence_leaks,
     scrub_identity,
+    strip_runtime_fingerprints,
     unseal_and_compare,
     write_blind_bundle,
 )

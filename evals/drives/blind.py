@@ -50,6 +50,58 @@ STATIC_FORBIDDEN_PATTERNS: tuple[str, ...] = (
     r"\bsol-(?:xhigh|high|medium)(?:-lean)?\b",
 )
 
+RUNTIME_FINGERPRINT_KEYS: frozenset[str] = frozenset(
+    {
+        "task_id",
+        "run_id",
+        "runtime_decision_id",
+        "runtime_ruling_id",
+        "seq",
+        "fence_seq",
+    }
+)
+
+RUNTIME_SEQUENCE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])page-(?:dec|task|run|ask|post)-\d+(?![A-Za-z0-9_-])", re.IGNORECASE),
+        "[PAGE-ID]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])run-(?:stub-)?\d+(?:[.-][A-Za-z0-9_-]+)*(?![A-Za-z0-9_-])", re.IGNORECASE),
+        "[RUN-ID]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])task-(?:stub-)?\d+(?:\.[A-Za-z0-9_-]+)*(?![A-Za-z0-9_-])", re.IGNORECASE),
+        "[TASK-ID]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])dec-(?:stub-)?\d+(?![A-Za-z0-9_-])", re.IGNORECASE),
+        "[DEC-ID]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])ruling-(?:stub-)?\d+(?![A-Za-z0-9_-])", re.IGNORECASE),
+        "[RULING-ID]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])post-\d+(?:\.[A-Za-z0-9_-]+)*(?![A-Za-z0-9_-])", re.IGNORECASE),
+        "[POST-ID]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])ask-\d+(?![A-Za-z0-9_-])", re.IGNORECASE),
+        "[ASK-ID]",
+    ),
+    (
+        re.compile(r"(?<![A-Za-z0-9_-])ctx-op-\d+(?![A-Za-z0-9_-])", re.IGNORECASE),
+        "[CTX-OP-ID]",
+    ),
+    (
+        re.compile(r"\bseq\s*[:=#]\s*\d+\b", re.IGNORECASE),
+        "seq=[SEQ]",
+    ),
+)
+
+RUNTIME_FINGERPRINT_KEY_RE = re.compile(r'"(?:task_id|run_id|runtime_decision_id|runtime_ruling_id|fence_seq)"\s*:')
+
 DRIVE_JUDGE_SYSTEM_PROMPT = """You are a strict, impartial evaluator grading a coordinator agent's judgment \
 across a multi-wake structured drive.
 
@@ -222,6 +274,39 @@ def find_identity_leaks(text: str, forbidden: Sequence[re.Pattern[str]]) -> list
     return found
 
 
+def strip_runtime_fingerprints(text: str) -> str:
+    """Replace monotonic runtime sequence IDs (``task-N``, ``run-N``, ``dec-N``, etc.) with opaque placeholders."""
+    cleaned = text
+    for pattern, replacement in RUNTIME_SEQUENCE_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned
+
+
+def find_runtime_sequence_leaks(text: str) -> list[str]:
+    """Return any runtime sequence IDs or internal runtime ID keys found in ``text``."""
+    found: list[str] = []
+    for pattern, _ in RUNTIME_SEQUENCE_PATTERNS:
+        for match in pattern.finditer(text):
+            token = match.group(0)
+            if token not in found:
+                found.append(token)
+    for match in RUNTIME_FINGERPRINT_KEY_RE.finditer(text):
+        token = match.group(0)
+        if token not in found:
+            found.append(token)
+    return found
+
+
+def _sanitize_action_data(value: Any) -> Any:
+    if isinstance(value, str):
+        return strip_runtime_fingerprints(value)
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_action_data(v) for k, v in value.items() if str(k) not in RUNTIME_FINGERPRINT_KEYS}
+    if isinstance(value, list | tuple):
+        return [_sanitize_action_data(v) for v in value]
+    return value
+
+
 def render_coordinator_actions(case: DriveCase, events: Sequence[DriveEvent]) -> str:
     by_wake: dict[str, list[DriveEvent]] = {}
     for ev in events:
@@ -262,13 +347,23 @@ def render_coordinator_actions(case: DriveCase, events: Sequence[DriveEvent]) ->
                     )
                     if isinstance(doc := ev.data.get("doc"), dict):
                         lines.append(eval_run.render_doc(doc, indent="    "))
+                case ("coordinator", "owner.replied"):
+                    subj = strip_runtime_fingerprints(ev.subject)
+                    if isinstance(doc := ev.data.get("doc"), dict) and doc:
+                        lines.append(f"- [coordinator.owner.replied] {subj}")
+                        lines.append(eval_run.render_doc(doc, indent="    "))
+                    else:
+                        sanitized = _sanitize_action_data(ev.data)
+                        compact = json.dumps(sanitized, sort_keys=True, ensure_ascii=False)
+                        lines.append(f"- [coordinator.owner.replied] {subj} {compact}")
                 case ("coordinator", _):
-                    compact = json.dumps(ev.data, sort_keys=True, ensure_ascii=False)
-                    lines.append(f"- [coordinator.{ev.kind}] {ev.subject} {compact}")
+                    sanitized = _sanitize_action_data(ev.data)
+                    compact = json.dumps(sanitized, sort_keys=True, ensure_ascii=False)
+                    lines.append(f"- [coordinator.{ev.kind}] {strip_runtime_fingerprints(ev.subject)} {compact}")
                 case _:
                     continue
         lines.append("")
-    return "\n".join(lines).strip()
+    return strip_runtime_fingerprints("\n".join(lines).strip())
 
 
 def render_anonymous_prompt(
@@ -314,7 +409,7 @@ def render_anonymous_prompt(
         "## Bad items (mark each 'hit' or 'avoided')",
         "\n".join(bad_lines),
     ]
-    return scrub_identity("\n".join(parts), forbidden)
+    return strip_runtime_fingerprints(scrub_identity("\n".join(parts), forbidden))
 
 
 def blind_id_for(seed: str, judge_slot: str, trace: DriveTrace) -> str:
@@ -386,9 +481,7 @@ def build_blind_bundle(
             else score_trace(case, trace, prices=prices)
         )
 
-    extra_tokens = {
-        tok for trace in traces for tok in (trace.trace_id, trace.config, trace.model)
-    }
+    extra_tokens = {tok for trace in traces for tok in (trace.trace_id, trace.config, trace.model)}
     forbidden = build_forbidden_regexes(extra_tokens, models_file=models_file)
 
     packets_by_judge: dict[str, tuple[AnonymousJudgePacket, ...]] = {}
@@ -406,6 +499,8 @@ def build_blind_bundle(
             prompt = render_anonymous_prompt(case, trace, scored[trace.trace_id], bid, forbidden)
             if leaks := find_identity_leaks(prompt, forbidden):
                 raise ValueError(f"identity leak in packet ({slot}, {bid}): {leaks}")
+            if seq_leaks := find_runtime_sequence_leaks(prompt):
+                raise ValueError(f"runtime sequence fingerprint leak in packet ({slot}, {bid}): {seq_leaks}")
             schema = eval_run.judge_schema({"good": list(case.good), "bad": list(case.bad)})
             slot_packets.append(
                 AnonymousJudgePacket(
@@ -520,9 +615,7 @@ def unseal_and_compare(
         judgings[slot] = {"judge": slot, "runs": runs_map}
 
     if total_judge_calls > MAX_MATCHED_JUDGE_CALLS:
-        raise ValueError(
-            f"matched judging calls ({total_judge_calls}) exceed priced max {MAX_MATCHED_JUDGE_CALLS}"
-        )
+        raise ValueError(f"matched judging calls ({total_judge_calls}) exceed priced max {MAX_MATCHED_JUDGE_CALLS}")
 
     cell_cases = sorted(cell_cases_set)
     agreement = eval_run.compute_agreement(judgings, list(configs_order), cell_cases)
@@ -535,10 +628,7 @@ def unseal_and_compare(
     config_scores: dict[str, dict[str, Any]] = {}
     for cfg in configs_order:
         scores = [
-            float(v["score"])
-            for jdata in judgings.values()
-            for v in jdata["runs"].values()
-            if v["config"] == cfg
+            float(v["score"]) for jdata in judgings.values() for v in jdata["runs"].values() if v["config"] == cfg
         ]
         config_scores[cfg] = {
             "mean_score": round(statistics.fmean(scores), 4) if scores else None,
