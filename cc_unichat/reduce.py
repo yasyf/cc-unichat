@@ -100,10 +100,6 @@ def lane_of(state: State, id: str) -> str | None:
     return subject.id if isinstance(subject, Lane) else getattr(subject, "lane", None)
 
 
-def lane_stopped(state: State, id: str | None) -> bool:
-    return bool(id and getattr(state.subjects.get(id), "stopped", None) is not None)
-
-
 def post_key(post: Post) -> tuple[int, int, float, str]:
     r = post.id.split("-", 1)[1] if "-" in post.id else ""
     h, t = r.split(".", 1)[0], r.rsplit(".", 1)[-1]
@@ -308,13 +304,15 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str,
 
 
 def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
-    about, ask, lane = state[post.about], owning(state, post.about), lane_of(state, post.about)
-    if post.folded or post.gone or (post.ref and not about.open):
+    t = state.subjects.get(s.about, s) if type(s := state[post.about]).__name__ == "Page" else s
+    live = bool(t.run or lane_work(state)[2].get(t.id, set()) - {post.id}) if isinstance(t, Lane) else t.open
+    if post.folded or post.gone or (post.ref and not live):
         return state.put(replace(post, wait=None)), []
     state = state.put(replace(post, wait=None, returned=tuple(why) if not post.ref else post.returned))
-    if ask and ask.lane in state.subjects and (ask.open or (post.done and not post.ref)):
+    if (ask := owning(state, t.id)) and ask.lane in state.subjects and (ask.open or (post.done and not post.ref)):
         return reopen(state, event, ask)
-    return settle(deliver(state, lane, event), lane, event) if about.open and lane in state.subjects else (state, [])
+    wake = (live or (isinstance(t, Lane) and not post.ref)) and (lane := lane_of(state, post.about)) in state.subjects
+    return settle(deliver(state, lane, event), lane, event) if wake else (state, [])
 
 
 def reopen(state: State, event: Event, ask: Ask) -> Result:
@@ -322,8 +320,7 @@ def reopen(state: State, event: Event, ask: Ask) -> Result:
 
 
 def deliver(state: State, lane: str, ev: Event, ask: str | None = None, wake: bool = True, live: bool = False) -> State:
-    if getattr(about := state[lane], "stopped", None) is not None:
-        return state
+    about = state[lane]
     if live and (run := state.subjects.get(about.run or "")) and run.open:
         inbox = run.inbox if ev.seq in run.inbox else (*run.inbox, ev.seq)
         wakes, asks = run.wakes | ({ev.seq} if wake else set()), run.asks | ({ask} if ask else set())
@@ -371,15 +368,12 @@ def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
 
 
 def task_stopped(state: State, run: Run) -> bool:
-    about = state.subjects.get(run.about)
-    return (isinstance(about, Task) and not about.open) or lane_stopped(state, run.lane or lane_of(state, run.about))
+    return isinstance(about := state.subjects.get(run.about), Task) and not about.open
 
 
 def stopped_outcome(state: State, run: Run) -> dict[str, str]:
     if isinstance(task := state.subjects.get(run.about), Task) and not task.open and task.outcome == "stopped":
         return {"outcome": "stopped", "result": f"stopped: {task.why}"}
-    if lane_stopped(state, lid := run.lane or lane_of(state, run.about)):
-        return {"outcome": "stopped", "result": f"stopped: {state[lid].stopped}"}
     return {}
 
 
@@ -417,15 +411,17 @@ def unanswered(state: State, post: Post) -> list[Ask]:
 def settle(state: State, lane_id: str, event: Event) -> Result:
     """Wake the lane if it has news, then wait each ask on what is open under it, or on the owner once nothing is."""
     asks, effects, lane = [a for a in state.live(Ask) if a.lane == lane_id and a.front is None], [], state[lane_id]
-    if lane.run is None and lane.pending and not lane_stopped(state, lane_id):
+    if lane.run is None and lane.pending:
         run_id = f"run-{event.seq}.{lane_id}" if f"run-{event.seq}" in state.subjects else f"run-{event.seq}"
         events = list(dict.fromkeys((*lane.held, *lane.pending)))
         run, effect = start(event, "owner", lane_id, lane_id, name=run_id, asks=lane.asks, events=events)
-        lane, effects = replace(lane, run=run.id, pending=(), asks=frozenset(), held=()), [effect]
+        lane, effects = replace(lane, run=run.id, pending=(), asks=frozenset(), held=()), [*effects, effect]
         state = state.put(run)
-    r = {lane.run} if lane.run else set()
-    waits = [replace(a, wait=until(*on) if (on := waiting(state, a) | r) else OWNER) for a in asks]
-    return state.put(replace(lane, wait=until(lane.run) if lane.run else OWNER), *waits), effects
+    state = state.put(replace(lane, wait=until(lane.run) if lane.run else OWNER))
+    for ask in (state[a.id] for a in asks):
+        on = waiting(state, ask) | ({lane.run} if lane.run else set())
+        state = state.put(replace(ask, wait=until(*on) if on else OWNER))
+    return state, effects
 
 
 def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
@@ -466,8 +462,6 @@ def unheard(state: State, ask: Ask, heard: Collection[str]) -> bool:
 
 def retried(state: State, event: Event, run: Run) -> State:
     """A turn that fails, or leaves an owner's message unheard, runs once more with it; the next miss is tallied."""
-    if run.outcome == "stopped" or lane_stopped(state, run.lane):
-        return state
     turns = [r for r in state.of(Run) if r.role == "owner" and r.lane == run.lane and r.finished is not None]
     turns = sorted(turns, key=lambda r: r.finished)[::-1]
     busy, (kids, heard), active = bool(state[run.lane].pending), live_by(state), {}
@@ -975,19 +969,20 @@ def closed_child(before: State, state: State, event: Event, effects: list[Effect
         if old.parent and isinstance(p := state.subjects.get(old.parent), Ask) and p.open and p.lane in state.subjects:
             state, more = settle(deliver(state, p.lane, event, p.id), p.lane, event)
             effects = [*effects, *more]
-        for post in (p for p in state.of(Post) if p.ref and not (p.draft or p.gone) and p.id not in already):
-            sub = state.subjects.get(post.about)
-            under = None if sub is None or isinstance(sub, Ask | Post | Run) else getattr(sub, "about", None)
-            owner = owning(state, post.about) or (owning(state, under) if under else None)
+        for post in state.of(Post):
+            if not post.ref or post.draft or post.gone or post.id in already:
+                continue
+            owner = owning(state, s.about if type(s := state.subjects.get(a := post.about)).__name__ == "Page" else a)
             if owner and owner.id == old.id and any(b.get("kind") == "status" for b in post.doc.get("blocks", ())):
                 state, more = publish(state, event, post)
                 effects, _ = [*effects, *more], already.add(post.id)
     if parents := [t for t in state.live(Task) if t.role == "parent"]:
         direct = lane_work(state)[3]
-        for t in (t for t in parents if any(up not in direct for up in t.wait.until)):
-            state = state.put(replace(t, wait=None, outcome="stopped", why="parent lane idle without replying"))
-            state, more = settle(deliver(state, t.lane, event, t.ask), t.lane, event)
-            effects, _ = [*effects, *more], direct.add(t.lane)
+        for t in parents:
+            if any(up not in direct for up in t.wait.until):
+                state = state.put(replace(t, wait=None, outcome="stopped", why="parent lane idle without replying"))
+                state, more = settle(deliver(state, t.lane, event, t.ask), t.lane, event)
+                effects, _ = [*effects, *more], direct.add(t.lane)
     return state, effects
 
 

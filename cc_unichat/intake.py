@@ -206,7 +206,8 @@ def unread(state: State, event: Event) -> Result:
 
 @on("cci.record")
 def cci_record(state: State, event: Event) -> Result:
-    stream = s if isinstance(s := state.subjects.get(id := event.subject), Follower) else Follower(id=id, wait=None)
+    if not isinstance(stream := state.subjects.get(event.subject), Follower):
+        stream = Follower(id=event.subject, wait=None)
     if (rec_seq := int(event.data["seq"])) <= stream.cursor:
         return state, []
     state, effects = state.put(replace(stream, cursor=rec_seq)), []
@@ -242,8 +243,7 @@ def source(state: State, ref: str) -> Ask | None:
 def edited(state: State, event: Event) -> Result:
     if (ask := source(state, event.subject)) is None or ask.words == event.data["text"]:
         return state, []
-    state = state.put(replace(ask, words=event.data["text"]))
-    return told(state, ask.lane, event, ask.id) if ask.open else (state, [])
+    return told(state.put(replace(ask, words=event.data["text"])), ask.lane, event, ask.id)
 
 
 @on("owner.deleted")
