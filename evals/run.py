@@ -2412,10 +2412,18 @@ def cmd_drives_validate(args: argparse.Namespace) -> int:
         staged = drives.build_staged_pilot_plan(cases)
         errors.extend(staged.verify_staged_plan())
         staged_summary = {
-            "matched_pilot_runs": len(staged.match_plan.runs),
+            "scripted_gold_checks": staged.scripted_gold_checks,
+            "smoke_runs": staged.smoke_runs,
             "extra_smoke_runs": staged.extra_smoke_runs,
+            "matched_pilot_runs": len(staged.match_plan.runs),
+            "scored_matched_runs": staged.scored_matched_runs,
+            "total_model_runs": staged.total_model_runs,
             "total_planned_runs": staged.total_planned_runs,
-            "stages": {s.id: len(s.runs) for s in staged.stages},
+            "total_runs_including_scripted": staged.total_runs_including_scripted,
+            "dual_judge_calls_max": staged.dual_judge_calls_max,
+            "stages": {
+                s.id: {"scripted_checks": len(s.scripted_checks), "runs": len(s.runs)} for s in staged.stages
+            },
         }
     payload = {
         "ok": not errors,
@@ -2447,7 +2455,6 @@ def cmd_drives_plan(args: argparse.Namespace) -> int:
             cases,
             configs=configs,
             repeats=args.repeat,
-            reuse_smoke_in_repeat_1=bool(args.reuse_smoke),
         )
         if errors := staged.verify_staged_plan():
             raise ValueError("; ".join(errors))
@@ -2527,22 +2534,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     dv_p = drives_sub.add_parser("validate", help="Validate offline drive cases, graphs, orders, and matched inputs.")
     dv_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
-    dv_p.add_argument("--repeat", type=int, default=2, help="Repetitions per (case, order, config).")
+    dv_p.add_argument("--repeat", type=int, default=2, help="Matched repeats (1=order-a, 2=order-a then order-b; max 2).")
     dv_p.set_defaults(func=cmd_drives_validate)
 
     dp_p = drives_sub.add_parser("plan", help="Emit the matched Astra/Carbon/Fable offline comparison matrix.")
     dp_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
     dp_p.add_argument("--configs", help="Optional comma-separated config names from evals/models.toml.")
-    dp_p.add_argument("--repeat", type=int, default=2, help="Repetitions per (case, order, config).")
+    dp_p.add_argument("--repeat", type=int, default=2, help="Matched repeats (1=order-a, 2=order-a then order-b; max 2).")
     dp_p.add_argument(
         "--staged",
         action="store_true",
-        help="Emit the staged pilot plan (offline/smoke/repeat1/repeat2).",
-    )
-    dp_p.add_argument(
-        "--reuse-smoke",
-        action="store_true",
-        help="With --staged, deduplicate smoke cells out of stage-2-repeat-1 (0 extra smoke runs).",
+        help="Emit the staged pilot plan (4 scripted gold checks, 3 unscored smoke, 12 order-a repeat 1, 12 order-b repeat 2).",
     )
     dp_p.set_defaults(func=cmd_drives_plan)
 

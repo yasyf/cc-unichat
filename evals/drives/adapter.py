@@ -76,12 +76,13 @@ REMAINING_SEAMS: tuple[AdapterSeam, ...] = (
         ),
         offline_ready=(
             "StagedPilotPlan/MatchPlan with resolved effort verification (Astra medium, Fable high, Carbon high), "
-            "evals/run.py CLI invocation builders, blind dual-judge packets, agreement/early-stop math"
+            "evals/run.py CLI invocation builders, blind dual-judge packets, post-repeat-2 pairwise noise comparison"
         ),
         adapter_responsibility=(
-            "Verify resolved efforts from evals/models.toml, execute staged pilot runs (smoke -> repeat 1 -> "
-            "conditional repeat 2) via evals/run.py against the installed runtime without double-counting smoke cells, "
-            "and feed produced DriveTraces into blind.build_blind_bundle and blind.unseal_and_compare."
+            "Verify resolved efforts from evals/models.toml, execute staged pilot runs (4 scripted gold checks -> "
+            "3 unscored shared-ruling smoke runs -> 12 order-a repeat-1 runs -> 12 order-b repeat-2 runs, per-run stop "
+            "at 2x gold wakes or 45 min) via evals/run.py against the installed runtime without smoke reuse, "
+            "and feed the 24 scored DriveTraces into blind.build_blind_bundle and blind.unseal_and_compare."
         ),
     ),
 )

@@ -21,7 +21,16 @@ from typing import Any
 
 from evals import run as eval_run
 from evals.drives.metrics import DriveMetrics, score_trace
-from evals.drives.schema import TARGET_CONFIGS, DriveCase, DriveEvent, DriveTrace
+from evals.drives.schema import (
+    MAX_MATCHED_JUDGE_CALLS,
+    PRICED_PILOT_CASE_COUNT,
+    PRICED_PILOT_REPEATS,
+    TARGET_CONFIGS,
+    DriveCase,
+    DriveEvent,
+    DriveTrace,
+    order_for_repeat,
+)
 
 DEFAULT_JUDGE_SLOTS: tuple[str, str] = ("judge-a", "judge-b")
 
@@ -334,11 +343,27 @@ def build_blind_bundle(
 
     seen_trace_ids: set[str] = set()
     seen_cells: set[tuple[str, str, str, int]] = set()
+    seen_case_order_cfg: set[tuple[str, str, str]] = set()
+    if len(traces) * len(judge_slots) > MAX_MATCHED_JUDGE_CALLS:
+        raise ValueError(
+            f"matched judging calls ({len(traces) * len(judge_slots)}) exceed priced max {MAX_MATCHED_JUDGE_CALLS}"
+        )
     for trace in traces:
         if trace.repeat < 1:
             raise ValueError(
                 f"trace {trace.trace_id!r} has repeat={trace.repeat}; "
                 "smoke/non-pilot traces must not enter blind scoring"
+            )
+        if trace.repeat > PRICED_PILOT_REPEATS:
+            raise ValueError(
+                f"trace {trace.trace_id!r} has repeat={trace.repeat}; "
+                f"pilot widened beyond {PRICED_PILOT_REPEATS} repeats (no automatic third repeat)"
+            )
+        expected_order = order_for_repeat(trace.repeat)
+        if trace.order_id != expected_order:
+            raise ValueError(
+                f"trace {trace.trace_id!r} pairs repeat={trace.repeat} with {trace.order_id!r}; "
+                f"repeat {trace.repeat} must use {expected_order!r} (no repeat/order cross-product)"
             )
         if trace.trace_id in seen_trace_ids:
             raise ValueError(f"duplicate trace_id in blind bundle (double counting): {trace.trace_id!r}")
@@ -347,6 +372,10 @@ def build_blind_bundle(
         if cell in seen_cells:
             raise ValueError(f"duplicate cell in blind bundle (double counting): {cell}")
         seen_cells.add(cell)
+        case_order_cfg = (trace.case_id, trace.order_id, trace.config)
+        if case_order_cfg in seen_case_order_cfg:
+            raise ValueError(f"duplicate (case, order, config) across repeats: {case_order_cfg}")
+        seen_case_order_cfg.add(case_order_cfg)
 
     scored: dict[str, DriveMetrics] = {}
     for trace in traces:
@@ -432,18 +461,41 @@ def unseal_and_compare(
     cases_by_id: Mapping[str, DriveCase],
     configs_order: Sequence[str],
 ) -> dict[str, Any]:
-    """Unseal verdicts from two independent judges, compute agreement via ``evals.run``, and evaluate early-stop noise.
+    """Unseal verdicts from two independent judges and evaluate the post-repeat-2 pairwise stop rule.
 
-    Reuses ``evals.run.validate_verdict`` and ``evals.run.compute_agreement``.
+    Only after BOTH repeats (repeat 1 ``order-a`` and repeat 2 ``order-b``) complete across both
+    judges does each model pair compare its per-scenario mean gap against
+    ``2 * (judge_abs_disagreement + run_spread)``. Pairs within noise report ``"undecided"``
+    with no automatic third repeat. Reuses ``evals.run.validate_verdict`` and
+    ``evals.run.compute_agreement``.
     """
+    judge_a, judge_b = blind_key.judge_slots
     judgings: dict[str, dict[str, Any]] = {}
     cell_cases_set: set[str] = set()
+    verdict_scores: dict[tuple[str, str, int, str], float] = {}
+    total_judge_calls = 0
 
     for slot in blind_key.judge_slots:
         raw_slot = verdicts_by_judge.get(slot) or {}
         runs_map: dict[str, dict[str, Any]] = {}
         for blind_id, raw_verdict in raw_slot.items():
             entry = blind_key.lookup(slot, blind_id)
+            if entry.repeat < 1:
+                raise ValueError(
+                    f"smoke/non-pilot verdict for ({slot}, {blind_id!r}) with repeat={entry.repeat} "
+                    "must not enter matched scoring"
+                )
+            if entry.repeat > PRICED_PILOT_REPEATS:
+                raise ValueError(
+                    f"verdict for ({slot}, {blind_id!r}) has repeat={entry.repeat}; "
+                    f"max {PRICED_PILOT_REPEATS} repeats allowed (no automatic third repeat)"
+                )
+            expected_order = order_for_repeat(entry.repeat)
+            if entry.order_id != expected_order:
+                raise ValueError(
+                    f"verdict for ({slot}, {blind_id!r}) pairs repeat={entry.repeat} with {entry.order_id!r}; "
+                    f"repeat {entry.repeat} must use {expected_order!r}"
+                )
             case = cases_by_id[entry.case_id]
             validated = eval_run.validate_verdict(
                 dict(raw_verdict),
@@ -454,6 +506,7 @@ def unseal_and_compare(
             key = eval_run.run_key(cell_case, entry.config, entry.repeat)
             if key in runs_map:
                 raise ValueError(f"duplicate verdict for ({slot}, {key}) (double counting)")
+            total_judge_calls += 1
             runs_map[key] = {
                 "judge": slot,
                 "case": cell_case,
@@ -463,10 +516,21 @@ def unseal_and_compare(
                 "repeat": entry.repeat,
                 **validated,
             }
+            verdict_scores[(entry.case_id, entry.config, entry.repeat, slot)] = float(validated["score"])
         judgings[slot] = {"judge": slot, "runs": runs_map}
+
+    if total_judge_calls > MAX_MATCHED_JUDGE_CALLS:
+        raise ValueError(
+            f"matched judging calls ({total_judge_calls}) exceed priced max {MAX_MATCHED_JUDGE_CALLS}"
+        )
 
     cell_cases = sorted(cell_cases_set)
     agreement = eval_run.compute_agreement(judgings, list(configs_order), cell_cases)
+
+    cases_present = sorted(
+        {e.case_id for e in blind_key.entries}
+        | {v["case_id"] for jdata in judgings.values() for v in jdata["runs"].values()}
+    )
 
     config_scores: dict[str, dict[str, Any]] = {}
     for cfg in configs_order:
@@ -477,31 +541,153 @@ def unseal_and_compare(
             if v["config"] == cfg
         ]
         config_scores[cfg] = {
-            "mean_score": round(statistics.fmean(scores), 3) if scores else None,
-            "median_score": round(statistics.median(scores), 3) if scores else None,
+            "mean_score": round(statistics.fmean(scores), 4) if scores else None,
+            "median_score": round(statistics.median(scores), 4) if scores else None,
             "n_verdicts": len(scores),
         }
 
-    judge_noise = agreement[0]["mean_abs_score_diff"] if agreement else None
-    ranked = sorted(
-        (cfg for cfg in configs_order if config_scores[cfg]["mean_score"] is not None),
-        key=lambda c: (-float(config_scores[c]["mean_score"]), c),
+    both_repeats_complete = bool(cases_present) and all(
+        (cid, cfg, rep, slot) in verdict_scores
+        for cid in cases_present
+        for cfg in configs_order
+        for rep in (1, 2)
+        for slot in (judge_a, judge_b)
     )
-    top_gap: float | None = None
-    early_stop_eligible = False
-    if len(ranked) >= 2 and judge_noise is not None:
-        first_mean = float(config_scores[ranked[0]]["mean_score"])
-        second_mean = float(config_scores[ranked[1]]["mean_score"])
-        top_gap = round(first_mean - second_mean, 3)
-        early_stop_eligible = top_gap > 2.0 * float(judge_noise)
+    full_pilot_complete = both_repeats_complete and len(cases_present) == PRICED_PILOT_CASE_COUNT
+
+    all_run_spreads: list[float] = []
+    for cid in cases_present:
+        for cfg in configs_order:
+            if all((cid, cfg, rep, slot) in verdict_scores for rep in (1, 2) for slot in (judge_a, judge_b)):
+                r1 = (verdict_scores[(cid, cfg, 1, judge_a)] + verdict_scores[(cid, cfg, 1, judge_b)]) / 2.0
+                r2 = (verdict_scores[(cid, cfg, 2, judge_a)] + verdict_scores[(cid, cfg, 2, judge_b)]) / 2.0
+                all_run_spreads.append(abs(r1 - r2))
+
+    overall_judge_abs_disagreement = agreement[0]["mean_abs_score_diff"] if agreement else None
+    overall_run_spread = round(statistics.fmean(all_run_spreads), 4) if all_run_spreads else None
+
+    pairwise: list[dict[str, Any]] = []
+    decided_pairs: list[list[str]] = []
+    undecided_pairs: list[list[str]] = []
+    wins_by_config: dict[str, int] = {cfg: 0 for cfg in configs_order}
+
+    for i in range(len(configs_order)):
+        for j in range(i + 1, len(configs_order)):
+            cfg_a, cfg_b = configs_order[i], configs_order[j]
+            if not both_repeats_complete:
+                pairwise.append(
+                    {
+                        "pair": [cfg_a, cfg_b],
+                        "complete": False,
+                        "per_scenario_means": {},
+                        "mean_score_a": None,
+                        "mean_score_b": None,
+                        "signed_mean_gap": None,
+                        "mean_gap": None,
+                        "judge_abs_disagreement": None,
+                        "run_spread": None,
+                        "noise_threshold": None,
+                        "status": "incomplete",
+                        "winner": None,
+                    }
+                )
+                continue
+
+            per_scenario_means: dict[str, dict[str, float]] = {}
+            means_a: list[float] = []
+            means_b: list[float] = []
+            pair_judge_deltas: list[float] = []
+            pair_run_spreads: list[float] = []
+
+            for cid in cases_present:
+                r1_a = (verdict_scores[(cid, cfg_a, 1, judge_a)] + verdict_scores[(cid, cfg_a, 1, judge_b)]) / 2.0
+                r2_a = (verdict_scores[(cid, cfg_a, 2, judge_a)] + verdict_scores[(cid, cfg_a, 2, judge_b)]) / 2.0
+                mean_a = (r1_a + r2_a) / 2.0
+
+                r1_b = (verdict_scores[(cid, cfg_b, 1, judge_a)] + verdict_scores[(cid, cfg_b, 1, judge_b)]) / 2.0
+                r2_b = (verdict_scores[(cid, cfg_b, 2, judge_a)] + verdict_scores[(cid, cfg_b, 2, judge_b)]) / 2.0
+                mean_b = (r1_b + r2_b) / 2.0
+
+                means_a.append(mean_a)
+                means_b.append(mean_b)
+                per_scenario_means[cid] = {
+                    cfg_a: round(mean_a, 4),
+                    cfg_b: round(mean_b, 4),
+                    "signed_gap": round(mean_a - mean_b, 4),
+                }
+
+                for cfg in (cfg_a, cfg_b):
+                    for rep in (1, 2):
+                        pair_judge_deltas.append(
+                            abs(verdict_scores[(cid, cfg, rep, judge_a)] - verdict_scores[(cid, cfg, rep, judge_b)])
+                        )
+                pair_run_spreads.append(abs(r1_a - r2_a))
+                pair_run_spreads.append(abs(r1_b - r2_b))
+
+            mean_score_a = statistics.fmean(means_a)
+            mean_score_b = statistics.fmean(means_b)
+            signed_mean_gap = mean_score_a - mean_score_b
+            mean_gap = abs(signed_mean_gap)
+            judge_abs_disagreement = statistics.fmean(pair_judge_deltas)
+            run_spread = statistics.fmean(pair_run_spreads)
+            noise_threshold = 2.0 * (judge_abs_disagreement + run_spread)
+            decided = mean_gap > noise_threshold + 1e-9
+            pair_winner = (cfg_a if signed_mean_gap > 0 else cfg_b) if decided else None
+            pair_status = "decided" if decided else "undecided"
+            if decided:
+                decided_pairs.append([cfg_a, cfg_b])
+                assert pair_winner is not None
+                wins_by_config[pair_winner] += 1
+            else:
+                undecided_pairs.append([cfg_a, cfg_b])
+
+            pairwise.append(
+                {
+                    "pair": [cfg_a, cfg_b],
+                    "complete": True,
+                    "per_scenario_means": per_scenario_means,
+                    "mean_score_a": round(mean_score_a, 4),
+                    "mean_score_b": round(mean_score_b, 4),
+                    "signed_mean_gap": round(signed_mean_gap, 4),
+                    "mean_gap": round(mean_gap, 4),
+                    "judge_abs_disagreement": round(judge_abs_disagreement, 4),
+                    "run_spread": round(run_spread, 4),
+                    "noise_threshold": round(noise_threshold, 4),
+                    "status": pair_status,
+                    "winner": pair_winner,
+                }
+            )
+
+    overall_winner: str | None = None
+    if not both_repeats_complete:
+        overall_status = "incomplete"
+    else:
+        needed_wins = len(configs_order) - 1
+        dominant = [cfg for cfg, wins in wins_by_config.items() if needed_wins > 0 and wins == needed_wins]
+        if len(dominant) == 1:
+            overall_winner = dominant[0]
+            overall_status = "decided"
+        else:
+            overall_status = "undecided"
 
     return {
         "configs": list(configs_order),
+        "cases": cases_present,
         "cell_cases": cell_cases,
+        "judge_calls": total_judge_calls,
+        "max_judge_calls": MAX_MATCHED_JUDGE_CALLS,
+        "both_repeats_complete": both_repeats_complete,
+        "full_pilot_complete": full_pilot_complete,
+        "premature_stop_blocked": not both_repeats_complete,
+        "automatic_third_repeat": False,
+        "status": overall_status,
+        "winner": overall_winner,
         "config_scores": config_scores,
         "agreement": agreement,
-        "judge_noise": judge_noise,
-        "top_gap": top_gap,
-        "early_stop_eligible": early_stop_eligible,
+        "overall_judge_abs_disagreement": overall_judge_abs_disagreement,
+        "overall_run_spread": overall_run_spread,
+        "pairwise": pairwise,
+        "decided_pairs": decided_pairs,
+        "undecided_pairs": undecided_pairs,
         "judgings": judgings,
     }
