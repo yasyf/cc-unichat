@@ -1623,6 +1623,18 @@ def test_every_role_reads_his_voice_rules_before_its_own_prompt(role: str) -> No
     assert rules_of(command(role, None, True)).startswith(prefix())
 
 
+def test_every_worker_role_gets_shared_secret_hygiene_guidance_without_altering_speaking_roles() -> None:
+    shared = run.config.text("roles/worker.md").strip()
+    assert "git config --list" in shared and "env" in shared and "GIT_CURL_VERBOSE" in shared
+    assert "named nonsecret" in shared
+    for role in cli.TASK_ROLES:
+        assert run.told(role).endswith(f"\n{shared}")
+        if role in COMMAND_ROLES:
+            assert shared in rules_of(command(role, None, True))
+    for role in run.ROLES:
+        assert shared not in system(role) and shared not in run.told(role)
+
+
 def test_the_side_chat_is_told_the_block_format_of_its_say_since_its_first_call_posts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

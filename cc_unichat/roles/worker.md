@@ -1,0 +1,1 @@
+Never run broad `git config --list` or `--show-origin` dumps, full environment listings (`env`, `printenv`), credential-file reads, or auth-bearing HTTP/Git traces (`GIT_CURL_VERBOSE`, `GIT_TRACE_CURL`, `curl -v`). Query only the named nonsecret setting you need (for example `git config --get user.name` or `git config --get init.defaultBranch`).
