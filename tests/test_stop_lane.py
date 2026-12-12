@@ -862,3 +862,378 @@ def test_property_lane_stopped_never_stalls_or_dangles(seed: int) -> None:
         for ln in state.of(Lane):
             if ln.wait and ln.wait.owner:
                 assert any(d.lane == ln.id for d in state.live(Decision)), (seed, step, ln)
+
+
+def _gql_pr(
+    query: str,
+    *,
+    home: str = "o/r",
+    head: str = "a" * 40,
+    state: str = "OPEN",
+    in_mq: bool | None = False,
+    auto: dict[str, Any] | None = None,
+    include_queue: bool = True,
+) -> str:
+    pr: dict[str, Any] = {
+        "id": "PR_2",
+        "repository": {"nameWithOwner": home},
+        "title": "feat: approved change",
+        "body": "",
+        "state": state,
+        "headRefOid": head,
+        "baseRefName": "main",
+        "headRefName": "feat",
+        "comments": {"nodes": []},
+        "files": {"totalCount": 1, "nodes": [{"path": "app.py"}]},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": []}}}}]},
+    }
+    if include_queue:
+        pr["isInMergeQueue"] = in_mq
+        pr["autoMergeRequest"] = auto
+    return json.dumps({"data": {"pr": pr} if "node(id:" in query else {"r": {"pr": pr}}})
+
+
+def _setup_stopped_queued(d: Daemon, *, head: str = "a" * 40, repo: str = "o/r", owner: str = "lane-ops") -> str:
+    pr_id = f"{repo}#2"
+    d.submit("budget.configured", BUDGET, DEFAULT)
+    d.submit("lane.configured", "lane-a", {"channel": "C1"})
+    d.submit("lane.configured", owner, {"channel": "C2"})
+    d.submit("lane.asked", "lane-a", {"text": "land it"})
+    ask_id = next(a.id for a in d.state.live(Ask) if a.lane == "lane-a")
+    d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+    d.submit("task", ask_id, {"brief": "open PR", "role": "research"})
+    rid = next(r.id for r in d.state.live(Run) if r.role == "research")
+    d.submit("change.reported", pr_id, {"run": rid, "head": head})
+    d.submit(
+        "change.read",
+        pr_id,
+        {
+            "asked": head,
+            "head": head,
+            "state": "open",
+            "title": "feat",
+            "body": "",
+            "base": "main",
+            "branch": "feat",
+            "files": ["app.py"],
+            "comments": [],
+            "checks": {"ci": "success"},
+            "node": "PR_2",
+            "home": repo,
+        },
+    )
+    d.submit("change.graded", pr_id, {"head": head, "read": head, "kind": None, "verdict": "green"})
+    app_post = next(p.id for p in d.state.of(Post) if p.about == f"{pr_id}@{head[:7]}")
+    d.submit("post.published", app_post, {"ref": "https://acme.slack.com/archives/C1/p99"})
+    d.submit("decision.answered", f"{pr_id}@{head[:7]}", {"answer": "Merge", "head": head, "source": "slack"})
+    assert d.state[pr_id].queued == head
+    d.submit("run.ended", rid, {"outcome": "ok"})
+    d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+
+    rep = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": owner}})
+    for p in list(d.state.live(Post)):
+        if p.about == f"{pr_id}@{head[:7]}":
+            d.submit("post.published", p.id, {"ref": p.ref or "https://acme.slack.com/archives/C1/p99"})
+    ctask = rep["cleanup"]
+    # Finish cleanup completely (cleanup operator run + surviving owner coordinator turn).
+    crun = next(r.id for r in d.state.live(Run) if r.about == ctask)
+    d.submit("run.ended", crun, {"outcome": "ok"})
+    assert not d.state[ctask].open
+    if d.state[owner].run:
+        d.submit("run.ended", d.state[owner].run, {"outcome": "ok"})
+    assert d.state[owner].run is None and d.state["lane-a"].run is None
+    assert d.state[pr_id].open and d.state[pr_id].queued == head
+    d.log.db.execute("delete from outbox")
+    return pr_id
+
+
+async def test_116778_r3_missing_dequeue_webhook_reconciled_after_cleanup_and_keeps_queued_when_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head, clock = "a" * 40, [1000.0]
+    gql_state: dict[str, Any] = {"state": "OPEN", "head": head, "in_mq": True, "auto": None}
+    queries: list[str] = []
+
+    async def fake_gh(*argv: str) -> str:
+        queries.append(argv[-1])
+        return _gql_pr(argv[-1], **gql_state)
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+    db_path = tmp_path / "r3-missing.db"
+    d = Daemon(Log(db_path), _noop_executors(), now=lambda: clock[0])
+    try:
+        pr_id = _setup_stopped_queued(d, head=head)
+        assert "isInMergeQueue" in changes.PULL and "autoMergeRequest" in changes.PULL
+
+        # Still in GitHub merge queue -> stays open & queued, no wake.
+        eff = Effect("change.read", {"change": pr_id, "head": head})
+        k, s, data = await changes.reading("r1", eff, d.state)
+        assert data["queued"] is True and "isInMergeQueue" in queries[-1]
+        d.submit(k, s, data)
+        assert d.state[pr_id].open and d.state[pr_id].queued == head and d.state[pr_id].unverified is None
+        assert d.state["lane-ops"].run is None and d.state["lane-a"].run is None
+
+        # Auto-merge enabled (not yet in merge queue) -> still queued, no wake.
+        gql_state |= {"in_mq": False, "auto": {"enabledAt": "2026-12-11T00:00:00Z"}}
+        k, s, data = await changes.reading("r2", eff, d.state)
+        assert data["queued"] is True
+        d.submit(k, s, data)
+        assert d.state[pr_id].open and d.state[pr_id].queued == head
+        assert d.state["lane-ops"].run is None
+
+        # Hourly refresh fires; PR was dequeued and auto-merge disabled, webhook missed!
+        clock[0] = d.state[pr_id].wait.deadline
+        d.submit("deadline.fired", pr_id, {"deadline": clock[0]})
+        d.log.db.execute("delete from outbox")
+        gql_state |= {"in_mq": False, "auto": None}
+        k, s, data = await changes.reading("r3", eff, d.state)
+        assert data["queued"] is False
+        d.submit(k, s, data)
+
+        assert not d.state[pr_id].open and d.state[pr_id].queued is None and d.state[pr_id].unverified is None
+        assert d.state["lane-ops"].run is not None
+        assert d.state["lane-a"].run is None and not d.state["lane-a"].open
+        pending = d.log.pending()
+        assert not any(e.kind in ("withdraw", "enqueue") for _, e in pending)
+        assert not any(e.kind == "run.start" and e.data.get("lane") == "lane-a" for _, e in pending)
+        last_ev = d.log.events([d.state.seq])[0]
+        assert run.returned(d.state, last_ev) == {"stopped_lane": "lane-a", "queue_status": "removed"}
+        assert dangling(d.state) == [] and stalled(d.state) == []
+        assert Log(db_path).replay(rebuild=True) == d.state
+    finally:
+        await _close(d)
+
+
+async def test_116778_r3_merge_and_stale_head_via_refresh_and_stale_read_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head1, head2 = "a" * 40, "b" * 40
+
+    # 1. Missed merge webhook reconciled via change.read after cleanup finished.
+    gql_reply: dict[str, Any] = {"state": "MERGED", "head": head1, "in_mq": False, "auto": None}
+
+    async def fake_gh(*argv: str) -> str:
+        return _gql_pr(argv[-1], **gql_reply)
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+    db_merge = tmp_path / "r3-merge.db"
+    d1 = Daemon(Log(db_merge), _noop_executors(), now=lambda: 1000.0)
+    try:
+        pr_id = _setup_stopped_queued(d1, head=head1)
+        k, s, data = await changes.reading("m1", Effect("change.read", {"change": pr_id, "head": head1}), d1.state)
+        assert "queued" not in data and data["state"] == "merged"
+        d1.submit(k, s, data)
+        assert not d1.state[pr_id].open and d1.state[pr_id].status == "merged" and d1.state[pr_id].queued is None
+        assert d1.state["lane-ops"].run is not None and d1.state["lane-a"].run is None
+        assert not any(e.kind in ("withdraw", "enqueue") for _, e in d1.log.pending())
+        assert run.returned(d1.state, d1.log.events([d1.state.seq])[0]) == {
+            "stopped_lane": "lane-a",
+            "queue_status": "merged",
+        }
+        assert Log(db_merge).replay(rebuild=True) == d1.state
+    finally:
+        await _close(d1)
+
+    # 2. Stale head: older-head change.read is ignored (no false dequeue); moved head drops & notifies once.
+    db_stale = tmp_path / "r3-stale.db"
+    d2 = Daemon(Log(db_stale), _noop_executors(), now=lambda: 1000.0)
+    try:
+        pr_id = _setup_stopped_queued(d2, head=head1)
+        old = "0" * 40
+        d2.submit(
+            "change.read",
+            pr_id,
+            {
+                "asked": old,
+                "head": old,
+                "state": "open",
+                "queued": False,
+                "title": "t",
+                "body": "",
+                "base": "main",
+                "branch": "feat",
+                "files": [],
+                "comments": [],
+                "checks": {},
+            },
+        )
+        assert d2.state[pr_id].open and d2.state[pr_id].queued == head1 and d2.state["lane-ops"].run is None
+
+        gql_reply |= {"state": "OPEN", "head": head2, "in_mq": True, "auto": None}
+        k, s, data = await changes.reading("s1", Effect("change.read", {"change": pr_id, "head": head1}), d2.state)
+        assert "queued" not in data and data["head"] == head2
+        d2.submit(k, s, data)
+        assert not d2.state[pr_id].open and d2.state[pr_id].head == head2 and d2.state[pr_id].queued is None
+        assert d2.state[pr_id].judging is None
+        assert d2.state["lane-ops"].run is not None and d2.state["lane-a"].run is None
+        assert not any(e.kind in ("withdraw", "enqueue", "change.compare", "change.grade") for _, e in d2.log.pending())
+        assert run.returned(d2.state, d2.log.events([d2.state.seq])[0]) == {
+            "stopped_lane": "lane-a",
+            "queue_status": "stale_head",
+        }
+        assert Log(db_stale).replay(rebuild=True) == d2.state
+    finally:
+        await _close(d2)
+
+
+async def test_116778_r3_unknown_and_external_queues_no_false_dequeue_single_wake_over_24_refreshes_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head, clock = "a" * 40, [1000.0]
+
+    async def fake_gh(*argv: str) -> str:
+        return _gql_pr(argv[-1], head=head, state="OPEN", in_mq=False, auto=None)
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+
+    # 1. External queue via follow=["github", "trunk"] -> GitHub fields NOT authoritative -> omitted (unknown).
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"follow": ["github", "trunk"]}))
+    db_path = tmp_path / "r3-unknown.db"
+    d = Daemon(Log(db_path), _noop_executors(), now=lambda: clock[0])
+    try:
+        pr_id = _setup_stopped_queued(d, head=head)
+        eff = Effect("change.read", {"change": pr_id, "head": head})
+
+        # 24 hourly refreshes after cleanup finished: NO false dequeue, woken ONCE on first unknown, NEVER repeated!
+        owner_wakes = 0
+        for i in range(24):
+            clock[0] = d.state[pr_id].wait.deadline
+            d.submit("deadline.fired", pr_id, {"deadline": clock[0]})
+            k, s, data = await changes.reading(f"u{i}", eff, d.state)
+            assert "queued" not in data
+            d.submit(k, s, data)
+            assert d.state[pr_id].open and d.state[pr_id].queued == head and d.state[pr_id].unverified == "lane-ops"
+            assert d.state[pr_id].wait.deadline == clock[0] + changes.IDLE
+            assert d.state["lane-a"].run is None
+            if d.state["lane-ops"].run is not None:
+                owner_wakes += 1
+                assert run.returned(d.state, d.log.events([d.state.seq])[0]) == {
+                    "stopped_lane": "lane-a",
+                    "queue_status": "unknown",
+                    "queued": head,
+                }
+                d.submit("run.ended", d.state["lane-ops"].run, {"outcome": "ok"})
+            assert not any(e.kind in ("withdraw", "enqueue") for _, e in d.log.pending())
+            d.log.db.execute("delete from outbox")
+        assert owner_wakes == 1
+
+        # Reassigning cleanup owner -> new surviving owner MAIN sees cleanup_changes and wakes once.
+        d.answer({"kind": "lane.stopped", "subject": "lane-ops", "data": {"why": "retire ops"}})
+        assert d.state["lane-a"].cleanup_owner == MAIN
+        ctask_main = next(t.id for t in d.state.live(Task) if t.needs.get("cleanup_for") == "lane-a" and t.lane == MAIN)
+        proj = run.projection(d.state, ctask_main)
+        assert proj["cleanup_changes"] == [{"id": pr_id, "head": head, "queued": head, "queue_status": "unknown"}]
+        for crun in [r.id for r in d.state.live(Run) if r.lane == MAIN and r.role == "operator"]:
+            d.submit("run.ended", crun, {"outcome": "ok"})
+        while d.state[MAIN].run:
+            d.submit("run.ended", d.state[MAIN].run, {"outcome": "ok"})
+        assert d.state[MAIN].run is None
+
+        main_wakes = 0
+        for j in range(3):
+            clock[0] = d.state[pr_id].wait.deadline
+            d.submit("deadline.fired", pr_id, {"deadline": clock[0]})
+            k, s, data = await changes.reading(f"m{j}", eff, d.state)
+            d.submit(k, s, data)
+            if d.state[MAIN].run is not None:
+                main_wakes += 1
+                d.submit("run.ended", d.state[MAIN].run, {"outcome": "ok"})
+        assert main_wakes == 1 and d.state[pr_id].unverified == MAIN and d.state[pr_id].open
+
+        # External plugin with authoritative queued(): True -> quiet, error -> unknown, False -> drop.
+        class ExternalRepo(Repo):
+            mode: Any = True
+
+            async def land(self, change: Change, admin: bool = False) -> str | None:
+                return None
+
+            async def queued(self, change: Change, pr: dict[str, Any]) -> bool | None:
+                if isinstance(self.mode, Exception):
+                    raise self.mode
+                return self.mode
+
+        ext = ExternalRepo("o/r", {})
+        monkeypatch.setitem(REPOS, "o/r", ext)
+
+        # Subclass overriding land() without queued() must also treat GitHub fields as unknown.
+        class LandOnlyRepo(Repo):
+            async def land(self, change: Change, admin: bool = False) -> str | None:
+                return None
+
+        assert (
+            await LandOnlyRepo("o/r", {}).queued(d.state[pr_id], {"isInMergeQueue": False, "autoMergeRequest": None})
+            is None
+        )
+
+        ext.mode = True
+        k, s, data = await changes.reading("e1", eff, d.state)
+        assert data["queued"] is True
+        d.submit(k, s, data)
+        assert d.state[pr_id].open and d.state[pr_id].queued == head and d.state[MAIN].run is None
+
+        ext.mode = RuntimeError("external queue api 503")
+        k, s, data = await changes.reading("e2", eff, d.state)
+        assert "queued" not in data
+        d.submit(k, s, data)
+        assert d.state[pr_id].open and d.state[pr_id].queued == head and d.state[MAIN].run is None
+
+        ext.mode = False
+        k, s, data = await changes.reading("e3", eff, d.state)
+        assert data["queued"] is False
+        d.submit(k, s, data)
+        assert not d.state[pr_id].open and d.state[pr_id].queued is None and d.state[pr_id].unverified is None
+        assert d.state[MAIN].run is not None and d.state["lane-a"].run is None and d.state["lane-ops"].run is None
+        assert dangling(d.state) == [] and stalled(d.state) == []
+        assert Log(db_path).replay(rebuild=True) == d.state
+    finally:
+        await _close(d)
+
+
+async def test_116778_r3_pre_upgrade_saved_change_loads_and_reconciles(tmp_path: Path) -> None:
+    head = "a" * 40
+    db_path = tmp_path / "r3-upgrade.db"
+    d1 = Daemon(Log(db_path), _noop_executors(), now=lambda: 1000.0)
+    try:
+        pr_id = _setup_stopped_queued(d1, head=head)
+        # Strip `unverified` from saved Change JSON and saved schema to emulate pre-patch DB on disk.
+        raw_row = d1.log.db.execute("select data from subjects where id = ?", (pr_id,)).fetchone()[0]
+        saved_pr = json.loads(raw_row)
+        saved_pr.pop("unverified", None)
+        raw_schema = json.loads(d1.log.db.execute("select value from state where key = 'schema'").fetchone()[0])
+        raw_schema["Change"].pop("unverified", None)
+        with d1.log.db:
+            d1.log.db.execute("update subjects set data = ? where id = ?", (json.dumps(saved_pr), pr_id))
+            d1.log.db.execute("update state set value = ? where key = 'schema'", (json.dumps(raw_schema),))
+    finally:
+        await _close(d1)
+
+    d2 = Daemon(Log(db_path), _noop_executors(), now=lambda: 4600.0)
+    try:
+        assert d2.state[pr_id].open and d2.state[pr_id].queued == head and d2.state[pr_id].unverified is None
+        # Unknown refresh wakes surviving cleanup owner once, then confirmed removal closes and wakes once.
+        base_read = {
+            "asked": head,
+            "head": head,
+            "state": "open",
+            "title": "feat",
+            "body": "",
+            "base": "main",
+            "branch": "feat",
+            "files": ["app.py"],
+            "comments": [],
+            "checks": {},
+        }
+        d2.submit("change.read", pr_id, base_read)
+        assert (
+            d2.state[pr_id].open and d2.state[pr_id].unverified == "lane-ops" and d2.state["lane-ops"].run is not None
+        )
+        d2.submit("run.ended", d2.state["lane-ops"].run, {"outcome": "ok"})
+
+        d2.submit("change.read", pr_id, base_read)
+        assert d2.state[pr_id].open and d2.state["lane-ops"].run is None
+
+        d2.submit("change.read", pr_id, base_read | {"queued": False})
+        assert not d2.state[pr_id].open and d2.state[pr_id].queued is None and d2.state["lane-ops"].run is not None
+        assert Log(db_path).replay(rebuild=True) == d2.state
+    finally:
+        await _close(d2)
