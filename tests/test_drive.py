@@ -283,6 +283,111 @@ def setup_lane_story(*, caps: int = 10, job_caps: int = 10) -> Story:
     return story
 
 
+@pytest.mark.anyio
+async def test_daemon_check_dry_run_stateful_refs_json_file_or_stdin_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    monkeypatch.delenv("CCU_RUN", raising=False)
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: 100.0)
+    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 7, "job_caps": 10})
+    daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+    daemon.submit("lane.asked", "lane-a", {"text": "Prep work"})
+    prep_ask = f"ask-{daemon.state.seq}"
+    daemon.submit("run.ended", daemon.state["lane-a"].run, {"outcome": "ok"})
+    daemon.submit("task", prep_ask, {"brief": "Existing task"})
+    ext_task = f"task-{daemon.state.seq}"
+    daemon.submit("decide", prep_ask, {"doc": ASKED})
+    ext_dec = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "drive.revised",
+        "lane-a",
+        {"revise": {"kinds": {"lane-kind": {"worker": "research", "criteria": [{"text": "Grounded"}]}}}},
+    )
+    defn = {
+        "deliverable": "Stateful dry-run drive",
+        "items": [
+            {"id": "k1", "kind": "lane-kind", "brief": "Uses lane kind"},
+            {"id": "jroot", "worker": "job", "brief": "Root job", "command": "pytest -q"},
+            {"id": "after_ext", "worker": "builder", "brief": "After existing refs", "after": [ext_task, ext_dec]},
+        ],
+    }
+    jpath = tmp_path / "drive.json"
+    jpath.write_text(json.dumps(defn))
+    tpath = tmp_path / "drive.toml"
+    tpath.write_text('deliverable = "No toml"\n[[items]]\nid = "a"\nworker = "builder"\nbrief = "x"\n')
+
+    seq_before = daemon.state.seq
+    events_before = len(daemon.log.events())
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            r_file = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "check", "lane-a", str(jpath)])
+            assert r_file.exit_code == 0, r_file.output
+            assert r_file.output.strip() == "ok: 3 items, first-generation width 2, worker limit 7"
+
+            r_stdin = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["drive", "check", "lane-a", "-"], input=json.dumps(defn)
+            )
+            assert r_stdin.exit_code == 0 and r_stdin.output == r_file.output
+
+            capped = dict(defn) | {"limits": {"workers": 4}}
+            r_cap = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["drive", "check", "lane-a", "-"], input=json.dumps(capped)
+            )
+            assert (
+                r_cap.exit_code == 0 and r_cap.output.strip() == "ok: 3 items, first-generation width 2, worker limit 4"
+            )
+
+            high_lim = dict(defn) | {"limits": {"workers": 99}}
+            r_high = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["drive", "check", "lane-a", "-"], input=json.dumps(high_lim)
+            )
+            assert (
+                r_high.exit_code == 0
+                and r_high.output.strip() == "ok: 3 items, first-generation width 2, worker limit 7"
+            )
+
+            r_inline = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["drive", "check", "lane-a", json.dumps(defn)]
+            )
+            assert r_inline.exit_code == 2 and "JSON file path or '-'" in r_inline.output
+            r_toml = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "check", "lane-a", str(tpath)])
+            assert r_toml.exit_code == 2
+
+            assert daemon.state.seq == seq_before and len(daemon.log.events()) == events_before
+
+            r_start = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "start", "lane-a", str(jpath)])
+            assert r_start.exit_code == 0, r_start.output
+            out = json.loads(r_start.output)
+            assert set(out["tasks"]) == {"k1", "jroot", "after_ext"}
+            r_dup_lane = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "start", "lane-a", str(jpath)])
+            assert r_dup_lane.exit_code == 1 and "already has an active drive" in r_dup_lane.output
+            r_dup_ask = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["drive", "start", out["ask"], str(jpath)]
+            )
+            assert r_dup_ask.exit_code == 1 and "already has a drive" in r_dup_ask.output
+            r_dup_chk = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "check", "lane-a", str(jpath)])
+            assert r_dup_chk.exit_code == 1 and "already has an active drive" in r_dup_chk.output
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+    assert "ccu drive check TARGET DEFINITION" in cli.usage()
+    assert "ccu drive start TARGET DEFINITION" in cli.usage()
+    assert "ccu drive revise TARGET SPEC" in cli.usage()
+
+
 def test_preflight_allows_narrow_first_generation_and_literal_commands() -> None:
     narrow = {
         "deliverable": "Bootstrap then fan out",
@@ -330,7 +435,9 @@ async def test_invalid_cases_atomic_zero_partial_events_or_workers(
         daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
         daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
         seq_before, asks_before = daemon.state.seq, list(daemon.state.of(Ask))
+        chk = daemon.answer({"kind": "drive.check", "subject": "lane-a", "data": {"drive": bad_drive}})
         reply = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": bad_drive}})
+        assert "refused" in chk and f"[{offending}] ({expected_code})" in chk["refused"]
         assert "refused" in reply and f"[{offending}] ({expected_code})" in reply["refused"]
         assert daemon.state.seq == seq_before
         assert list(daemon.state.of(Task)) == [] and list(daemon.state.of(Run)) == []
@@ -646,7 +753,10 @@ def test_stopped_check_never_reworks_and_undo_fences_running_dependent() -> None
     assert hosts.dep_evidence(u.state, u.state[t2])[0]["result"] == "FRESH"
 
 
-def test_regression_6_revision_invalidates_changed_nodes_durably_without_resetting_siblings(tmp_path: Path) -> None:
+def test_partial_revise_started_unstarted_split_kind_amendments_and_remove_criteria(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
     db = tmp_path / "rev.db"
     log, state = Log(db), State()
 
@@ -658,7 +768,7 @@ def test_regression_6_revision_invalidates_changed_nodes_durably_without_resetti
     step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
     step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
     defn = {
-        "deliverable": "Kind revision invalidation",
+        "deliverable": "Partial revise lifecycle",
         "kinds": {
             "research": {
                 "worker": "research",
@@ -674,54 +784,262 @@ def test_regression_6_revision_invalidates_changed_nodes_durably_without_resetti
             },
         },
         "items": [
-            {"id": "r_inh", "kind": "research", "brief": "Inherits research kind"},
-            {
-                "id": "r_over",
-                "kind": "research",
-                "brief": "Overrides criteria",
-                "criteria": [{"text": "Custom criterion"}],
-            },
-            {"id": "sib", "kind": "sibling", "brief": "Independent sibling"},
-            {"id": "down", "worker": "builder", "brief": "Downstream of r_inh", "after": ["r_inh"]},
+            {"id": "r_run", "kind": "research", "brief": "Running work item"},
+            {"id": "r_over", "kind": "research", "brief": "Overrides criteria", "criteria": [{"text": "Custom"}]},
+            {"id": "sib", "kind": "sibling", "brief": "Independent running sibling"},
+            {"id": "big", "worker": "builder", "brief": "Unstarted item to split", "after": ["r_run"]},
+            {"id": "down", "worker": "builder", "brief": "Downstream of big", "after": ["big"]},
         ],
     }
     step(3.0, "drive.started", "lane-a", {"drive": defn})
     s = state.seq
-    r_inh, r_inh_c, r_inh_rev = f"task-{s}.r_inh", f"task-{s}.r_inh.check.c1", f"task-{s}.r_inh.review"
-    r_over, r_over_c, r_over_rev = f"task-{s}.r_over", f"task-{s}.r_over.check.c1", f"task-{s}.r_over.review"
-    sib, sib_c, sib_rev = f"task-{s}.sib", f"task-{s}.sib.check.s1", f"task-{s}.sib.review"
-    down = f"task-{s}.down"
+    r_run, r_over, sib, big, down = (f"task-{s}.{x}" for x in ("r_run", "r_over", "sib", "big", "down"))
+    r_run_live = live_run(state, r_run)
+    sib_live = live_run(state, sib)
+
+    bad_direct = drive.revise_rule(
+        state.subjects,
+        "lane-a",
+        {"revise": {"items": [{"id": "r_run", "brief": "New", "worker": "builder", "after": []}]}},
+    )
+    assert bad_direct and "after, brief, worker" in bad_direct
+    bad_drop = drive.revise_rule(state.subjects, "lane-a", {"revise": {"drop": ["r_run"]}})
+    assert bad_drop and "cannot drop started item 'r_run'" in bad_drop
+    bad_kind = drive.revise_rule(
+        state.subjects, "lane-a", {"revise": {"kinds": {"research": {"worker": "builder", "repo": "yasyf/cc-unichat"}}}}
+    )
+    assert bad_kind and "repo, worker" in bad_kind and "r_run" in bad_kind
+    bad_split = drive.revise_rule(state.subjects, "lane-a", {"revise": {"drop": ["big"]}})
+    assert bad_split and "unknown_endpoint" in bad_split
+
+    _, eff_mid = step(
+        10.0,
+        "drive.revised",
+        "lane-a",
+        {
+            "revise": {
+                "drop": ["big"],
+                "items": [
+                    {
+                        "id": "r_run",
+                        "priority": 12,
+                        "criteria": [{"text": "V2 check pass", "check": "c2"}],
+                        "checks": [{"id": "c2", "command": "echo v2-check"}],
+                        "verify": None,
+                    },
+                    {"id": "part1", "worker": "builder", "brief": "First half", "after": ["r_run"], "priority": 3},
+                    {"id": "part2", "worker": "builder", "brief": "Second half", "after": ["r_run"], "priority": 1},
+                    {"id": "down", "brief": "Recompiled downstream", "worker": "research", "after": ["part1", "part2"]},
+                ],
+            }
+        },
+    )
+    assert not any(e.kind == "run.stop" for e in eff_mid)
+    assert state[r_run_live].open and not hosts.run_fenced(state, state[r_run_live])
+    assert state[sib_live].open and not hosts.run_fenced(state, state[sib_live])
+    assert state[r_run].priority == 12 and drive.work_gate(state[r_run]) == f"{r_run}.check.c2"
+    assert state[r_run].needs["children"] == [f"{r_run}.check.c2"]
+    assert state[f"{r_run}.check.c1"].outcome == "superseded"
+    assert state[f"{r_run}.review"].outcome == "superseded"
+    assert (
+        state[big].outcome == "stopped"
+        and state[down].role == "research"
+        and state[down].brief == "Recompiled downstream"
+    )
+    assert state[f"task-{s}.part1"].after == (f"{r_run}.check.c2",)
+    assert set(state[down].after) == {f"task-{s}.part1", f"task-{s}.part2"}
+
+    _, eff_done = step(15.0, "run.ended", r_run_live, {"outcome": "ok", "result": "round 0 artifact"})
+    assert [e.data["about"] for e in eff_done if e.kind == "run.start"] == [f"{r_run}.check.c2"]
+    step(16.0, "run.ended", live_run(state, f"{r_run}.check.c2"), {"outcome": "failed", "result": "v2 check failed"})
+    rw_run = live_run(state, r_run)
+    rw_prompt = json.loads(run.prompt(state, {"run": rw_run, "about": r_run, "role": "research"}).decode())[
+        "projection"
+    ]
+    assert rw_prompt["criteria"] == [{"id": "c1", "text": "V2 check pass", "check": "c2"}]
+    assert rw_prompt["checks"] == [{"id": "c2", "command": "echo v2-check", "host": "box"}]
 
     ok_v = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "verified v1 evidence"}}}
-    for w, c, rv in ((r_inh, r_inh_c, r_inh_rev), (r_over, r_over_c, r_over_rev), (sib, sib_c, sib_rev)):
-        step(10.0, "run.ended", live_run(state, w), {"outcome": "ok", "result": f"artifact {w}"})
-        step(11.0, "run.ended", live_run(state, c), {"outcome": "ok", "result": "check ok"})
-        step(12.0, "run.ended", live_run(state, rv), {"outcome": "ok", "verdict": ok_v})
-    down_run = live_run(state, down)
-    assert state[down_run].open and state[r_inh_rev].outcome == "ok" and state[sib_rev].outcome == "ok"
+    for w, c, rv in (
+        (r_over, f"{r_over}.check.c1", f"{r_over}.review"),
+        (sib, f"{sib}.check.s1", f"{sib}.review"),
+    ):
+        step(20.0, "run.ended", live_run(state, w), {"outcome": "ok", "result": f"art {w}"})
+        step(21.0, "run.ended", live_run(state, c), {"outcome": "ok", "result": "ok"})
+        step(22.0, "run.ended", live_run(state, rv), {"outcome": "ok", "verdict": ok_v})
 
-    _, rev_effs = step(
-        20.0, "kind.defined", "lane-a", {"name": "research", "criteria": [{"text": "V2 stricter criterion"}]}
+    step(25.0, "drive.revised", "lane-a", {"revise": {"items": [{"id": "r_run", "criteria": None}]}})
+    assert "criteria" not in state[r_run].needs
+    step(
+        26.0,
+        "drive.revised",
+        "lane-a",
+        {"revise": {"items": [{"id": "r_run", "checks": [{"id": "c1", "command": "echo v1"}]}]}},
+    )
+    assert state[f"{r_run}.check.c1"].open and state[f"{r_run}.check.c1"].outcome is None
+    assert state[f"{r_run}.check.c2"].outcome == "superseded"
+
+    bad_v_kind = drive.revise_rule(
+        state.subjects,
+        "lane-a",
+        {
+            "revise": {
+                "kinds": {
+                    "research": {"criteria": None, "checks": [{"id": "c3", "command": "echo v3"}], "verify": False}
+                }
+            }
+        },
+    )
+    assert bad_v_kind and "verify must be true or reviewer role string" in bad_v_kind
+
+    step(
+        30.0,
+        "drive.revised",
+        "lane-a",
+        {
+            "revise": {
+                "kinds": {
+                    "research": {"criteria": None, "checks": [{"id": "c3", "command": "echo v3"}], "verify": None}
+                }
+            }
+        },
     )
     assert state["lane-a"].kinds["research"]["revision"] == 2
-    assert not state[r_inh].open and state[r_inh].outcome == "ok"
-    assert not state[r_inh_c].open and state[r_inh_c].outcome == "ok"
-    assert state[r_inh_rev].open and state[r_inh_rev].needs["criteria"][0]["text"] == "V2 stricter criterion"
-    assert any(e.kind == "run.start" and e.data["about"] == r_inh_rev for e in rev_effs)
-    assert not state[r_over_rev].open and state[r_over_rev].outcome == "ok"
-    assert not state[sib_rev].open and state[sib_rev].outcome == "ok"
-    assert Effect("run.stop", {"run": down_run}) in rev_effs
-    assert state[down].open and state[down].wait == until(r_inh_rev)
+    assert state[f"{r_over}.check.c3"].open
+    assert state[r_over].needs["children"] == [f"{r_over}.check.c3", f"{r_over}.review"]
+    assert state[f"{r_over}.review"].open and state[f"{r_over}.review"].after == (f"{r_over}.check.c3",)
+    assert not state[f"{sib}.review"].open and state[f"{sib}.review"].outcome == "ok"
     assert dangling(state) == [] and stalled(state) == []
-
-    step(21.0, "run.ended", down_run, {"outcome": "ok", "result": "stale down"})
-    assert state[down].open
-    _, pass_effs = step(22.0, "run.ended", live_run(state, r_inh_rev), {"outcome": "ok", "verdict": ok_v})
-    assert state[r_inh_rev].outcome == "ok"
-    assert any(e.kind == "run.start" and e.data["about"] == down for e in pass_effs)
 
     assert Log(db).replay(rebuild=True) == state
     log.db.close()
+
+
+@pytest.mark.anyio
+async def test_authorization_and_remote_cannot_define_local_checks_via_check_start_or_revise(
+    tmp_path: Path,
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    daemon = Daemon(Log(tmp_path / "auth.db"), execs, now=lambda: 100.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        daemon.submit("lane.configured", "lane-b", {"channel": "C2"})
+        daemon.submit("lane.asked", "lane-a", {"text": "Drive work"})
+        ask_a = f"ask-{daemon.state.seq}"
+        owner_a = daemon.state["lane-a"].run
+        daemon.submit("lane.asked", "lane-b", {"text": "Other lane"})
+        owner_b = daemon.state["lane-b"].run
+        daemon.submit("task", ask_a, {"brief": "Remote worker", "role": "builder"})
+        rem_run = live_run(daemon.state, f"task-{daemon.state.seq}")
+
+        local_chk_drive = {
+            "deliverable": "Try local check remotely",
+            "items": [
+                {
+                    "id": "a",
+                    "worker": "builder",
+                    "brief": "Work",
+                    "checks": [{"id": "c1", "command": "id", "host": "local"}],
+                }
+            ],
+        }
+        box_chk_drive = {
+            "deliverable": "Box check remotely",
+            "items": [
+                {
+                    "id": "a",
+                    "worker": "builder",
+                    "brief": "Work",
+                    "checks": [{"id": "c1", "command": "pytest", "host": "box"}],
+                }
+            ],
+        }
+        for kind, key, payload in (
+            ("drive.check", "drive", box_chk_drive),
+            ("drive.started", "drive", box_chk_drive),
+            ("drive.revised", "revise", {"kinds": {"k": {"worker": "builder"}}}),
+        ):
+            r = daemon.answer({"kind": kind, "subject": ask_a, "data": {key: payload}}, local=False)
+            assert "outside this run's lane" in r["refused"]
+
+        for kind, key, payload in (
+            ("drive.check", "drive", box_chk_drive),
+            ("drive.started", "drive", box_chk_drive),
+            ("drive.revised", "revise", {"kinds": {"k": {"worker": "builder"}}}),
+        ):
+            r = daemon.answer({"kind": kind, "subject": ask_a, "data": {"run": owner_b, key: payload}}, local=True)
+            assert "outside this run's lane" in r["refused"]
+
+        for kind in ("drive.check", "drive.started"):
+            r = daemon.answer(
+                {"kind": kind, "subject": "lane-a", "data": {"run": rem_run, "drive": box_chk_drive}}, local=False
+            )
+            assert "only a lane's coordinator" in r["refused"]
+
+        for kind in ("drive.check", "drive.started"):
+            r = daemon.answer(
+                {"kind": kind, "subject": ask_a, "data": {"run": rem_run, "drive": local_chk_drive}}, local=False
+            )
+            assert "box jobs" in r["refused"]
+
+        r_ok_chk = daemon.answer(
+            {"kind": "drive.check", "subject": ask_a, "data": {"run": rem_run, "drive": box_chk_drive}}, local=False
+        )
+        assert r_ok_chk["ok"] is True
+        r_ok_st = daemon.answer(
+            {"kind": "drive.started", "subject": ask_a, "data": {"run": rem_run, "drive": box_chk_drive}}, local=False
+        )
+        assert "seq" in r_ok_st
+
+        r_rev_item = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_a,
+                "data": {
+                    "run": rem_run,
+                    "revise": {"items": [{"id": "a", "checks": [{"id": "c1", "command": "id", "host": "local"}]}]},
+                },
+            },
+            local=False,
+        )
+        assert "box jobs" in r_rev_item["refused"]
+        r_rev_kind = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": "lane-a",
+                "data": {
+                    "run": rem_run,
+                    "revise": {"kinds": {"badk": {"checks": [{"id": "c1", "command": "id", "host": "local"}]}}},
+                },
+            },
+            local=False,
+        )
+        assert "box jobs" in r_rev_kind["refused"]
+
+        r_loc_rev = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_a,
+                "data": {
+                    "run": owner_a,
+                    "revise": {"items": [{"id": "a", "checks": [{"id": "c1", "command": "echo ok", "host": "local"}]}]},
+                },
+            },
+            local=True,
+        )
+        assert "seq" in r_loc_rev
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
 
 
 @pytest.mark.parametrize("seed", range(40))
@@ -772,7 +1090,8 @@ def test_property_compiled_drive_lifecycle_never_stalls_or_dangles(seed: int) ->
             if t.role != "parent" and t.wait.deadline is None:
                 moves.append(("task.stopped", t.id, {"why": "stop"}))
         if step_i == 10:
-            moves.append(("kind.defined", "lane-a", {"name": "work", "criteria": [{"text": "Revised criterion"}]}))
+            rev = {"kinds": {"work": {"criteria": [{"text": "Revised criterion"}]}}}
+            moves.append(("drive.revised", "lane-a", {"revise": rev}))
         if not moves:
             break
         k, s, d = rng.choice(moves)
@@ -782,21 +1101,25 @@ def test_property_compiled_drive_lifecycle_never_stalls_or_dangles(seed: int) ->
 
 
 @pytest.mark.anyio
-async def test_disposable_offline_store_cli_check_start_revise_and_stop(
+async def test_disposable_offline_store_cli_check_start_mid_run_revise_and_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
     monkeypatch.delenv("CCU_URL", raising=False)
     monkeypatch.delenv("CCU_RUN", raising=False)
 
     starter = tmp_path / "starter.json"
     starter.write_text(json.dumps(valid_drive()))
     rev_file = tmp_path / "revise.json"
-    rev_file.write_text(json.dumps({"name": "research", "criteria": [{"text": "Cite p95 and p99 latency"}]}))
-
-    chk = CliRunner().invoke(cli.main, ["drive", "check", str(starter)])
-    assert chk.exit_code == 0, chk.output
-    assert json.loads(chk.output)["ok"] is True
+    rev_file.write_text(
+        json.dumps(
+            {
+                "kinds": {"research": {"criteria": [{"text": "Cite p95 and p99 latency"}]}},
+                "items": [{"id": "r1", "priority": 8}, {"id": "extra", "worker": "find", "brief": "Extra lookup"}],
+            }
+        )
+    )
 
     async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
         return None
@@ -808,16 +1131,43 @@ async def test_disposable_offline_store_cli_check_start_revise_and_stop(
     daemon.submit("lane.configured", "lane-ops", {"channel": "C2"})
     try:
         async with await daemon.listen(tmp_path / "ccu.sock"):
+            seq0 = daemon.state.seq
+            chk = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "check", "lane-drive", str(starter)])
+            assert chk.exit_code == 0, chk.output
+            assert chk.output.strip() == "ok: 6 items, first-generation width 4, worker limit 10"
+            assert daemon.state.seq == seq0
+
             st = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["drive", "start", "lane-drive", str(starter), "--ledger", "started"]
             )
             assert st.exit_code == 0, st.output
             started_out = json.loads(st.output)
             assert set(started_out["tasks"]) == {"r1", "r2", "exp1", "j1", "cleanup", "impl1"}
+            r1_id = started_out["tasks"]["r1"]
+            r1_run = live_run(daemon.state, r1_id)
+
+            p0 = json.loads(run.prompt(daemon.state, {"run": r1_run, "about": r1_id, "role": "research"}).decode())
+            assert p0["projection"]["criteria"] == [{"id": "c1", "text": "Cite measured latency and memory"}]
+            exp_id = started_out["tasks"]["exp1"]
+            exp_run = live_run(daemon.state, exp_id)
+            p_exp = json.loads(run.prompt(daemon.state, {"run": exp_run, "about": exp_id, "role": "builder"}).decode())
+            assert p_exp["projection"]["checks"] == [{"id": "bench", "command": "pytest -q tests/bench", "host": "box"}]
 
             rv = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "revise", "lane-drive", str(rev_file)])
             assert rv.exit_code == 0, rv.output
-            assert json.loads(rv.output)["revision"] == 2
+            rev_out = json.loads(rv.output)
+            assert rev_out["kinds"] == {"research": 2} and "extra" in rev_out["tasks"]
+            assert daemon.state[r1_run].open and not hosts.run_fenced(daemon.state, daemon.state[r1_run])
+            assert daemon.state[r1_id].priority == 8
+            assert daemon.state[r1_id].needs["criteria"] == [{"id": "c1", "text": "Cite p95 and p99 latency"}]
+
+            bad_rv = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["drive", "revise", "lane-drive", "-"],
+                input=json.dumps({"items": [{"id": "r1", "brief": "Cannot change running brief"}]}),
+            )
+            assert bad_rv.exit_code == 1 and "cannot edit brief" in bad_rv.output
 
             sp = await asyncio.to_thread(
                 CliRunner().invoke,
@@ -828,6 +1178,7 @@ async def test_disposable_offline_store_cli_check_start_revise_and_stop(
             stopped_out = json.loads(sp.output)
             assert stopped_out["lane"] == "lane-drive"
             assert stopped_out["cleanup"]["task"] == "task-cleanup-lane-drive.lane-ops"
+
         assert Log(tmp_path / "log.db").replay(rebuild=True) == daemon.state
     finally:
         for t in list(daemon.running):
@@ -837,6 +1188,105 @@ async def test_disposable_offline_store_cli_check_start_revise_and_stop(
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def test_revise_edge_cases_teardown_cycles_limits_role_verify_block_successors_and_kind_conflicts(
+    tmp_path: Path,
+) -> None:
+    story = setup_lane_story(caps=10, job_caps=10)
+    story(
+        "budget.configured",
+        spend.BUDGET,
+        **(spend.DEFAULT | {"caps": 10, "job_caps": 10, "repo_caps": {"acme/app": {"agents": 3}}}),
+    )
+    story("lane.asked", "lane-a", text="First drive")
+    ask1 = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
+
+    one = {
+        "deliverable": "Single repo item",
+        "items": [{"id": "i1", "worker": "implement", "repo": "acme/app", "brief": "Code"}],
+    }
+    chk1 = drive.check_summary(story.state, ask1, {"drive": one})
+    assert chk1["text"] == "ok: 1 item, first-generation width 1, worker limit 3"
+
+    defn = {
+        "deliverable": "Edge cases drive",
+        "kinds": {
+            "unused": {"worker": "find"},
+            "used": {"worker": "builder", "verify": "research", "max_rework": 0, "block_successors": False},
+        },
+        "items": [
+            {"id": "exp", "worker": "builder", "brief": "Run", "resources": ["vm"], "teardown": "td"},
+            {"id": "td", "worker": "operator", "brief": "Clean", "after": ["exp"]},
+            {
+                "id": "adv",
+                "kind": "used",
+                "brief": "Advisory check",
+                "criteria": [{"text": "Lint", "check": "c1"}],
+                "checks": [{"id": "c1", "command": "ruff check"}],
+            },
+            {"id": "after_adv", "worker": "find", "brief": "After advisory", "after": ["adv"]},
+            {"id": "plain", "worker": "builder", "brief": "Plain item"},
+            {"id": "down_plain", "worker": "builder", "brief": "Downstream of plain", "after": ["plain"]},
+        ],
+        "limits": {"workers": 2},
+    }
+    story("drive.started", ask1, drive=defn)
+    s = story.state.seq
+    adv, adv_c, adv_r, after_adv = (
+        f"task-{s}.adv",
+        f"task-{s}.adv.check.c1",
+        f"task-{s}.adv.review",
+        f"task-{s}.after_adv",
+    )
+    plain = f"task-{s}.plain"
+    assert story.state[adv_r].role == "research" and story.state[adv_r].needs["isolated"] is True
+
+    assert "missing_teardown" in (drive.revise_rule(story.state.subjects, ask1, {"revise": {"drop": ["td"]}}) or "")
+    assert "missing_teardown" in (
+        drive.revise_rule(story.state.subjects, ask1, {"revise": {"items": [{"id": "td", "after": []}]}}) or ""
+    )
+    assert "cannot remove kind 'used'" in (
+        drive.revise_rule(story.state.subjects, ask1, {"revise": {"kinds": {"used": None}}}) or ""
+    )
+    story("drive.revised", ask1, revise={"kinds": {"unused": None}})
+    assert "unused" not in story.state["lane-a"].kinds
+
+    story("drive.revised", ask1, revise={"limits": {"workers": None}})
+    assert "pool_limit" not in story.state[plain].needs
+
+    story("task", ask1, brief="External watcher", after=[f"task-{s}.td"])
+    ext_t = f"task-{story.state.seq}"
+    assert "cycle" in (
+        drive.revise_rule(story.state.subjects, ask1, {"revise": {"items": [{"id": "td", "after": ["exp", ext_t]}]}})
+        or ""
+    )
+
+    story("run.ended", live_run(story.state, adv), outcome="ok", result="built")
+    eff_adv = story("run.ended", live_run(story.state, adv_c), outcome="failed", result="minor warning")
+    assert story.state[adv_c].outcome == "ok" and story.state[adv_c].needs["advised"]
+    assert any(e.kind == "run.start" and e.data["about"] == adv_r for e in eff_adv)
+    verdict = {"passed": True, "summary": "advisory warning acceptable"}
+    eff_aa = story("run.ended", live_run(story.state, adv_r), outcome="ok", verdict=verdict)
+    assert any(e.kind == "run.start" and e.data["about"] == after_adv for e in eff_aa)
+
+    story("lane.asked", "lane-a", text="Second drive")
+    ask2 = f"ask-{story.state.seq}"
+    conflict = {
+        "deliverable": "Conflicting kind",
+        "kinds": {"used": {"worker": "research"}},
+        "items": [{"id": "x", "kind": "used", "brief": "X"}],
+    }
+    assert "conflict" in (drive.drive_rule(story.state.subjects, ask2, {"drive": conflict}) or "")
+
+    tpath = tmp_path / "bad.toml"
+    tpath.write_text('deliverable = "x"\n')
+    runner = CliRunner()
+    assert runner.invoke(cli.main, ["drive", "start", "lane-a", json.dumps(one)]).exit_code == 2
+    assert runner.invoke(cli.main, ["drive", "start", "lane-a", str(tpath)]).exit_code == 2
+    assert runner.invoke(cli.main, ["drive", "revise", "lane-a", json.dumps({"drop": ["x"]})]).exit_code == 2
+    assert runner.invoke(cli.main, ["drive", "revise", "lane-a", str(tpath)]).exit_code == 2
 
 
 def test_drive_limits_ignore_unrelated_jobs_and_workers_while_keeping_real_caps(
@@ -880,6 +1330,9 @@ def test_drive_limits_ignore_unrelated_jobs_and_workers_while_keeping_real_caps(
     assert [r.id for r in pages.slotless(story.state, story.state[d1_w2])] == [r_d1_w1]
     assert [r.id for r in pages.slotless(story.state, story.state[d1_j2])] == [r_d1_j1]
 
+    story("lane.asked", "lane-a", text="Drive 2 ask")
+    ask_d2 = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
     d2 = {
         "deliverable": "Drive 2",
         "limits": {"workers": 2, "jobs": 2},
@@ -891,7 +1344,7 @@ def test_drive_limits_ignore_unrelated_jobs_and_workers_while_keeping_real_caps(
             {"id": "j2", "worker": "job", "brief": "d2 j2", "command": "echo d2j2"},
         ],
     }
-    eff_d2 = story("drive.started", "lane-a", drive=d2)
+    eff_d2 = story("drive.started", ask_d2, drive=d2)
     s2 = story.state.seq
     d2_w1, d2_w2, d2_w3, d2_j1, d2_j2 = (f"task-{s2}.{k}" for k in ("w1", "w2", "w3", "j1", "j2"))
     assert {e.data["about"] for e in eff_d2 if e.kind == "run.start"} == {d2_w1, d2_w2, d2_j1}
@@ -989,6 +1442,10 @@ def test_deterministic_generation_priority_order_preserved_in_spend_admission() 
     t_z, t_a, t_hi = f"task-{s}.z_first", f"task-{s}.a_second", f"task-{s}.m_high"
     assert not any(e.kind == "run.start" for e in eff_start)
 
+    story("lane.asked", "lane-a", text="Second drive ask")
+    ask2 = f"ask-{story.state.seq}"
+    if story.state["lane-a"].run:
+        story("run.ended", story.state["lane-a"].run, outcome="ok")
     defn2 = {
         "deliverable": "Generation and order tiebreak in spend gate",
         "limits": {"workers": 3},
@@ -998,7 +1455,7 @@ def test_deterministic_generation_priority_order_preserved_in_spend_admission() 
             {"id": "deep", "worker": "builder", "brief": "gen 1 child", "after": [seed_task]},
         ],
     }
-    story("drive.started", "lane-a", drive=defn2)
+    story("drive.started", ask2, drive=defn2)
     s2 = story.state.seq
     t2_z, t2_a, t2_deep = f"task-{s2}.z_first", f"task-{s2}.a_second", f"task-{s2}.deep"
     gens = hosts.generations(story.state)
@@ -1074,31 +1531,36 @@ def test_revised_kind_new_check_retains_drive_limit_with_two_drives_unrelated_wo
     step(7.0, "drive.started", "lane-a", {"drive": d1})
     s1 = state.seq
     r1, r2 = f"task-{s1}.r1", f"task-{s1}.r2"
-    step(8.0, "run.ended", live_run(state, r1), {"outcome": "ok", "result": "res 1"})
-    step(9.0, "run.ended", live_run(state, r2), {"outcome": "ok", "result": "res 2"})
 
+    step(8.0, "lane.asked", "lane-a", {"text": "Drive 2 ask"})
+    ask_d2 = f"ask-{state.seq}"
+    step(8.5, "run.ended", state["lane-a"].run, {"outcome": "ok"})
     d2 = {
         "deliverable": "Drive 2 concurrent job",
         "limits": {"workers": 2, "jobs": 1},
         "items": [{"id": "j1", "worker": "job", "brief": "d2 job", "command": "echo d2"}],
     }
-    step(10.0, "drive.started", "lane-a", {"drive": d2})
+    step(9.0, "drive.started", ask_d2, {"drive": d2})
     d2_j1 = f"task-{state.seq}.j1"
     assert live_run(state, d2_j1)
 
-    _, eff_rev = step(
-        11.0,
-        "kind.defined",
+    step(
+        10.0,
+        "drive.revised",
         "lane-a",
-        {"name": "research", "checks": [{"id": "c_new", "command": "pytest -q"}]},
+        {"revise": {"kinds": {"research": {"checks": [{"id": "c_new", "command": "pytest -q"}]}}}},
     )
     c1, c2 = f"{r1}.check.c_new", f"{r2}.check.c_new"
     assert state[c1].needs["pool_limit"] == 1 and hosts.drive_key(state[c1]) == s1
     assert state[c2].needs["pool_limit"] == 1 and hosts.drive_key(state[c2]) == s1
     assert state[r1].needs["children"] == [c1, f"{r1}.review"]
     assert state[f"{r1}.review"].needs["pool_limit"] == 2
-    assert [e.data["about"] for e in eff_rev if e.kind == "run.start" and e.data["role"] == hosts.JOB] == [c1]
+
+    _, eff_r1 = step(11.0, "run.ended", live_run(state, r1), {"outcome": "ok", "result": "res 1"})
+    assert [e.data["about"] for e in eff_r1 if e.kind == "run.start" and e.data["role"] == hosts.JOB] == [c1]
     rc1 = live_run(state, c1)
+    _, eff_r2 = step(11.5, "run.ended", live_run(state, r2), {"outcome": "ok", "result": "res 2"})
+    assert not any(e.kind == "run.start" and e.data["about"] == c2 for e in eff_r2)
     assert state[c2].wait == until(rc1)
     assert [r.id for r in pages.slotless(state, state[c2])] == [rc1]
     assert dangling(state) == [] and stalled(state) == []

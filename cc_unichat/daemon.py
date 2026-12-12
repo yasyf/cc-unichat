@@ -22,7 +22,7 @@ SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.updated task.stopped lane.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell drive.started kind.defined".split()
+    "lane.asked ask.deliverable curated problem tell drive.started drive.revised".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
@@ -55,7 +55,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         )
         if ok_lanes and not ((local and not data.get("run")) or bool(lane and lane in ok_lanes)):
             return f"{subject} is outside this run's lane"
-    if kind in ("curated", "lane.configured", "kind.defined") and data.get("run") and lane != subject:
+    if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
     if kind == "lane.asked":
         parent, target = data.get("parent"), subjects.get(subject)
@@ -95,14 +95,18 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             return str(error)
     if kind == "change.reported":
         return changes.report_refusal(state, *normalize_change(subject, data))
-    if kind == "drive.started":
+    if kind in ("drive.started", "drive.revised"):
         target = subjects.get(subject)
         t_lane = target.id if isinstance(target, Lane) else target.lane if isinstance(target, Ask) else None
-        if not data.get("run") and not local or data.get("run") and t_lane is not None and lane != t_lane:
+        if data.get("run"):
+            if not isinstance(run, Run) or (t_lane is not None and lane != t_lane):
+                return f"{subject} is outside this run's lane"
+            if kind == "drive.started" and isinstance(target, Lane) and run.role != "owner":
+                return "only a lane's coordinator opens a drive on it"
+        elif not local:
             return f"{subject} is outside this run's lane"
-        if data.get("run") and isinstance(target, Lane) and (not isinstance(run, Run) or run.role != "owner"):
-            return "only a lane's coordinator opens a drive on it"
-        return drive.drive_rule(subjects, subject, data, local=local)
+        fn = drive.drive_rule if kind == "drive.started" else drive.revise_rule
+        return fn(subjects, subject, data, local=local)
     return rule(subjects, subject, data) if (rule := reduce.RULES.get(kind)) else None
 
 
@@ -331,6 +335,13 @@ class Daemon:
             where, terms = "(? in ('', kind)) and (? in ('', subject)) and instr(data, ?) > 0", (of, subject, text)
             got = self.log.page(where, data.get("after", 0), before, data.get("limit", 50), terms)
             return {"events": [asdict(e) for e in got]}
+        if kind == "drive.check":
+            if (found := reduce.named(self.state, subject)) is None:
+                return {"refused": NAMELESS.format(subject)}
+            req = {"kind": "drive.started", "subject": found, "data": data}
+            if (why := refusal(self.state, req, local=local)) is not None:
+                return {"refused": why}
+            return drive.check_summary(self.state, found, data, local=local)
         self.flush()
         self.drain()
         if kind == "task" and ((request.get("data") or {}).get("needs") or {}).get("fyi"):
@@ -362,19 +373,8 @@ class Daemon:
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
-        if kind == "drive.started":
-            ask_id = subject if isinstance(state.subjects.get(subject), Ask) else f"ask-{state.seq}"
-            p = f"task-{state.seq}."
-            tasks = {
-                t.needs["item"]: t.id for t in state.of(Task) if t.id.startswith(p) and t.needs.get("node") == "work"
-            }
-            return {"seq": state.seq, "ask": ask_id, "tasks": tasks}
-        if kind == "kind.defined":
-            return {
-                "seq": state.seq,
-                "kind": data["name"],
-                "revision": state[subject].kinds.get(data["name"], {}).get("revision", 0),
-            }
+        if kind in ("drive.started", "drive.revised"):
+            return drive.reply(state, kind, subject, data)
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     def stop_report(self, before: State, state: State, lane_id: str) -> dict[str, Any]:
