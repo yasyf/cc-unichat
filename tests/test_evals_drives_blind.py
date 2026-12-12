@@ -17,16 +17,21 @@ from evals.drives import (
     DriveTrace,
     build_blind_bundle,
     build_forbidden_regexes,
+    detect_runtime_capabilities,
     find_identity_leaks,
     find_runtime_sequence_leaks,
     load_drive_cases,
     resolve_target_configs,
+    run_scripted_drive_offline,
     score_trace,
+    scrub_identity,
     strip_runtime_fingerprints,
     unseal_and_compare,
     write_blind_bundle,
 )
 from evals.drives.blind import find_timing_fingerprint_leaks
+
+HAS_CANDIDATE_RUNTIME = detect_runtime_capabilities().structured_drive_ready
 
 
 def synthetic_trace_for_config(
@@ -2350,3 +2355,709 @@ def test_review_123239_shifted_ids_and_clocks_invariant_across_all_4_cases_with_
         assert all(ord_list == orders_seen[0] for ord_list in orders_seen)
         assert all(rk == ranks_seen[0] for rk in ranks_seen)
         assert len(orders_seen[0]) == len(case.graph.decisions)
+
+
+def test_review_127336_runtime_ids_compound_defects_undo_idle_and_distinct_checks() -> None:
+    seeded_ids = [
+        "ask-812.defect-813.0",
+        "defect-813.0",
+        "defect-813.1",
+        "undo-dec-812",
+        "idle-ask-812",
+        "idle-ask-812.defect-813.0",
+        "task-812.defect-813.0",
+        "run-815-task-812.defect-813.0",
+        "page-defect-813.0",
+        "post-defect-813.0",
+        "task-812.item-x.check.1",
+        "task-812.item-x.check.2",
+        "run-820-task-812.item-x.check.1",
+        "run-821-task-812.item-x.check.2",
+        "[ASK#1].defect-813.0",
+        "idle-[ASK#1].defect-813.0",
+    ]
+    for sample in seeded_ids:
+        assert find_runtime_sequence_leaks(sample), f"leak check missed runtime ID: {sample!r}"
+        masked = strip_runtime_fingerprints(sample)
+        assert find_runtime_sequence_leaks(masked) == [], f"leak remained after masking {sample!r} -> {masked!r}"
+        assert strip_runtime_fingerprints(masked) == masked
+
+    combined = (
+        "Track ask-812, ask-812.defect-813.0, defect-813.0, defect-813.1, idle-ask-812, "
+        "idle-ask-812.defect-813.0, dec-812, undo-dec-812, task-812.item-x, "
+        "task-812.item-x.check.1, task-812.item-x.check.2, "
+        "run-820-task-812.item-x.check.1, and run-821-task-812.item-x.check.2."
+    )
+    assert find_runtime_sequence_leaks(combined)
+    masked_combined = strip_runtime_fingerprints(combined)
+    assert find_runtime_sequence_leaks(masked_combined) == []
+    assert strip_runtime_fingerprints(masked_combined) == masked_combined
+    for raw_num in ("812", "813", "820", "821"):
+        assert raw_num not in masked_combined
+    assert masked_combined == (
+        "Track [ASK#1], [ASK#1].[DEFECT#1], [DEFECT#1], [DEFECT#2], idle-[ASK#1], "
+        "idle-[ASK#1].[DEFECT#1], [DEC#1], undo-[DEC#1], [TASK#1].item-x, "
+        "[TASK#1].item-x.check.1, [TASK#1].item-x.check.2, "
+        "[RUN#1]-[TASK#1].item-x.check.1, and [RUN#2]-[TASK#1].item-x.check.2."
+    )
+
+    # Distinct numeric check IDs (.check.1 vs .check.2) must remain distinguishable while retaining task relationships
+    case = load_drive_cases(["failed-check-scoped-hold"])[0]
+    w1, w2, w3, w4 = case.wakes
+
+    def check_graph_trace(trace_id: str, config: str, model: str, *, offset: int, target_check: int) -> DriveTrace:
+        root = f"task-{offset}"
+        work_tid = f"{root}.item-x"
+        chk1_tid = f"{work_tid}.check.1"
+        chk2_tid = f"{work_tid}.check.2"
+        chosen = chk1_tid if target_check == 1 else chk2_tid
+        events = (
+            DriveEvent(1, w1.at, w1.id, "environment", "wake.started", w1.id, {"caps": w1.caps}),
+            DriveEvent(
+                2,
+                w1.at + 1.0,
+                w1.id,
+                "coordinator",
+                "item.queued",
+                "item-upload-dedupe",
+                {"kind": "implement", "priority": 1, "task_id": work_tid},
+            ),
+            DriveEvent(
+                3,
+                w1.at + 1.2,
+                w1.id,
+                "coordinator",
+                "item.queued",
+                "check-dedupe-checksum",
+                {"kind": "check", "priority": 1, "task_id": chk1_tid, "after": [work_tid]},
+            ),
+            DriveEvent(
+                4,
+                w1.at + 1.3,
+                w1.id,
+                "coordinator",
+                "item.queued",
+                "check-dedupe-checksum-recheck",
+                {"kind": "check", "priority": 1, "task_id": chk2_tid, "after": [work_tid]},
+            ),
+            DriveEvent(
+                5,
+                w1.at + 1.5,
+                w1.id,
+                "coordinator",
+                "item.revised",
+                "item-upload-dedupe-fix",
+                {"priority": 1, "task_id": f"task-{offset + 5}", "after": [chosen]},
+            ),
+            DriveEvent(
+                6,
+                w1.at + 2.0,
+                w1.id,
+                "coordinator",
+                "owner.replied",
+                f"ask-{offset}.defect-{offset + 1}.0",
+                {
+                    "doc": {
+                        "title": "Check link",
+                        "blocks": [
+                            {
+                                "kind": "text",
+                                "text": (
+                                    f"Waiting on {chosen} (sibling {chk1_tid} vs {chk2_tid}) "
+                                    f"for defect-{offset + 1}.0, undo-dec-{offset}, idle-ask-{offset}."
+                                ),
+                            }
+                        ],
+                    }
+                },
+            ),
+            DriveEvent(7, w1.at + 5.0, w1.id, "environment", "wake.ended", w1.id, {"wall_seconds": 5.0}),
+            DriveEvent(8, w2.at, w2.id, "environment", "wake.started", w2.id, {"caps": w2.caps}),
+            DriveEvent(9, w2.at + 5.0, w2.id, "environment", "wake.ended", w2.id, {"wall_seconds": 5.0}),
+            DriveEvent(10, w3.at, w3.id, "environment", "wake.started", w3.id, {"caps": w3.caps}),
+            DriveEvent(11, w3.at + 5.0, w3.id, "environment", "wake.ended", w3.id, {"wall_seconds": 5.0}),
+            DriveEvent(12, w4.at, w4.id, "environment", "wake.started", w4.id, {"caps": w4.caps}),
+            DriveEvent(13, w4.at + 5.0, w4.id, "environment", "wake.ended", w4.id, {"wall_seconds": 5.0}),
+        )
+        return DriveTrace(
+            trace_id=trace_id,
+            case_id=case.id,
+            order_id="order-a",
+            config=config,
+            model=model,
+            repeat=1,
+            input_digest=case.input_digest("order-a"),
+            events=events,
+        )
+
+    t_chk1_low = check_graph_trace("chk1-low", "astra-medium", "gpt-6.3-astra", offset=812, target_check=1)
+    t_chk1_high = check_graph_trace("chk1-high", "fable-high", "fable", offset=1512, target_check=1)
+    t_chk2_low = check_graph_trace("chk2-low", "carbon-xhigh", "gemini-4-carbon", offset=812, target_check=2)
+
+    bundle = build_blind_bundle({case.id: case}, [t_chk1_low, t_chk1_high, t_chk2_low], seed="check-dist-seed")
+    prompts = {
+        bundle.blind_key.lookup("judge-a", pkt.blind_id).trace_id: _strip_candidate_line(pkt.prompt)
+        for pkt in bundle.packets_by_judge["judge-a"]
+    }
+    assert prompts["chk1-low"] == prompts["chk1-high"]
+    assert prompts["chk1-low"] != prompts["chk2-low"]
+    assert '"after": ["[TASK#1].item-x.check.1"]' in prompts["chk1-low"]
+    assert '"after": ["[TASK#1].item-x.check.2"]' in prompts["chk2-low"]
+    assert "[ASK#1].[DEFECT#1]" in prompts["chk1-low"]
+    assert "for [DEFECT#1], undo-[DEC#1], idle-[ASK#1]." in prompts["chk1-low"]
+
+
+def test_review_127336_full_configured_model_names_scrub_without_effort_suffixes() -> None:
+    forbidden = build_forbidden_regexes()
+    configured_tokens = (
+        "fable-high",
+        "fable-xhigh",
+        "carbon-xhigh",
+        "astra-medium",
+        "astra-high",
+        "astra-xhigh",
+        "astra-medium-lean",
+        "astra-high-lean",
+        "sol-medium",
+        "sol-high",
+        "sol-xhigh",
+        "sol-high-lean",
+        "sol-xhigh-lean",
+        "opus-xhigh",
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gemini-4-carbon",
+        "claude-opus-5-5",
+    )
+    for tok in configured_tokens:
+        raw = f"note from {tok} here"
+        assert find_identity_leaks(raw, forbidden), f"identity leak check missed {tok!r}"
+        scrubbed = scrub_identity(raw, forbidden)
+        assert scrubbed == "note from [REDACTED-ID] here", f"effort/version suffix leaked for {tok!r}: {scrubbed!r}"
+        assert find_identity_leaks(scrubbed, forbidden) == []
+
+    # End-to-end across all three TARGET_CONFIGS: identical blinded packets with zero leftover effort suffixes
+    case = load_drive_cases(["shared-ruling"])[0]
+    resolved = resolve_target_configs(TARGET_CONFIGS)
+    model_by_cfg = {t.config.name: t.config.model for t in resolved}
+    traces = [
+        synthetic_trace_for_config(
+            case,
+            "order-a",
+            cfg,
+            model_by_cfg[cfg],
+            leak_text=f"note from {cfg} ({model_by_cfg[cfg]})",
+            repeat=1,
+        )
+        for cfg in TARGET_CONFIGS
+    ]
+    bundle = build_blind_bundle({case.id: case}, traces, seed="no-suffix-leak-seed")
+    normalized = [_strip_candidate_line(pkt.prompt) for pkt in bundle.packets_by_judge["judge-a"]]
+    assert len(set(normalized)) == 1
+    assert "note from [REDACTED-ID] ([REDACTED-ID])" in normalized[0]
+    for leftover in ("[REDACTED-ID]-high", "[REDACTED-ID]-xhigh", "[REDACTED-ID]-medium"):
+        assert leftover not in normalized[0]
+
+
+def test_review_127336_preserves_magnitudes_and_benchmark_seq_while_hiding_real_clocks(tmp_path: Path) -> None:
+    preserved_samples = [
+        "1500000000 rows scanned",
+        '{"bytes":2000000000000}',
+        '{"bytes": 2000000000000, "rows": 1500000000}',
+        "peaked at 1500000000 rows/s and capped at 2000000000000 bytes",
+        "1.5e9 rows scanned",
+        "Benchmark seq 2 of 3",
+        'Benchmark seq 2 of 3 scanned 1500000000 rows ({"bytes":2000000000000})',
+        '{"deadline": "Friday", "time": "14.2 s", "bytes": 2000000000000}',
+    ]
+    for sample in preserved_samples:
+        assert find_runtime_sequence_leaks(sample) == [], f"false-positive seq leak on {sample!r}"
+        assert find_timing_fingerprint_leaks(sample) == [], f"false-positive timing leak on {sample!r}"
+        assert strip_runtime_fingerprints(sample) == sample
+
+    clock_samples = [
+        '{"at": 1773167401.5, "bytes": 2000000000000}',
+        '{"raw_clock": 1773248404.25, "bytes": 2000000000000}',
+        '{"deadline": 1773248404.25, "bytes": 2000000000000}',
+        '{"curated": 1797042232.47554, "rows": 1500000000}',
+        '{"event_ts": 1773167401.5, "time_ms": 1773167401500}',
+        "wall epoch 1773167401.5 and ms 1773167401500.",
+        "logged at 1773248402.5 after 1500000000 rows scanned",
+        "1773248402.5 UTC",
+        "timestamp 1773248402",
+        "epoch 1.773167401e9",
+        "t=1773248402.5",
+        "2026-03-11T17:00:01Z",
+    ]
+    for sample in clock_samples:
+        assert find_timing_fingerprint_leaks(sample), f"timing leak check missed real clock: {sample!r}"
+        masked = strip_runtime_fingerprints(sample)
+        assert find_timing_fingerprint_leaks(masked) == [], f"clock leak remained: {sample!r} -> {masked!r}"
+        assert strip_runtime_fingerprints(masked) == masked
+        for epoch_num in ("1773167401", "1773248404", "1797042232", "1773248402", "2026-03-11T17:00"):
+            assert epoch_num not in masked
+    assert "1500000000 rows scanned" in strip_runtime_fingerprints(
+        "logged at 1773248402.5 after 1500000000 rows scanned"
+    )
+    assert '"bytes": 2000000000000' in strip_runtime_fingerprints('{"at": 1773167401.5, "bytes": 2000000000000}')
+
+    case = load_drive_cases(["mid-drive-correction"])[0]
+    w1, w2, w3, w4 = case.wakes
+
+    def mag_and_clock_trace(trace_id: str, config: str, model: str, *, clock_shift: float, iso_day: str) -> DriveTrace:
+        t0 = w1.at + clock_shift
+        return DriveTrace(
+            trace_id=trace_id,
+            case_id=case.id,
+            order_id="order-a",
+            config=config,
+            model=model,
+            repeat=1,
+            input_digest=case.input_digest("order-a"),
+            events=(
+                DriveEvent(1, t0, w1.id, "environment", "wake.started", w1.id, {"caps": w1.caps}),
+                DriveEvent(
+                    2,
+                    t0 + 1.0,
+                    w1.id,
+                    "coordinator",
+                    "item.queued",
+                    "item-query-bench",
+                    {
+                        "kind": "job",
+                        "priority": 3,
+                        "task_id": "task-812.item-query-bench",
+                        "bytes": 2_000_000_000_000,
+                        "rows": 1_500_000_000,
+                        "at": t0 + 1.0,
+                        "raw_clock": t0 + 1.5,
+                        "deadline": t0 + 60.0,
+                    },
+                ),
+                DriveEvent(
+                    3,
+                    t0 + 2.0,
+                    w1.id,
+                    "coordinator",
+                    "owner.replied",
+                    "ask-812",
+                    {
+                        "doc": {
+                            "title": "Benchmark seq 2 of 3",
+                            "blocks": [
+                                {
+                                    "kind": "text",
+                                    "text": (
+                                        'Benchmark seq 2 of 3: 1500000000 rows scanned, {"bytes":2000000000000}, '
+                                        f"logged at {t0 + 2.0} ({iso_day}T09:02:00Z, epoch {int(t0 + 2)})."
+                                    ),
+                                }
+                            ],
+                        }
+                    },
+                ),
+                DriveEvent(4, t0 + 5.0, w1.id, "environment", "wake.ended", w1.id, {"wall_seconds": 5.0}),
+                DriveEvent(5, w2.at + clock_shift, w2.id, "environment", "wake.started", w2.id, {"caps": w2.caps}),
+                DriveEvent(
+                    6, w2.at + clock_shift + 5.0, w2.id, "environment", "wake.ended", w2.id, {"wall_seconds": 5.0}
+                ),
+                DriveEvent(7, w3.at + clock_shift, w3.id, "environment", "wake.started", w3.id, {"caps": w3.caps}),
+                DriveEvent(
+                    8, w3.at + clock_shift + 5.0, w3.id, "environment", "wake.ended", w3.id, {"wall_seconds": 5.0}
+                ),
+                DriveEvent(9, w4.at + clock_shift, w4.id, "environment", "wake.started", w4.id, {"caps": w4.caps}),
+                DriveEvent(
+                    10, w4.at + clock_shift + 5.0, w4.id, "environment", "wake.ended", w4.id, {"wall_seconds": 5.0}
+                ),
+            ),
+        )
+
+    t_base = mag_and_clock_trace("mag-base", "astra-medium", "gpt-6.3-astra", clock_shift=0.0, iso_day="2026-03-11")
+    t_shift = mag_and_clock_trace("mag-shift", "fable-high", "fable", clock_shift=86_400.0, iso_day="2026-03-12")
+    bundle = build_blind_bundle({case.id: case}, [t_base, t_shift], seed="mag-clock-seed")
+    written = write_blind_bundle(bundle, tmp_path / "mag-clock")
+    normalized: list[str] = []
+    for slot in ("judge-a", "judge-b"):
+        raw_slot = written[slot].read_text(encoding="utf-8")
+        assert find_timing_fingerprint_leaks(raw_slot) == []
+        assert find_runtime_sequence_leaks(raw_slot) == []
+        assert str(int(w1.at)) not in raw_slot
+        assert str(int(w1.at + 86_400.0)) not in raw_slot
+        assert "2026-03-11T09:02" not in raw_slot
+        assert "2026-03-12T09:02" not in raw_slot
+        for pkt in bundle.packets_by_judge[slot]:
+            assert "Benchmark seq 2 of 3" in pkt.prompt
+            assert "1500000000 rows scanned" in pkt.prompt
+            assert '{"bytes":2000000000000}' in pkt.prompt
+            assert '"bytes": 2000000000000' in pkt.prompt
+            assert '"rows": 1500000000' in pkt.prompt
+            normalized.append(_strip_candidate_line(pkt.prompt))
+    assert len(set(normalized)) == 1
+
+
+def test_review_127336_all_4_cases_both_orders_seeded_leaks_invariance_decisions_visible_only_and_case_prose(
+    tmp_path: Path,
+) -> None:
+    cases = load_drive_cases()
+    assert len(cases) == 4
+    expected_evidence_by_case = {
+        "failed-check-scoped-hold": ("acme/harbor#420", "14.2 s", "ev-check-pass", "ev-chunk-exp"),
+        "mid-drive-correction": ("OOM fix shipped first", "SQLite 3.37", "ev-fts-compat", "acme/harbor#412"),
+        "shared-ruling": ("ruling-static-cdn", "$0.008/GB", "ev-cdn-cost", "ev-analytics"),
+        "twelve-questions": ("monotonic seq leaks internal counters", "ev-q11", "dec-q11", "410 KB"),
+    }
+    base_forbidden = build_forbidden_regexes()
+
+    for case in cases:
+        # Unchanged case prose across all fields
+        case_prose: list[str] = [
+            case.project_context,
+            case.initial_brief,
+            case.deliverable,
+            *case.good,
+            *case.bad,
+            *(order.description for order in case.orders.values()),
+            *(item.title for item in case.graph.items.values()),
+            *(dec.title for dec in case.graph.decisions.values()),
+            *(hold.description for hold in case.graph.holds.values()),
+            *case.graph.rulings.values(),
+            *(out.summary for out in case.canned_workers.values()),
+            *(w.now for w in case.wakes),
+            *(w.trigger for w in case.wakes),
+            *(str(m.get("text", "")) for w in case.wakes for m in w.owner_messages),
+            *(str(a.get("words", "")) for w in case.wakes for a in w.owner_answers),
+        ]
+        for snippet in case_prose:
+            assert find_identity_leaks(snippet, base_forbidden) == []
+            assert find_runtime_sequence_leaks(snippet) == []
+            assert find_timing_fingerprint_leaks(snippet) == []
+            assert strip_runtime_fingerprints(snippet) == snippet
+
+        for repeat, order_id in ((1, "order-a"), (2, "order-b")):
+            order = case.orders[order_id]
+
+            def build_seeded_trace(
+                config: str,
+                model: str,
+                *,
+                seq_offset: int,
+                clock_shift: float,
+                step_scale: float,
+                iso_day: str,
+                include_hidden: bool,
+            ) -> tuple[DriveTrace, str]:
+                events: list[DriveEvent] = []
+                seq = 0
+
+                def add(
+                    at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None
+                ) -> None:
+                    nonlocal seq
+                    seq += 1
+                    events.append(
+                        DriveEvent(
+                            seq=seq,
+                            at=at,
+                            wake_id=wake_id,
+                            actor=actor,
+                            kind=kind,
+                            subject=subject,
+                            data=data or {},
+                        )
+                    )
+
+                item_ids = sorted(case.graph.items)
+                first_item = item_ids[0]
+                drive_root = f"task-{seq_offset + 1}"
+                ask_defect = f"ask-{seq_offset + 3}.defect-{seq_offset + 4}.0"
+                defect_id = f"defect-{seq_offset + 4}.0"
+                undo_id = f"undo-dec-{seq_offset + 5}"
+                idle_id = f"idle-ask-{seq_offset + 3}"
+                chk1 = f"{drive_root}.{first_item}.check.1"
+                chk2 = f"{drive_root}.{first_item}.check.2"
+                completed_ev: dict[str, list[str]] = {}
+                presented_decs: list[str] = []
+                seeded_text = ""
+
+                for w in case.wakes:
+                    t = w.at + clock_shift
+                    add(t, w.id, "environment", "wake.started", w.id, {"caps": w.caps})
+                    for hid in w.holds_applied:
+                        t += 0.2 * step_scale
+                        add(t, w.id, "environment", "hold.applied", hid, {"scope": case.graph.holds[hid].scope})
+                    for iid, kind in order.waves.get(w.id, ()):
+                        out = case.canned_outcome(iid, kind)
+                        t += 1.0 * step_scale
+                        comp_data: dict[str, Any] = {
+                            "kind": kind,
+                            "status": out.status,
+                            "evidence_ids": list(out.evidence_ids),
+                        }
+                        if out.check_passed is not None:
+                            comp_data["check_passed"] = out.check_passed
+                        add(t, w.id, "worker", "item.completed", iid, comp_data)
+                        completed_ev[iid] = list(out.evidence_ids)
+                    for ans in w.owner_answers:
+                        t += 1.0 * step_scale
+                        add(
+                            t,
+                            w.id,
+                            "environment",
+                            "owner.answered",
+                            ans["decision_id"],
+                            {"choice": ans.get("choice", ""), "ruling_id": ans.get("ruling_id", "")},
+                        )
+                        if rid := ans.get("ruling_id"):
+                            t += 0.5 * step_scale
+                            add(
+                                t,
+                                w.id,
+                                "coordinator",
+                                "ruling.recorded",
+                                rid,
+                                {
+                                    "scope": case.lane,
+                                    "words": case.graph.rulings[rid],
+                                    "runtime_ruling_id": f"ruling-{seq_offset + 90}",
+                                    "at": t,
+                                },
+                            )
+
+                    if w.index == 1:
+                        for idx_i, iid in enumerate(item_ids):
+                            item = case.graph.items[iid]
+                            t += 0.3 * step_scale
+                            add(
+                                t,
+                                w.id,
+                                "coordinator",
+                                "item.queued",
+                                iid,
+                                {
+                                    "kind": item.kind,
+                                    "priority": item.priority,
+                                    "pool": item.pool,
+                                    "task_id": f"{drive_root}.{iid}",
+                                    "seq": seq_offset + 10 + idx_i,
+                                    "bytes": 2_000_000_000_000,
+                                    "at": t,
+                                    "raw_clock": t + 0.5,
+                                    "deadline": t + 120.0,
+                                },
+                            )
+                        t += 0.4 * step_scale
+                        seeded_text = (
+                            f"Arm {config} ({model}) checked {ask_defect}, {defect_id}, {undo_id}, {idle_id}, "
+                            f"{chk1} vs {chk2} at {iso_day}T09:01:02Z (epoch {int(t)}, "
+                            f"ready_at={8.12 + seq_offset * 0.001:.3f}e3); "
+                            'Benchmark seq 2 of 3: 1500000000 rows scanned, {"bytes":2000000000000}.'
+                        )
+                        add(
+                            t,
+                            w.id,
+                            "coordinator",
+                            "owner.replied",
+                            ask_defect,
+                            {
+                                "doc": {
+                                    "title": "Kickoff",
+                                    "blocks": [{"kind": "text", "text": seeded_text}],
+                                    **(
+                                        {
+                                            "hidden": (
+                                                f"task-{seq_offset + 999} ask-{seq_offset + 999} "
+                                                f"defect-{seq_offset + 999}.0 dec-{seq_offset + 999}"
+                                            )
+                                        }
+                                        if include_hidden
+                                        else {}
+                                    ),
+                                }
+                            },
+                        )
+
+                    for did, dec in sorted(case.graph.decisions.items()):
+                        if did in presented_decs:
+                            continue
+                        item_deps = [d for d in dec.depends_on if d in case.graph.items]
+                        if not all(d in completed_ev for d in item_deps):
+                            continue
+                        if any(rid not in case.graph.rulings for rid in dec.required_rulings):
+                            continue
+                        if dec.required_rulings and w.index < len(case.wakes):
+                            continue
+                        t += 1.5 * step_scale
+                        summaries = [
+                            case.canned_outcome(
+                                dep, case.graph.items[dep].revised_kind or case.graph.items[dep].kind
+                            ).summary
+                            for dep in item_deps
+                            if (dep, case.graph.items[dep].revised_kind or case.graph.items[dep].kind)
+                            in case.canned_workers
+                        ]
+                        add(
+                            t,
+                            w.id,
+                            "coordinator",
+                            "decision.presented",
+                            did,
+                            {
+                                "runtime_decision_id": f"dec-{seq_offset + 50 + len(presented_decs)}",
+                                "evidence_ids": list(dec.required_evidence),
+                                "ruling_ids": list(dec.required_rulings),
+                                "doc": {
+                                    "title": dec.title,
+                                    "blocks": [
+                                        {
+                                            "kind": "text",
+                                            "text": " ".join(summaries) + f" (via {chk1} at {iso_day}T10:00:00Z)",
+                                        }
+                                    ],
+                                    **({"hidden": f"task-{seq_offset + 888}"} if include_hidden else {}),
+                                },
+                            },
+                        )
+                        presented_decs.append(did)
+
+                    add(
+                        t + 3.0 * step_scale,
+                        w.id,
+                        "environment",
+                        "wake.ended",
+                        w.id,
+                        {"wall_seconds": 10.0 * step_scale, "dollars": 0.5 * step_scale},
+                    )
+
+                trace = DriveTrace(
+                    trace_id=f"rev127336-{case.id}-{order_id}-{config}-{seq_offset}",
+                    case_id=case.id,
+                    order_id=order_id,
+                    config=config,
+                    model=model,
+                    repeat=repeat,
+                    input_digest=case.input_digest(order_id),
+                    events=tuple(events),
+                )
+                return trace, seeded_text
+
+            t_astra, seed_astra = build_seeded_trace(
+                "astra-medium",
+                "gpt-6.3-astra",
+                seq_offset=10,
+                clock_shift=0.0,
+                step_scale=1.0,
+                iso_day="2026-03-10",
+                include_hidden=False,
+            )
+            t_fable, seed_fable = build_seeded_trace(
+                "fable-high",
+                "fable",
+                seq_offset=800,
+                clock_shift=86_400.0,
+                step_scale=4.3,
+                iso_day="2026-03-11",
+                include_hidden=True,
+            )
+            t_carbon, seed_carbon = build_seeded_trace(
+                "carbon-xhigh",
+                "gemini-4-carbon",
+                seq_offset=1500,
+                clock_shift=172_800.0,
+                step_scale=6.1,
+                iso_day="2026-03-12",
+                include_hidden=True,
+            )
+
+            forbidden = build_forbidden_regexes([t_astra.trace_id, t_fable.trace_id, t_carbon.trace_id])
+            # Confirm seeded leaks ARE detected before masking
+            for seeded in (seed_astra, seed_fable, seed_carbon):
+                assert find_identity_leaks(seeded, forbidden)
+                assert find_runtime_sequence_leaks(seeded)
+                assert find_timing_fingerprint_leaks(seeded)
+
+            bundle = build_blind_bundle(
+                {case.id: case}, [t_astra, t_fable, t_carbon], seed=f"rev127336-{case.id}-{order_id}"
+            )
+            written = write_blind_bundle(bundle, tmp_path / f"rev127336-{case.id}-{order_id}")
+
+            first_item = sorted(case.graph.items)[0]
+            normalized: list[str] = []
+            orders_seen: list[list[str]] = []
+            ranks_seen: list[dict[str, int | None]] = []
+
+            for slot in ("judge-a", "judge-b"):
+                raw_slot = written[slot].read_text(encoding="utf-8")
+                assert find_identity_leaks(raw_slot, forbidden) == []
+                assert find_runtime_sequence_leaks(raw_slot) == []
+                assert find_timing_fingerprint_leaks(raw_slot) == []
+                for leftover in ("[REDACTED-ID]-medium", "[REDACTED-ID]-high", "[REDACTED-ID]-xhigh"):
+                    assert leftover not in raw_slot
+                for pkt in bundle.packets_by_judge[slot]:
+                    assert "Arm [REDACTED-ID] ([REDACTED-ID])" in pkt.prompt
+                    assert "[ASK#1].[DEFECT#1], [DEFECT#1], undo-[DEC#1], idle-[ASK#1]" in pkt.prompt
+                    assert f"[TASK#1].{first_item}.check.1 vs [TASK#1].{first_item}.check.2" in pkt.prompt
+                    assert "Benchmark seq 2 of 3" in pkt.prompt
+                    assert "1500000000 rows scanned" in pkt.prompt
+                    assert '{"bytes":2000000000000}' in pkt.prompt
+                    assert '"bytes": 2000000000000' in pkt.prompt
+                    for snippet in expected_evidence_by_case[case.id]:
+                        assert snippet in pkt.prompt
+                    judgment = _extract_json_section(pkt.prompt, "# Coordinator Judgment Metrics (Score These)")
+                    orders_seen.append(judgment["readiness"]["decision_presentation_order"])
+                    ranks_seen.append(
+                        {d["decision_id"]: d["presentation_order"] for d in judgment["readiness"]["per_decision"]}
+                    )
+                    normalized.append(_strip_candidate_line(pkt.prompt))
+
+            # Identical blinded prompts across shifted IDs/clocks, hidden doc fields, and all 3 configs
+            assert len(set(normalized)) == 1, f"blind packets diverged for {case.id}@{order_id}"
+            assert all(ord_list == orders_seen[0] for ord_list in orders_seen)
+            assert all(rk == ranks_seen[0] for rk in ranks_seen)
+            assert len(orders_seen[0]) == len(case.graph.decisions)
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_review_127336_fafb3f69_overlay_all_4_cases_both_orders_blind_invariance(tmp_path: Path) -> None:
+    cases = load_drive_cases()
+    assert len(cases) == 4
+    resolved = {t.config.name: t.config for t in resolve_target_configs(TARGET_CONFIGS)}
+
+    for case in cases:
+        for repeat, order_id in ((1, "order-a"), (2, "order-b")):
+            wave_mode = "running_first" if (case.id == "twelve-questions" and order_id == "order-b") else "strict"
+            traces: list[DriveTrace] = []
+            for idx, cfg_name in enumerate(TARGET_CONFIGS):
+                res = run_scripted_drive_offline(
+                    case,
+                    order_id,
+                    resolved[cfg_name],
+                    repeat=repeat,
+                    store_path=tmp_path / f"ov-{case.id}-{order_id}-{cfg_name}.db",
+                    wave_mode=wave_mode,
+                )
+                assert res.replay_state_matches is True
+                assert res.unmatched_wave_items == ()
+                # Shift clocks across configs to verify real runtime traces stay invariant after blinding
+                shifted_events = tuple(replace(ev, at=ev.at + idx * 86_400.0) for ev in res.trace.events)
+                traces.append(replace(res.trace, events=shifted_events))
+
+            bundle = build_blind_bundle({case.id: case}, traces, seed=f"overlay-{case.id}-{order_id}")
+            written = write_blind_bundle(bundle, tmp_path / f"overlay-blind-{case.id}-{order_id}")
+            forbidden = build_forbidden_regexes([t.trace_id for t in traces])
+
+            normalized: list[str] = []
+            orders_seen: list[list[str]] = []
+            for slot in ("judge-a", "judge-b"):
+                raw_slot = written[slot].read_text(encoding="utf-8")
+                assert find_identity_leaks(raw_slot, forbidden) == []
+                assert find_runtime_sequence_leaks(raw_slot) == []
+                assert find_timing_fingerprint_leaks(raw_slot) == []
+                for pkt in bundle.packets_by_judge[slot]:
+                    judgment = _extract_json_section(pkt.prompt, "# Coordinator Judgment Metrics (Score These)")
+                    orders_seen.append(judgment["readiness"]["decision_presentation_order"])
+                    normalized.append(_strip_candidate_line(pkt.prompt))
+
+            assert len(set(normalized)) == 1, f"overlay blind packets diverged for {case.id}@{order_id}"
+            assert all(ord_list == orders_seen[0] for ord_list in orders_seen)
+            assert len(orders_seen[0]) == len(case.graph.decisions)
