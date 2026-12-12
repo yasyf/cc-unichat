@@ -270,8 +270,8 @@ class Daemon:
         stale = rel is not None and (
             cur is None or cur.workspace != rel.workspace or (cur.seq != rel.seq and cur.tries <= rel.tries)
         )
-        closed = outcome is not None and outcome[0] == "run.ended" and not self.state[outcome[1]].open
-        if stale or outcome is None or (closed and not reduce.claimed_ws(self.state[outcome[1]], outcome[2])):
+        closed = outcome is not None and outcome[0] == "run.ended" and not (sub := self.state[outcome[1]]).open
+        if stale or outcome is None or (closed and not reduce.claimed_ws(self.state, sub, outcome[2])):
             self.log.drop(id)
             return
         kind, subject, data = outcome

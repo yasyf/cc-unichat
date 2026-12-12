@@ -580,8 +580,7 @@ def header(stream: Path) -> tuple[dict[str, Any], int]:
 
 def box_claim(head: Mapping[str, Any], state: State, run: Run, found: Any = None) -> tuple[str | None, bool]:
     ws, job = head.get("workspace"), run.role == JOB
-    ret = None if job or not ws else reduce.retained(state, run.about)
-    reused = not job and bool(found or head.get("kept") or (ret and ret.workspace == ws))
+    reused = not job and bool(found or head.get("kept") or reduce.same_retained(state, run, ws))
     return (ws if host_driver(head) is BOX_HOST and isinstance(ws, str) and ws and not reused else None), reused
 
 

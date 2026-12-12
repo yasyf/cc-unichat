@@ -245,7 +245,7 @@ def configured(state: State, event: Event) -> Result:
 @on("run.held")
 def unlaunched(state: State, event: Event) -> Result:
     run, rel = state[event.subject], []
-    if c := reduce.claimed_ws(run, event.data):
+    if c := reduce.claimed_ws(state, run, event.data):
         state, rel = reduce.release(state, event, f"{run.id}.{event.seq}", c[0], ws=c[1])
         state = state.put(run := replace(run, released=run.released | {c[1]}))
     if not run.open or run.held is not None or not state[run.about].open:
