@@ -216,12 +216,16 @@ class CursorCloud:
             return a
         return (await self.call("GET", f"/v1/agents/{aid}/runs/{rid}")).json()
 
-    async def usage(self, aid: str, rid: str | None = None) -> tuple[dict[str, Any], float]:
+    async def usage(self, aid: str, rid: str | None = None) -> tuple[dict[str, Any], float, bool]:
         r = await self.call("GET", f"/v1/agents/{aid}/usage", ok=(404,), params={"runId": rid} if rid else None)
         b = {} if r.status_code == 404 else r.json()
-        row = b["runs"][0] if rid and b.get("runs") else {}
-        u, c = (row.get("usage") if row else b.get("totalUsage")) or {}, row.get("cost") or b.get("cost") or {}
-        return u, float(c.get("chargedCents", c.get("rawCostCents", 0.0))) / 100
+        if scoped := bool(rid and isinstance(runs := b.get("runs"), list)):
+            row = next((x for x in runs if (x.get("id") or x.get("runId")) == rid), None)
+            row = row or (runs[0] if len(runs) == 1 and not (runs[0].get("id") or runs[0].get("runId")) else None)
+            u, c = (row.get("usage") or {}, row.get("cost") or {}) if row else ({}, {})
+        else:
+            u, c = b.get("totalUsage") or {}, b.get("cost") or {}
+        return u, float(c.get("chargedCents", c.get("rawCostCents", 0.0))) / 100, scoped
 
     async def stream(self, aid: str, *, last_event_id: str | None = None) -> AsyncIterator[SSE]:
         hdrs = {"Authorization": f"Bearer {self.api_key}", "Accept": "text/event-stream"}

@@ -18,6 +18,7 @@ from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, 
 BUDGET, DEFAULT, RAISE, KEEP = "budget", PROFILES["budget"], "Raise", "Keep the stop"
 RANKS = {"0": "incident", "1": "priority", "2": "other", "meta": "meta"}
 KINDS = {"cache_creation_input": "cache_write", "cache_read_input": "cache_read"}
+USAGE_FIELDS = ("dollars", "tokens", "session", "usage_key", "model")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -145,16 +146,74 @@ def answers_owner(state: State, run: Run) -> bool:
     return any(not any(p.ref for p in reduce.told(state, ask)) for ask in said)
 
 
+def run_seq(id: str) -> int | None:
+    n = id.split("-")[1].split(".")[0] if "-" in id else ""
+    return int(n) if n.isdigit() else None
+
+
+def covers(cum: Run, target: Run) -> bool:
+    ts = target.admitted if target.admitted is not None else run_seq(target.id)
+    if ts is not None and cum.usage_cum is not None:
+        return ts < cum.usage_cum["seq"]
+    if cum.finished is not None and target.started is not None and cum.finished != target.started:
+        return cum.finished > target.started
+    return ts is None or (rs := run_seq(cum.id)) is None or ts < rs
+
+
+def overlap(r: Run, scope: str, group: str, per_run: bool, run: Run) -> tuple[float, Mapping[str, int]] | None:
+    if r.open or r.id == run.id or not (rk := r.usage_key or r.session) or rk.partition(":")[0] != group:
+        return None
+    if not per_run or rk == scope:
+        return r.dollars, r.tokens
+    if r.usage_cum is not None:
+        return (float(r.usage_cum["dollars"]), r.usage_cum["tokens"]) if covers(r, run) else None
+    return (r.dollars, r.tokens) if ":" not in rk and covers(r, run) else None
+
+
+def usage_update(
+    state: State, run: Run, data: Mapping[str, Any], *, late: bool = False, cumulative: bool = True
+) -> tuple[float, dict[str, int], str | None, bool] | None:
+    if run.open == late:
+        return None
+    has_d, has_t = data.get("dollars") is not None, data.get("tokens") is not None
+    key = data.get("usage_key") or data.get("session") or run.usage_key or run.session
+    scope = key if cumulative and (has_d or data.get("tokens")) else None
+    group, per_run = (scope.partition(":")[0], ":" in scope) if scope else ("", False)
+    hits = [h for r in (state.of(Run) if scope else ()) if (h := overlap(r, scope, group, per_run, run))]
+    other_d, other_t = sum(d for d, _ in hits), sum((Counter(t) for _, t in hits), Counter())
+    raw_d = float(data["dollars"]) - other_d if has_d else run.dollars
+    raw_t = data.get("tokens") if late else (data["tokens"] if has_t else run.tokens)
+    is_cum = bool(scope and not per_run)
+    if late or hits:
+        floor_d, base_t = (run.dollars, run.tokens) if late else (0.0, {})
+        dollars = raw_d if raw_d - floor_d > 1e-12 else floor_d
+        add_t = {k: t for k, n in (raw_t or {}).items() if (t := int(n) - other_t[k]) > base_t.get(k, 0)}
+        if late and dollars == run.dollars and not add_t:
+            return None
+        return dollars, dict(base_t) | add_t, key, is_cum
+    return raw_d, dict(raw_t), key, is_cum
+
+
 def record(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
     was = before.subjects.get(event.subject)
-    if event.kind in ("run.alive", "run.ended", "deadline.fired") and isinstance(was, Run):
-        dollars, tokens = event.data.get("dollars", was.dollars), Counter(event.data.get("tokens", was.tokens))
-        session = event.data.get("session") if event.kind == "run.ended" and event.data.get("tokens") else None
-        for earlier in [r for r in before.of(Run) if session is not None and r.session == session]:
-            dollars -= earlier.dollars
-            tokens.subtract(earlier.tokens)
-        cur = state.subjects.get(was.id) if was.open else None
-        return (state.put(replace(cur, dollars=dollars, tokens=dict(tokens))) if cur else state), effects
+    if event.kind in ("run.alive", "run.ended", "deadline.fired", "run.usage") and isinstance(was, Run):
+        late, cur = event.kind == "run.usage", state.subjects.get(was.id)
+        updated = usage_update(before, was, event.data, late=late, cumulative=late or event.kind == "run.ended")
+        if cur is None or updated is None:
+            return state, effects
+        dollars, tokens, key, is_cum = updated
+        cum = cur.usage_cum
+        if is_cum:
+            dd = dollars - (was.dollars if late else 0.0)
+            dt = {k: d for k, n in tokens.items() if (d := n - (was.tokens.get(k, 0) if late else 0)) > 0}
+            if dd > 1e-12 or dt:
+                prev_t = Counter(cum["tokens"]) if cum else Counter()
+                cum_d = (float(cum["dollars"]) if cum else 0.0) + max(0.0, dd)
+                cum = {"seq": event.seq, "dollars": cum_d, "tokens": dict(prev_t + Counter(dt))}
+        stored = cur.usage_key if late and is_cum and cur.usage_key and ":" in cur.usage_key else key
+        model = (cur.model or event.data.get("model")) if late else cur.model
+        up = dict(dollars=dollars, tokens=tokens, usage_key=stored, usage_cum=cum, model=model)
+        return state.put(replace(cur, **up)), effects
     if event.kind not in ("judge.answered", "post.rewritten"):
         return state, effects
     lane = lane_of(state, event.subject)
@@ -190,7 +249,8 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
                     state = state.put(replace(about, wait=Wait(deadline=event.at + JUDGE_LEASE)))
                 released.append(Effect("judge", run.held))
             else:
-                state = state.put(replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE)))
+                lease = Wait(deadline=event.at + RUN_LEASE)
+                state = state.put(replace(run, held=None, started=event.at, admitted=event.seq, wait=lease))
                 released += [] if run.id in fresh else [Effect("run.start", run.held)]
             continue
         key, wait = why
@@ -249,6 +309,13 @@ def unlaunched(state: State, event: Event) -> Result:
         return state, rel
     held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace")}
     return state.put(replace(run, held=held, started=None)), rel
+
+
+@on("run.usage")
+def late_usage(state: State, event: Event) -> Result:
+    if not (run := state[event.subject]).open and (c := reduce.claimed_ws(run, event.data)):
+        return reduce.release(state.put(replace(run, stream=c[0])), event, run.id, c[0], ws=c[1])
+    return state, []
 
 
 AFTER.extend([record, gate])

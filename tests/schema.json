@@ -1152,6 +1152,10 @@
       "default": false,
       "type": "str"
     },
+    "admitted": {
+      "default": true,
+      "type": "int | None"
+    },
     "asks": {
       "default": true,
       "type": "frozenset[str]"
@@ -1251,6 +1255,14 @@
     "tokens": {
       "default": true,
       "type": "Mapping[str, int]"
+    },
+    "usage_cum": {
+      "default": true,
+      "type": "Mapping[str, Any] | None"
+    },
+    "usage_key": {
+      "default": true,
+      "type": "str | None"
     },
     "wait": {
       "default": false,
