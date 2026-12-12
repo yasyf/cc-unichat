@@ -194,14 +194,16 @@ def wake_lanes(state: State, event: Event, lanes: Iterable[str]) -> Result:
     return state, effects
 
 
-def affected_lanes(state: State, repo_name: str, lane_id: str | None) -> list[str]:
+def fail_lanes(state: State, event: Event, repo_name: str, lane_id: str | None) -> tuple[State, list[Effect], bool]:
     if lane_id:
-        return [lane_id] if lane_id in state.subjects else []
-    return [
-        ln.id
-        for ln in state.of(Lane)
-        if ln.context and split_context(ln.context)[0] == repo_name and has_work(state, ln)
-    ]
+        return (*notify(state, lane_id, event), lane_id in state.subjects)
+    ids = sorted(ln.id for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name)
+    effects, told = [], False
+    for lid in ids:
+        if (wake := has_work(state, ln := state[lid], ln.run)) or ln.run:
+            state, more = notify(state, lid, event, wake=wake)
+            effects, told = [*effects, *more], True
+    return state, effects, told
 
 
 def index_rows(state: State, ctx: str) -> list[str]:
@@ -498,8 +500,8 @@ def ctx_failed(state: State, event: Event) -> Result:
     if (op_id := data.get("op_id")) and op_id in state.subjects:
         state = state.drop(op_id)
     state = update_pending(state, data.get("ids") or ([data["id"]] if data.get("id") else ()), status="failed")
-    lanes = affected_lanes(state, data["repo"], data.get("lane"))
-    return wake_lanes(state, event, lanes) if lanes else (state.defect(f"context.failed:{data['op']}"), [])
+    state, effects, told = fail_lanes(state, event, data["repo"], data.get("lane"))
+    return (state, effects) if told else (state.defect(f"context.failed:{data['op']}"), [])
 
 
 prev_failed = HANDLERS["effect.failed"]
@@ -514,7 +516,7 @@ def effect_failed(state: State, event: Event) -> Result:
     state = state.put(replace(op, error=str(event.data.get("error") or "")))
     ids = [r for r, _ in op.records] or ([op.record] if op.record else ())
     state = update_pending(state, ids, status="failed")
-    state, more = wake_lanes(state, event, affected_lanes(state, op.repo, op.lane))
+    state, more, _ = fail_lanes(state, event, op.repo, op.lane)
     return state, [*effects, *more]
 
 
