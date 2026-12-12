@@ -102,12 +102,13 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 
 def usage(*verbs: str) -> str:
     named = verbs or (
-        *"say curate decide task job schedule stop lane ask deliverable ask-parent forward-to-parent".split(),
+        *"say curate decide task job schedule stop stop-lane lane ask deliverable ask-parent forward-to-parent".split(),
         *"reply show log ruling page check spend problem tell".split(),
         "context put",
         "drive check",
         "drive start",
         "drive revise",
+        "drive stop",
     )
     lines = []
     for words in (verb.split() for verb in named):
@@ -428,6 +429,15 @@ def stop(task: str, why: str) -> None:
     send("task.stopped", task, why=why)
 
 
+@main.command("stop-lane")
+@click.argument("lane")
+@click.argument("why")
+@click.option("--owner", help="Named surviving owner outside LANE for cleanup (e.g. operator or a surviving lane id).")
+def stop_lane(lane: str, why: str, owner: str | None) -> None:
+    """Stop a lane durably, cancel work and check-backs, withdraw open cards, and assign cleanup."""
+    send("lane.stopped", lane, why=why, **({"owner": owner} if owner is not None else {}))
+
+
 @main.command()
 @click.argument("task")
 @click.argument("answer")
@@ -606,6 +616,15 @@ def drive_revise(lane: str, spec: str, ledger: str | None) -> None:
     if not isinstance(parsed, Mapping):
         raise click.BadParameter("expected a JSON/TOML object with 'name' and kind fields", param_hint="SPEC")
     send("kind.defined", lane, **parsed, **({"ledger": ledger} if ledger is not None else {}))
+
+
+@drive_group.command(name="stop")
+@click.argument("lane")
+@click.argument("why")
+@click.option("--owner", help="Named surviving owner outside LANE for cleanup (e.g. operator or a surviving lane id).")
+def drive_stop(lane: str, why: str, owner: str | None) -> None:
+    """Stop a drive's lane durably, withdraw open cards, reconcile queued merges, and assign cleanup."""
+    send("lane.stopped", lane, why=why, **({"owner": owner} if owner is not None else {}))
 
 
 @main.command()
