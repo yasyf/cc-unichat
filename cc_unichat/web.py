@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from . import config, context, contract, effects, hosts, pages, spend, webhook
+from . import config, context, effects, hosts, pages, spend, webhook
 from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, change_id, resolve_change, spawned
 from .daemon import STARTING, Daemon
@@ -146,7 +146,7 @@ def task_row(state: State, t: Task, runs: Sequence[Run], prior: Sequence[dict[st
     row = {f: getattr(t, f) for f in ("id", "brief", "ask", "lane", "rank", "open", "outcome", "role")}
     row |= {"title": pages.heading(t.title, t.brief), "runs": [r.id for r in runs]}
     info = dict(zip(("status", "reason", "progress", "attempts"), pages.task_info(state, t, runs, prior, at)))
-    return row | info | ({"contract": cs} if (cs := contract.summary(state, t)) else {})
+    return row | info
 
 
 def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Sequence[Post]]) -> dict[str, Any]:

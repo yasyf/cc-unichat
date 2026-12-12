@@ -2442,12 +2442,12 @@ async def test_fresh_lane_cuts_off_warm_sessions_and_carries_missed_returns(
         (202.0, "lane.configured", "lane-b", {}),
         (203.0, "lane.asked", "lane-b", {"text": "Collect both findings"}),
         (203.5, "run.started", "run-3", {"host": "local", "stream": "/unused"}),
-        (204.0, "task", "ask-3", {"brief": "first", "role": "research", "needs": {"batch": True}}),
-        (205.0, "task", "ask-3", {"brief": "second", "role": "research", "needs": {"batch": True}}),
+        (204.0, "task", "ask-3", {"brief": "first", "role": "research"}),
+        (205.0, "task", "ask-3", {"brief": "second", "role": "research", "after": ["task-5"]}),
         (206.0, "run.ended", "run-3", {"outcome": "ok", "session": "pre-upgrade-session"}),
         (207.0, "run.ended", "run-5", {"outcome": "ok", "result": "First sibling found a release blocker"}),
         (208.0, "lane.configured", "lane-b", {"fresh": True}),
-        (209.0, "run.ended", "run-6", {"outcome": "ok", "result": "Second sibling finished"}),
+        (209.0, "run.ended", "run-8-task-6", {"outcome": "ok", "result": "Second sibling finished"}),
     )
     for at, kind, subject, data in timeline:
         state, outbox = log.append(state, at, kind, subject, data)
@@ -2461,7 +2461,7 @@ async def test_fresh_lane_cuts_off_warm_sessions_and_carries_missed_returns(
     assert "resume" not in argv and argv[-1] == "-" and "session" not in payload
     assert payload["projection"]["returns"] == [
         {"task": "task-5", "run": "run-5", "outcome": "ok", "result": "First sibling found a release blocker"},
-        {"task": "task-6", "run": "run-6", "outcome": "ok", "result": "Second sibling finished"},
+        {"task": "task-6", "run": "run-8-task-6", "outcome": "ok", "result": "Second sibling finished"},
     ]
 
     prior_task = Task(id="task-0", wait=None, ask="ask-3", lane="lane-b", role="research", brief="old", outcome="ok")

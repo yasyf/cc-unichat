@@ -54,14 +54,7 @@ def dep_state(state: State, dep_id: str) -> str:
         case Task(role="parent"):
             return "invalid"
         case Task() as t:
-            if t.open:
-                return "waiting"
-            if t.outcome == "ok" and t.checks:
-                from . import contract
-
-                if not contract.satisfied(state, t):
-                    return contract.UNVERIFIED
-            return "ready" if t.outcome == "ok" else (t.outcome or "failed")
+            return "waiting" if t.open else "ready" if t.outcome == "ok" else (t.outcome or "failed")
         case Decision() as d:
             return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
         case _:
@@ -80,27 +73,20 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
     waiting, failed = blockers(state, task)
     if not (waiting or failed):
         return {}
-    live, need = {r.about for r in state.live(Run) if r.held is None}, {*waiting, *failed}
-    out: dict[str, str] = {}
-    for d in deps(task):
-        if d not in need:
-            continue
+    live, need = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}, {*waiting, *failed}
+
+    def label(d: str) -> str:
         match state.subjects.get(d):
             case Decision() as dec:
-                out[d] = "open" if dec.open else "withdrawn"
+                return "open" if dec.open else "withdrawn"
             case Task() as t:
-                out[d] = (
-                    (t.outcome or "failed")
-                    if not t.open
-                    else "running"
-                    if d in live
-                    else "blocked"
-                    if any(blockers(state, t))
-                    else "queued"
-                )
+                if not t.open:
+                    return t.outcome or "failed"
+                return "running" if d in live else "blocked" if any(blockers(state, t)) else "queued"
             case _:
-                out[d] = "missing"
-    return out
+                return "missing"
+
+    return {d: label(d) for d in deps(task) if d in need}
 
 
 def failed_ancestor(state: State, task: Task) -> bool:
@@ -117,14 +103,7 @@ def failed_ancestor(state: State, task: Task) -> bool:
 
 
 def runnable(state: State, task: Task) -> bool:
-    if not (task.open and task.wait.deadline is None and task.role != "parent") or any(blockers(state, task)):
-        return False
-    if task.checks:
-        from . import contract
-
-        if contract.waiting_on_checks(state, task):
-            return False
-    return True
+    return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
 
 
 def queued(state: State) -> list[Task]:

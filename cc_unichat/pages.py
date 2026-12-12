@@ -18,7 +18,7 @@ import anyio
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
-from . import context, contract, doc, prcard, reduce
+from . import context, doc, prcard, reduce
 from .changes import APPROVE, HOLD, Approval, Change
 from .doc import CTRL, REF, clean_title, usable_title
 from .effects import HOME
@@ -295,8 +295,6 @@ def task_info(
         return said, None if said == "done" else failure(task.outcome, reason), None, attempts
     if due := due_at(state, task, at):
         return due, None, None, attempts
-    if contract.waiting_on_checks(state, task) and (pending := contract.evaluate(state, task)["pending"]):
-        progress = f"Verifying checks: {', '.join(pending)}"
     held = run_status(state, live[-1])[1] if live and all(r.held is not None for r in live) else None
     if others := slotless(state, task):
         held = f"Waiting for {'a job' if task.role == JOB else 'an agent'} slot, all {len(others)} in use"
@@ -827,7 +825,7 @@ def ask_activity(
                         for d in blk:
                             if d not in raw and isinstance(dec := state.subjects.get(d), Decision) and dec.open:
                                 decs.append(f"{d} ({card_title(state, dec, 48) or d})")
-                elif not contract.waiting_on_checks(state, s):
+                else:
                     queued_w = True
             case Decision() if not rejected(state, s, posts):
                 decs.append(f"{s.id} ({card_title(state, s, 48) or s.id})")

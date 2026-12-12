@@ -498,31 +498,24 @@ def test_closing_ask_clearing_deliverable_repo_config_and_legacy_upgrade(
 
 def test_idle_reuses_graph_state_for_blocked_and_unverified_dependencies() -> None:
     story, ask_id, run_id = open_deliverable_story(deliverable="Ship verified DAG", with_context=False)
-    # Upstream contracted task finishes without evidence -> outcome='unverified' blocks downstream task.
-    story(
-        "task",
-        ask_id,
-        brief="upstream",
-        role="research",
-        deliverable="report",
-        checks=[{"id": "ev", "kind": "evidence"}],
-    )
+    # Upstream task fails -> blocks downstream task.
+    story("task", ask_id, brief="upstream", role="research")
     up_id, up_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
     story("task", ask_id, brief="downstream", role="research", after=[up_id])
     down_id = f"task-{story.state.seq}"
     story("run.ended", run_id, outcome="ok")
-    story("run.ended", up_run, outcome="ok", result="forgot evidence")
-    assert story.state[up_id].outcome == "unverified"
-    # End the coordinator wake caused by upstream failing verification.
+    story("run.ended", up_run, outcome="failed", result="check failed")
+    assert story.state[up_id].outcome == "failed"
+    # End the coordinator wake caused by upstream failing.
     if story.state["lane-proj"].run:
         story("run.ended", story.state["lane-proj"].run, outcome="ok")
 
-    # Downstream is blocked on unverified upstream -> ask is IDLE (not queued!) and names the graph blocker.
+    # Downstream is blocked on failed upstream -> ask is IDLE (not queued!) and names the graph blocker.
     st, rem, waits = ask_activity(story.state, story.state[ask_id], at=100.0)
     assert st == "idle"
-    assert any(f"{down_id} (blocked by {up_id}: unverified)" in w for w in waits)
+    assert any(f"{down_id} (blocked by {up_id}: failed)" in w for w in waits)
     assert isinstance(story.state.subjects.get(f"idle-{ask_id}"), Idle)
-    assert f"blocked by {up_id}: unverified" in spend.live(story.state, 100.0)
+    assert f"blocked by {up_id}: failed" in spend.live(story.state, 100.0)
 
     # Rewiring downstream via task.updated unblocks and starts it, dropping Idle.
     story("task.updated", down_id, after=[])

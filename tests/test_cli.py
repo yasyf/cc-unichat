@@ -114,7 +114,7 @@ def test_cli_ask_batch_and_show_list_send_expected_events(monkeypatch: pytest.Mo
     sent: list[tuple[str, str, dict[str, Any]]] = []
     monkeypatch.setattr(cli, "send", lambda kind, subject, **data: sent.append((kind, subject, data)))
     assert CliRunner().invoke(main, ["ask", "lane-a", "Start the drive"]).exit_code == 0
-    assert CliRunner().invoke(main, ["task", "ask-1", "Research A", "--role", "research", "--batch"]).exit_code == 0
+    assert CliRunner().invoke(main, ["task", "ask-1", "Research A", "--role", "research"]).exit_code == 0
     assert CliRunner().invoke(main, ["show", "lane-a", "--list"]).exit_code == 0
     assert CliRunner().invoke(main, ["show", "--list"]).exit_code == 0
     assert CliRunner().invoke(main, ["lane", "lane-a", "--brief", "Plan A", "--fresh"]).exit_code == 0
@@ -127,7 +127,7 @@ def test_cli_ask_batch_and_show_list_send_expected_events(monkeypatch: pytest.Mo
     done_needs = {"fyi": True, "ref": "ask-5", "done": True}
     assert sent == [
         ("lane.asked", "lane-a", {"text": "Start the drive"}),
-        ("task", "ask-1", {"brief": "Research A", "role": "research", "needs": {"batch": True}}),
+        ("task", "ask-1", {"brief": "Research A", "role": "research"}),
         ("show", "lane-a", {"list": True}),
         ("show", "", {"list": True}),
         ("lane.configured", "lane-a", {"brief": "Plan A", "fresh": True}),
