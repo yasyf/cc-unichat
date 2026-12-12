@@ -34,7 +34,14 @@ from evals.drives.schema import (
 
 DEFAULT_JUDGE_SLOTS: tuple[str, str] = ("judge-a", "judge-b")
 
-STATIC_FORBIDDEN_PATTERNS: tuple[str, ...] = (
+STATIC_COMPOUND_FORBIDDEN_PATTERNS: tuple[str, ...] = (
+    r"\bgpt-[0-9][a-z0-9._-]*\b",
+    r"\bclaude-[a-z0-9][a-z0-9._-]*\b",
+    r"\bgemini-[0-9][a-z0-9._-]*\b",
+    r"\b(?:astra|carbon|fable|opus|sonnet|sol)-(?:xhigh|high|medium|low)(?:-lean)?\b",
+)
+
+STATIC_ALIAS_FORBIDDEN_PATTERNS: tuple[str, ...] = (
     r"\bastra\b",
     r"\bcarbon\b",
     r"\bfable\b",
@@ -46,8 +53,11 @@ STATIC_FORBIDDEN_PATTERNS: tuple[str, ...] = (
     r"\bopenai\b",
     r"\banthropic\b",
     r"\bgoogle\b",
-    r"\bgpt-[0-9][a-z0-9._-]*\b",
-    r"\bsol-(?:xhigh|high|medium)(?:-lean)?\b",
+)
+
+STATIC_FORBIDDEN_PATTERNS: tuple[str, ...] = (
+    *STATIC_COMPOUND_FORBIDDEN_PATTERNS,
+    *STATIC_ALIAS_FORBIDDEN_PATTERNS,
 )
 
 RUNTIME_FINGERPRINT_KEYS: frozenset[str] = frozenset(
@@ -103,8 +113,14 @@ TIMING_FINGERPRINT_KEYS: frozenset[str] = frozenset(
 
 _SEQ_KEY_RE = re.compile(r"^(?:[a-z][a-z0-9_]*_)?seq(?:_(?:id|num|no))?$", re.IGNORECASE)
 _TIMING_DYNAMIC_KEY_RE = re.compile(
-    r"^(?:(?:[a-z][a-z0-9_]*_)?(?:at|timestamp(?:_(?:ms|s|sec|seconds))?|epoch(?:_(?:ms|s|sec|seconds))?)"
+    r"^(?:(?:[a-z][a-z0-9_]*_)?(?:at|ts|clock(?:_(?:ms|s|sec|seconds|us|ns))?|"
+    r"(?:timestamp|epoch|unix_time|wall_time|event_time)(?:_(?:ms|s|sec|seconds|us|ns))?)"
     r"|(?:elapsed|duration)_(?:s|sec|seconds|ms|us|ns))$",
+    re.IGNORECASE,
+)
+_CLOCK_VALUE_KEY_RE = re.compile(
+    r"^(?:(?:[a-z][a-z0-9_]*_)?(?:(?:time|wall|deadline)(?:_(?:ms|s|sec|seconds|us|ns))?|"
+    r"curated|since|until|created|updated|started|finished|ended|completed))$",
     re.IGNORECASE,
 )
 
@@ -113,18 +129,23 @@ _RUNTIME_ID_RE = re.compile(
     r"(?P<page_run_sub>page-(?P<page_run>run-(?:stub-)?\d+(?:[.-]\d+)*)"
     r"(?:-(?P<page_run_task>task-(?:stub-)?\d+(?:-\d+)*)(?P<page_run_task_suf>(?:\.[A-Za-z0-9_-]+)*))?"
     r"(?P<page_run_suf>(?:\.[A-Za-z0-9_-]+)*))"
+    r"|(?P<page_defect>page-(?P<page_defect_id>defect-(?:stub-)?\d+(?:[.-]\d+)*)(?P<page_defect_suf>(?:\.[A-Za-z0-9_-]+)*))"
     r"|(?P<page_sub>page-(?P<page_kind>dec|task|ask|post)-(?P<page_num>(?:stub-)?\d+(?:-\d+)*)(?P<page_suf>(?:\.[A-Za-z0-9_-]+)*))"
     r"|(?P<page_plain>page-\d+(?:[.-]\d+)*)"
     r"|(?P<post_run_sub>post-(?P<post_run>run-(?:stub-)?\d+(?:[.-]\d+)*)"
     r"(?:-(?P<post_run_task>task-(?:stub-)?\d+(?:-\d+)*)(?P<post_run_task_suf>(?:\.[A-Za-z0-9_-]+)*))?"
     r"(?P<post_run_suf>(?:\.[A-Za-z0-9_-]+)*))"
+    r"|(?P<post_defect>post-(?P<post_defect_id>defect-(?:stub-)?\d+(?:[.-]\d+)*)(?P<post_defect_suf>(?:\.[A-Za-z0-9_-]+)*))"
     r"|(?P<post_sub>post-(?P<post_kind>dec|task|ask)-(?P<post_num>(?:stub-)?\d+(?:-\d+)*)(?P<post_sub_suf>(?:\.[A-Za-z0-9_-]+)*))"
+    r"|(?P<undo_dec>undo-(?P<undo_dec_id>dec-(?:stub-)?\d+(?:-\d+)*)(?P<undo_dec_suf>(?:\.[A-Za-z0-9_-]+)*))"
+    r"|(?P<idle_ask>idle-(?P<idle_ask_id>ask-(?:stub-)?\d+(?:-\d+)*)(?P<idle_ask_suf>(?:\.[A-Za-z0-9_-]+)*))"
     r"|(?P<run>run-(?:stub-)?\d+(?:[.-]\d+)*)(?:-(?P<run_task>task-(?:stub-)?\d+(?:-\d+)*)(?P<run_task_suf>(?:\.[A-Za-z0-9_-]+)*))?(?P<run_suf>(?:\.[A-Za-z0-9_-]+)*)"
     r"|(?P<task>task-(?:stub-)?\d+(?:-\d+)*)(?P<task_suf>(?:\.[A-Za-z0-9_-]+)*)"
     r"|(?P<dec>dec-(?:stub-)?\d+(?:-\d+)*)(?P<dec_suf>(?:\.[A-Za-z0-9_-]+)*)"
+    r"|(?P<defect>defect-(?:stub-)?\d+(?:[.-]\d+)*)(?P<defect_suf>(?:\.[A-Za-z0-9_-]+)*)"
     r"|(?P<ruling>ruling-(?:stub-)?\d+(?:[.-]\d+)*)"
-    r"|(?P<post>post-\d+(?:-\d+)*)(?P<post_suf>(?:\.[A-Za-z0-9_-]+)*)"
-    r"|(?P<ask>ask-\d+(?:-\d+)*)(?P<ask_suf>(?:\.[A-Za-z0-9_-]+)*)"
+    r"|(?P<post>post-(?:stub-)?\d+(?:-\d+)*)(?P<post_suf>(?:\.[A-Za-z0-9_-]+)*)"
+    r"|(?P<ask>ask-(?:stub-)?\d+(?:-\d+)*)(?P<ask_suf>(?:\.[A-Za-z0-9_-]+)*)"
     r"|(?P<ctx>ctx-op-\d+(?:[.-]\d+)*)"
     r")(?![A-Za-z0-9_])",
     re.IGNORECASE,
@@ -181,7 +202,14 @@ _NON_RUNTIME_SEQ_PREFIXES: frozenset[str] = frozenset(
         "utf-8",
         "utf8",
         "ascii",
+        "benchmark",
     }
+)
+_ORDINAL_OF_RE = re.compile(r"\s+of\s+\d+\b", re.IGNORECASE)
+_NON_RUNTIME_SEQ_UNITS_RE = re.compile(
+    r"\s+(?:bases?|bp|nt|residues?|aa|amino|codons?|kb|mb|gb|tb|"
+    r"bytes?|bits?|chars?|characters?|tokens?)\b",
+    re.IGNORECASE,
 )
 _NON_RUNTIME_SEQUENCE_SUFFIX_RE = re.compile(
     r"\s+(?:of|in|for|to|from|bases?|bp|nt|residues?|aa|amino|codons?|kb|mb|gb|tb|"
@@ -223,7 +251,8 @@ _FINGERPRINT_KEY_NAME = (
 )
 _DROPPED_SEQ_KEY_NAME = r"(?:run_id|runtime_decision_id|runtime_ruling_id|(?:[a-z][a-z0-9_]*_)?seq(?:_(?:id|num|no))?)"
 _TIMING_KEY_NAME = (
-    r"(?:(?:[a-z][a-z0-9_]*_)?(?:at|timestamp(?:_(?:ms|s|sec|seconds))?|epoch(?:_(?:ms|s|sec|seconds))?)"
+    r"(?:(?:[a-z][a-z0-9_]*_)?(?:at|ts|clock(?:_(?:ms|s|sec|seconds|us|ns))?|"
+    r"(?:timestamp|epoch|unix_time|wall_time|event_time)(?:_(?:ms|s|sec|seconds|us|ns))?)"
     r"|lag_seconds|mean_lag_seconds|wall_seconds|total_wall_seconds|median_wake_seconds|"
     r"event_span_seconds|elapsed_seconds|duration_seconds|elapsed_ms|duration_ms|"
     r"(?:elapsed|duration)_(?:s|sec|us|ns))"
@@ -246,11 +275,46 @@ _ISO_TIMESTAMP_RE = re.compile(
     rf"(?<![A-Za-z0-9_-]){_ISO_LITERAL}(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
-_EPOCH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])"
-    r"(?:(?:1[2-9]|20)\d{8}(?:\.\d+)?|(?:1[2-9]|20)\d{11}(?:\.\d+)?|"
-    r"(?:1[2-9]|20)\d{14}|(?:1[2-9]|20)\d{17}|1\.[2-9]\d*[eE]\+?0*(?:9|12))"
-    r"(?![A-Za-z0-9_-]|\.\d)"
+_EPOCH_CORE = (
+    r"(?:1[2-9]|20)\d{8}(?:\.\d+)?|(?:1[2-9]|20)\d{11}(?:\.\d+)?|"
+    r"(?:1[2-9]|20)\d{14}|(?:1[2-9]|20)\d{17}|(?:1\.[2-9]\d*|2\.0\d*)[eE]\+?0*(?:9|12)"
+)
+_EPOCH_RE = re.compile(rf"(?<![A-Za-z0-9_.-])(?:{_EPOCH_CORE})(?![A-Za-z0-9_-]|\.\d)")
+_EPOCH_FULL_RE = re.compile(rf"^(?:{_EPOCH_CORE})$")
+_EPOCH_BEFORE_STRICT_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_])(?:"
+    r"[a-z][a-z0-9_]*_(?:at|ts|clock|epoch|timestamp|time)(?:_(?:s|sec|seconds|ms|us|ns))?"
+    r"|(?:ts|clock|epoch|timestamp|unix_time|wall_time|event_time)(?:_(?:s|sec|seconds|ms|us|ns))?"
+    r"|unix(?:[\s_-]+(?:time(?:stamp)?|epoch|ts|s|sec|seconds|ms|us|ns))?"
+    r"|wall(?:[\s_-]+(?:clock|time|epoch))"
+    r"|deadline(?:_(?:s|sec|seconds|ms|us|ns))?|curated|utc|gmt"
+    r")(?:\\?[\"'])?\s*(?:[:=]\s*|\(\s*|[\s@])?(?:\\?[\"'])?$"
+    r"|(?:^|[^A-Za-z0-9_])(?:at|time(?:_(?:s|sec|seconds|ms|us|ns))?|t|"
+    r"created|updated|started|finished|ended|completed)(?:\\?[\"'])?\s*[:=]\s*(?:\\?[\"'])?$",
+    re.IGNORECASE,
+)
+_EPOCH_BEFORE_PREP_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9_])(?:at|since|until|time|ms|us|ns)\s*(?:\(\s*|\s+)(?:\\?[\"'])?$"
+    r"|@\s*(?:\\?[\"'])?$",
+    re.IGNORECASE,
+)
+_EPOCH_AFTER_CLOCK_RE = re.compile(
+    r"^(?:\\?[\"'])?\s*(?:"
+    r"(?:utc|gmt|pst|pdt|est|edt|cst|cdt|mst|mdt)\b"
+    r"|(?:s|sec|secs|seconds|ms|us|ns)?\s*(?:epoch|unix|timestamp)\b"
+    r")",
+    re.IGNORECASE,
+)
+_EPOCH_AFTER_MAGNITUDE_UNIT_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:rows?|bytes?|kb|mb|gb|tb|pb|bits?|chars?|characters?|tokens?|items?|records?|"
+    r"keys?|files?|objects?|photos?|requests?|queries?|ops?|entries?|events?|users?|"
+    r"devices?|packets?|messages?|chunks?|blocks?|pages?|lines?|pixels?|samples?|"
+    r"bps|kbps|mbps|gbps|qps|rps|iops)\b"
+    r"|/(?:s|sec|min|hr|hour|day)\b"
+    r"|%"
+    r")",
+    re.IGNORECASE,
 )
 _EMBEDDED_TASK_ID_EMPTY_RE = re.compile(
     r'(?P<q>\\?["\'])task_id(?P=q)\s*:\s*(?:null|None|(?P<vq>\\?["\'])\s*(?P=vq))',
@@ -419,17 +483,29 @@ def build_forbidden_regexes(
     *,
     models_file: Path = eval_run.MODELS_FILE,
 ) -> tuple[re.Pattern[str], ...]:
-    patterns: list[re.Pattern[str]] = [re.compile(p, re.IGNORECASE) for p in STATIC_FORBIDDEN_PATTERNS]
-    configs_map, default_judge, _ = eval_run.load_models(models_file)
+    configs_map, default_judge, prices_map = eval_run.load_models(models_file)
     dynamic_tokens = {
         *TARGET_CONFIGS,
         *(cfg.name for cfg in configs_map.values() if not cfg.from_profile),
         *(cfg.model for cfg in configs_map.values()),
+        *(k for k in prices_map if len(k) >= 3),
         default_judge.model,
         *(tok for tok in extra_tokens if tok and len(tok) >= 3),
     }
-    for tok in sorted(dynamic_tokens, key=len, reverse=True):
-        patterns.append(re.compile(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", re.IGNORECASE))
+    compound_dynamic = sorted(
+        (tok for tok in dynamic_tokens if any(ch in tok for ch in "-._/")),
+        key=lambda t: (-len(t), t),
+    )
+    simple_dynamic = sorted(
+        (tok for tok in dynamic_tokens if not any(ch in tok for ch in "-._/")),
+        key=lambda t: (-len(t), t),
+    )
+    patterns: list[re.Pattern[str]] = [
+        *(re.compile(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", re.IGNORECASE) for tok in compound_dynamic),
+        *(re.compile(p, re.IGNORECASE) for p in STATIC_COMPOUND_FORBIDDEN_PATTERNS),
+        *(re.compile(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", re.IGNORECASE) for tok in simple_dynamic),
+        *(re.compile(p, re.IGNORECASE) for p in STATIC_ALIAS_FORBIDDEN_PATTERNS),
+    ]
     return tuple(patterns)
 
 
@@ -470,12 +546,41 @@ def _is_unix_epoch_number(value: int | float) -> bool:
     )
 
 
+def _is_epoch_value(value: Any) -> bool:
+    if isinstance(value, int | float):
+        return _is_unix_epoch_number(value)
+    if isinstance(value, str):
+        return bool(_EPOCH_FULL_RE.fullmatch(value.strip()))
+    return False
+
+
+def _is_clock_value_key(key: str) -> bool:
+    return bool(_CLOCK_VALUE_KEY_RE.match(key))
+
+
+def _has_epoch_clock_context(text: str, match: re.Match[str]) -> bool:
+    before = text[max(0, match.start() - 48) : match.start()]
+    after = text[match.end() : match.end() + 32]
+    if _EPOCH_BEFORE_STRICT_RE.search(before):
+        return True
+    if _EPOCH_AFTER_CLOCK_RE.match(after):
+        return True
+    if _EPOCH_BEFORE_PREP_RE.search(before) and not _EPOCH_AFTER_MAGNITUDE_UNIT_RE.match(after):
+        return True
+    return False
+
+
 def _is_benign_prose_seq(text: str, match: re.Match[str]) -> bool:
     token = match.group(0).lower()
     prev_match = _PRECEDING_WORD_RE.search(text, 0, match.start())
     prev_word = prev_match.group(1).lower() if prev_match else ""
     if prev_word == "gnu" and re.match(r"^seq\s", token):
         return True
+    if re.match(r"^seq\s+\d+$", token):
+        if prev_word in _NON_RUNTIME_SEQ_PREFIXES:
+            return True
+        if _ORDINAL_OF_RE.match(text, match.end()) or _NON_RUNTIME_SEQ_UNITS_RE.match(text, match.end()):
+            return True
     if re.match(r"^sequence\s+\d+$", token):
         if prev_word in _NON_RUNTIME_SEQ_PREFIXES:
             return True
@@ -497,8 +602,9 @@ def _is_dropped_key(key: str) -> bool:
 class _RuntimeFingerprintSanitizer:
     """Packet-local sanitizer assigning stable aliases to runtime IDs while stripping sequences and timing."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, forbidden: Sequence[re.Pattern[str]] = ()) -> None:
         self._aliases: dict[str, dict[str, str]] = {}
+        self._forbidden = forbidden
 
     def _alias(self, kind: str, stem: str) -> str:
         table = self._aliases.setdefault(kind, {})
@@ -510,12 +616,15 @@ class _RuntimeFingerprintSanitizer:
     def _sanitize_suffix(self, suffix: str, *, strip_numeric: bool = False) -> str:
         if not suffix:
             return ""
+        replaced = _RUNTIME_ID_RE.sub(self._replace_runtime_id, suffix)
         parts: list[str] = []
-        for seg in suffix.split(".")[1:]:
-            if strip_numeric and seg.isdigit():
+        prev = ""
+        for seg in replaced.split(".")[1:]:
+            if strip_numeric and seg.isdigit() and prev.lower() != "check":
                 parts.append("[SEQ]")
             else:
                 parts.append(self._sanitize_plain_text(seg))
+            prev = seg
         return "." + ".".join(parts)
 
     def _replace_run_ref(self, run_stem: str, run_task: str | None, run_task_suf: str, run_suf: str) -> str:
@@ -537,6 +646,10 @@ class _RuntimeFingerprintSanitizer:
                 match.group("page_run_suf") or "",
             )
             return f"page-{inner}"
+        if match.group("page_defect"):
+            inner = self._alias("defect", match.group("page_defect_id"))
+            suf = self._sanitize_suffix(match.group("page_defect_suf") or "", strip_numeric=True)
+            return f"page-{inner}{suf}"
         if match.group("page_sub"):
             kind = match.group("page_kind").lower()
             num = match.group("page_num").lower()
@@ -553,6 +666,10 @@ class _RuntimeFingerprintSanitizer:
                 match.group("post_run_suf") or "",
             )
             return f"post-{inner}"
+        if match.group("post_defect"):
+            inner = self._alias("defect", match.group("post_defect_id"))
+            suf = self._sanitize_suffix(match.group("post_defect_suf") or "", strip_numeric=True)
+            return f"post-{inner}{suf}"
         if match.group("post_sub"):
             kind = match.group("post_kind").lower()
             num = match.group("post_num").lower()
@@ -561,6 +678,14 @@ class _RuntimeFingerprintSanitizer:
             if raw_suf and not all(seg.isdigit() for seg in raw_suf.split(".")[1:]):
                 return f"post-{inner}{self._sanitize_suffix(raw_suf, strip_numeric=True)}"
             return f"post-{inner}"
+        if match.group("undo_dec"):
+            inner = self._alias("dec", match.group("undo_dec_id"))
+            suf = self._sanitize_suffix(match.group("undo_dec_suf") or "", strip_numeric=True)
+            return f"undo-{inner}{suf}"
+        if match.group("idle_ask"):
+            inner = self._alias("ask", match.group("idle_ask_id"))
+            suf = self._sanitize_suffix(match.group("idle_ask_suf") or "", strip_numeric=True)
+            return f"idle-{inner}{suf}"
         if match.group("run"):
             return self._replace_run_ref(
                 match.group("run"),
@@ -576,6 +701,10 @@ class _RuntimeFingerprintSanitizer:
             dec_alias = self._alias("dec", match.group("dec"))
             suf = self._sanitize_suffix(match.group("dec_suf") or "", strip_numeric=True)
             return f"{dec_alias}{suf}"
+        if match.group("defect"):
+            defect_alias = self._alias("defect", match.group("defect"))
+            suf = self._sanitize_suffix(match.group("defect_suf") or "", strip_numeric=True)
+            return f"{defect_alias}{suf}"
         if match.group("ruling"):
             return self._alias("ruling", match.group("ruling"))
         if match.group("post"):
@@ -597,7 +726,10 @@ class _RuntimeFingerprintSanitizer:
             )
         cleaned = _PROSE_TIMING_RE.sub("[REDACTED-TIMING]", cleaned)
         cleaned = _ISO_TIMESTAMP_RE.sub("[REDACTED-TIMING]", cleaned)
-        return _EPOCH_RE.sub("[REDACTED-TIMING]", cleaned)
+        return _EPOCH_RE.sub(
+            lambda m, src=cleaned: "[REDACTED-TIMING]" if _has_epoch_clock_context(src, m) else m.group(0),
+            cleaned,
+        )
 
     def _replace_embedded_numeric_task_id(self, match: re.Match[str]) -> str:
         q = match.group("q")
@@ -607,7 +739,8 @@ class _RuntimeFingerprintSanitizer:
         return f"{q}task{q}: {vq}{alias}{vq}"
 
     def _sanitize_plain_text(self, text: str) -> str:
-        cleaned = _EMBEDDED_TASK_ID_EMPTY_RE.sub("[REDACTED-SEQ]", text)
+        cleaned = scrub_identity(text, self._forbidden) if self._forbidden else text
+        cleaned = _EMBEDDED_TASK_ID_EMPTY_RE.sub("[REDACTED-SEQ]", cleaned)
         cleaned = _EMBEDDED_TASK_ID_NUM_RE.sub(self._replace_embedded_numeric_task_id, cleaned)
         cleaned = _EMBEDDED_TASK_ID_KEY_RE.sub(lambda m: f"{m.group('q')}task{m.group('q')}:", cleaned)
         cleaned = _EMBEDDED_SEQ_KEY_VALUE_RE.sub("[REDACTED-SEQ]", cleaned)
@@ -665,8 +798,6 @@ class _RuntimeFingerprintSanitizer:
     def sanitize_value(self, value: Any) -> Any:
         if isinstance(value, str):
             return self.sanitize_text(value)
-        if isinstance(value, int | float) and _is_unix_epoch_number(value):
-            return "[REDACTED-TIMING]"
         if isinstance(value, Mapping):
             entries: list[tuple[int, str, int, str, Any]] = []
             for idx, (k, v) in enumerate(value.items()):
@@ -691,7 +822,11 @@ class _RuntimeFingerprintSanitizer:
                     elif out["task"] != alias_val:
                         out["task_alias"] = alias_val
                     continue
-                out[self.sanitize_text(raw_key)] = self.sanitize_value(raw_val)
+                sanitized_key = self.sanitize_text(raw_key)
+                if _is_clock_value_key(raw_key) and _is_epoch_value(raw_val):
+                    out[sanitized_key] = "[REDACTED-TIMING]"
+                else:
+                    out[sanitized_key] = self.sanitize_value(raw_val)
             return out
         if isinstance(value, list | tuple):
             return [self.sanitize_value(v) for v in value]
@@ -722,13 +857,19 @@ def find_runtime_sequence_leaks(text: str) -> list[str]:
 
 
 def find_timing_fingerprint_leaks(text: str) -> list[str]:
-    """Return any exact timing fingerprint keys, timing assignments, ISO timestamps, or raw epochs in ``text``."""
+    """Return any timing fingerprint keys, timing assignments, ISO timestamps, or clock-context epochs in ``text``."""
     found: list[str] = []
-    for pattern in (TIMING_FINGERPRINT_KEY_RE, _PROSE_TIMING_RE, _ISO_TIMESTAMP_RE, _EPOCH_RE):
+    for pattern in (TIMING_FINGERPRINT_KEY_RE, _PROSE_TIMING_RE, _ISO_TIMESTAMP_RE):
         for match in pattern.finditer(text):
             token = match.group(0)
             if token not in found:
                 found.append(token)
+    for match in _EPOCH_RE.finditer(text):
+        if not _has_epoch_clock_context(text, match):
+            continue
+        token = match.group(0)
+        if token not in found:
+            found.append(token)
     return found
 
 
@@ -875,7 +1016,7 @@ def render_anonymous_prompt(
     blind_id: str,
     forbidden: Sequence[re.Pattern[str]],
 ) -> str:
-    sanitizer = _RuntimeFingerprintSanitizer()
+    sanitizer = _RuntimeFingerprintSanitizer(forbidden=forbidden)
     good_lines = [f"{i + 1}. {item}" for i, item in enumerate(case.good)]
     bad_lines = [f"{i + 1}. {item}" for i, item in enumerate(case.bad)]
     actions_text = scrub_identity(render_coordinator_actions(case, trace.events, sanitizer=sanitizer), forbidden)
