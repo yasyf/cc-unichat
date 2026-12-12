@@ -96,11 +96,11 @@ def test_a_typed_amount_replaces_the_raise_the_owner_tapped() -> None:
     assert summary(story.state, story.at)["ceilings"]["other"][1] == 1.0
 
 
-def test_meta_keeps_its_share_of_a_raised_ceiling() -> None:
+def test_product_rank_raise_does_not_increase_meta_allowance_without_meta_authorization() -> None:
     story = capped()
     raised = next(story.state.of(Raise))
     story("decision.answered", raised.id, answer="Raise $2,500 today")
-    assert summary(story.state, story.at)["ceilings"]["meta"][1] == pytest.approx(0.15 * 2501)
+    assert summary(story.state, story.at)["ceilings"]["meta"][1] == pytest.approx(0.15 * 1.0)
 
 
 def test_a_kept_stop_holds_runs_until_the_next_day_in_the_owners_timezone() -> None:
@@ -157,7 +157,7 @@ def test_no_run_starts_over_its_ranks_ceiling_and_meta_never_over_its_share_unde
                 assert spent[rank] < limits[rank] + raised[rank], (seed, event, run.id)
                 if run.lane == META:
                     meta_rank = oracle_rank(state, META)
-                    assert meta < 0.15 * (limits[meta_rank] + raised[meta_rank]) + raised["meta"], (seed, event)
+                    assert meta < 0.15 * limits[meta_rank] + raised["meta"], (seed, event)
                 started += 1
             stopped += sum(1 for r in state.of(Run) if r.held and not getattr(prior.subjects.get(r.id), "held", None))
             prior = state
@@ -578,14 +578,18 @@ def test_day_scoped_meta_ceiling_replaces_525_plus_525_with_1300_today_and_retur
     story("run.ended", held1, outcome="ok", dollars=525.0)
     assert summary(story.state, story.at)["ceilings"]["meta"] == pytest.approx([1050.0, 1050.0])
 
-    # Next meta run is held at 1050; applying day-scoped 1300 releases it immediately without double counting.
+    # Next meta run is held at 1050 (second overrun opens ONE fresh card); applying day-scoped 1300 supersedes it
+    # and releases held2 immediately without double counting.
     story("task", meta_ask, brief="meta task 2")
     held2 = f"run-{story.state.seq}"
     assert story.state[held2].held is not None and story.state[held2].wait == until(BUDGET)
+    second_overrun = [r for r in story.state.live(Raise) if r.key == "meta" and r.day == "2026-12-11"]
+    assert len(second_overrun) == 1 and second_overrun[0].id != raised.id
 
     story.at = datetime(2026, 12, 11, 15, 2, tzinfo=ZoneInfo(la)).timestamp()
     effects = story("budget.ceiling", BUDGET, ceiling=1300.0, source="owner-note-4be6ff0", day="2026-12-11")
     assert [e.data["run"] for e in effects if e.kind == "run.start"] == [held2]
+    assert not story.state[second_overrun[0].id].open and story.state[second_overrun[0].id].closed == "superseded"
     assert ceiling(story.state, "meta", story.at) == pytest.approx(1300.0)
     assert ceiling(story.state, "2", story.at) == pytest.approx(3500.0)
     assert story.state[BUDGET].meta == pytest.approx(0.15)
@@ -634,13 +638,14 @@ def test_day_scoped_meta_ceiling_replaces_525_plus_525_with_1300_today_and_retur
     story("budget.configured", BUDGET, **cfg)
     story("task", meta_ask, brief="meta task 3c")
     card_raises = [r for r in story.state.of(Raise) if r.key == "meta" and r.day == "2026-12-11" and r.label]
-    assert [r.id for r in card_raises] == [raised.id, live_raises[0].id]
+    assert [r.id for r in card_raises] == [raised.id, second_overrun[0].id, live_raises[0].id]
 
     # Answering the new card with Keep the stop also suppresses duplicates for the rest of today.
     story("decision.answered", live_raises[0].id, answer=KEEP)
     story("task", meta_ask, brief="meta task 3d")
     assert [r.id for r in story.state.of(Raise) if r.key == "meta" and r.day == "2026-12-11" and r.label] == [
         raised.id,
+        second_overrun[0].id,
         live_raises[0].id,
     ]
 
@@ -819,7 +824,7 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
     from cc_unichat import pages, reduce, web
 
     la = "America/Los_Angeles"
-    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la, "channel": "C1"}
     t0 = datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo(la)).timestamp()
     story = Story()
     story.at = t0
@@ -847,7 +852,7 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
     held1 = f"run-{story.state.seq}"
     raise1 = next(r for r in story.state.live(Raise) if r.key == "meta")
     card1 = next(p for p in story.state.of(Post) if p.about == raise1.id)
-    story("post.published", card1.id, ref=f"web/{META}/{card1.id}")
+    story("post.published", card1.id, ref="https://t.slack.com/archives/C1/p1000000000000001")
     story("decision.answered", raise1.id, answer=raise1.label)
     assert ceiling(story.state, "meta", story.at) == pytest.approx(1575.0)
     assert reduce.undo_until(story.state, raise1.id) is not None
@@ -868,9 +873,10 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
     story("task", meta_ask, brief="still under 1575")
     assert [r for r in story.state.live(Raise) if r.key == "meta"] == []
 
-    # Finding 2: synthetic closed Raises with empty label stay scoped to lane-meta while omitted from page rows/queue.
+    # Finding 2: synthetic closed Raises stay scoped to lane-meta while omitted from page/decision views.
     assert story.state[override1].lane == META and lane_of(story.state, override1) == META
-    assert web.item_row(story.state, override1, story.at)["lane"] == META
+    assert web.item_row(story.state, override1, story.at) is None
+    assert web.href(story.state, override1) == ""
     page_view = pages.view(story.state, f"page-{META}", story.at)
     for bid, row in page_view["rows"].items():
         assert override1 not in [i["id"] for i in row["items"]]
@@ -879,6 +885,8 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
             assert raise1.id in [d["id"] for d in row["decisions"]]
     empty_lane_row = pages.rows(story.state, {"kind": "cards", "scope": "lane:"}, story.at, {}, {}, {})
     assert override1 not in [i["id"] for i in empty_lane_row["items"]]
+    named_row = pages.rows(story.state, {"kind": "cards", "items": [override1]}, story.at, {}, {}, {})
+    assert named_row["items"] == [] and named_row["decisions"] == []
     dash = web.project(story.state, story.at)
     assert override1 not in dash["decisions"] and all(q["id"] != override1 for q in dash["queue"])
     for row in dash["pages"][f"page-{META}"]["rows"].values():
@@ -886,29 +894,29 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
         assert override1 not in [d["id"] for d in row["decisions"]]
 
     # Finding 3: a distinct new same-day ceiling invalidates outstanding undo on superseded same-day Raises,
-    # redrawing only published non-draft decision cards (matching reduce.fired for Undo) and resuming held work.
+    # redrawing only published non-draft Slack decision cards (matching reduce.fired for Undo) and resuming held work.
     note_doc = {"blocks": [{"kind": "text", "text": "note about raise"}]}
     story.state = story.state.put(
-        Post(id="post-note", wait=None, about=raise1.id, channel=f"web/{META}", doc=note_doc, at=t0, ref="web/m/n"),
+        Post(id="post-note", wait=None, about=raise1.id, channel="C1", doc=note_doc, at=t0, ref="C1/n"),
         Post(
             id="post-draft",
             wait=None,
             about=raise1.id,
-            channel=f"web/{META}",
+            channel="C1",
             doc=card1.doc,
             at=t0,
-            ref="web/m/d",
+            ref="C1/d",
             draft=True,
         ),
-        Post(id="post-unpub", wait=None, about=raise1.id, channel=f"web/{META}", doc=card1.doc, at=t0),
+        Post(id="post-unpub", wait=None, about=raise1.id, channel="C1", doc=card1.doc, at=t0),
         Post(
             id="post-folded",
             wait=None,
             about=raise1.id,
-            channel=f"web/{META}",
+            channel="C1",
             doc=card1.doc,
             at=t0,
-            ref="web/m/f",
+            ref="C1/f",
             folded=True,
         ),
     )
@@ -932,7 +940,7 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
     assert story.state[held_keep].held is not None and story.state[held_keep].wait == until(BUDGET)
     raise2 = next(r for r in story.state.live(Raise) if r.key == "meta")
     card2 = next(p for p in story.state.of(Post) if p.about == raise2.id)
-    story("post.published", card2.id, ref=f"web/{META}/{card2.id}")
+    story("post.published", card2.id, ref="https://t.slack.com/archives/C1/p1000000000000002")
     story("decision.answered", raise2.id, answer=KEEP)
     assert reduce.undo_until(story.state, raise2.id) is not None
     assert story.state[held_keep].held is not None
@@ -1104,7 +1112,7 @@ def test_meta_ceiling_repeat_detection_keys_on_source_across_day_and_handles_con
     from cc_unichat import daemon, reduce
 
     la = "America/Los_Angeles"
-    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la, "channel": "C1"}
     t0 = datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo(la)).timestamp()
     story = Story()
     story.at = t0
@@ -1144,7 +1152,7 @@ def test_meta_ceiling_repeat_detection_keys_on_source_across_day_and_handles_con
     story("task", meta_ask, brief="hit 2400")
     raise_c = next(r for r in story.state.live(Raise) if r.key == "meta")
     card_c = next(p for p in story.state.of(Post) if p.about == raise_c.id)
-    story("post.published", card_c.id, ref=f"web/{META}/{card_c.id}")
+    story("post.published", card_c.id, ref="https://t.slack.com/archives/C1/p1000000000000003")
     story("decision.answered", raise_c.id, answer=raise_c.label)
     assert ceiling(story.state, "meta", story.at) == pytest.approx(2925.0)
     assert reduce.undo_until(story.state, raise_c.id) is not None
@@ -1456,14 +1464,17 @@ def test_meta_raise_spend_changing_before_tap_and_unrelated_constraints() -> Non
     r0_card = next(r for r in r2_first.state.live(Raise) if r.key == "0")
     r2_first("decision.answered", r0_card.id, answer=r0_card.label)
     assert [r.key for r in r2_first.state.live(Raise)] == ["2"]
-    # Approving rank-2 clears rank-2 -> held_f is now held solely by meta ($1400 >= $400) -> ONE meta card opens.
+    # Approving rank-2 clears rank-2 -> held_f is now held solely by meta ($1400 >= $400) -> ONE meta card opens
+    # with explicit per-$525 increment (product rank raise does NOT double meta's increment to $1050).
     r2_card = next(r for r in r2_first.state.live(Raise) if r.key == "2")
     r2_first("decision.answered", r2_card.id, answer=r2_card.label)
     assert [r.key for r in r2_first.state.live(Raise)] == ["meta"]
     meta_after_r2 = next(r for r in r2_first.state.live(Raise) if r.key == "meta")
-    # Allowance is now 0.15 * 7000 = $1050 -> $400 + $1050 = $1450 > $1400.
-    assert meta_after_r2.amount == pytest.approx(1050.0) and _raise_detail(meta_after_r2) == "Waiting runs start now."
-    fxf = r2_first("decision.answered", meta_after_r2.id, answer=meta_after_r2.label)
+    assert meta_after_r2.amount == pytest.approx(525.0) and "start now" not in _raise_detail(meta_after_r2).lower()
+    r2_first("decision.answered", meta_after_r2.id, answer=meta_after_r2.label)
+    meta_step2 = next(r for r in r2_first.state.live(Raise) if r.key == "meta")
+    assert meta_step2.amount == pytest.approx(525.0) and _raise_detail(meta_step2) == "Waiting runs start now."
+    fxf = r2_first("decision.answered", meta_step2.id, answer=meta_step2.label)
     assert held_f in [e.data["run"] for e in fxf if e.kind == "run.start"]
 
     # 5) Held work stopped before tap while owner is live -> no unsolicited follow-up card.
@@ -1505,7 +1516,7 @@ def test_meta_raise_undo_withdraws_followup_refreshes_copy_and_cannot_reverse_lo
     from cc_unichat import reduce
 
     la = "America/Los_Angeles"
-    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la, "channel": "C1"}
     t0 = datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo(la)).timestamp()
     story = Story()
     story.at = t0
@@ -1520,13 +1531,13 @@ def test_meta_raise_undo_withdraws_followup_refreshes_copy_and_cannot_reverse_lo
     story("budget.ceiling", BUDGET, ceiling=400.0, source="auth-400", day="2026-12-11")
     r1 = next(r for r in story.state.live(Raise) if r.key == "meta")
     p1 = next(p for p in story.state.of(Post) if p.about == r1.id)
-    story("post.published", p1.id, ref=f"web/{META}/{p1.id}")
+    story("post.published", p1.id, ref="https://t.slack.com/archives/C1/p1000000000000011")
 
     # Approve R1 -> $925, R2 opens. Publish R2, then Undo R1 -> R2 withdrawn, R1 sole open card at $400.
     story("decision.answered", r1.id, answer=r1.label)
     r2 = next(r for r in story.state.live(Raise) if r.key == "meta")
     p2 = next(p for p in story.state.of(Post) if p.about == r2.id)
-    story("post.published", p2.id, ref=f"web/{META}/{p2.id}")
+    story("post.published", p2.id, ref="https://t.slack.com/archives/C1/p1000000000000012")
     undo_fx = story("decision.undone", r1.id)
     assert ceiling(story.state, "meta", story.at) == pytest.approx(400.0)
     assert not story.state[r2.id].open and story.state[r2.id].closed == "superseded"
@@ -1539,7 +1550,7 @@ def test_meta_raise_undo_withdraws_followup_refreshes_copy_and_cannot_reverse_lo
     story("decision.answered", r1.id, answer=r1.label)
     r3 = next(r for r in story.state.live(Raise) if r.key == "meta")
     p3 = next(p for p in story.state.of(Post) if p.about == r3.id)
-    story("post.published", p3.id, ref=f"web/{META}/{p3.id}")
+    story("post.published", p3.id, ref="https://t.slack.com/archives/C1/p1000000000000013")
     assert r3.id not in (r1.id, r2.id) and ceiling(story.state, "meta", story.at) == pytest.approx(925.0)
 
     # Approve R3 -> $1,450 releases held work; out-of-order Undo (R1 then R3) refreshes card copy accurately.
@@ -1619,26 +1630,29 @@ def test_review_125436_setting_meta_or_tapping_raise_when_product_hits_ceiling_n
     assert "start now" not in _raise_detail(r2_live[0]).lower() and "$7,000.00" in _raise_detail(r2_live[0])
     assert any(e.kind == "publish" and s.state[e.data["post"]].about == r2_live[0].id for e in fx300)
 
-    # Raising rank-2 -> $7000 reveals meta ($300 vs $1400) -> ONE meta card (+$1050 -> $1350, still waits!).
+    # Raising rank-2 -> $7000 reveals meta ($300 vs $1400) -> ONE meta card (+$525 -> $825, still waits!).
     s("decision.answered", r2_live[0].id, answer=r2_live[0].label)
     m1 = [r for r in s.state.live(Raise) if r.key == "meta"]
-    assert len(m1) == 1 and m1[0].amount == pytest.approx(1050.0)
-    assert "start now" not in _raise_detail(m1[0]).lower() and "$1,350.00" in _raise_detail(m1[0])
+    assert len(m1) == 1 and m1[0].amount == pytest.approx(525.0)
+    assert "start now" not in _raise_detail(m1[0]).lower() and "$825.00" in _raise_detail(m1[0])
 
-    # Undoing rank-2 withdraws the stale $1050 meta card and restores rank-2 as sole open card (not promising start).
+    # Undoing rank-2 withdraws the stale meta card and restores rank-2 as sole open card (not promising start).
     s("decision.undone", r2_live[0].id)
     assert not s.state[m1[0].id].open and s.state[m1[0].id].closed == "superseded"
     assert [r.id for r in s.state.live(Raise)] == [r2_live[0].id]
     assert "start now" not in _raise_detail(s.state[r2_live[0].id]).lower()
 
-    # Re-approve rank-2 -> meta +$1050 ($1350) -> meta +$1050 ($2400 > $1400) releases held work.
+    # Re-approve rank-2 -> three explicit $525 increments ($300 -> $825 -> $1350 -> $1875 > $1400) release held work.
     s("decision.answered", r2_live[0].id, answer=r2_live[0].label)
     m2 = next(r for r in s.state.live(Raise) if r.key == "meta")
-    assert "start now" not in _raise_detail(m2).lower()
+    assert "start now" not in _raise_detail(m2).lower() and "$825.00" in _raise_detail(m2)
     s("decision.answered", m2.id, answer=m2.label)
     m3 = next(r for r in s.state.live(Raise) if r.key == "meta")
-    assert _raise_detail(m3) == "Waiting runs start now."
-    fx_go = s("decision.answered", m3.id, answer=m3.label)
+    assert "start now" not in _raise_detail(m3).lower() and "$1,350.00" in _raise_detail(m3)
+    s("decision.answered", m3.id, answer=m3.label)
+    m4 = next(r for r in s.state.live(Raise) if r.key == "meta")
+    assert _raise_detail(m4) == "Waiting runs start now."
+    fx_go = s("decision.answered", m4.id, answer=m4.label)
     assert held in [e.data["run"] for e in fx_go if e.kind == "run.start"]
     assert list(s.state.live(Raise)) == []
 

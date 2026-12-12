@@ -197,7 +197,8 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
         return {"kind": "change"} | change_row(state, s, lane_names(state))
     if isinstance(s, Run):
         return {"kind": "run"} | run_row(state, s, lane_names(state), pages.produced(state))
-    return {"kind": "decision"} | decision_row(state, s, at, pages.posts_by(state)) if isinstance(s, Decision) else None
+    dec = isinstance(s, Decision) and not (isinstance(s, spend.Raise) and not s.label)
+    return {"kind": "decision"} | decision_row(state, s, at, pages.posts_by(state)) if dec else None
 
 
 def citation(state: State, s: Ruling | Record) -> dict[str, Any]:
@@ -413,6 +414,8 @@ def href(state: State, target: str) -> str:
     """Where a reference opens on the dashboard: the exact view of the subject, never Slack."""
     if isinstance(s := state.subjects.get(target), Post):
         return href(state, s.about)
+    if isinstance(s, spend.Raise) and not s.label:
+        return ""
     if isinstance(s, Decision) or (isinstance(s, Change) and s.approval and state[s.approval].open):
         return f"#/queue/{s.id if isinstance(s, Decision) else s.approval}"
     if isinstance(s, Lane):

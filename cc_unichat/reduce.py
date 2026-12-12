@@ -200,17 +200,17 @@ def addressed(
 
 
 def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None = None) -> Result:
-    effects, sub = [], state.subjects.get(about)
-    posts = [p for p in state.of(Post) if p.about == about and not (p.draft or p.gone) and (p.ref or not p.folded)]
-    for drawn in posts:
+    sub, live, pend = state.subjects.get(about), [], []
+    for p in state.of(Post):
+        if p.about != about or p.draft or p.gone or not (p.ref or (p.open and not p.folded)):
+            continue
         if doc is not None:
-            if isinstance(sub, Decision) and not is_card(drawn, sub):
+            if isinstance(sub, Decision) and not is_card(p, sub):
                 continue
-            tail = [b for b in drawn.doc["blocks"] if b.get("kind") == "status"]
-            drawn = replace(drawn, doc={**doc, "blocks": [*doc["blocks"], *tail]})
-        state, more = publish(state, event, drawn)
-        effects += more
-    return state, effects
+            tail = [b for b in p.doc["blocks"] if b.get("kind") == "status"]
+            p = replace(p, doc={**doc, "blocks": [*doc["blocks"], *tail]})
+        (live if p.ref else pend).append(p)
+    return sync_posts(state.put(*pend) if pend else state, event, live)
 
 
 def replace_card(state: State, event: Event, dec: Decision, doc: Mapping[str, Any]) -> Result:
@@ -243,7 +243,8 @@ def put_decision(state: State, event: Event, decision: Decision) -> State:
 def sync_posts(state: State, event: Event, posts: Collection[Post]) -> Result:
     effects: list[Effect] = []
     for post in posts:
-        state, more = publish(state, event, post) if post.ref else (state.put(replace(post, wait=None)), [])
+        live = bool(post.ref) and not post.where.startswith(WEB)
+        state, more = publish(state, event, post) if live else (state.put(replace(post, wait=None)), [])
         effects += more
     return state, effects
 
@@ -256,6 +257,9 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
     decision = isinstance(s := state[id], Decision)
     updated = replace(s, wait=None, closed=why, closed_at=event.at) if decision else replace(s, wait=None)
     state = put_decision(state, event, updated) if decision else state.put(updated)
+    if decision and isinstance(a := state.subjects.get(s.ask or ""), Ask) and a.open and id in a.wait.until:
+        w = Wait(on := a.wait.until - {id}, a.wait.deadline, a.wait.owner or not (on or a.wait.deadline is not None))
+        state = state.put(replace(a, wait=w))
     posts = [p for p in state.of(Post) if p.about == id and not p.gone]
     return sync_posts(state, event, posts) if decision else fold_posts(state, event, posts)
 
