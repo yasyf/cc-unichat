@@ -1,0 +1,496 @@
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from evals.drives import (
+    MAX_MATCHED_JUDGE_CALLS,
+    PILOT_BUDGET_CEILING_USD,
+    ActualSpend,
+    ArmWorstCaseEstimate,
+    MatchedGroup,
+    PilotBudgetGate,
+    build_staged_pilot_plan,
+    evaluate_staged_pilot_budget,
+    load_drive_cases,
+)
+
+FOUR_ARMS: tuple[str, ...] = ("astra:medium", "astra:high", "carbon:high", "fable:high")
+
+
+def uniform_estimates(
+    run_usd: float,
+    judge_usd: float | None,
+    retry_usd: float,
+) -> dict[str, ArmWorstCaseEstimate]:
+    return {
+        arm: ArmWorstCaseEstimate(arm=arm, run_usd=run_usd, judge_usd=judge_usd, retry_usd=retry_usd)
+        for arm in FOUR_ARMS
+    }
+
+
+def uneven_estimates(
+    by_arm: dict[str, tuple[float, float, float]],
+) -> dict[str, ArmWorstCaseEstimate]:
+    return {
+        arm: ArmWorstCaseEstimate(arm=arm, run_usd=run, judge_usd=judge, retry_usd=retry)
+        for arm, (run, judge, retry) in by_arm.items()
+    }
+
+
+def test_budget_gate_enforces_hard_1250_ceiling_across_smoke_judges_retries_and_reservations() -> None:
+    cases = load_drive_cases()
+    staged = build_staged_pilot_plan(cases)
+    smoke = staged.smoke_group()
+    assert smoke is not None
+    groups = staged.matched_groups()
+    assert len(groups) == 8
+
+    gate = PilotBudgetGate(
+        staged.match_plan.arm_keys,
+        planned_group_ids=[g.group_id for g in groups],
+    )
+    assert gate.ceiling_usd == PILOT_BUDGET_CEILING_USD == 1250.0
+    assert gate.max_judge_calls == MAX_MATCHED_JUDGE_CALLS == 48
+    assert gate.live_execution_authorized is False
+
+    # 1. Admit smoke batch (4 arms x ($20 run + $5 retry) = $100 reserved, 0 matched judge calls)
+    smoke_est = uniform_estimates(run_usd=20.0, judge_usd=None, retry_usd=5.0)
+    smoke_dec = gate.admit_smoke(smoke, smoke_est)
+    assert smoke_dec.admitted is True
+    assert smoke_dec.worst_case_usd == 100.0
+    assert gate.reserved_usd == 100.0
+    assert gate.remaining_usd == 1150.0
+    assert gate.committed_judge_calls == 0
+
+    # Settle smoke with actual spend including smoke retry ($75 smoke + $15 retry = $90)
+    gate.settle(smoke.group_id, smoke_usd=75.0, retries_usd=15.0)
+    assert gate.spent_usd == 90.0
+    assert gate.reserved_usd == 0.0
+    assert gate.remaining_usd == 1160.0
+
+    # 2. Admit groups 1 and 2 concurrently (each worst-case $400 = 4 arms x ($70 run + $15 judge + $15 retry))
+    group_est = uniform_estimates(run_usd=70.0, judge_usd=15.0, retry_usd=15.0)
+    d1 = gate.admit_group(groups[0], group_est)
+    assert d1.admitted is True
+    assert d1.worst_case_usd == 400.0
+    assert gate.committed_usd == 490.0
+    assert gate.committed_judge_calls == 8
+
+    d2 = gate.admit_group(groups[1], group_est)
+    assert d2.admitted is True
+    assert gate.committed_usd == 890.0
+    assert gate.remaining_usd == 360.0
+    assert gate.committed_judge_calls == 16
+
+    # 3. Group 3 ($400) MUST be refused while Groups 1 and 2 reservations are still outstanding ($890 + $400 = $1290)
+    d3_blocked = gate.admit_group(groups[2], group_est)
+    assert d3_blocked.admitted is False
+    assert d3_blocked.reasons == ("budget_ceiling_exceeded",)
+    assert gate.committed_usd == 890.0
+    assert gate.committed_judge_calls == 16
+
+    # 4. Also reserve an out-of-band retry ($60) while groups 1 & 2 are still outstanding -> committed $950
+    retry_dec = gate.reserve_retry("retry-judge-g1", 60.0)
+    assert retry_dec.admitted is True
+    assert gate.committed_usd == 950.0
+    assert gate.remaining_usd == 300.0
+
+    # 5. Settling Group 1 below worst case ($210 actual: $150 runs + $40 judges + $20 retries) frees $190 headroom
+    gate.settle(groups[0].group_id, runs_usd=150.0, judges_usd=40.0, retries_usd=20.0)
+    assert gate.spent_usd == 300.0
+    assert gate.reserved_usd == 460.0  # Group 2 ($400) + retry-judge-g1 ($60)
+    assert gate.committed_usd == 760.0
+    assert gate.remaining_usd == 490.0
+
+    # Now Group 3 ($400) fits cleanly ($760 + $400 = $1160 <= $1250)!
+    d3_ok = gate.admit_group(groups[2], group_est)
+    assert d3_ok.admitted is True
+    assert gate.committed_usd == 1160.0
+    assert gate.remaining_usd == 90.0
+
+    # Settle retry ($40) and Group 2 ($200) -> spent $540, reserved $400 (Group 3), remaining $310
+    gate.settle("retry-judge-g1", retries_usd=40.0)
+    gate.settle(groups[1].group_id, runs_usd=160.0, judges_usd=40.0)
+    assert gate.spent_usd == 540.0
+    assert gate.reserved_usd == 400.0
+    assert gate.remaining_usd == 310.0
+
+    # Verify exact decimal boundary: $310.00 fits ($1250.00 exact), whereas $310.01 is refused
+    over_by_penny = uneven_estimates(
+        {
+            "astra:medium": (50.0, 10.0, 5.0),
+            "astra:high": (90.0, 10.0, 5.01),
+            "carbon:high": (45.0, 10.0, 5.0),
+            "fable:high": (65.0, 10.0, 5.0),
+        }
+    )
+    d4_over = gate.admit_group(groups[3], over_by_penny)
+    assert d4_over.admitted is False
+    assert d4_over.reasons == ("budget_ceiling_exceeded",)
+    assert d4_over.worst_case_usd == 310.01
+
+    exact_fit = uneven_estimates(
+        {
+            "astra:medium": (50.0, 10.0, 5.0),
+            "astra:high": (90.0, 10.0, 5.0),
+            "carbon:high": (45.0, 10.0, 5.0),
+            "fable:high": (65.0, 10.0, 5.0),
+        }
+    )
+    d4_exact = gate.admit_group(groups[3], exact_fit)
+    assert d4_exact.admitted is True
+    assert d4_exact.worst_case_usd == 310.0
+    assert gate.committed_usd == 1250.0
+    assert gate.remaining_usd == 0.0
+
+    rep = gate.report()
+    assert rep["status"] == "incomplete"
+    assert rep["incomplete"] is True
+    assert rep["arms_dropped"] == []
+    assert rep["spent_breakdown"] == {
+        "smoke_usd": 75.0,
+        "runs_usd": 310.0,
+        "judges_usd": 80.0,
+        "retries_usd": 75.0,
+    }
+    assert rep["live_execution_authorized"] is False
+
+
+def test_budget_gate_refuses_unknown_worst_case_and_never_selects_cheaper_arms() -> None:
+    cases = load_drive_cases()
+    staged = build_staged_pilot_plan(cases)
+    groups = staged.matched_groups()
+    gate = PilotBudgetGate(staged.match_plan.arm_keys, planned_group_ids=[g.group_id for g in groups])
+
+    # Unknown worst case: None map, missing arm, missing judge_usd, missing retry_usd, NaN, inf, negative, bool
+    assert gate.admit_group(groups[0], None).reasons == ("unknown_worst_case",)
+
+    missing_astra_high = uniform_estimates(20.0, 5.0, 5.0)
+    del missing_astra_high["astra:high"]
+    dec_missing = gate.admit_group(groups[0], missing_astra_high)
+    assert dec_missing.admitted is False
+    assert dec_missing.reasons == ("unknown_worst_case",)
+    assert any("astra:high" in d for d in dec_missing.details)
+
+    bad_variants = [
+        ArmWorstCaseEstimate(arm="astra:high", run_usd=None, judge_usd=5.0, retry_usd=5.0),
+        ArmWorstCaseEstimate(arm="astra:high", run_usd=20.0, judge_usd=None, retry_usd=5.0),
+        ArmWorstCaseEstimate(arm="astra:high", run_usd=20.0, judge_usd=5.0, retry_usd=None),
+        ArmWorstCaseEstimate(arm="astra:high", run_usd=math.nan, judge_usd=5.0, retry_usd=5.0),
+        ArmWorstCaseEstimate(arm="astra:high", run_usd=math.inf, judge_usd=5.0, retry_usd=5.0),
+        ArmWorstCaseEstimate(arm="astra:high", run_usd=-1.0, judge_usd=5.0, retry_usd=5.0),
+        ArmWorstCaseEstimate(arm="astra:high", run_usd=True, judge_usd=5.0, retry_usd=5.0),  # type: ignore[arg-type]
+    ]
+    for bad_est in bad_variants:
+        est_map = uniform_estimates(20.0, 5.0, 5.0)
+        est_map["astra:high"] = bad_est
+        dec = gate.admit_group(groups[0], est_map)
+        assert dec.admitted is False
+        assert dec.reasons == ("unknown_worst_case",)
+        assert gate.committed_usd == 0.0
+
+    # Remaining headroom ($150) fits the 3 cheaper arms ($120) but NOT all 4 arms ($200):
+    # MUST refuse the whole group and report incomplete rather than dropping astra:high or fable:high.
+    gate.record_spend(smoke_usd=100.0, runs_usd=800.0, judges_usd=150.0, retries_usd=50.0)
+    assert gate.remaining_usd == 150.0
+
+    uneven = uneven_estimates(
+        {
+            "astra:medium": (25.0, 5.0, 5.0),  # $35
+            "carbon:high": (20.0, 5.0, 5.0),  # $30
+            "fable:high": (45.0, 5.0, 5.0),  # $55  (cheapest 3 sum = $120 <= $150)
+            "astra:high": (70.0, 5.0, 5.0),  # $80  (all 4 sum = $200 > $150)
+        }
+    )
+    dec_full = gate.admit_group(groups[0], uneven)
+    assert dec_full.admitted is False
+    assert dec_full.reasons == ("budget_ceiling_exceeded",)
+    assert gate.admitted_groups == ()
+
+    # Explicitly attempting to submit a partial 3-arm group (dropping astra:high) MUST also be refused
+    partial_3_arm = MatchedGroup(
+        case_id=groups[0].case_id,
+        order_id=groups[0].order_id,
+        repeat=groups[0].repeat,
+        input_digest=groups[0].input_digest,
+        runs=tuple(r for r in groups[0].runs if r.arm != "astra:high"),
+    )
+    dec_partial = gate.admit_group(partial_3_arm, uneven)
+    assert dec_partial.admitted is False
+    assert "unfair_partial_group" in dec_partial.reasons
+    assert any("astra:high" in d for d in dec_partial.details)
+
+    # Submitting a group with duplicate arm key (two astra:medium) or mismatched digest MUST be refused
+    dup_arm_group = replace(
+        groups[0],
+        runs=(groups[0].runs[0], replace(groups[0].runs[1], arm="astra:medium"), *groups[0].runs[2:]),
+    )
+    dec_dup = gate.admit_group(dup_arm_group, uneven)
+    assert dec_dup.admitted is False
+    assert "duplicate_arm_in_group" in dec_dup.reasons
+    assert "unfair_partial_group" in dec_dup.reasons
+
+    mismatched_digest_group = replace(
+        groups[0],
+        runs=(replace(groups[0].runs[0], input_digest="tampered-digest"), *groups[0].runs[1:]),
+    )
+    dec_mismatch = gate.admit_group(mismatched_digest_group, uneven)
+    assert dec_mismatch.admitted is False
+    assert "unmatched_group_inputs" in dec_mismatch.reasons
+
+    rep = gate.report()
+    assert rep["status"] == "incomplete"
+    assert rep["arms_dropped"] == []
+    assert "unknown_worst_case" in rep["incomplete_reasons"]
+    assert "budget_ceiling_exceeded" in rep["incomplete_reasons"]
+    assert "unfair_partial_group" in rep["incomplete_reasons"]
+
+
+def test_budget_gate_respects_existing_judge_limits_and_never_silently_expands() -> None:
+    cases = load_drive_cases()
+    staged = build_staged_pilot_plan(cases)
+
+    # Cannot construct a gate that silently expands the $1,250 ceiling or existing 48 judge-call limit
+    with pytest.raises(ValueError, match="exceeds hard pilot ceiling"):
+        PilotBudgetGate(staged.match_plan.arm_keys, ceiling_usd=1250.01)
+    with pytest.raises(ValueError, match="MAX_MATCHED_JUDGE_CALLS=48"):
+        PilotBudgetGate(staged.match_plan.arm_keys, max_judge_calls=64)
+
+    # Even with tiny dollar costs ($10/arm -> well under $1,250), group 7/8 is refused on judge_limit_exceeded (56 > 48)
+    cheap_smoke = uniform_estimates(run_usd=5.0, judge_usd=0.0, retry_usd=1.0)
+    cheap_group = uniform_estimates(run_usd=10.0, judge_usd=2.0, retry_usd=2.0)
+    result = evaluate_staged_pilot_budget(
+        staged,
+        smoke_estimates=cheap_smoke,
+        group_estimates=cheap_group,
+        smoke_actual=ActualSpend(smoke_usd=18.0, retries_usd=2.0),
+        group_actuals={
+            g.group_id: ActualSpend(runs_usd=32.0, judges_usd=8.0, retries_usd=0.0) for g in staged.matched_groups()
+        },
+    )
+    assert result["status"] == "incomplete"
+    assert result["complete"] is False
+    assert result["judge_limit_compatible"] is False
+    assert result["committed_judge_calls"] == 48
+    assert result["max_judge_calls"] == 48
+    assert len(result["admitted_groups"]) == 6
+    assert len(result["refused_groups"]) == 1
+    assert result["refused_groups"][0]["reasons"] == ["judge_limit_exceeded"]
+    assert result["arms_dropped"] == []
+    assert result["spent_usd"] < 1250.0
+    assert result["live_execution_authorized"] is False
+
+    # And a 3-case 4-arm 2-repeat cohort (6 matched groups = 24 runs = 48 judge calls) CAN complete cleanly under $1,250
+    staged_3 = build_staged_pilot_plan(cases[:3])
+    result_3 = evaluate_staged_pilot_budget(
+        staged_3,
+        smoke_estimates=cheap_smoke,
+        group_estimates=cheap_group,
+        smoke_actual=ActualSpend(smoke_usd=18.0, retries_usd=2.0),
+        group_actuals={
+            g.group_id: ActualSpend(runs_usd=32.0, judges_usd=8.0, retries_usd=0.0) for g in staged_3.matched_groups()
+        },
+    )
+    assert result_3["status"] == "complete"
+    assert result_3["complete"] is True
+    assert result_3["judge_limit_compatible"] is True
+    assert result_3["committed_judge_calls"] == 48
+    assert len(result_3["admitted_groups"]) == 6
+    assert result_3["refused_groups"] == []
+    assert result_3["arms_dropped"] == []
+
+
+def test_budget_overrun_on_settle_reduces_remaining_headroom_truthfully() -> None:
+    cases = load_drive_cases()
+    staged = build_staged_pilot_plan(cases)
+    groups = staged.matched_groups()
+    gate = PilotBudgetGate(staged.match_plan.arm_keys, planned_group_ids=[g.group_id for g in groups])
+
+    est = uniform_estimates(run_usd=100.0, judge_usd=25.0, retry_usd=25.0)  # $600/group
+    assert gate.admit_group(groups[0], est).admitted is True
+    assert gate.remaining_usd == 650.0
+
+    # Actual spend unexpectedly overruns worst-case ($700 actual instead of $600 reserved)
+    gate.settle(groups[0].group_id, runs_usd=520.0, judges_usd=100.0, retries_usd=80.0)
+    assert gate.spent_usd == 700.0
+    assert gate.remaining_usd == 550.0
+
+    # Next $600 group is immediately refused ($700 + $600 = $1300 > $1250)
+    d2 = gate.admit_group(groups[1], est)
+    assert d2.admitted is False
+    assert d2.reasons == ("budget_ceiling_exceeded",)
+
+
+def test_smoke_refusals_duplicate_groups_and_in_flight_reservations() -> None:
+    cases = load_drive_cases()
+    staged = build_staged_pilot_plan(cases)
+    smoke = staged.smoke_group()
+    assert smoke is not None
+    groups = staged.matched_groups()
+
+    # Partial 3-arm smoke, unknown smoke worst-case, and smoke exceeding $1,250 are all refused
+    gate = PilotBudgetGate(staged.match_plan.arm_keys, planned_group_ids=[g.group_id for g in groups])
+    partial_smoke = MatchedGroup(
+        case_id=smoke.case_id,
+        order_id=smoke.order_id,
+        repeat=0,
+        input_digest=smoke.input_digest,
+        runs=tuple(r for r in smoke.runs if r.arm != "astra:high"),
+    )
+    assert "unfair_partial_group" in gate.admit_smoke(partial_smoke, uniform_estimates(10.0, None, 2.0)).reasons
+    assert gate.admit_smoke(smoke, None).reasons == ("unknown_worst_case",)
+    assert gate.admit_smoke(smoke, uniform_estimates(300.0, None, 20.0)).reasons == ("budget_ceiling_exceeded",)
+
+    # Duplicate admission of the same matched group is refused
+    est = uniform_estimates(50.0, 10.0, 10.0)  # $280/group
+    assert gate.admit_group(groups[0], est).admitted is True
+    dup_dec = gate.admit_group(groups[0], est)
+    assert dup_dec.admitted is False
+    assert "duplicate_group" in dup_dec.reasons
+
+    # evaluate_staged_pilot_budget with in_flight_groups + extra_reservations holds worst-case reservations
+    g0, g1 = groups[0].group_id, groups[1].group_id
+    inflight_res = evaluate_staged_pilot_budget(
+        staged,
+        smoke_estimates=uniform_estimates(20.0, None, 5.0),
+        group_estimates=uniform_estimates(80.0, 10.0, 10.0),  # $400/group
+        smoke_actual=ActualSpend(smoke_usd=80.0, retries_usd=0.0),
+        group_actuals={g0: ActualSpend(runs_usd=100.0, judges_usd=20.0, retries_usd=0.0)},
+        in_flight_groups=[g0],  # g0 stays reserved at $400 despite cheap actual
+        extra_reservations=[("retry-smoke-extra", 100.0, 0)],
+    )
+    # $80 smoke + $100 retry reservation + $400 g0 (in-flight) + $400 g1 = $980; g2 ($400) -> $1380 > $1250 refused
+    assert inflight_res["status"] == "incomplete"
+    assert inflight_res["admitted_groups"] == [g0, g1]
+    assert inflight_res["committed_usd"] == 980.0
+    assert inflight_res["reserved_usd"] == 900.0
+    assert "budget_ceiling_exceeded" in inflight_res["incomplete_reasons"]
+    assert "outstanding_reservations" in inflight_res["incomplete_reasons"]
+
+    # Refused extra retry reservation stops admission before admitting any matched groups
+    bad_retry_res = evaluate_staged_pilot_budget(
+        staged,
+        smoke_estimates=uniform_estimates(10.0, None, 2.0),
+        group_estimates=uniform_estimates(20.0, 5.0, 5.0),
+        smoke_actual=ActualSpend(smoke_usd=40.0),
+        extra_reservations=[("retry-unknown", None, 0)],
+    )
+    assert bad_retry_res["status"] == "incomplete"
+    assert bad_retry_res["admitted_groups"] == []
+    assert "unknown_worst_case" in bad_retry_res["incomplete_reasons"]
+
+
+def test_evals_run_drives_budget_cli_subcommand(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    run_py = repo_root / "evals" / "run.py"
+
+    def run_budget(*args: str) -> tuple[int, dict[str, Any]]:
+        proc = subprocess.run(
+            [sys.executable, str(run_py), "drives", "budget", *args],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        return proc.returncode, json.loads(proc.stdout)
+
+    # Missing estimates -> refuses smoke as unknown_worst_case and reports incomplete (exit 1)
+    rc_empty, empty_payload = run_budget()
+    assert rc_empty == 1
+    assert empty_payload["status"] == "incomplete"
+    assert "unknown_worst_case" in empty_payload["incomplete_reasons"]
+    assert empty_payload["live_execution_authorized"] is False
+
+    # Estimates that hit the $1,250 ceiling before judge limit -> refuses cleanly and reports incomplete
+    est_path = tmp_path / "estimates.json"
+    est_path.write_text(
+        json.dumps(
+            {
+                "smoke": {
+                    arm: {"run_usd": 25.0, "judge_usd": 0.0, "retry_usd": 5.0} for arm in FOUR_ARMS
+                },
+                "smoke_actual": {"smoke_usd": 95.0, "retries_usd": 5.0},
+                "default_group": {
+                    "astra:medium": {"run_usd": 55.0, "judge_usd": 10.0, "retry_usd": 10.0},
+                    "astra:high": {"run_usd": 115.0, "judge_usd": 10.0, "retry_usd": 15.0},
+                    "carbon:high": {"run_usd": 45.0, "judge_usd": 10.0, "retry_usd": 10.0},
+                    "fable:high": {"run_usd": 100.0, "judge_usd": 10.0, "retry_usd": 15.0},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_cap, cap_payload = run_budget("--estimates", str(est_path))
+    assert rc_cap == 1
+    assert cap_payload["status"] == "incomplete"
+    assert "budget_ceiling_exceeded" in cap_payload["incomplete_reasons"]
+    assert len(cap_payload["admitted_groups"]) == 2  # $100 smoke + 2 x $405 = $910; 3rd = $1315 > $1250
+    assert cap_payload["arms_dropped"] == []
+    assert cap_payload["live_execution_authorized"] is False
+
+    # Compatible 3-case cohort fitting both $1,250 and 48 judge calls exits 0 (complete)
+    fit_path = tmp_path / "fit-3cases.json"
+    fit_cases = "failed-check-scoped-hold,mid-drive-correction,shared-ruling"
+    fit_groups = [
+        f"{cid}@{oid}:r{rep}"
+        for rep, oid in ((1, "order-a"), (2, "order-b"))
+        for cid in fit_cases.split(",")
+    ]
+    fit_path.write_text(
+        json.dumps(
+            {
+                "smoke": {arm: {"run_usd": 10.0, "judge_usd": 0.0, "retry_usd": 2.0} for arm in FOUR_ARMS},
+                "smoke_actual": {"smoke_usd": 36.0, "retries_usd": 4.0},
+                "default_group": {arm: {"run_usd": 25.0, "judge_usd": 5.0, "retry_usd": 5.0} for arm in FOUR_ARMS},
+                "group_actuals": {
+                    gid: {"runs_usd": 80.0, "judges_usd": 16.0, "retries_usd": 4.0} for gid in fit_groups
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_fit, fit_payload = run_budget("--cases", fit_cases, "--estimates", str(fit_path))
+    assert rc_fit == 0
+    assert fit_payload["status"] == "complete"
+    assert fit_payload["committed_judge_calls"] == 48
+    assert fit_payload["spent_usd"] == 640.0
+    assert fit_payload["live_execution_authorized"] is False
+
+    # CLI drives budget rejects xhigh arm substitution and ceiling expansion above $1,250
+    bad_arm = subprocess.run(
+        [
+            sys.executable,
+            str(run_py),
+            "drives",
+            "budget",
+            "--configs",
+            "astra-medium,astra-xhigh,carbon-xhigh,fable-high",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert bad_arm.returncode != 0
+    assert "expected priced effort" in bad_arm.stderr
+
+    bad_ceiling = subprocess.run(
+        [sys.executable, str(run_py), "drives", "budget", "--ceiling", "1500"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert bad_ceiling.returncode != 0
+    assert "exceeds hard pilot ceiling" in bad_ceiling.stderr

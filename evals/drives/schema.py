@@ -16,33 +16,60 @@ from evals import run as eval_run
 DRIVES_DIR = Path(__file__).resolve().parent
 DRIVE_CASES_DIR = DRIVES_DIR / "cases"
 PROFILES_FILE = eval_run.REPO_ROOT / "cc_unichat" / "profiles.toml"
-TARGET_CONFIGS: tuple[str, ...] = ("astra-medium", "carbon-xhigh", "fable-high")
+TARGET_CONFIGS: tuple[str, ...] = ("astra-medium", "astra-high", "carbon-xhigh", "fable-high")
+
+
+def arm_key_for(family: str, effort: str) -> str:
+    """Return a distinct, stable arm key from resolved model family and effort (never config labels)."""
+    return f"{family.strip().lower()}:{effort.strip().lower()}"
 
 
 @dataclass(frozen=True, slots=True)
 class PricedContestantSpec:
-    """Required real provider configuration for one priced pilot contestant."""
+    """Required real provider configuration for one priced pilot arm."""
 
     family: str
     cli: str
     model: str
     effort: str
+    arm: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.arm:
+            object.__setattr__(self, "arm", arm_key_for(self.family, self.effort))
 
 
 PRICED_CONTESTANT_SPECS: Mapping[str, PricedContestantSpec] = {
-    "astra": PricedContestantSpec(family="astra", cli="codex", model="gpt-6.3-astra", effort="medium"),
-    "carbon": PricedContestantSpec(family="carbon", cli="gemini", model="gemini-4-carbon", effort="high"),
-    "fable": PricedContestantSpec(family="fable", cli="claude", model="fable", effort="high"),
+    "astra:medium": PricedContestantSpec(
+        arm="astra:medium", family="astra", cli="codex", model="gpt-6.3-astra", effort="medium"
+    ),
+    "astra:high": PricedContestantSpec(
+        arm="astra:high", family="astra", cli="codex", model="gpt-6.3-astra", effort="high"
+    ),
+    "carbon:high": PricedContestantSpec(
+        arm="carbon:high", family="carbon", cli="gemini", model="gemini-4-carbon", effort="high"
+    ),
+    "fable:high": PricedContestantSpec(
+        arm="fable:high", family="fable", cli="claude", model="fable", effort="high"
+    ),
 }
-PRICED_FAMILY_EFFORTS: Mapping[str, str] = {fam: spec.effort for fam, spec in PRICED_CONTESTANT_SPECS.items()}
+PRICED_ARM_EFFORTS: Mapping[str, str] = {arm: spec.effort for arm, spec in PRICED_CONTESTANT_SPECS.items()}
+PRICED_FAMILY_EFFORTS: Mapping[str, tuple[str, ...]] = {
+    "astra": ("medium", "high"),
+    "carbon": ("high",),
+    "fable": ("high",),
+}
 VALID_GEMINI_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
 REQUIRED_ORDERS: tuple[str, ...] = ("order-a", "order-b")
 PRICED_PILOT_CASE_COUNT = 4
 PRICED_PILOT_REPEATS = 2
 PRICED_SCRIPTED_CHECKS = PRICED_PILOT_CASE_COUNT
-PRICED_SMOKE_RUNS = 3
-PRICED_SCORED_RUNS = PRICED_PILOT_CASE_COUNT * PRICED_SMOKE_RUNS * PRICED_PILOT_REPEATS
-MAX_MATCHED_JUDGE_CALLS = PRICED_SCORED_RUNS * 2
+PRICED_ARM_COUNT = len(PRICED_CONTESTANT_SPECS)
+PRICED_SMOKE_RUNS = PRICED_ARM_COUNT
+PRICED_SCORED_RUNS = PRICED_PILOT_CASE_COUNT * PRICED_ARM_COUNT * PRICED_PILOT_REPEATS
+# Existing dual-judge limit is preserved explicitly; never silently expand beyond 48.
+MAX_MATCHED_JUDGE_CALLS = 48
+PILOT_BUDGET_CEILING_USD = 1250.0
 PER_RUN_WAKE_LIMIT_MULTIPLIER = 2
 PER_RUN_MAX_WALL_SECONDS = 45 * 60
 DEFAULT_SMOKE_CASE = "shared-ruling"
@@ -802,9 +829,16 @@ class ResolvedTargetConfig:
     source_config: str
     effort_binding: str
     invocation: ProviderInvocation
+    arm: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.arm:
+            eff = self.invocation.effective_effort or self.config.effort
+            object.__setattr__(self, "arm", arm_key_for(self.family, eff))
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "arm": self.arm,
             "config": self.config.name,
             "family": self.family,
             "cli": self.config.cli,
@@ -847,12 +881,15 @@ def resolve_target_config(
         )
     invocation = inspect_provider_invocation(cfg)
     family_model = invocation.effective_model or cfg.model
+    family = model_family_name(family_model)
+    eff_effort = invocation.effective_effort or cfg.effort
     return ResolvedTargetConfig(
         config=cfg,
-        family=model_family_name(family_model),
+        family=family,
         source_config=name,
         effort_binding=effective_effort_binding(cfg),
         invocation=invocation,
+        arm=arm_key_for(family, eff_effort),
     )
 
 
@@ -958,15 +995,26 @@ class MatchRunSpec:
     gold_wake_count: int = 0
     max_wakes: int = 0
     max_wall_seconds: int = PER_RUN_MAX_WALL_SECONDS
+    arm: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.arm:
+            fam = self.family or model_family_name(self.model)
+            object.__setattr__(self, "arm", arm_key_for(fam, self.effort))
 
     @property
     def cell_key(self) -> tuple[str, str, str, int]:
         return (self.case_id, self.order_id, self.config, self.repeat)
 
+    @property
+    def arm_cell_key(self) -> tuple[str, str, str, int]:
+        return (self.case_id, self.order_id, self.arm, self.repeat)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "case_id": self.case_id,
             "order_id": self.order_id,
+            "arm": self.arm,
             "config": self.config,
             "family": self.family,
             "model": self.model,
@@ -983,8 +1031,118 @@ class MatchRunSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class JudgeLimitReport:
+    """Compatibility check between planned dual-judge calls and existing judge limits."""
+
+    required_judge_calls: int
+    max_judge_calls: int
+    judge_slots: int
+    arm_count: int
+    scored_runs: int
+    compatible: bool
+    excess_judge_calls: int
+    max_compatible_scored_runs: int
+    max_compatible_matched_groups: int
+    incompatibility: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "required_judge_calls": self.required_judge_calls,
+            "max_judge_calls": self.max_judge_calls,
+            "judge_slots": self.judge_slots,
+            "arm_count": self.arm_count,
+            "scored_runs": self.scored_runs,
+            "compatible": self.compatible,
+            "excess_judge_calls": self.excess_judge_calls,
+            "max_compatible_scored_runs": self.max_compatible_scored_runs,
+            "max_compatible_matched_groups": self.max_compatible_matched_groups,
+            "incompatibility": self.incompatibility,
+        }
+
+
+def build_judge_limit_report(
+    *,
+    scored_runs: int,
+    arm_count: int,
+    max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
+    judge_slots: int = 2,
+) -> JudgeLimitReport:
+    """Check whether ``scored_runs`` fits existing ``max_judge_calls`` without expanding it."""
+    required = scored_runs * judge_slots
+    excess = max(0, required - max_judge_calls)
+    compatible = required <= max_judge_calls
+    max_runs = max_judge_calls // judge_slots if judge_slots > 0 else 0
+    calls_per_group = arm_count * judge_slots
+    max_groups = max_judge_calls // calls_per_group if calls_per_group > 0 else 0
+    incompatibility = (
+        None
+        if compatible
+        else (
+            f"judge limit incompatibility: planned {scored_runs} scored runs require "
+            f"{required} dual-judge calls ({judge_slots} judges/run), exceeding existing "
+            f"MAX_MATCHED_JUDGE_CALLS={max_judge_calls} by {excess} calls "
+            f"(existing limit fits at most {max_runs} scored runs / "
+            f"{max_groups} matched {arm_count}-arm groups; not silently expanded)"
+        )
+    )
+    return JudgeLimitReport(
+        required_judge_calls=required,
+        max_judge_calls=max_judge_calls,
+        judge_slots=judge_slots,
+        arm_count=arm_count,
+        scored_runs=scored_runs,
+        compatible=compatible,
+        excess_judge_calls=excess,
+        max_compatible_scored_runs=max_runs,
+        max_compatible_matched_groups=max_groups,
+        incompatibility=incompatibility,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MatchedGroup:
+    """One atomic fair matched group covering every planned arm on the same (case, order, repeat)."""
+
+    case_id: str
+    order_id: str
+    repeat: int
+    input_digest: str
+    runs: tuple[MatchRunSpec, ...]
+
+    @property
+    def group_id(self) -> str:
+        return f"{self.case_id}@{self.order_id}:r{self.repeat}"
+
+    @property
+    def arm_keys(self) -> tuple[str, ...]:
+        return tuple(r.arm for r in self.runs)
+
+    @property
+    def configs(self) -> tuple[str, ...]:
+        return tuple(r.config for r in self.runs)
+
+    @property
+    def dual_judge_calls(self) -> int:
+        return 0 if self.repeat == 0 else len(self.runs) * 2
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "group_id": self.group_id,
+            "case_id": self.case_id,
+            "order_id": self.order_id,
+            "repeat": self.repeat,
+            "input_digest": self.input_digest,
+            "arm_keys": list(self.arm_keys),
+            "configs": list(self.configs),
+            "run_count": len(self.runs),
+            "dual_judge_calls": self.dual_judge_calls,
+            "runs": [r.to_dict() for r in self.runs],
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class MatchPlan:
-    """Matched evaluation matrix across Astra, Carbon, and Fable with repeat-paired orders."""
+    """Matched evaluation matrix across Astra medium/high, Carbon, and Fable with repeat-paired orders."""
 
     cases: tuple[str, ...]
     orders: tuple[str, ...]
@@ -995,11 +1153,51 @@ class MatchPlan:
     live_execution_authorized: bool = False
 
     @property
+    def arm_keys(self) -> tuple[str, ...]:
+        if self.resolved_targets:
+            return tuple(t.arm for t in self.resolved_targets)
+        seen: list[str] = []
+        for spec in self.runs:
+            if spec.arm not in seen:
+                seen.append(spec.arm)
+        return tuple(seen)
+
+    @property
     def dual_judge_calls_max(self) -> int:
         return len(self.runs) * 2
 
+    def judge_limit_report(
+        self,
+        *,
+        max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
+        judge_slots: int = 2,
+    ) -> JudgeLimitReport:
+        """Report whether this plan's dual-judge calls fit existing judge limits."""
+        return build_judge_limit_report(
+            scored_runs=len(self.runs),
+            arm_count=len(self.configs),
+            max_judge_calls=max_judge_calls,
+            judge_slots=judge_slots,
+        )
+
+    def matched_groups(self) -> tuple[MatchedGroup, ...]:
+        """Group planned runs into atomic matched groups keyed by ``(case_id, order_id, repeat)``."""
+        grouped: dict[tuple[str, str, int], list[MatchRunSpec]] = {}
+        for spec in self.runs:
+            grouped.setdefault((spec.case_id, spec.order_id, spec.repeat), []).append(spec)
+        return tuple(
+            MatchedGroup(
+                case_id=cid,
+                order_id=oid,
+                repeat=rep,
+                input_digest=specs[0].input_digest,
+                runs=tuple(specs),
+            )
+            for (cid, oid, rep), specs in grouped.items()
+        )
+
     def verify_matched_inputs(self) -> list[str]:
-        """Verify repeat-paired orders, matched digests, per-run stop limits, and zero cross-product or duplicates."""
+        """Verify repeat-paired orders, matched digests, fair distinct arms, stop limits, and zero duplicates."""
         errors: list[str] = []
         expected_cases = set(self.cases)
         expected_orders = set(self.orders)
@@ -1021,14 +1219,20 @@ class MatchPlan:
             )
 
         seen_cells: set[tuple[str, str, str, int]] = set()
+        seen_arm_cells: set[tuple[str, str, str, int]] = set()
         seen_case_order_cfg: set[tuple[str, str, str]] = set()
         by_group: dict[tuple[str, str, int], set[str]] = {}
         configs_by_group: dict[tuple[str, str, int], set[str]] = {}
+        arms_by_group: dict[tuple[str, str, int], list[str]] = {}
         for spec in self.runs:
             cell = spec.cell_key
             if cell in seen_cells:
                 errors.append(f"duplicate run cell (double counting): {cell}")
             seen_cells.add(cell)
+            arm_cell = spec.arm_cell_key
+            if arm_cell in seen_arm_cells:
+                errors.append(f"duplicate arm cell in matched group: {arm_cell}")
+            seen_arm_cells.add(arm_cell)
             case_order_cfg = (spec.case_id, spec.order_id, spec.config)
             if case_order_cfg in seen_case_order_cfg:
                 errors.append(f"duplicate (case, order, config) across repeats (doubled repeat): {case_order_cfg}")
@@ -1063,6 +1267,7 @@ class MatchPlan:
             key = (spec.case_id, spec.order_id, spec.repeat)
             by_group.setdefault(key, set()).add(spec.input_digest)
             configs_by_group.setdefault(key, set()).add(spec.config)
+            arms_by_group.setdefault(key, []).append(spec.arm)
 
         expected_groups = {
             (cid, self.orders[rep - 1], rep)
@@ -1072,11 +1277,21 @@ class MatchPlan:
         if missing_groups := sorted(expected_groups - set(by_group)):
             errors.append(f"missing matched groups: {missing_groups}")
 
+        canonical_arms: set[str] | None = None
         for key, digests in sorted(by_group.items()):
             if len(digests) != 1:
                 errors.append(f"cell {key}: mismatched input digests across configs: {sorted(digests)}")
             if configs_by_group[key] != expected_configs:
                 errors.append(f"cell {key}: incomplete config coverage {sorted(configs_by_group[key])}")
+            group_arms = arms_by_group[key]
+            if len(set(group_arms)) != len(group_arms):
+                errors.append(f"cell {key}: non-distinct arm keys within matched group: {group_arms}")
+            if canonical_arms is None:
+                canonical_arms = set(group_arms)
+            elif set(group_arms) != canonical_arms:
+                errors.append(
+                    f"cell {key}: inconsistent arm coverage {sorted(set(group_arms))} != {sorted(canonical_arms)}"
+                )
 
         expected_total = len(expected_cases) * len(expected_configs) * self.repeats
         if len(self.runs) != expected_total:
@@ -1087,10 +1302,10 @@ class MatchPlan:
         self,
         expected_specs: Mapping[str, PricedContestantSpec] = PRICED_CONTESTANT_SPECS,
     ) -> list[str]:
-        """Verify actual provider CLI arguments and settings select Astra 6.3 medium, Carbon high, and Fable high."""
+        """Verify actual provider CLI args/settings select Astra 6.3 medium/high, Carbon high, and Fable high."""
         errors: list[str] = []
-        seen_families: dict[str, list[str]] = {}
-        target_by_config: dict[str, tuple[str, str, str, str]] = {}
+        seen_arms: dict[str, list[str]] = {}
+        target_by_config: dict[str, tuple[str, str, str, str, str]] = {}
 
         targets: list[ResolvedTargetConfig]
         if self.resolved_targets:
@@ -1104,66 +1319,85 @@ class MatchPlan:
                 seen_cfg.add(spec.config)
                 cfg = eval_run.ModelConfig(name=spec.config, cli=spec.cli, model=spec.model, effort=spec.effort)
                 inv = inspect_provider_invocation(cfg)
+                fam = model_family_name(inv.effective_model or cfg.model)
+                eff = inv.effective_effort or cfg.effort
                 targets.append(
                     ResolvedTargetConfig(
                         config=cfg,
-                        family=model_family_name(inv.effective_model or cfg.model),
+                        family=fam,
                         source_config=spec.source_config or spec.config,
                         effort_binding=effective_effort_binding(cfg),
                         invocation=inv,
+                        arm=arm_key_for(fam, eff),
                     )
                 )
+
+        specs_by_arm: dict[str, PricedContestantSpec] = {spec.arm: spec for spec in expected_specs.values()}
+        efforts_by_family: dict[str, list[str]] = {}
+        for spec in specs_by_arm.values():
+            efforts_by_family.setdefault(spec.family, []).append(spec.effort)
 
         for item in targets:
             inv = item.invocation
             eff_model = inv.effective_model or item.config.model
             eff_effort = inv.effective_effort or item.config.effort
             fam = model_family_name(eff_model)
-            seen_families.setdefault(fam, []).append(item.config.name)
-            target_by_config[item.config.name] = (fam, inv.cli, eff_model, eff_effort)
+            arm = arm_key_for(fam, eff_effort)
+            seen_arms.setdefault(arm, []).append(item.config.name)
+            target_by_config[item.config.name] = (arm, fam, inv.cli, eff_model, eff_effort)
 
             for inv_err in inv.errors:
                 errors.append(f"config {item.config.name!r}: {inv_err}")
 
-            want = expected_specs.get(fam)
+            want = specs_by_arm.get(arm)
             if want is None:
-                errors.append(
-                    f"unexpected contestant family {fam!r} (model {eff_model!r}) from config {item.config.name!r}"
-                )
+                if fam in efforts_by_family:
+                    allowed = sorted(set(efforts_by_family[fam]))
+                    errors.append(
+                        f"config {item.config.name!r} ({fam}) resolves to effort {eff_effort!r} "
+                        f"(arm {arm!r}), expected priced effort in {allowed}"
+                    )
+                else:
+                    errors.append(
+                        f"unexpected contestant arm {arm!r} (family {fam!r}, model {eff_model!r}) "
+                        f"from config {item.config.name!r}"
+                    )
                 continue
             if inv.cli != want.cli:
                 errors.append(
-                    f"config {item.config.name!r} ({fam}) uses provider cli {inv.cli!r}, expected {want.cli!r}"
+                    f"config {item.config.name!r} ({arm}) uses provider cli {inv.cli!r}, expected {want.cli!r}"
                 )
             if inv.effective_model != want.model:
                 errors.append(
-                    f"config {item.config.name!r} ({fam}) selects model {inv.effective_model!r}, "
+                    f"config {item.config.name!r} ({arm}) selects model {inv.effective_model!r}, "
                     f"expected {want.model!r}"
                 )
             if inv.effective_effort != want.effort:
                 errors.append(
-                    f"config {item.config.name!r} ({fam}) resolves to effort {inv.effective_effort!r}, "
+                    f"config {item.config.name!r} ({arm}) resolves to effort {inv.effective_effort!r}, "
                     f"expected priced effort {want.effort!r}"
                 )
             if inv.cli == "claude" and inv.settings.get("advisor") is not None:
                 errors.append(
-                    f"config {item.config.name!r} ({fam}) passes unexpected --advisor "
+                    f"config {item.config.name!r} ({arm}) passes unexpected --advisor "
                     f"{inv.settings.get('advisor')!r}"
                 )
 
-        for fam, names in sorted(seen_families.items()):
+        for arm, names in sorted(seen_arms.items()):
             if len(names) > 1:
-                errors.append(f"duplicate contestant configs for family {fam!r}: {names}")
-        for fam, want in sorted(expected_specs.items()):
-            if fam not in seen_families:
+                errors.append(f"duplicate contestant configs for arm {arm!r}: {names}")
+        for arm, want in sorted(specs_by_arm.items()):
+            if arm not in seen_arms:
                 errors.append(
-                    f"missing priced contestant family {fam!r} "
+                    f"missing priced contestant arm {arm!r} "
                     f"(expected cli={want.cli!r}, model={want.model!r}, effort={want.effort!r})"
                 )
 
         for spec in self.runs:
             if spec.config in target_by_config:
-                fam, resolved_cli, resolved_model, resolved_eff = target_by_config[spec.config]
+                arm, _fam, resolved_cli, resolved_model, resolved_eff = target_by_config[spec.config]
+                if spec.arm != arm:
+                    errors.append(f"run {spec.cell_key} arm {spec.arm!r} disagrees with resolved {arm!r}")
                 if spec.cli != resolved_cli:
                     errors.append(
                         f"run {spec.cell_key} cli {spec.cli!r} disagrees with resolved {resolved_cli!r}"
@@ -1176,10 +1410,10 @@ class MatchPlan:
                     errors.append(
                         f"run {spec.cell_key} effort {spec.effort!r} disagrees with resolved {resolved_eff!r}"
                     )
-                if fam in expected_specs and spec.effort != expected_specs[fam].effort:
+                if arm in specs_by_arm and spec.effort != specs_by_arm[arm].effort:
                     msg = (
-                        f"run {spec.cell_key} ({fam}) uses effort {spec.effort!r}, "
-                        f"expected priced effort {expected_specs[fam].effort!r}"
+                        f"run {spec.cell_key} ({arm}) uses effort {spec.effort!r}, "
+                        f"expected priced effort {specs_by_arm[arm].effort!r}"
                     )
                     if msg not in errors:
                         errors.append(msg)
@@ -1187,19 +1421,30 @@ class MatchPlan:
 
     def verify_priced_efforts(
         self,
-        expected_efforts: Mapping[str, str] = PRICED_FAMILY_EFFORTS,
+        expected_efforts: Mapping[str, str | tuple[str, ...]] = PRICED_ARM_EFFORTS,
     ) -> list[str]:
-        """Verify actual provider arguments/settings and resolved efforts by model family (never labels)."""
-        specs = {
-            fam: PricedContestantSpec(
-                family=fam,
-                cli=PRICED_CONTESTANT_SPECS[fam].cli,
-                model=PRICED_CONTESTANT_SPECS[fam].model,
-                effort=effort,
-            )
-            for fam, effort in expected_efforts.items()
-            if fam in PRICED_CONTESTANT_SPECS
-        }
+        """Verify actual provider arguments/settings and resolved efforts by stable arm key (never labels)."""
+        specs: dict[str, PricedContestantSpec] = {}
+        template_by_family: dict[str, PricedContestantSpec] = {}
+        for spec in PRICED_CONTESTANT_SPECS.values():
+            template_by_family.setdefault(spec.family, spec)
+
+        for key, raw_eff in expected_efforts.items():
+            efforts = (raw_eff,) if isinstance(raw_eff, str) else tuple(raw_eff)
+            if key in PRICED_CONTESTANT_SPECS:
+                base = PRICED_CONTESTANT_SPECS[key]
+                for eff in efforts:
+                    arm = arm_key_for(base.family, eff)
+                    specs[arm] = PricedContestantSpec(
+                        arm=arm, family=base.family, cli=base.cli, model=base.model, effort=eff
+                    )
+            elif key in template_by_family:
+                base = template_by_family[key]
+                for eff in efforts:
+                    arm = arm_key_for(base.family, eff)
+                    specs[arm] = PricedContestantSpec(
+                        arm=arm, family=base.family, cli=base.cli, model=base.model, effort=eff
+                    )
         return self.verify_priced_contestants(specs)
 
     def verify_priced_protocol(
@@ -1207,8 +1452,9 @@ class MatchPlan:
         *,
         require_full_pilot: bool = True,
         expected_specs: Mapping[str, PricedContestantSpec] = PRICED_CONTESTANT_SPECS,
+        max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
     ) -> list[str]:
-        """Verify matched inputs, real provider args/settings, non-widened 24-run scope, and disabled live execution."""
+        """Verify matched inputs, real provider args/settings, scope, judge limits, and disabled live execution."""
         errors = self.verify_matched_inputs()
         errors.extend(self.verify_priced_contestants(expected_specs))
         if self.live_execution_authorized:
@@ -1243,21 +1489,25 @@ class MatchPlan:
             errors.append(
                 f"pilot widened: {len(self.runs)} matched runs exceeds priced {PRICED_SCORED_RUNS} runs"
             )
-        if self.dual_judge_calls_max > MAX_MATCHED_JUDGE_CALLS:
-            errors.append(
-                f"pilot widened: {self.dual_judge_calls_max} judging calls exceeds max {MAX_MATCHED_JUDGE_CALLS}"
-            )
+        judge_report = self.judge_limit_report(max_judge_calls=max_judge_calls)
+        if judge_report.incompatibility is not None:
+            errors.append(judge_report.incompatibility)
         return errors
 
     def to_dict(self) -> dict[str, Any]:
+        judge_report = self.judge_limit_report()
         return {
             "cases": list(self.cases),
             "orders": list(self.orders),
             "repeat_orders": {str(i): oid for i, oid in enumerate(self.orders, start=1)},
             "configs": list(self.configs),
+            "arm_keys": list(self.arm_keys),
             "repeats": self.repeats,
             "total_runs": len(self.runs),
             "dual_judge_calls_max": self.dual_judge_calls_max,
+            "max_matched_judge_calls": MAX_MATCHED_JUDGE_CALLS,
+            "judge_limit": judge_report.to_dict(),
+            "budget_ceiling_usd": PILOT_BUDGET_CEILING_USD,
             "live_execution_authorized": self.live_execution_authorized,
             "per_run_stop_rule": {
                 "wake_limit_multiplier": PER_RUN_WAKE_LIMIT_MULTIPLIER,
@@ -1296,7 +1546,7 @@ class PilotStage:
 
 @dataclass(frozen=True, slots=True)
 class StagedPilotPlan:
-    """Staged pilot workload (4 scripted gold -> 3 unscored smoke -> 12 order-a -> 12 order-b)."""
+    """Staged pilot workload (4 scripted gold -> 4 unscored smoke -> up to 16 order-a -> up to 16 order-b)."""
 
     match_plan: MatchPlan
     stages: tuple[PilotStage, ...]
@@ -1332,9 +1582,55 @@ class StagedPilotPlan:
     def dual_judge_calls_max(self) -> int:
         return self.scored_matched_runs * 2
 
-    def verify_staged_plan(self) -> list[str]:
-        """Verify protocol compliance, stage boundaries, and zero smoke reuse or double-counted runs."""
-        errors = self.match_plan.verify_priced_protocol(require_full_pilot=True)
+    def judge_limit_report(
+        self,
+        *,
+        max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
+        judge_slots: int = 2,
+    ) -> JudgeLimitReport:
+        """Report whether staged scored runs fit existing judge limits without expanding them."""
+        return build_judge_limit_report(
+            scored_runs=self.scored_matched_runs,
+            arm_count=len(self.match_plan.configs),
+            max_judge_calls=max_judge_calls,
+            judge_slots=judge_slots,
+        )
+
+    def smoke_group(self) -> MatchedGroup | None:
+        """Return the atomic unscored smoke batch covering every arm on the smoke case."""
+        smoke_runs = tuple(r for s in self.stages if s.kind == "smoke" for r in s.runs)
+        if not smoke_runs:
+            return None
+        return MatchedGroup(
+            case_id=smoke_runs[0].case_id,
+            order_id=smoke_runs[0].order_id,
+            repeat=smoke_runs[0].repeat,
+            input_digest=smoke_runs[0].input_digest,
+            runs=smoke_runs,
+        )
+
+    def matched_groups(self) -> tuple[MatchedGroup, ...]:
+        """Return all scored matched groups across repeat stages in execution order."""
+        grouped: dict[tuple[str, str, int], list[MatchRunSpec]] = {}
+        for stage in self.stages:
+            if not stage.counts_toward_matched_scores:
+                continue
+            for spec in stage.runs:
+                grouped.setdefault((spec.case_id, spec.order_id, spec.repeat), []).append(spec)
+        return tuple(
+            MatchedGroup(
+                case_id=cid,
+                order_id=oid,
+                repeat=rep,
+                input_digest=specs[0].input_digest,
+                runs=tuple(specs),
+            )
+            for (cid, oid, rep), specs in grouped.items()
+        )
+
+    def verify_staged_plan(self, *, max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS) -> list[str]:
+        """Verify protocol compliance, stage boundaries, judge limits, and zero smoke reuse or double counting."""
+        errors = self.match_plan.verify_priced_protocol(require_full_pilot=True, max_judge_calls=max_judge_calls)
         if self.reuse_smoke_in_repeat_1:
             errors.append(
                 "smoke reuse is forbidden: smoke runs must remain unscored (repeat=0) and never enter repeat 1"
@@ -1393,7 +1689,7 @@ class StagedPilotPlan:
             if len(smoke_stage.runs) != expected_smoke_count:
                 errors.append(
                     f"smoke stage expected {expected_smoke_count} runs ({DEFAULT_SMOKE_CASE}@{DEFAULT_SMOKE_ORDER}, "
-                    f"one per model), got {len(smoke_stage.runs)}"
+                    f"one per arm), got {len(smoke_stage.runs)}"
                 )
             if smoke_stage.counts_toward_matched_scores:
                 errors.append("smoke stage must NOT count toward matched pilot scores (no smoke reuse)")
@@ -1404,7 +1700,13 @@ class StagedPilotPlan:
             if any(r.order_id != DEFAULT_SMOKE_ORDER for r in smoke_stage.runs):
                 errors.append(f"smoke runs must all target {DEFAULT_SMOKE_ORDER!r}")
             if {r.config for r in smoke_stage.runs} != set(self.match_plan.configs):
-                errors.append("smoke stage must cover each contestant model exactly once")
+                errors.append("smoke stage must cover each contestant arm exactly once")
+            smoke_arms = [r.arm for r in smoke_stage.runs]
+            if len(set(smoke_arms)) != len(smoke_arms) or set(smoke_arms) != set(self.match_plan.arm_keys):
+                errors.append(
+                    f"smoke stage arm keys {smoke_arms} must match distinct planned arms "
+                    f"{list(self.match_plan.arm_keys)}"
+                )
             for run in smoke_stage.runs:
                 if run.gold_wake_count > 0:
                     want_max_wakes = run.gold_wake_count * PER_RUN_WAKE_LIMIT_MULTIPLIER
@@ -1449,10 +1751,9 @@ class StagedPilotPlan:
 
         if self.scored_matched_runs != PRICED_SCORED_RUNS:
             errors.append(f"scored matched runs {self.scored_matched_runs} != priced {PRICED_SCORED_RUNS}")
-        if self.dual_judge_calls_max > MAX_MATCHED_JUDGE_CALLS:
-            errors.append(
-                f"dual_judge_calls_max {self.dual_judge_calls_max} exceeds max {MAX_MATCHED_JUDGE_CALLS}"
-            )
+        judge_report = self.judge_limit_report(max_judge_calls=max_judge_calls)
+        if judge_report.incompatibility is not None and judge_report.incompatibility not in errors:
+            errors.append(judge_report.incompatibility)
         expected_model_total = len(self.match_plan.runs) + self.extra_smoke_runs
         if self.total_model_runs != expected_model_total:
             errors.append(
@@ -1464,11 +1765,13 @@ class StagedPilotPlan:
     def to_dict(self) -> dict[str, Any]:
         repeat_1_runs = sum(1 for s in self.stages if s.kind == "repeat" for r in s.runs if r.repeat == 1)
         repeat_2_runs = sum(1 for s in self.stages if s.kind == "repeat" for r in s.runs if r.repeat == 2)
+        judge_report = self.judge_limit_report()
         return {
             "cases": list(self.match_plan.cases),
             "orders": list(self.match_plan.orders),
             "repeat_orders": {str(i): oid for i, oid in enumerate(self.match_plan.orders, start=1)},
             "configs": list(self.match_plan.configs),
+            "arm_keys": list(self.match_plan.arm_keys),
             "repeats": self.match_plan.repeats,
             "scripted_gold_checks": self.scripted_gold_checks,
             "smoke_runs": self.smoke_runs,
@@ -1482,12 +1785,15 @@ class StagedPilotPlan:
             "total_runs_including_scripted": self.total_runs_including_scripted,
             "reuse_smoke_in_repeat_1": False,
             "dual_judge_calls_max": self.dual_judge_calls_max,
+            "max_matched_judge_calls": MAX_MATCHED_JUDGE_CALLS,
+            "judge_limit": judge_report.to_dict(),
+            "budget_ceiling_usd": PILOT_BUDGET_CEILING_USD,
             "automatic_third_repeat": False,
             "live_execution_authorized": self.match_plan.live_execution_authorized,
             "stop_rule": (
-                "Only after BOTH repeats (12 order-a + 12 order-b), compare each pair's per-scenario mean gap "
-                "with 2 * (judge_abs_disagreement + run_spread); report undecided if within noise; "
-                "no automatic third repeat."
+                f"Only after BOTH repeats ({repeat_1_runs} order-a + {repeat_2_runs} order-b), "
+                "compare each pair's per-scenario mean gap with 2 * (judge_abs_disagreement + run_spread); "
+                "report undecided if within noise; no automatic third repeat."
             ),
             "per_run_stop_rule": {
                 "wake_limit_multiplier": PER_RUN_WAKE_LIMIT_MULTIPLIER,
@@ -1699,6 +2005,7 @@ def build_match_plan(
                         gold_wake_count=gold_wakes,
                         max_wakes=max_wakes,
                         max_wall_seconds=PER_RUN_MAX_WALL_SECONDS,
+                        arm=resolved.arm,
                     )
                 )
     return MatchPlan(
@@ -1724,13 +2031,14 @@ def build_staged_pilot_plan(
     models_file: Path = eval_run.MODELS_FILE,
     profiles_file: Path = PROFILES_FILE,
 ) -> StagedPilotPlan:
-    """Build the verified priced staged pilot workload.
+    """Build the staged 4-arm pilot workload without expanding existing judge limits.
 
     Stage 0: 4 scripted gold checks (offline, 0 model runs).
-    Stage 1: 3 unscored ``shared-ruling`` smoke runs (one per model, repeat=0, never reused in scores).
-    Stage 2: 12 matched runs with ``order-a`` for repeat 1.
-    Stage 3: 12 matched runs with ``order-b`` for repeat 2.
-    Max 48 matched judging calls; pairwise comparison runs ONLY after both repeats with no automatic third repeat.
+    Stage 1: 4 unscored ``shared-ruling`` smoke runs (one per arm, repeat=0, never reused in scores).
+    Stage 2: up to 16 matched runs with ``order-a`` for repeat 1.
+    Stage 3: up to 16 matched runs with ``order-b`` for repeat 2.
+    Existing ``MAX_MATCHED_JUDGE_CALLS`` (48) is preserved; pairwise comparison runs ONLY after both
+    repeats with no automatic third repeat.
     """
     if reuse_smoke_in_repeat_1:
         raise ValueError(
@@ -1780,22 +2088,25 @@ def build_staged_pilot_plan(
             gold_wake_count=r.gold_wake_count,
             max_wakes=r.max_wakes,
             max_wall_seconds=r.max_wall_seconds,
+            arm=r.arm,
         )
         for r in smoke_source
     )
     extra_smoke_runs = len(smoke_runs)
+    arm_count = len(plan.configs)
+    judge_report = plan.judge_limit_report()
 
     stages = (
         PilotStage(
             id="stage-0-offline",
             kind="offline",
             description=(
-                "Run 4 scripted gold checks (one per case) and validate graphs, fixed completion orders, "
-                "matched digests, and real provider args/settings."
+                f"Run {len(plan.cases)} scripted gold checks (one per case) and validate graphs, fixed completion "
+                "orders, matched digests, and real provider args/settings."
             ),
             gate=(
-                "All 4 scripted gold checks and offline validations green; "
-                "merged runtime installed and tested (ruling 108086)."
+                f"All {len(plan.cases)} scripted gold checks and offline validations green; "
+                "merged runtime installed and tested."
             ),
             counts_toward_matched_scores=False,
             runs=(),
@@ -1805,12 +2116,12 @@ def build_staged_pilot_plan(
             id="stage-1-smoke",
             kind="smoke",
             description=(
-                f"3 unscored smoke runs ({smoke_case}@{smoke_order}, one per model), "
+                f"{extra_smoke_runs} unscored smoke runs ({smoke_case}@{smoke_order}, one per arm), "
                 "excluded from matched scores."
             ),
             gate=(
-                "All 3 smoke traces validate cleanly with verified provider args/settings and zero identity leaks; "
-                "smoke runs are never reused in repeat 1 or matched scores."
+                f"All {extra_smoke_runs} smoke traces validate cleanly with verified provider args/settings and "
+                "zero identity leaks; smoke runs are never reused in repeat 1 or matched scores."
             ),
             counts_toward_matched_scores=False,
             runs=smoke_runs,
@@ -1818,42 +2129,58 @@ def build_staged_pilot_plan(
         PilotStage(
             id="stage-2-repeat-1",
             kind="repeat",
-            description="Repeat 1: 12 matched runs (4 cases x order-a x 3 contestants).",
-            gate="Proceed directly to stage-3-repeat-2; no premature early stop after repeat 1.",
+            description=(
+                f"Repeat 1: up to {len(repeat_1_runs)} matched runs "
+                f"({len(plan.cases)} cases x {REQUIRED_ORDERS[0]} x {arm_count} arms)."
+            ),
+            gate=(
+                "Admit each matched group only when worst-case spend fits the $1,250 ceiling and existing judge "
+                "limits; proceed to stage-3-repeat-2 with no premature early stop after repeat 1."
+            ),
             counts_toward_matched_scores=True,
             runs=repeat_1_runs,
         ),
         PilotStage(
             id="stage-3-repeat-2",
             kind="repeat",
-            description="Repeat 2: 12 matched runs (4 cases x order-b x 3 contestants).",
+            description=(
+                f"Repeat 2: up to {len(repeat_2_runs)} matched runs "
+                f"({len(plan.cases)} cases x {REQUIRED_ORDERS[1]} x {arm_count} arms)."
+            ),
             gate=(
-                "After BOTH repeats complete, unseal dual-judge verdicts (max 48 matched judging calls) and "
-                "compare each pair's per-scenario mean gap with 2 * (judge_abs_disagreement + run_spread); "
-                "report undecided if within noise; no automatic third repeat."
+                f"After BOTH repeats complete, unseal dual-judge verdicts (existing limit {MAX_MATCHED_JUDGE_CALLS} "
+                "matched judging calls; never silently expanded) and compare each pair's per-scenario mean gap "
+                "with 2 * (judge_abs_disagreement + run_spread); report undecided if within noise; "
+                "no automatic third repeat."
             ),
             counts_toward_matched_scores=True,
             runs=repeat_2_runs,
         ),
     )
 
-    notes = (
+    notes_list = [
         (
-            f"verified priced plan (111464): {len(plan.cases)} scripted gold checks + {extra_smoke_runs} unscored "
+            f"4-arm staged plan: {len(plan.cases)} scripted gold checks + {extra_smoke_runs} unscored "
             f"{smoke_case}@{smoke_order} smoke runs (repeat=0) + {len(repeat_1_runs)} repeat-1 (order-a) + "
             f"{len(repeat_2_runs)} repeat-2 (order-b) = {len(plan.cases) + extra_smoke_runs + len(plan.runs)} total "
             f"incl. scripted ({extra_smoke_runs + len(plan.runs)} model runs, {len(plan.runs)} scored, "
-            f"max {len(plan.runs) * 2} matched judging calls)"
+            f"{judge_report.required_judge_calls} dual-judge calls required vs existing max {MAX_MATCHED_JUDGE_CALLS})"
+        ),
+        (
+            f"hard pilot ceiling: ${PILOT_BUDGET_CEILING_USD:.0f} covering smoke, scored runs, judges, retries, "
+            "and outstanding reservations; refuse next matched group if worst case is unknown or exceeds ceiling"
         ),
         (
             f"per-run stop bounds: {PER_RUN_WAKE_LIMIT_MULTIPLIER}x gold wake count or "
             f"{PER_RUN_MAX_WALL_SECONDS // 60} min ({PER_RUN_MAX_WALL_SECONDS}s) wall time"
         ),
-    )
+    ]
+    if judge_report.incompatibility is not None:
+        notes_list.append(judge_report.incompatibility)
     return StagedPilotPlan(
         match_plan=plan,
         stages=stages,
         reuse_smoke_in_repeat_1=False,
         extra_smoke_runs=extra_smoke_runs,
-        accounting_notes=notes,
+        accounting_notes=tuple(notes_list),
     )

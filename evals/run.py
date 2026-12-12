@@ -2555,26 +2555,33 @@ def cmd_drives_validate(args: argparse.Namespace) -> int:
                 "total_planned_runs": staged.total_planned_runs,
                 "total_runs_including_scripted": staged.total_runs_including_scripted,
                 "dual_judge_calls_max": staged.dual_judge_calls_max,
+                "max_matched_judge_calls": drives.MAX_MATCHED_JUDGE_CALLS,
+                "judge_limit_compatible": staged.judge_limit_report().compatible,
                 "stages": {
                     s.id: {"scripted_checks": len(s.scripted_checks), "runs": len(s.runs)} for s in staged.stages
                 },
             }
 
+    unique_errors = list(dict.fromkeys(errors))
     payload = {
-        "ok": not errors,
+        "ok": not unique_errors,
         "cases": [c.id for c in cases],
         "configs": list(plan.configs) if plan is not None else list(configs),
+        "arm_keys": list(plan.arm_keys) if plan is not None else [],
         "orders": list(plan.orders) if plan is not None else list(drives.REQUIRED_ORDERS),
         "repeats": args.repeat,
         "planned_runs": len(plan.runs) if plan is not None else 0,
         "dual_judge_calls_max": plan.dual_judge_calls_max if plan is not None else 0,
+        "max_matched_judge_calls": drives.MAX_MATCHED_JUDGE_CALLS,
+        "judge_limit": plan.judge_limit_report().to_dict() if plan is not None else None,
+        "budget_ceiling_usd": drives.PILOT_BUDGET_CEILING_USD,
         "live_execution_authorized": False,
         "resolved_targets": [t.to_dict() for t in plan.resolved_targets] if plan is not None else [],
         "staged_summary": staged_summary,
-        "errors": errors,
+        "errors": unique_errors,
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
-    return 0 if not errors else 1
+    return 0 if not unique_errors else 1
 
 
 def cmd_drives_plan(args: argparse.Namespace) -> int:
@@ -2613,6 +2620,38 @@ def cmd_drives_plan(args: argparse.Namespace) -> int:
         raise ValueError("; ".join(errors))
     print(json.dumps(plan.to_dict(), indent=2, ensure_ascii=False))
     return 0
+
+
+def cmd_drives_budget(args: argparse.Namespace) -> int:
+    """Validate offline matched-group budget admission under the $1,250 ceiling and existing judge limits."""
+    drives = load_drives_module()
+    selected = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
+    configs = (
+        tuple(c.strip() for c in args.configs.split(",") if c.strip())
+        if args.configs
+        else drives.TARGET_CONFIGS
+    )
+    models_file = Path(args.models) if args.models else MODELS_FILE
+    profiles_file = Path(args.profiles) if args.profiles else drives.PROFILES_FILE
+    cases = drives.load_drive_cases(selected)
+    staged = drives.build_staged_pilot_plan(
+        cases,
+        configs=configs,
+        repeats=drives.PRICED_PILOT_REPEATS,
+        models_file=models_file,
+        profiles_file=profiles_file,
+    )
+    if plan_errors := staged.match_plan.verify_matched_inputs() + staged.match_plan.verify_priced_contestants():
+        raise ValueError("; ".join(plan_errors))
+    raw_estimates = json.loads(Path(args.estimates).read_text(encoding="utf-8")) if args.estimates else {}
+    parsed = drives.parse_budget_estimates_payload(raw_estimates)
+    result = drives.evaluate_staged_pilot_budget(
+        staged,
+        ceiling_usd=args.ceiling,
+        **parsed,
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if result["complete"] else 1
 
 
 def cmd_drives_score(args: argparse.Namespace) -> int:
@@ -2741,7 +2780,7 @@ def build_parser() -> argparse.ArgumentParser:
     dv_p.add_argument("--profiles", help="Optional override path to profiles.toml.")
     dv_p.set_defaults(func=cmd_drives_validate)
 
-    dp_p = drives_sub.add_parser("plan", help="Emit the matched Astra/Carbon/Fable offline comparison matrix.")
+    dp_p = drives_sub.add_parser("plan", help="Emit the matched 4-arm offline comparison matrix.")
     dp_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
     dp_p.add_argument("--configs", help="Optional comma-separated config names from evals/models.toml.")
     dp_p.add_argument(
@@ -2755,9 +2794,26 @@ def build_parser() -> argparse.ArgumentParser:
     dp_p.add_argument(
         "--staged",
         action="store_true",
-        help="Emit staged pilot plan (4 scripted gold, 3 unscored smoke, 12 order-a repeat 1, 12 order-b repeat 2).",
+        help="Emit staged pilot plan (4 scripted gold, 4 unscored smoke, up to 16 order-a, up to 16 order-b).",
     )
     dp_p.set_defaults(func=cmd_drives_plan)
+
+    dbud_p = drives_sub.add_parser(
+        "budget",
+        help="Simulate offline $1,250 ceiling and judge-limit admission for matched groups (no paid calls).",
+    )
+    dbud_p.add_argument("--estimates", help="Path to JSON file containing worst-case smoke/group estimates.")
+    dbud_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
+    dbud_p.add_argument("--configs", help="Optional comma-separated config names from evals/models.toml.")
+    dbud_p.add_argument("--models", help="Optional override path to models.toml.")
+    dbud_p.add_argument("--profiles", help="Optional override path to profiles.toml.")
+    dbud_p.add_argument(
+        "--ceiling",
+        type=float,
+        default=1250.0,
+        help="Hard dollar ceiling (default and max: 1250.0).",
+    )
+    dbud_p.set_defaults(func=cmd_drives_budget)
 
     ds_p = drives_sub.add_parser("score", help="Compute event-based judgment/scheduler/cost metrics for a trace JSON.")
     ds_p.add_argument("trace", help="Path to a serialized DriveTrace JSON file.")

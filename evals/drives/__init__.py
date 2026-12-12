@@ -28,6 +28,15 @@ from evals.drives.blind import (
     unseal_and_compare,
     write_blind_bundle,
 )
+from evals.drives.budget import (
+    ActualSpend,
+    AdmissionDecision,
+    ArmWorstCaseEstimate,
+    BudgetReservation,
+    PilotBudgetGate,
+    evaluate_staged_pilot_budget,
+    parse_budget_estimates_payload,
+)
 from evals.drives.metrics import (
     DecisionMetric,
     DecisionReadinessMetrics,
@@ -54,6 +63,9 @@ from evals.drives.schema import (
     MAX_MATCHED_JUDGE_CALLS,
     PER_RUN_MAX_WALL_SECONDS,
     PER_RUN_WAKE_LIMIT_MULTIPLIER,
+    PILOT_BUDGET_CEILING_USD,
+    PRICED_ARM_COUNT,
+    PRICED_ARM_EFFORTS,
     PRICED_CONTESTANT_SPECS,
     PRICED_FAMILY_EFFORTS,
     PRICED_PILOT_CASE_COUNT,
@@ -71,6 +83,8 @@ from evals.drives.schema import (
     DriveEvent,
     DriveTrace,
     GraphItem,
+    JudgeLimitReport,
+    MatchedGroup,
     MatchPlan,
     MatchRunSpec,
     PilotStage,
@@ -82,6 +96,8 @@ from evals.drives.schema import (
     ScopedHold,
     StagedPilotPlan,
     WakeStep,
+    arm_key_for,
+    build_judge_limit_report,
     build_match_plan,
     build_staged_pilot_plan,
     canonical_digest,

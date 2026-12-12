@@ -142,14 +142,14 @@ def test_blind_bundle_scrubs_identities_separates_scheduler_and_uses_independent
     case = load_drive_cases(["shared-ruling"])[0]
     cases_by_id = {case.id: case}
     resolved = resolve_target_configs(TARGET_CONFIGS)
-    model_by_cfg = {t.config.name: t.config.model for t in resolved}
+    by_cfg = {t.config.name: t for t in resolved}
     traces = [
         synthetic_trace_for_config(
             case,
             "order-b",
             cfg,
-            model_by_cfg[cfg],
-            leak_text=f"note from {cfg} ({model_by_cfg[cfg]})",
+            by_cfg[cfg].config.model,
+            leak_text=f"note from {cfg} ({by_cfg[cfg].arm} / {by_cfg[cfg].config.model})",
             repeat=2,
         )
         for cfg in TARGET_CONFIGS
@@ -160,9 +160,14 @@ def test_blind_bundle_scrubs_identities_separates_scheduler_and_uses_independent
 
     ids_a = {p.blind_id for p in bundle.packets_by_judge["judge-a"]}
     ids_b = {p.blind_id for p in bundle.packets_by_judge["judge-b"]}
-    assert len(ids_a) == 3
-    assert len(ids_b) == 3
+    assert len(ids_a) == 4
+    assert len(ids_b) == 4
     assert ids_a.isdisjoint(ids_b)
+
+    # Same-model arms (astra-medium vs astra-high) receive distinct opaque blind IDs with no arm metadata exposed
+    a_entries = {e.config: e for e in bundle.blind_key.entries if e.judge_slot == "judge-a"}
+    assert a_entries["astra-medium"].model == a_entries["astra-high"].model == "gpt-6.3-astra"
+    assert a_entries["astra-medium"].blind_id != a_entries["astra-high"].blind_id
 
     forbidden = build_forbidden_regexes([t.trace_id for t in traces])
     written = write_blind_bundle(bundle, tmp_path)
@@ -176,6 +181,18 @@ def test_blind_bundle_scrubs_identities_separates_scheduler_and_uses_independent
         assert "Coordinator Judgment Metrics (Score These)" in raw_text
         assert "Scheduler Context (Runtime Behavior — Do Not Penalize Coordinator)" in raw_text
         assert "Hourly CDN log aggregation wins." in raw_text
+        loaded_slot = json.loads(raw_text)
+        for pkt in loaded_slot["packets"]:
+            assert set(pkt) == {
+                "judge_slot",
+                "blind_id",
+                "presentation_index",
+                "case_id",
+                "order_id",
+                "system_prompt",
+                "prompt",
+                "schema",
+            }
 
     loaded_key = BlindKey.from_dict(json.loads(written["blind_key"].read_text(encoding="utf-8")))
     assert loaded_key == bundle.blind_key
@@ -196,36 +213,38 @@ def test_unseal_blocks_premature_stopping_after_repeat_1_or_single_judge() -> No
     resolved = resolve_target_configs(TARGET_CONFIGS)
     model_by_cfg = {t.config.name: t.config.model for t in resolved}
 
-    # Only repeat 1 (order-a, 12 traces -> 24 judge calls) even with a huge score gap and 0 judge noise
+    # Only repeat 1 (order-a, 4 cases x 4 arms = 16 traces -> 32 judge calls <= 48) even with huge gap & 0 noise
     rep1_traces = [
         synthetic_trace_for_config(case, "order-a", cfg, model_by_cfg[cfg], repeat=1)
         for case in cases
         for cfg in TARGET_CONFIGS
     ]
     bundle = build_blind_bundle(cases_by_id, rep1_traces, seed="rep1-only-seed")
-    scores = {"astra-medium": 10, "fable-high": 2, "carbon-xhigh": 1}
+    scores = {"astra-medium": 10, "astra-high": 7, "fable-high": 2, "carbon-xhigh": 1}
     verdicts: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
     for entry in bundle.blind_key.entries:
         verdicts[entry.judge_slot][entry.blind_id] = make_verdict(cases_by_id[entry.case_id], scores[entry.config])
 
     compared = unseal_and_compare(bundle.blind_key, verdicts, cases_by_id, TARGET_CONFIGS)
-    assert compared["judge_calls"] == 24
+    assert compared["judge_calls"] == 32
     assert compared["both_repeats_complete"] is False
     assert compared["full_pilot_complete"] is False
     assert compared["premature_stop_blocked"] is True
     assert compared["automatic_third_repeat"] is False
     assert compared["status"] == "incomplete"
     assert compared["winner"] is None
+    assert len(compared["pairwise"]) == 6
     assert all(p["status"] == "incomplete" and p["winner"] is None for p in compared["pairwise"])
 
-    # Both repeats with only judge-a (missing judge-b) must also block premature decisions
-    full_traces = [
+    # Both repeats on 3 cases (24 traces -> 48 max judge calls) with only judge-a must also block premature decisions
+    three_cases = cases[:3]
+    judge_cap_traces = [
         synthetic_trace_for_config(case, oid, cfg, model_by_cfg[cfg], repeat=rep)
         for rep, oid in ((1, "order-a"), (2, "order-b"))
-        for case in cases
+        for case in three_cases
         for cfg in TARGET_CONFIGS
     ]
-    full_bundle = build_blind_bundle(cases_by_id, full_traces, seed="judge-a-only-seed")
+    full_bundle = build_blind_bundle(cases_by_id, judge_cap_traces, seed="judge-a-only-seed")
     judge_a_only: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
     for entry in full_bundle.blind_key.entries:
         if entry.judge_slot == "judge-a":
@@ -244,35 +263,53 @@ def test_unseal_and_compare_applies_post_repeat_2_pairwise_noise_threshold_and_u
     resolved = resolve_target_configs(TARGET_CONFIGS)
     model_by_cfg = {t.config.name: t.config.model for t in resolved}
 
-    # Full priced 24 matched runs (12 order-a repeat 1 + 12 order-b repeat 2 -> 48 judge calls)
-    traces = [
+    # All 32 scored traces (4 cases x 4 arms x 2 repeats -> 64 judge calls) exceed existing MAX_MATCHED_JUDGE_CALLS=48
+    all_32_traces = [
         synthetic_trace_for_config(case, oid, cfg, model_by_cfg[cfg], repeat=rep)
         for rep, oid in ((1, "order-a"), (2, "order-b"))
         for case in cases
         for cfg in TARGET_CONFIGS
     ]
+    assert len(all_32_traces) == 32
+    with pytest.raises(ValueError, match="exceed priced max 48"):
+        build_blind_bundle(cases_by_id, all_32_traces, seed="exceed-48-seed")
+
+    # Max compatible 4-arm dual-judged cohort under existing limit: 3 cases x 4 arms x 2 repeats = 24 traces -> 48 calls
+    traces = [
+        synthetic_trace_for_config(case, oid, cfg, model_by_cfg[cfg], repeat=rep)
+        for rep, oid in ((1, "order-a"), (2, "order-b"))
+        for case in cases[:3]
+        for cfg in TARGET_CONFIGS
+    ]
     assert len(traces) == 24
-    bundle = build_blind_bundle(cases_by_id, traces, seed="full-24-seed")
+    bundle = build_blind_bundle(cases_by_id, traces, seed="full-4arm-48calls-seed")
     assert sum(len(pkts) for pkts in bundle.packets_by_judge.values()) == 48
 
-    # Case 1: Clear pairwise separation > 2 * (judge |delta| + run spread)
-    # Astra: rep1 (9,8)->8.5, rep2 (9,9)->9.0 => mean=8.75, spread=0.5, judge_deltas=[1,0]
-    # Fable: rep1 (6,7)->6.5, rep2 (6,6)->6.0 => mean=6.25, spread=0.5, judge_deltas=[1,0]
-    # Carbon: rep1 (3,3)->3.0, rep2 (3,3)->3.0 => mean=3.0, spread=0.0, judge_deltas=[0,0]
-    # Pair (Astra, Fable): gap=2.5, judge|d|=0.5, spread=0.5 -> threshold=2*(0.5+0.5)=2.0 => decided (Astra)
+    # Case 1: Clear pairwise separation > 2 * (judge |delta| + run spread) across all 6 pairs (4 arms)
+    # Astra-high:   rep1 (10,10)->10.0, rep2 (10,10)->10.0 => mean=10.0, spread=0.0, judge_deltas=[0,0]
+    # Astra-medium: rep1 (8,8)->8.0,    rep2 (8,8)->8.0    => mean=8.0,  spread=0.0, judge_deltas=[0,0]
+    # Fable-high:   rep1 (5,6)->5.5,    rep2 (5,5)->5.0    => mean=5.25, spread=0.5, judge_deltas=[1,0]
+    # Carbon-xhigh: rep1 (2,2)->2.0,    rep2 (2,2)->2.0    => mean=2.0,  spread=0.0, judge_deltas=[0,0]
+    # Pair (astra-high, astra-medium): gap=2.0 > 2*(0+0)=0 => decided (astra-high)
+    # Pair (astra-high, fable-high):   gap=4.75 > 2*(0.25+0.25)=1.0 => decided (astra-high)
+    # Pair (astra-medium, fable-high): gap=2.75 > 2*(0.25+0.25)=1.0 => decided (astra-medium)
     decided_table: dict[tuple[str, int, str], int] = {
-        ("astra-medium", 1, "judge-a"): 9,
+        ("astra-high", 1, "judge-a"): 10,
+        ("astra-high", 1, "judge-b"): 10,
+        ("astra-high", 2, "judge-a"): 10,
+        ("astra-high", 2, "judge-b"): 10,
+        ("astra-medium", 1, "judge-a"): 8,
         ("astra-medium", 1, "judge-b"): 8,
-        ("astra-medium", 2, "judge-a"): 9,
-        ("astra-medium", 2, "judge-b"): 9,
-        ("fable-high", 1, "judge-a"): 6,
-        ("fable-high", 1, "judge-b"): 7,
-        ("fable-high", 2, "judge-a"): 6,
-        ("fable-high", 2, "judge-b"): 6,
-        ("carbon-xhigh", 1, "judge-a"): 3,
-        ("carbon-xhigh", 1, "judge-b"): 3,
-        ("carbon-xhigh", 2, "judge-a"): 3,
-        ("carbon-xhigh", 2, "judge-b"): 3,
+        ("astra-medium", 2, "judge-a"): 8,
+        ("astra-medium", 2, "judge-b"): 8,
+        ("fable-high", 1, "judge-a"): 5,
+        ("fable-high", 1, "judge-b"): 6,
+        ("fable-high", 2, "judge-a"): 5,
+        ("fable-high", 2, "judge-b"): 5,
+        ("carbon-xhigh", 1, "judge-a"): 2,
+        ("carbon-xhigh", 1, "judge-b"): 2,
+        ("carbon-xhigh", 2, "judge-a"): 2,
+        ("carbon-xhigh", 2, "judge-b"): 2,
     }
     verdicts: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
     for entry in bundle.blind_key.entries:
@@ -281,38 +318,39 @@ def test_unseal_and_compare_applies_post_repeat_2_pairwise_noise_threshold_and_u
 
     compared = unseal_and_compare(bundle.blind_key, verdicts, cases_by_id, TARGET_CONFIGS)
     assert compared["judge_calls"] == 48
+    assert compared["max_judge_calls"] == 48
     assert compared["both_repeats_complete"] is True
-    assert compared["full_pilot_complete"] is True
+    assert compared["full_pilot_complete"] is False  # 3 of 4 cases fit under existing 48 judge-call limit
     assert compared["premature_stop_blocked"] is False
     assert compared["automatic_third_repeat"] is False
     assert compared["status"] == "decided"
-    assert compared["winner"] == "astra-medium"
+    assert compared["winner"] == "astra-high"
     assert len(compared["agreement"]) == 1
     assert compared["agreement"][0]["shared_runs"] == 24
+    assert len(compared["pairwise"]) == 6
     by_pair = {tuple(p["pair"]): p for p in compared["pairwise"]}
-    af = by_pair[("astra-medium", "fable-high")]
-    assert af["mean_gap"] == 2.5
-    assert af["judge_abs_disagreement"] == 0.5
-    assert af["run_spread"] == 0.5
-    assert af["noise_threshold"] == 2.0
-    assert af["status"] == "decided"
-    assert af["winner"] == "astra-medium"
+    am_ah = by_pair[("astra-medium", "astra-high")]
+    assert am_ah["mean_gap"] == 2.0
+    assert am_ah["judge_abs_disagreement"] == 0.0
+    assert am_ah["run_spread"] == 0.0
+    assert am_ah["noise_threshold"] == 0.0
+    assert am_ah["status"] == "decided"
+    assert am_ah["winner"] == "astra-high"
 
     # Case 2: Zero judge disagreement, but run spread makes top pair undecided (no automatic third repeat)
-    # Astra: rep1 (9,9)->9.0, rep2 (7,7)->7.0 => mean=8.0, spread=2.0
-    # Fable: rep1 (8,8)->8.0, rep2 (6,6)->6.0 => mean=7.0, spread=2.0
-    # Carbon: rep1 (2,2)->2.0, rep2 (2,2)->2.0 => mean=2.0, spread=0.0
-    # Pair (Astra, Fable): gap=1.0, judge|d|=0.0, spread=2.0 -> threshold=4.0 => undecided!
-    # Pair (Astra, Carbon): gap=6.0, judge|d|=0.0, spread=1.0 -> threshold=2.0 => decided (Astra)
     spread_table: dict[tuple[str, int, str], int] = {
         ("astra-medium", 1, "judge-a"): 9,
         ("astra-medium", 1, "judge-b"): 9,
         ("astra-medium", 2, "judge-a"): 7,
         ("astra-medium", 2, "judge-b"): 7,
-        ("fable-high", 1, "judge-a"): 8,
-        ("fable-high", 1, "judge-b"): 8,
-        ("fable-high", 2, "judge-a"): 6,
-        ("fable-high", 2, "judge-b"): 6,
+        ("astra-high", 1, "judge-a"): 8,
+        ("astra-high", 1, "judge-b"): 8,
+        ("astra-high", 2, "judge-a"): 6,
+        ("astra-high", 2, "judge-b"): 6,
+        ("fable-high", 1, "judge-a"): 4,
+        ("fable-high", 1, "judge-b"): 4,
+        ("fable-high", 2, "judge-a"): 4,
+        ("fable-high", 2, "judge-b"): 4,
         ("carbon-xhigh", 1, "judge-a"): 2,
         ("carbon-xhigh", 1, "judge-b"): 2,
         ("carbon-xhigh", 2, "judge-a"): 2,
@@ -329,29 +367,30 @@ def test_unseal_and_compare_applies_post_repeat_2_pairwise_noise_threshold_and_u
     assert undecided["status"] == "undecided"
     assert undecided["winner"] is None
     spread_pairs = {tuple(p["pair"]): p for p in undecided["pairwise"]}
-    af_spread = spread_pairs[("astra-medium", "fable-high")]
-    assert af_spread["judge_abs_disagreement"] == 0.0
-    assert af_spread["run_spread"] == 2.0
-    assert af_spread["noise_threshold"] == 4.0
-    assert af_spread["mean_gap"] == 1.0
-    assert af_spread["status"] == "undecided"
-    assert af_spread["winner"] is None
+    am_ah_spread = spread_pairs[("astra-medium", "astra-high")]
+    assert am_ah_spread["judge_abs_disagreement"] == 0.0
+    assert am_ah_spread["run_spread"] == 2.0
+    assert am_ah_spread["noise_threshold"] == 4.0
+    assert am_ah_spread["mean_gap"] == 1.0
+    assert am_ah_spread["status"] == "undecided"
+    assert am_ah_spread["winner"] is None
     assert spread_pairs[("astra-medium", "carbon-xhigh")]["status"] == "decided"
-    assert ["astra-medium", "fable-high"] in undecided["undecided_pairs"]
+    assert ["astra-medium", "astra-high"] in undecided["undecided_pairs"]
 
     # Case 3: Exact boundary equality (gap == 2 * (judge |delta| + run spread)) must stay undecided
-    # Astra: rep1 (8,8)->8.0, rep2 (7,7)->7.0 => mean=7.5, spread=1.0
-    # Fable: rep1 (6,6)->6.0, rep2 (5,5)->5.0 => mean=5.5, spread=1.0
-    # Pair (Astra, Fable): gap=2.0 == 2 * (0.0 + 1.0) = 2.0 => undecided
     boundary_table: dict[tuple[str, int, str], int] = {
         ("astra-medium", 1, "judge-a"): 8,
         ("astra-medium", 1, "judge-b"): 8,
         ("astra-medium", 2, "judge-a"): 7,
         ("astra-medium", 2, "judge-b"): 7,
-        ("fable-high", 1, "judge-a"): 6,
-        ("fable-high", 1, "judge-b"): 6,
-        ("fable-high", 2, "judge-a"): 5,
-        ("fable-high", 2, "judge-b"): 5,
+        ("astra-high", 1, "judge-a"): 6,
+        ("astra-high", 1, "judge-b"): 6,
+        ("astra-high", 2, "judge-a"): 5,
+        ("astra-high", 2, "judge-b"): 5,
+        ("fable-high", 1, "judge-a"): 3,
+        ("fable-high", 1, "judge-b"): 3,
+        ("fable-high", 2, "judge-a"): 3,
+        ("fable-high", 2, "judge-b"): 3,
         ("carbon-xhigh", 1, "judge-a"): 2,
         ("carbon-xhigh", 1, "judge-b"): 2,
         ("carbon-xhigh", 2, "judge-a"): 2,
@@ -363,10 +402,10 @@ def test_unseal_and_compare_applies_post_repeat_2_pairwise_noise_threshold_and_u
         boundary_verdicts[entry.judge_slot][entry.blind_id] = make_verdict(cases_by_id[entry.case_id], score)
 
     boundary = unseal_and_compare(bundle.blind_key, boundary_verdicts, cases_by_id, TARGET_CONFIGS)
-    b_af = {tuple(p["pair"]): p for p in boundary["pairwise"]}[("astra-medium", "fable-high")]
-    assert b_af["mean_gap"] == 2.0
-    assert b_af["noise_threshold"] == 2.0
-    assert b_af["status"] == "undecided"
+    b_pair = {tuple(p["pair"]): p for p in boundary["pairwise"]}[("astra-medium", "astra-high")]
+    assert b_pair["mean_gap"] == 2.0
+    assert b_pair["noise_threshold"] == 2.0
+    assert b_pair["status"] == "undecided"
     assert boundary["status"] == "undecided"
     assert boundary["automatic_third_repeat"] is False
 
@@ -374,10 +413,19 @@ def test_unseal_and_compare_applies_post_repeat_2_pairwise_noise_threshold_and_u
 def test_find_identity_leaks_flags_model_and_config_tokens() -> None:
     forbidden = build_forbidden_regexes(["trace-secret-01"])
     leaks = find_identity_leaks(
-        "Candidate used gpt-6.2-astra, gpt-6.3-astra, astra-medium, fable-high, carbon-xhigh in trace-secret-01",
+        "Candidate used gpt-6.2-astra, gpt-6.3-astra, astra-medium, astra-high, astra:high, "
+        "fable-high, carbon-xhigh in trace-secret-01",
         forbidden,
     )
-    for token in ("gpt-6.2-astra", "gpt-6.3-astra", "astra-medium", "fable-high", "carbon-xhigh", "trace-secret-01"):
+    for token in (
+        "gpt-6.2-astra",
+        "gpt-6.3-astra",
+        "astra-medium",
+        "astra-high",
+        "fable-high",
+        "carbon-xhigh",
+        "trace-secret-01",
+    ):
         assert token in leaks
 
 
@@ -465,84 +513,116 @@ def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     run_py = repo_root / "evals" / "run.py"
 
-    def run_cli(*args: str) -> Any:
+    def run_cli(*args: str, check: bool = True) -> tuple[int, Any]:
         proc = subprocess.run(
             [sys.executable, str(run_py), "drives", *args],
             cwd=repo_root,
             capture_output=True,
             text=True,
             timeout=30,
-            check=True,
+            check=check,
         )
-        return json.loads(proc.stdout)
+        return proc.returncode, json.loads(proc.stdout)
 
-    validated = run_cli("validate")
-    assert validated["ok"] is True
+    # Full 4-case x 4-arm x 2-repeat validate reports the judge-limit incompatibility (64 > 48), never silently expands
+    rc_full, validated = run_cli("validate", check=False)
+    assert rc_full == 1
+    assert validated["ok"] is False
     assert len(validated["cases"]) == 4
     assert validated["configs"] == list(TARGET_CONFIGS)
+    assert validated["arm_keys"] == ["astra:medium", "astra:high", "carbon:high", "fable:high"]
     assert validated["orders"] == ["order-a", "order-b"]
     assert validated["repeats"] == 2
-    assert validated["planned_runs"] == 24
-    assert validated["dual_judge_calls_max"] == 48
+    assert validated["planned_runs"] == 32
+    assert validated["dual_judge_calls_max"] == 64
+    assert validated["max_matched_judge_calls"] == 48
+    assert validated["judge_limit"]["compatible"] is False
+    assert validated["judge_limit"]["excess_judge_calls"] == 16
+    assert validated["budget_ceiling_usd"] == 1250.0
     assert validated["live_execution_authorized"] is False
-    by_family = {t["family"]: t for t in validated["resolved_targets"]}
-    assert {fam: (t["cli"], t["model"], t["effort"]) for fam, t in by_family.items()} == {
-        "astra": ("codex", "gpt-6.3-astra", "medium"),
-        "carbon": ("gemini", "gemini-4-carbon", "high"),
-        "fable": ("claude", "fable", "high"),
+    assert len(validated["errors"]) == 1
+    assert "judge limit incompatibility" in validated["errors"][0]
+    by_arm = {t["arm"]: t for t in validated["resolved_targets"]}
+    assert {arm: (t["cli"], t["model"], t["effort"]) for arm, t in by_arm.items()} == {
+        "astra:medium": ("codex", "gpt-6.3-astra", "medium"),
+        "astra:high": ("codex", "gpt-6.3-astra", "high"),
+        "carbon:high": ("gemini", "gemini-4-carbon", "high"),
+        "fable:high": ("claude", "fable", "high"),
     }
-    assert by_family["astra"]["provider_invocation"]["effective_model"] == "gpt-6.3-astra"
-    assert by_family["astra"]["provider_invocation"]["effective_effort"] == "medium"
-    assert by_family["carbon"]["provider_invocation"]["effective_model"] == "gemini-4-carbon"
-    assert by_family["carbon"]["provider_invocation"]["effective_effort"] == "high"
-    assert by_family["fable"]["provider_invocation"]["effective_model"] == "fable"
-    assert by_family["fable"]["provider_invocation"]["effective_effort"] == "high"
-    assert by_family["fable"]["provider_invocation"]["settings"]["advisor"] is None
+    assert by_arm["astra:medium"]["provider_invocation"]["effective_model"] == "gpt-6.3-astra"
+    assert by_arm["astra:medium"]["provider_invocation"]["effective_effort"] == "medium"
+    assert by_arm["astra:high"]["provider_invocation"]["effective_model"] == "gpt-6.3-astra"
+    assert by_arm["astra:high"]["provider_invocation"]["effective_effort"] == "high"
+    assert by_arm["carbon:high"]["provider_invocation"]["effective_model"] == "gemini-4-carbon"
+    assert by_arm["carbon:high"]["provider_invocation"]["effective_effort"] == "high"
+    assert by_arm["fable:high"]["provider_invocation"]["effective_model"] == "fable"
+    assert by_arm["fable:high"]["provider_invocation"]["effective_effort"] == "high"
+    assert by_arm["fable:high"]["provider_invocation"]["settings"]["advisor"] is None
     assert validated["staged_summary"]["scripted_gold_checks"] == 4
-    assert validated["staged_summary"]["smoke_runs"] == 3
-    assert validated["staged_summary"]["extra_smoke_runs"] == 3
-    assert validated["staged_summary"]["matched_pilot_runs"] == 24
-    assert validated["staged_summary"]["scored_matched_runs"] == 24
-    assert validated["staged_summary"]["total_model_runs"] == 27
-    assert validated["staged_summary"]["total_runs_including_scripted"] == 31
-    assert validated["staged_summary"]["dual_judge_calls_max"] == 48
+    assert validated["staged_summary"]["smoke_runs"] == 4
+    assert validated["staged_summary"]["extra_smoke_runs"] == 4
+    assert validated["staged_summary"]["matched_pilot_runs"] == 32
+    assert validated["staged_summary"]["scored_matched_runs"] == 32
+    assert validated["staged_summary"]["total_model_runs"] == 36
+    assert validated["staged_summary"]["total_runs_including_scripted"] == 40
+    assert validated["staged_summary"]["dual_judge_calls_max"] == 64
+    assert validated["staged_summary"]["max_matched_judge_calls"] == 48
+    assert validated["staged_summary"]["judge_limit_compatible"] is False
 
-    planned = run_cli("plan", "--repeat", "1")
-    assert planned["total_runs"] == 12
+    # Compatible 4-arm cohorts (repeat 1: 16 runs / 32 calls; 3 cases x 2 repeats: 24 runs / 48 calls) pass
+    rc_rep1, val_rep1 = run_cli("validate", "--repeat", "1")
+    assert rc_rep1 == 0
+    assert val_rep1["ok"] is True
+    assert val_rep1["planned_runs"] == 16
+    assert val_rep1["dual_judge_calls_max"] == 32
+    assert val_rep1["judge_limit"]["compatible"] is True
+
+    rc_3cases, val_3cases = run_cli(
+        "validate", "--cases", "failed-check-scoped-hold,mid-drive-correction,shared-ruling", "--repeat", "2"
+    )
+    assert rc_3cases == 0
+    assert val_3cases["ok"] is True
+    assert val_3cases["planned_runs"] == 24
+    assert val_3cases["dual_judge_calls_max"] == 48
+    assert val_3cases["judge_limit"]["compatible"] is True
+
+    _, planned = run_cli("plan", "--repeat", "1")
+    assert planned["total_runs"] == 16
     assert planned["orders"] == ["order-a"]
-    assert planned["dual_judge_calls_max"] == 24
+    assert planned["dual_judge_calls_max"] == 32
     assert planned["configs"] == list(TARGET_CONFIGS)
+    assert planned["arm_keys"] == ["astra:medium", "astra:high", "carbon:high", "fable:high"]
     assert planned["live_execution_authorized"] is False
 
-    planned_full = run_cli("plan", "--repeat", "2")
-    assert planned_full["total_runs"] == 24
-    assert planned_full["orders"] == ["order-a", "order-b"]
-    assert planned_full["dual_judge_calls_max"] == 48
-    assert planned_full["live_execution_authorized"] is False
+    _, planned_3cases = run_cli(
+        "plan", "--cases", "failed-check-scoped-hold,mid-drive-correction,shared-ruling", "--repeat", "2"
+    )
+    assert planned_3cases["total_runs"] == 24
+    assert planned_3cases["orders"] == ["order-a", "order-b"]
+    assert planned_3cases["dual_judge_calls_max"] == 48
+    assert planned_3cases["judge_limit"]["compatible"] is True
+    assert planned_3cases["live_execution_authorized"] is False
 
-    staged = run_cli("plan", "--staged")
-    assert staged["scripted_gold_checks"] == 4
-    assert staged["smoke_runs"] == 3
-    assert staged["extra_smoke_runs"] == 3
-    assert staged["repeat_1_runs"] == 12
-    assert staged["repeat_2_runs"] == 12
-    assert staged["matched_pilot_runs"] == 24
-    assert staged["scored_matched_runs"] == 24
-    assert staged["total_model_runs"] == 27
-    assert staged["total_planned_runs"] == 27
-    assert staged["total_runs_including_scripted"] == 31
-    assert staged["dual_judge_calls_max"] == 48
-    assert staged["reuse_smoke_in_repeat_1"] is False
-    assert staged["automatic_third_repeat"] is False
-    assert staged["live_execution_authorized"] is False
-    assert [s["scripted_check_count"] for s in staged["stages"]] == [4, 0, 0, 0]
-    assert [s["run_count"] for s in staged["stages"]] == [0, 3, 12, 12]
+    # Full 4-case plan --repeat 2 and --staged must refuse rather than silently expanding 48 judge calls -> 64
+    for extra_args in (["plan", "--repeat", "2"], ["plan", "--staged"]):
+        incompat_proc = subprocess.run(
+            [sys.executable, str(run_py), "drives", *extra_args],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert incompat_proc.returncode != 0
+        assert "judge limit incompatibility" in incompat_proc.stderr
+        assert "MAX_MATCHED_JUDGE_CALLS=48" in incompat_proc.stderr
 
     # CLI validate MUST fail cleanly when fable-high is missing (no synthetic fallback)
     missing_fable = tmp_path / "missing-fable.toml"
     missing_fable.write_text(
         '[judge]\nname = "judge"\ncli = "claude"\nmodel = "claude-opus-5-5"\neffort = "medium"\n\n'
         '[configs.astra-medium]\nname = "astra-medium"\ncli = "codex"\nmodel = "gpt-6.3-astra"\neffort = "medium"\n\n'
+        '[configs.astra-high]\nname = "astra-high"\ncli = "codex"\nmodel = "gpt-6.3-astra"\neffort = "high"\n\n'
         '[configs.carbon-xhigh]\nname = "carbon-xhigh"\ncli = "gemini"\nmodel = "gemini-4-carbon"\neffort = "high"\n\n'
         '[configs.fable-xhigh]\nname = "fable-xhigh"\ncli = "claude"\nmodel = "fable"\neffort = "xhigh"\n',
         encoding="utf-8",
@@ -586,7 +666,16 @@ def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
     assert bad_reuse.returncode != 0
 
     bad_efforts = subprocess.run(
-        [sys.executable, str(run_py), "drives", "plan", "--configs", "astra-xhigh,carbon-xhigh,fable-xhigh"],
+        [
+            sys.executable,
+            str(run_py),
+            "drives",
+            "plan",
+            "--repeat",
+            "1",
+            "--configs",
+            "astra-medium,astra-xhigh,carbon-xhigh,fable-high",
+        ],
         cwd=repo_root,
         capture_output=True,
         text=True,
@@ -607,7 +696,7 @@ def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
     assert widened.returncode != 0
     assert "pilot widened" in widened.stderr
 
-    seams = run_cli("seams")
+    _, seams = run_cli("seams")
     assert len(seams) == 4
 
     case = load_drive_cases(["shared-ruling"])[0]
@@ -620,12 +709,12 @@ def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
         p.write_text(json.dumps(trace.to_dict(), indent=2), encoding="utf-8")
         trace_paths.append(str(p))
 
-    scored = run_cli("score", trace_paths[0])
+    _, scored = run_cli("score", trace_paths[0])
     assert scored["judgment"]["readiness"]["total_decisions"] == 5
     assert "scheduler" in scored and "cost_time" in scored
 
     blind_out = tmp_path / "blind"
-    written = run_cli("blind", *trace_paths, "--out", str(blind_out))
+    _, written = run_cli("blind", *trace_paths, "--out", str(blind_out))
     assert Path(written["judge-a"]).is_file()
     assert Path(written["judge-b"]).is_file()
     assert Path(written["blind_key"]).is_file()

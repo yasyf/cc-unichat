@@ -11,8 +11,13 @@ from evals import run as eval_run
 from evals.drives import (
     MAX_MATCHED_JUDGE_CALLS,
     PER_RUN_MAX_WALL_SECONDS,
+    PILOT_BUDGET_CEILING_USD,
+    PRICED_ARM_COUNT,
+    PRICED_ARM_EFFORTS,
     PRICED_CONTESTANT_SPECS,
     PRICED_FAMILY_EFFORTS,
+    PRICED_SCORED_RUNS,
+    PRICED_SMOKE_RUNS,
     REMAINING_SEAMS,
     REQUIRED_ORDERS,
     TARGET_CONFIGS,
@@ -23,6 +28,7 @@ from evals.drives import (
     PilotStage,
     ReferenceGraph,
     StagedPilotPlan,
+    arm_key_for,
     build_match_plan,
     build_staged_pilot_plan,
     check_run_stop,
@@ -98,56 +104,105 @@ def test_failed_check_scoped_hold_case_separates_check_experiment_and_hold_scope
 def test_match_plan_enforces_identical_inputs_and_real_provider_configs(tmp_path: Path) -> None:
     cases = load_drive_cases()
     plan = build_match_plan(cases, repeats=2)
-    assert TARGET_CONFIGS == ("astra-medium", "carbon-xhigh", "fable-high")
+    assert TARGET_CONFIGS == ("astra-medium", "astra-high", "carbon-xhigh", "fable-high")
+    assert PRICED_ARM_COUNT == 4
+    assert PRICED_SMOKE_RUNS == 4
+    assert PRICED_SCORED_RUNS == 32
+    assert MAX_MATCHED_JUDGE_CALLS == 48
+    assert PILOT_BUDGET_CEILING_USD == 1250.0
     assert plan.configs == TARGET_CONFIGS
+    assert plan.arm_keys == ("astra:medium", "astra:high", "carbon:high", "fable:high")
     assert plan.orders == REQUIRED_ORDERS
     assert plan.repeats == 2
-    assert len(plan.runs) == 4 * 3 * 2
-    assert plan.dual_judge_calls_max == MAX_MATCHED_JUDGE_CALLS == 48
+    assert len(plan.runs) == 4 * 4 * 2 == 32
+    assert plan.dual_judge_calls_max == 64
     assert plan.live_execution_authorized is False
     assert plan.verify_matched_inputs() == []
     assert plan.verify_priced_contestants() == []
     assert plan.verify_priced_efforts() == []
-    assert plan.verify_priced_protocol(require_full_pilot=True) == []
+    assert plan.verify_priced_efforts(PRICED_FAMILY_EFFORTS) == []
 
-    # Repeat 1 uses order-a only (12 runs); repeat 2 uses order-b only (12 runs)
+    # Existing MAX_MATCHED_JUDGE_CALLS (48) is respected and incompatibility is reported, never silently expanded
+    jreport = plan.judge_limit_report()
+    assert jreport.compatible is False
+    assert jreport.required_judge_calls == 64
+    assert jreport.max_judge_calls == 48
+    assert jreport.excess_judge_calls == 16
+    assert jreport.max_compatible_scored_runs == 24
+    assert jreport.max_compatible_matched_groups == 6
+    assert jreport.incompatibility is not None
+    full_proto_errors = plan.verify_priced_protocol(require_full_pilot=True)
+    assert full_proto_errors == [jreport.incompatibility]
+
+    # Repeat 1 uses order-a only (16 runs); repeat 2 uses order-b only (16 runs)
     rep1_runs = [r for r in plan.runs if r.repeat == 1]
     rep2_runs = [r for r in plan.runs if r.repeat == 2]
-    assert len(rep1_runs) == 12
-    assert len(rep2_runs) == 12
+    assert len(rep1_runs) == 16
+    assert len(rep2_runs) == 16
     assert {r.order_id for r in rep1_runs} == {"order-a"}
     assert {r.order_id for r in rep2_runs} == {"order-b"}
     assert all(r.gold_wake_count == 4 and r.max_wakes == 8 for r in plan.runs)
     assert all(r.max_wall_seconds == PER_RUN_MAX_WALL_SECONDS == 2700 for r in plan.runs)
 
-    # Single-repeat plan schedules order-a only (12 runs)
+    # Matched groups are atomic and fair across all 4 distinct stable arm keys
+    groups = plan.matched_groups()
+    assert len(groups) == 8
+    for grp in groups:
+        assert grp.arm_keys == ("astra:medium", "astra:high", "carbon:high", "fable:high")
+        assert len({r.input_digest for r in grp.runs}) == 1
+        assert grp.dual_judge_calls == 8
+
+    # Subsets fitting within MAX_MATCHED_JUDGE_CALLS=48 validate cleanly without errors
     rep1_only = build_match_plan(cases, repeats=1)
     assert rep1_only.orders == ("order-a",)
-    assert len(rep1_only.runs) == 12
+    assert len(rep1_only.runs) == 16
+    assert rep1_only.dual_judge_calls_max == 32
+    assert rep1_only.judge_limit_report().compatible is True
     assert rep1_only.verify_priced_protocol(require_full_pilot=False) == []
 
-    by_family = {t.family: t for t in plan.resolved_targets}
-    assert set(by_family) == {"astra", "fable", "carbon"}
-    assert {fam: t.config.effort for fam, t in by_family.items()} == dict(PRICED_FAMILY_EFFORTS)
-    assert {fam: (t.config.cli, t.config.model, t.config.effort) for fam, t in by_family.items()} == {
-        fam: (spec.cli, spec.model, spec.effort) for fam, spec in PRICED_CONTESTANT_SPECS.items()
+    three_cases = build_match_plan(cases[:3], repeats=2)
+    assert len(three_cases.runs) == 24
+    assert three_cases.dual_judge_calls_max == 48
+    assert three_cases.judge_limit_report().compatible is True
+    assert three_cases.verify_priced_protocol(require_full_pilot=False) == []
+
+    by_arm = {t.arm: t for t in plan.resolved_targets}
+    assert set(by_arm) == {"astra:medium", "astra:high", "carbon:high", "fable:high"}
+    assert {arm: t.config.effort for arm, t in by_arm.items()} == dict(PRICED_ARM_EFFORTS)
+    assert {arm: (t.config.cli, t.config.model, t.config.effort) for arm, t in by_arm.items()} == {
+        arm: (spec.cli, spec.model, spec.effort) for arm, spec in PRICED_CONTESTANT_SPECS.items()
     }
 
-    # Verify real provider arguments and settings offline for all three contestants (no subprocess / API calls)
-    astra = by_family["astra"]
-    assert astra.source_config == "astra-medium"
-    assert astra.invocation.errors == ()
-    assert astra.invocation.cli == "codex"
-    assert astra.invocation.effective_model == "gpt-6.3-astra"
-    assert astra.invocation.effective_effort == "medium"
-    assert "-m" in astra.invocation.argv
-    assert astra.invocation.argv[astra.invocation.argv.index("-m") + 1] == "gpt-6.3-astra"
-    assert "model_reasoning_effort=medium" in astra.invocation.argv
-    codex_cmd = codex.argv(astra.config.model, astra.config.effort, "sys", hooks=False, binary="codex")
-    assert "model_reasoning_effort=medium" in codex_cmd
-    assert codex_cmd[codex_cmd.index("-m") + 1] == "gpt-6.3-astra"
+    # Verify real provider arguments and settings offline for all four arms (no subprocess / API calls)
+    astra_med = by_arm["astra:medium"]
+    assert astra_med.source_config == "astra-medium"
+    assert astra_med.invocation.errors == ()
+    assert astra_med.invocation.cli == "codex"
+    assert astra_med.invocation.effective_model == "gpt-6.3-astra"
+    assert astra_med.invocation.effective_effort == "medium"
+    assert "-m" in astra_med.invocation.argv
+    assert astra_med.invocation.argv[astra_med.invocation.argv.index("-m") + 1] == "gpt-6.3-astra"
+    assert "model_reasoning_effort=medium" in astra_med.invocation.argv
+    codex_med = codex.argv(astra_med.config.model, astra_med.config.effort, "sys", hooks=False, binary="codex")
+    assert "model_reasoning_effort=medium" in codex_med
+    assert codex_med[codex_med.index("-m") + 1] == "gpt-6.3-astra"
 
-    carbon = by_family["carbon"]
+    astra_high = by_arm["astra:high"]
+    assert astra_high.source_config == "astra-high"
+    assert astra_high.family == "astra"
+    assert astra_high.arm != astra_med.arm
+    assert astra_high.invocation.errors == ()
+    assert astra_high.invocation.cli == "codex"
+    assert astra_high.invocation.effective_model == "gpt-6.3-astra"
+    assert astra_high.invocation.effective_effort == "high"
+    assert astra_high.invocation.argv[astra_high.invocation.argv.index("-m") + 1] == "gpt-6.3-astra"
+    assert "model_reasoning_effort=high" in astra_high.invocation.argv
+    assert "model_reasoning_effort=xhigh" not in astra_high.invocation.argv
+    codex_high = codex.argv(astra_high.config.model, astra_high.config.effort, "sys", hooks=False, binary="codex")
+    assert "model_reasoning_effort=high" in codex_high
+    assert codex_high[codex_high.index("-m") + 1] == "gpt-6.3-astra"
+
+    carbon = by_arm["carbon:high"]
     assert carbon.source_config == "carbon-xhigh"
     assert carbon.invocation.errors == ()
     assert carbon.invocation.cli == "gemini"
@@ -165,7 +220,7 @@ def test_match_plan_enforces_identical_inputs_and_real_provider_configs(tmp_path
         "thinkingConfig"
     ] == {"includeThoughts": True, "thinkingLevel": "HIGH"}
 
-    fable = by_family["fable"]
+    fable = by_arm["fable:high"]
     assert fable.source_config == "fable-high"
     assert fable.invocation.errors == ()
     assert fable.invocation.cli == "claude"
@@ -209,6 +264,12 @@ cli = "codex"
 model = "gpt-6.3-astra"
 effort = "medium"
 
+[configs.astra-high]
+name = "astra-high"
+cli = "codex"
+model = "gpt-6.3-astra"
+effort = "high"
+
 [configs.carbon-xhigh]
 name = "carbon-xhigh"
 cli = "gemini"
@@ -227,14 +288,24 @@ effort = "xhigh"
     with pytest.raises(ValueError, match="unknown configs.*fable-high"):
         resolve_target_configs(TARGET_CONFIGS, models_file=missing_fable_high)
 
-    # Old xhigh targets fail on resolved effort for Astra and Fable, NOT Carbon (whose resolved effort is high)
+    # Substituting astra-xhigh for astra-high MUST fail (Astra high, NOT xhigh)
+    xhigh_fourth = build_match_plan(
+        cases, configs=("astra-medium", "astra-xhigh", "carbon-xhigh", "fable-high"), repeats=2
+    )
+    xhigh_errors = xhigh_fourth.verify_priced_contestants()
+    assert any("astra-xhigh" in err and "'xhigh'" in err for err in xhigh_errors)
+    assert any("missing priced contestant arm 'astra:high'" in err for err in xhigh_errors)
+    assert not any("carbon-xhigh" in err for err in xhigh_errors)
+    assert not any("astra-medium" in err for err in xhigh_errors)
+
+    # Old 3-arm xhigh targets fail on Astra xhigh, Fable xhigh, and missing arms (NOT Carbon)
     old_plan = build_match_plan(cases, configs=("astra-xhigh", "carbon-xhigh", "fable-xhigh"), repeats=2)
     old_errors = old_plan.verify_priced_contestants()
-    assert any("astra-xhigh" in err and "'xhigh'" in err and "'medium'" in err for err in old_errors)
+    assert any("astra-xhigh" in err and "'xhigh'" in err for err in old_errors)
     assert any("fable-xhigh" in err and "'xhigh'" in err and "'high'" in err for err in old_errors)
     assert not any("carbon-xhigh" in err for err in old_errors)
 
-    # Stale gpt-6.2-astra MUST fail offline validation even when labeled astra-medium with effort="medium"
+    # Stale gpt-6.2-astra MUST fail offline validation even when labeled astra-medium / astra-high
     stale_astra_toml = tmp_path / "stale-astra.toml"
     stale_astra_toml.write_text(
         """
@@ -249,6 +320,12 @@ name = "astra-medium"
 cli = "codex"
 model = "gpt-6.2-astra"
 effort = "medium"
+
+[configs.astra-high]
+name = "astra-high"
+cli = "codex"
+model = "gpt-6.2-astra"
+effort = "high"
 
 [configs.carbon-xhigh]
 name = "carbon-xhigh"
@@ -265,9 +342,10 @@ effort = "high"
         + "\n",
         encoding="utf-8",
     )
-    stale_plan = build_match_plan(cases, configs=TARGET_CONFIGS, repeats=2, models_file=stale_astra_toml)
-    stale_errors = stale_plan.verify_priced_protocol(require_full_pilot=True)
-    assert any("gpt-6.2-astra" in err and "gpt-6.3-astra" in err for err in stale_errors)
+    stale_plan = build_match_plan(cases, configs=TARGET_CONFIGS, repeats=1, models_file=stale_astra_toml)
+    stale_errors = stale_plan.verify_priced_protocol(require_full_pilot=False)
+    assert any("astra-medium" in err and "gpt-6.2-astra" in err and "gpt-6.3-astra" in err for err in stale_errors)
+    assert any("astra-high" in err and "gpt-6.2-astra" in err and "gpt-6.3-astra" in err for err in stale_errors)
 
     # Sneaky provider argument overrides MUST fail even when top-level config labels & fields look right
     sneaky_toml = tmp_path / "sneaky-overrides.toml"
@@ -284,6 +362,13 @@ name = "astra-medium"
 cli = "codex"
 model = "gpt-6.3-astra"
 effort = "medium"
+codex_config = ["model_reasoning_effort=xhigh"]
+
+[configs.astra-high]
+name = "astra-high"
+cli = "codex"
+model = "gpt-6.3-astra"
+effort = "high"
 codex_config = ["model_reasoning_effort=xhigh"]
 
 [configs.carbon-xhigh]
@@ -305,23 +390,24 @@ advisor = "opus"
     sneaky_plan = build_match_plan(cases, configs=TARGET_CONFIGS, repeats=2, models_file=sneaky_toml)
     sneaky_errors = sneaky_plan.verify_priced_contestants()
     assert any("astra-medium" in err and "model_reasoning_effort" in err for err in sneaky_errors)
-    assert any("astra-medium" in err and "'xhigh'" in err for err in sneaky_errors)
+    assert any("astra-high" in err and "model_reasoning_effort" in err for err in sneaky_errors)
+    assert any("astra-high" in err and "'xhigh'" in err for err in sneaky_errors)
     assert any("carbon-xhigh" in err and "thinkingLevel='XHIGH'" in err for err in sneaky_errors)
     assert any("fable-high" in err and "--advisor" in err for err in sneaky_errors)
 
     # Codex -c model=... override must also fail provider argument inspection
     codex_model_override = eval_run.ModelConfig(
-        name="astra-medium",
+        name="astra-high",
         cli="codex",
         model="gpt-6.3-astra",
-        effort="medium",
+        effort="high",
         codex_config=('model="gpt-6.2-astra"',),
     )
     inv_override = inspect_provider_invocation(codex_model_override)
     assert inv_override.effective_model == "gpt-6.2-astra"
     assert any("overrides model" in err for err in inv_override.errors)
 
-    # Arbitrary config labels resolving to real Astra 6.3 medium, Carbon high, Fable high MUST pass
+    # Arbitrary config labels resolving to the 4 real arms keep distinct stable arm keys
     renamed_toml = tmp_path / "renamed-models.toml"
     renamed_toml.write_text(
         """
@@ -339,12 +425,18 @@ effort = "medium"
 
 [configs.pilot-slot-2]
 name = "pilot-slot-2"
-cli = "claude"
-model = "fable"
+cli = "codex"
+model = "gpt-6.3-astra"
 effort = "high"
 
 [configs.pilot-slot-3]
 name = "pilot-slot-3"
+cli = "claude"
+model = "fable"
+effort = "high"
+
+[configs.pilot-slot-4]
+name = "pilot-slot-4"
 cli = "gemini"
 model = "gemini-4-carbon"
 effort = "high"
@@ -353,19 +445,25 @@ effort = "high"
         encoding="utf-8",
     )
     renamed_plan = build_match_plan(
-        cases,
-        configs=("pilot-slot-1", "pilot-slot-2", "pilot-slot-3"),
+        cases[:3],
+        configs=("pilot-slot-1", "pilot-slot-2", "pilot-slot-3", "pilot-slot-4"),
         repeats=2,
         models_file=renamed_toml,
     )
-    assert renamed_plan.verify_priced_protocol(require_full_pilot=True) == []
+    assert renamed_plan.arm_keys == ("astra:medium", "astra:high", "fable:high", "carbon:high")
+    assert arm_key_for("astra", "medium") != arm_key_for("astra", "high")
+    assert renamed_plan.verify_priced_protocol(require_full_pilot=False) == []
 
-    # from_profile=true config resolves actual model and effort from cc_unichat/profiles.toml
-    shipped_plan = build_match_plan(cases, configs=("shipped", "carbon-xhigh", "fable-high"), repeats=2)
-    assert shipped_plan.verify_priced_protocol(require_full_pilot=True) == []
+    # from_profile=true config resolves actual model and effort from cc_unichat/profiles.toml beside astra-high
+    shipped_plan = build_match_plan(
+        cases[:3], configs=("shipped", "astra-high", "carbon-xhigh", "fable-high"), repeats=2
+    )
+    assert shipped_plan.arm_keys == ("astra:medium", "astra:high", "carbon:high", "fable:high")
+    assert shipped_plan.verify_priced_protocol(require_full_pilot=False) == []
     resolved_shipped = resolve_target_configs(("shipped",))
     assert resolved_shipped[0].config.from_profile is True
     assert resolved_shipped[0].family == "astra"
+    assert resolved_shipped[0].arm == "astra:medium"
     assert resolved_shipped[0].invocation.effective_model == "gpt-6.3-astra"
     assert resolved_shipped[0].invocation.effective_effort == "medium"
 
@@ -373,7 +471,7 @@ effort = "high"
     bad_profiles = tmp_path / "bad-profiles.toml"
     bad_profiles.write_text('[role.owner]\nmodel = "gpt-6.2-astra"\neffort = "medium"\n', encoding="utf-8")
     bad_shipped_plan = build_match_plan(
-        cases, configs=("shipped", "carbon-xhigh", "fable-high"), repeats=2, profiles_file=bad_profiles
+        cases, configs=("shipped", "astra-high", "carbon-xhigh", "fable-high"), repeats=2, profiles_file=bad_profiles
     )
     bad_shipped_errors = bad_shipped_plan.verify_priced_contestants()
     assert any("gpt-6.2-astra" in err and "gpt-6.3-astra" in err for err in bad_shipped_errors)
@@ -382,7 +480,7 @@ effort = "high"
 def test_match_plan_flags_extra_runs_double_counting_cross_product_and_pilot_widening() -> None:
     cases = load_drive_cases()
     with pytest.raises(ValueError, match="duplicate configs"):
-        build_match_plan(cases, configs=("astra-medium", "astra-medium", "carbon-xhigh"), repeats=2)
+        build_match_plan(cases, configs=("astra-medium", "astra-medium", "carbon-xhigh", "fable-high"), repeats=2)
     with pytest.raises(ValueError, match="duplicate completion orders"):
         build_match_plan(cases, orders=("order-a", "order-a"), repeats=2)
     with pytest.raises(ValueError, match="duplicate drive cases"):
@@ -396,7 +494,7 @@ def test_match_plan_flags_extra_runs_double_counting_cross_product_and_pilot_wid
     assert any("duplicate run cell" in err for err in dup_errors)
     assert any("run count mismatch" in err for err in dup_errors)
 
-    # Extra repeat/order cross-product (old 48-run doubled matrix) must fail loudly
+    # Extra repeat/order cross-product (64-run doubled matrix) must fail loudly
     cross_product_runs = (
         *plan.runs,
         *(replace(r, repeat=1) for r in plan.runs if r.repeat == 2),
@@ -405,8 +503,8 @@ def test_match_plan_flags_extra_runs_double_counting_cross_product_and_pilot_wid
     cross_product_plan = replace(plan, runs=cross_product_runs)
     cp_errors = cross_product_plan.verify_priced_protocol(require_full_pilot=True)
     assert any("extra repeat/order cross-product" in err for err in cp_errors)
-    assert any("exceeds priced 24 runs" in err for err in cp_errors)
-    assert any("exceeds max 48" in err for err in cp_errors)
+    assert any("exceeds priced 32 runs" in err for err in cp_errors)
+    assert any("MAX_MATCHED_JUDGE_CALLS=48" in err for err in cp_errors)
 
     # Swapped repeat/order pairing (repeat 1 with order-b) must fail
     swapped_run = replace(plan.runs[0], order_id="order-b")
@@ -433,19 +531,28 @@ def test_match_plan_flags_extra_runs_double_counting_cross_product_and_pilot_wid
     widened_repeats = replace(plan, repeats=3)
     assert any("pilot widened: 3 repeats" in err for err in widened_repeats.verify_priced_protocol())
 
-    widened_configs = build_match_plan(
-        cases, configs=("astra-medium", "astra-medium-lean", "carbon-xhigh", "fable-high"), repeats=2
+    # Duplicate arm keys (astra-medium + astra-medium-lean) and 5-config widening both fail loudly
+    dup_arm_plan = build_match_plan(
+        cases, configs=("astra-medium", "astra-medium-lean", "carbon-xhigh", "fable-high"), repeats=1
     )
-    widened_errors = widened_configs.verify_priced_protocol()
-    assert any("duplicate contestant configs for family 'astra'" in err for err in widened_errors)
-    assert any("pilot widened: 4 configs" in err for err in widened_errors)
+    dup_arm_errors = dup_arm_plan.verify_priced_protocol(require_full_pilot=False)
+    assert any("duplicate contestant configs for arm 'astra:medium'" in err for err in dup_arm_errors)
+    assert any("missing priced contestant arm 'astra:high'" in err for err in dup_arm_errors)
+
+    widened_configs = build_match_plan(
+        cases,
+        configs=("astra-medium", "astra-medium-lean", "astra-high", "carbon-xhigh", "fable-high"),
+        repeats=1,
+    )
+    widened_errors = widened_configs.verify_priced_protocol(require_full_pilot=False)
+    assert any("duplicate contestant configs for arm 'astra:medium'" in err for err in widened_errors)
+    assert any("pilot widened: 5 configs" in err for err in widened_errors)
 
 
 def test_staged_pilot_plan_prevents_double_counting_smoke_reuse_and_stage_4() -> None:
     cases = load_drive_cases()
 
     staged = build_staged_pilot_plan(cases)
-    assert staged.verify_staged_plan() == []
     assert [s.id for s in staged.stages] == [
         "stage-0-offline",
         "stage-1-smoke",
@@ -453,24 +560,31 @@ def test_staged_pilot_plan_prevents_double_counting_smoke_reuse_and_stage_4() ->
         "stage-3-repeat-2",
     ]
     assert [len(s.scripted_checks) for s in staged.stages] == [4, 0, 0, 0]
-    assert [len(s.runs) for s in staged.stages] == [0, 3, 12, 12]
+    assert [len(s.runs) for s in staged.stages] == [0, 4, 16, 16]
     assert staged.scripted_gold_checks == 4
-    assert staged.smoke_runs == 3
-    assert staged.extra_smoke_runs == 3
-    assert staged.scored_matched_runs == 24
-    assert staged.total_model_runs == 27
-    assert staged.total_planned_runs == 27
-    assert staged.total_runs_including_scripted == 31
-    assert staged.dual_judge_calls_max == 48
+    assert staged.smoke_runs == 4
+    assert staged.extra_smoke_runs == 4
+    assert staged.scored_matched_runs == 32
+    assert staged.total_model_runs == 36
+    assert staged.total_planned_runs == 36
+    assert staged.total_runs_including_scripted == 40
+    assert staged.dual_judge_calls_max == 64
     assert staged.stages[0].counts_toward_matched_scores is False
     assert staged.stages[1].counts_toward_matched_scores is False
     assert {r.case_id for r in staged.stages[1].runs} == {"shared-ruling"}
     assert {r.order_id for r in staged.stages[1].runs} == {"order-a"}
     assert {r.repeat for r in staged.stages[1].runs} == {0}
+    assert tuple(r.arm for r in staged.stages[1].runs) == ("astra:medium", "astra:high", "carbon:high", "fable:high")
     assert {r.order_id for r in staged.stages[2].runs} == {"order-a"}
     assert {r.repeat for r in staged.stages[2].runs} == {1}
     assert {r.order_id for r in staged.stages[3].runs} == {"order-b"}
     assert {r.repeat for r in staged.stages[3].runs} == {2}
+
+    # Staged plan explicitly reports judge-limit incompatibility (64 > existing 48) rather than silently expanding
+    staged_errors = staged.verify_staged_plan()
+    assert len(staged_errors) == 1
+    assert "judge limit incompatibility" in staged_errors[0]
+    assert "64" in staged_errors[0] and "48" in staged_errors[0]
 
     # Smoke reuse is strictly forbidden
     with pytest.raises(ValueError, match="smoke reuse is forbidden"):
