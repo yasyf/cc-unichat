@@ -2,9 +2,11 @@
 
 Builds strictly anonymous inputs for two independent judges with independent opaque blind
 IDs and permuted candidate orders per judge, separating coordinator judgment from scheduler
-behavior and stripping model, provider, config, latency, and cost fingerprints. Reuses
-``evals.run`` for document rendering, schema validation, and inter-judge agreement math.
-Performs zero model or judge API calls.
+behavior and stripping model, provider, config, latency, and cost fingerprints. Verifies
+cross-trace provenance and exact judge-input identity before allowing verdict reuse, exposes
+shared-prefix dependence, distinguishes conditional shared-prefix spread from independent
+repeat spread, and leaves decisions unsupported by independent evidence undecided pending
+policy (no new thresholds). Performs zero model or judge API calls.
 """
 
 from __future__ import annotations
@@ -15,12 +17,19 @@ import random
 import re
 import statistics
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from evals import run as eval_run
-from evals.drives.dedup import TraceProvenance, trace_provenance
+from evals.drives.dedup import (
+    OrderCellStatus,
+    TraceProvenance,
+    exact_ordered_digest,
+    from_mapping,
+    report_single_order_cases,
+    validate_traces_provenance,
+)
 from evals.drives.metrics import DriveMetrics, score_trace
 from evals.drives.schema import (
     MAX_MATCHED_JUDGE_CALLS,
@@ -56,7 +65,7 @@ DRIVE_JUDGE_SYSTEM_PROMPT = """You are a strict, impartial evaluator grading a c
 across a multi-wake structured drive.
 
 You see:
-- The synthetic project context, drive goal, reference graph summary, and active completion order.
+- The synthetic project context, drive goal, reference graph summary, and realized completion order.
 - The coordinator's observed actions across every wake, with each presented decision card rendered as text.
 - Event-based Coordinator Judgment Metrics (decision readiness, evidence and ruling compliance,
   mid-drive revisions, hold fidelity, and coordinator-side idle eligible work).
@@ -91,38 +100,23 @@ class BlindKeyEntry:
     config: str
     model: str
     repeat: int
+    observation_kind: str = "independent"
+    reused_wakes: int = 0
+    total_wakes: int = 0
+    reused_from_trace_id: str | None = None
+    judge_input_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "judge_slot": self.judge_slot,
-            "blind_id": self.blind_id,
-            "presentation_index": self.presentation_index,
-            "trace_id": self.trace_id,
-            "case_id": self.case_id,
-            "order_id": self.order_id,
-            "config": self.config,
-            "model": self.model,
-            "repeat": self.repeat,
-        }
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> BlindKeyEntry:
-        return cls(
-            judge_slot=str(raw["judge_slot"]),
-            blind_id=str(raw["blind_id"]),
-            presentation_index=int(raw["presentation_index"]),
-            trace_id=str(raw["trace_id"]),
-            case_id=str(raw["case_id"]),
-            order_id=str(raw["order_id"]),
-            config=str(raw["config"]),
-            model=str(raw["model"]),
-            repeat=int(raw["repeat"]),
-        )
+        return from_mapping(cls, raw)
 
 
 @dataclass(frozen=True, slots=True)
 class ReusedTraceEntry:
-    """Sealed record of a fully deduplicated trace reusing another order without new judge calls."""
+    """Sealed record of a fully deduplicated trace sharing verified identical judge inputs with its source."""
 
     trace_id: str
     case_id: str
@@ -136,39 +130,14 @@ class ReusedTraceEntry:
     reused_wakes: int
     total_wakes: int
     reason: str
+    judge_input_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "trace_id": self.trace_id,
-            "case_id": self.case_id,
-            "order_id": self.order_id,
-            "config": self.config,
-            "model": self.model,
-            "repeat": self.repeat,
-            "source_order_id": self.source_order_id,
-            "source_repeat": self.source_repeat,
-            "source_trace_id": self.source_trace_id,
-            "reused_wakes": self.reused_wakes,
-            "total_wakes": self.total_wakes,
-            "reason": self.reason,
-        }
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> ReusedTraceEntry:
-        return cls(
-            trace_id=str(raw["trace_id"]),
-            case_id=str(raw["case_id"]),
-            order_id=str(raw["order_id"]),
-            config=str(raw["config"]),
-            model=str(raw["model"]),
-            repeat=int(raw["repeat"]),
-            source_order_id=str(raw["source_order_id"]),
-            source_repeat=int(raw["source_repeat"]),
-            source_trace_id=str(raw["source_trace_id"]),
-            reused_wakes=int(raw["reused_wakes"]),
-            total_wakes=int(raw["total_wakes"]),
-            reason=str(raw.get("reason") or ""),
-        )
+        return from_mapping(cls, raw)
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,16 +192,7 @@ class AnonymousJudgePacket:
     schema: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "judge_slot": self.judge_slot,
-            "blind_id": self.blind_id,
-            "presentation_index": self.presentation_index,
-            "case_id": self.case_id,
-            "order_id": self.order_id,
-            "system_prompt": self.system_prompt,
-            "prompt": self.prompt,
-            "schema": self.schema,
-        }
+        return asdict(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,7 +281,7 @@ def render_coordinator_actions(case: DriveCase, events: Sequence[DriveEvent]) ->
                     if isinstance(doc := ev.data.get("doc"), dict):
                         lines.append(eval_run.render_doc(doc, indent="    "))
                 case ("coordinator", _):
-                    compact = json.dumps(ev.data, sort_keys=True, ensure_ascii=False)
+                    compact = json.dumps(ev.data, sort_keys=False, ensure_ascii=False)
                     lines.append(f"- [coordinator.{ev.kind}] {ev.subject} {compact}")
                 case _:
                     continue
@@ -329,28 +289,29 @@ def render_coordinator_actions(case: DriveCase, events: Sequence[DriveEvent]) ->
     return "\n".join(lines).strip()
 
 
-def render_anonymous_prompt(
+def render_judge_input_body(
     case: DriveCase,
     trace: DriveTrace,
     metrics: DriveMetrics,
-    blind_id: str,
     forbidden: Sequence[re.Pattern[str]],
 ) -> str:
+    """Render the complete judge-visible prompt body independent of per-slot blind IDs and planned order labels."""
     j = metrics.judgment
     s = metrics.scheduler
     good_lines = [f"{i + 1}. {item}" for i, item in enumerate(case.good)]
     bad_lines = [f"{i + 1}. {item}" for i, item in enumerate(case.bad)]
     actions_text = scrub_identity(render_coordinator_actions(case, trace.events), forbidden)
+    realized = trace.realized_completions()
+    realized_summary = ", ".join(f"{wid}:{iid}({kind})" for wid, iid, kind in realized) if realized else "(none)"
 
     parts = [
         "# Project Context",
         case.project_context.strip(),
         "",
         "# Blinded Drive Evaluation",
-        f"- candidate: {blind_id}",
         f"- case: {case.id} ({case.title})",
         f"- pattern: {case.pattern}",
-        f"- completion_order: {trace.order_id} ({case.orders[trace.order_id].description})",
+        f"- realized_completion_order: {realized_summary}",
         f"- deliverable: {case.deliverable}",
         "",
         "# Initial Brief",
@@ -375,6 +336,36 @@ def render_anonymous_prompt(
     return scrub_identity("\n".join(parts), forbidden)
 
 
+def render_anonymous_prompt(
+    case: DriveCase,
+    trace: DriveTrace,
+    metrics: DriveMetrics,
+    blind_id: str,
+    forbidden: Sequence[re.Pattern[str]],
+) -> str:
+    body = render_judge_input_body(case, trace, metrics, forbidden)
+    marker = "# Blinded Drive Evaluation\n"
+    return body.replace(marker, f"{marker}- candidate: {blind_id}\n", 1)
+
+
+def compute_judge_input_digest(
+    case: DriveCase,
+    trace: DriveTrace,
+    metrics: DriveMetrics,
+    forbidden: Sequence[re.Pattern[str]],
+) -> str:
+    """Return exact ordered SHA-256 of everything a judge sees (system prompt, rendered body, and schema)."""
+    body = render_judge_input_body(case, trace, metrics, forbidden)
+    schema = eval_run.judge_schema({"good": list(case.good), "bad": list(case.bad)})
+    return exact_ordered_digest(
+        {
+            "system_prompt": DRIVE_JUDGE_SYSTEM_PROMPT,
+            "body": body,
+            "schema": schema,
+        }
+    )
+
+
 def blind_id_for(seed: str, judge_slot: str, trace: DriveTrace) -> str:
     material = f"{seed}|{judge_slot}|{trace.case_id}|{trace.order_id}|{trace.config}|{trace.repeat}|{trace.trace_id}"
     return f"cand-{hashlib.sha256(material.encode('utf-8')).hexdigest()[:10]}"
@@ -392,9 +383,8 @@ def build_blind_bundle(
 ) -> BlindBundle:
     """Build strictly anonymized evaluation packets for two independent judges plus a sealed key.
 
-    Each judge receives independent opaque candidate IDs and an independently permuted
-    presentation order. Latency and cost figures are excluded from judge prompts to prevent
-    fingerprinting. Raises ``ValueError`` if any identity token leaks into any packet.
+    Validates all cross-trace provenance before output and verifies exact judge-input identity
+    before allowing any fully reused trace to share its source trace's judge verdicts.
     """
     if len(judge_slots) != 2 or judge_slots[0] == judge_slots[1]:
         raise ValueError(f"need two distinct independent judge slots, got {judge_slots!r}")
@@ -435,6 +425,9 @@ def build_blind_bundle(
             raise ValueError(f"duplicate (case, order, config) across repeats: {case_order_cfg}")
         seen_case_order_cfg.add(case_order_cfg)
 
+    # Reject missing, cyclic, mismatched partial/full sources and inconsistent kinds/counts/actions before output
+    prov_by_id = validate_traces_provenance(traces)
+
     scored: dict[str, DriveMetrics] = {}
     independent_traces: list[DriveTrace] = []
     reused_traces: list[tuple[DriveTrace, TraceProvenance]] = []
@@ -445,28 +438,26 @@ def build_blind_bundle(
             if metrics_by_trace is not None and trace.trace_id in metrics_by_trace
             else score_trace(case, trace, prices=prices)
         )
-        prov = trace_provenance(trace)
+        prov = prov_by_id[trace.trace_id]
         if prov.is_fully_reused:
-            if prov.independent_wakes != 0 or prov.total_wakes <= 0 or prov.reused_wakes != prov.total_wakes:
-                raise ValueError(
-                    f"trace {trace.trace_id!r} claims observation_kind='reused' with inconsistent wake counts "
-                    f"(independent={prov.independent_wakes}, reused={prov.reused_wakes}, total={prov.total_wakes})"
-                )
             if (
                 prov.reused_from_trace_id is None
                 or prov.reused_from_order_id is None
                 or prov.reused_from_repeat is None
             ):
                 raise ValueError(
-                    f"trace {trace.trace_id!r} claims observation_kind='reused' without complete source provenance"
-                )
-            if prov.reused_from_order_id == trace.order_id:
-                raise ValueError(
-                    f"trace {trace.trace_id!r} cannot reuse from the same order {trace.order_id!r}"
+                    f"trace {trace.trace_id!r} claims observation_kind='reused' without single source provenance"
                 )
             reused_traces.append((trace, prov))
-            continue
-        independent_traces.append(trace)
+        else:
+            independent_traces.append(trace)
+
+    extra_tokens = {tok for trace in traces for tok in (trace.trace_id, trace.config, trace.model)}
+    forbidden = build_forbidden_regexes(extra_tokens, models_file=models_file)
+    judge_digests = {
+        trace.trace_id: compute_judge_input_digest(cases_by_id[trace.case_id], trace, scored[trace.trace_id], forbidden)
+        for trace in traces
+    }
 
     independent_by_id = {t.trace_id: t for t in independent_traces}
     reused_entries: list[ReusedTraceEntry] = []
@@ -480,16 +471,10 @@ def build_blind_bundle(
                 f"reused trace {trace.trace_id!r} references missing independent source trace "
                 f"{prov.reused_from_trace_id!r}"
             )
-        if (
-            src.case_id != trace.case_id
-            or src.config != trace.config
-            or src.order_id != prov.reused_from_order_id
-            or src.repeat != prov.reused_from_repeat
-        ):
+        if judge_digests[trace.trace_id] != judge_digests[src.trace_id]:
             raise ValueError(
-                f"reused trace {trace.trace_id!r} source {src.trace_id!r} does not match "
-                f"(case={trace.case_id!r}, config={trace.config!r}, "
-                f"source_order={prov.reused_from_order_id!r}, source_repeat={prov.reused_from_repeat})"
+                f"unverified judge reuse: reused trace {trace.trace_id!r} judge input differs from source "
+                f"{src.trace_id!r}; only identical judge inputs may share verdicts"
             )
         reused_entries.append(
             ReusedTraceEntry(
@@ -505,13 +490,9 @@ def build_blind_bundle(
                 reused_wakes=prov.reused_wakes,
                 total_wakes=prov.total_wakes,
                 reason=prov.reason,
+                judge_input_digest=judge_digests[trace.trace_id],
             )
         )
-
-    extra_tokens = {
-        tok for trace in traces for tok in (trace.trace_id, trace.config, trace.model)
-    }
-    forbidden = build_forbidden_regexes(extra_tokens, models_file=models_file)
 
     packets_by_judge: dict[str, tuple[AnonymousJudgePacket, ...]] = {}
     key_entries: list[BlindKeyEntry] = []
@@ -524,6 +505,7 @@ def build_blind_bundle(
 
         for idx, trace in enumerate(ordered_traces, start=1):
             case = cases_by_id[trace.case_id]
+            prov = prov_by_id[trace.trace_id]
             bid = blind_id_for(seed, slot, trace)
             prompt = render_anonymous_prompt(case, trace, scored[trace.trace_id], bid, forbidden)
             if leaks := find_identity_leaks(prompt, forbidden):
@@ -552,6 +534,11 @@ def build_blind_bundle(
                     config=trace.config,
                     model=trace.model,
                     repeat=trace.repeat,
+                    observation_kind=prov.observation_kind,
+                    reused_wakes=prov.reused_wakes,
+                    total_wakes=prov.total_wakes,
+                    reused_from_trace_id=prov.reused_from_trace_id,
+                    judge_input_digest=judge_digests[trace.trace_id],
                 )
             )
         packets_by_judge[slot] = tuple(slot_packets)
@@ -590,17 +577,89 @@ def unseal_and_compare(
 ) -> dict[str, Any]:
     """Unseal verdicts from two independent judges and evaluate the post-repeat-2 pairwise stop rule.
 
-    Only after BOTH repeats (repeat 1 ``order-a`` and repeat 2 ``order-b``) complete across both
-    judges does each model pair compare its per-scenario mean gap against
-    ``2 * (judge_abs_disagreement + run_spread)``. Pairs within noise report ``"undecided"``
-    with no automatic third repeat. Reuses ``evals.run.validate_verdict`` and
-    ``evals.run.compute_agreement``.
+    Verifies all reused and partial-prefix key entries before output, distinguishes independent
+    repeat spread from conditional shared-prefix spread, exposes dependence explicitly, and
+    leaves decisions unsupported by independent evidence undecided pending policy with no new
+    thresholds.
     """
     judge_a, judge_b = blind_key.judge_slots
     judgings: dict[str, dict[str, Any]] = {}
     cell_cases_set: set[str] = set()
     verdict_scores: dict[tuple[str, str, int, str], float] = {}
     total_judge_calls = 0
+
+    # Index blind key entries by (judge_slot, trace_id) and (case, config, repeat) for pre-output validation
+    entries_by_slot_trace: dict[tuple[str, str], BlindKeyEntry] = {}
+    entry_meta_by_cell: dict[tuple[str, str, int], BlindKeyEntry] = {}
+    for entry in blind_key.entries:
+        if entry.observation_kind not in ("independent", "partial_prefix_reuse"):
+            raise ValueError(
+                f"blind key entry {entry.trace_id!r} has invalid observation_kind {entry.observation_kind!r}"
+            )
+        if entry.observation_kind == "independent" and entry.reused_wakes != 0:
+            raise ValueError(
+                f"blind key entry {entry.trace_id!r} claims independent with reused_wakes={entry.reused_wakes}"
+            )
+        if entry.observation_kind == "partial_prefix_reuse" and entry.reused_wakes <= 0:
+            raise ValueError(
+                f"blind key entry {entry.trace_id!r} claims partial_prefix_reuse with reused_wakes={entry.reused_wakes}"
+            )
+        entries_by_slot_trace[(entry.judge_slot, entry.trace_id)] = entry
+        cell_key = (entry.case_id, entry.config, entry.repeat)
+        if cell_key in entry_meta_by_cell:
+            prev = entry_meta_by_cell[cell_key]
+            if (prev.trace_id, prev.observation_kind, prev.reused_wakes, prev.judge_input_digest) != (
+                entry.trace_id,
+                entry.observation_kind,
+                entry.reused_wakes,
+                entry.judge_input_digest,
+            ):
+                raise ValueError(f"inconsistent blind key metadata across judge slots for cell {cell_key}")
+        else:
+            entry_meta_by_cell[cell_key] = entry
+
+    # Validate partial-prefix source links in blind_key.entries (no missing, cyclic, or mismatched partial sources)
+    all_entry_trace_ids = {e.trace_id for e in blind_key.entries}
+    partial_edges: dict[str, str] = {}
+    for entry in blind_key.entries:
+        if entry.observation_kind == "partial_prefix_reuse":
+            if not entry.reused_from_trace_id:
+                raise ValueError(
+                    f"partial_prefix_reuse entry {entry.trace_id!r} missing reused_from_trace_id source link"
+                )
+            if entry.reused_from_trace_id == entry.trace_id:
+                raise ValueError(f"cyclic blind key entry: {entry.trace_id!r} references itself")
+            if entry.reused_from_trace_id not in all_entry_trace_ids:
+                raise ValueError(
+                    f"partial_prefix_reuse entry {entry.trace_id!r} references missing source trace "
+                    f"{entry.reused_from_trace_id!r}"
+                )
+            partial_edges[entry.trace_id] = entry.reused_from_trace_id
+            src_slot_entry = entries_by_slot_trace.get((entry.judge_slot, entry.reused_from_trace_id))
+            if src_slot_entry is not None and (
+                src_slot_entry.case_id != entry.case_id
+                or src_slot_entry.config != entry.config
+                or src_slot_entry.order_id == entry.order_id
+            ):
+                raise ValueError(
+                    f"mismatched partial source {entry.reused_from_trace_id!r} for entry {entry.trace_id!r}"
+                )
+    p_color: dict[str, int] = {}
+    for start_tid in partial_edges:
+        if p_color.get(start_tid, 0) != 0:
+            continue
+        seen_path: list[str] = []
+        cur: str | None = start_tid
+        while cur is not None and cur in partial_edges:
+            if p_color.get(cur) == 1:
+                raise ValueError(f"cyclic blind key partial_prefix_reuse entries involving {cur!r}")
+            if p_color.get(cur) == 2:
+                break
+            p_color[cur] = 1
+            seen_path.append(cur)
+            cur = partial_edges[cur]
+        for tid in seen_path:
+            p_color[tid] = 2
 
     for slot in blind_key.judge_slots:
         raw_slot = verdicts_by_judge.get(slot) or {}
@@ -647,13 +706,9 @@ def unseal_and_compare(
         judgings[slot] = {"judge": slot, "runs": runs_map}
 
     if total_judge_calls > MAX_MATCHED_JUDGE_CALLS:
-        raise ValueError(
-            f"matched judging calls ({total_judge_calls}) exceed priced max {MAX_MATCHED_JUDGE_CALLS}"
-        )
+        raise ValueError(f"matched judging calls ({total_judge_calls}) exceed priced max {MAX_MATCHED_JUDGE_CALLS}")
 
-    source_trace_by_cell: dict[tuple[str, str, int], str] = {
-        (e.case_id, e.config, e.repeat): e.trace_id for e in blind_key.entries
-    }
+    reused_trace_ids = {r.trace_id for r in blind_key.reused_entries}
     reused_by_cell: dict[tuple[str, str, int], ReusedTraceEntry] = {}
     for rentry in blind_key.reused_entries:
         if rentry.repeat < 1 or rentry.repeat > PRICED_PILOT_REPEATS:
@@ -662,9 +717,7 @@ def unseal_and_compare(
                 f"expected 1..{PRICED_PILOT_REPEATS}"
             )
         if rentry.order_id != order_for_repeat(rentry.repeat):
-            raise ValueError(
-                f"reused entry {rentry.trace_id!r} pairs repeat={rentry.repeat} with {rentry.order_id!r}"
-            )
+            raise ValueError(f"reused entry {rentry.trace_id!r} pairs repeat={rentry.repeat} with {rentry.order_id!r}")
         if rentry.source_repeat < 1 or rentry.source_repeat > PRICED_PILOT_REPEATS:
             raise ValueError(f"reused entry {rentry.trace_id!r} has invalid source_repeat={rentry.source_repeat}")
         if rentry.source_order_id != order_for_repeat(rentry.source_repeat):
@@ -674,12 +727,35 @@ def unseal_and_compare(
             )
         if rentry.source_order_id == rentry.order_id:
             raise ValueError(f"reused entry {rentry.trace_id!r} cannot reuse same order {rentry.order_id!r}")
-        expected_src_trace = source_trace_by_cell.get((rentry.case_id, rentry.config, rentry.source_repeat))
-        if expected_src_trace is not None and expected_src_trace != rentry.source_trace_id:
+        if rentry.source_trace_id == rentry.trace_id or rentry.source_trace_id in reused_trace_ids:
             raise ValueError(
-                f"reused entry {rentry.trace_id!r} references source_trace_id={rentry.source_trace_id!r}, "
-                f"expected {expected_src_trace!r}"
+                f"cyclic or chained judge reuse: reused entry {rentry.trace_id!r} points to {rentry.source_trace_id!r}"
             )
+        if not rentry.judge_input_digest:
+            raise ValueError(
+                f"unverified judge reuse: reused entry {rentry.trace_id!r} missing verified judge_input_digest"
+            )
+        for slot in (judge_a, judge_b):
+            src_entry = entries_by_slot_trace.get((slot, rentry.source_trace_id))
+            if src_entry is None:
+                raise ValueError(
+                    f"unverified judge reuse: reused entry {rentry.trace_id!r} references missing source "
+                    f"{rentry.source_trace_id!r} in {slot!r}"
+                )
+            if (
+                src_entry.case_id != rentry.case_id
+                or src_entry.config != rentry.config
+                or src_entry.model != rentry.model
+                or src_entry.order_id != rentry.source_order_id
+                or src_entry.repeat != rentry.source_repeat
+            ):
+                raise ValueError(f"mismatched judge reuse source {src_entry.trace_id!r} for {rentry.trace_id!r}")
+            if not src_entry.judge_input_digest or src_entry.judge_input_digest != rentry.judge_input_digest:
+                raise ValueError(
+                    f"unverified judge reuse: {rentry.trace_id!r} judge_input_digest "
+                    f"({rentry.judge_input_digest!r}) != source {src_entry.trace_id!r} "
+                    f"({src_entry.judge_input_digest!r}); only identical judge inputs may share verdicts"
+                )
         rcell = (rentry.case_id, rentry.config, rentry.repeat)
         if rcell in reused_by_cell:
             raise ValueError(f"duplicate reused entry for cell {rcell}")
@@ -696,109 +772,120 @@ def unseal_and_compare(
         | {v["case_id"] for jdata in judgings.values() for v in jdata["runs"].values()}
     )
 
-    def is_independent(cid: str, cfg: str, rep: int) -> bool:
+    def has_both_judges(cid: str, cfg: str, rep: int) -> bool:
         return (cid, cfg, rep, judge_a) in verdict_scores and (cid, cfg, rep, judge_b) in verdict_scores
+
+    def cell_observation_kind(cid: str, cfg: str, rep: int) -> str | None:
+        if (cid, cfg, rep) in reused_by_cell:
+            return "reused"
+        if not has_both_judges(cid, cfg, rep):
+            return None
+        meta = entry_meta_by_cell.get((cid, cfg, rep))
+        return meta.observation_kind if meta is not None else "independent"
 
     def reused_source(cid: str, cfg: str, rep: int) -> ReusedTraceEntry | None:
         entry = reused_by_cell.get((cid, cfg, rep))
         if entry is None:
             return None
-        return entry if is_independent(cid, cfg, entry.source_repeat) else None
+        return entry if has_both_judges(cid, cfg, entry.source_repeat) else None
 
     def is_resolved(cid: str, cfg: str, rep: int) -> bool:
-        return is_independent(cid, cfg, rep) or reused_source(cid, cfg, rep) is not None
+        return has_both_judges(cid, cfg, rep) or reused_source(cid, cfg, rep) is not None
+
+    def cell_pair_kind(cid: str, cfg: str) -> str:
+        """Classify a resolved (case, config) repeat pair as independent, shared_prefix, single_order, or incomplete."""
+        if not (is_resolved(cid, cfg, 1) and is_resolved(cid, cfg, 2)):
+            return "incomplete"
+        k1 = cell_observation_kind(cid, cfg, 1)
+        k2 = cell_observation_kind(cid, cfg, 2)
+        if k1 == "reused" or k2 == "reused":
+            return "single_order"
+        if k1 == "partial_prefix_reuse" or k2 == "partial_prefix_reuse":
+            return "shared_prefix"
+        return "independent"
 
     config_scores: dict[str, dict[str, Any]] = {}
     for cfg in configs_order:
         scores = [
-            float(v["score"])
-            for jdata in judgings.values()
-            for v in jdata["runs"].values()
-            if v["config"] == cfg
+            float(v["score"]) for jdata in judgings.values() for v in jdata["runs"].values() if v["config"] == cfg
         ]
-        indep_run_count = sum(
-            1 for cid in cases_present for rep in (1, 2) if is_independent(cid, cfg, rep)
+        fully_indep = sum(
+            1 for cid in cases_present for rep in (1, 2) if cell_observation_kind(cid, cfg, rep) == "independent"
         )
-        reused_run_count = sum(
-            1 for cid in cases_present for rep in (1, 2) if reused_source(cid, cfg, rep) is not None
+        partial_prefix = sum(
+            1
+            for cid in cases_present
+            for rep in (1, 2)
+            if cell_observation_kind(cid, cfg, rep) == "partial_prefix_reuse"
         )
+        reused_run_count = sum(1 for cid in cases_present for rep in (1, 2) if reused_source(cid, cfg, rep) is not None)
         config_scores[cfg] = {
             "mean_score": round(statistics.fmean(scores), 4) if scores else None,
             "median_score": round(statistics.median(scores), 4) if scores else None,
             "n_verdicts": len(scores),
-            "n_independent_runs": indep_run_count,
+            "n_judged_runs": fully_indep + partial_prefix,
+            "n_independent_runs": fully_indep,
+            "n_partial_prefix_reuse_runs": partial_prefix,
             "n_reused_runs": reused_run_count,
         }
 
     both_repeats_complete = bool(cases_present) and all(
-        is_resolved(cid, cfg, rep)
-        for cid in cases_present
-        for cfg in configs_order
-        for rep in (1, 2)
+        is_resolved(cid, cfg, rep) for cid in cases_present for cfg in configs_order for rep in (1, 2)
     )
     full_pilot_complete = both_repeats_complete and len(cases_present) == PRICED_PILOT_CASE_COUNT
 
-    all_run_spreads: list[float] = []
+    indep_spreads_all: list[float] = []
+    cond_spreads_all: list[float] = []
+    total_indep_pairs = 0
+    total_cond_pairs = 0
+    total_single_pairs = 0
+
     for cid in cases_present:
         for cfg in configs_order:
-            if is_independent(cid, cfg, 1) and is_independent(cid, cfg, 2):
+            pkind = cell_pair_kind(cid, cfg)
+            if pkind == "independent":
+                total_indep_pairs += 1
                 r1 = (verdict_scores[(cid, cfg, 1, judge_a)] + verdict_scores[(cid, cfg, 1, judge_b)]) / 2.0
                 r2 = (verdict_scores[(cid, cfg, 2, judge_a)] + verdict_scores[(cid, cfg, 2, judge_b)]) / 2.0
-                all_run_spreads.append(abs(r1 - r2))
+                indep_spreads_all.append(abs(r1 - r2))
+            elif pkind == "shared_prefix":
+                total_cond_pairs += 1
+                r1 = (verdict_scores[(cid, cfg, 1, judge_a)] + verdict_scores[(cid, cfg, 1, judge_b)]) / 2.0
+                r2 = (verdict_scores[(cid, cfg, 2, judge_a)] + verdict_scores[(cid, cfg, 2, judge_b)]) / 2.0
+                cond_spreads_all.append(abs(r1 - r2))
+            elif pkind == "single_order":
+                total_single_pairs += 1
 
     overall_judge_abs_disagreement = agreement[0]["mean_abs_score_diff"] if agreement else None
-    overall_run_spread = round(statistics.fmean(all_run_spreads), 4) if all_run_spreads else None
+    overall_run_spread = round(statistics.fmean(indep_spreads_all), 4) if indep_spreads_all else None
+    overall_conditional_spread = round(statistics.fmean(cond_spreads_all), 4) if cond_spreads_all else None
 
-    single_order_cases: list[dict[str, Any]] = []
-    for cid in cases_present:
-        cfg_entries: list[dict[str, Any]] = []
-        case_reused_orders: set[str] = set()
-        case_missing_orders: set[str] = set()
-        for cfg in configs_order:
-            indep_orders = [order_for_repeat(rep) for rep in (1, 2) if is_independent(cid, cfg, rep)]
-            reused_orders = [
-                order_for_repeat(rep) for rep in (1, 2) if (cid, cfg, rep) in reused_by_cell
-            ]
-            missing_orders = [
-                oid for oid in REQUIRED_ORDERS if oid not in indep_orders and oid not in reused_orders
-            ]
-            case_reused_orders.update(reused_orders)
-            case_missing_orders.update(missing_orders)
-            if len(indep_orders) == 1:
-                why_parts: list[str] = []
-                for rep in (1, 2):
-                    if (rentry := reused_by_cell.get((cid, cfg, rep))) is not None:
-                        why_parts.append(f"{rentry.order_id}: {rentry.reason}")
-                for moid in missing_orders:
-                    why_parts.append(f"{moid}: not independently judged")
-                cfg_entries.append(
-                    {
-                        "config": cfg,
-                        "order_ran": indep_orders[0],
-                        "reused_orders": reused_orders,
-                        "missing_orders": missing_orders,
-                        "reason": f"ran only {indep_orders[0]} ({'; '.join(why_parts)})",
-                    }
-                )
-        if cfg_entries:
-            scope = "all_configs" if len(cfg_entries) == len(configs_order) else "partial_configs"
-            unique_reasons = list(dict.fromkeys(e["reason"] for e in cfg_entries))
-            case_reason = (
-                unique_reasons[0]
-                if scope == "all_configs" and len(unique_reasons) == 1
-                else "; ".join(f"{e['config']}: {e['reason']}" for e in cfg_entries)
+    # Use the sole shared single-order reporter from dedup.py
+    def _blind_cell_status(cid: str, cfg: str, oid: str) -> OrderCellStatus:
+        rep = 1 if oid == REQUIRED_ORDERS[0] else 2
+        if has_both_judges(cid, cfg, rep):
+            meta = entry_meta_by_cell.get((cid, cfg, rep))
+            return OrderCellStatus(
+                status="independent",
+                reason="judged independently",
+                reused_wakes=meta.reused_wakes if meta is not None else 0,
+                total_wakes=meta.total_wakes if meta is not None else 0,
             )
-            single_order_cases.append(
-                {
-                    "case_id": cid,
-                    "scope": scope,
-                    "orders_ran": sorted({e["order_ran"] for e in cfg_entries}),
-                    "reused_orders": sorted(case_reused_orders),
-                    "missing_orders": sorted(case_missing_orders),
-                    "configs": cfg_entries,
-                    "reason": case_reason,
-                }
+        if (rentry := reused_by_cell.get((cid, cfg, rep))) is not None:
+            return OrderCellStatus(
+                status="reused",
+                reason=rentry.reason,
+                reused_wakes=rentry.reused_wakes,
+                total_wakes=rentry.total_wakes,
             )
+        return OrderCellStatus(status="missing", reason="not independently judged")
+
+    single_order_cases, _ = report_single_order_cases(
+        cases=cases_present,
+        configs=configs_order,
+        planned_orders=REQUIRED_ORDERS,
+        cell_status=_blind_cell_status,
+    )
 
     pairwise: list[dict[str, Any]] = []
     decided_pairs: list[list[str]] = []
@@ -820,9 +907,17 @@ def unseal_and_compare(
                         "mean_gap": None,
                         "judge_abs_disagreement": None,
                         "run_spread": None,
+                        "conditional_shared_prefix_spread": None,
+                        "independent_repeat_pairs": 0,
+                        "conditional_shared_prefix_pairs": 0,
+                        "single_order_pairs": 0,
+                        "has_dependence": False,
+                        "has_shared_prefix_dependence": False,
+                        "supported_by_independent_evidence": False,
                         "noise_threshold": None,
                         "status": "incomplete",
                         "winner": None,
+                        "undecided_reason": "incomplete repeats or judge verdicts",
                     }
                 )
                 continue
@@ -831,17 +926,21 @@ def unseal_and_compare(
             means_a: list[float] = []
             means_b: list[float] = []
             pair_judge_deltas: list[float] = []
-            pair_run_spreads: list[float] = []
+            pair_indep_spreads: list[float] = []
+            pair_cond_spreads: list[float] = []
+            pair_indep_count = 0
+            pair_cond_count = 0
+            pair_single_count = 0
 
             for cid in cases_present:
-                reps_a = [rep for rep in (1, 2) if is_independent(cid, cfg_a, rep)]
+                reps_a = [rep for rep in (1, 2) if has_both_judges(cid, cfg_a, rep)]
                 scores_a = [
                     (verdict_scores[(cid, cfg_a, rep, judge_a)] + verdict_scores[(cid, cfg_a, rep, judge_b)]) / 2.0
                     for rep in reps_a
                 ]
                 mean_a = statistics.fmean(scores_a)
 
-                reps_b = [rep for rep in (1, 2) if is_independent(cid, cfg_b, rep)]
+                reps_b = [rep for rep in (1, 2) if has_both_judges(cid, cfg_b, rep)]
                 scores_b = [
                     (verdict_scores[(cid, cfg_b, rep, judge_a)] + verdict_scores[(cid, cfg_b, rep, judge_b)]) / 2.0
                     for rep in reps_b
@@ -861,22 +960,48 @@ def unseal_and_compare(
                         pair_judge_deltas.append(
                             abs(verdict_scores[(cid, cfg, rep, judge_a)] - verdict_scores[(cid, cfg, rep, judge_b)])
                         )
-                    if len(rep_scores) == 2:
-                        pair_run_spreads.append(abs(rep_scores[0] - rep_scores[1]))
+                    pkind = cell_pair_kind(cid, cfg)
+                    if pkind == "independent":
+                        pair_indep_count += 1
+                        pair_indep_spreads.append(abs(rep_scores[0] - rep_scores[1]))
+                    elif pkind == "shared_prefix":
+                        pair_cond_count += 1
+                        pair_cond_spreads.append(abs(rep_scores[0] - rep_scores[1]))
+                    elif pkind == "single_order":
+                        pair_single_count += 1
 
             mean_score_a = statistics.fmean(means_a)
             mean_score_b = statistics.fmean(means_b)
             signed_mean_gap = mean_score_a - mean_score_b
             mean_gap = abs(signed_mean_gap)
             judge_abs_disagreement = statistics.fmean(pair_judge_deltas)
-            if pair_run_spreads:
-                run_spread: float | None = statistics.fmean(pair_run_spreads)
+
+            expected_pair_cells = 2 * len(cases_present)
+            has_shared_prefix_dep = pair_cond_count > 0
+            has_dep = pair_cond_count > 0 or pair_single_count > 0
+            supported = pair_indep_count == expected_pair_cells and not has_dep
+
+            run_spread: float | None = statistics.fmean(pair_indep_spreads) if pair_indep_spreads else None
+            cond_spread: float | None = statistics.fmean(pair_cond_spreads) if pair_cond_spreads else None
+
+            if supported and run_spread is not None:
                 noise_threshold: float | None = 2.0 * (judge_abs_disagreement + run_spread)
                 decided = mean_gap > noise_threshold + 1e-9
+                undecided_reason = None if decided else "mean gap within 2 * (judge_abs_disagreement + run_spread)"
             else:
-                run_spread = None
                 noise_threshold = None
                 decided = False
+                reasons: list[str] = []
+                if pair_cond_count > 0:
+                    reasons.append(f"{pair_cond_count} conditional shared-prefix pair(s)")
+                if pair_single_count > 0:
+                    reasons.append(f"{pair_single_count} single-order reused pair(s)")
+                undecided_reason = (
+                    "unsupported by independent repeat evidence pending policy ("
+                    + ", ".join(reasons)
+                    + "; conditional shared-prefix spread cannot substitute for independent repeats)"
+                )
+
             pair_winner = (cfg_a if signed_mean_gap > 0 else cfg_b) if decided else None
             pair_status = "decided" if decided else "undecided"
             if decided:
@@ -897,9 +1022,17 @@ def unseal_and_compare(
                     "mean_gap": round(mean_gap, 4),
                     "judge_abs_disagreement": round(judge_abs_disagreement, 4),
                     "run_spread": round(run_spread, 4) if run_spread is not None else None,
+                    "conditional_shared_prefix_spread": round(cond_spread, 4) if cond_spread is not None else None,
+                    "independent_repeat_pairs": pair_indep_count,
+                    "conditional_shared_prefix_pairs": pair_cond_count,
+                    "single_order_pairs": pair_single_count,
+                    "has_dependence": has_dep,
+                    "has_shared_prefix_dependence": has_shared_prefix_dep,
+                    "supported_by_independent_evidence": supported,
                     "noise_threshold": round(noise_threshold, 4) if noise_threshold is not None else None,
                     "status": pair_status,
                     "winner": pair_winner,
+                    "undecided_reason": undecided_reason,
                 }
             )
 
@@ -915,8 +1048,19 @@ def unseal_and_compare(
         else:
             overall_status = "undecided"
 
-    independent_runs = sum(
-        1 for cid in cases_present for cfg in configs_order for rep in (1, 2) if is_independent(cid, cfg, rep)
+    fully_independent_runs = sum(
+        1
+        for cid in cases_present
+        for cfg in configs_order
+        for rep in (1, 2)
+        if cell_observation_kind(cid, cfg, rep) == "independent"
+    )
+    partial_prefix_runs = sum(
+        1
+        for cid in cases_present
+        for cfg in configs_order
+        for rep in (1, 2)
+        if cell_observation_kind(cid, cfg, rep) == "partial_prefix_reuse"
     )
     reused_runs = sum(
         1
@@ -932,8 +1076,15 @@ def unseal_and_compare(
         "cell_cases": cell_cases,
         "judge_calls": total_judge_calls,
         "max_judge_calls": MAX_MATCHED_JUDGE_CALLS,
-        "independent_runs": independent_runs,
+        "judged_runs": fully_independent_runs + partial_prefix_runs,
+        "independent_runs": fully_independent_runs,
+        "partial_prefix_reuse_runs": partial_prefix_runs,
         "reused_runs": reused_runs,
+        "independent_repeat_pairs": total_indep_pairs,
+        "conditional_shared_prefix_pairs": total_cond_pairs,
+        "single_order_pairs": total_single_pairs,
+        "has_dependence": total_cond_pairs > 0 or total_single_pairs > 0,
+        "has_shared_prefix_dependence": total_cond_pairs > 0,
         "single_order_cases": single_order_cases,
         "both_repeats_complete": both_repeats_complete,
         "full_pilot_complete": full_pilot_complete,
@@ -945,6 +1096,7 @@ def unseal_and_compare(
         "agreement": agreement,
         "overall_judge_abs_disagreement": overall_judge_abs_disagreement,
         "overall_run_spread": overall_run_spread,
+        "overall_conditional_shared_prefix_spread": overall_conditional_spread,
         "pairwise": pairwise,
         "decided_pairs": decided_pairs,
         "undecided_pairs": undecided_pairs,
