@@ -161,8 +161,8 @@ def usage_update(
     if not vals:
         return None if late else (run.dollars, dict(run.tokens), run.usage)
     final, prev = not late and not alive, run.usage or {}
-    uk, sess = data.get("usage_key") or None, data.get("session") or None
-    g = (uk.partition(":")[0] or sess) if uk and ":" in uk else (sess or prev.get("g") or run.session)
+    uk, sess, prev_g = data.get("usage_key") or None, data.get("session") or None, prev.get("g") or run.session
+    g = (uk.partition(":")[0] or sess) if uk and ":" in uk else (sess or prev_g)
     p0 = {k: dict(v) for k, v in (prev.get("p") or {}).items()}
     c0, l0 = list(prev.get("c") or ()), dict(prev.get("l") or {})
     pk = (uk if ":" in uk else f"{g}:{uk}" if g else uk) if uk else None if g and not alive else run.id
@@ -173,7 +173,7 @@ def usage_update(
         p0 |= {pk or run.id: pos} if (pos := {k: v for k, v in base if v > 0}) else {}
     for old_k in {run.id, *((pk,) if pk else ())} & p0.keys() if final else ():
         p0 |= {old_k: left} if (left := {k: v for k, v in p0.pop(old_k).items() if k not in vals}) else {}
-    changed = bool(g and g != prev.get("g") and (run.dollars or run.tokens))
+    changed = bool(g and g != prev_g and (run.dollars or run.tokens))
     if pk and pk != run.id and run.id in p0:
         old, cur = p0.pop(run.id), p0.get(pk, {})
         p0[pk], changed = {k: max(cur.get(k, 0), old.get(k, 0)) for k in cur | old}, True

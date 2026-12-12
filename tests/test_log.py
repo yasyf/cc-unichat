@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, clock, log, reduce, run, web
+from cc_unichat import cli, clock, log, reduce, run, spend, web
 from cc_unichat.changes import Approval, Change, PastQueue
 from cc_unichat.context import Pending
 from cc_unichat.curate import Curation
@@ -1586,6 +1586,17 @@ def test_historical_usage_and_legacy_negative_charges_are_preserved_without_infe
         },
     )
     assert state[run_c].dollars == pytest.approx(0.60) and state[run_c].tokens == {"gem/input": 60}
+    # Dominated late usage directly on legacy negative row r_neg is a complete no-op and preserves its legacy values.
+    assert (
+        spend.usage_update(
+            state,
+            state[r_neg],
+            {"dollars": 4.0, "tokens": {"opus/input": 120}, "session": "s-neg"},
+            state.seq + 1,
+            late=True,
+        )
+        is None
+    )
     # Resumed prospective cumulative on s-neg (legacy net = 2.0 - 0.5 + 3.0 = 4.5, tokens = 150):
     # $4.00 / 120 charges $0 (never negative); $5.25 / 225 charges +$0.75 / +75 -> total $5.25 / 225.
     state, _ = live.append(state, 17.0, "task", "ask-1", {"brief": "res1", "role": "operator"})
