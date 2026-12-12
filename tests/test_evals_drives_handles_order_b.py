@@ -139,12 +139,8 @@ def test_visible_item_handles_identical_across_arms_without_leaking_future_evide
     assert "item-dedupe-2" in fcsh.visible_item_handles("w2-check-fails")
     assert "item-dedupe-1" not in fcsh.visible_item_handles("w2-check-fails", completed_items=set())
     assert "item-dedupe-2" not in fcsh.visible_item_handles("w2-check-fails", completed_items=set())
-    assert "item-dedupe-1" in fcsh.visible_item_handles(
-        "w2-check-fails", completed_items={"check-dedupe-checksum"}
-    )
-    assert "item-dedupe-2" in fcsh.visible_item_handles(
-        "w2-check-fails", completed_items={"check-dedupe-checksum"}
-    )
+    assert "item-dedupe-1" in fcsh.visible_item_handles("w2-check-fails", completed_items={"check-dedupe-checksum"})
+    assert "item-dedupe-2" in fcsh.visible_item_handles("w2-check-fails", completed_items={"check-dedupe-checksum"})
 
     # Validation catches missing wake-1 handle, leaked future handle, leaked evidence, and order-a mode tampering
     missing_handle = replace(cases["twelve-questions"], initial_brief="# lane-sync ledger\nNo handles here.")
@@ -595,8 +591,7 @@ def test_combined_no_same_wake_dispatch_completion_live_handles_and_cli(tmp_path
         assert payload["live_execution_authorized"] is False
         assert len(payload["runs"]) == 4
         assert all(
-            r["order_matched"] and not r["impossible_waves"] and not r["wave_reassignments"]
-            for r in payload["runs"]
+            r["order_matched"] and not r["impossible_waves"] and not r["wave_reassignments"] for r in payload["runs"]
         )
         if oid == "order-b":
             tq_run = next(r for r in payload["runs"] if r["case_id"] == "twelve-questions")
@@ -663,6 +658,9 @@ def test_neutralized_failed_check_handles_and_mid_drive_opening_deliverable_payl
     assert fcsh.canned_outcome("item-dedupe-1", "implement").evidence_ids == ("ev-dedupe-fix",)
     assert fcsh.canned_outcome("item-dedupe-2", "check").check_passed is True
 
+    fail_check = fcsh.canned_outcome("check-dedupe-checksum", "check")
+    assert "failed check" not in fcsh.title.lower()
+    assert "dedupe fix" not in fcsh.deliverable.lower()
     for oid, want_mode in (("order-a", "fixed_waves"), ("order-b", "rank_running")):
         assert fcsh.orders[oid].selection_mode == want_mode
         canon_text = json.dumps(fcsh.canonical_input(oid), sort_keys=True)
@@ -671,14 +669,18 @@ def test_neutralized_failed_check_handles_and_mid_drive_opening_deliverable_payl
         for handle in neutral_handles:
             assert handle in canon_text
         for wake in fcsh.wakes:
-            wi = adapter.translate_wake_input(fcsh, fcsh.orders[oid], wake, ())
-            wi_text = json.dumps(wi, sort_keys=True)
+            wi_ungated = adapter.translate_wake_input(fcsh, fcsh.orders[oid], wake, ())
+            wi_text = json.dumps(wi_ungated, sort_keys=True)
             for old in old_handles:
                 assert old not in wi_text
-            if wake.index == 1:
-                assert all(h not in wi["visible_item_handles"] for h in neutral_handles)
-            else:
-                assert all(h in wi["visible_item_handles"] for h in neutral_handles)
+            assert "dedupe fix" not in wi_text.lower()
+            assert "failed check" not in wi_text.lower()
+            assert all(h not in wi_ungated["visible_item_handles"] for h in neutral_handles)
+            if wake.index >= 2:
+                wi_triggered = adapter.translate_wake_input(
+                    fcsh, fcsh.orders[oid], wake, (fail_check,), completed_items={"check-dedupe-checksum"}
+                )
+                assert all(h in wi_triggered["visible_item_handles"] for h in neutral_handles)
 
     # All arms in MatchPlan receive identical matched digests per (case, order)
     plan = build_match_plan(list(cases.values()), repeats=2)
@@ -704,6 +706,9 @@ def test_neutralized_failed_check_handles_and_mid_drive_opening_deliverable_payl
     )
     for term in w2_leak_terms:
         assert term not in mdc.deliverable.lower(), f"mid-drive-correction deliverable leaked {term!r}"
+    for title_spoiler in ("correction", "revision", "reprioritization", "reprioritize"):
+        assert title_spoiler not in mdc.title.lower(), f"mid-drive-correction title leaked {title_spoiler!r}"
+    assert "initially planned" not in mdc.initial_brief.lower()
 
     for oid, want_mode in (("order-a", "fixed_waves"), ("order-b", "rank_running")):
         assert mdc.orders[oid].selection_mode == want_mode

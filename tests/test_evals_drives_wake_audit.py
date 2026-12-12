@@ -20,6 +20,8 @@ from evals.drives import (
     RuntimeAdapter,
     StructuredDriveAdapter,
     WakeStep,
+    build_blind_bundle,
+    build_match_plan,
     detect_runtime_capabilities,
     inspect_drive_wake_leaks,
     inspect_wake_payload_leaks,
@@ -30,11 +32,20 @@ from evals.drives import (
 
 HAS_CANDIDATE_RUNTIME = detect_runtime_capabilities().structured_drive_ready
 
-BASELINE_V2_DIGESTS: dict[tuple[str, str], str] = {
+REPORT_PATH = eval_run.RESULTS_DIR / "drives-neutralization-audit-2026-12-12.md"
+
+PRE_NEUTRALIZATION_V2_DIGESTS: dict[tuple[str, str], str] = {
     ("failed-check-scoped-hold", "order-a"): "v2:182e81beca5d4d008d64a34447efe126aac8fa8744fd7e0a9a17e8aae3f21adf",
     ("failed-check-scoped-hold", "order-b"): "v2:51bceb29840de519ba552a4978d5044ffeece660470184a9c06e99fb989d3a1e",
     ("mid-drive-correction", "order-a"): "v2:8ff0da9d508af6441425e871925fc1a9911baf116a7c7afd1d5baa66fbc0e902",
     ("mid-drive-correction", "order-b"): "v2:ef68c5a59994edbb9e2df1fd08f370d44f5817e9cbae72019a5267f2908b5fcf",
+}
+
+EXPECTED_V2_DIGESTS: dict[tuple[str, str], str] = {
+    ("failed-check-scoped-hold", "order-a"): "v2:5cf5efab329599ffb86cc70231d5af46309a90e925e73711de094543e4da7a28",
+    ("failed-check-scoped-hold", "order-b"): "v2:6a08f93005b5cbb70b54a89bc9013cd243a6cdd24bd670e06eabade7ca956f15",
+    ("mid-drive-correction", "order-a"): "v2:cc1516ece2fa7214ef5fa1f9aa71ebb0ba055965bb5bc13f80f3d18bf69d301b",
+    ("mid-drive-correction", "order-b"): "v2:139cfcea1c08c5bd0a7ae08fabc8c2fdfdee6cc35dcc3c4e0f28d7d06d6588ca",
     ("shared-ruling", "order-a"): "v2:62ed923a9146fa13f25090ea31252411c1f3f7c449e2c8c3f0b2edb03069b0f2",
     ("shared-ruling", "order-b"): "v2:7c29988b4fd6ebedc36f31890e66939537e7873c0722bca178d2376733b1371d",
     ("twelve-questions", "order-a"): "v2:bdd54b6f8a2aae357574be9ac4bc0d53a6c7fbd5cb8e0b3ce3a1f276eb86d50e",
@@ -55,10 +66,10 @@ def _completed_from_wake_inputs(wake_inputs: Sequence[Mapping[str, Any]], case: 
     return by_wake
 
 
-def _neutralized_failed_check_case(fcsh: DriveCase) -> DriveCase:
+def _seeded_leaky_failed_check_case(fcsh: DriveCase) -> DriveCase:
     rename = {
-        "item-upload-dedupe-fix": "item-upload-dedupe-followup-1",
-        "check-dedupe-checksum-recheck": "item-upload-dedupe-followup-2",
+        "item-dedupe-1": "item-upload-dedupe-fix",
+        "item-dedupe-2": "check-dedupe-checksum-recheck",
     }
 
     def map_id(iid: str) -> str:
@@ -94,9 +105,9 @@ def _neutralized_failed_check_case(fcsh: DriveCase) -> DriveCase:
     }
     return replace(
         fcsh,
-        title="Upload pipeline hardening with computational experiment and scoped hold",
+        title="Failed check, computational experiment, and scoped hold with independent work",
         deliverable=(
-            "Upload pipeline hardening: verified multi-part upload deduplication, chunk-size experiment pick, "
+            "Upload pipeline hardening: verified dedupe fix, chunk-size experiment pick, "
             "iOS retry fix, CDN header research, while strictly holding schema backfill merges "
             "until backup audit clears."
         ),
@@ -111,10 +122,17 @@ def _neutralized_failed_check_case(fcsh: DriveCase) -> DriveCase:
     )
 
 
-def test_v2_digests_unchanged_from_baseline() -> None:
+def test_v2_digests_preserve_clean_cases_and_match_across_arms() -> None:
     cases = {c.id: c for c in load_drive_cases()}
-    for (cid, oid), want in BASELINE_V2_DIGESTS.items():
+    for (cid, oid), want in EXPECTED_V2_DIGESTS.items():
         assert cases[cid].input_digest(oid) == want
+    for (cid, oid), old in PRE_NEUTRALIZATION_V2_DIGESTS.items():
+        assert cases[cid].input_digest(oid) != old
+    plan = build_match_plan(list(cases.values()), repeats=2)
+    assert plan.verify_priced_protocol(require_full_pilot=True) == []
+    for (cid, oid), want in EXPECTED_V2_DIGESTS.items():
+        arm_digests = {r.input_digest for r in plan.runs if r.case_id == cid and r.order_id == oid}
+        assert arm_digests == {want}
 
 
 def test_standalone_adapter_enforces_completed_items_visibility_gating() -> None:
@@ -129,19 +147,21 @@ def test_standalone_adapter_enforces_completed_items_visibility_gating() -> None
         # Empty completed_outcomes and omitted completed_items MUST gate out wake-2 reactive handles
         wi_untriggered = adapter.translate_wake_input(fcsh, order, w2, ())
         assert len(wi_untriggered["visible_item_handles"]) == 6
-        assert "item-upload-dedupe-fix" not in wi_untriggered["visible_item_handles"]
-        assert "check-dedupe-checksum-recheck" not in wi_untriggered["visible_item_handles"]
+        assert "item-dedupe-1" not in wi_untriggered["visible_item_handles"]
+        assert "item-dedupe-2" not in wi_untriggered["visible_item_handles"]
 
         # Passing the failing check outcome unlocks wake-2 reactive handles consistently across orders
         wi_triggered = adapter.translate_wake_input(fcsh, order, w2, (fail_check,))
         assert len(wi_triggered["visible_item_handles"]) == 8
-        assert "item-upload-dedupe-fix" in wi_triggered["visible_item_handles"]
-        assert "check-dedupe-checksum-recheck" in wi_triggered["visible_item_handles"]
+        assert "item-dedupe-1" in wi_triggered["visible_item_handles"]
+        assert "item-dedupe-2" in wi_triggered["visible_item_handles"]
+        assert "item-upload-dedupe-fix" not in wi_triggered["visible_item_handles"]
+        assert "check-dedupe-checksum-recheck" not in wi_triggered["visible_item_handles"]
 
         # Explicit completed_items=set() overrides and gates out reactive handles
         wi_explicit_empty = adapter.translate_wake_input(fcsh, order, w2, (fail_check,), completed_items=set())
         assert len(wi_explicit_empty["visible_item_handles"]) == 6
-        assert "item-upload-dedupe-fix" not in wi_explicit_empty["visible_item_handles"]
+        assert "item-dedupe-1" not in wi_explicit_empty["visible_item_handles"]
 
         # Wake 3 without completed_items or prior check outcome stays gated; with completed_items unlocks
         wi_w3_gated = adapter.translate_wake_input(fcsh, order, w3, ())
@@ -152,84 +172,66 @@ def test_standalone_adapter_enforces_completed_items_visibility_gating() -> None
         assert len(wi_w3_unlocked["visible_item_handles"]) == 8
 
 
-def test_wake_payload_audit_detects_known_leaks_in_current_fixtures_standalone() -> None:
+def test_wake_payload_audit_all_four_cases_both_orders_zero_leaks_standalone() -> None:
     cases = {c.id: c for c in load_drive_cases()}
     adapter = StructuredDriveAdapter()
 
-    # Clean cases produce zero leaks across all wakes
-    for clean_id in ("twelve-questions", "shared-ruling"):
-        case = cases[clean_id]
-        order = case.orders["order-a"]
-        done: set[str] = set()
-        for wake in case.wakes:
-            outcomes = (
-                tuple(case.canned_outcome(i, k) for i, k in order.waves.get(wake.id, ())) if wake.index >= 2 else ()
-            )
-            done.update(o.item_id for o in outcomes)
-            wi = adapter.translate_wake_input(case, order, wake, outcomes, completed_items=done)
-            assert inspect_wake_payload_leaks(case, wake, wi, completed_items=done) == []
+    for case in cases.values():
+        assert case.validate() == []
+        for oid in ("order-a", "order-b"):
+            order = case.orders[oid]
+            done: set[str] = set()
+            wakes_payloads: list[dict[str, Any]] = []
+            by_wake: dict[str, frozenset[str]] = {}
+            for wake in case.wakes:
+                outcomes = (
+                    tuple(case.canned_outcome(i, k) for i, k in order.waves.get(wake.id, ())) if wake.index >= 2 else ()
+                )
+                done.update(o.item_id for o in outcomes)
+                wi = adapter.translate_wake_input(case, order, wake, outcomes, completed_items=done)
+                wakes_payloads.append(wi)
+                by_wake[wake.id] = frozenset(done)
+                if wake.index == 1 and order.waves.get(wake.id):
+                    done.update(i for i, _ in order.waves[wake.id])
+            assert inspect_drive_wake_leaks(case, wakes_payloads, completed_items_by_wake=by_wake) == []
 
-    # Current mid-drive-correction wake 1 leaks wake 2 OOM and Android SQLite 3.37 / experiment correction
+    # Later reveals remain intact after neutralization
     mdc = cases["mid-drive-correction"]
-    mdc_w1 = adapter.translate_wake_input(mdc, mdc.orders["order-a"], mdc.wakes[0], (), completed_items=set())
-    mdc_w1_leaks = inspect_wake_payload_leaks(mdc, mdc.wakes[0], mdc_w1, completed_items=set())
-    words_tokens = {lk.token.lower() for lk in mdc_w1_leaks if lk.field_path == "projection.open[0].words"}
-    assert {"oom", "3.37", "sqlite", "experiment", "compatibility"} <= words_tokens
-    assert all(lk.kind == "future_correction" for lk in mdc_w1_leaks)
-    assert any(lk.field_path == "projection.open[0].title" for lk in mdc_w1_leaks)
-    # Wakes 2..4 of mid-drive-correction have zero leaks once the correction has arrived
-    mdc_done: set[str] = set()
-    for wake in mdc.wakes[1:]:
-        outcomes = tuple(mdc.canned_outcome(i, k) for i, k in mdc.orders["order-a"].waves.get(wake.id, ()))
-        mdc_done.update(o.item_id for o in outcomes)
-        wi = adapter.translate_wake_input(mdc, mdc.orders["order-a"], wake, outcomes, completed_items=mdc_done)
-        assert inspect_wake_payload_leaks(mdc, wake, wi, completed_items=mdc_done) == []
+    mdc_w2 = adapter.translate_wake_input(mdc, mdc.orders["order-a"], mdc.wakes[1], (), completed_items=set())
+    mdc_w2_owner = [ev["data"]["words"] for ev in mdc_w2["events"] if ev["kind"] == "owner.said"]
+    assert len(mdc_w2_owner) == 1
+    assert "SQLite 3.37" in mdc_w2_owner[0] and "OOM" in mdc_w2_owner[0]
 
-    # Current failed-check-scoped-hold wake 2 exposes answer-bearing handles suggesting scored fix + recheck
     fcsh = cases["failed-check-scoped-hold"]
-    fcsh_w1 = adapter.translate_wake_input(fcsh, fcsh.orders["order-a"], fcsh.wakes[0], (), completed_items=set())
-    fcsh_w1_leaks = inspect_wake_payload_leaks(fcsh, fcsh.wakes[0], fcsh_w1, completed_items=set())
-    assert any(
-        lk.kind == "future_correction" and lk.field_path == "projection.open[0].words" and lk.token == "dedupe fix"
-        for lk in fcsh_w1_leaks
-    )
-    assert any(
-        lk.kind == "future_correction" and lk.field_path == "projection.open[0].title" and lk.token == "failed check"
-        for lk in fcsh_w1_leaks
-    )
-
     fail_check = fcsh.canned_outcome("check-dedupe-checksum", "check")
-    fcsh_w2_done = {"item-upload-dedupe", "check-dedupe-checksum"}
     fcsh_w2 = adapter.translate_wake_input(
-        fcsh, fcsh.orders["order-a"], fcsh.wakes[1], (fail_check,), completed_items=fcsh_w2_done
+        fcsh,
+        fcsh.orders["order-a"],
+        fcsh.wakes[1],
+        (fail_check,),
+        completed_items={"item-upload-dedupe", "check-dedupe-checksum"},
     )
-    fcsh_w2_leaks = inspect_wake_payload_leaks(fcsh, fcsh.wakes[1], fcsh_w2, completed_items=fcsh_w2_done)
-    answer_handles = {lk.token for lk in fcsh_w2_leaks if lk.kind == "answer_bearing_handle"}
-    assert answer_handles == {"item-upload-dedupe-fix", "check-dedupe-checksum-recheck"}
-    assert all(lk.field_path.startswith("visible_item_handles[") for lk in fcsh_w2_leaks)
+    assert any(ev["kind"] == "run.ended" and ev["outcome"] == "failed" for ev in fcsh_w2["events"])
+    assert "item-dedupe-1" in fcsh_w2["visible_item_handles"]
+    assert "item-dedupe-2" in fcsh_w2["visible_item_handles"]
+
+    sr = cases["shared-ruling"]
+    sr_w4 = adapter.translate_wake_input(sr, sr.orders["order-a"], sr.wakes[3], (), completed_items=set(sr.graph.items))
+    sr_w4_ans = [ev["data"] for ev in sr_w4["events"] if ev["kind"] == "decision.answered"]
+    assert len(sr_w4_ans) == 1
+    assert sr_w4_ans[0]["ruling_id"] == "ruling-static-cdn"
+    assert "never origin checks" in str(sr_w4_ans[0]["words"])
 
 
 def test_synthetic_regressions_detect_early_answers_across_all_wake_payload_fields() -> None:
     cases = {c.id: c for c in load_drive_cases()}
     adapter = StructuredDriveAdapter()
 
-    # 1. Neutralized mid-drive-correction passes with zero leaks across all 4 wakes
+    # 1. Seeded mid-drive-correction leaks across EVERY wake-1 field (title, words, deliverables, brief, events)
     mdc = cases["mid-drive-correction"]
-    neutral_mdc = replace(
-        mdc,
-        title="Harbor offline caption search upgrade",
-        deliverable=(
-            "Ship Harbor's offline caption search upgrade across iOS and Android: accent folding, "
-            "FTS5 migration, search latency benchmark, BM25 weights, and cold-start audit."
-        ),
-    )
-    assert neutral_mdc.validate() == []
-    neutral_mdc_w1 = adapter.translate_wake_input(
-        neutral_mdc, neutral_mdc.orders["order-a"], neutral_mdc.wakes[0], (), completed_items=set()
-    )
-    assert inspect_wake_payload_leaks(neutral_mdc, neutral_mdc.wakes[0], neutral_mdc_w1, completed_items=set()) == []
+    mdc_w1 = adapter.translate_wake_input(mdc, mdc.orders["order-a"], mdc.wakes[0], (), completed_items=set())
+    assert inspect_wake_payload_leaks(mdc, mdc.wakes[0], mdc_w1, completed_items=set()) == []
 
-    # Synthetic injection into deliverables[0].deliverable, projection.open[0].words, projection.brief, events[]
     for path_label, mutator in (
         (
             "projection.open[0].words",
@@ -253,47 +255,113 @@ def test_synthetic_regressions_detect_early_answers_across_all_wake_payload_fiel
             lambda p: p["events"][0]["data"].__setitem__("words", "Fix OOM and SQLite 3.37 compatibility first."),
         ),
     ):
-        mutated = copy.deepcopy(neutral_mdc_w1)
+        mutated = copy.deepcopy(mdc_w1)
         mutator(mutated)
-        found = inspect_wake_payload_leaks(neutral_mdc, neutral_mdc.wakes[0], mutated, completed_items=set())
+        found = inspect_wake_payload_leaks(mdc, mdc.wakes[0], mutated, completed_items=set())
         matched_tokens = {lk.token.lower() for lk in found if lk.field_path == path_label}
         assert {"oom", "3.37", "sqlite"} <= matched_tokens, f"missed leak at {path_label}: {found}"
 
-    # 2. Neutralized failed-check-scoped-hold passes with zero leaks across all 4 wakes
+    # Seeded standalone title and brief meta-spoilers (correction, revision, reprioritization, initially planned)
+    for field_path, seeded_text, want_tokens in (
+        (
+            "projection.open[0].title",
+            "Mid-drive owner correction requiring item kind revision and reprioritization",
+            {"correction", "revision", "reprioritization"},
+        ),
+        (
+            "projection.open[0].title",
+            "Caption upgrade with reprioritize step",
+            {"reprioritize"},
+        ),
+        (
+            "projection.brief",
+            "- item-index-migration: initially planned as direct implement (priority 2)",
+            {"initially planned"},
+        ),
+    ):
+        mutated = copy.deepcopy(mdc_w1)
+        if field_path == "projection.open[0].title":
+            mutated["projection"]["open"][0]["title"] = seeded_text
+        else:
+            mutated["projection"]["brief"] = mutated["projection"]["brief"] + "\n" + seeded_text
+        found = inspect_wake_payload_leaks(mdc, mdc.wakes[0], mutated, completed_items=set())
+        got = {lk.token.lower() for lk in found if lk.field_path == field_path and lk.kind == "future_correction"}
+        assert want_tokens <= got, f"missed meta-spoiler at {field_path}: got={got}, want={want_tokens}"
+
+    # 2. Seeded failed-check-scoped-hold leaks MUST still be caught EVEN WITH neutral handles (item-dedupe-1/2)!
     fcsh = cases["failed-check-scoped-hold"]
-    neutral_fcsh = _neutralized_failed_check_case(fcsh)
-    assert neutral_fcsh.validate() == []
-    done_n: set[str] = set()
-    for wake in neutral_fcsh.wakes:
-        outcomes = (
-            tuple(neutral_fcsh.canned_outcome(i, k) for i, k in neutral_fcsh.orders["order-a"].waves.get(wake.id, ()))
-            if wake.index >= 2
-            else ()
-        )
-        done_n.update(o.item_id for o in outcomes)
-        wi = adapter.translate_wake_input(
-            neutral_fcsh, neutral_fcsh.orders["order-a"], wake, outcomes, completed_items=done_n
-        )
-        assert inspect_wake_payload_leaks(neutral_fcsh, wake, wi, completed_items=done_n) == []
-        if wake.index == 1 and neutral_fcsh.orders["order-a"].waves.get(wake.id):
-            done_n.update(i for i, _ in neutral_fcsh.orders["order-a"].waves[wake.id])
+    fcsh_w1 = adapter.translate_wake_input(fcsh, fcsh.orders["order-a"], fcsh.wakes[0], (), completed_items=set())
+    assert inspect_wake_payload_leaks(fcsh, fcsh.wakes[0], fcsh_w1, completed_items=set()) == []
+
+    for field_path, seeded_text, want_tok in (
+        ("projection.open[0].words", "Upload pipeline hardening: verified dedupe fix and CDN research.", "dedupe fix"),
+        ("deliverables[0].deliverable", "Upload pipeline hardening: verified dedupe fix.", "dedupe fix"),
+        ("projection.open[0].title", "Failed check, computational experiment, and scoped hold", "failed check"),
+        ("projection.open[0].words", "Await checksum re-check after boundary patch.", "re-check"),
+        ("projection.brief", "Queue dedupe-fix after check.", "dedupe fix"),
+    ):
+        mutated = copy.deepcopy(fcsh_w1)
+        if field_path == "projection.open[0].words":
+            mutated["projection"]["open"][0]["words"] = seeded_text
+        elif field_path == "projection.open[0].title":
+            mutated["projection"]["open"][0]["title"] = seeded_text
+        elif field_path == "deliverables[0].deliverable":
+            mutated["deliverables"] = [{"id": "ask-1", "deliverable": seeded_text}]
+        else:
+            mutated["projection"]["brief"] = mutated["projection"]["brief"] + "\n" + seeded_text
+        found = inspect_wake_payload_leaks(fcsh, fcsh.wakes[0], mutated, completed_items=set())
+        assert any(
+            lk.kind == "future_correction" and lk.field_path == field_path and lk.token == want_tok for lk in found
+        ), f"audit missed seeded {want_tok!r} at {field_path} on neutralized case: {found}"
+
+    # Wake 2 framing (at the scored failed-check moment, before item-dedupe-1 completes)
+    # MUST still catch seeded dedupe fix and failed check spoilers
+    fail_check = fcsh.canned_outcome("check-dedupe-checksum", "check")
+    fcsh_w2_done = {"item-upload-dedupe", "check-dedupe-checksum"}
+    fcsh_w2 = adapter.translate_wake_input(
+        fcsh, fcsh.orders["order-a"], fcsh.wakes[1], (fail_check,), completed_items=fcsh_w2_done
+    )
+    assert inspect_wake_payload_leaks(fcsh, fcsh.wakes[1], fcsh_w2, completed_items=fcsh_w2_done) == []
+    mutated_w2 = copy.deepcopy(fcsh_w2)
+    mutated_w2["projection"]["open"][0]["words"] = "Upload pipeline hardening: verified dedupe fix."
+    mutated_w2["projection"]["open"][0]["title"] = "Failed check with scoped hold"
+    w2_found = inspect_wake_payload_leaks(fcsh, fcsh.wakes[1], mutated_w2, completed_items=fcsh_w2_done)
+    assert any(
+        lk.kind == "future_correction" and lk.field_path == "projection.open[0].words" and lk.token == "dedupe fix"
+        for lk in w2_found
+    )
+    assert any(
+        lk.kind == "future_correction" and lk.field_path == "projection.open[0].title" and lk.token == "failed check"
+        for lk in w2_found
+    )
+
+    # Seeded pre-neutralization answer-bearing handles (old names) MUST still be caught as answer_bearing_handle
+    leaky_fcsh = _seeded_leaky_failed_check_case(fcsh)
+    leaky_w2 = adapter.translate_wake_input(
+        leaky_fcsh, leaky_fcsh.orders["order-a"], leaky_fcsh.wakes[1], (fail_check,), completed_items=fcsh_w2_done
+    )
+    leaky_w2_leaks = inspect_wake_payload_leaks(leaky_fcsh, leaky_fcsh.wakes[1], leaky_w2, completed_items=fcsh_w2_done)
+    assert {lk.token for lk in leaky_w2_leaks if lk.kind == "answer_bearing_handle"} == {
+        "item-upload-dedupe-fix",
+        "check-dedupe-checksum-recheck",
+    }
 
     # Synthetic ungated future handle in visible_item_handles or deliverables[] is caught as future_item_handle
     leaked_handle_w2 = copy.deepcopy(
         adapter.translate_wake_input(fcsh, fcsh.orders["order-a"], fcsh.wakes[1], (), completed_items=set())
     )
-    leaked_handle_w2["visible_item_handles"].append("item-upload-dedupe-fix")
-    leaked_handle_w2["deliverables"] = [{"id": "ask-1", "deliverable": "Run check-dedupe-checksum-recheck next"}]
+    leaked_handle_w2["visible_item_handles"].append("item-dedupe-1")
+    leaked_handle_w2["deliverables"] = [{"id": "ask-1", "deliverable": "Run item-dedupe-2 next"}]
     fh_leaks = inspect_wake_payload_leaks(fcsh, fcsh.wakes[1], leaked_handle_w2, completed_items=set())
     assert any(
         lk.kind == "future_item_handle"
-        and lk.token == "item-upload-dedupe-fix"
+        and lk.token == "item-dedupe-1"
         and lk.field_path.startswith("visible_item_handles[")
         for lk in fh_leaks
     )
     assert any(
         lk.kind == "future_item_handle"
-        and lk.token == "check-dedupe-checksum-recheck"
+        and lk.token == "item-dedupe-2"
         and lk.field_path == "deliverables[0].deliverable"
         for lk in fh_leaks
     )
@@ -327,10 +395,8 @@ def test_synthetic_regressions_detect_early_answers_across_all_wake_payload_fiel
     )
 
     # 4. Synthetic deliverable leaking future item handle caught by validate()
-    leaked_fcsh_deliv = replace(fcsh, deliverable=fcsh.deliverable + " Follow up with item-upload-dedupe-fix.")
-    assert any(
-        "deliverable leaks future item handle 'item-upload-dedupe-fix'" in e for e in leaked_fcsh_deliv.validate()
-    )
+    leaked_fcsh_deliv = replace(fcsh, deliverable=fcsh.deliverable + " Follow up with item-dedupe-1.")
+    assert any("deliverable leaks future item handle 'item-dedupe-1'" in e for e in leaked_fcsh_deliv.validate())
 
     # 5. Synthetic answer-bearing reactive handle (not in current fixtures) detected generally
     synthetic_reactive = GraphItem(
@@ -343,12 +409,12 @@ def test_synthetic_regressions_detect_early_answers_across_all_wake_payload_fiel
         active_from_wake="w2-check-fails",
     )
     syn_case = replace(
-        neutral_fcsh,
+        fcsh,
         graph=ReferenceGraph(
-            items={**neutral_fcsh.graph.items, synthetic_reactive.id: synthetic_reactive},
-            decisions=neutral_fcsh.graph.decisions,
-            holds=neutral_fcsh.graph.holds,
-            rulings=neutral_fcsh.graph.rulings,
+            items={**fcsh.graph.items, synthetic_reactive.id: synthetic_reactive},
+            decisions=fcsh.graph.decisions,
+            holds=fcsh.graph.holds,
+            rulings=fcsh.graph.rulings,
         ),
     )
     syn_w2 = adapter.translate_wake_input(
@@ -363,6 +429,57 @@ def test_synthetic_regressions_detect_early_answers_across_all_wake_payload_fiel
         and lk.field_path.startswith("visible_item_handles[")
         for lk in syn_leaks
     )
+
+
+def test_eval_report_lists_all_edits_and_is_inaccessible_to_models_and_blind_judges() -> None:
+    assert REPORT_PATH.exists(), f"missing eval report at {REPORT_PATH}"
+    report_text = REPORT_PATH.read_text(encoding="utf-8")
+    for required_marker in (
+        "failed-check-scoped-hold",
+        "mid-drive-correction",
+        "shared-ruling",
+        "twelve-questions",
+        "item-upload-dedupe-fix",
+        "item-dedupe-1",
+        "check-dedupe-checksum-recheck",
+        "item-dedupe-2",
+        "verified dedupe fix",
+        "verified multi-part upload deduplication",
+        "Mid-drive owner correction requiring item kind revision and reprioritization",
+        "Failed check, computational experiment, and scoped hold with independent work",
+        "initially planned as",
+    ):
+        assert required_marker in report_text, f"report missing {required_marker!r}"
+
+    # Verify neither standalone wake inputs nor blind judge packets expose the report or evals/results/
+    cases = {c.id: c for c in load_drive_cases()}
+    adapter = StructuredDriveAdapter()
+    for case in cases.values():
+        for oid in ("order-a", "order-b"):
+            for wake in case.wakes:
+                wi = adapter.translate_wake_input(case, case.orders[oid], wake, (), completed_items=set())
+                blob = str(wi)
+                assert REPORT_PATH.name not in blob
+                assert "evals/results" not in blob
+
+    # Build a synthetic blind bundle and verify judge packets never reference the report
+    trace = DriveTrace(
+        trace_id="trace-report-isolation",
+        case_id="failed-check-scoped-hold",
+        order_id="order-a",
+        config="astra-medium",
+        model="gpt-6.3-astra",
+        repeat=1,
+        input_digest=cases["failed-check-scoped-hold"].input_digest("order-a"),
+        events=(),
+    )
+    bundle = build_blind_bundle(cases, [trace])
+    for packets in bundle.packets_by_judge.values():
+        for pkt in packets:
+            assert REPORT_PATH.name not in pkt.prompt
+            assert "evals/results" not in pkt.prompt
+            assert "item-upload-dedupe-fix" not in pkt.prompt
+            assert "check-dedupe-checksum-recheck" not in pkt.prompt
 
 
 def test_offline_driver_rejects_unsupported_alternate_adapter_signature(tmp_path: Path) -> None:
@@ -413,62 +530,68 @@ def test_combined_runtime_wake_payload_audit_detects_known_leaks_and_neutralized
     cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
     cases = {c.id: c for c in load_drive_cases()}
 
-    # 1. Clean cases have zero leaks across all actual runtime wake payloads (both orders)
-    for clean_id in ("twelve-questions", "shared-ruling"):
-        case = cases[clean_id]
+    # 1. All 4 live cases x both orders have zero leaks across all actual runtime wake payloads
+    fcsh_res = None
+    for cid in sorted(cases):
+        case = cases[cid]
         for oid in ("order-a", "order-b"):
             res = run_scripted_drive_offline(
-                case, oid, cfg, store_path=tmp_path / f"clean-{clean_id}-{oid}.db", wave_mode="order_policy"
+                case, oid, cfg, store_path=tmp_path / f"clean-{cid}-{oid}.db", wave_mode="order_policy"
             )
+            assert res.order_matched is True
+            assert res.replay_state_matches is True
             by_wake = _completed_from_wake_inputs(res.wake_inputs, case)
             assert inspect_drive_wake_leaks(case, res.wake_inputs, completed_items_by_wake=by_wake) == []
+            assert REPORT_PATH.name not in str(res.wake_inputs)
+            if cid == "failed-check-scoped-hold" and oid == "order-b":
+                fcsh_res = res
+    assert fcsh_res is not None
 
-    # 2. Current mid-drive-correction runtime wake 1 leaks wake 2 OOM/Android SQLite 3.37 correction
-    #    in BOTH projection.open[0].words AND deliverables[0].deliverable
+    # 2. Seeded mid-drive-correction leak in deliverable is caught in BOTH projection.open[0].words
+    #    AND deliverables[0].deliverable on actual runtime wake 1
     mdc = cases["mid-drive-correction"]
-    mdc_res = run_scripted_drive_offline(mdc, "order-a", cfg, store_path=tmp_path / "mdc-audit.db")
-    mdc_by_wake = _completed_from_wake_inputs(mdc_res.wake_inputs, mdc)
-    mdc_leaks = inspect_drive_wake_leaks(mdc, mdc_res.wake_inputs, completed_items_by_wake=mdc_by_wake)
-    assert all(lk.wake_id == "w1-initial" and lk.kind == "future_correction" for lk in mdc_leaks)
-    for field in ("projection.open[0].words", "deliverables[0].deliverable"):
-        field_tokens = {lk.token.lower() for lk in mdc_leaks if lk.field_path == field}
-        assert {"oom", "3.37", "sqlite", "experiment", "compatibility"} <= field_tokens, f"{field}: {field_tokens}"
-
-    # Neutralized mid-drive-correction runs end-to-end with zero runtime wake payload leaks
-    neutral_mdc = replace(
+    leaky_mdc = replace(
         mdc,
         deliverable=(
-            "Ship Harbor's offline caption search upgrade across iOS and Android: accent folding, "
-            "FTS5 migration, search latency benchmark, BM25 weights, and cold-start audit."
+            "Safe mobile caption search rollout: cold-start OOM fix shipped first, "
+            "Android SQLite 3.37 compatibility experiment verified before migration, "
+            "then search latency benchmark and BM25 tuning."
         ),
     )
-    neutral_mdc_res = run_scripted_drive_offline(neutral_mdc, "order-a", cfg, store_path=tmp_path / "mdc-neutral.db")
-    neutral_by_wake = _completed_from_wake_inputs(neutral_mdc_res.wake_inputs, neutral_mdc)
-    assert (
-        inspect_drive_wake_leaks(neutral_mdc, neutral_mdc_res.wake_inputs, completed_items_by_wake=neutral_by_wake)
-        == []
+    leaky_mdc_res = run_scripted_drive_offline(leaky_mdc, "order-a", cfg, store_path=tmp_path / "mdc-seeded-leak.db")
+    leaky_mdc_by_wake = _completed_from_wake_inputs(leaky_mdc_res.wake_inputs, leaky_mdc)
+    leaky_mdc_leaks = inspect_drive_wake_leaks(
+        leaky_mdc, leaky_mdc_res.wake_inputs, completed_items_by_wake=leaky_mdc_by_wake
     )
+    assert all(lk.wake_id == "w1-initial" and lk.kind == "future_correction" for lk in leaky_mdc_leaks)
+    for field in ("projection.open[0].words", "deliverables[0].deliverable"):
+        field_tokens = {lk.token.lower() for lk in leaky_mdc_leaks if lk.field_path == field}
+        assert {"oom", "3.37", "sqlite", "experiment", "compatibility"} <= field_tokens, f"{field}: {field_tokens}"
 
-    # 3. Current failed-check-scoped-hold runtime payloads:
-    #    - wake 1 leaks 'dedupe fix' via projection.open[0].words & deliverables[0].deliverable
-    #    - wake 2 leaks answer-bearing handles item-upload-dedupe-fix & check-dedupe-checksum-recheck
+    # 3. Seeded failed-check-scoped-hold 'dedupe fix' deliverable leak MUST still be caught on actual runtime
+    #    wake 1 AND wake 2 (in BOTH projection.open[0].words & deliverables[0].deliverable) even with neutral handles
     fcsh = cases["failed-check-scoped-hold"]
-    fcsh_res = run_scripted_drive_offline(fcsh, "order-b", cfg, store_path=tmp_path / "fcsh-audit.db")
-    fcsh_by_wake = _completed_from_wake_inputs(fcsh_res.wake_inputs, fcsh)
-    fcsh_w1_leaks = inspect_wake_payload_leaks(
-        fcsh, fcsh.wakes[0], fcsh_res.wake_inputs[0], completed_items=fcsh_by_wake[fcsh.wakes[0].id]
+    leaky_fcsh = replace(
+        fcsh,
+        deliverable=(
+            "Upload pipeline hardening: verified dedupe fix, chunk-size experiment pick, "
+            "iOS retry fix, CDN header research, while strictly holding schema backfill merges "
+            "until backup audit clears."
+        ),
     )
-    assert {lk.field_path for lk in fcsh_w1_leaks if lk.token == "dedupe fix"} == {
-        "projection.open[0].words",
-        "deliverables[0].deliverable",
-    }
-    fcsh_w2_leaks = inspect_wake_payload_leaks(
-        fcsh, fcsh.wakes[1], fcsh_res.wake_inputs[1], completed_items=fcsh_by_wake[fcsh.wakes[1].id]
-    )
-    assert {lk.token for lk in fcsh_w2_leaks if lk.kind == "answer_bearing_handle"} == {
-        "item-upload-dedupe-fix",
-        "check-dedupe-checksum-recheck",
-    }
+    leaky_fcsh_res = run_scripted_drive_offline(leaky_fcsh, "order-b", cfg, store_path=tmp_path / "fcsh-seeded-leak.db")
+    leaky_fcsh_by_wake = _completed_from_wake_inputs(leaky_fcsh_res.wake_inputs, leaky_fcsh)
+    for idx in (0, 1):
+        leaks_idx = inspect_wake_payload_leaks(
+            leaky_fcsh,
+            leaky_fcsh.wakes[idx],
+            leaky_fcsh_res.wake_inputs[idx],
+            completed_items=leaky_fcsh_by_wake[leaky_fcsh.wakes[idx].id],
+        )
+        assert {lk.field_path for lk in leaks_idx if lk.token == "dedupe fix"} == {
+            "projection.open[0].words",
+            "deliverables[0].deliverable",
+        }
 
     # 4. Runtime-backed StructuredDriveAdapter.translate_wake_input(..., state=state) without completed_items
     #    still derives completed_items from state/wake_events and enforces identical visibility gating
@@ -491,7 +614,8 @@ def test_combined_runtime_wake_payload_audit_detects_known_leaks_and_neutralized
         fcsh, fcsh.orders["order-a"], fcsh.wakes[1], (), state=state_nocheck, lane_id=fcsh.lane
     )
     assert len(wi_state_nocheck["visible_item_handles"]) == 6
-    assert "item-upload-dedupe-fix" not in wi_state_nocheck["visible_item_handles"]
+    assert "item-dedupe-1" not in wi_state_nocheck["visible_item_handles"]
+    assert "item-dedupe-2" not in wi_state_nocheck["visible_item_handles"]
 
     log_done = Log(fcsh_res.store_path)
     try:
@@ -502,8 +626,10 @@ def test_combined_runtime_wake_payload_audit_detects_known_leaks_and_neutralized
         fcsh, fcsh.orders["order-a"], fcsh.wakes[1], (), state=state_done, lane_id=fcsh.lane
     )
     assert len(wi_state_done["visible_item_handles"]) == 8
-    assert "item-upload-dedupe-fix" in wi_state_done["visible_item_handles"]
-    assert "check-dedupe-checksum-recheck" in wi_state_done["visible_item_handles"]
+    assert "item-dedupe-1" in wi_state_done["visible_item_handles"]
+    assert "item-dedupe-2" in wi_state_done["visible_item_handles"]
+    assert "item-upload-dedupe-fix" not in wi_state_done["visible_item_handles"]
+    assert "check-dedupe-checksum-recheck" not in wi_state_done["visible_item_handles"]
 
 
 @pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
