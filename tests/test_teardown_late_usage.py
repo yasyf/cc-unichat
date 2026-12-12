@@ -185,3 +185,32 @@ async def test_stopped_run_failed_fresh_start_workspace_handoff_releases_once(
             assert list(rebuilt.of(Release)) == []
         finally:
             reopened.db.close()
+
+
+async def test_shared_closed_ended_and_late_usage_release_logic_hands_off_once() -> None:
+    from cc_unichat.model import Run
+    from tests.test_reduce import Story, routed
+
+    for first_kind in ("run.usage", "run.ended"):
+        s: Story = routed()
+        s("run.ended", "run-2", outcome="ok")
+        s("task", "ask-1", brief="remote work", role="builder")
+        rid = next(r.id for r in s.state.live(Run) if r.role == "builder")
+        s("run.ended", rid, outcome="stopped", result="stopped: superseded")
+        finished = s.state[rid].finished
+        assert not s.state[rid].open and s.state[rid].stream is None
+
+        first_data = {"stream": "/s/shared.jsonl", "workspace": "w-shared"}
+        if first_kind == "run.ended":
+            first_data |= {"outcome": "unstarted", "result": "ssh failed", "dollars": 9.0}
+        eff1 = s(first_kind, rid, **first_data)
+        assert [e.kind for e in eff1] == ["host.release"]
+        assert s.state[rid].stream == "/s/shared.jsonl" and s.state[rid].workspace is None
+        assert s.state[rid].outcome == "stopped" and s.state[rid].result == "stopped: superseded"
+        assert s.state[rid].finished == finished and s.state[rid].dollars == 0.0
+        assert s.state[f"release-{rid}"].open and s.state[f"release-{rid}"].stream == "/s/shared.jsonl"
+
+        # Subsequent duplicate run.ended, run.usage, and stale run.started emit no second release.
+        assert s("run.ended", rid, outcome="unstarted", stream="/s/shared.jsonl", workspace="w-shared") == []
+        assert s("run.usage", rid, stream="/s/shared.jsonl", workspace="w-shared") == []
+        assert s("run.started", rid, stream="/s/shared.jsonl", workspace="w-shared", host="m-1", pid=5) == []
