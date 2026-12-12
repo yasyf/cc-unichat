@@ -2,18 +2,19 @@
 
 Deduplicates coordinator wakes BEFORE dispatch using exact ordered model-visible bytes
 (including dict key order, with zero stripping of visible labels), ordered wake history,
-coordinator identity, actual system prompt, runtime revision, model/config, and repeat
-scoping. Records measured source wake usage for drive-level attribution (never inventing
-or inferring values, never charging incremental payment on reuse), prevents concurrent
-duplicate dispatch, invalidates incompatible persisted caches, rejects malformed/cyclic/
-mismatched provenance before output, and exposes one provenance builder and one
-single-order reporter.
+explicit scoped coordinator identity, actual system prompt, runtime revision, model/config,
+and repeat scoping. Records measured source wake usage for drive-level attribution (never
+inventing or inferring values, never charging incremental payment on reuse), declines unsafe
+reuse when a coordinator lacks explicit identity, prevents concurrent duplicate dispatch,
+rejects malformed/cyclic/mismatched provenance before output, and exposes one provenance
+validator and one single-order reporter.
 """
 
 from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import json
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -175,39 +176,21 @@ def resolve_actual_system_prompt(
     return prompt
 
 
-def coordinator_identity(coordinator: Any, *, coordinator_id: str | None = None) -> str:
-    """Return a deterministic identity string for a coordinator implementation or explicit ID."""
+def coordinator_identity(coordinator: Any, *, coordinator_id: str | None = None) -> str | None:
+    """Return an explicit scoped coordinator identity, or ``None`` when reuse is unsafe."""
     if coordinator_id is not None:
         cleaned = str(coordinator_id).strip()
         if not cleaned:
             raise ValueError("coordinator_id must be non-empty")
         return cleaned
-    if isinstance(explicit := getattr(coordinator, "__eval_coordinator_id__", None), str) and explicit.strip():
-        return explicit.strip()
-    code = getattr(coordinator, "__code__", None)
-    cells: list[Any] = []
-    for cell in getattr(coordinator, "__closure__", None) or ():
-        try:
-            val = cell.cell_contents
-        except ValueError:
-            cells.append("<empty>")
-            continue
-        if isinstance(val, str | int | float | bool | type(None)):
-            cells.append(val)
-        elif callable(val):
-            cells.append(f"callable:{getattr(val, '__module__', '')}.{getattr(val, '__qualname__', '')}:{id(val)}")
-        else:
-            cells.append(f"{type(val).__qualname__}:{id(val)}")
-    payload = {
-        "module": getattr(coordinator, "__module__", ""),
-        "qualname": getattr(coordinator, "__qualname__", type(coordinator).__qualname__),
-        "code": code.co_code.hex() if code is not None else repr(coordinator),
-        "consts": [repr(c) for c in code.co_consts] if code is not None else [],
-        "names": list(code.co_names) if code is not None else [],
-        "freevars": list(code.co_freevars) if code is not None else [],
-        "closure": cells,
-    }
-    return f"coord:{exact_ordered_digest(payload)[:24]}"
+    if coordinator is None or inspect.ismethod(coordinator) or isinstance(coordinator, type):
+        return None
+    own_dict = getattr(coordinator, "__dict__", None)
+    if isinstance(own_dict, dict):
+        explicit = own_dict.get("__eval_coordinator_id__")
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
+    return None
 
 
 def repeat_dedup_scope(
@@ -238,6 +221,9 @@ def config_isolation_key(
     pkg_dir: Path | None = None,
 ) -> str:
     """Return a strict isolation digest for config, actual system prompt, coordinator, and runtime revision."""
+    cleaned_coord = str(coordinator_id).strip()
+    if not cleaned_coord:
+        raise ValueError("coordinator_id must be non-empty")
     root = (pkg_dir or Path(cc_unichat.__file__).resolve().parent).resolve()
     actual_prompt = (
         system_prompt
@@ -266,7 +252,7 @@ def config_isolation_key(
         "codex_config": list(config.codex_config),
         "provider_invocation": invocation.to_dict(),
         "system_prompt": actual_prompt,
-        "coordinator_id": str(coordinator_id),
+        "coordinator_id": cleaned_coord,
         "runtime_revision": rev,
     }
     return exact_ordered_digest(payload)
@@ -329,10 +315,6 @@ class HistoryStep:
     def to_dict(self) -> dict[str, str]:
         return asdict(self)
 
-    @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> HistoryStep:
-        return from_mapping(cls, raw)
-
 
 def history_digest(history: Sequence[HistoryStep]) -> str:
     """Return exact ordered SHA-256 digest of prior wake history."""
@@ -353,16 +335,21 @@ def wake_dedup_key(
     coordinator_id: str = "default",
     runtime_rev: str | None = None,
     pkg_dir: Path | None = None,
+    config_key: str | None = None,
 ) -> str:
     """Compute pre-dispatch dedup key from exact ordered visible bytes, history, config, prompt, runtime, and repeat."""
-    cfg_key = config_isolation_key(
-        config,
-        system_prompt=system_prompt,
-        role=role,
-        project_context=project_context,
-        coordinator_id=coordinator_id,
-        runtime_rev=runtime_rev,
-        pkg_dir=pkg_dir,
+    cfg_key = (
+        config_key
+        if config_key is not None
+        else config_isolation_key(
+            config,
+            system_prompt=system_prompt,
+            role=role,
+            project_context=project_context,
+            coordinator_id=coordinator_id,
+            runtime_rev=runtime_rev,
+            pkg_dir=pkg_dir,
+        )
     )
     payload = {
         "version": DEDUP_KEY_VERSION,
@@ -589,58 +576,20 @@ class CachedWakeEntry:
     def cloned_actions(self) -> list[tuple[str, str, dict[str, Any]]]:
         return [(kind, subj, copy.deepcopy(data)) for kind, subj, data in self.actions]
 
-    def to_dict(self) -> dict[str, Any]:
-        payload = asdict(self)
-        payload["actions"] = [[kind, subj, copy.deepcopy(data)] for kind, subj, data in self.actions]
-        return payload
-
-    @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> CachedWakeEntry:
-        dkey = str(raw["dedup_key"])
-        if not dkey.startswith(f"{DEDUP_KEY_VERSION}:"):
-            raise ValueError(f"entry dedup_key {dkey!r} does not match {DEDUP_KEY_VERSION!r}")
-        if int(raw["source_repeat"]) < 1:
-            raise ValueError(f"cached entry source_repeat must be >= 1, got {raw['source_repeat']!r}")
-        coord_id, rt_rev = str(raw["coordinator_id"]).strip(), str(raw["runtime_revision"]).strip()
-        if not coord_id or not rt_rev:
-            raise ValueError("cached entry missing required coordinator_id or runtime_revision")
-        raw_actions = raw.get("actions")
-        if not isinstance(raw_actions, list):
-            raise ValueError("cached entry actions must be a list")
-        actions = tuple((str(item[0]), str(item[1]), copy.deepcopy(dict(item[2]))) for item in raw_actions)
-        return from_mapping(
-            cls,
-            raw,
-            overrides={
-                "coordinator_id": coord_id,
-                "runtime_revision": rt_rev,
-                "actions": actions,
-                "source_usage": WakeUsage.from_dict(raw["source_usage"]),
-            },
-        )
-
 
 class WakeDeduplicator:
-    """Thread-safe, serializable pre-dispatch wake deduplicator with single-flight protection.
+    """Thread-safe in-memory pre-dispatch wake deduplicator with single-flight protection.
 
-    Smoke runs (``repeat == 0``) never read from or write to this cache. Concurrent duplicate
-    inputs for the same dedup key serialize via single-flight coordination so they cannot
-    dispatch twice.
+    Smoke runs (``repeat == 0``) and calls without an explicit ``coordinator_id`` never read
+    from or write to this cache. Concurrent duplicate inputs for the same dedup key serialize
+    via single-flight coordination so they cannot dispatch twice.
     """
 
-    def __init__(
-        self,
-        entries: Mapping[str, CachedWakeEntry] | None = None,
-        *,
-        runtime_rev: str | None = None,
-        invalidated_reason: str | None = None,
-    ) -> None:
+    def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._entries: dict[str, CachedWakeEntry] = dict(entries) if entries is not None else {}
+        self._entries: dict[str, CachedWakeEntry] = {}
         self._in_flight: dict[str, tuple[str, int]] = {}
-        self._runtime_revision = runtime_rev
-        self._invalidated_reason = invalidated_reason
 
     def __len__(self) -> int:
         with self._lock:
@@ -650,10 +599,6 @@ class WakeDeduplicator:
     def entries(self) -> dict[str, CachedWakeEntry]:
         with self._lock:
             return dict(self._entries)
-
-    @property
-    def invalidated_reason(self) -> str | None:
-        return self._invalidated_reason
 
     def _resolve_keys(
         self,
@@ -688,12 +633,7 @@ class WakeDeduplicator:
             history=history,
             repeat=repeat,
             order_id=order_id,
-            system_prompt=system_prompt,
-            role=role,
-            project_context=project_context,
-            coordinator_id=coordinator_id,
-            runtime_rev=rev,
-            pkg_dir=pkg_dir,
+            config_key=cfg_key,
         )
         return rev, cfg_key, key
 
@@ -749,8 +689,6 @@ class WakeDeduplicator:
             source_usage=source_usage if source_usage is not None else WakeUsage(),
         )
         self._entries[key] = entry
-        if self._runtime_revision is None:
-            self._runtime_revision = rev
         return entry
 
     def lookup(
@@ -765,12 +703,13 @@ class WakeDeduplicator:
         system_prompt: str | None = None,
         role: str = "owner",
         project_context: str = "",
-        coordinator_id: str = "default",
+        coordinator_id: str | None = "default",
         runtime_rev: str | None = None,
         pkg_dir: Path | None = None,
     ) -> CachedWakeEntry | None:
         """Return a prior independent wake entry matching exact inputs, history, prompt, runtime, and repeat."""
-        if repeat < 1:
+        cleaned_coord = coordinator_id.strip() if isinstance(coordinator_id, str) else ""
+        if repeat < 1 or not cleaned_coord:
             return None
         rev, _, key = self._resolve_keys(
             case_id=case_id,
@@ -782,7 +721,7 @@ class WakeDeduplicator:
             system_prompt=system_prompt,
             role=role,
             project_context=project_context,
-            coordinator_id=coordinator_id,
+            coordinator_id=cleaned_coord,
             runtime_rev=runtime_rev,
             pkg_dir=pkg_dir,
         )
@@ -805,12 +744,13 @@ class WakeDeduplicator:
         system_prompt: str | None = None,
         role: str = "owner",
         project_context: str = "",
-        coordinator_id: str = "default",
+        coordinator_id: str | None = "default",
         runtime_rev: str | None = None,
         pkg_dir: Path | None = None,
     ) -> CachedWakeEntry | None:
         """Record an independently dispatched wake and its measured usage for cross-order reuse."""
-        if repeat < 1:
+        cleaned_coord = coordinator_id.strip() if isinstance(coordinator_id, str) else ""
+        if repeat < 1 or not cleaned_coord:
             return None
         rev, cfg_key, key = self._resolve_keys(
             case_id=case_id,
@@ -822,7 +762,7 @@ class WakeDeduplicator:
             system_prompt=system_prompt,
             role=role,
             project_context=project_context,
-            coordinator_id=coordinator_id,
+            coordinator_id=cleaned_coord,
             runtime_rev=runtime_rev,
             pkg_dir=pkg_dir,
         )
@@ -832,7 +772,7 @@ class WakeDeduplicator:
                 case_id=case_id,
                 cfg_key=cfg_key,
                 config=config,
-                coordinator_id=coordinator_id,
+                coordinator_id=cleaned_coord,
                 rev=rev,
                 order_id=order_id,
                 repeat=repeat,
@@ -859,12 +799,13 @@ class WakeDeduplicator:
         system_prompt: str | None = None,
         role: str = "owner",
         project_context: str = "",
-        coordinator_id: str = "default",
+        coordinator_id: str | None = "default",
         runtime_rev: str | None = None,
         pkg_dir: Path | None = None,
     ) -> tuple[list[tuple[str, str, dict[str, Any]]], WakeUsage, CachedWakeEntry | None]:
         """Single-flight dispatch-or-reuse so concurrent duplicate inputs cannot dispatch twice."""
-        if repeat < 1:
+        cleaned_coord = coordinator_id.strip() if isinstance(coordinator_id, str) else ""
+        if repeat < 1 or not cleaned_coord:
             raw_actions, usage = dispatch()
             return [(str(k), str(s), copy.deepcopy(dict(d))) for k, s, d in raw_actions], usage, None
 
@@ -878,7 +819,7 @@ class WakeDeduplicator:
             system_prompt=system_prompt,
             role=role,
             project_context=project_context,
-            coordinator_id=coordinator_id,
+            coordinator_id=cleaned_coord,
             runtime_rev=runtime_rev,
             pkg_dir=pkg_dir,
         )
@@ -904,7 +845,7 @@ class WakeDeduplicator:
                     case_id=case_id,
                     cfg_key=cfg_key,
                     config=config,
-                    coordinator_id=coordinator_id,
+                    coordinator_id=cleaned_coord,
                     rev=rev,
                     order_id=order_id,
                     repeat=repeat,
@@ -920,56 +861,6 @@ class WakeDeduplicator:
             with self._cond:
                 self._in_flight.pop(key, None)
                 self._cond.notify_all()
-
-    def to_dict(self) -> dict[str, Any]:
-        with self._lock:
-            return {
-                "version": DEDUP_KEY_VERSION,
-                "runtime_revision": self._runtime_revision,
-                "entries": [self._entries[k].to_dict() for k in sorted(self._entries)],
-            }
-
-    @classmethod
-    def from_dict(
-        cls,
-        raw: Mapping[str, Any],
-        *,
-        expected_runtime_revision: str | None = None,
-        invalidate_incompatible: bool = False,
-    ) -> WakeDeduplicator:
-        """Deserialize a persisted cache, rejecting or invalidating incompatible versions/revisions."""
-
-        def _fail(msg: str) -> WakeDeduplicator:
-            if invalidate_incompatible:
-                return cls(runtime_rev=expected_runtime_revision, invalidated_reason=msg)
-            raise ValueError(f"incompatible dedup cache: {msg}")
-
-        if not isinstance(raw, Mapping):
-            return _fail(f"expected mapping payload, got {type(raw).__name__}")
-        version = str(raw.get("version") or "")
-        if version != DEDUP_KEY_VERSION:
-            return _fail(f"unsupported dedup cache version {version!r}; expected {DEDUP_KEY_VERSION!r}")
-        cached_rev = raw.get("runtime_revision")
-        if expected_runtime_revision is not None and cached_rev not in (None, expected_runtime_revision):
-            return _fail(f"runtime_revision mismatch: cache has {cached_rev!r}, expected {expected_runtime_revision!r}")
-        raw_entries = raw.get("entries")
-        if not isinstance(raw_entries, list):
-            return _fail("entries must be a list")
-        loaded: dict[str, CachedWakeEntry] = {}
-        try:
-            for item in raw_entries:
-                entry = CachedWakeEntry.from_dict(item)
-                if expected_runtime_revision is not None and entry.runtime_revision != expected_runtime_revision:
-                    return _fail(
-                        f"entry {entry.dedup_key!r} runtime_revision {entry.runtime_revision!r} "
-                        f"!= expected {expected_runtime_revision!r}"
-                    )
-                if entry.dedup_key in loaded:
-                    return _fail(f"duplicate dedup_key {entry.dedup_key!r}")
-                loaded[entry.dedup_key] = entry
-        except (KeyError, TypeError, ValueError) as exc:
-            return _fail(str(exc))
-        return cls(loaded, runtime_rev=_opt_str(cached_rev) or expected_runtime_revision)
 
 
 def _coordinator_events_for_wake(trace: DriveTrace, wake_id: str) -> list[list[Any]]:

@@ -1245,14 +1245,21 @@ def run_scripted_drive_offline(
             if system_prompt is not None
             else resolve_actual_system_prompt(config, role=case.role, project_context=case.project_context)
         )
-        cfg_key = config_isolation_key(
-            config,
-            system_prompt=actual_system_prompt,
-            role=case.role,
-            project_context=case.project_context,
-            coordinator_id=coord_id,
-            runtime_rev=active_rev,
+        cfg_key = (
+            config_isolation_key(
+                config,
+                system_prompt=actual_system_prompt,
+                role=case.role,
+                project_context=case.project_context,
+                coordinator_id=coord_id,
+                runtime_rev=active_rev,
+            )
+            if coord_id is not None
+            else ""
         )
+        reuse_allowed = deduplicator is not None and coord_id is not None
+        if deduplicator is not None and coord_id is None:
+            notes.append("reuse declined: coordinator lacks explicit scoped coordinator_id")
         history: list[HistoryStep] = []
         wake_provenances: list[WakeProvenance] = []
 
@@ -1406,18 +1413,18 @@ def run_scripted_drive_offline(
             )
             in_dig = wake_input_digest(wake_input)
             hist_dig = history_digest(history)
-            dkey = wake_dedup_key(
-                case_id=case.id,
-                config=config,
-                wake_input=wake_input,
-                history=history,
-                repeat=repeat,
-                order_id=order_id,
-                system_prompt=actual_system_prompt,
-                role=case.role,
-                project_context=case.project_context,
-                coordinator_id=coord_id,
-                runtime_rev=active_rev,
+            dkey = (
+                wake_dedup_key(
+                    case_id=case.id,
+                    config=config,
+                    wake_input=wake_input,
+                    history=history,
+                    repeat=repeat,
+                    order_id=order_id,
+                    config_key=cfg_key,
+                )
+                if coord_id is not None
+                else ""
             )
 
             def _dispatch_wake(
@@ -1427,7 +1434,8 @@ def run_scripted_drive_offline(
             ) -> tuple[list[RuntimeAction], WakeUsage]:
                 return list(coord_fn(_wake, _wi, _view)), _measured_wake_usage(_wake.id)
 
-            if deduplicator is not None:
+            if reuse_allowed:
+                assert deduplicator is not None and coord_id is not None
                 actions, measured_usage, hit = deduplicator.dispatch_or_reuse(
                     case_id=case.id,
                     config=config,
@@ -1472,6 +1480,11 @@ def run_scripted_drive_offline(
                     )
                 )
             else:
+                indep_reason = (
+                    "dispatched independently (reuse declined: no explicit coordinator_id)"
+                    if deduplicator is not None and coord_id is None
+                    else "dispatched independently"
+                )
                 wake_provenances.append(
                     WakeProvenance(
                         wake_id=wake.id,
@@ -1480,7 +1493,7 @@ def run_scripted_drive_offline(
                         wake_input_digest=in_dig,
                         history_digest=hist_dig,
                         reused=False,
-                        reason="dispatched independently",
+                        reason=indep_reason,
                         actions_digest=act_dig,
                     )
                 )
@@ -1570,7 +1583,7 @@ def run_scripted_drive_offline(
             config_key=cfg_key,
             wakes=wake_provenances,
             runtime_revision=active_rev,
-            coordinator_id=coord_id,
+            coordinator_id=coord_id or "",
         )
         trace = replace(
             active_adapter.translate_runtime_events(

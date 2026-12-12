@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import subprocess
 import sys
@@ -321,13 +322,56 @@ def test_dedup_isolation_config_coordinator_prompt_runtime_repeat_smoke_and_reve
         astra_med, system_prompt="sys-b"
     )
 
-    # Coordinator identity distinguishes different implementations and flag variants
+    # Coordinator identity requires simple explicit scoped identity and declines unsafe callables
     c_gold = make_scripted_gold_coordinator()
     c_batch = make_scripted_gold_coordinator(batch_only_four=True)
-    assert coordinator_identity(c_gold) != coordinator_identity(c_batch)
-    assert config_isolation_key(astra_med, coordinator_id=coordinator_identity(c_gold)) != config_isolation_key(
-        astra_med, coordinator_id=coordinator_identity(c_batch)
+    id_gold = coordinator_identity(c_gold)
+    id_batch = coordinator_identity(c_batch)
+    assert id_gold is not None and id_batch is not None and id_gold != id_batch
+    assert config_isolation_key(astra_med, coordinator_id=id_gold) != config_isolation_key(
+        astra_med, coordinator_id=id_batch
     )
+
+    # Different callable defaults, bound methods, callable instances with class attrs, and partials MUST return None
+    def _make_default_coord(is_gold: bool) -> Any:
+        def _coord(wake: Any, wi: Any, view: Any, *, _gold: bool = is_gold) -> list[Any]:
+            return [("gold", "x", {})] if _gold else []
+
+        return _coord
+
+    class _BoundCoord:
+        __eval_coordinator_id__ = "leaked-class-attr"
+
+        def __init__(self, is_gold: bool) -> None:
+            self.is_gold = is_gold
+
+        def handle(self, wake: Any, wi: Any, view: Any) -> list[Any]:
+            return [("gold", "x", {})] if self.is_gold else []
+
+        def __call__(self, wake: Any, wi: Any, view: Any) -> list[Any]:
+            return self.handle(wake, wi, view)
+
+    _BoundCoord.handle.__eval_coordinator_id__ = "leaked-method-attr"  # type: ignore[attr-defined]
+    b_gold, b_noop = _BoundCoord(True), _BoundCoord(False)
+    for unsafe in (
+        _make_default_coord(True),
+        _make_default_coord(False),
+        b_gold.handle,
+        b_noop.handle,
+        b_gold,
+        b_noop,
+        functools.partial(c_gold),
+        lambda w, wi, v: [],
+    ):
+        assert coordinator_identity(unsafe) is None
+
+    # Explicit coordinator_id or own instance __eval_coordinator_id__ scopes reuse safely
+    b_scoped = _BoundCoord(True)
+    b_scoped.__eval_coordinator_id__ = "bound-gold"
+    assert coordinator_identity(b_scoped) == "bound-gold"
+    assert coordinator_identity(b_gold.handle, coordinator_id="bound-handle-gold") == "bound-handle-gold"
+    with pytest.raises(ValueError, match="non-empty"):
+        coordinator_identity(c_gold, coordinator_id="   ")
 
     # Runtime revision changes when any runtime file changes
     fake_pkg = tmp_path / "cc_unichat"
@@ -489,25 +533,46 @@ def test_dedup_cache_invalidation_attributed_vs_incremental_costs_stop_bounds_an
     hit2 = dedup.lookup(case_id=tq.id, config=cfg, wake_input=wi, history=(), repeat=2, order_id="order-b")
     assert hit2 is not None and hit2.cloned_actions()[0][2]["nested"]["k"] == 1
 
-    # Roundtrip succeeds on matching runtime revision
-    serialized = json.loads(json.dumps(dedup.to_dict()))
-    reloaded = WakeDeduplicator.from_dict(serialized, expected_runtime_revision=runtime_revision())
-    assert reloaded.lookup(case_id=tq.id, config=cfg, wake_input=wi, history=(), repeat=2, order_id="order-b") == hit2
+    # Unused cache persistence and invalidation APIs are deleted
+    assert not hasattr(WakeDeduplicator, "to_dict")
+    assert not hasattr(WakeDeduplicator, "from_dict")
+    assert not hasattr(dedup, "invalidated_reason")
+    assert not hasattr(hit2, "to_dict")
+    assert not hasattr(hit2, "from_dict")
 
-    # Incompatible persisted caches MUST be rejected (strict) or invalidated (when requested)
-    for bad_payload, expected_rev in (
-        ({**serialized, "version": "dedup-v1"}, None),
-        (serialized, "rt:different-runtime-revision"),
-        ({**serialized, "entries": [{**serialized["entries"][0], "coordinator_id": ""}]}, None),
-        ({**serialized, "entries": [{**serialized["entries"][0], "source_usage": "bad"}]}, None),
-    ):
-        with pytest.raises(ValueError, match="incompatible dedup cache"):
-            WakeDeduplicator.from_dict(bad_payload, expected_runtime_revision=expected_rev)
-        invalidated = WakeDeduplicator.from_dict(
-            bad_payload, expected_runtime_revision=expected_rev, invalidate_incompatible=True
+    # Calling WakeDeduplicator with coordinator_id=None declines unsafe reuse without polluting cache
+    unsafe_dedup = WakeDeduplicator()
+    assert (
+        unsafe_dedup.record(
+            case_id=tq.id,
+            config=cfg,
+            wake_input=wi,
+            history=(),
+            repeat=1,
+            order_id="order-a",
+            trace_id="unsafe-a",
+            wake_id=tq.wakes[0].id,
+            actions=[("task", "ask-1", {"brief": "noop"})],
+            source_usage=usage_1usd,
+            coordinator_id=None,
         )
-        assert len(invalidated) == 0
-        assert invalidated.invalidated_reason is not None
+        is None
+    )
+    assert len(unsafe_dedup) == 0
+    un_act, un_usage, un_hit = unsafe_dedup.dispatch_or_reuse(
+        case_id=tq.id,
+        config=cfg,
+        wake_input=wi,
+        history=(),
+        repeat=1,
+        order_id="order-a",
+        trace_id="unsafe-a",
+        wake_id=tq.wakes[0].id,
+        dispatch=lambda: ([("task", "ask-1", {"brief": "gold"})], usage_1usd),
+        coordinator_id=None,
+    )
+    assert un_hit is None and un_usage == usage_1usd and un_act == [("task", "ask-1", {"brief": "gold"})]
+    assert len(unsafe_dedup) == 0
 
     # Synthetic twelve-questions: 4 wakes at 10s/$1 each MUST remain 40s/$4 attributed even when $3 incremental!
     ck = config_isolation_key(cfg)
