@@ -1744,3 +1744,84 @@ def test_budget_meta_multistep_raise_survives_replay_restart_undo_and_midnight(t
         assert check == state and not check.defects
         assert ceiling(check, "meta", midnight) == pytest.approx(525.0)
     events.db.close()
+
+
+def test_review_125436_interception_non_option_reply_and_midnight_rollover_replay_parity(tmp_path: Path) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from cc_unichat.hosts import META
+    from cc_unichat.model import Post
+    from cc_unichat.spend import Raise, bounds, ceiling
+
+    la = "America/Los_Angeles"
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    t0 = datetime(2026, 12, 11, 23, 50, tzinfo=ZoneInfo(la)).timestamp()
+    midnight = bounds(t0, la)[1]
+
+    db_path = tmp_path / "review-125436.db"
+    events, state = Log(db_path), State()
+
+    def publish_open(cur: State, at: float) -> State:
+        for i, p in enumerate(p for p in cur.live(Post) if p.wait and p.wait.deadline):
+            ref = p.ref or f"https://t.slack.com/archives/C1/p{int(at)}{i:06d}"
+            cur, _ = events.append(cur, at + 0.1 * (i + 1), "post.published", p.id, {"ref": ref})
+        return cur
+
+    state, _ = events.append(state, t0, "budget.configured", BUDGET, cfg)
+    state, _ = events.append(state, t0 + 1.0, "owner.said", "C1/1.0", {"text": "prod work", "channel": "C1"})
+    state, _ = events.append(
+        state, t0 + 2.0, "judge.answered", f"ask-{state.seq}", {"question": "route", "lane": "lane-1", "channel": "C1"}
+    )
+    state, _ = events.append(state, t0 + 3.0, "lane.asked", META, {"text": "meta work"})
+    meta_ask = f"ask-{state.seq}"
+    state, _ = events.append(state, t0 + 4.0, "run.alive", state[META].run, {"progress": "busy", "dollars": 1400.0})
+    state, _ = events.append(state, t0 + 5.0, "task", meta_ask, {"brief": "held work"})
+    state = publish_open(state, t0 + 5.2)
+    state, _ = events.append(
+        state, t0 + 6.0, "budget.ceiling", BUDGET, {"ceiling": 400.0, "source": "auth-400", "day": "2026-12-11"}
+    )
+    cm = next(r for r in state.live(Raise) if r.key == "meta")
+    cm_post = next(p for p in state.of(Post) if p.about == cm.id)
+    state, _ = events.append(
+        state, t0 + 7.0, "post.published", cm_post.id, {"ref": "https://t.slack.com/archives/C1/p1000000000000010"}
+    )
+    state = publish_open(state, t0 + 7.2)
+    # Non-option reply does not grant money or close the card.
+    state, _ = events.append(
+        state,
+        t0 + 8.0,
+        "owner.said",
+        "C1/1000.2",
+        {"text": "yes, raise it", "channel": "C1", "thread": "1000000000.000010"},
+    )
+    state, _ = events.append(
+        state,
+        t0 + 9.0,
+        "judge.answered",
+        f"ask-{state.seq}",
+        {"question": "route", "answers": True, "status": False, "channel": "C1"},
+    )
+    assert state[cm.id].open and ceiling(state, "meta", t0 + 9.0) == pytest.approx(400.0)
+
+    # Product hits $3500, then setting meta to $300 supersedes cm and opens ONE product card (does not promise start).
+    state, _ = events.append(
+        state, t0 + 10.0, "run.alive", state["lane-1"].run, {"progress": "prod", "dollars": 2100.0}
+    )
+    state, _ = events.append(
+        state, t0 + 11.0, "budget.ceiling", BUDGET, {"ceiling": 300.0, "source": "auth-300", "day": "2026-12-11"}
+    )
+    state = publish_open(state, t0 + 11.2)
+    r2_card = next(r for r in state.live(Raise) if r.key == "2")
+    assert not state[cm.id].open and "start now" not in r2_card.doc["blocks"][1]["options"][0]["detail"].lower()
+
+    # Midnight Pacific expires Dec-11 rank-2 card and opens ONE Dec-12 rank-2 card because ongoing spend still blocks.
+    state, _ = events.append(state, midnight, "deadline.fired", BUDGET, {"deadline": midnight})
+    state = publish_open(state, midnight + 1.0)
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        assert not check[r2_card.id].open and check[r2_card.id].closed == "expired"
+        dec12 = [r for r in check.live(Raise) if r.day == "2026-12-12"]
+        assert len(dec12) == 1 and dec12[0].key == "2"
+        assert "start now" not in dec12[0].doc["blocks"][1]["options"][0]["detail"].lower()
+    events.db.close()
