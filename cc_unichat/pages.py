@@ -824,9 +824,12 @@ def ask_activity(
                     if failed_ancestor(state, s):
                         exts.append(f"{s.id} (blocked by {', '.join(f'{k}: {v}' for k, v in blk.items())})")
                     else:
-                        for d in blk:
-                            if d not in raw and isinstance(dec := state.subjects.get(d), Decision) and dec.open:
-                                decs.append(f"{d} ({card_title(state, dec, 48) or d})")
+                        for d, st in blk.items():
+                            if d not in raw:
+                                if isinstance(dec := state.subjects.get(d), Decision) and dec.open:
+                                    decs.append(f"{d} ({card_title(state, dec, 48) or d})")
+                                elif isinstance(state.subjects.get(d), Task):
+                                    exts.append(f"{s.id} (waiting on {d}: {st})")
                 else:
                     queued_w = True
             case Decision() if not rejected(state, s, posts):

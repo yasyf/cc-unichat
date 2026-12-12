@@ -42,6 +42,8 @@ def generations(state: State) -> dict[str, int]:
             return 0
         nxt = stack | {tid}
         g = max((depth(d, nxt) + 1 for d in deps(t) if isinstance(state.subjects.get(d), Task)), default=0)
+        if isinstance(ho := t.needs.get("handoff_of"), str) and isinstance(state.subjects.get(ho), Task):
+            g = max(g, depth(ho, nxt))
         return memo.setdefault(tid, g)
 
     for t in state.of(Task):
@@ -53,44 +55,176 @@ def run_fenced(state: State, run: Run) -> bool:
     return isinstance(t := state.subjects.get(run.about), Task) and seq(run.id) < t.needs.get("fence_seq", 0)
 
 
-def latest_run(state: State, task_id: str) -> Run | None:
+def latest_run(state: State, task_id: str, *, min_seq: int | None = None, max_seq: int | None = None) -> Run | None:
     t = state.subjects.get(task_id)
     fence = t.needs.get("fence_seq", 0) if isinstance(t, Task) else 0
+    lo = (min_seq or 0) if max_seq is not None else max(fence, min_seq or 0)
     runs = [
         r
         for r in state.of(Run)
-        if r.about == task_id and r.role != "judge" and r.finished is not None and seq(r.id) >= fence
+        if r.about == task_id
+        and r.role != "judge"
+        and r.finished is not None
+        and seq(r.id) >= lo
+        and (max_seq is None or seq(r.id) <= max_seq)
     ]
     return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
 
 
-def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
-    match state.subjects.get(dep_id):
-        case Task(role="parent"):
-            return "invalid"
-        case Task() as t:
-            if always:
-                return "ready" if not t.open or failed_ancestor(state, t) else "waiting"
-            return "waiting" if t.open else "ready" if t.outcome == "ok" else (t.outcome or "failed")
-        case Decision() as d:
-            return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
-        case _:
-            return "missing"
+def handoff_target(state: State, dep_id: str) -> Task | None:
+    s = state.subjects.get(dep_id)
+    if not (isinstance(s, Task) and not s.open and s.outcome == "handed_off"):
+        return None
+    td = state.subjects.get(s.needs.get("work") or "") if s.needs.get("node") in ("check", "review") else s
+    if not (
+        isinstance(td, Task) and (hid := td.needs.get("handoff")) and isinstance(ht := state.subjects.get(hid), Task)
+    ):
+        return None
+    return gate if isinstance(gate := state.subjects.get(ht.needs.get("gate") or ht.id), Task) else ht
 
 
-def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
-    waiting, failed, always = [], [], set(task.needs.get("always_after") or ())
-    for d in deps(task):
-        if (st := dep_state(state, d, always=d in always)) != "ready":
-            (waiting if st == "waiting" else failed).append(d)
-    return waiting, failed
+def teardown_resources(creator: Task, item: str | None) -> tuple[list[dict[str, Any]], list[str]]:
+    ctd = creator.needs.get("teardown") if isinstance(creator.needs.get("teardown"), Mapping) else {}
+    out: list[dict[str, Any]] = []
+    owners: list[str] = []
+    for res in creator.needs.get("resources") or ():
+        rtd = res["teardown"] if isinstance(res, Mapping) and "teardown" in res else ctd
+        if item is not None and (not isinstance(rtd, Mapping) or rtd.get("item") != item):
+            continue
+        rec = (
+            {"name": s}
+            if isinstance(res, str) and (s := res.strip())
+            else ({str(k): v for k, v in res.items() if k != "teardown"} or {"name": "resource"})
+            if isinstance(res, Mapping)
+            else {}
+        )
+        if rec and rec not in out:
+            out.append(rec)
+        if isinstance(ow := rtd.get("owner"), str) and (who := ow.strip()) and who not in owners:
+            owners.append(who)
+    return out, owners
 
 
-def blocked_by(state: State, task: Task) -> dict[str, str]:
-    waiting, failed = blockers(state, task)
+class Scan:
+    def __init__(self, state: State) -> None:
+        self.state = state
+        self.live = {r.about for r in state.live(Run) if r.role != "judge" and r.held is None}
+        self._blk: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+        self._fail: dict[str, bool] = {}
+        self._dec: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+        self._gates: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+
+    def dep_state(self, dep_id: str, *, always: bool = False) -> str:
+        match self.state.subjects.get(dep_id):
+            case Task(role="parent"):
+                return "invalid"
+            case Task() as s:
+                t = handoff_target(self.state, dep_id) or s
+                if always:
+                    return "ready" if not t.open or self.failed_ancestor(t) else "waiting"
+                return "waiting" if t.open else "ready" if t.outcome == "ok" else (t.outcome or "failed")
+            case Decision() as d:
+                return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
+            case _:
+                return "missing"
+
+    def blockers(self, task: Task, _stack: frozenset[str] = frozenset()) -> tuple[list[str], list[str]]:
+        if (hit := self._blk.get(task.id)) is not None:
+            return list(hit[0]), list(hit[1])
+        waiting, failed, always, cyc = [], [], set(task.needs.get("always_after") or ()), False
+        for d in deps(task):
+            if d in always and isinstance(s := self.state.subjects.get(d), Task) and s.role != "parent":
+                t = handoff_target(self.state, d) or s
+                hit_f, c = (True, False) if not t.open else self._failed(t, _stack)
+                st, cyc = ("ready" if hit_f else "waiting"), cyc | c
+            else:
+                st = self.dep_state(d)
+            if st != "ready":
+                target = ht.id if (ht := handoff_target(self.state, d)) else d
+                if target not in (bucket := waiting if st == "waiting" else failed):
+                    bucket.append(target)
+        if not cyc:
+            self._blk[task.id] = (tuple(waiting), tuple(failed))
+        return waiting, failed
+
+    def _failed(self, task: Task, stack: frozenset[str]) -> tuple[bool, bool]:
+        if task.id in self._fail:
+            return self._fail[task.id], False
+        if task.id in self.live or task.id in stack:
+            if task.id in self.live:
+                self._fail[task.id] = False
+            return False, task.id in stack
+        nxt, cyc = stack | {task.id}, False
+        waiting, failed = self.blockers(task, nxt)
+        if failed:
+            return self._fail.setdefault(task.id, True), False
+        for d in waiting:
+            if isinstance(s := self.state.subjects.get(d), Task):
+                hit, c = self._failed(s, nxt)
+                if hit:
+                    return self._fail.setdefault(task.id, True), False
+                cyc |= c
+        if not cyc:
+            self._fail[task.id] = False
+        return False, cyc
+
+    def failed_ancestor(self, task: Task) -> bool:
+        return self._failed(task, frozenset())[0]
+
+    def terminal_dep(self, dep_id: str) -> bool:
+        if (st := self.dep_state(dep_id)) == "ready":
+            return False
+        t = handoff_target(self.state, dep_id) or self.state.subjects.get(dep_id)
+        return st != "waiting" or (isinstance(t, Task) and self.failed_ancestor(t))
+
+    def _dec_node(self, node_id: str, stack: frozenset[str]) -> tuple[frozenset[str], frozenset[str], bool]:
+        if (hit := self._dec.get(node_id)) is not None:
+            return *hit, False
+        if node_id in stack:
+            return frozenset(), frozenset(), True
+        s = handoff_target(self.state, node_id) or self.state.subjects.get(node_id)
+        if isinstance(s, Decision):
+            st = self.dep_state(node_id)
+            res = (
+                frozenset((node_id,)) if st == "withdrawn" else frozenset(),
+                frozenset((node_id,)) if st == "waiting" else frozenset(),
+            )
+            return *(self._dec.setdefault(node_id, res)), False
+        if not (isinstance(s, Task) and s.open):
+            return *(self._dec.setdefault(node_id, (frozenset(), frozenset()))), False
+        nxt, s_al, wd, op, cyc = stack | {node_id}, set(s.needs.get("always_after") or ()), set(), set(), False
+        for d in (d for d in deps(s) if d not in s_al):
+            w, o, c = self._dec_node(d, nxt)
+            wd, op, cyc = wd | w, op | o, cyc | c
+        res = (frozenset(wd), frozenset(op))
+        if not cyc:
+            self._dec[node_id] = res
+        return *res, cyc
+
+    def decision_gates(self, task: Task) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if (hit := self._gates.get(task.id)) is not None:
+            return hit
+        al, wd, op = set(task.needs.get("always_after") or ()), set(), set()
+        for d in (d for d in deps(task) if d not in al):
+            w, o, _ = self._dec_node(d, frozenset((task.id,)))
+            wd, op = wd | w, op | o
+        return self._gates.setdefault(task.id, (tuple(sorted(wd)), tuple(sorted(op))))
+
+
+def dep_state(state: State, dep_id: str, *, always: bool = False, scan: Scan | None = None) -> str:
+    return (Scan(state) if scan is None else scan).dep_state(dep_id, always=always)
+
+
+def blockers(state: State, task: Task, scan: Scan | None = None) -> tuple[list[str], list[str]]:
+    return (Scan(state) if scan is None else scan).blockers(task)
+
+
+def blocked_by(state: State, task: Task, scan: Scan | None = None) -> dict[str, str]:
+    sc = Scan(state) if scan is None else scan
+    waiting, failed = sc.blockers(task)
     if not (waiting or failed):
         return {}
-    live, need = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}, {*waiting, *failed}
+    need = {*waiting, *failed}
 
     def label(d: str) -> str:
         match state.subjects.get(d):
@@ -99,25 +233,16 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
             case Task() as t:
                 if not t.open:
                     return t.outcome or "failed"
-                return "running" if d in live else "blocked" if any(blockers(state, t)) else "queued"
+                return "running" if d in sc.live else "blocked" if any(sc.blockers(t)) else "queued"
             case _:
                 return "missing"
 
-    return {d: label(d) for d in deps(task) if d in need}
+    ordered = [ht.id if (ht := handoff_target(state, d)) else d for d in deps(task)]
+    return {d: label(d) for d in dict.fromkeys(ordered) if d in need}
 
 
-def failed_ancestor(state: State, task: Task) -> bool:
-    live = {r.about for r in state.live(Run) if r.role != "judge" and r.held is None}
-    seen, stack = set(), [task]
-    while stack:
-        if (cur := stack.pop()).id in seen or cur.id in live:
-            continue
-        seen.add(cur.id)
-        waiting, failed = blockers(state, cur)
-        if failed:
-            return True
-        stack.extend(s for d in waiting if isinstance(s := state.subjects.get(d), Task))
-    return False
+def failed_ancestor(state: State, task: Task, scan: Scan | None = None) -> bool:
+    return (Scan(state) if scan is None else scan).failed_ancestor(task)
 
 
 def ancestors(state: State, task_id: str) -> set[str]:
@@ -135,22 +260,20 @@ def teardown_creators(task: Task) -> tuple[str, ...]:
     return tuple(task.needs.get("creators") or task.needs.get("always_after") or ())
 
 
-def terminal_dep(state: State, dep_id: str) -> bool:
-    st = dep_state(state, dep_id)
-    if st == "ready":
-        return False
-    return st != "waiting" or (isinstance(s := state.subjects.get(dep_id), Task) and failed_ancestor(state, s))
+def terminal_dep(state: State, dep_id: str, scan: Scan | None = None) -> bool:
+    return (Scan(state) if scan is None else scan).terminal_dep(dep_id)
 
 
-def runnable(state: State, task: Task) -> bool:
-    return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
+def runnable(state: State, task: Task, scan: Scan | None = None) -> bool:
+    return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task, scan))
 
 
-def queued(state: State) -> list[Task]:
+def queued(state: State, scan: Scan | None = None) -> list[Task]:
+    sc = Scan(state) if scan is None else scan
     busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
     stopped = {ln.id for ln in state.of(Lane) if ln.stopped is not None}
     gens = generations(state)
-    waiting = [t for t in state.live(Task) if t.id not in busy and t.lane not in stopped and runnable(state, t)]
+    waiting = [t for t in state.live(Task) if t.id not in busy and t.lane not in stopped and runnable(state, t, sc)]
     return sorted(
         waiting,
         key=lambda t: (t.rank, t.lane == META, -gens[t.id], -t.priority, seq(t.id), t.needs.get("order", 0), t.id),
@@ -158,23 +281,52 @@ def queued(state: State) -> list[Task]:
 
 
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
+    def task_ev(dep: Task, last: Run | None, extra: Mapping[str, Any], *, run_out: bool = False) -> dict[str, Any]:
+        return {
+            "id": dep.id,
+            "kind": "task",
+            "role": dep.role,
+            "title": dep.title or dep.brief[:160],
+            "outcome": last.outcome if last and (run_out or dep.open) else dep.outcome,
+            "run": last.id if last else None,
+            "result": last.result if last else dep.why,
+        } | dict(extra)
+
     rows: list[dict[str, Any]] = []
     for d in deps(task):
-        match state.subjects.get(d):
+        ht = handoff_target(state, d)
+        match ht or state.subjects.get(d):
             case Task(wait=None) as dep:
-                last = latest_run(state, dep.id)
-                row = {"id": dep.id, "kind": "task", "role": dep.role, "title": dep.title or dep.brief[:160]}
-                rows.append(
-                    row
-                    | {
-                        "outcome": dep.outcome,
-                        "run": last.id if last else None,
-                        "result": last.result if last else dep.why,
-                    }
-                )
+                rows.append(task_ev(dep, latest_run(state, dep.id), {"handoff_of": d} if ht is not None else {}))
             case Decision(wait=None, answer=str() as ans, closed=None) as dec:
                 row = {"id": dec.id, "kind": "decision", "title": dec.title or dec.doc.get("title")}
                 rows.append(row | {"answer": ans, "picked": list(dec.picked)})
+    ho_id = task.needs.get("handoff_of")
+    if isinstance(ho_id, str) and isinstance(src := state.subjects.get(ho_id), Task):
+        td, gen_seq, max_seq = src, int(task.needs.get("gen_seq", 0)), task.needs.get("handoff_seq")
+    else:
+        td, gen_seq, max_seq = (
+            (task, int(task.needs.get("gen_seq", 0)), None) if teardown_creators(task) else (None, 0, None)
+        )
+    if td is not None:
+        item, by_id = td.needs.get("item"), {r["id"]: r for r in rows}
+        for cid in teardown_creators(td):
+            if not isinstance(dep := state.subjects.get(cid), Task):
+                continue
+            last = latest_run(state, cid, min_seq=gen_seq, max_seq=max_seq)
+            if last is None and (gen_seq > 0 or (dep.open and max_seq is not None)):
+                continue
+            sres, _ = teardown_resources(dep, item)
+            extra = (
+                {"lane": dep.lane} | ({"repo": dep.repo} if dep.repo else {}) | ({"resources": sres} if sres else {})
+            )
+            if last is not None:
+                extra |= {k: v for k, v in (("host", last.host), ("workspace", last.workspace)) if v}
+                extra |= {k: v for k, v in (("pid", last.pid), ("released", last.released)) if v is not None}
+            if cid in by_id:
+                by_id[cid].update(extra)
+            else:
+                rows.append(by_id.setdefault(cid, task_ev(dep, last, extra, run_out=max_seq is not None)))
     return rows
 
 

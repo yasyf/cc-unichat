@@ -1143,7 +1143,8 @@ def test_multihop_teardown_preserves_unrelated_prerequisites_and_handles_decisio
     assert not s2.state[td].open and s2.state[td].outcome == "handed_off" and not runs_for(s2.state, td)
     ht = s2.state[td].needs["handoff"]
     assert s2.state[ht].open and s2.state[ht].role == "operator"
-    assert s2.state[ht].needs["cleanup_handoff"] == td and s2.state[ht].needs["blocked_by"] == {prep: "failed"}
+    assert s2.state[ht].needs["handoff_of"] == td and s2.state[ht].needs["blocked_by"] == {prep: "failed"}
+    assert "creators" not in s2.state[ht].needs and hosts.teardown_creators(s2.state[ht]) == ()
     assert any(e.kind == "run.start" and e.data["about"] == ht for e in eff_p3)
     assert any(e.kind == "operator.tell" and td in e.data["text"] and prep in e.data["text"] for e in eff_p3)
     s2("run.ended", live_run(s2.state, ht), outcome="ok")
@@ -1872,8 +1873,8 @@ def test_review_117005_p1_undo_middle_decision_never_reruns_cleanup_or_mid_and_p
 
 
 def test_review_117005_p2_p3_surviving_cleanup_handoff_and_fenced_shutdown() -> None:
-    # P2a: withdrawn decision directly gating teardown (with checks on teardown) NEVER executes gated teardown;
-    # closes teardown + its checks as handed_off, dispatches surviving operator handoff + operator.tell.
+    # P2a (Review 120400 #6): withdrawn decision directly gating teardown NEVER triggers an operator run;
+    # preserves a durable named obligation, surfaces missing permission once, and reapproves cleanly.
     s1 = setup_lane_story()
     s1("lane.asked", "lane-a", text="P2 direct")
     ask1 = f"ask-{s1.state.seq}"
@@ -1890,7 +1891,7 @@ def test_review_117005_p2_p3_surviving_cleanup_handoff_and_fenced_shutdown() -> 
                     "id": "exp",
                     "worker": "builder",
                     "brief": "Create VM",
-                    "resources": [{"kind": "cloud-vm", "name": "box-p2"}],
+                    "resources": [{"kind": "cloud-vm", "name": "box-p2", "scope": "sandbox", "id": "i-p2"}],
                     "teardown": {"item": "cleanup"},
                 },
                 {"id": "mid", "worker": "builder", "brief": "Use VM", "after": ["exp"]},
@@ -1912,25 +1913,41 @@ def test_review_117005_p2_p3_surviving_cleanup_handoff_and_fenced_shutdown() -> 
         f"task-{n1}.cleanup",
         f"task-{n1}.cleanup.check.v1",
     )
-    s1("run.ended", live_run(s1.state, exp1), outcome="ok")
+    s1("run.ended", live_run(s1.state, exp1), outcome="ok", result="launched i-p2")
     s1("run.ended", live_run(s1.state, mid1), outcome="ok")
     assert s1.state[td1].open and s1.state[td1].wait == until(dec_td) and not runs_for(s1.state, td1)
 
     eff_wd = s1("say", ask1, doc={"blocks": [{"kind": "text", "text": "Withdraw teardown gate."}]}, withdraws=dec_td)
-    assert not s1.state[td1].open and s1.state[td1].outcome == "handed_off"
-    assert not s1.state[td1_chk].open and s1.state[td1_chk].outcome == "handed_off"
+    assert s1.state[td1].open and s1.state[td1].wait == OWNER and "handoff" not in s1.state[td1].needs
+    assert s1.state[td1_chk].open and s1.state[td1_chk].wait == until(td1)
     assert not runs_for(s1.state, td1) and not runs_for(s1.state, td1_chk)
-    ht1 = s1.state[td1].needs["handoff"]
-    assert s1.state[ht1].open and s1.state[ht1].role == "operator"
-    assert s1.state[ht1].needs["blocked_by"] == {dec_td: "withdrawn"}
-    assert s1.state[ht1].needs["resources"] == ["box-p2"]
-    assert any(e.kind == "run.start" and e.data["about"] == ht1 for e in eff_wd)
-    assert any(e.kind == "operator.tell" and td1 in e.data["text"] and "box-p2" in e.data["text"] for e in eff_wd)
-    s1("run.ended", live_run(s1.state, ht1), outcome="ok")
-    assert not s1.state[ht1].open and s1.state[ht1].outcome == "ok" and len(runs_for(s1.state, ht1)) == 1
+    assert not any(e.kind == "run.start" and e.data["role"] == "operator" for e in eff_wd)
+    ob1 = s1.state[td1].needs["cleanup_obligation"]
+    assert ob1["status"] == "approval_required" and ob1["owner"] == "operator" and ob1["withdrawn"] == [dec_td]
+    assert ob1["blocked_by"] == {dec_td: "withdrawn"}
+    assert ob1["resources"] == [{"kind": "cloud-vm", "name": "box-p2", "scope": "sandbox", "id": "i-p2"}]
+    tells = [e for e in eff_wd if e.kind == "operator.tell"]
+    assert len(tells) == 1 and td1 in tells[0].data["text"] and "box-p2" in tells[0].data["text"]
+    assert "scope=sandbox" in tells[0].data["text"]
+    # Repeated schedule pass (priority-only update) does NOT re-surface or launch an operator run.
+    eff_rep = s1("task.updated", td1, priority=3)
+    assert not any(e.kind in ("operator.tell", "run.start") for e in eff_rep)
+    assert dangling(s1.state) == [] and stalled(s1.state) == []
+    # Explicit reapproval via new decision + task.updated runs td1 and its verification check once.
+    s1("decide", ask1, doc=ASKED)
+    dec_re = f"dec-{s1.state.seq}"
+    eff_rw = s1("task.updated", td1, after=[mid1, exp1, dec_re])
+    assert s1.state[td1].wait == until(dec_re) and "cleanup_obligation" not in s1.state[td1].needs
+    assert not any(e.kind == "run.start" and e.data["role"] == "operator" for e in eff_rw)
+    eff_ok = s1("decision.answered", dec_re, answer="Merge")
+    assert any(e.kind == "run.start" and e.data["about"] == td1 for e in eff_ok)
+    s1("run.ended", live_run(s1.state, td1), outcome="ok")
+    s1("run.ended", live_run(s1.state, td1_chk), outcome="ok")
+    assert not s1.state[td1].open and not s1.state[td1_chk].open and len(runs_for(s1.state, td1)) == 1
     assert dangling(s1.state) == [] and stalled(s1.state) == []
 
-    # P2b: withdrawal while live resource user is running (fenced shutdown) -> NO handoff until fenced run exits!
+    # P2b: withdrawal while live resource user is running (fenced shutdown) -> NO alert or run until fenced run exits,
+    # and once fenced run exits still NO operator run (durable named obligation surfaced once).
     s2 = setup_lane_story()
     s2("lane.asked", "lane-a", text="P2 fenced shutdown")
     ask2 = f"ask-{s2.state.seq}"
@@ -1963,15 +1980,16 @@ def test_review_117005_p2_p3_surviving_cleanup_handoff_and_fenced_shutdown() -> 
     eff_f = s2("say", ask2, doc={"blocks": [{"kind": "text", "text": "Abort."}]}, withdraws=dec2)
     assert Effect("run.stop", {"run": mid2_run}) in eff_f
     assert s2.state[td2].open and s2.state[td2].wait == until(mid2)
-    assert "handoff" not in s2.state[td2].needs and not runs_for(s2.state, td2)
+    assert "cleanup_obligation" not in s2.state[td2].needs and not runs_for(s2.state, td2)
+    assert not any(e.kind == "operator.tell" for e in eff_f)
     assert dangling(s2.state) == [] and stalled(s2.state) == []
 
     eff_done = s2("run.ended", mid2_run, outcome="stopped", result="stopped")
-    assert not s2.state[td2].open and s2.state[td2].outcome == "handed_off" and not runs_for(s2.state, td2)
-    ht2 = s2.state[td2].needs["handoff"]
-    assert any(e.kind == "run.start" and e.data["about"] == ht2 for e in eff_done)
-    s2("run.ended", live_run(s2.state, ht2), outcome="ok")
-    assert len(runs_for(s2.state, ht2)) == 1 and not runs_for(s2.state, td2)
+    assert s2.state[td2].open and s2.state[td2].wait == OWNER and not runs_for(s2.state, td2)
+    assert "handoff" not in s2.state[td2].needs
+    assert not any(e.kind == "run.start" and e.data["role"] == "operator" for e in eff_done)
+    assert s2.state[td2].needs["cleanup_obligation"]["status"] == "approval_required"
+    assert sum(1 for e in eff_done if e.kind == "operator.tell") == 1
     assert dangling(s2.state) == [] and stalled(s2.state) == []
 
     # P2c: withdrawal does NOT reopen an already-cancelled teardown or cancelled mid task.
@@ -2007,11 +2025,12 @@ def test_review_117005_p2_p3_surviving_cleanup_handoff_and_fenced_shutdown() -> 
     eff_c = s3("say", ask3, doc={"blocks": [{"kind": "text", "text": "Drop."}]}, withdraws=dec3)
     assert not s3.state[mid3].open and s3.state[mid3].outcome == "stopped"
     assert not s3.state[td3].open and s3.state[td3].outcome == "stopped"
-    assert "handoff" not in s3.state[td3].needs
+    assert "handoff" not in s3.state[td3].needs and "cleanup_obligation" not in s3.state[td3].needs
     assert not any(e.kind == "run.start" and e.data["role"] != "owner" for e in eff_c)
     assert dangling(s3.state) == [] and stalled(s3.state) == []
 
-    # P2d: surviving teardown.owner lane receives handoff task; stopped owner falls back to live lane + operator@ccu.
+    # P2d: surviving teardown.owner lane receives missing-permission obligation on withdrawal (NO operator run)
+    # and receives authorized handoff task on non-withdrawal failure; stopped owner falls back to live lane + operator.
     s4 = setup_lane_story()
     s4("lane.configured", "lane-ops", channel="C2")
     s4("lane.asked", "lane-a", text="Named surviving owner")
@@ -2023,13 +2042,13 @@ def test_review_117005_p2_p3_surviving_cleanup_handoff_and_fenced_shutdown() -> 
         "drive.started",
         ask4,
         drive={
-            "deliverable": "Handoff to surviving owner lane",
+            "deliverable": "Named surviving owner obligation",
             "items": [
                 {
                     "id": "exp",
                     "worker": "builder",
                     "brief": "Exp",
-                    "resources": ["vm-ops"],
+                    "resources": [{"kind": "cloud-vm", "name": "vm-ops", "scope": "prod"}],
                     "teardown": {"item": "cleanup", "owner": "lane-ops"},
                 },
                 {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["exp", dec4]},
@@ -2040,15 +2059,15 @@ def test_review_117005_p2_p3_surviving_cleanup_handoff_and_fenced_shutdown() -> 
     exp4, td4 = f"task-{n4}.exp", f"task-{n4}.cleanup"
     s4("run.ended", live_run(s4.state, exp4), outcome="ok")
     eff_ow = s4("say", ask4, doc={"blocks": [{"kind": "text", "text": "Withdraw."}]}, withdraws=dec4)
-    ht4 = s4.state[td4].needs["handoff"]
-    assert s4.state[ht4].lane == "lane-ops" and s4.state[ht4].role == "operator"
-    assert any(e.kind == "run.start" and e.data["about"] == ht4 and e.data["lane"] == "lane-ops" for e in eff_ow)
+    assert s4.state[td4].open and "handoff" not in s4.state[td4].needs
+    assert s4.state[td4].needs["cleanup_obligation"]["owner"] == "lane-ops"
+    assert s4.state[td4].needs["cleanup_obligation"]["lane"] == "lane-ops"
+    assert not any(e.kind == "run.start" and e.data["role"] == "operator" for e in eff_ow)
     assert any(e.kind == "operator.tell" and e.data["lane"] == "lane-ops" and "to" not in e.data for e in eff_ow)
-    s4("run.ended", live_run(s4.state, ht4), outcome="ok")
     assert dangling(s4.state) == [] and stalled(s4.state) == []
 
-    # Stopped named owner falls back to live lane + operator@ccu (never sends --to a stopped lane),
-    # and shared creators wait for ALL live creators before handing off with both creators/resources listed.
+    # Stopped named owner falls back to live lane + operator (never sends --to a stopped lane),
+    # and shared creators wait for ALL live creators before handing off via handoff_of (not creators) with full specs.
     s4b = setup_lane_story()
     s4b("lane.configured", "lane-dead", channel="C9")
     s4b("lane.stopped", "lane-dead", why="retired")
@@ -2062,7 +2081,7 @@ def test_review_117005_p2_p3_surviving_cleanup_handoff_and_fenced_shutdown() -> 
                     "id": "exp1",
                     "worker": "builder",
                     "brief": "Exp1",
-                    "resources": ["vm-a"],
+                    "resources": [{"kind": "cloud-vm", "name": "vm-a", "scope": "sandbox"}],
                     "teardown": {"item": "cleanup", "owner": "lane-dead"},
                 },
                 {
@@ -2079,29 +2098,33 @@ def test_review_117005_p2_p3_surviving_cleanup_handoff_and_fenced_shutdown() -> 
     )
     n4b = s4b.state.seq
     exp4a, exp4b, prep4b, td4b = f"task-{n4b}.exp1", f"task-{n4b}.exp2", f"task-{n4b}.prep", f"task-{n4b}.cleanup"
-    s4b("run.ended", live_run(s4b.state, exp4a), outcome="failed")
+    s4b("run.ended", live_run(s4b.state, exp4a), outcome="failed", result="created vm-a-1")
     s4b("run.ended", live_run(s4b.state, prep4b), outcome="failed")
     # exp2 is STILL RUNNING -> NO early handoff!
     assert s4b.state[td4b].open and s4b.state[td4b].wait == until(exp4b) and "handoff" not in s4b.state[td4b].needs
-    eff_sh = s4b("run.ended", live_run(s4b.state, exp4b), outcome="ok")
+    eff_sh = s4b("run.ended", live_run(s4b.state, exp4b), outcome="ok", result="created vm-b-2")
     ht4b = s4b.state[td4b].needs["handoff"]
     assert s4b.state[ht4b].lane == "lane-a" and "handoff_owner" not in s4b.state[ht4b].needs
-    assert s4b.state[ht4b].needs["creators"] == [exp4a, exp4b]
-    assert s4b.state[ht4b].needs["resources"] == ["vm-a", "vm-b"]
+    assert s4b.state[ht4b].needs["handoff_of"] == td4b and "creators" not in s4b.state[ht4b].needs
+    assert hosts.teardown_creators(s4b.state[ht4b]) == ()
+    assert s4b.state[ht4b].needs["resources"] == [
+        {"kind": "cloud-vm", "name": "vm-a", "scope": "sandbox"},
+        {"name": "vm-b"},
+    ]
+    ev4b = {r["id"]: r for r in run.projection(s4b.state, ht4b)["evidence"]}
+    assert ev4b[exp4a]["result"] == "created vm-a-1" and ev4b[exp4b]["result"] == "created vm-b-2"
     assert any(e.kind == "operator.tell" and "to" not in e.data and td4b in e.data["text"] for e in eff_sh)
     s4b("run.ended", live_run(s4b.state, ht4b), outcome="ok")
     assert not runs_for(s4b.state, td4b)
     assert dangling(s4b.state) == [] and stalled(s4b.state) == []
 
-    # P2e: Gen 1 handoff followed by creator undo -> Gen 2 gets its own distinct handoff without disturbing Gen 1!
+    # P2e: Gen 1 authorized handoff + creator undo -> Gen 2 gets its own handoff without disturbing Gen 1!
     s5 = setup_lane_story()
     s5("lane.asked", "lane-a", text="Two gen handoff")
     ask5 = f"ask-{s5.state.seq}"
     s5("run.ended", s5.state["lane-a"].run, outcome="ok")
     s5("decide", ask5, doc=ASKED)
     dec_e = f"dec-{s5.state.seq}"
-    s5("decide", ask5, doc=ASKED)
-    dec_t = f"dec-{s5.state.seq}"
     s5(
         "drive.started",
         ask5,
@@ -2117,16 +2140,17 @@ def test_review_117005_p2_p3_surviving_cleanup_handoff_and_fenced_shutdown() -> 
                     "teardown": {"item": "cleanup"},
                 },
                 {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp"]},
-                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid", dec_t]},
+                {"id": "prep", "worker": "builder", "brief": "Prep"},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid", "prep"]},
             ],
         },
     )
     n5 = s5.state.seq
-    exp5, mid5, td5 = f"task-{n5}.exp", f"task-{n5}.mid", f"task-{n5}.cleanup"
+    exp5, mid5, prep5, td5 = f"task-{n5}.exp", f"task-{n5}.mid", f"task-{n5}.prep", f"task-{n5}.cleanup"
     s5("decision.answered", dec_e, answer="Merge")
-    s5("run.ended", live_run(s5.state, exp5), outcome="ok")
+    s5("run.ended", live_run(s5.state, prep5), outcome="failed")
+    s5("run.ended", live_run(s5.state, exp5), outcome="ok", result="gen1-vm")
     s5("run.ended", live_run(s5.state, mid5), outcome="ok")
-    s5("say", ask5, doc={"blocks": [{"kind": "text", "text": "Withdraw gate."}]}, withdraws=dec_t)
     ht5_1 = s5.state[td5].needs["handoff"]
     s5("run.ended", live_run(s5.state, ht5_1), outcome="ok")
     s5("decision.undone", dec_e)
@@ -2134,10 +2158,12 @@ def test_review_117005_p2_p3_surviving_cleanup_handoff_and_fenced_shutdown() -> 
     assert "handoff" not in s5.state[td5].needs
     assert not s5.state[ht5_1].open and s5.state[ht5_1].outcome == "ok"
     s5("decision.answered", dec_e, answer="Hold")
-    s5("run.ended", live_run(s5.state, exp5), outcome="ok")
+    s5("run.ended", live_run(s5.state, exp5), outcome="ok", result="gen2-vm")
     eff_g2 = s5("run.ended", live_run(s5.state, mid5), outcome="ok")
     ht5_2 = s5.state[td5].needs["handoff"]
     assert ht5_2 != ht5_1 and any(e.kind == "run.start" and e.data["about"] == ht5_2 for e in eff_g2)
+    assert run.projection(s5.state, ht5_1)["evidence"][0]["result"] == "gen1-vm"
+    assert run.projection(s5.state, ht5_2)["evidence"][0]["result"] == "gen2-vm"
     s5("run.ended", live_run(s5.state, ht5_2), outcome="ok")
     assert not runs_for(s5.state, td5)
     assert dangling(s5.state) == [] and stalled(s5.state) == []
@@ -2336,8 +2362,15 @@ def test_property_review_117005_gated_teardown_p1_p2_p3(seed: int) -> None:
         story(k, s, **d)
         assert dangling(story.state) == [], (seed, step_i, k, s)
         assert stalled(story.state) == [], (seed, step_i, k, s)
-        # Gated td NEVER runs when dec_td is withdrawn or prep closed non-ok!
-        if story.state[dec_td].closed is not None or (not story.state[prep].open and story.state[prep].outcome != "ok"):
+        # Gated td AND any handoff NEVER run unfenced when dec_td is withdrawn (or td when prep closed non-ok)!
+        if story.state[dec_td].closed is not None:
+            assert not any(
+                (r.about == td or r.about.startswith(f"{td}.handoff"))
+                and r.open
+                and not hosts.run_fenced(story.state, r)
+                for r in story.state.live(Run)
+            )
+        if not story.state[prep].open and story.state[prep].outcome != "ok":
             assert not any(
                 r.about == td and r.open and not hosts.run_fenced(story.state, r) for r in story.state.live(Run)
             )
@@ -2352,7 +2385,7 @@ def test_property_review_117005_gated_teardown_p1_p2_p3(seed: int) -> None:
                 assert len(runs_for(story.state, mid)) == td_closed_mid_runs
         if not story.state[td].open:
             assert not story.state[td].open
-    # Drain any remaining open decisions / live runs so cleanup MUST complete via either td or handoff!
+    # Drain remaining open decisions / live runs.
     for did in (dec_mid, dec_td):
         if story.state[did].open:
             story("decision.answered", did, answer="Merge")
@@ -2362,10 +2395,28 @@ def test_property_review_117005_gated_teardown_p1_p2_p3(seed: int) -> None:
             break
         story("run.ended", live[0].id, outcome="ok")
         assert dangling(story.state) == [] and stalled(story.state) == []
+    # If dec_td was withdrawn, cleanup MUST still be waiting for reapproval (durable obligation, no unauthorized run);
+    # reapproving completes cleanup cleanly!
+    if story.state[dec_td].closed is not None:
+        holder_id = story.state[td].needs.get("handoff") if not story.state[td].open else td
+        if holder_id and (holder := story.state[holder_id]).open:
+            assert holder.wait == OWNER and holder.needs["cleanup_obligation"]["status"] == "approval_required"
+            story("decide", ask_id, doc=ASKED)
+            dec_re = f"dec-{story.state.seq}"
+            new_after = [dec_re if d == dec_td else d for d in holder.after]
+            story("task.updated", holder_id, after=new_after)
+            story("decision.answered", dec_re, answer="Merge")
+            for _ in range(30):
+                live = [r for r in story.state.live(Run) if r.held is None]
+                if not live:
+                    break
+                story("run.ended", live[0].id, outcome="ok")
+                assert dangling(story.state) == [] and stalled(story.state) == []
     assert not story.state[td].open
     if story.state[td].outcome == "handed_off":
         ht = story.state[td].needs["handoff"]
-        assert not story.state[ht].open and story.state[ht].outcome == "ok" and len(runs_for(story.state, ht)) == 1
+        assert not story.state[ht].open and story.state[ht].outcome == "ok"
+        assert len([r for r in runs_for(story.state, ht) if not hosts.run_fenced(story.state, r)]) == 1
         assert not [r for r in runs_for(story.state, td) if not hosts.run_fenced(story.state, r)]
     else:
         assert story.state[td].outcome == "ok"
