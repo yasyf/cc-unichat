@@ -4,10 +4,12 @@ from pathlib import Path
 
 from cc_unichat import doc, slack
 from cc_unichat.changes import Change
+from cc_unichat.clock import deadlines
 from cc_unichat.context import Pending
 from cc_unichat.hosts import META
+from cc_unichat.log import Log
 from cc_unichat.meta import Defect
-from cc_unichat.model import OWNER, Ask, Post, Run, Task
+from cc_unichat.model import OWNER, Ask, Post, Run, State, Task
 from cc_unichat.pages import Page
 from cc_unichat.reduce import undo_until
 from cc_unichat.spend import BUDGET, DEFAULT
@@ -76,10 +78,13 @@ def test_repo_wide_context_read_failure_drops_closed_fallback_and_keeps_visibili
     story("lane.configured", "lane-open", channel="C2", context="o/docs:context/p2")
     story("context.indexed", "o/docs", commit="init0", base="context/p2", project="p2", records=[])
     story("lane.asked", "lane-open", text="active work")
+    open_ask = f"ask-{story.state.seq}"
+    story("task", open_ask, brief="active worker", role="builder")
+    open_task = next(t.id for t in story.state.live(Task) if t.lane == "lane-open")
     story("run.ended", story.state["lane-open"].run, outcome="ok")
     assert not story.state["lane-closed"].open and story.state["lane-open"].open
 
-    # Repo-wide context.failed skips closed lanes while an open lane is active on the repo.
+    # Repo-wide context.failed skips closed lanes while an open lane has actionable work on the repo.
     story("context.merged", "o/docs", commit="deadbeef", number=10)
     op_id = f"ctx-op-{story.state.seq}"
     effects = story(
@@ -97,7 +102,7 @@ def test_repo_wide_context_read_failure_drops_closed_fallback_and_keeps_visibili
     assert story.state.defects == {}
     story("run.ended", story.state["lane-open"].run, outcome="ok")
 
-    # Repo-wide effect.failed on context.read also skips closed lanes while an open lane exists.
+    # Repo-wide effect.failed on context.read also skips closed lanes while an open lane has actionable work.
     story("context.merged", "o/docs", commit="beefdead", number=11)
     eff_seq = story.state.seq
     eff_effects = story("effect.failed", f"{eff_seq}.0", kind="context.read", error="boom")
@@ -108,7 +113,10 @@ def test_repo_wide_context_read_failure_drops_closed_fallback_and_keeps_visibili
 
     # Once ALL bound lanes are closed, repo-wide context.read failure wakes NO closed lane
     # while retaining failure visibility as a tallied defect.
-    open_ask = next(a.id for a in story.state.live(Ask) if a.lane == "lane-open")
+    task_run = next(r.id for r in story.state.live(Run) if r.about == open_task)
+    story("run.ended", task_run, outcome="ok")
+    if story.state["lane-open"].run:
+        story("run.ended", story.state["lane-open"].run, outcome="ok")
     story("say", open_ask, doc=SAID, done=True)
     story("post.published", f"post-{story.state.seq}", ref="https://acme.slack.com/archives/C2/p2")
     assert not story.state["lane-open"].open and not story.state["lane-closed"].open
@@ -250,17 +258,36 @@ def test_published_lane_level_redraw_stays_quiet_with_only_owner_waiting_asks_an
     assert [e.data["lane"] for e in woke_unpub if e.kind == "run.start"] == ["lane-drive"]
     assert unpub.state[unpub_post].returned
 
-    # Actual open subjects (direct Ask post and Page about an open Ask) STILL wake on failed redraw.
+    # Direct Ask post and Page about an owner-waiting Ask stay quiet on failed/timed-out published redraw,
+    # while an Ask (or Page about an Ask) with genuine open work STILL wakes on failed redraw.
     for about_kind in ("ask", "ask_page"):
-        direct = closed_lane_story("lane-drive")
-        direct.state = direct.state.put(
-            Ask(id="ask-owner-1", wait=OWNER, words="waiting on owner", source="ask-owner-1", lane="lane-drive"),
-            Page(id="page-ask-owner-1", wait=None, about="ask-owner-1", lane="lane-drive", title="Ask", at=1.0),
+        for mode in ("refused", "timeout"):
+            direct = closed_lane_story("lane-drive")
+            direct.state = direct.state.put(
+                Ask(id="ask-owner-1", wait=OWNER, words="waiting on owner", source="ask-owner-1", lane="lane-drive"),
+                Page(id="page-ask-owner-1", wait=None, about="ask-owner-1", lane="lane-drive", title="Ask", at=1.0),
+            )
+            aid = "ask-owner-1" if about_kind == "ask" else "page-ask-owner-1"
+            start_redraw(direct, "post-direct", aid, "https://acme.slack.com/archives/C1/p7770205", "ask update")
+            quiet_direct = (
+                expire_publish(direct, "post-direct")
+                if mode == "timeout"
+                else refuse_publish(direct, "post-direct", f"302.{about_kind}")
+            )
+            assert [e for e in quiet_direct if e.kind == "run.start"] == []
+            assert not direct.state["post-direct"].open and direct.state["lane-drive"].run is None
+            assert direct.state["lane-drive"].pending == () and direct.state["lane-drive"].held == ()
+
+        active_ask = routed()
+        active_ask("task", "ask-1", brief="active work", role="builder")
+        active_ask("run.ended", "run-2", outcome="ok")
+        active_ask.state = active_ask.state.put(
+            Page(id="page-ask-1", wait=None, about="ask-1", lane="lane-a", title="Ask", at=1.0)
         )
-        aid = "ask-owner-1" if about_kind == "ask" else "page-ask-owner-1"
-        start_redraw(direct, "post-direct", aid, "https://acme.slack.com/archives/C1/p7770205", "ask update")
-        woke_direct = refuse_publish(direct, "post-direct", f"302.{about_kind}")
-        assert [e.data["lane"] for e in woke_direct if e.kind == "run.start"] == ["lane-drive"]
+        aid = "ask-1" if about_kind == "ask" else "page-ask-1"
+        start_redraw(active_ask, "post-direct-act", aid, "https://acme.slack.com/archives/C1/p7770206", "ask update")
+        woke_direct = refuse_publish(active_ask, "post-direct-act", f"302a.{about_kind}")
+        assert [e.data["lane"] for e in woke_direct if e.kind == "run.start"] == ["lane-a"]
 
     # Active lane controls: open Task, open Decision, or open Change alongside owner-waiting asks
     # STILL wake the idle lane on failed/timed-out lane-level status redraw.
@@ -871,8 +898,9 @@ def test_stale_redraws_gated_by_own_subject_not_lane_work_and_deliver_to_live_tu
     woke_task = refuse_publish(open_task, "post-open-task", "203.2")
     assert [e.data["lane"] for e in woke_task if e.kind == "run.start"] == ["lane-a"]
 
-    # 4c. Open Ask (and Page about an open Ask).
+    # 4c. Open Ask (and Page about an open Ask) with genuine open work wakes; owner-waiting Ask stays quiet.
     open_ask = routed()
+    open_ask("task", "ask-1", brief="active work", role="builder")
     open_ask("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "wip"}]})
     open_ask("post.published", f"post-{open_ask.state.seq}", ref=CARD)
     open_ask("run.ended", "run-2", outcome="ok")
@@ -882,6 +910,7 @@ def test_stale_redraws_gated_by_own_subject_not_lane_work_and_deliver_to_live_tu
     assert [e.data["lane"] for e in woke_ask if e.kind == "run.start"] == ["lane-a"]
 
     open_page = routed()
+    open_page("task", "ask-1", brief="active work", role="builder")
     open_page("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "wip"}]})
     open_page("post.published", f"post-{open_page.state.seq}", ref=CARD)
     open_page("run.ended", "run-2", outcome="ok")
@@ -1015,7 +1044,24 @@ def test_operator_say_suppresses_empty_wakes_but_delivers_closing_post_when_othe
     assert [e.data["lane"] for e in refused_close if e.kind == "run.start"] == ["lane-a"]
     assert sole.state["ask-1"].open
 
-    # 3. Operator closing one ask when ANOTHER open ask remains on the lane MUST deliver and wake the lane.
+    # 3a. Operator closing one ask when a SECOND owner-waiting ask remains on an idle lane MUST NOT wake it.
+    two_owner = routed()
+    two_owner("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "waiting on you 1"}]})
+    two_owner("post.published", f"post-{two_owner.state.seq}", ref=CARD)
+    two_owner("run.ended", "run-2", outcome="ok")
+    two_owner("owner.said", "https://acme.slack.com/archives/C1/p2000000", text="second ask", channel="C1")
+    ask2_owner = f"ask-{two_owner.state.seq}"
+    two_owner("judge.answered", ask2_owner, question="route", lane="lane-a", channel="C1")
+    two_owner("say", ask2_owner, doc={"blocks": [{"kind": "text", "text": "waiting on you 2"}]})
+    two_owner("post.published", f"post-{two_owner.state.seq}", ref="https://acme.slack.com/archives/C1/p2000001")
+    two_owner("run.ended", two_owner.state["lane-a"].run, outcome="ok")
+    assert two_owner.state["lane-a"].run is None and two_owner.state["ask-1"].wait == OWNER
+    assert two_owner.state[ask2_owner].wait == OWNER
+    quiet_two = two_owner("say", "ask-1", run=None, doc=SAID, done=True)
+    assert [e for e in quiet_two if e.kind == "run.start"] == []
+    assert two_owner.state["lane-a"].run is None and two_owner.state["lane-a"].pending == ()
+
+    # 3b. Operator closing one ask when ANOTHER ask has active work (e.g. live side run) MUST deliver and wake.
     two_asks = routed()
     two_asks("owner.said", "https://acme.slack.com/archives/C1/p2000000", text="second ask", channel="C1")
     ask2 = f"ask-{two_asks.state.seq}"
@@ -1285,12 +1331,21 @@ def test_overlapping_operator_status_posts_do_not_wake_finished_lane_while_real_
     starts_dec = [e.data for e in op_dec if e.kind == "run.start"]
     assert len(starts_dec) == 1 and starts_dec[0]["lane"] == "lane-a" and op_dec_seq in starts_dec[0]["events"]
 
-    with_ask = routed()
-    with_ask("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "in-flight note"}]})
-    with_ask("run.ended", "run-2", outcome="ok")
-    assert with_ask.state["ask-1"].open and with_ask.state["lane-a"].run is None
-    op_ask = with_ask("say", "ask-1", run=None, doc={"blocks": [{"kind": "text", "text": "operator update"}]})
-    op_ask_seq = with_ask.state.seq
+    owner_only = routed()
+    owner_only("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "in-flight note"}]})
+    owner_only("run.ended", "run-2", outcome="ok")
+    assert owner_only.state["ask-1"].wait == OWNER and owner_only.state["lane-a"].run is None
+    op_owner = owner_only("say", "ask-1", run=None, doc={"blocks": [{"kind": "text", "text": "operator update"}]})
+    assert [e for e in op_owner if e.kind == "run.start"] == []
+    assert owner_only.state["lane-a"].run is None and owner_only.state["lane-a"].pending == ()
+
+    with_child = routed()
+    with_child("lane.asked", "lane-child", text="child slice", parent="ask-1")
+    with_child("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "in-flight note"}]})
+    with_child("run.ended", "run-2", outcome="ok")
+    assert with_child.state["ask-1"].open and with_child.state["lane-a"].run is None
+    op_ask = with_child("say", "ask-1", run=None, doc={"blocks": [{"kind": "text", "text": "operator update"}]})
+    op_ask_seq = with_child.state.seq
     starts_ask = [e.data for e in op_ask if e.kind == "run.start"]
     assert len(starts_ask) == 1 and starts_ask[0]["lane"] == "lane-a" and op_ask_seq in starts_ask[0]["events"]
 
@@ -1303,3 +1358,438 @@ def test_overlapping_operator_status_posts_do_not_wake_finished_lane_while_real_
     running("say", "ask-1", run=None, doc={"blocks": [{"kind": "text", "text": "operator 2"}]})
     op_run2 = running.state.seq
     assert op_run1 in running.state["lane-a"].pending and op_run2 in running.state["lane-a"].pending
+
+
+def test_removed_context_subject_clears_redraw_wait_and_deadline_without_keyerror_or_repeat_defects() -> None:
+    def setup(mode: str, target_kind: str, *, live_turn: bool = False) -> tuple[Story, str]:
+        story = closed_lane_story("lane-store", ctx="o/docs:context/p1")
+        story(
+            "context.indexed",
+            "o/docs",
+            commit="c1",
+            base="context/p1",
+            project="p1",
+            records=[
+                {
+                    "id": "p1/OB001",
+                    "project": "p1",
+                    "kind": "observation",
+                    "path": "context/p1/observations/OB001-note.md",
+                    "title": "Note",
+                    "status": "open",
+                },
+                {
+                    "id": "p1/RL001",
+                    "project": "p1",
+                    "kind": "ruling",
+                    "path": "context/p1/rulings/RL001-rule.md",
+                    "title": "Rule",
+                    "status": "ruled",
+                    "words": "Keep it minimal.",
+                },
+            ],
+        )
+        assert "p1/OB001" in story.state.subjects and "ruling-p1/RL001" in story.state.subjects
+        if live_turn:
+            story("lane.asked", "lane-store", text="working on store")
+            assert story.state["lane-store"].run is not None
+        if target_kind == "page":
+            story.state = story.state.put(
+                Page(id="page-ob1", wait=None, about="p1/OB001", lane="lane-store", title="OB1", at=1.0)
+            )
+            about_id = "page-ob1"
+        elif target_kind == "ruling":
+            about_id = "ruling-p1/RL001"
+        else:
+            about_id = "p1/OB001"
+        pid = f"post-removed-{target_kind}-{mode}"
+        start_redraw(story, pid, about_id, f"https://acme.slack.com/archives/C1/p77709{len(target_kind)}", "rec")
+        assert pid in [id for _, id in deadlines(story.state)]
+        # context.indexed removes both records (and the ruling subject) while the published redraw is still in flight.
+        story(
+            "context.indexed",
+            "o/docs",
+            commit="c2",
+            base="context/p1",
+            project="p1",
+            records=[],
+            removed=[
+                "context/p1/observations/OB001-note.md",
+                "context/p1/rulings/RL001-rule.md",
+            ],
+        )
+        assert "p1/OB001" not in story.state.subjects and "ruling-p1/RL001" not in story.state.subjects
+        return story, pid
+
+    for target_kind in ("record", "ruling", "page"):
+        # 1. Refusal clears wait & deadline without KeyError or cold wake.
+        story, pid = setup("refused", target_kind)
+        old_deadline = story.state[pid].wait.deadline
+        effects = refuse_publish(story, pid, f"801.{target_kind}")
+        assert [e for e in effects if e.kind == "run.start"] == []
+        assert not story.state[pid].open and story.state[pid].wait is None and story.state[pid].returned == ()
+        assert pid not in [id for _, id in deadlines(story.state)]
+        assert story.state.defects == {"effect.failed:publish": 1}
+        assert story.state["lane-store"].run is None and story.state["lane-store"].pending == ()
+        # Stale deadline event afterward is a clean no-op with no repeated defects.
+        assert story("deadline.fired", pid, deadline=old_deadline) == []
+        assert story.state.defects == {"effect.failed:publish": 1}
+
+        # 2. Timeout clears wait & deadline with a single post.lost defect and no KeyError or repeat defects.
+        story_t, pid_t = setup("timeout", target_kind)
+        last_deadline = story_t.state[pid_t].wait.deadline
+        while story_t.state[pid_t].open:
+            last_deadline = story_t.state[pid_t].wait.deadline
+            effects_t = story_t("deadline.fired", pid_t, deadline=last_deadline)
+        assert [e for e in effects_t if e.kind == "run.start"] == []
+        assert (
+            not story_t.state[pid_t].open and story_t.state[pid_t].wait is None and story_t.state[pid_t].returned == ()
+        )
+        assert pid_t not in [id for _, id in deadlines(story_t.state)]
+        assert story_t.state.defects == {"post.lost": 1}
+        assert story_t.state["lane-store"].run is None and story_t.state["lane-store"].pending == ()
+        # Re-firing the expired deadline is a no-op and never repeats post.lost or KeyError.
+        assert story_t("deadline.fired", pid_t, deadline=last_deadline) == []
+        assert story_t.state.defects == {"post.lost": 1}
+
+    # 3. Page about removed record while coordinator is live delivers to inbox only, no cold follow-up.
+    live, pid_live = setup("refused", "page", live_turn=True)
+    live_run = live.state["lane-store"].run
+    assert refuse_publish(live, pid_live, "802.live") == []
+    ev_seq = live.state.seq
+    assert ev_seq in live.state[live_run].inbox and ev_seq not in live.state[live_run].wakes
+    assert live.state["lane-store"].pending == () and live.state.defects == {"effect.failed:publish": 1}
+    assert not live.state[pid_live].open and pid_live not in [id for _, id in deadlines(live.state)]
+    assert [e for e in live("run.ended", live_run, outcome="ok") if e.kind == "run.start"] == []
+
+    # 4. post.published arriving after context.indexed drops the record also clears wait without KeyError.
+    pub, pid_pub = setup("published", "record")
+    assert pub("post.published", pid_pub, ref=pub.state[pid_pub].ref, drawn="v2") == []
+    assert not pub.state[pid_pub].open and pub.state[pid_pub].wait is None and pub.state.defects == {}
+
+
+def test_published_ask_and_lane_redraws_when_owner_waiting_stay_inbox_only_without_pending_followup() -> None:
+    # Live coordinator running on an ask with NO tasks/decisions/changes:
+    # refused AND timed-out published redraws of lane, lane_page, ask, or ask_page go to run.inbox ONLY
+    # and produce NO pending follow-up even after the ask closes (both with and without inbox.read).
+    for target_kind in ("lane", "lane_page", "ask", "ask_page"):
+        for mode in ("refused", "timeout"):
+            for read_inbox in (True, False):
+                story = routed()
+                live_run = story.state["lane-a"].run
+                assert live_run == "run-2" and story.state["ask-1"].open
+                story.state = story.state.put(
+                    Page(id="page-lane-a", wait=None, about="lane-a", lane="lane-a", title="Lane", at=1.0),
+                    Page(id="page-ask-1", wait=None, about="ask-1", lane="lane-a", title="Ask", at=1.0),
+                )
+                about_id = {
+                    "lane": "lane-a",
+                    "lane_page": "page-lane-a",
+                    "ask": "ask-1",
+                    "ask_page": "page-ask-1",
+                }[target_kind]
+                start_redraw(story, "post-live-redraw", about_id, "https://acme.slack.com/archives/C1/p7770800", "txt")
+                eff = (
+                    expire_publish(story, "post-live-redraw")
+                    if mode == "timeout"
+                    else refuse_publish(story, "post-live-redraw", f"810.{target_kind}.{read_inbox}")
+                )
+                ev_seq = story.state.seq
+                assert [e for e in eff if e.kind == "run.start"] == []
+                assert not story.state["post-live-redraw"].open and story.state["post-live-redraw"].returned == ()
+                assert ev_seq in story.state[live_run].inbox and ev_seq not in story.state[live_run].wakes
+                assert story.state["lane-a"].pending == ()
+                if read_inbox:
+                    story("inbox.read", live_run, read=len(story.state[live_run].inbox))
+                story("say", "ask-1", doc=SAID, done=True)
+                story("post.published", f"post-{story.state.seq}", ref=CARD)
+                assert not story.state["ask-1"].open
+                ended = story("run.ended", live_run, outcome="ok")
+                assert [e for e in ended if e.kind == "run.start"] == []
+                assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+
+    # Genuine open work on ask (open Task, Decision, Change, or active child Ask) STILL wakes idle lane on ask redraw.
+    for work_kind in ("task", "decision", "change", "child"):
+        story = routed()
+        if work_kind == "task":
+            story("task", "ask-1", brief="active work", role="builder")
+        elif work_kind == "decision":
+            story("decide", "ask-1", doc=ASKED)
+            story("post.published", f"post-{story.state.seq}", ref=CARD)
+        elif work_kind == "change":
+            story.state = story.state.put(
+                Change(
+                    id="o/r#19",
+                    wait=OWNER,
+                    repo="o/r",
+                    number=19,
+                    ask="ask-1",
+                    lane="lane-a",
+                    head="2" * 40,
+                    active=0.0,
+                )
+            )
+        else:
+            story("lane.asked", "lane-child", text="child slice", parent="ask-1")
+        story("run.ended", "run-2", outcome="ok")
+        assert story.state["lane-a"].run is None
+        start_redraw(story, "post-ask-work", "ask-1", "https://acme.slack.com/archives/C1/p7770810", "update")
+        woke = refuse_publish(story, "post-ask-work", f"811.{work_kind}")
+        assert [e.data["lane"] for e in woke if e.kind == "run.start"] == ["lane-a"]
+
+
+def test_repo_wide_context_failures_skip_lanes_open_only_for_posts_or_owner_waiting_asks() -> None:
+    story = closed_lane_story("lane-posts", ctx="o/docs:context/p1")
+    story("lane.configured", "lane-owner", channel="C2", context="o/docs:context/p2")
+    story("context.indexed", "o/docs", commit="init0", base="context/p2", project="p2", records=[])
+    story("lane.asked", "lane-owner", text="first owner-waiting ask")
+    story("run.ended", story.state["lane-owner"].run, outcome="ok")
+    story("lane.asked", "lane-owner", text="second owner-waiting ask")
+    story("run.ended", story.state["lane-owner"].run, outcome="ok")
+    # Make lane-posts open ONLY for an in-flight post redraw.
+    start_redraw(story, "post-only", "lane-posts", "https://acme.slack.com/archives/C1/p7770820", "status")
+    assert story.state["lane-posts"].open and story.state["lane-posts"].run is None
+    assert story.state["lane-owner"].open and story.state["lane-owner"].run is None
+
+    # 1. Repo-wide context.failed records defect without waking posts-only or owner-waiting-only lanes.
+    story("context.merged", "o/docs", commit="dead0001", number=21)
+    op1 = f"ctx-op-{story.state.seq}"
+    quiet_cf = story(
+        "context.failed",
+        "o/docs",
+        op="context.read",
+        repo="o/docs",
+        commit="dead0001",
+        number=21,
+        op_id=op1,
+        error="fetch failed",
+    )
+    assert [e for e in quiet_cf if e.kind == "run.start"] == []
+    assert story.state["lane-posts"].run is None and story.state["lane-posts"].pending == ()
+    assert story.state["lane-owner"].run is None and story.state["lane-owner"].pending == ()
+    assert story.state.defects == {"context.failed:context.read": 1}
+
+    # 2. Repo-wide effect.failed(context.read) records defect + Pending.error without waking either lane.
+    story("context.merged", "o/docs", commit="dead0002", number=22)
+    eff_seq = story.state.seq
+    quiet_ef = story("effect.failed", f"{eff_seq}.0", kind="context.read", error="clone error")
+    assert [e for e in quiet_ef if e.kind == "run.start"] == []
+    assert story.state["lane-posts"].run is None and story.state["lane-posts"].pending == ()
+    assert story.state["lane-owner"].run is None and story.state["lane-owner"].pending == ()
+    assert story.state.defects == {"context.failed:context.read": 1, "effect.failed:context.read": 1}
+    assert isinstance(op := story.state[f"ctx-op-{eff_seq}"], Pending) and op.error == "clone error"
+
+    # 3. Adding a lane with genuine open work wakes ONLY that lane, leaving posts-only and owner-waiting asleep.
+    story("lane.configured", "lane-active", channel="C3", context="o/docs:context/p3")
+    story("context.indexed", "o/docs", commit="init0", base="context/p3", project="p3", records=[])
+    story("lane.asked", "lane-active", text="real work")
+    active_ask = f"ask-{story.state.seq}"
+    story("task", active_ask, brief="run checks", role="builder")
+    story("run.ended", story.state["lane-active"].run, outcome="ok")
+
+    story("context.merged", "o/docs", commit="dead0003", number=23)
+    op3 = f"ctx-op-{story.state.seq}"
+    woke_cf = story(
+        "context.failed",
+        "o/docs",
+        op="context.read",
+        repo="o/docs",
+        commit="dead0003",
+        number=23,
+        op_id=op3,
+        error="fetch failed",
+    )
+    assert [e.data["lane"] for e in woke_cf if e.kind == "run.start"] == ["lane-active"]
+    assert story.state["lane-posts"].run is None and story.state["lane-owner"].run is None
+    story("run.ended", story.state["lane-active"].run, outcome="ok")
+
+    story("context.merged", "o/docs", commit="dead0004", number=24)
+    eff_seq4 = story.state.seq
+    woke_ef = story("effect.failed", f"{eff_seq4}.0", kind="context.read", error="boom")
+    assert [e.data["lane"] for e in woke_ef if e.kind == "run.start" and e.data["lane"] != META] == ["lane-active"]
+    assert story.state["lane-posts"].run is None and story.state["lane-owner"].run is None
+
+    # 4. Targeted context.failed still wakes an owner-waiting lane.
+    targeted = story(
+        "context.failed",
+        "lane-owner",
+        op="context.read",
+        repo="o/docs",
+        lane="lane-owner",
+        commit="",
+        error="clone missing",
+    )
+    assert [e.data["lane"] for e in targeted if e.kind == "run.start"] == ["lane-owner"]
+
+
+def test_operator_say_suppresses_empty_wakes_on_lane_and_owner_waiting_asks() -> None:
+    # Idle lane with two owner-waiting asks: operator say about lane, first ask, or closing first ask
+    # while second owner-waiting ask remains MUST NOT cause an empty wake.
+    story = routed()
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "waiting on you 1"}]})
+    story("post.published", f"post-{story.state.seq}", ref=CARD)
+    story("run.ended", "run-2", outcome="ok")
+    story("owner.said", "https://acme.slack.com/archives/C1/p2000000", text="second ask", channel="C1")
+    ask2 = f"ask-{story.state.seq}"
+    story("judge.answered", ask2, question="route", lane="lane-a", channel="C1")
+    story("say", ask2, doc={"blocks": [{"kind": "text", "text": "waiting on you 2"}]})
+    story("post.published", f"post-{story.state.seq}", ref="https://acme.slack.com/archives/C1/p2000001")
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
+    assert story.state["lane-a"].run is None
+    assert story.state["ask-1"].wait == OWNER and story.state[ask2].wait == OWNER
+
+    # 1. Operator say about the lane itself -> no empty wake.
+    lane_eff = story("say", "lane-a", run=None, doc={"blocks": [{"kind": "text", "text": "lane status"}]})
+    assert [e for e in lane_eff if e.kind == "run.start"] == []
+    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+
+    # 2. Operator say about an owner-waiting ask (done=False) -> no empty wake.
+    ask_eff = story("say", "ask-1", run=None, doc={"blocks": [{"kind": "text", "text": "ask status"}]})
+    assert [e for e in ask_eff if e.kind == "run.start"] == []
+    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+
+    # 3. Operator say closing ask-1 (done=True) while second owner-waiting ask2 remains -> no empty wake.
+    close_eff = story("say", "ask-1", run=None, doc=SAID, done=True)
+    close_post = f"post-{story.state.seq}"
+    assert [e for e in close_eff if e.kind == "run.start"] == []
+    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+
+    # Refusing that unpublished closing post STILL reopens ask-1 and wakes lane-a.
+    refused = refuse_publish(story, close_post, "820.0", "SlackRefused('cant_post')")
+    assert [e.data["lane"] for e in refused if e.kind == "run.start"] == ["lane-a"]
+    assert story.state["ask-1"].open
+
+
+def test_review_120375_fixes_survive_sqlite_restart_and_full_replay(tmp_path: Path) -> None:
+    db = tmp_path / "log.db"
+    log = Log(db)
+    state, at = State(), 0.0
+
+    def step(ev_kind: str, subject: str, **data) -> list:
+        nonlocal state, at
+        at += 1.0
+        state, outbox = log.append(state, at, ev_kind, subject, data)
+        return [e for _, e in outbox]
+
+    step("budget.configured", BUDGET, **DEFAULT)
+    step("lane.configured", "lane-ctx", channel="C1", context="o/docs:context/p1")
+    step(
+        "context.indexed",
+        "o/docs",
+        commit="c1",
+        base="context/p1",
+        project="p1",
+        records=[
+            {
+                "id": "p1/OB001",
+                "project": "p1",
+                "kind": "observation",
+                "path": "context/p1/observations/OB001-note.md",
+                "title": "Note",
+                "status": "open",
+            }
+        ],
+    )
+    # Ask 1: live coordinator turn + published redraw refused during turn -> inbox only, no follow-up after close.
+    step("owner.said", LINK, text="ship", channel="C1")
+    ask1 = f"ask-{state.seq}"
+    step("judge.answered", ask1, question="route", lane="lane-ctx", channel="C1")
+    run1 = state["lane-ctx"].run
+    orig = {"blocks": [{"kind": "text", "text": "status"}]}
+    step("say", ask1, doc=orig)
+    p1 = f"post-{state.seq}"
+    step("post.published", p1, ref="https://acme.slack.com/archives/C1/p7000001")
+    step("post.rewritten", p1, doc={"blocks": [{"kind": "text", "text": "short"}]}, was=orig)
+    assert [
+        e
+        for e in step("effect.failed", "901.0", kind="publish", error="err", refused={"post": p1})
+        if e.kind == "run.start"
+    ] == []
+    assert state.seq in state[run1].inbox and state.seq not in state[run1].wakes and state["lane-ctx"].pending == ()
+    step("say", ask1, doc=SAID, done=True)
+    step("post.published", f"post-{state.seq}", ref=CARD)
+    assert [e for e in step("run.ended", run1, outcome="ok") if e.kind == "run.start"] == []
+    assert not state["lane-ctx"].open
+
+    # Ask 2 & Ask 3: owner-waiting asks + operator say (run=None) + repo-wide context.failed/effect.failed -> no wakes.
+    step("owner.said", "https://acme.slack.com/archives/C1/p2000000", text="owner 1", channel="C1")
+    ask2 = f"ask-{state.seq}"
+    step("judge.answered", ask2, question="route", lane="lane-ctx", channel="C1")
+    step("say", ask2, doc={"blocks": [{"kind": "text", "text": "waiting 1"}]})
+    step("post.published", f"post-{state.seq}", ref="https://acme.slack.com/archives/C1/p2000001")
+    step("run.ended", state["lane-ctx"].run, outcome="ok")
+    step("owner.said", "https://acme.slack.com/archives/C1/p3000000", text="owner 2", channel="C1")
+    ask3 = f"ask-{state.seq}"
+    step("judge.answered", ask3, question="route", lane="lane-ctx", channel="C1")
+    step("say", ask3, doc={"blocks": [{"kind": "text", "text": "waiting 2"}]})
+    step("post.published", f"post-{state.seq}", ref="https://acme.slack.com/archives/C1/p3000001")
+    step("run.ended", state["lane-ctx"].run, outcome="ok")
+    assert state[ask2].wait == OWNER and state[ask3].wait == OWNER and state["lane-ctx"].run is None
+
+    assert [e for e in step("say", "lane-ctx", run=None, doc=orig) if e.kind == "run.start"] == []
+    step("post.published", f"post-{state.seq}", ref="https://acme.slack.com/archives/C1/p7000002a")
+    assert [e for e in step("say", ask2, run=None, doc=SAID, done=True) if e.kind == "run.start"] == []
+    step("post.published", f"post-{state.seq}", ref="https://acme.slack.com/archives/C1/p7000002")
+
+    step("context.merged", "o/docs", commit="dead1", number=30)
+    op_cf = f"ctx-op-{state.seq}"
+    assert [
+        e
+        for e in step(
+            "context.failed",
+            "o/docs",
+            op="context.read",
+            repo="o/docs",
+            commit="dead1",
+            number=30,
+            op_id=op_cf,
+            error="timeout",
+        )
+        if e.kind == "run.start"
+    ] == []
+    step("context.merged", "o/docs", commit="dead2", number=31)
+    ef_seq = state.seq
+    assert [
+        e for e in step("effect.failed", f"{ef_seq}.0", kind="context.read", error="boom") if e.kind == "run.start"
+    ] == []
+    assert state["lane-ctx"].run is None and state["lane-ctx"].pending == ()
+
+    # Blocker 1: published redraw on context record removed by context.indexed -> timeout clears wait/deadline cleanly.
+    step("say", "p1/OB001", doc=orig)
+    p_rec = f"post-{state.seq}"
+    step("post.published", p_rec, ref="https://acme.slack.com/archives/C1/p7000003")
+    step("post.rewritten", p_rec, doc={"blocks": [{"kind": "text", "text": "short rec"}]}, was=orig)
+    step(
+        "context.indexed",
+        "o/docs",
+        commit="c2",
+        base="context/p1",
+        project="p1",
+        records=[],
+        removed=["context/p1/observations/OB001-note.md"],
+    )
+    assert "p1/OB001" not in state.subjects
+    while state[p_rec].open:
+        at = state[p_rec].wait.deadline
+        step("deadline.fired", p_rec, deadline=at)
+    assert not state[p_rec].open and p_rec not in [id for _, id in deadlines(state)]
+    assert not any("KeyError" in k for k in state.defects)
+
+    # Simulate daemon restart: reopen SQLite Log from disk (loads persisted state), fold tail, then verify full rebuild.
+    restarted_log = Log(db)
+    restarted = restarted_log.replay()
+    assert restarted == state and deadlines(restarted) == deadlines(state)
+
+    # Post-restart event on persisted state: targeted context failure still wakes lane-ctx cleanly.
+    at += 1.0
+    state, tail_out = restarted_log.append(
+        restarted,
+        at,
+        "context.failed",
+        "lane-ctx",
+        {"op": "context.read", "repo": "o/docs", "lane": "lane-ctx", "commit": "", "error": "targeted"},
+    )
+    assert [e.data["lane"] for _, e in tail_out if e.kind == "run.start"] == ["lane-ctx"]
+
+    rebuilt = Log(db).replay(rebuild=True)
+    assert rebuilt == state and deadlines(rebuilt) == deadlines(state)
