@@ -448,8 +448,14 @@ def test_eval_report_lists_all_edits_and_is_inaccessible_to_models_and_blind_jud
         "Mid-drive owner correction requiring item kind revision and reprioritization",
         "Failed check, computational experiment, and scoped hold with independent work",
         "initially planned as",
+        "Automated phrase checks vs. manual payload inspection",
+        "Offline projection vs. unbuilt paid multi-wake runner",
+        "unbuilt and blocked",
+        "single-turn",
     ):
         assert required_marker in report_text, f"report missing {required_marker!r}"
+    assert "per-wake JSON stdin" not in report_text
+    assert "## Actual Model-Visible Payload Inspection" not in report_text
 
     # Verify neither standalone wake inputs nor blind judge packets expose the report or evals/results/
     cases = {c.id: c for c in load_drive_cases()}

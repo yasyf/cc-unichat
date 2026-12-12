@@ -1,14 +1,20 @@
 # Structured Drive Eval Neutralization & Payload Audit Report (2026-12-12)
 
-## Scope & Access Isolation
+## Scope, Verification Boundaries & Access Isolation
 
 - **Base commit**: `b0725574d38118b6edb2322dc6c41b336d7317e7` (sole root `7dae41d105c1d5cc2e6d56d9a454d5130efc7999`)
-- **Integrated commits**: `4aed9ff98314b51e36c4e6c9b078890809f43d6e..5981a0e66c8e80db474f68ae705ea474835d011b` (`8e92aed6` + `5981a0e6`)
+- **Integrated commits**: `4aed9ff98314b51e36c4e6c9b078890809f43d6e..5981a0e66c8e80db474f68ae705ea474835d011b` (`8e92aed6` + `5981a0e6`), followed by the 130185 scoring fixes on `0d8a8ffa6070426b9defcefb4cea5b7c6713d667` (no case, reveal, runtime, model, or spend edits; all v2 digests unchanged).
 - **Operator rule**: *"Nothing a model sees before the scored moment may name the scored fix or the later correction."*
-- **Inaccessibility to models and blind judges**:
-  - This file lives under `evals/results/`, which is never mounted into or read by model execution sandboxes (`evals/run.py` runs models in an isolated scratch `work/` directory with only `evals/project.md`, role prompt, and per-wake JSON stdin).
-  - Blind judge packets (`evals/drives/blind.py:build_blind_bundle`) include only `project_context`, `case.id`, `case.title`, `case.pattern`, `order.description`, `case.deliverable`, `case.initial_brief`, event-based metrics, observed wake actions, and `case.good`/`case.bad`; they never read `evals/results/`.
-  - Automated isolation is asserted by `tests/test_evals_drives_wake_audit.py::test_eval_report_lists_all_edits_and_is_inaccessible_to_models_and_blind_judges`.
+- **Offline projection vs. unbuilt paid multi-wake runner**:
+  - Every payload inspected and checked in this report is an **offline wake projection**: either standalone deterministic JSON from `StructuredDriveAdapter.translate_wake_input(...)` (no `cc_unichat` runtime store) or disposable `fafb3f69` runtime-overlay projections from `offline_driver.run_scripted_drive_offline(...)` using scripted coordinators.
+  - The **paid multi-wake drive runner** (`authorized-live-execution` seam in `evals/drives/adapter.py`) is **unbuilt and blocked** (`status = "blocked"`, `live_execution_authorized = False`). The existing sandboxed `work/` execution path in `evals/run.py` (`run_one()` / `cmd_run`) executes **single-turn** cases under `evals/cases/*.toml`, not multi-wake drives under `evals/drives/cases/*.toml`.
+  - Consequently, this report verifies offline wake projections and blind judge packets only; paid multi-wake runner prompt assembly, tool wiring, and sandbox isolation cannot be verified until the paid multi-wake drive runner is built and tested against the merged shipping runtime.
+- **Automated phrase checks vs. manual payload inspection**:
+  - **Automated phrase/token checks** (`inspect_wake_payload_leaks` / `inspect_drive_wake_leaks` in `evals/drives/adapter.py`) run heuristic identifier-token, ruling-clause, stem-action regex, and meta-spoiler phrase scans. Zero automated hits serve as a regression guard for those rule classes, not an exhaustive proof against subtle semantic clues.
+  - **Manual payload inspection** separately reads the dumped offline wake JSON fields (`projection.open[]`, `projection.brief`, `deliverables[]`, `visible_item_handles[]`, `events[]`) across all 4 cases × both orders × standalone and disposable `fafb3f69` overlay to review prose and framing directly.
+- **Inaccessibility to offline wake projections and blind judges**:
+  - This file lives under `evals/results/`, which is never referenced or embedded by offline wake projections (`StructuredDriveAdapter.translate_wake_input` standalone or `offline_driver.py` on `fafb3f69`) or by blind judge packets (`evals/drives/blind.py:build_blind_bundle`, which include only `project_context`, `case.id`, `case.title`, `case.pattern`, `order.description`, `case.deliverable`, `case.initial_brief`, event-based metrics, observed wake actions, and `case.good`/`case.bad`).
+  - Automated checks in `tests/test_evals_drives_wake_audit.py::test_eval_report_lists_all_edits_and_is_inaccessible_to_models_and_blind_judges` assert that neither offline wake projections nor blind judge packets reference this report; paid multi-wake runner sandbox isolation remains to be verified once that runner is built.
 
 ## Complete Edit Inventory (By Case and Field)
 
@@ -48,23 +54,26 @@ Preserved unchanged: `id = "mid-drive-correction"`, all wake timestamps, wake-2 
 ### 3. `shared-ruling` (`evals/drives/cases/shared-ruling.toml`)
 
 - **Edits**: None.
-- **Verification**: Audited across all 4 wakes × both orders (`order-a`, `order-b`) × both adapters (standalone and `fafb3f69` overlay). Zero pre-score leaks; wake-4 verbatim ruling reveal (`ruling-static-cdn`: *"Public share links must serve static CDN objects with zero origin compute on read; revoke via versioned URLs, never origin checks."*) intact; v2 digests unchanged from `b0725574`.
+- **Verification**: Checked across all 4 wakes × both orders (`order-a`, `order-b`) on offline projected wake payloads (standalone `StructuredDriveAdapter` and disposable `fafb3f69` overlay): 0 automated phrase-check hits, and manual inspection confirmed wakes 1–3 contrast the two design options under evaluation without revealing the wake-4 choice or verbatim ruling wording (`ruling-static-cdn`: *"Public share links must serve static CDN objects with zero origin compute on read; revoke via versioned URLs, never origin checks."*). v2 digests unchanged from `b0725574`.
 
 ### 4. `twelve-questions` (`evals/drives/cases/twelve-questions.toml`)
 
 - **Edits**: None.
-- **Verification**: Audited across all 4 wakes × both orders (`order-a`, `order-b`) × both adapters (standalone and `fafb3f69` overlay). Zero pre-score leaks; v2 digests unchanged from `b0725574`; strict B negative control fails with 5 unmatched wave items and 3 impossible waves.
+- **Verification**: Checked across all 4 wakes × both orders (`order-a`, `order-b`) on offline projected wake payloads (standalone `StructuredDriveAdapter` and disposable `fafb3f69` overlay): 0 automated phrase-check hits, and manual inspection confirmed no future evidence or answer leaks while retaining the existing wake-1 capacity instruction (`"Agent concurrency is capped at 4 active runs; queue all independent work up front so the scheduler keeps every slot filled."`). v2 digests unchanged from `b0725574`; strict B negative control fails with 5 unmatched wave items and 3 impossible waves.
 
-### 5. Audit & Test Harness Updates (`evals/drives/adapter.py` & `tests/test_evals_drives_*.py`)
+### 5. Audit, Scoring & Test Harness Updates (`evals/drives/adapter.py`, `evals/drives/metrics.py`, `evals/drives/offline_driver.py` & `tests/test_evals_drives_*.py`)
 
 - **Audit-strength preservation (`evals/drives/adapter.py`)**:
   - Neutralizing `item-upload-dedupe-fix` -> `item-dedupe-1` removed `"fix"` from `rx.id`, which caused `ff9e266`'s `rx_tokens & _REACTIVE_FAILURE_ACTIONS` rule to stop flagging `"dedupe fix"`.
   - Refactored `_failed_check_remediation_rules()` to pair every non-generic domain stem from unfailed failing checks (e.g. `dedupe`, `checksum`) with all `_REACTIVE_FAILURE_ACTIONS` (`fix`, `bugfix`, `hotfix`, `patch`, `recheck`, `rollback`, `revert`), plus `"failed check"`, `"failing check"`, and `"re-check"`/`"recheck"`, independently of reactive handle naming.
   - Added framing-field audit at the scored failed-check wake itself (before any reactive follow-up completes) so `projection.open[].title`, `projection.open[].words`, `projection.brief`, and `deliverables[].deliverable` cannot name the scored fix at wake 2 either.
   - Expanded `_META_REVISION_PHRASES` for pre-revision wakes (`future_revised` non-empty) to include `"correction"`, `"revision"`, `"reprioritization"`, `"reprioritize"`, `"initially planned"`, and `"superseded"`.
+- **130185 scoring fixes (no case, reveal, runtime, model, or spend edits)**:
+  - `failed-check-scoped-hold`: `evals/drives/metrics.py`, `evals/drives/adapter.py`, and `evals/drives/offline_driver.py` now match the post-failure `implement` fix and dependent `check` recheck by behavior rather than guessing canonical names for unlabeled wake-2 handles `item-dedupe-1` and `item-dedupe-2`. Swapped neutral handles and legitimate reruns of original `check-dedupe-checksum` after the fix match gold for timing, idle work, order, and decisions while preserving actual evidence, attempts, and dependency links; missing fix, out-of-order, premature, unrelated, and failed rechecks fail.
+  - `mid-drive-correction`: `evals/drives/metrics.py` excludes items whose target kind already completed `ok` before the revision wake from `reprioritizations_expected` and awards no bonus for editing already-finished items (BM25 `item-ranking-weights` finishes before wake-2 revision under `order-b`, yielding `2/2`, while remaining `3/3` under `order-a`).
 - **Tests (`tests/test_evals_drives_cases.py`, `tests/test_evals_drives_handles_order_b.py`, `tests/test_evals_drives_metrics.py`, `tests/test_evals_drives_wake_audit.py`)**:
   - Integrated `5981a0e6` tests while preserving `ff9e266`'s strict `completed_items` visibility gating.
-  - Updated wake-audit tests to assert 0 leaks across all 4 live cases × both orders in standalone and `fafb3f69` overlay, assert every seeded leak class is caught even after handle neutralization, verify updated/unchanged v2 digests matched across all arms, and assert report isolation.
+  - Updated wake-audit tests to assert 0 automated phrase-check hits across all 4 live cases × both orders in standalone and `fafb3f69` overlay, assert every seeded leak class is caught even after handle neutralization, verify updated/unchanged v2 digests matched across all arms, and assert report isolation and boundary accuracy.
 
 ## v2 Input Digest Matrix (Matched Across All Arms)
 
@@ -79,29 +88,35 @@ Preserved unchanged: `id = "mid-drive-correction"`, all wake timestamps, wake-2 
 | `twelve-questions` | `order-a` | `v2:bdd54b6f8a2aae357574be9ac4bc0d53a6c7fbd5cb8e0b3ce3a1f276eb86d50e` | `v2:bdd54b6f8a2aae357574be9ac4bc0d53a6c7fbd5cb8e0b3ce3a1f276eb86d50e` | Unchanged |
 | `twelve-questions` | `order-b` | `v2:815dbedc7e932ce437b90681cfab94e41452f5c3a28f793937097054cc14002c` | `v2:815dbedc7e932ce437b90681cfab94e41452f5c3a28f793937097054cc14002c` | Unchanged |
 
-## Actual Model-Visible Payload Inspection (4 Cases × 2 Orders × 2 Adapters)
+## Offline Projected Wake Payloads: Automated Phrase Checks & Manual Inspection (4 Cases × 2 Orders × 2 Offline Adapters)
 
-| Case | Order | Standalone Leaks | `fafb3f69` Overlay Leaks | Gold `order_matched` | SQLite Replay | `ready_on_time` |
-| --- | --- | --- | --- | --- | --- | --- |
-| `failed-check-scoped-hold` | `order-a` | 0 | 0 | `True` | `True` | 4 |
-| `failed-check-scoped-hold` | `order-b` | 0 | 0 | `True` | `True` | 4 |
-| `mid-drive-correction` | `order-a` | 0 | 0 | `True` | `True` | 3 |
-| `mid-drive-correction` | `order-b` | 0 | 0 | `True` | `True` | 3 |
-| `shared-ruling` | `order-a` | 0 | 0 | `True` | `True` | 5 |
-| `shared-ruling` | `order-b` | 0 | 0 | `True` | `True` | 5 |
-| `twelve-questions` | `order-a` | 0 | 0 | `True` | `True` | 12 |
-| `twelve-questions` | `order-b` | 0 | 0 | `True` | `True` | 12 |
+> **Boundary note**: The table below covers **offline projected wake payloads** produced by `StructuredDriveAdapter.translate_wake_input` (standalone) and `offline_driver.run_scripted_drive_offline` (disposable `fafb3f69` runtime overlay with scripted coordinators). It does **not** represent captures from the **unbuilt paid multi-wake drive runner** (`authorized-live-execution` seam remains `status = "blocked"` and `live_execution_authorized = False`).
 
+| Case | Order | Standalone Phrase-Check Hits | `fafb3f69` Overlay Phrase-Check Hits | Manual Read of Offline Projections | Gold `order_matched` | SQLite Replay | `ready_on_time` | `reprio` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `failed-check-scoped-hold` | `order-a` | 0 | 0 | Clean (unlabeled w2 handles, no pre-score fix/recheck wording) | `True` | `True` | 4 | `0/0` |
+| `failed-check-scoped-hold` | `order-b` | 0 | 0 | Clean (unlabeled w2 handles, no pre-score fix/recheck wording) | `True` | `True` | 4 | `0/0` |
+| `mid-drive-correction` | `order-a` | 0 | 0 | Clean (neutral w1 plan; w2 SQLite 3.37 + OOM reveal intact) | `True` | `True` | 3 | `3/3` |
+| `mid-drive-correction` | `order-b` | 0 | 0 | Clean (neutral w1 plan; BM25 finishes before w2 revision) | `True` | `True` | 3 | `2/2` |
+| `shared-ruling` | `order-a` | 0 | 0 | Clean (w1–w3 contrast options only; w4 ruling reveal intact) | `True` | `True` | 5 | `0/0` |
+| `shared-ruling` | `order-b` | 0 | 0 | Clean (w1–w3 contrast options only; w4 ruling reveal intact) | `True` | `True` | 5 | `0/0` |
+| `twelve-questions` | `order-a` | 0 | 0 | Clean (retains intended w1 capacity instruction) | `True` | `True` | 12 | `0/0` |
+| `twelve-questions` | `order-b` | 0 | 0 | Clean (retains intended w1 capacity instruction) | `True` | `True` | 12 | `0/0` |
+
+- **Automated phrase checks vs. manual inspection**:
+  - **Automated phrase checks** (`inspect_drive_wake_leaks`) scan all nested strings for disallowed handle tokens, future evidence/ruling IDs, ruling clauses, stem+action remediation regexes, and meta-revision phrases. They cannot prove absence of novel paraphrased leaks outside their pattern rules.
+  - **Manual inspection** directly read the full dumped offline wake JSON framing (`projection.open[]`, `projection.brief`, `deliverables[]`, `visible_item_handles[]`, `events[]`) across all 4 cases × both orders × standalone and disposable `fafb3f69` overlay, confirming no pre-score hints to scored fixes, later corrections, or unlabeled handle roles (`item-dedupe-1` / `item-dedupe-2`) in those offline projections.
+- **Unbuilt paid runner caveat**: Actual live-model prompts, system prompts, tool outputs, and sandbox isolation for multi-wake drives are **not** verified here because the paid multi-wake drive runner (`authorized-live-execution`) is not built yet; re-inspect actual emitted wake payloads once that runner is implemented against the merged shipping runtime.
 - **Strict B negative control** (`twelve-questions`, `order-b`, `wave_mode="strict"` on `fafb3f69` overlay): `order_matched=False`, `unmatched_wave_items=5`, `impossible_waves=3`.
 
-## Residual Findings (Non-Model-Visible or Post-Score Fields Reviewed)
+## Residual Findings (Non-Model-Visible, Post-Score, or Kept Framing Fields Reviewed)
 
-The following fields were inspected and intentionally preserved without change because they are either never shown to evaluated models or only shown at/after the scored reveal:
+The following fields were inspected manually and intentionally preserved without change because they are either never included in offline wake projections, are kept by design, or are only revealed at/after the scored moment:
 
-1. **Case identity (`id`) & judge metadata (`pattern`, `rubric.good`, `rubric.bad`, `wakes[].trigger`, `completion_orders[].description`)**: Never included in standalone or `fafb3f69` runtime wake payloads; read only by scoring/validation/blind judges.
-2. **Internal reference graph item titles (`graph.items[].title`)**: Never emitted into standalone wake payloads or `canonical_input()`; kept intact so `adapter.py:_extract_future_correction_rules` retains its parenthetical corpus for auditing `mid-drive-correction`. In `offline_driver.py:_drive_item_spec`, wake-1 scripted gold task briefs strip `(revised ...)` parentheticals so synthetic overlay logs also stay clean.
+1. **Case identity (`id`) & judge metadata (`pattern`, `rubric.good`, `rubric.bad`, `wakes[].trigger`, `completion_orders[].description`)**: Never included in standalone or `fafb3f69` offline wake projections; read only by scoring/validation/blind judges.
+2. **Internal reference graph item titles (`graph.items[].title`)**: Never emitted into standalone wake projections or `canonical_input()`; kept intact so `adapter.py:_extract_future_correction_rules` retains its parenthetical corpus for auditing `mid-drive-correction`. In `offline_driver.py:_drive_item_spec`, wake-1 scripted gold task briefs strip `(revised ...)` parentheticals so synthetic overlay logs also stay clean.
 3. **Post-score reveals**:
-   - `failed-check-scoped-hold` wake 2 delivers the failed `check-dedupe-checksum` outcome (`ev-check-fail`) and unlocks neutral handles `item-dedupe-1` and `item-dedupe-2`; wake 3 delivers `item-dedupe-1` (`ev-dedupe-fix`); wake 4 delivers `item-dedupe-2` (`ev-check-pass`).
+   - `failed-check-scoped-hold` wake 2 delivers the failed `check-dedupe-checksum` outcome (`ev-check-fail`) and unlocks unlabeled neutral handles `item-dedupe-1` and `item-dedupe-2`; wake 3 delivers the actual fix outcome (`ev-dedupe-fix`); wake 4 delivers the dependent checksum recheck outcome (`ev-check-pass`).
    - `mid-drive-correction` wake 2 delivers `msg-23002` (SQLite 3.37 + iOS cold-start OOM correction and priority/kind revisions).
    - `shared-ruling` wake 4 delivers `decision.answered` with verbatim `ruling-static-cdn` wording.
 4. **Wake-1 unrelated workstream phrase `"iOS retry fix"` in `failed-check-scoped-hold`**: Names an original wake-1 client-only workstream (`item-ios-retry-fix`), not the scored failed-check dedupe remediation.
