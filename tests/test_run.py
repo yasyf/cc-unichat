@@ -1751,6 +1751,45 @@ def test_a_lost_post_without_refusal_carries_its_return_reason_and_doc_in_the_la
     assert lost["returned"] == [f"it could not be delivered after {reduce.PUBLISH_TRIES} tries"]
 
 
+def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prompts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    log, state = Log(tmp_path / "log.db"), State()
+    sent = {"blocks": [{"kind": "text", "text": "Already delivered."}]}
+    unsent = {"blocks": [{"kind": "text", "text": "Never delivered."}]}
+    for kind, subject, data in (
+        ("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        ("judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}),
+        ("say", "ask-1", {"doc": sent}),
+        ("post.published", "post-3", {"ref": "https://s/archives/C1/p3"}),
+        ("judge.answered", "post-3", {"question": "advice", "note": "Lead with the outcome next time."}),
+        ("run.ended", "run-2", {"outcome": "ok"}),
+    ):
+        state, _ = log.append(state, 0.0, kind, subject, data)
+    assert state["lane-a"].run is None and state["lane-a"].held == (5,)
+    assert run.returned(state, Event(5, 0.0, "judge.answered", "post-3", {"question": "advice", "note": "x"})) == {}
+    assert run.returned(state, Event(9, 0.0, "deadline.fired", "post-3", {"deadline": 30.0})) == {}
+
+    state, _ = log.append(state, 1.0, "say", "ask-1", {"doc": unsent})
+    bad_post = f"post-{state.seq}"
+    state, _ = log.append(state, 1.1, "judge.answered", bad_post, {"question": "advice", "note": "Use a table."})
+    advice_seq = state.seq
+    refusal = {"kind": "publish", "error": "SlackRefused('invalid_blocks')", "refused": {"post": bad_post}}
+    state, outbox = log.append(state, 1.2, "effect.failed", "9.0", refusal)
+    [again] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
+    events = json.loads(run.prompt(state, again))["events"]
+    by_seq = {e["seq"]: e for e in events}
+    assert "returned" not in by_seq[5] and "doc" not in by_seq[5]
+    assert "returned" not in by_seq[advice_seq] and "doc" not in by_seq[advice_seq]
+    assert by_seq[state.seq]["doc"] == unsent and "invalid_blocks" in by_seq[state.seq]["returned"][0]
+
+    owner_rules = run.system("owner")
+    assert "genuinely unsent `returned` posts" in owner_rules
+    assert "forward guidance for later posts only" in owner_rules
+    assert "follow up on an advisory `judge.answered` `note` only if you agree" not in owner_rules
+
+
 def test_a_tell_sent_before_the_coordinator_starts_reaches_its_first_prompt_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

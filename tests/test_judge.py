@@ -347,6 +347,8 @@ async def test_a_posts_advice_is_one_sonnet_note(monkeypatch: pytest.MonkeyPatch
     got = await answer("advice", lanes(), CALLS["advice"])
     want = "Keep the picture; cut the opening paragraph.\n“Fixed.”: Say which retry limit you picked."
     assert (got["note"], list(told[0])) == (want, ["note"])
+    assert "will not be rewritten" in judge.ADVICE.ask and "later posts" in judge.ADVICE.ask
+    assert "so a rewrite does not drop it" not in judge.ADVICE.ask
 
 
 async def test_a_raw_url_rides_the_advice_note_and_a_page_is_advised_with_every_block_and_its_card(

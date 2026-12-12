@@ -476,8 +476,7 @@ async def test_his_words_and_a_side_runs_note_reach_the_live_runs_inbox_once(tmp
     daemon.submit("say", "ask-1", {"doc": {"blocks": [{"kind": "text", "text": "Update."}]}})
     post_id = f"post-{daemon.state.seq}"
     daemon.submit("judge.answered", post_id, {"question": "advice", "note": "Contradicts CN057."})
-    assert daemon.state.seq not in daemon.state["lane-a"].held
-    assert daemon.answer(inbox) == {"items": [{"kind": "judge.answered", "text": "Contradicts CN057."}]}
+    assert daemon.state.seq in daemon.state["lane-a"].held
     assert daemon.answer(inbox) == {"items": []}
     await settle(daemon)
     if daemon.timer:

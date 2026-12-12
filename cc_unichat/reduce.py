@@ -86,7 +86,7 @@ def advise(state: State, event: Event) -> State:
     lane_id = getattr(sub, "lane", None) or (lane_of(state, sub.about) if hasattr(sub, "about") else None)
     if not event.data.get("note") or not lane_id or lane_id not in state.subjects:
         return state
-    return deliver(state, lane_id, event, wake=False, live=True)
+    return deliver(state, lane_id, event, wake=False)
 
 
 def owning(state: State, id: str) -> Ask | None:
@@ -306,9 +306,11 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str,
 
 
 def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
-    state = state.put(replace(post, wait=None, returned=tuple(why) if not post.ref else post.returned))
+    if post.ref:
+        return state.put(replace(post, wait=None)), []
+    state = state.put(replace(post, wait=None, returned=tuple(why)))
     ask, lane = owning(state, post.about), lane_of(state, post.about)
-    if ask and ask.lane in state.subjects and (ask.open or (post.done and not post.ref)):
+    if ask and ask.lane in state.subjects and (ask.open or post.done):
         return reopen(state, event, ask)
     return settle(deliver(state, lane, event), lane, event) if lane and lane in state.subjects else (state, [])
 
@@ -567,8 +569,8 @@ def fired(state: State, event: Event) -> Result:
         case Post() if subject.draft or subject.tries < PUBLISH_TRIES:
             return publish(state, event, replace(subject, draft=False, tries=subject.tries + 1))
         case Post():
-            state, about = state.put(replace(subject, wait=None)).defect("post.lost"), state[subject.about]
-            if subject.folded or subject.gone or (subject.ref and not about.open):
+            state = state.put(replace(subject, wait=None)).defect("post.lost")
+            if subject.folded or subject.gone or subject.ref:
                 return state, []
             return returned(state, event, subject, [f"it could not be delivered after {subject.tries} tries"])
         case model.Release():

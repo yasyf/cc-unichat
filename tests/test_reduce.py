@@ -1664,8 +1664,8 @@ def test_unread_inbox_mail_at_run_end_carries_over_to_the_next_turn_exactly_once
     post1 = f"post-{story.state.seq}"
     story("judge.answered", post1, question="advice", note="Link the card.")
     note1 = story.state.seq
-    assert story.state[run1].inbox == (rec1, gone_seq, note1)
-    assert story.state["lane-a"].pending == () and story.state["lane-a"].held == ()
+    assert story.state[run1].inbox == (rec1, gone_seq)
+    assert story.state["lane-a"].pending == () and story.state["lane-a"].held == (note1,)
 
     ended1 = story("run.ended", run1, outcome="ok")
     assert [(e.data["role"], e.data["events"]) for e in ended1 if e.kind == "run.start"] == [
@@ -1674,18 +1674,23 @@ def test_unread_inbox_mail_at_run_end_carries_over_to_the_next_turn_exactly_once
     run2 = story.state["lane-a"].run
     assert run2 is not None and story.state[run2].inbox == ()
 
+    story("tell", run2, text="quiet note from side")
+    quiet_inbox = story.state.seq
     story("say", ask, doc=SAID)
     post2 = f"post-{story.state.seq}"
     story("judge.answered", post2, question="advice", note="Quiet advice.")
     note2 = story.state.seq
+    assert story.state[run2].inbox == (quiet_inbox,) and story.state["lane-a"].held == (note2,)
     ended2 = story("run.ended", run2, outcome="ok")
     assert all(e.kind != "run.start" for e in ended2)
     assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
-    assert story.state["lane-a"].held == (note2,)
+    assert story.state["lane-a"].held == (note2, quiet_inbox)
 
     woke = story("lane.asked", "lane-a", text="wake up")
     wake_seq = story.state.seq
-    assert [(e.data["role"], e.data["events"]) for e in woke if e.kind == "run.start"] == [("owner", [note2, wake_seq])]
+    assert [(e.data["role"], e.data["events"]) for e in woke if e.kind == "run.start"] == [
+        ("owner", [note2, quiet_inbox, wake_seq])
+    ]
     run3 = story.state["lane-a"].run
     assert run3 is not None and story.state["lane-a"].held == ()
     story("cci.record", "cci:ccu", kind="claim", lane="operator", text="unread claim", seq=2, to=["lane-a"])

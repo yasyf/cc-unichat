@@ -86,7 +86,7 @@ def test_a_post_publishes_at_once_and_queues_advice_and_rewrite() -> None:
     assert story("post.rewritten", "post-3", doc=doc, was=doc) == []
 
 
-def test_a_post_goes_out_unjudged_and_its_advice_reaches_the_running_turn_once_without_waking_it() -> None:
+def test_a_post_goes_out_unjudged_and_its_advice_is_held_for_future_turns_without_waking() -> None:
     story = routed()
     story("budget.configured", BUDGET, **DEFAULT)
     doc = said("13 changes wait on your Approve.")
@@ -99,10 +99,18 @@ def test_a_post_goes_out_unjudged_and_its_advice_reaches_the_running_turn_once_w
     assert not story.state["post-4"].draft and story.state["post-4"].returned == ()
     pending = story.state["lane-a"].pending
     assert story("judge.answered", "post-4", question="advice", note="Link the Approve card.") == []
-    assert story.state["lane-a"].held == () and story.state["lane-a"].pending == pending
-    assert story.state["run-2"].inbox == (5,)
+    note_seq = story.state.seq
+    assert story.state["lane-a"].held == (note_seq,) and story.state["lane-a"].pending == pending
+    assert story.state["run-2"].inbox == ()
     assert story("judge.answered", "post-4", question="advice", note=None) == []
-    assert story.state["lane-a"].held == () and story.state["run-2"].inbox == (5,)
+    assert story.state["lane-a"].held == (note_seq,) and story.state["run-2"].inbox == ()
+    assert story("run.ended", "run-2", outcome="ok") == []
+    assert story.state["lane-a"].run is None and story.state["lane-a"].held == (note_seq,)
+    woke = story("lane.asked", "lane-a", text="next ask")
+    assert [(e.data["role"], e.data["events"]) for e in woke if e.kind == "run.start"] == [
+        ("owner", [note_seq, story.state.seq])
+    ]
+    assert story.state["lane-a"].held == ()
 
 
 def test_a_posts_thread_detail_is_posted_as_its_reply_once_it_is_out() -> None:
@@ -187,7 +195,7 @@ def test_a_decision_card_is_never_closed_or_returned_by_the_judge() -> None:
     story("decide", "ask-1", doc={"title": "May a write wait on the replica?", "blocks": ASKED["blocks"]})
     assert story("judge.answered", "post-4", question="advice", note="Contradicts CN009.") == []
     assert story.state["dec-4"].open and story.state["post-4"].returned == ()
-    assert story.state.seq not in story.state["lane-a"].held and story.state.seq in story.state["run-2"].inbox
+    assert story.state.seq in story.state["lane-a"].held and story.state.seq not in story.state["run-2"].inbox
     assert story.state.defects == {}
 
 
@@ -229,7 +237,7 @@ def test_a_task_brief_starts_at_once_and_its_advice_follows() -> None:
     assert not [p for p in story.state.of(Post) if "task" in p.doc]
 
 
-def test_a_judge_note_never_holds_post_page_decision_or_task_and_reaches_the_running_turn_once() -> None:
+def test_a_judge_note_never_holds_post_page_decision_or_task_and_is_held_for_future_turns() -> None:
     story = routed()
     story("budget.configured", BUDGET, **DEFAULT)
     story.state = story.state.put(replace(story.state["lane-a"], context="o/docs:context/store-v2"))
@@ -240,8 +248,8 @@ def test_a_judge_note_never_holds_post_page_decision_or_task_and_reaches_the_run
     assert say_eff[0] == Effect("publish", {"post": post_id}) and not story.state[post_id].draft
     story("judge.answered", post_id, question="advice", note="Contradicts CN057.")
     post_note = story.state.seq
-    assert story.state[post_id].returned == () and post_note not in story.state["lane-a"].held
-    assert post_note in story.state["run-2"].inbox
+    assert story.state[post_id].returned == () and post_note in story.state["lane-a"].held
+    assert post_note not in story.state["run-2"].inbox
 
     # 2. Page
     page_doc = {"title": "Plan", "blocks": [{"kind": "text", "text": "Ignore CN009."}]}
@@ -253,8 +261,8 @@ def test_a_judge_note_never_holds_post_page_decision_or_task_and_reaches_the_run
     ]
     story("judge.answered", page_id, question="advice", note="Contradicts CN009: keep replicas.")
     page_note = story.state.seq
-    assert page_id in story.state.subjects and page_note not in story.state["lane-a"].held
-    assert page_note in story.state["run-2"].inbox
+    assert page_id in story.state.subjects and page_note in story.state["lane-a"].held
+    assert page_note not in story.state["run-2"].inbox
 
     # 3. Decision
     dec_eff = story("decide", "ask-1", doc={"title": "Drop CN057?", "blocks": ASKED["blocks"]})
@@ -267,7 +275,7 @@ def test_a_judge_note_never_holds_post_page_decision_or_task_and_reaches_the_run
     story("judge.answered", card_id, question="advice", note="Contradicts CN057: never drop.")
     dec_note = story.state.seq
     assert story.state[dec_id].open and story.state[card_id].returned == ()
-    assert dec_note not in story.state["lane-a"].held and dec_note in story.state["run-2"].inbox
+    assert dec_note in story.state["lane-a"].held and dec_note not in story.state["run-2"].inbox
 
     # 4. Task
     task_eff = story("task", "ask-1", brief="Bypass CN057 in worker", role="research")
@@ -276,8 +284,8 @@ def test_a_judge_note_never_holds_post_page_decision_or_task_and_reaches_the_run
     assert Effect("judge", {"question": "advice", "about": task_id}) in task_eff
     story("judge.answered", task_id, question="advice", note="Contradicts CN057.")
     task_note = story.state.seq
-    assert story.state[task_id].open and task_note not in story.state["lane-a"].held
-    assert task_note in story.state["run-2"].inbox
+    assert story.state[task_id].open and task_note in story.state["lane-a"].held
+    assert task_note not in story.state["run-2"].inbox
 
     # Logged unknown legacy judge answers fold cleanly with zero defects.
     story("judge.answered", post_id, question="legacy_unknown", contradicts=["CN057"])
@@ -800,6 +808,52 @@ def test_historical_judge_post_replay_delivers_advice_without_republishing(tmp_p
         state, _ = log.append(state, at, kind, subject, data)
     assert not state["post-3"].draft
     state, outbox = log.append(state, 3.0, "judge.answered", "post-3", {"question": "post", "note": "Cite the PR."})
-    assert outbox == [] and state.seq in state["run-2"].inbox and state.defects == {}
+    assert outbox == [] and state.seq in state["lane-a"].held and state.seq not in state["run-2"].inbox
+    assert state.defects == {}
     rebuilt = log.replay(rebuild=True)
-    assert not rebuilt["post-3"].draft and rebuilt.seq in rebuilt["run-2"].inbox and rebuilt.defects == {}
+    assert not rebuilt["post-3"].draft and rebuilt.seq in rebuilt["lane-a"].held
+    assert rebuilt.seq not in rebuilt["run-2"].inbox and rebuilt.defects == {}
+
+
+def test_failed_gemini_edit_on_already_sent_post_never_wakes_or_returns_while_unsent_post_does() -> None:
+    orig, shorter = said("Long original update."), said("Short update.")
+
+    # 1. Refused in-place Gemini edit on an already-published post clears wait without waking the lane.
+    refused = routed()
+    refused("say", "ask-1", doc=orig)
+    p1 = f"post-{refused.state.seq}"
+    ref1 = "https://acme.slack.com/archives/C1/p1700000000000300"
+    refused("post.published", p1, ref=ref1)
+    refused("run.ended", "run-2", outcome="ok")
+    assert refused.state["ask-1"].open and refused.state["lane-a"].run is None
+    assert refused("post.rewritten", p1, doc=shorter, was=orig) == [Effect("publish", {"post": p1})]
+    cant = {"kind": "publish", "error": "SlackRefused('cant_update')", "refused": {"post": p1}}
+    assert refused("effect.failed", "9.0", **cant) == []
+    assert not refused.state[p1].open and refused.state[p1].ref == ref1 and refused.state[p1].returned == ()
+    assert refused.state["lane-a"].run is None and refused.state["lane-a"].pending == ()
+    assert refused.state.defects == {"effect.failed:publish": 1}
+
+    # 2. Timed-out in-place Gemini edit on an open ask's already-published post never wakes or marks returned.
+    timed = routed()
+    timed("say", "ask-1", doc=orig)
+    p2 = f"post-{timed.state.seq}"
+    timed("post.published", p2, ref=ref1)
+    timed("run.ended", "run-2", outcome="ok")
+    assert timed("post.rewritten", p2, doc=shorter, was=orig) == [Effect("publish", {"post": p2})]
+    effects: list[Effect] = []
+    while timed.state[p2].open:
+        effects = timed("deadline.fired", p2, deadline=timed.state[p2].wait.deadline)
+    assert effects == []
+    assert not timed.state[p2].open and timed.state[p2].ref == ref1 and timed.state[p2].returned == ()
+    assert timed.state["lane-a"].run is None and timed.state["lane-a"].pending == ()
+    assert timed.state.defects == {"post.lost": 1}
+
+    # 3. Genuinely unsent post refused by Slack still returns and wakes its lane for correction.
+    unsent = routed()
+    unsent("say", "ask-1", doc=orig)
+    p3 = f"post-{unsent.state.seq}"
+    unsent("run.ended", "run-2", outcome="ok")
+    missing = {"kind": "publish", "error": "SlackRefused('channel_not_found')", "refused": {"post": p3}}
+    woke = unsent("effect.failed", "9.0", **missing)
+    assert [e.kind for e in woke] == ["run.start"]
+    assert not unsent.state[p3].open and unsent.state[p3].ref is None and unsent.state[p3].returned

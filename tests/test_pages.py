@@ -759,7 +759,7 @@ def test_a_lane_page_draws_no_hitch_sentences_and_its_coordinator_hears_which_ta
     assert "machines are busy" not in slack.canvas(story.state, "lane-a", 0.0)
 
 
-def test_a_page_draws_at_once_and_its_advice_reaches_the_running_turn_once() -> None:
+def test_a_page_draws_at_once_and_its_advice_is_held_for_future_turns() -> None:
     story = routed()
     story("budget.configured", BUDGET, **DEFAULT)
     story("decide", "ask-1", doc=QUESTION)
@@ -772,7 +772,7 @@ def test_a_page_draws_at_once_and_its_advice_reaches_the_running_turn_once() -> 
         {"id": "b1", "kind": "text", "text": "Friday is safer."},
     ]
     story("judge.answered", f"page-{dec}", question="advice", note="Lead with the caveat.")
-    assert story.state.seq in story.state["run-2"].inbox and story.state.seq not in story.state["lane-a"].held
+    assert story.state.seq in story.state["lane-a"].held and story.state.seq not in story.state["run-2"].inbox
 
 
 def test_a_typed_answer_asks_the_judge_which_option_it_picks() -> None:

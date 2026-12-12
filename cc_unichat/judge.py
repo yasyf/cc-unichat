@@ -194,12 +194,12 @@ def owner_lines(words: Mapping[str, str]) -> list[str]:
 
 
 ADVICE = Note(
-    "`post` has already gone to the owner, with any `visuals` or decision `card` with it. Weigh the whole post or page"
-    " against the owner's burden, given `wrote` (what it answers), `owner` (their standing words), `open` (other"
-    " decisions waiting on them) and `reports` (what runs reported): what they must read to act, what waits on them,"
-    " where a picture, `compare` or interactive applet would carry the point better than words, and what already works"
-    " and must stay so a rewrite does not drop it. Terms they used or that a picture shows need no definition. Give one"
-    " short note — empty `quote` for the whole piece, or one exact sentence — or none if nothing needs reconsidering."
+    "`post` has already gone to the owner and will not be rewritten, with any `visuals` or decision `card` with it."
+    " Weigh it against the owner's burden, given `wrote` (what it answers), `owner` (their standing words), `open`"
+    " (other decisions waiting on them) and `reports` (what runs reported): what they must read to act, what waits on"
+    " them, and where a picture, `compare` or interactive applet would carry the point better than words. Terms they"
+    " used or that a picture shows need no definition. Give one short note of forward guidance for later posts — empty"
+    " `quote` for the whole piece, or one exact sentence — or none if nothing should change next time."
 )
 
 
