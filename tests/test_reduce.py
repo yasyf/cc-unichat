@@ -12,9 +12,9 @@ from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Release, Run, State, Task, Wait, until
 from cc_unichat.pages import Page
-from cc_unichat.reduce import CHECK_LEASE, JUDGE_LEASE, PUBLISH_TRIES, RUN_LEASE, deliver, place, reduce
+from cc_unichat.reduce import CHECK_LEASE, JUDGE_LEASE, PUBLISH_TRIES, RELEASE_TRIES, RUN_LEASE, deliver, place, reduce
 from cc_unichat.run import projection
 from cc_unichat.spend import BUDGET, DEFAULT
 
@@ -1992,3 +1992,304 @@ def test_a_lost_redraw_on_an_already_published_closed_or_folded_post_never_reope
     assert not closed.state["ask-1"].open
     assert closed.state["lane-a"].run is None and closed.state["lane-a"].pending == ()
     assert effects == []
+
+
+def test_lost_remote_workspace_is_kept_only_while_retry_can_use_it_and_released_once_on_close_or_stop() -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # 1. Pattern 1: retry on the same workspace is lost -> task closes, workspace released once via retry's stream.
+    s1 = routed()
+    s1("task", "ask-1", brief="build 1")
+    s1("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
+    s1.at = 10.0
+    assert releases(s1("run.ended", "run-3", outcome="lost")) == []
+    assert s1.state["task-3"].open and not list(s1.state.of(Release))
+    [r2] = [r for r in s1.state.live(Run) if r.about == "task-3"]
+    s1("run.started", r2.id, host="m-1", workspace="w-1", stream="/s/r2.jsonl", pid=8)
+    s1.at = 20.0
+    assert releases(s1("run.ended", r2.id, outcome="lost")) == [
+        Effect("host.release", {"release": f"release-{r2.id}", "stream": "/s/r2.jsonl"})
+    ]
+    assert not s1.state["task-3"].open and list(s1.state.of(Release)) == [s1.state[f"release-{r2.id}"]]
+    # Double-end and late stop are no-ops.
+    assert s1("run.ended", r2.id, outcome="lost") == []
+    assert s1("task.stopped", "task-3", run="run-2", why="already done") == []
+
+    # 2a. Pattern 2: retry fails before starting (stream=None, outcome="lost") -> releases last retained run-3 once.
+    s2 = routed()
+    s2("task", "ask-1", brief="build 2")
+    s2("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
+    s2.at = 10.0
+    assert releases(s2("run.ended", "run-3", outcome="lost")) == []
+    [r2] = [r for r in s2.state.live(Run) if r.about == "task-3"]
+    s2.at = 20.0
+    assert releases(s2("run.ended", r2.id, outcome="lost")) == [
+        Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
+    ]
+    assert s2("run.ended", r2.id, outcome="lost") == []
+
+    # 2b. Pattern 2 via RUN_LEASE timeout on unstarted retry -> releases last retained run-3 once.
+    s2b = routed()
+    s2b("task", "ask-1", brief="build 2b")
+    s2b("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
+    s2b.at = 10.0
+    assert releases(s2b("run.ended", "run-3", outcome="lost")) == []
+    [r2] = [r for r in s2b.state.live(Run) if r.about == "task-3"]
+    s2b.at = r2.wait.deadline
+    assert releases(s2b("deadline.fired", r2.id, deadline=s2b.at)) == [
+        Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
+    ]
+
+    # 3. Surviving retry ownership: 1st unstarted keeps w-1 while task stays open; 2nd unstarted closes & releases once.
+    s3 = routed()
+    s3("task", "ask-1", brief="build 3")
+    s3("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
+    s3.at = 10.0
+    assert releases(s3("run.ended", "run-3", outcome="lost")) == []
+    [r2] = [r for r in s3.state.live(Run) if r.about == "task-3"]
+    s3.at = 20.0
+    assert releases(s3("run.ended", r2.id, outcome="unstarted")) == []
+    assert s3.state["task-3"].open and not list(s3.state.of(Release))
+    [r3] = [r for r in s3.state.live(Run) if r.about == "task-3"]
+    s3.at = 30.0
+    assert releases(s3("run.ended", r3.id, outcome="unstarted")) == [
+        Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
+    ]
+    assert not s3.state["task-3"].open
+
+    # 4a. task.stopped while queued behind host cap (no live run) -> releases retained run once; double stop is a no-op.
+    s4a = Story()
+    s4a("budget.configured", BUDGET, **(DEFAULT | {"caps": 2}))
+    s4a("owner.said", "C1/1.0", text="ship", channel="C1")
+    s4a("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
+    s4a("task", "ask-2", brief="t1")
+    t1 = f"task-{s4a.state.seq}"
+    [r1] = [r for r in s4a.state.live(Run) if r.about == t1]
+    s4a("run.started", r1.id, host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+    s4a("task", "ask-2", brief="t2")
+    s4a("budget.configured", BUDGET, **(DEFAULT | {"caps": 1}))
+    s4a.at = 10.0
+    assert releases(s4a("run.ended", r1.id, outcome="lost")) == []
+    assert s4a.state[t1].open and not [r for r in s4a.state.live(Run) if r.about == t1]
+    assert releases(s4a("task.stopped", t1, run="run-3", why="cancel queued retry")) == [
+        Effect("host.release", {"release": f"release-{r1.id}", "stream": "/s/1.jsonl"})
+    ]
+    assert s4a("task.stopped", t1, run="run-3", why="again") == []
+
+    # 4b. task.stopped while retry is live with stream=None -> waits until retry ends, then releases run-3 once.
+    s4b = routed()
+    s4b("task", "ask-1", brief="stop live unstarted retry")
+    s4b("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
+    s4b.at = 10.0
+    s4b("run.ended", "run-3", outcome="lost")
+    [r2] = [r for r in s4b.state.live(Run) if r.about == "task-3"]
+    stop_effs = s4b("task.stopped", "task-3", run="run-2", why="stop")
+    assert releases(stop_effs) == [] and Effect("run.stop", {"run": r2.id}) in stop_effs
+    assert releases(s4b("run.ended", r2.id, outcome="stopped")) == [
+        Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
+    ]
+
+    # 4c. task.stopped while retry is live on w-1 -> waits until retry ends, then releases retry once.
+    s4c = routed()
+    s4c("task", "ask-1", brief="stop live started retry")
+    s4c("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
+    s4c.at = 10.0
+    s4c("run.ended", "run-3", outcome="lost")
+    [r2] = [r for r in s4c.state.live(Run) if r.about == "task-3"]
+    s4c("run.started", r2.id, host="m-1", workspace="w-1", stream="/s/r2.jsonl", pid=8)
+    assert releases(s4c("task.stopped", "task-3", run="run-2", why="stop")) == []
+    assert releases(s4c("run.ended", r2.id, outcome="stopped")) == [
+        Effect("host.release", {"release": f"release-{r2.id}", "stream": "/s/r2.jsonl"})
+    ]
+    assert list(s4c.state.of(Release)) == [s4c.state[f"release-{r2.id}"]]
+
+
+def test_retained_release_guards_incorrect_non_remote_shared_late_starts_and_upgrade_history() -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # 1. Incorrect stale target: newer streamed non-lost run supersedes earlier lost run.
+    s1 = routed()
+    s1("task", "ask-1", brief="stale target")
+    s1("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
+    s1.at = 10.0
+    s1("run.ended", "run-3", outcome="lost")
+    [r2] = [r for r in s1.state.live(Run) if r.about == "task-3"]
+    s1("run.started", r2.id, host="m-2", workspace="w-2", stream="/s/r2.jsonl", pid=8)
+    s1.at = 20.0
+    assert releases(s1("run.ended", r2.id, outcome="unstarted")) == [
+        Effect("host.release", {"release": f"release-{r2.id}", "stream": "/s/r2.jsonl"})
+    ]
+    s1("host.released", f"release-{r2.id}", host="m-2", workspace="w-2")
+    [r3] = [r for r in s1.state.live(Run) if r.about == "task-3"]
+    s1.at = 30.0
+    assert releases(s1("run.ended", r3.id, outcome="unstarted")) == []
+
+    # 2. Non-remote (cursor implementer and box job) release on 1st loss; retry failure must not re-release.
+    for role, extra in (("implement", {"repo": "o/r"}), ("job", {"needs": {"command": "echo hi"}})):
+        sn = routed()
+        sn("task", "ask-1", brief="non-remote", role=role, **extra)
+        [r1] = [r for r in sn.state.live(Run) if r.about == "task-3"]
+        sn("run.started", r1.id, host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+        sn.at = 10.0
+        assert releases(sn("run.ended", r1.id, outcome="lost")) == [
+            Effect("host.release", {"release": f"release-{r1.id}", "stream": "/s/1.jsonl"})
+        ]
+        sn("host.released", f"release-{r1.id}", host="m-1", workspace="w-1")
+        [r2] = [r for r in sn.state.live(Run) if r.about == "task-3"]
+        sn.at = 20.0
+        assert releases(sn("run.ended", r2.id, outcome="lost")) == []
+
+    # 3. Shared target: another open retrying task OR another live run blocks release until last owner closes.
+    sh = routed()
+    sh("task", "ask-1", brief="task A")
+    ta = f"task-{sh.state.seq}"
+    [ra1] = [r for r in sh.state.live(Run) if r.about == ta]
+    sh("run.started", ra1.id, host="m-1", workspace="w-shared", stream="/s/a1.jsonl", pid=7)
+    sh("task", "ask-1", brief="task B")
+    tb = f"task-{sh.state.seq}"
+    [rb1] = [r for r in sh.state.live(Run) if r.about == tb]
+    sh("run.started", rb1.id, host="m-1", workspace="w-shared", stream="/s/b1.jsonl", pid=8)
+    sh.at = 10.0
+    sh("run.ended", ra1.id, outcome="lost")
+    sh("run.ended", rb1.id, outcome="lost")
+    [ra2] = [r for r in sh.state.live(Run) if r.about == ta]
+    [rb2] = [r for r in sh.state.live(Run) if r.about == tb]
+    sh.at = 20.0
+    assert releases(sh("run.ended", ra2.id, outcome="lost")) == []
+    assert releases(sh("run.ended", rb2.id, outcome="lost")) == [
+        Effect("host.release", {"release": f"release-{rb1.id}", "stream": "/s/b1.jsonl"})
+    ]
+
+    sh_live = routed()
+    sh_live("task", "ask-1", brief="task C")
+    tc = f"task-{sh_live.state.seq}"
+    [rc1] = [r for r in sh_live.state.live(Run) if r.about == tc]
+    sh_live("run.started", rc1.id, host="m-1", workspace="w-live", stream="/s/c1.jsonl", pid=7)
+    sh_live("task", "ask-1", brief="task D")
+    td = f"task-{sh_live.state.seq}"
+    [rd1] = [r for r in sh_live.state.live(Run) if r.about == td]
+    sh_live("run.started", rd1.id, host="m-1", workspace="w-live", stream="/s/d1.jsonl", pid=8)
+    sh_live.at = 10.0
+    sh_live("run.ended", rc1.id, outcome="lost")
+    [rc2] = [r for r in sh_live.state.live(Run) if r.about == tc]
+    sh_live.at = 20.0
+    assert releases(sh_live("run.ended", rc2.id, outcome="lost")) == []
+    assert releases(sh_live("run.ended", rd1.id, outcome="ok")) == [
+        Effect("host.release", {"release": f"release-{rd1.id}", "stream": "/s/d1.jsonl"})
+    ]
+
+    # 3b. Uncertain identity: a prior remote run with missing workspace is never selected as a retained fallback.
+    su = routed()
+    su("task", "ask-1", brief="uncertain ws")
+    su.state = su.state.put(
+        Run(
+            id="run-1",
+            wait=None,
+            role="builder",
+            about="task-3",
+            lane="lane-a",
+            host="m-1",
+            workspace=None,
+            stream="/s/u1.jsonl",
+            outcome="lost",
+            finished=5.0,
+        )
+    )
+    assert releases(su("run.ended", "run-3", outcome="lost")) == []
+    assert not su.state["task-3"].open and not list(su.state.of(Release))
+
+    # 4. Restart with pending Release or live retry preserves ownership and never duplicates release.
+    sr = routed()
+    sr("task", "ask-1", brief="restart")
+    sr("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
+    sr.at = 10.0
+    sr("run.ended", "run-3", outcome="lost")
+    assert releases(sr("daemon.started", "daemon")) == []
+    assert not list(sr.state.of(Release))
+    [r2] = [r for r in sr.state.live(Run) if r.about == "task-3"]
+    sr.at = 20.0
+    assert releases(sr("run.ended", r2.id, outcome="lost")) == [
+        Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
+    ]
+    assert releases(sr("daemon.started", "daemon")) == []
+    # Exhausted-release stays distinct: an open Release is not proof of cleanup and tallies host.unreleased.
+    for n in range(RELEASE_TRIES):
+        sr("effect.failed", f"20.{n}", kind="host.release", error="RuntimeError('network down')")
+        assert sr.state["release-run-3"].open and "effect.failed:host.release" not in sr.state.defects
+        sr.at = sr.state["release-run-3"].wait.deadline
+        assert releases(sr("deadline.fired", "release-run-3", deadline=sr.at)) == [
+            Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
+        ]
+    assert sr.state.defects["host.unreleased"] == 1 and sr.state["release-run-3"].open
+    sr("host.released", "release-run-3", host="m-1", workspace="w-1")
+    assert "release-run-3" not in sr.state.subjects
+
+    # 5. No startup scan on upgrade: historical closed tasks with lost workspaces trigger no release, wake, or mutation.
+    hist = routed()
+    hist("say", "ask-1", doc=SAID, done=True)
+    hist("post.published", f"post-{hist.state.seq}", ref="https://acme.slack.com/archives/C1/p1")
+    hist("run.ended", "run-2", outcome="ok")
+    assert hist.state["lane-a"].run is None and hist.state["lane-a"].pending == ()
+    closed_subjects: list[Any] = []
+    for n, ws in enumerate(("w-hist-1", "w-hist-2", "w-hist-3"), start=1):
+        tid, rid = f"task-hist-{n}", f"run-hist-{n}"
+        closed_subjects += [
+            Task(
+                id=tid,
+                wait=None,
+                title=f"historical {n}",
+                ask="ask-1",
+                lane="lane-a",
+                brief="historical",
+                role="builder",
+                outcome="lost",
+            ),
+            Run(
+                id=rid,
+                wait=None,
+                role="builder",
+                about=tid,
+                lane="lane-a",
+                host=f"m-{n}",
+                workspace=ws,
+                stream=f"/s/hist-{n}.jsonl",
+                outcome="lost",
+                finished=float(n),
+            ),
+        ]
+    hist.state = hist.state.put(*closed_subjects)
+    hist_ids = [s.id for s in closed_subjects]
+    before = {id: hist.state[id] for id in hist_ids}
+    upgrade_effects = hist("daemon.started", "daemon")
+    assert not any(e.kind in ("host.release", "run.start") for e in upgrade_effects)
+    assert not list(hist.state.of(Release))
+    assert {id: hist.state[id] for id in hist_ids} == before
+    assert hist.state["lane-a"].run is None and hist.state["lane-a"].pending == ()
+
+    # 6. Late starts respect live/retrying workspace ownership, deduplicate open releases, and ignore missing streams.
+    sl = routed()
+    sl("task", "ask-1", brief="owner task")
+    t_own = f"task-{sl.state.seq}"
+    [r_own] = [r for r in sl.state.live(Run) if r.about == t_own]
+    sl("run.started", r_own.id, host="m-1", workspace="w-held", stream="/s/own.jsonl", pid=7)
+    sl("task", "ask-1", brief="late task")
+    t_late = f"task-{sl.state.seq}"
+    [r_late] = [r for r in sl.state.live(Run) if r.about == t_late]
+    sl.at = RUN_LEASE
+    sl("deadline.fired", r_late.id, deadline=RUN_LEASE)
+    # Missing stream on late start is a no-op with no defect.
+    assert sl("run.started", r_late.id, host="m-1", workspace="w-free") == []
+    assert "run.started:KeyError" not in sl.state.defects
+    # Workspace held by live run blocks late-start release.
+    assert releases(sl("run.started", r_late.id, host="m-1", workspace="w-held", stream="/s/late.jsonl", pid=8)) == []
+    # Workspace held by retrying open task (r_own lost, t_own still open) also blocks late-start release.
+    sl.at += 10.0
+    sl("run.ended", r_own.id, outcome="lost")
+    assert releases(sl("run.started", r_late.id, host="m-1", workspace="w-held", stream="/s/late.jsonl", pid=8)) == []
+    # Unheld workspace releases once; duplicate late start does not double-release.
+    assert releases(sl("run.started", r_late.id, host="m-1", workspace="w-free", stream="/s/late.jsonl", pid=8)) == [
+        Effect("host.release", {"release": f"release-{r_late.id}", "stream": "/s/late.jsonl"})
+    ]
+    assert releases(sl("run.started", r_late.id, host="m-1", workspace="w-free", stream="/s/late.jsonl", pid=8)) == []
