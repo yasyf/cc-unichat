@@ -51,9 +51,11 @@ LANE_QUIET = frozenset({"pending", "held", "run", "wait", "asks"})
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued checks".split())
 PLUGIN = Path(__file__).with_name("plugin")
+REVIEW_BASE = "refs/worktree/review-base"
 VERIFY_RULES = (
-    "Verify the artifact and checked-out revision (when provided) strictly against the provided criteria "
-    "and return only a json:ccu-verdict block."
+    "Verify the artifact and checked-out revision (when provided) strictly against the provided criteria. "
+    f"When a checkout is present, inspect the full change with `git diff {REVIEW_BASE}..HEAD` "
+    f"and `git log {REVIEW_BASE}..HEAD`, and return only a json:ccu-verdict block."
 )
 ISOLATED_ENV = frozenset(
     "PATH HOME USER LOGNAME SHELL TERM LANG LC_ALL LC_CTYPE TMPDIR TEMP TMP TZ "
@@ -497,14 +499,43 @@ def box_script(command: str, ref: str | None = None, repo: str | None = None, *,
         clean = f"rm -rf {tree} && " if sha is not None else ""
         at = f"{clean}git init -q {tree} && cd {tree} && git remote add origin {url}"
     if sha is not None:
-        qsha = shlex.quote(sha)
-        direct = f'git fetch -q --depth 1 origin {qsha} && [ "$(git rev-parse FETCH_HEAD^{{commit}})" = {qsha} ]'
-        if ref and not drive.FULL_SHA.fullmatch(ref):
-            fb = f"git fetch -q origin {shlex.quote(ref)} && git merge-base --is-ancestor {qsha}^{{commit}} FETCH_HEAD"
-            got = f"{{ {{ {direct}; }} || {{ {fb}; }}; }}"
-        else:
-            got = direct
-        fetch = f'{got} && git checkout -qf --detach {qsha} && [ "$(git rev-parse HEAD)" = {qsha} ]'
+        qsha, qbase, flags = shlex.quote(sha), shlex.quote(REVIEW_BASE), "-q --no-tags --update-shallow"
+        clear = 'rm -f "$(git rev-parse --git-path FETCH_HEAD)"'
+        head = (
+            f'{clear} && if [ "$(git rev-parse --is-shallow-repository)" = true ]; then '
+            f"git fetch {flags} --unshallow origin HEAD; else git fetch {flags} origin HEAD; fi && "
+            '_tip=$(git rev-parse --verify -q "FETCH_HEAD^{commit}") && [ -n "$_tip" ]'
+        )
+        probe = (
+            f'_p=$(mktemp -d) && {{ git -C "$_p" init -q && '
+            f'git -C "$_p" fetch -q --depth 1 --update-shallow "$(git remote get-url origin)" {qsha} && '
+            f'[ "$(git -C "$_p" rev-parse --verify -q "FETCH_HEAD^{{commit}}")" = {qsha} ]; '
+            '_rc=$?; rm -rf "$_p"; [ "$_rc" -eq 0 ]; }'
+        )
+        direct = (
+            f"{{ if git cat-file -e {qsha}^{{commit}} 2>/dev/null; then {probe}; else "
+            f"{clear} && git fetch {flags} origin {qsha} && "
+            f'[ "$(git rev-parse --verify -q "FETCH_HEAD^{{commit}}")" = {qsha} ]; fi; }}'
+        )
+        fb = (
+            f"{clear} && git fetch {flags} origin {shlex.quote(ref)} && "
+            f"git merge-base --is-ancestor {qsha}^{{commit}} FETCH_HEAD"
+            if ref and not drive.FULL_SHA.fullmatch(ref)
+            else ""
+        )
+        got = f"{{ {{ {direct}; }} || {{ {fb}; }}; }}" if fb else direct
+        base = (
+            f'_base=$(git merge-base "$_tip" {qsha}^{{commit}}) && [ -n "$_base" ] && '
+            'git rev-parse --verify -q "$_base^{commit}" >/dev/null && '
+            f'_rev=$(git rev-list "$_base..{qsha}") && '
+            '{ [ "$(git rev-parse --is-shallow-repository)" != true ] || [ -z "$_rev" ] || '
+            '! printf "%s\\n" "$_rev" | grep -Fxf "$(git rev-parse --git-path shallow)" >/dev/null; } && '
+            f'git update-ref {qbase} "$_base"'
+        )
+        fetch = (
+            f"git update-ref -d {qbase} && {head} && {got} && {base} && "
+            f'git checkout -qf --detach {qsha} && [ "$(git rev-parse HEAD)" = {qsha} ]'
+        )
         return f"{{ {at} && {fetch}; }} </dev/null && {{\n{command}\n}}"
     fetch = f"git fetch -q --depth 1 origin {shlex.quote(ref or 'HEAD')} && git checkout -q FETCH_HEAD"
     body = f"{{\n{command}\n}}" if any(c in command for c in ";\n|&") else command
@@ -683,6 +714,54 @@ async def local_checkout(
     return await checkout(id, target.clone, target.name, ref, sha=sha)
 
 
+async def fetch_default(repo_dir: Path) -> str | None:
+    g = ("git", "-C", str(repo_dir))
+    unsh = ("--unshallow",) if await spawned(*g, "rev-parse", "--is-shallow-repository") == (0, "true\n") else ()
+    into = f"refs/ccu/fetch/{uuid.uuid4().hex}"
+    try:
+        opts = ("-q", "--no-tags", "--no-write-fetch-head", "--refmap=", *unsh, "--update-shallow")
+        code, _ = await spawned(*g, "fetch", *opts, "origin", f"+HEAD:{into}")
+        c_tip, tip = await spawned(*g, "rev-parse", "--verify", "-q", f"{into}^{{commit}}") if not code else (1, "")
+    finally:
+        await spawned(*g, "update-ref", "-d", into)
+    return tip.strip() if not code and not c_tip and tip.strip() else None
+
+
+async def review_base(tree: Path, name: str, sha: str, *, tip: str | None = None) -> str:
+    async def git(*a: str) -> tuple[int, str]:
+        return await spawned("git", "-C", str(tree), *a)
+
+    if not (dtip := tip or await fetch_default(tree)):
+        raise drive.RevisionError(f"default branch HEAD is unavailable in {name}")
+    c_mb, mb = await git("merge-base", dtip, f"{sha}^{{commit}}")
+    base = mb.strip()
+    if c_mb or not base or await git("rev-parse", "--verify", "-q", f"{base}^{{commit}}") != (0, f"{base}\n"):
+        raise drive.RevisionError(f"verified merge base for {sha} against default branch is unavailable in {name}")
+    c_rl, commits = await git("rev-list", f"{base}..{sha}")
+    if c_rl:
+        raise drive.RevisionError(f"commit history for {base}..{sha} is incomplete in {name}")
+    if await git("rev-parse", "--is-shallow-repository") == (0, "true\n"):
+        c_sh, sh_path = await git("rev-parse", "--git-path", "shallow")
+        sh_file = tree / sh_path.strip()
+        shallows = set(sh_file.read_text().splitlines()) if not c_sh and sh_file.is_file() else set()
+        if set(commits.splitlines()) & shallows:
+            raise drive.RevisionError(f"shallow history for {base}..{sha} is incomplete in {name}")
+    if (await git("update-ref", REVIEW_BASE, base))[0]:
+        raise drive.RevisionError(f"failed to record {REVIEW_BASE} in {name}")
+    return base
+
+
+async def review_checkout(id: str, rev: Mapping[str, str]) -> Path:
+    repo_name, sha = rev["repo"], rev["sha"]
+    target = REPOS.get(repo_name) or next((r for k, r in REPOS.items() if k.lower() == repo_name.lower()), None)
+    dtip = await fetch_default(target.clone) if target and target.clone else None
+    if target and target.clone and not dtip:
+        raise drive.RevisionError(f"default branch HEAD is unavailable in {repo_name}")
+    tree = await local_checkout(id, repo_name, rev.get("branch"), sha=sha, for_what="isolated review")
+    await review_base(tree, repo_name, sha, tip=dtip)
+    return tree
+
+
 async def checkouts(id: str) -> list[Path]:
     return [await checkout(id, r.clone, r.name) for r in REPOS.values() if r.clone]
 
@@ -855,7 +934,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork, isolated=isolated
         )
         trees = (
-            [await local_checkout(id, rev["repo"], rev.get("branch"), sha=rev["sha"], for_what="isolated review")]
+            [await review_checkout(id, rev)]
             if isolated and rev and not sprite and not gate.exists()
             else await checkouts(id)
             if not isolated and not sprite and profile.get("checkout") and not gate.exists()
