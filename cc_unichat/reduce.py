@@ -757,18 +757,27 @@ def task(state: State, event: Event) -> Result:
 
 @on("task.stopped")
 def stop_task(state: State, event: Event) -> Result:
-    if not (task := state[event.subject]).open:
+    target, data, runs, more = state[event.subject], event.data, [], []
+    follow = "" if (parent := target.role == "parent") else str(data.get("followup") or "").strip()
+    fresh = bool(follow) and not any(t.needs.get("stop") == target.id for t in state.of(Task))
+    if not target.open and not fresh:
         return state, []
-    runs = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
-    lease = Wait(deadline=event.at + CHECK_LEASE)
-    stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
-    out = "answered" if (parent_task := task.role == "parent") else "stopped"
-    state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
-    left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
-    if parent_task or (state[task.lane].run is None and left):
-        state = deliver(state, task.lane, event, task.ask)
-    state, effects = settle(state, task.lane, event)
-    return state, [*effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+    if target.open:
+        runs = [r for r in state.live(Run) if r.about == target.id and r.role != "judge"]
+        lease = Wait(deadline=event.at + CHECK_LEASE)
+        stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
+        out = "answered" if parent else "stopped"
+        state = state.put(replace(target, wait=None, outcome=out, why=data["why"]), *stopped)
+    ask = state.subjects.get(target.ask)
+    if fresh:
+        aid = ask.id if isinstance(ask, Ask) and ask.open else f"ask-{event.seq}"
+        opened = () if aid == target.ask else (Ask(id=aid, wait=OWNER, words=follow, source=aid, lane=target.lane),)
+        tdata = {"brief": follow, "needs": {"stop": target.id}} | {k: data[k] for k in ("role", "repo") if data.get(k)}
+        state, more = task(state.put(*opened), replace(event, subject=aid, data=tdata))
+    elif parent or (state[target.lane].run is None and isinstance(ask, Ask) and ask.open and not waiting(state, ask)):
+        state = deliver(state, target.lane, event, target.ask)
+    state, effects = settle(state, target.lane, event)
+    return state, [*more, *effects, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 
 
 @on("judge:checkback")

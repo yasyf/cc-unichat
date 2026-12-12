@@ -397,9 +397,17 @@ def deliverable(ask: str, text: str) -> None:
 @main.command()
 @click.argument("task")
 @click.argument("why")
-def stop(task: str, why: str) -> None:
+@click.option("--followup", help="Queue follow-up work for this task's ask (BRIEF, or - from stdin).")
+@click.option("--role", type=click.Choice(TASK_ROLES), help="Assignee role for --followup (defaults to builder).")
+@click.option("--repo", help="The repository an implement follow-up changes, such as acme/app.")
+def stop(task: str, why: str, **kw: Any) -> None:
     """Stop a task your lane queued at once; its run never reads WHY. The owner does, so address them as "you"."""
-    send("task.stopped", task, why=why)
+    follow = click.open_file("-").read() if kw["followup"] == "-" else kw["followup"]
+    if (kw["role"] or kw["repo"]) and follow is None or follow is not None and not follow.strip():
+        raise click.UsageError("--followup must be non-empty (and is required with --role/--repo)")
+    if kw["role"] == "implement" and kw["repo"] is None:
+        raise click.UsageError("--role implement needs --repo, the repository whose Cursor environment runs it")
+    send("task.stopped", task, why=why, **{k: v for k, v in (kw | {"followup": follow}).items() if v is not None})
 
 
 @main.command()
