@@ -1238,3 +1238,581 @@ def test_held_judge_advice_run_does_not_block_capacity_wait_refill_or_refresh(ro
     assert len(retries) == 1 and retries[0].id != first_run
     assert retry.state[t_flaky].wait == until(retries[0].id)
     assert dangling(retry.state) == [] and stalled(retry.state) == []
+
+
+def _write_spool(path: Path, lines: list[str], exit_code: int | None = None, *, append: bool = False) -> Path:
+    recs = [{"type": "job.out", "text": line} for line in lines]
+    if exit_code is not None:
+        recs.append({"type": "result", "subtype": "success" if exit_code == 0 else "error", "exit": exit_code})
+    mode = "a" if append else "w"
+    with path.open(mode, encoding="utf-8") as fh:
+        for rec in recs:
+            fh.write(json.dumps(rec) + "\n")
+    return path
+
+
+def _live_task_run(state: State, task_id: str) -> str:
+    return next(r.id for r in state.live(Run) if r.about == task_id and r.role != "judge" and r.held is None)
+
+
+def test_box_lines_respects_fence_seq_and_current_attempt_across_rework_and_late_receipts(tmp_path: Path) -> None:
+    defn = {
+        "deliverable": "Checks follow current round output across rework boundaries",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "builder",
+                "brief": "Implement change",
+                "criteria": ["Both checks pass"],
+                "checks": [
+                    {"id": "c1", "command": "echo c1"},
+                    {"id": "c2", "command": "echo c2"},
+                ],
+                "max_rework": 2,
+            },
+        ],
+    }
+    story = two_pool_story(caps=10, job_caps=10)
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    w, c1, c2 = f"task-{s}.impl", f"task-{s}.impl.check.c1", f"task-{s}.impl.check.c2"
+
+    # Round 0: c1 passes, c2 fails -> rework fences work, c1, and c2.
+    story("run.ended", _live_task_run(story.state, w), outcome="ok", result="art-r0")
+    r0_c1 = _live_task_run(story.state, c1)
+    s0_c1 = _write_spool(tmp_path / "r0-c1.jsonl", ["r0 c1 ok"], exit_code=0)
+    story("run.started", r0_c1, host="bx-1", workspace="w-1", stream=str(s0_c1))
+    story("run.ended", r0_c1, outcome="ok", result="r0 c1 ok")
+    seen_c1: run.Read = {}
+    assert run.box_lines(story.state, c1, seen_c1) == (["r0 c1 ok"], 0)
+
+    r0_c2 = _live_task_run(story.state, c2)
+    s0_c2 = _write_spool(tmp_path / "r0-c2.jsonl", ["r0 c2 fail"], exit_code=2)
+    story("run.started", r0_c2, host="bx-2", workspace="w-2", stream=str(s0_c2))
+    story("run.ended", r0_c2, outcome="failed", result="r0 c2 fail")
+
+    # Before Round 1 starts: neither previously passed c1 nor previously failed c2 returns Round 0's output or exit.
+    assert story.state[c1].open and story.state[c2].open
+    assert story.state[c1].needs["fence_seq"] > 0 and story.state[c2].needs["fence_seq"] > 0
+    assert run.box_lines(story.state, c1, seen_c1) == ([], None)
+    assert run.box_lines(story.state, c1, {}) == ([], None)
+    assert run.box_lines(story.state, c2, {}) == ([], None)
+
+    # Round 1: c1 starts, loses first run (intra-round retry), then retries and completes ok.
+    story("run.ended", _live_task_run(story.state, w), outcome="ok", result="art-r1")
+    r1_c1_lost = _live_task_run(story.state, c1)
+    s1_c1_lost = _write_spool(tmp_path / "r1-c1-lost.jsonl", ["r1 c1 try1"])
+    story("run.started", r1_c1_lost, host="bx-3", workspace="w-3", stream=str(s1_c1_lost))
+    assert run.box_lines(story.state, c1, seen_c1) == (["r1 c1 try1"], None)
+
+    story("run.ended", r1_c1_lost, outcome="lost", result="box died")
+    r1_c1_ok = _live_task_run(story.state, c1)
+    s1_c1_ok = _write_spool(tmp_path / "r1-c1-ok.jsonl", ["r1 c1 try2"])
+    story("run.started", r1_c1_ok, host="bx-4", workspace="w-4", stream=str(s1_c1_ok))
+    assert run.box_lines(story.state, c1, seen_c1) == (
+        ["r1 c1 try1", f"ccu box: {r1_c1_lost} ended lost: box died", "r1 c1 try2"],
+        None,
+    )
+
+    _write_spool(s1_c1_ok, ["r1 c1 done"], exit_code=0, append=True)
+    story("run.ended", r1_c1_ok, outcome="ok", result="r1 c1 done")
+    assert run.box_lines(story.state, c1, seen_c1) == (
+        ["r1 c1 try1", f"ccu box: {r1_c1_lost} ended lost: box died", "r1 c1 try2", "r1 c1 done"],
+        0,
+    )
+
+    # Round 1: c2 runs and fails again -> Round 2 fences both c1 and c2 again.
+    r1_c2 = _live_task_run(story.state, c2)
+    s1_c2 = _write_spool(tmp_path / "r1-c2.jsonl", ["r1 c2 fail"], exit_code=4)
+    story("run.started", r1_c2, host="bx-5", workspace="w-5", stream=str(s1_c2))
+    assert run.box_lines(story.state, c2, {}) == (["r1 c2 fail"], None)
+    story("run.ended", r1_c2, outcome="failed", result="r1 c2 fail")
+    assert run.box_lines(story.state, c1, {}) == ([], None)
+    assert run.box_lines(story.state, c2, {}) == ([], None)
+
+    # Round 2: c1 passes, c2 fails and exhausts max_rework=2 -> rejected; reader returns Round 2 only.
+    story("run.ended", _live_task_run(story.state, w), outcome="ok", result="art-r2")
+    r2_c1 = _live_task_run(story.state, c1)
+    s2_c1 = _write_spool(tmp_path / "r2-c1.jsonl", ["r2 c1 ok"], exit_code=0)
+    story("run.started", r2_c1, host="bx-6", workspace="w-6", stream=str(s2_c1))
+    story("run.ended", r2_c1, outcome="ok", result="r2 c1 ok")
+    r2_c2 = _live_task_run(story.state, c2)
+    s2_c2 = _write_spool(tmp_path / "r2-c2.jsonl", ["r2 c2 exhausted"], exit_code=7)
+    story("run.started", r2_c2, host="bx-7", workspace="w-7", stream=str(s2_c2))
+    story("run.ended", r2_c2, outcome="failed", result="r2 c2 exhausted")
+    assert story.state[c2].outcome == "rejected"
+    assert run.box_lines(story.state, c1, {}) == (["r2 c1 ok"], 0)
+    assert run.box_lines(story.state, c2, {}) == (["r2 c2 exhausted"], 7)
+
+    # Late stale receipts (open fenced run, late run.started, late run.ended) never leak into current round.
+    stale_story = two_pool_story(caps=10, job_caps=10)
+    stale_story("kind.defined", "lane-a", name="k", worker="builder", checks=[{"id": "c1", "command": "echo v1"}])
+    stale_story(
+        "drive.started",
+        "lane-a",
+        drive={"deliverable": "Late receipt isolation", "items": [{"id": "a", "kind": "k", "brief": "do a"}]},
+    )
+    ds = stale_story.state.seq
+    aw, ac1 = f"task-{ds}.a", f"task-{ds}.a.check.c1"
+    stale_story("run.ended", _live_task_run(stale_story.state, aw), outcome="ok", result="a0")
+    r_old = _live_task_run(stale_story.state, ac1)
+    # Fence ac1 via kind update while r_old has not yet reported run.started.
+    stale_story("kind.defined", "lane-a", name="k", worker="builder", checks=[{"id": "c1", "command": "echo v2"}])
+    assert stale_story.state[ac1].needs["fence_seq"] > 0
+    s_old = _write_spool(tmp_path / "stale-old.jsonl", ["stale v1 line"], exit_code=0)
+    # Late run.started arrives after fence_seq: still fenced, must not leak.
+    stale_story("run.started", r_old, host="bx-old", workspace="w-old", stream=str(s_old))
+    assert run.box_lines(stale_story.state, ac1, {}) == ([], None)
+    # Late run.ended arrives after fence_seq: still fenced, must not leak or emit ended banner.
+    stale_story("run.ended", r_old, outcome="ok", result="stale v1 line")
+    r_cur = next(r.id for r in stale_story.state.live(Run) if r.about == ac1 and r.id != r_old)
+    assert run.box_lines(stale_story.state, ac1, {}) == ([], None)
+    s_cur = _write_spool(tmp_path / "cur-v2.jsonl", ["current v2 line"], exit_code=0)
+    stale_story("run.started", r_cur, host="bx-cur", workspace="w-cur", stream=str(s_cur))
+    assert run.box_lines(stale_story.state, ac1, {}) == (["current v2 line"], None)
+    stale_story("run.ended", r_cur, outcome="ok", result="current v2 line")
+    assert run.box_lines(stale_story.state, ac1, {}) == (["current v2 line"], 0)
+
+    # Ordinary non-check box job follow behavior (retried lost run -> ok/failed, and stopped job) is preserved.
+    plain_story = two_pool_story(caps=10, job_caps=10)
+    plain_story("task", "ask-2", brief="plain job", role=JOB, needs={"command": "echo hi", "host": BOX})
+    pt = f"task-{plain_story.state.seq}"
+    p1 = _live_task_run(plain_story.state, pt)
+    sp1 = _write_spool(tmp_path / "plain-1.jsonl", ["plain try1"])
+    plain_story("run.started", p1, host="bx-p1", workspace="w-p1", stream=str(sp1))
+    plain_story("run.ended", p1, outcome="lost", result="dropped")
+    p2 = _live_task_run(plain_story.state, pt)
+    sp2 = _write_spool(tmp_path / "plain-2.jsonl", ["plain try2"], exit_code=3)
+    plain_story("run.started", p2, host="bx-p2", workspace="w-p2", stream=str(sp2))
+    assert run.box_lines(plain_story.state, pt, {}) == (
+        ["plain try1", f"ccu box: {p1} ended lost: dropped", "plain try2"],
+        None,
+    )
+    plain_story("run.ended", p2, outcome="failed", result="plain try2")
+    assert run.box_lines(plain_story.state, pt, {}) == (
+        ["plain try1", f"ccu box: {p1} ended lost: dropped", "plain try2"],
+        3,
+    )
+
+    # Current-attempt cut also prevents an earlier ok/failed run from leaking if a task is open or has a later run.
+    s_cur1 = _write_spool(tmp_path / "cut-1.jsonl", ["attempt 1"], exit_code=0)
+    s_cur2 = _write_spool(tmp_path / "cut-2.jsonl", ["attempt 2"], exit_code=5)
+    t_open = Task(id="task-50", wait=until("run-52"), ask="ask-2", brief="reopened", lane="lane-a", role=JOB)
+    r_prev = Run(id="run-51", wait=None, role=JOB, about="task-50", lane="lane-a", outcome="ok", stream=str(s_cur1))
+    r_next_open = Run(id="run-52", wait=until("task-50"), role=JOB, about="task-50", lane="lane-a", stream=str(s_cur2))
+    r_next_done = Run(
+        id="run-52", wait=None, role=JOB, about="task-50", lane="lane-a", outcome="failed", stream=str(s_cur2)
+    )
+    t_closed = Task(id="task-50", wait=None, ask="ask-2", brief="reopened", lane="lane-a", role=JOB, outcome="failed")
+    assert run.box_lines(State().put(t_open, r_prev), "task-50", {}) == ([], None)
+    assert run.box_lines(State().put(t_open, r_prev, r_next_open), "task-50", {}) == (["attempt 2"], None)
+    assert run.box_lines(State().put(t_closed, r_prev, r_next_done), "task-50", {}) == (["attempt 2"], 5)
+
+
+async def test_web_box_and_dashboard_respect_rework_fence_across_restart_and_keep_historical_run_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spools = tmp_path / "spools"
+    spools.mkdir()
+    db_path = tmp_path / "rework-box.db"
+
+    async def stub_start(id: str, effect: Effect, state: State) -> Outcome:
+        rid = effect.data["run"]
+        about = effect.data["about"]
+        stream = spools / f"{rid}.jsonl"
+        if effect.data["role"] == "builder" and about.endswith(".impl"):
+            stream.write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {"content": [{"type": "text", "text": f"worker step for {rid}"}]},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        else:
+            stream.touch()
+        return "run.started", rid, {"host": f"m-{rid}", "workspace": f"w-{about}", "stream": str(stream)}
+
+    async def stub_noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "host.woke", effect.data.get("run", id), {}
+
+    execs = {
+        **EXECUTORS,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "title": title,
+        "run.start": stub_start,
+        "run.follow": stub_noop,
+        "run.check": stub_noop,
+        "run.stop": stub_noop,
+        "host.release": stub_noop,
+    }
+    monkeypatch.setattr(web, "run", lambda *a: asyncio.sleep(0, result=json.dumps({"Node": {"Name": "w-caller.ts"}})))
+
+    def post_box(w_srv: web.Web, body: dict[str, Any], writer: BufWriter) -> asyncio.Task[None]:
+        payload = json.dumps(body).encode()
+        req = f"POST /box HTTP/1.1\r\nHost: x\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload
+        reader = asyncio.StreamReader()
+        reader.feed_data(req)
+        reader.feed_eof()
+        return asyncio.create_task(w_srv.handle(reader, writer, local=False))  # type: ignore[arg-type]
+
+    async def get_api(w_srv: web.Web, path: str) -> tuple[bytes, dict[str, Any]]:
+        req = f"GET {path} HTTP/1.1\r\nHost: x\r\nX-CCU-Token: {w_srv.token}\r\n\r\n".encode()
+        reader, writer = asyncio.StreamReader(), BufWriter()
+        reader.feed_data(req)
+        reader.feed_eof()
+        await w_srv.handle(reader, writer, local=True)  # type: ignore[arg-type]
+        head, _, raw = writer.buf.partition(b"\r\n\r\n")
+        return head.splitlines()[0], json.loads(raw)
+
+    d = Daemon(Log(db_path), execs)
+    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10, "job_caps": 10})
+    d.submit("owner.said", "C1/1.0", {"text": "run checks", "channel": "C1"})
+    await settle(d)
+    d.submit("run.ended", "run-3", {"outcome": "ok"})
+    d.submit("task", "ask-2", {"brief": "caller", "role": "builder", "repo": "yasyf/cc-unichat"})
+    caller_task = f"task-{d.state.seq}"
+    await settle(d)
+    ws = d.state[_live_task_run(d.state, caller_task)].workspace
+    monkeypatch.setattr(web, "run", lambda *a: asyncio.sleep(0, result=json.dumps({"Node": {"Name": f"{ws}.ts"}})))
+
+    defn = {
+        "deliverable": "Dashboard box follow stays round-aligned across rework and restart",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "builder",
+                "brief": "Build it",
+                "criteria": ["Both checks pass"],
+                "checks": [
+                    {"id": "c1", "command": "echo c1"},
+                    {"id": "c2", "command": "echo c2"},
+                ],
+                "max_rework": 2,
+            }
+        ],
+    }
+    d.submit("drive.started", "lane-a", {"drive": defn})
+    ds = d.state.seq
+    w_task, c1, c2 = f"task-{ds}.impl", f"task-{ds}.impl.check.c1", f"task-{ds}.impl.check.c2"
+    await settle(d)
+
+    # Round 0: work ok, c1 passes, c2 fails -> rework reopens work, c1, c2.
+    r0_w = _live_task_run(d.state, w_task)
+    d.submit("run.ended", r0_w, {"outcome": "ok", "result": "art-r0"})
+    await settle(d)
+    r0_c1 = _live_task_run(d.state, c1)
+    _write_spool(Path(d.state[r0_c1].stream), ["r0 c1 ok"], exit_code=0)
+    d.submit("run.ended", r0_c1, {"outcome": "ok", "result": "r0 c1 ok"})
+    await settle(d)
+    r0_c2 = _live_task_run(d.state, c2)
+    _write_spool(Path(d.state[r0_c2].stream), ["r0 c2 fail"], exit_code=2)
+    d.submit("run.ended", r0_c2, {"outcome": "failed", "result": "r0 c2 fail"})
+    await settle(d)
+
+    w_srv = web.Web(d)
+    # Before Round 1 starts: following either previously passed c1 or previously failed c2 must NOT return Round 0.
+    f_c1, f_c2 = BufWriter(), BufWriter()
+    t_c1 = post_box(w_srv, {"task": c1, "lines": 0}, f_c1)
+    t_c2 = post_box(w_srv, {"task": c2, "lines": 0}, f_c2)
+    await asyncio.sleep(0.05)
+    assert not t_c1.done() and not t_c2.done()
+    assert f_c1.buf.decode().endswith(f"ccu box: following {c1}\n")
+    assert f_c2.buf.decode().endswith(f"ccu box: following {c2}\n")
+    t_c1.cancel()
+    t_c2.cancel()
+    for t in (t_c1, t_c2):
+        with pytest.raises(asyncio.CancelledError):
+            await t
+
+    # Restart daemon before Round 1 check runs: fence_seq persists from SQLite, followers still wait.
+    d.log.db.close()
+    d2 = Daemon(Log(db_path), execs)
+    w_srv2 = web.Web(d2)
+    d2.started()
+    assert d2.state[c1].needs["fence_seq"] > 0 and d2.state[c2].needs["fence_seq"] > 0
+
+    f2_c1 = BufWriter()
+    t2_c1 = post_box(w_srv2, {"task": c1, "lines": 0}, f2_c1)
+    await asyncio.sleep(0.05)
+    assert not t2_c1.done() and b"r0 c1 ok" not in f2_c1.buf and b"exit 0" not in f2_c1.buf
+
+    # Round 1 work finishes -> c1 starts and streams line 1, then follower drops across another daemon restart.
+    r1_w = _live_task_run(d2.state, w_task)
+    d2.submit("run.ended", r1_w, {"outcome": "ok", "result": "art-r1"})
+    await settle(d2)
+    r1_c1 = _live_task_run(d2.state, c1)
+    _write_spool(Path(d2.state[r1_c1].stream), ["r1 c1 line1"])
+    for _ in range(40):
+        if b"r1 c1 line1\n" in f2_c1.buf:
+            break
+        await asyncio.sleep(0.02)
+    assert b"r1 c1 line1\n" in f2_c1.buf and b"r0 c1 ok" not in f2_c1.buf and not t2_c1.done()
+    t2_c1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t2_c1
+
+    # Restart mid-Round-1: hold while not ready, then resume from lines=1 and receive line 2 + exit 0.
+    d2.log.db.close()
+    d3 = Daemon(Log(db_path), execs)
+    d3.ready = False
+    w_srv3 = web.Web(d3)
+    f3_c1 = BufWriter()
+    t3_c1 = post_box(w_srv3, {"task": c1, "lines": 1}, f3_c1)
+    await asyncio.sleep(0.05)
+    assert not t3_c1.done() and f3_c1.buf == b""
+    d3.ready = True
+    d3.started()
+    _write_spool(Path(d3.state[r1_c1].stream), ["r1 c1 line2"], exit_code=0, append=True)
+    d3.submit("run.ended", r1_c1, {"outcome": "ok", "result": "r1 c1 done"})
+    await asyncio.wait_for(t3_c1, timeout=5.0)
+    assert f3_c1.buf.decode().endswith(f"ccu box: following {c1}\nr1 c1 line2\nexit 0\n")
+
+    # Reading finished c1 from lines=0 returns Round 1 only, never Round 0.
+    whole_c1 = BufWriter()
+    await asyncio.wait_for(post_box(w_srv3, {"task": c1, "lines": 0}, whole_c1), timeout=5.0)
+    assert whole_c1.buf.decode().endswith(f"ccu box: following {c1}\nr1 c1 line1\nr1 c1 line2\nexit 0\n")
+
+    # Follow c2 across Round 1 -> Round 2 rework while connected: sent resets cleanly so Round 2's 1 line is not lost.
+    await settle(d3)
+    r1_c2 = _live_task_run(d3.state, c2)
+    f3_c2 = BufWriter()
+    t3_c2 = post_box(w_srv3, {"task": c2, "lines": 0}, f3_c2)
+    _write_spool(Path(d3.state[r1_c2].stream), ["r1 c2 a", "r1 c2 b"], exit_code=3)
+    for _ in range(40):
+        if b"r1 c2 b\n" in f3_c2.buf:
+            break
+        await asyncio.sleep(0.02)
+    assert b"r1 c2 b\n" in f3_c2.buf and b"r0 c2 fail" not in f3_c2.buf
+    d3.submit("run.ended", r1_c2, {"outcome": "failed", "result": "r1 c2 fail"})
+    await settle(d3)
+    await asyncio.sleep(0.05)
+    assert not t3_c2.done() and b"exit 3" not in f3_c2.buf
+
+    # Round 2 runs through work -> c1 -> c2 (passes with only 1 line, fewer than Round 1's 2 lines).
+    d3.submit("run.ended", _live_task_run(d3.state, w_task), {"outcome": "ok", "result": "art-r2"})
+    await settle(d3)
+    r2_c1 = _live_task_run(d3.state, c1)
+    _write_spool(Path(d3.state[r2_c1].stream), ["r2 c1 ok"], exit_code=0)
+    d3.submit("run.ended", r2_c1, {"outcome": "ok", "result": "r2 c1 ok"})
+    await settle(d3)
+    r2_c2 = _live_task_run(d3.state, c2)
+    _write_spool(Path(d3.state[r2_c2].stream), ["r2 c2 only"], exit_code=0)
+    d3.submit("run.ended", r2_c2, {"outcome": "ok", "result": "r2 c2 only"})
+    await asyncio.wait_for(t3_c2, timeout=5.0)
+    assert f3_c2.buf.decode().endswith("r2 c2 only\nexit 0\n")
+
+    # Explicit historical run lookup on the dashboard still returns Round 0 runs and steps after restart.
+    st_r0_c1, row_r0_c1 = await get_api(w_srv3, f"/api/item/{r0_c1}")
+    st_r0_c2, row_r0_c2 = await get_api(w_srv3, f"/api/item/{r0_c2}")
+    st_steps_w, steps_w = await get_api(w_srv3, f"/api/run/{r0_w}/steps?after=0")
+    st_steps_c1, steps_c1 = await get_api(w_srv3, f"/api/run/{r0_c1}/steps?after=0")
+    assert st_r0_c1 == b"HTTP/1.1 200 OK" and row_r0_c1["id"] == r0_c1 and row_r0_c1["outcome"] == "ok"
+    assert row_r0_c1["result"] == "r0 c1 ok" and row_r0_c1["has_steps"] is True
+    assert st_r0_c2 == b"HTTP/1.1 200 OK" and row_r0_c2["id"] == r0_c2 and row_r0_c2["outcome"] == "failed"
+    assert st_steps_w == b"HTTP/1.1 200 OK" and any(r0_w in s["description"] for s in steps_w["steps"])
+    assert st_steps_c1 == b"HTTP/1.1 200 OK" and steps_c1 == {"steps": [], "next": None}
+    d3.log.db.close()
+
+
+async def test_web_box_follower_wakes_and_exits_when_reopened_check_closes_without_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spools = tmp_path / "spools"
+    spools.mkdir()
+
+    async def stub_start(id: str, effect: Effect, state: State) -> Outcome:
+        rid, about = effect.data["run"], effect.data["about"]
+        stream = spools / f"{rid}.jsonl"
+        stream.touch()
+        return "run.started", rid, {"host": f"m-{rid}", "workspace": f"w-{about}", "stream": str(stream)}
+
+    async def stub_noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "host.woke", effect.data.get("run", id), {}
+
+    execs = {
+        **EXECUTORS,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "title": title,
+        "run.start": stub_start,
+        "run.follow": stub_noop,
+        "run.check": stub_noop,
+        "run.stop": stub_noop,
+        "host.release": stub_noop,
+    }
+    monkeypatch.setattr(web, "run", lambda *a: asyncio.sleep(0, result=json.dumps({"Node": {"Name": "w-caller.ts"}})))
+
+    d = Daemon(Log(tmp_path / "close.db"), execs)
+    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10, "job_caps": 10})
+    d.submit("owner.said", "C1/1.0", {"text": "run checks", "channel": "C1"})
+    await settle(d)
+    d.submit("run.ended", "run-3", {"outcome": "ok"})
+    d.submit("task", "ask-2", {"brief": "caller", "role": "builder", "repo": "yasyf/cc-unichat"})
+    caller_task = f"task-{d.state.seq}"
+    await settle(d)
+    ws = d.state[_live_task_run(d.state, caller_task)].workspace
+    monkeypatch.setattr(web, "run", lambda *a: asyncio.sleep(0, result=json.dumps({"Node": {"Name": f"{ws}.ts"}})))
+
+    defn = {
+        "deliverable": "Follower wakes if reopened check closes without running",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "builder",
+                "brief": "Build it",
+                "checks": [{"id": "c1", "command": "echo c1"}, {"id": "c2", "command": "echo c2"}],
+                "max_rework": 1,
+            }
+        ],
+    }
+    d.submit("drive.started", "lane-a", {"drive": defn})
+    ds = d.state.seq
+    w_task, c1, c2 = f"task-{ds}.impl", f"task-{ds}.impl.check.c1", f"task-{ds}.impl.check.c2"
+    await settle(d)
+
+    # Round 0: c1 passes, c2 fails -> rework reopens w_task, c1, c2.
+    d.submit("run.ended", _live_task_run(d.state, w_task), {"outcome": "ok", "result": "art-r0"})
+    await settle(d)
+    r0_c1 = _live_task_run(d.state, c1)
+    _write_spool(Path(d.state[r0_c1].stream), ["r0 c1 ok"], exit_code=0)
+    d.submit("run.ended", r0_c1, {"outcome": "ok", "result": "r0 c1 ok"})
+    await settle(d)
+    r0_c2 = _live_task_run(d.state, c2)
+    _write_spool(Path(d.state[r0_c2].stream), ["r0 c2 fail"], exit_code=2)
+    d.submit("run.ended", r0_c2, {"outcome": "failed", "result": "r0 c2 fail"})
+    await settle(d)
+
+    w_srv = web.Web(d)
+    payload = json.dumps({"task": c1, "lines": 0}).encode()
+    req = f"POST /box HTTP/1.1\r\nHost: x\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload
+    reader, writer = asyncio.StreamReader(), BufWriter()
+    reader.feed_data(req)
+    reader.feed_eof()
+    follow_task = asyncio.create_task(w_srv.handle(reader, writer, local=False))  # type: ignore[arg-type]
+    await asyncio.sleep(0.05)
+    assert not follow_task.done()
+
+    # Round 1 work fails -> close_children closes c1 without running; follower must wake and exit 1 (not Round 0's 0).
+    d.submit("run.ended", _live_task_run(d.state, w_task), {"outcome": "failed", "result": "build broken"})
+    await asyncio.wait_for(follow_task, timeout=5.0)
+    assert writer.buf.decode().endswith(f"ccu box: following {c1}\nexit 1\n")
+    assert b"r0 c1 ok" not in writer.buf
+    d.log.db.close()
+
+
+async def test_web_box_ignores_late_stale_receipts_and_fenced_open_spools_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spools = tmp_path / "spools"
+    spools.mkdir()
+    db_path = tmp_path / "late-stale.db"
+    defer_runs: set[str] = set()
+
+    async def stub_start(id: str, effect: Effect, state: State) -> Outcome:
+        rid, about = effect.data["run"], effect.data["about"]
+        if about in defer_runs:
+            return "host.woke", rid, {}
+        stream = spools / f"{rid}.jsonl"
+        stream.touch()
+        return "run.started", rid, {"host": f"m-{rid}", "workspace": f"w-{about}", "stream": str(stream)}
+
+    async def stub_noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "host.woke", effect.data.get("run", id), {}
+
+    execs = {
+        **EXECUTORS,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "title": title,
+        "run.start": stub_start,
+        "run.follow": stub_noop,
+        "run.check": stub_noop,
+        "run.stop": stub_noop,
+        "host.release": stub_noop,
+    }
+    d = Daemon(Log(db_path), execs)
+    d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10, "job_caps": 10})
+    d.submit("owner.said", "C1/1.0", {"text": "late receipts", "channel": "C1"})
+    await settle(d)
+    d.submit("run.ended", "run-3", {"outcome": "ok"})
+    d.submit("task", "ask-2", {"brief": "caller", "role": "builder", "repo": "yasyf/cc-unichat"})
+    caller_task = f"task-{d.state.seq}"
+    await settle(d)
+    ws = d.state[_live_task_run(d.state, caller_task)].workspace
+    monkeypatch.setattr(web, "run", lambda *a: asyncio.sleep(0, result=json.dumps({"Node": {"Name": f"{ws}.ts"}})))
+
+    d.submit(
+        "kind.defined", "lane-a", {"name": "k", "worker": "builder", "checks": [{"id": "c1", "command": "echo v1"}]}
+    )
+    d.submit(
+        "drive.started",
+        "lane-a",
+        {
+            "drive": {
+                "deliverable": "Late stale receipts over Web.box",
+                "items": [{"id": "a", "kind": "k", "brief": "a"}],
+            }
+        },
+    )
+    ds = d.state.seq
+    aw, ac1 = f"task-{ds}.a", f"task-{ds}.a.check.c1"
+    await settle(d)
+    defer_runs.add(ac1)
+    d.submit("run.ended", _live_task_run(d.state, aw), {"outcome": "ok", "result": "a0"})
+    await settle(d)
+    r_old = _live_task_run(d.state, ac1)
+
+    # Fence ac1 via kind update while r_old is still unstarted; defer the new run's start too.
+    d.submit(
+        "kind.defined", "lane-a", {"name": "k", "worker": "builder", "checks": [{"id": "c1", "command": "echo v2"}]}
+    )
+    await settle(d)
+    r_new = next(r.id for r in d.state.live(Run) if r.about == ac1 and r.id != r_old)
+
+    # Restart daemon before late stale receipts arrive.
+    d.log.db.close()
+    d2 = Daemon(Log(db_path), execs)
+    w_srv = web.Web(d2)
+    d2.started()
+
+    payload = json.dumps({"task": ac1, "lines": 0}).encode()
+    req = f"POST /box HTTP/1.1\r\nHost: x\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload
+    reader, writer = asyncio.StreamReader(), BufWriter()
+    reader.feed_data(req)
+    reader.feed_eof()
+    follow_task = asyncio.create_task(w_srv.handle(reader, writer, local=False))  # type: ignore[arg-type]
+    await asyncio.sleep(0.05)
+    assert not follow_task.done()
+
+    # Late run.started attaches spool to fenced r_old and writes lines: follower must ignore both spool and exit.
+    s_old = _write_spool(spools / f"{r_old}.jsonl", ["stale r_old line1"])
+    d2.submit("run.started", r_old, {"host": "bx-old", "workspace": "w-old", "stream": str(s_old)})
+    _write_spool(s_old, ["stale r_old line2"], exit_code=0, append=True)
+    await asyncio.sleep(0.05)
+    assert not follow_task.done() and b"stale r_old" not in writer.buf and b"exit 0" not in writer.buf
+
+    # Start current attempt r_new, stream line 1, then deliver late run.ended for fenced r_old mid-run.
+    s_new = _write_spool(spools / f"{r_new}.jsonl", ["fresh r_new line1"])
+    d2.submit("run.started", r_new, {"host": "bx-new", "workspace": "w-new", "stream": str(s_new)})
+    for _ in range(40):
+        if b"fresh r_new line1\n" in writer.buf:
+            break
+        await asyncio.sleep(0.02)
+    d2.submit("run.ended", r_old, {"outcome": "failed", "result": "stale r_old boom"})
+    await asyncio.sleep(0.05)
+    assert not follow_task.done() and b"stale r_old" not in writer.buf and b"exit " not in writer.buf
+
+    # Finish current attempt r_new: follower gets ONLY r_new lines and exit 0.
+    _write_spool(s_new, ["fresh r_new line2"], exit_code=0, append=True)
+    d2.submit("run.ended", r_new, {"outcome": "ok", "result": "fresh r_new done"})
+    await asyncio.wait_for(follow_task, timeout=5.0)
+    assert writer.buf.decode().endswith(f"ccu box: following {ac1}\nfresh r_new line1\nfresh r_new line2\nexit 0\n")
+    assert b"stale r_old" not in writer.buf
+    d2.log.db.close()
