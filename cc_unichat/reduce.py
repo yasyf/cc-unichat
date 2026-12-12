@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import CURSOR, JOB, blockers, capped, deps, holds, host, queued, run_fenced, running, seq
+from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -98,6 +98,27 @@ def owning(state: State, id: str) -> Ask | None:
 def lane_of(state: State, id: str) -> str | None:
     subject = state.subjects.get(id)
     return subject.id if isinstance(subject, Lane) else getattr(subject, "lane", None)
+
+
+def lane_of_run(state: State, run: Run) -> str | None:
+    return run.lane or lane_of(state, run.about)
+
+
+def lane_stopped(state: State, id: str | None) -> bool:
+    return bool(id and isinstance(ln := state.subjects.get(id), Lane) and ln.stopped is not None)
+
+
+def surviving_fallback(state: State, lane_id: str) -> str:
+    cur, seen = lane_id, set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        ln = state.subjects.get(cur)
+        if not isinstance(ln, Lane):
+            break
+        if ln.stopped is None:
+            return cur
+        cur = ln.parent or ""
+    return MAIN
 
 
 def post_key(post: Post) -> tuple[int, int, float, str]:
@@ -312,16 +333,22 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str,
 def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
     state = state.put(replace(post, wait=None, returned=tuple(why) if not post.ref else post.returned))
     ask, lane = owning(state, post.about), lane_of(state, post.about)
+    if lane_stopped(state, lane):
+        return state, []
     if ask and ask.lane in state.subjects and (ask.open or (post.done and not post.ref)):
         return reopen(state, event, ask)
     return settle(deliver(state, lane, event), lane, event) if lane and lane in state.subjects else (state, [])
 
 
 def reopen(state: State, event: Event, ask: Ask) -> Result:
+    if lane_stopped(state, ask.lane):
+        return state, []
     return settle(deliver(state.put(replace(ask, front=None, wait=OWNER)), ask.lane, event, ask.id), ask.lane, event)
 
 
 def deliver(state: State, lane: str, ev: Event, ask: str | None = None, wake: bool = True, live: bool = False) -> State:
+    if lane_stopped(state, lane):
+        return state
     about = state[lane]
     if live and (run := state.subjects.get(about.run or "")) and run.open:
         inbox = run.inbox if ev.seq in run.inbox else (*run.inbox, ev.seq)
@@ -370,12 +397,18 @@ def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
 
 
 def task_stopped(state: State, run: Run) -> bool:
-    return (isinstance(about := state.subjects.get(run.about), Task) and not about.open) or run_fenced(state, run)
+    return (
+        (isinstance(about := state.subjects.get(run.about), Task) and not about.open)
+        or run_fenced(state, run)
+        or lane_stopped(state, lane_of_run(state, run))
+    )
 
 
 def stopped_outcome(state: State, run: Run) -> dict[str, str]:
     if isinstance(task := state.subjects.get(run.about), Task) and not task.open and task.outcome == "stopped":
         return {"outcome": "stopped", "result": f"stopped: {task.why}"}
+    if isinstance(ln := state.subjects.get(lane_of_run(state, run) or ""), Lane) and ln.stopped is not None:
+        return {"outcome": "stopped", "result": f"stopped: {ln.stopped}"}
     return {}
 
 
@@ -412,6 +445,8 @@ def unanswered(state: State, post: Post) -> list[Ask]:
 
 def settle(state: State, lane_id: str, event: Event) -> Result:
     """Wake the lane if it has news, then wait each ask on what is open under it, or on the owner once nothing is."""
+    if lane_stopped(state, lane_id):
+        return state, []
     asks, effects, lane = [a for a in state.live(Ask) if a.lane == lane_id and a.front is None], [], state[lane_id]
     if lane.run is None and lane.pending:
         run_id = f"run-{event.seq}.{lane_id}" if f"run-{event.seq}" in state.subjects else f"run-{event.seq}"
@@ -435,6 +470,12 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     if data.get("channel") and lane.channel.startswith(WEB):
         lane = replace(lane, channel=data["channel"])
     ask = replace(ask, project=data.get("project"), priorities=tuple(data.get("priorities", ())))
+    if lane.stopped is not None:
+        if owner_ask(state, ask) and ask.source != ask.id:
+            target = surviving_fallback(state, lane_id)
+            note = ask.brief or f"({lane_id} is stopped: {lane.stopped})"
+            return route(state, event, replace(ask, brief=note), target)
+        return state.put(lane, replace(ask, lane=lane_id, front=None, wait=None, stopped=lane.stopped)), []
     if lane.run and ask.source != ask.id and ask.source not in state.subjects:
         run, effect = start(event, "side", ask.id, lane_id, events=[seq(ask.id)], fork=lane.run)
         told = replace(live := state[lane.run], inbox=(*live.inbox, seq(ask.id)))
@@ -616,6 +657,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
     match run.role:
         case "side":
             ask = state[run.about]
+            if lane_stopped(state, run.lane):
+                return (state.put(replace(ask, front=None)) if ask.front == run.id else state), []
             done = {p.id for p in state.live(Post) if p.about == ask.id and p.done}
             if ask.open and not done:
                 return reopen(state, event, ask)
@@ -623,6 +666,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             return deliver(state, run.lane, event, wake=False), []
         case "owner":
             state = state.put(replace(state[run.lane], run=None))
+            if lane_stopped(state, run.lane):
+                return state, []
             for s in (s for s in run.inbox[run.read :] if s in run.wakes or f"ask-{s}" not in state.subjects):
                 state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
             return settle(retried(state, event, run), run.lane, event)
@@ -690,7 +735,21 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                         state, more_c = complete_task(state, event, task, outcome)
                         effects += more_c
             state, more = schedule(state, event)
-            if run.stream is None or not holds(run) or kept:
+            lid = lane_of_run(state, run)
+            if (
+                lane_stopped(state, lid)
+                and outcome == "lost"
+                and host(run) == "local"
+                and "stop did not finish" in (text or "")
+            ):
+                note = f"Local run {run.id} in stopped {lid} did not confirm stop; verify process pid={run.pid}."
+                state, told = notify_cleanup(state, event, lid, state[lid].cleanup_owner, note)
+                effects += told
+            if run.stream is None or not holds(run) or (kept and not lane_stopped(state, lid)):
+                if (kept and not lane_stopped(state, lid)) or (
+                    run.stream is None and holds(run) and (run.workspace or run.host)
+                ):
+                    state = state.put(replace(state[run.id], released=False))
                 return state, [*effects, *more]
             state, released = release(state, event, run.id, run.stream)
             return state, [*effects, *more, *released]
@@ -728,6 +787,9 @@ def fired(state: State, event: Event) -> Result:
             card = state.subjects.get(subject.about or "")
             return route(state, event, subject, card.lane if isinstance(card, Decision) else MAIN)
         case Run(stream=None):
+            if task_stopped(state, subject):
+                out = stopped_outcome(state, subject)
+                return ended(state, event, subject, out.get("outcome", "stopped"), out.get("result", "stopped"))
             return ended(state, event, subject, "lost", "lost: run never started")
         case Run():
             stopped = task_stopped(state, subject)
@@ -745,11 +807,24 @@ def fired(state: State, event: Event) -> Result:
                 return state, []
             return returned(state, event, subject, [f"it could not be delivered after {subject.tries} tries"])
         case model.Release():
-            state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
-            return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
+            over = subject.tries + 1 >= RELEASE_TRIES
+            state = state.defect("host.unreleased") if over else state
+            rid = subject.id.removeprefix("release-")
+            state, more = release(state, event, rid, subject.stream, subject.tries + 1)
+            if (
+                over
+                and isinstance(r := state.subjects.get(rid), Run)
+                and lane_stopped(state, lid := lane_of_run(state, r))
+            ):
+                note = f"{subject.id} for {lid} failed {subject.tries + 1}x ({r.host}, {r.workspace})"
+                state, told = notify_cleanup(state, event, lid, state[lid].cleanup_owner, note)
+                more = [*more, *told]
+            return state, more
         case model.Undo():
             cards = [p for p in decision_cards(state.subjects, state[subject.decision]) if p.ref and not p.draft]
             return sync_posts(state.put(replace(subject, wait=None)), event, cards)
+        case Task() if lane_stopped(state, subject.lane):
+            return state.put(replace(subject, wait=None, outcome="stopped", why=state[subject.lane].stopped)), []
         case Task() if not state[subject.ask].open:
             return state.put(replace(subject, wait=None, outcome="due")), []
         case Task():
@@ -769,6 +844,25 @@ def started(state: State, event: Event) -> Result:
     run, data = state[event.subject], event.data
     if not run.open and (run.stream is not None or data.get("stream") is None):
         return state, []
+    lid = lane_of_run(state, run)
+    if lane_stopped(state, lid):
+        kept = {k: data[k] for k in ("host", "workspace", "attach", "model", "stream") if k in data}
+        lease = Wait(deadline=event.at + CHECK_LEASE)
+        late = replace(
+            run,
+            **kept,
+            pid=data.get("pid"),
+            wait=lease,
+            lapses=max(run.lapses, 1),
+            finished=None if not run.open else run.finished,
+            read=max(run.read, data.get("read", 0)),
+        )
+        state, effects = state.put(late), [Effect("run.stop", {"run": run.id})]
+        if own := surviving_owner(state, lid, state[lid].cleanup_owner):
+            note = f"Late launch {run.id} in stopped {lid} (host={late.host}, workspace={late.workspace}); stopping."
+            state, told = notify_cleanup(state, event, lid, own, note)
+            effects = [*effects, *told]
+        return state, effects
     fresh, stopped = run.stream is None and data.get("stream") is not None, not run.open or task_stopped(state, run)
     kept = {k: data[k] for k in ("host", "attach", "model", "stream", *(["workspace"] * run.open)) if k in data}
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open else None
@@ -782,10 +876,16 @@ def started(state: State, event: Event) -> Result:
 def daemon_started(state: State, event: Event) -> Result:
     live, d = [r for r in state.live(Run) if r.held is None and not task_stopped(state, r)], event.data
     filled, seen, has_seen = d.get("answered_at", {}), set(d.get("following", ())), "following" in d
+    stopping = set(d.get("stopping", ()))
     updates: list[Subject] = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
     updates += [replace(state[id], answered_at=at) for id, at in filled.items()]
     effects = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None]
     effects += [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen]
+    effects += [
+        Effect("run.stop", {"run": r.id})
+        for r in state.live(Run)
+        if r.held is None and r.stream is not None and task_stopped(state, r) and r.id not in stopping
+    ]
     stale = [x for x in state.of(Decision) if not x.open and x.answer is not None and x.closed is None]
     stale = [x for x in stale if f"undo-{x.id}" not in state.subjects]
     cards: dict[str, list[Post]] = defaultdict(list)
@@ -839,6 +939,10 @@ def label(state: State, doc: Mapping[str, Any]) -> str:
 
 
 def decide_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    target = subjects.get(subject)
+    lane = target.id if isinstance(target, Lane) else target.lane if isinstance(target, Ask | model.Record) else None
+    if lane and isinstance(ln := subjects.get(lane), Lane) and ln.stopped is not None:
+        return f"{lane} is stopped: {ln.stopped}"
     if (old_id := data.get("replaces")) is None:
         return None
     if type(old := subjects.get(old_id)) is not Decision:
@@ -849,8 +953,6 @@ def decide_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str
         opened = isinstance(ask := subjects.get(old.ask), Ask) and ask.source == old.ask
         ok = subject == old.ask or (opened and old.ask == f"ask-{old_id.removeprefix('dec-')}" and subject == old.lane)
         return None if ok else f"{old_id} belongs to {old.ask}, not {subject}"
-    target = subjects.get(subject)
-    lane = target.id if isinstance(target, Lane) else target.lane if isinstance(target, Ask | model.Record) else None
     return None if lane == old.lane else f"{old_id} belongs to {old.lane}, not {subject}"
 
 
@@ -884,6 +986,8 @@ def decide(state: State, event: Event) -> Result:
 @on("decision.undone")
 def decided(state: State, event: Event) -> Result:
     decision, undo = state[event.subject], event.kind == "decision.undone"
+    if undo and lane_stopped(state, decision.lane):
+        return state, []
     if (decision.open or decision.answer is None or decision.closed is not None) if undo else not decision.open:
         return state, []
     wait, answer, at = (OWNER, None, None) if undo else (None, event.data["answer"], event.at)
@@ -966,6 +1070,12 @@ def yield_target(subjects: Mapping[str, Subject], run_id: str | None) -> Task | 
 
 
 def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if (
+        isinstance(ask := subjects.get(subject), Ask)
+        and isinstance(ln := subjects.get(ask.lane or ""), Lane)
+        and ln.stopped is not None
+    ):
+        return f"{ask.lane} is stopped: {ln.stopped}"
     needs = data.get("needs") if isinstance(data.get("needs"), Mapping) else {}
     raw_after = data.get("after") if "after" in data else needs.get("after")
     if "priority" in data or raw_after is not None:
@@ -1145,8 +1255,12 @@ def asked(state: State, event: Event) -> Result:
 
 
 HANDLERS["ask.deliverable"] = lambda s, e: (s.put(replace(s[e.subject], deliverable=e.data["deliverable"])), [])
-RULES["lane.asked"] = lambda s, _, d: (
-    None if isinstance(s.get(d.get("from", "")), Ask) or "from" not in d else (f"{d['from']} is not an ask")
+RULES["lane.asked"] = lambda s, sub, d: (
+    f"{sub} is stopped: {ln.stopped}"
+    if isinstance(ln := s.get(sub), Lane) and ln.stopped is not None
+    else None
+    if isinstance(s.get(d.get("from", "")), Ask) or "from" not in d
+    else f"{d['from']} is not an ask"
 )
 
 
@@ -1249,7 +1363,332 @@ def published(state: State, event: Event) -> Result:
     return state, effects
 
 
-HANDLERS["host.released"] = lambda s, e: (s.drop(e.subject), [])
+@on("host.released")
+def host_released(state: State, event: Event) -> Result:
+    rid = event.subject.removeprefix("release-")
+    if isinstance(r := state.subjects.get(rid), Run):
+        state = state.put(replace(r, released=not bool(event.data.get("shared"))))
+    return state.drop(event.subject), []
+
+
+def valid_cleanup_owner(subjects: Mapping[str, Subject], lane_id: str, owner: Any) -> str | None:
+    if owner is None:
+        return None
+    if not isinstance(owner, str) or not (who := owner.strip()):
+        return "cleanup --owner must be a non-empty surviving owner outside the stopped lane"
+    if who == lane_id or who.partition("@")[0] == lane_id:
+        return f"{who} is inside stopped lane {lane_id} and cannot own cleanup"
+    if (sub := subjects.get(who)) is not None:
+        if isinstance(sub, Lane):
+            return f"{who} is stopped and cannot own cleanup" if sub.stopped is not None else None
+        if isinstance(sub, Run | Task | Ask):
+            if sub.lane == lane_id or (isinstance(ln := subjects.get(sub.lane or ""), Lane) and ln.stopped is not None):
+                return f"{who} is inside a stopped lane and cannot own cleanup"
+            return None if sub.open else f"{who} is not active and cannot own cleanup"
+        return f"{who} is not a surviving owner"
+    if who.lower() in ("none", "all", "owner-relay") or not CCI_LANE.fullmatch(who):
+        return f"{who!r} is not a valid surviving cleanup owner"
+    return f"{who} is not a known surviving lane" if who.startswith("lane-") and "@" not in who else None
+
+
+def surviving_owner(state: State, lane_id: str, owner: str | None) -> str | None:
+    return owner if owner and valid_cleanup_owner(state.subjects, lane_id, owner) is None else None
+
+
+def lane_stop_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if not isinstance(subjects.get(subject), Lane):
+        return f"{subject} is not a lane"
+    if subject in (MAIN, META):
+        return f"cannot stop controlling lane {subject}"
+    if not isinstance(why := data.get("why"), str) or not why.strip():
+        return "stop-lane needs a non-empty why"
+    return valid_cleanup_owner(subjects, subject, data.get("owner"))
+
+
+RULES["lane.stopped"] = lane_stop_rule
+
+
+def notify_cleanup(state: State, event: Event, lane_id: str, owner: str | None, text: str) -> Result:
+    target = state.subjects.get(owner or "")
+    if isinstance(target, Lane) and target.id != lane_id and target.stopped is None:
+        return settle(deliver(state, target.id, event), target.id, event)
+    if isinstance(target, Run | Task | Ask) and target.open and target.lane and target.lane != lane_id:
+        if not lane_stopped(state, target.lane):
+            return settle(
+                deliver(state, target.lane, event, target.id if isinstance(target, Ask) else None), target.lane, event
+            )
+    extra = {"to": owner} if owner and owner != "operator" else {}
+    return state, [Effect("operator.tell", {"about": lane_id, "lane": lane_id, "text": text, **extra})]
+
+
+def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = ()) -> dict[str, Any]:
+    lane = state.subjects.get(lane_id)
+    owner = surviving_owner(state, lane_id, lane.cleanup_owner) if isinstance(lane, Lane) else None
+    runs = sorted(
+        (r for r in state.of(Run) if r.role != "judge" and lane_of_run(state, r) == lane_id), key=lambda r: seq(r.id)
+    )
+    rel_by_run = {rel.id.removeprefix("release-"): rel for rel in state.live(model.Release)}
+    live_all = [r for r in state.live(Run) if r.role != "judge"]
+    by_ws, by_cur, resources, unresolved, retained = defaultdict(list), defaultdict(list), [], [], []
+    for r in runs:
+        if (hk := host(r)) in ("remote", "box") and (r.workspace or r.host):
+            by_ws[r.workspace or r.host or r.id].append(r)
+        elif hk == "cursor" and (r.host or "").startswith("cursor:"):
+            by_cur[r.host.removeprefix("cursor:")].append(r)
+
+    def add(kind: str, rid: str, grp: list[Run], others: list[Run], extra: dict[str, Any]) -> None:
+        lh, orel, last = [r.id for r in grp if r.open], [r for r in grp if r.id in rel_by_run], grp[-1]
+        rec_rel = last.released is True or (last.released is None and f"release-{last.id}" in released_ids)
+        st, absent, unres, ret = (
+            ("stopping", False, True, False)
+            if lh
+            else ("releasing", False, True, False)
+            if orel
+            else ("shared_elsewhere", False, False, False)
+            if others
+            else ("released_recorded", True, False, False)
+            if rec_rel
+            else ("retained", False, True, True)
+            if last.released is False or (last.outcome == "lost" and host(last) == "remote")
+            else ("unstarted", False, False, False)
+            if last.outcome == "unstarted"
+            else ("released_unconfirmed", False, False, False)
+            if last.released is None and last.outcome == "ok"
+            else ("stopped_unverified", False, True, True)
+        )
+        ol = lane_of_run(state, others[0]) if others and not lh else lane_id
+        own = {
+            "lane": ol,
+            "cleanup_owner": ol if others and not lh else (owner or ("daemon" if unres else None)),
+            "held_by": [*lh, *(r.id for r in others)],
+        }
+        resources.append(
+            {
+                "id": rid,
+                "kind": kind,
+                "host": last.host,
+                **extra,
+                "runs": [r.id for r in grp],
+                "recorded_state": st,
+                "verified_absent": absent,
+                "ownership": own,
+            }
+        )
+        unresolved.extend([rid] if unres else ())
+        retained.extend([rid] if ret else ())
+
+    for ws, grp in sorted(by_ws.items()):
+        add(
+            "workspace",
+            ws,
+            grp,
+            [r for r in live_all if (r.workspace or r.host) == ws and lane_of_run(state, r) != lane_id],
+            {"workspace": grp[-1].workspace},
+        )
+    for aid, grp in sorted(by_cur.items()):
+        add(
+            "cursor",
+            aid,
+            grp,
+            [r for r in live_all if r.host == f"cursor:{aid}" and lane_of_run(state, r) != lane_id],
+            {"agent_id": aid},
+        )
+    for r in runs:
+        if r.open and r.stream is None and r.held is None:
+            unresolved.append(r.id)
+            own = {"lane": lane_id, "cleanup_owner": owner or "daemon", "held_by": [r.id]}
+            resources.append(
+                {
+                    "id": r.id,
+                    "kind": "pending_launch",
+                    "host": r.host,
+                    "runs": [r.id],
+                    "recorded_state": "launch_in_flight",
+                    "verified_absent": False,
+                    "ownership": own,
+                }
+            )
+        elif host(r) == "local" and (r.open or r.stream is not None or r.pid is not None):
+            unconf = not r.open and r.outcome == "lost" and "stop did not finish" in (r.result or "")
+            st, unres = (
+                ("stopping", True) if r.open else ("stop_unconfirmed", True) if unconf else ("local_stopped", False)
+            )
+            unresolved.extend([r.id] if unres else ())
+            retained.extend([r.id] if unconf else ())
+            own = {
+                "lane": lane_id,
+                "cleanup_owner": owner or ("daemon" if unres else None),
+                "held_by": [r.id] if r.open else [],
+            }
+            resources.append(
+                {
+                    "id": r.id,
+                    "kind": "local",
+                    "host": "local",
+                    "pid": r.pid,
+                    "runs": [r.id],
+                    "recorded_state": st,
+                    "verified_absent": False,
+                    "ownership": own,
+                }
+            )
+    live_tasks = [t for t in state.live(Task) if t.lane == lane_id]
+    rel_ok = not any(
+        x["kind"] in ("workspace", "cursor", "pending_launch")
+        and not x["verified_absent"]
+        and x["recorded_state"] not in ("shared_elsewhere", "unstarted")
+        for x in resources
+    )
+    confirmed = {
+        "queued_work": not any(t.wait.deadline is None for t in live_tasks),
+        "checkbacks": not any(t.wait.deadline is not None for t in live_tasks),
+        "open_cards": not any(d.lane == lane_id for d in state.live(Decision)),
+        "active_lane_runs": not any(r.open for r in runs),
+        "harness_resources_released": rel_ok,
+        "external_cloud_resources": False,
+    }
+    unk = {
+        "external_cloud_launches": "unknown",
+        "reason": (
+            "External AWS/cloud launches outside ccu's harness are not verified; "
+            "harness release never confirms external teardown."
+        ),
+        "untracked_execution_runs": [
+            r.id for r in runs if (r.open or r.stream) and r.role not in ("owner", "side", "judge")
+        ],
+    }
+    return {
+        "resources": resources,
+        "unresolved": sorted(dict.fromkeys(unresolved)),
+        "retained": sorted(dict.fromkeys(retained)),
+        "confirmed_absence": confirmed,
+        "unknown_coverage": unk,
+    }
+
+
+def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: str | None) -> Result:
+    info = lane_resources(state, lane_id)
+    note = f"Cleanup for stopped {lane_id} ({why}): unresolved={info['unresolved']}, external_cloud=unknown."
+    effects: list[Effect] = []
+    for old in [t for t in state.live(Task) if t.needs.get("cleanup_for") == lane_id and t.lane != owner]:
+        why_re = f"reassigned to {owner or 'operator'}"
+        state, more = fence_task(state, event, old, close="stopped")
+        state = state.put(replace(state[old.id], why=why_re))
+        if (
+            isinstance(oa := state.subjects.get(old.ask), Ask)
+            and oa.open
+            and oa.id == f"ask-cleanup-{lane_id}.{old.lane}"
+        ):
+            state = state.put(replace(oa, wait=None, stopped=why_re))
+        state, sw = settle(state, old.lane, event)
+        effects += [*more, *sw]
+    if owner and isinstance(ln := state.subjects.get(owner), Lane) and ln.stopped is None:
+        aid, tid = f"ask-cleanup-{lane_id}.{owner}", f"task-cleanup-{lane_id}.{owner}"
+        ask = state.subjects.get(aid) or Ask(
+            id=aid, wait=OWNER, words=f"Verify cleanup for {lane_id}", source=aid, lane=owner
+        )
+        if not ask.open:
+            ask = replace(ask, wait=OWNER, stopped=None)
+        needs = {"cleanup_for": lane_id, "unresolved": info["unresolved"], "external_cloud": "unknown"}
+        cur = state.subjects.get(tid)
+        task = (
+            replace(cur, brief=note, needs={**cur.needs, **needs})
+            if isinstance(cur, Task) and cur.open
+            else Task(id=tid, wait=OWNER, ask=aid, lane=owner, rank=ln.rank, role="operator", brief=note, needs=needs)
+        )
+        state = state.put(ask, task)
+        state, sched = schedule(state, event)
+        state, woken = settle(deliver(state, owner, event, aid), owner, event)
+        return state, [*effects, *sched, *woken]
+    if owner:
+        state, told = notify_cleanup(state, event, lane_id, owner, note)
+        return state, [*effects, *told]
+    alert = (
+        f"Stopped {lane_id} ({why}) has unresolved={info['unresolved']} and unknown external AWS resources "
+        f"with no cleanup owner; run ccu stop-lane {lane_id} WHY --owner OWNER."
+    )
+    return state, [*effects, Effect("operator.tell", {"about": lane_id, "lane": lane_id, "text": alert})]
+
+
+@on("lane.stopped")
+def stop_lane(state: State, event: Event) -> Result:
+    from . import changes
+
+    lane_id, why = event.subject, event.data["why"].strip()
+    raw_owner = event.data.get("owner")
+    owner = raw_owner.strip() if isinstance(raw_owner, str) and raw_owner.strip() else None
+    lane: Lane = state[lane_id]
+    eff_owner = owner or surviving_owner(state, lane_id, lane.cleanup_owner)
+    lane = replace(
+        lane,
+        stopped=why,
+        stopped_at=lane.stopped_at or event.at,
+        cleanup_owner=eff_owner,
+        pending=(),
+        held=(),
+        asks=frozenset(),
+    )
+    updates: list[Subject] = [lane]
+    effects: list[Effect] = []
+    updates += [replace(t, wait=None, outcome="stopped", why=why) for t in state.live(Task) if t.lane == lane_id]
+    if isinstance(cur := state.subjects.get(f"curate-{lane_id}"), Subject) and cur.open:
+        updates.append(replace(cur, wait=None))
+    updates += [
+        replace(s, wait=None)
+        for s in state.subjects.values()
+        if s.open and type(s).__name__ == "Idle" and getattr(s, "lane", None) == lane_id
+    ]
+    updates += [replace(a, wait=None, front=None, stopped=why) for a in state.live(Ask) if a.lane == lane_id]
+    undo_decs: list[str] = []
+    for u in list(state.live(model.Undo)):
+        if isinstance(d := state.subjects.get(u.decision), Decision) and d.lane == lane_id:
+            updates.append(replace(u, wait=None))
+            undo_decs.append(d.id)
+    for c in [
+        s
+        for s in state.subjects.values()
+        if s.open and type(s).__name__ == "Change" and getattr(s, "lane", None) == lane_id
+    ]:
+        if c.queued:
+            effects.append(changes.read(c))
+        else:
+            updates.append(replace(c, wait=None))
+    lease = Wait(deadline=event.at + CHECK_LEASE)
+    for r in (r for r in state.live(Run) if lane_of_run(state, r) == lane_id):
+        if r.role == "judge" or (r.held is not None and r.stream is None):
+            updates.append(
+                replace(r, wait=None, held=None, outcome="stopped", result=f"stopped: {why}", finished=event.at)
+            )
+            if r.id == lane.run:
+                lane = updates[0] = replace(lane, run=None)
+        else:
+            updates.append(replace(r, held=None, lapses=max(r.lapses, 1), wait=lease))
+            effects.extend([Effect("run.stop", {"run": r.id})] if r.stream is not None else ())
+    state = state.put(*updates)
+    for did in undo_decs:
+        cards = [p for p in decision_cards(state.subjects, state[did]) if p.ref and not p.draft]
+        state, more = sync_posts(state, event, cards)
+        effects += more
+    for d in [d for d in state.live(Decision) if d.lane == lane_id]:
+        state, more = withdraw(state, event, d.id, f"lane stopped: {why}")
+        effects += more
+    state, clean_eff = assign_cleanup(state, event, lane_id, why, eff_owner)
+    effects += clean_eff
+    for dep_ln in [
+        ln for ln in state.of(Lane) if ln.id != lane_id and ln.stopped is not None and ln.cleanup_owner == lane_id
+    ]:
+        nxt = surviving_owner(state, dep_ln.id, owner)
+        state = state.put(replace(dep_ln, cleanup_owner=nxt))
+        msg = f"Cleanup owner {lane_id} for stopped {dep_ln.id} stopped; " + (
+            f"reassigned to {nxt}." if nxt else "reassignment required."
+        )
+        effects.append(Effect("operator.tell", {"about": dep_ln.id, "lane": dep_ln.id, "text": msg}))
+        state, re_eff = assign_cleanup(state, event, dep_ln.id, dep_ln.stopped, nxt)
+        effects += re_eff
+    state, more = schedule(state, event)
+    return state, [*effects, *more]
+
+
 HANDLERS |= dict.fromkeys(
     ("transport.heard", "reacted", "post.retracted", "person.said", "owner.reacted"), lambda s, e: (s, [])
 )
@@ -1332,6 +1771,8 @@ def sync_lanes(before: State, state: State) -> State:
 
 def undo_rule(s: Mapping[str, Subject], id: str, _: Mapping[str, Any]) -> str | None:
     d, u = s.get(id), s.get(f"undo-{id}")
+    if isinstance(d, Decision) and isinstance(ln := s.get(d.lane), Lane) and ln.stopped is not None:
+        return f"{d.lane} is stopped: {ln.stopped}"
     if not isinstance(d, Decision) or d.open or d.answer is None or d.closed is not None or (u and u.open):
         return None
     return UNDO_PASSED

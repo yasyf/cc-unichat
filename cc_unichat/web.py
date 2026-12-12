@@ -127,7 +127,7 @@ def ask_row(
     changes: Sequence[Change],
     decs: Sequence[Decision],
 ) -> dict[str, Any]:
-    s = summary or pages.AskSummary("done", None, False, (), (), None)
+    s = summary or pages.AskSummary("stopped" if a.stopped is not None else "done", a.stopped, False, (), (), None)
     made = [{"id": p.id, "title": pages.page_title(state, p)} for p in ask_pages]
     extra = {
         k: v for k, v in (("your_words", pages.owner_words(state, a)), ("deliverable", context.deliverable_of(a))) if v

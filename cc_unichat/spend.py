@@ -202,6 +202,11 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
         return state, effects
     stopping, released, gens = set(), [], generations(state)
     for run in sorted(held, key=lambda r: run_order(state, gens, r)):
+        if reduce.lane_stopped(state, lid := reduce.lane_of_run(state, run)):
+            why = state[lid].stopped
+            done = replace(run, wait=None, held=None, outcome="stopped", result=f"stopped: {why}", finished=event.at)
+            state, stopping = state.put(done), stopping | {run.id}
+            continue
         if isinstance(t := state.subjects.get(run.about), Task) and not runnable(state, t):
             state, stopping = state.drop(run.id), stopping | {run.id}
             if t.open:
@@ -269,7 +274,13 @@ def configured(state: State, event: Event) -> Result:
 
 @on("run.held")
 def unlaunched(state: State, event: Event) -> Result:
-    if not (run := state[event.subject]).open or run.held is not None or not state[run.about].open:
+    run = state[event.subject]
+    if (
+        not run.open
+        or run.held is not None
+        or not state[run.about].open
+        or reduce.lane_stopped(state, reduce.lane_of_run(state, run))
+    ):
         return state, []
     return state.put(replace(run, held=dict(event.data), started=None)), []
 

@@ -357,6 +357,8 @@ def returned(state: State, event: Event) -> dict[str, Any]:
     if event.kind == "run.alive" and isinstance(r := state.subjects.get(event.subject), Run) and r.warned:
         hours = round((event.at - r.started) / 3600, 1) if r.started is not None else 0.0
         return {"long_running": {"task": r.about, "hours": hours, "host": r.host}}
+    if event.kind == "lane.stopped" and isinstance(state.subjects.get(event.subject), Lane):
+        return {"stop_lane": reduce.lane_resources(state, event.subject)}
     if event.kind == "deadline.fired" and isinstance(task := state.subjects.get(event.subject), Task):
         return {"task": task.id, "brief": task.brief}
     if event.kind in ("run.ended", "deadline.fired") and isinstance(r := state.subjects.get(event.subject), Run):
@@ -656,8 +658,11 @@ async def start_job(
 @executor("run.start")
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
-    gate, head = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}
-    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, state[data["run"]], time.time()):
+    gate, head, cur = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}, state[data["run"]]
+    if not gate.exists() and not head.get("agent_id") and (not cur.open or reduce.task_stopped(state, cur)):
+        extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
+        return "run.ended", data["run"], extra
+    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, cur, time.time()):
         return "run.held", data["run"], dict(data)
     stream.parent.mkdir(parents=True, exist_ok=True)
     if data["role"] == JOB:
@@ -1184,13 +1189,14 @@ class BoxHost(Host):
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         workspace = head.get("workspace")
-        if workspace and not any(r.workspace == workspace for r in state.live(Run)):
+        shared = bool(workspace and any(r.workspace == workspace for r in state.live(Run)))
+        if workspace and not shared:
             try:
                 await output(*remote("destroy", workspace))
             except RuntimeError:
                 if any(w["name"] == workspace for w in await box_workspaces()):
                     raise
-        return {"host": head.get("host"), "workspace": workspace}
+        return {"host": head.get("host"), "workspace": workspace} | ({"shared": True} if shared else {})
 
 
 class CursorHost(Host):
@@ -1240,9 +1246,10 @@ class CursorHost(Host):
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         aid, host_name = head["agent_id"], head["host"]
-        if not any(r.host == host_name for r in state.live(Run)):
+        shared = any(r.host == host_name for r in state.live(Run))
+        if not shared:
             await cursor_client().archive(aid)
-        return {"host": host_name, "workspace": aid}
+        return {"host": host_name, "workspace": aid} | ({"shared": True} if shared else {})
 
 
 LOCAL_HOST, BOX_HOST, CURSOR_HOST = Host(), BoxHost(), CursorHost()
