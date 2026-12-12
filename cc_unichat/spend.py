@@ -242,13 +242,12 @@ def configured(state: State, event: Event) -> Result:
 
 @on("run.held")
 def unlaunched(state: State, event: Event) -> Result:
-    run, rel = state[event.subject], []
-    if run.stream is not None or (run.open and run.held is not None):
+    if (run := state[event.subject]).stream is not None or (run.open and run.held is not None):
         return state, []
     if not run.open or not state[run.about].open:
         return reduce.ended(state, event, run, "stopped", reduce.stopped_outcome(state, run).get("result"))
-    if c := reduce.claimed_ws(run, event.data):
-        state, rel = reduce.release(state, event, f"{run.id}.{event.seq}", c[0], ws=c[1])
+    c = reduce.claimed_ws(run, event.data)
+    state, rel = reduce.release(state, event, f"{run.id}.{event.seq}", c[0], ws=c[1]) if c else (state, [])
     held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace")}
     return state.put(replace(run, held=held, started=None)), rel
 

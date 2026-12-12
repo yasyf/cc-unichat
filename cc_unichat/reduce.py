@@ -384,9 +384,8 @@ def task_stopped(state: State, run: Run) -> bool:
 
 
 def stopped_outcome(state: State, run: Run) -> dict[str, str]:
-    if isinstance(task := state.subjects.get(run.about), Task) and not task.open and task.outcome == "stopped":
-        return {"outcome": "stopped", "result": f"stopped: {task.why}"}
-    return {}
+    t = state.subjects.get(run.about) if task_stopped(state, run) else None
+    return {"outcome": "stopped", "result": f"stopped: {t.why}"} if t and t.outcome == "stopped" else {}
 
 
 def task_eta(needs: Mapping[str, Any]) -> float | None:
@@ -502,9 +501,8 @@ def claimed_ws(run: Run, data: Mapping[str, Any]) -> tuple[str, str] | None:
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data, claimed = event.data, claimed_ws(run, event.data)
     if not run.open:
-        if not claimed:
-            return state, []
-        return release(state.put(replace(run, stream=claimed[0])), event, run.id, claimed[0], ws=claimed[1])
+        s, ws = claimed or (None, None)
+        return release(state.put(replace(run, stream=s)), event, run.id, s, ws=ws) if s is not None else (state, [])
     run = replace(run, stream=claimed[0]) if claimed else run
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
@@ -618,15 +616,14 @@ def follow(run: Run, offset: int) -> Effect:
 
 @on("run.started")
 def started(state: State, event: Event) -> Result:
-    run, data = state[event.subject], event.data
+    run, data, ws = state[event.subject], event.data, event.data.get("workspace")
     if not run.open and (run.stream is not None or data.get("stream") is None):
         return state, []
     fresh, stopped = run.stream is None and data.get("stream") is not None, not run.open or task_stopped(state, run)
     kept = {k: data[k] for k in ("host", "attach", "model", "stream", *(["workspace"] * run.open)) if k in data}
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open else None
-    ws = data.get("workspace")
     state, rel = (state, []) if run.open or not holds(run) else release(state, event, run.id, data["stream"], ws=ws)
-    lapses = max(run.lapses, 1) if stopped and run.open else run.lapses
+    lapses = max(run.lapses, int(stopped and run.open))
     run = replace(run, **kept, pid=data.get("pid"), wait=lease, lapses=lapses, read=max(run.read, data.get("read", 0)))
     stop = [Effect("run.stop", {"run": run.id}), *([] if host(run) == CURSOR else rel)]
     return state.put(run), stop if stopped else [follow(run, 0)] if fresh else []

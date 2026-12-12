@@ -84,8 +84,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             return f"invalid --repo {repo!r}: expected owner/repo"
         role = "builder" if data.get("role") is None else data["role"]
         if kind == "task" and role == "parent":
-            ok = bool(lane and getattr(subjects.get(lane), "parent", None))
-            return None if ok else "only a child lane may message its parent"
+            return None if getattr(subjects.get(lane), "parent", None) else "only a child lane may message its parent"
         if kind == "task" and role == hosts.JOB:
             needs = data.get("needs") or {}
             if not isinstance(needs.get("command"), str) or not needs["command"].strip():
@@ -241,13 +240,14 @@ class Daemon:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
-        closed = outcome is not None and outcome[0] == "run.ended" and not self.state[outcome[1]].open
-        if outcome is None or (closed and not outcome[2].get("workspace")):
+        kind, subject, data = outcome or ("", "", {})
+        if not kind or (kind == "run.ended" and not self.state[subject].open and not data.get("workspace")):
             self.log.drop(id)
             return
-        kind, subject, data = outcome
-        if kind == "run.ended" and self.state[subject].open:
-            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+        if kind == "run.ended" and (r := self.state[subject]).open and (st := reduce.stopped_outcome(self.state, r)):
+            res = str(data.get("result") or "")
+            if data.get("outcome") != "lost" or res in ("", st["result"]) or res.endswith("status CANCELLED"):
+                data = {**data, **st}
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 
     def arm(self) -> None:
@@ -282,15 +282,12 @@ class Daemon:
         answered_at = self.log.last_at("decision.answered", missing)
         extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
-        if stale := {
-            id
-            for id, e in pending
-            if e.kind == "run.stop"
-            and isinstance(r := state.subjects.get(e.data["run"]), Run)
-            and r.open
-            and r.lapses == 0
-            and not reduce.task_stopped(state, r)
-        }:
+
+        def stale_stop(e: Effect) -> bool:
+            r = state.subjects.get(e.data["run"]) if e.kind == "run.stop" else None
+            return isinstance(r, Run) and r.open and not (r.lapses or reduce.task_stopped(state, r))
+
+        if stale := {id for id, e in pending if stale_stop(e)}:
             self.log.drop(*stale)
             for task in [t for t in self.running if t.get_name() in stale]:
                 self.running.discard(task)
