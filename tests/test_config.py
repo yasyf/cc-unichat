@@ -838,6 +838,11 @@ async def test_dashboard_kit_pages_render_unclipped_past_720px_on_short_and_long
         (
             "page",
             "ask-2",
+            {"title": "Short custom kit page", "blocks": [{"kind": "text", "text": "Short note."}, {"kind": "cost"}]},
+        ),
+        (
+            "page",
+            "ask-2",
             {
                 "title": "Long custom kit page",
                 "blocks": [
@@ -857,24 +862,38 @@ async def test_dashboard_kit_pages_render_unclipped_past_720px_on_short_and_long
         m = (d := picture.DRAWN.search(dom)) and picture.SIZE.fullmatch(d[1])
         return (int(m[1]), int(m[2])) if m else (1280, 720)
 
+    def below_fold(png: bytes, height: int) -> bytes:
+        idat_parts, pos = [], 8
+        while pos + 8 <= len(png):
+            clen = struct.unpack(">I", png[pos : pos + 4])[0]
+            if png[pos + 4 : pos + 8] == b"IDAT":
+                idat_parts.append(png[pos + 8 : pos + 8 + clen])
+            pos += 12 + clen
+        raw = zlib.decompress(b"".join(idat_parts))
+        return raw[720 * (len(raw) // height) :]
+
+    _, short_kit_png = await picture.capture(
+        f"{base}#/page/page-4", tmp_path / "kit-short-desk", size=(1280, 720), wait=live.READY, clip=full_box
+    )
+    short_kit_w, short_kit_h = struct.unpack(">II", short_kit_png[16:24])
+    assert short_kit_w == 1280 and 720 <= short_kit_h < 900
+
+    _, short_mob_png = await picture.capture(
+        f"{base}#/page/page-4", tmp_path / "kit-short-mob", size=(390, 720), wait=live.READY, clip=full_box
+    )
+    short_mob_w, short_mob_h = struct.unpack(">II", short_mob_png[16:24])
+    assert short_mob_w == 390 and 720 <= short_mob_h < 1000
+
     _, kit_png = await picture.capture(
-        f"{base}#/page/page-4", tmp_path / "kit-desk", size=(1280, 720), wait=live.READY, clip=full_box
+        f"{base}#/page/page-5", tmp_path / "kit-desk", size=(1280, 720), wait=live.READY, clip=full_box
     )
     kit_w, kit_h = struct.unpack(">II", kit_png[16:24])
-    assert kit_w == 1280 and kit_h > 900
-
-    idat_parts, pos = [], 8
-    while pos + 8 <= len(kit_png):
-        clen = struct.unpack(">I", kit_png[pos : pos + 4])[0]
-        if kit_png[pos + 4 : pos + 8] == b"IDAT":
-            idat_parts.append(kit_png[pos + 8 : pos + 8 + clen])
-        pos += 12 + clen
-    raw = zlib.decompress(b"".join(idat_parts))
-    below_fold = raw[720 * (len(raw) // kit_h) :]
-    assert len(set(below_fold)) > 16
+    assert kit_w == 1280 and kit_h > 900 and kit_h > short_kit_h
+    assert len(set(below_fold(kit_png, kit_h))) > 16
 
     _, mob_png = await picture.capture(
-        f"{base}#/page/page-4", tmp_path / "kit-mob", size=(390, 720), wait=live.READY, clip=full_box
+        f"{base}#/page/page-5", tmp_path / "kit-mob", size=(390, 720), wait=live.READY, clip=full_box
     )
     mob_w, mob_h = struct.unpack(">II", mob_png[16:24])
-    assert mob_w == 390 and mob_h > 1000
+    assert mob_w == 390 and mob_h > 1000 and mob_h > short_mob_h
+    assert len(set(below_fold(mob_png, mob_h))) > 16
