@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import CURSOR, JOB, blockers, capped, deps, holds, host, queued, running, seq
+from .hosts import CURSOR, JOB, blockers, capped, deps, holds, host, queued, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -256,10 +256,12 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
     decision = isinstance(s := state[id], Decision)
     updated = replace(s, wait=None, closed=why, closed_at=event.at) if decision else replace(s, wait=None)
     state = put_decision(state, event, updated) if decision else state.put(updated)
+    fenced: list[Effect] = []
     if decision:
-        state, _ = sync_waits(state)
+        state, fenced = fence_dependents(state, event, (id,), reopen=True)
     posts = [p for p in state.of(Post) if p.about == id and not p.gone]
-    return sync_posts(state, event, posts) if decision else fold_posts(state, event, posts)
+    state, more = sync_posts(state, event, posts) if decision else fold_posts(state, event, posts)
+    return state, [*fenced, *more]
 
 
 def post_place(post: Post) -> str:
@@ -368,7 +370,7 @@ def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
 
 
 def task_stopped(state: State, run: Run) -> bool:
-    return isinstance(about := state.subjects.get(run.about), Task) and not about.open
+    return (isinstance(about := state.subjects.get(run.about), Task) and not about.open) or run_fenced(state, run)
 
 
 def stopped_outcome(state: State, run: Run) -> dict[str, str]:
@@ -442,12 +444,98 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     return settle(deliver(state, lane_id, event, ask.id, wake=not own), lane_id, event)
 
 
+def fence_task(
+    state: State, event: Event, task: Task, *, after: tuple[str, ...] | None = None, close: str | None = None
+) -> Result:
+    live = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
+    held, active = [r.id for r in live if r.held is not None], [r for r in live if r.held is None]
+    lease = Wait(deadline=event.at + CHECK_LEASE)
+    stopped = [replace(r, lapses=max(r.lapses, 1), wait=lease) for r in active]
+    needs = {**task.needs, "fence_seq": event.seq}
+    if close is not None:
+        nt = replace(task, wait=None, outcome=close, why=close, needs=needs)
+    else:
+        nt = replace(
+            task, wait=OWNER, outcome=None, why=None, after=task.after if after is None else after, needs=needs
+        )
+    state = state.drop(*held).put(nt, *stopped) if held else state.put(nt, *stopped)
+    return state, [Effect("run.stop", {"run": r.id}) for r in active]
+
+
+def fence_dependents(state: State, event: Event, roots: Collection[str], *, reopen: bool = True) -> Result:
+    seen, frontier, effects = set(roots), set(roots), []
+    ordered: list[Task] = []
+    while frontier:
+        nxt = [t for t in state.of(Task) if t.id not in seen and any(d in frontier for d in deps(t))]
+        frontier = {t.id for t in nxt}
+        seen |= frontier
+        ordered.extend(sorted(nxt, key=lambda t: (seq(t.id), t.id)))
+    for t in ordered:
+        cur = state[t.id]
+        if reopen or cur.open:
+            state, more = fence_task(state, event, cur)
+            effects += more
+        else:
+            stale = dict(cur.needs.get("stale_upstreams") or {}) | {r: event.seq for r in roots}
+            state = state.put(replace(cur, needs={**cur.needs, "stale_upstreams": stale}))
+    state, _ = sync_waits(state)
+    return state, effects
+
+
+def item_nodes(state: State, work: Task, after_id: str | None = None) -> list[Task]:
+    ids = [*(work.needs.get("checks") or ()), *([r] if (r := work.needs.get("review")) else ())]
+    if after_id in ids:
+        ids = ids[ids.index(after_id) + 1 :]
+    return [t for i in ids if isinstance(t := state.subjects.get(i), Task)]
+
+
+def close_item_nodes(
+    state: State, event: Event, work: Task, outcome: str, why: str, *, after_id: str | None = None
+) -> Result:
+    effects: list[Effect] = []
+    for node in item_nodes(state, work, after_id):
+        if node.open:
+            state, more = fence_task(state, event, node, close=outcome)
+            state = state.put(replace(state[node.id], why=why))
+            effects += more
+    return state, effects
+
+
+def rework_or_fail(
+    state: State, event: Event, node: Task, reason: str, failures: list[dict[str, Any]], *, reworkable: bool
+) -> Result:
+    work = state.subjects.get(node.needs.get("work") or "")
+    if not isinstance(work, Task):
+        return complete_task(state, event, node, "rejected", why=reason)
+    reworks, cap = int(work.needs.get("reworks", 0)), int(work.needs.get("max_rework", 2))
+    hist = [
+        *(work.needs.get("history") or ()),
+        {"round": work.needs.get("round", 0), "node": node.id, "failures": failures},
+    ]
+    if reworkable and reworks < cap:
+        nr = int(work.needs.get("round", 0)) + 1
+        wneeds = {**work.needs, "round": nr, "reworks": reworks + 1, "failures": failures, "history": hist}
+        state = state.put(replace(work, wait=OWNER, outcome=None, why=None, needs=wneeds))
+        effects: list[Effect] = []
+        for child in [node, *item_nodes(state, work, node.id)]:
+            state, more = fence_task(state, event, state[child.id])
+            state = state.put(replace(state[child.id], needs={**state[child.id].needs, "round": nr}))
+            effects += more
+        state, _ = sync_waits(state)
+        return state, effects
+    if not work.needs.get("block_successors", True):
+        return complete_task(state, event, replace(node, needs={**node.needs, "advised": failures}), "ok")
+    state, closed_eff = close_item_nodes(state, event, work, "rejected", reason, after_id=node.id)
+    state, comp_eff = complete_task(state, event, node, "rejected", why=reason, wake=True)
+    return state, [*closed_eff, *comp_eff]
+
+
 def sync_waits(state: State) -> tuple[State, list[Task]]:
     updates: list[Subject] = []
     drop_held: list[str] = []
     newly_blocked: list[Task] = []
     for t in (t for t in state.live(Task) if deps(t) and t.wait.deadline is None and t.role != "parent"):
-        live = [r for r in state.live(Run) if r.about == t.id and r.role != "judge"]
+        live = [r for r in state.live(Run) if r.about == t.id and r.role != "judge" and not run_fenced(state, r)]
         waiting, failed = blockers(state, t)
         if waiting or failed:
             drop_held.extend(r.id for r in live if r.held is not None)
@@ -540,7 +628,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             return settle(retried(state, event, run), run.lane, event)
         case _:
             task, effects, kept = state[run.about], [], False
-            if task.open:
+            if task.open and not run_fenced(state, run):
                 if task.needs.get("yielded_run") == run.id:
                     clean = {k: v for k, v in task.needs.items() if k != "yielded_run"}
                     state, blocked = sync_waits(state.put(replace(task, wait=OWNER, needs=clean)))
@@ -548,14 +636,59 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                         state = deliver(state, task.lane, event, task.ask)
                         state, effects = settle(state, task.lane, event)
                 else:
-                    tried = [r.outcome for r in state.of(Run) if r.about == task.id].count(outcome)
+                    tried = [r.outcome for r in state.of(Run) if r.about == task.id and not run_fenced(state, r)].count(
+                        outcome
+                    )
                     lost = outcome == "lost"
                     kept = lost and host(run) == "remote"
                     state = state.defect(f"host.lost:{host(run)}") if lost else state
+                    node = task.needs.get("node")
                     if tried == 1 and (outcome == "unstarted" or lost):
                         state = state.put(replace(task, wait=OWNER))
+                    elif outcome == "stopped":
+                        work = task if node == "work" else state.subjects.get(task.needs.get("work") or "")
+                        after_id = None if node == "work" else task.id
+                        if isinstance(work, Task):
+                            state, ce = close_item_nodes(
+                                state, event, work, "stopped", text or "stopped", after_id=after_id
+                            )
+                            effects += ce
+                        state, more_c = complete_task(state, event, task, "stopped", why=text)
+                        effects += more_c
+                    elif node == "check":
+                        if outcome == "ok":
+                            state, effects = complete_task(state, event, task, "ok")
+                        else:
+                            cid = task.needs.get("check_id", task.id)
+                            fail = [{"id": cid, "kind": "check", "status": outcome, "detail": text or outcome}]
+                            state, effects = rework_or_fail(
+                                state, event, task, text or f"check {cid} {outcome}", fail, reworkable=True
+                            )
+                    elif node == "review":
+                        if run.role != task.role or outcome != "ok":
+                            detail = text or f"reviewer {run.id} ended {outcome}"
+                            fail = [{"id": "review", "kind": "review", "status": "error", "detail": detail}]
+                            state, effects = rework_or_fail(state, event, task, detail, fail, reworkable=False)
+                        else:
+                            from . import drive
+
+                            ok, reworkable, summary, fails = drive.evaluate_verdict(task, data, text)
+                            if ok:
+                                state, effects = complete_task(
+                                    state, event, replace(task, needs={**task.needs, "verdict": summary}), "ok"
+                                )
+                            else:
+                                state, effects = rework_or_fail(
+                                    state, event, task, summary, fails, reworkable=reworkable
+                                )
                     else:
-                        state, effects = complete_task(state, event, task, outcome)
+                        if node == "work" and outcome != "ok":
+                            state, ce = close_item_nodes(
+                                state, event, task, outcome, text or f"work {task.id} {outcome}"
+                            )
+                            effects += ce
+                        state, more_c = complete_task(state, event, task, outcome)
+                        effects += more_c
             state, more = schedule(state, event)
             if run.stream is None or not holds(run) or kept:
                 return state, [*effects, *more]
@@ -756,8 +889,11 @@ def decided(state: State, event: Event) -> Result:
     wait, answer, at = (OWNER, None, None) if undo else (None, event.data["answer"], event.at)
     updated = replace(decision, wait=wait, answer=answer, answered_at=at, picked=())
     state, drawn = redraw(put_decision(state, event, updated), event, decision.id)
-    state, _ = sync_waits(state)
-    state, woken = (state, []) if undo else schedule(state, event)
+    if undo:
+        state, woken = fence_dependents(state, event, (decision.id,), reopen=True)
+    else:
+        state, _ = sync_waits(state)
+        state, woken = schedule(state, event)
     options = [o for b in decision.doc.get("blocks", ()) for o in b.get("options", ())]
     picked = [o for o in options if o["label"] == answer]
     asks = [Effect("judge", {"question": "picks", "about": decision.id})] if options and not undo and not picked else []
@@ -950,12 +1086,19 @@ def stop_task(state: State, event: Event) -> Result:
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"
     state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
+    ce: list[Effect] = []
+    if (node := task.needs.get("node")) in ("work", "check", "review"):
+        work = task if node == "work" else state.subjects.get(task.needs.get("work") or "")
+        if isinstance(work, Task):
+            state, ce = close_item_nodes(
+                state, event, work, "stopped", event.data["why"], after_id=None if node == "work" else task.id
+            )
     state, more = schedule(state, event)
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
     if parent_task or (state[task.lane].run is None and left):
         state = deliver(state, task.lane, event, task.ask)
     state, effects = settle(state, task.lane, event)
-    return state, [*effects, *more, *(Effect("run.stop", {"run": r.id}) for r in runs)]
+    return state, [*effects, *ce, *more, *(Effect("run.stop", {"run": r.id}) for r in runs)]
 
 
 @on("judge:checkback")

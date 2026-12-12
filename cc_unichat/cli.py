@@ -21,7 +21,7 @@ from typing import IO, Any
 import click
 import httpx
 
-from . import cci, changes, config, context, hosts, intake, pages, spend, web, webhook
+from . import cci, changes, config, context, drive, hosts, intake, pages, spend, web, webhook
 from .daemon import Daemon
 from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
@@ -105,6 +105,9 @@ def usage(*verbs: str) -> str:
         *"say curate decide task job schedule stop lane ask deliverable ask-parent forward-to-parent".split(),
         *"reply show log ruling page check spend problem tell".split(),
         "context put",
+        "drive check",
+        "drive start",
+        "drive revise",
     )
     lines = []
     for words in (verb.split() for verb in named):
@@ -540,6 +543,69 @@ def check(kind: str, doc: str) -> None:
     """
     check_doc(kind, click.open_file("-").read() if doc == "-" else doc, reasons=kind == "decide")
     click.echo(json.dumps({"ok": True, "kind": kind}))
+
+
+def load_drive(raw: str) -> tuple[Any, dict[str, Any]]:
+    if raw == "-":
+        text, is_toml = click.open_file("-").read(), False
+    elif raw.lstrip()[:1] in ("{", "["):
+        text, is_toml = raw, False
+    elif (path := Path(raw)).is_file():
+        text, is_toml = path.read_text(), path.suffix.lower() == ".toml"
+    else:
+        raise click.BadParameter(f"expected JSON/TOML, '-', or file path: {raw}", param_hint="DEFINITION")
+    try:
+        parsed = tomllib.loads(text) if is_toml else json.loads(text)
+        return parsed, drive.compile_drive(parsed)
+    except (ValueError, drive.DriveError) as err:
+        raise click.BadParameter(str(err), param_hint="DEFINITION") from None
+
+
+@main.group(name="drive")
+def drive_group() -> None:
+    """Validate, start, revise, and stop drives through one compiler."""
+
+
+@drive_group.command(name="check")
+@click.argument("definition")
+def drive_check(definition: str) -> None:
+    """Validate DEFINITION (JSON, TOML, file path, or `-`) offline without creating runnable work."""
+    _, plan = load_drive(definition)
+    out = {
+        "ok": True,
+        "deliverable": plan["deliverable"],
+        "kinds": sorted(plan["kinds"]),
+        "items": [it["id"] for it in plan["items"]],
+        "first_generation": list(plan["first_generation"]),
+        "limits": dict(plan["limits"]),
+    }
+    click.echo(json.dumps(out))
+
+
+@drive_group.command(name="start")
+@click.argument("target")
+@click.argument("definition")
+@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
+def drive_start(target: str, definition: str, ledger: str | None) -> None:
+    """Validate DEFINITION with the drive compiler, then atomically dispatch its tasks on TARGET (lane or ask)."""
+    parsed, _ = load_drive(definition)
+    send("drive.started", target, drive=parsed, **({"ledger": ledger} if ledger is not None else {}))
+
+
+@drive_group.command(name="revise")
+@click.argument("lane")
+@click.argument("spec")
+@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
+def drive_revise(lane: str, spec: str, ledger: str | None) -> None:
+    """Revise one kind definition on LANE from JSON/TOML/file/`-` and deterministically recompile affected nodes."""
+    raw = click.open_file("-").read() if spec == "-" else Path(spec).read_text() if Path(spec).is_file() else spec
+    try:
+        parsed = tomllib.loads(raw) if spec.endswith(".toml") else json.loads(raw)
+    except ValueError as err:
+        raise click.BadParameter(str(err), param_hint="SPEC") from None
+    if not isinstance(parsed, Mapping):
+        raise click.BadParameter("expected a JSON/TOML object with 'name' and kind fields", param_hint="SPEC")
+    send("kind.defined", lane, **parsed, **({"ledger": ledger} if ledger is not None else {}))
 
 
 @main.command()

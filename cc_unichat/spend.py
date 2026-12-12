@@ -204,8 +204,11 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
     for run in sorted(held, key=lambda r: run_order(state, gens, r)):
         if isinstance(t := state.subjects.get(run.about), Task) and not runnable(state, t):
             state, stopping = state.drop(run.id), stopping | {run.id}
-            if t.open and any(pair := blockers(state, t)):
-                state = state.put(replace(t, wait=OWNER if pair[1] else until(*pair[0])))
+            if t.open:
+                pair = blockers(state, t)
+                want = OWNER if pair[1] or not pair[0] else until(*pair[0])
+                if t.wait == until(run.id) or any(pair):
+                    state = state.put(replace(t, wait=want))
             continue
         if (why := stopped(state, run, event.at)) is None:
             if run.role == "judge":
