@@ -37,7 +37,6 @@ const hourOf = (at) => new Intl.DateTimeFormat('en-GB', { timeZone: zone(), hour
 const hourClock = (hour) => { const n = Number(hour); return `${n % 12 || 12}:00 ${n < 12 ? 'AM' : 'PM'}`; };
 const dayLabel = (day, long = false) => new Date(`${day}T12:00:00Z`).toLocaleDateString('en-US', { month: long ? 'long' : 'short', day: 'numeric', ...(long ? { weekday: 'long' } : {}), timeZone: 'UTC' });
 const ROLE_LABELS = { owner: 'Coordinator', builder: 'Builder', implement: 'Implementer', side: 'Side chat', rote: 'Worker', operator: 'Operator', judge: 'Triage' };
-const CEILING_LABELS = { incident: 'Incident', priority: 'Priority', other: 'Other', meta: 'System improvements' };
 const roleLabel = (role) => ROLE_LABELS[role] ?? (role ? role[0].toUpperCase() + role.slice(1) : 'Agent');
 const runRoleModel = (run) => `${run.label || roleLabel(run.role)}${run.model ? ` · ${run.model}` : ''}`;
 const runHeading = (run) => run.summary || taskOf(run.about)?.title || run.task_title || run.for_title || runRoleModel(run);
@@ -89,7 +88,6 @@ const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 
 const runOf = (id) => view.runs.find((r) => r.id === id) ?? fetchedOf(id, 'run');
 const pageOf = (id) => view.pages?.[id] ?? fetchedOf(id, 'page');
 const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
-const renderedVisuals = new WeakMap();
 const hostedCardData = new WeakMap();
 const ccVisualCache = new WeakMap();
 const ccStyledRoots = new WeakSet();
@@ -180,10 +178,6 @@ function describeFailure(raw) {
   }
   if (rawErr) return { text: remote ? 'Failed on a remote machine' : 'Failed with an error', raw: text };
   return { text: text ? text[0].toUpperCase() + text.slice(1) : '', raw: '' };
-}
-
-function humanizeFailure(raw) {
-  return describeFailure(raw).text;
 }
 
 const errorFold = (key, raw) => raw ? `<details class="error-fold" data-key="err-${esc(key)}"><summary>Details</summary><pre class="error-raw">${esc(raw)}</pre></details>` : '';
@@ -783,7 +777,7 @@ function syncShadowPageStyles(root) {
 }
 
 function labelTables(root) {
-  for (const table of root.querySelectorAll('.cc-table-scroll table, .table-scroll table')) {
+  for (const table of root.querySelectorAll('.cc-table-scroll table')) {
     const headers = [...table.querySelectorAll('thead th')].map((th) => th.textContent.trim());
     for (const row of table.querySelectorAll('tbody tr')) {
       [...row.children].forEach((cell, i) => {
@@ -1274,11 +1268,6 @@ function syncCcPage(el, given, rowsMap) {
     if (card) patch(host, renderHostedCard(optionReason(el, card)));
     renderDocs(host);
   }
-}
-
-function embeddedCard(id) {
-  const queued = view.queue.find((q) => q.id === id || q.change === id);
-  return queued ? focusCard(queued, true) : embeddedChange(id);
 }
 
 function embeddedChange(id) {
@@ -2817,11 +2806,9 @@ function renderPage() {
   patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1"${titleTip ? ` title="${esc(titleTip)}"` : ''}>${esc(title || 'Workstream')}</h1>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>${route.page === 'item' ? '<a class="subtle-button" href="#/queue">← Queue</a>' : route.page === 'agents' && shouldShowMap('agents') ? `<button class="subtle-button" data-command="motion" aria-pressed="${document.documentElement.classList.contains('motion-paused')}">${document.documentElement.classList.contains('motion-paused') ? 'Resume motion' : 'Pause motion'}</button>` : ''}`);
   patch('#page-tools', route.page === 'queue' ? filters() : route.page === 'history' && moments.length ? `<nav class="history-breadcrumb" aria-label="History zoom">${link('#/history', esc(historyRangeLabel()))}${route.params.get('day') ? `<span>/</span>${link(historyHref(route.params.get('day')), esc(dayLabel(route.params.get('day'))))}` : ''}${route.params.get('hour') ? `<span>/</span><span>${esc(hourClock(route.params.get('hour')))}</span>` : ''}</nav>` : '');
   patch('#screen', html);
-  labelTables($('#screen'));
   renderDocs($('#screen'));
   renderCcPages();
   renderMap();
-  renderVisuals();
   renderContext();
 }
 
@@ -2981,19 +2968,6 @@ function renderContext() {
   renderMapFold();
 }
 
-function renderVisuals() {
-  for (const host of document.querySelectorAll('.visual-host[data-visual]')) {
-    const signature = host.dataset.visual + host.dataset.source;
-    if (renderedVisuals.get(host) === signature) continue;
-    renderedVisuals.set(host, signature);
-    draw(host, host.dataset.visual, host.dataset.source).catch((error) => {
-      console.error(error);
-      host.textContent = 'Picture could not be drawn.';
-      host.classList.add('muted');
-    });
-  }
-}
-
 function renderReceipt() {
   const current = lastAnswer && receipts.get(lastAnswer.id);
   const decision = lastAnswer && decisionOf(lastAnswer.id);
@@ -3122,11 +3096,6 @@ async function openFullVisual(kind, source, caption) {
   }
 }
 
-async function expandVisual(host) {
-  if (!host) return;
-  await openFullVisual(host.dataset.visual, host.dataset.source, $('figcaption', host.closest('figure'))?.textContent || 'Expanded visual');
-}
-
 window.addEventListener('hashchange', () => {
   hideCitation(true);
   $('#mobile-sheet').close();
@@ -3200,8 +3169,6 @@ document.addEventListener('click', (event) => {
     clampedHead.classList.add('expanded');
     return;
   }
-  const visual = event.target.closest('.visual-host');
-  if (visual) { expandVisual(visual); return; }
   const foldClose = event.target.closest('[data-map-fold-close]');
   if (foldClose) {
     const cur = readMapState(mapStateKey());
@@ -3224,7 +3191,6 @@ document.addEventListener('click', (event) => {
     case 'close-dialog': command.closest('dialog').close(); break;
     case 'general': $('#mobile-sheet').close(); openComposer(''); break;
     case 'notifications': requestNotifications(); break;
-    case 'expand-visual': expandVisual($('.visual-host', command.closest('figure'))); break;
     case 'more-history': historyLimit += 60; if (older != null && historyLimit > moments.length) earlier(); renderPage(); break;
     case 'motion': {
       const paused = document.documentElement.classList.toggle('motion-paused');
@@ -3279,7 +3245,6 @@ document.addEventListener('keydown', (event) => {
     return;
   }
   if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
-  if (event.target.matches('.visual-host') && ['Enter', ' '].includes(event.key)) { event.preventDefault(); expandVisual(event.target); return; }
   if ($('dialog[open]')) return;
   if (event.key === '?') { event.preventDefault(); $('#keys-dialog').showModal(); return; }
   if (goKey && Date.now() - goKey < 1500) {
