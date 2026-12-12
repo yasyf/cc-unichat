@@ -129,6 +129,18 @@ def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
     return w, f
 
 
+def card_status(task: Task) -> str | None:
+    if not (task.open and task.needs.get("node") == "card"):
+        return None
+    if task.wait.deadline is not None and task.needs.get("host_error"):
+        return "host_fault"
+    return "posting" if task.needs.get("attempt") else None
+
+
+def is_checkback(task: Task) -> bool:
+    return task.open and task.wait.deadline is not None and not task.wait.until and task.needs.get("node") != "card"
+
+
 def blocked_by(state: State, task: Task) -> dict[str, str]:
     w, f = blockers(state, task)
     if not (w or f):
@@ -142,8 +154,8 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
         elif d in w:
             if isinstance(s := state.subjects[d], Decision):
                 out[d] = "open"
-            elif s.needs.get("node") == "card" and s.needs.get("attempt"):
-                out[d] = "host_fault" if s.needs.get("host_error") else "posting"
+            elif cs := card_status(s):
+                out[d] = cs
             else:
                 out[d] = "running" if d in live else "blocked" if any(blockers(state, s)) else "queued"
     return out
@@ -158,10 +170,8 @@ def failed_ancestor(state: State, task: Task) -> bool:
 
 
 def runnable(state: State, task: Task) -> bool:
-    idle = not (task.needs.get("node") == "card" and task.needs.get("attempt"))
-    return (
-        task.open and task.wait.deadline is None and task.role != "parent" and idle and not any(blockers(state, task))
-    )
+    ok = task.open and task.wait.deadline is None and task.role != "parent"
+    return ok and not card_status(task) and not any(blockers(state, task))
 
 
 def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]:
