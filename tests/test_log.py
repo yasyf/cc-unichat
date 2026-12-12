@@ -1475,3 +1475,86 @@ def test_dropped_lane_canvas_fields_and_historical_canvas_events_load_replay_and
     assert rebuilt.defects == {"effect.failed:canvas": 2}
     assert rebuilt["page-lane-a"].title == "Ship it" and rebuilt["dec-5"].open and rebuilt["post-5"].ref
     assert len(Log(db_path).events()) == 11
+
+
+@pytest.mark.parametrize("prior_history", ["answered", "withdrawn"])
+def test_budget_meta_day_survives_replay_restart_and_midnight_reset_for_both_raise_histories(
+    tmp_path: Path, prior_history: str
+) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from cc_unichat.hosts import META
+    from cc_unichat.model import Post
+    from cc_unichat.spend import Raise, ceiling
+
+    la = "America/Los_Angeles"
+    cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": la}
+    t0 = datetime(2026, 12, 11, 23, 55, tzinfo=ZoneInfo(la)).timestamp()
+    midnight = datetime(2026, 12, 12, 0, 0, tzinfo=ZoneInfo(la)).timestamp()
+
+    db_path = tmp_path / f"meta-day-{prior_history}.db"
+    events, state = Log(db_path), State()
+    state, _ = events.append(state, t0, "budget.configured", BUDGET, cfg)
+
+    def publish_open(cur: State, at: float) -> State:
+        for i, p in enumerate(p for p in cur.live(Post) if p.wait and p.wait.deadline):
+            cur, _ = events.append(cur, at + 0.1 * (i + 1), "post.published", p.id, {"ref": f"web/lane-meta/{p.id}"})
+        return cur
+
+    # Create prior Raise card at 525, then either answer it or leave it open to be withdrawn by budget.ceiling.
+    state, _ = events.append(state, t0 + 10.0, "lane.asked", META, {"text": "meta work"})
+    meta_ask = f"ask-{state.seq}"
+    owner_run = state[META].run
+    assert owner_run is not None
+    state, _ = events.append(state, t0 + 20.0, "run.ended", owner_run, {"outcome": "ok", "dollars": 525.0})
+    state, _ = events.append(state, t0 + 30.0, "task", meta_ask, {"brief": "first"})
+    held1 = f"run-{state.seq}"
+    prior_raise = next(r for r in state.of(Raise) if r.key == "meta")
+    state = publish_open(state, t0 + 31.0)
+    if prior_history == "answered":
+        state, _ = events.append(state, t0 + 40.0, "decision.answered", prior_raise.id, {"answer": prior_raise.label})
+        state = publish_open(state, t0 + 41.0)
+        if state[META].run:
+            state, _ = events.append(state, t0 + 42.0, "run.ended", state[META].run, {"outcome": "ok", "dollars": 0.0})
+        state, _ = events.append(state, t0 + 50.0, "run.ended", held1, {"outcome": "ok", "dollars": 525.0})
+        state, _ = events.append(state, t0 + 55.0, "task", meta_ask, {"brief": "second"})
+        active_run = f"run-{state.seq}"
+        remaining_to_1300 = 250.0
+    else:
+        active_run = held1
+        remaining_to_1300 = 775.0
+
+    # Apply dated ceiling 1300 and verify replay() + rebuild=True parity without Budget schema changes.
+    state, _ = events.append(
+        state, t0 + 60.0, "budget.ceiling", BUDGET, {"ceiling": 1300.0, "source": "auth-1", "day": "2026-12-11"}
+    )
+    if prior_history == "withdrawn":
+        assert state[prior_raise.id].closed == "superseded"
+    state = publish_open(state, t0 + 61.0)
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        assert ceiling(check, "meta", t0 + 60.0) == pytest.approx(1300.0)
+
+    # Same-day restart preserves dated Raise limit and cutoff across replay and rebuild.
+    state, _ = events.append(state, t0 + 120.0, "budget.configured", BUDGET, cfg)
+    assert ceiling(state, "meta", t0 + 120.0) == pytest.approx(1300.0)
+
+    # Hitting 1300 opens one new Raise card (prior answered/withdrawn card does not suppress it), without duplicates.
+    state, _ = events.append(
+        state, t0 + 180.0, "run.ended", active_run, {"outcome": "ok", "dollars": remaining_to_1300}
+    )
+    state, _ = events.append(state, t0 + 190.0, "task", meta_ask, {"brief": "at 1300"})
+    state = publish_open(state, t0 + 191.0)
+    state, _ = events.append(state, t0 + 195.0, "task", meta_ask, {"brief": "second at 1300"})
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        live_raises = [r for r in check.live(Raise) if r.key == "meta" and r.day == "2026-12-11"]
+        assert len(live_raises) == 1 and live_raises[0].id != prior_raise.id
+
+    # Midnight rollover restores 525 baseline in both saved-state replay and full rebuild.
+    state, _ = events.append(state, midnight, "deadline.fired", BUDGET, {"deadline": midnight})
+    for check in (Log(db_path).replay(), Log(db_path).replay(rebuild=True)):
+        assert check == state and not check.defects
+        assert ceiling(check, "meta", midnight) == pytest.approx(525.0)
+    events.db.close()
