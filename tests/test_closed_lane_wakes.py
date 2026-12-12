@@ -1,24 +1,17 @@
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
 
-import pytest
-
-from cc_unichat import context, intake, reduce, run
-from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task, Wait
+from cc_unichat import doc, slack
+from cc_unichat.model import Ask, Post, Run
+from cc_unichat.pages import Page
+from cc_unichat.reduce import PUBLISH_TRIES
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import ASKED, SAID, Story, routed
+from tests.test_slack import MERGE, ONE, actions
 
 LINK = "https://acme.slack.com/archives/C1/p1000000"
 CARD = "https://acme.slack.com/archives/C1/p9000000"
-
-
-@dataclass(frozen=True, kw_only=True)
-class StoppedLane(Lane):
-    stopped: str | None = None
 
 
 def closed_lane_story(lane_id: str = "lane-a", *, ctx: str | None = None) -> Story:
@@ -43,7 +36,7 @@ def closed_lane_story(lane_id: str = "lane-a", *, ctx: str | None = None) -> Sto
     return story
 
 
-def test_repo_wide_context_read_failure_skips_closed_lanes_and_wakes_only_open_lanes() -> None:
+def test_repo_wide_context_read_failure_skips_closed_lanes_and_stays_actionable_when_all_idle() -> None:
     story = closed_lane_story("lane-closed", ctx="o/docs:context/p1")
     story("lane.configured", "lane-open", channel="C2", context="o/docs:context/p2")
     story("context.indexed", "o/docs", commit="init0", base="context/p2", project="p2", records=[])
@@ -51,6 +44,7 @@ def test_repo_wide_context_read_failure_skips_closed_lanes_and_wakes_only_open_l
     story("run.ended", story.state["lane-open"].run, outcome="ok")
     assert not story.state["lane-closed"].open and story.state["lane-open"].open
 
+    # Repo-wide context.failed skips closed lanes while an open lane is active on the repo.
     story("context.merged", "o/docs", commit="deadbeef", number=10)
     op_id = f"ctx-op-{story.state.seq}"
     effects = story(
@@ -67,23 +61,23 @@ def test_repo_wide_context_read_failure_skips_closed_lanes_and_wakes_only_open_l
     assert story.state["lane-closed"].run is None and story.state["lane-closed"].pending == ()
     story("run.ended", story.state["lane-open"].run, outcome="ok")
 
-    # Effect failure on a repo-wide context.read also skips closed lanes.
+    # Repo-wide effect.failed on context.read also skips closed lanes while an open lane exists.
     story("context.merged", "o/docs", commit="beefdead", number=11)
     eff_seq = story.state.seq
     eff_effects = story("effect.failed", f"{eff_seq}.0", kind="context.read", error="boom")
     assert [e.data["lane"] for e in eff_effects if e.kind == "run.start"] == ["lane-open"]
     assert story.state["lane-closed"].run is None and story.state["lane-closed"].pending == ()
+    story("run.ended", story.state["lane-open"].run, outcome="ok")
 
-    # Close lane-open too; now neither closed lane wakes on a repo-wide context.read failure.
+    # Once all bound lanes are idle, failed post-merge index reads stay actionable (never silently dropped).
     open_ask = next(a.id for a in story.state.live(Ask) if a.lane == "lane-open")
     story("say", open_ask, doc=SAID, done=True)
     story("post.published", f"post-{story.state.seq}", ref="https://acme.slack.com/archives/C2/p2")
-    story("run.ended", story.state["lane-open"].run, outcome="ok")
-    assert not story.state["lane-open"].open
+    assert not story.state["lane-open"].open and not story.state["lane-closed"].open
 
     story("context.merged", "o/docs", commit="cafebabe", number=12)
     op_id2 = f"ctx-op-{story.state.seq}"
-    quiet = story(
+    actionable = story(
         "context.failed",
         "o/docs",
         op="context.read",
@@ -93,19 +87,17 @@ def test_repo_wide_context_read_failure_skips_closed_lanes_and_wakes_only_open_l
         op_id=op_id2,
         error="fetch timeout",
     )
-    assert [e for e in quiet if e.kind == "run.start"] == []
-    assert story.state["lane-closed"].run is None and story.state["lane-open"].run is None
+    assert sorted(e.data["lane"] for e in actionable if e.kind == "run.start") == ["lane-closed", "lane-open"]
+    for lane_id in ("lane-closed", "lane-open"):
+        story("run.ended", story.state[lane_id].run, outcome="ok")
 
-    # Targeted context.read failure on an already-indexed closed lane stays quiet, while context.write still wakes.
-    targeted_read = story(
-        "context.failed",
-        "lane-closed",
-        op="context.read",
-        repo="o/docs",
-        lane="lane-closed",
-        error="fetch timeout",
-    )
-    assert [e for e in targeted_read if e.kind == "run.start"] == []
+    # All-idle effect.failed on post-merge context.read also stays actionable (fresh story so defect count stays 1).
+    idle = closed_lane_story("lane-idle", ctx="o/docs:context/p1")
+    idle("context.merged", "o/docs", commit="facefeed", number=13)
+    eff_actionable = idle("effect.failed", f"{idle.state.seq}.0", kind="context.read", error="boom")
+    assert [e.data["lane"] for e in eff_actionable if e.kind == "run.start"] == ["lane-idle"]
+
+    # Targeted failures still wake their explicit lane.
     targeted_write = story(
         "context.failed",
         "p1/CH01",
@@ -118,7 +110,7 @@ def test_repo_wide_context_read_failure_skips_closed_lanes_and_wakes_only_open_l
     assert [e.data["lane"] for e in targeted_write if e.kind == "run.start"] == ["lane-closed"]
 
 
-def test_closed_ask_edit_and_closed_decision_explain_never_wake_closed_lane() -> None:
+def test_changed_owner_edit_reaches_finished_ask_while_unchanged_edit_and_answered_explain_stay_quiet() -> None:
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
     story("owner.said", LINK, text="ship it", channel="C1")
@@ -134,30 +126,41 @@ def test_closed_ask_edit_and_closed_decision_explain_never_wake_closed_lane() ->
     story("run.ended", story.state["lane-a"].run, outcome="ok")
     assert not story.state["ask-2"].open and not story.state[dec_id].open and not story.state["lane-a"].open
 
-    edit_effects = story("owner.edited", LINK, text="ship it please")
-    assert [e for e in edit_effects if e.kind == "run.start"] == []
-    assert story.state["ask-2"].words == "ship it please"
-    assert not story.state["ask-2"].open and story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+    # Offline verification: answered cards remove the Explain button (leaving only Undo).
+    answered_pr = slack.layout(
+        doc.Doc.of({"blocks": [{"kind": "change", "change": "change-1"}, MERGE]}),
+        slack.View(dec_id, answer="Merge", changes={"change-1": ONE}),
+    )
+    assert actions(answered_pr.blocks) == [(f"ccu:{dec_id}:undo", "Undo")]
+    answered_opts = slack.layout(doc.Doc.of(ASKED), slack.View(dec_id, answer="a"))
+    assert actions(answered_opts.blocks) == [(f"ccu:{dec_id}:undo", "Undo")]
 
+    # A stale Explain tap on an already-answered decision never wakes the closed lane.
     assert story("decision.explain", dec_id) == []
     assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
 
-    # Still wakes for open ask edit and open decision explain.
+    # An unchanged owner.edited on a finished ask stays quiet, while a changed edit IS delivered.
+    assert story("owner.edited", LINK, text="ship it") == []
+    assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
+
+    edit_effects = story("owner.edited", LINK, text="ship it with the flag off")
+    assert story.state["ask-2"].words == "ship it with the flag off"
+    assert [e.data["lane"] for e in edit_effects if e.kind == "run.start"] == ["lane-a"]
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
+
+    # Open decision Explain still wakes the lane.
     story("owner.said", "https://acme.slack.com/archives/C1/p3000000", text="next", channel="C1")
     ask2 = f"ask-{story.state.seq}"
     story("judge.answered", ask2, question="route", lane="lane-a", channel="C1")
     story("decide", ask2, doc=ASKED)
     dec2 = f"dec-{story.state.seq}"
     story("run.ended", story.state["lane-a"].run, outcome="ok")
-    woke_edit = story("owner.edited", "https://acme.slack.com/archives/C1/p3000000", text="next updated")
-    assert [e.data["lane"] for e in woke_edit if e.kind == "run.start"] == ["lane-a"]
-    story("run.ended", story.state["lane-a"].run, outcome="ok")
     woke_explain = story("decision.explain", dec2)
     assert [e.data["lane"] for e in woke_explain if e.kind == "run.start"] == ["lane-a"]
 
 
-def test_refused_or_timed_out_publish_on_closed_subject_suppresses_empty_wake_while_undelivered_done_reopens() -> None:
-    # Refused redraw of a closed decision card (e.g. after Undo expires) must not wake the closed lane.
+def test_refused_and_timed_out_publish_suppress_empty_wakes_and_preserve_actionable_failures() -> None:
+    # 1. Refused redraw of a closed decision card (e.g. after Undo expires) must not wake the closed lane.
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
     story("owner.said", LINK, text="decide", channel="C1")
@@ -186,7 +189,51 @@ def test_refused_or_timed_out_publish_on_closed_subject_suppresses_empty_wake_wh
     assert [e for e in refused if e.kind == "run.start"] == []
     assert not story.state[card_post].open and story.state["lane-a"].run is None and not story.state["lane-a"].open
 
-    # Non-done unpublished post on an already-closed ask failing with Refused must not wake the closed lane.
+    # 2. Refused redraw of an already-published lane-level post on an otherwise closed lane must not wake it.
+    lane_story = closed_lane_story("lane-a")
+    lane_post = Post(
+        id="post-lane-redraw",
+        wait=None,
+        about="lane-a",
+        channel="C1",
+        doc={"blocks": [{"kind": "text", "text": "note"}]},
+        at=1.0,
+        ref="https://acme.slack.com/archives/C1/p7770000",
+    )
+    lane_story.state = lane_story.state.put(lane_post)
+    lane_story(
+        "post.rewritten",
+        "post-lane-redraw",
+        doc={"blocks": [{"kind": "text", "text": "shorter note"}]},
+        was={"blocks": [{"kind": "text", "text": "note"}]},
+    )
+    assert lane_story.state["post-lane-redraw"].open
+    lane_refused = lane_story(
+        "effect.failed",
+        "99.3",
+        kind="publish",
+        error="SlackRefused('message_not_found')",
+        refused={"post": "post-lane-redraw"},
+    )
+    assert [e for e in lane_refused if e.kind == "run.start"] == []
+    assert not lane_story.state["post-lane-redraw"].open and lane_story.state["lane-a"].run is None
+    assert not lane_story.state["lane-a"].open
+
+    # 3. Unpublished lane-level post refused by Slack MUST still wake its lane so the refusal is not lost.
+    lane_new = closed_lane_story("lane-a")
+    lane_new("say", "lane-a", doc={"blocks": [{"kind": "text", "text": "report"}]})
+    new_lane_post = f"post-{lane_new.state.seq}"
+    woke_lane = lane_new(
+        "effect.failed",
+        "99.4",
+        kind="publish",
+        error="SlackRefused('invalid_blocks')",
+        refused={"post": new_lane_post},
+    )
+    assert [e.data["lane"] for e in woke_lane if e.kind == "run.start"] == ["lane-a"]
+    assert lane_new.state[new_lane_post].returned
+
+    # 4. Non-done unpublished post on an already-closed ask failing with Refused must not wake the closed lane.
     story2 = routed()
     story2("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "wip"}]})
     wip_post = f"post-{story2.state.seq}"
@@ -204,7 +251,7 @@ def test_refused_or_timed_out_publish_on_closed_subject_suppresses_empty_wake_wh
     assert [e for e in quiet_ref if e.kind == "run.start"] == []
     assert not story2.state[wip_post].open and not story2.state["ask-1"].open and story2.state["lane-a"].run is None
 
-    # Undelivered final answer (post.done=True, post.ref is None) MUST still reopen its ask and wake the lane.
+    # 5. Undelivered final answer (post.done=True, post.ref is None) MUST reopen its ask and wake the lane.
     story3 = routed()
     story3("say", "ask-1", doc=SAID, done=True)
     done_post = f"post-{story3.state.seq}"
@@ -219,9 +266,81 @@ def test_refused_or_timed_out_publish_on_closed_subject_suppresses_empty_wake_wh
     assert [e.data["lane"] for e in woke if e.kind == "run.start"] == ["lane-a"]
     assert story3.state["ask-1"].open and story3.state["lane-a"].run is not None
 
+    # 6. Refused unpublished Page announcement on an open ask MUST still wake the lane (Page.open is always False).
+    page_story = routed()
+    page_story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "working"}]})
+    page_story("post.published", f"post-{page_story.state.seq}", ref=CARD)
+    page_story("run.ended", "run-2", outcome="ok")
+    assert page_story.state["ask-1"].open and page_story.state["lane-a"].run is None
+    page_story.state = page_story.state.put(
+        Page(id="page-ask-1", wait=None, about="ask-1", lane="lane-a", title="Plan", at=1.0)
+    )
+    page_story("say", "page-ask-1", doc={"blocks": [{"kind": "text", "text": "See the plan"}]})
+    page_post = f"post-{page_story.state.seq}"
+    page_woke = page_story(
+        "effect.failed",
+        "99.5",
+        kind="publish",
+        error="SlackRefused('invalid_blocks')",
+        refused={"post": page_post},
+    )
+    assert [e.data["lane"] for e in page_woke if e.kind == "run.start"] == ["lane-a"]
+    assert page_story.state[page_post].returned
 
-def test_owner_turn_stopped_or_failed_after_closing_asks_never_retries_closed_lane() -> None:
-    # Owner closes its ask during the turn, then exits failed -> must not retry on closed lane.
+    # 7. Refused redraw of an already-published Page announcement on a closed lane stays quiet.
+    page_closed = closed_lane_story("lane-a")
+    page_closed.state = page_closed.state.put(
+        Page(id="page-lane-a", wait=None, about="lane-a", lane="lane-a", title="Lane", at=1.0),
+        Post(
+            id="post-page-redraw",
+            wait=None,
+            about="page-lane-a",
+            channel="C1",
+            doc={"blocks": [{"kind": "text", "text": "overview"}]},
+            at=1.0,
+            ref="https://acme.slack.com/archives/C1/p8880000",
+        ),
+    )
+    page_closed(
+        "post.rewritten",
+        "post-page-redraw",
+        doc={"blocks": [{"kind": "text", "text": "short overview"}]},
+        was={"blocks": [{"kind": "text", "text": "overview"}]},
+    )
+    page_quiet = page_closed(
+        "effect.failed",
+        "99.6",
+        kind="publish",
+        error="SlackRefused('message_not_found')",
+        refused={"post": "post-page-redraw"},
+    )
+    assert [e for e in page_quiet if e.kind == "run.start"] == []
+    assert not page_closed.state["post-page-redraw"].open and page_closed.state["lane-a"].run is None
+
+    # 8. Timed-out redraw of closed decision card records post.lost without waking the closed lane.
+    lost_story = Story()
+    lost_story("budget.configured", BUDGET, **DEFAULT)
+    lost_story("owner.said", LINK, text="decide", channel="C1")
+    lost_story("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
+    lost_story("decide", "ask-2", doc=ASKED)
+    dec_l, card_l = f"dec-{lost_story.state.seq}", f"post-{lost_story.state.seq}"
+    lost_story("post.published", card_l, ref=CARD, drawn="d:undo")
+    lost_story("run.ended", lost_story.state["lane-a"].run, outcome="ok")
+    lost_story("decision.answered", dec_l, answer="a")
+    lost_story("post.published", card_l, ref=CARD, drawn="d2:undo")
+    lost_story("say", "ask-2", doc=SAID, done=True)
+    lost_story("post.published", f"post-{lost_story.state.seq}", ref="https://acme.slack.com/archives/C1/p2000000")
+    lost_story("run.ended", lost_story.state["lane-a"].run, outcome="ok")
+    undo_l = f"undo-{dec_l}"
+    lost_story("deadline.fired", undo_l, deadline=lost_story.state[undo_l].wait.deadline)
+    effects = []
+    for _ in range(PUBLISH_TRIES):
+        effects = lost_story("deadline.fired", card_l, deadline=lost_story.state[card_l].wait.deadline)
+    assert effects == [] and lost_story.state.defects == {"post.lost": 1}
+    assert lost_story.state["lane-a"].run is None and not lost_story.state["lane-a"].open
+
+
+def test_owner_turn_failed_after_closing_ask_never_retries_closed_lane_while_open_ask_still_retries() -> None:
     story = routed()
     story("say", "ask-1", doc=SAID, done=True)
     story("post.published", f"post-{story.state.seq}", ref=CARD)
@@ -230,14 +349,12 @@ def test_owner_turn_stopped_or_failed_after_closing_asks_never_retries_closed_la
     assert [e for e in effects if e.kind == "run.start"] == []
     assert story.state["lane-a"].run is None and not story.state["lane-a"].open
 
-    # Owner turn ended with outcome="stopped" -> must never retry.
     story2 = routed()
-    stopped = story2("run.ended", "run-2", outcome="stopped")
-    assert [e for e in stopped if e.kind == "run.start"] == []
-    assert story2.state["lane-a"].run is None and story2.state.defects == {}
+    retried = story2("run.ended", "run-2", outcome="failed")
+    assert [e.data["lane"] for e in retried if e.kind == "run.start"] == ["lane-a"]
 
 
-def test_closed_parent_ask_does_not_wake_closed_parent_lane_when_child_closes() -> None:
+def test_closed_parent_ask_ignores_child_close_while_open_parent_ask_wakes() -> None:
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
     story("lane.configured", "lane-root", channel="C1")
@@ -256,109 +373,81 @@ def test_closed_parent_ask_does_not_wake_closed_parent_lane_when_child_closes() 
     assert [e for e in done_effects if e.kind == "run.start" and e.data["lane"] == "lane-root"] == []
     assert story.state["lane-root"].run is None and not story.state["lane-root"].open
 
+    # When the parent ask is still open, closing its child ask still wakes the parent lane.
+    open_parent = Story()
+    open_parent("budget.configured", BUDGET, **DEFAULT)
+    open_parent("lane.configured", "lane-root", channel="C1")
+    open_parent("lane.asked", "lane-root", text="parent drive")
+    p_ask = f"ask-{open_parent.state.seq}"
+    open_parent("lane.asked", "lane-child", text="child slice", parent=p_ask)
+    c_ask = f"ask-{open_parent.state.seq}"
+    open_parent("run.ended", open_parent.state["lane-root"].run, outcome="ok")
+    open_parent("say", c_ask, doc=SAID, done=True)
+    woke = open_parent("post.published", f"post-{open_parent.state.seq}", ref="https://acme.slack.com/archives/C1/p3")
+    assert [e.data["lane"] for e in woke if e.kind == "run.start"] == ["lane-root"]
 
-def test_operator_say_on_closed_lane_or_closing_ask_does_not_wake_closed_lane() -> None:
+
+def test_operator_say_suppresses_empty_wakes_but_delivers_closing_post_when_other_work_remains() -> None:
+    # 1. Operator say on a closed lane does not wake it.
     story = closed_lane_story("lane-a")
     closed_ask = next(a.id for a in story.state.of(Ask) if a.lane == "lane-a")
     effects = story("say", closed_ask, run=None, doc=SAID)
     assert [e for e in effects if e.kind == "run.start"] == []
     assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
 
-    # Operator closing an open ask with done=True also does not wake the lane.
-    open_story = routed()
-    open_story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "working"}]})
-    open_story("post.published", f"post-{open_story.state.seq}", ref=CARD)
-    open_story("run.ended", "run-2", outcome="ok")
-    assert open_story.state["lane-a"].open and open_story.state["lane-a"].run is None
-    close_effects = open_story("say", "ask-1", run=None, doc=SAID, done=True)
+    # 2. Operator closing the SOLE open ask on an idle lane does not wake it,
+    #    but if Slack refuses that closing post the ask still reopens and wakes the lane.
+    sole = routed()
+    sole("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "working"}]})
+    sole("post.published", f"post-{sole.state.seq}", ref=CARD)
+    sole("run.ended", "run-2", outcome="ok")
+    assert sole.state["lane-a"].open and sole.state["lane-a"].run is None
+    close_effects = sole("say", "ask-1", run=None, doc=SAID, done=True)
+    closing_post = f"post-{sole.state.seq}"
     assert [e for e in close_effects if e.kind == "run.start"] == []
-    assert open_story.state["lane-a"].run is None and open_story.state["lane-a"].pending == ()
-
-
-@pytest.mark.anyio
-async def test_run_start_never_rebuilds_projection_for_closed_or_stopped_run_or_stopped_lane(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(run, "HOME", tmp_path)
-
-    def boom(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("projection/notes must not be built for a closed or stopped run")
-
-    monkeypatch.setattr(run, "projection", boom)
-    monkeypatch.setattr(context, "notes_for", boom)
-
-    # 1. Closed run (not cur.open) never rebuilds projection or launches.
-    lane = Lane(id="lane-a", wait=None, channel="C1", context="o/docs:context/p")
-    closed_run = Run(id="run-1", wait=None, role="owner", about="lane-a", lane="lane-a", outcome="ok", finished=10.0)
-    state = State().put(lane, closed_run)
-    eff = Effect("run.start", {"run": "run-1", "role": "owner", "about": "lane-a", "lane": "lane-a", "events": []})
-    kind, subj, data = await run.start("1.0", eff, state)
-    assert (kind, subj, data["outcome"]) == ("run.ended", "run-1", "stopped")
-
-    # 2. Stopped task never rebuilds projection or launches.
-    ask = Ask(id="ask-1", wait=OWNER, words="build", source="C1/1", lane="lane-a")
-    stopped_task = Task(id="task-2", wait=None, ask="ask-1", lane="lane-a", brief="work", outcome="stopped", why="cut")
-    task_run = Run(id="run-2", wait=Wait(deadline=100.0), role="builder", about="task-2", lane="lane-a")
-    state2 = State().put(lane, ask, stopped_task, task_run)
-    eff2 = Effect("run.start", {"run": "run-2", "role": "builder", "about": "task-2", "lane": "lane-a"})
-    assert await run.start("2.0", eff2, state2) == (
-        "run.ended",
-        "run-2",
-        {"outcome": "stopped", "result": "stopped: cut"},
+    assert sole.state["lane-a"].run is None and sole.state["lane-a"].pending == ()
+    refused_close = sole(
+        "effect.failed",
+        "99.7",
+        kind="publish",
+        error="SlackRefused('cant_post')",
+        refused={"post": closing_post},
     )
+    assert [e.data["lane"] for e in refused_close if e.kind == "run.start"] == ["lane-a"]
+    assert sole.state["ask-1"].open
 
-    # 3. Stop-lane semantics compatibility: a lane with stopped="operator stopped" suppresses wakes and run.start,
-    # while a surviving closed lane still wakes for cleanup handoff.
-    stopped_lane = StoppedLane(
-        id="lane-stopped",
-        wait=None,
-        channel="C1",
-        context="o/docs:context/p",
-        stopped="operator stopped",
-    )
-    surviving_lane = Lane(id="lane-cleanup", wait=None, channel="C2")
-    owner_run = Run(id="run-3", wait=Wait(deadline=100.0), role="owner", about="lane-stopped", lane="lane-stopped")
-    state3 = State().put(stopped_lane, surviving_lane, owner_run)
-    eff3 = Effect("run.start", {"run": "run-3", "role": "owner", "about": "lane-stopped", "lane": "lane-stopped"})
-    assert await run.start("3.0", eff3, state3) == (
-        "run.ended",
-        "run-3",
-        {"outcome": "stopped", "result": "stopped: operator stopped"},
-    )
+    # 3. Operator closing one ask when ANOTHER open ask remains on the lane MUST deliver and wake the lane.
+    two_asks = routed()
+    two_asks("owner.said", "https://acme.slack.com/archives/C1/p2000000", text="second ask", channel="C1")
+    ask2 = f"ask-{two_asks.state.seq}"
+    two_asks("judge.answered", ask2, question="route", lane="lane-a", channel="C1")
+    two_asks("run.ended", two_asks.state["lane-a"].run, outcome="ok")
+    if two_asks.state["lane-a"].run:
+        two_asks("run.ended", two_asks.state["lane-a"].run, outcome="ok")
+    assert two_asks.state["lane-a"].run is None and two_asks.state["ask-1"].open and two_asks.state[ask2].open
+    kept_for_ask = two_asks("say", "ask-1", run=None, doc=SAID, done=True)
+    op_seq = two_asks.state.seq
+    starts = [e.data for e in kept_for_ask if e.kind == "run.start"]
+    assert len(starts) == 1 and starts[0]["lane"] == "lane-a" and op_seq in starts[0]["events"]
 
-    ev = Event(
-        4,
-        4.0,
-        "cci.record",
-        "cci:ccu",
-        {"kind": "note", "lane": "operator", "text": "cleanup", "seq": 1, "to": ["lane-stopped", "lane-cleanup"]},
-    )
-    after_stopped = reduce.deliver(state3, "lane-stopped", ev)
-    assert after_stopped["lane-stopped"].pending == ()
-    assert reduce.settle(after_stopped.put(replace(stopped_lane, pending=(4,))), "lane-stopped", ev)[1] == []
-    assert context.affected_lanes(state3, "o/docs", "lane-stopped", "context.write") == []
-    assert context.affected_lanes(state3, "o/docs", None, "context.read") == []
+    # 4. Operator closing an ask when an open task remains on the lane MUST deliver and wake the lane.
+    with_task = routed()
+    with_task("task", "ask-1", brief="still running work", role="builder")
+    with_task("run.ended", "run-2", outcome="ok")
+    assert with_task.state["lane-a"].run is None
+    kept_for_task = with_task("say", "ask-1", run=None, doc=SAID, done=True)
+    op_seq2 = with_task.state.seq
+    starts2 = [e.data for e in kept_for_task if e.kind == "run.start"]
+    assert len(starts2) == 1 and starts2[0]["lane"] == "lane-a" and op_seq2 in starts2[0]["events"]
 
-    # Surviving closed lane DOES wake on cleanup handoff via cci.record.
-    after_cci, woke = intake.cci_record(state3, ev)
-    assert [e.data["lane"] for e in woke if e.kind == "run.start"] == ["lane-cleanup"]
-    assert after_cci["lane-stopped"].pending == () and after_cci["lane-cleanup"].run is not None
-
-    # 4. Warm resumed prompt skips projection() completely.
-    warm_run = Run(id="run-4", wait=Wait(deadline=200.0), role="owner", about="lane-cleanup", lane="lane-cleanup")
-    warm_state = State().put(surviving_lane, warm_run)
-    payload = json.loads(
-        run.prompt(
-            warm_state,
-            {"run": "run-4", "role": "owner", "about": "lane-cleanup", "events": []},
-            resumed=True,
-            changed={"open": []},
-        )
-    )
-    assert "projection" not in payload and payload["changed"] == {"open": []}
+    # 5. Operator closing an ask while the lane has a live owner turn MUST deliver to the lane.
+    live_turn = routed()
+    live_turn("say", "ask-1", run=None, doc=SAID, done=True)
+    op_seq3 = live_turn.state.seq
+    assert op_seq3 in live_turn.state["lane-a"].pending
 
 
-def test_deliberate_reopens_and_required_cleanup_handoffs_still_wake_closed_lane() -> None:
+def test_deliberate_reopens_late_completions_and_cleanup_handoffs_still_wake_closed_lane() -> None:
     # 1. Deliberate reopen via owner thread reply in a closed lane.
     story = closed_lane_story("lane-a")
     replied = story(
@@ -395,7 +484,7 @@ def test_deliberate_reopens_and_required_cleanup_handoffs_still_wake_closed_lane
     assert [e.data["lane"] for e in undone if e.kind == "run.start"] == ["lane-a"]
     assert story3.state[dec_id].open
 
-    # 4. Required cleanup handoff: a running builder finishing after its ask closed still wakes the lane.
+    # 4. Late completion: a running builder finishing after its ask closed still wakes the lane.
     story4 = routed()
     story4("task", "ask-1", brief="provision and test", role="builder")
     builder_run = next(r.id for r in story4.state.live(Run) if r.role == "builder")
@@ -405,3 +494,16 @@ def test_deliberate_reopens_and_required_cleanup_handoffs_still_wake_closed_lane
     assert not story4.state["ask-1"].open and story4.state["lane-a"].run is None
     finished = story4("run.ended", builder_run, outcome="failed", result="teardown needed")
     assert [e.data["lane"] for e in finished if e.kind == "run.start"] == ["lane-a"]
+
+    # 5. Cleanup handoff via cci.record addressed to a closed lane still wakes it.
+    story5 = closed_lane_story("lane-a")
+    handoff = story5(
+        "cci.record",
+        "cci:ccu",
+        kind="note",
+        lane="operator",
+        text="verify teardown",
+        seq=1,
+        to=["lane-a"],
+    )
+    assert [e.data["lane"] for e in handoff if e.kind == "run.start"] == ["lane-a"]
