@@ -486,33 +486,37 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
 
 
 def fence_task(
-    state: State, event: Event, task: Task, *, after: tuple[str, ...] | None = None, close: str | None = None
+    state: State,
+    event: Event,
+    task: Task,
+    *,
+    after: tuple[str, ...] | None = None,
+    close: str | None = None,
+    why: str | None = None,
+    needs: Mapping[str, Any] = (),
 ) -> Result:
     live = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     held, active = [r.id for r in live if r.held is not None], [r for r in live if r.held is None]
     stopped = [replace(r, lapses=max(r.lapses, 1), wait=Wait(deadline=event.at + CHECK_LEASE)) for r in active]
-    needs = {**task.needs, "fence_seq": event.seq}
     kw = (
-        dict(wait=None, outcome=close, why=close)
+        dict(wait=None, outcome=close, why=close if why is None else why)
         if close is not None
         else dict(wait=OWNER, outcome=None, why=None, after=task.after if after is None else after)
     )
-    nt = replace(task, needs=needs, **kw)
+    nt = replace(task, needs={**task.needs, **dict(needs), "fence_seq": event.seq}, **kw)
     state = state.drop(*held).put(nt, *stopped) if held else state.put(nt, *stopped)
     return state, [Effect("run.stop", {"run": r.id}) for r in active]
 
 
 def fence_dependents(state: State, event: Event, roots: Collection[str], *, reopen: bool = True) -> Result:
-    seen, frontier, ordered, effects = set(roots), set(roots), [], []
-    while frontier:
-        nxt = [t for t in state.of(Task) if t.id not in seen and any(d in frontier for d in deps(t))]
-        frontier = {t.id for t in nxt}
-        seen |= frontier
-        ordered.extend(sorted(nxt, key=lambda t: (seq(t.id), t.id)))
-    for t in ordered:
-        cur = state[t.id]
-        if reopen or cur.open:
-            state, more = fence_task(state, event, cur)
+    by_dep: dict[str, list[str]] = defaultdict(list)
+    for t in state.of(Task):
+        for d in deps(t):
+            by_dep[d].append(t.id)
+    effects: list[Effect] = []
+    for tid in sorted(reachable(roots, by_dep.__getitem__) - set(roots), key=lambda i: (seq(i), i)):
+        if reopen or (cur := state[tid]).open:
+            state, more = fence_task(state, event, state[tid])
             effects += more
         else:
             stale = dict(cur.needs.get("stale_upstreams") or {}) | dict.fromkeys(roots, event.seq)
@@ -520,19 +524,21 @@ def fence_dependents(state: State, event: Event, roots: Collection[str], *, reop
     return sync_waits(state)[0], effects
 
 
-def item_nodes(state: State, work: Task, after_id: str | None = None) -> list[Task]:
+def child_nodes(state: State, work: Task, after_id: str | None = None) -> list[Task]:
     ids = [*(work.needs.get("checks") or ()), *([r] if (r := work.needs.get("review")) else ())]
     ids = ids[ids.index(after_id) + 1 :] if after_id in ids else ids
     return [t for i in ids if isinstance(t := state.subjects.get(i), Task)]
 
 
-def close_item_nodes(
-    state: State, event: Event, work: Task, outcome: str, why: str, *, after_id: str | None = None
-) -> Result:
+def close_children(state: State, event: Event, task: Task, outcome: str, why: str) -> Result:
+    node = task.needs.get("node")
+    work = task if node == "work" else state.subjects.get(task.needs.get("work") or "")
+    if not isinstance(work, Task):
+        return state, []
     effects: list[Effect] = []
-    for node in [n for n in item_nodes(state, work, after_id) if n.open]:
-        state, more = fence_task(state, event, node, close=outcome)
-        state, effects = state.put(replace(state[node.id], why=why)), effects + more
+    for child in [n for n in child_nodes(state, work, None if node == "work" else task.id) if n.open]:
+        state, more = fence_task(state, event, child, close=outcome, why=why)
+        effects += more
     return state, effects
 
 
@@ -550,16 +556,13 @@ def rework_or_fail(
     if reworkable and reworks < cap:
         wn = {**work.needs, "round": rnd + 1, "reworks": reworks + 1, "failures": failures, "history": hist}
         state, effects = state.put(replace(work, wait=OWNER, outcome=None, why=None, needs=wn)), []
-        for child in [node, *item_nodes(state, work, node.id)]:
-            state, more = fence_task(state, event, state[child.id])
-            state, effects = (
-                state.put(replace(state[child.id], needs={**state[child.id].needs, "round": rnd + 1})),
-                effects + more,
-            )
+        for child in [node, *child_nodes(state, work, node.id)]:
+            state, more = fence_task(state, event, state[child.id], needs={"round": rnd + 1})
+            effects += more
         return sync_waits(state)[0], effects
     if not work.needs.get("block_successors", True):
         return complete_task(state, event, replace(node, needs={**node.needs, "advised": failures}), "ok")
-    state, ce = close_item_nodes(state, event, work, "rejected", reason, after_id=node.id)
+    state, ce = close_children(state, event, node, "rejected", reason)
     state, more = complete_task(state, event, node, "rejected", why=reason, wake=True)
     return state, [*ce, *more]
 
@@ -569,29 +572,22 @@ def finish_task_run(
 ) -> Result:
     node = task.needs.get("node")
     if outcome == "stopped":
-        work = task if node == "work" else state.subjects.get(task.needs.get("work") or "")
-        ce: list[Effect] = []
-        if isinstance(work, Task):
-            state, ce = close_item_nodes(
-                state, event, work, "stopped", text or "stopped", after_id=None if node == "work" else task.id
-            )
+        state, ce = close_children(state, event, task, "stopped", text or "stopped")
         state, more = complete_task(state, event, task, "stopped", why=text)
         return state, [*ce, *more]
-    if node == "check":
-        if outcome == "ok":
-            return complete_task(state, event, task, "ok")
+    if node == "check" and outcome != "ok":
         cid = task.needs.get("check_id", task.id)
         fail = [{"id": cid, "kind": "check", "status": outcome, "detail": text or outcome}]
         return rework_or_fail(state, event, task, text or f"check {cid} {outcome}", fail, reworkable=True)
     if node == "review":
         if run.role != task.role or outcome != "ok":
-            detail = text or f"reviewer {run.id} ended {outcome}"
+            d = text or f"reviewer {run.id} ended {outcome}"
             return rework_or_fail(
                 state,
                 event,
                 task,
-                detail,
-                [{"id": "review", "kind": "review", "status": "error", "detail": detail}],
+                d,
+                [{"id": "review", "kind": "review", "status": "error", "detail": d}],
                 reworkable=False,
             )
         from . import drive
@@ -600,9 +596,9 @@ def finish_task_run(
         if ok:
             return complete_task(state, event, replace(task, needs={**task.needs, "verdict": summary}), "ok")
         return rework_or_fail(state, event, task, summary, fails, reworkable=reworkable)
-    ce = []
+    ce: list[Effect] = []
     if node == "work" and outcome != "ok":
-        state, ce = close_item_nodes(state, event, task, outcome, text or f"work {task.id} {outcome}")
+        state, ce = close_children(state, event, task, outcome, text or f"work {task.id} {outcome}")
     state, more = complete_task(state, event, task, outcome)
     return state, [*ce, *more]
 
@@ -1147,13 +1143,7 @@ def stop_task(state: State, event: Event) -> Result:
     stopped = [replace(r, held=None, lapses=max(r.lapses, 1), wait=lease) for r in runs]
     out = "answered" if (parent_task := task.role == "parent") else "stopped"
     state = state.put(replace(task, wait=None, outcome=out, why=event.data["why"]), *stopped)
-    ce: list[Effect] = []
-    if (node := task.needs.get("node")) in ("work", "check", "review"):
-        work = task if node == "work" else state.subjects.get(task.needs.get("work") or "")
-        if isinstance(work, Task):
-            state, ce = close_item_nodes(
-                state, event, work, "stopped", event.data["why"], after_id=None if node == "work" else task.id
-            )
+    state, ce = close_children(state, event, task, "stopped", event.data["why"])
     state, more = schedule(state, event)
     left = isinstance(ask := state.subjects.get(task.ask), Ask) and ask.open and not waiting(state, ask)
     if parent_task or (state[task.lane].run is None and left):
