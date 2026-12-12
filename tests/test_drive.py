@@ -1250,6 +1250,47 @@ def test_multihop_teardown_preserves_unrelated_prerequisites_and_handles_decisio
     assert len(runs_for(s5.state, td)) == 1
     assert dangling(s5.state) == [] and stalled(s5.state) == []
 
+    # F. If a decision upstream of exp itself is undone after completion, exp/mid/cleanup all reopen cleanly.
+    s6 = setup_lane_story()
+    s6("lane.asked", "lane-a", text="Undo upstream of exp")
+    ask_id = f"ask-{s6.state.seq}"
+    s6("run.ended", s6.state["lane-a"].run, outcome="ok")
+    s6("decide", ask_id, doc=ASKED)
+    dec_id = f"dec-{s6.state.seq}"
+    s6(
+        "drive.started",
+        ask_id,
+        drive={
+            "deliverable": "Undo reopens exp and its teardown",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "after": [dec_id],
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp"]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid"]},
+            ],
+        },
+    )
+    n = s6.state.seq
+    exp, mid, td = f"task-{n}.exp", f"task-{n}.mid", f"task-{n}.cleanup"
+    s6("decision.answered", dec_id, answer="Merge")
+    s6("run.ended", live_run(s6.state, exp), outcome="ok")
+    s6("run.ended", live_run(s6.state, mid), outcome="ok")
+    s6("run.ended", live_run(s6.state, td), outcome="ok")
+    s6("decision.undone", dec_id)
+    assert s6.state[exp].open and s6.state[mid].open and s6.state[td].open
+    s6("decision.answered", dec_id, answer="Hold")
+    s6("run.ended", live_run(s6.state, exp), outcome="failed")
+    assert live_run(s6.state, td)
+    s6("run.ended", live_run(s6.state, td), outcome="ok")
+    assert not s6.state[td].open and len(runs_for(s6.state, td)) == 2
+    assert dangling(s6.state) == [] and stalled(s6.state) == []
+
 
 @pytest.mark.anyio
 async def test_multihop_teardown_exactly_once_across_restart_and_replay(

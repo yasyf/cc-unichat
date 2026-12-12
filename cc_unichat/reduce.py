@@ -509,9 +509,13 @@ def fence_dependents(state: State, event: Event, roots: Collection[str], *, reop
         frontier = {t.id for t in nxt}
         seen |= frontier
         ordered.extend(sorted(nxt, key=lambda t: (seq(t.id), t.id)))
+    reopened: set[str] = set()
     for t in ordered:
         cur = state[t.id]
-        if (reopen and not cur.needs.get("always_after")) or cur.open:
+        al = cur.needs.get("always_after") or ()
+        if cur.open or (reopen and (not al or any(d in reopened for d in al))):
+            if not cur.open:
+                reopened.add(cur.id)
             state, more = fence_task(state, event, cur)
             effects += more
         else:
