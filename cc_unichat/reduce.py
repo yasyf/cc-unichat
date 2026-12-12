@@ -595,18 +595,17 @@ def finish_task_run(
 
 
 def sync_waits(state: State) -> tuple[State, list[Task]]:
-    updates, drop_held, blocked = [], [], []
+    updates, blocked = [], []
     for t in (t for t in state.live(Task) if deps(t) and t.wait.deadline is None and t.role != "parent"):
         live = [r for r in state.live(Run) if r.about == t.id and r.role != "judge" and not run_fenced(state, r)]
         waiting, failed = blockers(state, t)
         if waiting or failed:
-            drop_held.extend(r.id for r in live if r.held is not None)
             if not any(r.held is None for r in live) and t.wait != (want := OWNER if failed else until(*waiting)):
                 updates.append(nt := replace(t, wait=want))
                 blocked.extend([nt] if failed else ())
         elif not live and any(not isinstance(s := state.subjects.get(i), Run) or not s.open for i in t.wait.until):
             updates.append(replace(t, wait=OWNER))
-    return (state.drop(*drop_held).put(*updates) if drop_held else state.put(*updates) if updates else state), blocked
+    return (state.put(*updates) if updates else state), blocked
 
 
 def schedule(state: State, event: Event) -> Result:
@@ -994,8 +993,6 @@ def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, se
         return "--after expects task or decision ids"
     ids = tuple(dict.fromkeys(after))
     for d in ids:
-        if self_id and d == self_id:
-            return f"cyclic dependency: {self_id} cannot depend on itself"
         if not isinstance(t := subjects.get(d), Task | Decision):
             return f"{'unknown ' if t is None else ''}dependency {d} is not a task or decision"
         if lane and t.lane != lane:
