@@ -3079,6 +3079,83 @@ async def test_release_execution_guards_stale_retries_overlapping_claims_new_lif
         dl_server.log.db.close()
 
 
+async def test_retained_retry_late_start_destroys_once_and_superseded_recycled_claim_stays_fresh(
+    fakes: Path, tmp_path: Path
+) -> None:
+    wrap_cc_remote(fakes, "")
+    s1 = spool(tmp_path, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-3-0"}, b"")
+    (d2 := tmp_path / "r2").mkdir()
+    s2 = spool(d2, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "kept": True, "step": "ccu-3-0"}, b"")
+
+    async def judge(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"], "lane": "lane-a"}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    execs = {
+        **EXECUTORS,
+        "judge": judge,
+        "react": noop,
+        "publish": noop,
+        "title": noop,
+        "run.start": noop,
+        "run.follow": noop,
+    }
+
+    for mode in ("stop", "sleep"):
+        (fakes / "cc-remote").write_text("")
+        now = 1000.0
+        d = Daemon(Log(tmp_path / f"p1-{mode}.db"), execs, now=lambda: now)
+        try:
+            d.submit("owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+            await settle(d)
+            d.submit("task", "ask-1", {"brief": f"p1-{mode}"})
+            await settle(d)
+            r1 = next(r.id for r in d.state.live(Run) if r.role == "builder")
+            t1 = d.state[r1].about
+            d.submit("run.started", r1, {"host": "m-1", "workspace": "w-1", "stream": str(s1), "pid": 7})
+            now = 1010.0
+            d.submit("run.ended", r1, {"outcome": "lost"})
+            await settle(d)
+            r2 = next(r.id for r in d.state.live(Run) if r.about == t1)
+            if mode == "stop":
+                d.submit("task.stopped", t1, {"run": "run-2", "why": "stop"})
+            else:
+                now = d.state[r2].wait.deadline
+                d.drain()
+            await settle(d)
+            assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
+            assert not list(d.state.of(Release))
+
+            # Late R2 run.started reusing w-1 stops R2 cleanly without reopening Release or destroying w-1 again.
+            d.submit("run.started", r2, {"host": "m-1", "workspace": "w-1", "stream": str(s2), "pid": 999999})
+            await settle(d)
+            assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
+            assert len([e for e in d.log.events() if e.kind == "host.released"]) == 1
+            assert not [e for e in d.log.events() if e.kind == "effect.failed"]
+            assert not list(d.state.of(Release)) and d.log.pending() == []
+            assert d.log.replay(rebuild=True) == d.state
+        finally:
+            if d.timer:
+                d.timer.cancel()
+            d.log.db.close()
+
+    # box_claim treats w-1 on R3 as fresh after R2 started on w-1 and ended unstarted (superseding R1).
+    st = routed()
+    st("task", "ask-1", brief="box-claim-superseded")
+    st("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+    st.at = 10.0
+    st("run.ended", "run-3", outcome="lost")
+    [r2] = [r for r in st.state.live(Run) if r.about == "task-3"]
+    st("run.started", r2.id, host="m-1", workspace="w-1", stream="/s/2.jsonl", pid=8)
+    st.at = 20.0
+    st("run.ended", r2.id, outcome="unstarted")
+    [r3] = [r for r in st.state.live(Run) if r.about == "task-3"]
+    head = {"type": "ccu.start", "host": "m-2", "workspace": "w-1", "step": "ccu-9-0"}
+    assert run.box_claim(head, st.state, r3) == ("w-1", False)
+
+
 async def test_the_follower_reads_only_what_was_appended_each_time_it_is_woken(tmp_path: Path) -> None:
     body = MAC.read_bytes() + (run.EXIT + "0}\n").encode()
     path = tmp_path / "spool.jsonl"

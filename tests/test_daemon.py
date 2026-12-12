@@ -1422,3 +1422,58 @@ async def test_daemon_release_currency_serialization_and_stale_receipt_guards(tm
         if daemon3.timer:
             daemon3.timer.cancel()
         daemon3.log.db.close()
+
+    # 3. Closed retry run.ended carrying R1's retained w-1 is dropped by daemon.run_effect,
+    # while closed retry run.ended carrying a fresh other workspace w-2 still submits and opens Release for w-2.
+    for ws, expect_release in (("w-1", False), ("w-2", True)):
+        sub4 = tmp_path / f"closed-claim-{ws}"
+        sub4.mkdir()
+        fakes4 = Fakes()
+        fakes4.now = 1000.0
+        r2_entered, r2_gate, r1_released = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        released_ids: list[str] = []
+
+        async def start_exec(id: str, effect: Effect, state: State) -> Outcome | None:
+            if effect.data["run"] == r2_id[0]:
+                r2_entered.set()
+                await r2_gate.wait()
+                return "run.ended", r2_id[0], {"outcome": "unstarted", "stream": "/s/2.jsonl", "workspace": ws}
+            return None
+
+        async def rel_exec(id: str, effect: Effect, state: State) -> Outcome:
+            released_ids.append(effect.data["release"])
+            if effect.data["release"] == f"release-{r1_id[0]}":
+                r1_released.set()
+            return "host.released", effect.data["release"], {"host": "m-1", "workspace": ws}
+
+        async def noop(id: str, effect: Effect, state: State) -> None:
+            return None
+
+        r1_id, r2_id = [""], [""]
+        d4 = fakes4.daemon(sub4, **{"run.start": start_exec, "run.follow": noop, "host.release": rel_exec})
+        try:
+            d4.submit("owner.said", "C1/1.0", {"text": "ship", "channel": "C1"})
+            await settle(d4)
+            d4.submit("task", "ask-1", {"brief": f"claim-{ws}"})
+            await settle(d4)
+            r1 = r1_id[0] = next(r.id for r in d4.state.live(Run) if r.role == "builder")
+            t1 = d4.state[r1].about
+            d4.submit("run.started", r1, {"host": "m-1", "workspace": "w-1", "stream": "/s/1.jsonl", "pid": 7})
+            fakes4.now = 1010.0
+            d4.submit("run.ended", r1, {"outcome": "lost"})
+            r2_id[0] = next(r.id for r in d4.state.live(Run) if r.about == t1)
+            await asyncio.wait_for(r2_entered.wait(), 5.0)
+            fakes4.now = d4.state[r2_id[0]].wait.deadline
+            d4.drain()
+            await asyncio.wait_for(r1_released.wait(), 5.0)
+            await asyncio.sleep(0)
+            assert f"release-{r1}" not in d4.state.subjects
+            r2_gate.set()
+            await settle(d4)
+            expected = [f"release-{r1}", f"release-{r2_id[0]}"] if expect_release else [f"release-{r1}"]
+            assert released_ids == expected
+            assert d4.log.pending() == []
+        finally:
+            if d4.timer:
+                d4.timer.cancel()
+            d4.log.db.close()
