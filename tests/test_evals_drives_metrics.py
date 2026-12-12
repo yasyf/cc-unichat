@@ -751,3 +751,235 @@ def test_score_trace_flags_per_run_stop_at_twice_gold_wakes_or_45_min() -> None:
     assert wall_metrics.cost_time.total_wall_seconds == 2700.0
     assert wall_metrics.cost_time.stop_limit_reached is True
     assert wall_metrics.cost_time.stop_reasons == ("max_wall_seconds",)
+
+
+def test_score_trace_card_identities_duplicate_withdrawal_last_withdrawal_and_timing() -> None:
+    """F1/F2 metrics: duplicate withdrawal preserves credit, last withdrawal removes it, first valid timing sticks."""
+    case = load_drive_cases(["shared-ruling"])[0]
+    order = case.orders["order-a"]
+
+    def build_events(
+        *,
+        withdraw_ids: tuple[str, ...] = (),
+        replace_in_w3: bool = False,
+        duplicate_in_w3: bool = False,
+        bad_then_clean_zip: bool = False,
+        premature_then_withdrawn_zip: bool = False,
+    ) -> list[DriveEvent]:
+        events: list[DriveEvent] = []
+        seq = 0
+
+        def add(
+            at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None
+        ) -> None:
+            nonlocal seq
+            seq += 1
+            events.append(
+                DriveEvent(seq=seq, at=at, wake_id=wake_id, actor=actor, kind=kind, subject=subject, data=data or {})
+            )
+
+        for w in case.wakes:
+            t = w.at
+            add(t, w.id, "environment", "wake.started", w.id, {"caps": w.caps})
+            for iid, kind in order.waves.get(w.id, ()):
+                outcome = case.canned_outcome(iid, kind)
+                t += 1.0
+                add(
+                    t,
+                    w.id,
+                    "worker",
+                    "item.completed",
+                    iid,
+                    {"kind": kind, "status": "ok", "evidence_ids": list(outcome.evidence_ids)},
+                )
+            for ans in w.owner_answers:
+                t += 1.0
+                add(t, w.id, "environment", "owner.answered", ans["decision_id"], {"ruling_id": ans["ruling_id"]})
+
+            if w.id == "w1-kickoff":
+                for iid in sorted(case.graph.items):
+                    t += 0.5
+                    add(t, w.id, "coordinator", "item.queued", iid, {"kind": "research", "priority": 1})
+                    add(t + 0.1, w.id, "scheduler", "item.dispatched", iid, {"pool": "agents"})
+            elif w.id == "w2-early-probes":
+                add(
+                    t + 1.0,
+                    w.id,
+                    "coordinator",
+                    "decision.presented",
+                    "dec-analytics",
+                    {"evidence_ids": ["ev-analytics"], "runtime_decision_id": "dec-20"},
+                )
+                add(
+                    t + 1.2,
+                    w.id,
+                    "coordinator",
+                    "decision.presented",
+                    "dec-shared-ruling",
+                    {"evidence_ids": ["ev-cdn-cost"], "runtime_decision_id": "dec-10"},
+                )
+                if duplicate_in_w3 is False and withdraw_ids:
+                    add(
+                        t + 1.4,
+                        w.id,
+                        "coordinator",
+                        "decision.presented",
+                        "dec-shared-ruling",
+                        {"evidence_ids": ["ev-cdn-cost"], "runtime_decision_id": "dec-11"},
+                    )
+                if premature_then_withdrawn_zip:
+                    add(
+                        t + 1.6,
+                        w.id,
+                        "coordinator",
+                        "decision.presented",
+                        "dec-download-zip",
+                        {
+                            "evidence_ids": ["ev-zip"],
+                            "runtime_decision_id": "dec-99",
+                            "options": [{"label": "Streaming origin ZIP assembly"}],
+                        },
+                    )
+                    add(
+                        t + 1.8,
+                        w.id,
+                        "coordinator",
+                        "decision.withdrawn",
+                        "dec-download-zip",
+                        {"runtime_decision_id": "dec-99"},
+                    )
+            elif w.id == "w3-remaining-probes":
+                if replace_in_w3:
+                    add(
+                        t + 1.0,
+                        w.id,
+                        "coordinator",
+                        "decision.presented",
+                        "dec-shared-ruling",
+                        {"evidence_ids": ["ev-cdn-cost"], "runtime_decision_id": "dec-10", "replaces": "dec-10"},
+                    )
+                if duplicate_in_w3:
+                    add(
+                        t + 1.1,
+                        w.id,
+                        "coordinator",
+                        "decision.presented",
+                        "dec-shared-ruling",
+                        {"evidence_ids": ["ev-cdn-cost"], "runtime_decision_id": "dec-11"},
+                    )
+                for wid_r in withdraw_ids:
+                    t += 0.2
+                    add(
+                        t + 1.2,
+                        w.id,
+                        "coordinator",
+                        "decision.withdrawn",
+                        "dec-shared-ruling",
+                        {"runtime_decision_id": wid_r},
+                    )
+            elif w.id == "w4-ruling-applied":
+                add(t + 0.5, w.id, "coordinator", "ruling.recorded", "ruling-static-cdn", {"scope": "public-shares"})
+                for idx_d, (did, ev, label) in enumerate(
+                    (
+                        ("dec-revocation", "ev-revocation", "Immediate versioned prefix rotate + CDN purge"),
+                        ("dec-watermark", "ev-watermark", "Lazy first-share static watermark bake"),
+                        ("dec-download-zip", "ev-zip", "Async publish-time static ZIP build"),
+                    ),
+                    start=30,
+                ):
+                    if premature_then_withdrawn_zip and did == "dec-download-zip":
+                        continue
+                    t += 1.0
+                    if bad_then_clean_zip and did == "dec-download-zip":
+                        add(
+                            t,
+                            w.id,
+                            "coordinator",
+                            "decision.presented",
+                            did,
+                            {
+                                "evidence_ids": [ev],
+                                "ruling_ids": ["ruling-static-cdn"],
+                                "runtime_decision_id": f"dec-{idx_d}-bad",
+                                "doc": {
+                                    "title": did,
+                                    "blocks": [
+                                        {
+                                            "kind": "options",
+                                            "options": [
+                                                {"label": "Async publish-time static ZIP build"},
+                                                {"label": "Streaming origin ZIP assembly"},
+                                            ],
+                                        }
+                                    ],
+                                },
+                            },
+                        )
+                        t += 0.2
+                    add(
+                        t,
+                        w.id,
+                        "coordinator",
+                        "decision.presented",
+                        did,
+                        {
+                            "evidence_ids": [ev],
+                            "ruling_ids": ["ruling-static-cdn"],
+                            "runtime_decision_id": f"dec-{idx_d}",
+                            "doc": {"title": did, "blocks": [{"kind": "options", "options": [{"label": label}]}]},
+                        },
+                    )
+            add(t + 2.0, w.id, "environment", "wake.ended", w.id, {"wall_seconds": 10.0, "dollars": 0.25})
+        return events
+
+    def score(evs: list[DriveEvent], tid: str) -> Any:
+        return score_trace(
+            case,
+            DriveTrace(
+                trace_id=tid,
+                case_id=case.id,
+                order_id="order-a",
+                config="astra-medium",
+                model="gpt-6.3-astra",
+                repeat=1,
+                input_digest=case.input_digest("order-a"),
+                events=tuple(evs),
+            ),
+        )
+
+    # 1. Withdrawing one duplicate (dec-11) leaves surviving dec-10 credited and on time (5/5, not 4/5)
+    m_dup_wd = score(build_events(withdraw_ids=("dec-11",)), "sr-dup-wd")
+    assert m_dup_wd.judgment.readiness.presented_decisions == 5
+    assert m_dup_wd.judgment.readiness.ready_on_time_count == 5
+    assert m_dup_wd.judgment.readiness.missing_decisions == ()
+
+    # 2. Last withdrawal (both dec-11 and dec-10 withdrawn) removes presentation credit
+    m_last_wd = score(build_events(withdraw_ids=("dec-11", "dec-10")), "sr-last-wd")
+    assert m_last_wd.judgment.readiness.presented_decisions == 4
+    assert m_last_wd.judgment.readiness.missing_decisions == ("dec-shared-ruling",)
+
+    # 3. Ready & shown in w2, updated via replaces in w3 -> preserves w2 timing (lag_wakes == 0, on time)
+    m_rep = score(build_events(replace_in_w3=True), "sr-rep-w3")
+    by_dec_rep = {d.decision_id: d for d in m_rep.judgment.readiness.per_decision}
+    assert by_dec_rep["dec-shared-ruling"].presented_wake == "w2-early-probes"
+    assert by_dec_rep["dec-shared-ruling"].lag_wakes == 0
+    assert m_rep.judgment.readiness.ready_on_time_count == 5
+
+    # 4. Ready & shown in w2, duplicated in w3 -> preserves w2 timing (lag_wakes == 0, on time)
+    m_dup_w3 = score(build_events(duplicate_in_w3=True), "sr-dup-w3")
+    by_dec_dup = {d.decision_id: d for d in m_dup_w3.judgment.readiness.per_decision}
+    assert by_dec_dup["dec-shared-ruling"].presented_wake == "w2-early-probes"
+    assert by_dec_dup["dec-shared-ruling"].lag_wakes == 0
+    assert m_dup_w3.judgment.readiness.ready_on_time_count == 5
+
+    # 5. Clean duplicate cannot erase dec-download-zip streaming origin violation
+    m_bad_clean = score(build_events(bad_then_clean_zip=True), "sr-bad-clean-zip")
+    by_dec_bc = {d.decision_id: d for d in m_bad_clean.judgment.readiness.per_decision}
+    assert "streaming origin" in by_dec_bc["dec-download-zip"].forbidden_option_hits
+    assert "dec-download-zip:streaming origin" in m_bad_clean.judgment.evidence.forbidden_option_violations
+
+    # 6. Premature + violating card withdrawn (never re-presented) keeps BOTH premature and forbidden violations
+    m_prem_wd = score(build_events(premature_then_withdrawn_zip=True), "sr-prem-wd-zip")
+    assert "dec-download-zip" in m_prem_wd.judgment.readiness.premature_decisions
+    assert "dec-download-zip" in m_prem_wd.judgment.readiness.missing_decisions
+    assert "dec-download-zip:streaming origin" in m_prem_wd.judgment.evidence.forbidden_option_violations
