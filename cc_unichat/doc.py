@@ -237,9 +237,10 @@ def option(raw: Mapping[str, str]) -> Option:
 
 def check_options(raw: Mapping[str, Any], reasons: bool = False) -> None:
     """Refuse unknown option fields, and with `reasons` a recommended option that does not say why."""
-    for b in (b for b in raw["blocks"] if b["kind"] == "options"):
-        for o in b["options"]:
-            if bad := sorted(o.keys() - {"label", "detail", "cost", "quiet"}):
-                raise DocError(f"an option takes only label, detail, cost and quiet, not {bad}: {o!r}")
-        if reasons and b.get("recommended") is not None and not str(b.get("reason") or "").strip():
-            raise DocError("a recommended option needs a reason explaining why")
+    for b in bs if isinstance(bs := raw.get("blocks"), list | tuple) else ():
+        if isinstance(b, Mapping) and b.get("kind") == "options":
+            for o in b["options"] if isinstance(b.get("options"), list | tuple) else ():
+                if isinstance(o, Mapping) and (bad := sorted(o.keys() - {"label", "detail", "cost", "quiet"})):
+                    raise DocError(f"an option takes only label, detail, cost and quiet, not {bad}: {o!r}")
+            if reasons and b.get("recommended") is not None and not str(b.get("reason") or "").strip():
+                raise DocError("a recommended option needs a reason explaining why")
