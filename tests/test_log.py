@@ -1476,3 +1476,49 @@ def test_dropped_lane_canvas_fields_and_historical_canvas_events_load_replay_and
     assert rebuilt.defects == {"effect.failed:canvas": 2}
     assert rebuilt["page-lane-a"].title == "Ship it" and rebuilt["dec-5"].open and rebuilt["post-5"].ref
     assert len(Log(db_path).events()) == 11
+
+
+def test_old_page_rows_without_edit_and_unstamped_rewrites_load_and_rebuild_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "old-page.db"
+    events, state = Log(db_path), State()
+    state, _ = events.append(state, 1.0, "budget.configured", BUDGET, DEFAULT)
+    state, _ = events.append(state, 2.0, "owner.said", "C1/1.0", {"text": "write page", "channel": "C1"})
+    state, _ = events.append(
+        state, 3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    orig = {"title": "Long rollout status", "blocks": [{"kind": "text", "text": "Long body."}, {"kind": "cost"}]}
+    shorter = {"title": "Rollout status", "blocks": [{"kind": "text", "text": "Short body."}, {"kind": "cost"}]}
+    state, _ = events.append(state, 4.0, "page", "ask-2", orig)
+    page_id = f"page-{state.seq}"
+    # Historical pre-upgrade post.rewritten event has no `edit` key.
+    state, _ = events.append(state, 5.0, "post.rewritten", page_id, {"doc": shorter, "was": orig})
+    assert state[page_id].doc == shorter
+
+    # Simulate a pre-upgrade saved Page row and schema without `edit`.
+    saved = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved["Page"].pop("edit")
+    events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved, sort_keys=True),))
+    raw_page = json.loads(events.db.execute("select data from subjects where id = ?", (page_id,)).fetchone()[0])
+    raw_page.pop("edit")
+    events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_page), page_id))
+    events.db.close()
+
+    old_recorded = json.loads(schema.PATH.read_text())
+    old_recorded["Page"].pop("edit")
+    assert schema.check(old_recorded, schema.current()) == ([], ["Page.edit"])
+
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        reopened = Log(db_path)
+        loaded = reopened.replay()
+        assert loaded[page_id].doc == shorter and loaded[page_id].edit == 0
+        refreshed = json.loads(reopened.db.execute("select value from state where key = 'schema'").fetchone()[0])
+        assert refreshed["Page"]["edit"] == "int"
+        reopened.db.close()
+
+    rebuilt = Log(db_path).replay(rebuild=True)
+    assert rebuilt.defects == {}
+    assert rebuilt[page_id].doc == shorter
+    assert rebuilt[page_id].edit == 5
