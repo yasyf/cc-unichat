@@ -193,7 +193,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
     if isinstance(subject, Task) and (subject.needs.get("failures") or subject.needs.get("history")):
         n = subject.needs
-        out["rework"] = {k: n.get(k, d) for k, d in (("round", 0), ("reworks", 0), ("max_rework", 2))}
+        r = n.get("reworks", 0)
+        out["rework"] = {"round": r, "reworks": r, "max_rework": n.get("max_rework", 2)}
         out["rework"] |= {k: list(n.get(k) or ()) for k in ("failures", "history")}
     out |= {"rulings": [asdict(r) for r in applying]}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
