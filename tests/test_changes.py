@@ -2849,3 +2849,13 @@ def test_an_open_card_rereads_its_change_hourly_so_a_merge_outside_the_card_clea
     effects = read(story, state="merged")
     assert Effect("publish", {"post": CARD}) in effects and story.state.defects == {}
     assert not story.state[APPROVAL].open and not story.state[PR].open
+
+
+def test_reporting_new_head_on_ordinary_pr_does_not_reassign_change_run() -> None:
+    story = built()
+    assert story.state[PR].run == "run-3"
+    story("task", "ask-1", brief="follow-up fix")
+    other_run = f"run-{story.state.seq}"
+    assert story.state[other_run].open
+    story("change.reported", PR, run=other_run, head=H2)
+    assert story.state[PR].head == H2 and story.state[PR].run == "run-3"
