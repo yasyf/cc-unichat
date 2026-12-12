@@ -1152,3 +1152,175 @@ def test_revised_kind_new_check_retains_drive_limit_with_two_drives_unrelated_wo
     # Full replay from seq 0 reproduces identical State.
     assert Log(db).replay(rebuild=True) == state
     log.db.close()
+
+
+def test_drive_pool_identity_ignores_needs_drive_across_reviews_edits_simultaneous_drives_jobs_and_replay(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "drive_identity.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> tuple[State, list[Effect]]:
+        nonlocal state
+        state, out = log.append(state, at, kind, subject, data)
+        return state, [e for _, e in out]
+
+    verdict_ok = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "verified clean"}}}
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    step(3.0, "lane.configured", "lane-b", {"channel": "C2"})
+    step(4.0, "lane.asked", "lane-a", {"text": "ordinary lane-a work"})
+    ask_a = f"ask-{state.seq}"
+    step(5.0, "run.ended", state["lane-a"].run, {"outcome": "ok"})
+    step(6.0, "lane.asked", "lane-b", {"text": "ordinary lane-b job"})
+    ask_b = f"ask-{state.seq}"
+    step(7.0, "run.ended", state["lane-b"].run, {"outcome": "ok"})
+
+    # Unrelated ordinary tasks carrying user needs.drive/node/limits must never have a drive_key or affect drive pools.
+    spoof = {"drive": "shared-label", "node": "work", "pool_limit": 1, "limits": {"workers": 1, "jobs": 1}}
+    step(8.0, "task", ask_a, {"brief": "ordinary worker", "role": "builder", "needs": spoof})
+    ord_w = f"task-{state.seq}"
+    step(9.0, "task", ask_b, {"brief": "ordinary job", "role": hosts.JOB, "needs": spoof | {"command": "echo b"}})
+    ord_j = f"task-{state.seq}"
+    assert hosts.drive_key(state[ord_w]) is None and hosts.drive_key(state[ord_j]) is None
+    assert live_run(state, ord_w) and live_run(state, ord_j)
+
+    # Drive 1: workers=1, jobs=1 with distinct needs.drive labels, verified items, and a verified root job.
+    d1 = {
+        "deliverable": "Drive 1 with needs.drive labels and root job",
+        "limits": {"workers": 1, "jobs": 1},
+        "kinds": {
+            "verified": {
+                "worker": "builder",
+                "criteria": ["Verified output"],
+                "checks": [{"id": "c1", "command": "pytest -q"}],
+                "verify": True,
+            }
+        },
+        "items": [
+            {"id": "a", "kind": "verified", "brief": "item a", "needs": {"drive": "shared-label"}},
+            {"id": "b", "kind": "verified", "brief": "item b", "needs": {"drive": "other-label"}},
+            {
+                "id": "rj",
+                "worker": "job",
+                "brief": "root job",
+                "command": "echo root",
+                "criteria": ["Root ok"],
+                "verify": True,
+                "needs": {"drive": "shared-label"},
+            },
+        ],
+    }
+    _, eff_d1 = step(10.0, "drive.started", "lane-a", {"drive": d1})
+    s1 = state.seq
+    a, b, rj = f"task-{s1}.a", f"task-{s1}.b", f"task-{s1}.rj"
+    a_c1, a_rev = f"{a}.check.c1", f"{a}.review"
+    b_c1, b_rev = f"{b}.check.c1", f"{b}.review"
+    rj_rev = f"{rj}.review"
+    for tid in (a, b, rj, a_c1, a_rev, b_c1, b_rev, rj_rev):
+        assert hosts.drive_key(state[tid]) == s1
+    # Separate worker/job limits: worker `a` and root job `rj` start together, while `b` waits on `a`.
+    assert {e.data["about"] for e in eff_d1 if e.kind == "run.start"} == {a, rj}
+    r_a, r_rj = live_run(state, a), live_run(state, rj)
+    assert state[b].wait == until(r_a)
+
+    # Editing `b` via task.updated keeps its shared event identity and drive limit intact.
+    _, eff_edit = step(11.0, "task.updated", b, {"priority": 2})
+    assert eff_edit == [] and hosts.drive_key(state[b]) == s1 and state[b].wait == until(r_a)
+
+    # Simultaneous Drive 2 on the same lane reusing the EXACT same user label `needs.drive = "shared-label"`:
+    # exact 120106 repro — with workers=1 and two verified items, first review must NEVER run beside second work.
+    d2 = {
+        "deliverable": "Drive 2 with same needs.drive label",
+        "limits": {"workers": 1},
+        "items": [
+            {
+                "id": "x",
+                "worker": "builder",
+                "brief": "d2 item x",
+                "criteria": ["Clean"],
+                "verify": True,
+                "needs": {"drive": "shared-label"},
+            },
+            {
+                "id": "y",
+                "worker": "builder",
+                "brief": "d2 item y",
+                "criteria": ["Clean"],
+                "verify": True,
+                "needs": {"drive": "shared-label"},
+            },
+        ],
+    }
+    _, eff_d2 = step(12.0, "drive.started", "lane-a", {"drive": d2})
+    s2 = state.seq
+    assert s2 != s1
+    x, y = f"task-{s2}.x", f"task-{s2}.y"
+    x_rev, y_rev = f"{x}.review", f"{y}.review"
+    for tid in (x, y, x_rev, y_rev):
+        assert hosts.drive_key(state[tid]) == s2
+    assert [e.data["about"] for e in eff_d2 if e.kind == "run.start"] == [x]
+    r_x = live_run(state, x)
+    assert state[y].wait == until(r_x)
+
+    # Drive 2 item `x` finishes -> `x.review` starts; `y` MUST wait on `x.review` (never runs beside it!).
+    _, eff_x_done = step(13.0, "run.ended", r_x, {"outcome": "ok", "result": "x artifact"})
+    assert [e.data["about"] for e in eff_x_done if e.kind == "run.start" and e.data["role"] != "owner"] == [x_rev]
+    r_x_rev = live_run(state, x_rev)
+    assert state[y].wait == until(r_x_rev)
+    assert [r.id for r in pages.slotless(state, state[y])] == [r_x_rev]
+    assert not any(r.about == y for r in state.live(Run))
+    # Only once `x.review` passes does `y` start.
+    _, eff_x_rev = step(14.0, "run.ended", r_x_rev, {"outcome": "ok", "verdict": verdict_ok})
+    assert [e.data["about"] for e in eff_x_rev if e.kind == "run.start" and e.data["role"] != "owner"] == [y]
+    assert dangling(state) == [] and stalled(state) == []
+
+    # Drive 1: `a` finishes -> `b` takes Drive 1's worker slot, while `a.check.c1` waits on root job `rj` (jobs=1).
+    _, eff_a_done = step(15.0, "run.ended", r_a, {"outcome": "ok", "result": "a artifact"})
+    assert [e.data["about"] for e in eff_a_done if e.kind == "run.start" and e.data["role"] != "owner"] == [b]
+    r_b = live_run(state, b)
+    assert state[a_c1].wait == until(r_rj)
+
+    # Root job `rj` finishes -> `a.check.c1` takes Drive 1's job slot, while `rj.review` waits on `b` (workers=1).
+    _, eff_rj_done = step(16.0, "run.ended", r_rj, {"outcome": "ok", "result": "root job out"})
+    assert [e.data["about"] for e in eff_rj_done if e.kind == "run.start" and e.data["role"] != "owner"] == [a_c1]
+    r_a_c1 = live_run(state, a_c1)
+    assert state[rj_rev].wait == until(r_b)
+
+    # Revising `verified` kind via kind.defined adds check `c2` with the same event identity `s1` and jobs=1 limit.
+    _, eff_kdef = step(
+        17.0,
+        "kind.defined",
+        "lane-a",
+        {"name": "verified", "checks": [{"id": "c1", "command": "pytest -q"}, {"id": "c2", "command": "ruff check"}]},
+    )
+    a_c2, b_c2 = f"{a}.check.c2", f"{b}.check.c2"
+    assert hosts.drive_key(state[a_c2]) == s1 and hosts.drive_key(state[b_c2]) == s1
+    assert not any(e.kind == "run.start" and e.data["about"] in (a_c2, b_c2) for e in eff_kdef)
+
+    # `b` finishes -> `rj.review` starts (gen 1 in worker pool); `b.check.c1` waits on `a.check.c1` (jobs=1).
+    _, eff_b_done = step(18.0, "run.ended", r_b, {"outcome": "ok", "result": "b artifact"})
+    assert [e.data["about"] for e in eff_b_done if e.kind == "run.start" and e.data["role"] != "owner"] == [rj_rev]
+    r_rj_rev = live_run(state, rj_rev)
+    assert state[b_c1].wait == until(r_a_c1)
+
+    # `a.check.c1` finishes -> revised `a.check.c2` (gen 2) starts ahead of `b.check.c1` (gen 1) within jobs=1.
+    _, eff_ac1_done = step(19.0, "run.ended", r_a_c1, {"outcome": "ok", "result": "c1 green"})
+    assert [e.data["about"] for e in eff_ac1_done if e.kind == "run.start" and e.data["role"] != "owner"] == [a_c2]
+    r_a_c2 = live_run(state, a_c2)
+    assert state[b_c1].wait == until(r_a_c2)
+
+    # `a.check.c2` finishes -> `b.check.c1` takes jobs=1, while `a.review` waits on `rj.review` in workers=1!
+    _, eff_ac2_done = step(20.0, "run.ended", r_a_c2, {"outcome": "ok", "result": "c2 green"})
+    assert [e.data["about"] for e in eff_ac2_done if e.kind == "run.start" and e.data["role"] != "owner"] == [b_c1]
+    assert state[a_rev].wait == until(r_rj_rev)
+
+    # Another unrelated ordinary worker on lane-a still starts freely even while Drive 1 & Drive 2 are at their caps.
+    _, eff_ord2 = step(21.0, "task", ask_a, {"brief": "ordinary worker 2", "role": "builder"})
+    ord_w2 = f"task-{state.seq}"
+    assert [e.data["about"] for e in eff_ord2 if e.kind == "run.start"] == [ord_w2]
+    assert dangling(state) == [] and stalled(state) == []
+
+    # Full replay from seq 0 reproduces identical State.
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
