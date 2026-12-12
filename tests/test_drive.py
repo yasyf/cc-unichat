@@ -1565,7 +1565,12 @@ def test_advisory_failure_reaches_isolated_reviewer_and_consumer_without_stale_r
     log.db.close()
 
 
-def test_reviewer_infra_failure_retries_as_loss_once_and_preserves_rejection(
+def verdict_block(payload: dict[str, Any] | str) -> str:
+    body = payload if isinstance(payload, str) else json.dumps(payload)
+    return f"Review summary.\n```json:ccu-verdict\n{body}\n```"
+
+
+def test_reviewer_infra_failure_retries_once_preserves_failed_outcome_and_releases_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
@@ -1582,9 +1587,142 @@ def test_reviewer_infra_failure_retries_as_loss_once_and_preserves_rejection(
     step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
     step("lane.configured", "lane-a", {"channel": "C1"})
 
-    def start(iid: str, *, max_rework: int = 2, block_successors: bool = False) -> tuple[str, ...]:
+    def start(
+        iid: str,
+        *,
+        max_rework: int = 2,
+        block_successors: bool = False,
+        reviewer_role: str = "review",
+    ) -> tuple[str, ...]:
         defn = {
             "deliverable": f"Review infra {iid}",
+            "items": [
+                {
+                    "id": iid,
+                    "worker": "builder",
+                    "brief": "Produce output",
+                    "criteria": [{"id": "c1", "text": "Includes benchmark"}],
+                    "verify": True,
+                    "reviewer_role": reviewer_role,
+                    "max_rework": max_rework,
+                    "block_successors": block_successors,
+                    "resources": ["vm"],
+                    "teardown": {"item": f"td_{iid}"},
+                },
+                {"id": f"cons_{iid}", "worker": "research", "brief": "Consume", "after": [iid]},
+                {"id": f"td_{iid}", "worker": "operator", "brief": "Teardown", "after": [iid]},
+            ],
+        }
+        step("drive.started", "lane-a", {"drive": defn})
+        s = state.seq
+        return f"task-{s}.{iid}", f"task-{s}.{iid}.review", f"task-{s}.cons_{iid}", f"task-{s}.td_{iid}"
+
+    # 1. API 529 retries once preserving failed outcome (no host.lost defect, no rework); 2nd stops safely.
+    w, rev, cons, td = start("api529", max_rework=2, block_successors=False)
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "launched vm i-0rev529"})
+    r1 = live_run(state, rev)
+    eff1 = step("run.ended", r1, {"outcome": "failed", "result": "API Error: 529 overloaded"})
+    assert state[r1].outcome == "failed" and state[rev].open and state.defects == {}
+    assert not state[w].open and state[w].needs["reworks"] == 0 and "history" not in state[w].needs
+    assert [e.data["about"] for e in eff1 if e.kind == "run.start" and e.data["role"] != "owner"] == [rev]
+    r2 = live_run(state, rev)
+    assert r2 != r1 and prompt_json(state, rev)["artifact"] == "launched vm i-0rev529"
+
+    eff2 = step("run.ended", r2, {"outcome": "failed", "result": "API Error: 529 overloaded"})
+    assert state[r2].outcome == "failed" and state[rev].outcome == "failed" and not state[rev].needs.get("advised")
+    assert state.defects == {} and not any(e.data.get("lane") == hosts.META for e in eff2 if e.kind == "run.start")
+    assert not state[w].open and state[w].needs["reworks"] == 0 and "history" not in state[w].needs
+    assert hosts.blocked_by(state, state[cons]) == {rev: "failed"} and hosts.dep_evidence(state, state[cons]) == []
+    assert [e.data["about"] for e in eff2 if e.kind == "run.start" and e.data["role"] != "owner"] == [td]
+    ev_td = prompt_json(state, td)["projection"]["evidence"]
+    assert len(ev_td) == 1 and ev_td[0]["result"] == "launched vm i-0rev529"
+    assert ev_td[0]["unverified"] is True and ev_td[0]["gate_outcome"] == "failed"
+    assert ev_td[0]["review"]["outcome"] == "failed" and [a["run"] for a in ev_td[0]["review"]["attempts"]] == [r1, r2]
+
+    # 2. Remote reviewer API 529 releases EACH workspace once and never increments host.lost or spawns host defects.
+    wr, revr, consr, tdr = start("rem529", max_rework=2, block_successors=False, reviewer_role="builder")
+    step("run.ended", live_run(state, wr), {"outcome": "ok", "result": "launched vm i-0rem529"})
+    rr1 = live_run(state, revr)
+    step("run.started", rr1, {"host": "m-1", "workspace": "ws-r1", "stream": "/s/rr1.jsonl", "pid": 11})
+    e_rr1 = step("run.ended", rr1, {"outcome": "failed", "result": "API Error: 529 overloaded"})
+    assert [e for e in e_rr1 if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{rr1}", "stream": "/s/rr1.jsonl"})
+    ]
+    assert state[rr1].outcome == "failed" and state[rr1].released is None and state.defects == {}
+    rr2 = live_run(state, revr)
+    step("run.started", rr2, {"host": "m-2", "workspace": "ws-r2", "stream": "/s/rr2.jsonl", "pid": 12})
+    e_rr2 = step("run.ended", rr2, {"outcome": "failed", "result": "API Error: 529 overloaded"})
+    assert [e for e in e_rr2 if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{rr2}", "stream": "/s/rr2.jsonl"})
+    ]
+    assert state[rr2].outcome == "failed" and state[revr].outcome == "failed" and state.defects == {}
+    assert step("run.ended", rr2, {"outcome": "failed", "result": "duplicate"}) == []
+    assert hosts.blocked_by(state, state[consr]) == {revr: "failed"}
+    assert [e.data["about"] for e in e_rr2 if e.kind == "run.start" and e.data["role"] != "owner"] == [tdr]
+
+    # 3. Genuine host loss on a remote reviewer keeps its workspace, records host.lost:remote, and releases retry once.
+    wl, revl, consl, _ = start("genloss", max_rework=2, block_successors=True, reviewer_role="builder")
+    step("run.ended", live_run(state, wl), {"outcome": "ok", "result": "GEN_WORK"})
+    rl1 = live_run(state, revl)
+    step("run.started", rl1, {"host": "m-3", "workspace": "ws-l1", "stream": "/s/rl1.jsonl", "pid": 13})
+    e_rl1 = step("run.ended", rl1, {"outcome": "lost", "result": "lost: box vanished"})
+    assert state[rl1].outcome == "lost" and state[rl1].released is False and state.defects == {"host.lost:remote": 1}
+    assert [e for e in e_rl1 if e.kind == "host.release"] == [] and state[revl].open
+    rl2 = live_run(state, revl)
+    step("run.started", rl2, {"host": "m-3", "workspace": "ws-l1", "stream": "/s/rl2.jsonl", "pid": 14})
+    ok_txt = verdict_block({"passed": True, "criteria": {"c1": {"passed": True, "evidence": "benchmark verified ok"}}})
+    e_rl2 = step("run.ended", rl2, {"outcome": "ok", "result": ok_txt})
+    assert [e for e in e_rl2 if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{rl2}", "stream": "/s/rl2.jsonl"})
+    ]
+    assert state[revl].outcome == "ok" and any(e.data["about"] == consl for e in e_rl2 if e.kind == "run.start")
+
+    # 4. Retry after API 529 preserves explicit rejection (rework) and missing-verdict non-reworkable rejection.
+    w2, rev2, cons2, td2 = start("reject", max_rework=2, block_successors=True)
+    step("run.ended", live_run(state, w2), {"outcome": "ok", "result": "R0_DRAFT"})
+    step("run.ended", live_run(state, rev2), {"outcome": "failed", "result": "API Error: 529 overloaded"})
+    assert state[rev2].open and state[w2].needs["reworks"] == 0
+    bad_txt = verdict_block(
+        {"passed": False, "criteria": {"c1": {"passed": False, "evidence": "benchmark numbers missing"}}}
+    )
+    eff_rw = step("run.ended", live_run(state, rev2), {"outcome": "ok", "result": bad_txt})
+    assert [e.data["about"] for e in eff_rw if e.kind == "run.start" and e.data["role"] != "owner"] == [w2]
+    assert state[w2].open and state[w2].needs["reworks"] == 1 and state[w2].needs["round"] == 1
+
+    # Round 1: plain text without structured verdict on ok run still rejects immediately (no retry, no rework).
+    step("run.ended", live_run(state, w2), {"outcome": "ok", "result": "R1_DRAFT"})
+    eff_plain = step("run.ended", live_run(state, rev2), {"outcome": "ok", "result": "Looks good to me!"})
+    assert state[rev2].outcome == "rejected" and state[w2].needs["reworks"] == 1
+    assert hosts.blocked_by(state, state[cons2]) == {rev2: "rejected"}
+    assert [e.data["about"] for e in eff_plain if e.kind == "run.start" and e.data["role"] != "owner"] == [td2]
+    p_td2 = prompt_json(state, td2)
+    assert p_td2["projection"]["evidence"][0]["result"] == "R1_DRAFT" and "R0_DRAFT" not in json.dumps(p_td2)
+
+    assert Log(db).replay(rebuild=True) == state
+    assert dangling(state) == [] and stalled(state) == []
+    log.db.close()
+
+
+def test_failed_reviewer_production_verdicts_and_advisory_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "rev_verdict.db"
+    log, state = Log(db), State()
+    at = 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+
+    def start(iid: str, *, max_rework: int = 1, block_successors: bool = True) -> tuple[str, ...]:
+        defn = {
+            "deliverable": f"Production verdict {iid}",
             "items": [
                 {
                     "id": iid,
@@ -1605,49 +1743,292 @@ def test_reviewer_infra_failure_retries_as_loss_once_and_preserves_rejection(
         s = state.seq
         return f"task-{s}.{iid}", f"task-{s}.{iid}.review", f"task-{s}.cons_{iid}", f"task-{s}.td_{iid}"
 
-    # 1. API 529 retries once as loss (no rework/verdict); 2nd API 529 closes lost even with block_successors=False.
-    w, rev, cons, td = start("api529", max_rework=2, block_successors=False)
-    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "launched vm i-0rev529"})
+    reject_txt = verdict_block(
+        {"passed": False, "criteria": {"c1": {"passed": False, "evidence": "benchmark numbers missing"}}}
+    )
+    pass_txt = verdict_block(
+        {
+            "passed": True,
+            "summary": "all verified",
+            "criteria": {"c1": {"passed": True, "evidence": "benchmark numbers verified"}},
+        }
+    )
+
+    # 1. Explicit passed:false in json:ccu-verdict on a FAILED run applies normal rework policy (required).
+    w, rev, cons, td = start("req_rej", max_rework=1, block_successors=True)
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "R0_WORK"})
     r1 = live_run(state, rev)
-    eff1 = step("run.ended", r1, {"outcome": "failed", "result": "API Error: 529 overloaded"})
-    assert state[r1].outcome == "lost" and state[rev].open
-    assert not state[w].open and state[w].needs["reworks"] == 0 and "history" not in state[w].needs
-    assert [e.data["about"] for e in eff1 if e.kind == "run.start" and e.data["role"] != "owner"] == [rev]
+    eff_rw = step("run.ended", r1, {"outcome": "failed", "result": reject_txt})
+    assert state[r1].outcome == "failed" and state.defects == {}
+    assert [e.data["about"] for e in eff_rw if e.kind == "run.start" and e.data["role"] != "owner"] == [w]
+    assert state[w].open and state[w].needs["reworks"] == 1 and state[w].needs["round"] == 1
+    # Exhaust rework with another explicit rejection on a failed run -> required blocks consumer, runs teardown.
+    step("run.ended", live_run(state, w), {"outcome": "ok", "result": "R1_WORK"})
     r2 = live_run(state, rev)
-    assert r2 != r1 and prompt_json(state, rev)["artifact"] == "launched vm i-0rev529"
-
-    eff2 = step("run.ended", r2, {"outcome": "failed", "result": "API Error: 529 overloaded"})
-    assert state[r2].outcome == "lost" and state[rev].outcome == "lost" and not state[rev].needs.get("advised")
-    assert not state[w].open and state[w].needs["reworks"] == 0 and "history" not in state[w].needs
-    assert hosts.blocked_by(state, state[cons]) == {rev: "lost"} and hosts.dep_evidence(state, state[cons]) == []
-    assert [
-        e.data["about"]
-        for e in eff2
-        if e.kind == "run.start" and e.data["lane"] == "lane-a" and e.data["role"] != "owner"
-    ] == [td]
+    eff_blk = step("run.ended", r2, {"outcome": "failed", "result": reject_txt})
+    assert state[r2].outcome == "failed" and state[rev].outcome == "rejected" and not state[rev].needs.get("advised")
+    assert hosts.blocked_by(state, state[cons]) == {rev: "rejected"} and hosts.dep_evidence(state, state[cons]) == []
+    assert [e.data["about"] for e in eff_blk if e.kind == "run.start" and e.data["role"] != "owner"] == [td]
     ev_td = prompt_json(state, td)["projection"]["evidence"]
-    assert len(ev_td) == 1 and ev_td[0]["result"] == "launched vm i-0rev529"
-    assert ev_td[0]["unverified"] is True and ev_td[0]["gate_outcome"] == "lost"
+    assert len(ev_td) == 1 and ev_td[0]["result"] == "R1_WORK" and ev_td[0]["gate_outcome"] == "rejected"
+    assert "R0_WORK" not in json.dumps(ev_td)
 
-    # 2. Retry after API 529 preserves explicit rejection (rework) and missing-verdict non-reworkable rejection.
-    w2, rev2, cons2, td2 = start("reject", max_rework=2, block_successors=True)
-    step("run.ended", live_run(state, w2), {"outcome": "ok", "result": "R0_DRAFT"})
-    step("run.ended", live_run(state, rev2), {"outcome": "failed", "result": "API Error: 529 overloaded"})
-    assert state[rev2].open and state[w2].needs["reworks"] == 0
-    bad_v = {"passed": False, "criteria": {"c1": {"passed": False, "evidence": "benchmark numbers missing"}}}
-    eff_rw = step("run.ended", live_run(state, rev2), {"outcome": "ok", "verdict": bad_v})
-    assert [e.data["about"] for e in eff_rw if e.kind == "run.start" and e.data["role"] != "owner"] == [w2]
-    assert state[w2].open and state[w2].needs["reworks"] == 1 and state[w2].needs["round"] == 1
+    # 2. Explicit passed:false in json:ccu-verdict on a FAILED run preserves advisory semantics when rework exhausted.
+    wa, reva, consa, tda = start("adv_rej", max_rework=0, block_successors=False)
+    step("run.ended", live_run(state, wa), {"outcome": "ok", "result": "ADV_WORK"})
+    ra = live_run(state, reva)
+    eff_adv = step("run.ended", ra, {"outcome": "failed", "result": reject_txt})
+    assert state[ra].outcome == "failed" and state[reva].outcome == "rejected" and state[reva].needs.get("advised")
+    assert sorted(e.data["about"] for e in eff_adv if e.kind == "run.start" and e.data["role"] != "owner") == sorted(
+        [consa, tda]
+    )
+    ev_ca = prompt_json(state, consa)["projection"]["evidence"]
+    assert len(ev_ca) == 1 and ev_ca[0]["result"] == "ADV_WORK" and ev_ca[0]["unverified"] is True
+    assert ev_ca[0]["review"]["outcome"] == "rejected" and ev_ca[0]["review"]["advised"] is True
+    assert "benchmark numbers missing" in ev_ca[0]["review"]["result"]
 
-    # Round 1: plain text without structured verdict still rejects immediately (no retry, no rework).
-    step("run.ended", live_run(state, w2), {"outcome": "ok", "result": "R1_DRAFT"})
-    eff_plain = step("run.ended", live_run(state, rev2), {"outcome": "ok", "result": "Looks good to me!"})
-    assert state[rev2].outcome == "rejected" and state[w2].needs["reworks"] == 1
-    assert hosts.blocked_by(state, state[cons2]) == {rev2: "rejected"}
-    assert [e.data["about"] for e in eff_plain if e.kind == "run.start" and e.data["role"] != "owner"] == [td2]
-    p_td2 = prompt_json(state, td2)
-    assert p_td2["projection"]["evidence"][0]["result"] == "R1_DRAFT" and "R0_DRAFT" not in json.dumps(p_td2)
+    # 3. A failed process carrying passed:true in json:ccu-verdict CANNOT approve (even with block_successors=False).
+    wp, revp, consp, tdp = start("no_approve", max_rework=1, block_successors=False)
+    step("run.ended", live_run(state, wp), {"outcome": "ok", "result": "PASS_ON_FAIL_WORK"})
+    rp1 = live_run(state, revp)
+    eff_p1 = step("run.ended", rp1, {"outcome": "failed", "result": pass_txt})
+    assert state[rp1].outcome == "failed" and state[revp].open and state[revp].outcome is None
+    assert not any(e.data["about"] == consp for e in eff_p1 if e.kind == "run.start")
+    assert state[wp].needs["reworks"] == 0 and state.defects == {}
+    rp2 = live_run(state, revp)
+    eff_p2 = step("run.ended", rp2, {"outcome": "failed", "result": pass_txt})
+    assert state[rp2].outcome == "failed" and state[revp].outcome == "failed" and not state[revp].needs.get("advised")
+    assert "verdict" not in state[revp].needs and state[wp].needs["reworks"] == 0 and state.defects == {}
+    assert hosts.blocked_by(state, state[consp]) == {revp: "failed"} and hosts.dep_evidence(state, state[consp]) == []
+    assert [e.data["about"] for e in eff_p2 if e.kind == "run.start" and e.data["role"] != "owner"] == [tdp]
+
+    # 4. Malformed json:ccu-verdict on a failed run retries once then stops safely without approval, rework, or advised.
+    wm, revm, consm, tdm = start("malformed", max_rework=2, block_successors=False)
+    step("run.ended", live_run(state, wm), {"outcome": "ok", "result": "MALFORMED_WORK"})
+    rm1 = live_run(state, revm)
+    step("run.ended", rm1, {"outcome": "failed", "result": verdict_block("{truncated json")})
+    assert state[rm1].outcome == "failed" and state[revm].open and state[wm].needs["reworks"] == 0
+    rm2 = live_run(state, revm)
+    eff_m2 = step("run.ended", rm2, {"outcome": "failed", "result": verdict_block({"passed": False, "criteria": {}})})
+    assert state[rm2].outcome == "failed" and state[revm].outcome == "failed" and not state[revm].needs.get("advised")
+    assert state[wm].needs["reworks"] == 0 and state.defects == {}
+    assert hosts.blocked_by(state, state[consm]) == {revm: "failed"}
+    assert [e.data["about"] for e in eff_m2 if e.kind == "run.start" and e.data["role"] != "owner"] == [tdm]
+
+    # 5. Retry after failed pass_txt that succeeds (outcome=ok) approves cleanly.
+    wo, revo, conso, _ = start("recover_ok", max_rework=1, block_successors=True)
+    step("run.ended", live_run(state, wo), {"outcome": "ok", "result": "OK_AFTER_RETRY"})
+    step("run.ended", live_run(state, revo), {"outcome": "failed", "result": pass_txt})
+    assert state[revo].open
+    eff_ok = step("run.ended", live_run(state, revo), {"outcome": "ok", "result": pass_txt})
+    assert state[revo].outcome == "ok" and state[revo].needs["verdict"] == "all verified"
+    assert any(e.data["about"] == conso for e in eff_ok if e.kind == "run.start")
+    assert state.defects == {}
 
     assert Log(db).replay(rebuild=True) == state
+    assert dangling(state) == [] and stalled(state) == []
+    log.db.close()
+
+
+def test_teardown_always_after_sees_all_unfenced_attempts_without_leaking_to_consumers_or_reviewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "multi_attempt.db"
+    log, state = Log(db), State()
+    at = 0.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+
+    pass_txt = verdict_block(
+        {
+            "passed": True,
+            "summary": "verified",
+            "criteria": {"c1": {"passed": True, "evidence": "checks and output valid"}},
+        }
+    )
+
+    def start_gated(iid: str, *, max_rework: int = 1, block_successors: bool = True) -> tuple[str, str, str, str, str]:
+        defn = {
+            "deliverable": f"Multi-attempt teardown {iid}",
+            "items": [
+                {
+                    "id": iid,
+                    "worker": "builder",
+                    "brief": "Launch sandbox VM",
+                    "criteria": [{"id": "c1", "text": "Passes"}],
+                    "checks": [{"id": "unit", "command": "pytest"}],
+                    "verify": True,
+                    "max_rework": max_rework,
+                    "block_successors": block_successors,
+                    "resources": ["vm"],
+                    "teardown": {"item": f"td_{iid}"},
+                },
+                {"id": f"cons_{iid}", "worker": "research", "brief": "Consume", "after": [iid]},
+                {"id": f"td_{iid}", "worker": "operator", "brief": "Teardown", "after": [iid]},
+            ],
+        }
+        step("drive.started", "lane-a", {"drive": defn})
+        s = state.seq
+        return (
+            f"task-{s}.{iid}",
+            f"task-{s}.{iid}.check.unit",
+            f"task-{s}.{iid}.review",
+            f"task-{s}.cons_{iid}",
+            f"task-{s}.td_{iid}",
+        )
+
+    # 1. Gated item: lost launch (i-0first) then retry fails (i-0second) -> teardown sees BOTH distinctly, unverified.
+    w1, _, rev1, cons1, td1 = start_gated("lost_fail")
+    r1a = live_run(state, w1)
+    step("run.started", r1a, {"host": "m-1", "workspace": "ws-1a", "stream": "/s/1a.jsonl", "pid": 21})
+    e1a = step("run.ended", r1a, {"outcome": "lost", "result": "launched vm i-0first then lost box"})
+    assert state[r1a].released is False and [e for e in e1a if e.kind == "host.release"] == [] and state[w1].open
+    r1b = live_run(state, w1)
+    assert r1b != r1a
+    step("run.started", r1b, {"host": "m-1", "workspace": "ws-1a", "stream": "/s/1b.jsonl", "pid": 22})
+    e1b = step("run.ended", r1b, {"outcome": "failed", "result": "launched vm i-0second then crashed"})
+    assert [e for e in e1b if e.kind == "host.release"] == [
+        Effect("host.release", {"release": f"release-{r1b}", "stream": "/s/1b.jsonl"})
+    ]
+    assert [e.data["about"] for e in e1b if e.kind == "run.start" and e.data["role"] != "owner"] == [td1]
+    assert hosts.blocked_by(state, state[cons1]) == {rev1: "failed"} and hosts.dep_evidence(state, state[cons1]) == []
+    ev1 = prompt_json(state, td1)["projection"]["evidence"]
+    assert len(ev1) == 1 and ev1[0]["run"] == r1b and ev1[0]["outcome"] == "failed"
+    assert ev1[0]["result"] == "launched vm i-0second then crashed"
+    assert ev1[0]["unverified"] is True and ev1[0]["gate_outcome"] == "failed"
+    assert ev1[0]["attempts"] == [
+        {"run": r1a, "outcome": "lost", "result": "launched vm i-0first then lost box"},
+        {"run": r1b, "outcome": "failed", "result": "launched vm i-0second then crashed"},
+    ]
+
+    # 2. Gated item: lost launch (i-0first) then retry SUCCEEDS (i-0second) -> teardown sees BOTH (unverified),
+    #    while isolated reviewer and ordinary consumer keep ONLY current evidence (i-0second).
+    w2, c2, rev2, cons2, td2 = start_gated("lost_ok")
+    r2a = live_run(state, w2)
+    step("run.ended", r2a, {"outcome": "lost", "result": "launched vm i-0first before disconnect"})
+    r2b = live_run(state, w2)
+    step("run.ended", r2b, {"outcome": "ok", "result": "launched vm i-0second and finished"})
+    step("run.ended", live_run(state, c2), {"outcome": "ok", "result": "unit green"})
+
+    p_rev2 = prompt_json(state, rev2)
+    assert p_rev2["artifact"] == "launched vm i-0second and finished" and "i-0first" not in json.dumps(p_rev2)
+
+    e2_rev = step("run.ended", live_run(state, rev2), {"outcome": "ok", "result": pass_txt})
+    assert sorted(e.data["about"] for e in e2_rev if e.kind == "run.start" and e.data["role"] != "owner") == sorted(
+        [cons2, td2]
+    )
+    p_cons2 = prompt_json(state, cons2)
+    ev_c2 = p_cons2["projection"]["evidence"]
+    assert len(ev_c2) == 1 and ev_c2[0]["run"] == r2b and ev_c2[0]["result"] == "launched vm i-0second and finished"
+    assert "unverified" not in ev_c2[0] and "attempts" not in ev_c2[0] and "i-0first" not in json.dumps(p_cons2)
+
+    p_td2 = prompt_json(state, td2)
+    ev_td2 = p_td2["projection"]["evidence"]
+    assert len(ev_td2) == 1 and ev_td2[0]["run"] == r2b and ev_td2[0]["outcome"] == "ok"
+    assert ev_td2[0]["result"] == "launched vm i-0second and finished" and ev_td2[0]["unverified"] is True
+    assert ev_td2[0]["attempts"] == [
+        {"run": r2a, "outcome": "lost", "result": "launched vm i-0first before disconnect"},
+        {"run": r2b, "outcome": "ok", "result": "launched vm i-0second and finished"},
+    ]
+
+    # 3. Plain item (no checks/review): lost launch (i-0first) then retry fails OR succeeds (i-0second).
+    defn_plain = {
+        "deliverable": "Plain multi-attempt",
+        "items": [
+            {
+                "id": "pf",
+                "worker": "builder",
+                "brief": "Launch VM fail",
+                "resources": ["vm"],
+                "teardown": {"item": "td_pf"},
+            },
+            {"id": "cons_pf", "worker": "research", "brief": "Consume fail", "after": ["pf"]},
+            {"id": "td_pf", "worker": "operator", "brief": "Teardown fail", "after": ["pf"]},
+            {
+                "id": "p",
+                "worker": "builder",
+                "brief": "Launch VM ok",
+                "resources": ["vm"],
+                "teardown": {"item": "td_p"},
+            },
+            {"id": "cons_p", "worker": "research", "brief": "Consume ok", "after": ["p"]},
+            {"id": "td_p", "worker": "operator", "brief": "Teardown ok", "after": ["p"]},
+        ],
+    }
+    step("drive.started", "lane-a", {"drive": defn_plain})
+    sp = state.seq
+    wpf, conspf, tdpf = f"task-{sp}.pf", f"task-{sp}.cons_pf", f"task-{sp}.td_pf"
+    wp, consp, tdp = f"task-{sp}.p", f"task-{sp}.cons_p", f"task-{sp}.td_p"
+    rpfa = live_run(state, wpf)
+    step("run.ended", rpfa, {"outcome": "lost", "result": "launched vm i-0first"})
+    rpfb = live_run(state, wpf)
+    step("run.ended", rpfb, {"outcome": "failed", "result": "launched vm i-0second"})
+    assert hosts.blocked_by(state, state[conspf]) == {wpf: "failed"} and hosts.dep_evidence(state, state[conspf]) == []
+    ev_tpf = prompt_json(state, tdpf)["projection"]["evidence"]
+    assert len(ev_tpf) == 1 and ev_tpf[0]["run"] == rpfb and ev_tpf[0]["outcome"] == "failed"
+    assert ev_tpf[0]["result"] == "launched vm i-0second" and ev_tpf[0]["unverified"] is True
+    assert ev_tpf[0]["attempts"] == [
+        {"run": rpfa, "outcome": "lost", "result": "launched vm i-0first"},
+        {"run": rpfb, "outcome": "failed", "result": "launched vm i-0second"},
+    ]
+    rpa = live_run(state, wp)
+    step("run.ended", rpa, {"outcome": "lost", "result": "launched vm i-0first"})
+    rpb = live_run(state, wp)
+    step("run.ended", rpb, {"outcome": "ok", "result": "launched vm i-0second"})
+    ev_cp = prompt_json(state, consp)["projection"]["evidence"]
+    assert len(ev_cp) == 1 and ev_cp[0]["run"] == rpb and ev_cp[0]["result"] == "launched vm i-0second"
+    assert "unverified" not in ev_cp[0] and "attempts" not in ev_cp[0] and "i-0first" not in json.dumps(ev_cp)
+    ev_tp = prompt_json(state, tdp)["projection"]["evidence"]
+    assert len(ev_tp) == 1 and ev_tp[0]["run"] == rpb and ev_tp[0]["unverified"] is True
+    assert ev_tp[0]["attempts"] == [
+        {"run": rpa, "outcome": "lost", "result": "launched vm i-0first"},
+        {"run": rpb, "outcome": "ok", "result": "launched vm i-0second"},
+    ]
+
+    # 4. Fenced Round 0 run (i-0stale000) never leaks; Round 1 unfenced attempts (i-0first, i-0second) both reach td.
+    #    Also verify advisory check failure (block_successors=False) is preserved alongside multi-attempt teardown.
+    w4, c4, rev4, cons4, td4 = start_gated("fenced_adv", max_rework=1, block_successors=False)
+    step("run.ended", live_run(state, w4), {"outcome": "ok", "result": "launched vm i-0stale000"})
+    step("run.ended", live_run(state, c4), {"outcome": "failed", "result": "r0 check failed"})
+    r4a = live_run(state, w4)
+    step("run.ended", r4a, {"outcome": "lost", "result": "launched vm i-0first"})
+    r4b = live_run(state, w4)
+    step("run.ended", r4b, {"outcome": "ok", "result": "launched vm i-0second"})
+    step("run.ended", live_run(state, c4), {"outcome": "failed", "result": "3 tests failed"})
+    p_rev4 = prompt_json(state, rev4)
+    assert p_rev4["artifact"] == "launched vm i-0second"
+    assert p_rev4["checks"] == [{"id": "unit", "outcome": "failed", "result": "3 tests failed", "advised": True}]
+    assert "i-0stale000" not in json.dumps(p_rev4) and "i-0first" not in json.dumps(p_rev4)
+    step("run.ended", live_run(state, rev4), {"outcome": "ok", "result": pass_txt})
+    p_cons4 = prompt_json(state, cons4)
+    ev_c4 = p_cons4["projection"]["evidence"]
+    assert ev_c4[0]["result"] == "launched vm i-0second" and ev_c4[0]["unverified"] is True
+    assert ev_c4[0]["checks"][0]["outcome"] == "failed" and ev_c4[0]["checks"][0]["advised"] is True
+    assert "i-0stale000" not in json.dumps(p_cons4) and "i-0first" not in json.dumps(p_cons4)
+    p_td4 = prompt_json(state, td4)
+    ev_td4 = p_td4["projection"]["evidence"]
+    assert (
+        ev_td4[0]["run"] == r4b and ev_td4[0]["result"] == "launched vm i-0second" and ev_td4[0]["unverified"] is True
+    )
+    assert ev_td4[0]["attempts"] == [
+        {"run": r4a, "outcome": "lost", "result": "launched vm i-0first"},
+        {"run": r4b, "outcome": "ok", "result": "launched vm i-0second"},
+    ]
+    assert ev_td4[0]["checks"][0]["outcome"] == "failed" and ev_td4[0]["checks"][0]["advised"] is True
+    assert "i-0stale000" not in json.dumps(p_td4) and "r0 check failed" not in json.dumps(p_td4)
+
+    replayed = Log(db).replay(rebuild=True)
+    assert replayed == state
+    assert prompt_json(replayed, td2)["projection"]["evidence"] == ev_td2
+    assert prompt_json(replayed, cons2)["projection"]["evidence"] == ev_c2
+    assert prompt_json(replayed, td4)["projection"]["evidence"] == ev_td4
     assert dangling(state) == [] and stalled(state) == []
     log.db.close()
