@@ -332,8 +332,8 @@ async def test_an_answer_to_his_slack_message_replies_in_its_thread(fake: Fake) 
     assert call[0] == "reply" and flag(call, "--url") == ROOT
 
 
-def test_no_retract_executor_or_delete_transport_verb_exists() -> None:
-    assert "retract" not in EXECUTORS and "delete" not in slack.TRANSPORT_VERBS
+def test_removal_reuses_publish_executor_with_delete_transport_verb() -> None:
+    assert "retract" not in EXECUTORS and "delete" in slack.TRANSPORT_VERBS
 
 
 async def test_a_reaction_goes_to_the_message_it_marks(fake: Fake) -> None:

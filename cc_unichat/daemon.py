@@ -22,9 +22,9 @@ SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell".split()
+    "lane.asked ask.deliverable curated removed problem tell".split()
 )
-MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
+MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "removed", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 
 
@@ -84,9 +84,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
                 return "a remote run may schedule only box jobs"
             if (repo := data.get("repo")) and not hosts.VALID_REPO.fullmatch(repo):
                 return f"invalid --repo {repo!r}: expected owner/repo"
-            if (ref := needs.get("ref")) is not None and (
-                not isinstance(ref, str) or not hosts.VALID_REF.fullmatch(ref)
-            ):
+            if (ref := needs.get("ref")) is not None and not (isinstance(ref, str) and hosts.VALID_REF.fullmatch(ref)):
                 return f"invalid --ref {ref!r}"
             return None
         if role not in hosts.PROFILES["role"]:
@@ -157,12 +155,8 @@ def short_comment(text: str) -> str:
 
 
 def short_change(change: Change) -> dict[str, Any]:
-    prs = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs]
-    return asdict(change) | {
-        "prs": prs,
-        "comments": [short_comment(c) for c in change.comments],
-        "heard": len(change.heard),
-    }
+    prs, cs = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs], [short_comment(c) for c in change.comments]
+    return asdict(change) | {"prs": prs, "comments": cs, "heard": len(change.heard)}
 
 
 class Daemon:
@@ -273,15 +267,13 @@ class Daemon:
         answered_at = self.log.last_at("decision.answered", missing)
         extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
-        if stale := {
-            id
-            for id, e in pending
-            if e.kind == "run.stop"
-            and isinstance(r := state.subjects.get(e.data["run"]), Run)
-            and r.open
-            and r.lapses == 0
-            and not reduce.task_stopped(state, r)
-        }:
+
+        stops = [
+            (i, r)
+            for i, e in pending
+            if e.kind == "run.stop" and isinstance(r := state.subjects.get(e.data["run"]), Run)
+        ]
+        if stale := {i for i, r in stops if r.open and r.lapses == 0 and not reduce.task_stopped(state, r)}:
             self.log.drop(*stale)
             for task in [t for t in self.running if t.get_name() in stale]:
                 self.running.discard(task)

@@ -165,7 +165,9 @@ def route(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questi
     live = [a for a in state.live(Ask) if a.id != msg.id]
     asks = {id: [a.title or a.words for a in live if id in (a.lane, a.project)][-ROUTE_ASKS:] for id in lanes}
     kinds = {k: "priority" if ln.rank < 2 else "project" for k, ln in lanes.items()}
-    pg = {id: page_title(state, p) for id in lanes if isinstance(p := state.subjects.get(f"page-{id}"), Page)}
+    pg = {
+        i: page_title(state, p) for i in lanes if isinstance(p := state.subjects.get(f"page-{i}"), Page) and not p.gone
+    }
     rows = {
         k: {"kind": kinds[k], "channel": ln.channel, "page": pg.get(k, ""), "asks": asks[k]}
         | ({"title": ln.title} if ln.title else {})

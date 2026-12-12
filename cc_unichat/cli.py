@@ -101,7 +101,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 
 def usage(*verbs: str) -> str:
     named = verbs or (
-        *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
+        *"say curate remove decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
         *"reply show log ruling page check spend problem tell".split(),
         "context put",
     )
@@ -227,11 +227,7 @@ async def serve() -> None:
 @click.option("--done", is_flag=True, help="This post is the final answer to the ask.")
 @click.option("--to", help="Where to post instead: a Slack permalink or user id, or an ask, decision or post's thread.")
 @click.option("--apart", is_flag=True, help="Post it on its own in the lane's channel, not in a thread.")
-@click.option(
-    "--withdraws",
-    help="A decision or post this one makes stale: a decision closes and its cards"
-    " collapse to Withdrawn; a post is folded once this one is out.",
-)
+@click.option("--withdraws", help="A decision or post this makes stale: a decision closes to Withdrawn; a post folds.")
 @click.option("--eta", type=Eta(), help="Expected landing time: future Unix seconds or a duration like 20m or 1.5h.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def say(about: str, doc: Any, done: bool, **kw: Any) -> None:
@@ -260,6 +256,13 @@ def curate(lane: str, fold: tuple[str, ...], cover: str | None, keep: tuple[str,
         raise click.UsageError("--by needs --fold")
     extra = {"covers": dict.fromkeys(fold, cover)} if cover else {}
     send("curated", lane, fold=list(fold), keep=list(keep), **extra)
+
+
+@main.command()
+@click.argument("id")
+def remove(id: str) -> None:
+    """Remove one post or page by exact id."""
+    send("removed", id)
 
 
 @main.command()
@@ -359,7 +362,7 @@ def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
     "--role",
     default="builder",
     type=click.Choice(TASK_ROLES),
-    help="; ".join(f"{role}: {PROFILES['role'][role].get('help', '')}" for role in TASK_ROLES) + ".",
+    help="; ".join(f"{r}: {PROFILES['role'][r].get('help', '')}" for r in TASK_ROLES) + ".",
 )
 @click.option("--repo", help="The repository an implement task changes, such as acme/app.")
 @click.option("--effort", type=click.Choice(["high", "xhigh"]), help="Effort for an implement task.")
@@ -520,9 +523,7 @@ def check(kind: str, doc: str) -> None:
 @click.option("--model", help="The advisor of this lane's Claude owner, such as fable or opus; a GPT owner has none.")
 @click.option("--context", help="Project context directory as owner/repo:path.")
 @click.option("--brief", help="Curated brief for this lane's next restart.")
-@click.option(
-    "--fresh", is_flag=True, help="Start the next wake in a new session from the brief and the whole projection."
-)
+@click.option("--fresh", is_flag=True, help="Start the next wake fresh from the brief and whole projection.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def lane(lane: str, **kw: Any) -> None:
     """Configure a lane's model, context directory, curated brief, or ledger."""
