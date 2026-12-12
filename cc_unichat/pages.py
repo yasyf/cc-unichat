@@ -378,10 +378,14 @@ def link(state: State, event: Event, page: Page, id: str | None = None) -> Post:
 def made(state: State, event: Event) -> Result:
     data, id, about = event.data, event.data.get("page") or f"page-{event.seq}", state[event.subject].id
     old, head = state.subjects.get(id), {k: data[k] for k in ("summary", "glance") if data.get(k)} or None
+    blocks = tuple(data["blocks"])
     page = Page(id=id, wait=None, about=about, lane=lane_of(state, about), title=data["title"], at=event.at, head=head)
-    state = state.put(replace(page, blocks=tuple(data["blocks"]), post=old.post if isinstance(old, Page) else None))
+    state = state.put(page := replace(page, blocks=blocks, post=old.post if isinstance(old, Page) else None))
     state, effects = publish(state, event, link(state, event, page)) if old is None else redraw(state, event, id)
-    rw = [] if id.startswith("page-dec-") else [Effect("rewrite", {"post": id, "doc": state[id].doc})]
+    prior = old.blocks if isinstance(old, Page) else ()
+    it = iter(prior)
+    trim = 0 < len(blocks) < len(prior) and all(b in it for b in blocks)
+    rw = [] if id.startswith("page-dec-") or trim else [Effect("rewrite", {"post": id, "doc": page.doc})]
     return state, [*effects, Effect("judge", {"question": "advice", "about": id}), *rw]
 
 
