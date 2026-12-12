@@ -819,6 +819,7 @@ ARCH_STORY_PROBE = f"""(() => {{{_TEXT_PROBE_HELPERS}
 }})()"""
 
 DASHBOARD_POST_PROBE = f"""(() => {{{_TEXT_PROBE_HELPERS}
+  const withRuns = (el) => ({{ ...boxInfo(el), runs: textRuns(el, ".smap-hint, .n") }});
   const screen = document.getElementById("screen"), footer = document.querySelector(".workspace-footer");
   const sidebar = document.querySelector(".sidebar"), ccPages = [...document.querySelectorAll("cc-page")];
   const storyPs = [], frames = [], arches = [], sections = [];
@@ -834,7 +835,12 @@ DASHBOARD_POST_PROBE = f"""(() => {{{_TEXT_PROBE_HELPERS}
       }});
     }}
     for (const a of cp.shadowRoot.querySelectorAll("[data-cc-arch-key]")) {{
-      arches.push({{ ...boxInfo(a), archState: a.dataset.archState ?? null, runs: svgTextRuns(a) }});
+      arches.push({{
+        ...boxInfo(a),
+        archState: a.dataset.archState ?? null,
+        runs: svgTextRuns(a),
+        storylines: [...a.querySelectorAll(".smap-storyline")].map(withRuns),
+      }});
     }}
     for (const b of cp.shadowRoot.querySelectorAll(".cc-block")) {{
       if (b.classList.contains("cc-hosted-card")) continue;
@@ -1375,6 +1381,35 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
         min_top=720,
         max_bottom=p_ldm["footer"]["rect"][1] + 2,
     )
+
+    print_wait = (
+        "(async () => {"
+        " document.documentElement.setAttribute('data-print', '');"
+        " await new Promise((r) => requestAnimationFrame(r));"
+        " await window.__ccuReady();"
+        "})()"
+    )
+    for tag, size, min_left in (("desk", (1280, 720), 190), ("mob", (390, 720), None)):
+        await picture.capture(
+            f"{long_base}#/page/page-dec-3",
+            tmp_path / f"dec-long-print-{tag}",
+            size=size,
+            wait=print_wait,
+            clip=_full_box,
+        )
+        p_pr = probe.post[-1]
+        assert p_pr["imgSize"][0] == size[0]
+        assert len(p_pr["arches"]) == 1 and p_pr["arches"][0]["archState"] == "ready"
+        arch = p_pr["arches"][0]
+        _assert_text_visible(arch, expected=("API", "Old queue", "New queue"), min_ink=8, min_left=min_left)
+        by_id = {s["story"]: s for s in arch["storylines"]}
+        assert set(by_id) == {"dual"}
+        _assert_text_visible(
+            by_id["dual"],
+            expected=("Dual-write window", "Mirror every claim to new queue"),
+            min_ink=8,
+            min_left=min_left,
+        )
 
 
 async def test_dashboard_waits_for_delayed_arch_readiness(
