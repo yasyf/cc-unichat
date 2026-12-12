@@ -115,7 +115,7 @@ def stop_run(state: State, run: Run, why: str, at: float) -> Run:
 
 def tracked_release(state: State, event: Event, id: str, stream: str, ws: str | None = None) -> Result:
     state, rel = release(state, event, id, stream, ws=ws)
-    if (cur := hosts.release_run(state, id if id.startswith("release-") else f"release-{id}")) is None:
+    if (cur := hosts.release_run(state, id)) is None:
         return state, rel
     if isinstance(ws, str) and ws and cur.claims.get(ws) is True:
         return (state.put(replace(cur, released=True)) if not cur.open and cur.workspace == ws else state), rel
@@ -620,9 +620,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             targets = [(run, rel_ws)] if run.stream is not None and holds(run) and not keep_ws else []
             if not targets:
                 cur = state[run.id]
-                if keep_ws or (run.stream is None and holds(run) and (run.workspace or run.host)):
-                    state = state.put(replace(cur, released=False))
-                elif (done := closed_released(state, cur)) is not None:
+                unrel = keep_ws or (run.stream is None and holds(run) and (run.workspace or run.host))
+                if (done := False if unrel else closed_released(state, cur)) != cur.released:
                     state = state.put(replace(cur, released=done))
             if not busy and (ret := retained(state, t.id)) and ret.id != run.id and ret.workspace != rel_ws:
                 targets.append((ret, ret.workspace))
@@ -1216,20 +1215,15 @@ def cleanup_waiting(state: State, lane_id: str) -> bool:
 
 
 def needs_cleanup(state: State, lane_id: str) -> bool:
-    last = max(
-        (t for t in state.of(Task) if t.needs.get("cleanup_for") == lane_id), key=lambda t: seq(t.id), default=None
-    )
-    return not (last is not None and not last.open and last.outcome == "ok") or bool(
-        hosts.cleanup_blockers(state, lane_id)
-    )
+    tasks = [t for t in state.of(Task) if t.needs.get("cleanup_for") == lane_id]
+    last = max(tasks, key=lambda t: seq(t.id), default=None)
+    return bool(hosts.cleanup_blockers(state, lane_id)) or not (last and not last.open and last.outcome == "ok")
 
 
 def ensure_lane(state: State, lane_id: str) -> State:
-    return (
-        state
-        if lane_id in state.subjects
-        else state.put(Lane(id=lane_id, wait=OWNER, channel=model.dashboard(lane_id)))
-    )
+    if lane_id in state.subjects:
+        return state
+    return state.put(Lane(id=lane_id, wait=OWNER, channel=model.dashboard(lane_id)))
 
 
 def notify_cleanup(state: State, event: Event, lane_id: str) -> Result:
