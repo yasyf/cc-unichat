@@ -2138,3 +2138,94 @@ async def test_review_118032_malformed_kind_list_readable_refusal_and_invalid_la
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def test_whole_definition_compile_dead_items_freeze_gates_preserve_teardown_and_ext_prereqs() -> None:
+    story = setup_lane_story(caps=10, job_caps=10)
+    story("lane.asked", "lane-a", text="External prereq ask")
+    ext_ask = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
+    story("task", ext_ask, brief="External prereq task")
+    ext_t = f"task-{story.state.seq}"
+    story("decide", ext_ask, doc=ASKED)
+    ext_dec = f"dec-{story.state.seq}"
+
+    defn = {
+        "deliverable": "Dead items freeze gates under kind edits and preserve teardown",
+        "kinds": {
+            "exp_kind": {
+                "worker": "builder",
+                "resources": ["vm-a"],
+                "checks": [{"id": "c1", "command": "echo c1"}],
+            },
+            "dead_only": {"worker": "builder", "resources": ["vm-b"]},
+        },
+        "items": [
+            {"id": "exp1", "kind": "exp_kind", "brief": "Failed owner with check", "teardown": "td1"},
+            {"id": "mid", "worker": "research", "brief": "Dead hop", "after": ["exp1"]},
+            {"id": "gate", "worker": "builder", "brief": "Live gate"},
+            {"id": "td1", "worker": "operator", "brief": "Cleanup 1", "after": ["mid", "gate", ext_t]},
+            {"id": "exp2", "kind": "exp_kind", "brief": "Unstarted same kind", "after": ["gate"], "teardown": "td2"},
+            {"id": "td2", "worker": "operator", "brief": "Cleanup 2", "after": ["exp2"]},
+            {"id": "exp_dead_k", "kind": "dead_only", "brief": "Uses dead-only kind", "teardown": "td_dk"},
+            {"id": "td_dk", "worker": "operator", "brief": "Cleanup dead-only", "after": ["exp_dead_k", "gate"]},
+            {"id": "dec_user", "worker": "builder", "brief": "After withdrawn dec", "after": [ext_dec]},
+            {"id": "drop_src", "worker": "builder", "brief": "Unstarted droppable", "after": ["gate"]},
+            {"id": "stopped_after_drop", "worker": "builder", "brief": "Stopped child", "after": ["drop_src"]},
+        ],
+    }
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    ask_id = story.state[f"task-{s}.exp1"].ask
+    exp1, exp1_c1 = f"task-{s}.exp1", f"task-{s}.exp1.check.c1"
+    mid, gate, td1 = f"task-{s}.mid", f"task-{s}.gate", f"task-{s}.td1"
+    exp2, exp_dk, td_dk = f"task-{s}.exp2", f"task-{s}.exp_dead_k", f"task-{s}.td_dk"
+    dec_user, stopped_ad = f"task-{s}.dec_user", f"task-{s}.stopped_after_drop"
+
+    # Fail exp1 (its check c1 closes failed too -> frozen gate is exp1.check.c1), stop mid, fail exp_dead_k,
+    # stop dec_user then withdraw ext_dec, and stop stopped_after_drop.
+    story("run.ended", live_run(story.state, exp1), outcome="failed", result="crash")
+    story("task.stopped", mid, why="halt hop")
+    story("run.ended", live_run(story.state, exp_dk), outcome="failed", result="crash b")
+    story("task.stopped", dec_user, why="cancel")
+    story("closed", ext_dec, why="withdrawn")
+    story("task.stopped", stopped_ad, why="cancel before run")
+
+    # 1. Editing exp_kind's checks & removing resources on the kind MUST NOT alter dead exp1's gate or drop teardown,
+    #    deleting dead_only kind succeeds, and dropping drop_src succeeds despite dead stopped_after_drop.
+    story(
+        "drive.revised",
+        ask_id,
+        revise={
+            "drop": ["drop_src"],
+            "kinds": {
+                "exp_kind": {"checks": [{"id": "c2", "command": "echo c2"}], "resources": None},
+                "dead_only": None,
+            },
+        },
+    )
+    assert "dead_only" not in story.state["lane-a"].kinds
+    assert f"{exp1}.check.c2" not in story.state.subjects
+    assert story.state[exp2].needs["children"] == [f"{exp2}.check.c2"]
+    assert story.state[td1].after == (mid, gate, ext_t, exp1_c1)
+    assert set(story.state[td1].needs["always_after"]) == {exp1_c1, mid}
+    assert ext_t not in story.state[td1].needs["always_after"]
+    assert story.state[td_dk].needs["always_after"] == [exp_dk]
+
+    # 2. Teardown of failed owners still cannot be dropped or disconnected, and dead child IDs cannot be stolen.
+    for bad in (
+        {"drop": ["td1"]},
+        {"drop": ["td_dk"]},
+        {"items": [{"id": "td1", "after": ["gate", ext_t]}]},
+        {"items": [{"id": "exp1.check.c1", "worker": "builder", "brief": "Steal dead check id"}]},
+    ):
+        err = drive.revise_rule(story.state.subjects, ask_id, {"revise": bad})
+        assert err and ("(missing_teardown)" in err or "(collision)" in err), (bad, err)
+
+    # 3. Completing gate launches td_dk while td1 waits on external prereq ext_t; completing ext_t launches td1.
+    eff_g = story("run.ended", live_run(story.state, gate), outcome="ok", result="gate ok")
+    launched_g = {e.data["about"] for e in eff_g if e.kind == "run.start"}
+    assert td_dk in launched_g and td1 not in launched_g
+    eff_ext = story("run.ended", live_run(story.state, ext_t), outcome="ok", result="ext ok")
+    assert any(e.kind == "run.start" and e.data["about"] == td1 for e in eff_ext)
+    assert dangling(story.state) == [] and stalled(story.state) == []

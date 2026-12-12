@@ -296,8 +296,7 @@ def compile_drive(
     if "kinds" not in ctx and "kinds" in raw:
         kmap = merge_kinds(base_k, raw["kinds"], chk, local=local)[0]
 
-    dead, dropped = ctx.get("dead", {}), ctx.get("dropped", frozenset())
-    live_wids = {w.id: i for i, w in (ctx.get("live") or {}).items()}
+    dropped, kept_wids = ctx.get("dropped", frozenset()), ctx.get("kept", {})
     entries = parse_items(raw.get("items"), chk) if "items" in raw else []
     seen_ids, own_prefix = {i for i, _ in entries}, f"task-{base_seq}." if base_seq else ""
     prereqs, ext_deps = ({i: [] for i, _ in entries} for _ in range(2))
@@ -310,11 +309,10 @@ def compile_drive(
                     prereqs[iid].append(d)
                 elif d in dropped:
                     chk(False, iid, f"dependency {d!r} was dropped", "unknown_endpoint")
-                elif d in dead:
-                    if (dg := work_gate(dead[d])) not in ext_deps[iid]:
-                        ext_deps[iid].append(dg)
                 elif own_prefix and d.startswith(own_prefix):
-                    chk(False, iid, f"use item id, not {d!r}", "unknown_endpoint")
+                    is_drop = isinstance(s := (subjects or {}).get(d), Task) and s.needs.get("item") in dropped
+                    msg = f"dependency {d!r} was dropped" if is_drop else f"use item id, not {d!r}"
+                    chk(False, iid, msg, "unknown_endpoint")
                 elif subjects is not None and d in subjects:
                     why = reduce.valid_deps(subjects, lane, [d])
                     if chk(why is None, iid, why or "", "unknown_endpoint") and d not in ext_deps[iid]:
@@ -332,7 +330,7 @@ def compile_drive(
         if subjects is not None and nid in subjects:
             existing = subjects[nid]
             ok = (
-                live_wids.get(nid) == iid
+                kept_wids.get(nid) == iid
                 if node_kind == "work"
                 else isinstance(existing, Task)
                 and existing.needs.get("work") == wid
@@ -405,26 +403,6 @@ def compile_drive(
         if chk(err is None, iid, f"resource safety: {err}", "missing_teardown") and isinstance(td, str):
             ds = [d for d in prereqs[td] if d == iid or reduce.has_cycle({}, iid, prereqs[d], prereqs)]
             always_map[td] = list(dict.fromkeys([*always_map[td], *(gates[dep] for dep in (iid, *ds))]))
-
-    def reaches_ext(start_items: Sequence[str], start_ext: Sequence[str], target_tid: str) -> bool:
-        anc_items = hosts.reachable(start_items, prereqs.__getitem__)
-        roots_ext = [*start_ext, *(ed for u in anc_items for ed in ext_deps[u])]
-        return target_tid in roots_ext or (
-            bool(subjects)
-            and target_tid
-            in hosts.reachable(roots_ext, lambda u: hosts.deps(n) if isinstance(n := subjects.get(u), Task) else ())
-        )
-
-    for d_iid, dw in dead.items():
-        if not dw.needs.get("resources") or not isinstance(td := dw.needs.get("teardown"), str) or td in dead:
-            continue
-        wg = work_gate(dw)
-        ok_td = td in seen_ids and reaches_ext(prereqs[td], ext_deps[td], wg)
-        msg = f"resource safety: failed item {d_iid!r} requires downstream teardown {td!r}"
-        if chk(ok_td, d_iid, msg, "missing_teardown"):
-            ds = [gates[d] for d in prereqs[td] if reaches_ext([d], [], wg)]
-            es = [ed for ed in ext_deps[td] if ed == wg or reaches_ext([], [ed], wg)]
-            always_map[td] = list(dict.fromkeys([*always_map[td], wg, *ds, *es]))
 
     extra: dict[str, Sequence[str]] = {}
     for sp in specs:
@@ -580,6 +558,31 @@ def check_summary(state: State, subject: str, data: Mapping[str, Any], *, local:
     return dict(ok=True, items=n, first_generation=w, worker_limit=eff, text=line)
 
 
+def dead_item(
+    subjects: Mapping[str, Subject], w: Task, kept_ids: set[str], lane: str, dead: Mapping[str, Task]
+) -> dict[str, Any]:
+    item: dict[str, Any] = {"id": w.needs["item"], "worker": w.role, "brief": w.brief}
+    item |= {k: v for k, v in (("repo", w.repo), ("effort", w.effort)) if v is not None}
+    keys = ("command", "host", "ref") + (("resources", "teardown") if w.needs.get("teardown") not in dead else ())
+    item |= {k: v for k in keys if (v := w.needs.get(k)) is not None}
+    kids = [t for cid in work_kids(w) if isinstance(t := subjects.get(cid), Task)]
+    if checks := [
+        {"id": c.needs["check_id"], "command": c.needs["command"], "host": c.needs["host"]}
+        for c in kids
+        if c.needs.get("node") == "check"
+    ]:
+        item["checks"] = checks
+    if rev := next((c for c in kids if c.needs.get("node") == "review"), None):
+        item["verify"] = rev.role
+    if af := [
+        d
+        for raw_d in ((w.needs.get("spec") or {}).get("after") or ())
+        if (d := raw_d.strip()) in kept_ids or (d in subjects and reduce.valid_deps(subjects, lane, [d]) is None)
+    ]:
+        item["after"] = af
+    return item
+
+
 def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, local: bool = True) -> dict[str, Any]:
     lane, ask = target_lane(subjects, subject)
     if not isinstance(raw, Mapping):
@@ -668,9 +671,15 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
                 else:
                     added.append(p)
 
+        kept_live = {i: w for i, w in live.items() if i not in drop_set}
+        kept_ids = set(kept_live) | set(dead)
         merged_items: list[dict[str, Any]] = []
-        for iid, w in live.items():
-            if iid in drop_set:
+        for w in works:
+            iid = w.needs["item"]
+            if iid in dropped_w or iid in drop_set:
+                continue
+            if iid in dead:
+                merged_items.append(dead_item(subjects, w, kept_ids, lane.id, dead))
                 continue
             old_item = {"id": iid, "brief": w.brief, "priority": w.priority} | dict(w.needs.get("spec") or {})
             old_item |= {k: v for k, v in (("group", w.group), ("advances", w.advances), ("pick", w.pick)) if v}
@@ -705,11 +714,10 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         cand: dict[str, Any] = dict(deliverable=deliv, items=merged_items)
         if new_lim or (primary and "limits" in raw and rl is not None and not isinstance(rl, Mapping)):
             cand["limits"] = new_lim
-        all_dropped = [*dropped_w.items(), *((i, live[i]) for i in drop_ids)]
-        dropped_refs = frozenset(ref for i, w in all_dropped for ref in (i, w.id, *work_kids(w)))
-        kept_live = {i: w for i, w in live.items() if i not in drop_set}
-        ctx = dict(kinds=new_kinds, dead=dead, dropped=dropped_refs, live=kept_live)
+        kept_wids = {w.id: i for i, w in (kept_live | dead).items()}
+        ctx = dict(kinds=new_kinds, dropped=frozenset(dropped_w) | drop_set, kept=kept_wids)
         compiled = compile_drive(cand, local=local, subjects=subjects, lane=lane.id, base_seq=base_seq, ctx=ctx)
+        compiled["items"] = [sp for sp in compiled["items"] if sp["id"] not in dead]
 
         for sp in compiled["items"]:
             if (iid := sp["id"]) not in kept_live:
