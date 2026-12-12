@@ -48,16 +48,16 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         parent_reply = target.role == "parent" and state[target.lane].parent == lane
         ok = (local and not data.get("run")) or bool(lane and (lane == target.lane or parent_reply))
         return None if ok else f"{subject} is outside this run's lane"
-    if kind == "lane.stopped":
-        if not isinstance(target := subjects.get(subject), Lane):
-            return f"{subject} is not a lane"
-        if not ((local and not data.get("run")) or bool(lane and lane in (target.id, target.parent))):
-            return f"{subject} is outside this run's lane"
-        return reduce.RULES["lane.stopped"](subjects, subject, data)
-    if kind == "task.updated":
-        if not isinstance(target := subjects.get(subject), Task):
-            return f"{subject} is not a task"
-        if not ((local and not data.get("run")) or bool(lane and lane == target.lane)):
+    if kind in ("lane.stopped", "task.updated"):
+        t = subjects.get(subject)
+        ok_lanes = (
+            (t.id, t.parent)
+            if kind == "lane.stopped" and isinstance(t, Lane)
+            else (t.lane,)
+            if kind == "task.updated" and isinstance(t, Task)
+            else ()
+        )
+        if ok_lanes and not ((local and not data.get("run")) or bool(lane and lane in ok_lanes)):
             return f"{subject} is outside this run's lane"
     if kind in ("curated", "lane.configured", "kind.defined") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
@@ -87,18 +87,10 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
                 return "only a child lane may message its parent"
         elif role == hosts.JOB:
             needs = data.get("needs") or {}
-            if not isinstance(needs.get("command"), str) or not needs["command"].strip():
-                return "a job needs a command"
-            if (kind_h := needs.get("host", hosts.BOX)) not in (hosts.BOX, "local"):
-                return f"unknown job host {kind_h}: expected box or local"
-            if kind_h == "local" and not local:
-                return "a remote run may schedule only box jobs"
-            if (repo := data.get("repo")) and not hosts.VALID_REPO.fullmatch(repo):
-                return f"invalid --repo {repo!r}: expected owner/repo"
-            if (ref := needs.get("ref")) is not None and (
-                not isinstance(ref, str) or not hosts.VALID_REF.fullmatch(ref)
+            if errs := hosts.job_errors(
+                needs.get("command"), needs.get("host"), data.get("repo"), needs.get("ref"), local
             ):
-                return f"invalid --ref {ref!r}"
+                return errs[0]
         elif role not in hosts.PROFILES["role"]:
             return f"unknown role {role}: expected one of {', '.join(hosts.PROFILES['role'])}"
         elif role == "implement" and not data.get("repo"):
@@ -113,13 +105,10 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
     if kind == "drive.started":
         target = subjects.get(subject)
         t_lane = target.id if isinstance(target, Lane) else target.lane if isinstance(target, Ask) else None
-        if data.get("run"):
-            if t_lane is not None and lane != t_lane:
-                return f"{subject} is outside this run's lane"
-            if isinstance(target, Lane) and (not isinstance(run, Run) or run.role != "owner"):
-                return "only a lane's coordinator opens a drive on it"
-        elif not local:
+        if not data.get("run") and not local or data.get("run") and t_lane is not None and lane != t_lane:
             return f"{subject} is outside this run's lane"
+        if data.get("run") and isinstance(target, Lane) and (not isinstance(run, Run) or run.role != "owner"):
+            return "only a lane's coordinator opens a drive on it"
         return drive.drive_rule(subjects, subject, data, local=local)
     return rule(subjects, subject, data) if (rule := reduce.RULES.get(kind)) else None
 
