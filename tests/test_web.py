@@ -4883,9 +4883,7 @@ def test_site_post_titles_and_progress_word_clip() -> None:
             "const expandedUpdates = new Set();",
             "const receipts = new Map();",
             "const docs = new Map();",
-            "const diagram = (visual, source, caption) => ({",
-            "  kind: 'diagram', format: visual, source, ...(caption ? { caption } : {}),",
-            "});",
+            f"const {{ diagram, hosted }} = await import({json.dumps((web.SITE / 'kinds.js').resolve().as_uri())});",
             "const fetchItem = () => {};",
             "const wordsDisclosure = () => '';",
             "const askLeadPage = () => null;",
@@ -4907,6 +4905,7 @@ def test_site_post_titles_and_progress_word_clip() -> None:
                     "docPage",
                     "postPage",
                     "prose",
+                    "drawn",
                     "formatWhen",
                     "composer",
                     "thread",
@@ -4919,6 +4918,14 @@ def test_site_post_titles_and_progress_word_clip() -> None:
             "headingNameSet = null;",
             "const askHtml = itemHTML();",
             "const leadDoc = docs.get('post-post-lead');",
+            "const drawnLeadBlocks = leadDoc.blocks.flatMap(drawn);",
+            "const emptyDocHtml = docPage({ blocks: [{ kind: 'text', text: '   \\n' }] }, 'empty-doc');",
+            "const fenceDocHtml = docPage({ blocks: [",
+            "  { kind: 'story', happened: 'H', matters: 'M' },",
+            "  { kind: 'text', text: 'Intro\\n```mermaid\\nflowchart LR\\nA-->B\\n```\\nOutro' },",
+            "  { kind: 'options', options: [{ label: 'A' }, { label: 'B' }] },",
+            "] }, 'fence-doc', { choices: false });",
+            "const drawnFenceBlocks = docs.get('fence-doc').blocks.flatMap(drawn);",
             "route = { page: 'item', id: 'ask-same', params: new URLSearchParams() };",
             "const sameHtml = itemHTML();",
             "const nonPostHtml = docPage(",
@@ -4931,7 +4938,10 @@ def test_site_post_titles_and_progress_word_clip() -> None:
             f"const boundaryIn = {json.dumps(boundary_step)};",
             "console.log(JSON.stringify({",
             "  askHtml,",
-            "  leadDoc,",
+            "  drawnLeadBlocks,",
+            "  emptyDocHtml,",
+            "  fenceDocHtml,",
+            "  drawnFenceBlocks,",
             "  sameHtml,",
             "  nonPostHtml,",
             "  clipped: humanizeProgress(longIn),",
@@ -4948,8 +4958,16 @@ def test_site_post_titles_and_progress_word_clip() -> None:
     assert got["askHtml"].count(headline) == 1
     assert lead_heading in got["askHtml"]
     assert got["askHtml"].index(lead_heading) < got["askHtml"].index('data-doc="post-post-lead"')
-    assert got["leadDoc"]["blocks"] == [
+    assert got["drawnLeadBlocks"] == [
         {"kind": "diagram", "format": "mermaid", "source": "graph LR\nA-->B", "caption": "Run lifecycle"}
+    ]
+    assert got["emptyDocHtml"] == ""
+    assert 'data-doc="fence-doc"' in got["fenceDocHtml"]
+    assert got["drawnFenceBlocks"] == [
+        {"kind": "story", "happened": "H", "matters": "M"},
+        {"kind": "text", "text": "Intro\n"},
+        {"kind": "diagram", "format": "mermaid", "source": "flowchart LR\nA-->B"},
+        {"kind": "text", "text": "\nOutro"},
     ]
     assert '<p class="post-title">Started tracing heartbeat and host lease code</p>' in got["askHtml"]
     assert (
