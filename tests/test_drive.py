@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+import select
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -9,12 +14,14 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import cli, drive, hosts, run, spend
+from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
 from cc_unichat.model import Ask, Decision, Effect, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story
+from tests.test_run import ticking
 
 
 def valid_drive() -> dict[str, Any]:
@@ -851,3 +858,587 @@ async def test_disposable_offline_store_cli_check_start_revise_and_stop(
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def make_disposable_git_repo(
+    root: Path, slug: str, commits: list[tuple[str, dict[str, str], str]]
+) -> tuple[Path, Path, dict[str, str]]:
+    """Create an offline bare origin and local clone on main, returning (bare, clone, {branch: sha})."""
+    owner, _, name = slug.partition("/")
+    bare, push, clone = root / "remotes" / owner / f"{name}.git", root / f"push-{name}", root / f"clone-{name}"
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    git_cfg = ["-c", "user.name=t", "-c", "user.email=t@t"]
+
+    def git(*argv: str) -> str:
+        res = subprocess.run(["git", *git_cfg, *argv], check=True, capture_output=True, text=True)
+        return res.stdout.strip()
+
+    git("init", "-q", "--bare", "-b", "main", str(bare))
+    git("init", "-q", "-b", "main", str(push))
+    git("-C", str(push), "remote", "add", "origin", str(bare))
+    shas: dict[str, str] = {}
+    for branch, files, msg in commits:
+        if branch in shas:
+            git("-C", str(push), "checkout", "-q", branch)
+        elif branch == "main":
+            git("-C", str(push), "checkout", "-q", "-B", "main")
+        else:
+            git("-C", str(push), "checkout", "-q", "-B", branch, "main")
+        for rel, body in files.items():
+            p = push / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body)
+        git("-C", str(push), "add", "-A")
+        git("-C", str(push), "commit", "-q", "-m", msg)
+        shas[branch] = git("-C", str(push), "rev-parse", "HEAD")
+        git("-C", str(push), "push", "-q", "origin", branch)
+    git("-C", str(bare), "symbolic-ref", "HEAD", "refs/heads/main")
+    git("clone", "-q", str(bare), str(clone))
+    return bare, clone, shas
+
+
+def install_fake_claude(bin_dir: Path, capture: Path, verdict: dict[str, Any]) -> None:
+    """Install a fake `claude` binary that records cwd, git HEAD, file content, stdin prompt, and env."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "claude"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, subprocess, sys\n"
+        "cwd = pathlib.Path.cwd()\n"
+        "head = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()\n"
+        "app = (cwd / 'app.py').read_text() if (cwd / 'app.py').is_file() else None\n"
+        "args = sys.argv[1:]\n"
+        "sys_prompt = ''\n"
+        "if '--append-system-prompt-file' in args:\n"
+        "    sys_prompt = pathlib.Path(args[args.index('--append-system-prompt-file') + 1]).read_text()\n"
+        "rec = {\n"
+        "    'cwd': str(cwd),\n"
+        "    'head': head,\n"
+        "    'app': app,\n"
+        "    'argv': args,\n"
+        "    'system': sys_prompt,\n"
+        "    'stdin': sys.stdin.read(),\n"
+        "    'env': dict(os.environ),\n"
+        "}\n"
+        f"pathlib.Path({str(capture)!r}).write_text(json.dumps(rec))\n"
+        f"v = {json.dumps(verdict)!r}\n"
+        "body = f'```json:ccu-verdict\\n{v}\\n```'\n"
+        "res = {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': body}\n"
+        "print(json.dumps(res), flush=True)\n"
+    )
+    script.chmod(0o755)
+
+
+async def run_local_effect(story: Story, eff: Effect, step_id: str) -> tuple[str, dict[str, Any]]:
+    kind, subject, data = await run.start(step_id, eff, story.state)
+    story(kind, subject, **data)
+    if kind == "run.ended":
+        return data["outcome"], data
+    follow_eff = Effect("run.follow", {"run": subject, "stream": data["stream"], "offset": 0})
+    while True:
+        fk, fs, fd = await run.follow(f"{step_id}.f", follow_eff, story.state)
+        story(fk, fs, **fd)
+        if fk == "run.ended":
+            return fd["outcome"], fd
+        follow_eff = Effect("run.follow", {"run": subject, "stream": data["stream"], "offset": fd["offset"]})
+
+
+@pytest.mark.anyio
+async def test_implement_checks_and_isolated_review_bind_to_pushed_revision_and_repo_not_base_or_definition_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    if not hasattr(select, "kqueue"):
+        monkeypatch.setattr(run, "watched", ticking)
+    _, clone_app, shas_app = make_disposable_git_repo(
+        tmp_path,
+        "acme/app",
+        [
+            ("main", {"app.py": 'VALUE = "base"\n'}, "base commit"),
+            ("feat/work", {"app.py": 'VALUE = "work-v1"\n'}, "implement feature"),
+        ],
+    )
+    _, clone_other, shas_other = make_disposable_git_repo(
+        tmp_path,
+        "acme/other",
+        [
+            ("main", {"app.py": 'VALUE = "other-base"\n'}, "other base"),
+            ("feat/other", {"app.py": 'VALUE = "other-work"\n'}, "other feature"),
+        ],
+    )
+    monkeypatch.setitem(REPOS, "acme/app", Repo("acme/app", {}, clone_app))
+    monkeypatch.setitem(REPOS, "acme/other", Repo("acme/other", {}, clone_other))
+
+    base_sha, work_sha = shas_app["main"], shas_app["feat/work"]
+    assert base_sha != work_sha
+
+    check_py = (
+        "import pathlib, subprocess, sys; "
+        "h = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); "
+        "v = pathlib.Path('app.py').read_text().strip(); "
+        "print(f'HEAD={h} {v}'); "
+        f"sys.exit(0 if h == {work_sha!r} and v == 'VALUE = \"work-v1\"' else 1)"
+    )
+    check_cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(check_py)}"
+    defn = {
+        "deliverable": "Implement feature and verify pushed revision",
+        "items": [
+            {
+                "id": "impl",
+                "worker": {"role": "implement", "repo": "acme/app", "ref": "main"},
+                "brief": "Implement feature",
+                "criteria": [{"id": "c1", "text": "app.py sets VALUE to work-v1"}],
+                "checks": [{"id": "unit", "command": check_cmd, "host": "local", "ref": "main"}],
+                "verify": True,
+            },
+            {"id": "ship", "worker": "rote", "brief": "Ship verified revision", "after": ["impl"]},
+        ],
+    }
+    story = setup_lane_story()
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    w_id, c_id, rev_id, ship_id = (
+        f"task-{s}.impl",
+        f"task-{s}.impl.check.unit",
+        f"task-{s}.impl.review",
+        f"task-{s}.ship",
+    )
+    assert story.state[c_id].needs["ref"] == "main"
+
+    # Worker uses the minimal explicit output contract; check MUST bind to work_sha, NOT origin HEAD or ref=main.
+    reply = f"Implemented feature.\n\nbranch: feat/work\nhead: {work_sha}\n"
+    eff1 = story("run.ended", live_run(story.state, w_id), outcome="ok", result=reply)
+    [chk_eff] = [e for e in eff1 if e.kind == "run.start" and e.data["about"] == c_id]
+    outcome, chk_end = await run_local_effect(story, chk_eff, "chk-1")
+    assert outcome == "ok" and work_sha in (chk_end.get("result") or "") and 'VALUE = "work-v1"' in chk_end["result"]
+    assert story.state[c_id].outcome == "ok"
+
+    # box_script also checks out exact pushed work_sha against the disposable bare remote (not origin HEAD / main).
+    box_home = tmp_path / "box-home"
+    box_home.mkdir()
+    box_env = os.environ | {
+        "HOME": str(box_home),
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.{tmp_path / 'remotes'}/.insteadOf",
+        "GIT_CONFIG_VALUE_0": "https://github.com/",
+    }
+    monkeypatch.setitem(run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": "", "box_repo": ""})
+    box_res = subprocess.run(
+        ["bash", "-lc", run.box_script(check_cmd, ref="feat/work", repo="acme/app", sha=work_sha)],
+        env=box_env,
+        capture_output=True,
+        text=True,
+    )
+    assert box_res.returncode == 0 and work_sha in box_res.stdout
+
+    # Now execute the real isolated reviewer against the checked-out detached worktree at exact work_sha.
+    capture, bin_dir = tmp_path / "review-capture.json", tmp_path / "bin"
+    verdict = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": f"checked diff at {work_sha[:12]}"}}}
+    install_fake_claude(bin_dir, capture, verdict)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+    rev_run = live_run(story.state, rev_id)
+    rev_eff = Effect("run.start", {"run": rev_run, "about": rev_id, "role": "review", "lane": "lane-a"})
+    rev_out, _ = await run_local_effect(story, rev_eff, "rev-1")
+    assert rev_out == "ok" and story.state[rev_id].outcome == "ok"
+    assert any(r.about == ship_id for r in story.state.live(Run))
+
+    got = json.loads(capture.read_text())
+    assert got["head"] == work_sha and got["app"] == 'VALUE = "work-v1"\n'
+    assert got["system"] == run.VERIFY_RULES
+    vin = json.loads(got["stdin"])
+    assert vin["revision"]["repo"] == "acme/app"
+    assert vin["revision"]["sha"] == work_sha
+    assert vin["revision"]["branch"] == "feat/work"
+    assert vin["revision"]["base"] == base_sha
+    assert vin["revision"]["files"] == ["M\tapp.py"]
+    assert '-VALUE = "base"' in vin["revision"]["diff"] and '+VALUE = "work-v1"' in vin["revision"]["diff"]
+    assert vin["checks"][0]["id"] == "unit" and vin["checks"][0]["outcome"] == "ok"
+    assert "remotes" not in got["stdin"]
+    # Local clone stayed on main (base_sha), untouched.
+    clone_head = subprocess.check_output(["git", "-C", str(clone_app), "rev-parse", "HEAD"], text=True).strip()
+    assert clone_head == base_sha
+
+    # Explicit repo override in worker output binds check and review to that exact repo and SHA.
+    story2 = setup_lane_story()
+    read_app = f"{shlex.quote(sys.executable)} -c \"import pathlib; print(pathlib.Path('app.py').read_text().strip())\""
+    defn2 = {
+        "deliverable": "Repo override check",
+        "items": [
+            {
+                "id": "impl",
+                "worker": {"role": "implement", "repo": "acme/app"},
+                "brief": "Push to acme/other",
+                "criteria": [{"id": "c1", "text": "other repo"}],
+                "checks": [{"id": "unit", "command": read_app, "host": "local"}],
+                "verify": True,
+            }
+        ],
+    }
+    story2("drive.started", "lane-a", drive=defn2)
+    s2 = story2.state.seq
+    w2, c2, r2 = f"task-{s2}.impl", f"task-{s2}.impl.check.unit", f"task-{s2}.impl.review"
+    other_sha = shas_other["feat/other"]
+    payload = json.dumps(
+        {
+            "repo": "acme/other",
+            "branch": "feat/other",
+            "head": other_sha,
+            "content": "pushed to other",
+            "thought_trail": "PRIVATE THOUGHTS",
+        }
+    )
+    eff2 = story2("run.ended", live_run(story2.state, w2), outcome="ok", result=payload)
+    [c2_eff] = [e for e in eff2 if e.kind == "run.start" and e.data["about"] == c2]
+    c2_out, c2_end = await run_local_effect(story2, c2_eff, "chk-other")
+    assert c2_out == "ok" and 'VALUE = "other-work"' in c2_end["result"]
+    vin2 = drive.verifier_input(story2.state, story2.state[r2])
+    assert vin2["revision"] == {"repo": "acme/other", "sha": other_sha, "branch": "feat/other"}
+    assert "PRIVATE THOUGHTS" not in json.dumps(vin2)
+
+
+@pytest.mark.anyio
+async def test_missing_malformed_and_unpushed_revisions_cannot_pass_check_or_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    if not hasattr(select, "kqueue"):
+        monkeypatch.setattr(run, "watched", ticking)
+    bare, clone, shas = make_disposable_git_repo(
+        tmp_path,
+        "acme/app",
+        [
+            ("main", {"app.py": 'VALUE = "base"\n'}, "base commit"),
+            ("feat/work", {"app.py": 'VALUE = "pushed"\n'}, "pushed work"),
+        ],
+    )
+    monkeypatch.setitem(REPOS, "acme/app", Repo("acme/app", {}, clone))
+    base_sha, pushed_sha = shas["main"], shas["feat/work"]
+
+    # Create an unpushed commit directly in the local clone's object store (never pushed to origin!).
+    subprocess.run(["git", "-C", str(clone), "checkout", "-q", "-b", "local-only"], check=True)
+    (clone / "app.py").write_text('VALUE = "unpushed-local"\n')
+    subprocess.run(["git", "-C", str(clone), "add", "app.py"], check=True)
+    subprocess.run(
+        ["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "unpushed"],
+        check=True,
+    )
+    unpushed_sha = subprocess.check_output(["git", "-C", str(clone), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "-C", str(clone), "checkout", "-q", "main"], check=True)
+
+    # Even if the check command always exits 0, missing/malformed/unpushed revisions MUST fail!
+    def make_defn() -> dict[str, Any]:
+        return {
+            "deliverable": "Fail closed on missing or unavailable revision",
+            "items": [
+                {
+                    "id": "impl",
+                    "worker": {"role": "implement", "repo": "acme/app", "ref": "main"},
+                    "brief": "Implement change",
+                    "criteria": [{"id": "c1", "text": "Verified"}],
+                    "checks": [{"id": "ok", "command": "echo WOULD-PASS-ON-BASE", "host": "local", "ref": "main"}],
+                    "verify": True,
+                    "max_rework": 0,
+                },
+                {"id": "down", "worker": "rote", "brief": "Downstream", "after": ["impl"]},
+            ],
+        }
+
+    bad_replies = [
+        "All done, looks great!",
+        "branch: feat/work\n",
+        f"branch: feat/work\nhead: {pushed_sha[:8]}\n",
+        f"Rebased on {base_sha} and finished.",
+        f"branch: feat/work\nhead: {unpushed_sha}\n",
+        f"branch: feat/work\nhead: {'0' * 40}\n",
+    ]
+    for idx, reply in enumerate(bad_replies):
+        story = setup_lane_story()
+        story("drive.started", "lane-a", drive=make_defn())
+        s = story.state.seq
+        w_id, c_id, rev_id, down_id = (
+            f"task-{s}.impl",
+            f"task-{s}.impl.check.ok",
+            f"task-{s}.impl.review",
+            f"task-{s}.down",
+        )
+        eff1 = story("run.ended", live_run(story.state, w_id), outcome="ok", result=reply)
+        [chk_eff] = [e for e in eff1 if e.kind == "run.start" and e.data["about"] == c_id]
+        kind, subj, end_data = await run.start(f"bad-{idx}", chk_eff, story.state)
+        assert kind == "run.ended" and end_data["outcome"] == "failed", (idx, reply, end_data)
+        assert "WOULD-PASS-ON-BASE" not in (end_data.get("result") or "")
+        story(kind, subj, **end_data)
+        assert story.state[c_id].outcome == "rejected"
+        assert story.state[rev_id].outcome == "rejected"
+        assert story.state[down_id].open and hosts.blocked_by(story.state, story.state[down_id]) == {rev_id: "rejected"}
+
+        # Isolated review without checks also fails closed for the same bad reply.
+        defn_rev_only = make_defn()
+        defn_rev_only["items"][0]["checks"] = []
+        story_r = setup_lane_story()
+        story_r("drive.started", "lane-a", drive=defn_rev_only)
+        sr = story_r.state.seq
+        wr, rr = f"task-{sr}.impl", f"task-{sr}.impl.review"
+        eff_r = story_r("run.ended", live_run(story_r.state, wr), outcome="ok", result=reply)
+        [rev_eff] = [e for e in eff_r if e.kind == "run.start" and e.data["about"] == rr]
+        rk, rs, rdata = await run.start(f"bad-rev-{idx}", rev_eff, story_r.state)
+        assert rk == "run.ended" and rdata["outcome"] == "failed", (idx, reply, rdata)
+        story_r(rk, rs, **rdata)
+        assert story_r.state[rr].outcome == "rejected"
+
+    # Worktree list on clone must have zero leftover worktrees after failed checkouts.
+    wt = subprocess.check_output(["git", "-C", str(clone), "worktree", "list"], text=True).splitlines()
+    assert len(wt) == 1
+
+    # box_script also fails when revision is unpushed, and succeeds via branch fallback when SHA-in-want is disabled.
+    box_home = tmp_path / "box-home"
+    box_home.mkdir()
+    box_env = os.environ | {
+        "HOME": str(box_home),
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.{tmp_path / 'remotes'}/.insteadOf",
+        "GIT_CONFIG_VALUE_0": "https://github.com/",
+    }
+    monkeypatch.setitem(run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": "", "box_repo": ""})
+    bad_box = subprocess.run(
+        ["bash", "-lc", run.box_script("echo SHOULD-NOT-RUN", ref="feat/work", repo="acme/app", sha=unpushed_sha)],
+        env=box_env,
+        capture_output=True,
+        text=True,
+    )
+    assert bad_box.returncode != 0 and "SHOULD-NOT-RUN" not in bad_box.stdout
+
+    # Disable direct SHA fetch on origin; branch fallback + ancestor verification still checks out pushed_sha!
+    subprocess.run(["git", "-C", str(bare), "config", "uploadpack.allowAnySHA1InWant", "false"], check=True)
+    subprocess.run(["git", "-C", str(bare), "config", "uploadpack.allowReachableSHA1InWant", "false"], check=True)
+    subprocess.run(["git", "-C", str(bare), "config", "uploadpack.allowTipSHA1InWant", "false"], check=True)
+    ok_tree = await run.checkout("fallback-ok", clone, "acme/app", "feat/work", sha=pushed_sha)
+    assert subprocess.check_output(["git", "-C", str(ok_tree), "rev-parse", "HEAD"], text=True).strip() == pushed_sha
+    subprocess.run(["git", "-C", str(clone), "worktree", "remove", "--force", str(ok_tree)], check=True)
+    with pytest.raises(drive.RevisionError):
+        await run.checkout("fallback-bad", clone, "acme/app", "feat/work", sha=unpushed_sha)
+
+
+@pytest.mark.anyio
+async def test_retry_and_rework_bind_only_to_current_attempt_for_implement_and_change_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    if not hasattr(select, "kqueue"):
+        monkeypatch.setattr(run, "watched", ticking)
+    _, clone, shas = make_disposable_git_repo(
+        tmp_path,
+        "acme/app",
+        [
+            ("main", {"app.py": 'VALUE = "base"\n'}, "base"),
+            ("feat/retry", {"app.py": 'VALUE = "buggy"\n'}, "attempt 0"),
+        ],
+    )
+    bad_sha = shas["feat/retry"]
+    # Push a second commit on the same branch for attempt 1.
+    push = tmp_path / "push-app"
+    (push / "app.py").write_text('VALUE = "fixed"\n')
+    subprocess.run(["git", "-C", str(push), "add", "app.py"], check=True)
+    subprocess.run(
+        ["git", "-C", str(push), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "attempt 1"],
+        check=True,
+    )
+    good_sha = subprocess.check_output(["git", "-C", str(push), "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run(["git", "-C", str(push), "push", "-q", "origin", "feat/retry"], check=True)
+    monkeypatch.setitem(REPOS, "acme/app", Repo("acme/app", {}, clone))
+
+    check_py = (
+        "import pathlib, subprocess, sys; "
+        "h = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(); "
+        "v = pathlib.Path('app.py').read_text().strip(); "
+        "print(f'{h} {v}'); "
+        "sys.exit(0 if v == 'VALUE = \"fixed\"' else 1)"
+    )
+    check_cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(check_py)}"
+    defn = {
+        "deliverable": "Rework binds to current attempt only",
+        "items": [
+            {
+                "id": "impl",
+                "worker": {"role": "implement", "repo": "acme/app"},
+                "brief": "Fix app.py",
+                "criteria": [{"id": "c1", "text": "VALUE is fixed"}],
+                "checks": [{"id": "unit", "command": check_cmd, "host": "local"}],
+                "verify": True,
+                "max_rework": 2,
+            }
+        ],
+    }
+    story = setup_lane_story()
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    w_id, c_id, rev_id = f"task-{s}.impl", f"task-{s}.impl.check.unit", f"task-{s}.impl.review"
+
+    # Attempt 0 pushes bad_sha -> check runs against bad_sha (NOT good_sha on tip of feat/retry!) and fails -> rework 1.
+    r0_reply = f"branch: feat/retry\nhead: {bad_sha}\n"
+    eff0 = story("run.ended", live_run(story.state, w_id), outcome="ok", result=r0_reply)
+    [c0_eff] = [e for e in eff0 if e.kind == "run.start" and e.data["about"] == c_id]
+    out0, end0 = await run_local_effect(story, c0_eff, "retry-0")
+    assert out0 == "failed" and bad_sha in end0["result"] and 'VALUE = "buggy"' in end0["result"]
+    assert story.state[w_id].open and story.state[w_id].needs["reworks"] == 1
+
+    # Attempt 1 omits revision -> MUST fail (never reuse attempt 0's bad_sha!) -> rework 2.
+    eff1 = story("run.ended", live_run(story.state, w_id), outcome="ok", result="Fixed it without reporting sha")
+    [c1_eff] = [e for e in eff1 if e.kind == "run.start" and e.data["about"] == c_id]
+    k1, s1, d1 = await run.start("retry-1", c1_eff, story.state)
+    assert k1 == "run.ended" and d1["outcome"] == "failed" and "missing pushed work revision" in d1["result"]
+    with pytest.raises(drive.RevisionError):
+        drive.verifier_input(story.state, story.state[rev_id])
+    story(k1, s1, **d1)
+    assert story.state[w_id].open and story.state[w_id].needs["reworks"] == 2
+
+    # Attempt 2 reports good_sha -> check runs against good_sha and passes -> review binds to good_sha!
+    r2_reply = f"branch: feat/retry\nhead: {good_sha}\n"
+    eff2 = story("run.ended", live_run(story.state, w_id), outcome="ok", result=r2_reply)
+    [c2_eff] = [e for e in eff2 if e.kind == "run.start" and e.data["about"] == c_id]
+    out2, end2 = await run_local_effect(story, c2_eff, "retry-2")
+    assert out2 == "ok" and good_sha in end2["result"] and 'VALUE = "fixed"' in end2["result"]
+    vin = drive.verifier_input(story.state, story.state[rev_id])
+    assert vin["revision"] == {"repo": "acme/app", "sha": good_sha, "branch": "feat/retry"}
+
+    # Builder using Change evidence (`ccu change --head`): attempt 0 Change is NOT reused in attempt 1!
+    b_defn = {
+        "deliverable": "Builder Change evidence across rework",
+        "items": [
+            {
+                "id": "bld",
+                "worker": {"role": "builder", "repo": "acme/app"},
+                "brief": "Open and update PR",
+                "criteria": [{"id": "c1", "text": "PR fixed"}],
+                "checks": [{"id": "unit", "command": check_cmd, "host": "local"}],
+                "verify": True,
+                "max_rework": 2,
+            }
+        ],
+    }
+    story_b = setup_lane_story()
+    story_b("drive.started", "lane-a", drive=b_defn)
+    sb = story_b.state.seq
+    bw, bc, br = f"task-{sb}.bld", f"task-{sb}.bld.check.unit", f"task-{sb}.bld.review"
+
+    b_run0 = live_run(story_b.state, bw)
+    story_b("change.reported", "acme/app#7", run=b_run0, head=bad_sha)
+    eff_b0 = story_b("run.ended", b_run0, outcome="ok", result="Opened PR #7")
+    [bc0_eff] = [e for e in eff_b0 if e.kind == "run.start" and e.data["about"] == bc]
+    bout0, bend0 = await run_local_effect(story_b, bc0_eff, "bld-0")
+    assert bout0 == "failed" and bad_sha in bend0["result"]
+
+    # Attempt 1 does NOT report a new Change head -> attempt 0's Change MUST NOT be reused!
+    b_run1 = live_run(story_b.state, bw)
+    eff_b1 = story_b("run.ended", b_run1, outcome="ok", result="Thought I fixed it")
+    [bc1_eff] = [e for e in eff_b1 if e.kind == "run.start" and e.data["about"] == bc]
+    bk1, bs1, bd1 = await run.start("bld-1", bc1_eff, story_b.state)
+    assert bk1 == "run.ended" and bd1["outcome"] == "failed"
+    story_b(bk1, bs1, **bd1)
+
+    # Attempt 2 updates PR #7 to good_sha -> check and review bind to good_sha!
+    b_run2 = live_run(story_b.state, bw)
+    story_b("change.reported", "acme/app#7", run=b_run2, head=good_sha)
+    eff_b2 = story_b("run.ended", b_run2, outcome="ok", result="Updated PR #7")
+    [bc2_eff] = [e for e in eff_b2 if e.kind == "run.start" and e.data["about"] == bc]
+    bout2, bend2 = await run_local_effect(story_b, bc2_eff, "bld-2")
+    assert bout2 == "ok" and good_sha in bend2["result"]
+    assert drive.verifier_input(story_b.state, story_b.state[br])["revision"] == {"repo": "acme/app", "sha": good_sha}
+
+
+@pytest.mark.anyio
+async def test_isolated_environment_strips_inherited_hook_ccu_and_credentials_while_preserving_text_research(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    if not hasattr(select, "kqueue"):
+        monkeypatch.setattr(run, "watched", ticking)
+
+    # Poison process environment with inherited CCU_*, HOOKS_*, CAPT_HOOK_*, and credentials.
+    poisoned = {
+        "CCU_RUN": "run-parent",
+        "CCU_URL": "http://127.0.0.1:9999/",
+        "CCU_TOKEN": "ccu-secret-token",
+        "HOOKS_CCU": "/usr/local/bin/ccu",
+        "HOOKS_CCU_RUN": "run-parent",
+        "HOOKS_CCN_REPOS": "/tmp/some-repo",
+        "HOOKS_CCN_LEDGER_NOTE": "off",
+        "CAPT_HOOK_PACKS": "cc-notes@cc-notes:/tmp/plugin",
+        "CAPT_HOOK_PROVIDER": "claude",
+        "CLAUDECODE": "1",
+        "CLAUDE_CODE_SESSION": "sess-parent",
+        "CURSOR_API_KEY": "cursor-secret",
+        "GITHUB_TOKEN": "ghp_secret",
+        "GH_TOKEN": "gho_secret",
+        "SLACK_BOT_TOKEN": "xoxb-secret",
+        "AWS_SECRET_ACCESS_KEY": "aws-secret",
+        "CEREBRAS_API_KEY": "cerebras-secret",
+        "SEARCH_KEY": "search-from-parent",
+        "DEPLOY_KEY": "deploy-from-parent",
+    }
+    for k, v in poisoned.items():
+        monkeypatch.setenv(k, v)
+    secret_called: list[str] = []
+    monkeypatch.setitem(
+        run.PROFILES,
+        "secrets",
+        {
+            "SEARCH_KEY": [sys.executable, "-c", "print('should-not-run')"],
+            "DEPLOY_KEY": {"command": [sys.executable, "-c", "print('never')"], "inherit": False},
+        },
+    )
+    monkeypatch.setattr(
+        run.config,
+        "secret",
+        lambda name, **kw: secret_called.append(name) or (_ for _ in ()).throw(AssertionError("secret invoked")),
+    )
+
+    env = await run.environment("run-rev", "review", isolated=True)
+    assert secret_called == []
+    for k in poisoned:
+        assert k not in env, f"{k} leaked into isolated environment"
+    assert not any(k.startswith(("CCU_", "HOOKS_", "CAPT_HOOK_")) for k in env)
+
+    # Command isolation disables plugins, forces strict empty MCP, and disables codex hooks.
+    argv, lead = run.command("review", None, True, isolated=True)
+    assert lead.decode() == run.VERIFY_RULES
+    assert "--plugin-dir" not in argv and "--strict-mcp-config" in argv
+    assert json.loads(argv[argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
+    assert json.loads(argv[argv.index("--settings") + 1])["enabledPlugins"] == {}
+    codex_argv, _ = run.command("owner", None, True, isolated=True)
+    assert "features.hooks=false" in codex_argv
+
+    # Text-only research item still runs isolated review with no repo checkout and clean child process env!
+    capture, bin_dir = tmp_path / "research-capture.json", tmp_path / "bin"
+    verdict = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "cites measured p99=11ms"}}}
+    install_fake_claude(bin_dir, capture, verdict)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+
+    defn = {
+        "deliverable": "Text-only research preserved",
+        "items": [
+            {
+                "id": "r1",
+                "worker": "research",
+                "brief": "Measure read latency",
+                "criteria": [{"id": "c1", "text": "Includes p99"}],
+                "verify": True,
+            }
+        ],
+    }
+    story = setup_lane_story()
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    w_id, rev_id = f"task-{s}.r1", f"task-{s}.r1.review"
+    res_json = json.dumps({"content": "p99=11ms", "ref": "OB1"})
+    story("run.ended", live_run(story.state, w_id), outcome="ok", result=res_json)
+    rev_run = live_run(story.state, rev_id)
+    rev_eff = Effect("run.start", {"run": rev_run, "about": rev_id, "role": "review", "lane": "lane-a"})
+    out, _ = await run_local_effect(story, rev_eff, "research-rev")
+    assert out == "ok" and story.state[rev_id].outcome == "ok"
+
+    got = json.loads(capture.read_text())
+    assert set(json.loads(got["stdin"])) == {"artifact", "criteria", "verdict_format"}
+    assert json.loads(got["stdin"])["artifact"] == {"content": "p99=11ms", "ref": "OB1"}
+    for k in poisoned:
+        assert k not in got["env"], f"{k} leaked into spawned isolated reviewer process"
+    assert "branch: <branch>" in run.told("implement") and "head: <40-char sha>" in run.told("implement")
