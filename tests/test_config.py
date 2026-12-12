@@ -628,97 +628,140 @@ def test_picture_named_invalidates_when_site_package_pin_changes(
     assert picture.named("arch", "{}", {}) != before
 
 
-def _png_decode(png: bytes) -> tuple[int, int, int, list[bytearray]]:
-    import zlib
+_TEXT_PROBE_HELPERS = """
+  const chainCheck = (el) => {
+    let cur = el, hidden = null;
+    const clips = [];
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === "none") hidden ||= `display:none on ${cur.tagName}`;
+      if (cs.visibility !== "visible") hidden ||= `visibility:${cs.visibility} on ${cur.tagName}`;
+      if (parseFloat(cs.opacity) <= 0) hidden ||= `opacity:${cs.opacity} on ${cur.tagName}`;
+      if (cs.clipPath && cs.clipPath !== "none") hidden ||= `clip-path:${cs.clipPath} on ${cur.tagName}`;
+      if (cs.clip && cs.clip !== "auto") hidden ||= `clip:${cs.clip} on ${cur.tagName}`;
+      const clipX = ["hidden", "clip", "scroll", "auto"].includes(cs.overflowX);
+      const clipY = ["hidden", "clip", "scroll", "auto"].includes(cs.overflowY);
+      if ((clipX || clipY) && cur !== document.documentElement && cur !== document.body) {
+        const r = cur.getBoundingClientRect(), svg = cur instanceof SVGElement;
+        const l = svg ? r.left : r.left + cur.clientLeft, t = svg ? r.top : r.top + cur.clientTop;
+        const w = svg ? r.width : cur.clientWidth, h = svg ? r.height : cur.clientHeight;
+        clips.push({
+          tag: cur.tagName, cls: typeof cur.className === "string" ? cur.className : "",
+          clipX, clipY, rect: [l, t, l + w, t + h],
+          scrollOverflowX: !svg && clipX && cur.scrollWidth > cur.clientWidth + 2,
+          scrollOverflowY: !svg && clipY && cur.scrollHeight > cur.clientHeight + 2,
+        });
+      }
+      const root = cur.getRootNode();
+      cur = cur.parentElement || (root instanceof ShadowRoot ? root.host : null);
+    }
+    return { hidden, clips };
+  };
+  const textRuns = (el, exclude = null) => {
+    const out = [], walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let node; (node = walker.nextNode()); ) {
+      const raw = node.nodeValue || "", trimmed = raw.trim(), parent = node.parentElement;
+      if (!trimmed || !parent || (exclude && parent.closest(exclude))) continue;
+      const range = document.createRange();
+      range.setStart(node, raw.search(/\\S/));
+      range.setEnd(node, raw.search(/\\S\\s*$/) + 1);
+      const rects = [...range.getClientRects()].map((r) => [r.left, r.top, r.right, r.bottom]);
+      out.push({ text: trimmed, rects, ...chainCheck(parent) });
+    }
+    return out;
+  };
+  const svgTextRuns = (root) => [...root.querySelectorAll("svg text")]
+    .filter((t) => !t.closest("defs") && (t.textContent || "").trim())
+    .map((t) => {
+      const r = t.getBoundingClientRect();
+      return { text: t.textContent.trim(), rects: [[r.left, r.top, r.right, r.bottom]], ...chainCheck(t) };
+    });
+  const boxInfo = (el) => {
+    const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+    return {
+      cls: typeof el.className === "string" ? el.className : "", story: el.dataset?.story ?? null,
+      display: cs.display, visibility: cs.visibility, opacity: parseFloat(cs.opacity),
+      rect: [r.left, r.top, r.right, r.bottom], text: (el.innerText || "").trim(), ...chainCheck(el),
+    };
+  };
+"""
 
-    assert png.startswith(b"\x89PNG\r\n\x1a\n") and png[12:16] == b"IHDR"
-    width, height, depth, color = struct.unpack(">IIBB", png[16:26])
-    assert depth == 8 and color in (2, 6)
-    bpp, idat, pos = (3 if color == 2 else 4), [], 8
-    while pos + 8 <= len(png):
-        clen = struct.unpack(">I", png[pos : pos + 4])[0]
-        if png[pos + 4 : pos + 8] == b"IDAT":
-            idat.append(png[pos + 8 : pos + 8 + clen])
-        pos += 12 + clen
-    raw, stride = zlib.decompress(b"".join(idat)), width * bpp
-    rows: list[bytearray] = []
-    prev = bytearray(stride)
-    idx = 0
-    for _ in range(height):
-        filt = raw[idx]
-        idx += 1
-        row = bytearray(raw[idx : idx + stride])
-        idx += stride
-        if filt == 1:
-            for i in range(bpp, stride):
-                row[i] = (row[i] + row[i - bpp]) & 255
-        elif filt == 2:
-            for i in range(stride):
-                row[i] = (row[i] + prev[i]) & 255
-        elif filt == 3:
-            for i in range(stride):
-                left = row[i - bpp] if i >= bpp else 0
-                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 255
-        elif filt == 4:
-            for i in range(stride):
-                a = row[i - bpp] if i >= bpp else 0
-                b = prev[i]
-                c = prev[i - bpp] if i >= bpp else 0
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
-                row[i] = (row[i] + pr) & 255
-        rows.append(row)
-        prev = row
-    return width, height, bpp, rows
+_MEASURE_PNG_JS = """(async (b64, regions) => {
+  const img = new Image();
+  img.src = "data:image/png;base64," + b64;
+  await img.decode();
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0);
+  const scale = window.devicePixelRatio || 1;
+  const stats = regions.map(({ rect, pad = 0, swatch = null, tol = 16 }) => {
+    const [l, t, r, b] = rect;
+    const oob = l < -1 || t < -1 || r * scale > canvas.width + 2 || b * scale > canvas.height + 2;
+    const x0 = Math.max(0, Math.floor((l - pad) * scale)), y0 = Math.max(0, Math.floor((t - pad) * scale));
+    const x1 = Math.min(canvas.width, Math.ceil((r + pad) * scale));
+    const y1 = Math.min(canvas.height, Math.ceil((b + pad) * scale));
+    if (x1 <= x0 || y1 <= y0) return { rect, oob, w: 0, h: 0, ink: 0, hits: 0 };
+    const w = x1 - x0, h = y1 - y0, data = ctx.getImageData(x0, y0, w, h).data;
+    const counts = new Map();
+    let modeKey = 0, modeCount = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+      const n = (counts.get(key) || 0) + 1;
+      counts.set(key, n);
+      if (n > modeCount) { modeCount = n; modeKey = key; }
+    }
+    const bgR = (modeKey >> 16) & 255, bgG = (modeKey >> 8) & 255, bgB = modeKey & 255;
+    let ink = 0, hits = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const r0 = data[i], g0 = data[i + 1], b0 = data[i + 2];
+      if (Math.max(Math.abs(r0 - bgR), Math.abs(g0 - bgG), Math.abs(b0 - bgB)) >= 25) ink += 1;
+      if (swatch && Math.max(Math.abs(r0 - swatch[0]), Math.abs(g0 - swatch[1]), Math.abs(b0 - swatch[2])) <= tol) {
+        hits += 1;
+      }
+    }
+    return { rect, oob, w, h, ink, hits };
+  });
+  return { imgSize: [canvas.width, canvas.height], scale, stats };
+})"""
 
 
-def _png_region_stats(
-    decoded: tuple[int, int, int, list[bytearray]],
-    rect: list[float],
-    *,
-    scale: int = 1,
-    target_rgb: tuple[int, int, int] | None = None,
-    tol: int = 16,
-) -> tuple[int, int]:
-    width, height, bpp, rows = decoded
-    left, top, right, bottom = rect
-    assert right > left and bottom > top, f"empty rect {rect}"
-    assert left >= -1 and top >= -1, f"rect starts outside capture: {rect}"
-    assert right * scale <= width + 2 and bottom * scale <= height + 2, (
-        f"rect {rect} at scale {scale} exceeds capture {width}x{height}"
-    )
-    x0 = max(0, int(left * scale))
-    y0 = max(0, int(top * scale))
-    x1 = min(width, max(x0 + 1, int(right * scale)))
-    y1 = min(height, max(y0 + 1, int(bottom * scale)))
-    bg_row = rows[y0]
-    bg = (bg_row[x0 * bpp], bg_row[x0 * bpp + 1], bg_row[x0 * bpp + 2])
-    ink = hits = 0
-    for y in range(y0, y1):
-        row = rows[y]
-        for x in range(x0, x1):
-            off = x * bpp
-            r, g, b = row[off], row[off + 1], row[off + 2]
-            if max(abs(r - bg[0]), abs(g - bg[1]), abs(b - bg[2])) >= 25:
-                ink += 1
-            if (
-                target_rgb is not None
-                and max(abs(r - target_rgb[0]), abs(g - target_rgb[1]), abs(b - target_rgb[2])) <= tol
-            ):
-                hits += 1
-    return ink, hits
+def _collect_region_specs(
+    node: object,
+    specs: list[dict[str, object]],
+    targets: list[tuple[list[object] | dict[str, object], int | str]],
+    swatch: tuple[int, int, int] | None,
+) -> None:
+    if isinstance(node, dict):
+        if isinstance(rects := node.get("rects"), list):
+            for idx, rect in enumerate(rects):
+                specs.append({"rect": rect})
+                targets.append((rects, idx))
+        if node.get("_measureBox") and "rect" in node:
+            spec: dict[str, object] = {"rect": node["rect"], "pad": node.get("_pad", 0)}
+            if node.get("_swatch") and swatch is not None:
+                spec["swatch"] = list(swatch)
+            specs.append(spec)
+            targets.append((node, "pixels"))
+        for key, value in node.items():
+            if key not in ("rects", "rect"):
+                _collect_region_specs(value, specs, targets, swatch)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_region_specs(item, specs, targets, swatch)
 
 
 class _ChromeProbe:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.init_js: str | None = None
         self.pre_js: str | None = None
         self.post_js: str | None = None
+        self.swatch: tuple[int, int, int] | None = None
         self.pre: list[dict[str, object]] = []
         self.post: list[dict[str, object]] = []
         self._busy = False
-        real_eval = picture.DevTools.evaluate
-        real_call = picture.DevTools.call
+        real_eval, real_call = picture.DevTools.evaluate, picture.DevTools.call
 
         async def wrapped_eval(dt: picture.DevTools, expression: str, session: str) -> object:
             result = await real_eval(dt, expression, session)
@@ -733,10 +776,27 @@ class _ChromeProbe:
         async def wrapped_call(
             dt: picture.DevTools, method: str, params: dict[str, object] | None = None, session: str = ""
         ) -> dict[str, object]:
+            if self.init_js and not self._busy and method == "Page.navigate":
+                self._busy = True
+                try:
+                    await real_call(dt, "Page.addScriptToEvaluateOnNewDocument", {"source": self.init_js}, session)
+                finally:
+                    self._busy = False
             if self.post_js and not self._busy and method == "Page.captureScreenshot":
                 self._busy = True
                 try:
-                    self.post.append(await real_eval(dt, self.post_js, session))
+                    probed = await real_eval(dt, self.post_js, session)
+                    shot = await real_call(dt, method, params, session)
+                    specs: list[dict[str, object]] = []
+                    targets: list[tuple[list[object] | dict[str, object], int | str]] = []
+                    _collect_region_specs(probed, specs, targets, self.swatch)
+                    expr = f"{_MEASURE_PNG_JS}({json.dumps(shot['data'])}, {json.dumps(specs)})"
+                    measured = await real_eval(dt, expr, session)
+                    for (container, key), stat in zip(targets, measured["stats"], strict=True):
+                        container[key] = stat  # type: ignore[index]
+                    probed |= {"imgSize": measured["imgSize"], "scale": measured["scale"]}
+                    self.post.append(probed)
+                    return shot
                 finally:
                     self._busy = False
             return await real_call(dt, method, params, session)
@@ -745,44 +805,336 @@ class _ChromeProbe:
         monkeypatch.setattr(picture.DevTools, "call", wrapped_call)
 
 
-ARCH_STORY_PROBE = """(() => {
-  const info = (el) => {
-    const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
-    return {
-      cls: el.className,
-      story: el.dataset?.story ?? null,
-      display: cs.display,
-      visibility: cs.visibility,
-      opacity: parseFloat(cs.opacity),
-      rect: [r.left, r.top, r.right, r.bottom],
-      text: (el.innerText || "").trim(),
-    };
-  };
+ARCH_STORY_PROBE = f"""(() => {{{_TEXT_PROBE_HELPERS}
   const ro = document.querySelector(".smap-readout");
-  return {
-    readout: ro ? info(ro) : null,
-    storylines: [...document.querySelectorAll(".smap-storyline")].map(info),
-    pathlines: [...document.querySelectorAll(".smap-pathline")].map(info),
-    dots: [...document.querySelectorAll(".smap-story-dot")].map(info),
-    marks: [...document.querySelectorAll(".smap-readout li.risk, .smap-readout li.stop")].map(info),
+  const withRuns = (el) => ({{ ...boxInfo(el), runs: textRuns(el, ".smap-hint, .n") }});
+  const dotInfo = (d) => ({{ ...boxInfo(d), _measureBox: true, _pad: 2 }});
+  return {{
+    readout: ro ? withRuns(ro) : null,
+    storylines: [...document.querySelectorAll(".smap-storyline")].map(withRuns),
+    pathlines: [...document.querySelectorAll(".smap-pathline")].map(withRuns),
+    dots: [...document.querySelectorAll(".smap-story-dot")].map(dotInfo),
+    marks: [...document.querySelectorAll(".smap-readout li.risk, .smap-readout li.stop")].map(withRuns),
+  }};
+}})()"""
+
+DASHBOARD_POST_PROBE = f"""(() => {{{_TEXT_PROBE_HELPERS}
+  const screen = document.getElementById("screen"), footer = document.querySelector(".workspace-footer");
+  const sidebar = document.querySelector(".sidebar"), ccPages = [...document.querySelectorAll("cc-page")];
+  const storyPs = [], frames = [], arches = [], sections = [];
+  for (const cp of ccPages) {{
+    if (!cp.shadowRoot) continue;
+    for (const p of cp.shadowRoot.querySelectorAll(".cc-story-beat p")) {{
+      storyPs.push({{ ...boxInfo(p), runs: textRuns(p) }});
+    }}
+    for (const f of cp.shadowRoot.querySelectorAll("iframe[data-cc-frame]")) {{
+      frames.push({{
+        ...boxInfo(f), kitState: f.dataset.kitState ?? null, kitError: f.dataset.kitError ?? null,
+        _measureBox: true, _swatch: true,
+      }});
+    }}
+    for (const a of cp.shadowRoot.querySelectorAll("[data-cc-arch-key]")) {{
+      arches.push({{ ...boxInfo(a), archState: a.dataset.archState ?? null, runs: svgTextRuns(a) }});
+    }}
+    for (const b of cp.shadowRoot.querySelectorAll(".cc-block")) {{
+      if (b.classList.contains("cc-hosted-card")) continue;
+      const d = boxInfo(b);
+      if (d.rect[3] - d.rect[1] > 0) sections.push({{ ...d, runs: textRuns(b) }});
+    }}
+  }}
+  const actions = screen?.querySelector(".decision-actions");
+  if (actions) sections.push({{ ...boxInfo(actions), runs: textRuns(actions) }});
+  sections.sort((a, b) => a.rect[3] - b.rect[3]);
+  return {{
+    viewport: [window.innerWidth, window.innerHeight], scrollHeight: document.documentElement.scrollHeight,
+    sidebar: sidebar ? boxInfo(sidebar) : null, footer: footer ? boxInfo(footer) : null,
+    ccStates: ccPages.map((p) => p.dataset.ccState ?? null), archDelay: window.__archDelay ?? null,
+    storyPs, frames, arches, lastSection: sections.length ? sections[sections.length - 1] : null,
+  }};
+}})()"""
+
+
+def _scroll_probe(scroll_y: int, body: str) -> str:
+    return f"""(async () => {{
+  const info = (el) => {{
+    const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+    return {{
+      display: cs.display, visibility: cs.visibility, opacity: parseFloat(cs.opacity),
+      position: cs.position, overflowY: cs.overflowY, rect: [r.left, r.top, r.right, r.bottom],
+    }};
+  }};
+  const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  window.scrollTo(0, {scroll_y});
+  await raf2();
+  const sidebar = document.querySelector(".sidebar");
+  const out = {{ scrollY: window.scrollY, sidebar: info(sidebar), nav: info(document.getElementById("navigation")) }};
+  {body}
+  window.scrollTo(0, 0);
+  await raf2();
+  return out;
+}})()"""
+
+
+DESKTOP_SIDEBAR_SCROLL_PROBE = _scroll_probe(
+    1500,
+    """
+  Object.assign(out, {
+    brand: info(document.querySelector(".brand")),
+    newAsk: info(document.querySelector(".new-ask")),
+    notifications: info(document.getElementById("notifications")),
+    navLinks: [...document.querySelectorAll("#navigation .nav-link")].map(info),
+  });
+  sidebar.scrollTop = sidebar.scrollHeight;
+  out.bottomAfterSidebarScroll = info(document.querySelector(".sidebar-bottom"));
+  out.connectionAfterSidebarScroll = info(document.getElementById("connection"));
+  sidebar.scrollTop = 0;
+  let ownScrollTop = 0, ownScrollHeight = sidebar.scrollHeight;
+  const cols = document.getElementById("collections");
+  if (cols) {
+    const filler = document.createElement("div");
+    filler.style.height = "1200px";
+    cols.appendChild(filler);
+    ownScrollHeight = sidebar.scrollHeight;
+    sidebar.scrollTop = 200;
+    ownScrollTop = sidebar.scrollTop;
+    sidebar.scrollTop = 0;
+    filler.remove();
+  }
+  Object.assign(out, { ownScrollTop, ownScrollHeight, ownClientHeight: sidebar.clientHeight });
+""",
+)
+
+MOBILE_HEADER_SCROLL_PROBE = _scroll_probe(1200, 'out.menuBtn = info(document.querySelector(".mobile-menu-btn"));')
+
+DELAYED_ARCH_INIT_JS = """(() => {
+  const orig = document.fonts.load.bind(document.fonts);
+  const state = (window.__archDelay = { calls: 0, sawLoading: false, startedAt: 0, readyAt: 0 });
+  document.fonts.load = (...args) => {
+    state.calls += 1;
+    if (!state.startedAt) state.startedAt = performance.now();
+    return new Promise((resolve) => setTimeout(() => orig(...args).then(resolve), 220));
   };
-})()"""
+  const poll = () => {
+    for (const cp of document.querySelectorAll("cc-page")) {
+      const arch = cp.shadowRoot?.querySelector("[data-cc-arch-key]");
+      if (arch?.dataset.archState === "loading") state.sawLoading = true;
+      if (arch?.dataset.archState === "ready") { state.readyAt = performance.now(); return; }
+    }
+    requestAnimationFrame(poll);
+  };
+  requestAnimationFrame(poll);
+})();"""
 
 
-def _assert_visible_box(
+def _assert_text_visible(
     item: dict[str, object],
-    decoded: tuple[int, int, int, list[bytearray]],
     *,
-    scale: int = 1,
-    min_ink: int = 1,
+    expected: tuple[str, ...] = (),
+    min_ink: int = 8,
+    min_top: float | None = None,
+    min_left: float | None = None,
+    max_bottom: float | None = None,
 ) -> list[float]:
-    assert item["display"] != "none", f"hidden element: {item}"
-    assert item["visibility"] == "visible", f"invisible element: {item}"
-    assert float(item["opacity"]) > 0, f"transparent element: {item}"
-    rect = [float(v) for v in item["rect"]]
-    ink, _ = _png_region_stats(decoded, rect, scale=scale)
-    assert ink >= min_ink, f"expected painted ink >= {min_ink} in {rect}, got {ink} for {item}"
-    return rect
+    assert item["hidden"] is None, f"hidden element: {item}"
+    runs = item["runs"]
+    assert isinstance(runs, list) and runs, f"no text runs in {item}"
+    joined = " ".join(str(r["text"]) for r in runs)
+    for needle in expected:
+        assert needle in joined, f"missing {needle!r} in visible text runs {joined!r}"
+    bounds = [float("inf"), float("inf"), float("-inf"), float("-inf")]
+    for run in runs:
+        text = str(run["text"])
+        assert run["hidden"] is None, f"hidden text {text!r}: {run['hidden']}"
+        clips = run["clips"]
+        for clip in clips:
+            assert not clip["scrollOverflowX"], f"horizontal scroll clip on {clip} for {text!r}"
+            assert not clip["scrollOverflowY"], f"vertical scroll clip on {clip} for {text!r}"
+        rects = run["rects"]
+        assert rects, f"no client rects for text {text!r}"
+        need = min_ink if len(text) >= 4 else 1
+        for stat in rects:
+            left, top, right, bottom = [float(v) for v in stat["rect"]]
+            assert right > left and bottom > top and stat["w"] > 0 and stat["h"] > 0, (
+                f"empty text rect {stat} for {text!r}"
+            )
+            assert not stat["oob"], f"text rect outside capture bounds: {stat} for {text!r}"
+            for clip in clips:
+                cl, ct, cr, cb = [float(v) for v in clip["rect"]]
+                if clip["clipX"]:
+                    assert left >= cl - 1.5 and right <= cr + 1.5, (
+                        f"horizontally clipped {stat['rect']} by {clip} for {text!r}"
+                    )
+                if clip["clipY"]:
+                    assert top >= ct - 1.5 and bottom <= cb + 1.5, (
+                        f"vertically clipped {stat['rect']} by {clip} for {text!r}"
+                    )
+            assert stat["ink"] >= need, f"expected painted ink >= {need} in text rect {stat} for {text!r}"
+            if min_top is not None:
+                assert top >= min_top, f"expected text top >= {min_top}, got {top} for {text!r}"
+            if min_left is not None:
+                assert left >= min_left, f"expected text left >= {min_left}, got {left} for {text!r}"
+            if max_bottom is not None:
+                assert bottom <= max_bottom, f"expected text bottom <= {max_bottom}, got {bottom} for {text!r}"
+            bounds = [min(bounds[0], left), min(bounds[1], top), max(bounds[2], right), max(bounds[3], bottom)]
+    return bounds
+
+
+def _full_box(dom: str) -> tuple[int, int]:
+    m = (d := picture.DRAWN.search(dom)) and picture.SIZE.fullmatch(d[1])
+    return (int(m[1]), int(m[2])) if m else (1280, 720)
+
+
+async def _serve_events(tmp_path: Path, events: list[tuple[str, str, dict[str, object]]], db_name: str) -> str:
+    from cc_unichat.daemon import Daemon
+    from cc_unichat.log import Log
+    from cc_unichat.model import Event, State
+    from cc_unichat.reduce import reduce
+
+    state, at = State(), 1797030000.0
+    for seq, (kind, subject, data) in enumerate(events, 1):
+        state, _ = reduce(state, Event(seq, at, kind, subject, data))
+    daemon = Daemon(Log(tmp_path / db_name), {})
+    daemon.state = state
+    return (await web.Web(daemon).listen(0))[0]
+
+
+async def _serve_decision(tmp_path: Path, doc: dict[str, object], lane: str, db_name: str) -> str:
+    return await _serve_events(
+        tmp_path,
+        [
+            ("owner.said", "sim/1", {"text": doc["title"], "channel": "C1"}),
+            ("judge.answered", "ask-1", {"question": "route", "lane": lane, "channel": "C1"}),
+            ("decide", "ask-1", {"doc": doc}),
+        ],
+        db_name,
+    )
+
+
+async def _serve_kit(tmp_path: Path, db_name: str, *, check_docs: bool = False) -> str:
+    from cc_unichat import pages
+    from cc_unichat.spend import BUDGET, DEFAULT
+
+    async_applet = {
+        "kind": "custom",
+        "title": "Offscreen custom applet",
+        "height": 80,
+        "code": (
+            "kit.live(async () => {"
+            "  await new Promise((r) => setTimeout(r, 150));"
+            "  kit.patch(document.getElementById('app'),"
+            "    '<div style=\"height:180px;background:#be123c;color:#fff;padding:16px;"
+            "font:600 18px sans-serif;border-radius:8px\">Offscreen applet rendered</div>');"
+            "});"
+        ),
+    }
+    failing_applet = {
+        "kind": "custom",
+        "title": "Failing custom applet",
+        "height": 80,
+        "code": "kit.live(() => { throw new Error('intentional mount failure'); });",
+    }
+    short_kit = {"title": "Short custom kit page", "blocks": [{"kind": "text", "text": "Short note."}, async_applet]}
+    long_kit = {
+        "title": "Long custom kit page",
+        "blocks": [
+            {"kind": "text", "text": "\n\n".join(f"Section {i}: Rollout notes." for i in range(1, 28))},
+            async_applet,
+            {"kind": "text", "text": "Final rollout sign-off section."},
+        ],
+    }
+    if check_docs:
+        pages.check(short_kit)
+        pages.check(long_kit)
+    return await _serve_events(
+        tmp_path,
+        [
+            ("budget.configured", BUDGET, dict(DEFAULT)),
+            ("owner.said", "sim/1", {"text": "audit cost and rollout", "channel": "C1"}),
+            ("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+            ("page", "ask-2", short_kit),
+            ("page", "ask-2", long_kit),
+            ("page", "ask-2", {"title": "Failed mount page", "blocks": [failing_applet]}),
+        ],
+        db_name,
+    )
+
+
+def _handover_arch() -> dict[str, object]:
+    return {
+        "arch": 1,
+        "name": "handover",
+        "title": "Dual-write during handover",
+        "nodes": [
+            {"id": "api", "kind": "service", "name": "API", "role": "handles writes"},
+            {
+                "id": "old",
+                "kind": "store",
+                "medium": "disk",
+                "name": "Old queue",
+                "role": "retiring",
+                "status": "retired",
+            },
+            {"id": "new", "kind": "store", "medium": "disk", "name": "New queue", "role": "target"},
+        ],
+        "edges": [{"from": "api", "to": "old", "label": "writes"}, {"from": "api", "to": "new", "label": "writes"}],
+        "stories": [
+            {
+                "id": "dual",
+                "label": "Dual-write window",
+                "tone": "ok",
+                "steps": [{"from": "api", "to": "new", "say": "Mirror every claim to new queue"}],
+            }
+        ],
+    }
+
+
+def _short_decision() -> dict[str, object]:
+    return {
+        "title": "Enable verbose logging on staging?",
+        "blocks": [
+            {"kind": "story", "happened": "Two retries failed without traces.", "matters": "Isolates the timeout."},
+            {
+                "kind": "options",
+                "recommended": "Enable",
+                "options": [{"label": "Enable", "detail": "Debug logs"}, {"label": "Keep off", "detail": "No change"}],
+            },
+        ],
+    }
+
+
+def _long_decision() -> dict[str, object]:
+    return {
+        "title": "How should claims move to the new queue during the handover?",
+        "blocks": [
+            {
+                "kind": "story",
+                "happened": "The new claims queue is built and green on staging.",
+                "matters": "Handover opens Thursday; picking today unblocks both builders.",
+                "rulings": ["no customer-visible downtime"],
+            },
+            {
+                "kind": "table",
+                "columns": ["Dimension", "Copy once", "Dual-write"],
+                "rows": [[f"Metric {i}", f"Old {i}", f"New {i}"] for i in range(1, 10)],
+            },
+            {"kind": "visual", "visual": "arch", "caption": "Dual-write path", "source": json.dumps(_handover_arch())},
+            {"kind": "text", "text": "\n\n".join(f"Paragraph {i}: Parity check notes." for i in range(1, 24))},
+            {
+                "kind": "options",
+                "recommended": "Dual-write",
+                "options": [{"label": "Copy once", "cost": "4m downtime"}, {"label": "Dual-write", "cost": "2 days"}],
+            },
+        ],
+    }
+
+
+def _assert_story_paragraphs(probed: dict[str, object], expected_beats: tuple[str, str]) -> None:
+    story_ps = probed["storyPs"]
+    assert isinstance(story_ps, list) and len(story_ps) == len(expected_beats), (
+        f"unexpected story <p> count: {story_ps}"
+    )
+    for p_item, expected_text in zip(story_ps, expected_beats, strict=True):
+        _assert_text_visible(p_item, expected=(expected_text,), min_ink=10)
 
 
 async def test_arch_picture_renders_all_story_blocks_with_and_without_start_story_or_path(
@@ -832,56 +1184,55 @@ async def test_arch_picture_renders_all_story_blocks_with_and_without_start_stor
 
     out_stories = await picture.draw("arch", json.dumps(base), pics)
     assert out_stories.is_file() and png_box(out_stories) == drawn_box(drawn[0])
-    img0, p0 = _png_decode(out_stories.read_bytes()), probe.post[-1]
-    _assert_visible_box(p0["readout"], img0, scale=picture.SCALE, min_ink=50)
+    p0 = probe.post[-1]
+    _assert_text_visible(
+        p0["readout"],
+        expected=("As placed", "Write reaches logical db writer", "If orders moves later", "Two-writer commit is open"),
+        min_ink=12,
+    )
     by_id0 = {s["story"]: s for s in p0["storylines"]}
     assert set(by_id0) == {"placed", "moved"}
-    _assert_visible_box(by_id0["placed"], img0, scale=picture.SCALE, min_ink=20)
-    _assert_visible_box(by_id0["moved"], img0, scale=picture.SCALE, min_ink=20)
-    assert "Write reaches logical db writer" in by_id0["placed"]["text"]
-    assert "Two-writer commit is open" in by_id0["moved"]["text"]
+    _assert_text_visible(by_id0["placed"], expected=("Write reaches logical db writer",), min_ink=12)
+    _assert_text_visible(by_id0["moved"], expected=("Two-writer commit is open",), min_ink=12)
     assert {"smap-story-dot ok", "smap-story-dot pending"} <= {d["cls"] for d in p0["dots"]}
     for d in p0["dots"]:
-        _assert_visible_box(d, img0, scale=picture.SCALE, min_ink=0)
+        assert d["hidden"] is None and not d["pixels"]["oob"] and d["pixels"]["ink"] >= 1
     assert any(m["cls"] == "risk" and "Two-writer commit is open" in m["text"] for m in p0["marks"])
-    _assert_visible_box(p0["marks"][0], img0, scale=picture.SCALE, min_ink=10)
+    _assert_text_visible(p0["marks"][0], expected=("Two-writer commit is open",), min_ink=12)
 
     out_start = await picture.draw("arch", json.dumps(base | {"start": {"story": "placed"}}), pics)
     assert out_start.is_file() and png_box(out_start) == drawn_box(drawn[1])
-    img1, p1 = _png_decode(out_start.read_bytes()), probe.post[-1]
-    _assert_visible_box(p1["readout"], img1, scale=picture.SCALE, min_ink=50)
+    p1 = probe.post[-1]
+    _assert_text_visible(
+        p1["readout"], expected=("Write reaches logical db writer", "Two-writer commit is open"), min_ink=12
+    )
     assert p1["readout"]["text"].count("Write reaches logical db writer") == 1
-    assert "Two-writer commit is open" in p1["readout"]["text"]
     by_id1 = {s["story"]: s for s in p1["storylines"]}
     assert "placed" not in by_id1 and "moved" in by_id1
-    _assert_visible_box(by_id1["moved"], img1, scale=picture.SCALE, min_ink=20)
+    _assert_text_visible(by_id1["moved"], expected=("Two-writer commit is open",), min_ink=12)
 
     with_path = base | {
-        "path": {
-            "title": "Normal write",
-            "steps": [{"from": "caller", "to": "w1", "say": "Send write"}],
-        }
+        "path": {"title": "Normal write", "steps": [{"from": "caller", "to": "w1", "say": "Send write"}]}
     }
     out_both = await picture.draw("arch", json.dumps(with_path), pics)
     assert out_both.is_file() and png_box(out_both) == drawn_box(drawn[2])
-    img2, p2 = _png_decode(out_both.read_bytes()), probe.post[-1]
-    assert len(p2["pathlines"]) == 1 and "Normal write" in p2["pathlines"][0]["text"]
-    _assert_visible_box(p2["pathlines"][0], img2, scale=picture.SCALE, min_ink=20)
+    p2 = probe.post[-1]
+    assert len(p2["pathlines"]) == 1
+    _assert_text_visible(p2["pathlines"][0], expected=("Normal write", "Send write"), min_ink=12)
     by_id2 = {s["story"]: s for s in p2["storylines"]}
     assert set(by_id2) == {"placed", "moved"}
     for st in by_id2.values():
-        _assert_visible_box(st, img2, scale=picture.SCALE, min_ink=20)
+        _assert_text_visible(st, min_ink=12)
 
     out_node = await picture.draw("arch", json.dumps(base | {"start": {"story": "placed", "node": "w1"}}), pics)
     assert out_node.is_file() and png_box(out_node) == drawn_box(drawn[3])
-    img3, p3 = _png_decode(out_node.read_bytes()), probe.post[-1]
-    _assert_visible_box(p3["readout"], img3, scale=picture.SCALE, min_ink=50)
-    assert "Writer" in p3["readout"]["text"]
+    p3 = probe.post[-1]
+    _assert_text_visible(p3["readout"], expected=("Writer", "Write reaches logical db writer"), min_ink=12)
     assert p3["readout"]["text"].count("Write reaches logical db writer") == 1
     by_id3 = {s["story"]: s for s in p3["storylines"]}
     assert set(by_id3) == {"placed", "moved"}
     for st in by_id3.values():
-        _assert_visible_box(st, img3, scale=picture.SCALE, min_ink=20)
+        _assert_text_visible(st, min_ink=12)
 
     tall = {
         "arch": 1,
@@ -925,429 +1276,188 @@ async def test_arch_picture_renders_all_story_blocks_with_and_without_start_stor
     out_tall = await picture.draw("arch", json.dumps(tall), pics)
     tall_w, tall_h = png_box(out_tall)
     assert (tall_w, tall_h) == drawn_box(drawn[4]) and tall_w == 992 and tall_h > 2000
-    img4, p4 = _png_decode(out_tall.read_bytes()), probe.post[-1]
-    ro_rect = _assert_visible_box(p4["readout"], img4, scale=picture.SCALE, min_ink=50)
-    assert ro_rect[1] > 720
+    p4 = probe.post[-1]
+    _assert_text_visible(
+        p4["readout"], expected=("Happy path", "Accept request", "Retry path", "Abort batch"), min_ink=12, min_top=720
+    )
     by_id4 = {s["story"]: s for s in p4["storylines"]}
     assert set(by_id4) == {"happy", "retry"}
     for st in by_id4.values():
-        rect = _assert_visible_box(st, img4, scale=picture.SCALE, min_ink=20)
-        assert rect[1] > 720
+        _assert_text_visible(st, min_ink=12, min_top=720)
     assert any(m["cls"] == "stop" and "Abort batch" in m["text"] for m in p4["marks"])
-    _assert_visible_box(p4["marks"][0], img4, scale=picture.SCALE, min_ink=10)
+    _assert_text_visible(p4["marks"][0], expected=("Abort batch",), min_ink=12, min_top=720)
 
 
-DASHBOARD_POST_PROBE = """(() => {
-  const info = (el) => {
-    const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
-    return {
-      display: cs.display,
-      visibility: cs.visibility,
-      opacity: parseFloat(cs.opacity),
-      rect: [r.left, r.top, r.right, r.bottom],
-      text: (el.innerText || "").trim(),
-    };
-  };
-  const screen = document.getElementById("screen");
-  const footer = document.querySelector(".workspace-footer");
-  const sidebar = document.querySelector(".sidebar");
-  const ccPages = [...document.querySelectorAll("cc-page")];
-  const stories = [];
-  const frames = [];
-  const arches = [];
-  const sections = [];
-  for (const cp of ccPages) {
-    if (!cp.shadowRoot) continue;
-    for (const s of cp.shadowRoot.querySelectorAll(".cc-story-doc")) stories.push(info(s));
-    for (const f of cp.shadowRoot.querySelectorAll("iframe[data-cc-frame]")) {
-      frames.push({ ...info(f), kitState: f.dataset.kitState ?? null, kitError: f.dataset.kitError ?? null });
-    }
-    for (const a of cp.shadowRoot.querySelectorAll("[data-cc-arch-key]")) {
-      arches.push({ ...info(a), archState: a.dataset.archState ?? null });
-    }
-    for (const b of cp.shadowRoot.querySelectorAll(".cc-block")) {
-      if (b.classList.contains("cc-hosted-card")) continue;
-      const d = info(b);
-      if (d.rect[3] - d.rect[1] > 0) sections.push(d);
-    }
-  }
-  const actions = screen?.querySelector(".decision-actions");
-  if (actions) sections.push(info(actions));
-  sections.sort((a, b) => a.rect[3] - b.rect[3]);
-  return {
-    viewport: [window.innerWidth, window.innerHeight],
-    scrollHeight: document.documentElement.scrollHeight,
-    sidebar: sidebar ? info(sidebar) : null,
-    footer: footer ? info(footer) : null,
-    ccStates: ccPages.map((p) => p.dataset.ccState ?? null),
-    stories,
-    frames,
-    arches,
-    lastSection: sections.length ? sections[sections.length - 1] : null,
-  };
-})()"""
-
-
-DESKTOP_SIDEBAR_SCROLL_PROBE = """(async () => {
-  const info = (el) => {
-    const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
-    return {
-      display: cs.display,
-      visibility: cs.visibility,
-      opacity: parseFloat(cs.opacity),
-      position: cs.position,
-      overflowY: cs.overflowY,
-      rect: [r.left, r.top, r.right, r.bottom],
-    };
-  };
-  const beforeScrollH = document.documentElement.scrollHeight;
-  window.scrollTo(0, 1500);
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  const scrollY = window.scrollY;
-  const sidebar = document.querySelector(".sidebar");
-  const navLinks = [...document.querySelectorAll("#navigation .nav-link")].map(info);
-  const initial = {
-    sidebar: info(sidebar),
-    brand: info(document.querySelector(".brand")),
-    nav: info(document.getElementById("navigation")),
-    bottom: info(document.querySelector(".sidebar-bottom")),
-    newAsk: info(document.querySelector(".new-ask")),
-    notifications: info(document.getElementById("notifications")),
-    connection: info(document.getElementById("connection")),
-  };
-  sidebar.scrollTop = sidebar.scrollHeight;
-  const bottomAfterSidebarScroll = info(document.querySelector(".sidebar-bottom"));
-  const connectionAfterSidebarScroll = info(document.getElementById("connection"));
-  sidebar.scrollTop = 0;
-  const cols = document.getElementById("collections");
-  let ownScrollTop = 0;
-  let ownScrollHeight = sidebar.scrollHeight;
-  const ownClientHeight = sidebar.clientHeight;
-  if (cols) {
-    const filler = document.createElement("div");
-    filler.style.height = "1200px";
-    cols.appendChild(filler);
-    ownScrollHeight = sidebar.scrollHeight;
-    sidebar.scrollTop = 200;
-    ownScrollTop = sidebar.scrollTop;
-    sidebar.scrollTop = 0;
-    filler.remove();
-  }
-  const out = {
-    beforeScrollH,
-    scrollY,
-    ...initial,
-    navLinks,
-    bottomAfterSidebarScroll,
-    connectionAfterSidebarScroll,
-    ownScrollTop,
-    ownScrollHeight,
-    ownClientHeight,
-  };
-  window.scrollTo(0, 0);
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  return out;
-})()"""
-
-
-MOBILE_HEADER_SCROLL_PROBE = """(async () => {
-  const info = (el) => {
-    const r = el.getBoundingClientRect(), cs = getComputedStyle(el);
-    return {
-      display: cs.display,
-      visibility: cs.visibility,
-      opacity: parseFloat(cs.opacity),
-      position: cs.position,
-      rect: [r.left, r.top, r.right, r.bottom],
-    };
-  };
-  window.scrollTo(0, 1200);
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  const out = {
-    scrollY: window.scrollY,
-    sidebar: info(document.querySelector(".sidebar")),
-    nav: info(document.getElementById("navigation")),
-    menuBtn: info(document.querySelector(".mobile-menu-btn")),
-  };
-  window.scrollTo(0, 0);
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  return out;
-})()"""
-
-
-async def test_dashboard_kit_pages_render_unclipped_past_720px_on_short_and_long_layouts(
+async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_nav(
     tmp_path: Path, drawn: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import time
-
-    from cc_unichat import pages
-    from cc_unichat.daemon import Daemon
-    from cc_unichat.log import Log
-    from cc_unichat.model import Event, State
-    from cc_unichat.reduce import reduce
-    from cc_unichat.spend import BUDGET, DEFAULT
-
     probe = _ChromeProbe(monkeypatch)
     probe.post_js = DASHBOARD_POST_PROBE
+    short_dec, long_dec = _short_decision(), _long_decision()
+    short_beats = ("Two retries failed without traces.", "Isolates the timeout.")
+    long_beats = (
+        "The new claims queue is built and green on staging.",
+        "Handover opens Thursday; picking today unblocks both builders.",
+    )
 
-    def full_box(dom: str) -> tuple[int, int]:
-        m = (d := picture.DRAWN.search(dom)) and picture.SIZE.fullmatch(d[1])
-        return (int(m[1]), int(m[2])) if m else (1280, 720)
-
-    def build_server(events: list[tuple[str, str, dict[str, object]]], db_name: str) -> Daemon:
-        state, at = State(), 1797030000.0
-        for seq, (kind, subject, data) in enumerate(events, 1):
-            state, _ = reduce(state, Event(seq, at, kind, subject, data))
-        daemon = Daemon(Log(tmp_path / db_name), {})
-        daemon.state = state
-        return daemon
-
-    short_dec = {
-        "title": "Enable verbose logging on staging?",
-        "blocks": [
-            {"kind": "story", "happened": "Two retries failed without traces.", "matters": "Isolates the timeout."},
-            {
-                "kind": "options",
-                "recommended": "Enable",
-                "options": [{"label": "Enable", "detail": "Debug logs"}, {"label": "Keep off", "detail": "No change"}],
-            },
-        ],
-    }
     (short_dir := tmp_path / "short").mkdir()
-    short_png_path = await live.shot(short_dec, short_dir, "page-dec-3")
-    short_img, p_sd = _png_decode(short_png_path.read_bytes()), probe.post[-1]
-    assert short_img[0] == 1280 and 720 <= short_img[1] < 1200
-    assert len(p_sd["stories"]) == 1
-    _assert_visible_box(p_sd["stories"][0], short_img, min_ink=30)
-    assert "Two retries failed without traces." in p_sd["stories"][0]["text"]
-    assert "Isolates the timeout." in p_sd["stories"][0]["text"]
-    assert p_sd["lastSection"] is not None and "Enable" in p_sd["lastSection"]["text"]
-    _assert_visible_box(p_sd["lastSection"], short_img, min_ink=30)
+    await live.shot(short_dec, short_dir, "page-dec-3")
+    p_sd = probe.post[-1]
+    assert p_sd["imgSize"][0] == 1280 and 720 <= p_sd["imgSize"][1] < 1200
+    _assert_story_paragraphs(p_sd, short_beats)
+    _assert_text_visible(p_sd["lastSection"], expected=("Enable",), min_ink=8)
 
-    short_dec_daemon = build_server(
-        [
-            ("owner.said", "sim/1", {"text": "enable verbose logging?", "channel": "C1"}),
-            ("judge.answered", "ask-1", {"question": "route", "lane": "lane-log", "channel": "C1"}),
-            ("decide", "ask-1", {"doc": short_dec}),
-        ],
-        "short-dec-mob.db",
+    short_base = await _serve_decision(tmp_path, short_dec, "lane-log", "short-dec-mob.db")
+    await picture.capture(
+        f"{short_base}#/page/page-dec-3", tmp_path / "dec-short-mob", size=(390, 720), wait=live.READY, clip=_full_box
     )
-    short_dec_url = f"{(await web.Web(short_dec_daemon).listen(0))[0]}#/page/page-dec-3"
-    _, short_dec_mob_png = await picture.capture(
-        short_dec_url, tmp_path / "dec-short-mob", size=(390, 720), wait=live.READY, clip=full_box
-    )
-    short_dm_img, p_sdm = _png_decode(short_dec_mob_png), probe.post[-1]
-    assert short_dm_img[0] == 390 and 720 <= short_dm_img[1] < 1200
-    assert len(p_sdm["stories"]) == 1
-    _assert_visible_box(p_sdm["stories"][0], short_dm_img, min_ink=30)
-    assert "Two retries failed without traces." in p_sdm["stories"][0]["text"]
+    p_sdm = probe.post[-1]
+    assert p_sdm["imgSize"][0] == 390 and 720 <= p_sdm["imgSize"][1] < 1200
+    _assert_story_paragraphs(p_sdm, short_beats)
+    _assert_text_visible(p_sdm["lastSection"], expected=("Enable",), min_ink=8)
 
-    arch_doc = {
-        "arch": 1,
-        "name": "handover",
-        "title": "Dual-write during handover",
-        "nodes": [
-            {"id": "api", "kind": "service", "name": "API", "role": "handles writes"},
-            {
-                "id": "old",
-                "kind": "store",
-                "medium": "disk",
-                "name": "Old queue",
-                "role": "retiring",
-                "status": "retired",
-            },
-            {"id": "new", "kind": "store", "medium": "disk", "name": "New queue", "role": "target"},
-        ],
-        "edges": [{"from": "api", "to": "old", "label": "writes"}, {"from": "api", "to": "new", "label": "writes"}],
-        "stories": [
-            {
-                "id": "dual",
-                "label": "Dual-write window",
-                "tone": "ok",
-                "steps": [{"from": "api", "to": "new", "say": "Mirror every claim to new queue"}],
-            }
-        ],
-    }
-    long_dec = {
-        "title": "How should claims move to the new queue during the handover?",
-        "blocks": [
-            {
-                "kind": "story",
-                "happened": "The new claims queue is built and green on staging.",
-                "matters": "Handover opens Thursday; picking today unblocks both builders.",
-                "rulings": ["no customer-visible downtime"],
-            },
-            {
-                "kind": "table",
-                "columns": ["Dimension", "Copy once", "Dual-write"],
-                "rows": [[f"Metric {i}", f"Old {i}", f"New {i}"] for i in range(1, 10)],
-            },
-            {"kind": "visual", "visual": "arch", "caption": "Dual-write path", "source": json.dumps(arch_doc)},
-            {"kind": "text", "text": "\n\n".join(f"Paragraph {i}: Parity check notes." for i in range(1, 24))},
-            {
-                "kind": "options",
-                "recommended": "Dual-write",
-                "options": [{"label": "Copy once", "cost": "4m downtime"}, {"label": "Dual-write", "cost": "2 days"}],
-            },
-        ],
-    }
     (long_dir := tmp_path / "long").mkdir()
     probe.pre_js = DESKTOP_SIDEBAR_SCROLL_PROBE
-    long_png_path = await live.shot(long_dec, long_dir, "page-dec-3")
+    await live.shot(long_dec, long_dir, "page-dec-3")
     probe.pre_js = None
-
     sb = probe.pre[-1]
     assert sb["scrollY"] >= 1450, f"expected desktop scroll >= 1450px, got {sb}"
-    for key in ("sidebar", "brand", "nav", "newAsk", "notifications"):
+    for key in (
+        "sidebar",
+        "brand",
+        "nav",
+        "newAsk",
+        "notifications",
+        "bottomAfterSidebarScroll",
+        "connectionAfterSidebarScroll",
+    ):
         el = sb[key]
         left, top, right, bottom = el["rect"]
         assert el["display"] != "none" and el["visibility"] == "visible" and el["opacity"] > 0, (key, el)
         assert 0 <= top and bottom <= 720 and 0 <= left and right <= 190 and right > left and bottom > top, (
             f"{key} lost from 1280x720 viewport after scrolling {sb['scrollY']}px: {el}"
         )
-    for key in ("bottomAfterSidebarScroll", "connectionAfterSidebarScroll"):
-        el = sb[key]
-        left, top, right, bottom = el["rect"]
-        assert 0 <= top and bottom <= 720 and 0 <= left and right <= 190 and right > left and bottom > top, (key, el)
     assert sb["navLinks"] and all(0 <= nl["rect"][1] and nl["rect"][3] <= 720 for nl in sb["navLinks"])
     assert sb["sidebar"]["position"] == "sticky" and sb["sidebar"]["overflowY"] in ("auto", "scroll")
     assert sb["ownScrollHeight"] > sb["ownClientHeight"] and sb["ownScrollTop"] > 0
 
-    long_img, p_ld = _png_decode(long_png_path.read_bytes()), probe.post[-1]
-    assert long_img[0] == 1280 and long_img[1] > 2200 and long_img[1] > short_img[1]
-    assert len(p_ld["stories"]) == 1
-    _assert_visible_box(p_ld["stories"][0], long_img, min_ink=40)
-    assert "The new claims queue is built and green on staging." in p_ld["stories"][0]["text"]
+    p_ld = probe.post[-1]
+    assert p_ld["imgSize"][0] == 1280 and p_ld["imgSize"][1] > 2200 and p_ld["imgSize"][1] > p_sd["imgSize"][1]
+    _assert_story_paragraphs(p_ld, long_beats)
     assert len(p_ld["arches"]) == 1 and p_ld["arches"][0]["archState"] == "ready"
-    _assert_visible_box(p_ld["arches"][0], long_img, min_ink=50)
-    last_ld = p_ld["lastSection"]
-    assert last_ld is not None and "Dual-write" in last_ld["text"] and "Copy once" in last_ld["text"]
-    last_ld_rect = _assert_visible_box(last_ld, long_img, min_ink=50)
-    assert last_ld_rect[1] > 720 and last_ld_rect[0] >= 190
-    assert last_ld_rect[3] <= p_ld["footer"]["rect"][1] + 2
-
-    long_dec_daemon = build_server(
-        [
-            ("owner.said", "sim/1", {"text": "claims handover?", "channel": "C1"}),
-            ("judge.answered", "ask-1", {"question": "route", "lane": "lane-claims", "channel": "C1"}),
-            ("decide", "ask-1", {"doc": long_dec}),
-        ],
-        "long-dec-mob.db",
+    _assert_text_visible(p_ld["arches"][0], expected=("API", "Old queue", "New queue"), min_ink=8)
+    _assert_text_visible(
+        p_ld["lastSection"],
+        expected=("Dual-write", "Copy once"),
+        min_ink=8,
+        min_top=720,
+        min_left=190,
+        max_bottom=p_ld["footer"]["rect"][1] + 2,
     )
-    long_dec_url = f"{(await web.Web(long_dec_daemon).listen(0))[0]}#/page/page-dec-3"
+
+    long_base = await _serve_decision(tmp_path, long_dec, "lane-claims", "long-dec-mob.db")
     probe.pre_js = MOBILE_HEADER_SCROLL_PROBE
-    _, long_dec_mob_png = await picture.capture(
-        long_dec_url, tmp_path / "dec-long-mob", size=(390, 720), wait=live.READY, clip=full_box
+    await picture.capture(
+        f"{long_base}#/page/page-dec-3", tmp_path / "dec-long-mob", size=(390, 720), wait=live.READY, clip=_full_box
     )
     probe.pre_js = None
     mob_sb = probe.pre[-1]
     assert mob_sb["scrollY"] >= 1000
-    assert 0 <= mob_sb["sidebar"]["rect"][1] and mob_sb["sidebar"]["rect"][3] <= 65
-    assert 0 <= mob_sb["nav"]["rect"][1] and mob_sb["nav"]["rect"][3] <= 65
-    assert 0 <= mob_sb["menuBtn"]["rect"][1] and mob_sb["menuBtn"]["rect"][3] <= 65
-    long_dm_img, p_ldm = _png_decode(long_dec_mob_png), probe.post[-1]
-    assert long_dm_img[0] == 390 and long_dm_img[1] > 1800 and long_dm_img[1] > short_dm_img[1]
-    assert len(p_ldm["stories"]) == 1
-    _assert_visible_box(p_ldm["stories"][0], long_dm_img, min_ink=40)
-    last_ldm_rect = _assert_visible_box(p_ldm["lastSection"], long_dm_img, min_ink=50)
-    assert last_ldm_rect[1] > 720 and last_ldm_rect[3] <= p_ldm["footer"]["rect"][1] + 2
-    assert "Dual-write" in p_ldm["lastSection"]["text"]
+    for key in ("sidebar", "nav", "menuBtn"):
+        assert 0 <= mob_sb[key]["rect"][1] and mob_sb[key]["rect"][3] <= 65, (key, mob_sb[key])
+    p_ldm = probe.post[-1]
+    assert p_ldm["imgSize"][0] == 390 and p_ldm["imgSize"][1] > 1800 and p_ldm["imgSize"][1] > p_sdm["imgSize"][1]
+    _assert_story_paragraphs(p_ldm, long_beats)
+    _assert_text_visible(
+        p_ldm["lastSection"],
+        expected=("Dual-write", "Copy once"),
+        min_ink=8,
+        min_top=720,
+        max_bottom=p_ldm["footer"]["rect"][1] + 2,
+    )
 
-    async_applet = {
-        "kind": "custom",
-        "title": "Offscreen custom applet",
-        "height": 80,
-        "code": (
-            "kit.live(async () => {"
-            "  await new Promise((r) => setTimeout(r, 150));"
-            "  kit.patch(document.getElementById('app'),"
-            "    '<div style=\"height:180px;background:#be123c;color:#fff;padding:16px;"
-            "font:600 18px sans-serif;border-radius:8px\">Offscreen applet rendered</div>');"
-            "});"
+
+async def test_dashboard_waits_for_delayed_arch_readiness(
+    tmp_path: Path, drawn: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probe = _ChromeProbe(monkeypatch)
+    probe.init_js = DELAYED_ARCH_INIT_JS
+    probe.post_js = DASHBOARD_POST_PROBE
+    base = await _serve_decision(tmp_path, _long_decision(), "lane-claims", "delayed-arch.db")
+    await picture.capture(
+        f"{base}#/page/page-dec-3", tmp_path / "delayed-arch", size=(1280, 720), wait=live.READY, clip=_full_box
+    )
+    probed = probe.post[-1]
+    delay = probed["archDelay"]
+    assert delay is not None and delay["calls"] >= 1 and delay["sawLoading"] is True
+    assert delay["readyAt"] - delay["startedAt"] >= 180, f"settled before delayed arch finished: {delay}"
+    assert len(probed["arches"]) == 1 and probed["arches"][0]["archState"] == "ready"
+    _assert_text_visible(probed["arches"][0], expected=("API", "Old queue", "New queue"), min_ink=8)
+    _assert_story_paragraphs(
+        probed,
+        (
+            "The new claims queue is built and green on staging.",
+            "Handover opens Thursday; picking today unblocks both builders.",
         ),
-    }
-    failing_applet = {
-        "kind": "custom",
-        "title": "Failing custom applet",
-        "height": 80,
-        "code": "kit.live(() => { throw new Error('intentional mount failure'); });",
-    }
-    short_kit_doc = {
-        "title": "Short custom kit page",
-        "blocks": [{"kind": "text", "text": "Short note."}, async_applet],
-    }
-    long_kit_doc = {
-        "title": "Long custom kit page",
-        "blocks": [
-            {"kind": "text", "text": "\n\n".join(f"Section {i}: Rollout notes." for i in range(1, 28))},
-            async_applet,
-            {"kind": "text", "text": "Final rollout sign-off section."},
-        ],
-    }
-    pages.check(short_kit_doc)
-    pages.check(long_kit_doc)
-    kit_daemon = build_server(
-        [
-            ("budget.configured", BUDGET, dict(DEFAULT)),
-            ("owner.said", "sim/1", {"text": "audit cost and rollout", "channel": "C1"}),
-            ("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
-            ("page", "ask-2", short_kit_doc),
-            ("page", "ask-2", long_kit_doc),
-            ("page", "ask-2", {"title": "Failed mount page", "blocks": [failing_applet]}),
-        ],
-        "kit.db",
     )
-    base = (await web.Web(kit_daemon).listen(0))[0]
-    swatch = (190, 18, 60)
 
-    _, short_kit_png = await picture.capture(
-        f"{base}#/page/page-4", tmp_path / "kit-short-desk", size=(1280, 720), wait=live.READY, clip=full_box
-    )
-    sk_img, p_sk = _png_decode(short_kit_png), probe.post[-1]
-    assert sk_img[0] == 1280 and 720 <= sk_img[1] < 1000
-    assert len(p_sk["frames"]) == 1 and p_sk["frames"][0]["kitState"] == "ready"
-    _, sk_hits = _png_region_stats(sk_img, p_sk["frames"][0]["rect"], target_rgb=swatch)
-    assert sk_hits > 5000
 
-    _, short_mob_png = await picture.capture(
-        f"{base}#/page/page-4", tmp_path / "kit-short-mob", size=(390, 720), wait=live.READY, clip=full_box
-    )
-    sm_img, p_sm = _png_decode(short_mob_png), probe.post[-1]
-    assert sm_img[0] == 390 and 720 <= sm_img[1] < 1100
-    assert len(p_sm["frames"]) == 1 and p_sm["frames"][0]["kitState"] == "ready"
-    _, sm_hits = _png_region_stats(sm_img, p_sm["frames"][0]["rect"], target_rgb=swatch)
-    assert sm_hits > 2000
+@pytest.mark.parametrize(
+    ("case", "page_id", "size", "height_bounds", "min_hits", "offscreen"),
+    [
+        ("kit-short-desk", "page-4", (1280, 720), (720, 1000), 5000, False),
+        ("kit-short-mob", "page-4", (390, 720), (720, 1100), 2000, False),
+        ("kit-long-desk", "page-5", (1280, 720), (1400, 16384), 5000, True),
+        ("kit-long-mob", "page-5", (390, 720), (1400, 16384), 2000, True),
+    ],
+)
+async def test_dashboard_custom_kit_pages_render_unclipped(
+    tmp_path: Path,
+    drawn: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    page_id: str,
+    size: tuple[int, int],
+    height_bounds: tuple[int, int],
+    min_hits: int,
+    offscreen: bool,
+) -> None:
+    base = await _serve_kit(tmp_path, f"{case}.db", check_docs=not offscreen and size[0] == 1280)
+    probe = _ChromeProbe(monkeypatch)
+    probe.post_js = DASHBOARD_POST_PROBE
+    probe.swatch = (190, 18, 60)
 
-    _, kit_png = await picture.capture(
-        f"{base}#/page/page-5", tmp_path / "kit-desk", size=(1280, 720), wait=live.READY, clip=full_box
-    )
-    lk_img, p_lk = _png_decode(kit_png), probe.post[-1]
-    assert lk_img[0] == 1280 and lk_img[1] > 1400 and lk_img[1] > sk_img[1]
-    assert len(p_lk["frames"]) == 1 and p_lk["frames"][0]["kitState"] == "ready"
-    lk_frect = p_lk["frames"][0]["rect"]
-    assert lk_frect[1] > 720 and lk_frect[3] - lk_frect[1] >= 160 and lk_frect[0] >= 190
-    assert lk_frect[3] <= p_lk["footer"]["rect"][1] + 2
-    _, lk_hits = _png_region_stats(lk_img, lk_frect, target_rgb=swatch)
-    assert lk_hits > 5000
-    lk_last_rect = _assert_visible_box(p_lk["lastSection"], lk_img, min_ink=30)
-    assert "Final rollout sign-off section." in p_lk["lastSection"]["text"]
-    assert lk_last_rect[1] > lk_frect[1] and lk_last_rect[3] <= p_lk["footer"]["rect"][1] + 2
+    await picture.capture(f"{base}#/page/{page_id}", tmp_path / case, size=size, wait=live.READY, clip=_full_box)
+    probed = probe.post[-1]
+    width, height = probed["imgSize"]
+    assert width == size[0] and height_bounds[0] <= height < height_bounds[1]
+    assert len(probed["frames"]) == 1 and probed["frames"][0]["kitState"] == "ready"
+    frame = probed["frames"][0]
+    assert not frame["pixels"]["oob"] and frame["pixels"]["hits"] > min_hits
+    if offscreen:
+        frect = frame["rect"]
+        assert frect[1] > 720 and frect[3] - frect[1] >= 160
+        if size[0] == 1280:
+            assert frect[0] >= 190
+        footer_top = probed["footer"]["rect"][1] + 2
+        assert frect[3] <= footer_top
+        _assert_text_visible(
+            probed["lastSection"],
+            expected=("Final rollout sign-off section.",),
+            min_ink=8,
+            min_top=frect[1],
+            max_bottom=footer_top,
+        )
 
-    _, mob_png = await picture.capture(
-        f"{base}#/page/page-5", tmp_path / "kit-mob", size=(390, 720), wait=live.READY, clip=full_box
-    )
-    lm_img, p_lm = _png_decode(mob_png), probe.post[-1]
-    assert lm_img[0] == 390 and lm_img[1] > 1400 and lm_img[1] > sm_img[1]
-    assert len(p_lm["frames"]) == 1 and p_lm["frames"][0]["kitState"] == "ready"
-    lm_frect = p_lm["frames"][0]["rect"]
-    assert lm_frect[1] > 720 and lm_frect[3] - lm_frect[1] >= 160
-    assert lm_frect[3] <= p_lm["footer"]["rect"][1] + 2
-    _, lm_hits = _png_region_stats(lm_img, lm_frect, target_rgb=swatch)
-    assert lm_hits > 2000
-    lm_last_rect = _assert_visible_box(p_lm["lastSection"], lm_img, min_ink=30)
-    assert "Final rollout sign-off section." in p_lm["lastSection"]["text"]
-    assert lm_last_rect[1] > lm_frect[1] and lm_last_rect[3] <= p_lm["footer"]["rect"][1] + 2
 
+async def test_dashboard_settles_empty_unmounted_and_failed_custom_mounts(
+    tmp_path: Path, drawn: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    base = await _serve_kit(tmp_path, "kit-failed.db")
+    probe = _ChromeProbe(monkeypatch)
+    probe.post_js = DASHBOARD_POST_PROBE
     t0 = time.monotonic()
     empty_and_failed_wait = (
         "(async () => {"
@@ -1358,11 +1468,11 @@ async def test_dashboard_kit_pages_render_unclipped_past_720px_on_short_and_long
         "  await window.__ccuReady();"
         "})()"
     )
-    _, fail_png = await picture.capture(
-        f"{base}#/page/page-6", tmp_path / "kit-failed", size=(1280, 720), wait=empty_and_failed_wait, clip=full_box
+    await picture.capture(
+        f"{base}#/page/page-6", tmp_path / "kit-failed", size=(1280, 720), wait=empty_and_failed_wait, clip=_full_box
     )
     assert time.monotonic() - t0 < 15
-    assert _png_decode(fail_png)[0] == 1280
     p_fail = probe.post[-1]
+    assert p_fail["imgSize"][0] == 1280
     assert "empty" in p_fail["ccStates"] and None in p_fail["ccStates"]
     assert len(p_fail["frames"]) == 1 and p_fail["frames"][0]["kitState"] == "failed"
