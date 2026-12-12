@@ -582,16 +582,24 @@ def header(stream: Path) -> tuple[dict[str, Any], int]:
     return parse_json(line) if line.endswith(b"\n") else {}, len(line)
 
 
+def box_claim(head: Mapping[str, Any], state: State, run: Run, found: Any = None) -> tuple[str | None, bool]:
+    ws, job = head.get("workspace"), run.role == JOB
+    ret = None if job or not ws else reduce.retained(state, run.about)
+    reused = not job and bool(found or head.get("kept") or (ret and ret.workspace == ws))
+    return (ws if host_driver(head) is BOX_HOST and isinstance(ws, str) and ws and not reused else None), reused
+
+
 @executor("run.start")
 async def start(id: str, effect: Effect, state: State) -> Outcome:
-    data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
-    gate, head = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}
-    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, state[data["run"]], time.time()):
-        return "run.held", data["run"], dict(data)
+    data, stream, me = effect.data, HOME / "runs" / f"{id}.jsonl", state[effect.data["run"]]
+    gate, head = stream.with_suffix(".pid"), header(stream)[0]
+    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, me, time.time()):
+        ws, _ = box_claim(head, state, me)
+        return "run.held", me.id, dict(data) | ({"stream": str(stream), "workspace": ws} if ws else {})
     stream.parent.mkdir(parents=True, exist_ok=True)
-    is_job, step, had_head = data["role"] == JOB, "ccu-" + id.replace(".", "-"), bool(head)
-    profile = None if is_job else PROFILES["role"][data["role"]]
-    read = 0 if is_job else len(state[data["run"]].inbox)
+    is_job, step, had_head = me.role == JOB, "ccu-" + id.replace(".", "-"), bool(head)
+    profile = None if is_job else PROFILES["role"][me.role]
+    read = 0 if is_job else len(me.inbox)
     bound = None if is_job else lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
     found: dict[str, Any] | None = None
     try:
@@ -721,13 +729,11 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             shutil.rmtree(made)
             for target in (r for r in REPOS.values() if r.clone):
                 await output("git", "-C", str(target.clone), "worktree", "prune")
-        ws = head.get("workspace")
-        ret = None if is_job or not ws else reduce.retained(state, data["about"])
-        reused = not is_job and bool(found or head.get("kept") or (ret and ret.workspace == ws))
-        disk = header(stream)[0] if not reused and isinstance(ws, str) and ws else {}
+        ws, reused = box_claim(head, state, me, found)
+        disk = header(stream)[0] if ws else {}
         ok = host_driver(disk) is BOX_HOST and disk.get("workspace") == ws
         out = {"outcome": "lost" if reused else "unstarted", "result": f"{type(error).__name__}: {error}"}
-        return "run.ended", data["run"], out | ({"stream": str(stream), "workspace": ws} if ok else {})
+        return "run.ended", me.id, out | ({"stream": str(stream) if ok else "", "workspace": ws} if ws else {})
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
     started = {"stream": str(stream), "pid": pid, "host": head["host"]} | ({} if is_job else {"read": read}) | extra
     return "run.started", data["run"], started
@@ -1000,8 +1006,8 @@ STEP_PROBE = (
 )
 
 
-async def box_workspaces() -> list[dict[str, Any]]:
-    return json.loads(await output(*remote("status")))["workspaces"] or []
+async def box_present(ws: str) -> bool:
+    return any(w.get("name") == ws for w in json.loads(await output(*remote("status")))["workspaces"] or [])
 
 
 async def step_state(box_host: str, step: str) -> tuple[str, str]:
@@ -1024,7 +1030,7 @@ async def kept(state: State, about: str) -> dict[str, Any] | None:
     if not ((r := reduce.retained(state, about)) and r.host and (step := header(p := Path(r.stream))[0].get("step"))):
         return None
     with suppress(Exception):
-        if not any(w.get("name") == r.workspace for w in await box_workspaces()):
+        if not await box_present(r.workspace):
             return None
     at = {"host": r.host, "workspace": r.workspace, "step": step, "session": None}
     if (st := await step_state(r.host, step))[0] != "ended" or st[1] == "0":
@@ -1100,7 +1106,7 @@ class BoxHost(Host):
             if (ap := read_pid(gate)) and await ours(ap, stream):
                 return "run.alive", run.id, {"pid": ap} | step
             box_host, workspace = head["host"], head.get("workspace")
-            if not (workspace and any(w.get("name") == workspace for w in await box_workspaces())):
+            if not (workspace and await box_present(workspace)):
                 return ended_from(run, inspect_stream(stream), stream) or closed(
                     stream, run.id, result, why=f"lost: box {box_host} ({workspace or '?'}) is gone"
                 )
@@ -1117,9 +1123,11 @@ class BoxHost(Host):
         if workspace and not reduce.workspace_held(state, workspace):
             try:
                 await output(*remote("destroy", workspace))
-            except RuntimeError:
-                if any(w.get("name") == workspace for w in await box_workspaces()):
-                    raise
+            except Exception as error:
+                with suppress(Exception):
+                    if isinstance(error, RuntimeError) and not await box_present(workspace):
+                        return {"host": head.get("host"), "workspace": workspace}
+                raise RuntimeError(f"destroy {workspace}: {error}") from error
         return {"host": head.get("host"), "workspace": workspace}
 
 
@@ -1247,11 +1255,13 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
 
 @executor("host.release")
 async def release(id: str, effect: Effect, state: State) -> Outcome:
-    stream, head, rid = (p := Path(effect.data["stream"])), header(p)[0], effect.data["release"]
+    raw, rid = effect.data["stream"], effect.data["release"]
     rel, r = state.subjects.get(rid), state.subjects.get(rid.removeprefix("release-"))
     run_ws = r.workspace if isinstance(r, Run) else None
     want = (rel.workspace if isinstance(rel, Release) else None) or run_ws
-    if want and (head.get("workspace") != want or (run_ws and run_ws != want) or host_driver(head) is not BOX_HOST):
+    stream, head = (Path(raw), header(Path(raw))[0]) if raw else (Path(), {"workspace": want, "step": ""})
+    wrong = head.get("workspace") != want or (run_ws and run_ws != want) or host_driver(head) is not BOX_HOST
+    if (not raw and not want) or (want and wrong):
         raise RuntimeError(f"release target mismatch: {head.get('workspace')!r} != {want!r}")
     return "host.released", rid, await host_driver(head).release(stream, head, state)
 
