@@ -1623,6 +1623,55 @@ def test_every_role_reads_his_voice_rules_before_its_own_prompt(role: str) -> No
     assert rules_of(command(role, None, True)).startswith(prefix())
 
 
+def test_every_worker_role_gets_shared_secret_hygiene_guidance_without_altering_speaking_roles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared = run.config.text("roles/worker.md").strip()
+    for term in (
+        "credential files",
+        "authentication headers",
+        "git config --list",
+        "--show-origin",
+        "env",
+        "printenv",
+        "GIT_CURL_VERBOSE",
+        "GIT_TRACE_CURL",
+        "curl -v",
+        "single non-sensitive setting",
+    ):
+        assert term in shared
+    for role in cli.TASK_ROLES:
+        assert run.worker_rules(role) == shared
+        assert run.told(role).endswith(f"\n{shared}") and run.told(role).count(shared) == 1
+        if role in COMMAND_ROLES:
+            assert rules_of(command(role, None, True)).count(shared) == 1
+            assert rules_of(command(role, "sess-1", True)).count(shared) == 1
+    for role in run.ROLES:
+        assert run.worker_rules(role) == ""
+        assert shared not in system(role) and shared not in run.told(role)
+        assert shared not in rules_of(command(role, None, True))
+    real_raw = config.raw
+    monkeypatch.setattr(config, "raw", lambda path: "  \n" if path == "roles/worker.md" else real_raw(path))
+    assert run.worker_rules("implement") == ""
+    assert run.told("implement") == config.text("roles/implement.md").strip()
+
+
+def test_builtin_worker_commands_and_checks_avoid_broad_config_or_env_dumps() -> None:
+    setup, git_env = changes.identities()
+    artifacts = [
+        setup,
+        *git_env.values(),
+        run.box_script("pytest", ref="main", repo="o/r"),
+        run.STEP_PROBE,
+        changes.PRE_PUSH,
+    ]
+    forbidden = ("git config --list", "--show-origin", "printenv", "GIT_CURL_VERBOSE", "GIT_TRACE_CURL", "curl -v")
+    for text in artifacts:
+        for bad in forbidden:
+            assert bad not in text
+    assert "user.email" in setup and "GIT_CONFIG_PARAMETERS" in git_env
+
+
 def test_the_side_chat_is_told_the_block_format_of_its_say_since_its_first_call_posts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

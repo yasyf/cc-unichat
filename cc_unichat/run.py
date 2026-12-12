@@ -33,7 +33,7 @@ from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_cli
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task
 from .pages import AskSummary, ask_status, ask_summaries, deliverable_items, runs_by, slotless
-from .speak import ROLES, flat, prefix, system, told
+from .speak import ROLES, flat, prefix, system, told, worker_rules
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -640,7 +640,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 aid = aid or (warm(state, task.id, time.time(), cursor=True) if profile.get("resume", True) else None)
                 text, env = prompt(state, data).decode(), None
                 if aid:
-                    res = await client.followup(aid, text, steer=bool(data.get("steer") or task.needs.get("steer")))
+                    note = "\n\n".join(filter(None, (worker_rules(data["role"]), text)))
+                    res = await client.followup(aid, note, steer=bool(data.get("steer") or task.needs.get("steer")))
                     rid, url = (res.get("run") or {}).get("id") or res.get("runId"), None
                 else:
                     target = repo(task.repo)

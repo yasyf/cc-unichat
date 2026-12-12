@@ -268,12 +268,18 @@ async def test_cursor_followup_and_steer_with_409_fallback(tmp_path: Path, monke
     eff = Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"})
 
     kind, _, data = await run.start("2.0", eff, state)
+    shared = run.worker_rules("implement")
+    implement_only = config.text("roles/implement.md").strip()
     assert kind == "run.started" and data["host"] == f"{CURSOR}:bc-warm" and data["model"] == "gemini-4-neon"
     assert calls[0][1].get("delivery") is None
-    sent = json.loads(calls[0][1]["prompt"]["text"])
+    raw_first = calls[0][1]["prompt"]["text"]
+    assert raw_first.startswith(shared + "\n\n{") and raw_first.count(shared) == 1
+    assert implement_only not in raw_first and "Land through the queue." not in raw_first
+    sent = json.loads(raw_first.split("\n\n", 1)[1])
     assert sent["projection"]["subject"]["id"] == "task-1"
     assert sent["projection"]["subject"]["brief"] == "fix bug"
     assert calls[1][1]["delivery"] == "steer"
+    assert calls[1][1]["prompt"]["text"] == raw_first
 
     steer_needs = {"agent_id": "bc-warm", "steer": True}
     steered_task = Task(
@@ -291,7 +297,10 @@ async def test_cursor_followup_and_steer_with_409_fallback(tmp_path: Path, monke
     steered_state = state.put(budget, steered_task, steered_run)
     steered_eff = Effect("run.start", {"run": "run-2", "role": "implement", "about": "task-2", "lane": "lane-a"})
     assert (await run.start("2.1", steered_eff, steered_state))[0] == "run.started"
-    steered_body = json.loads(calls[-1][1]["prompt"]["text"])
+    raw_steered = calls[-1][1]["prompt"]["text"]
+    assert raw_steered.startswith(shared + "\n\n{") and raw_steered.count(shared) == 1
+    assert implement_only not in raw_steered and "Land through the queue." not in raw_steered
+    steered_body = json.loads(raw_steered.split("\n\n", 1)[1])
     assert calls[-1][1]["delivery"] == "steer"
     assert steered_body["projection"]["subject"]["id"] == "task-2"
     assert steered_body["projection"]["subject"]["brief"] == "Fix the newly found data loss bug"
@@ -1559,3 +1568,69 @@ async def test_implement_guidance_delivers_rebase_instruction_independently_of_o
     assert len(sent_prompts) == 1
     assert sent_prompts[0].startswith(run.told("implement") + "\n\n{")
     assert sent_prompts[0].count(expected) == 1
+
+
+@pytest.mark.anyio
+async def test_cursor_new_worker_and_existing_agent_followups_include_worker_guidance_without_duplication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content) if req.content else {}
+        calls.append((req.method, req.url.path, body))
+        if req.url.path == "/v1/agents":
+            return httpx.Response(201, json={"agent": {"id": "bc-new"}, "run": {"id": "run-new"}})
+        if req.url.path in ("/v1/agents/bc-existing/runs", "/v1/agents/bc-direct/runs"):
+            return httpx.Response(200, json={"run": {"id": "run-fu"}})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, handler)
+    shared = run.worker_rules("implement")
+    implement_only = config.text("roles/implement.md").strip()
+
+    assert (
+        await run.start(
+            "10.0", Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}), task_state()
+        )
+    )[0] == "run.started"
+    new_text = calls[-1][2]["prompt"]["text"]
+    assert calls[-1][:2] == ("POST", "/v1/agents")
+    assert new_text.startswith(run.told("implement") + "\n\nLand through the queue.\n\n{")
+    assert new_text.count(shared) == 1 and new_text.count(implement_only) == 1
+
+    needs_state = task_state(needs={"agent_id": "bc-existing"})
+    assert (
+        await run.start(
+            "10.1", Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}), needs_state
+        )
+    )[0] == "run.started"
+    needs_text = calls[-1][2]["prompt"]["text"]
+    assert calls[-1][:2] == ("POST", "/v1/agents/bc-existing/runs")
+    assert "delivery" not in calls[-1][2]
+    assert needs_text.startswith(shared + "\n\n{") and needs_text.count(shared) == 1
+    assert implement_only not in needs_text and "Land through the queue." not in needs_text
+    assert json.loads(needs_text.split("\n\n", 1)[1])["projection"]["subject"]["needs"] == {"agent_id": "bc-existing"}
+
+    assert (
+        await run.start(
+            "10.2",
+            Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1", "agent_id": "bc-direct"}),
+            task_state(),
+        )
+    )[0] == "run.started"
+    direct_text = calls[-1][2]["prompt"]["text"]
+    assert calls[-1][:2] == ("POST", "/v1/agents/bc-direct/runs")
+    assert direct_text.startswith(shared + "\n\n{") and direct_text.count(shared) == 1
+    assert implement_only not in direct_text and "Land through the queue." not in direct_text
+    assert json.loads(direct_text.split("\n\n", 1)[1])["projection"]["subject"]["id"] == "task-1"
+
+    real_raw = config.raw
+    monkeypatch.setattr(config, "raw", lambda path: " \n" if path == "roles/worker.md" else real_raw(path))
+    assert (
+        await run.start(
+            "10.3", Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}), needs_state
+        )
+    )[0] == "run.started"
+    empty_text = calls[-1][2]["prompt"]["text"]
+    assert empty_text.startswith("{") and json.loads(empty_text)["projection"]["subject"]["id"] == "task-1"
