@@ -13,7 +13,7 @@ from .changes import Approval, Change, PastQueue, read, setting
 from .hosts import LOCAL, META, PROFILES, capped, holds, local, queued, running, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
-from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
+from .reduce import AFTER, HANDLERS, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
 
 BUDGET, DEFAULT, RAISE, KEEP = "budget", PROFILES["budget"], "Raise", "Keep the stop"
 RANKS = {"0": "incident", "1": "priority", "2": "other", "meta": "meta"}
@@ -145,16 +145,35 @@ def answers_owner(state: State, run: Run) -> bool:
     return any(not any(p.ref for p in reduce.told(state, ask)) for ask in said)
 
 
+def usage_delta(state: State, run: Run, data: Mapping[str, Any], *, cumulative: bool) -> tuple[float, dict[str, int]]:
+    dollars = run.dollars if data.get("dollars") is None else float(data["dollars"])
+    tokens = Counter(run.tokens if data.get("tokens") is None else data["tokens"])
+    session = data.get("session") if cumulative and (data.get("dollars") is not None or data.get("tokens")) else None
+    if not (same := [r for r in state.of(Run) if session is not None and r.session == session and r.id != run.id]):
+        return dollars, dict(tokens)
+    left = 0.0 if (raw := dollars - sum(r.dollars for r in same)) <= 1e-12 else raw
+    delta = Counter() if dollars > 0 and not left else tokens - sum((Counter(r.tokens) for r in same), Counter())
+    return left, dict(delta)
+
+
+def late_usage(state: State, run: Run, data: Mapping[str, Any]) -> dict[str, Any]:
+    if run.open or run.dollars > 0 or any(v > 0 for v in run.tokens.values()):
+        return {}
+    dollars, tokens = usage_delta(state, run, data, cumulative=True)
+    if dollars <= 0 and not any(v > 0 for v in tokens.values()):
+        return {}
+    return {k: data[k] for k in ("dollars", "tokens", "session", "model") if data.get(k) is not None}
+
+
 def record(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
     was = before.subjects.get(event.subject)
-    if event.kind in ("run.alive", "run.ended", "deadline.fired") and isinstance(was, Run):
-        dollars, tokens = event.data.get("dollars", was.dollars), Counter(event.data.get("tokens", was.tokens))
-        session = event.data.get("session") if event.kind == "run.ended" and event.data.get("tokens") else None
-        for earlier in [r for r in before.of(Run) if session is not None and r.session == session]:
-            dollars -= earlier.dollars
-            tokens.subtract(earlier.tokens)
-        cur = state.subjects.get(was.id) if was.open else None
-        return (state.put(replace(cur, dollars=dollars, tokens=dict(tokens))) if cur else state), effects
+    if event.kind in ("run.alive", "run.ended", "deadline.fired", "run.usage") and isinstance(was, Run):
+        late, cur = event.kind == "run.usage", state.subjects.get(was.id)
+        if cur is None or (not late_usage(before, was, event.data) if late else not was.open):
+            return state, effects
+        dollars, tokens = usage_delta(before, was, event.data, cumulative=late or event.kind == "run.ended")
+        extra = {k: getattr(cur, k) or event.data.get(k) for k in (("model", "session") if late else ())}
+        return state.put(replace(cur, dollars=dollars, tokens=tokens, **extra)), effects
     if event.kind not in ("judge.answered", "post.rewritten"):
         return state, effects
     lane = lane_of(state, event.subject)
@@ -247,6 +266,7 @@ def unlaunched(state: State, event: Event) -> Result:
     return state.put(replace(run, held=dict(event.data), started=None)), []
 
 
+HANDLERS["run.usage"] = lambda s, _: (s, [])
 AFTER.extend([record, gate])
 WAKE[Budget] = lambda s, e, p: (s.put(replace(p, wait=Wait(deadline=bounds(e.at, p.zone)[1]))), [])
 
