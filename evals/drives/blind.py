@@ -63,52 +63,170 @@ RUNTIME_FINGERPRINT_KEYS: frozenset[str] = frozenset(
 
 TIMING_FINGERPRINT_KEYS: frozenset[str] = frozenset(
     {
+        "at",
         "ready_at",
         "presented_at",
+        "started_at",
+        "finished_at",
+        "created_at",
+        "updated_at",
+        "ended_at",
+        "completed_at",
+        "queued_at",
+        "dispatched_at",
+        "recorded_at",
+        "answered_at",
+        "occurred_at",
+        "observed_at",
+        "sent_at",
+        "stopped_at",
         "lag_seconds",
         "mean_lag_seconds",
         "wall_seconds",
         "total_wall_seconds",
         "median_wake_seconds",
         "event_span_seconds",
+        "elapsed_seconds",
+        "duration_seconds",
+        "elapsed_ms",
+        "duration_ms",
+        "timestamp",
+        "timestamp_ms",
+        "timestamp_s",
+        "unix_timestamp",
+        "epoch",
+        "epoch_ms",
+        "epoch_s",
+        "epoch_seconds",
     }
 )
 
-_TASK_EVENT_KINDS: frozenset[str] = frozenset({"item.queued", "item.revised", "item.stopped"})
 _SEQ_KEY_RE = re.compile(r"^(?:[a-z][a-z0-9_]*_)?seq(?:_(?:id|num|no))?$", re.IGNORECASE)
+_TIMING_DYNAMIC_KEY_RE = re.compile(
+    r"^(?:(?:[a-z][a-z0-9_]*_)?(?:at|timestamp(?:_(?:ms|s|sec|seconds))?|epoch(?:_(?:ms|s|sec|seconds))?)"
+    r"|(?:elapsed|duration)_(?:s|sec|seconds|ms|us|ns))$",
+    re.IGNORECASE,
+)
 
 _RUNTIME_ID_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:"
-    r"(?P<page_sub>page-(?P<page_kind>dec|task|run|ask|post)-(?P<page_num>(?:stub-)?\d+)(?P<page_suf>(?:\.[A-Za-z0-9_-]+)*))"
-    r"|(?P<page_plain>page-\d+)"
-    r"|(?P<post_sub>post-(?P<post_kind>dec|task|run|ask)-(?P<post_num>(?:stub-)?\d+)(?:\.\d+)?)"
-    r"|(?P<run>run-(?:stub-)?\d+(?:-\d+)*)(?:-(?P<run_task>task-(?:stub-)?\d+)(?P<run_task_suf>(?:\.[A-Za-z0-9_-]+)*))?"
-    r"|(?P<task>task-(?:stub-)?\d+)(?P<task_suf>(?:\.[A-Za-z0-9_-]+)*)"
-    r"|(?P<dec>dec-(?:stub-)?\d+)(?P<dec_suf>(?:\.[A-Za-z0-9_-]+)*)"
-    r"|(?P<ruling>ruling-(?:stub-)?\d+)"
-    r"|(?P<post>post-\d+)(?P<post_suf>(?:\.[A-Za-z0-9_-]+)*)"
-    r"|(?P<ask>ask-\d+)(?P<ask_suf>(?:\.[A-Za-z0-9_-]+)*)"
-    r"|(?P<ctx>ctx-op-\d+)"
+    r"(?P<page_run_sub>page-(?P<page_run>run-(?:stub-)?\d+(?:[.-]\d+)*)"
+    r"(?:-(?P<page_run_task>task-(?:stub-)?\d+(?:-\d+)*)(?P<page_run_task_suf>(?:\.[A-Za-z0-9_-]+)*))?"
+    r"(?P<page_run_suf>(?:\.[A-Za-z0-9_-]+)*))"
+    r"|(?P<page_sub>page-(?P<page_kind>dec|task|ask|post)-(?P<page_num>(?:stub-)?\d+(?:-\d+)*)(?P<page_suf>(?:\.[A-Za-z0-9_-]+)*))"
+    r"|(?P<page_plain>page-\d+(?:[.-]\d+)*)"
+    r"|(?P<post_run_sub>post-(?P<post_run>run-(?:stub-)?\d+(?:[.-]\d+)*)"
+    r"(?:-(?P<post_run_task>task-(?:stub-)?\d+(?:-\d+)*)(?P<post_run_task_suf>(?:\.[A-Za-z0-9_-]+)*))?"
+    r"(?P<post_run_suf>(?:\.[A-Za-z0-9_-]+)*))"
+    r"|(?P<post_sub>post-(?P<post_kind>dec|task|ask)-(?P<post_num>(?:stub-)?\d+(?:-\d+)*)(?P<post_sub_suf>(?:\.[A-Za-z0-9_-]+)*))"
+    r"|(?P<run>run-(?:stub-)?\d+(?:[.-]\d+)*)(?:-(?P<run_task>task-(?:stub-)?\d+(?:-\d+)*)(?P<run_task_suf>(?:\.[A-Za-z0-9_-]+)*))?(?P<run_suf>(?:\.[A-Za-z0-9_-]+)*)"
+    r"|(?P<task>task-(?:stub-)?\d+(?:-\d+)*)(?P<task_suf>(?:\.[A-Za-z0-9_-]+)*)"
+    r"|(?P<dec>dec-(?:stub-)?\d+(?:-\d+)*)(?P<dec_suf>(?:\.[A-Za-z0-9_-]+)*)"
+    r"|(?P<ruling>ruling-(?:stub-)?\d+(?:[.-]\d+)*)"
+    r"|(?P<post>post-\d+(?:-\d+)*)(?P<post_suf>(?:\.[A-Za-z0-9_-]+)*)"
+    r"|(?P<ask>ask-\d+(?:-\d+)*)(?P<ask_suf>(?:\.[A-Za-z0-9_-]+)*)"
+    r"|(?P<ctx>ctx-op-\d+(?:[.-]\d+)*)"
     r")(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 
+_NON_RUNTIME_SEQ_PREFIXES: frozenset[str] = frozenset(
+    {
+        "dna",
+        "rna",
+        "protein",
+        "peptide",
+        "gene",
+        "genome",
+        "genomic",
+        "amino",
+        "nucleotide",
+        "codon",
+        "primer",
+        "exon",
+        "intron",
+        "motif",
+        "oligo",
+        "probe",
+        "read",
+        "strand",
+        "fasta",
+        "reference",
+        "query",
+        "target",
+        "rollout",
+        "migration",
+        "release",
+        "deploy",
+        "deployment",
+        "boot",
+        "startup",
+        "init",
+        "animation",
+        "chord",
+        "note",
+        "video",
+        "frame",
+        "image",
+        "photo",
+        "audio",
+        "byte",
+        "bit",
+        "char",
+        "character",
+        "token",
+        "escape",
+        "control",
+        "unicode",
+        "utf-8",
+        "utf8",
+        "ascii",
+    }
+)
+_NON_RUNTIME_SEQUENCE_SUFFIX_RE = re.compile(
+    r"\s+(?:of|in|for|to|from|bases?|bp|nt|residues?|aa|amino|codons?|kb|mb|gb|tb|"
+    r"bytes?|bits?|chars?|characters?|tokens?|items?|steps?|stages?|phases?|"
+    r"waves?|rounds?|entries?|records?|rows?|lines?|frames?|samples?|photos?|"
+    r"images?|files?|chunks?|blocks?|parts?|ms|s|sec|seconds?|min|minutes?|hours?|days?)\b",
+    re.IGNORECASE,
+)
+_PRECEDING_WORD_RE = re.compile(r"([A-Za-z0-9_-]+)\s+$")
+
 _PROSE_SEQ_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(?:(?:[a-z][a-z0-9_]*_)?seq(?:uence)?(?:\s+(?:no\.?|num(?:ber)?))?|fence\s+seq)"
-        r"(?:\s*[:=]\s*[\"']\d+[\"']|(?:\s*[:=]\s*#?|\s*[#-]\s*|\s+#?)\d+\b)",
+        r"\b(?:"
+        r"(?:[a-z][a-z0-9_]*_)?seq(?:\s+(?:no\.?|num(?:ber)?))?"
+        r"|fence\s+seq(?:uence)?"
+        r"|[a-z][a-z0-9_]*_sequence(?:\s+(?:no\.?|num(?:ber)?))?"
+        r"|sequence\s+(?:no\.?|num(?:ber)?)"
+        r")(?:\s*[:=]\s*[\"']\d+[\"']|(?:\s*[:=]\s*#?|\s*[#-]\s*|\s+#?)\d+(?!\.\d)\b)",
         re.IGNORECASE,
     ),
-    re.compile(r"\b(?:(?:[a-z][a-z0-9_]*_)?seq(?:uence)?|fence\s+seq)\s*\(\s*\d+\s*\)", re.IGNORECASE),
-    re.compile(r"\b(?:(?:[a-z][a-z0-9_]*_)?seq(?:uence)?|fence\s+seq)\s*\[\s*\d+\s*\]", re.IGNORECASE),
+    re.compile(
+        r"\bsequence(?:\s*[:=]\s*[\"']\d+[\"']|(?:\s*[:=]\s*#?|\s*[#-]\s*|\s+#)\d+(?!\.\d)\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bsequence\s+\d+(?!\.\d)\b", re.IGNORECASE),
+    re.compile(r"\b(?:(?:[a-z][a-z0-9_]*_)?seq(?:uence)?|fence\s+seq)\s*\(\s*\d+(?!\.\d)\s*\)", re.IGNORECASE),
+    re.compile(r"\b(?:(?:[a-z][a-z0-9_]*_)?seq(?:uence)?|fence\s+seq)\s*\[\s*\d+(?!\.\d)\s*\]", re.IGNORECASE),
+)
+
+_NUM_LITERAL = r"[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
+_ISO_LITERAL = (
+    r"\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
+    r"(?:[T ](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:[.,]\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d|\s*UTC)?"
+    r"|T(?:[01]\d|2[0-3]):[0-5]\d(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d))"
 )
 
 _FINGERPRINT_KEY_NAME = (
     r"(?:task_id|run_id|runtime_decision_id|runtime_ruling_id|(?:[a-z][a-z0-9_]*_)?seq(?:_(?:id|num|no))?)"
 )
+_DROPPED_SEQ_KEY_NAME = r"(?:run_id|runtime_decision_id|runtime_ruling_id|(?:[a-z][a-z0-9_]*_)?seq(?:_(?:id|num|no))?)"
 _TIMING_KEY_NAME = (
-    r"(?:ready_at|presented_at|lag_seconds|mean_lag_seconds|wall_seconds|"
-    r"total_wall_seconds|median_wake_seconds|event_span_seconds)"
+    r"(?:(?:[a-z][a-z0-9_]*_)?(?:at|timestamp(?:_(?:ms|s|sec|seconds))?|epoch(?:_(?:ms|s|sec|seconds))?)"
+    r"|lag_seconds|mean_lag_seconds|wall_seconds|total_wall_seconds|median_wake_seconds|"
+    r"event_span_seconds|elapsed_seconds|duration_seconds|elapsed_ms|duration_ms|"
+    r"(?:elapsed|duration)_(?:s|sec|us|ns))"
 )
 
 RUNTIME_FINGERPRINT_KEY_RE = re.compile(
@@ -120,16 +238,44 @@ TIMING_FINGERPRINT_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _PROSE_TIMING_RE = re.compile(
-    rf"\b{_TIMING_KEY_NAME}\s*[:=]\s*-?\d+(?:\.\d+)?",
+    rf"\b{_TIMING_KEY_NAME}\s*[:=]\s*"
+    rf"(?:[\"'](?:{_ISO_LITERAL}|{_NUM_LITERAL})[\"']|{_ISO_LITERAL}|{_NUM_LITERAL}(?:ns|us|ms|s)?)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
-_EMBEDDED_KEY_VALUE_RE = re.compile(
-    rf'(?:\\?["\'])(?:{_FINGERPRINT_KEY_NAME}|{_TIMING_KEY_NAME})(?:\\?["\'])\s*:\s*'
-    r'(?:\\?["\'][^"\']*\\?["\']|\[[^\[\]]*\]|-?\d+(?:\.\d+)?|null|None|true|false|True|False)',
+_ISO_TIMESTAMP_RE = re.compile(
+    rf"(?<![A-Za-z0-9_-]){_ISO_LITERAL}(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_EPOCH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?:(?:1[2-9]|20)\d{8}(?:\.\d+)?|(?:1[2-9]|20)\d{11}(?:\.\d+)?|"
+    r"(?:1[2-9]|20)\d{14}|(?:1[2-9]|20)\d{17}|1\.[2-9]\d*[eE]\+?0*(?:9|12))"
+    r"(?![A-Za-z0-9_-]|\.\d)"
+)
+_EMBEDDED_TASK_ID_EMPTY_RE = re.compile(
+    r'(?P<q>\\?["\'])task_id(?P=q)\s*:\s*(?:null|None|(?P<vq>\\?["\'])\s*(?P=vq))',
+    re.IGNORECASE,
+)
+_EMBEDDED_TASK_ID_NUM_RE = re.compile(
+    r'(?P<q>\\?["\'])task_id(?P=q)\s*:\s*(?:(?P<vq>\\?["\'])(?P<n1>\d+)(?P=vq)|(?P<n2>\d+)(?![A-Za-z0-9_.]))',
+    re.IGNORECASE,
+)
+_EMBEDDED_TASK_ID_KEY_RE = re.compile(
+    r'(?P<q>\\?["\'])task_id(?P=q)\s*:',
+    re.IGNORECASE,
+)
+_EMBEDDED_SEQ_KEY_VALUE_RE = re.compile(
+    rf'(?:\\?["\']){_DROPPED_SEQ_KEY_NAME}(?:\\?["\'])\s*:\s*'
+    rf'(?:\\?["\'][^"\']*\\?["\']|\[[^\[\]]*\]|{_NUM_LITERAL}|null|None|true|false|True|False)',
+    re.IGNORECASE,
+)
+_EMBEDDED_TIMING_KEY_VALUE_RE = re.compile(
+    rf'(?:\\?["\']){_TIMING_KEY_NAME}(?:\\?["\'])\s*:\s*'
+    rf'(?:\\?["\'][^"\']*\\?["\']|\[[^\[\]]*\]|{_ISO_LITERAL}|{_NUM_LITERAL}|null|None|true|false|True|False)',
     re.IGNORECASE,
 )
 _EMBEDDED_KEY_ONLY_RE = re.compile(
-    rf'(?:\\?["\'])(?:{_FINGERPRINT_KEY_NAME}|{_TIMING_KEY_NAME})(?:\\?["\'])\s*:',
+    rf'(?:\\?["\'])(?:{_DROPPED_SEQ_KEY_NAME}|{_TIMING_KEY_NAME})(?:\\?["\'])\s*:',
     re.IGNORECASE,
 )
 
@@ -277,7 +423,7 @@ def build_forbidden_regexes(
     configs_map, default_judge, _ = eval_run.load_models(models_file)
     dynamic_tokens = {
         *TARGET_CONFIGS,
-        *(cfg.name for cfg in configs_map.values()),
+        *(cfg.name for cfg in configs_map.values() if not cfg.from_profile),
         *(cfg.model for cfg in configs_map.values()),
         default_judge.model,
         *(tok for tok in extra_tokens if tok and len(tok) >= 3),
@@ -305,9 +451,47 @@ def find_identity_leaks(text: str, forbidden: Sequence[re.Pattern[str]]) -> list
     return found
 
 
+def _to_plain(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _to_plain(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_to_plain(v) for v in value]
+    return value
+
+
+def _is_unix_epoch_number(value: int | float) -> bool:
+    if isinstance(value, bool):
+        return False
+    return (
+        1_200_000_000 <= value < 2_100_000_000
+        or 1_200_000_000_000 <= value < 2_100_000_000_000
+        or 1_200_000_000_000_000 <= value < 2_100_000_000_000_000
+        or 1_200_000_000_000_000_000 <= value < 2_100_000_000_000_000_000
+    )
+
+
+def _is_benign_prose_seq(text: str, match: re.Match[str]) -> bool:
+    token = match.group(0).lower()
+    prev_match = _PRECEDING_WORD_RE.search(text, 0, match.start())
+    prev_word = prev_match.group(1).lower() if prev_match else ""
+    if prev_word == "gnu" and re.match(r"^seq\s", token):
+        return True
+    if re.match(r"^sequence\s+\d+$", token):
+        if prev_word in _NON_RUNTIME_SEQ_PREFIXES:
+            return True
+        if _NON_RUNTIME_SEQUENCE_SUFFIX_RE.match(text, match.end()):
+            return True
+    return False
+
+
 def _is_dropped_key(key: str) -> bool:
     low = key.lower()
-    return low in RUNTIME_FINGERPRINT_KEYS or low in TIMING_FINGERPRINT_KEYS or bool(_SEQ_KEY_RE.match(low))
+    return (
+        low in RUNTIME_FINGERPRINT_KEYS
+        or low in TIMING_FINGERPRINT_KEYS
+        or bool(_SEQ_KEY_RE.match(low))
+        or bool(_TIMING_DYNAMIC_KEY_RE.match(low))
+    )
 
 
 class _RuntimeFingerprintSanitizer:
@@ -334,30 +518,59 @@ class _RuntimeFingerprintSanitizer:
                 parts.append(self._sanitize_plain_text(seg))
         return "." + ".".join(parts)
 
+    def _replace_run_ref(self, run_stem: str, run_task: str | None, run_task_suf: str, run_suf: str) -> str:
+        run_alias = self._alias("run", run_stem)
+        if run_task:
+            task_alias = self._alias("task", run_task)
+            task_suf = self._sanitize_suffix(run_task_suf, strip_numeric=True)
+            extra = self._sanitize_suffix(run_suf, strip_numeric=True)
+            return f"{run_alias}-{task_alias}{task_suf}{extra}"
+        extra = self._sanitize_suffix(run_suf, strip_numeric=True)
+        return f"{run_alias}{extra}"
+
     def _replace_runtime_id(self, match: re.Match[str]) -> str:
+        if match.group("page_run_sub"):
+            inner = self._replace_run_ref(
+                match.group("page_run"),
+                match.group("page_run_task"),
+                match.group("page_run_task_suf") or "",
+                match.group("page_run_suf") or "",
+            )
+            return f"page-{inner}"
         if match.group("page_sub"):
             kind = match.group("page_kind").lower()
             num = match.group("page_num").lower()
             inner = self._alias(kind, f"{kind}-{num}")
-            suf = self._sanitize_suffix(match.group("page_suf") or "", strip_numeric=kind != "task")
+            suf = self._sanitize_suffix(match.group("page_suf") or "", strip_numeric=True)
             return f"page-{inner}{suf}"
         if match.group("page_plain"):
             return self._alias("page", match.group("page_plain"))
+        if match.group("post_run_sub"):
+            inner = self._replace_run_ref(
+                match.group("post_run"),
+                match.group("post_run_task"),
+                match.group("post_run_task_suf") or "",
+                match.group("post_run_suf") or "",
+            )
+            return f"post-{inner}"
         if match.group("post_sub"):
             kind = match.group("post_kind").lower()
             num = match.group("post_num").lower()
             inner = self._alias(kind, f"{kind}-{num}")
+            raw_suf = match.group("post_sub_suf") or ""
+            if raw_suf and not all(seg.isdigit() for seg in raw_suf.split(".")[1:]):
+                return f"post-{inner}{self._sanitize_suffix(raw_suf, strip_numeric=True)}"
             return f"post-{inner}"
         if match.group("run"):
-            run_alias = self._alias("run", match.group("run"))
-            if run_task := match.group("run_task"):
-                task_alias = self._alias("task", run_task)
-                suf = self._sanitize_suffix(match.group("run_task_suf") or "")
-                return f"{run_alias}-{task_alias}{suf}"
-            return run_alias
+            return self._replace_run_ref(
+                match.group("run"),
+                match.group("run_task"),
+                match.group("run_task_suf") or "",
+                match.group("run_suf") or "",
+            )
         if match.group("task"):
             task_alias = self._alias("task", match.group("task"))
-            suf = self._sanitize_suffix(match.group("task_suf") or "")
+            suf = self._sanitize_suffix(match.group("task_suf") or "", strip_numeric=True)
             return f"{task_alias}{suf}"
         if match.group("dec"):
             dec_alias = self._alias("dec", match.group("dec"))
@@ -378,14 +591,44 @@ class _RuntimeFingerprintSanitizer:
     def _strip_prose_sequences_and_timing(self, text: str) -> str:
         cleaned = text
         for pattern in _PROSE_SEQ_PATTERNS:
-            cleaned = pattern.sub("seq=[SEQ]", cleaned)
-        return _PROSE_TIMING_RE.sub("[REDACTED-TIMING]", cleaned)
+            cleaned = pattern.sub(
+                lambda m, src=cleaned: m.group(0) if _is_benign_prose_seq(src, m) else "seq=[SEQ]",
+                cleaned,
+            )
+        cleaned = _PROSE_TIMING_RE.sub("[REDACTED-TIMING]", cleaned)
+        cleaned = _ISO_TIMESTAMP_RE.sub("[REDACTED-TIMING]", cleaned)
+        return _EPOCH_RE.sub("[REDACTED-TIMING]", cleaned)
+
+    def _replace_embedded_numeric_task_id(self, match: re.Match[str]) -> str:
+        q = match.group("q")
+        digits = match.group("n1") or match.group("n2")
+        alias = self._alias("task", f"task-{digits}")
+        vq = match.group("vq") or q
+        return f"{q}task{q}: {vq}{alias}{vq}"
 
     def _sanitize_plain_text(self, text: str) -> str:
-        cleaned = _EMBEDDED_KEY_VALUE_RE.sub("[REDACTED-SEQ]", text)
+        cleaned = _EMBEDDED_TASK_ID_EMPTY_RE.sub("[REDACTED-SEQ]", text)
+        cleaned = _EMBEDDED_TASK_ID_NUM_RE.sub(self._replace_embedded_numeric_task_id, cleaned)
+        cleaned = _EMBEDDED_TASK_ID_KEY_RE.sub(lambda m: f"{m.group('q')}task{m.group('q')}:", cleaned)
+        cleaned = _EMBEDDED_SEQ_KEY_VALUE_RE.sub("[REDACTED-SEQ]", cleaned)
+        cleaned = _EMBEDDED_TIMING_KEY_VALUE_RE.sub("[REDACTED-TIMING]", cleaned)
         cleaned = _EMBEDDED_KEY_ONLY_RE.sub("[REDACTED-KEY]:", cleaned)
         cleaned = _RUNTIME_ID_RE.sub(self._replace_runtime_id, cleaned)
         return self._strip_prose_sequences_and_timing(cleaned)
+
+    def _sanitize_task_id_value(self, value: Any) -> Any:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return self._alias("task", f"task-{value}")
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            if stripped.isdigit():
+                return self._alias("task", f"task-{stripped}")
+            return self.sanitize_text(stripped)
+        return self.sanitize_value(value)
 
     def sanitize_text(self, text: str) -> str:
         if "{" not in text and "[" not in text:
@@ -422,28 +665,37 @@ class _RuntimeFingerprintSanitizer:
     def sanitize_value(self, value: Any) -> Any:
         if isinstance(value, str):
             return self.sanitize_text(value)
+        if isinstance(value, int | float) and _is_unix_epoch_number(value):
+            return "[REDACTED-TIMING]"
         if isinstance(value, Mapping):
-            return {
-                self.sanitize_text(str(k)): self.sanitize_value(v)
-                for k, v in value.items()
-                if not _is_dropped_key(str(k))
-            }
+            entries: list[tuple[int, str, int, str, Any]] = []
+            for idx, (k, v) in enumerate(value.items()):
+                ks = str(k)
+                low = ks.lower()
+                if low == "task_id":
+                    entries.append((0, "task", 1, "task_id", v))
+                    continue
+                if _is_dropped_key(ks):
+                    continue
+                is_rt_key = 1 if _RUNTIME_ID_RE.search(ks) else 0
+                entries.append((is_rt_key, "" if is_rt_key else ks, 0 if ks == "task" else idx + 2, ks, v))
+            entries.sort(key=lambda item: (item[0], item[1], item[2]))
+            out: dict[str, Any] = {}
+            for _rt, _sk, _ord, raw_key, raw_val in entries:
+                if raw_key == "task_id":
+                    alias_val = self._sanitize_task_id_value(raw_val)
+                    if alias_val is None:
+                        continue
+                    if "task" not in out:
+                        out["task"] = alias_val
+                    elif out["task"] != alias_val:
+                        out["task_alias"] = alias_val
+                    continue
+                out[self.sanitize_text(raw_key)] = self.sanitize_value(raw_val)
+            return out
         if isinstance(value, list | tuple):
             return [self.sanitize_value(v) for v in value]
         return value
-
-    def sanitize_action_data(self, data: Mapping[str, Any], *, preserve_task_alias: bool = False) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        if preserve_task_alias:
-            raw_tid = data.get("task_id")
-            if isinstance(raw_tid, str) and raw_tid.strip() and "task" not in data:
-                out["task"] = self.sanitize_text(raw_tid)
-        for k, v in data.items():
-            ks = str(k)
-            if _is_dropped_key(ks):
-                continue
-            out[self.sanitize_text(ks)] = self.sanitize_value(v)
-        return out
 
 
 def strip_runtime_fingerprints(text: str) -> str:
@@ -454,8 +706,15 @@ def strip_runtime_fingerprints(text: str) -> str:
 def find_runtime_sequence_leaks(text: str) -> list[str]:
     """Return any runtime sequence IDs, prose sequences, or internal runtime ID/seq keys found in ``text``."""
     found: list[str] = []
-    for pattern in (_RUNTIME_ID_RE, *_PROSE_SEQ_PATTERNS, RUNTIME_FINGERPRINT_KEY_RE):
+    for pattern in (_RUNTIME_ID_RE, RUNTIME_FINGERPRINT_KEY_RE):
         for match in pattern.finditer(text):
+            token = match.group(0)
+            if token not in found:
+                found.append(token)
+    for pattern in _PROSE_SEQ_PATTERNS:
+        for match in pattern.finditer(text):
+            if _is_benign_prose_seq(text, match):
+                continue
             token = match.group(0)
             if token not in found:
                 found.append(token)
@@ -463,9 +722,9 @@ def find_runtime_sequence_leaks(text: str) -> list[str]:
 
 
 def find_timing_fingerprint_leaks(text: str) -> list[str]:
-    """Return any exact timing fingerprint keys or timing assignments found in ``text``."""
+    """Return any exact timing fingerprint keys, timing assignments, ISO timestamps, or raw epochs in ``text``."""
     found: list[str] = []
-    for pattern in (TIMING_FINGERPRINT_KEY_RE, _PROSE_TIMING_RE):
+    for pattern in (TIMING_FINGERPRINT_KEY_RE, _PROSE_TIMING_RE, _ISO_TIMESTAMP_RE, _EPOCH_RE):
         for match in pattern.finditer(text):
             token = match.group(0)
             if token not in found:
@@ -577,33 +836,30 @@ def render_coordinator_actions(
                     lines.append(f"- [hold.released] {san.sanitize_text(ev.subject)}")
                 case ("worker", "item.completed"):
                     chk = f" check_passed={ev.data['check_passed']}" if "check_passed" in ev.data else ""
+                    subj = san.sanitize_text(ev.subject)
+                    kind = san.sanitize_text(str(ev.data.get("kind", "")))
+                    status = san.sanitize_text(str(ev.data.get("status", "")))
                     ev_ids = san.sanitize_value(list(ev.data.get("evidence_ids") or ()))
-                    lines.append(
-                        f"- [worker.completed] {san.sanitize_text(ev.subject)} "
-                        f"kind={san.sanitize_text(str(ev.data.get('kind', '')))} "
-                        f"status={san.sanitize_text(str(ev.data.get('status', '')))}{chk} evidence={ev_ids}"
-                    )
+                    lines.append(f"- [worker.completed] {subj} kind={kind} status={status}{chk} evidence={ev_ids}")
                 case ("coordinator", "decision.presented"):
                     subj = san.sanitize_text(ev.subject)
                     ev_ids = san.sanitize_value(list(ev.data.get("evidence_ids") or ()))
                     r_ids = san.sanitize_value(list(ev.data.get("ruling_ids") or ()))
                     lines.append(f"- [coordinator.decision.presented] {subj} evidence={ev_ids} rulings={r_ids}")
                     if isinstance(doc := ev.data.get("doc"), Mapping):
-                        sanitized_doc = san.sanitize_value(doc)
-                        lines.append(san.sanitize_text(eval_run.render_doc(sanitized_doc, indent="    ")))
+                        lines.append(san.sanitize_text(eval_run.render_doc(_to_plain(doc), indent="    ")))
                 case ("coordinator", "owner.replied"):
                     subj = san.sanitize_text(ev.subject)
                     if isinstance(doc := ev.data.get("doc"), Mapping) and doc:
-                        sanitized_doc = san.sanitize_value(doc)
                         lines.append(f"- [coordinator.owner.replied] {subj}")
-                        lines.append(san.sanitize_text(eval_run.render_doc(sanitized_doc, indent="    ")))
+                        lines.append(san.sanitize_text(eval_run.render_doc(_to_plain(doc), indent="    ")))
                     else:
-                        sanitized = san.sanitize_action_data(ev.data)
+                        sanitized = san.sanitize_value(ev.data)
                         compact = json.dumps(sanitized, sort_keys=True, ensure_ascii=False)
                         lines.append(f"- [coordinator.owner.replied] {subj} {compact}")
                 case ("coordinator", _):
                     subj = san.sanitize_text(ev.subject)
-                    sanitized = san.sanitize_action_data(ev.data, preserve_task_alias=ev.kind in _TASK_EVENT_KINDS)
+                    sanitized = san.sanitize_value(ev.data)
                     compact = json.dumps(sanitized, sort_keys=True, ensure_ascii=False)
                     lines.append(f"- [coordinator.{ev.kind}] {subj} {compact}")
                 case _:
