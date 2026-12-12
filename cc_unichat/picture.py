@@ -140,8 +140,7 @@ class DevTools(asyncio.Protocol):
             raise EOFError()
         self._seq += 1
         extra = ({"params": params} if params else {}) | ({"sessionId": session} if session else {})
-        fut = asyncio.get_running_loop().create_future()
-        self._pending[self._seq] = fut
+        self._pending[self._seq] = fut = asyncio.get_running_loop().create_future()
         self._write.write(json.dumps({"id": self._seq, "method": method} | extra).encode() + b"\0")
         reply = await fut
         if error := reply.get("error"):
@@ -153,8 +152,7 @@ class DevTools(asyncio.Protocol):
             return
         if self._closed:
             raise EOFError()
-        fut = asyncio.get_running_loop().create_future()
-        self._waiters[loader_id] = fut
+        self._waiters[loader_id] = fut = asyncio.get_running_loop().create_future()
         await fut
 
     async def evaluate(self, expression: str, session: str) -> Any:
@@ -256,8 +254,10 @@ async def drive(
     params: dict[str, Any] = {"format": "png"}
     if clip is not None:
         cw, ch = clip(dom)
-        box = {"x": 0, "y": 0, "width": cw, "height": ch, "scale": 1}
-        params |= {"clip": box, "captureBeyondViewport": True}
+        if ch > height:
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics | {"height": min(16384, ch)}, session)
+            await devtools.evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", session)
+        params |= {"clip": {"x": 0, "y": 0, "width": cw, "height": ch, "scale": 1}, "captureBeyondViewport": True}
     shot = await devtools.call("Page.captureScreenshot", params, session)
     return dom, base64.b64decode(shot["data"])
 
