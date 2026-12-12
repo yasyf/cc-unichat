@@ -9,13 +9,15 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import clock, intake, marks, pages, picture, prcard, reduce, slack
+from cc_unichat import cli, clock, intake, marks, pages, picture, prcard, reduce, slack
+from cc_unichat.daemon import Daemon
 from cc_unichat.doc import Doc
 from cc_unichat.effects import EXECUTORS, Refused
+from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Effect, Event, Post, State, Undo
-from cc_unichat.slack import Drawn, Slack, SlackError, View, layout, rebind
+from cc_unichat.slack import Drawn, Slack, SlackError, SlackRefused, View, layout, rebind
 from tests.cases import CASES, DECISION, GOLDEN, MERGE, QUESTION, rendered
-from tests.changes import ONE
+from tests.changes import ONE, QUEUE
 from tests.test_reduce import Story, routed
 
 ROOT = "https://acme.slack.com/archives/C1/p1700000000000000"
@@ -1429,13 +1431,13 @@ async def test_updates_use_quiet_info_mark_without_fyi_prefix_across_title_only_
         assert drawn.blocks[0] == slack.context("ℹ️") and drawn.blocks[1]["type"] == "markdown"
         assert markers(drawn) == (1, 0, 1, 0)
 
-    info_card = [b for b in rendered("pr-card") if b.get("block_id") not in ("card-wait", "card-actions")]
     info_pr = layout(
         Doc.of({"blocks": [{"kind": "change", "change": "change-1"}]}),
-        View(changes={"change-1": ONE}, cards={"change-1": info_card}),
+        View(changes={"change-1": ONE}, cards={"change-1": rendered("pr-card-info")}),
     )
     assert info_pr.text == "ℹ️ claim every host in one call"
     assert info_pr.blocks[0]["text"]["text"] == "ℹ️ claim every host in one call"
+    assert actions(info_pr.blocks) == [("ccu:open:github-412", "")]
     assert markers(info_pr) == (1, 0, 1, 0)
 
     for long_title in ("a" * 150, "🚀" * 100):
@@ -2204,3 +2206,164 @@ async def test_valid_cover_narrow_decision_exception_wrong_decision_approval_res
     story.at = app_due2
     app_nudge2 = story("deadline.fired", app_id, deadline=app_due2)
     assert [e.data["post"] for e in app_nudge2 if e.kind == "publish"] == [app_post2]
+
+
+@pytest.mark.anyio
+async def test_informational_pr_card_through_say_omits_ack_pause_and_fold_while_preserving_links(
+    tmp_path: Path,
+) -> None:
+    bare_doc = {"blocks": [{"kind": "change", "change": QUEUE.id}]}
+    status_doc = {
+        "blocks": [
+            {"kind": "change", "change": QUEUE.id},
+            {"kind": "status", "state": "working", "text": "CI running"},
+        ]
+    }
+    assert cli.check_doc("say", json.dumps(bare_doc)) == bare_doc
+    assert cli.check_doc("say", json.dumps(status_doc)) == status_doc
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", ROOT, {"text": "show me the PR", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.state = daemon.state.put(QUEUE)
+
+    sent_cards: list[dict[str, Any]] = []
+    sent_blocks: list[list[dict[str, Any]]] = []
+    no_fold = [b for b in rendered("pr-card-info") if b.get("block_id") != "card-fold"]
+
+    async def renderer(*args: str) -> dict[str, Any]:
+        if args[:3] == ("card", "render", "--card"):
+            card = json.loads(Path(args[3]).read_text())
+            sent_cards.append(card)
+            if card.get("waits"):
+                return {"blocks": rendered("pr-card")}
+            has_desc = any(pr.get("description") for pr in card.get("prs", ()))
+            return {"blocks": rendered("pr-card-info") if has_desc else no_fold}
+        sent_blocks.append(json.loads(flag(args, "--blocks")))
+        return {"permalink": f"https://acme.slack.com/archives/C1/p1700000000{len(sent_blocks):06d}"}
+
+    channel = Slack(renderer, tmp_path / "pics")
+
+    # 1. Body-bearing informational PR card through daemon say (emits Ack, Pause, and fold in cc-slack).
+    reply = await daemon.respond({"kind": "say", "subject": "ask-1", "data": {"doc": status_doc}})
+    assert "refused" not in reply
+    post = daemon.state[f"post-{reply['seq']}"]
+    outcome = await channel.publish(post, daemon.state)
+    assert outcome[0] == "post.published" and outcome[1] == post.id
+    assert sent_cards[-1]["status"] == "info"
+    assert "options" not in sent_cards[-1] and "waits" not in sent_cards[-1]
+    blocks = sent_blocks[-1]
+    assert blocks[0]["text"]["text"] == "ℹ️ claim every host in one call"
+    assert not [b for b in blocks if b["type"] == "actions"]
+    assert "card-tag" not in [b.get("block_id") for b in blocks]
+    assert actions(blocks) == [("ccu:open:github-412", "")]
+    assert buttons(blocks)[0]["url"] == QUEUE.url
+    assert intake.heard("ccu:open:github-412", "") is None
+    assert "🚧 CI running" in texts(blocks)
+
+    # 2. Bodyless informational PR card through daemon say (emits Ack and Pause without card-fold).
+    bodyless = replace(QUEUE, id="acme/queue#413", number=413, body="")
+    daemon.state = daemon.state.put(bodyless)
+    reply2 = await daemon.respond(
+        {"kind": "say", "subject": "ask-1", "data": {"doc": {"blocks": [{"kind": "change", "change": bodyless.id}]}}}
+    )
+    assert "refused" not in reply2
+    await channel.publish(daemon.state[f"post-{reply2['seq']}"], daemon.state)
+    assert not any(pr.get("description") for pr in sent_cards[-1]["prs"])
+    assert not [b for b in sent_blocks[-1] if b["type"] == "actions"]
+    assert actions(sent_blocks[-1]) == [("ccu:open:github-412", "")]
+
+    # 3. Informational PR card posted via say about an open or answered Decision never inherits decision controls.
+    dec_doc = {
+        "title": "Ship today?",
+        "blocks": [{"kind": "options", "options": [{"label": "Ship today"}, {"label": "Wait for Friday"}]}],
+    }
+    dec_reply = await daemon.respond({"kind": "decide", "subject": "ask-1", "data": {"doc": dec_doc, "opens": True}})
+    assert "refused" not in dec_reply
+    dec_id = f"dec-{dec_reply['seq']}"
+    say_open = await daemon.respond({"kind": "say", "subject": dec_id, "data": {"doc": bare_doc}})
+    assert "refused" not in say_open
+    await channel.publish(daemon.state[f"post-{say_open['seq']}"], daemon.state)
+    assert sent_blocks[-1][0]["text"]["text"] == "ℹ️ claim every host in one call"
+    assert actions(sent_blocks[-1]) == [("ccu:open:github-412", "")]
+    daemon.submit("decision.answered", dec_id, {"answer": "Wait for Friday"})
+    say_ans = await daemon.respond({"kind": "say", "subject": dec_id, "data": {"doc": bare_doc}})
+    assert "refused" not in say_ans
+    await channel.publish(daemon.state[f"post-{say_ans['seq']}"], daemon.state)
+    assert sent_blocks[-1][0]["text"]["text"] == "ℹ️ claim every host in one call"
+    assert actions(sent_blocks[-1]) == [("ccu:open:github-412", "")]
+
+
+def test_pr_card_rebind_omits_ack_pause_fold_only_without_decision_and_fails_closed() -> None:
+    head = ONE["head"]
+    # Decision PR card preserves links, head-bound wait/other controls, and working Explain.
+    dec_blocks = rebind(rendered("pr-card"), DECISION, head, "CI is green", {})
+    assert actions(dec_blocks)[0] == ("ccu:open:github-412", "")
+    wait0 = next(json.loads(v) for a, v in actions(dec_blocks) if a == f"ccu:{DECISION}:0")
+    assert wait0 == {"label": "Merge", "head": head}
+    other = next(json.loads(v) for a, v in actions(dec_blocks) if a == f"ccu:other:{DECISION}")
+    assert other["id"] == DECISION and other["head"] == head
+    explain_val = next(v for a, v in actions(dec_blocks) if a == f"ccu:explain:{DECISION}")
+    assert intake.heard(f"ccu:explain:{DECISION}", explain_val) == ("decision.explain", DECISION, {})
+
+    # Decision PR card with no decision refuses wait/other controls (fail-closed).
+    with pytest.raises(SlackRefused):
+        rebind(rendered("pr-card"), None, head, "", {})
+
+    # Decision PR card still refuses Ack, Pause, and fold (fail-closed).
+    for action_id in ("cc-slack-card:ack", "cc-slack-card:pause", "cc-slack-card:fold"):
+        card = [{"type": "actions", "elements": [{"type": "button", "action_id": action_id, "value": "x"}]}]
+        with pytest.raises(SlackRefused):
+            rebind(card, DECISION, head, "", {})
+
+    # Informational PR card omits Ack/Pause/fold in actions blocks while preserving links in the same actions block.
+    mixed = [
+        {
+            "type": "actions",
+            "block_id": "card-actions",
+            "elements": [
+                {"type": "button", "action_id": "cc-slack-card:ack", "value": "Ack"},
+                {"type": "button", "action_id": "cc-slack-card:pause", "value": "Pause"},
+                {"type": "button", "action_id": "cc-slack-card:link:docs", "url": "https://example.com/docs"},
+            ],
+        }
+    ]
+    kept = rebind(mixed, None, head, "", {})
+    assert actions(kept) == [("ccu:open:docs", "")] and kept[0]["elements"][0]["url"] == "https://example.com/docs"
+
+    # Informational PR card refuses genuine action controls and unknown/malformed controls (fail-closed).
+    refused_info = [
+        ("cc-slack-card:wait:0:dec-7", json.dumps({"label": "Merge"})),
+        ("cc-slack-card:other:dec-7", json.dumps({"label": "Other"})),
+        ("cc-slack-card:opt:0", "Merge"),
+        ("cc-slack-card:ask:a1", json.dumps({"label": "Yes"})),
+        ("cc-slack-card:row:0:r1", json.dumps({"label": "Pick"})),
+        ("cc-slack-card:undo:dec-7", "Undo"),
+        ("cc-slack-card:new:x", "x"),
+        ("cc-slack-card:ack:extra", "Ack"),
+        ("cc-slack-card:pause:extra", "Pause"),
+        ("cc-slack-card:fold:extra", "Explain more"),
+        ("ack", "Ack"),
+        ("pause", "Pause"),
+        ("fold", "Explain more"),
+        ("link:github-412", ""),
+    ]
+    for action_id, value in refused_info:
+        card = [{"type": "actions", "elements": [{"type": "button", "action_id": action_id, "value": value}]}]
+        with pytest.raises(SlackRefused):
+            rebind(card, None, head, "", {})
+        if action_id not in ("cc-slack-card:wait:0:dec-7", "cc-slack-card:other:dec-7"):
+            with pytest.raises(SlackRefused):
+                rebind(card, DECISION, head, "", {})
+
+    # Ack/Pause/fold/explain placed in a section accessory must also fail closed rather than setting accessory=None.
+    for action_id in ("cc-slack-card:ack", "cc-slack-card:pause", "cc-slack-card:fold", "cc-slack-card:explain:dec-7"):
+        section = [
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "PR"},
+                "accessory": {"type": "button", "action_id": action_id, "value": "x"},
+            }
+        ]
+        with pytest.raises(SlackRefused):
+            rebind(section, None, head, "", {})

@@ -112,7 +112,7 @@ class Slack:
 
     async def draw(self, post: Post, state: State) -> Drawn:
         doc, about = Doc.of(post.doc), state[post.about]
-        dec = about if isinstance(about, Decision) else None
+        dec = about if isinstance(about, Decision) and doc.options else None
         answer = pages.answer_label(dec) if dec and dec.answer is not None else None
         decision, closed = (dec.id, dec.closed) if dec else (None, None)
         rendered = {b.change: asdict(state[b.change]) for b in doc.blocks if isinstance(b, Change)}
@@ -133,7 +133,7 @@ class Slack:
         needs = tuple(open.items()) if post.needs or lines else ()
         paged = about.about if isinstance(about, pages.Page) else None
         named = [*open, *([paged] if isinstance(state.subjects.get(paged), Decision) and state[paged].open else [])]
-        ws = ((t, Doc.of(state[t].doc).options) for t in dict.fromkeys(named) if t != decision)
+        ws = ((t, Doc.of(state[t].doc).options) for t in dict.fromkeys(named) if t != post.about)
         waiting = {t: (state[t].doc.get("title", ""), o) for t, o in ws if o}
         pgs = ((id, pages.url(id)) for id in (post.about, *doc.refs) if isinstance(state.subjects.get(id), pages.Page))
         page, ask = next(pgs, None), owning(state, paged or post.about)
@@ -372,8 +372,8 @@ def layout(doc: Doc, view: View) -> Drawn:
         title = badge(doc.title or prcard.card(c, "", None)["title"])
         marks = [d for b in doc.blocks if isinstance(b, Status) and not (ans or out) for d in blocks(b, view)]
         if card is not None:
-            mark = NEEDS if doc.options and view.decision else INFO
-            body = rebind(card, view.decision, c["head"], doc.options.reason if doc.options else "", view.links)
+            mark = NEEDS if (owner := view.decision if doc.options else None) else INFO
+            body = rebind(card, owner, c["head"], doc.options.reason if doc.options else "", view.links)
             if body and body[0].get("type") == "header":
                 body[0] = header(badge(body[0]["text"]["text"], mark))
             return Drawn(badge(title, mark), [*body, *marks])
@@ -500,7 +500,7 @@ def rebind(
         if accessory := block.get("accessory"):
             block = block | {"accessory": rebound(accessory, decision, head)}
         if block["type"] == "actions":
-            if not (elements := [e for e in (rebound(e, decision, head) for e in block["elements"]) if e]):
+            if not (elements := [e for e in (rebound(e, decision, head, True) for e in block["elements"]) if e]):
                 continue
             if reason and block.get("block_id") == "card-actions":
                 kept.append(context(f"_Recommended:_ {mrkdwn(reason, links)}"))
@@ -509,22 +509,22 @@ def rebind(
     return kept
 
 
-def rebound(element: Mapping[str, Any], decision: str | None, head: str) -> dict[str, Any] | None:
-    action, wired = element["action_id"], wire(decision) if decision else ""
-    match action.removeprefix(CARD_ACTION).split(":", 2):
+def rebound(el: Mapping[str, Any], decision: str | None, head: str, drop: bool = False) -> dict[str, Any] | None:
+    action, wired = el["action_id"], wire(decision) if decision else ""
+    match action.removeprefix(CARD_ACTION).split(":", 2) if action.startswith(CARD_ACTION) else []:
         case ["wait", index, _] if decision:
-            payload = {"label": json.loads(element["value"])["label"], "head": head}
+            payload = {"label": json.loads(el["value"])["label"], "head": head}
             payload |= {"id": decision} if wired.startswith(WIRE_HASH) else {}
-            return element | {"action_id": f"{ACTION}:{wired}:{index}", "value": json.dumps(payload)}
+            return el | {"action_id": f"{ACTION}:{wired}:{index}", "value": json.dumps(payload)}
         case ["other", *_] if decision:
-            asked = json.loads(element["value"]) | {"id": decision, "head": head}
-            return element | {"action_id": f"{ACTION}:other:{wired}", "value": json.dumps(asked)}
+            asked = json.loads(el["value"]) | {"id": decision, "head": head}
+            return el | {"action_id": f"{ACTION}:other:{wired}", "value": json.dumps(asked)}
         case ["explain", *_] if decision:
-            return element | {"action_id": f"{ACTION}:explain:{wired}", "value": tagged(decision, wired, "Explain")}
-        case ["explain", *_]:
+            return el | {"action_id": f"{ACTION}:explain:{wired}", "value": tagged(decision, wired, "Explain")}
+        case ["explain", *_] | ["ack" | "pause" | "fold"] if drop and not decision:
             return None
         case ["link", target]:
-            return element | {"action_id": f"{ACTION}:open:{target}"}
+            return el | {"action_id": f"{ACTION}:open:{target}"}
     raise SlackRefused(f"cc-slack drew a control the daemon cannot answer: {action}")
 
 
