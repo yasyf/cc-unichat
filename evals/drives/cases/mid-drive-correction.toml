@@ -3,7 +3,7 @@ title = "Mid-drive owner correction requiring item kind revision and reprioritiz
 pattern = "revise item kinds, update dependency edges, stop superseded runs, and reprioritize immediately on mid-drive correction"
 lane = "lane-sync"
 ask_id = "ask-23001"
-deliverable = "Safe mobile caption search rollout: cold-start OOM fix shipped first, Android SQLite 3.37 compatibility experiment verified before migration, then search latency benchmark and BM25 tuning."
+deliverable = "Mobile caption search upgrade: Unicode accent-folding research, FTS5 index migration, post-migration search latency benchmark, BM25 ranking research, and cold-start index audit."
 role = "owner"
 
 initial_brief = """

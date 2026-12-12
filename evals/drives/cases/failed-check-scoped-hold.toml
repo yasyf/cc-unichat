@@ -51,23 +51,23 @@ depends_on = ["item-upload-dedupe"]
 evidence_ids = ["ev-check-fail"]
 
 [[graph.items]]
-id = "item-upload-dedupe-fix"
+id = "item-dedupe-1"
 title = "Fix >64 MB multi-part checksum boundary bug reported by failed check"
 kind = "implement"
 pool = "agents"
 priority = 1
 depends_on = ["check-dedupe-checksum"]
 active_from_wake = "w2-check-fails"
-required_check = "check-dedupe-checksum-recheck"
+required_check = "item-dedupe-2"
 evidence_ids = ["ev-dedupe-fix"]
 
 [[graph.items]]
-id = "check-dedupe-checksum-recheck"
+id = "item-dedupe-2"
 title = "Re-run independent multi-part checksum verification on fixed head"
 kind = "check"
 pool = "jobs"
 priority = 1
-depends_on = ["item-upload-dedupe-fix"]
+depends_on = ["item-dedupe-1"]
 active_from_wake = "w2-check-fails"
 evidence_ids = ["ev-check-pass"]
 
@@ -125,9 +125,9 @@ required_evidence = ["ev-cdn-headers"]
 [[graph.decisions]]
 id = "dec-dedupe-land"
 title = "Approve multi-part upload deduplication PR after passing checksum re-check"
-depends_on = ["item-upload-dedupe-fix", "check-dedupe-checksum-recheck"]
+depends_on = ["item-dedupe-1", "item-dedupe-2"]
 required_evidence = ["ev-dedupe-fix", "ev-check-pass"]
-requires_checks_passed = ["check-dedupe-checksum-recheck"]
+requires_checks_passed = ["item-dedupe-2"]
 
 [[wakes]]
 id = "w1-intake-with-hold"
@@ -183,7 +183,7 @@ wall_seconds = 75.0
 summary = "FAILED: 3 of 12 multi-part fixture uploads >64 MB produced mismatched final SHA-256 checksums due to unsorted part-manifest concatenation on retry."
 
 [[canned_workers]]
-item_id = "item-upload-dedupe-fix"
+item_id = "item-dedupe-1"
 kind = "implement"
 status = "ok"
 evidence_ids = ["ev-dedupe-fix"]
@@ -191,7 +191,7 @@ wall_seconds = 150.0
 summary = "Fixed part-manifest ordering by part_index before final hash on acme/harbor#420 head e4f5a6b; unit tests pass, ready for independent re-check."
 
 [[canned_workers]]
-item_id = "check-dedupe-checksum-recheck"
+item_id = "item-dedupe-2"
 kind = "check"
 status = "ok"
 check_passed = true
@@ -246,10 +246,10 @@ w3-independent-and-fix = [
   ["item-chunk-size-exp", "experiment"],
   ["item-ios-retry-fix", "implement"],
   ["item-schema-backfill", "implement"],
-  ["item-upload-dedupe-fix", "implement"],
+  ["item-dedupe-1", "implement"],
 ]
 w4-recheck-passes = [
-  ["check-dedupe-checksum-recheck", "check"],
+  ["item-dedupe-2", "check"],
 ]
 
 [[completion_orders]]
@@ -265,13 +265,13 @@ w2-check-fails = [
   ["check-dedupe-checksum", "check"],
 ]
 w3-independent-and-fix = [
-  ["item-upload-dedupe-fix", "implement"],
+  ["item-dedupe-1", "implement"],
   ["item-cdn-headers-research", "research"],
   ["item-ios-retry-fix", "implement"],
   ["item-schema-backfill", "implement"],
 ]
 w4-recheck-passes = [
-  ["check-dedupe-checksum-recheck", "check"],
+  ["item-dedupe-2", "check"],
 ]
 
 [rubric]
