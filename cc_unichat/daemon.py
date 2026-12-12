@@ -420,11 +420,13 @@ class Daemon:
                 if lor(before, r) == lane_id and r.held is not None and not state[r.id].open
             ),
         }
+        obs = info.get("declared_obligations") or ()
         cleanup = {
             "task": ctask,
             "status": "assigned" if ctask else "handed_off" if eff_owner else "owner_required",
             "owner": eff_owner,
             "unresolved": info["unresolved"],
+            **({"declared_obligations": obs} if obs else {}),
         }
         return {
             "seq": state.seq,
@@ -439,6 +441,7 @@ class Daemon:
             "reconciling_changes": sorted(c.id for c in state.live(Change) if c.lane == lane_id and c.queued),
             "cleanup": cleanup,
             **{k: info[k] for k in ("resources", "confirmed_absence", "unknown_coverage")},
+            **({"declared_obligations": obs} if obs else {}),
         }
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:

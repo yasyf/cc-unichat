@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -682,22 +682,194 @@ def sync_waits(state: State) -> tuple[State, list[Task]]:
     return state, newly_blocked
 
 
-def teardown_meta(state: State, td: Task) -> tuple[list[str], list[str], list[str]]:
-    creators, resources, owners, item = list(hosts.teardown_creators(td)), [], [], td.needs.get("item")
-    for cid in creators:
-        if not isinstance(c := state.subjects.get(cid), Task):
-            continue
-        ctd = c.needs.get("teardown") if isinstance(c.needs.get("teardown"), Mapping) else {}
-        for res in c.needs.get("resources") or ():
-            rtd = res["teardown"] if isinstance(res, Mapping) and isinstance(res.get("teardown"), Mapping) else ctd
-            if item is not None and rtd.get("item") != item:
+def res_label(res: Any) -> str:
+    return res.strip() if isinstance(res, str) else str(res.get("name") or res.get("kind") or "resource").strip()
+
+
+def creator_work(state: State, tid: str) -> Task | None:
+    if not isinstance(t := state.subjects.get(tid), Task):
+        return None
+    return w if isinstance(w := state.subjects.get(t.needs.get("work") or ""), Task) else t
+
+
+def teardown_item_task(state: State, creator: Task, ref: str) -> Task | None:
+    drv, head = creator.needs.get("drive"), creator.id.partition(".")[0]
+    for cand in (ref, f"task-{drv}.{ref}" if drv is not None else "", f"{head}.{ref}" if "." in creator.id else ""):
+        if cand and isinstance(t := state.subjects.get(cand), Task) and t.id != creator.id:
+            return t
+    return next(
+        (
+            t
+            for t in sorted(state.of(Task), key=lambda x: (seq(x.id), x.id))
+            if t.id != creator.id
+            and t.lane == creator.lane
+            and t.ask == creator.ask
+            and t.needs.get("item") == ref
+            and t.needs.get("node", "work") == "work"
+        ),
+        None,
+    )
+
+
+def teardown_target(state: State, creator: Task, raw: Any) -> tuple[str | None, Task | None, str | None]:
+    if isinstance(raw, Mapping):
+        ti = raw.get("item").strip() if isinstance(raw.get("item"), str) and raw.get("item").strip() else None
+        ow = raw.get("owner").strip() if isinstance(raw.get("owner"), str) and raw.get("owner").strip() else None
+        return ti, (teardown_item_task(state, creator, ti) if ti else None), ow
+    if isinstance(raw, str) and (s := raw.strip()):
+        if (td := teardown_item_task(state, creator, s)) is not None:
+            return td.needs.get("item") or s, td, None
+        return None, None, s
+    return None, None, None
+
+
+def creator_resources(
+    state: State, creator: Task, td: Task | None = None, *, direct: bool = False
+) -> tuple[list[str], list[str]]:
+    resources, owners, ctd, item = [], [], creator.needs.get("teardown"), (td.needs.get("item") if td else None)
+    for res in creator.needs.get("resources") or ():
+        rtd = res["teardown"] if isinstance(res, Mapping) and "teardown" in res else ctd
+        ti, target, ow = teardown_target(state, creator, rtd)
+        if direct:
+            if target is not None:
                 continue
-            lbl = res.strip() if isinstance(res, str) else str(res.get("name") or res.get("kind") or "resource")
-            if lbl and lbl not in resources:
-                resources.append(lbl)
-            if isinstance(ow := rtd.get("owner"), str) and (who := ow.strip()) and who not in owners:
-                owners.append(who)
-    return creators, resources, owners
+        elif td is not None:
+            if (target is not None and target.id != td.id) or (target is None and item is not None and ti != item):
+                continue
+        if (lbl := res_label(res)) and lbl not in resources:
+            resources.append(lbl)
+        if ow and ow not in owners:
+            owners.append(ow)
+    return resources, owners
+
+
+def teardown_meta(state: State, td: Task) -> tuple[list[str], list[str], list[str]]:
+    seen: list[Task] = []
+    for cid in hosts.teardown_creators(td):
+        if (c := creator_work(state, cid)) is not None and c not in seen:
+            seen.append(c)
+    for t in sorted(state.of(Task), key=lambda x: (seq(x.id), x.id)):
+        if t.lane == td.lane and t.needs.get("resources") and t not in seen and creator_resources(state, t, td)[0]:
+            seen.append(t)
+    creators, resources, owners = [], [], []
+    for c in seen:
+        rs, ows = creator_resources(state, c, td)
+        if rs:
+            creators.append(c.id)
+            resources.extend(r for r in rs if r not in resources)
+            owners.extend(o for o in ows if o not in owners)
+    return (creators or [c.id for c in seen]), resources, owners
+
+
+def task_runs(state: State, tid: str, since: int = 0) -> list[Run]:
+    return sorted(
+        (
+            r
+            for r in state.of(Run)
+            if r.about == tid
+            and r.role != "judge"
+            and seq(r.id) >= since
+            and not (r.held is not None and r.stream is None)
+            and (r.open or r.outcome != "unstarted")
+        ),
+        key=lambda r: (seq(r.id), r.id),
+    )
+
+
+def run_ref(r: Run) -> dict[str, Any]:
+    return {"task": r.about, "run": r.id, "outcome": r.outcome or "stopping"} | {
+        k: v
+        for k, v in (("host", r.host), ("stream", r.stream), ("workspace", r.workspace), ("pid", r.pid))
+        if v is not None
+    }
+
+
+def creator_ran(state: State, task: Task, since: int = 0) -> bool:
+    return (since == 0 and not task.open and task.outcome not in (None, "stopped", "superseded")) or bool(
+        task_runs(state, task.id, since)
+    )
+
+
+def td_since(state: State, td: Task) -> int:
+    if not (gen := int(td.needs.get("gen_seq") or 0)):
+        return 0
+    prior_ok = any(
+        r.about == td.id and r.role != "judge" and r.outcome == "ok" and seq(r.id) < gen for r in state.of(Run)
+    ) or any(
+        (t.needs.get("cleanup_handoff") or t.needs.get("handoff_of")) == td.id
+        and not t.open
+        and t.outcome == "ok"
+        and any(r.about == t.id and r.outcome == "ok" and seq(r.id) < gen for r in state.of(Run))
+        for t in state.of(Task)
+    )
+    return gen if prior_ok else 0
+
+
+def obligation_evidence(
+    state: State, creators: Sequence[str], td: Task | None, ht: Task | None, since: int = 0
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    c_runs, ev, seen_runs = [], [], set()
+
+    def add_run(kind: str, r: Run, *, creator: bool = False) -> None:
+        if r.id in seen_runs:
+            return
+        ref = run_ref(r)
+        seen_runs.add(r.id)
+        if creator:
+            c_runs.append(ref)
+        ev.append({"kind": kind, **ref, **({"result": r.result} if r.result else {})})
+
+    for cid in creators:
+        for r in task_runs(state, cid, since):
+            add_run("creator_run", r, creator=True)
+        if isinstance(c := state.subjects.get(cid), Task):
+            for node in item_nodes(state, c):
+                for r in task_runs(state, node.id, since):
+                    add_run(node.needs.get("node", "node"), r)
+            ev.extend({"kind": "research", "task": cid, "ref": ref} for ref in c.needs.get("research") or ())
+    for extra_t, kind in ((td, "teardown_run"), (ht, "handoff_run")):
+        if extra_t is not None:
+            for r in task_runs(state, extra_t.id, since if extra_t is td else 0):
+                add_run(kind, r)
+    if td is not None:
+        ev.extend(row for row in hosts.dep_evidence(state, td) if not (row.get("run") and row["run"] in seen_runs))
+    return c_runs, ev
+
+
+def obligation_gates(
+    state: State, td: Task | None, ht: Task | None, creators: Collection[str] = ()
+) -> dict[str, dict[str, Any]]:
+    gates: dict[str, dict[str, Any]] = (
+        {str(k): {"status": str(v)} for k, v in blk.items()}
+        if ht is not None and isinstance(blk := ht.needs.get("blocked_by"), Mapping)
+        else {}
+    )
+    if td is not None:
+        al, cset = set(td.needs.get("always_after") or ()), set(creators)
+        for d in deps(td):
+            if d in al or (not al and (w := creator_work(state, d)) is not None and w.id in cset):
+                continue
+            match state.subjects.get(d):
+                case Decision() as dec if dec.open or dec.closed is not None or dec.answer is None:
+                    gates[d] = {"kind": "decision", "status": "open" if dec.open else "withdrawn"}
+                case Task() as dep if dep.open or dep.outcome != "ok":
+                    gates[d] = {"kind": "task", "status": "open" if dep.open else (dep.outcome or "failed")}
+                case None:
+                    gates[d] = {"kind": "missing", "status": "missing"}
+        if not td.open and td.outcome == "ok" and (gid := td.needs.get("gate")) and gid != td.id:
+            if isinstance(gt := state.subjects.get(gid), Task) and (gt.open or gt.outcome != "ok"):
+                gates[gid] = {"kind": "verification", "status": "open" if gt.open else (gt.outcome or "failed")}
+    for gid, row in gates.items():
+        match state.subjects.get(gid):
+            case Decision() as dec:
+                row.setdefault("kind", "decision")
+                row |= {"reason": dec.closed} if dec.closed and "reason" not in row else {}
+                if title := (dec.title or dec.doc.get("title")):
+                    row.setdefault("title", title)
+            case Task() as dep:
+                row.setdefault("kind", "task")
+                row |= {"reason": dep.why} if dep.why and "reason" not in row else {}
+    return gates
 
 
 def handoff_blocked_teardowns(state: State, event: Event) -> Result:
@@ -739,10 +911,17 @@ def handoff_blocked_teardowns(state: State, event: Event) -> Result:
                 f"Surviving cleanup handoff for {td.id} ({res_txt}): gated teardown did not run because "
                 f"{why_blk}. Verify resource state and perform safe teardown without running unapproved gated actions."
             )
+            c_runs, ev = obligation_evidence(state, creators, closed, None, td_since(state, closed))
+            gates = obligation_gates(state, closed, None, creators)
             h_needs: dict[str, Any] = {
                 "cleanup_handoff": td.id,
+                "handoff_of": td.id,
+                "source_lane": td.lane,
                 "creators": creators,
+                "creator_runs": c_runs,
+                "evidence": ev,
                 "blocked_by": term_blk,
+                "gates": gates,
                 "resources": resources,
             }
             if ext:
@@ -1569,6 +1748,182 @@ def notify_cleanup(state: State, event: Event, lane_id: str, owner: str | None, 
     return state, [Effect("operator.tell", {"about": lane_id, "lane": lane_id, "text": text, **extra})]
 
 
+def declared_obligations(state: State, lane_id: str) -> list[dict[str, Any]]:
+    resolved_keys: set[str] = set()
+    elsewhere_held: set[str] = set()
+    for t in state.of(Task):
+        if cf := t.needs.get("cleanup_for"):
+            keys = {
+                o["handoff_of"]
+                for o in (t.needs.get("declared_obligations") or ())
+                if isinstance(o, Mapping) and o.get("handoff_of")
+            }
+            if not t.open and t.outcome == "ok":
+                resolved_keys |= keys
+            elif t.open and cf != lane_id and not lane_stopped(state, t.lane):
+                elsewhere_held |= keys
+
+    def td_resolved(td: Task) -> bool:
+        gate = state.subjects.get(td.needs.get("gate") or td.id)
+        return not td.open and td.outcome == "ok" and isinstance(gate, Task) and not gate.open and gate.outcome == "ok"
+
+    def build_ob(
+        key: str,
+        src: str,
+        resources: list[str],
+        creators: list[str],
+        owners: list[str],
+        td: Task | None,
+        ht: Task | None,
+        since: int,
+        *,
+        from_handoff: bool = False,
+    ) -> dict[str, Any]:
+        c_runs, ev = obligation_evidence(state, creators, td, ht, since)
+        gates = obligation_gates(state, td, ht, creators)
+        ob: dict[str, Any] = {
+            "handoff_of": key,
+            "source_lane": src,
+            "resources": resources,
+            "creators": creators,
+            "creator_runs": c_runs,
+            "evidence": ev,
+            "gates": gates,
+            "blocked_by": {k: v["status"] for k, v in gates.items()},
+        }
+        if ht is not None:
+            ob["handoff_task"] = ht.id
+            if from_handoff:
+                h_runs = [run_ref(r) for r in task_runs(state, ht.id)]
+                ob |= {"handoff_state": "running" if h_runs else "pending"} | (
+                    {"handoff_runs": h_runs} if h_runs else {}
+                )
+        elif td is not None:
+            td_runs = [run_ref(r) for r in task_runs(state, td.id, since)]
+            ob |= {"teardown_state": "running" if td_runs else "pending"} | (
+                {"teardown_runs": td_runs} if td_runs else {}
+            )
+        return ob | ({"declared_owners": owners} if owners else {})
+
+    by_key: dict[str, dict[str, Any]] = {}
+    ordered = sorted(state.of(Task), key=lambda x: (seq(x.id), x.id))
+
+    for ht in ordered:
+        td_id = ht.needs.get("cleanup_handoff") or ht.needs.get("handoff_of")
+        if ht.lane != lane_id or ht.outcome == "ok" or not td_id or td_id in resolved_keys or td_id in elsewhere_held:
+            continue
+        td = s if isinstance(s := state.subjects.get(td_id), Task) else None
+        if td is not None and (td_resolved(td) or (td.needs.get("handoff") and td.needs.get("handoff") != ht.id)):
+            continue
+        since = td_since(state, td) if td is not None else 0
+        creators, resources, owners = teardown_meta(state, td) if td is not None else ([], [], [])
+        for cid in ht.needs.get("creators") or ():
+            if (w := creator_work(state, cid)) is not None and w.id not in creators:
+                creators.append(w.id)
+        for r in ht.needs.get("resources") or ():
+            if (lbl := res_label(r)) and lbl not in resources:
+                resources.append(lbl)
+        if td is None and not resources:
+            for cid in creators:
+                if isinstance(c := state.subjects.get(cid), Task):
+                    rs, ows = creator_resources(state, c)
+                    resources.extend(r for r in rs if r not in resources)
+                    owners.extend(o for o in ows if o not in owners)
+        src = td.lane if td is not None else (ht.needs.get("source_lane") or ht.lane)
+        by_key[td_id] = build_ob(td_id, src, resources, creators, owners, td, ht, since, from_handoff=True)
+
+    td_cands: dict[str, Task] = {}
+    for t in ordered:
+        if t.lane != lane_id:
+            continue
+        if t.needs.get("node", "work") == "work" and hosts.teardown_creators(t):
+            td_cands[t.id] = t
+        for res in t.needs.get("resources") or ():
+            rtd = res["teardown"] if isinstance(res, Mapping) and "teardown" in res else t.needs.get("teardown")
+            if (target := teardown_target(state, t, rtd)[1]) is not None and target.lane == lane_id:
+                td_cands[target.id] = target
+
+    for td_id, td in sorted(td_cands.items(), key=lambda kv: (seq(kv[0]), kv[0])):
+        if td_id in by_key or td_id in resolved_keys or td_id in elsewhere_held or td_resolved(td):
+            continue
+        ht = s if isinstance(s := state.subjects.get(td.needs.get("handoff") or ""), Task) else None
+        if ht is not None and (
+            (not ht.open and ht.outcome == "ok")
+            or (ht.open and not lane_stopped(state, ht.lane))
+            or (ht.lane != lane_id and lane_stopped(state, ht.lane))
+        ):
+            continue
+        since = td_since(state, td)
+        all_creators, all_resources, all_owners = teardown_meta(state, td)
+        active = [
+            cid
+            for cid in all_creators
+            if isinstance(c := state.subjects.get(cid), Task) and creator_ran(state, c, since)
+        ]
+        if not active:
+            continue
+        resources, owners = [], []
+        for cid in active:
+            rs, ows = creator_resources(state, state[cid], td)
+            resources.extend(r for r in rs if r not in resources)
+            owners.extend(o for o in ows if o not in owners)
+        by_key[td.id] = build_ob(
+            td.id, td.lane, resources or all_resources, active, owners or all_owners, td, ht, since
+        )
+
+    for c in ordered:
+        if (
+            c.lane != lane_id
+            or not c.needs.get("resources")
+            or c.id in by_key
+            or c.id in resolved_keys
+            or c.id in elsewhere_held
+            or not creator_ran(state, c, 0)
+        ):
+            continue
+        resources, owners = creator_resources(state, c, direct=True)
+        if resources:
+            by_key[c.id] = build_ob(c.id, c.lane, resources, [c.id], owners, None, None, 0)
+
+    return list(by_key.values())
+
+
+def format_obligations(obs: Sequence[Mapping[str, Any]]) -> str:
+    if not obs:
+        return ""
+    parts: list[str] = []
+    for o in obs:
+        res = ", ".join(o.get("resources") or ()) or o["handoff_of"]
+        cruns = ", ".join(r["run"] for r in o.get("creator_runs") or ()) or ", ".join(o.get("creators") or ())
+        gates = ", ".join(f"{k} ({v})" for k, v in (o.get("blocked_by") or {}).items())
+        ev = ", ".join(
+            dict.fromkeys(
+                ref
+                for x in (o.get("evidence") or ())
+                if (ref := x.get("stream") or x.get("run") or x.get("id") or x.get("ref"))
+            )
+        )
+        bits = [
+            f"handoff_of={o['handoff_of']}",
+            *(
+                f"{k}={v}"
+                for k, v in (
+                    ("prior", o.get("handoff_task")),
+                    ("creator_runs", cruns),
+                    ("evidence", ev),
+                    ("gates", gates),
+                )
+                if v
+            ),
+        ]
+        parts.append(f"{res} [{', '.join(bits)}]")
+    return (
+        f" Declared obligations: {'; '.join(parts)}. "
+        "Verify resource state and perform safe teardown without automatic destruction "
+        "or bypassing withdrawn/unapproved gates."
+    )
+
+
 def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = ()) -> dict[str, Any]:
     lane = state.subjects.get(lane_id)
     owner = surviving_owner(state, lane_id, lane.cleanup_owner) if isinstance(lane, Lane) else None
@@ -1673,10 +2028,14 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
             r.id for r in runs if (r.open or r.stream) and r.role not in ("owner", "side", "judge")
         ],
     }
+    obs = declared_obligations(state, lane_id)
+    for ob in obs:
+        unresolved.extend(ob["resources"] or [ob["handoff_of"]])
     return {
         "resources": resources,
         "unresolved": sorted(dict.fromkeys(unresolved)),
         "retained": sorted(dict.fromkeys(retained)),
+        "declared_obligations": obs,
         "confirmed_absence": conf,
         "unknown_coverage": unk,
     }
@@ -1684,8 +2043,11 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
 
 def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: str | None) -> Result:
     info = lane_resources(state, lane_id)
-    note = f"Cleanup for stopped {lane_id} ({why}): unresolved={info['unresolved']}, external_cloud=unknown."
+    obs = info["declared_obligations"]
+    obs_txt = format_obligations(obs)
+    note = f"Cleanup for stopped {lane_id} ({why}): unresolved={info['unresolved']}, external_cloud=unknown.{obs_txt}"
     effects: list[Effect] = []
+    done_ok = [t for t in state.of(Task) if t.needs.get("cleanup_for") == lane_id and not t.open and t.outcome == "ok"]
     for old in [t for t in state.live(Task) if t.needs.get("cleanup_for") == lane_id and t.lane != owner]:
         why_re = f"reassigned to {owner or 'operator'}"
         state, more = fence_task(state, event, old, close="stopped")
@@ -1698,16 +2060,20 @@ def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: st
             state = state.put(replace(oa, wait=None, stopped=why_re))
         state, sw = settle(state, old.lane, event)
         effects += [*more, *sw]
+    if done_ok and not info["unresolved"] and not obs:
+        return state, effects
     if owner and isinstance(ln := state.subjects.get(owner), Lane) and ln.stopped is None:
         aid, tid = f"ask-cleanup-{lane_id}.{owner}", f"task-cleanup-{lane_id}.{owner}"
         ask = state.subjects.get(aid) or Ask(
             id=aid, wait=OWNER, words=f"Verify cleanup for {lane_id}", source=aid, lane=owner
         )
         ask = replace(ask, wait=OWNER, stopped=None) if not ask.open else ask
-        needs = {"cleanup_for": lane_id, "unresolved": info["unresolved"], "external_cloud": "unknown"}
+        needs: dict[str, Any] = {"cleanup_for": lane_id, "unresolved": info["unresolved"], "external_cloud": "unknown"}
+        if obs:
+            needs["declared_obligations"] = obs
         cur = state.subjects.get(tid)
         task = (
-            replace(cur, brief=note, needs={**cur.needs, **needs})
+            replace(cur, brief=note, needs={k: v for k, v in cur.needs.items() if k != "declared_obligations"} | needs)
             if isinstance(cur, Task) and cur.open
             else Task(id=tid, wait=OWNER, ask=aid, lane=owner, rank=ln.rank, role="operator", brief=note, needs=needs)
         )
@@ -1717,7 +2083,7 @@ def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: st
     if owner:
         state, told = notify_cleanup(state, event, lane_id, owner, note)
         return state, [*effects, *told]
-    alert = f"Stopped {lane_id} ({why}): unresolved={info['unresolved']}, external AWS unknown; pass --owner."
+    alert = f"Stopped {lane_id} ({why}): unresolved={info['unresolved']}, external AWS unknown; pass --owner.{obs_txt}"
     return state, [*effects, Effect("operator.tell", {"about": lane_id, "lane": lane_id, "text": alert})]
 
 
@@ -1783,6 +2149,12 @@ def stop_lane(state: State, event: Event) -> Result:
     ]:
         nxt = surviving_owner(state, dep_ln.id, owner)
         state = state.put(replace(dep_ln, cleanup_owner=nxt))
+        dep_done = any(
+            t.needs.get("cleanup_for") == dep_ln.id and not t.open and t.outcome == "ok" for t in state.of(Task)
+        )
+        dep_info = lane_resources(state, dep_ln.id)
+        if dep_done and not dep_info["unresolved"] and not dep_info["declared_obligations"]:
+            continue
         msg = f"Cleanup owner {lane_id} for stopped {dep_ln.id} stopped; " + (
             f"reassigned to {nxt}." if nxt else "reassignment required."
         )
