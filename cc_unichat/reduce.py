@@ -1024,15 +1024,11 @@ def item_gate(subjects: Mapping[str, Subject], task: Task) -> str | None:
     return (work.needs.get("gate") or work.id) if isinstance(work, Task) and work.needs.get("node") == "work" else None
 
 
-def mandatory_deps(subjects: Mapping[str, Subject], task: Task) -> set[str]:
-    drive_id = task.needs.get("drive")
-    keep = {d for d in (task.needs.get("always_after") or ()) if isinstance(d, str) and d}
-    return keep | {
-        d
-        for d in deps(task)
-        if isinstance(s := subjects.get(d), Task)
-        and (s.needs.get("node") in ("check", "review") or (drive_id is not None and s.needs.get("drive") == drive_id))
+def mandatory_deps(task: Task) -> set[str]:
+    req = {
+        d for key in ("required_after", "always_after") for d in (task.needs.get(key) or ()) if isinstance(d, str) and d
     }
+    return req | (set(deps(task)) if task.needs.get("node") in ("check", "review") else set())
 
 
 def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, self_id: str | None = None) -> str | None:
@@ -1140,7 +1136,7 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
             return f"cannot change dependencies of {subject} once a run exists"
         if why := valid_deps(subjects, target.lane, data["after"], target.id):
             return why
-        if missing := sorted(mandatory_deps(subjects, target) - set(data["after"])):
+        if missing := sorted(mandatory_deps(target) - set(data["after"])):
             return f"cannot remove mandatory dependencies of {subject}: {', '.join(missing)}"
     return None
 

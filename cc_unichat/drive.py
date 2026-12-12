@@ -406,7 +406,11 @@ def compile_drive(
         if role:
             roles[iid] = role
         prio = e.get("priority", 0) if chk(type(e.get("priority", 0)) is int, iid, "priority must be int") else 0
-        bneeds = dict(rn) if isinstance(rn := e.get("needs"), Mapping) else {}
+        bneeds = (
+            {k: v for k, v in rn.items() if k not in ("always_after", "required_after")}
+            if isinstance(rn := e.get("needs"), Mapping)
+            else {}
+        )
         chk(rn is None or isinstance(rn, Mapping), iid, "needs must be object")
         repo, effort = e.get("repo", wopts.get("repo")), e.get("effort", wopts.get("effort"))
         cmd, hk, ref = (e.get(k, wopts.get(k, bneeds.get(k))) for k in ("command", "host", "ref"))
@@ -530,8 +534,11 @@ def compile_drive(
     for sp in specs:
         iid, always = sp["id"], tuple(always_map[sp["id"]])
         sp["deps"] = tuple(dict.fromkeys([*(gates[d] for d in prereqs[iid]), *ext_deps[iid], *always]))
-        if always:
-            sp["task"] = {**sp["task"], "needs": {**sp["task"]["needs"], "always_after": list(always)}}
+        extra = ({"required_after": list(sp["deps"])} if sp["deps"] else {}) | (
+            {"always_after": list(always)} if always else {}
+        )
+        if extra:
+            sp["task"] = {**sp["task"], "needs": {**sp["task"]["needs"], **extra}}
     gen0 = [sp["id"] for sp in specs if not sp["deps"] and sp["task"]["role"] in TASK_ROLES]
     return {"deliverable": deliverable, "kinds": kinds, "items": specs, "first_generation": gen0, "limits": limits}
 
@@ -568,7 +575,7 @@ def sync_nodes(
         desired.append((f"{work.id}.review", rev["role"], f"Review {item} against criteria", None, rx | fx | wlim))
     wanted = {nid for nid, *_ in desired}
     for nid, role, brief, repo, ex in desired:
-        cur = state.subjects.get(nid)
+        cur, ex = state.subjects.get(nid), ex | {"required_after": [prev]}
         if not (isinstance(cur, Task) and cur.needs.get("fp") == ex["fp"] and cur.after == (prev,) and not dirty):
             dirty = True
             if isinstance(cur, Task):
@@ -697,7 +704,8 @@ def define_kind(state: State, event: Event) -> reduce.Result:
     works = [
         t for t in state.of(Task) if t.lane == lane.id and t.needs.get("node") == "work" and t.needs.get("kind") == name
     ]
-    for work in sorted(works, key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id)):
+    for wid in [t.id for t in sorted(works, key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id))]:
+        work = state[wid]
         over = work.needs.get("overrides") or {}
         eff = {k: over[k] if k in over else merged[k] for k in KIND_KEYS if k in over or k in merged}
         crit, cjobs, rev = resolve_checks(eff, work.id, lambda *_: True, repo=work.repo)
@@ -712,12 +720,14 @@ def define_kind(state: State, event: Event) -> reduce.Result:
             state = state.put(replace(work, needs=wn))
             if new_g != old_g:
                 for t in list(state.of(Task)):
-                    if old_g in deps(t) and t.id not in (*new_c, new_r):
-                        al = [new_g if d == old_g else d for d in (t.needs.get("always_after") or ())]
-                        na = tuple(new_g if d == old_g else d for d in t.after)
-                        state = state.put(
-                            replace(t, after=na, needs={**t.needs, "always_after": al} if al else t.needs)
-                        )
+                    if old_g in deps(t) and t.needs.get("work") != work.id:
+                        rew = {
+                            k: list(dict.fromkeys(new_g if d == old_g else d for d in vs))
+                            for k in ("always_after", "required_after")
+                            if (vs := t.needs.get(k))
+                        }
+                        na = tuple(dict.fromkeys(new_g if d == old_g else d for d in t.after))
+                        state = state.put(replace(t, after=na, needs={**t.needs, **rew} if rew else t.needs))
             roots.add(new_g)
     if roots:
         state, f_eff = reduce.fence_dependents(state, event, roots, reopen=False)
