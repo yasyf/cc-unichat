@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import JOB, capped, holds, host, queued, running, seq
+from .hosts import CURSOR, JOB, capped, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -593,13 +593,13 @@ def started(state: State, event: Event) -> Result:
     run, data = state[event.subject], event.data
     if not run.open and (run.stream is not None or data.get("stream") is None):
         return state, []
-    fresh = run.stream is None and data.get("stream") is not None
-    kept = {key: data[key] for key in ("host", "workspace", "attach", "model", "stream") if key in data}
-    stopped = not run.open or task_stopped(state, run)
+    fresh, stopped = run.stream is None and data.get("stream") is not None, not run.open or task_stopped(state, run)
+    kept = {k: data[k] for k in ("host", "attach", "model", "stream", *(["workspace"] * run.open)) if k in data}
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open else None
-    state = state if run.open or not holds(run) else release(state, event, run.id, data["stream"])[0]
+    state, rel = (state, []) if run.open or not holds(run) else release(state, event, run.id, data["stream"])
     run = replace(run, **kept, pid=data.get("pid"), wait=lease, read=max(run.read, data.get("read", 0)))
-    return state.put(run), [Effect("run.stop", {"run": run.id})] if stopped else [follow(run, 0)] if fresh else []
+    stop = [Effect("run.stop", {"run": run.id}), *([] if host(run) == CURSOR else rel)]
+    return state.put(run), stop if stopped else [follow(run, 0)] if fresh else []
 
 
 @on("daemon.started")
