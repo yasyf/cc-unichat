@@ -1649,6 +1649,764 @@ async def test_116778_r5_enospc_filter_unlaunched_stopped_handoff_and_notificati
         await _close(d3)
 
 
+async def test_119974_p1_late_run_started_during_and_after_cleanup_never_reopens_or_double_ends(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    destroyed: list[str] = []
+
+    async def fake_output(*argv: str) -> bytes:
+        if "destroy" in argv:
+            destroyed.append(argv[-1])
+            return b""
+        if "status" in argv:
+            return json.dumps({"workspaces": []}).encode()
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(run, "output", fake_output)
+    monkeypatch.setattr(run, "remote", lambda *verb: ["fake-remote", *verb])
+
+    cancelled, archived = [], []
+
+    def c_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/cancel"):
+            cancelled.append(req.url.path)
+            return httpx.Response(200, json={})
+        if req.url.path.endswith("/archive"):
+            archived.append(req.url.path)
+            return httpx.Response(200, json={})
+        if req.url.path.endswith("/usage"):
+            return httpx.Response(200, json={"totalUsage": {"inputTokens": 5}})
+        raise AssertionError(req.url.path)
+
+    cur_dir = tmp_path / "cur"
+    cur_dir.mkdir()
+    configure(cur_dir, monkeypatch, c_handler)
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {"cursor_env": "app"}))
+
+    clock = [1000.0]
+    db_path = tmp_path / "p1.db"
+    d = Daemon(Log(db_path), _noop_executors(), now=lambda: clock[0])
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 6})
+        for ln, ch in (("lane-a", "C1"), ("lane-c", "C2"), ("lane-o", "C3"), ("lane-live", "C4"), ("lane-sh", "C5")):
+            d.submit("lane.configured", ln, {"channel": ch})
+        for ln, ch in (("lane-ops", "C8"), ("lane-ops2", "C9")):
+            d.submit("lane.configured", ln, {"channel": ch})
+
+        # 1. Box late run.started DURING cleanup while cleanup task is running (cleanup_waiting=False).
+        d.submit("lane.asked", "lane-a", {"text": "build during"})
+        ask_a = next(a.id for a in d.state.live(Ask) if a.lane == "lane-a")
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        d.submit("task", ask_a, {"brief": "box during", "role": "builder"})
+        r_box = next(r.id for r in d.state.live(Run) if r.lane == "lane-a" and r.role == "builder")
+        ctask_a = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})[
+            "cleanup"
+        ]
+        clock[0] = d.state[r_box].wait.deadline
+        d.submit("deadline.fired", r_box, {"deadline": clock[0]})
+        box_fin = d.state[r_box].finished
+        assert not d.state[r_box].open and box_fin == clock[0] and d.state[r_box].outcome == "stopped"
+        assert any(r.about == ctask_a and r.open for r in d.state.of(Run))
+        assert d.state["lane-ops"].run is None
+
+        box_stream = tmp_path / "late-box.jsonl"
+        box_stream.write_text(
+            json.dumps({"type": "ccu.start", "host": "bx_1", "workspace": "w-during", "step": "ccu-step-d"}) + "\n"
+        )
+        d.log.db.execute("delete from outbox")
+        clock[0] += 50.0
+        d.submit("run.started", r_box, {"host": "bx_1", "workspace": "w-during", "stream": str(box_stream), "pid": 401})
+        rel_box = f"release-{r_box}"
+        assert not d.state[r_box].open and d.state[r_box].wait is None and d.state[r_box].finished == box_fin
+        assert d.state[r_box].outcome == "stopped" and d.state[r_box].workspace is None
+        assert d.state[r_box].host == "bx_1" and d.state[r_box].pid == 401 and d.state[r_box].stream == str(box_stream)
+        assert d.state[rel_box].open and d.state[rel_box].workspace == "w-during"
+        assert d.state["lane-ops"].run is not None and d.state["lane-a"].run is None
+        d.submit("run.ended", d.state["lane-ops"].run, {"outcome": "ok"})
+
+        stop_id, stop_eff = next(
+            (eid, e) for eid, e in d.log.pending() if e.kind == "run.stop" and e.data["run"] == r_box
+        )
+        rel_eid, rel_eff = next(
+            (eid, e) for eid, e in d.log.pending() if e.kind == "host.release" and e.data["release"] == rel_box
+        )
+        # Execute real run.stop and host.release through Daemon.execute: zero second run.ended, destroy once!
+        d.executors = _noop_executors(**{"run.stop": run.stop, "host.release": run.release})
+        await d.execute(stop_id, stop_eff)
+        await d.execute(rel_eid, rel_eff)
+        d.executors = _noop_executors()
+        ended_rows = d.log.page("kind = 'run.ended' and subject = ?", 0, d.state.seq + 1, 50, (r_box,))
+        assert ended_rows == []
+        assert destroyed == ["w-during"] and rel_box not in d.state.subjects
+        assert d.state[r_box].claims == {"w-during": True} and d.state[r_box].released is True
+        assert [r for r in reduce.cleanup_runs(d.state, "lane-a") if r["id"] == r_box] == [
+            {
+                "id": r_box,
+                "role": "builder",
+                "outcome": "stopped",
+                "host": "bx_1",
+                "pid": 401,
+                "released": True,
+                "workspace": "w-during",
+            }
+        ]
+        # Duplicate late run.started is a complete no-op (no release, no wake).
+        d.log.db.execute("delete from outbox")
+        d.submit("run.started", r_box, {"host": "bx_1", "workspace": "w-during", "stream": str(box_stream), "pid": 401})
+        assert d.log.pending() == [] and d.state["lane-ops"].run is None and d.state["lane-a"].run is None
+
+        # 2. Cursor late run.started AFTER cleanup completed and owner transferred (lane-ops -> lane-ops2).
+        d.submit("lane.asked", "lane-c", {"text": "cursor after"})
+        ask_c = next(a.id for a in d.state.live(Ask) if a.lane == "lane-c")
+        d.submit("run.ended", d.state["lane-c"].run, {"outcome": "ok"})
+        d.submit("task", ask_c, {"brief": "cur impl", "role": "implement", "repo": "o/r"})
+        r_cur = next(r.id for r in d.state.live(Run) if r.lane == "lane-c" and r.role == "implement")
+        ctask_c = d.answer({"kind": "lane.stopped", "subject": "lane-c", "data": {"why": "halt", "owner": "lane-ops"}})[
+            "cleanup"
+        ]
+        clock[0] = d.state[r_cur].wait.deadline
+        d.submit("deadline.fired", r_cur, {"deadline": clock[0]})
+        cur_fin = d.state[r_cur].finished
+        c_run_c = next(r.id for r in d.state.live(Run) if r.about == ctask_c)
+        d.submit("run.ended", c_run_c, {"outcome": "ok", "result": "clean"})
+        d.submit("run.ended", d.state["lane-ops"].run, {"outcome": "ok"})
+        d.answer({"kind": "lane.stopped", "subject": "lane-ops", "data": {"why": "retire", "owner": "lane-ops2"}})
+        for t in [t for t in d.state.live(Task) if t.lane == "lane-ops2"]:
+            for rr in [r for r in d.state.live(Run) if r.about == t.id]:
+                d.submit("run.ended", rr.id, {"outcome": "ok"})
+        if d.state["lane-ops2"].run:
+            d.submit("run.ended", d.state["lane-ops2"].run, {"outcome": "ok"})
+        assert d.state["lane-ops2"].run is None
+
+        cur_stream = tmp_path / "late-cur2.jsonl"
+        cur_stream.write_text(
+            json.dumps(
+                {
+                    "type": "ccu.start",
+                    "driver": CURSOR,
+                    "host": f"{CURSOR}:bc-late2",
+                    "agent_id": "bc-late2",
+                    "run_id": "cr-late2",
+                }
+            )
+            + "\n"
+        )
+        d.log.db.execute("delete from outbox")
+        clock[0] += 25.0
+        d.submit("run.started", r_cur, {"host": f"{CURSOR}:bc-late2", "stream": str(cur_stream), "pid": None})
+        rel_cur = f"release-{r_cur}"
+        assert not d.state[r_cur].open and d.state[r_cur].wait is None and d.state[r_cur].finished == cur_fin
+        assert d.state[r_cur].outcome == "stopped" and d.state[rel_cur].open
+        pending_cur = [e for _, e in d.log.pending()]
+        assert Effect("run.stop", {"run": r_cur}) in pending_cur
+        # Cursor archive stays spaced by RELEASE_LEASE (never immediate alongside cancel).
+        assert not any(e.kind == "host.release" and e.data["release"] == rel_cur for e in pending_cur)
+        assert (
+            d.state["lane-ops2"].run is not None and d.state["lane-ops"].run is None and d.state["lane-c"].run is None
+        )
+        d.submit("run.ended", d.state["lane-ops2"].run, {"outcome": "ok"})
+
+        cur_stop_id, cur_stop_eff = next(
+            (eid, e) for eid, e in d.log.pending() if e.kind == "run.stop" and e.data["run"] == r_cur
+        )
+        d.executors = _noop_executors(**{"run.stop": run.stop, "host.release": run.release})
+        await d.execute(cur_stop_id, cur_stop_eff)
+        assert cancelled == ["/v1/agents/bc-late2/runs/cr-late2/cancel"]
+        assert d.log.page("kind = 'run.ended' and subject = ?", 0, d.state.seq + 1, 50, (r_cur,)) == []
+        clock[0] = d.state[rel_cur].wait.deadline
+        d.submit("deadline.fired", rel_cur, {"deadline": clock[0]})
+        cur_rel_id, cur_rel_eff = next(
+            (eid, e) for eid, e in d.log.pending() if e.kind == "host.release" and e.data["release"] == rel_cur
+        )
+        await d.execute(cur_rel_id, cur_rel_eff)
+        d.executors = _noop_executors()
+        assert archived == ["/v1/agents/bc-late2/archive"] and rel_cur not in d.state.subjects
+        assert d.state[r_cur].released is True
+        assert [r for r in reduce.cleanup_runs(d.state, "lane-c") if r["id"] == r_cur] == [
+            {
+                "id": r_cur,
+                "role": "implement",
+                "outcome": "stopped",
+                "host": f"{CURSOR}:bc-late2",
+                "pid": None,
+                "released": True,
+                "agent": "bc-late2",
+            }
+        ]
+
+        # 3. Owner run late run.started AFTER cleanup completed never reopens run or wakes stopped lane.
+        d.submit("lane.asked", "lane-o", {"text": "owner late"})
+        r_own = d.state["lane-o"].run
+        assert r_own is not None
+        ctask_o = d.answer(
+            {"kind": "lane.stopped", "subject": "lane-o", "data": {"why": "halt", "owner": "lane-ops2"}}
+        )["cleanup"]
+        clock[0] = d.state[r_own].wait.deadline
+        d.submit("deadline.fired", r_own, {"deadline": clock[0]})
+        own_fin = d.state[r_own].finished
+        assert not d.state[r_own].open and d.state["lane-o"].run is None
+        co_run = next(r.id for r in d.state.live(Run) if r.about == ctask_o)
+        d.submit("run.ended", co_run, {"outcome": "ok"})
+        d.submit("run.ended", d.state["lane-ops2"].run, {"outcome": "ok"})
+        assert d.state["lane-ops2"].run is None
+
+        d.log.db.execute("delete from outbox")
+        clock[0] += 10.0
+        d.submit("run.started", r_own, {"host": "local", "stream": "/s/ro.jsonl", "pid": 707})
+        assert not d.state[r_own].open and d.state[r_own].wait is None and d.state[r_own].finished == own_fin
+        assert d.state[r_own].pid == 707 and d.state["lane-o"].run is None and d.state["lane-ops2"].run is not None
+        assert any(e.kind == "run.stop" and e.data["run"] == r_own for _, e in d.log.pending())
+        d.submit("run.ended", d.state["lane-ops2"].run, {"outcome": "ok"})
+
+        # 4. Shared workspace late run.started on terminal Box run skips Release but preserves discovery as False.
+        d.submit("lane.asked", "lane-live", {"text": "live owner"})
+        ask_live = next(a.id for a in d.state.live(Ask) if a.lane == "lane-live")
+        d.submit("run.ended", d.state["lane-live"].run, {"outcome": "ok"})
+        d.submit("task", ask_live, {"brief": "hold shared", "role": "builder"})
+        r_live = next(r.id for r in d.state.live(Run) if r.lane == "lane-live" and r.role == "builder")
+        d.submit("run.started", r_live, {"host": "bx_9", "workspace": "w-shared", "stream": "/s/live.jsonl", "pid": 9})
+
+        d.submit("lane.asked", "lane-sh", {"text": "late shared"})
+        ask_sh = next(a.id for a in d.state.live(Ask) if a.lane == "lane-sh")
+        d.submit("run.ended", d.state["lane-sh"].run, {"outcome": "ok"})
+        d.submit("task", ask_sh, {"brief": "late shared", "role": "builder"})
+        r_sh = next(r.id for r in d.state.live(Run) if r.lane == "lane-sh" and r.role == "builder")
+        ctask_sh = d.answer(
+            {"kind": "lane.stopped", "subject": "lane-sh", "data": {"why": "halt", "owner": "lane-ops2"}}
+        )["cleanup"]
+        clock[0] = d.state[r_sh].wait.deadline
+        d.submit("deadline.fired", r_sh, {"deadline": clock[0]})
+        sh_fin = d.state[r_sh].finished
+        d.submit("run.ended", next(r.id for r in d.state.live(Run) if r.about == ctask_sh), {"outcome": "ok"})
+        d.submit("run.ended", d.state["lane-ops2"].run, {"outcome": "ok"})
+
+        d.submit("run.started", r_sh, {"host": "bx_9", "workspace": "w-shared", "stream": "/s/sh.jsonl", "pid": 19})
+        assert not d.state[r_sh].open and d.state[r_sh].finished == sh_fin and d.state[r_sh].workspace is None
+        assert f"release-{r_sh}" not in d.state.subjects
+        assert d.state[r_sh].claims == {"w-shared": False} and d.state[r_sh].released is False
+        assert [r for r in reduce.cleanup_runs(d.state, "lane-sh") if r["id"] == r_sh] == [
+            {
+                "id": r_sh,
+                "role": "builder",
+                "outcome": "stopped",
+                "host": "bx_9",
+                "pid": 19,
+                "released": False,
+                "workspace": "w-shared",
+            }
+        ]
+        assert Log(db_path).replay(rebuild=True) == d.state
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await _close(d)
+
+
+async def test_119974_p2_failed_retry_fires_tally_once_even_after_meta_closes_prior_ask_and_owner_transfer(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "p2.db"
+    d = Daemon(Log(db_path), _noop_executors(), now=lambda: 1000.0)
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 8})
+        for ln, ch in (("lane-s1", "C1"), ("lane-s2", "C2"), ("lane-c", "C3"), ("lane-d", "C4")):
+            d.submit("lane.configured", ln, {"channel": ch})
+        for ln, ch in (("lane-ops", "C8"), ("lane-ops2", "C9")):
+            d.submit("lane.configured", ln, {"channel": ch})
+
+        # 1. Two prior obligations fail RELEASE_TRIES times -> lane-meta opens a host.unreleased defect ask.
+        seed_rels: list[str] = []
+        for idx, ln in enumerate(("lane-s1", "lane-s2"), start=1):
+            d.submit("lane.asked", ln, {"text": f"seed {idx}"})
+            ask_id = next(a.id for a in d.state.live(Ask) if a.lane == ln)
+            d.submit("run.ended", d.state[ln].run, {"outcome": "ok"})
+            d.submit("task", ask_id, {"brief": f"seed box {idx}", "role": "builder"})
+            rid = next(r.id for r in d.state.live(Run) if r.lane == ln and r.role == "builder")
+            d.submit(
+                "run.started",
+                rid,
+                {"host": f"bx_{idx}", "workspace": f"w-seed-{idx}", "stream": f"/s/{idx}.jsonl", "pid": idx},
+            )
+            d.submit("run.ended", rid, {"outcome": "ok"})
+            rel_id = f"release-{rid}"
+            seed_rels.append(rel_id)
+            for _ in range(hosts.RELEASE_TRIES):
+                d.submit("deadline.fired", rel_id, {"deadline": d.state[rel_id].wait.deadline})
+        assert d.state.defects["host.unreleased"] == 2
+        meta_asks = [a for a in d.state.live(Ask) if a.lane == META]
+        assert len(meta_asks) == 1
+        prior_meta_ask = meta_asks[0].id
+
+        # Close prior lane-meta defect ask so meta.tallied resets defect.ask=None, tasked=2.
+        d.submit("say", prior_meta_ask, {"doc": {"blocks": [{"kind": "text", "text": "fixed prior"}]}, "done": True})
+        done_post = next(p.id for p in d.state.of(Post) if p.about == prior_meta_ask and p.done)
+        d.submit("post.published", done_post, {"ref": "https://acme.slack.com/archives/CM/p1"})
+        for rr in [r for r in d.state.live(Run) if r.lane == META]:
+            d.submit("run.ended", rr.id, {"outcome": "ok"})
+        assert not d.state[prior_meta_ask].open
+
+        # Additional fires (4..8) on the two already-exhausted seed releases tally ZERO new defects or meta asks!
+        for rel_id in seed_rels:
+            for _ in range(5):
+                d.submit("deadline.fired", rel_id, {"deadline": d.state[rel_id].wait.deadline})
+        assert d.state.defects["host.unreleased"] == 2
+        assert [a.id for a in d.state.of(Ask) if a.lane == META] == [prior_meta_ask]
+
+        # 2. Single obligation on stopped lane-c transfers owner mid-retry (lane-ops -> lane-ops2) and fires 10 times.
+        d.submit("lane.asked", "lane-c", {"text": "build c"})
+        ask_c = next(a.id for a in d.state.live(Ask) if a.lane == "lane-c")
+        d.submit("run.ended", d.state["lane-c"].run, {"outcome": "ok"})
+        d.submit("task", ask_c, {"brief": "box c", "role": "builder"})
+        r_c = next(r.id for r in d.state.live(Run) if r.lane == "lane-c" and r.role == "builder")
+        d.submit("run.started", r_c, {"host": "bx_c", "workspace": "w-c", "stream": "/s/c.jsonl", "pid": 55})
+        ctask1 = d.answer(
+            {"kind": "lane.stopped", "subject": "lane-c", "data": {"why": "halt c", "owner": "lane-ops"}}
+        )["cleanup"]
+        d.submit("run.ended", r_c, {"outcome": "stopped", "result": "stopped: halt c"})
+        rel_c = f"release-{r_c}"
+        assert d.state[ctask1].wait == until(rel_c)
+
+        # Fires 1..2 before transfer -> durable retries, no defect, no cleanup dispatch.
+        for fire in (1, 2):
+            d.log.db.execute("delete from outbox")
+            d.submit("deadline.fired", rel_c, {"deadline": d.state[rel_c].wait.deadline})
+            assert d.state[rel_c].tries == fire and d.state.defects["host.unreleased"] == 2
+            assert any(e.kind == "host.release" and e.data["release"] == rel_c for _, e in d.log.pending())
+            assert not any(r.about == ctask1 for r in d.state.of(Run))
+
+        # Owner lane-ops stops mid-retry -> transfers cleanup ownership of lane-c to lane-ops2!
+        d.answer({"kind": "lane.stopped", "subject": "lane-ops", "data": {"why": "retire ops", "owner": "lane-ops2"}})
+        assert not d.state[ctask1].open and d.state["lane-c"].cleanup_owner == "lane-ops2"
+        ctask2 = next(t.id for t in d.state.live(Task) if t.needs.get("cleanup_for") == "lane-c")
+        assert d.state[ctask2].lane == "lane-ops2" and d.state[ctask2].wait == until(rel_c)
+        # Finish lane-ops's own cleanup task on lane-ops2 so lane-ops2 is idle before fire 3.
+        for t in [t for t in d.state.live(Task) if t.needs.get("cleanup_for") == "lane-ops"]:
+            for rr in [r for r in d.state.live(Run) if r.about == t.id]:
+                d.submit("run.ended", rr.id, {"outcome": "ok"})
+        if d.state["lane-ops2"].run:
+            d.submit("run.ended", d.state["lane-ops2"].run, {"outcome": "ok"})
+        assert d.state["lane-ops2"].run is None
+
+        # Fires 3..10 on rel_c: ONLY fire 3 tallies 1 defect (2->3) & signals cleanup ONCE on lane-ops2!
+        for fire in range(3, 11):
+            d.log.db.execute("delete from outbox")
+            d.submit("deadline.fired", rel_c, {"deadline": d.state[rel_c].wait.deadline})
+            assert d.state[rel_c].open and d.state[rel_c].tries == fire
+            assert any(e.kind == "host.release" and e.data["release"] == rel_c for _, e in d.log.pending())
+            assert d.state.defects["host.unreleased"] == 3
+            assert [a.id for a in d.state.of(Ask) if a.lane == META] == [prior_meta_ask]
+            assert d.state["lane-ops"].run is None and d.state["lane-c"].run is None
+            if fire == hosts.RELEASE_TRIES:
+                c_run = next(r for r in d.state.live(Run) if r.about == ctask2)
+                assert any(
+                    row["id"] == r_c and row.get("workspace") == "w-c" and row["released"] == "failed"
+                    for row in run.projection(d.state, ctask2)["cleanup_runs"]
+                )
+                d.submit("run.ended", c_run.id, {"outcome": "ok", "result": "reported w-c"})
+                assert d.state["lane-ops2"].run is not None
+                d.submit("run.ended", d.state["lane-ops2"].run, {"outcome": "ok"})
+                assert d.state["lane-ops2"].run is None
+            else:
+                assert d.state["lane-ops2"].run is None
+                assert len([t for t in d.state.of(Task) if t.needs.get("cleanup_for") == "lane-c"]) == 2
+
+        # Stopping lane-ops2 without --owner after ctask2 finished transfers lane-c owner to MAIN without
+        # regenerating cleanup, and fire 11 still retries durably with zero extra defects or wakes.
+        d.answer({"kind": "lane.stopped", "subject": "lane-ops2", "data": {"why": "retire ops2"}})
+        assert d.state["lane-c"].cleanup_owner == MAIN
+        assert len([t for t in d.state.of(Task) if t.needs.get("cleanup_for") == "lane-c"]) == 2
+        d.submit("deadline.fired", rel_c, {"deadline": d.state[rel_c].wait.deadline})
+        assert d.state[rel_c].tries == 11 and d.state.defects["host.unreleased"] == 3
+
+        # 3. A second distinct obligation (lane-d) failing 8 times DOES add 1 defect (3->4) and earns 1 new meta ask!
+        d.submit("lane.asked", "lane-d", {"text": "build d"})
+        ask_d = next(a.id for a in d.state.live(Ask) if a.lane == "lane-d")
+        d.submit("run.ended", d.state["lane-d"].run, {"outcome": "ok"})
+        d.submit("task", ask_d, {"brief": "box d", "role": "builder"})
+        r_d = next(r.id for r in d.state.live(Run) if r.lane == "lane-d" and r.role == "builder")
+        d.submit("run.started", r_d, {"host": "bx_d", "workspace": "w-d", "stream": "/s/d.jsonl", "pid": 56})
+        d.answer({"kind": "lane.stopped", "subject": "lane-d", "data": {"why": "halt d"}})
+        d.submit("run.ended", r_d, {"outcome": "stopped", "result": "stopped: halt d"})
+        rel_d = f"release-{r_d}"
+        for _ in range(8):
+            d.submit("deadline.fired", rel_d, {"deadline": d.state[rel_d].wait.deadline})
+        assert d.state.defects["host.unreleased"] == 4
+        assert len([a for a in d.state.of(Ask) if a.lane == META]) == 2
+
+        # Durable retry on rel_c still finishes cleanly once provider succeeds after 11 retries.
+        d.submit("host.released", rel_c, {"host": "bx_c", "workspace": "w-c"})
+        assert rel_c not in d.state.subjects and d.state[r_c].released is True
+        assert Log(db_path).replay(rebuild=True) == d.state
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await _close(d)
+
+
+async def test_119974_p3_overlapping_claims_stale_shared_receipts_pre_stop_success_and_workspace_independence(
+    tmp_path: Path,
+) -> None:
+    def setup_held_run(d: Daemon, lane: str, ch: str, ws: str) -> tuple[str, str, str]:
+        d.submit("lane.configured", lane, {"channel": ch})
+        d.submit("lane.asked", lane, {"text": f"work {lane}"})
+        ask_id = next(a.id for a in d.state.live(Ask) if a.lane == lane)
+        d.submit("task", ask_id, {"brief": f"box {lane}", "role": "builder"})
+        tid = next(t.id for t in d.state.live(Task) if t.lane == lane)
+        rid = next(r.id for r in d.state.live(Run) if r.about == tid)
+        d.submit("run.ended", d.state[lane].run, {"outcome": "ok", "dollars": 1.0})
+        d.submit(
+            "run.held",
+            rid,
+            {"run": rid, "role": "builder", "about": tid, "lane": lane, "stream": f"/s/{ws}.jsonl", "workspace": ws},
+        )
+        return tid, rid, f"release-{rid}.{d.state.seq}"
+
+    # 1. Same-workspace overlapping claims in BOTH orders + shared-then-success + headerless both orders.
+    db1 = tmp_path / "p3a.db"
+    d1 = Daemon(Log(db1), _noop_executors(), now=lambda: 1000.0)
+    try:
+        d1.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 1.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        d1.submit("lane.configured", "lane-ops", {"channel": "C0"})
+
+        # Order A: extra (held claim) succeeds FIRST, then primary gets stale shared=True.
+        _, ra, rel_ha = setup_held_run(d1, "lane-a", "C1", "w-same-a")
+        d1.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 10.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        d1.submit("run.started", ra, {"host": "bx_1", "workspace": "w-same-a", "stream": "/s/a.jsonl", "pid": 11})
+        ctask_a = d1.answer(
+            {"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}}
+        )["cleanup"]
+        d1.submit("run.ended", ra, {"outcome": "stopped", "result": "stopped: halt"})
+        rel_pa = f"release-{ra}"
+        # Both overlapping releases exist before #175 dedupe; cleanup_runs MUST report ONE deduplicated row!
+        assert rel_ha in d1.state.subjects and rel_pa in d1.state.subjects
+        assert reduce.cleanup_runs(d1.state, "lane-a") == [
+            {
+                "id": ra,
+                "role": "builder",
+                "outcome": "stopped",
+                "host": "bx_1",
+                "pid": 11,
+                "released": "releasing",
+                "workspace": "w-same-a",
+            }
+        ]
+        # Extra succeeds first -> marks w-same-a True, unblocks cleanup immediately, reports ONE True row!
+        d1.submit("host.released", rel_ha, {"host": "bx_1", "workspace": "w-same-a"})
+        assert d1.state[ra].claims == {"w-same-a": True} and d1.state[ra].released is True
+        assert hosts.cleanup_blockers(d1.state, "lane-a") == set()
+        assert any(r.about == ctask_a and r.open for r in d1.state.of(Run))
+        assert run.projection(d1.state, ctask_a)["cleanup_runs"] == [
+            {
+                "id": ra,
+                "role": "builder",
+                "outcome": "stopped",
+                "host": "bx_1",
+                "pid": 11,
+                "released": True,
+                "workspace": "w-same-a",
+            }
+        ]
+        # Stale shared=True on primary MUST NEVER undo success!
+        d1.submit("host.released", rel_pa, {"host": "bx_1", "workspace": "w-same-a", "shared": True})
+        assert d1.state[ra].claims == {"w-same-a": True} and d1.state[ra].released is True
+        assert [r["released"] for r in reduce.cleanup_runs(d1.state, "lane-a")] == [True]
+
+        # Order B: primary succeeds FIRST, while extra stays open (hits 3 fires -> no bogus signal) then stale shared!
+        d1.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 2.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        _, rb, rel_hb = setup_held_run(d1, "lane-b", "C2", "w-same-b")
+        d1.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 20.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        d1.submit("run.started", rb, {"host": "bx_2", "workspace": "w-same-b", "stream": "/s/b.jsonl", "pid": 12})
+        ctask_b = d1.answer(
+            {"kind": "lane.stopped", "subject": "lane-b", "data": {"why": "halt", "owner": "lane-ops"}}
+        )["cleanup"]
+        d1.submit("run.ended", rb, {"outcome": "stopped", "result": "stopped: halt"})
+        rel_pb = f"release-{rb}"
+        d1.submit("host.released", rel_pb, {"host": "bx_2", "workspace": "w-same-b"})
+        assert d1.state[rb].claims == {"w-same-b": True} and d1.state[rb].released is True
+        assert hosts.cleanup_blockers(d1.state, "lane-b") == set()
+        assert run.projection(d1.state, ctask_b)["cleanup_runs"] == [
+            {
+                "id": rb,
+                "role": "builder",
+                "outcome": "stopped",
+                "host": "bx_2",
+                "pid": 12,
+                "released": True,
+                "workspace": "w-same-b",
+            }
+        ]
+        # Finish ctask_b & lane-ops; stale extra failing 3x must NOT spawn a bogus cleanup task or flip status!
+        d1.submit("run.ended", next(r.id for r in d1.state.live(Run) if r.about == ctask_b), {"outcome": "ok"})
+        if d1.state["lane-ops"].run:
+            d1.submit("run.ended", d1.state["lane-ops"].run, {"outcome": "ok"})
+        for _ in range(hosts.RELEASE_TRIES):
+            d1.submit("deadline.fired", rel_hb, {"deadline": d1.state[rel_hb].wait.deadline})
+        assert d1.state["lane-ops"].run is None
+        assert len([t for t in d1.state.of(Task) if t.needs.get("cleanup_for") == "lane-b"]) == 1
+        assert reduce.cleanup_runs(d1.state, "lane-b") == [
+            {
+                "id": rb,
+                "role": "builder",
+                "outcome": "stopped",
+                "host": "bx_2",
+                "pid": 12,
+                "released": True,
+                "workspace": "w-same-b",
+            }
+        ]
+        d1.submit("host.released", rel_hb, {"host": "bx_2", "workspace": "w-same-b", "shared": True})
+        assert d1.state[rb].claims == {"w-same-b": True} and d1.state[rb].released is True
+
+        # Order C: extra gets shared=True FIRST while primary is still open -> stays None/"releasing", then primary ok!
+        d1.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 3.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        _, rc, rel_hc = setup_held_run(d1, "lane-c", "C3", "w-same-c")
+        d1.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 30.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        d1.submit("run.started", rc, {"host": "bx_3", "workspace": "w-same-c", "stream": "/s/c.jsonl", "pid": 13})
+        d1.answer({"kind": "lane.stopped", "subject": "lane-c", "data": {"why": "halt", "owner": "lane-ops"}})
+        d1.submit("run.ended", rc, {"outcome": "stopped", "result": "stopped: halt"})
+        rel_pc = f"release-{rc}"
+        d1.submit("host.released", rel_hc, {"host": "bx_3", "workspace": "w-same-c", "shared": True})
+        assert d1.state[rc].claims == {"w-same-c": False} and d1.state[rc].released is None
+        assert hosts.cleanup_blockers(d1.state, "lane-c") == {rel_pc}
+        assert [r["released"] for r in reduce.cleanup_runs(d1.state, "lane-c")] == ["releasing"]
+        d1.submit("host.released", rel_pc, {"host": "bx_3", "workspace": "w-same-c"})
+        assert d1.state[rc].claims == {"w-same-c": True} and d1.state[rc].released is True
+        assert [r["released"] for r in reduce.cleanup_runs(d1.state, "lane-c")] == [True]
+
+        # Headerless overlapping claims in BOTH orders (r.workspace is None).
+        for idx, (ln, ch, ws, ok_first) in enumerate(
+            (("lane-h1", "C4", "w-hdr-1", True), ("lane-h2", "C5", "w-hdr-2", False)), start=4
+        ):
+            d1.submit(
+                "budget.configured",
+                BUDGET,
+                {"ceilings": {"0": 10.0, "1": 10.0, "2": float(idx)}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+            )
+            _, rh, rel_h = setup_held_run(d1, ln, ch, ws)
+            d1.answer({"kind": "lane.stopped", "subject": ln, "data": {"why": "halt", "owner": "lane-ops"}})
+            d1.submit("run.ended", rh, {"outcome": "unstarted", "result": "ENOSPC", "stream": "", "workspace": ws})
+            rel_p = f"release-{rh}"
+            if ok_first:
+                d1.submit("host.released", rel_h, {"host": None, "workspace": ws})
+                assert d1.state[rh].claims == {ws: True} and d1.state[rh].released is True
+                assert hosts.cleanup_blockers(d1.state, ln) == set()
+                assert len(reduce.cleanup_runs(d1.state, ln)) == 1
+                assert reduce.cleanup_runs(d1.state, ln)[0]["released"] is True
+                d1.submit("host.released", rel_p, {"host": None, "workspace": ws, "shared": True})
+                assert d1.state[rh].claims == {ws: True} and d1.state[rh].released is True
+            else:
+                d1.submit("host.released", rel_p, {"host": None, "workspace": ws, "shared": True})
+                assert d1.state[rh].claims == {ws: False} and d1.state[rh].released is None
+                assert hosts.cleanup_blockers(d1.state, ln) == {rel_h}
+                assert [r["released"] for r in reduce.cleanup_runs(d1.state, ln)] == ["releasing"]
+                d1.submit("host.released", rel_h, {"host": None, "workspace": ws})
+                assert d1.state[rh].claims == {ws: True} and d1.state[rh].released is True
+                assert [r["released"] for r in reduce.cleanup_runs(d1.state, ln)] == [True]
+        assert Log(db1).replay(rebuild=True) == d1.state
+        assert dangling(d1.state) == [] and stalled(d1.state) == []
+    finally:
+        await _close(d1)
+
+    # 2. Stale shared receipts after success (Box primary, workspace-less, Cursor, retained loss).
+    s = Story()
+    s("budget.configured", BUDGET, **(DEFAULT | {"caps": 6}))
+    s("lane.configured", "lane-s", channel="C1")
+    s("lane.asked", "lane-s", text="stale receipts")
+    ask_s = next(a.id for a in s.state.live(Ask) if a.lane == "lane-s")
+    s("run.ended", s.state["lane-s"].run, outcome="ok")
+    s("task", ask_s, brief="box stale", role="builder")
+    t_box = next(t.id for t in s.state.live(Task) if t.brief == "box stale")
+    r_box = next(r.id for r in s.state.live(Run) if r.about == t_box)
+    s("run.started", r_box, host="bx_1", workspace="w-box", stream="/s/box.jsonl", pid=1)
+    s("run.ended", r_box, outcome="lost")
+    s("task", ask_s, brief="cur stale", role="implement", repo="o/r")
+    r_cur = next(r.id for r in s.state.live(Run) if r.role == "implement")
+    s("run.started", r_cur, host=f"{CURSOR}:bc-stale", stream="/s/cur.jsonl", pid=None)
+    s("lane.stopped", "lane-s", why="halt")
+    s("run.ended", r_cur, outcome="stopped")
+    s("host.released", f"release-{r_box}", host="bx_1", workspace="w-box")
+    s("host.released", f"release-{r_cur}", host=f"{CURSOR}:bc-stale", workspace="bc-stale")
+    assert s.state[r_box].released is True and reduce.retained(s.state, t_box) is None
+    assert s.state[r_cur].released is True
+    # Stale shared=True receipts (both with workspace and workspace-less) must NOT undo success or resurrect retained!
+    s("host.released", f"release-{r_box}", host="bx_1", workspace="w-box", shared=True)
+    s("host.released", f"release-{r_box}", host=None, workspace=None, shared=True)
+    s("host.released", f"release-{r_cur}", host=f"{CURSOR}:bc-stale", workspace="bc-stale", shared=True)
+    assert s.state[r_box].released is True and s.state[r_box].claims == {"w-box": True}
+    assert reduce.retained(s.state, t_box) is None
+    assert s.state[r_cur].released is True
+    assert {r["id"]: r["released"] for r in reduce.cleanup_runs(s.state, "lane-s") if r["id"] in (r_box, r_cur)} == {
+        r_box: True,
+        r_cur: True,
+    }
+
+    # 3. Claim success before Stop (held-only, held then different ws, held then reallocated same ws, primary).
+    db2 = tmp_path / "p3b.db"
+    d2 = Daemon(Log(db2), _noop_executors(), now=lambda: 2000.0)
+    try:
+        d2.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 1.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        # 3a. Held-only claim succeeds BEFORE Stop -> stop_lane closes held run with released=True!
+        _, r_pre, rel_pre = setup_held_run(d2, "lane-pre", "C1", "w-pre")
+        d2.submit("host.released", rel_pre, {"host": "bx_1", "workspace": "w-pre"})
+        assert d2.state[r_pre].open and d2.state[r_pre].claims == {"w-pre": True} and d2.state[r_pre].released is None
+        ctask_pre = d2.answer({"kind": "lane.stopped", "subject": "lane-pre", "data": {"why": "halt"}})["cleanup"]
+        assert not d2.state[r_pre].open and d2.state[r_pre].released is True
+        assert hosts.cleanup_blockers(d2.state, "lane-pre") == set()
+        assert run.projection(d2.state, ctask_pre)["cleanup_runs"] == [
+            {
+                "id": r_pre,
+                "role": "builder",
+                "outcome": "stopped",
+                "host": None,
+                "pid": None,
+                "released": True,
+                "workspace": "w-pre",
+            }
+        ]
+        d2.submit("host.released", rel_pre, {"host": "bx_1", "workspace": "w-pre", "shared": True})
+        assert d2.state[r_pre].claims == {"w-pre": True} and d2.state[r_pre].released is True
+
+        # 3b. Held claim succeeds BEFORE Stop, then run launches on DIFFERENT workspace w-live -> independent!
+        d2.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 2.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        _, r_diff, rel_diff = setup_held_run(d2, "lane-diff", "C2", "w-pre-diff")
+        d2.submit("host.released", rel_diff, {"host": "bx_1", "workspace": "w-pre-diff"})
+        d2.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 20.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        d2.submit("run.started", r_diff, {"host": "bx_2", "workspace": "w-live", "stream": "/s/live.jsonl", "pid": 22})
+        ctask_diff = d2.answer({"kind": "lane.stopped", "subject": "lane-diff", "data": {"why": "halt"}})["cleanup"]
+        d2.submit("run.ended", r_diff, {"outcome": "stopped", "result": "stopped: halt"})
+        assert hosts.cleanup_blockers(d2.state, "lane-diff") == {f"release-{r_diff}"}
+        assert {row["workspace"]: row["released"] for row in reduce.cleanup_runs(d2.state, "lane-diff")} == {
+            "w-live": "releasing",
+            "w-pre-diff": True,
+        }
+        for _ in range(hosts.RELEASE_TRIES):
+            d2.submit("deadline.fired", f"release-{r_diff}", {"deadline": d2.state[f"release-{r_diff}"].wait.deadline})
+        assert {row["workspace"]: row["released"] for row in run.projection(d2.state, ctask_diff)["cleanup_runs"]} == {
+            "w-live": "failed",
+            "w-pre-diff": True,
+        }
+
+        # 3c. Held claim w-rec succeeds BEFORE Stop, then run launches on REALLOCATED SAME w-rec -> must NOT be
+        # falsely marked released by the pre-start claim!
+        d2.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 3.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        _, r_rec, rel_rec = setup_held_run(d2, "lane-rec", "C3", "w-rec")
+        d2.submit("host.released", rel_rec, {"host": "bx_1", "workspace": "w-rec"})
+        assert d2.state[r_rec].claims == {"w-rec": True}
+        d2.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 30.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        d2.submit("run.started", r_rec, {"host": "bx_3", "workspace": "w-rec", "stream": "/s/rec.jsonl", "pid": 23})
+        assert d2.state[r_rec].claims == {} and d2.state[r_rec].workspace == "w-rec"
+        d2.answer({"kind": "lane.stopped", "subject": "lane-rec", "data": {"why": "halt"}})
+        d2.submit("run.ended", r_rec, {"outcome": "stopped", "result": "stopped: halt"})
+        assert hosts.cleanup_blockers(d2.state, "lane-rec") == {f"release-{r_rec}"}
+        assert [row["released"] for row in reduce.cleanup_runs(d2.state, "lane-rec")] == ["releasing"]
+        d2.submit("host.released", f"release-{r_rec}", {"host": "bx_3", "workspace": "w-rec"})
+        assert d2.state[r_rec].released is True and d2.state[r_rec].claims == {"w-rec": True}
+
+        # 3d. Primary run completes & releases w-done BEFORE Stop -> Stop preserves True and creates no Release.
+        d2.submit("lane.configured", "lane-done", {"channel": "C4"})
+        d2.submit("lane.asked", "lane-done", {"text": "done before stop"})
+        ask_dn = next(a.id for a in d2.state.live(Ask) if a.lane == "lane-done")
+        d2.submit("run.ended", d2.state["lane-done"].run, {"outcome": "ok"})
+        d2.submit("task", ask_dn, {"brief": "done box", "role": "builder"})
+        r_dn = next(r.id for r in d2.state.live(Run) if r.lane == "lane-done" and r.role == "builder")
+        d2.submit("run.started", r_dn, {"host": "bx_4", "workspace": "w-done", "stream": "/s/dn.jsonl", "pid": 24})
+        d2.submit("run.ended", r_dn, {"outcome": "ok"})
+        d2.submit("host.released", f"release-{r_dn}", {"host": "bx_4", "workspace": "w-done"})
+        d2.answer({"kind": "lane.stopped", "subject": "lane-done", "data": {"why": "halt"}})
+        assert f"release-{r_dn}" not in d2.state.subjects and d2.state[r_dn].released is True
+        d2.submit("host.released", f"release-{r_dn}", {"host": "bx_4", "workspace": "w-done", "shared": True})
+        assert d2.state[r_dn].released is True and d2.state[r_dn].claims == {"w-done": True}
+
+        # 4. Unrelated workspace independence (same run headerless + primary, and across runs on same lane).
+        d2.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 4.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        _, r_ind, rel_ind1 = setup_held_run(d2, "lane-ind", "C5", "w-ind-1")
+        ask_ind = next(a.id for a in d2.state.live(Ask) if a.lane == "lane-ind")
+        d2.submit(
+            "budget.configured",
+            BUDGET,
+            {"ceilings": {"0": 10.0, "1": 10.0, "2": 40.0}, "meta": 0.15, "zone": DEFAULT["zone"], "caps": 8},
+        )
+        d2.submit("task", ask_ind, {"brief": "second run", "role": "builder"})
+        r_ind2 = next(r.id for r in d2.state.live(Run) if r.lane == "lane-ind" and r.id != r_ind)
+        d2.submit(
+            "run.started", r_ind2, {"host": "bx_5", "workspace": "w-ind-other", "stream": "/s/io.jsonl", "pid": 25}
+        )
+        d2.answer({"kind": "lane.stopped", "subject": "lane-ind", "data": {"why": "halt"}})
+        d2.submit(
+            "run.ended", r_ind, {"outcome": "unstarted", "result": "ENOSPC", "stream": "", "workspace": "w-ind-2"}
+        )
+        d2.submit("run.ended", r_ind2, {"outcome": "stopped", "result": "stopped: halt"})
+        rel_ind2, rel_other = f"release-{r_ind}", f"release-{r_ind2}"
+        assert hosts.cleanup_blockers(d2.state, "lane-ind") == {rel_ind1, rel_ind2, rel_other}
+        # w-ind-1 succeeds: MUST NOT mark w-ind-2 or w-ind-other released or unblock them!
+        d2.submit("host.released", rel_ind1, {"host": None, "workspace": "w-ind-1"})
+        assert d2.state[r_ind].claims == {"w-ind-1": True} and d2.state[r_ind].released is None
+        assert hosts.cleanup_blockers(d2.state, "lane-ind") == {rel_ind2, rel_other}
+        # w-ind-2 gets shared=True while w-ind-1 stays True; stale shared on w-ind-1 keeps w-ind-1 True!
+        d2.submit("host.released", rel_ind2, {"host": None, "workspace": "w-ind-2", "shared": True})
+        d2.submit("host.released", rel_ind1, {"host": None, "workspace": "w-ind-1", "shared": True})
+        assert d2.state[r_ind].claims == {"w-ind-1": True, "w-ind-2": False} and d2.state[r_ind].released is False
+        assert hosts.cleanup_blockers(d2.state, "lane-ind") == {rel_other}
+        assert {row["workspace"]: row["released"] for row in reduce.cleanup_runs(d2.state, "lane-ind")} == {
+            "w-ind-1": True,
+            "w-ind-2": False,
+            "w-ind-other": "releasing",
+        }
+        d2.submit("host.released", rel_other, {"host": "bx_5", "workspace": "w-ind-other"})
+        assert d2.state[r_ind2].released is True and d2.state[r_ind].claims == {"w-ind-1": True, "w-ind-2": False}
+        assert Log(db2).replay(rebuild=True) == d2.state
+        assert dangling(d2.state) == [] and stalled(d2.state) == []
+    finally:
+        await _close(d2)
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_property_lane_stopped_never_stalls_or_dangles(seed: int) -> None:
     rng, state = Random(seed), State()
