@@ -13,9 +13,15 @@ Strictly offline:
 
 from __future__ import annotations
 
+import copy
+import importlib.resources
+import os
 import re
+import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+import tomllib
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -530,6 +536,146 @@ def make_scripted_gold_coordinator(
     return coordinator
 
 
+@contextmanager
+def _isolated_runtime_settings(scratch_dir: Path) -> Iterator[dict[str, Any]]:
+    """Pin ``cc_unichat`` settings and XDG paths to packaged ``profiles.toml`` defaults only.
+
+    Prevents host ``~/.config/unichat/config.toml``, ``~/.local/state/cc-unichat/config.toml``,
+    target-repo ``.claude/unichat/config.toml`` layers, or cached module globals from affecting
+    offline drive runs, and restores all original state on exit.
+    """
+    cfg_dir = scratch_dir / "xdg-config"
+    state_dir = scratch_dir / "xdg-state"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_env = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_STATE_HOME")}
+    os.environ["XDG_CONFIG_HOME"] = str(cfg_dir)
+    os.environ["XDG_STATE_HOME"] = str(state_dir)
+
+    saved_settings: dict[str, Any] | None = None
+    saved_keys: dict[str, str] | None = None
+    saved_repos: dict[str, Any] | None = None
+    saved_attrs: list[tuple[Any, str, Any]] = []
+    ccu_config: Any = None
+    ccu_changes: Any = None
+    had_effects = "cc_unichat.effects" in sys.modules
+
+    def _clear_config_caches(mod: Any) -> None:
+        for fn_name in ("found", "repo_file", "layers"):
+            if (fn := getattr(mod, fn_name, None)) is not None and hasattr(fn, "cache_clear"):
+                fn.cache_clear()
+
+    def _pin_attr(mod: Any, name: str, value: Any) -> None:
+        if hasattr(mod, name):
+            saved_attrs.append((mod, name, getattr(mod, name)))
+            setattr(mod, name, value)
+
+    try:
+        packaged_text = importlib.resources.files("cc_unichat").joinpath("profiles.toml").read_text(encoding="utf-8")
+        packaged = tomllib.loads(packaged_text)
+
+        from cc_unichat import config as _ccu_config
+
+        ccu_config = _ccu_config
+        saved_settings = copy.deepcopy(dict(ccu_config.SETTINGS))
+        saved_keys = dict(ccu_config.KEYS)
+        _clear_config_caches(ccu_config)
+        ccu_config.SETTINGS.clear()
+        ccu_config.SETTINGS.update(copy.deepcopy(packaged))
+        ccu_config.KEYS.clear()
+
+        for mod_name in (
+            "cc_unichat.hosts",
+            "cc_unichat.spend",
+            "cc_unichat.changes",
+            "cc_unichat.drive",
+            "cc_unichat.pages",
+            "cc_unichat.run",
+            "cc_unichat.curate",
+            "cc_unichat.resurface",
+            "cc_unichat.codex",
+            "cc_unichat.cli",
+        ):
+            mod = sys.modules.get(mod_name)
+            if mod is not None and hasattr(mod, "PROFILES") and mod.PROFILES is not ccu_config.SETTINGS:
+                _pin_attr(mod, "PROFILES", ccu_config.SETTINGS)
+
+        if (hosts_mod := sys.modules.get("cc_unichat.hosts")) is not None:
+            _pin_attr(hosts_mod, "CAPS", {int(r): c for r, c in packaged["caps"].items()})
+            _pin_attr(hosts_mod, "LOCAL", packaged["hosts"]["local"])
+            _pin_attr(hosts_mod, "BOXES", packaged["hosts"]["boxes"])
+            _pin_attr(
+                hosts_mod,
+                "CURSOR_OWNERS",
+                frozenset(str(o).lower() for o in packaged["hosts"].get("cursor_owners", ())),
+            )
+        if (spend_mod := sys.modules.get("cc_unichat.spend")) is not None:
+            _pin_attr(spend_mod, "DEFAULT", ccu_config.SETTINGS["budget"])
+        if (drive_mod := sys.modules.get("cc_unichat.drive")) is not None:
+            _pin_attr(
+                drive_mod,
+                "TASK_ROLES",
+                frozenset(r for r in packaged["role"] if r not in ("owner", "side")),
+            )
+        if (changes_mod := sys.modules.get("cc_unichat.changes")) is not None:
+            ccu_changes = changes_mod
+            saved_repos = dict(changes_mod.REPOS)
+            changes_mod.REPOS.clear()
+        isolated_home = state_dir / "cc-unichat"
+        for mod_name in (
+            "cc_unichat.effects",
+            "cc_unichat.pages",
+            "cc_unichat.run",
+            "cc_unichat.slack",
+            "cc_unichat.cli",
+        ):
+            if (mod := sys.modules.get(mod_name)) is not None and hasattr(mod, "HOME"):
+                _pin_attr(mod, "HOME", isolated_home)
+        if (curate_mod := sys.modules.get("cc_unichat.curate")) is not None:
+            _pin_attr(curate_mod, "AFTER_SECONDS", float(packaged["curate"]["after"]))
+            _pin_attr(curate_mod, "LEASE", float(packaged["curate"]["lease"]))
+        if (resurface_mod := sys.modules.get("cc_unichat.resurface")) is not None:
+            _pin_attr(
+                resurface_mod,
+                "AGAIN",
+                {int(r): float(s) for r, s in packaged["resurface"].items()},
+            )
+
+        yield packaged
+    finally:
+        for mod, name, old_val in reversed(saved_attrs):
+            setattr(mod, name, old_val)
+        if not had_effects and "cc_unichat.effects" in sys.modules:
+            restored_state = saved_env["XDG_STATE_HOME"]
+            restored_home = (Path(restored_state) if restored_state else Path.home() / ".local/state") / "cc-unichat"
+            for mod_name in (
+                "cc_unichat.effects",
+                "cc_unichat.pages",
+                "cc_unichat.run",
+                "cc_unichat.slack",
+                "cc_unichat.cli",
+            ):
+                if (mod := sys.modules.get(mod_name)) is not None and hasattr(mod, "HOME"):
+                    setattr(mod, "HOME", restored_home)
+        if ccu_changes is not None and saved_repos is not None:
+            ccu_changes.REPOS.clear()
+            ccu_changes.REPOS.update(saved_repos)
+        if ccu_config is not None:
+            if saved_settings is not None:
+                ccu_config.SETTINGS.clear()
+                ccu_config.SETTINGS.update(saved_settings)
+            if saved_keys is not None:
+                ccu_config.KEYS.clear()
+                ccu_config.KEYS.update(saved_keys)
+            _clear_config_caches(ccu_config)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def run_scripted_drive_offline(
     case: DriveCase,
     order_id: str,
@@ -548,34 +694,39 @@ def run_scripted_drive_offline(
     """
     if wave_mode not in VALID_WAVE_MODES:
         raise ValueError(f"invalid wave_mode {wave_mode!r}; expected one of {sorted(VALID_WAVE_MODES)}")
-    caps = detect_runtime_capabilities()
-    if not caps.structured_drive_ready:
-        missing = [k for k, v in caps.to_dict().items() if k != "structured_drive_ready" and not v]
-        raise RuntimeError(
-            "installed cc_unichat does not include the candidate structured-drive runtime (fafb3f69); "
-            f"missing capabilities: {', '.join(missing)}"
-        )
 
-    from cc_unichat import daemon as ccu_daemon
-    from cc_unichat import hosts as ccu_hosts
-    from cc_unichat import spend as ccu_spend
-    from cc_unichat.log import Log
-    from cc_unichat.model import Decision, Run, Task
-
-    order = case.orders[order_id]
-    active_adapter = adapter or StructuredDriveAdapter()
-    coord_fn = coordinator or make_scripted_gold_coordinator()
-
-    temp_dir: tempfile.TemporaryDirectory[str] | None = None
-    if store_path is None:
-        temp_dir = tempfile.TemporaryDirectory(prefix=f"ccu-eval-{case.id}-")
-        db_path = Path(temp_dir.name) / "log.db"
-    else:
-        db_path = store_path
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    log = Log(db_path)
+    stack = ExitStack()
     try:
+        iso_temp = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"ccu-eval-iso-{case.id}-"))
+        stack.enter_context(_isolated_runtime_settings(Path(iso_temp)))
+
+        caps = detect_runtime_capabilities()
+        if not caps.structured_drive_ready:
+            missing = [k for k, v in caps.to_dict().items() if k != "structured_drive_ready" and not v]
+            raise RuntimeError(
+                "installed cc_unichat does not include the candidate structured-drive runtime (fafb3f69); "
+                f"missing capabilities: {', '.join(missing)}"
+            )
+
+        from cc_unichat import daemon as ccu_daemon
+        from cc_unichat import hosts as ccu_hosts
+        from cc_unichat import spend as ccu_spend
+        from cc_unichat.log import Log
+        from cc_unichat.model import Decision, Run, Task
+
+        order = case.orders[order_id]
+        active_adapter = adapter or StructuredDriveAdapter()
+        coord_fn = coordinator or make_scripted_gold_coordinator()
+
+        if store_path is None:
+            store_temp = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"ccu-eval-{case.id}-"))
+            db_path = Path(store_temp) / "log.db"
+        else:
+            db_path = store_path
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        log = Log(db_path)
+        stack.callback(log.db.close)
         state = log.replay()
         base_at = case.wakes[0].at - 60.0
         combined_events: list[dict[str, Any]] = []
@@ -1003,6 +1154,4 @@ def run_scripted_drive_offline(
             live_execution_authorized=False,
         )
     finally:
-        log.db.close()
-        if temp_dir is not None:
-            temp_dir.cleanup()
+        stack.close()

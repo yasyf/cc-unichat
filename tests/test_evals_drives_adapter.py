@@ -659,3 +659,92 @@ def test_combined_cli_drives_check_gold_subcommand() -> None:
     assert payload["live_execution_authorized"] is False
     assert len(payload["runs"]) == 4
     assert all(r["replay_state_matches"] and not r["unmatched_wave_items"] for r in payload["runs"])
+
+
+def test_offline_driver_isolates_packaged_settings_from_host_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat import config as ccu_config
+    from cc_unichat import hosts as ccu_hosts
+    from evals.drives.offline_driver import _isolated_runtime_settings
+
+    host_cfg_root = tmp_path / "host-cfg"
+    unichat_dir = host_cfg_root / "unichat"
+    unichat_dir.mkdir(parents=True)
+    (unichat_dir / "config.toml").write_text(
+        "[hosts]\nlocal = 1\nboxes = 0\n[caps]\n2 = 1\n[budget]\nzone = 'America/Los_Angeles'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(host_cfg_root))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "host-state"))
+
+    ccu_config.found.cache_clear()
+    ccu_config.repo_file.cache_clear()
+    ccu_config.layers.cache_clear()
+    saved_orig = dict(ccu_config.SETTINGS)
+    ccu_config.SETTINGS.clear()
+    try:
+        poisoned = ccu_config.settings()
+        assert poisoned["hosts"]["local"] == 1
+        assert poisoned["hosts"]["boxes"] == 0
+        assert poisoned["budget"]["zone"] == "America/Los_Angeles"
+
+        with _isolated_runtime_settings(tmp_path / "iso") as packaged:
+            isolated = ccu_config.settings()
+            assert isolated["hosts"]["local"] == packaged["hosts"]["local"] == 12
+            assert isolated["hosts"]["boxes"] == packaged["hosts"]["boxes"] == 1
+            assert isolated["budget"]["zone"] == "UTC"
+            assert ccu_hosts.LOCAL == 12
+            assert ccu_hosts.BOXES == 1
+            assert ccu_hosts.PROFILES["hosts"]["local"] == 12
+
+        assert ccu_config.settings()["hosts"]["local"] == 1
+        assert ccu_config.settings()["budget"]["zone"] == "America/Los_Angeles"
+    finally:
+        ccu_config.SETTINGS.clear()
+        ccu_config.SETTINGS.update(saved_orig)
+        ccu_config.found.cache_clear()
+        ccu_config.repo_file.cache_clear()
+        ccu_config.layers.cache_clear()
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_offline_driver_ignores_poisoned_host_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cc_unichat import config as ccu_config
+
+    host_cfg_root = tmp_path / "host-cfg"
+    unichat_dir = host_cfg_root / "unichat"
+    unichat_dir.mkdir(parents=True)
+    # Poisoned host config sets local=1 (would starve 4-slot research waves) and tiny spend ceilings
+    (unichat_dir / "config.toml").write_text(
+        "[hosts]\nlocal = 1\nboxes = 0\n[caps]\n2 = 1\n[budget]\nzone = 'America/Los_Angeles'\n"
+        "[budget.ceilings]\n0 = 1\n1 = 1\n2 = 1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(host_cfg_root))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "host-state"))
+
+    ccu_config.found.cache_clear()
+    ccu_config.repo_file.cache_clear()
+    ccu_config.layers.cache_clear()
+    saved_orig = dict(ccu_config.SETTINGS)
+    ccu_config.SETTINGS.clear()
+    try:
+        assert ccu_config.settings()["hosts"]["local"] == 1
+        case = load_drive_cases(["twelve-questions"])[0]
+        cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+        res = run_scripted_drive_offline(
+            case, "order-a", cfg, repeat=1, store_path=tmp_path / "iso-tq.db", wave_mode="strict"
+        )
+        assert res.replay_state_matches is True
+        assert res.unmatched_wave_items == ()
+        assert res.metrics.judgment.readiness.ready_on_time_count == 12
+        assert res.metrics.scheduler.capacity_violations == 0
+        # Host settings restored cleanly after isolated run
+        assert ccu_config.settings()["hosts"]["local"] == 1
+    finally:
+        ccu_config.SETTINGS.clear()
+        ccu_config.SETTINGS.update(saved_orig)
+        ccu_config.found.cache_clear()
+        ccu_config.repo_file.cache_clear()
+        ccu_config.layers.cache_clear()
