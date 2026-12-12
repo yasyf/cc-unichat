@@ -33,6 +33,7 @@ PRIORITY_BASE = 100
 EVIDENCE_ID_RE = re.compile(r"\bev-[a-z0-9][a-z0-9-]*\b")
 RULING_ID_RE = re.compile(r"\bruling-[a-z0-9][a-z0-9-]*\b")
 PR_REF_RE = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+#[1-9]\d*\b")
+HEAD_SHA_RE = re.compile(r"\bhead\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -700,9 +701,14 @@ class StructuredDriveAdapter:
 
         # Build lookup maps from case reference graph for resilient correlation
         pr_to_item: dict[str, str] = {}
+        pr_head_to_item: dict[tuple[str, str], str] = {}
         for (iid, _kind), canned in case.canned_workers.items():
+            sha_match = HEAD_SHA_RE.search(canned.summary)
+            sha = sha_match.group(1).lower() if sha_match else None
             for match in PR_REF_RE.findall(canned.summary):
                 pr_to_item.setdefault(match, iid)
+                if sha is not None:
+                    pr_head_to_item[(match, sha)] = iid
         decision_by_title = {dec.title.strip().casefold(): did for did, dec in case.graph.decisions.items()}
         ruling_by_words = {words.strip().casefold(): rid for rid, words in case.graph.rulings.items()}
         answer_ruling_by_dec: dict[str, str] = {}
@@ -760,11 +766,12 @@ class StructuredDriveAdapter:
             needs: Mapping[str, Any] | None = None,
             brief: str = "",
             change_ref: str = "",
+            change_head: str = "",
         ) -> str | None:
             if raw_task_id and raw_task_id in task_to_item:
                 return task_to_item[raw_task_id]
             if isinstance(needs, Mapping):
-                for key in ("item", "eval_item", "revises_item"):
+                for key in ("item", "item_id", "eval_item", "revises_item"):
                     if isinstance(val := needs.get(key), str) and val in case.graph.items:
                         return val
             if raw_task_id:
@@ -778,6 +785,8 @@ class StructuredDriveAdapter:
                 for part in reversed(parts):
                     if part in case.graph.items:
                         return part
+            if change_ref and change_head and (change_ref, change_head.lower()) in pr_head_to_item:
+                return pr_head_to_item[(change_ref, change_head.lower())]
             if change_ref and change_ref in pr_to_item:
                 return pr_to_item[change_ref]
             if brief:
@@ -1256,7 +1265,15 @@ class StructuredDriveAdapter:
 
                 case "change.reported":
                     has_runtime_coord_events = True
-                    iid = resolve_item_id(None, needs=data, change_ref=subject) or subject
+                    iid = (
+                        resolve_item_id(
+                            None,
+                            needs=data,
+                            change_ref=subject,
+                            change_head=str(data.get("head") or ""),
+                        )
+                        or subject
+                    )
                     if data.get("ready") is True:
                         emit(at, wake_id, "coordinator", "change.marked_ready", iid, {"change": subject})
                     elif data.get("why"):
@@ -1346,7 +1363,8 @@ class StructuredDriveAdapter:
                             {"scope": parsed.pos[0], "words": parsed.pos[1]},
                         )
                     case "change" if parsed.pos:
-                        iid = resolve_item_id(None, change_ref=parsed.pos[0]) or parsed.pos[0]
+                        head_opt = parsed.opts["--head"][0] if "--head" in parsed.opts else ""
+                        iid = resolve_item_id(None, change_ref=parsed.pos[0], change_head=head_opt) or parsed.pos[0]
                         if parsed.flags.get("--ready"):
                             emit(at, wid, "coordinator", "change.marked_ready", iid, {"change": parsed.pos[0]})
                         elif "--hold" in parsed.opts:
