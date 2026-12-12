@@ -839,21 +839,29 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
     assert reduce.undo_until(story.state, raise1.id) is not None
 
     # Finding 1: repeating same latest dated base $1050 after owner raised it to $1575 is refused and ignored.
+    from cc_unichat import daemon
+
     repeat_data = {"ceiling": 1050.0, "source": "auth-1050-retry", "day": "2026-12-11"}
     assert ceiling_refusal(story.state, BUDGET, repeat_data, story.at) is not None
+    req = {"kind": "budget.ceiling", "subject": BUDGET, "data": repeat_data}
+    assert daemon.refusal(story.state, req, local=True, at=story.at) is not None
     story("budget.ceiling", BUDGET, **repeat_data)
     assert ceiling(story.state, "meta", story.at) == pytest.approx(1575.0)
     assert reduce.undo_until(story.state, raise1.id) is not None
     story("task", meta_ask, brief="still under 1575")
     assert [r for r in story.state.live(Raise) if r.key == "meta"] == []
 
-    # Finding 2: synthetic closed Raises with empty label are omitted from lane page rows as well as queue.
+    # Finding 2: synthetic closed Raises with empty label stay scoped to lane-meta while omitted from page rows/queue.
+    assert story.state[override1].lane == META and lane_of(story.state, override1) == META
+    assert web.item_row(story.state, override1, story.at)["lane"] == META
     page_view = pages.view(story.state, f"page-{META}", story.at)
     for bid, row in page_view["rows"].items():
         assert override1 not in [i["id"] for i in row["items"]]
         assert override1 not in [d["id"] for d in row["decisions"]]
         if bid in ("b0", "b1"):
             assert raise1.id in [d["id"] for d in row["decisions"]]
+    empty_lane_row = pages.rows(story.state, {"kind": "cards", "scope": "lane:"}, story.at, {}, {}, {})
+    assert override1 not in [i["id"] for i in empty_lane_row["items"]]
     dash = web.project(story.state, story.at)
     assert override1 not in dash["decisions"] and all(q["id"] != override1 for q in dash["queue"])
     for row in dash["pages"][f"page-{META}"]["rows"].values():
@@ -923,3 +931,10 @@ def test_day_scoped_meta_ceiling_review_regressions() -> None:
     for row in page_view2["rows"].values():
         assert not ({override1, override2} & {i["id"] for i in row["items"]})
         assert not ({override1, override2} & {d["id"] for d in row["decisions"]})
+
+    # Explicit same-day lowering (including below the $525 default) replaces the active base immediately.
+    story("budget.ceiling", BUDGET, ceiling=400.0, source="auth-lower", day="2026-12-11")
+    assert ceiling(story.state, "meta", story.at) == pytest.approx(400.0)
+    story("task", meta_ask, brief="held at 400")
+    held_low = story.state[f"run-{story.state.seq}"]
+    assert held_low.held is not None and held_low.wait == until(BUDGET)

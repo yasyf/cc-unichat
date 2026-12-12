@@ -1735,6 +1735,7 @@ async def test_cli_spend_meta_applies_live_records_audit_and_refuses_non_operato
             json_out = await asyncio.to_thread(CliRunner().invoke, cli.main, ["spend", "--json"])
             shown_budget = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", "budget"])
             shown_raise = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", f"dec-{reply['seq']}.meta"])
+            listed_meta = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show", "lane-meta", "--list"])
             audit = await asyncio.to_thread(CliRunner().invoke, cli.main, ["log", "budget", "--kind", "budget.ceiling"])
             assert brief_out.exit_code == 0 and "  meta  $525.00 / $1,300.00" in brief_out.output
             assert json_out.exit_code == 0 and json.loads(json_out.output)["ceilings"]["meta"] == pytest.approx(
@@ -1742,11 +1743,13 @@ async def test_cli_spend_meta_applies_live_records_audit_and_refuses_non_operato
             )
             assert json.loads(shown_budget.output)["meta"] == pytest.approx(0.15)
             raise_doc = json.loads(shown_raise.output)
-            assert (raise_doc["day"], raise_doc["amount"], raise_doc["closed"]) == (
+            assert (raise_doc["lane"], raise_doc["day"], raise_doc["amount"], raise_doc["closed"]) == (
+                "lane-meta",
                 "2026-12-11",
                 1300.0,
                 "owner-card-4be6ff0",
             )
+            assert json.loads(listed_meta.output)[f"dec-{reply['seq']}.meta"] == "Raise closed"
             logged_rows = [json.loads(line) for line in audit.output.splitlines()]
             assert len(logged_rows) == 1 and logged_rows[0]["data"]["source"] == "owner-card-4be6ff0"
 
