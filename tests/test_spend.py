@@ -543,3 +543,409 @@ def test_lane_caps_give_each_lane_its_own_cap_so_lane_meta_runs_independently() 
     assert [e.data["about"] for e in effects if e.kind == "run.start" and e.data["lane"] == META] == ["task-91"]
     assert sorted(t.id for t in queued(story.state) if t.lane == META and t.ask == "ask-2") == ["task-92"]
     assert len([t for t in queued(story.state) if t.lane == "lane-1"]) == 1
+
+
+def _lose_by_deadline(story: Story, run_id: str) -> None:
+    while story.state[run_id].open:
+        story.at = story.state[run_id].wait.deadline
+        story("deadline.fired", run_id, deadline=story.at)
+
+
+def _new_impl(story: Story, ask_id: str, brief: str) -> str:
+    story("task", ask_id, brief=brief, role="implement", repo="o/r")
+    return max((r.id for r in story.state.live(Run) if r.role == "implement"), key=lambda i: int(i.split("-")[1]))
+
+
+def test_review_119553_exact_bound_offline_regressions(tmp_path: Path) -> None:
+    from cc_unichat.log import Log
+    from cc_unichat.spend import USAGE_V
+
+    # 1. $5 cumulative then two earlier distinct $3 reports => $6 (zero-delta evidence preserved on first $3).
+    s1 = Story()
+    lane(s1, 1)
+    s1("run.ended", "run-2", outcome="ok")
+    a1, b1, c1 = _new_impl(s1, "ask-1", "a"), _new_impl(s1, "ask-1", "b"), _new_impl(s1, "ask-1", "c")
+    s1("run.ended", a1, outcome="stopped")
+    s1("run.ended", b1, outcome="stopped")
+    s1("run.ended", c1, outcome="ok", dollars=5.0, tokens={"gem/input": 500}, session="bc-1", usage_v=USAGE_V)
+    assert summary(s1.state, s1.at)["dollars"] == pytest.approx(5.0)
+    s1("run.usage", a1, dollars=3.0, tokens={"gem/input": 300}, session="bc-1", usage_key="bc-1:cr-a")
+    assert s1.state[a1].dollars == 0.0 and s1.state[a1].usage and s1.state[a1].usage["p"]["bc-1:cr-a"][""] == 3.0
+    s1("run.usage", b1, dollars=3.0, tokens={"gem/input": 300}, session="bc-1", usage_key="bc-1:cr-b")
+    assert summary(s1.state, s1.at)["dollars"] == pytest.approx(6.0)
+    assert summary(s1.state, s1.at)["tokens"] == {"input": 600}
+
+    # 2. $5 cumulative on reporting run A, then A per-run $3 and other earlier B per-run $4 => $7 (and reversed).
+    for order in ("cum_a_b", "a_cum_b", "b_cum_a"):
+        s2 = Story()
+        lane(s2, 1)
+        s2("run.ended", "run-2", outcome="ok")
+        a2, b2 = _new_impl(s2, "ask-1", "a"), _new_impl(s2, "ask-1", "b")
+        if order == "cum_a_b":
+            s2("run.ended", a2, outcome="ok", dollars=5.0, tokens={"gem/input": 500}, session="bc-2", usage_v=USAGE_V)
+            s2("run.ended", b2, outcome="stopped")
+            s2("run.usage", a2, dollars=3.0, tokens={"gem/input": 300}, session="bc-2", usage_key="bc-2:cr-a")
+            s2("run.usage", b2, dollars=4.0, tokens={"gem/input": 400}, session="bc-2", usage_key="bc-2:cr-b")
+        elif order == "a_cum_b":
+            s2(
+                "run.ended",
+                a2,
+                outcome="ok",
+                dollars=3.0,
+                tokens={"gem/input": 300},
+                session="bc-2",
+                usage_key="bc-2:cr-a",
+            )
+            s2("run.ended", b2, outcome="stopped")
+            s2("run.usage", a2, dollars=5.0, tokens={"gem/input": 500}, session="bc-2")
+            s2("run.usage", b2, dollars=4.0, tokens={"gem/input": 400}, session="bc-2", usage_key="bc-2:cr-b")
+        else:
+            s2(
+                "run.ended",
+                b2,
+                outcome="ok",
+                dollars=4.0,
+                tokens={"gem/input": 400},
+                session="bc-2",
+                usage_key="bc-2:cr-b",
+            )
+            s2("run.ended", a2, outcome="ok", dollars=5.0, tokens={"gem/input": 500}, session="bc-2", usage_v=USAGE_V)
+            s2("run.usage", a2, dollars=3.0, tokens={"gem/input": 300}, session="bc-2", usage_key="bc-2:cr-a")
+        assert summary(s2.state, s2.at)["dollars"] == pytest.approx(7.0), order
+        assert summary(s2.state, s2.at)["tokens"] == {"input": 700}, order
+
+    # 3. $5 cumulative then admit X (fresh, cap-held, and run.held retry) then cumulative $6 and X $4 => $9 (and rev).
+    for mode in ("fresh", "fresh_rev", "cap_held", "run_held_after", "run_held_before"):
+        s3 = Story()
+        caps = 1 if mode == "cap_held" else 4
+        ceilings = {"0": 10.0, "1": 10.0, "2": 5.0 if mode.startswith("run_held") else 100.0}
+        s3("budget.configured", BUDGET, ceilings=ceilings, meta=0.15, zone=NY, caps=caps)
+        lane(s3, 1)
+        s3("run.ended", "run-3", outcome="ok")
+        a3 = _new_impl(s3, "ask-2", "a")
+        if mode == "cap_held":
+            s3("task", "ask-2", brief="x", role="implement", repo="o/r")
+            tb = max((t.id for t in s3.state.live(Task) if t.role == "implement"), key=lambda i: int(i.split("-")[1]))
+            x3 = f"run-{s3.state.seq}"
+            s3.state = s3.state.put(Run(id=x3, wait=OWNER, role="implement", about=tb, lane="lane-1"))
+            s3("run.held", x3, run=x3, role="implement", about=tb, lane="lane-1")
+            assert s3.state[x3].held is not None and s3.state[x3].admitted is None
+            s3("run.ended", a3, outcome="ok", dollars=5.0, tokens={"gem/input": 500}, session="bc-3", usage_v=USAGE_V)
+            assert s3.state[x3].held is None and s3.state[x3].admitted == s3.state.seq
+        elif mode == "run_held_after":
+            x3 = _new_impl(s3, "ask-2", "x")
+            early_admit = s3.state[x3].admitted
+            assert early_admit is not None
+            s3("run.ended", a3, outcome="ok", dollars=5.0, tokens={"gem/input": 500}, session="bc-3", usage_v=USAGE_V)
+            s3("run.held", x3, run=x3, role="implement", about=s3.state[x3].about, lane="lane-1")
+            assert s3.state[x3].held is not None and s3.state[x3].admitted is None
+            s3("budget.configured", BUDGET, ceilings={"0": 10.0, "1": 10.0, "2": 100.0}, meta=0.15, zone=NY, caps=4)
+            assert s3.state[x3].held is None and s3.state[x3].admitted > early_admit
+        elif mode == "run_held_before":
+            x3 = _new_impl(s3, "ask-2", "x")
+            early_admit = s3.state[x3].admitted
+            assert early_admit is not None
+            s3("run.alive", a3, offset=1, dollars=5.0, tokens={"gem/input": 500}, session="bc-3", usage_v=USAGE_V)
+            s3("run.held", x3, run=x3, role="implement", about=s3.state[x3].about, lane="lane-1")
+            assert s3.state[x3].held is not None and s3.state[x3].admitted is None
+            s3("run.ended", a3, outcome="ok", dollars=5.0, tokens={"gem/input": 500}, session="bc-3", usage_v=USAGE_V)
+            s3("budget.configured", BUDGET, ceilings={"0": 10.0, "1": 10.0, "2": 100.0}, meta=0.15, zone=NY, caps=4)
+            assert s3.state[x3].held is None and s3.state[x3].admitted > early_admit
+        else:
+            s3("run.ended", a3, outcome="ok", dollars=5.0, tokens={"gem/input": 500}, session="bc-3", usage_v=USAGE_V)
+            x3 = _new_impl(s3, "ask-2", "x")
+        if mode == "fresh_rev":
+            s3(
+                "run.ended",
+                x3,
+                outcome="ok",
+                dollars=4.0,
+                tokens={"gem/input": 400},
+                session="bc-3",
+                usage_key="bc-3:cr-x",
+            )
+            s3("run.usage", a3, dollars=6.0, tokens={"gem/input": 600}, session="bc-3")
+        else:
+            s3("run.usage", a3, dollars=6.0, tokens={"gem/input": 600}, session="bc-3")
+            s3(
+                "run.ended",
+                x3,
+                outcome="ok",
+                dollars=4.0,
+                tokens={"gem/input": 400},
+                session="bc-3",
+                usage_key="bc-3:cr-x",
+            )
+        assert summary(s3.state, s3.at)["dollars"] == pytest.approx(9.0), mode
+        assert summary(s3.state, s3.at)["tokens"] == {"input": 900}, mode
+
+    # 3b. Duplicate provider run key reported across two distinct Run subjects deduplicates and only adds growth.
+    sd = Story()
+    lane(sd, 1)
+    sd("run.ended", "run-2", outcome="ok")
+    da, db_r = _new_impl(sd, "ask-1", "da"), _new_impl(sd, "ask-1", "db")
+    sd("run.ended", da, outcome="ok", dollars=3.0, tokens={"gem/input": 300}, session="bc-d", usage_key="bc-d:cr-1")
+    sd("run.ended", db_r, outcome="ok", dollars=3.0, tokens={"gem/input": 300}, session="bc-d", usage_key="bc-d:cr-1")
+    assert summary(sd.state, sd.at)["dollars"] == pytest.approx(3.0) and summary(sd.state, sd.at)["tokens"] == {
+        "input": 300
+    }
+    sd("run.usage", db_r, dollars=4.0, tokens={"gem/input": 400}, session="bc-d", usage_key="bc-d:cr-1")
+    assert summary(sd.state, sd.at)["dollars"] == pytest.approx(4.0) and summary(sd.state, sd.at)["tokens"] == {
+        "input": 400
+    }
+
+    # 4. A $0.30 progress lost (day 1), B $0.50 progress open, A late cumulative $1.40 (day 2), B lost => $1.40!
+    day1 = datetime(2026, 11, 17, 23, 0, tzinfo=ZoneInfo(NY)).timestamp()
+    day2 = datetime(2026, 11, 18, 0, 5, tzinfo=ZoneInfo(NY)).timestamp()
+    s4 = Story()
+    s4.at = day1
+    s4("budget.configured", BUDGET, ceilings=DEFAULT["ceilings"], meta=0.15, zone=NY)
+    lane(s4, 1)
+    s4("run.ended", "run-3", outcome="ok")
+    s4("task", "ask-2", brief="a")
+    ra4 = next(r.id for r in s4.state.live(Run) if r.role == "builder")
+    s4("run.started", ra4, stream="/s/a.jsonl", pid=11, host="m-1", workspace="w-1")
+    s4("run.alive", ra4, offset=5, dollars=0.30, tokens={"opus/input": 30}, session="s-4", usage_v=USAGE_V)
+    _lose_by_deadline(s4, ra4)
+    a4_finished = s4.state[ra4].finished
+    assert s4.state[ra4].outcome == "lost" and s4.state[ra4].session is None
+    assert run.warm(s4.state, s4.state[ra4].about, s4.at) is None
+    rb4 = next(r.id for r in s4.state.live(Run) if r.about == s4.state[ra4].about)
+    s4.at = day2
+    s4("run.started", rb4, stream="/s/b.jsonl", pid=12, host="m-1", workspace="w-1")
+    s4("run.alive", rb4, offset=5, dollars=0.50, tokens={"opus/input": 50}, session="s-4", usage_v=USAGE_V)
+    s4("run.usage", ra4, dollars=1.40, tokens={"opus/input": 140}, session="s-4", model="opus")
+    assert s4.state[ra4].finished == a4_finished and s4.state[ra4].session is None and s4.state[ra4].outcome == "lost"
+    assert s4.state[ra4].dollars == pytest.approx(0.90) and s4.state[rb4].dollars == pytest.approx(0.50)
+    _lose_by_deadline(s4, rb4)
+    assert s4.state[ra4].dollars + s4.state[rb4].dollars == pytest.approx(1.40)
+    assert s4.state[ra4].tokens["opus/input"] + s4.state[rb4].tokens["opus/input"] == 140
+    assert summary(s4.state, day1)["dollars"] == pytest.approx(0.90)
+    assert summary(s4.state, day2)["dollars"] == pytest.approx(0.50)
+
+    # 4b. Open provisional progress $2.00 on B never suppresses A's authoritative cumulative $1.40 when B settles lower.
+    s4b = Story()
+    lane(s4b, 1)
+    s4b("run.ended", "run-2", outcome="ok")
+    s4b("task", "ask-1", brief="a")
+    ra4b = next(r.id for r in s4b.state.live(Run) if r.role == "builder")
+    s4b("run.started", ra4b, stream="/s/a.jsonl", pid=11, host="m-1", workspace="w-1")
+    s4b("run.alive", ra4b, offset=5, dollars=0.30, tokens={"opus/input": 30}, session="s-4b", usage_v=USAGE_V)
+    _lose_by_deadline(s4b, ra4b)
+    rb4b = next(r.id for r in s4b.state.live(Run) if r.about == s4b.state[ra4b].about)
+    s4b("run.alive", rb4b, offset=5, dollars=2.00, tokens={"opus/input": 200}, session="s-4b", usage_v=USAGE_V)
+    s4b("run.usage", ra4b, dollars=1.40, tokens={"opus/input": 140}, session="s-4b")
+    assert s4b.state[ra4b].dollars == pytest.approx(0.30) and s4b.state[ra4b].usage["c"]
+    s4b("run.ended", rb4b, outcome="ok", dollars=0.50, tokens={"opus/input": 50}, session="s-4b", usage_key="s-4b:b")
+    assert s4b.state[ra4b].dollars + s4b.state[rb4b].dollars == pytest.approx(1.40)
+    assert s4b.state[ra4b].tokens["opus/input"] + s4b.state[rb4b].tokens["opus/input"] == 140
+
+    # 5. A $3/300 then B progress $2/200 then cumulative $5 without tokens => 500 tokens (all variants + rebuild).
+    for a_mode, end_tokens in (
+        ("per_run", None),
+        ("per_run", {}),
+        ("cumulative", None),
+        ("cumulative", {}),
+    ):
+        db = tmp_path / f"reg5-{a_mode}-{end_tokens is not None}.db"
+        log, st, now = Log(db), State(), 100.0
+
+        def step(kind: str, sub: str, data: dict[str, object]) -> None:
+            nonlocal st
+            st, _ = log.append(st, now, kind, sub, data)
+
+        step("owner.said", "C1/1.0", {"text": "work", "channel": "C1"})
+        step("judge.answered", "ask-1", {"question": "route", "lane": "lane-1", "channel": "C1"})
+        step("run.ended", "run-2", {"outcome": "ok"})
+        step("task", "ask-1", {"brief": "a"})
+        ra = next(r.id for r in st.live(Run) if r.role == "builder")
+        a_end: dict[str, object] = {
+            "outcome": "ok",
+            "dollars": 3.0,
+            "tokens": {"m/input": 300},
+            "session": "s-5",
+            "usage_v": USAGE_V,
+        }
+        if a_mode == "per_run":
+            a_end["usage_key"] = "s-5:cr-a"
+        step("run.ended", ra, a_end)
+        step("task", "ask-1", {"brief": "b"})
+        rb = next(r.id for r in st.live(Run) if r.role == "builder")
+        step(
+            "run.alive",
+            rb,
+            {"offset": 5, "dollars": 2.0, "tokens": {"m/input": 200}, "session": "s-5", "usage_v": USAGE_V},
+        )
+        b_end: dict[str, object] = {"outcome": "ok", "dollars": 5.0, "session": "s-5", "usage_v": USAGE_V}
+        if end_tokens is not None:
+            b_end["tokens"] = end_tokens
+        step("run.ended", rb, b_end)
+        log.db.close()
+        for rebuild in (False, True):
+            reopened = Log(db)
+            try:
+                got = reopened.replay(rebuild=rebuild)
+                shown = summary(got, now)
+                assert shown["dollars"] == pytest.approx(5.0), (a_mode, end_tokens, rebuild)
+                assert shown["tokens"] == {"input": 500}, (a_mode, end_tokens, rebuild)
+            finally:
+                reopened.db.close()
+
+
+def test_randomized_usage_sequences_match_exact_lower_bound_oracle_and_replay(tmp_path: Path) -> None:
+    import random
+
+    from cc_unichat.log import Log
+    from cc_unichat.spend import USAGE_V, usage_update
+
+    tok_keys = ("m/input", "m/output")
+    for seed in range(100):
+        rng = random.Random(seed)
+        db = tmp_path / f"fuzz-{seed}.db"
+        log, st, now = Log(db), State(), 1000.0
+
+        def step(kind: str, sub: str, data: dict[str, object]) -> int:
+            nonlocal st
+            st, _ = log.append(st, now, kind, sub, data)
+            return st.seq
+
+        step("budget.configured", BUDGET, DEFAULT | {"caps": 8})
+        step("owner.said", "C1/1.0", {"text": "work", "channel": "C1"})
+        step("judge.answered", "ask-2", {"question": "route", "lane": "lane-1", "channel": "C1"})
+        step("run.ended", "run-3", {"outcome": "ok"})
+
+        runs: list[str] = []
+        admit_map: dict[str, int] = {}
+        # Ground-truth evidence: per_ev[run_id][pk][metric] = val; cum_ev = [(seq, {metric: val})]
+        per_ev: dict[str, dict[str, dict[str, float]]] = {}
+        cum_ev: list[tuple[int, dict[str, float]]] = []
+        closed_snap: dict[str, tuple[str | None, str | None, float | None, str | None]] = {}
+        prov_keys: dict[str, str] = {}
+
+        def oracle_bound(metric: str) -> float:
+            agg: dict[str, tuple[int, float]] = {}
+            for rid, pmap in per_ev.items():
+                a = admit_map[rid]
+                for pk, vals in pmap.items():
+                    if (v := vals.get(metric, 0.0)) > 0:
+                        oa, ov = agg.get(pk, (a, 0.0))
+                        agg[pk] = (min(oa, a), max(ov, v))
+            base = sum(v for _, v in agg.values())
+            terms = [
+                t + sum(v for a, v in agg.values() if a >= s) for s, row in cum_ev if (t := row.get(metric, 0.0)) > 0
+            ]
+            return max([base, *terms])
+
+        for _ in range(30):
+            open_runs = [r for r in runs if st[r].open]
+            closed_runs = [r for r in runs if not st[r].open]
+            choices = ["admit"] if len(runs) < 6 else []
+            if open_runs:
+                choices += ["alive", "end_per", "end_cum", "end_lost"]
+            if closed_runs:
+                choices += ["late_per", "late_cum", "late_per", "late_cum"]
+            act = rng.choice(choices)
+            if act == "admit":
+                step("task", "ask-2", {"brief": f"t-{len(runs)}", "role": "implement", "repo": "o/r"})
+                rid = max((r.id for r in st.live(Run) if r.role == "implement"), key=lambda i: int(i.split("-")[1]))
+                if rng.random() < 0.25:
+                    step("run.held", rid, {"run": rid, "role": "implement", "about": st[rid].about, "lane": "lane-1"})
+                runs.append(rid)
+                admit_map[rid] = st[rid].admitted
+                per_ev[rid] = {}
+                prov_keys[rid] = f"bc-f:cr-{len(runs)}"
+                continue
+            d_val = rng.choice([0.0, 0.5, 1.0, 2.0, 3.0, 5.0, 7.0])
+            t_vals = {k: rng.choice([0, 50, 100, 200, 300, 500]) for k in tok_keys if rng.random() < 0.75}
+            pos_m: dict[str, float] = {k: v for k, v in t_vals.items() if v > 0}
+            if d_val > 0:
+                pos_m[""] = d_val
+            if act == "alive":
+                rid = rng.choice(open_runs)
+                step(
+                    "run.alive",
+                    rid,
+                    {"offset": st.seq, "dollars": d_val, "tokens": t_vals, "session": "bc-f", "usage_v": USAGE_V},
+                )
+                if pos_m:
+                    pk = next(iter(per_ev[rid])) if len(per_ev[rid]) == 1 else rid
+                    row = per_ev[rid].setdefault(pk, {})
+                    for k, v in pos_m.items():
+                        row[k] = max(row.get(k, 0.0), v)
+            elif act == "end_lost":
+                rid = rng.choice(open_runs)
+                step("run.ended", rid, {"outcome": "lost", "result": "lost: gone"})
+                r = st[rid]
+                closed_snap[rid] = (r.outcome, r.result, r.finished, r.session)
+            elif act in ("end_per", "end_cum"):
+                rid = rng.choice(open_runs)
+                payload: dict[str, object] = {"outcome": "ok", "dollars": d_val, "session": "bc-f", "usage_v": USAGE_V}
+                if t_vals or rng.random() < 0.5:
+                    payload["tokens"] = t_vals
+                if act == "end_per":
+                    payload["usage_key"] = prov_keys[rid]
+                ev_seq = step("run.ended", rid, payload)
+                if pos_m:
+                    if rid in per_ev[rid]:
+                        left = {k: v for k, v in per_ev[rid].pop(rid).items() if k not in pos_m}
+                        if left:
+                            per_ev[rid][rid] = left
+                    if act == "end_per":
+                        pk = prov_keys[rid]
+                        if rid in per_ev[rid]:
+                            old = per_ev[rid].pop(rid)
+                            dst = per_ev[rid].setdefault(pk, {})
+                            for k, v in old.items():
+                                dst[k] = max(dst.get(k, 0.0), v)
+                        dst = per_ev[rid].setdefault(pk, {})
+                        for k, v in pos_m.items():
+                            dst[k] = max(dst.get(k, 0.0), v)
+                    else:
+                        cum_ev.append((ev_seq, dict(pos_m)))
+                r = st[rid]
+                closed_snap[rid] = (r.outcome, r.result, r.finished, r.session)
+            else:
+                rid = rng.choice(closed_runs)
+                before_d, before_t = st[rid].dollars, dict(st[rid].tokens)
+                payload = {"dollars": d_val, "session": "bc-f"}
+                if t_vals:
+                    payload["tokens"] = t_vals
+                if act == "late_per":
+                    payload["usage_key"] = prov_keys[rid]
+                ev_seq = step("run.usage", rid, payload)
+                if pos_m:
+                    if act == "late_per":
+                        pk = prov_keys[rid]
+                        if rid in per_ev[rid]:
+                            old = per_ev[rid].pop(rid)
+                            dst = per_ev[rid].setdefault(pk, {})
+                            for k, v in old.items():
+                                dst[k] = max(dst.get(k, 0.0), v)
+                        dst = per_ev[rid].setdefault(pk, {})
+                        for k, v in pos_m.items():
+                            dst[k] = max(dst.get(k, 0.0), v)
+                    else:
+                        cum_ev.append((ev_seq, dict(pos_m)))
+                # Closed run never reopens, never alters identity/time/outcome, never decreases recorded charges.
+                r = st[rid]
+                assert not r.open and (r.outcome, r.result, r.finished, r.session) == closed_snap[rid]
+                assert r.dollars >= before_d - 1e-12
+                for k, v in before_t.items():
+                    assert r.tokens.get(k, 0) >= v
+                # Repeating exact same late report immediately is a no-op.
+                assert usage_update(st, st[rid], payload, st.seq + 1, late=True) is None
+
+            assert sum(st[r].dollars for r in runs) == pytest.approx(oracle_bound("")), (seed, act)
+            for tk in tok_keys:
+                assert sum(st[r].tokens.get(tk, 0) for r in runs) == int(oracle_bound(tk)), (seed, act, tk)
+
+        log.db.close()
+        for rebuild in (False, True):
+            reopened = Log(db)
+            try:
+                got = reopened.replay(rebuild=rebuild)
+                assert sum(got[r].dollars for r in runs) == pytest.approx(oracle_bound("")), (seed, rebuild)
+                for tk in tok_keys:
+                    assert sum(got[r].tokens.get(tk, 0) for r in runs) == int(oracle_bound(tk)), (seed, rebuild, tk)
+            finally:
+                reopened.db.close()

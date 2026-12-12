@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, clock, log, reduce, run, web
+from cc_unichat import cli, clock, log, reduce, run, spend, web
 from cc_unichat.changes import Approval, Change, PastQueue
 from cc_unichat.context import Pending
 from cc_unichat.curate import Curation
@@ -1475,3 +1475,172 @@ def test_dropped_lane_canvas_fields_and_historical_canvas_events_load_replay_and
     assert rebuilt.defects == {"effect.failed:canvas": 2}
     assert rebuilt["page-lane-a"].title == "Ship it" and rebuilt["dec-5"].open and rebuilt["post-5"].ref
     assert len(Log(db_path).events()) == 11
+
+
+def test_historical_usage_and_legacy_negative_charges_are_preserved_without_inference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "legacy-usage.db"
+    events, state = Log(db_path), State()
+    state, _ = events.append(state, 1.0, "owner.said", "C1/1.0", {"text": "work", "channel": "C1"})
+    state, _ = events.append(
+        state, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    # Historical unversioned events: negative resumed delta, missing-tokens non-dedup, lower final than alive, stale.
+    state, _ = events.append(
+        state,
+        3.0,
+        "run.ended",
+        "run-2",
+        {"outcome": "ok", "dollars": 2.0, "tokens": {"opus/input": 200}, "session": "s-neg"},
+    )
+    state, _ = events.append(state, 4.0, "task", "ask-1", {"brief": "neg", "role": "operator"})
+    r_neg = next(r.id for r in state.live(Run) if r.role == "operator")
+    state, _ = events.append(
+        state,
+        5.0,
+        "run.ended",
+        r_neg,
+        {"outcome": "ok", "dollars": 1.5, "tokens": {"opus/input": 150}, "session": "s-neg"},
+    )
+    assert state[r_neg].dollars == pytest.approx(-0.5) and state[r_neg].tokens == {"opus/input": -50}
+
+    state, _ = events.append(state, 6.0, "task", "ask-1", {"brief": "notok", "role": "operator"})
+    r_notok = next(r.id for r in state.live(Run) if r.role == "operator")
+    state, _ = events.append(state, 7.0, "run.ended", r_notok, {"outcome": "ok", "dollars": 3.0, "session": "s-neg"})
+    assert state[r_notok].dollars == pytest.approx(3.0)
+
+    state, _ = events.append(state, 8.0, "task", "ask-1", {"brief": "lower", "role": "operator"})
+    r_low = next(r.id for r in state.live(Run) if r.role == "operator")
+    state, _ = events.append(state, 8.5, "run.alive", r_low, {"dollars": 1.5, "tokens": {"opus/input": 150}})
+    state, _ = events.append(
+        state, 9.0, "run.ended", r_low, {"outcome": "ok", "dollars": 1.2, "tokens": {"opus/input": 120}}
+    )
+    state, _ = events.append(state, 9.5, "run.alive", r_low, {"dollars": 9.9, "tokens": {"opus/input": 999}})
+    state, _ = events.append(
+        state, 9.6, "run.ended", r_low, {"outcome": "lost", "dollars": 9.9, "tokens": {"opus/input": 999}}
+    )
+    assert state[r_low].dollars == pytest.approx(1.2) and state[r_low].tokens == {"opus/input": 120}
+
+    # Review 127689: A ends missing usage, B same agent closes pre-upgrade with $5 agent total including A.
+    state, _ = events.append(state, 10.0, "task", "ask-1", {"brief": "old a", "role": "implement", "repo": "o/r"})
+    run_a = next(r.id for r in state.live(Run) if r.role == "implement")
+    state, _ = events.append(state, 11.0, "run.ended", run_a, {"outcome": "stopped"})
+    state, _ = events.append(state, 12.0, "task", "ask-1", {"brief": "old b", "role": "implement", "repo": "o/r"})
+    run_b = next(r.id for r in state.live(Run) if r.role == "implement")
+    state, _ = events.append(
+        state,
+        13.0,
+        "run.ended",
+        run_b,
+        {"outcome": "ok", "dollars": 5.0, "tokens": {"gem/input": 500}, "session": "bc-old"},
+    )
+
+    # Strip new fields from saved state & schema to simulate pre-upgrade DB.
+    raw_schema = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    for field_name in ("admitted", "usage"):
+        raw_schema["Run"].pop(field_name)
+    events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(raw_schema),))
+    for rid in ("run-2", r_neg, r_notok, r_low, run_a, run_b):
+        raw_run = json.loads(events.db.execute("select data from subjects where id = ?", (rid,)).fetchone()[0])
+        for field_name in ("admitted", "usage"):
+            raw_run.pop(field_name, None)
+        events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_run), rid))
+    events.db.close()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        reopened = Log(db_path)
+        loaded = reopened.replay()
+        assert loaded[r_neg].dollars == pytest.approx(-0.5) and loaded[r_neg].tokens == {"opus/input": -50}
+        assert loaded[r_notok].dollars == pytest.approx(3.0) and loaded[r_low].dollars == pytest.approx(1.2)
+        assert loaded[run_a].admitted is None and loaded[run_b].admitted is None and loaded[run_b].usage is None
+        reopened.db.close()
+
+    # Full rebuild of historical log retains every exact legacy charge, including negative amounts.
+    rebuilt_hist = Log(db_path)
+    try:
+        full = rebuilt_hist.replay(rebuild=True)
+        assert full["run-2"].dollars == pytest.approx(2.0) and full["run-2"].tokens == {"opus/input": 200}
+        assert full[r_neg].dollars == pytest.approx(-0.5) and full[r_neg].tokens == {"opus/input": -50}
+        assert full[r_notok].dollars == pytest.approx(3.0)
+        assert full[r_low].dollars == pytest.approx(1.2) and full[r_low].tokens == {"opus/input": 120}
+        assert full[run_b].dollars == pytest.approx(5.0) and full[run_b].usage is None
+    finally:
+        rebuilt_hist.db.close()
+
+    # Post-upgrade prospective events: legacy row sum acts as one cumulative point at latest legacy admission.
+    live = Log(db_path)
+    state = live.replay()
+    # Late versioned $3 per-run on earlier run_a leaves $5 (NOT $8), while retaining zero-delta evidence.
+    late_a = {"dollars": 3.0, "tokens": {"gem/input": 300}, "session": "bc-old", "usage_key": "bc-old:cr-a"}
+    assert spend.usage_update(state, state[run_a], late_a, state.seq + 1, late=True) is not None
+    state, _ = live.append(state, 14.0, "run.usage", run_a, late_a)
+    assert state[run_a].dollars == 0.0 and state[run_a].tokens == {}
+    assert state[run_a].usage and state[run_a].usage["p"]["bc-old:cr-a"] == {"": 3.0, "gem/input": 300}
+    assert state[run_a].dollars + state[run_b].dollars == pytest.approx(5.0)
+    assert spend.usage_update(state, state[run_a], late_a, state.seq + 1, late=True) is None
+    # New prospective per-run run_c ($0.60) admitted AFTER legacy run_b adds +$0.60 -> $5.60 / 560.
+    state, _ = live.append(state, 15.0, "task", "ask-1", {"brief": "new c", "role": "implement", "repo": "o/r"})
+    run_c = next(r.id for r in state.live(Run) if r.role == "implement")
+    state, _ = live.append(
+        state,
+        16.0,
+        "run.ended",
+        run_c,
+        {
+            "outcome": "ok",
+            "dollars": 0.60,
+            "tokens": {"gem/input": 60},
+            "session": "bc-old",
+            "usage_key": "bc-old:cr-c",
+        },
+    )
+    assert state[run_c].dollars == pytest.approx(0.60) and state[run_c].tokens == {"gem/input": 60}
+    assert state[run_a].dollars + state[run_b].dollars + state[run_c].dollars == pytest.approx(5.60)
+    # Dominated late usage directly on legacy negative row r_neg is a complete no-op and preserves its legacy values.
+    assert (
+        spend.usage_update(
+            state,
+            state[r_neg],
+            {"dollars": 4.0, "tokens": {"opus/input": 120}, "session": "s-neg"},
+            state.seq + 1,
+            late=True,
+        )
+        is None
+    )
+    # Resumed prospective cumulative on s-neg (legacy net = 2.0 - 0.5 + 3.0 = 4.5, tokens = 150):
+    # $4.00 / 120 charges $0 (never negative); $5.25 / 225 charges +$0.75 / +75 -> total $5.25 / 225.
+    state, _ = live.append(state, 17.0, "task", "ask-1", {"brief": "res1", "role": "operator"})
+    r_res1 = next(r.id for r in state.live(Run) if r.role == "operator")
+    state, _ = live.append(
+        state,
+        18.0,
+        "run.ended",
+        r_res1,
+        {"outcome": "ok", "dollars": 4.0, "tokens": {"opus/input": 120}, "session": "s-neg", "usage_v": 2},
+    )
+    assert state[r_res1].dollars == 0.0 and state[r_res1].tokens == {}
+    state, _ = live.append(state, 19.0, "task", "ask-1", {"brief": "res2", "role": "operator"})
+    r_res2 = next(r.id for r in state.live(Run) if r.role == "operator")
+    state, _ = live.append(
+        state,
+        20.0,
+        "run.ended",
+        r_res2,
+        {"outcome": "ok", "dollars": 5.25, "tokens": {"opus/input": 225}, "session": "s-neg", "usage_v": 2},
+    )
+    assert state[r_res2].dollars == pytest.approx(0.75) and state[r_res2].tokens == {"opus/input": 75}
+    live.db.close()
+
+    for rebuild in (False, True):
+        chk = Log(db_path)
+        try:
+            got = chk.replay(rebuild=rebuild)
+            assert got[r_neg].dollars == pytest.approx(-0.5) and got[r_neg].tokens == {"opus/input": -50}
+            assert got[run_a].dollars == 0.0 and got[run_b].dollars == pytest.approx(5.0)
+            assert got[run_a].usage and got[run_a].usage["p"]["bc-old:cr-a"] == {"": 3.0, "gem/input": 300}
+            assert got[run_c].dollars == pytest.approx(0.60)
+            assert got[r_res1].dollars == 0.0 and got[r_res2].dollars == pytest.approx(0.75)
+        finally:
+            chk.db.close()
