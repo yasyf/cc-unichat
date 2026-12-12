@@ -9,11 +9,13 @@ from dataclasses import replace
 from typing import Any
 
 from . import hosts, reduce
-from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, latest_run, parse_json, seq
+from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, parse_json, seq
 from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n```", re.S)
+VERDICT_RE = re.compile(r"```json:ccu-verdict[ \t]*\r?\n(.*?)\r?\n```", re.S)
+VERDICT_KEYS = frozenset(("passed", "reasons"))
+VERDICT_HINT = 'Return a ```json:ccu-verdict``` block: {"passed": true} or {"passed": false, "reasons": ["..."]}.'
 TASK_ROLES = frozenset(r for r in PROFILES["role"] if r not in ("owner", "side"))
 FORBIDDEN_REV = frozenset({"owner", "side", "parent", JOB})
 TOP_KEYS = frozenset("deliverable items kinds limits".split())
@@ -30,16 +32,10 @@ STARTED_EDIT_KEYS = STARTED_KIND_KEYS | frozenset(("id", "priority"))
 RESERVED_NEEDS = frozenset(
     "after always_after pool_limit command host ref yield for yielded_run follow fyi done cleanup_for unresolved "
     "external_cloud drive item node order round reworks max_rework block_successors gate children checks review "
-    "criteria check_id work fp isolated fence_seq failures history advised verdict stale_upstreams kind kind_revision "
+    "criteria check_id work fp fence_seq failures history advised stale_upstreams kind kind_revision "
     "spec overrides resources teardown produces card doc research verify limits agent_id steer dropped".split()
 )
 DEFAULT_REWORK, MAX_REWORK, DEAD = 2, 5, frozenset(("stopped", "failed", "rejected"))
-ARTIFACT_KEYS = frozenset("path ref uri digest content text data files format media_type".split())
-FORBIDDEN_VERIFIER = frozenset(
-    "thought_trail reasoning chain_of_thought scratchpad transcript stream earlier_runs progress result session "
-    "brief ledger editorial instructions coordinator_notes notes events projection rulings lineage open tasks runs "
-    "deliverables advances pick words".split()
-)
 RUNTIME_NEEDS = ("reworks", "failures", "history", "fence_seq", "stale_upstreams", "yielded_run")
 MUTABLE_NEEDS = ("criteria", "pool_limit", "limits", "spec")
 Chk = Callable[..., bool]
@@ -90,63 +86,29 @@ def ask_works(subjects: Mapping[str, Subject], ask_id: str) -> list[Task]:
     return sorted(ws, key=lambda t: (t.needs.get("order", 0), seq(t.id), t.id))
 
 
-def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
-    """Build isolated reviewer input: artifact, criteria, and check results only."""
-    wid = review_task.needs.get("work") or ""
-    work, last = state.subjects.get(wid), latest_run(state, wid)
-    raw: Any = last.result if last else None
-    if isinstance(raw, str) and (parsed := parse_json(raw)):
-        raw = parsed
-    art = raw
-    if isinstance(raw, Mapping):
-        kept = {str(k): walk(v, FORBIDDEN_VERIFIER) for k, v in raw.items() if str(k) in ARTIFACT_KEYS}
-        art = kept or walk(raw, FORBIDDEN_VERIFIER)
-    chks = []
-    if isinstance(work, Task):
-        for c in reduce.child_nodes(state, work):
-            if c.needs.get("node") == "check":
-                r = latest_run(state, c.id)
-                chks.append(
-                    {"id": c.needs.get("check_id", c.id), "outcome": c.outcome, "result": r.result if r else c.why}
-                )
-    fmt = {"passed": True, "criteria": {"<id>": {"passed": True, "evidence": "<concrete evidence>"}}}
-    crit = walk(review_task.needs.get("criteria") or [], FORBIDDEN_VERIFIER)
-    return {"artifact": art, "criteria": crit, "verdict_format": fmt} | ({"checks": chks} if chks else {})
+def review_brief(item: str, criteria: Sequence[Mapping[str, Any]]) -> str:
+    head = (
+        [f"Review {item} against criteria:", *(f"- {c['id']}: {c['text']}" for c in criteria)]
+        if criteria
+        else [f"Review {item}."]
+    )
+    return "\n".join([*head, VERDICT_HINT])
 
 
-def evaluate_verdict(
-    review_task: Task, data: Mapping[str, Any], body: str | None
-) -> tuple[bool, bool, str, list[dict[str, Any]]]:
-    """Validate structured independent reviewer verdict; never treat plain text as passing."""
-
-    def row(cid: str, st: str, d: str) -> dict[str, Any]:
-        return {"id": cid, "kind": "review", "status": st, "detail": d}
-
-    v = data.get("verdict") if isinstance(data.get("verdict"), Mapping) else None
-    if v is None and body:
-        p = parse_json(m.group(1).strip() if (m := VERDICT_RE.search(body)) else body.strip())
-        v = p if isinstance(p.get("criteria"), Mapping) or "passed" in p else None
-    crit = review_task.needs.get("criteria") or ()
-    if not isinstance(v, Mapping):
-        msg = f"missing verdict for {', '.join(c['id'] for c in crit) or 'review'}"
-        return False, False, msg, [row("review", "missing_evidence", msg)]
-    got = v.get("criteria") if isinstance(v.get("criteria"), Mapping) else {}
-    fallback = [("review", {"passed": v.get("passed"), "evidence": v.get("summary") or v.get("evidence")})]
-    fails = []
-    for cid, e in [(c["id"], got.get(c["id"])) for c in crit] or fallback:
-        ev = str(e.get("evidence") or "").strip() if isinstance(e, Mapping) else ""
-        if not isinstance(e, Mapping) or type(e.get("passed")) is not bool:
-            fails.append(row(cid, "missing_evidence", f"missing verdict {cid}"))
-        elif len(ev.split()) < 2 and (e["passed"] or crit):
-            fails.append(row(cid, "missing_evidence", f"missing evidence {cid}"))
-        elif not e["passed"]:
-            fails.append(row(cid, "failed", ev or "review rejected"))
-    if crit and not fails and v.get("passed") is False:
-        fails.append(row("review", "failed", str(v.get("summary") or "rejected")))
-    if not fails:
-        return True, False, str(v.get("summary") or "review passed"), []
-    reworkable = all(f["status"] != "missing_evidence" for f in fails)
-    return False, reworkable, "; ".join(f"{f['id']} ({f['status']}): {f['detail']}" for f in fails)[:500], fails
+def parse_verdict(body: str | None) -> tuple[str, list[str]]:
+    """Parse a single pass or fail-with-reasons verdict block; never treat plain text as passing."""
+    if not body:
+        return "invalid", []
+    matches = list(VERDICT_RE.finditer(body))
+    v = parse_json(matches[-1].group(1).strip() if matches else body.strip())
+    if not v or not set(v) <= VERDICT_KEYS or type(passed := v.get("passed")) is not bool:
+        return "invalid", []
+    reasons = v.get("reasons")
+    if passed:
+        return ("pass", []) if reasons in (None, []) else ("invalid", [])
+    if not (isinstance(reasons, list) and reasons and all(text(r) for r in reasons)):
+        return "invalid", []
+    return "fail", [r.strip() for r in reasons]
 
 
 def parse_items(raw_items: Any, chk: Chk, *, allow_empty: bool = False) -> list[tuple[str, Mapping[str, Any]]]:
@@ -235,7 +197,7 @@ def validate_fields(
         want_rev = chk(False, loc, "verify must be true or reviewer role string")
     review = None
     if want_rev and chk(rrole in PROFILES["role"] and rrole not in FORBIDDEN_REV, loc, f"invalid reviewer {rrole!r}"):
-        fp = digest(dict(role=rrole, criteria=unchecked, checks=[j["fp"] for j in jobs]))
+        fp = digest(dict(role=rrole, repo=r_ok, criteria=unchecked, checks=[j["fp"] for j in jobs]))
         review = dict(role=rrole, criteria=tuple(unchecked), fp=fp)
     res = [r.strip() for r in raw_res] if ok_res and raw_res else []
     return dict(role=role, crit=crit, checks=jobs, review=review, mr=mr, bs=bs, resources=res)
@@ -462,8 +424,8 @@ def plan_children(
         ex |= {"ref": c["ref"]} if c.get("ref") else {}
         desired.append((f"{work.id}.check.{c['id']}", JOB, f"Check {item}:{c['id']}: {c['command']}", c["repo"], ex))
     if rev := sp["review"]:
-        rx = dict(node="review", criteria=[dict(c) for c in rev["criteria"]], fp=rev["fp"], isolated=True) | wlim
-        desired.append((f"{work.id}.review", rev["role"], f"Review {item} against criteria", None, rx))
+        rx = dict(node="review", criteria=[dict(c) for c in rev["criteria"]], fp=rev["fp"]) | wlim
+        desired.append((f"{work.id}.review", rev["role"], review_brief(item, rev["criteria"]), sp["task"]["repo"], rx))
     steps, dirty, prev, wanted = [], False, work.id, {nid for nid, *_ in desired}
     for nid, role, brief, repo, ex in desired:
         cur = subjects.get(nid)
@@ -494,8 +456,9 @@ def sync_nodes(
         state.subjects, work, sp, dict(limits), work_kids(work) if old_kids is None else old_kids
     )
     children = [nid for _, nid, *_ in steps]
+    rnd = {"round": r} if (r := work.needs.get("reworks", 0)) else {}
     for keep, nid, role, brief, repo, raw_ex in steps:
-        ex = raw_ex | ({"fence_seq": event.seq} if fencing else {})
+        ex = raw_ex | rnd | ({"fence_seq": event.seq} if fencing else {})
         cur = state.subjects.get(nid)
         if keep and isinstance(cur, Task) and cur.open:
             nn = {k: v for k, v in cur.needs.items() if k != "pool_limit"}
