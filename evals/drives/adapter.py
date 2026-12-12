@@ -2111,6 +2111,10 @@ class StructuredDriveAdapter:
                         evidence_ids = list(priv[2].evidence_ids)
                         check_passed: bool | None = priv[2].check_passed
                     else:
+                        if inferred_canned is None and not (
+                            parsed_result.get("kind") or data.get("kind") or task_to_kind.get(task_id)
+                        ):
+                            inferred_canned = infer_canned_from_result(result_text)
                         ev_kind = str(
                             parsed_result.get("kind")
                             or data.get("kind")
