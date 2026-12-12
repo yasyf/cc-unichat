@@ -105,22 +105,20 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
     if not (w or f):
         return {}
     live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
-
-    def label(d: str) -> str:
+    out: dict[str, str] = {}
+    for d in deps(task):
         if d in f:
-            return dep_state(state, d)
-        s = state.subjects[d]
-        return (
-            "open"
-            if isinstance(s, Decision)
-            else "running"
-            if d in live
-            else "blocked"
-            if any(blockers(state, s))
-            else "queued"
-        )
-
-    return {d: label(d) for d in deps(task) if d in w or d in f}
+            out[d] = dep_state(state, d)
+        elif d in w:
+            s = state.subjects[d]
+            out[d] = (
+                "open"
+                if isinstance(s, Decision)
+                else "running"
+                if d in live
+                else ("blocked" if any(blockers(state, s)) else "queued")
+            )
+    return out
 
 
 def failed_ancestor(state: State, task: Task) -> bool:
