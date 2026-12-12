@@ -268,7 +268,13 @@ class Daemon:
                 self.releasing[key] = (lock, count - 1)
 
     async def run_effect(self, id: str, effect: Effect, *, rel: Release | None = None) -> None:
-        token = run.NOW.set(self.now)
+        ctx = run.DaemonCtx(
+            self.now,
+            lambda: self.state,
+            lambda r: [pid for pid, e in self.log.pending() if e.kind == "run.start" and e.data.get("run") == r],
+            cleared := [],
+        )
+        token = run.CTX.set(ctx)
         try:
             outcome = await self.executors[effect.kind](id, effect, self.state)
         except Exception as error:
@@ -276,21 +282,22 @@ class Daemon:
             extra |= {"lane": effect.data["lane"]} if effect.kind == "canvas" and "lane" in effect.data else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         finally:
-            run.NOW.reset(token)
+            run.CTX.reset(token)
         cur = None if rel is None else release_match(self.state, id, effect, current=False)
         stale = rel is not None and (
             cur is None or cur.workspace != rel.workspace or (cur.seq != rel.seq and cur.tries <= rel.tries)
         )
         closed = outcome is not None and outcome[0] == "run.ended" and not self.state[outcome[1]].open
-        if stale or outcome is None or (closed and not reduce.claimed_ws(self.state[outcome[1]], outcome[2])):
+        if stale or outcome is None or (closed and not reduce.claim_obligations(self.state[outcome[1]], outcome[2])):
             self.log.drop(id)
         else:
             kind, subject, data = outcome
             if kind == "run.ended" and self.state[subject].open:
                 data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
             self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
-        if effect.kind == "run.start":
-            run.clear_claim(id)
+        if outcome is None or outcome[0] != "effect.failed":
+            for cid in cleared:
+                run.clear_claim(cid)
 
     def arm(self) -> None:
         if self.timer:

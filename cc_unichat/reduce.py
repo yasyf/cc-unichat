@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -86,27 +86,48 @@ def release_ws(s: State, rel: model.Release) -> str | None:
     return rel.workspace or (r.workspace if isinstance(r, Run) else None)
 
 
-def release(
-    state: State, event: Event, id: str, stream: str, tries: int = 0, ws: str | None = None, ambiguous: str = ""
-) -> Result:
+def timed_releases(s: State, ws: str | None) -> list[str]:
+    return [r.id for r in s.live(model.Release) if r.wait.deadline is not None and release_ws(s, r) == ws] if ws else []
+
+
+def release(state: State, event: Event, id: str, stream: str, tries: int = 0, ws: str | None = None) -> Result:
     rid = id if id.startswith("release-") else f"release-{id}"
     dup = bool(ws) and any(release_ws(state, rel) == ws for rel in state.live(model.Release))
     if not tries and (rid in state.subjects or workspace_held(state, ws) or dup):
         return state, []
-    if ambiguous:
-        held = model.Release(
-            id=rid, wait=OWNER, title=ambiguous, stream=stream, tries=tries, workspace=ws, seq=event.seq
-        )
-        who = rid.removeprefix("release-")
-        lid = lane_of(state, who) or lane_of(state, who.partition(".")[0]) or META
-        msg = f"{rid} retained without destroy ({ws}): {ambiguous}"
-        return state.put(held).defect("host.unreleased"), [
-            Effect("operator.tell", {"about": rid, "lane": lid, "text": msg})
-        ]
     held = model.Release(
         id=rid, wait=Wait(deadline=event.at + RELEASE_LEASE), stream=stream, tries=tries, workspace=ws, seq=event.seq
     )
     return state.put(held), [Effect("host.release", {"release": held.id, "stream": stream})]
+
+
+def release_all(state: State, event: Event, base: str, obs: Sequence[tuple[str, str | None, str]]) -> Result:
+    effects: list[Effect] = []
+    held_amb: list[tuple[str, str | None, str]] = []
+    multi, root = len(obs) > 1, f"release-{base.partition('.')[0]}"
+    for i, (stream, ws, amb) in enumerate(obs):
+        rid = f"release-{base}" if not multi else f"release-{base}.{ws}" if ws else f"release-{base}.{i}"
+        if not amb:
+            state, more = release(state, event, rid, stream, ws=ws)
+            effects += more
+            continue
+        live = list(state.live(model.Release))
+        dup = (
+            rid in state.subjects
+            or (ws is not None and (workspace_held(state, ws) or any(release_ws(state, r) == ws for r in live)))
+            or (ws is None and any(r.workspace is None and (r.id == root or r.id.startswith(f"{root}.")) for r in live))
+        )
+        if dup:
+            continue
+        state = state.put(model.Release(id=rid, wait=OWNER, title=amb, stream=stream, workspace=ws, seq=event.seq))
+        held_amb.append((rid, ws, amb))
+    if held_amb:
+        lid = lane_of(state, base) or lane_of(state, base.partition(".")[0]) or META
+        about = held_amb[0][0] if len(held_amb) == 1 else f"release-{base}"
+        lines = [f"{rid} retained without destroy{f' ({ws})' if ws else ''}: {amb}" for rid, ws, amb in held_amb]
+        state = state.defect("host.unreleased")
+        effects.append(Effect("operator.tell", {"about": about, "lane": lid, "text": "\n".join(lines)}))
+    return state, effects
 
 
 def publish(state: State, event: Event, post: Post) -> Result:
@@ -513,21 +534,29 @@ def retried(state: State, event: Event, run: Run) -> State:
     return state
 
 
-def claimed_ws(run: Run, data: Mapping[str, Any]) -> tuple[str, str] | None:
-    stream, ws = data.get("stream"), data.get("workspace")
-    ok = run.stream is None and host(run) in ("remote", BOX)
-    fresh = isinstance(stream, str) and isinstance(ws, str) and bool(ws) and ws not in run.released
-    return (stream, ws) if ok and fresh else None
+def claim_obligations(run: Run, data: Mapping[str, Any]) -> list[tuple[str, str | None, str]]:
+    if run.stream is not None or host(run) not in ("remote", BOX):
+        return []
+    items = raw if isinstance(raw := data.get("claims"), list) else [data]
+    out: list[tuple[str, str | None, str]] = []
+    for item in items:
+        if not isinstance(item, Mapping) or not isinstance(stream := item.get("stream"), str):
+            continue
+        ws, amb = item.get("workspace"), str(item.get("ambiguous") or "")
+        if isinstance(ws, str) and ws:
+            if ws not in run.released:
+                out.append((stream, ws, amb))
+        elif ws is None and amb:
+            out.append((stream, None, amb))
+    return out
 
 
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
-    data, claimed = event.data, claimed_ws(run, event.data)
-    amb = str(data.get("ambiguous") or "") if claimed else ""
-    run = replace(run, stream=claimed[0], released=run.released | {claimed[1]}) if claimed else run
+    data, obs = event.data, claim_obligations(run, event.data)
+    if obs:
+        run = replace(run, stream=obs[0][0], released=run.released | {ws for _, ws, _ in obs if ws})
     if not run.open:
-        return (
-            release(state.put(run), event, run.id, claimed[0], ws=claimed[1], ambiguous=amb) if claimed else (state, [])
-        )
+        return release_all(state.put(run), event, run.id, obs) if obs else (state, [])
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
@@ -558,12 +587,15 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     state, effects = settle(deliver(state, t.lane, event, t.ask, wake=not rest), t.lane, event)
             state, more = schedule(state, event)
             busy = state[t.id].open or any(r.about == t.id and r.role != "judge" for r in state.live(Run))
-            rel_ws = claimed[1] if claimed else run.workspace
-            targets = [(run, rel_ws, amb)] if run.stream is not None and holds(run) and not kept else []
-            if not busy and (ret := retained(state, t.id)) and ret.id != run.id and ret.workspace != rel_ws:
-                targets.append((ret, ret.workspace, ""))
-            for x, xws, xamb in targets:
-                state, rel = release(state, event, x.id, x.stream, ws=xws, ambiguous=xamb)
+            seen_ws: set[str] = set()
+            if obs:
+                state, rel = release_all(state, event, run.id, obs)
+                effects, seen_ws = [*effects, *rel], {ws for _, ws, _ in obs if ws}
+            elif run.stream is not None and holds(run) and not kept:
+                state, rel = release(state, event, run.id, run.stream, ws=run.workspace)
+                effects, seen_ws = [*effects, *rel], {run.workspace} if run.workspace else set()
+            if not busy and (ret := retained(state, t.id)) and ret.id != run.id and ret.workspace not in seen_ws:
+                state, rel = release(state, event, ret.id, ret.stream, ws=ret.workspace)
                 effects += rel
             return state, [*effects, *more]
 
@@ -599,7 +631,7 @@ def fired(state: State, event: Event) -> Result:
         case Ask():
             card = state.subjects.get(subject.about or "")
             return route(state, event, subject, card.lane if isinstance(card, Decision) else MAIN)
-        case Run(stream=None):
+        case Run(stream=None) if not task_stopped(state, subject):
             return ended(state, event, subject, "lost", "lost: run never started")
         case Run():
             stopped = task_stopped(state, subject)
@@ -647,7 +679,7 @@ def started(state: State, event: Event) -> Result:
     kept = {k: data[k] for k in ("host", "attach", "model", "stream", *(["workspace"] * run.open)) if k in data}
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open else None
     ws = data.get("workspace")
-    if run.open and ws and (stale := [r.id for r in state.live(model.Release) if release_ws(state, r) == ws]):
+    if run.open and (stale := timed_releases(state, ws)):
         state = state.drop(*stale)
     can_rel = not run.open and holds(run) and not (ws and ws in run.released)
     state, rel = release(state, event, run.id, data["stream"], ws=ws) if can_rel else (state, [])
@@ -988,8 +1020,7 @@ def released(state: State, event: Event) -> Result:
         return state, []
     ws = release_ws(state, rel)
     clear = bool(ws) and not event.data.get("shared") and not workspace_held(state, ws)
-    same = [r.id for r in state.live(model.Release) if release_ws(state, r) == ws] if clear else []
-    return state.drop(event.subject, *same), []
+    return state.drop(event.subject, *(timed_releases(state, ws) if clear else ())), []
 
 
 HANDLERS |= dict.fromkeys(

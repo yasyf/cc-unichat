@@ -75,10 +75,13 @@ printf '%s\\n' "$*" >> "$FAKE_LOG/cc-remote"
 case "$1 $2" in
   "pool claim") [ -z "${FAKE_REFUSE:-}" ] || { echo "no warm workspace" >&2; exit 1; }
     echo '{"workspace": "w-1", "machine": "m-1", "allocation": "warm"}' ;;
+  "orca pool") [ -z "${FAKE_POOL_FAIL:-}" ] || { echo "pool status unavailable" >&2; exit 1; }
+    echo '{"members": '"${FAKE_POOL:-null}"'}' ;;
   "keys push") [ -n "${FAKE_KEYS:-}" ] && printf '%s\\n' "$FAKE_KEYS" || echo '{"machine": "m-1"}' ;;
   "step attach") tail -c "+$(( $6 + 1 ))" "$FAKE_STREAM" ;;
   "destroy w-1") [ -z "${FAKE_DESTROY:-}" ] || { echo "no workspace is recorded" >&2; exit 1; } ;;
-  status*) echo '{"workspaces": '"${FAKE_RECORDED:-null}"'}' ;;
+  status*) [ -z "${FAKE_STATUS_FAIL:-}" ] || { echo "status unavailable" >&2; exit 1; }
+    echo '{"workspaces": '"${FAKE_RECORDED:-null}"'}' ;;
   step*) while [ "$1" != "--" ]; do shift; done; shift; HOME="$FAKE_LOG/box" exec "$@" ;;
 esac
 """
@@ -738,6 +741,8 @@ case "$1 $2" in
 {extra_cases}
   "pool claim") [ -z "${{FAKE_REFUSE:-}}" ] || {{ echo "no warm workspace" >&2; exit 1; }}
     echo '{{"workspace": "w-1", "machine": "m-1", "allocation": "warm"}}' ;;
+  "orca pool") [ -z "${{FAKE_POOL_FAIL:-}}" ] || {{ echo "pool status unavailable" >&2; exit 1; }}
+    echo '{{"members": '"${{FAKE_POOL:-null}}"'}}' ;;
   "keys push") [ -n "${{FAKE_KEYS:-}}" ] && printf '%s\\n' "$FAKE_KEYS" || echo '{{"machine": "m-1"}}' ;;
   "step attach") tail -c "+$(( $6 + 1 ))" "$FAKE_STREAM" ;;
   "destroy w-1") [ -z "${{FAKE_DESTROY:-}}" ] || {{ echo "no workspace is recorded" >&2; exit 1; }} ;;
@@ -924,9 +929,17 @@ async def test_a_builder_with_unknown_step_state_follows_its_own_step_and_keeps_
     while [ "$1" != "--" ]; do shift; done; shift
     mkdir -p "$FAKE_LOG/box/.cc-remote/steps/$sid" && : > "$FAKE_LOG/box/.cc-remote/steps/$sid/lock"
     HOME="$FAKE_LOG/box" exec "$@" ;;"""
-    wrap_cc_remote(fakes, step + (PROBE_FAILS if mode == "probe_fails" else ""))
-    if mode == "status_fails":
-        monkeypatch.setenv("FAKE_STATUS_FAIL", "1")
+    status_after_claim = (
+        """
+  status*)
+    if grep -q "^pool claim" "$FAKE_LOG/cc-remote" 2>/dev/null; then
+      echo "status unavailable" >&2; exit 1
+    fi
+    echo '{"workspaces": []}' ;;"""
+        if mode == "status_fails"
+        else ""
+    )
+    wrap_cc_remote(fakes, step + status_after_claim + (PROBE_FAILS if mode == "probe_fails" else ""))
     if not follows:
         monkeypatch.setenv("FAKE_FOLLOW_FAIL", "1")
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
@@ -3158,7 +3171,7 @@ async def test_interrupted_pool_claim_with_and_without_allocation_reconciles_acr
         (home / "runs").mkdir(parents=True, exist_ok=True)
         rec = {"workspace": step1, "run": r1_id, "at": clock[0], "deadline": clock[0] + 480.0, "proven": True}
         (home / "runs" / f"{start_id}.claim").write_text(json.dumps(rec) + "\n")
-        monkeypatch.setenv("FAKE_RECORDED", json.dumps([{"name": step1}]) if allocated else "[]")
+        monkeypatch.setenv("FAKE_RECORDED", json.dumps([{"name": step1, "machine": "m-1"}]) if allocated else "[]")
         if allocated:
             monkeypatch.setenv("FAKE_DESTROY_FAIL", step1)
         else:
@@ -3238,7 +3251,7 @@ async def test_hung_pool_claim_is_bounded_below_run_lease_including_across_resta
   status*)
     if [ -f "{state_ws}" ]; then
       ws=$(cat "{state_ws}")
-      echo '{{"workspaces": [{{"name": "'"$ws"'"}}]}}'
+      echo '{{"workspaces": [{{"name": "'"$ws"'", "machine": "m-1"}}]}}'
     else
       echo '{{"workspaces": []}}'
     fi
@@ -3391,7 +3404,7 @@ echo "late" > "{late_marker}"
     (run.HOME / "runs" / f"{start_id}.claim").write_text(json.dumps(rec) + "\n")
     proc = subprocess.Popen([str(surviving_script), step1], start_new_session=True)
     (run.HOME / "runs" / f"{start_id}.cpid").write_text(f"{proc.pid}\n")
-    monkeypatch.setenv("FAKE_RECORDED", json.dumps([{"name": step1}]))
+    monkeypatch.setenv("FAKE_RECORDED", json.dumps([{"name": step1, "machine": "m-1"}]))
 
     d = Daemon(Log(db_path), execs, now=lambda: 1010.0)
     try:
@@ -3467,7 +3480,7 @@ async def test_concurrent_stop_late_claim_success_and_spend_hold_preserve_owners
   status*)
     if [ -f "{provider_ws}" ]; then
       ws=$(cat "{provider_ws}")
-      echo '{{"workspaces": [{{"name": "'"$ws"'"}}]}}'
+      echo '{{"workspaces": [{{"name": "'"$ws"'", "machine": "m-1"}}]}}'
     else
       echo '{{"workspaces": []}}'
     fi
@@ -3784,7 +3797,7 @@ async def test_never_destroys_foreign_retained_or_ambiguous_workspace_and_surfac
     ret_stream.with_suffix(".claim").write_text(
         json.dumps({"workspace": "ccu-88-0", "run": r_other.id, "at": 10.0, "deadline": 490.0, "proven": True}) + "\n"
     )
-    assert await run.reconcile_claim(ret_stream, "ccu-88-0", s_ret.state, r_other) == (None, "")
+    assert await run.reconcile_claim(ret_stream, "ccu-88-0", s_ret.state, r_other) == []
     assert not any(c.startswith(("pool claim", "destroy")) for c in (fakes / "cc-remote").read_text().splitlines())
 
 
