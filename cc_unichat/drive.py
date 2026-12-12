@@ -31,7 +31,8 @@ RESERVED_NEEDS = frozenset(
     "after always_after pool_limit command host ref yield for yielded_run follow fyi done cleanup_for unresolved "
     "external_cloud drive item node order round reworks max_rework block_successors gate children checks review "
     "criteria check_id work fp isolated fence_seq failures history advised verdict stale_upstreams kind kind_revision "
-    "spec overrides resources teardown produces card doc research verify limits agent_id steer dropped".split()
+    "spec overrides resources teardown produces card doc research verify limits agent_id steer dropped handoff "
+    "handoff_of handoff_seq gen_seq cleanup_obligation".split()
 )
 DEFAULT_REWORK, MAX_REWORK, DEAD = 2, 5, frozenset(("stopped", "failed", "rejected"))
 ARTIFACT_KEYS = frozenset("path ref uri digest content text data files format media_type".split())
@@ -40,7 +41,9 @@ FORBIDDEN_VERIFIER = frozenset(
     "brief ledger editorial instructions coordinator_notes notes events projection rulings lineage open tasks runs "
     "deliverables advances pick words".split()
 )
-RUNTIME_NEEDS = ("reworks", "failures", "history", "fence_seq", "stale_upstreams", "yielded_run")
+RUNTIME_NEEDS = tuple(
+    "reworks failures history fence_seq stale_upstreams yielded_run cleanup_obligation handoff gen_seq".split()
+)
 MUTABLE_NEEDS = ("criteria", "pool_limit", "limits", "spec")
 Chk = Callable[..., bool]
 
@@ -85,8 +88,12 @@ def work_gate(work: Task) -> str:
     return kids[-1] if kids else work.id
 
 
+def is_work(s: Subject) -> bool:
+    return isinstance(s, Task) and s.needs.get("node") == "work" and not s.needs.get("handoff_of")
+
+
 def ask_works(subjects: Mapping[str, Subject], ask_id: str) -> list[Task]:
-    ws = [t for t in subjects.values() if isinstance(t, Task) and t.ask == ask_id and t.needs.get("node") == "work"]
+    ws = [t for t in subjects.values() if is_work(t) and t.ask == ask_id]
     return sorted(ws, key=lambda t: (t.needs.get("order", 0), seq(t.id), t.id))
 
 
@@ -416,7 +423,7 @@ def compile_drive(
         )
 
     for d_iid, dw in dead.items():
-        if not dw.needs.get("resources") or not isinstance(td := dw.needs.get("teardown"), str) or td in dead:
+        if not isinstance(td := dw.needs.get("teardown"), str) or td in dead:
             continue
         wg = work_gate(dw)
         ok_td = td in seen_ids and reaches_ext(prereqs[td], ext_deps[td], wg)
@@ -529,7 +536,7 @@ def sync_nodes(
 
 
 def drive_asks(subjects: Mapping[str, Subject], lane_id: str) -> list[str]:
-    ts = (t for t in subjects.values() if isinstance(t, Task) and t.lane == lane_id and t.needs.get("node") == "work")
+    ts = (t for t in subjects.values() if is_work(t) and t.lane == lane_id)
     return sorted({t.ask for t in ts if t.open or (isinstance(a := subjects.get(t.ask), Ask) and a.open)}, key=seq)
 
 
