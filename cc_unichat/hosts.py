@@ -110,14 +110,10 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
         if d in f:
             out[d] = dep_state(state, d)
         elif d in w:
-            s = state.subjects[d]
-            out[d] = (
-                "open"
-                if isinstance(s, Decision)
-                else "running"
-                if d in live
-                else ("blocked" if any(blockers(state, s)) else "queued")
-            )
+            if isinstance(s := state.subjects[d], Decision):
+                out[d] = "open"
+            else:
+                out[d] = "running" if d in live else "blocked" if any(blockers(state, s)) else "queued"
     return out
 
 

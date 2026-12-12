@@ -366,14 +366,13 @@ def compile_drive(
                 chk(False, iid, f"invalid card doc: {err}")
         prod = eff.get("produces") if eff.get("produces") is not None else eff.get("deliverable")
         chk((raw_card := eff.get("card")) is None or isinstance(raw_card, bool), iid, "card must be bool")
-        cword = prod.strip().lower() if isinstance(prod, str) else ""
-        if isinstance(prod, Mapping):
-            cword = str(prod.get("kind") or prod.get("type") or "").lower()
+        cword = (
+            prod if isinstance(prod, str) else prod.get("kind") or prod.get("type") if isinstance(prod, Mapping) else ""
+        )
         rs = e.get("research", ())
         ok_rs = chk(isinstance(rs, list | tuple) and all(text(r) for r in rs), iid, "research must be strings")
-        refs = [r.strip() for r in rs] if ok_rs else []
-        if bool(raw_card) or cword in CARD_WORDS or "doc" in e:
-            cards.append((iid, refs))
+        if bool(raw_card) or str(cword or "").strip().lower() in CARD_WORDS or "doc" in e:
+            cards.append((iid, [r.strip() for r in rs] if ok_rs else []))
         raw_res = eff.get("resources")
         if raw_res is not None and chk(isinstance(raw_res, list | tuple), iid, "resources must be list") and raw_res:
             res_checks.append((iid, list(raw_res), eff.get("teardown")))
@@ -404,17 +403,16 @@ def compile_drive(
                 continue
             lbl = res.strip() if isinstance(res, str) else str(res.get("name") or res.get("kind") or f"resources[{i}]")
             ow, tdi = (td.get("owner"), td.get("item")) if isinstance(td, Mapping) and td else (None, None)
-            bad = (
-                "needs owner or downstream item"
-                if ow is None and tdi is None
-                else "teardown.owner blank"
-                if ow is not None and not text(ow)
-                else f"teardown.item {tdi!r} undefined"
-                if tdi is not None and (not isinstance(tdi, str) or tdi not in seen_ids)
-                else f"teardown.item {tdi!r} not downstream"
-                if tdi is not None and (tdi == iid or tdi not in down)
-                else None
+            errs = (
+                (ow is None and tdi is None, "needs owner or downstream item"),
+                (ow is not None and not text(ow), "teardown.owner blank"),
+                (
+                    tdi is not None and (not isinstance(tdi, str) or tdi not in seen_ids),
+                    f"teardown.item {tdi!r} undefined",
+                ),
+                (tdi is not None and (tdi == iid or tdi not in down), f"teardown.item {tdi!r} not downstream"),
             )
+            bad = next((m for hit, m in errs if hit), None)
             if chk(bad is None, iid, f"resource {lbl!r} lacks teardown ({bad})", "missing_teardown") and tdi:
                 always_map[tdi] += [gates[iid]] if gates[iid] not in always_map[tdi] else []
     for iid, refs in cards:
@@ -487,8 +485,7 @@ def merge_kind(prev: Mapping[str, Any] | None, data: Mapping[str, Any]) -> dict[
 
 
 def put_kind(kinds: dict[str, Mapping[str, Any]], name: str, spec: Mapping[str, Any]) -> int | None:
-    clean = {k: v for k, v in spec.items() if k in KIND_KEYS and v is not None}
-    prev = kinds.get(name)
+    clean, prev = merge_kind(None, spec), kinds.get(name)
     if prev and prev.get("fields") == clean:
         return None
     rev = (prev["revision"] if prev else 0) + 1
