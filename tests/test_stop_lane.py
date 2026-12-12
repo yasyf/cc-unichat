@@ -392,6 +392,7 @@ async def test_114360_d_dropped_or_settled_queued_pr_closes_notifies_owner_no_re
                     "asked": "def5678",
                     "state": "open",
                     "queued": False,
+                    "read_seq": d.state.seq,
                     "title": "PR",
                     "body": "",
                     "base": "main",
@@ -416,6 +417,7 @@ async def test_114360_d_dropped_or_settled_queued_pr_closes_notifies_owner_no_re
                     "asked": "def5678",
                     "state": "open",
                     "queued": False,
+                    "read_seq": d.state.seq,
                     "title": "PR",
                     "body": "",
                     "base": "main",
@@ -441,6 +443,7 @@ async def test_114360_d_dropped_or_settled_queued_pr_closes_notifies_owner_no_re
                     "asked": "def5678",
                     "state": "open",
                     "queued": False,
+                    "read_seq": d.state.seq,
                     "title": "PR",
                     "body": "",
                     "base": "main",
@@ -477,6 +480,7 @@ async def test_114360_d_dropped_or_settled_queued_pr_closes_notifies_owner_no_re
                     "asked": "new9999",
                     "state": "open",
                     "queued": False,
+                    "read_seq": d.state.seq,
                     "title": "PR",
                     "body": "",
                     "base": "main",
@@ -495,6 +499,7 @@ async def test_114360_d_dropped_or_settled_queued_pr_closes_notifies_owner_no_re
                     "head": "def5678",
                     "asked": "def5678",
                     "state": mode,
+                    "read_seq": d.state.seq,
                     "title": "PR",
                     "body": "",
                     "base": "main",
@@ -1145,6 +1150,7 @@ async def test_116778_r3_merge_and_stale_head_via_refresh_and_stale_read_ignored
                 "head": old,
                 "state": "open",
                 "queued": False,
+                "read_seq": d2.state.seq,
                 "title": "t",
                 "body": "",
                 "base": "main",
@@ -1358,15 +1364,15 @@ async def test_116778_r3_pre_upgrade_saved_change_loads_and_reconciles(
             d2.submit("change.read", pr_id, base_read)
             assert d2.state[pr_id].unverified is None and d2.state["lane-ops"].run is None
 
-            d2.submit("change.read", pr_id, base_read | {"queued": None})
+            d2.submit("change.read", pr_id, base_read | {"queued": None, "read_seq": d2.state.seq})
             assert d2.state[pr_id].open and d2.state[pr_id].unverified == "lane-ops"
             assert d2.state["lane-ops"].run is not None
             d2.submit("run.ended", d2.state["lane-ops"].run, {"outcome": "ok"})
 
-            d2.submit("change.read", pr_id, base_read | {"queued": None})
+            d2.submit("change.read", pr_id, base_read | {"queued": None, "read_seq": d2.state.seq})
             assert d2.state[pr_id].open and d2.state["lane-ops"].run is None
 
-            d2.submit("change.read", pr_id, base_read | {"queued": False})
+            d2.submit("change.read", pr_id, base_read | {"queued": False, "read_seq": d2.state.seq})
             assert not d2.state[pr_id].open and d2.state[pr_id].queued is None and d2.state["lane-ops"].run is not None
             if path is rebuilt_copy:
                 assert Log(path).replay(rebuild=True) == d2.state
@@ -2228,10 +2234,14 @@ async def test_123234_stacked_lower_pr_events_never_affect_stopped_upper_pr(tmp_
         _advance_clock(d, clock, 1500.0)
 
         # Every kind of lower PR event MUST leave stopped upper PR completely untouched!
-        d.submit("change.read", "o/r#1", lower_read | {"queued": False})
-        d.submit("change.read", "o/r#1", lower_read | {"queued": True})
-        d.submit("change.read", "o/r#1", lower_read | {"queued": None})
-        d.submit("effect.failed", "99.0", {"kind": "change.read", "change": "o/r#1", "head": h1, "error": "503"})
+        d.submit("change.read", "o/r#1", lower_read | {"queued": False, "read_seq": d.state.seq})
+        d.submit("change.read", "o/r#1", lower_read | {"queued": True, "read_seq": d.state.seq})
+        d.submit("change.read", "o/r#1", lower_read | {"queued": None, "read_seq": d.state.seq})
+        d.submit(
+            "effect.failed",
+            "99.0",
+            {"kind": "change.read", "change": "o/r#1", "head": h1, "read_seq": d.state.seq, "error": "503"},
+        )
         d.submit(
             "github",
             "o/r",
@@ -2268,16 +2278,17 @@ async def test_123234_stacked_lower_pr_events_never_affect_stopped_upper_pr(tmp_
         assert not any(e.kind == "change.read" and e.data.get("change") == "o/r#2" for _, e in d.log.pending())
 
         # Defense-in-depth: direct advance() with another PR's queue evidence never alters stopped PR.
+        rseq = d.state.seq
         for bad_ev in (
-            Event(d.state.seq + 1, clock[0], "change.read", "o/r#1", lower_read | {"queued": False}),
-            Event(d.state.seq + 1, clock[0], "change.read", "o/r#1", lower_read | {"queued": True}),
-            Event(d.state.seq + 1, clock[0], "change.read", "o/r#1", lower_read | {"queued": None}),
+            Event(d.state.seq + 1, clock[0], "change.read", "o/r#1", lower_read | {"queued": False, "read_seq": rseq}),
+            Event(d.state.seq + 1, clock[0], "change.read", "o/r#1", lower_read | {"queued": True, "read_seq": rseq}),
+            Event(d.state.seq + 1, clock[0], "change.read", "o/r#1", lower_read | {"queued": None, "read_seq": rseq}),
             Event(
                 d.state.seq + 1,
                 clock[0],
                 "effect.failed",
                 "99.1",
-                {"kind": "change.read", "change": "o/r#1", "head": h1, "error": "503"},
+                {"kind": "change.read", "change": "o/r#1", "head": h1, "read_seq": rseq, "error": "503"},
             ),
         ):
             st2, eff2 = changes.advance(d.state, bad_ev, d.state["o/r#2"], [])
@@ -2285,9 +2296,9 @@ async def test_123234_stacked_lower_pr_events_never_affect_stopped_upper_pr(tmp_
             assert st2["o/r#2"].unverified is None and eff2 == []
 
         # Only o/r#2's own fresh read verifies and later removes it.
-        d.submit("change.read", "o/r#2", upper_read | {"queued": True})
+        d.submit("change.read", "o/r#2", upper_read | {"queued": True, "read_seq": d.state.seq})
         assert d.state["o/r#2"].open and d.state["o/r#2"].verified is True and d.state["lane-ops"].run is None
-        d.submit("change.read", "o/r#2", upper_read | {"queued": False})
+        d.submit("change.read", "o/r#2", upper_read | {"queued": False, "read_seq": d.state.seq})
         assert not d.state["o/r#2"].open and d.state["o/r#2"].queued is None and d.state["lane-ops"].run is not None
         assert d.state["lane-a"].run is None
         assert dangling(d.state) == [] and stalled(d.state) == []
@@ -2320,7 +2331,7 @@ async def test_123234_same_head_enqueue_sequence_correlation_stopped_and_live(
         pr_id = await _setup_live_approved_pending_enqueue(d1, head=h1)
         seq1 = d1.state[pr_id].enqueue_seq
         enq1_id, enq1_eff = next((eid, e) for eid, e in d1.log.pending() if e.kind == "enqueue")
-        assert enq1_eff.data["seq"] == seq1
+        assert changes.outbox_seq(enq1_id) == seq1 and "seq" not in enq1_eff.data
 
         d1.submit("decision.undone", f"{pr_id}@{h1[:7]}", {})
         assert d1.state[pr_id].queued is None
@@ -2328,8 +2339,9 @@ async def test_123234_same_head_enqueue_sequence_correlation_stopped_and_live(
         seq2 = d1.state[pr_id].enqueue_seq
         assert seq2 > seq1 and d1.state[pr_id].queued == h1 and d1.state[pr_id].landed_seq < seq2
         enq2_id, enq2_eff = next(
-            (eid, e) for eid, e in d1.log.pending() if e.kind == "enqueue" and e.data.get("seq") == seq2
+            (eid, e) for eid, e in d1.log.pending() if e.kind == "enqueue" and changes.outbox_seq(eid) == seq2
         )
+        assert "seq" not in enq2_eff.data
         for t in list(d1.running):
             t.cancel()
         if d1.running:
@@ -2810,7 +2822,8 @@ async def test_123234_pending_legacy_outbox_enqueue_on_upgrade_and_stale_withdra
 
         # Move to H2 (emits withdraw for H1, held pending), then approve & re-enqueue H2 -> Stop -> restart!
         d3.log.db.execute("delete from outbox")
-        d3.submit("change.landing", pr_id, {"head": h1, "seq": enq2_eff.data["seq"]})
+        assert "seq" not in wd1_eff.data and "seq" not in enq2_eff.data
+        d3.submit("change.landing", pr_id, {"head": h1, "seq": changes.outbox_seq(enq2_id)})
         d3.submit(
             "github",
             "o/r",

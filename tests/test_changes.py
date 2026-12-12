@@ -96,11 +96,7 @@ def quiet(story: Story) -> Story:
 
 
 def enqueues(effects: list[Effect]) -> list[dict]:
-    return [{"change": e.data["change"], "head": e.data["head"]} for e in effects if e.kind == "enqueue"]
-
-
-def withdraws(effects: list[Effect]) -> list[dict]:
-    return [{"change": e.data["change"], "head": e.data["head"]} for e in effects if e.kind == "withdraw"]
+    return [dict(effect.data) for effect in effects if effect.kind == "enqueue"]
 
 
 def test_only_a_pr_a_builders_run_reported_becomes_a_change() -> None:
@@ -406,7 +402,7 @@ def test_his_words_that_do_not_approve_the_change_hold_it_and_tell_the_lane() ->
 def test_undo_before_landing_withdraws_the_enqueue_and_asks_again() -> None:
     story = approved()
     effects = story("decision.undone", APPROVAL)
-    assert Effect("withdraw", {"change": PR, "head": H1, "seq": story.state.seq}) in effects
+    assert Effect("withdraw", {"change": PR, "head": H1}) in effects
     change = story.state[PR]
     assert (change.queued, change.tap, change.approved, change.wait.until) == (None, None, None, {APPROVAL})
     assert story.state[APPROVAL].wait.owner
@@ -415,9 +411,7 @@ def test_undo_before_landing_withdraws_the_enqueue_and_asks_again() -> None:
 def test_a_landing_that_finishes_after_its_undo_is_withdrawn_again() -> None:
     story = approved()
     story("decision.undone", APPROVAL)
-    assert story("change.landing", PR, head=H1) == [
-        Effect("withdraw", {"change": PR, "head": H1, "seq": story.state.seq})
-    ]
+    assert story("change.landing", PR, head=H1) == [Effect("withdraw", {"change": PR, "head": H1})]
 
 
 def test_a_hold_holds_until_a_new_head_asks_again() -> None:
@@ -482,7 +476,7 @@ def test_a_change_not_ready_has_its_card_withdrawn_says_why_and_never_enqueues()
 def test_holding_a_queued_change_withdraws_it() -> None:
     story = approved()
     effects = story("change.reported", PR, ready=False, why="Waits for cutover.")
-    assert Effect("withdraw", {"change": PR, "head": H1, "seq": story.state.seq}) in effects
+    assert Effect("withdraw", {"change": PR, "head": H1}) in effects
     assert story.state[PR].queued is None
 
 
@@ -754,11 +748,17 @@ async def test_an_enqueue_replayed_after_its_undo_lands_nothing(monkeypatch: pyt
 
     monkeypatch.setattr(Repo, "land", land)
     story, effect = approved(), Effect("enqueue", {"change": PR, "head": H1})
+    seq1 = story.state[PR].enqueue_seq
     story("decision.undone", APPROVAL)
-    outcome = await changes.enqueuing("1.0", effect, story.state)
+    outcome = await changes.enqueuing(f"{seq1}.0", effect, story.state)
     assert landed == [] and story(*outcome[:2], **outcome[2]) == []
     story("decision.answered", APPROVAL, answer="Merge", head=H1, source="slack")
-    assert await changes.enqueuing("2.0", effect, story.state) == ("change.landing", PR, {"head": H1})
+    seq2 = story.state[PR].enqueue_seq
+    assert await changes.enqueuing(f"{seq2}.0", effect, story.state) == (
+        "change.landing",
+        PR,
+        {"head": H1, "seq": seq2},
+    )
     assert landed == [H1]
 
 
@@ -797,8 +797,7 @@ def test_retargeting_a_port_drops_its_verdict_class_and_queue_and_checks_it_agai
     grade(story, H2, "port", "green", PORT)
     assert story.state[PORT].queued == H2
     effects = story("github", "o/r", **pull("g1", H2, action="edited", number=8) | {"base": "release"})
-    assert Effect("withdraw", {"change": PORT, "head": H2, "seq": story.state.seq}) in effects
-    assert story.state[PORT].queued is None
+    assert Effect("withdraw", {"change": PORT, "head": H2}) in effects and story.state[PORT].queued is None
     assert Repo("o/r", PORTS).classify(story.state[PORT]) is None
     assert story("judge.answered", PORT, question="port", faithful=True, span=SPAN) == []
     effects = read(story, H2, PORT, title="fix: the flake (port of #12)", base="release")
@@ -879,15 +878,16 @@ async def test_a_replayed_enqueue_lands_nothing_once_its_checks_are_no_longer_gr
 
     monkeypatch.setattr(Repo, "land", land)
     story, effect = approved(), Effect("enqueue", {"change": PR, "head": H1})
+    eseq = story.state[PR].enqueue_seq
     check = {"guid": "g1", "event": "check_run", "numbers": [7], "head": H1, "check": {"ci": "failure"}}
     story("github", "o/r", **check)
-    outcome = await changes.enqueuing("1.0", effect, story.state)
-    assert landed == [] and outcome == ("change.landing", PR, {"head": H1, "stale": True})
+    outcome = await changes.enqueuing(f"{eseq}.0", effect, story.state)
+    assert landed == [] and outcome == ("change.landing", PR, {"head": H1, "stale": True, "seq": eseq})
     story(*outcome[:2], **outcome[2])
     assert story.state[PR].queued is None
-    assert withdraws(approved()("change.graded", PR, head=H1, read=H1, kind=None, verdict="red")) == [
-        {"change": PR, "head": H1}
-    ]
+    assert Effect("withdraw", {"change": PR, "head": H1}) in approved()(
+        "change.graded", PR, head=H1, read=H1, kind=None, verdict="red"
+    )
 
 
 def test_a_reply_under_a_pr_card_answers_it_at_the_head_the_card_shows() -> None:
@@ -1311,9 +1311,10 @@ async def test_an_approved_change_that_conflicts_is_held_wakes_its_lane_and_land
 ) -> None:
     landing(monkeypatch, "CONFLICTING", "DIRTY", auto=False)
     story = quiet(approved())
-    outcome = await changes.enqueuing("1.0", Effect("enqueue", {"change": PR, "head": H1}), story.state)
+    eseq = story.state[PR].enqueue_seq
+    outcome = await changes.enqueuing(f"{eseq}.0", Effect("enqueue", {"change": PR, "head": H1}), story.state)
     why = "It conflicts with main and needs a rebase."
-    assert outcome == ("change.landing", PR, {"head": H1, "held": why, "holder": changes.CONFLICT})
+    assert outcome == ("change.landing", PR, {"head": H1, "held": why, "holder": changes.CONFLICT, "seq": eseq})
     effects = story(*outcome[:2], **outcome[2])
     assert story.kinds(effects) == ["run.start"]
     change = story.state[PR]
@@ -1345,14 +1346,14 @@ def test_a_queued_change_that_turns_red_or_moves_head_is_still_withdrawn(first: 
     if first == "pending":
         grade(story, verdict="pending")
     effects = grade(story, verdict="red")
-    assert Effect("withdraw", {"change": PR, "head": H1, "seq": story.state.seq}) in effects
+    assert Effect("withdraw", {"change": PR, "head": H1}) in effects
     assert story.state[PR].queued is None
 
     story = approved()
     if first == "pending":
         grade(story, verdict="pending")
     effects = story("github", "o/r", **pull("g1", H2))
-    assert Effect("withdraw", {"change": PR, "head": H1, "seq": story.state.seq}) in effects
+    assert Effect("withdraw", {"change": PR, "head": H1}) in effects
     assert story.state[PR].queued is None
 
 
@@ -1430,8 +1431,9 @@ async def test_a_no_approval_change_lands_by_admin_on_any_ready_report_at_that_h
     assert story.state[FREE].marked is None
     assert enqueues(story("change.reported", FREE, run="run-4", head=H1, ready=True)) == [{"change": FREE, "head": H1}]
     assert story.state[FREE].marked == H1
-    landed = await changes.enqueuing("3.0", Effect("enqueue", {"change": FREE, "head": H1}), story.state)
-    assert landed == ("change.landing", FREE, {"head": H1})
+    eseq = story.state[FREE].enqueue_seq
+    landed = await changes.enqueuing(f"{eseq}.0", Effect("enqueue", {"change": FREE, "head": H1}), story.state)
+    assert landed == ("change.landing", FREE, {"head": H1, "seq": eseq})
     assert calls[-1] == ("pr", "merge", story.state[FREE].url, "--admin", "--squash", "--match-head-commit", H1)
 
     story("change.reported", FREE, run="run-4", head=H2)
@@ -1466,7 +1468,7 @@ def test_a_hold_clears_the_mark_so_a_builders_ready_at_the_same_head_does_not_la
     assert enqueues(story("change.reported", FREE, run=lane, head=H1, ready=True)) == [{"change": FREE, "head": H1}]
     assert story.state[FREE].marked == H1
     held = story("change.reported", FREE, run=lane, ready=False, why="late finding")
-    assert Effect("withdraw", {"change": FREE, "head": H1, "seq": story.state.seq}) in held
+    assert Effect("withdraw", {"change": FREE, "head": H1}) in held
     assert story.state[FREE].marked is None and story.state[FREE].ready is False
     assert enqueues(story("change.reported", FREE, run="run-4", head=H1, ready=True)) == []
     assert story.state[FREE].marked is None and not changes.landable(story.state, story.state[FREE])
@@ -1865,9 +1867,10 @@ async def test_new_conflict_hold_stamps_conflict_holder_and_passes_to_lane_not_o
     story("task", "ask-1", brief="other builder")
     other_builder = next(r.id for r in story.state.live(Run) if r.role == "builder" and r.id != "run-3")
 
-    outcome = await changes.enqueuing("1.0", Effect("enqueue", {"change": PR, "head": H1}), story.state)
+    eseq = story.state[PR].enqueue_seq
+    outcome = await changes.enqueuing(f"{eseq}.0", Effect("enqueue", {"change": PR, "head": H1}), story.state)
     why = "It conflicts with main and needs a rebase."
-    assert outcome == ("change.landing", PR, {"head": H1, "held": why, "holder": changes.CONFLICT})
+    assert outcome == ("change.landing", PR, {"head": H1, "held": why, "holder": changes.CONFLICT, "seq": eseq})
     assert "run.start" in story.kinds(story(*outcome[:2], **outcome[2]))
     lane_a, lane_b = story.state["lane-a"].run, story.state["lane-b"].run
     assert lane_a and lane_b and lane_a != lane_b
@@ -2705,7 +2708,9 @@ async def test_failing_subprocess_executors_carry_command_output(
 
     story = approved()
     monkeypatch.setitem(changes.REPOS, "o/r", QueueRepo("o/r", {}))
-    outcome = await changes.enqueuing("1.0", Effect("enqueue", {"change": PR, "head": H1}), story.state)
+    outcome = await changes.enqueuing(
+        f"{story.state[PR].enqueue_seq}.0", Effect("enqueue", {"change": PR, "head": H1}), story.state
+    )
     assert outcome[:2] == ("change.landing", PR)
     assert "#7 BLOCKED missing pr-reviewer" in outcome[2]["error"]
 
@@ -2787,8 +2792,9 @@ async def test_withdraw_of_a_never_queued_pr_succeeds_without_error_or_defect(
 
     story = quiet(approved())
     monkeypatch.setitem(changes.REPOS, "o/r", QueueRepo("o/r", {}))
-    outcome = await changes.enqueuing("1.0", Effect("withdraw", {"change": PR, "head": H1}), story.state)
-    assert outcome == ("change.withdrawn", PR, {"head": H1})
+    wseq = story.state.seq
+    outcome = await changes.enqueuing(f"{wseq}.0", Effect("withdraw", {"change": PR, "head": H1}), story.state)
+    assert outcome == ("change.withdrawn", PR, {"head": H1, "seq": wseq})
     assert story(*outcome[:2], **outcome[2]) == []
     assert story.state.defects == {}
 
@@ -2819,11 +2825,12 @@ async def test_withdraw_still_reports_real_errors_and_enqueue_never_ignores_not_
 
     story = quiet(approved())
     monkeypatch.setitem(changes.REPOS, "o/r", QueueRepo("o/r", {}))
+    eseq, wseq = story.state[PR].enqueue_seq, story.state.seq
 
-    withdrawn = await changes.enqueuing("1.0", Effect("withdraw", {"change": PR, "head": H1}), story.state)
+    withdrawn = await changes.enqueuing(f"{wseq}.0", Effect("withdraw", {"change": PR, "head": H1}), story.state)
     assert withdrawn[:2] == ("change.withdrawn", PR) and "#7 BLOCKED Trunk indexed aaa" in withdrawn[2]["error"]
 
-    landed = await changes.enqueuing("2.0", Effect("enqueue", {"change": PR, "head": H1}), story.state)
+    landed = await changes.enqueuing(f"{eseq}.0", Effect("enqueue", {"change": PR, "head": H1}), story.state)
     assert landed[:2] == ("change.landing", PR) and "#7 NOT_QUEUED" in landed[2]["error"]
 
     async def fake_gh(*argv: str) -> str:
@@ -2831,10 +2838,10 @@ async def test_withdraw_still_reports_real_errors_and_enqueue_never_ignores_not_
 
     monkeypatch.setattr(changes, "gh", fake_gh)
     monkeypatch.setitem(changes.REPOS, "o/r", Repo("o/r", {}))
-    assert await changes.enqueuing("3.0", Effect("withdraw", {"change": PR, "head": H1}), story.state) == (
+    assert await changes.enqueuing(f"{wseq}.0", Effect("withdraw", {"change": PR, "head": H1}), story.state) == (
         "change.withdrawn",
         PR,
-        {"head": H1},
+        {"head": H1, "seq": wseq},
     )
 
     class MissingExecRepo(Repo):
@@ -2842,7 +2849,7 @@ async def test_withdraw_still_reports_real_errors_and_enqueue_never_ignores_not_
             await changes.spawned(str(tmp_path / "missing-not-queued-bin"))
 
     monkeypatch.setitem(changes.REPOS, "o/r", MissingExecRepo("o/r", {}))
-    missing = await changes.enqueuing("4.0", Effect("withdraw", {"change": PR, "head": H1}), story.state)
+    missing = await changes.enqueuing(f"{wseq}.0", Effect("withdraw", {"change": PR, "head": H1}), story.state)
     assert missing[:2] == ("change.withdrawn", PR) and "FileNotFoundError" in missing[2]["error"]
 
 

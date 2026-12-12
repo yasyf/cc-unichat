@@ -465,9 +465,7 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
         same_fail = (
             event.kind == "effect.failed" and data.get("kind") == "change.read" and data.get("change") == change.id
         )
-        read_seq = None
-        if same_read or same_fail:
-            read_seq = rs if (rs := seq_of(data, "read_seq")) is not None else event.seq
+        read_seq = seq_of(data, "read_seq") if same_read or same_fail else None
         stale_read = read_seq is not None and read_seq < change.read_seq
         fresh = (
             read_seq is not None
@@ -515,7 +513,7 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
     else:
         ok = landable(state, change)
         if change.queued and not (change.queued == change.head and ok and change.verdict in ("green", "pending")):
-            effects = [*effects, Effect("withdraw", {"change": change.id, "head": change.queued, "seq": event.seq})]
+            effects = [*effects, Effect("withdraw", {"change": change.id, "head": change.queued})]
             change = replace(change, queued=None)
         current = approval is not None and approval.open and approval.id == f"{change.id}@{change.head[:7]}"
         if asks(change) and not current:
@@ -537,7 +535,7 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
             state, more = reduce.replace_card(state, event, approval, body)
             effects, updated = [*effects, *more], approval.id
         if ok and change.verdict == "green" and change.fresh and change.queued != change.head:
-            effects = [*effects, Effect("enqueue", {"change": change.id, "head": change.head, "seq": event.seq})]
+            effects = [*effects, Effect("enqueue", {"change": change.id, "head": change.head})]
             change = replace(change, queued=change.head, enqueue_seq=event.seq)
         change = replace(change, wait=waited(state, change))
     if prior is not None and prior.prs != change.prs:
@@ -814,10 +812,10 @@ def was_read(state: State, event: Event) -> Result:
         return reopened(state, event, change, data)
     if not change.open or change.head not in (data["head"], data["asked"]):
         return state, []
-    if (rseq := seq_of(data, "read_seq")) is not None and rseq < change.read_seq:
-        return state, []
-    if rseq is not None or reduce.lane_stopped(state, change.lane):
-        change = replace(change, read_seq=max(change.read_seq, event.seq if rseq is None else rseq))
+    if (rseq := seq_of(data, "read_seq")) is not None:
+        if rseq < change.read_seq:
+            return state, []
+        change = replace(change, read_seq=max(change.read_seq, rseq))
     if data.get("gone"):
         return advance(state, event, replace(change, status="closed"), [])
     change, effects = apply_read(state, event, change, data)
@@ -847,7 +845,7 @@ def landing(state: State, event: Event) -> Result:
     stopped = reduce.lane_stopped(state, change.lane)
     if not current:
         if not stopped and not failed and "stale" not in data and not change.queued:
-            return state, [Effect("withdraw", {"change": change.id, "head": head, "seq": event.seq})]
+            return state, [Effect("withdraw", {"change": change.id, "head": head})]
         return state, []
     landed = max(change.landed_seq, event.seq)
     held: dict[str, Any] = {}
@@ -928,7 +926,7 @@ def failed_change(state: State, event: Event) -> Result:
     if not (isinstance(c, Change) and c.open and c.queued and reduce.lane_stopped(state, c.lane)):
         return state, effects
     if kind == "enqueue":
-        rseq = seq_of(event.data)
+        rseq = seq_of(event.data) or outbox_seq(event.subject)
         if (head := event.data.get("head")) and head != c.queued:
             return state, effects
         if rseq is not None and c.enqueue_seq not in (0, rseq):
@@ -1156,7 +1154,7 @@ def patch(title: str, side: Mapping[str, Any]) -> dict[str, Any] | None:
 @executor("withdraw")
 async def enqueuing(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
     c, head, land = state[effect.data["change"]], effect.data["head"], effect.kind == "enqueue"
-    eseq = seq_of(effect.data)
+    eseq = seq_of(effect.data) or outbox_seq(id)
     seq_d = {"seq": eseq} if eseq is not None else {}
     kind, plug = "change.landing" if land else "change.withdrawn", repo(c.repo)
     same_seq = eseq is None or c.enqueue_seq in (0, eseq)

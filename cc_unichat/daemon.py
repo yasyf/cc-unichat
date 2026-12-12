@@ -233,8 +233,6 @@ class Daemon:
 
     async def execute(self, id: str, effect: Effect) -> None:
         started_seq = self.state.seq
-        if effect.kind in ("enqueue", "withdraw") and "seq" not in effect.data and (s := changes.outbox_seq(id)):
-            effect = Effect(effect.kind, {**effect.data, "seq": s})
         try:
             outcome = await self.executors[effect.kind](id, effect, self.state)
         except Exception as error:
