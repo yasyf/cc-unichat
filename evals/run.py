@@ -2535,7 +2535,7 @@ def cmd_drives_validate(args: argparse.Namespace) -> int:
 
     if plan is not None:
         full_pilot = selected is None and args.repeat == drives.PRICED_PILOT_REPEATS
-        errors.extend(plan.verify_priced_protocol(require_full_pilot=full_pilot))
+        errors.extend(plan.verify_priced_protocol(require_full_pilot=full_pilot, cases=cases))
         if full_pilot:
             staged = drives.build_staged_pilot_plan(
                 cases,
@@ -2544,7 +2544,7 @@ def cmd_drives_validate(args: argparse.Namespace) -> int:
                 models_file=models_file,
                 profiles_file=profiles_file,
             )
-            errors.extend(staged.verify_staged_plan())
+            errors.extend(staged.verify_staged_plan(cases=cases))
             staged_summary = {
                 "scripted_gold_checks": staged.scripted_gold_checks,
                 "smoke_runs": staged.smoke_runs,
@@ -2598,7 +2598,7 @@ def cmd_drives_plan(args: argparse.Namespace) -> int:
             models_file=models_file,
             profiles_file=profiles_file,
         )
-        if errors := staged.verify_staged_plan():
+        if errors := staged.verify_staged_plan(cases=cases):
             raise ValueError("; ".join(errors))
         print(json.dumps(staged.to_dict(), indent=2, ensure_ascii=False))
         return 0
@@ -2610,7 +2610,7 @@ def cmd_drives_plan(args: argparse.Namespace) -> int:
         profiles_file=profiles_file,
     )
     full_pilot = selected is None and args.repeat == drives.PRICED_PILOT_REPEATS
-    if errors := plan.verify_priced_protocol(require_full_pilot=full_pilot):
+    if errors := plan.verify_priced_protocol(require_full_pilot=full_pilot, cases=cases):
         raise ValueError("; ".join(errors))
     print(json.dumps(plan.to_dict(), indent=2, ensure_ascii=False))
     return 0

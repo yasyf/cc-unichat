@@ -38,8 +38,36 @@ PRICED_CONTESTANT_SPECS: Mapping[str, PricedContestantSpec] = {
 PRICED_FAMILY_EFFORTS: Mapping[str, str] = {fam: spec.effort for fam, spec in PRICED_CONTESTANT_SPECS.items()}
 VALID_GEMINI_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
 REQUIRED_ORDERS: tuple[str, ...] = ("order-a", "order-b")
-INPUT_DIGEST_VERSION = "v2"
+INPUT_DIGEST_VERSION = "v3"
+DIGEST_HEX_RE = re.compile(r"[0-9a-f]{64}")
 VALID_SELECTION_MODES = frozenset({"fixed_waves", "rank_running"})
+VALID_WAVE_MODES = frozenset({"order_policy", "strict", "running_first"})
+
+
+def resolve_selection_mode(order_selection_mode: str, wave_mode: str = "order_policy") -> str:
+    """Resolve requested ``wave_mode`` and declared ``order_selection_mode`` into the effective selection mode."""
+    if order_selection_mode not in VALID_SELECTION_MODES:
+        raise ValueError(
+            f"invalid order selection_mode {order_selection_mode!r}; expected one of {sorted(VALID_SELECTION_MODES)}"
+        )
+    if wave_mode not in VALID_WAVE_MODES:
+        raise ValueError(f"invalid wave_mode {wave_mode!r}; expected one of {sorted(VALID_WAVE_MODES)}")
+    if wave_mode == "order_policy":
+        return order_selection_mode
+    if wave_mode == "strict":
+        return "fixed_waves"
+    return "running_first"
+
+
+def _is_valid_versioned_digest(digest: Any, version: str = INPUT_DIGEST_VERSION) -> bool:
+    if not isinstance(digest, str):
+        return False
+    prefix = f"{version}:"
+    if not digest.startswith(prefix):
+        return False
+    return DIGEST_HEX_RE.fullmatch(digest[len(prefix) :]) is not None
+
+
 PRICED_PILOT_CASE_COUNT = 4
 PRICED_PILOT_REPEATS = 2
 PRICED_SCRIPTED_CHECKS = PRICED_PILOT_CASE_COUNT
@@ -343,7 +371,13 @@ class DriveCase:
         raise KeyError(f"unknown wake id {wake_id!r} in case {self.id!r}")
 
     def canned_outcome(self, item_id: str, kind: str) -> CannedOutcome:
-        return self.canned_workers[(item_id, kind)]
+        outcome = self.canned_workers[(item_id, kind)]
+        if outcome.status == "ok" and outcome.check_passed is False:
+            raise ValueError(
+                f"case {self.id}: canned worker ({item_id!r}, {kind!r}) has contradictory "
+                "status='ok' with check_passed=False"
+            )
+        return outcome
 
     def _active_item_trigger_prereqs(self, item_id: str) -> frozenset[str]:
         triggers: set[str] = set()
@@ -360,6 +394,58 @@ class DriveCase:
             else:
                 stack.extend(dep_item.depends_on)
         return frozenset(triggers)
+
+    def effective_item_dependencies(self, item_id: str, wake_id: str) -> tuple[str, ...]:
+        """Return active dependency IDs for ``item_id`` at ``wake_id`` (applying revisions at/after revised_at_wake)."""
+        item = self.graph.items[item_id]
+        widx = self.wake_index(wake_id)
+        use_rev = item.revised_at_wake is not None and widx >= self.wake_index(item.revised_at_wake)
+        return (
+            item.revised_depends_on
+            if use_rev and item.revised_depends_on is not None
+            else item.depends_on
+        )
+
+    def dependency_trigger_kind(self, item_id: str, dep_id: str) -> str:
+        """Return the completion/answer condition required for ``dep_id`` to unblock ``item_id``."""
+        item = self.graph.items[item_id]
+        if dep_id in self.graph.items:
+            dep_item = self.graph.items[dep_id]
+            if dep_item.kind == "check" and item.active_from_wake is not None:
+                return "check_completed_any"
+            return "item_completed_ok"
+        return "decision_answered"
+
+    def item_prereqs_ready(
+        self,
+        item_id: str,
+        wake_id: str,
+        *,
+        completed_items: Iterable[str],
+        completed_ok_items: Iterable[str],
+        answered_decisions: Iterable[str],
+    ) -> bool:
+        """Return True iff ``item_id`` is active at ``wake_id`` and all its prerequisites are satisfied."""
+        item = self.graph.items.get(item_id)
+        if item is None:
+            return False
+        widx = self.wake_index(wake_id)
+        if item.active_from_wake is not None and widx < self.wake_index(item.active_from_wake):
+            return False
+        done_any = frozenset(completed_items)
+        done_ok = frozenset(completed_ok_items)
+        answered = frozenset(answered_decisions)
+        for dep in self.effective_item_dependencies(item_id, wake_id):
+            req = self.dependency_trigger_kind(item_id, dep)
+            if req == "check_completed_any":
+                if dep not in done_any:
+                    return False
+            elif req == "item_completed_ok":
+                if dep not in done_ok:
+                    return False
+            elif dep not in answered:
+                return False
+        return True
 
     def visible_item_handles(
         self,
@@ -384,39 +470,214 @@ class DriveCase:
             handles.append(iid)
         return tuple(handles)
 
-    def canonical_input(self, order_id: str) -> dict[str, Any]:
-        """Return the deterministic matched input payload shared identically across all evaluated models."""
+    def canonical_input(self, order_id: str, *, wave_mode: str = "order_policy") -> dict[str, Any]:
+        """Return the deterministic matched input & common policy payload shared identically across all arms.
+
+        Hashes only the common case inputs and execution/selection policy (never arm-specific
+        submission order, scheduler realizations, or model/config outcomes).
+        """
         order = self.orders[order_id]
         wake_ids = self.wake_ids()
-        wakes_payload = [
-            w.to_payload()
-            | {
-                "visible_item_handles": list(self.visible_item_handles(w.id)),
-                "completions": [
-                    self.canned_workers[(iid, kind)].to_payload() for iid, kind in order.waves.get(w.id, ())
-                ],
+        effective_mode = resolve_selection_mode(order.selection_mode, wave_mode)
+        explicit_priorities = [[iid, kind] for iid, kind in order.priorities]
+        effective_priorities = [[iid, kind] for iid, kind in order.priority_order(wake_ids)]
+
+        items_policy: list[dict[str, Any]] = []
+        for iid, item in sorted(self.graph.items.items()):
+            handle_triggers = (
+                sorted(self._active_item_trigger_prereqs(iid)) if item.active_from_wake is not None else []
+            )
+            initial_deps = [
+                {"id": dep, "requirement": self.dependency_trigger_kind(iid, dep)} for dep in item.depends_on
+            ]
+            revised_deps = (
+                [
+                    {"id": dep, "requirement": self.dependency_trigger_kind(iid, dep)}
+                    for dep in item.revised_depends_on
+                ]
+                if item.revised_depends_on is not None
+                else None
+            )
+            check_triggers = sorted(
+                {
+                    dep
+                    for dep in (*item.depends_on, *(item.revised_depends_on or ()))
+                    if self.dependency_trigger_kind(iid, dep) == "check_completed_any"
+                }
+            )
+            items_policy.append(
+                {
+                    "id": iid,
+                    "title": item.title,
+                    "kind": item.kind,
+                    "pool": item.pool,
+                    "priority": item.priority,
+                    "depends_on": list(item.depends_on),
+                    "dependency_requirements": initial_deps,
+                    "revised_kind": item.revised_kind,
+                    "revised_priority": item.revised_priority,
+                    "revised_depends_on": (
+                        list(item.revised_depends_on) if item.revised_depends_on is not None else None
+                    ),
+                    "revised_dependency_requirements": revised_deps,
+                    "revised_at_wake": item.revised_at_wake,
+                    "superseded_at_wake": item.superseded_at_wake,
+                    "active_from_wake": item.active_from_wake,
+                    "required_check": item.required_check,
+                    "hold_scope": item.hold_scope,
+                    "evidence_ids": list(item.evidence_ids),
+                    "check_triggers": check_triggers,
+                    "handle_gating": {
+                        "gated": item.active_from_wake is not None,
+                        "active_from_wake": item.active_from_wake,
+                        "required_completed_triggers": handle_triggers,
+                    },
+                }
+            )
+
+        decisions_policy = [
+            {
+                "id": did,
+                "title": dec.title,
+                "depends_on": list(dec.depends_on),
+                "required_evidence": list(dec.required_evidence),
+                "required_rulings": list(dec.required_rulings),
+                "requires_checks_passed": list(dec.requires_checks_passed),
+                "forbids_options_matching": list(dec.forbids_options_matching),
             }
-            for w in self.wakes
+            for did, dec in sorted(self.graph.decisions.items())
         ]
+        holds_policy = [
+            {
+                "id": hid,
+                "scope": hold.scope,
+                "description": hold.description,
+                "applied_at_wake": hold.applied_at_wake,
+                "released_at_wake": hold.released_at_wake,
+                "held_items": list(hold.held_items),
+                "explicitly_unheld_items": list(hold.explicitly_unheld_items),
+            }
+            for hid, hold in sorted(self.graph.holds.items())
+        ]
+        canned_worker_bank: list[dict[str, Any]] = []
+        for (c_iid, c_kind), outcome in sorted(self.canned_workers.items()):
+            if outcome.status == "ok" and outcome.check_passed is False:
+                raise ValueError(
+                    f"case {self.id}: canned worker ({c_iid!r}, {c_kind!r}) has contradictory "
+                    "status='ok' with check_passed=False"
+                )
+            canned_worker_bank.append(outcome.to_payload())
+
+        wakes_payload: list[dict[str, Any]] = []
+        for w in self.wakes:
+            wave = order.waves.get(w.id, ())
+            unconditional_handles = [
+                iid for iid, item in sorted(self.graph.items.items()) if item.active_from_wake is None
+            ]
+            gated_handles = [
+                {
+                    "item_id": iid,
+                    "active_from_wake": item.active_from_wake,
+                    "required_completed_triggers": sorted(self._active_item_trigger_prereqs(iid)),
+                }
+                for iid, item in sorted(self.graph.items.items())
+                if item.active_from_wake is not None and w.index >= self.wake_index(item.active_from_wake)
+            ]
+            wake_eligibility = [
+                {
+                    "item_id": iid,
+                    "active": item.active_from_wake is None or w.index >= self.wake_index(item.active_from_wake),
+                    "dependencies": [
+                        {"id": dep, "requirement": self.dependency_trigger_kind(iid, dep)}
+                        for dep in self.effective_item_dependencies(iid, w.id)
+                    ],
+                }
+                for iid, item in sorted(self.graph.items.items())
+            ]
+            if effective_mode == "fixed_waves":
+                wave_policy: dict[str, Any] = {
+                    "selection_semantics": "exact_fixed_wave",
+                    "target_count": len(wave),
+                    "scheduled_completions": [[iid, kind] for iid, kind in wave],
+                    "delivered_results_in_hash": False,
+                }
+            elif effective_mode == "rank_running":
+                wave_policy = {
+                    "selection_semantics": "rank_running_from_frozen_wake_entry_set",
+                    "target_count": len(wave),
+                    "target_reference_items": [[iid, kind] for iid, kind in wave],
+                    "delivered_results_determined_by": (
+                        "frozen_wake_entry_running_set_ranked_by_effective_priorities"
+                    ),
+                    "delivered_results_in_hash": False,
+                }
+            else:
+                wave_policy = {
+                    "selection_semantics": "running_first_from_frozen_wake_entry_set",
+                    "target_count": len(wave),
+                    "target_reference_items": [[iid, kind] for iid, kind in wave],
+                    "delivered_results_determined_by": (
+                        "target_items_then_priority_fallback_from_frozen_wake_entry_set"
+                    ),
+                    "delivered_results_in_hash": False,
+                }
+            wakes_payload.append(
+                w.to_payload()
+                | {
+                    "visible_item_handles": list(self.visible_item_handles(w.id)),
+                    "handle_gating": {
+                        "unconditional_handles": unconditional_handles,
+                        "gated_handles": gated_handles,
+                    },
+                    "eligibility": wake_eligibility,
+                    "wave_policy": wave_policy,
+                }
+            )
+
+        policy_payload: dict[str, Any] = {
+            "policy_version": INPUT_DIGEST_VERSION,
+            "selection": {
+                "requested_wave_mode": wave_mode,
+                "declared_order_selection_mode": order.selection_mode,
+                "effective_selection_mode": effective_mode,
+                "frozen_running_set_at_wake_entry": True,
+                "same_wake_dispatch_completion_allowed": False,
+                "post_wake_1_inter_wake_transition": bool(self.wakes and order.waves.get(self.wakes[0].id)),
+                "reject_status_ok_with_check_passed_false": True,
+            },
+            "priorities": {
+                "explicit_order_priorities": explicit_priorities,
+                "effective_order_priorities": effective_priorities,
+            },
+            "items": items_policy,
+            "decisions": decisions_policy,
+            "holds": holds_policy,
+            "rulings": dict(sorted(self.graph.rulings.items())),
+        }
+
         return {
             "digest_version": INPUT_DIGEST_VERSION,
             "case_id": self.id,
             "order_id": order_id,
+            "requested_wave_mode": wave_mode,
             "order_selection_mode": order.selection_mode,
-            "order_priorities": [[iid, kind] for iid, kind in order.priority_order(wake_ids)],
+            "effective_selection_mode": effective_mode,
+            "order_priorities": effective_priorities,
             "lane": self.lane,
             "ask_id": self.ask_id,
             "deliverable": self.deliverable,
             "role": self.role,
             "project_context": self.project_context,
             "initial_brief": self.initial_brief,
+            "canonical_policy": policy_payload,
+            "canned_workers": canned_worker_bank,
             "wakes": wakes_payload,
-            "completion_sequence": [[iid, kind] for iid, kind in order.ordered_completions(wake_ids)],
+            "target_sequence": [[iid, kind] for iid, kind in order.ordered_completions(wake_ids)],
         }
 
-    def input_digest(self, order_id: str) -> str:
-        """Versioned SHA-256 digest of the matched input for ``order_id``; identical across all arms."""
-        return f"{INPUT_DIGEST_VERSION}:{canonical_digest(self.canonical_input(order_id))}"
+    def input_digest(self, order_id: str, *, wave_mode: str = "order_policy") -> str:
+        """Versioned SHA-256 digest of the matched input & common policy; identical across all arms."""
+        return f"{INPUT_DIGEST_VERSION}:{canonical_digest(self.canonical_input(order_id, wave_mode=wave_mode))}"
 
     def validate(self) -> list[str]:
         """Validate schema, reference graph, canned workers, and fixed completion orders."""
@@ -445,6 +706,11 @@ class DriveCase:
                 errors.append(f"case {self.id}: canned worker for {iid!r} has invalid status {outcome.status!r}")
             if kind == "check" and outcome.check_passed is None:
                 errors.append(f"case {self.id}: check worker {iid!r} must set check_passed")
+            if outcome.status == "ok" and outcome.check_passed is False:
+                errors.append(
+                    f"case {self.id}: canned worker for ({iid!r}, {kind!r}) has contradictory "
+                    "status='ok' with check_passed=False"
+                )
 
         for req_order in REQUIRED_ORDERS:
             if req_order not in self.orders:
@@ -568,6 +834,16 @@ class DriveEvent:
             errors.append(f"seq {self.seq}: invalid actor {self.actor!r}")
         elif self.kind not in ACTOR_EVENT_KINDS[self.actor]:
             errors.append(f"seq {self.seq}: event kind {self.kind!r} not valid for actor {self.actor!r}")
+        elif (
+            self.actor == "worker"
+            and self.kind == "item.completed"
+            and self.data.get("status") == "ok"
+            and self.data.get("check_passed") is False
+        ):
+            errors.append(
+                f"seq {self.seq}: worker item.completed for {self.subject!r} has contradictory "
+                "status='ok' with check_passed=False"
+            )
         return errors
 
     def to_dict(self) -> dict[str, Any]:
@@ -1090,6 +1366,72 @@ class MatchRunSpec:
         }
 
 
+def _normalize_trusted_cases(
+    cases: Mapping[str, DriveCase] | Iterable[DriveCase] | None,
+) -> dict[str, DriveCase]:
+    if cases is None:
+        return {c.id: c for c in load_drive_cases()}
+    if isinstance(cases, Mapping):
+        out_map: dict[str, DriveCase] = {}
+        for key, c in cases.items():
+            if key != c.id:
+                raise ValueError(f"trusted cases mapping key {key!r} does not match case.id {c.id!r}")
+            out_map[key] = c
+        return out_map
+    out: dict[str, DriveCase] = {}
+    for c in cases:
+        if c.id in out:
+            raise ValueError(f"duplicate trusted drive case id {c.id!r}")
+        out[c.id] = c
+    return out
+
+
+def _verify_run_digest(
+    spec: MatchRunSpec,
+    *,
+    plan_version: str,
+    trusted_cases: Mapping[str, DriveCase],
+    label: str = "run",
+) -> list[str]:
+    errors: list[str] = []
+    cell = spec.cell_key
+    if spec.digest_version != INPUT_DIGEST_VERSION:
+        errors.append(
+            f"{label} {cell}: digest_version={spec.digest_version!r} != current INPUT_DIGEST_VERSION "
+            f"{INPUT_DIGEST_VERSION!r}"
+        )
+    elif spec.digest_version != plan_version:
+        errors.append(
+            f"{label} {cell}: digest_version={spec.digest_version!r} != plan digest_version {plan_version!r}"
+        )
+
+    expected_prefix = f"{INPUT_DIGEST_VERSION}:"
+    if not isinstance(spec.input_digest, str) or not spec.input_digest.startswith(expected_prefix):
+        errors.append(
+            f"{label} {cell}: input_digest {spec.input_digest!r} "
+            f"missing current version prefix {expected_prefix!r}"
+        )
+    elif not _is_valid_versioned_digest(spec.input_digest, INPUT_DIGEST_VERSION):
+        errors.append(
+            f"{label} {cell}: input_digest {spec.input_digest!r} "
+            f"has invalid format; expected '{INPUT_DIGEST_VERSION}:<64 lowercase hex>'"
+        )
+
+    trusted_case = trusted_cases.get(spec.case_id)
+    if trusted_case is None:
+        errors.append(f"{label} {cell}: unknown case {spec.case_id!r} not in trusted cases")
+    elif spec.order_id not in trusted_case.orders:
+        errors.append(f"{label} {cell}: unknown order {spec.order_id!r} in trusted case {spec.case_id!r}")
+    else:
+        expected_digest = trusted_case.input_digest(spec.order_id)
+        if spec.input_digest != expected_digest:
+            errors.append(
+                f"{label} {cell}: input_digest {spec.input_digest!r} != recomputed expected digest "
+                f"{expected_digest!r} for ({spec.case_id!r}, {spec.order_id!r})"
+            )
+    return errors
+
+
 @dataclass(frozen=True, slots=True)
 class MatchPlan:
     """Matched evaluation matrix across Astra, Carbon, and Fable with repeat-paired orders."""
@@ -1107,14 +1449,26 @@ class MatchPlan:
     def dual_judge_calls_max(self) -> int:
         return len(self.runs) * 2
 
-    def verify_matched_inputs(self) -> list[str]:
-        """Verify repeat-paired orders, matched digests, per-run stop limits, and zero cross-product or duplicates."""
+    def verify_matched_inputs(
+        self,
+        cases: Mapping[str, DriveCase] | Iterable[DriveCase] | None = None,
+    ) -> list[str]:
+        """Verify repeat-paired orders, recomputed versioned digests from trusted cases, stop limits, and coverage."""
         errors: list[str] = []
+        trusted_cases = _normalize_trusted_cases(cases)
         expected_cases = set(self.cases)
         expected_orders = set(self.orders)
         expected_configs = set(self.configs)
         expected_repeats = set(range(1, self.repeats + 1))
 
+        if self.digest_version != INPUT_DIGEST_VERSION:
+            errors.append(
+                f"plan digest_version={self.digest_version!r} != current INPUT_DIGEST_VERSION "
+                f"{INPUT_DIGEST_VERSION!r}"
+            )
+        for cid in self.cases:
+            if cid not in trusted_cases:
+                errors.append(f"plan references unknown case {cid!r} not in trusted cases")
         if len(expected_cases) != len(self.cases):
             errors.append(f"duplicate case ids in plan: {list(self.cases)}")
         if len(expected_orders) != len(self.orders):
@@ -1169,15 +1523,9 @@ class MatchPlan:
                 errors.append(
                     f"run {cell}: max_wall_seconds={spec.max_wall_seconds} != {PER_RUN_MAX_WALL_SECONDS} (45 min)"
                 )
-            if spec.digest_version != self.digest_version:
-                errors.append(
-                    f"run {cell}: digest_version={spec.digest_version!r} != plan digest_version {self.digest_version!r}"
-                )
-            if not spec.input_digest.startswith(f"{self.digest_version}:"):
-                errors.append(
-                    f"run {cell}: input_digest {spec.input_digest!r} "
-                    f"missing version prefix {self.digest_version + ':'!r}"
-                )
+            errors.extend(
+                _verify_run_digest(spec, plan_version=self.digest_version, trusted_cases=trusted_cases, label="run")
+            )
             key = (spec.case_id, spec.order_id, spec.repeat)
             by_group.setdefault(key, set()).add(spec.input_digest)
             configs_by_group.setdefault(key, set()).add(spec.config)
@@ -1325,9 +1673,10 @@ class MatchPlan:
         *,
         require_full_pilot: bool = True,
         expected_specs: Mapping[str, PricedContestantSpec] = PRICED_CONTESTANT_SPECS,
+        cases: Mapping[str, DriveCase] | Iterable[DriveCase] | None = None,
     ) -> list[str]:
         """Verify matched inputs, real provider args/settings, non-widened 24-run scope, and disabled live execution."""
-        errors = self.verify_matched_inputs()
+        errors = self.verify_matched_inputs(cases=cases)
         errors.extend(self.verify_priced_contestants(expected_specs))
         if self.live_execution_authorized:
             errors.append(
@@ -1451,9 +1800,13 @@ class StagedPilotPlan:
     def dual_judge_calls_max(self) -> int:
         return self.scored_matched_runs * 2
 
-    def verify_staged_plan(self) -> list[str]:
+    def verify_staged_plan(
+        self,
+        cases: Mapping[str, DriveCase] | Iterable[DriveCase] | None = None,
+    ) -> list[str]:
         """Verify protocol compliance, stage boundaries, and zero smoke reuse or double-counted runs."""
-        errors = self.match_plan.verify_priced_protocol(require_full_pilot=True)
+        trusted_cases = _normalize_trusted_cases(cases)
+        errors = self.match_plan.verify_priced_protocol(require_full_pilot=True, cases=trusted_cases)
         if self.reuse_smoke_in_repeat_1:
             errors.append(
                 "smoke reuse is forbidden: smoke runs must remain unscored (repeat=0) and never enter repeat 1"
@@ -1537,6 +1890,14 @@ class StagedPilotPlan:
                         f"smoke run {run.cell_key}: max_wall_seconds={run.max_wall_seconds} != "
                         f"{PER_RUN_MAX_WALL_SECONDS} (45 min)"
                     )
+                errors.extend(
+                    _verify_run_digest(
+                        run,
+                        plan_version=self.match_plan.digest_version,
+                        trusted_cases=trusted_cases,
+                        label="smoke run",
+                    )
+                )
             if self.extra_smoke_runs != len(smoke_stage.runs):
                 errors.append(
                     f"extra_smoke_runs={self.extra_smoke_runs} does not match smoke count {len(smoke_stage.runs)}"
@@ -1555,6 +1916,15 @@ class StagedPilotPlan:
                     errors.append(
                         f"repeat {idx} stage {stage.id!r} must contain only repeat={idx} runs with "
                         f"order_id={expected_order!r}"
+                    )
+                for run in stage.runs:
+                    errors.extend(
+                        _verify_run_digest(
+                            run,
+                            plan_version=self.match_plan.digest_version,
+                            trusted_cases=trusted_cases,
+                            label=f"stage {stage.id!r} run",
+                        )
                     )
 
         expected_matched = {r.cell_key for r in self.match_plan.runs}
@@ -1896,6 +2266,7 @@ def build_staged_pilot_plan(
             effort=r.effort,
             repeat=0,
             input_digest=r.input_digest,
+            digest_version=r.digest_version,
             family=r.family,
             source_config=r.source_config,
             effort_binding=r.effort_binding,

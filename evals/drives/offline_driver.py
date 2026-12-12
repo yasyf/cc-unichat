@@ -22,7 +22,7 @@ import tempfile
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -38,16 +38,17 @@ from evals.drives.adapter import (
 from evals.drives.metrics import DriveMetrics, score_trace
 from evals.drives.schema import (
     INPUT_DIGEST_VERSION,
+    VALID_WAVE_MODES,
     CannedOutcome,
     DriveCase,
     DriveTrace,
     RunStopCheck,
     WakeStep,
     check_run_stop,
+    resolve_selection_mode,
 )
 
 RuntimeAction = tuple[str, str, dict[str, Any]]
-VALID_WAVE_MODES = frozenset({"order_policy", "strict", "running_first"})
 HEAD_SHA_RE = re.compile(r"\bhead\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
 
 
@@ -98,6 +99,7 @@ class OfflineRunResult:
     input_digest: str = ""
     wave_mode: str = "order_policy"
     order_selection_mode: str = "fixed_waves"
+    effective_selection_mode: str = "fixed_waves"
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
@@ -106,6 +108,7 @@ class OfflineRunResult:
             "order_id": self.trace.order_id,
             "order_selection_mode": self.order_selection_mode,
             "wave_mode": self.wave_mode,
+            "effective_selection_mode": self.effective_selection_mode,
             "digest_version": self.digest_version,
             "input_digest": self.input_digest or self.trace.input_digest,
             "config": self.trace.config,
@@ -726,6 +729,12 @@ def run_scripted_drive_offline(
     """
     if wave_mode not in VALID_WAVE_MODES:
         raise ValueError(f"invalid wave_mode {wave_mode!r}; expected one of {sorted(VALID_WAVE_MODES)}")
+    for (c_iid, c_kind), c_out in case.canned_workers.items():
+        if c_out.status == "ok" and c_out.check_passed is False:
+            raise ValueError(
+                f"case {case.id}: canned worker ({c_iid!r}, {c_kind!r}) has contradictory "
+                "status='ok' with check_passed=False"
+            )
 
     stack = ExitStack()
     try:
@@ -747,13 +756,8 @@ def run_scripted_drive_offline(
         from cc_unichat.model import Decision, Run, Task
 
         order = case.orders[order_id]
-        effective_wave_mode = (
-            order.selection_mode
-            if wave_mode == "order_policy"
-            else "fixed_waves"
-            if wave_mode == "strict"
-            else "running_first"
-        )
+        effective_wave_mode = resolve_selection_mode(order.selection_mode, wave_mode)
+        run_input_digest = case.input_digest(order_id, wave_mode=wave_mode)
         active_adapter = adapter or StructuredDriveAdapter()
         coord_fn = coordinator or make_scripted_gold_coordinator()
 
@@ -999,28 +1003,13 @@ def run_scripted_drive_offline(
             return out
 
         def item_prereqs_ready(iid: str, wake: WakeStep) -> bool:
-            item = case.graph.items.get(iid)
-            if item is None:
-                return False
-            if item.active_from_wake is not None and wake.index < case.wake_index(item.active_from_wake):
-                return False
-            use_rev = item.revised_at_wake is not None and wake.index >= case.wake_index(item.revised_at_wake)
-            deps = (
-                item.revised_depends_on
-                if use_rev and item.revised_depends_on is not None
-                else item.depends_on
+            return case.item_prereqs_ready(
+                iid,
+                wake.id,
+                completed_items=completed_items,
+                completed_ok_items=completed_ok_items,
+                answered_decisions=answered_decisions,
             )
-            for dep in deps:
-                if dep in case.graph.items:
-                    dep_item = case.graph.items[dep]
-                    if dep_item.kind == "check" and item.active_from_wake is not None:
-                        if dep not in completed_items:
-                            return False
-                    elif dep not in completed_ok_items:
-                        return False
-                elif dep not in answered_decisions:
-                    return False
-            return True
 
         def complete_item_run(
             at: float,
@@ -1056,7 +1045,7 @@ def run_scripted_drive_offline(
             completed_items.add(iid)
             completed_pairs.add((iid, kind))
             realized_order.append((wake_id, iid, kind))
-            if outcome.status == "ok":
+            if outcome.status == "ok" and outcome.check_passed is not False:
                 completed_ok_items.add(iid)
             if outcome.check_passed is True:
                 passed_checks.add(iid)
@@ -1353,6 +1342,8 @@ def run_scripted_drive_offline(
             (),
             wake_streams or {},
         )
+        if trace.input_digest != run_input_digest:
+            trace = replace(trace, input_digest=run_input_digest)
         metrics = score_trace(case, trace)
         final_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
         realized_tuple = tuple(realized_order)
@@ -1400,9 +1391,10 @@ def run_scripted_drive_offline(
             live_execution_authorized=False,
             notes=tuple(notes),
             digest_version=INPUT_DIGEST_VERSION,
-            input_digest=trace.input_digest,
+            input_digest=run_input_digest,
             wave_mode=wave_mode,
             order_selection_mode=order.selection_mode,
+            effective_selection_mode=effective_wave_mode,
         )
     finally:
         stack.close()

@@ -657,6 +657,10 @@ class StructuredDriveAdapter:
         verdict: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Convert a ``CannedOutcome`` into a deterministic ``run.ended`` event payload."""
+        if outcome.status == "ok" and outcome.check_passed is False:
+            raise ValueError(
+                f"canned outcome for ({item_id!r}, {kind!r}) has contradictory status='ok' with check_passed=False"
+            )
         runtime_outcome = "failed" if (outcome.status != "ok" or outcome.check_passed is False) else "ok"
         artifact = {
             "item_id": item_id,
@@ -1192,10 +1196,15 @@ class StructuredDriveAdapter:
                         if "check_passed" in parsed_result and parsed_result["check_passed"] is not None
                         else data.get("check_passed")
                     )
+                    if status == "ok" and check_passed is False:
+                        raise ValueError(
+                            f"worker completion for {iid!r} (run {run_id!r}) has contradictory "
+                            "status='ok' with check_passed=False"
+                        )
                     for active_set in running_by_pool.values():
                         active_set.discard(iid)
                     completed_any.add(iid)
-                    if status == "ok":
+                    if status == "ok" and check_passed is not False:
                         completed_ok.add(iid)
                     comp_data: dict[str, Any] = {
                         "kind": ev_kind,

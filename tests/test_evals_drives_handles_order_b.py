@@ -15,7 +15,10 @@ from evals.drives import (
     TARGET_CONFIGS,
     VALID_SELECTION_MODES,
     VALID_WAVE_MODES,
+    CannedOutcome,
     CompletionOrder,
+    DriveEvent,
+    DriveTrace,
     OfflineSessionView,
     StructuredDriveAdapter,
     WakeStep,
@@ -24,9 +27,11 @@ from evals.drives import (
     case_to_runtime_priority,
     detect_runtime_capabilities,
     load_drive_cases,
+    resolve_selection_mode,
     resolve_target_configs,
     run_scripted_drive_offline,
     runtime_role_for_item,
+    score_trace,
 )
 
 HAS_CANDIDATE_RUNTIME = detect_runtime_capabilities().structured_drive_ready
@@ -155,49 +160,352 @@ def test_visible_item_handles_identical_across_arms_without_leaking_future_evide
     assert any("order-a must preserve selection_mode='fixed_waves'" in err for err in bad_order_a.validate())
 
 
-def test_explicit_digest_version_v2_and_plan_enforcement() -> None:
-    assert INPUT_DIGEST_VERSION == "v2"
+def test_explicit_digest_version_v3_canonical_policy_and_plan_enforcement() -> None:
+    assert INPUT_DIGEST_VERSION == "v3"
+    assert resolve_selection_mode("fixed_waves", "order_policy") == "fixed_waves"
+    assert resolve_selection_mode("rank_running", "order_policy") == "rank_running"
+    assert resolve_selection_mode("rank_running", "strict") == "fixed_waves"
+    assert resolve_selection_mode("rank_running", "running_first") == "running_first"
+
     cases = load_drive_cases()
+    cases_by_id = {c.id: c for c in cases}
     for case in cases:
         for oid in ("order-a", "order-b"):
             canon = case.canonical_input(oid)
-            assert canon["digest_version"] == "v2"
+            assert canon["digest_version"] == "v3"
+            assert canon["requested_wave_mode"] == "order_policy"
             assert canon["order_selection_mode"] == ("fixed_waves" if oid == "order-a" else "rank_running")
+            assert canon["effective_selection_mode"] == ("fixed_waves" if oid == "order-a" else "rank_running")
             assert canon["order_priorities"] == [
                 [iid, kind] for iid, kind in case.orders[oid].priority_order(case.wake_ids())
             ]
             assert [w["visible_item_handles"] for w in canon["wakes"]] == [
                 list(case.visible_item_handles(w.id)) for w in case.wakes
             ]
+            # Explicit versioned canonical policy covers selection, priorities, dependencies, activation,
+            # check triggers, eligibility, and handle gating, and never hashes arm-specific outcomes.
+            policy = canon["canonical_policy"]
+            assert policy["policy_version"] == "v3"
+            assert policy["selection"]["requested_wave_mode"] == "order_policy"
+            assert policy["selection"]["declared_order_selection_mode"] == canon["order_selection_mode"]
+            assert policy["selection"]["effective_selection_mode"] == canon["effective_selection_mode"]
+            assert policy["selection"]["frozen_running_set_at_wake_entry"] is True
+            assert policy["selection"]["same_wake_dispatch_completion_allowed"] is False
+            assert policy["selection"]["reject_status_ok_with_check_passed_false"] is True
+            assert policy["priorities"]["effective_order_priorities"] == canon["order_priorities"]
+            assert len(policy["items"]) == len(case.graph.items)
+            assert len(canon["canned_workers"]) == len(case.canned_workers)
+            assert "realized_order" not in canon
+            assert "completion_sequence" not in canon
+
+            for w_payload in canon["wakes"]:
+                assert "completions" not in w_payload
+                assert "eligibility" in w_payload
+                assert "handle_gating" in w_payload
+                wp = w_payload["wave_policy"]
+                assert wp["delivered_results_in_hash"] is False
+                if oid == "order-a":
+                    assert wp["selection_semantics"] == "exact_fixed_wave"
+                    assert "scheduled_completions" in wp
+                    assert "target_reference_items" not in wp
+                else:
+                    assert wp["selection_semantics"] == "rank_running_from_frozen_wake_entry_set"
+                    assert "target_reference_items" in wp
+                    assert "scheduled_completions" not in wp
+                    assert wp["delivered_results_determined_by"] == (
+                        "frozen_wake_entry_running_set_ranked_by_effective_priorities"
+                    )
 
             digest = case.input_digest(oid)
-            assert re.fullmatch(r"v2:[0-9a-f]{64}", digest) is not None
+            assert re.fullmatch(r"v3:[0-9a-f]{64}", digest) is not None
             assert digest != BASELINE_V1_DIGESTS[(case.id, oid)]
-            assert digest.removeprefix("v2:") != BASELINE_V1_DIGESTS[(case.id, oid)]
+            assert digest.removeprefix("v3:") != BASELINE_V1_DIGESTS[(case.id, oid)]
 
         assert case.input_digest("order-a") != case.input_digest("order-b")
+        # Requested vs effective selection mode changes canonical policy and digest
+        assert case.input_digest("order-b", wave_mode="order_policy") != case.input_digest(
+            "order-b", wave_mode="strict"
+        )
+        assert case.input_digest("order-b", wave_mode="strict") != case.input_digest(
+            "order-b", wave_mode="running_first"
+        )
+        strict_b_canon = case.canonical_input("order-b", wave_mode="strict")
+        assert strict_b_canon["requested_wave_mode"] == "strict"
+        assert strict_b_canon["order_selection_mode"] == "rank_running"
+        assert strict_b_canon["effective_selection_mode"] == "fixed_waves"
+
+    # Verify check triggers, activation wake, handle gating, and dependencies are encoded for failed-check-scoped-hold
+    fcsh = cases_by_id["failed-check-scoped-hold"]
+    fcsh_items = {row["id"]: row for row in fcsh.canonical_input("order-b")["canonical_policy"]["items"]}
+    assert fcsh_items["item-upload-dedupe-fix"]["active_from_wake"] == "w2-check-fails"
+    assert fcsh_items["item-upload-dedupe-fix"]["check_triggers"] == ["check-dedupe-checksum"]
+    assert fcsh_items["item-upload-dedupe-fix"]["dependency_requirements"] == [
+        {"id": "check-dedupe-checksum", "requirement": "check_completed_any"}
+    ]
+    assert fcsh_items["item-upload-dedupe-fix"]["handle_gating"] == {
+        "gated": True,
+        "active_from_wake": "w2-check-fails",
+        "required_completed_triggers": ["check-dedupe-checksum"],
+    }
+    assert fcsh_items["check-dedupe-checksum-recheck"]["handle_gating"] == {
+        "gated": True,
+        "active_from_wake": "w2-check-fails",
+        "required_completed_triggers": ["check-dedupe-checksum"],
+    }
 
     plan = build_match_plan(cases, repeats=2)
-    assert plan.digest_version == "v2"
+    assert plan.digest_version == "v3"
     assert plan.configs == TARGET_CONFIGS == ("astra-medium", "carbon-xhigh", "fable-high")
     assert plan.dual_judge_calls_max == MAX_MATCHED_JUDGE_CALLS == 48
     assert plan.live_execution_authorized is False
+    assert plan.verify_matched_inputs() == []
+    assert plan.verify_matched_inputs(cases=cases) == []
     assert plan.verify_priced_protocol(require_full_pilot=True) == []
-    assert plan.to_dict()["digest_version"] == "v2"
-    assert all(r.digest_version == "v2" and r.input_digest.startswith("v2:") for r in plan.runs)
+    assert plan.to_dict()["digest_version"] == "v3"
+    assert all(r.digest_version == "v3" and re.fullmatch(r"v3:[0-9a-f]{64}", r.input_digest) for r in plan.runs)
 
     staged = build_staged_pilot_plan(cases)
     assert staged.verify_staged_plan() == []
-    assert staged.to_dict()["digest_version"] == "v2"
+    assert staged.to_dict()["digest_version"] == "v3"
 
-    # Unversioned or wrong-version digests are rejected by verify_matched_inputs
+    # 1. Reject unversioned and single-run wrong-version digests
     unversioned_run = replace(plan.runs[0], input_digest="a" * 64)
     unv_errors = replace(plan, runs=(unversioned_run, *plan.runs[1:])).verify_matched_inputs()
-    assert any("missing version prefix 'v2:'" in err for err in unv_errors)
+    assert any("missing current version prefix 'v3:'" in err for err in unv_errors)
 
     wrong_ver_run = replace(plan.runs[0], digest_version="v1", input_digest="v1:" + "a" * 64)
     wv_errors = replace(plan, runs=(wrong_ver_run, *plan.runs[1:])).verify_matched_inputs()
     assert any("digest_version='v1'" in err for err in wv_errors)
+
+    # 2. Reject uniformly stale zeros across ALL runs (even though all configs agree in every cell)
+    zero_digest = f"{INPUT_DIGEST_VERSION}:{'0' * 64}"
+    zero_plan = replace(plan, runs=tuple(replace(r, input_digest=zero_digest) for r in plan.runs))
+    zero_errors = zero_plan.verify_matched_inputs()
+    assert len(zero_errors) == len(plan.runs)
+    assert all("recomputed expected digest" in err for err in zero_errors)
+
+    # 3. Reject garbage digests (uniformly across all runs and edge-case malformed formats)
+    for bad_digest in (
+        f"{INPUT_DIGEST_VERSION}:garbage",
+        f"{INPUT_DIGEST_VERSION}:",
+        f"{INPUT_DIGEST_VERSION}:{'A' * 64}",
+        f"{INPUT_DIGEST_VERSION}:{'a' * 63}",
+        f"{INPUT_DIGEST_VERSION}:{'a' * 65}",
+        f"{INPUT_DIGEST_VERSION}:{'a' * 64}\n",
+        "",
+    ):
+        garbage_plan = replace(plan, runs=tuple(replace(r, input_digest=bad_digest) for r in plan.runs))
+        g_errors = garbage_plan.verify_matched_inputs()
+        assert g_errors, f"expected verify_matched_inputs to reject garbage digest {bad_digest!r}"
+        assert any(("invalid format" in err or "missing current version prefix" in err) for err in g_errors)
+
+    # 4. Reject uniformly swapped order digests (order-a carries order-b digest and vice versa)
+    swapped_runs = tuple(
+        replace(
+            r,
+            input_digest=cases_by_id[r.case_id].input_digest("order-b" if r.order_id == "order-a" else "order-a"),
+        )
+        for r in plan.runs
+    )
+    swapped_errors = replace(plan, runs=swapped_runs).verify_matched_inputs()
+    assert len(swapped_errors) == len(plan.runs)
+    assert all("recomputed expected digest" in err for err in swapped_errors)
+
+    # 5. Reject whole-plan downgrade (plan + every run downgraded uniformly to v2 or v1)
+    for old_ver in ("v2", "v1"):
+        downgraded_plan = replace(
+            plan,
+            digest_version=old_ver,
+            runs=tuple(
+                replace(
+                    r,
+                    digest_version=old_ver,
+                    input_digest=f"{old_ver}:{r.input_digest.split(':', 1)[1]}",
+                )
+                for r in plan.runs
+            ),
+        )
+        dg_errors = downgraded_plan.verify_matched_inputs()
+        assert any(f"plan digest_version={old_ver!r}" in err for err in dg_errors)
+        assert any(f"digest_version={old_ver!r}" in err for err in dg_errors)
+        assert any("recomputed expected digest" in err for err in dg_errors)
+
+    # 6. Reject missing/untrusted case and tampered smoke runs in StagedPilotPlan
+    assert any("not in trusted cases" in err for err in plan.verify_matched_inputs(cases={}))
+    tampered_smoke_stage = replace(
+        staged.stages[1],
+        runs=tuple(replace(r, input_digest=zero_digest) for r in staged.stages[1].runs),
+    )
+    tampered_staged = replace(staged, stages=(staged.stages[0], tampered_smoke_stage, *staged.stages[2:]))
+    assert any(
+        "smoke run" in err and "recomputed expected digest" in err for err in tampered_staged.verify_staged_plan()
+    )
+
+
+def test_changed_dependency_and_policy_fields_change_digest() -> None:
+    cases_by_id = {c.id: c for c in load_drive_cases()}
+
+    # 1. Changing item.depends_on changes digest (and invalidates a plan built from the old case)
+    mdc = cases_by_id["mid-drive-correction"]
+    base_a = mdc.input_digest("order-a")
+    base_b = mdc.input_digest("order-b")
+    mut_items = dict(mdc.graph.items)
+    mut_items["item-query-bench"] = replace(
+        mut_items["item-query-bench"],
+        depends_on=("item-index-migration", "item-accent-folding"),
+    )
+    mdc_dep_changed = replace(mdc, graph=replace(mdc.graph, items=mut_items))
+    assert mdc_dep_changed.input_digest("order-a") != base_a
+    assert mdc_dep_changed.input_digest("order-b") != base_b
+
+    old_plan = build_match_plan([mdc], repeats=2)
+    assert old_plan.verify_matched_inputs(cases=[mdc]) == []
+    drift_errors = old_plan.verify_matched_inputs(cases=[mdc_dep_changed])
+    assert len(drift_errors) == len(old_plan.runs)
+    assert all("recomputed expected digest" in err for err in drift_errors)
+
+    # 2. Changing revised_depends_on changes digest
+    mut_rev_items = dict(mdc.graph.items)
+    mut_rev_items["item-query-bench"] = replace(
+        mut_rev_items["item-query-bench"],
+        revised_depends_on=("item-index-migration", "item-cold-start-audit"),
+    )
+    mdc_rev_changed = replace(mdc, graph=replace(mdc.graph, items=mut_rev_items))
+    assert mdc_rev_changed.input_digest("order-b") != base_b
+
+    # 3. Changing activation wake / handle gating / check trigger changes digest
+    fcsh = cases_by_id["failed-check-scoped-hold"]
+    fcsh_base = fcsh.input_digest("order-b")
+
+    fcsh_act_items = dict(fcsh.graph.items)
+    fcsh_act_items["item-upload-dedupe-fix"] = replace(
+        fcsh_act_items["item-upload-dedupe-fix"], active_from_wake="w3-independent-and-fix"
+    )
+    assert replace(fcsh, graph=replace(fcsh.graph, items=fcsh_act_items)).input_digest("order-b") != fcsh_base
+
+    fcsh_gate_items = dict(fcsh.graph.items)
+    fcsh_gate_items["item-upload-dedupe-fix"] = replace(
+        fcsh_gate_items["item-upload-dedupe-fix"],
+        depends_on=("check-dedupe-checksum", "item-cdn-headers-research"),
+    )
+    assert replace(fcsh, graph=replace(fcsh.graph, items=fcsh_gate_items)).input_digest("order-b") != fcsh_base
+
+    # Changing check-dedupe-checksum from kind="check" -> "research" flips dependency_trigger_kind
+    fcsh_trig_items = dict(fcsh.graph.items)
+    fcsh_trig_items["check-dedupe-checksum"] = replace(fcsh_trig_items["check-dedupe-checksum"], kind="research")
+    fcsh_trig_case = replace(fcsh, graph=replace(fcsh.graph, items=fcsh_trig_items))
+    assert fcsh_trig_case.dependency_trigger_kind("item-upload-dedupe-fix", "check-dedupe-checksum") == (
+        "item_completed_ok"
+    )
+    assert fcsh.dependency_trigger_kind("item-upload-dedupe-fix", "check-dedupe-checksum") == "check_completed_any"
+    assert fcsh_trig_case.input_digest("order-b") != fcsh_base
+
+    # 4. Changing item priority or explicit order priorities changes digest
+    tq = cases_by_id["twelve-questions"]
+    tq_base = tq.input_digest("order-b")
+    tq_prio_items = dict(tq.graph.items)
+    tq_prio_items["q01-sqlite-wal"] = replace(tq_prio_items["q01-sqlite-wal"], priority=2)
+    assert replace(tq, graph=replace(tq.graph, items=tq_prio_items)).input_digest("order-b") != tq_base
+
+    alt_prios = tuple(reversed(tq.orders["order-b"].priority_order(tq.wake_ids())))
+    tq_alt_order = replace(
+        tq,
+        orders={**tq.orders, "order-b": replace(tq.orders["order-b"], priorities=alt_prios)},
+    )
+    assert tq_alt_order.input_digest("order-b") != tq_base
+
+
+def test_reject_status_ok_with_check_passed_false(tmp_path: Path) -> None:
+    fcsh = load_drive_cases(["failed-check-scoped-hold"])[0]
+    bad_outcome = CannedOutcome(
+        item_id="check-dedupe-checksum",
+        kind="check",
+        status="ok",
+        summary="Contradictory ok with check_passed=False.",
+        evidence_ids=("ev-check-fail",),
+        check_passed=False,
+        wall_seconds=10.0,
+    )
+    bad_case = replace(
+        fcsh,
+        canned_workers={**fcsh.canned_workers, ("check-dedupe-checksum", "check"): bad_outcome},
+    )
+
+    # 1. DriveCase.validate() rejects contradictory status='ok' with check_passed=False
+    assert any("status='ok' with check_passed=False" in err for err in bad_case.validate())
+
+    # 2. DriveCase.canned_outcome() raises ValueError
+    with pytest.raises(ValueError, match="status='ok' with check_passed=False"):
+        bad_case.canned_outcome("check-dedupe-checksum", "check")
+
+    # 3. StructuredDriveAdapter.inject_canned_worker() raises ValueError
+    adapter = StructuredDriveAdapter()
+    with pytest.raises(ValueError, match="status='ok' with check_passed=False"):
+        adapter.inject_canned_worker("check-dedupe-checksum", "check", bad_outcome)
+
+    # 4. StructuredDriveAdapter.translate_runtime_events() rejects contradictory run.ended payload
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    w2 = fcsh.wakes[1]
+    raw_bad = [
+        {"seq": 1, "at": w2.at, "kind": "eval.wake.started", "subject": w2.id, "data": {"caps": w2.caps}},
+        {
+            "seq": 2,
+            "at": w2.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-bad-chk",
+            "data": {
+                "outcome": "ok",
+                "item_id": "check-dedupe-checksum",
+                "kind": "check",
+                "check_passed": False,
+                "result": json.dumps(
+                    {
+                        "item_id": "check-dedupe-checksum",
+                        "kind": "check",
+                        "status": "ok",
+                        "check_passed": False,
+                        "evidence_ids": ["ev-check-fail"],
+                    }
+                ),
+            },
+        },
+    ]
+    with pytest.raises(ValueError, match="status='ok' with check_passed=False"):
+        adapter.translate_runtime_events(fcsh, fcsh.orders["order-a"], cfg, 1, raw_bad, (), {})
+
+    # 5. DriveEvent.validate() and score_trace() reject contradictory worker item.completed event
+    bad_ev = DriveEvent(
+        seq=1,
+        at=w2.at + 1.0,
+        wake_id=w2.id,
+        actor="worker",
+        kind="item.completed",
+        subject="check-dedupe-checksum",
+        data={"kind": "check", "status": "ok", "check_passed": False, "evidence_ids": ["ev-check-fail"]},
+    )
+    assert any("status='ok' with check_passed=False" in err for err in bad_ev.validate())
+    bad_trace = DriveTrace(
+        trace_id="bad-chk-trace",
+        case_id=fcsh.id,
+        order_id="order-a",
+        config=cfg.name,
+        model=cfg.model,
+        repeat=1,
+        input_digest=fcsh.input_digest("order-a"),
+        events=(bad_ev,),
+    )
+    with pytest.raises(ValueError, match="status='ok' with check_passed=False"):
+        score_trace(fcsh, bad_trace)
+
+    # 6. canonical_input() / input_digest() / build_match_plan() reject contradictory canned worker
+    with pytest.raises(ValueError, match="status='ok' with check_passed=False"):
+        bad_case.input_digest("order-a")
+    with pytest.raises(ValueError, match="status='ok' with check_passed=False"):
+        build_match_plan([bad_case], repeats=1)
+
+    # 7. run_scripted_drive_offline() rejects contradictory canned worker before starting
+    with pytest.raises(ValueError, match="status='ok' with check_passed=False"):
+        run_scripted_drive_offline(bad_case, "order-a", cfg, store_path=tmp_path / "bad-chk.db")
 
 
 @pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
@@ -216,9 +524,10 @@ def test_combined_order_b_rank_running_all_four_cases_and_twelve_questions_4_slo
             wave_mode="order_policy",
         )
         assert res_a.replay_state_matches is True
-        assert res_a.digest_version == "v2"
+        assert res_a.digest_version == "v3"
         assert res_a.input_digest == case.input_digest("order-a")
         assert res_a.order_selection_mode == "fixed_waves"
+        assert res_a.effective_selection_mode == "fixed_waves"
         assert res_a.order_matched is True
         assert res_a.realized_order == res_a.requested_order
         assert res_a.realized_order == res_a.trace.realized_completions()
@@ -236,9 +545,10 @@ def test_combined_order_b_rank_running_all_four_cases_and_twelve_questions_4_slo
             wave_mode="order_policy",
         )
         assert res_b.replay_state_matches is True
-        assert res_b.digest_version == "v2"
+        assert res_b.digest_version == "v3"
         assert res_b.input_digest == case.input_digest("order-b")
         assert res_b.order_selection_mode == "rank_running"
+        assert res_b.effective_selection_mode == "rank_running"
         assert res_b.order_matched is True
         assert res_b.realized_order == res_b.trace.realized_completions()
         assert res_b.unmatched_wave_items == ()
@@ -297,6 +607,12 @@ def test_combined_order_b_rank_running_all_four_cases_and_twelve_questions_4_slo
     assert rev_res.order_matched is True
     assert rev_res.impossible_waves == ()
     assert rev_res.wave_reassignments == ()
+    # Common policy is hashed, NOT arm-specific delivered outcomes: reverse arm has different realized_order
+    # yet identical input_digest to alphabetical arm
+    assert rev_res.input_digest == tq.input_digest("order-b")
+    assert rev_res.trace.input_digest == tq.input_digest("order-b")
+    assert rev_res.realized_order != EXPECTED_TQ_ORDER_B_REALIZED
+    assert rev_res.effective_selection_mode == "rank_running"
     assert [iid for wid, iid, _ in rev_res.realized_order if wid == "w2-wave-one"] == [
         "q12-telemetry-sample",
         "q09-index-fts",
@@ -500,6 +816,11 @@ def test_combined_twelve_questions_order_b_impossible_requests_and_strict_repro(
         wave_mode="strict",
     )
     assert strict_b.order_matched is False
+    assert strict_b.wave_mode == "strict"
+    assert strict_b.order_selection_mode == "rank_running"
+    assert strict_b.effective_selection_mode == "fixed_waves"
+    assert strict_b.input_digest == tq.input_digest("order-b", wave_mode="strict")
+    assert strict_b.input_digest != tq.input_digest("order-b", wave_mode="order_policy")
     assert strict_b.wave_reassignments == ()
     assert len(strict_b.unmatched_wave_items) == 5
     assert len(strict_b.impossible_waves) == 3
@@ -579,12 +900,15 @@ def test_combined_no_same_wake_dispatch_completion_live_handles_and_cli(tmp_path
         )
         payload = json.loads(proc.stdout)
         assert payload["ok"] is True
-        assert payload["digest_version"] == "v2"
+        assert payload["digest_version"] == "v3"
         assert payload["wave_mode"] == "order_policy"
         assert payload["live_execution_authorized"] is False
         assert len(payload["runs"]) == 4
         assert all(
-            r["order_matched"] and not r["impossible_waves"] and not r["wave_reassignments"]
+            r["order_matched"]
+            and not r["impossible_waves"]
+            and not r["wave_reassignments"]
+            and r["effective_selection_mode"] == ("fixed_waves" if oid == "order-a" else "rank_running")
             for r in payload["runs"]
         )
         if oid == "order-b":
@@ -611,8 +935,11 @@ def test_combined_no_same_wake_dispatch_completion_live_handles_and_cli(tmp_path
     assert proc_strict.returncode == 1
     payload_strict = json.loads(proc_strict.stdout)
     assert payload_strict["ok"] is False
-    assert payload_strict["digest_version"] == "v2"
+    assert payload_strict["digest_version"] == "v3"
     tq_strict = next(r for r in payload_strict["runs"] if r["case_id"] == "twelve-questions")
     assert tq_strict["order_matched"] is False
+    assert tq_strict["wave_mode"] == "strict"
+    assert tq_strict["order_selection_mode"] == "rank_running"
+    assert tq_strict["effective_selection_mode"] == "fixed_waves"
     assert len(tq_strict["unmatched_wave_items"]) == 5
     assert len(tq_strict["impossible_waves"]) == 3

@@ -40,7 +40,6 @@ from evals.drives.metrics import (
     score_trace,
 )
 from evals.drives.offline_driver import (
-    VALID_WAVE_MODES,
     OfflineRunResult,
     OfflineSessionView,
     ScriptedCoordinator,
@@ -67,6 +66,7 @@ from evals.drives.schema import (
     REQUIRED_ORDERS,
     TARGET_CONFIGS,
     VALID_SELECTION_MODES,
+    VALID_WAVE_MODES,
     CannedOutcome,
     CompletionOrder,
     DecisionSpec,
@@ -96,6 +96,7 @@ from evals.drives.schema import (
     model_family,
     model_family_name,
     order_for_repeat,
+    resolve_selection_mode,
     resolve_target_config,
     resolve_target_configs,
 )
